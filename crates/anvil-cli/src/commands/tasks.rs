@@ -1844,11 +1844,6 @@ pub fn handle_apply(
         }
     }
 
-    let proof_paths: Vec<String> = applied
-        .iter()
-        .filter_map(|v| v["proof_path"].as_str().map(ToOwned::to_owned))
-        .collect();
-
     if !failed.is_empty() {
         return Err(CliError::BatchPartialFailure {
             message: format!(
@@ -1859,7 +1854,6 @@ pub fn handle_apply(
             details: json!({
                 "applied": applied,
                 "failed": failed,
-                "proof_paths": proof_paths,
             }),
         });
     }
@@ -1870,7 +1864,6 @@ pub fn handle_apply(
         json!({
             "applied": applied,
             "failed": failed,
-            "proof_paths": proof_paths,
         }),
     ))
 }

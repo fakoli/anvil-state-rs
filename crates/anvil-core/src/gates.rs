@@ -1,6 +1,5 @@
-//! Shared preview/enforcing evidence gate (`evidence_complete` + `evaluate_claims`),
-//! anti-gaming proof guards (`pytest --collect-only` / `--co`, double-submit conflict),
-//! and structured `N >= 3` independent reviewer receipt validation (`R006`, `A005`, `OQ003`, `T005`).
+//! Shared preview/enforcing evidence gate (`evidence_complete` + `evaluate_claims`)
+//! and anti-gaming proof guards (`pytest --collect-only` / `--co`, double-submit conflict).
 
 use std::collections::BTreeMap;
 use std::path::Path;

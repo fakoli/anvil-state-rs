@@ -4719,6 +4719,39 @@ async fn multi_prd_snapshot_dag_features_closures_review_blockers_wire_parity() 
             now,
         )
         .expect("submit auth T001");
+    let auth_reuse = CheckReuseInputs {
+        tree: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_owned(),
+        command: "cargo test -p anvil-server".to_owned(),
+        working_dir_rel: ".".to_owned(),
+        os: "linux-x86_64".to_owned(),
+        program_version: "unknown".to_owned(),
+        setup_commands: Vec::new(),
+        check_env: BTreeMap::new(),
+    };
+    let auth_reuse_key = auth_reuse.reuse_key().expect("reuse key");
+    store
+        .record_check_completed(
+            CheckCompletedData {
+                result_id: "CHK-WIRE-A1".to_owned(),
+                check_id: None,
+                task_id: auth_t1.clone(),
+                claim_id: Some(auth_t1_claim.clone()),
+                commit_sha: Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned()),
+                reuse_inputs: auth_reuse,
+                reuse_key: auth_reuse_key,
+                outcome: CheckOutcomeKind::Passed,
+                exit_code: Some(0),
+                attempt_count: 1,
+                test_count: None,
+                output_extract: "ok".to_owned(),
+                next_step: None,
+                reused_from_result_id: None,
+                duration_ms: 4,
+            },
+            ActorId::new("agent:checker").expect("checker"),
+            now,
+        )
+        .expect("record local check for auth-v2:T001");
 
     // 1. Assert full multi-PRD snapshot wire parity.
     let (status, snap): (_, RepositorySnapshotResponseV2) = read_json(
@@ -4859,14 +4892,86 @@ async fn multi_prd_snapshot_dag_features_closures_review_blockers_wire_parity() 
         }
     }
 
-    // 1f. Evidence-backed tasks in both PRDs remain individually reviewable.
+    // 1f. Legacy-only needs_review task (no local check_results) is review-blocked and omits `approve`,
+    //     while recording passing local check_results unblocks it and advertises `approve` (`F3`).
     let blockers = snap.workflow["review_blockers"]
         .as_object()
         .expect("workflow.review_blockers");
     assert!(!blockers.contains_key("auth-v2:T001"));
     assert!(
-        !blockers.contains_key("default:T001"),
-        "needs_review task with evidence must not be review-blocked"
+        blockers.contains_key("default:T001"),
+        "legacy-only needs_review task without local check_results must be review-blocked"
+    );
+    let def_t1_acts_blocked: Vec<&str> = snap.workflow["actions"]["default:T001"]
+        .as_array()
+        .expect("default:T001 actions")
+        .iter()
+        .filter_map(|a| a["id"].as_str())
+        .collect();
+    assert!(
+        !def_t1_acts_blocked.contains(&"approve"),
+        "legacy-only needs_review task must NOT advertise approve: {def_t1_acts_blocked:?}"
+    );
+    let t1_reuse = CheckReuseInputs {
+        tree: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_owned(),
+        command: "cargo test -p anvil-server".to_owned(),
+        working_dir_rel: ".".to_owned(),
+        os: "linux-x86_64".to_owned(),
+        program_version: "unknown".to_owned(),
+        setup_commands: Vec::new(),
+        check_env: BTreeMap::new(),
+    };
+    let t1_reuse_key = t1_reuse.reuse_key().expect("reuse key");
+    store
+        .record_check_completed(
+            CheckCompletedData {
+                result_id: "CHK-WIRE-T1".to_owned(),
+                check_id: None,
+                task_id: t1_id.clone(),
+                claim_id: Some(t1_claim.clone()),
+                commit_sha: Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned()),
+                reuse_inputs: t1_reuse,
+                reuse_key: t1_reuse_key,
+                outcome: CheckOutcomeKind::Passed,
+                exit_code: Some(0),
+                attempt_count: 1,
+                test_count: None,
+                output_extract: "ok".to_owned(),
+                next_step: None,
+                reused_from_result_id: None,
+                duration_ms: 4,
+            },
+            ActorId::new("agent:checker").expect("checker"),
+            now,
+        )
+        .expect("record local check for default:T001");
+    let (_, snap_checked): (_, RepositorySnapshotResponseV2) = read_json(
+        router
+            .clone()
+            .oneshot(get_req(&format!(
+                "/api/v2/repositories/{}/snapshot",
+                h.repo_id
+            )))
+            .await
+            .expect("snap checked"),
+    )
+    .await;
+    assert!(
+        !snap_checked.workflow["review_blockers"]
+            .as_object()
+            .expect("workflow.review_blockers")
+            .contains_key("default:T001"),
+        "locally-checked needs_review task must not be review-blocked"
+    );
+    let def_t1_acts_ok: Vec<&str> = snap_checked.workflow["actions"]["default:T001"]
+        .as_array()
+        .expect("default:T001 actions")
+        .iter()
+        .filter_map(|a| a["id"].as_str())
+        .collect();
+    assert!(
+        def_t1_acts_ok.contains(&"approve"),
+        "locally-checked needs_review task must advertise approve: {def_t1_acts_ok:?}"
     );
 
     // 1g. workflow.closures and task.closure populated with canonical resolution and duplicate_of refs.

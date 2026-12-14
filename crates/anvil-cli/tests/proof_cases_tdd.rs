@@ -746,7 +746,7 @@ fn run_single_case(case_id: &str, iface: Interface) -> ObservedOutcome {
             );
             let text = app_resp.to_string().to_lowercase();
             assert!(
-                text.contains("local checks") && text.contains("legacy proof"),
+                text.contains("local check") && text.contains("legacy proof"),
                 "{case_id} ({iface:?}) refusal must cite missing local checks / legacy proof: {app_resp}"
             );
             classify_task_state(&env.show_task(iface, &wt, &tid))

@@ -2955,12 +2955,6 @@ fn apply_single_task(
     } else {
         None
     };
-    let proofs = ws.state_dir.join("proofs");
-    if fs::symlink_metadata(&proofs).is_ok_and(|m| !m.is_dir()) {
-        return Err(ToolError::InvalidInput(
-            "Proofs path must be a directory, not a symlink or file.".into(),
-        ));
-    }
     let request = anvil_actions::apply::Review {
         task_id: task_id.clone(),
         claim_id: claim_id.clone(),
@@ -2971,23 +2965,7 @@ fn apply_single_task(
         checkout_root: &ws.checkout_root,
         parsed_prd: parsed.as_ref(),
     };
-    let result = anvil_actions::apply::apply(store, request, now, |event, proof| {
-        let path = proofs.join(format!(
-            "{}-{event}.json",
-            task_id.as_str().replace(':', "-")
-        ));
-        let mut text =
-            String::from_utf8(anvil_core::canonical_json_bytes(proof)?).map_err(|e| {
-                anvil_actions::Refusal::new(anvil_actions::RefusalKind::CoreError)
-                    .with_detail(e.to_string())
-            })?;
-        text.push('\n');
-        write_symlink_safe_file(&path, &text).map_err(|error| {
-            anvil_actions::Refusal::new(anvil_actions::RefusalKind::IoError)
-                .with_detail(error.to_string())
-        })?;
-        Ok(path)
-    })?;
+    let result = anvil_actions::apply::apply(store, request, now, |_, _| Ok(()))?;
     Ok(json!({
         "task_id": task_id,
         "unplanned": task.unplanned,
@@ -2997,7 +2975,6 @@ fn apply_single_task(
         "proof_id": result.acceptance.id,
         "review_event_id": result.review_event_id,
         "completed_event_id": result.completion_event_id,
-        "proof_path": result.proof_export.display().to_string(),
     }))
 }
 

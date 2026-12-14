@@ -2,8 +2,7 @@
 //!
 //! Provides validated newtype IDs, strict `#[serde(deny_unknown_fields)]` models,
 //! canonical UTF-8 JSON encoding + domain-separated SHA-256 hashing, pure state-machine
-//! transitions with strict evidence gating ON by default, Ed25519 signing/verification
-//! with fail-closed trust lists, and bounded independent command verification.
+//! transitions with strict evidence gating ON by default, and bounded local command execution.
 
 pub mod assertions;
 pub mod canonical;

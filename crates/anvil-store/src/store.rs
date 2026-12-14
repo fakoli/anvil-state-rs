@@ -2947,11 +2947,19 @@ impl Store {
                     &acceptance.claim_id,
                 )?;
                 if acceptance.decision == anvil_core::AcceptanceDecision::Approved {
+                    let submitted_commit = projection::load_latest_submitted_commit_sha(
+                        conn,
+                        &acceptance.task_id,
+                        &acceptance.claim_id,
+                    )?;
+                    let target_commit = submitted_commit
+                        .as_deref()
+                        .or_else(|| latest_submitted_head_commit(&submitted_evidence));
                     require_passing_local_check_results(
                         conn,
                         &ctx,
                         &acceptance.claim_id,
-                        latest_submitted_head_commit(&submitted_evidence),
+                        target_commit,
                     )?;
                 }
 
@@ -2995,12 +3003,12 @@ impl Store {
                 let policy = projection::load_policy(conn)?;
                 let ctx = projection::load_task_transition_context(conn, task_id)?;
                 let submitted_evidence = projection::load_evidence_bundle(conn, task_id, claim_id)?;
-                require_passing_local_check_results(
-                    conn,
-                    &ctx,
-                    claim_id,
-                    latest_submitted_head_commit(&submitted_evidence),
-                )?;
+                let submitted_commit =
+                    projection::load_latest_submitted_commit_sha(conn, task_id, claim_id)?;
+                let target_commit = submitted_commit
+                    .as_deref()
+                    .or_else(|| latest_submitted_head_commit(&submitted_evidence));
+                require_passing_local_check_results(conn, &ctx, claim_id, target_commit)?;
                 let acceptance = projection::load_latest_acceptance_proof(conn, task_id, claim_id)?
                     .ok_or_else(|| {
                         StoreError::Transition(TransitionError::EvidenceGateFailed {
@@ -6830,22 +6838,38 @@ fn latest_submitted_head_commit(evidence: &EvidenceBundle) -> Option<&str> {
     })
 }
 
-/// Enforce `T108` criterion 2: old `evidence_bundles` / `verified_proofs` records (or stale
-/// checks from an earlier claim or earlier commit) can NEVER authorize or complete an unchecked
-/// commit lacking passing local `check_results` rows for the active claim and target commit.
-fn require_passing_local_check_results(
+/// Read-only projection helper matching [`require_passing_local_check_results`] (`T108`).
+///
+/// Returns `Ok(true)` iff `task_id` has passing local `check_results` scoped to `claim_id` and
+/// the latest submitted commit (from `evidence_submitted.commit_sha` or `diff_proofs.head_commit`,
+/// falling back to the claim's most recent checked commit when absent).
+pub fn task_has_passing_local_check_results_on_conn(
     conn: &Connection,
-    ctx: &TaskTransitionContext,
+    task_id: &TaskId,
+    claim_id: &ClaimId,
+    contract: &VerificationContract,
+) -> Result<bool, StoreError> {
+    let submitted_evidence = projection::load_evidence_bundle(conn, task_id, claim_id)?;
+    let submitted_commit = projection::load_latest_submitted_commit_sha(conn, task_id, claim_id)?;
+    let target_commit = submitted_commit
+        .as_deref()
+        .or_else(|| latest_submitted_head_commit(&submitted_evidence));
+    has_passing_local_check_results(conn, task_id, contract, claim_id, target_commit)
+}
+
+fn has_passing_local_check_results(
+    conn: &Connection,
+    task_id: &TaskId,
+    contract: &VerificationContract,
     claim_id: &ClaimId,
     submitted_commit: Option<&str>,
-) -> Result<(), StoreError> {
-    let all_results = projection::list_check_results(conn, Some(&ctx.task_id))?;
+) -> Result<bool, StoreError> {
+    let all_results = projection::list_check_results(conn, Some(task_id))?;
     let claim_results: Vec<_> = all_results
         .into_iter()
         .filter(|r| r.claim_id.as_ref() == Some(claim_id))
         .collect();
-    let required_cmds: Vec<&str> = ctx
-        .verification_contract
+    let required_cmds: Vec<&str> = contract
         .required_commands
         .iter()
         .map(|c| c.trim())
@@ -6861,37 +6885,16 @@ fn require_passing_local_check_results(
         } else {
             claim_results.last().map(|r| r.outcome)
         };
-        if !latest_outcome.is_some_and(|outcome| outcome.is_reusable_pass()) {
-            return Err(StoreError::Transition(
-                TransitionError::EvidenceGateFailed {
-                    reason: format!(
-                        "task {} has no passing local check results for claim {}; legacy proof records do not authorize completion",
-                        ctx.task_id, claim_id
-                    ),
-                },
-            ));
-        }
-        return Ok(());
+        return Ok(latest_outcome.is_some_and(|outcome| outcome.is_reusable_pass()));
     }
-    let target_commit = match submitted_commit {
-        Some(target_sha) => target_sha,
-        None => match claim_results
+    let Some(target_commit) = (match submitted_commit {
+        Some(target_sha) => Some(target_sha),
+        None => claim_results
             .iter()
             .rev()
-            .find_map(|r| r.commit_sha.as_deref())
-        {
-            Some(latest_sha) => latest_sha,
-            None => {
-                return Err(StoreError::Transition(
-                    TransitionError::EvidenceGateFailed {
-                        reason: format!(
-                            "task {} has no commit where all required local checks passed for claim {}; legacy proof records do not authorize completion",
-                            ctx.task_id, claim_id
-                        ),
-                    },
-                ));
-            }
-        },
+            .find_map(|r| r.commit_sha.as_deref()),
+    }) else {
+        return Ok(false);
     };
     let mut latest_for_commit: std::collections::BTreeMap<&str, anvil_core::CheckOutcomeKind> =
         std::collections::BTreeMap::new();
@@ -6900,19 +6903,41 @@ fn require_passing_local_check_results(
             latest_for_commit.insert(r.command.trim(), r.outcome);
         }
     }
-    let all_passed = required_cmds.iter().all(|cmd| {
+    Ok(required_cmds.iter().all(|cmd| {
         latest_for_commit
             .get(*cmd)
             .is_some_and(|outcome| outcome.is_reusable_pass())
-    });
-    if !all_passed {
+    }))
+}
+
+/// Enforce `T108` criterion 2: old `evidence_bundles` / `verified_proofs` records (or stale
+/// checks from an earlier claim or earlier commit) can NEVER authorize or complete an unchecked
+/// commit lacking passing local `check_results` rows for the active claim and target commit.
+fn require_passing_local_check_results(
+    conn: &Connection,
+    ctx: &TaskTransitionContext,
+    claim_id: &ClaimId,
+    submitted_commit: Option<&str>,
+) -> Result<(), StoreError> {
+    if !has_passing_local_check_results(
+        conn,
+        &ctx.task_id,
+        &ctx.verification_contract,
+        claim_id,
+        submitted_commit,
+    )? {
+        let detail = match submitted_commit {
+            Some(sha) => format!(
+                "task {} has no passing local check results for commit {} on claim {}; legacy proof records do not authorize completion",
+                ctx.task_id, sha, claim_id
+            ),
+            None => format!(
+                "task {} has no commit where all required local checks passed for claim {}; legacy proof records do not authorize completion",
+                ctx.task_id, claim_id
+            ),
+        };
         return Err(StoreError::Transition(
-            TransitionError::EvidenceGateFailed {
-                reason: format!(
-                    "task {} has no passing local check results for commit {} on claim {}; legacy proof records do not authorize completion",
-                    ctx.task_id, target_commit, claim_id
-                ),
-            },
+            TransitionError::EvidenceGateFailed { reason: detail },
         ));
     }
     Ok(())

@@ -675,16 +675,13 @@ pub fn validate_evidence_submission(
     Ok(())
 }
 
-/// Validate applying a signed [`AcceptanceProof`] (`needs_review -> accepted | rejected`).
+/// Validate applying an explicit [`AcceptanceProof`] decision (`needs_review -> accepted | rejected`).
 ///
 /// Enforces:
 /// - exact `project_id`/`prd_id`/`task_id`/`claim_id` and `evidence_digest` bindings,
-/// - strict acceptance binding checks (project, PRD, task, claim, evidence digest),
-/// - strict evidence bundle satisfaction (ON by default),
-/// - independent countersigned `VerifiedProof` re-execution (ON by default),
+/// - strict evidence bundle satisfaction (paired with local `check_results` gating in `anvil-store`),
 /// - `forbid_self_review` (ON by default),
-/// - explicit human approval authority by default OR opted-in `N >= 3` distinct-angle
-///   independent reviewer receipts (`A005` / `OQ003`),
+/// - explicit human approval authority for `AcceptanceDecision::Approved`,
 /// - non-empty audited rationale for rejections (`AcceptanceDecision::Rejected`).
 pub fn validate_task_review(
     ctx: &TaskTransitionContext,

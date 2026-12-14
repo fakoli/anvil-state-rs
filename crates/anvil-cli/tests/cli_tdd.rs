@@ -2515,7 +2515,12 @@ Produce worktree-local source and JSON artifact.
             );
             std::path::PathBuf::from(st["data"]["state_dir"].as_str().unwrap())
         });
-    record_passing_local_checks_in_store(&wt_state_dir, "T001", None, None);
+    record_passing_local_checks_in_store(
+        &wt_state_dir,
+        "T001",
+        None,
+        sub_json["data"]["commit_sha"].as_str(),
+    );
 
     let (ok_app, app_json, _, err) = run_cli_with_env(
         None,

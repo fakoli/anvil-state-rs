@@ -2915,6 +2915,35 @@ pub(crate) fn load_evidence_bundle(
     Ok(bundle)
 }
 
+/// Read `commit_sha` from the latest `evidence_submitted` event for `(task_id, claim_id)` in `events_index`.
+pub(crate) fn load_latest_submitted_commit_sha(
+    conn: &Connection,
+    task_id: &TaskId,
+    claim_id: &ClaimId,
+) -> Result<Option<String>, StoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT payload_json FROM events_index
+         WHERE action = 'evidence_submitted'
+         ORDER BY seq DESC",
+    )?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let json: String = row.get(0)?;
+        if let Ok(EventPayload::EvidenceSubmitted(data)) = serde_json::from_str(&json)
+            && data.task_id == *task_id
+            && data.claim_id == *claim_id
+        {
+            return Ok(data
+                .commit_sha
+                .as_deref()
+                .map(str::trim)
+                .filter(|sha| !sha.is_empty())
+                .map(str::to_owned));
+        }
+    }
+    Ok(None)
+}
+
 pub(crate) fn find_stale_active_claims(
     conn: &Connection,
     now: Timestamp,

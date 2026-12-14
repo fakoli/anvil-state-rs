@@ -5514,7 +5514,7 @@ fn t108_stale_prior_claim_or_prior_commit_check_results_cannot_authorize_uncheck
     let worker1 = actor("agent:worker-1");
     let worker2 = actor("agent:worker-2");
     let checker = actor("agent:checker");
-    let t0 = ts("2026-12-14T10:00:00Z");
+    let t0 = Timestamp::now();
 
     let store = Store::init(
         dir.path(),
@@ -5676,13 +5676,20 @@ fn t108_stale_prior_claim_or_prior_commit_check_results_cannot_authorize_uncheck
         CheckOutcomeKind::Passed,
         t0.checked_add_secs(11).unwrap(),
     );
-    // Submit evidence for newer unchecked commit B on the SAME claim.
-    let ev_b = make_bundle("PRF-C1-B", Some(commit_b), t0.checked_add_secs(12).unwrap());
+    // Submit captured evidence with `commit_sha: Some(commit_b)` and EMPTY `diff_proofs`
+    // (as in Git `submit --cmd` without `--diff-file`): commit A's earlier pass MUST NOT
+    // authorize unchecked commit B (`F2`).
+    let prd_view = store.get_prd(&prd_id).unwrap();
+    let clm1_view = store.get_claim(&clm1).unwrap();
+    let ev_b_no_diff = make_bundle("PRF-C1-B-NODIFF", None, t0.checked_add_secs(12).unwrap());
     store
-        .submit_evidence(
-            &task_id,
-            &clm1,
-            ev_b.clone(),
+        .submit_captured_evidence(
+            &prd_view,
+            &clm1_view,
+            None,
+            Vec::new(),
+            ev_b_no_diff.clone(),
+            Some(commit_b.to_owned()),
             worker1.clone(),
             t0.checked_add_secs(12).unwrap(),
         )
@@ -5696,7 +5703,7 @@ fn t108_stale_prior_claim_or_prior_commit_check_results_cannot_authorize_uncheck
         decision: AcceptanceDecision::Approved,
         reviewer_id: reviewer.clone(),
         accepted_at: t0.checked_add_secs(13).unwrap(),
-        evidence_digest: ev_b.digest().unwrap(),
+        evidence_digest: ev_b_no_diff.digest().unwrap(),
         verified_proof_id: None,
         rationale: Some("attempt approve unchecked commit B".to_owned()),
         algorithm: String::new(),
@@ -5716,7 +5723,7 @@ fn t108_stale_prior_claim_or_prior_commit_check_results_cannot_authorize_uncheck
                 TransitionError::EvidenceGateFailed { .. }
             ))
         ),
-        "passing check for commit A must NOT authorize unchecked commit B on the same claim"
+        "passing check for commit A must NOT authorize unchecked commit B (even with empty diff_proofs)"
     );
 
     // Even if commit B fails locally, commit A's earlier pass MUST NOT authorize commit B.
@@ -5753,7 +5760,7 @@ fn t108_stale_prior_claim_or_prior_commit_check_results_cannot_authorize_uncheck
         decision: AcceptanceDecision::Rejected,
         reviewer_id: reviewer.clone(),
         accepted_at: t0.checked_add_secs(16).unwrap(),
-        evidence_digest: ev_b.digest().unwrap(),
+        evidence_digest: ev_b_no_diff.digest().unwrap(),
         verified_proof_id: None,
         rationale: Some("commit B failed".to_owned()),
         algorithm: String::new(),

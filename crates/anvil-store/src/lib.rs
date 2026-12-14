@@ -57,5 +57,5 @@ pub use store::{
     MAX_TASK_REVISION_NOTE_BYTES, ReadOnlyStore, RecordProgressInput, RenewClaimInput,
     ReopenClaimInput, RepairReport, ReplayEquivalenceReport, ReviseTaskInput, STATE_DB_FILENAME,
     STATE_LOCK_FILENAME, Store, StoreHealthInspection, TransitionTaskInput,
-    inspect_store_health_readonly,
+    inspect_store_health_readonly, task_has_passing_local_check_results_on_conn,
 };
