@@ -25,6 +25,7 @@ export interface PrdEditorProps {
       localSummary: string;
       applySaved: (updated: PrdDocumentResponseV2) => void;
     };
+    rebindToLatest?: (latest: PrdDocumentResponseV2) => void;
     adoptServer: (latest: PrdDocumentResponseV2) => void;
   } | null) => void;
 }
@@ -175,42 +176,60 @@ export function PrdEditor({
 
   const storageKey = buildPrdDraftKey(repositoryId, prd.prd_id);
   const serverMarkdown = prd.markdown ?? "";
+  const verifiedServerDigest =
+    prd.content_available &&
+    prd.markdown != null &&
+    prd.source_digest &&
+    (!prd.content_digest || prd.source_digest === prd.content_digest)
+      ? prd.source_digest
+      : null;
 
   const {
     value: markdown,
     dirty,
+    draftBaseRevision,
+    draftBaseDigest,
     staleAgainstRevision,
+    isBaseMissing,
+    isBaseMismatched,
     setValue: setMarkdown,
     discardDraft,
     markSavedRevision,
+    rebindDraftBase,
   } = useLocalDraft<string>({
     storageKey,
     serverRevision: prd.revision,
+    serverDigest: verifiedServerDigest,
     serverValue: serverMarkdown,
   });
 
   const canEdit = workflowEnabled && prd.content_available;
+  const canEditDraft = canEdit || (workflowEnabled && dirty);
+  const needsReconciliation = dirty && (isBaseMissing || isBaseMismatched);
+  const canReconcile =
+    needsReconciliation &&
+    verifiedServerDigest !== null &&
+    prd.content_available &&
+    prd.markdown != null;
+  const canSave = canEdit && dirty && !saving && Boolean(markdown.trim()) && !isBaseMissing;
 
   const triggerSave = useCallback(() => {
-    if (!canEdit || !dirty || saving || !markdown.trim()) {
+    if (!canSave || draftBaseRevision === null) {
       return;
     }
-    const expectedRevision = staleAgainstRevision ?? prd.revision;
     const request: PrdReviseRequestV2 = {
-      expected_revision: expectedRevision,
-      ...(staleAgainstRevision === null && prd.source_digest
-        ? { expected_source_digest: prd.source_digest }
-        : {}),
+      expected_revision: draftBaseRevision,
+      ...(draftBaseDigest ? { expected_source_digest: draftBaseDigest } : {}),
       markdown,
     };
     onSavePrd(
       request,
       (updated) => {
-        markSavedRevision(updated.revision, updated.markdown ?? "");
+        markSavedRevision(updated.revision, updated.markdown ?? "", updated.source_digest ?? null);
       },
       markdown,
     );
-  }, [canEdit, dirty, saving, markdown, prd, staleAgainstRevision, onSavePrd, markSavedRevision]);
+  }, [canSave, draftBaseRevision, draftBaseDigest, markdown, onSavePrd, markSavedRevision]);
 
   useEffect(() => {
     onRegisterCasHandlers({
@@ -222,15 +241,27 @@ export function PrdEditor({
         },
         localSummary: markdown,
         applySaved: (updated) => {
-          markSavedRevision(updated.revision, updated.markdown ?? "");
+          markSavedRevision(updated.revision, updated.markdown ?? "", updated.source_digest ?? null);
         },
       }),
+      rebindToLatest: (latest) => {
+        const latestVerifiedDigest =
+          latest.content_available &&
+          latest.markdown != null &&
+          latest.source_digest &&
+          (!latest.content_digest || latest.source_digest === latest.content_digest)
+            ? latest.source_digest
+            : null;
+        if (latestVerifiedDigest) {
+          rebindDraftBase(latest.revision, latestVerifiedDigest);
+        }
+      },
       adoptServer: (latest) => {
-        markSavedRevision(latest.revision, latest.markdown ?? "");
+        markSavedRevision(latest.revision, latest.markdown ?? "", latest.source_digest ?? null);
       },
     });
     return () => onRegisterCasHandlers(null);
-  }, [markdown, markSavedRevision, onRegisterCasHandlers]);
+  }, [markdown, markSavedRevision, rebindDraftBase, onRegisterCasHandlers]);
 
   useLayoutEffect(() => {
     if (shortcutDisabled) {
@@ -282,17 +313,77 @@ export function PrdEditor({
         </div>
       )}
 
-      {staleAgainstRevision !== null && (
-        <div className="inbox-error-card" role="status">
-          Local PRD draft is based on v{staleAgainstRevision}, while server is now v{prd.revision}.{" "}
-          <button type="button" className="btn-secondary" onClick={discardDraft}>
-            Load Server v{prd.revision}
-          </button>
-        </div>
-      )}
-
       <div className="right-editor-scroll">
         <div className="editor-form-stack">
+          {needsReconciliation && (
+            <section
+              className="inbox-error-card prd-reconcile-panel"
+              role="region"
+              aria-label="PRD draft comparison and reconciliation"
+            >
+              <div role="status">
+                {isBaseMissing ? (
+                  <>
+                    Local PRD draft is missing its original base identity. Compare against server{" "}
+                    <strong>v{prd.revision}</strong> and explicitly reconcile before saving.
+                  </>
+                ) : (
+                  <>
+                    Local PRD draft is based on{" "}
+                    <strong>v{staleAgainstRevision ?? draftBaseRevision}</strong>, while server is
+                    now <strong>v{prd.revision}</strong>. Compare both versions and explicitly
+                    reconcile before saving.
+                  </>
+                )}
+              </div>
+              <div className="cas-compare-grid">
+                <div className="cas-compare-col">
+                  <div className="cas-compare-label">
+                    Your Local Draft
+                    {draftBaseRevision !== null
+                      ? ` (base v${draftBaseRevision})`
+                      : " (base missing)"}
+                  </div>
+                  <pre className="prd-preview-excerpt">{markdown}</pre>
+                </div>
+                <div className="cas-compare-col">
+                  <div className="cas-compare-label">
+                    Verified Server Version (v{prd.revision})
+                  </div>
+                  {verifiedServerDigest !== null && prd.markdown != null ? (
+                    <pre className="prd-preview-excerpt">{prd.markdown}</pre>
+                  ) : (
+                    <p className="pane-muted" role="status">
+                      Verified submitted Markdown is unavailable for v{prd.revision}. Rebinding is
+                      disabled until a verified copy is available.
+                    </p>
+                  )}
+                </div>
+              </div>
+              <div className="cockpit-action-row">
+                <button
+                  type="button"
+                  className="btn-primary"
+                  disabled={!canReconcile || saving}
+                  onClick={() => {
+                    if (verifiedServerDigest !== null) {
+                      rebindDraftBase(prd.revision, verifiedServerDigest);
+                    }
+                  }}
+                >
+                  Reconcile to v{prd.revision}
+                </button>
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  disabled={saving}
+                  onClick={discardDraft}
+                >
+                  Load Server v{prd.revision}
+                </button>
+              </div>
+            </section>
+          )}
           <div className="editor-field-header">
             <h2 className="pane-heading">{prd.title}</h2>
             <div className="segmented-tabs" role="tablist" aria-label="PRD view mode">
@@ -323,7 +414,7 @@ export function PrdEditor({
               className="modal-input editor-textarea editor-prd-textarea"
               rows={14}
               value={textareaValue(markdown)}
-              disabled={!canEdit || saving}
+              disabled={!canEditDraft || saving}
               onChange={(e) => setMarkdown(applyMarkdownEdit(markdown, e.target.value))}
             />
           ) : (
@@ -344,7 +435,7 @@ export function PrdEditor({
             <button
               type="button"
               className="btn-primary"
-              disabled={!canEdit || !dirty || saving || !markdown.trim()}
+              disabled={!canSave}
               onClick={triggerSave}
             >
               {saving ? "Saving..." : `Save New Version (v${prd.revision + 1})`}

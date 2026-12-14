@@ -1,7 +1,8 @@
 import { useCallback, useLayoutEffect, useMemo, useRef, useState } from "react";
 
 interface StoredDraftEnvelope<T> {
-  baseRevision: number;
+  baseRevision: number | null;
+  baseDigest?: string | null;
   updatedAt: string;
   value: T;
 }
@@ -14,6 +15,10 @@ export function buildPrdDraftKey(repositoryId: string, prdId: string): string {
   return `anvil:draft:prd:${repositoryId}:${prdId}`;
 }
 
+function normalizeDigest(value: unknown): string | null {
+  return typeof value === "string" && value.trim().length > 0 ? value.trim() : null;
+}
+
 function readStoredDraft<T>(key: string): StoredDraftEnvelope<T> | null {
   if (typeof window === "undefined") {
     return null;
@@ -23,15 +28,15 @@ function readStoredDraft<T>(key: string): StoredDraftEnvelope<T> | null {
     if (!raw) {
       return null;
     }
-    const parsed = JSON.parse(raw) as Partial<StoredDraftEnvelope<T>>;
-    if (
-      parsed &&
-      typeof parsed.baseRevision === "number" &&
-      Number.isFinite(parsed.baseRevision) &&
-      "value" in parsed
-    ) {
+    const parsed = JSON.parse(raw) as Partial<StoredDraftEnvelope<T>> | null;
+    if (parsed && typeof parsed === "object" && "value" in parsed) {
+      const baseRevision =
+        typeof parsed.baseRevision === "number" && Number.isFinite(parsed.baseRevision)
+          ? parsed.baseRevision
+          : null;
       return {
-        baseRevision: parsed.baseRevision,
+        baseRevision,
+        baseDigest: normalizeDigest(parsed.baseDigest),
         updatedAt: typeof parsed.updatedAt === "string" ? parsed.updatedAt : "",
         value: parsed.value as T,
       };
@@ -67,6 +72,7 @@ function removeStoredDraft(key: string): void {
 export interface UseLocalDraftOptions<T> {
   storageKey: string;
   serverRevision: number;
+  serverDigest?: string | null;
   serverValue: T;
   isEqual?: (a: T, b: T) => boolean;
 }
@@ -75,11 +81,15 @@ export interface UseLocalDraftResult<T> {
   value: T;
   dirty: boolean;
   hasSavedDraft: boolean;
-  draftBaseRevision: number;
+  draftBaseRevision: number | null;
+  draftBaseDigest: string | null;
   staleAgainstRevision: number | null;
+  isBaseMissing: boolean;
+  isBaseMismatched: boolean;
   setValue: (next: T | ((prev: T) => T)) => void;
   discardDraft: () => void;
-  markSavedRevision: (newRevision: number, savedValue: T) => void;
+  markSavedRevision: (newRevision: number, savedValue: T, newDigest?: string | null) => void;
+  rebindDraftBase: (newRevision: number, newDigest: string | null) => void;
 }
 
 function defaultEqual<T>(a: T, b: T): boolean {
@@ -89,27 +99,36 @@ function defaultEqual<T>(a: T, b: T): boolean {
 export function useLocalDraft<T>({
   storageKey,
   serverRevision,
+  serverDigest,
   serverValue,
   isEqual = defaultEqual,
 }: UseLocalDraftOptions<T>): UseLocalDraftResult<T> {
+  const trackDigest = serverDigest !== undefined;
+  const normalizedServerDigest = normalizeDigest(serverDigest);
   const initialStored = useMemo(() => readStoredDraft<T>(storageKey), [storageKey]);
 
   const [value, setLocalValue] = useState<T>(() =>
     initialStored ? initialStored.value : serverValue,
   );
   const [hasSavedDraft, setHasSavedDraft] = useState<boolean>(() => initialStored !== null);
-  const [draftBaseRevision, setDraftBaseRevision] = useState<number>(() =>
+  const [draftBaseRevision, setDraftBaseRevision] = useState<number | null>(() =>
     initialStored ? initialStored.baseRevision : serverRevision,
+  );
+  const [draftBaseDigest, setDraftBaseDigest] = useState<string | null>(() =>
+    initialStored ? normalizeDigest(initialStored.baseDigest) : normalizedServerDigest,
   );
 
   const prevKeyRef = useRef<string>(storageKey);
   const prevServerRevisionRef = useRef<number>(serverRevision);
+  const prevServerDigestRef = useRef<string | null>(normalizedServerDigest);
   const valueRef = useRef<T>(value);
   valueRef.current = value;
   const serverValueRef = useRef<T>(serverValue);
   serverValueRef.current = serverValue;
-  const baseRevisionRef = useRef<number>(draftBaseRevision);
+  const baseRevisionRef = useRef<number | null>(draftBaseRevision);
   baseRevisionRef.current = draftBaseRevision;
+  const baseDigestRef = useRef<string | null>(draftBaseDigest);
+  baseDigestRef.current = draftBaseDigest;
 
   // Synchronize clean fields before the new server revision becomes interactive.
   useLayoutEffect(() => {
@@ -117,33 +136,45 @@ export function useLocalDraft<T>({
     if (prevKeyRef.current !== storageKey) {
       prevKeyRef.current = storageKey;
       prevServerRevisionRef.current = serverRevision;
+      prevServerDigestRef.current = normalizedServerDigest;
       if (stored) {
         valueRef.current = stored.value;
         baseRevisionRef.current = stored.baseRevision;
+        baseDigestRef.current = normalizeDigest(stored.baseDigest);
         setLocalValue(stored.value);
         setHasSavedDraft(true);
         setDraftBaseRevision(stored.baseRevision);
+        setDraftBaseDigest(normalizeDigest(stored.baseDigest));
       } else {
         valueRef.current = serverValue;
         baseRevisionRef.current = serverRevision;
+        baseDigestRef.current = normalizedServerDigest;
         setLocalValue(serverValue);
         setHasSavedDraft(false);
         setDraftBaseRevision(serverRevision);
+        setDraftBaseDigest(normalizedServerDigest);
       }
       return;
     }
 
-    if (prevServerRevisionRef.current !== serverRevision || !stored) {
+    if (
+      prevServerRevisionRef.current !== serverRevision ||
+      prevServerDigestRef.current !== normalizedServerDigest ||
+      !stored
+    ) {
       prevServerRevisionRef.current = serverRevision;
+      prevServerDigestRef.current = normalizedServerDigest;
       if (!stored) {
         valueRef.current = serverValue;
         baseRevisionRef.current = serverRevision;
+        baseDigestRef.current = normalizedServerDigest;
         setLocalValue(serverValue);
         setHasSavedDraft(false);
         setDraftBaseRevision(serverRevision);
+        setDraftBaseDigest(normalizedServerDigest);
       }
     }
-  }, [storageKey, serverRevision, serverValue]);
+  }, [storageKey, serverRevision, normalizedServerDigest, serverValue]);
 
   const setValue = useCallback(
     (next: T | ((prev: T) => T)) => {
@@ -152,50 +183,94 @@ export function useLocalDraft<T>({
       valueRef.current = resolved;
       setLocalValue(resolved);
 
-      if (isEqual(resolved, serverValueRef.current)) {
+      const isCurrentBase =
+        !hasSavedDraft ||
+        (baseRevisionRef.current === serverRevision &&
+          (!trackDigest || baseDigestRef.current === normalizedServerDigest));
+
+      if (isCurrentBase && isEqual(resolved, serverValueRef.current)) {
         removeStoredDraft(storageKey);
         baseRevisionRef.current = serverRevision;
+        baseDigestRef.current = normalizedServerDigest;
         setHasSavedDraft(false);
         setDraftBaseRevision(serverRevision);
+        setDraftBaseDigest(normalizedServerDigest);
       } else {
         const nextBaseRevision = hasSavedDraft ? baseRevisionRef.current : serverRevision;
+        const nextBaseDigest = hasSavedDraft ? baseDigestRef.current : normalizedServerDigest;
         baseRevisionRef.current = nextBaseRevision;
+        baseDigestRef.current = nextBaseDigest;
         writeStoredDraft(storageKey, {
           baseRevision: nextBaseRevision,
+          ...(trackDigest ? { baseDigest: nextBaseDigest } : {}),
           updatedAt: new Date().toISOString(),
           value: resolved,
         });
         setHasSavedDraft(true);
         setDraftBaseRevision(nextBaseRevision);
+        setDraftBaseDigest(nextBaseDigest);
       }
     },
-    [storageKey, serverRevision, hasSavedDraft, isEqual],
+    [storageKey, serverRevision, normalizedServerDigest, trackDigest, hasSavedDraft, isEqual],
   );
 
   const discardDraft = useCallback(() => {
     removeStoredDraft(storageKey);
     valueRef.current = serverValueRef.current;
     baseRevisionRef.current = serverRevision;
+    baseDigestRef.current = normalizedServerDigest;
     setLocalValue(serverValueRef.current);
     setHasSavedDraft(false);
     setDraftBaseRevision(serverRevision);
-  }, [storageKey, serverRevision]);
+    setDraftBaseDigest(normalizedServerDigest);
+  }, [storageKey, serverRevision, normalizedServerDigest]);
 
   const markSavedRevision = useCallback(
-    (newRevision: number, savedValue: T) => {
+    (newRevision: number, savedValue: T, newDigest?: string | null) => {
+      const resolvedDigest = newDigest !== undefined ? normalizeDigest(newDigest) : null;
       removeStoredDraft(storageKey);
       valueRef.current = savedValue;
       baseRevisionRef.current = newRevision;
+      baseDigestRef.current = resolvedDigest;
       prevServerRevisionRef.current = newRevision;
+      prevServerDigestRef.current = resolvedDigest;
       setLocalValue(savedValue);
       setHasSavedDraft(false);
       setDraftBaseRevision(newRevision);
+      setDraftBaseDigest(resolvedDigest);
     },
     [storageKey],
   );
 
+  const rebindDraftBase = useCallback(
+    (newRevision: number, newDigest: string | null) => {
+      const resolvedDigest = normalizeDigest(newDigest);
+      baseRevisionRef.current = newRevision;
+      baseDigestRef.current = resolvedDigest;
+      writeStoredDraft(storageKey, {
+        baseRevision: newRevision,
+        ...(trackDigest ? { baseDigest: resolvedDigest } : {}),
+        updatedAt: new Date().toISOString(),
+        value: valueRef.current,
+      });
+      setHasSavedDraft(true);
+      setDraftBaseRevision(newRevision);
+      setDraftBaseDigest(resolvedDigest);
+    },
+    [storageKey, trackDigest],
+  );
+
+  const isBaseMissing =
+    hasSavedDraft && (draftBaseRevision === null || (trackDigest && draftBaseDigest === null));
+  const isBaseMismatched =
+    hasSavedDraft &&
+    !isBaseMissing &&
+    (draftBaseRevision !== serverRevision ||
+      (trackDigest && draftBaseDigest !== normalizedServerDigest));
   const staleAgainstRevision =
-    hasSavedDraft && draftBaseRevision !== serverRevision ? draftBaseRevision : null;
+    hasSavedDraft && draftBaseRevision !== null && draftBaseRevision !== serverRevision
+      ? draftBaseRevision
+      : null;
 
   return {
     value,
@@ -204,9 +279,13 @@ export function useLocalDraft<T>({
     dirty: hasSavedDraft,
     hasSavedDraft,
     draftBaseRevision,
+    draftBaseDigest,
     staleAgainstRevision,
+    isBaseMissing,
+    isBaseMismatched,
     setValue,
     discardDraft,
     markSavedRevision,
+    rebindDraftBase,
   };
 }

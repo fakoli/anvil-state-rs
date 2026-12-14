@@ -216,7 +216,11 @@ export function TaskEditor({
       return;
     }
     // Only the explicit conflict retry may adopt a newer server revision.
-    const payload = buildTaskRevisionPayload(inspection, draft, draftBaseRevision);
+    const payload = buildTaskRevisionPayload(
+      inspection,
+      draft,
+      draftBaseRevision ?? undefined,
+    );
     onSaveRevision(
       payload,
       (updated) => {

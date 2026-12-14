@@ -1347,4 +1347,145 @@ test.describe.serial("Anvil Workbench v2 Live Rust E2E Journeys (J01–J14)", ()
       await keyProxy.stop();
     }
   });
+
+  test("T010: Preserve, compare, explicitly reconcile, and discard PRD drafts across competing writes and refresh", async ({
+    page,
+    baseURL,
+  }) => {
+    const guards = attachStrictGuards(page);
+    await waitForConnectedWorkbench(page);
+    await selectRepository(page, "Alpha App");
+
+    const catalogRes = await page.request.get("/api/v2/catalog");
+    expect(catalogRes.status()).toBe(200);
+    const catalogJson = (await catalogRes.json()) as {
+      csrf_token?: string;
+      repositories: Array<{ id: string; label: string }>;
+    };
+    const alphaRepo = catalogJson.repositories.find((r) => r.label === "Alpha App")!;
+    expect(alphaRepo).toBeDefined();
+    expect(catalogJson.csrf_token).toBeTruthy();
+
+    // Open Edit PRD and create a local draft + an unrelated second draft in localStorage.
+    await page.getByRole("button", { name: "Edit PRD" }).click();
+    const prdTextarea = page.getByLabel("PRD markdown document");
+    await expect(prdTextarea).toBeVisible();
+    const initialMarkdown = await prdTextarea.inputValue();
+    const localDraftMarkdown = `${initialMarkdown.trimEnd()}\n\n<!-- T010 local browser draft -->\n`;
+    await prdTextarea.fill(localDraftMarkdown);
+
+    const otherDraftKey = `anvil:draft:prd:${alphaRepo.id}:PRD-other-isolated`;
+    await page.evaluate(
+      ([k]) => window.localStorage.setItem(k, JSON.stringify({ baseRevision: 1, value: "# Other\n" })),
+      [otherDraftKey],
+    );
+
+    // Competing writer commits a new revision via API v2.
+    const prdRes1 = await page.request.get(`/api/v2/repositories/${alphaRepo.id}/prds/default`);
+    expect(prdRes1.status()).toBe(200);
+    const prdDoc1 = (await prdRes1.json()) as {
+      revision: number;
+      source_digest: string;
+      markdown: string;
+    };
+    const competingMarkdownV1 = `${prdDoc1.markdown.trimEnd()}\n\n<!-- T010 competing winner A -->\n`;
+    const revRes1 = await page.request.post(
+      `/api/v2/repositories/${alphaRepo.id}/prds/default/revise`,
+      {
+        headers: {
+          "Content-Type": "application/json",
+          "X-Anvil-CSRF": catalogJson.csrf_token!,
+          Origin: baseURL!,
+        },
+        data: {
+          expected_revision: prdDoc1.revision,
+          expected_source_digest: prdDoc1.source_digest,
+          markdown: competingMarkdownV1,
+        },
+      },
+    );
+    expect(revRes1.status()).toBe(200);
+    const prdDoc2 = (await revRes1.json()) as {
+      revision: number;
+      source_digest: string;
+      markdown: string;
+    };
+
+    // Track any automatic `/revise` POSTs during refresh + compare + reconcile.
+    let revisePostCount = 0;
+    page.on("request", (req) => {
+      if (req.method() === "POST" && req.url().includes("/prds/") && req.url().includes("/revise")) {
+        revisePostCount += 1;
+      }
+    });
+
+    // Refresh browser -> draft & original base retained, both revisions visible, zero auto-submits.
+    await waitForConnectedWorkbench(page);
+    await selectRepository(page, "Alpha App");
+    await page.getByRole("button", { name: "Edit PRD" }).click();
+    await expect(prdTextarea).toHaveValue(localDraftMarkdown);
+    const comparePanel = page.getByRole("region", {
+      name: "PRD draft comparison and reconciliation",
+    });
+    await expect(comparePanel).toBeVisible();
+    await expect(comparePanel).toContainText("T010 competing winner A");
+    expect(revisePostCount).toBe(0);
+
+    // Explicit Reconcile binds base to compared revision without auto-submitting.
+    await page.getByRole("button", { name: `Reconcile to v${prdDoc2.revision}` }).click();
+    await expect(comparePanel).toBeHidden();
+    expect(revisePostCount).toBe(0);
+
+    // Merge text, then a SECOND competing write intervenes before Save New Version -> HTTP 409!
+    const reconciledMarkdown = `${prdDoc2.markdown.trimEnd()}\n\n<!-- T010 reconciled merge -->\n`;
+    await prdTextarea.fill(reconciledMarkdown);
+
+    const competingMarkdownV2 = `${prdDoc2.markdown.trimEnd()}\n\n<!-- T010 competing winner B -->\n`;
+    const revRes2 = await page.request.post(
+      `/api/v2/repositories/${alphaRepo.id}/prds/default/revise`,
+      {
+        headers: {
+          "Content-Type": "application/json",
+          "X-Anvil-CSRF": catalogJson.csrf_token!,
+          Origin: baseURL!,
+        },
+        data: {
+          expected_revision: prdDoc2.revision,
+          expected_source_digest: prdDoc2.source_digest,
+          markdown: competingMarkdownV2,
+        },
+      },
+    );
+    expect(revRes2.status()).toBe(200);
+    const prdDoc3 = (await revRes2.json()) as { revision: number };
+
+    guards.allowExpected409 = true;
+    await page.getByRole("button", { name: /Save New Version/ }).click();
+    await expect(page.getByRole("button", { name: "Reload Latest Server Version" })).toBeVisible({
+      timeout: 15_000,
+    });
+    guards.allowExpected409 = false;
+    expect(guards.observedExpected409).toBeGreaterThanOrEqual(1);
+    await expect(prdTextarea).toHaveValue(reconciledMarkdown);
+
+    // Reload -> Reconcile to v3 -> Save New Version succeeds!
+    const conflictDialog = page.getByRole("dialog");
+    await conflictDialog.getByRole("button", { name: "Reload Latest Server Version" }).click();
+    await conflictDialog.getByRole("button", { name: `Reconcile to v${prdDoc3.revision}` }).click();
+    await expect(conflictDialog).toBeHidden();
+    await page.getByRole("button", { name: `Save New Version (v${prdDoc3.revision + 1})` }).click();
+    await expect(
+      page.getByRole("button", { name: `Save New Version (v${prdDoc3.revision + 2})` }),
+    ).toBeVisible({ timeout: 15_000 });
+
+    // Create a fresh draft and explicitly discard it -> removes ONLY this PRD's draft.
+    await prdTextarea.fill(`${reconciledMarkdown}\n<!-- discard me -->\n`);
+    await page.getByRole("button", { name: "Discard Draft" }).click();
+    const otherStillPresent = await page.evaluate(
+      ([k]) => window.localStorage.getItem(k) !== null,
+      [otherDraftKey],
+    );
+    expect(otherStillPresent).toBe(true);
+    guards.assertClean();
+  });
 });

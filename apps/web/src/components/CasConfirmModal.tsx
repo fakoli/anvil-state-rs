@@ -185,7 +185,11 @@ export function CasConfirmModal({
                   disabled={busy}
                   onClick={onRetrySave}
                 >
-                  {busy ? "Saving..." : `Save Over as v${conflict.latestRevision + 1}`}
+                  {conflict.targetKind === "prd"
+                    ? `Reconcile to v${conflict.latestRevision}`
+                    : busy
+                      ? "Saving..."
+                      : `Save Over as v${conflict.latestRevision + 1}`}
                 </button>
               )}
             </>

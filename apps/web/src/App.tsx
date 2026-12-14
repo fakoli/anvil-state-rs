@@ -264,6 +264,7 @@ export function App({ client: providedClient, createEventSource }: AppProps) {
       localSummary: string;
       applySaved: (updated: PrdDocumentResponseV2) => void;
     };
+    rebindToLatest?: (latest: PrdDocumentResponseV2) => void;
     adoptServer: (latest: PrdDocumentResponseV2) => void;
   } | null>(null);
 
@@ -1809,14 +1810,21 @@ export function App({ client: providedClient, createEventSource }: AppProps) {
           return;
         }
         casLatestPrdRef.current = latest;
+        const verifiedAvailable =
+          latest.content_available &&
+          latest.markdown != null &&
+          Boolean(latest.source_digest) &&
+          (!latest.content_digest || latest.source_digest === latest.content_digest);
         setCasConflict((prev) =>
           prev
             ? {
                 ...prev,
                 reloaded: true,
-                serverEditable: latest.content_available,
+                serverEditable: verifiedAvailable,
                 latestRevision: latest.revision,
-                serverPreview: latest.markdown ?? "",
+                serverPreview: verifiedAvailable
+                  ? (latest.markdown ?? "")
+                  : "Verified submitted Markdown is unavailable for this revision.",
               }
             : null,
         );
@@ -1866,9 +1874,11 @@ export function App({ client: providedClient, createEventSource }: AppProps) {
       prdCasHandlersRef.current
     ) {
       const latest = casLatestPrdRef.current;
-      const retry = prdCasHandlersRef.current.getRetryRequest(latest);
+      // Explicit reconciliation for PRDs: bind the draft base to the compared verified revision
+      // and close the conflict modal without auto-submitting; Save New Version is a separate action.
+      setPrdDocument(latest);
+      prdCasHandlersRef.current.rebindToLatest?.(latest);
       setCasConflict(null);
-      void handleSavePrdRevision(retry.request, retry.applySaved, retry.localSummary);
     }
   }, [casConflict, handleSaveTaskRevision, handleSavePrdRevision]);
 
@@ -2263,6 +2273,7 @@ export function App({ client: providedClient, createEventSource }: AppProps) {
         localSummary: string;
         applySaved: (updated: PrdDocumentResponseV2) => void;
       };
+      rebindToLatest?: (latest: PrdDocumentResponseV2) => void;
       adoptServer: (latest: PrdDocumentResponseV2) => void;
     } | null) => {
       prdCasHandlersRef.current = handlers;
