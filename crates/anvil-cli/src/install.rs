@@ -1181,6 +1181,33 @@ fn strip_anvil_hooks_from_doc(
     Some((root, true))
 }
 
+fn normalize_empty_managed_hooks_for_compare(
+    doc: &Map<String, Value>,
+    target: InstallTarget,
+) -> Map<String, Value> {
+    let mut normalized = doc.clone();
+    let managed_events: &[&str] = match target {
+        InstallTarget::ClaudeCode => &["PreToolUse", "PostToolUse"],
+        InstallTarget::Antigravity => &["pre_write_code", "post_write_code"],
+        InstallTarget::Codex | InstallTarget::Pi => &[],
+    };
+    if let Some(hooks_obj) = normalized.get_mut("hooks").and_then(Value::as_object_mut) {
+        for event_name in managed_events {
+            if hooks_obj
+                .get(*event_name)
+                .and_then(Value::as_array)
+                .is_some_and(Vec::is_empty)
+            {
+                hooks_obj.remove(*event_name);
+            }
+        }
+        if hooks_obj.is_empty() {
+            normalized.remove("hooks");
+        }
+    }
+    normalized
+}
+
 #[allow(clippy::too_many_arguments)]
 fn rollback_hooks_config_file(
     scope_root: &Path,
@@ -1221,10 +1248,14 @@ fn rollback_hooks_config_file(
     }
 
     // If pre-existing backup exists and non-Anvil contents are unchanged -> restore byte-identically.
+    // Normalize empty managed event arrays and empty `"hooks"` symmetrically on both sides so
+    // pre-existing `{"hooks": {}}` or `{"hooks": {"PreToolUse": []}}` take the byte-identical
+    // restore path without altering the surgical `"stripped"` rewrite when user edits exist.
     if let Some(raw_bak) = original
         && let Some((bak_doc, true)) =
             strip_anvil_hooks_from_doc(raw_bak, client, record.entry.as_ref())
-        && doc_without_anvil == bak_doc
+        && normalize_empty_managed_hooks_for_compare(&doc_without_anvil, client)
+            == normalize_empty_managed_hooks_for_compare(&bak_doc, client)
     {
         write_atomic_file_under(
             scope_root,

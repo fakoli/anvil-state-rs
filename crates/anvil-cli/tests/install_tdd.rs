@@ -2440,6 +2440,31 @@ fn gap_plan_9_install_wires_supported_hooks_preserves_siblings_avoids_duplicates
             "empty/whitespace settings.json must restore byte-identically on rollback"
         );
 
+        // Pre-existing empty `"hooks": {}` and empty managed `"PreToolUse": []` restore
+        // byte-identically on unmodified rollback (R2 F1).
+        for empty_hooks_bytes in ["{\"hooks\": {}}\n", "{\"hooks\": {\"PreToolUse\": []}}\n"] {
+            fs::write(&settings_path, empty_hooks_bytes).unwrap();
+            run_json_ok(&home, &project, &["install", "claude-code", "--write"], &[]);
+            let rb = run_json_ok(
+                &home,
+                &project,
+                &["install", "claude-code", "--rollback"],
+                &[],
+            );
+            assert!(
+                rb["restored"].as_array().unwrap().iter().any(|a| {
+                    a["path"].as_str() == Some(settings_path.to_str().unwrap())
+                        && a["action"] == "restored"
+                }),
+                "unmodified rollback for `{empty_hooks_bytes}` must take restored branch: {rb}"
+            );
+            assert_eq!(
+                fs::read_to_string(&settings_path).unwrap(),
+                empty_hooks_bytes,
+                "pre-existing `{empty_hooks_bytes}` must restore byte-identically on rollback"
+            );
+        }
+
         // Duplicate JSON keys fail closed on install and are left untouched on rollback (F2).
         let dup_json = "{\"hooks\": {}, \"hooks\": {}}\n";
         fs::write(&settings_path, dup_json).unwrap();
@@ -2501,6 +2526,34 @@ fn gap_plan_9_install_wires_supported_hooks_preserves_siblings_avoids_duplicates
             original_bytes,
             "Antigravity hooks.json must restore byte-identically on rollback"
         );
+
+        // Pre-existing empty `"hooks": {}` and empty managed `"pre_write_code": []` restore
+        // byte-identically on unmodified rollback (R2 F1).
+        for empty_hooks_bytes in [
+            "{\"hooks\": {}}\n",
+            "{\"hooks\": {\"pre_write_code\": []}}\n",
+        ] {
+            fs::write(&hooks_path, empty_hooks_bytes).unwrap();
+            run_json_ok(&home, &project, &["install", "antigravity", "--write"], &[]);
+            let rb = run_json_ok(
+                &home,
+                &project,
+                &["install", "antigravity", "--rollback"],
+                &[],
+            );
+            assert!(
+                rb["restored"].as_array().unwrap().iter().any(|a| {
+                    a["path"].as_str() == Some(hooks_path.to_str().unwrap())
+                        && a["action"] == "restored"
+                }),
+                "unmodified Antigravity rollback for `{empty_hooks_bytes}` must take restored branch: {rb}"
+            );
+            assert_eq!(
+                fs::read_to_string(&hooks_path).unwrap(),
+                empty_hooks_bytes,
+                "pre-existing Antigravity `{empty_hooks_bytes}` must restore byte-identically on rollback"
+            );
+        }
     }
 
     // 3. Codex & Pi: exit 0 cleanly, report explicit hook limitations, write zero hook files.
