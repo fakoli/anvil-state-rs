@@ -4239,3 +4239,104 @@ async fn t103_mcp_notices_enforce_caller_authorization_clear_stale_and_survive_c
     assert_eq!(err_payload["next_command"], "anvil-rs doctor");
     alice_client.shutdown().await;
 }
+
+#[tokio::test]
+async fn t103_f1_f3_multi_prd_unreadable_clearing_and_show_prd_notice_delivery() {
+    let (_tmp, home, repo, env) = make_repo_and_home();
+    let state_dir = init_workspace(
+        &repo,
+        &home.join(".anvil-rs"),
+        StateLayout::Home,
+        EvidenceGatePolicy::default(),
+    );
+
+    let prd_a_file = repo.join("prd-a.md");
+    let prd_b_file = repo.join("prd-b.md");
+    fs::write(&prd_a_file, SAMPLE_PRD_V1).unwrap();
+    fs::write(&prd_b_file, SAMPLE_PRD_V1).unwrap();
+
+    let mut client = LiveMcpClient::spawn(
+        McpServerConfig {
+            project_root: Some(repo.clone()),
+            actor: Some("alice".to_owned()),
+            ..McpServerConfig::default()
+        },
+        env,
+    )
+    .await;
+
+    let pa = client
+        .call_ok(
+            "parse_prd",
+            json!({ "id": "alpha", "file": prd_a_file.display().to_string() }),
+        )
+        .await;
+    let pb = client
+        .call_ok(
+            "parse_prd",
+            json!({ "id": "beta", "file": prd_b_file.display().to_string() }),
+        )
+        .await;
+    let managed_a = PathBuf::from(pa["managed_prd_path"].as_str().unwrap());
+    let managed_b = PathBuf::from(pb["managed_prd_path"].as_str().unwrap());
+
+    // Remove both managed PRD files -> status records `prd_unreadable` naming both.
+    fs::remove_file(&managed_a).unwrap();
+    fs::remove_file(&managed_b).unwrap();
+    let st1 = client.call_ok("status", json!({})).await;
+    assert_eq!(st1["open_notice_count"], 1);
+    assert_eq!(st1["notices"][0]["code"], "prd_unreadable");
+
+    // Re-parsing ONLY alpha must keep `prd_unreadable` open naming `PRD-beta` (`F1`).
+    client
+        .call_ok(
+            "parse_prd",
+            json!({ "id": "alpha", "file": prd_a_file.display().to_string() }),
+        )
+        .await;
+    let st2 = client.call_ok("status", json!({})).await;
+    assert_eq!(st2["open_notice_count"], 1);
+    assert_eq!(st2["notices"][0]["code"], "prd_unreadable");
+    assert!(
+        st2["notices"][0]["loss"]
+            .as_str()
+            .unwrap()
+            .contains("PRD-beta"),
+        "remaining unreadable PRD-beta must still be reported: {st2}"
+    );
+
+    // Re-parsing beta clears `prd_unreadable` completely.
+    client
+        .call_ok(
+            "parse_prd",
+            json!({ "id": "beta", "file": prd_b_file.display().to_string() }),
+        )
+        .await;
+    let st3 = client.call_ok("status", json!({})).await;
+    assert_eq!(st3["open_notice_count"], 0);
+
+    // `show_prd` delivers pending caller notices on success (`F3`).
+    anvil_core::record_notice(
+        &state_dir,
+        anvil_core::NoticeInput {
+            kind: anvil_core::NoticeKind::OneTimeEvent,
+            code: "show_prd_delivery_check".to_owned(),
+            loss: "one-time event pending for alice".to_owned(),
+            next_command: "anvil-rs status".to_owned(),
+            source: "hook:post-edit".to_owned(),
+            audience: Some("alice".to_owned()),
+        },
+        Timestamp::now(),
+    )
+    .unwrap();
+    let shown = client.call_ok("show_prd", json!({ "prd": "alpha" })).await;
+    assert!(
+        shown["notices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|n| n["code"] == "show_prd_delivery_check"),
+        "show_prd must deliver pending caller notices on success: {shown}"
+    );
+    client.shutdown().await;
+}

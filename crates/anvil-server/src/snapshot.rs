@@ -21,7 +21,8 @@ use anvil_core::{
     ClosureResolution, MAX_PRD_BYTES, NoticeKind, ParsedPrd, PrdDecisionError, PrdId,
     ReadinessProfile, TaskId, TaskPriority, TaskStatus, Timestamp, VerificationContract,
     assess_behavioral_readiness_with_profile, contains_disallowed_secret_input,
-    extract_prd_decisions_from_parsed, inspect_open_notices, parse_prd, redact_text, sha256_hex,
+    extract_prd_decisions_from_parsed, inspect_open_notices, is_bidi_control, parse_prd,
+    redact_text, sha256_hex,
 };
 use anvil_git::{
     GitMountDiagnostic, GitRepo, classify_git_stderr_diagnostic, inspect_git_mount_health,
@@ -2956,7 +2957,7 @@ fn sanitize_blocked_reason_summary(raw: Option<&str>, forbidden: &[&Path]) -> St
     let scrubbed = scrub_untruncated(first_line, forbidden);
     let cleaned: String = scrubbed
         .chars()
-        .filter(|c| !c.is_control())
+        .filter(|&c| !c.is_control() && !is_bidi_control(c))
         .take(240)
         .collect();
     let trimmed = cleaned.trim();
@@ -3140,7 +3141,7 @@ pub async fn build_inbox(
                                     raw_block_reason.as_deref(),
                                     &forbidden,
                                 )),
-                                Some(format!("anvil-rs show {local_id}")),
+                                Some(format!("anvil-rs show {stored_id}")),
                             )
                         } else {
                             (None, None)

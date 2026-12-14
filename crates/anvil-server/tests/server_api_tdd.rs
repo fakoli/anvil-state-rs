@@ -7085,8 +7085,7 @@ async fn t105_inbox_populates_notices_and_blocked_reasons_readonly_with_strict_a
     use anvil_core::{
         NoticeInput, NoticeKind, inspect_open_notices, notices_file_path, record_notice,
     };
-    use anvil_protocol::v2::InboxResponseV2;
-    use anvil_server::writer::{WriteActorHandle, WriteCommand};
+    use anvil_protocol::v2::{CatalogResponseV2, InboxResponseV2};
 
     let h = TestHarness::new();
     let now = Timestamp::now();
@@ -7107,6 +7106,84 @@ async fn t105_inbox_populates_notices_and_blocked_reasons_readonly_with_strict_a
                 now,
             )
             .unwrap();
+
+        // Non-default PRD blocked task (`mobile:T001`) verifies qualified `next_command` (`F2`).
+        let mobile_prd = PrdId::new("PRD-mobile").unwrap();
+        let parsed = parse_prd(SAMPLE_PRD_MD).unwrap();
+        store
+            .sync_prd_bytes(
+                mobile_prd.clone(),
+                SAMPLE_PRD_MD.as_bytes(),
+                ParsedPrdSyncMetadata::from_parsed_prd(&parsed),
+                h.actor.clone(),
+                now,
+            )
+            .unwrap();
+        store
+            .transition_prd(
+                &mobile_prd,
+                PrdStatus::Reviewed,
+                None,
+                None,
+                h.actor.clone(),
+                now,
+            )
+            .unwrap();
+        store
+            .transition_prd(
+                &mobile_prd,
+                PrdStatus::Approved,
+                None,
+                Some(&anvil_core::ApprovalAuthority::human_confirmed(
+                    h.actor.clone(),
+                )),
+                h.actor.clone(),
+                now,
+            )
+            .unwrap();
+        let mobile_task = TaskId::new("mobile:T001").unwrap();
+        store
+            .create_task(
+                CreateTaskInput {
+                    task_id: mobile_task.clone(),
+                    prd_id: mobile_prd,
+                    title: "Mobile blocked task".to_owned(),
+                    acceptance_criteria: vec!["Mobile check passes".to_owned()],
+                    conflict_files: Vec::new(),
+                    conflict_groups: Vec::new(),
+                    depends_on: Vec::new(),
+                    verification_contract: VerificationContract {
+                        required_commands: vec!["cargo test".to_owned()],
+                        ..Default::default()
+                    },
+                },
+                h.actor.clone(),
+                now,
+            )
+            .unwrap();
+        for status in [TaskStatus::Reviewed, TaskStatus::Ready] {
+            store
+                .transition_task(&mobile_task, status, None, h.actor.clone(), now)
+                .unwrap();
+        }
+        store
+            .transition_task(
+                &mobile_task,
+                TaskStatus::Blocked,
+                Some("Waiting on mobile fixture".to_owned()),
+                h.actor.clone(),
+                now,
+            )
+            .unwrap();
+
+        // Inject Unicode bidi controls directly in SQLite `tasks.block_reason` to verify
+        // defense-in-depth read-side stripping (`F4`).
+        let conn = rusqlite::Connection::open(h.state_dir.join("state.db")).unwrap();
+        conn.execute(
+            "UPDATE tasks SET block_reason = ?1 WHERE task_id = 'T002'",
+            rusqlite::params!["Waiting\u{061C} on\u{202E} upstream fixture\nraw stack line 2"],
+        )
+        .unwrap();
     }
 
     let make_router = |allow_writes: bool, actor: Option<&str>| {
@@ -7187,23 +7264,31 @@ async fn t105_inbox_populates_notices_and_blocked_reasons_readonly_with_strict_a
     assert_eq!(ro_inbox.notices.len(), 1);
     assert_eq!(ro_inbox.notices[0].code, "prd_unreadable");
     assert_eq!(ro_inbox.summary.notice_count, 1);
-    assert_eq!(ro_inbox.summary.blocked_count, 1);
+    assert_eq!(ro_inbox.summary.blocked_count, 2);
     let blocked_item = ro_inbox
         .tasks
         .iter()
-        .find(|t| t.task_id == "T002")
+        .find(|t| t.stored_task_id == "T002")
         .expect("blocked task T002 in inbox");
     assert_eq!(blocked_item.status.as_deref(), Some("blocked"));
     let reason = blocked_item.blocked_reason.as_deref().unwrap();
-    assert!(
-        reason.contains("Waiting on upstream fixture")
-            && !reason.contains("raw stack line 2")
-            && !reason.contains('\n'),
-        "blocked_reason must be single-line without raw stack lines: {reason:?}"
+    assert_eq!(
+        reason, "Waiting on upstream fixture",
+        "blocked_reason must strip bidi controls and trailing lines (`F4`): {reason:?}"
     );
     assert_eq!(
         blocked_item.next_command.as_deref(),
         Some("anvil-rs show T002")
+    );
+    let mobile_blocked = ro_inbox
+        .tasks
+        .iter()
+        .find(|t| t.stored_task_id == "mobile:T001")
+        .expect("non-default PRD blocked task mobile:T001 in inbox");
+    assert_eq!(
+        mobile_blocked.next_command.as_deref(),
+        Some("anvil-rs show mobile:T001"),
+        "non-default PRD blocked task must emit qualified next_command (`F2`)"
     );
 
     // Query parameter spoofing (`?actor=bob`) must fail closed with 400.
@@ -7249,30 +7334,53 @@ async fn t105_inbox_populates_notices_and_blocked_reasons_readonly_with_strict_a
         "GET /api/v2/inbox must remain strictly non-mutating"
     );
 
-    // 3. Writer acknowledgment consumes ONLY alice's deliverable notices, leaving bob's intact.
-    let (frontier_tx, _frontier_rx) = tokio::sync::broadcast::channel(16);
-    let host_logs = std::sync::Arc::new(anvil_server::security::HostLogRing::new());
-    let writer = WriteActorHandle::spawn(frontier_tx, host_logs).unwrap();
-    let enrolled = EnrolledRepository::new(
-        "demo-repo",
-        h.repo_root.clone(),
-        h.state_dir.clone(),
-        "demo-proj",
-    );
-    let acked = writer
-        .execute(|reply| WriteCommand::AcknowledgeNotices {
-            repo: enrolled,
-            actor: ActorId::new("alice").unwrap(),
-            reply,
-        })
+    // 3. Authenticated HTTP write command by `alice` (`POST .../tasks/default/T001/revise`)
+    // acknowledges ONLY alice's deliverable notices, leaving bob's targeted notice intact (`F5`).
+    let alice_rw_router = make_router(true, Some("alice"));
+    let (st_cat, catalog): (_, CatalogResponseV2) = read_json(
+        alice_rw_router
+            .clone()
+            .oneshot(get_req("/api/v2/catalog"))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st_cat, StatusCode::OK);
+    let csrf = catalog.csrf_token.expect("csrf token");
+    let t1_updated_at = Store::open(&h.state_dir)
+        .unwrap()
+        .get_task(&TaskId::new("T001").unwrap())
+        .unwrap()
+        .updated_at
+        .to_rfc3339_z();
+    let revise_req = serde_json::json!({
+        "expected_revision": 1,
+        "expected_status": "drafted",
+        "expected_updated_at": t1_updated_at,
+        "title": "Build HTTP router (revised)",
+    });
+    let revise_resp = alice_rw_router
+        .oneshot(post_json_req(
+            &format!(
+                "/api/v2/repositories/{}/tasks/default/T001/revise",
+                h.repo_id
+            ),
+            &csrf,
+            &revise_req,
+        ))
         .await
         .unwrap();
-    assert!(acked.iter().any(|n| n.code == "alice_private_notice"));
-    assert!(!acked.iter().any(|n| n.code == "bob_private_notice"));
+    assert_eq!(revise_resp.status(), StatusCode::OK);
+
+    let alice_open = inspect_open_notices(&h.state_dir, Some("alice"), false).unwrap();
+    assert!(
+        !alice_open.iter().any(|n| n.code == "alice_private_notice"),
+        "alice's one-time notice must be acknowledged after alice's write command"
+    );
     let bob_open = inspect_open_notices(&h.state_dir, Some("bob"), false).unwrap();
     assert!(
         bob_open.iter().any(|n| n.code == "bob_private_notice"),
-        "acknowledging alice's notices must leave bob's notice intact"
+        "acknowledging alice's notices via write command must leave bob's notice intact"
     );
 
     // 4. Corrupted/unavailable store: GET /api/v2/inbox STILL surfaces open notices from

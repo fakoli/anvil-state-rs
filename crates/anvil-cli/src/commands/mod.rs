@@ -406,22 +406,28 @@ fn resolve_workspace_recording_config_notice(
                 && let Ok((ws, Some(cfg_err))) = resolve_workspace_lenient_config(global)
                 && is_initialized_state_dir(&ws.state_dir)
             {
+                let err_raw = cfg_err.to_string();
+                let first_line = err_raw
+                    .lines()
+                    .map(str::trim)
+                    .find(|l| !l.is_empty())
+                    .unwrap_or("invalid configuration");
+                let safe_detail: String = redact_text(first_line)
+                    .chars()
+                    .filter(|&c| !c.is_control() && !anvil_core::is_bidi_control(c))
+                    .take(200)
+                    .collect();
+                let loss = format!("workspace config.yaml failed to load: {safe_detail}");
                 let input = NoticeInput {
                     kind: NoticeKind::LastingFault,
                     code: "config_error".to_owned(),
-                    loss: format!(
-                        "workspace config.yaml failed to load: {}",
-                        redact_text(&cfg_err.to_string())
-                    ),
+                    loss: loss.clone(),
                     next_command: "anvil-rs doctor".to_owned(),
                     source: "cli".to_owned(),
                     audience: None,
                 };
                 if record_notice(&ws.state_dir, input, now).is_err() {
-                    eprintln!(
-                        "notice [config_error] (x1): workspace config.yaml failed to load: {} — next: anvil-rs doctor",
-                        redact_text(&cfg_err.to_string())
-                    );
+                    eprintln!("notice [config_error] (x1): {loss} — next: anvil-rs doctor");
                 }
             }
             Err(err)

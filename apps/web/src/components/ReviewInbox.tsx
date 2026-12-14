@@ -60,7 +60,7 @@ export function ReviewInbox({
   const blockedTasks = inbox.tasks.filter((task) => task.status === "blocked");
   const openNotices = deduplicateNotices(inbox.notices ?? []);
   const blockedCount = inbox.summary.blocked_count ?? blockedTasks.length;
-  const noticeCount = inbox.summary.notice_count ?? openNotices.length;
+  const noticeCount = inbox.notices !== undefined ? openNotices.length : (inbox.summary.notice_count ?? 0);
 
   return (
     <div className="inbox-lens" role="region" aria-label="Cross-repository Review Inbox">

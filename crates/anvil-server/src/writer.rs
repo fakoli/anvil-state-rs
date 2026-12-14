@@ -15,9 +15,9 @@ pub use anvil_actions::plan::ExtraTask as LlmProposedPlanTask;
 use anvil_actions::{Refusal, RefusalKind, apply, claims, plan};
 use anvil_core::{
     AcceptanceDecision, ActorId, ApprovalAuthority, ClaimId, ClosureResolution, ConfigError,
-    ConfigLayer, EventPayload, NoticeRecord, PrdId, PrdStatus, TaskId, TaskStatus, Timestamp,
-    TrustList, YamlLimits, consume_notices_for_actor, load_or_create_signer,
-    normalize_conflict_path, parse_prd,
+    ConfigLayer, EventPayload, PrdId, PrdStatus, TaskId, TaskStatus, Timestamp, TrustList,
+    YamlLimits, consume_notices_for_actor, load_or_create_signer, normalize_conflict_path,
+    parse_prd,
 };
 use anvil_protocol::v2::{
     ActionOutcomeV2, ClaimRenewOutcomeV2, CloseResolution, ConfirmTaskActionOutcomeV2,
@@ -142,13 +142,6 @@ pub enum WriteCommand {
         stored_task_id: String,
         expected_task_version: String,
         reply: oneshot::Sender<Result<PreparedExecutionContext, ApiError>>,
-    },
-    /// Acknowledge deliverable notices for the authorized `actor` without consuming any other
-    /// actor's targeted notices.
-    AcknowledgeNotices {
-        repo: EnrolledRepository,
-        actor: ActorId,
-        reply: oneshot::Sender<Result<Vec<NoticeRecord>, ApiError>>,
     },
 }
 
@@ -283,6 +276,11 @@ fn handle_command(
                     Some(stored_task_id),
                     "Task action confirmed and committed.",
                 );
+                drop(consume_notices_for_actor(
+                    &repo.state_dir,
+                    actor.as_str(),
+                    Timestamp::now(),
+                ));
                 emit_frontier(frontier_tx, Some(&repo.id), "task_action");
             }
             let _ = reply.send(res);
@@ -315,6 +313,11 @@ fn handle_command(
                     Some(claim_id),
                     "Active claim lease renewed.",
                 );
+                drop(consume_notices_for_actor(
+                    &repo.state_dir,
+                    actor.as_str(),
+                    Timestamp::now(),
+                ));
                 emit_frontier(frontier_tx, Some(&repo.id), "claim_renew");
             }
             let _ = reply.send(res);
@@ -349,6 +352,11 @@ fn handle_command(
                     Some(stored_task_id),
                     &format!("Task revised to revision {new_revision}."),
                 );
+                drop(consume_notices_for_actor(
+                    &repo.state_dir,
+                    actor.as_str(),
+                    Timestamp::now(),
+                ));
                 emit_frontier(frontier_tx, Some(&repo.id), "task_revise");
             }
             let _ = reply.send(res);
@@ -372,6 +380,11 @@ fn handle_command(
                     Some(prd_id),
                     "PRD created and synced.",
                 );
+                drop(consume_notices_for_actor(
+                    &repo.state_dir,
+                    actor.as_str(),
+                    Timestamp::now(),
+                ));
                 emit_frontier(frontier_tx, Some(&repo.id), "prd_create");
             }
             let _ = reply.send(res);
@@ -404,6 +417,11 @@ fn handle_command(
                     Some(prd_id),
                     "PRD revised non-destructively.",
                 );
+                drop(consume_notices_for_actor(
+                    &repo.state_dir,
+                    actor.as_str(),
+                    Timestamp::now(),
+                ));
                 emit_frontier(frontier_tx, Some(&repo.id), "prd_revise");
             }
             let _ = reply.send(res);
@@ -442,6 +460,11 @@ fn handle_command(
                     Some(prd_id),
                     "PRD action confirmed.",
                 );
+                drop(consume_notices_for_actor(
+                    &repo.state_dir,
+                    actor.as_str(),
+                    Timestamp::now(),
+                ));
                 emit_frontier(frontier_tx, Some(&repo.id), "prd_action");
             }
             let _ = reply.send(res);
@@ -480,6 +503,11 @@ fn handle_command(
                     "PRD tasks planned into store.",
                     &forbidden,
                 );
+                drop(consume_notices_for_actor(
+                    &repo.state_dir,
+                    actor.as_str(),
+                    Timestamp::now(),
+                ));
                 emit_frontier(frontier_tx, Some(&repo.id), "plan_prd");
             }
             let _ = reply.send(res);
@@ -492,19 +520,6 @@ fn handle_command(
         } => {
             let res =
                 exec_prepare_execution_context(&repo, &stored_task_id, &expected_task_version);
-            let _ = reply.send(res);
-        }
-        WriteCommand::AcknowledgeNotices { repo, actor, reply } => {
-            let forbidden = [repo.repo_root.as_path(), repo.state_dir.as_path()];
-            let res = consume_notices_for_actor(&repo.state_dir, actor.as_str(), Timestamp::now())
-                .map_err(|err| {
-                    ApiError::bad_gateway("notice_ack_failed", err.to_string(), &forbidden)
-                });
-            if let Ok(ref delivered) = res
-                && !delivered.is_empty()
-            {
-                emit_frontier(frontier_tx, Some(&repo.id), "notices_acknowledged");
-            }
             let _ = reply.send(res);
         }
     }

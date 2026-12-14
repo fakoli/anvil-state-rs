@@ -1510,15 +1510,18 @@ fn open_ro_store_or_notices(
     }
 }
 
-fn check_mcp_managed_prd_readability(
-    store: &ReadOnlyStore,
+fn check_mcp_managed_prd_readability_with<F>(
     ws: &ResolvedWorkspace,
     prds: &[anvil_store::PrdView],
+    get_lineage: F,
     now: Timestamp,
-) -> Option<NoticeRecord> {
+) -> Option<NoticeRecord>
+where
+    F: Fn(&PrdId) -> Result<anvil_store::PrdLineageView, StoreError>,
+{
     let mut unreadable_prds: Vec<String> = Vec::new();
     for prd in prds {
-        let Ok(lineage) = store.get_prd_lineage(&prd.prd_id) else {
+        let Ok(lineage) = get_lineage(&prd.prd_id) else {
             continue;
         };
         if lineage.current.material_sha256.is_none() {
@@ -1608,7 +1611,8 @@ pub(crate) fn handle_get_project_status(
     let store = open_ro_store_or_notices(&ws.state_dir, actor.as_str(), now)?;
     let status = store.status()?;
     let prds = store.list_prds()?;
-    let fallback_prd_notice = check_mcp_managed_prd_readability(&store, &ws, &prds, now);
+    let fallback_prd_notice =
+        check_mcp_managed_prd_readability_with(&ws, &prds, |id| store.get_prd_lineage(id), now);
     let mut open_notices =
         inspect_open_notices(&ws.state_dir, Some(actor.as_str()), false).unwrap_or_default();
     if let Some(fallback) = fallback_prd_notice
@@ -1618,7 +1622,11 @@ pub(crate) fn handle_get_project_status(
     {
         open_notices.push(fallback);
     }
-    drop(deliver_mcp_notices(&ws.state_dir, actor.as_str(), now));
+    drop(consume_notices_for_actor(
+        &ws.state_dir,
+        actor.as_str(),
+        now,
+    ));
     let prd_filter = match effective_prd(scope.prd, server.env_lookup()) {
         Some(raw) => Some(normalize_prd_input(&raw)?),
         None => None,
@@ -2360,12 +2368,14 @@ pub(crate) fn handle_parse_prd(
         } => ("unchanged", prd, managed_path),
     };
 
-    drop(clear_lasting_notices_at(
-        &ws.state_dir,
-        "prd_unreadable",
-        None,
-        now,
-    ));
+    if let Ok(prds) = store.list_prds() {
+        drop(check_mcp_managed_prd_readability_with(
+            &ws,
+            &prds,
+            |id| store.get_prd_lineage(id),
+            now,
+        ));
+    }
     let mut payload = json!({
         "action": action,
         "prd_id": prd_view.prd_id,
@@ -2418,7 +2428,7 @@ pub(crate) fn handle_show_prd(
     for row in &mut lineage.revisions {
         row.rich_context = Default::default();
     }
-    Ok(json!({
+    let mut payload = json!({
         "prd_id": prd_id,
         "title": lineage.title,
         "status": lineage.status,
@@ -2430,7 +2440,12 @@ pub(crate) fn handle_show_prd(
         "managed_prd_path": managed.display().to_string(),
         "is_approval_current": approval_current,
         "lineage": lineage,
-    }))
+    });
+    attach_mcp_notices(
+        &mut payload,
+        deliver_mcp_notices(&ws.state_dir, actor.as_str(), now),
+    );
+    Ok(payload)
 }
 
 pub(crate) fn handle_apply_review_decision(
