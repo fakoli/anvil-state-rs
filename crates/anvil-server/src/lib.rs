@@ -85,12 +85,7 @@ pub const MIN_SSE_KEEPALIVE_SECS: u64 = 1;
 /// Maximum permitted SSE keepalive interval (`1` hour).
 pub const MAX_SSE_KEEPALIVE_SECS: u64 = 3_600;
 
-fn is_bidi_control(c: char) -> bool {
-    matches!(
-        c,
-        '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
-    )
-}
+use anvil_core::{is_bidi_control, validate_workspace_label};
 
 /// Return `true` only for the strict IPv4 loopback address `127.0.0.1`.
 #[must_use]
@@ -474,8 +469,8 @@ impl ServerConfig {
                     host.id
                 )));
             }
-            let _ = workspaces::validate_workspace_label(&host.label)
-                .map_err(|e| ServerError::InvalidConfig(e.message))?;
+            let _ = validate_workspace_label(&host.label)
+                .map_err(|e| ServerError::InvalidConfig(e.to_string()))?;
             let _ = validate_remote_host_url(&host.url)
                 .map_err(|e| ServerError::InvalidConfig(e.message))?;
         }
@@ -528,7 +523,8 @@ impl AnvilServer {
         let writer = WriteActorHandle::spawn(frontier_tx.clone(), Arc::clone(&host_logs))?;
         let workspaces = Arc::new(
             WorkspaceRegistry::new(config.repositories, config.catalog_path, config.home_dir)?
-                .with_browse_root(config.browse_root)?,
+                .with_browse_root(config.browse_root)?
+                .with_host_logs(Arc::clone(&host_logs)),
         );
         let watcher = Arc::new(FrontierWatcher::spawn(
             Arc::clone(&workspaces),
@@ -577,6 +573,12 @@ impl AnvilServer {
             allow_non_loopback: config.allow_non_loopback,
             state,
         })
+    }
+
+    /// Return any quarantined `serve-catalog.json` entries skipped during startup or reload.
+    #[must_use]
+    pub fn quarantined_catalog_entries(&self) -> Vec<workspaces::QuarantinedCatalogEntry> {
+        self.state.workspaces.quarantined_entries()
     }
 
     /// Build the Axum [`Router`] serving all API v2 endpoints.

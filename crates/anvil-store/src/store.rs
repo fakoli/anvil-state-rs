@@ -3672,12 +3672,7 @@ fn sanitize_audit_text(raw: &str, max_bytes: usize) -> String {
     cleaned[..end].to_owned()
 }
 
-fn is_bidi_control(c: char) -> bool {
-    matches!(
-        c,
-        '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
-    )
-}
+use anvil_core::is_bidi_control;
 
 fn validate_single_line_task_text(
     task_id: &TaskId,

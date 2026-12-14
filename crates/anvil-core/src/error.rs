@@ -34,6 +34,13 @@ pub enum CoreError {
         reason: &'static str,
     },
 
+    /// A workspace or remote-host display label failed validation (never echoes raw input).
+    #[error("invalid workspace label: {reason}")]
+    InvalidWorkspaceLabel {
+        /// Human-readable validation failure reason.
+        reason: &'static str,
+    },
+
     /// Canonical JSON encoding or domain-separated hashing failed.
     #[error(transparent)]
     CanonicalJson(#[from] CanonicalJsonError),

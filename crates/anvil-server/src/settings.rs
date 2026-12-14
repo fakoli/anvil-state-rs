@@ -250,12 +250,7 @@ pub fn load_global_settings(path: &Path) -> Result<(StoredGlobalSettings, bool),
     Ok((parsed, true))
 }
 
-fn is_bidi_control(c: char) -> bool {
-    matches!(
-        c,
-        '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
-    )
-}
+use anvil_core::is_bidi_control;
 
 /// Reject secret literals, PEM markers, and any control/bidi characters on single-line fields.
 pub fn reject_secret_or_control(value: &str, field: &str) -> Result<(), ApiError> {

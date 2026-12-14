@@ -2312,3 +2312,209 @@ fn workspaces_tdd_v04_t003_security_regressions_rust_home_symlink_state_main_roo
         Some("trusted-rust-home-wt")
     );
 }
+
+#[tokio::test]
+async fn gap_new_15_quarantines_malformed_catalog_entries_preserves_reload_and_matches_core_policy()
+{
+    use anvil_core::validate_workspace_label;
+    use anvil_protocol::v2::HostDiagnosticsResponseV2;
+    use anvil_server::workspaces::{
+        CatalogWorkspaceEntry, SERVE_CATALOG_SCHEMA_V2, ServeCatalogFile, WorkspaceRegistry,
+        validate_serve_catalog,
+    };
+    use anvil_server::{AnvilServer, ServerConfig};
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use tower::ServiceExt;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&home).expect("mkdir home");
+    let catalog_path = home.join("serve-catalog.json");
+
+    let make_repo = |name: &str, id: &str, label: &str| {
+        let root = tmp.path().join(name);
+        let state = root.join(ANVIL_STATE_DIRNAME);
+        fs::create_dir_all(&root).expect("mkdir repo");
+        let _ = Store::init(
+            &state,
+            ProjectId::new(name).expect("pid"),
+            format!("Project {name}"),
+            actor(),
+            Timestamp::now(),
+            EvidenceGatePolicy::default(),
+        )
+        .expect("init store");
+        CatalogWorkspaceEntry {
+            id: id.to_owned(),
+            label: label.to_owned(),
+            project_id: name.to_owned(),
+            repo_root: root,
+            state_dir: state,
+            native_writer: true,
+            source: RepositorySourceV2::Config,
+            opened_at: None,
+        }
+    };
+
+    let healthy_a = make_repo("healthy-a", "aaaaaaaaaaaaaaaaaaaaaaaa", "Healthy Alpha");
+    let healthy_b = make_repo("healthy-b", "bbbbbbbbbbbbbbbbbbbbbbbb", "Healthy Beta");
+    let poisoned_aws = "AKIAIOSFODNN7EXAMPLE";
+    let malformed = make_repo("bad-c", "cccccccccccccccccccccccc", poisoned_aws);
+
+    // 1. Identical label validation table across core, MCP, and Web.
+    for label in [
+        "Healthy Alpha",
+        "Payments: Core",
+        "bad\u{061C}bidi",
+        "bad\u{202E}rlo",
+        "bad\x1bctrl",
+        poisoned_aws,
+    ] {
+        let core_ok = validate_workspace_label(label).is_ok();
+        let mut entry = healthy_a.clone();
+        entry.label = label.to_owned();
+        let web_ok = validate_serve_catalog(&ServeCatalogFile {
+            schema_version: SERVE_CATALOG_SCHEMA_V2,
+            port: None,
+            allowed_https_origins: Vec::new(),
+            repositories: vec![entry],
+            remote_hosts: Vec::new(),
+        })
+        .is_ok();
+        assert_eq!(web_ok, core_ok, "web validation diverged for {label:?}");
+    }
+
+    // 2. Write a 3-repo catalog on disk where 1 of 3 has an invalid AWS key-ID label.
+    let mixed_catalog = ServeCatalogFile {
+        schema_version: SERVE_CATALOG_SCHEMA_V2,
+        port: None,
+        allowed_https_origins: Vec::new(),
+        repositories: vec![healthy_a.clone(), malformed, healthy_b.clone()],
+        remote_hosts: Vec::new(),
+    };
+    fs::write(
+        &catalog_path,
+        serde_json::to_string_pretty(&mixed_catalog).expect("json"),
+    )
+    .expect("write mixed catalog");
+
+    let mut cfg = ServerConfig::loopback(tmp.path().join("settings.yaml"));
+    cfg.catalog_path = Some(catalog_path.clone());
+    cfg.home_dir = Some(home.clone());
+    cfg.enable_fs_watcher = false;
+    let server = AnvilServer::new(cfg).expect("server boots despite 1 malformed catalog entry");
+
+    // 2 healthy repos are available; 1 malformed entry is quarantined with ID & reason (no secret echo).
+    let quarantined = server.quarantined_catalog_entries();
+    assert_eq!(quarantined.len(), 1);
+    assert_eq!(quarantined[0].entry_id, "cccccccccccccccccccccccc");
+    assert!(!quarantined[0].reason.contains(poisoned_aws));
+
+    let router = server.router();
+    let repos_resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v2/catalog")
+                .header("host", "127.0.0.1:8780")
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("catalog resp");
+    assert_eq!(repos_resp.status(), StatusCode::OK);
+    let repos_bytes = axum::body::to_bytes(repos_resp.into_body(), 1024 * 1024)
+        .await
+        .expect("bytes");
+    let repos_json: serde_json::Value = serde_json::from_slice(&repos_bytes).expect("json");
+    let repo_ids: Vec<&str> = repos_json["repositories"]
+        .as_array()
+        .expect("array")
+        .iter()
+        .map(|r| r["id"].as_str().expect("id"))
+        .collect();
+    assert_eq!(
+        repo_ids,
+        vec!["aaaaaaaaaaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbbbbbbbbbb"]
+    );
+
+    // `/api/v2/host` surfaces the quarantined entry warning naming ID + reason without echoing secret.
+    let host_resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v2/host")
+                .header("host", "127.0.0.1:8780")
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("host resp");
+    assert_eq!(host_resp.status(), StatusCode::OK);
+    let host_bytes = axum::body::to_bytes(host_resp.into_body(), 1024 * 1024)
+        .await
+        .expect("bytes");
+    let host_diag: HostDiagnosticsResponseV2 =
+        serde_json::from_slice(&host_bytes).expect("host diag");
+    let quarantine_logs: Vec<_> = host_diag
+        .logs
+        .iter()
+        .filter(|l| l.action == "catalog.quarantine")
+        .collect();
+    assert_eq!(quarantine_logs.len(), 1, "expected 1 quarantine warning");
+    assert!(
+        quarantine_logs[0]
+            .message
+            .contains("cccccccccccccccccccccccc")
+    );
+    assert!(!quarantine_logs[0].message.contains(poisoned_aws));
+
+    // 3. Corrupt the entire catalog on disk -> reload preserves prior 2 healthy repos and logs error ONCE.
+    let reg = WorkspaceRegistry::new(Vec::new(), Some(catalog_path.clone()), Some(home))
+        .expect("registry")
+        .with_host_logs(server.host_logs());
+    assert_eq!(reg.enrolled_repositories().len(), 2);
+
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    fs::write(&catalog_path, "{ not valid json !!!").expect("corrupt catalog");
+    assert!(!reg.reload_from_disk_if_changed());
+    assert_eq!(
+        reg.enrolled_repositories().len(),
+        2,
+        "prior healthy workspaces must remain available on unreadable reload"
+    );
+    assert!(reg.last_reload_error().is_some());
+    // Repeated reload attempts on unchanged corrupt file do NOT duplicate the error log.
+    assert!(!reg.reload_from_disk_if_changed());
+    let reload_logs: Vec<_> = server
+        .host_logs()
+        .snapshot()
+        .0
+        .into_iter()
+        .filter(|l| l.action == "catalog.reload_error")
+        .collect();
+    assert_eq!(
+        reload_logs.len(),
+        1,
+        "unreadable catalog reload error must be emitted once"
+    );
+
+    // Recovery clears `last_reload_error`.
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    let clean_catalog = ServeCatalogFile {
+        schema_version: SERVE_CATALOG_SCHEMA_V2,
+        port: None,
+        allowed_https_origins: Vec::new(),
+        repositories: vec![healthy_a, healthy_b],
+        remote_hosts: Vec::new(),
+    };
+    fs::write(
+        &catalog_path,
+        serde_json::to_string_pretty(&clean_catalog).expect("json"),
+    )
+    .expect("write clean catalog");
+    let _ = reg.reload_from_disk_if_changed();
+    assert!(reg.last_reload_error().is_none());
+    assert!(reg.quarantined_entries().is_empty());
+}

@@ -7051,3 +7051,30 @@ Operators manage auth settings with Token limit: 4096.
         "rejected Workbench edits must append zero events"
     );
 }
+
+#[tokio::test]
+async fn t107_server_rejects_u061c_and_forbidden_controls_using_shared_core_policy() {
+    use anvil_server::security::validate_https_origin;
+    use anvil_server::settings::reject_secret_or_control;
+
+    for bad in [
+        "value\u{061C}hidden",
+        "value\u{202E}rlo",
+        "value\x1b[31m",
+        "value\0nul",
+    ] {
+        let err = reject_secret_or_control(bad, "test_field").unwrap_err();
+        assert_eq!(err.status, StatusCode::BAD_REQUEST);
+        assert!(
+            !err.message.contains(bad),
+            "error must not echo unsafe value"
+        );
+        assert!(
+            validate_https_origin(&format!("https://example.test/{bad}")).is_err(),
+            "origin validator must reject {bad:?}"
+        );
+    }
+
+    assert!(reject_secret_or_control("Clean Label", "test_field").is_ok());
+    assert!(validate_https_origin("https://reviews.example.test").is_ok());
+}
