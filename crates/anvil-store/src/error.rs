@@ -46,6 +46,57 @@ impl fmt::Display for EventLogCorruptionKind {
     }
 }
 
+/// Specific reason a base-guarded PRD create, source sync, or status transition was rejected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PrdConflictKind {
+    /// Expected the PRD to be absent (create), but a PRD with this ID already exists.
+    AlreadyExists,
+    /// Expected an existing PRD revision, but no PRD with this ID exists.
+    Missing,
+    /// Expected revision number does not match the current persisted revision.
+    RevisionMismatch,
+    /// Expected source digest does not match the current persisted source digest.
+    DigestMismatch,
+    /// Managed editable PRD file diverged from the current submitted digest and the write
+    /// would overwrite those unsaved local edits.
+    LocalSourceDiverged,
+    /// Selected input file bytes changed between parsing and commit under the store lock.
+    InputChangedSinceRead,
+}
+
+impl fmt::Display for PrdConflictKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let label = match self {
+            Self::AlreadyExists => "already_exists",
+            Self::Missing => "missing",
+            Self::RevisionMismatch => "revision_mismatch",
+            Self::DigestMismatch => "digest_mismatch",
+            Self::LocalSourceDiverged => "local_source_diverged",
+            Self::InputChangedSinceRead => "input_changed_since_read",
+        };
+        f.write_str(label)
+    }
+}
+
+/// Structured diagnostics for a rejected base-guarded PRD mutation (`T001`, `T002`, `T007`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrdConflictDetails {
+    /// Target PRD identifier.
+    pub prd_id: String,
+    /// Structured conflict category.
+    pub kind: PrdConflictKind,
+    /// Caller-supplied expected revision (`None` when expecting absence).
+    pub expected_revision: Option<u64>,
+    /// Caller-supplied expected source SHA-256 (`None` when expecting absence).
+    pub expected_source_sha256: Option<String>,
+    /// Authoritative current revision (`None` when PRD does not exist).
+    pub actual_revision: Option<u64>,
+    /// Authoritative current source SHA-256 (`None` when PRD does not exist).
+    pub actual_source_sha256: Option<String>,
+    /// Actionable human-readable conflict detail.
+    pub reason: String,
+}
+
 /// Errors returned by event-sourced storage and SQLite projection operations.
 #[derive(Debug, Error)]
 pub enum StoreError {
@@ -315,6 +366,24 @@ pub enum StoreError {
         /// Actionable validation error detail.
         reason: String,
     },
+
+    /// Base-guarded PRD create, source sync, or status transition failed its concurrency or
+    /// local-divergence precondition under the store lock (`T001`, `T002`, `T007`).
+    #[error("PRD {} conflict ({}): {}", .0.prd_id, .0.kind, .0.reason)]
+    PrdConflict(Box<PrdConflictDetails>),
+
+    /// Verified submitted Markdown bytes could not be retrieved for an existing PRD (`T007`).
+    #[error("PRD {prd_id} verified source unavailable: {reason}")]
+    PrdSourceUnavailable {
+        /// Target PRD identifier.
+        prd_id: String,
+        /// Authoritative current revision whose source was requested.
+        revision: u64,
+        /// Authoritative current SHA-256 digest of the submitted source.
+        expected_source_sha256: String,
+        /// Actionable explanation (e.g. missing or mismatched legacy file).
+        reason: String,
+    },
 }
 
 impl StoreError {
@@ -324,6 +393,16 @@ impl StoreError {
     pub fn conflict_holder(&self) -> Option<&ConflictHolderDiagnostics> {
         match self {
             Self::FileConflict { holder, .. } | Self::ClaimConflict { holder } => Some(holder),
+            _ => None,
+        }
+    }
+
+    /// Extract structured PRD conflict diagnostics when this error represents a rejected
+    /// base-guarded PRD create, source sync, or status transition (`T001`, `T002`, `T007`).
+    #[must_use]
+    pub fn prd_conflict(&self) -> Option<&PrdConflictDetails> {
+        match self {
+            Self::PrdConflict(details) => Some(details),
             _ => None,
         }
     }

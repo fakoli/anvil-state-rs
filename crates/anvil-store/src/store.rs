@@ -40,7 +40,8 @@ use serde::{Deserialize, Serialize};
 use crate::claims::{
     self, AttestProgressInput, ClaimIdentity, ConflictHolderDiagnostics, RenewalOutcome,
 };
-use crate::error::{EventLogCorruptionKind, StoreError};
+use crate::error::{EventLogCorruptionKind, PrdConflictDetails, PrdConflictKind, StoreError};
+use crate::prd_store::{VerifiedPrdSource, read_verified_prd_source_on_conn};
 use crate::projection;
 use crate::schema::{SCHEMA_V2_DDL, SCHEMA_VERSION, open_readonly_connection};
 use crate::snapshot::{
@@ -701,7 +702,34 @@ impl Store {
         actor: ActorId,
         now: Timestamp,
     ) -> Result<Event, StoreError> {
-        self.transition_prd_inner(prd_id, None, to, note, authority, actor, now)
+        self.transition_prd_inner(prd_id, None, None, to, note, authority, actor, now)
+    }
+
+    /// Transition an existing PRD status only when the current persisted revision and source
+    /// digest match `expected_base` under the store write lock (`T002`).
+    ///
+    /// Preserves all existing transition and human-approval authority checks.
+    #[allow(clippy::too_many_arguments)]
+    pub fn transition_prd_if_base(
+        &self,
+        prd_id: &PrdId,
+        to: PrdStatus,
+        expected_base: &ExpectedPrdRevision,
+        note: Option<String>,
+        authority: Option<&ApprovalAuthority>,
+        actor: ActorId,
+        now: Timestamp,
+    ) -> Result<Event, StoreError> {
+        self.transition_prd_inner(
+            prd_id,
+            None,
+            Some(expected_base),
+            to,
+            note,
+            authority,
+            actor,
+            now,
+        )
     }
 
     /// Approve exactly the inspected PRD with the normal transition and authority checks.
@@ -716,6 +744,7 @@ impl Store {
         self.transition_prd_inner(
             &inspected.prd_id,
             Some(inspected),
+            None,
             PrdStatus::Approved,
             note,
             authority,
@@ -729,6 +758,7 @@ impl Store {
         &self,
         prd_id: &PrdId,
         inspected: Option<&PrdView>,
+        expected_base: Option<&ExpectedPrdRevision>,
         to: PrdStatus,
         note: Option<String>,
         authority: Option<&ApprovalAuthority>,
@@ -742,7 +772,67 @@ impl Store {
             prd_id.as_str(),
             now,
             |lock, conn| {
-                let prd = projection::load_prd(conn, prd_id)?;
+                let prd = match projection::load_prd(conn, prd_id) {
+                    Ok(prd) => prd,
+                    Err(StoreError::NotFound { kind: "PRD", .. }) => {
+                        if let Some(expected) = expected_base {
+                            return Err(StoreError::PrdConflict(Box::new(PrdConflictDetails {
+                                prd_id: prd_id.to_string(),
+                                kind: PrdConflictKind::Missing,
+                                expected_revision: Some(expected.expected_revision),
+                                expected_source_sha256: Some(
+                                    expected.expected_source_sha256.clone(),
+                                ),
+                                actual_revision: None,
+                                actual_source_sha256: None,
+                                reason: format!(
+                                    "PRD {} does not exist (expected revision {} with digest {})",
+                                    prd_id,
+                                    expected.expected_revision,
+                                    expected.expected_source_sha256
+                                ),
+                            })));
+                        }
+                        return Err(StoreError::NotFound {
+                            kind: "PRD",
+                            id: prd_id.to_string(),
+                        });
+                    }
+                    Err(err) => return Err(err),
+                };
+                if let Some(expected) = expected_base {
+                    if prd.revision != expected.expected_revision {
+                        return Err(StoreError::PrdConflict(Box::new(PrdConflictDetails {
+                            prd_id: prd_id.to_string(),
+                            kind: PrdConflictKind::RevisionMismatch,
+                            expected_revision: Some(expected.expected_revision),
+                            expected_source_sha256: Some(expected.expected_source_sha256.clone()),
+                            actual_revision: Some(prd.revision),
+                            actual_source_sha256: Some(prd.content_sha256.clone()),
+                            reason: format!(
+                                "PRD {} changed since inspection (expected revision {}, current revision {})",
+                                prd_id, expected.expected_revision, prd.revision
+                            ),
+                        })));
+                    }
+                    if prd.content_sha256 != expected.expected_source_sha256 {
+                        return Err(StoreError::PrdConflict(Box::new(PrdConflictDetails {
+                            prd_id: prd_id.to_string(),
+                            kind: PrdConflictKind::DigestMismatch,
+                            expected_revision: Some(expected.expected_revision),
+                            expected_source_sha256: Some(expected.expected_source_sha256.clone()),
+                            actual_revision: Some(prd.revision),
+                            actual_source_sha256: Some(prd.content_sha256.clone()),
+                            reason: format!(
+                                "PRD {} source digest changed since inspection at revision {} (expected {}, current {})",
+                                prd_id,
+                                prd.revision,
+                                expected.expected_source_sha256,
+                                prd.content_sha256
+                            ),
+                        })));
+                    }
+                }
                 if let Some(inspected) = inspected {
                     self.check_inspected_prd(lock, inspected, &prd)?;
                 }
@@ -5728,6 +5818,15 @@ impl ReadOnlyStore {
         claim_id: &ClaimId,
     ) -> Result<Option<VerifiedProof>, StoreError> {
         projection::load_latest_verified_proof(&self.conn, task_id, claim_id)
+    }
+
+    /// Return the exact verified submitted Markdown bytes and base identity for `prd_id`,
+    /// independent of local edits to `<state_dir>/prds/<prd_id>.md` (`T007`).
+    pub fn read_verified_prd_source(
+        &self,
+        prd_id: &PrdId,
+    ) -> Result<VerifiedPrdSource, StoreError> {
+        read_verified_prd_source_on_conn(&self.state_dir, &self.conn, prd_id)
     }
 
     /// List lossless evidence capture attempts for `task_id` (optionally filtered to `claim_id`).
