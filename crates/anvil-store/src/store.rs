@@ -4798,7 +4798,10 @@ fn scan_and_verify_event_log(
             Err(StoreError::CorruptEventLog {
                 kind: EventLogCorruptionKind::MalformedJson,
                 ..
-            }) if allow_tail_quarantine && is_last_line => {
+            }) if allow_tail_quarantine
+                && is_last_line
+                && serde_json::from_str::<serde_json::Value>(line_str).is_err() =>
+            {
                 needs_quarantine = true;
                 break;
             }

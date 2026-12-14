@@ -805,6 +805,32 @@ impl Event {
             .and_then(serde_json::Value::as_object_mut)
         {
             payload_obj.retain(|k, _| k == "action" || k == "data");
+            let is_status_changed = payload_obj
+                .get("action")
+                .and_then(serde_json::Value::as_str)
+                == Some("task_status_changed");
+            if is_status_changed
+                && let Some(cr_obj) = payload_obj
+                    .get_mut("data")
+                    .and_then(serde_json::Value::as_object_mut)
+                    .and_then(|data| data.get_mut("closure_resolution"))
+                    .and_then(serde_json::Value::as_object_mut)
+            {
+                // `ClosureResolution` is adjacently tagged (`tag = "kind", content = "data"`);
+                // in alphabetical `BTreeMap` order `"data"` precedes `"kind"`, so serde buffers
+                // `"data"` before dispatching the variant. Strip unknown wrapper keys and known
+                // variant unknown keys here so additive fields on `closure_resolution` decode cleanly.
+                cr_obj.retain(|k, _| k == "kind" || k == "data");
+                let is_duplicate =
+                    cr_obj.get("kind").and_then(serde_json::Value::as_str) == Some("duplicate");
+                if is_duplicate
+                    && let Some(cr_data) = cr_obj
+                        .get_mut("data")
+                        .and_then(serde_json::Value::as_object_mut)
+                {
+                    cr_data.retain(|k, _| k == "duplicate_of");
+                }
+            }
         }
         <Self as Deserialize>::deserialize(LogCompatDeserializer(&value))
     }
@@ -1768,5 +1794,48 @@ mod log_compat_tests {
             Event::compute_id_from_stored_json(&tampered).unwrap(),
             task_id
         );
+
+        // 6. F008: Additive unknown fields on nested adjacently-tagged `ClosureResolution`
+        //    (both wrapper and `Duplicate { duplicate_of, ... }` data) decode cleanly.
+        let closed_ev = Event::new(
+            4,
+            Some(prd_id),
+            sample_ts(),
+            sample_actor(),
+            EventPayload::TaskStatusChanged(TaskStatusChangedData {
+                task_id: TaskId::new("T002").unwrap(),
+                from: TaskStatus::Ready,
+                to: TaskStatus::Closed,
+                reason: Some("duplicate of T001".to_owned()),
+                closure_resolution: Some(ClosureResolution::Duplicate {
+                    duplicate_of: TaskId::new("T001").unwrap(),
+                }),
+            }),
+        )
+        .unwrap();
+        let mut closed_val = serde_json::to_value(&closed_ev).unwrap();
+        let cr = closed_val["payload"]["data"]["closure_resolution"]
+            .as_object_mut()
+            .unwrap();
+        cr.insert("future_cr_wrapper".to_owned(), serde_json::json!("v0.6"));
+        cr.get_mut("data")
+            .unwrap()
+            .as_object_mut()
+            .unwrap()
+            .insert("future_dup_note".to_owned(), serde_json::json!("extra"));
+        let (closed_line, closed_id) = sign_stored_line(&mut closed_val);
+        let decoded_closed = Event::decode_from_log_line(&closed_line).unwrap();
+        assert_eq!(decoded_closed.id, closed_id);
+        match decoded_closed.payload {
+            EventPayload::TaskStatusChanged(data) => {
+                assert_eq!(
+                    data.closure_resolution,
+                    Some(ClosureResolution::Duplicate {
+                        duplicate_of: TaskId::new("T001").unwrap(),
+                    })
+                );
+            }
+            other => panic!("expected TaskStatusChanged, got {other:?}"),
+        }
     }
 }

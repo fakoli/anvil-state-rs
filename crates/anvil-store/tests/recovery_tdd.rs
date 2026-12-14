@@ -706,4 +706,64 @@ fn f002_f003_f006_hot_path_utf8_tail_quarantine_duplicate_genesis_and_leading_ne
             "incomplete genesis must not create a quarantine file"
         );
     }
+
+    // 4. F007: A newline-terminated syntactically valid JSON line with an unknown future action
+    //    at the tail MUST fail closed WITHOUT truncating `events.jsonl` or creating a quarantine file.
+    {
+        let dir = TempDir::new().unwrap();
+        let (store, _, _, _) = seed_store_with_active_claim(dir.path());
+        let head = store.verify_head_parity().unwrap();
+        let future_action = serde_json::json!({
+            "id": "E-0123456789abcdef",
+            "seq": head.0 + 1,
+            "parent_id": head.1.as_ref().map(|id| id.as_str()),
+            "timestamp": "2026-12-14T00:15:00Z",
+            "actor": "human:lead",
+            "payload": {
+                "action": "future_v06_action",
+                "data": {"note": "valid json from newer release"}
+            }
+        });
+        {
+            let mut f = fs::OpenOptions::new()
+                .append(true)
+                .open(store.events_log_path())
+                .unwrap();
+            writeln!(f, "{future_action}").unwrap();
+            f.sync_all().unwrap();
+        }
+        let log_before = fs::read(store.events_log_path()).unwrap();
+
+        let err = store
+            .recover_if_needed(t0.checked_add_secs(20).unwrap())
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                StoreError::CorruptEventLog {
+                    kind: EventLogCorruptionKind::MalformedJson,
+                    ..
+                }
+            ),
+            "valid-JSON unknown future action at tail must fail closed with MalformedJson, got: {err:?}"
+        );
+        assert_eq!(
+            fs::read(store.events_log_path()).unwrap(),
+            log_before,
+            "valid-JSON unknown future action must NEVER be truncated from events.jsonl"
+        );
+        let q_count = fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with("events.quarantine.")
+            })
+            .count();
+        assert_eq!(
+            q_count, 0,
+            "valid-JSON unknown future action must create zero quarantine files"
+        );
+    }
 }
