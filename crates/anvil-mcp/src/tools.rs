@@ -17,7 +17,7 @@ use anvil_core::{
     PacketClaimRef, PacketDependencyRef, PacketError, ParsedPrd, PrdId, ProofKind,
     RequiredProofSpec, ReviewerReceipt, TaskId, TaskStatus, TaskType, Timestamp, TrustList,
     WorkPacketInput, WorktreeKind, canonical_json_bytes_with_limits, parse_prd, redact_json_value,
-    redact_text, render_work_packet,
+    redact_json_value_preserving_d001_fields, redact_text, render_work_packet,
 };
 use anvil_store::is_initialized_state_dir;
 use anvil_store::{
@@ -244,12 +244,57 @@ fn conflicts_to_json(conflicts: &[ConflictHolderDiagnostics]) -> Value {
     }
 }
 
+fn is_stored_d001_prose_field(key: &str) -> bool {
+    matches!(
+        key,
+        "title"
+            | "description"
+            | "acceptance_criteria"
+            | "notes"
+            | "note"
+            | "summary"
+            | "markdown"
+            | "body"
+            | "content"
+            | "rationale"
+            | "reason"
+            | "constraints"
+            | "optional_context"
+            | "decision"
+            | "statement"
+            | "required_commands"
+            | "command"
+            | "label"
+            | "block_reason"
+            | "text"
+            | "subject"
+            | "context_paragraph"
+            | "required_evidence"
+            | "location"
+    )
+}
+
+fn is_stored_packet_d001_prose_field(key: &str) -> bool {
+    is_stored_d001_prose_field(key) || key == "value"
+}
+
 pub(crate) fn ok_result(command: &str, data: &Value) -> CallToolResult {
-    CallToolResult::structured(redact_json_value(&json!({
-        "ok": true,
-        "command": command,
-        "data": data,
-    })))
+    ok_result_preserving(command, data, is_stored_d001_prose_field)
+}
+
+pub(crate) fn ok_result_preserving(
+    command: &str,
+    data: &Value,
+    preserve_field: fn(&str) -> bool,
+) -> CallToolResult {
+    CallToolResult::structured(redact_json_value_preserving_d001_fields(
+        &json!({
+            "ok": true,
+            "command": command,
+            "data": data,
+        }),
+        preserve_field,
+    ))
 }
 
 pub(crate) fn err_result(command: &str, err: ToolError) -> CallToolResult {
@@ -1988,7 +2033,7 @@ fn deliver_packet(
         "markdown": packet.markdown,
         "packet": packet.json,
     });
-    let result = ok_result("get_packet", &data);
+    let result = ok_result_preserving("get_packet", &data, is_stored_packet_d001_prose_field);
     if result
         .structured_content
         .as_ref()
@@ -2463,4 +2508,66 @@ fn apply_single_task(
         "completed_event_id": result.completion_event_id,
         "proof_path": result.proof_export.display().to_string(),
     }))
+}
+
+#[cfg(test)]
+mod d001_redaction_tests {
+    use super::*;
+    use anvil_core::{DEFAULT_REDACT_MAX_DEPTH, REDACTED, REDACTED_DEPTH_LIMIT};
+
+    #[test]
+    fn ok_result_preserves_sensitive_key_redaction_depth_cap_and_d001_prose() {
+        let allowed_title = "Auth policy: enforce --token-env ANTHROPIC_API_KEY (ssh://git@example.test/org/repo.git)";
+        let payload = json!({
+            "api_key": "opaque-secret-value",
+            "token": 9999,
+            "stdout": "api_key: my-real-secret",
+            "task": {
+                "title": allowed_title,
+                "description": "Token limit: 4096\npassword: hashed before storage",
+                "acceptance_criteria": ["When max_tokens=4096, return ok"],
+                "required_commands": ["cargo test -- --token-env ANVIL_SERVER_TOKEN"],
+                "constraints": ["password: hashed before storage"]
+            }
+        });
+        let redacted =
+            redact_json_value_preserving_d001_fields(&payload, is_stored_d001_prose_field);
+        assert_eq!(redacted["api_key"], REDACTED);
+        assert_eq!(redacted["token"], REDACTED);
+        assert!(
+            !redacted["stdout"]
+                .as_str()
+                .unwrap_or("")
+                .contains("my-real-secret"),
+            "non-prose output fields must keep broad redact_text: {redacted}"
+        );
+        assert_eq!(redacted["task"]["title"], allowed_title);
+        assert_eq!(
+            redacted["task"]["description"],
+            "Token limit: 4096\npassword: hashed before storage"
+        );
+        assert_eq!(
+            redacted["task"]["acceptance_criteria"],
+            json!(["When max_tokens=4096, return ok"])
+        );
+        assert_eq!(
+            redacted["task"]["required_commands"],
+            json!(["cargo test -- --token-env ANVIL_SERVER_TOKEN"])
+        );
+        assert_eq!(
+            redacted["task"]["constraints"],
+            json!(["password: hashed before storage"])
+        );
+
+        // Deeply nested JSON is capped at DEFAULT_REDACT_MAX_DEPTH without stack overflow.
+        let mut deep = json!("leaf");
+        for _ in 0..(DEFAULT_REDACT_MAX_DEPTH + 4) {
+            deep = json!([deep]);
+        }
+        let capped = redact_json_value_preserving_d001_fields(&deep, is_stored_d001_prose_field);
+        assert!(
+            capped.to_string().contains(REDACTED_DEPTH_LIMIT),
+            "deep JSON must cap at REDACTED_DEPTH_LIMIT"
+        );
+    }
 }

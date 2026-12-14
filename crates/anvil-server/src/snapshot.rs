@@ -20,8 +20,8 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 use anvil_core::{
     ClosureResolution, MAX_PRD_BYTES, ParsedPrd, PrdDecisionError, PrdId, ReadinessProfile, TaskId,
     TaskPriority, TaskStatus, Timestamp, VerificationContract,
-    assess_behavioral_readiness_with_profile, extract_prd_decisions_from_parsed, parse_prd,
-    redact_text, sha256_hex,
+    assess_behavioral_readiness_with_profile, contains_disallowed_secret_input,
+    extract_prd_decisions_from_parsed, parse_prd, redact_text, sha256_hex,
 };
 use anvil_git::{
     GitMountDiagnostic, GitRepo, classify_git_stderr_diagnostic, inspect_git_mount_health,
@@ -435,7 +435,23 @@ fn table_has_column(conn: &Connection, table: &str, column: &str) -> bool {
 }
 
 fn scrub_untruncated(raw: &str, forbidden_paths: &[&Path]) -> String {
-    let mut cleaned = redact_text(raw);
+    let cleaned = redact_text(raw);
+    scrub_paths_only(cleaned, forbidden_paths)
+}
+
+/// Narrow D001 readback scrubber for already-validated stored PRD and task prose fields.
+/// Preserves permitted D001 prose/flags/URLs while redacting secret literals, truncated PEM
+/// headers, and local host paths.
+fn scrub_stored_text_untruncated(raw: &str, forbidden_paths: &[&Path]) -> String {
+    let cleaned = if contains_disallowed_secret_input(raw) {
+        redact_text(raw)
+    } else {
+        raw.to_owned()
+    };
+    scrub_paths_only(cleaned, forbidden_paths)
+}
+
+fn scrub_paths_only(mut cleaned: String, forbidden_paths: &[&Path]) -> String {
     for path in forbidden_paths {
         let text = path.to_string_lossy();
         if !text.is_empty() {
@@ -2674,7 +2690,7 @@ fn inspect_prd(
     markdown: &str,
     forbidden: &[&Path],
 ) -> Result<PrdInspection, Vec<String>> {
-    let needs_redaction = |text: &str| scrub_untruncated(text, forbidden) != text;
+    let needs_redaction = |text: &str| scrub_stored_text_untruncated(text, forbidden) != text;
     let redacted = || vec!["PRD content unavailable because it requires redaction.".to_owned()];
     if needs_redaction(markdown) {
         return Err(redacted());
@@ -3757,16 +3773,16 @@ pub async fn build_task_inspection(
             };
             let effective_description = if task_row.revision > 1 || !task_row.description.is_empty()
             {
-                scrub_untruncated(&task_row.description, &forbidden)
+                scrub_stored_text_untruncated(&task_row.description, &forbidden)
             } else {
-                scrub_untruncated(&parsed_description, &forbidden)
+                scrub_stored_text_untruncated(&parsed_description, &forbidden)
             };
             let conflict_files_val: Value =
                 serde_json::from_str(&task_row.conflict_files_json).unwrap_or_else(|_| json!([]));
             let safe_required_commands: Vec<String> = vc
                 .required_commands
                 .iter()
-                .map(|c| sanitize_message(c, &forbidden))
+                .map(|c| scrub_stored_text_untruncated(c, &forbidden))
                 .collect();
 
             let mut task_map = Map::new();
@@ -6990,5 +7006,27 @@ mod frontier_tests {
     #[test]
     fn unrelated_writer() -> std::io::Result<()> {
         race(ScanBoundary::BeforeRead, true)
+    }
+
+    #[test]
+    fn scrub_untruncated_keeps_broad_redaction_while_stored_text_preserves_d001_prose() {
+        let diff_patch = "+api_key: my-real-secret\n+password: hunter2\n";
+        let scrubbed_diff = scrub_untruncated(diff_patch, &[]);
+        assert!(
+            !scrubbed_diff.contains("my-real-secret") && !scrubbed_diff.contains("hunter2"),
+            "broad diff/output scrubbing must remain unconditional: {scrubbed_diff}"
+        );
+
+        let allowed_prose = "Auth policy: reject unauthenticated requests\nToken limit: 4096\npassword: hashed before storage\nClone ssh://git@example.test/org/repo.git";
+        assert_eq!(
+            scrub_stored_text_untruncated(allowed_prose, &[]),
+            allowed_prose
+        );
+
+        let truncated_pem = "Leak -----BEGIN PRIVATE KEY-----";
+        assert!(
+            !scrub_stored_text_untruncated(truncated_pem, &[]).contains("PRIVATE KEY"),
+            "truncated PEM headers must still be redacted in stored text"
+        );
     }
 }

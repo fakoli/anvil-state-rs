@@ -107,7 +107,8 @@ pub use readiness::{
 };
 pub use redact::{
     DEFAULT_REDACT_MAX_DEPTH, MAX_SECRET_VALUE_BYTES, MAX_USERINFO_BYTES, REDACTED,
-    REDACTED_DEPTH_LIMIT, contains_secret_literal, is_sensitive_key, redact_json_value,
+    REDACTED_DEPTH_LIMIT, contains_disallowed_secret_input, contains_secret_literal,
+    is_sensitive_key, redact_json_value, redact_json_value_preserving_d001_fields,
     redact_json_value_with_max_depth, redact_text, redact_text_cow,
 };
 pub use rejection::{

@@ -5,7 +5,8 @@ use std::path::{Path, PathBuf};
 use anvil_core::{
     ApprovalAuthority, MAX_PRD_BYTES, MAX_TITLE_BYTES, ParsedPrd, PrdDecisionsReport, PrdId,
     PrdParseError, PrdStatus, ReadinessProfile, ReadinessProfileError, ReadinessReport, Timestamp,
-    contains_secret_literal, parse_prd, redact_text,
+    contains_disallowed_secret_input, parse_prd, redact_json_value_preserving_d001_fields,
+    redact_text,
 };
 use anvil_store::{ParsedPrdSyncMetadata, PrdSyncOutcome, Store, TaskView};
 use clap::builder::{PossibleValue, StringValueParser, TypedValueParser};
@@ -287,7 +288,7 @@ pub(super) fn handle_template(
         || title.len() > MAX_TITLE_BYTES
         || title.chars().any(char::is_control)
         || title.contains(['<', '>', '[', ']'])
-        || contains_secret_literal(title)
+        || contains_disallowed_secret_input(title)
     {
         return Err(CliError::InvalidInput(format!(
             "expected a plain-text project title of 1 to {MAX_TITLE_BYTES} bytes without links, controls or credentials"
@@ -532,9 +533,13 @@ pub fn handle_prd(
                 text.push_str("\nReadiness and open decisions unavailable. Rich context unavailable because the managed source is missing, unreadable, out of date or requires redaction.");
                 (None, None, None)
             };
-            Ok((
-                redact_text(&text),
-                anvil_core::redact_json_value(&json!({
+            let display_text = if contains_disallowed_secret_input(&text) {
+                redact_text(&text)
+            } else {
+                text
+            };
+            let display_json = redact_json_value_preserving_d001_fields(
+                &json!({
                     "prd_id": lineage.prd_id,
                     "revision": lineage.current.revision,
                     "source_sha256": lineage.current.source_sha256,
@@ -544,8 +549,10 @@ pub fn handle_prd(
                     "managed_prd_path": managed_path.display().to_string(),
                     "is_approval_current": approval_current,
                     "lineage": lineage,
-                })),
-            ))
+                }),
+                |_| true,
+            );
+            Ok((display_text, display_json))
         }
         PrdCommand::List => {
             let store = super::open_lookup(ws)?;

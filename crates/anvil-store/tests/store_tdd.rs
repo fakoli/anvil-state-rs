@@ -4673,3 +4673,180 @@ fn pre_v03_event_log_and_sqlite_projection_replay_and_upgrade_cleanly() {
     let (_replayed_after, replay_after) = Store::replay_from_empty(pre_db_dir.path()).unwrap();
     assert_eq!(replay_after.state_sha256, live_after.state_sha256);
 }
+
+#[test]
+fn t103_store_task_writes_enforce_shared_d001_input_rule_consistently() {
+    let dir = tempfile::tempdir().unwrap();
+    let t0 = ts("2026-12-13T10:00:00Z");
+    let lead = actor("human:lead");
+    let prd_id = PrdId::new("PRD-default").unwrap();
+    let store = Store::init(
+        dir.path(),
+        ProjectId::new("d001-store").unwrap(),
+        "D001 Store Test",
+        lead.clone(),
+        t0,
+        EvidenceGatePolicy::default(),
+    )
+    .unwrap();
+    store
+        .create_prd(
+            prd_id.clone(),
+            "D001 PRD",
+            sha256_hex(b"d001-prd"),
+            lead.clone(),
+            t0.checked_add_secs(1).unwrap(),
+        )
+        .unwrap();
+
+    // 1. Permitted D001 inputs persist verbatim across create_task_with_metadata, revise_task,
+    //    and transition_task reason.
+    let allowed_title = "Auth policy: enforce --token-env ANTHROPIC_API_KEY";
+    let allowed_desc = "Token limit: 4096\npassword: hashed before storage\nClone ssh://git@example.test/org/repo.git";
+    let allowed_ac = "When max_tokens=4096, return structured response".to_owned();
+    let allowed_cmd = "cargo test -- --token-env ANVIL_SERVER_TOKEN".to_owned();
+    let task_id = TaskId::new("T001").unwrap();
+    store
+        .create_task_with_metadata(
+            CreateTaskInput {
+                task_id: task_id.clone(),
+                prd_id: prd_id.clone(),
+                title: allowed_title.to_owned(),
+                acceptance_criteria: vec![allowed_ac.clone()],
+                conflict_files: vec!["src/auth.rs".to_owned()],
+                conflict_groups: Vec::new(),
+                depends_on: Vec::new(),
+                verification_contract: VerificationContract {
+                    required_commands: vec![allowed_cmd.clone()],
+                    ..VerificationContract::default()
+                },
+            },
+            allowed_desc.to_owned(),
+            TaskPriority::High,
+            lead.clone(),
+            t0.checked_add_secs(2).unwrap(),
+        )
+        .unwrap();
+
+    let stored = store.get_task(&task_id).unwrap();
+    assert_eq!(stored.title, allowed_title);
+    assert_eq!(stored.description, allowed_desc);
+    assert_eq!(stored.acceptance_criteria, vec![allowed_ac.clone()]);
+    assert_eq!(
+        stored.verification_contract.required_commands,
+        vec![allowed_cmd.clone()]
+    );
+
+    let allowed_note =
+        "Auth policy: updated Token limit: 4096 via --api-key-env=ANVIL_SERVER_TOKEN";
+    store
+        .revise_task(
+            ReviseTaskInput {
+                task_id: task_id.clone(),
+                expected_revision: 1,
+                expected_status: Some(TaskStatus::Drafted),
+                expected_updated_at: None,
+                title: Some(allowed_title.to_owned()),
+                description: Some(allowed_desc.to_owned()),
+                priority: None,
+                acceptance_criteria: Some(vec![allowed_ac]),
+                verification_commands: Some(vec![allowed_cmd]),
+                likely_files: None,
+                note: Some(allowed_note.to_owned()),
+            },
+            lead.clone(),
+            t0.checked_add_secs(3).unwrap(),
+        )
+        .unwrap();
+
+    // 2. Forbidden literals fail closed on create_task, create_tasks_batch, revise_task,
+    //    and transition_task reason without echoing the secret or appending any events.
+    let forbidden_literals = [
+        "token=12345678",
+        "access_token=12345678",
+        "Basic dXNlcjpwYXNz",
+        "API_KEY=real_secret_value_123",
+        "[REDACTED]ghp_0123456789abcdef0123456789abcdef0123",
+        "-----BEGIN PRIVATE KEY-----",
+    ];
+    let events_before = std::fs::read(store.events_log_path()).unwrap();
+
+    for (idx, secret) in forbidden_literals.iter().enumerate() {
+        let bad_id = TaskId::new(format!("T{:03}", 10 + idx)).unwrap();
+        let err_create = store
+            .create_task_with_metadata(
+                CreateTaskInput {
+                    task_id: bad_id.clone(),
+                    prd_id: prd_id.clone(),
+                    title: format!("Bad task {secret}"),
+                    acceptance_criteria: vec!["ok".to_owned()],
+                    conflict_files: Vec::new(),
+                    conflict_groups: Vec::new(),
+                    depends_on: Vec::new(),
+                    verification_contract: VerificationContract::default(),
+                },
+                String::new(),
+                TaskPriority::Medium,
+                lead.clone(),
+                t0.checked_add_secs(10 + idx as i64).unwrap(),
+            )
+            .unwrap_err();
+        assert!(!err_create.to_string().contains(secret), "{err_create}");
+
+        let err_batch = store
+            .create_tasks_batch(
+                vec![CreateTaskInput {
+                    task_id: bad_id,
+                    prd_id: prd_id.clone(),
+                    title: "Clean title".to_owned(),
+                    acceptance_criteria: vec![format!("Leaked {secret}")],
+                    conflict_files: Vec::new(),
+                    conflict_groups: Vec::new(),
+                    depends_on: Vec::new(),
+                    verification_contract: VerificationContract::default(),
+                }],
+                lead.clone(),
+                t0.checked_add_secs(20 + idx as i64).unwrap(),
+            )
+            .unwrap_err();
+        assert!(!err_batch.to_string().contains(secret), "{err_batch}");
+
+        let err_rev = store
+            .revise_task(
+                ReviseTaskInput {
+                    task_id: task_id.clone(),
+                    expected_revision: 2,
+                    expected_status: Some(TaskStatus::Drafted),
+                    expected_updated_at: None,
+                    title: None,
+                    description: Some(format!("Leaked {secret}")),
+                    priority: None,
+                    acceptance_criteria: None,
+                    verification_commands: None,
+                    likely_files: None,
+                    note: None,
+                },
+                lead.clone(),
+                t0.checked_add_secs(30 + idx as i64).unwrap(),
+            )
+            .unwrap_err();
+        assert!(!err_rev.to_string().contains(secret), "{err_rev}");
+
+        let err_reason = store
+            .transition_task(
+                &task_id,
+                TaskStatus::Blocked,
+                Some(format!("Blocked on {secret}")),
+                lead.clone(),
+                t0.checked_add_secs(40 + idx as i64).unwrap(),
+            )
+            .unwrap_err();
+        assert!(!err_reason.to_string().contains(secret), "{err_reason}");
+    }
+
+    assert_eq!(
+        std::fs::read(store.events_log_path()).unwrap(),
+        events_before,
+        "rejected secret-bearing task writes must append zero events"
+    );
+}

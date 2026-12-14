@@ -3780,3 +3780,243 @@ async fn add_task_does_not_grant_approval_to_a_managed_prd_named_small() {
     assert_eq!(acquired["unplanned"], true);
     client.shutdown().await;
 }
+
+#[tokio::test]
+async fn t103_mcp_task_writes_preserve_d001_prose_and_reject_secret_literals() {
+    let scratch = tempfile::tempdir().unwrap();
+    let repo = scratch.path().join("repo");
+    let home = scratch.path().join("home");
+    fs::create_dir_all(&repo).unwrap();
+    fs::create_dir_all(&home).unwrap();
+    let state_dir = init_fixture(&repo, &home);
+
+    let mut env = BTreeMap::new();
+    env.insert("HOME".to_owned(), home.display().to_string());
+    env.insert("ANVIL_ACTOR".to_owned(), "mcp-d001".to_owned());
+
+    let mut client = LiveMcpClient::spawn(
+        McpServerConfig {
+            project_root: Some(repo),
+            ..Default::default()
+        },
+        env,
+    )
+    .await;
+
+    // 1. Allowed D001 prose/flags/URLs persist verbatim and read back unchanged.
+    let allowed_title = "Auth policy: enforce --token-env ANTHROPIC_API_KEY (Token limit: 4096; ssh://git@example.test/org/repo.git)";
+    let added = client
+        .call_ok(
+            "add_task",
+            json!({
+                "title": allowed_title,
+                "check": "cargo test"
+            }),
+        )
+        .await;
+    let task_id = added["task_id"].as_str().unwrap();
+    let fetched = client
+        .call_ok("get_task", json!({ "task_id": task_id }))
+        .await;
+    assert_eq!(fetched["task"]["title"], allowed_title);
+
+    // 1b. End-to-end PRD + packet readback via MCP (`parse_prd` -> `get_packet`) preserves
+    //     D001 prose/flags (`--token-env ANVIL_SERVER_TOKEN`, `password: hashed before storage`)
+    //     in Architecture constraints, tasks, and verification commands without redaction.
+    let prd_md = "\
+# MCP D001 Packet PRD
+
+## Summary
+
+Auth policy: reject unauthenticated requests and enforce Token limit: 4096.
+
+## Goals
+
+- Keep packet constraints and commands intact over MCP.
+
+## Requirements
+
+- R001: Preserve `--token-env ANVIL_SERVER_TOKEN` and `password: hashed before storage`.
+
+## Architecture & Technical Constraints
+
+- Pass `--token-env ANVIL_SERVER_TOKEN` in CLI verification.
+- Enforce `password: hashed before storage` across all auth handlers.
+
+## Open Questions
+
+- Should max_tokens=4096 remain the default when --token-env ANVIL_SERVER_TOKEN is set?
+
+## Features
+
+### F001: Auth Contract
+
+**Requirements:** R001
+
+## Tasks
+
+### T001: Enforce --token-env ANVIL_SERVER_TOKEN
+
+**Feature:** F001
+**Priority:** high
+**Type:** feature
+**Likely files:** src/auth.rs
+**Claims:** auth_policy (behavioral_validation: password: hashed before storage)
+
+Token limit: 4096; password: hashed before storage.
+
+**Acceptance criteria:**
+
+- When max_tokens=4096, return structured response.
+
+**Artifact assertions:**
+
+```yaml
+- artifact: artifacts/auth.json
+  claim: auth_policy
+  assertions:
+    - path: flag
+      op: equals
+      value: \"--token-env ANVIL_SERVER_TOKEN\"
+    - path: output
+      op: equals
+      value: \"ok\"
+```
+
+**Verification:**
+
+- `printf 'ok'`
+";
+    let prd_path = scratch.path().join("repo").join("prd.md");
+    fs::write(&prd_path, prd_md).unwrap();
+    client
+        .call_ok(
+            "parse_prd",
+            json!({ "file": prd_path.display().to_string() }),
+        )
+        .await;
+    prepare_tasks(&state_dir, false);
+    let packet = client
+        .call_ok("get_packet", json!({ "task_id": "T001", "prd": "default" }))
+        .await;
+    let packet_json_str = packet["packet"].to_string();
+    assert!(
+        packet_json_str.contains("--token-env ANVIL_SERVER_TOKEN"),
+        "get_packet.packet must preserve -env flag: {packet_json_str}"
+    );
+    assert!(
+        packet_json_str.contains("password: hashed before storage"),
+        "get_packet.packet must preserve prose colon in constraints and claims.subject: {packet_json_str}"
+    );
+    assert_eq!(
+        packet["packet"]["claims"][0]["subject"],
+        "password: hashed before storage"
+    );
+    assert_eq!(
+        packet["packet"]["artifact_assertions"][0]["assertions"][0]["value"]["value"],
+        "--token-env ANVIL_SERVER_TOKEN"
+    );
+    assert!(
+        !packet_json_str.contains("[REDACTED]"),
+        "get_packet.packet must not over-redact allowed D001 prose/commands: {packet_json_str}"
+    );
+    let packet_md = packet["markdown"].as_str().unwrap();
+    assert!(
+        packet_md.contains("--token-env ANVIL_SERVER_TOKEN")
+            && packet_md.contains("password: hashed before storage"),
+        "get_packet.markdown must preserve D001 constraints: {packet_md}"
+    );
+    let shown_prd = client
+        .call_ok("show_prd", json!({ "prd": "default" }))
+        .await;
+    let shown_prd_str = shown_prd.to_string();
+    assert!(
+        shown_prd_str.contains("--token-env ANVIL_SERVER_TOKEN"),
+        "show_prd must preserve -env flag: {shown_prd_str}"
+    );
+    assert!(
+        shown_prd_str.contains("password: hashed before storage"),
+        "show_prd must preserve prose colon: {shown_prd_str}"
+    );
+    assert!(
+        shown_prd["open_decisions"][0]["context_paragraph"]
+            .as_str()
+            .unwrap_or("")
+            .contains("max_tokens=4096"),
+        "show_prd open_decisions.context_paragraph must preserve allowed D001 text: {shown_prd_str}"
+    );
+    assert!(
+        !shown_prd_str.contains("[REDACTED]"),
+        "show_prd must not over-redact allowed D001 prose: {shown_prd_str}"
+    );
+
+    // 1c. Untrusted on-disk artifact observations returned by `submit` MUST keep broad
+    //     `redact_text` scrubbing on `observed.value` even though `get_packet` preserves
+    //     stored `artifact_assertions[].assertions[].value`.
+    let artifacts_dir = scratch.path().join("repo").join("artifacts");
+    fs::create_dir_all(&artifacts_dir).unwrap();
+    fs::write(
+        artifacts_dir.join("auth.json"),
+        json!({
+            "flag": "--token-env ANVIL_SERVER_TOKEN",
+            "output": "api_key: my-real-secret; password: hunter2"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    client
+        .call_ok("claim", json!({ "task_id": "T001", "prd": "default" }))
+        .await;
+    let submitted = client
+        .call_ok(
+            "submit",
+            json!({
+                "task_id": "T001",
+                "prd": "default",
+                "commands": ["printf 'ok'"],
+                "files_changed": ["src/auth.rs"]
+            }),
+        )
+        .await;
+    let submitted_str = submitted.to_string();
+    assert!(
+        !submitted_str.contains("my-real-secret") && !submitted_str.contains("hunter2"),
+        "submit must broadly redact colon-delimited secrets in observed artifact values: {submitted_str}"
+    );
+    assert!(
+        submitted_str.contains("[REDACTED]"),
+        "submit must redact observed artifact value to [REDACTED]: {submitted_str}"
+    );
+
+    // 2. Disallowed literals fail closed without echoing the secret or appending events.
+    let events_before = fs::read(state_dir.join("events.jsonl")).unwrap();
+    for secret in [
+        "token=12345678",
+        "access_token=12345678",
+        "Basic dXNlcjpwYXNz",
+        "[REDACTED]ghp_0123456789abcdef0123456789abcdef0123",
+        "-----BEGIN PRIVATE KEY-----",
+    ] {
+        let err = client
+            .call_tool_err(
+                "add_task",
+                json!({
+                    "title": format!("Leaked {secret}"),
+                    "check": "cargo test"
+                }),
+            )
+            .await;
+        let err_str = err.to_string();
+        assert!(
+            !err_str.contains(secret),
+            "MCP error must never echo secret `{secret}`: {err_str}"
+        );
+    }
+    assert_eq!(
+        fs::read(state_dir.join("events.jsonl")).unwrap(),
+        events_before,
+        "rejected MCP task writes must append zero events"
+    );
+
+    client.shutdown().await;
+}

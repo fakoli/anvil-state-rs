@@ -6120,7 +6120,9 @@ async fn host_diagnostics_merges_redacted_events_jsonl_tails_and_controller_logs
     let h = TestHarness::new();
     let secret_lit = "ghp_123456789012345678901234567890123456";
 
-    // Append an event carrying both raw repo_root/state_dir paths and a secret literal in its reason!
+    // Seed a valid transition and also append a legacy pre-validation `events.jsonl` line carrying
+    // raw repo_root/state_dir paths and a secret literal in its reason so `/api/v2/host` proves
+    // defense-in-depth tail redaction even on legacy logs.
     let store = Store::open(&h.state_dir).expect("open store");
     let actor = ActorId::new("human:operator").expect("actor");
     let now = Timestamp::parse_rfc3339_z("2026-12-08T12:20:00Z").expect("ts");
@@ -6130,7 +6132,7 @@ async fn host_diagnostics_merges_redacted_events_jsonl_tails_and_controller_logs
             &t1,
             TaskStatus::Reviewed,
             Some(format!(
-                "checked at {} and {} and /var/private/op-secret/data.txt and C:\\Users\\op\\secret.pem with token {secret_lit}",
+                "checked at {} and {} and /var/private/op-secret/data.txt and C:\\Users\\op\\secret.pem",
                 h.repo_root.display(),
                 h.state_dir.display()
             )),
@@ -6138,6 +6140,33 @@ async fn host_diagnostics_merges_redacted_events_jsonl_tails_and_controller_logs
             now,
         )
         .expect("transition T001");
+    {
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(store.events_log_path())
+            .expect("open events.jsonl");
+        let legacy_event = serde_json::json!({
+            "schema_version": 2,
+            "event_id": "EVT-LEGACYSECRET01",
+            "timestamp": "2026-12-08T12:20:01Z",
+            "actor": "human:operator",
+            "payload": {
+                "action": "task_status_changed",
+                "data": {
+                    "task_id": "T001",
+                    "from": "drafted",
+                    "to": "reviewed",
+                    "reason": format!(
+                        "checked at {} and {} and /var/private/op-secret/data.txt and C:\\Users\\op\\secret.pem with token {secret_lit}",
+                        h.repo_root.display(),
+                        h.state_dir.display()
+                    )
+                }
+            }
+        });
+        writeln!(f, "{legacy_event}").expect("append legacy event");
+    }
 
     // Create a second enrolled repo with a symlinked `events.jsonl` to prove graceful warn degradation.
     let bad_repo_root = h._tmp.path().join("bad-repo");
@@ -6180,6 +6209,15 @@ async fn host_diagnostics_merges_redacted_events_jsonl_tails_and_controller_logs
             .any(|l| l.source == HostLogSourceV2::Frontier
                 && l.repository_id.as_deref() == Some(h.repo_id.as_str())),
         "expected frontier events.jsonl tail entries in GET /api/v2/host: {:?}",
+        diag.logs
+    );
+    assert!(
+        diag.logs.iter().any(|l| {
+            l.source == HostLogSourceV2::Frontier
+                && l.action == "task_status_changed"
+                && l.message.contains("[REDACTED]")
+        }),
+        "expected rendered task_status_changed entry with [REDACTED] in GET /api/v2/host: {:?}",
         diag.logs
     );
     assert!(
@@ -6787,4 +6825,229 @@ async fn gap_new_16_plan_confirm_rejects_committed_prd_revision_after_preview() 
     let (replayed, _) = Store::replay_from_empty(&h.state_dir).unwrap();
     let replayed_tasks = replayed.list_tasks_for_prd(&prd_id).unwrap();
     assert_eq!(replayed_tasks.len(), outcome.created_tasks.len());
+}
+
+#[tokio::test]
+async fn gap_new_14_workbench_plan_and_revise_task_align_with_shared_d001_input_rule() {
+    use anvil_core::ApprovalAuthority;
+    use serde_json::json;
+
+    let h = TestHarness::new();
+    let server = h.build_server(true);
+    let router = server.router();
+    let csrf = server.csrf_token().expect("csrf");
+    let base = format!("/api/v2/repositories/{}", h.repo_id);
+
+    // 1. Create & approve a PRD with permitted D001 prose colons, -env flags, numeric token limits,
+    //    and user-only SSH URLs, then plan tasks via Workbench `plan/preview` -> `plan/confirm`.
+    let allowed_title = "Auth policy: enforce --token-env ANTHROPIC_API_KEY";
+    let allowed_desc = "Token limit: 4096; password: hashed before storage; clone ssh://git@example.test/org/repo.git";
+    let prd_md = format!(
+        "\
+# Workbench D001 Alignment PRD
+
+## Summary
+
+Operators manage auth settings with Token limit: 4096.
+
+## Goals
+
+- Keep Workbench plan, PRD edits, and revise_task aligned with D001.
+
+## Requirements
+
+- R001: Preserve allowed prose and flags on creation and edit.
+
+## Features
+
+### F001: Auth Settings
+
+**Requirements:** R001
+
+## Tasks
+
+### T001: {allowed_title}
+
+**Feature:** F001
+**Priority:** high
+**Type:** feature
+**Likely files:** src/auth.rs
+
+{allowed_desc}
+
+**Acceptance criteria:**
+
+- When max_tokens=4096, return structured response.
+
+**Verification:**
+
+- `cargo test -- --api-key-env=ANVIL_SERVER_TOKEN`
+"
+    );
+    let created_prd = create_prd_document(&server, &h.repo_id, "d001-wb", &prd_md).await;
+    let store = Store::open(&h.state_dir).unwrap();
+    let prd_id = PrdId::new(&created_prd.prd_id).unwrap();
+    let authority = ApprovalAuthority::human_confirmed(h.actor.clone());
+    store
+        .transition_prd(
+            &prd_id,
+            PrdStatus::Reviewed,
+            None,
+            None,
+            h.actor.clone(),
+            Timestamp::now(),
+        )
+        .unwrap();
+    store
+        .transition_prd(
+            &prd_id,
+            PrdStatus::Approved,
+            None,
+            Some(&authority),
+            h.actor.clone(),
+            Timestamp::now(),
+        )
+        .unwrap();
+
+    let (prev_status, preview): (_, PreviewResponseV2) = read_json(
+        router
+            .clone()
+            .oneshot(post_json_req(
+                &format!("{base}/plan/preview"),
+                csrf,
+                &json!({"prd_id": "d001-wb"}),
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(prev_status, StatusCode::OK);
+    let (conf_status, plan_out): (_, PlanOutcomeV2) = read_json(
+        router
+            .clone()
+            .oneshot(post_json_req(
+                &format!("{base}/plan/confirm"),
+                csrf,
+                &json!({"preview_id": preview.preview_id, "confirmed": true}),
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(conf_status, StatusCode::OK);
+    assert!(plan_out.ok);
+
+    let created = store.list_tasks_for_prd(&prd_id).unwrap();
+    assert_eq!(created.len(), 1);
+    let task = &created[0];
+    assert_eq!(task.title, allowed_title);
+
+    // 2. Editing the planned task in Workbench (`revise_task`) with permitted D001 prose,
+    //    -env flags, numeric token limits, and user-only SSH URLs MUST succeed verbatim.
+    let updated_desc = "Auth policy: reject unauthenticated requests\nToken limit: 4096\npassword: hashed before storage\nClone ssh://git@example.test/org/repo.git";
+    let updated_note = "Updated --token-env ANTHROPIC_API_KEY and max_tokens=4096";
+    let revise_url = format!("{base}/tasks/d001-wb/T001/revise");
+    let (rev_status, rev_body): (_, TaskInspectionResponseV2) = read_json(
+        router
+            .clone()
+            .oneshot(post_json_req(
+                &revise_url,
+                csrf,
+                &json!({
+                    "expected_revision": task.revision,
+                    "expected_status": task.status.to_string(),
+                    "expected_updated_at": task.updated_at.to_rfc3339_z(),
+                    "title": allowed_title,
+                    "description": updated_desc,
+                    "acceptance_criteria": ["When max_tokens=4096, return ok"],
+                    "verification_commands": ["cargo test -- --api-key-env=ANVIL_SERVER_TOKEN"],
+                    "note": updated_note,
+                }),
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(rev_status, StatusCode::OK);
+    assert_eq!(rev_body.task["title"], allowed_title);
+    assert_eq!(rev_body.task["description"], updated_desc);
+    assert_eq!(
+        rev_body.task["verification_commands"],
+        json!(["cargo test -- --api-key-env=ANVIL_SERVER_TOKEN"])
+    );
+    assert_eq!(
+        rev_body.task["verification"]["commands"],
+        json!(["cargo test -- --api-key-env=ANVIL_SERVER_TOKEN"])
+    );
+
+    let revised_task = store.get_task(&task.task_id).unwrap();
+    assert_eq!(revised_task.title, allowed_title);
+    assert_eq!(revised_task.description, updated_desc);
+
+    // 3. Disallowed literals and mixed `[REDACTED]`+secret payloads MUST return 400
+    //    `secret_literal_forbidden` on both `revise_task` and `revise_prd` without echoing
+    //    the secret or appending any events.
+    let events_before = std::fs::read(store.events_log_path()).unwrap();
+    for secret in [
+        "token=12345678",
+        "access_token=12345678",
+        "Basic dXNlcjpwYXNz",
+        "AROAIOSFODNN7EXAMPLE",
+        "[REDACTED]ghp_0123456789abcdef0123456789abcdef0123",
+        "password=[REDACTED]hunter2",
+    ] {
+        let resp = router
+            .clone()
+            .oneshot(post_json_req(
+                &revise_url,
+                csrf,
+                &json!({
+                    "expected_revision": revised_task.revision,
+                    "expected_status": revised_task.status.to_string(),
+                    "expected_updated_at": revised_task.updated_at.to_rfc3339_z(),
+                    "description": format!("Bad value {secret}"),
+                }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::BAD_REQUEST,
+            "secret `{secret}` must be rejected on revise_task"
+        );
+        let (_, err): (_, ApiV2ErrorEnvelope) = read_json(resp).await;
+        assert_eq!(err.error.code, "secret_literal_forbidden");
+        assert!(
+            !err.error.message.contains(secret),
+            "error must never echo `{secret}`: {}",
+            err.error.message
+        );
+    }
+
+    // PRD action notes with a disallowed secret literal also fail closed without echoing.
+    let prd_live = store.get_prd(&prd_id).unwrap();
+    let bad_prd_secret = "token=12345678";
+    let bad_prd_resp = router
+        .clone()
+        .oneshot(post_json_req(
+            &format!("{base}/prds/d001-wb/actions/preview"),
+            csrf,
+            &json!({
+                "action": "review",
+                "expected_revision": prd_live.revision,
+                "notes": format!("Leaked {bad_prd_secret}"),
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(bad_prd_resp.status(), StatusCode::BAD_REQUEST);
+    let (_, bad_prd_err): (_, ApiV2ErrorEnvelope) = read_json(bad_prd_resp).await;
+    assert_eq!(bad_prd_err.error.code, "secret_literal_forbidden");
+    assert!(!bad_prd_err.error.message.contains(bad_prd_secret));
+
+    assert_eq!(
+        std::fs::read(store.events_log_path()).unwrap(),
+        events_before,
+        "rejected Workbench edits must append zero events"
+    );
 }
