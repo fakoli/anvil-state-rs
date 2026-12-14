@@ -4363,6 +4363,7 @@ fn cli_tdd_batched_plan_and_supersede_fail_atomically_with_zero_partial_writes()
     assert!(ok_w2_parse, "wave2 parse failed: {w2_parse_json} / {err}");
     approve("wave2");
 
+    let log_before_fault = fs::read(store.events_log_path()).unwrap();
     let fault_conn = anvil_store::open_connection(&store.db_path(), false).unwrap();
     fault_conn
         .execute_batch(
@@ -4394,13 +4395,21 @@ fn cli_tdd_batched_plan_and_supersede_fail_atomically_with_zero_partial_writes()
             .is_empty(),
         "failed plan batch must roll back wave2:T001 leaving zero partial rows in state.db"
     );
+    // Under T107 / R008, SQLite validates inside BEGIN IMMEDIATE BEFORE writing events.jsonl,
+    // so a mid-batch SQLite fault rolls back cleanly with zero log writes and records a Rejection.
+    assert_eq!(
+        fs::read(store.events_log_path()).unwrap(),
+        log_before_fault,
+        "mid-batch SQLite failure must leave events.jsonl untouched (zero partial log writes)"
+    );
     assert!(
         store
             .read_audit_log()
             .unwrap()
             .iter()
-            .any(|rec| rec.kind == anvil_store::AuditKind::WriteFailedAfterLog),
-        "post-fsync plan failure must record WriteFailedAfterLog in audit.jsonl"
+            .any(|rec| rec.kind == anvil_store::AuditKind::Rejection
+                && rec.reason.contains("injected cli plan mid-batch fault")),
+        "mid-batch SQLite plan failure must record Rejection in audit.jsonl"
     );
 
     let (ok_replay, replay_json, _, err) = run_cli_with_env(
@@ -4409,12 +4418,12 @@ fn cli_tdd_batched_plan_and_supersede_fail_atomically_with_zero_partial_writes()
         &["--cwd", repo_s, "--json", "replay"],
     );
     assert!(ok_replay, "replay recovery failed: {replay_json} / {err}");
-    assert_eq!(
+    assert!(
         store
             .list_tasks_for_prd(&anvil_core::PrdId::new("PRD-wave2").unwrap())
             .unwrap()
-            .len(),
-        2
+            .is_empty(),
+        "replay after rolled-back plan must preserve zero partial PRD-wave2 tasks"
     );
 }
 
