@@ -155,8 +155,6 @@ pub enum Commands {
     Keygen(KeygenArgs),
     /// Inspect, export and verify signed proofs.
     Proof(ProofArgs),
-    /// Rebuild state from verified events.
-    Replay,
 }
 
 #[derive(Debug, Args)]
@@ -274,7 +272,6 @@ pub const fn command_label(cmd: &Commands) -> &'static str {
         Commands::Submit(_) => "submit",
         Commands::Verify(_) => "verify",
         Commands::Apply(_) => "apply",
-        Commands::Replay => "replay",
         Commands::Snapshot(_) => "snapshot",
 
         Commands::Keygen(_) => "keygen",
@@ -651,7 +648,6 @@ pub fn dispatch(command: Commands, global: &GlobalOpts) -> Result<CommandOutput,
                 Commands::Submit(args) => handle_submit(args, global, &ws, now)?,
                 Commands::Verify(args) => handle_verify(args, global, &ws, now)?,
                 Commands::Apply(args) => handle_apply(*args, global, &ws, now)?,
-                Commands::Replay => handle_replay(&ws)?,
                 Commands::Snapshot(args) => handle_snapshot(args, &ws, now)?,
                 Commands::Proof(args) => handle_proof(args, global, &ws)?,
                 Commands::Init(_)
@@ -836,15 +832,6 @@ fn handle_status(
     }
 
     Ok((text, payload))
-}
-
-fn handle_replay(ws: &ResolvedWorkspace) -> Result<(String, Value), CliError> {
-    let (_store, report) = Store::replay_from_empty(&ws.state_dir)?;
-    let text = format!(
-        "Replayed {} event(s); state_sha256={}",
-        report.events_replayed, report.state_sha256
-    );
-    Ok((text, serde_json::to_value(report)?))
 }
 
 fn handle_snapshot(

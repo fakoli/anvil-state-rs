@@ -452,6 +452,65 @@ impl Store {
         Ok(repaired)
     }
 
+    /// Perform an operator-approved repair under `state.lock`: reject newer schemas fail-closed,
+    /// quarantine any truncated final line in `events.jsonl`, and atomically rebuild `state.db`
+    /// from the verified event log (`T110` / `R012`).
+    pub fn repair_from_verified_log(
+        state_dir: impl AsRef<Path>,
+        now: Timestamp,
+    ) -> Result<RepairReport, StoreError> {
+        let dir = state_dir.as_ref().to_path_buf();
+        crate::prd_store::validate_native_state_path(&dir)?;
+        let events_path = dir.join(EVENTS_LOG_FILENAME);
+        let db_path = dir.join(STATE_DB_FILENAME);
+        if !inspect_regular_file(&events_path)? {
+            return Err(StoreError::NotInitialized(dir.display().to_string()));
+        }
+
+        let lock = acquire_sidecar_lock(&dir)?;
+        // Refuse newer schemas fail-closed BEFORE any tail quarantine or rebuild.
+        if inspect_sqlite_files(&db_path)?
+            && let Ok(found) = crate::schema::inspect_readonly_schema_version(&db_path)
+            && found > SCHEMA_VERSION
+        {
+            return Err(StoreError::UnsupportedSchemaVersion {
+                found,
+                expected: SCHEMA_VERSION,
+            });
+        }
+
+        let scan = scan_and_verify_event_log(
+            &events_path,
+            ScanMode::RecoverTruncatedTail {
+                state_dir: &dir,
+                lock: &lock,
+                now,
+            },
+        )?;
+        let (mut conn, count) =
+            rebuild_projection_from_events_locked(&dir, &db_path, &scan.events, &lock)?;
+        let (last_event_seq, last_event_id) = verify_db_and_log_head(&events_path, &conn)?;
+        let snapshot = projection::build_canonical_snapshot(&mut conn)?;
+
+        record_store_notice_best_effort(
+            &dir,
+            "store_repaired",
+            format!(
+                "Repaired state.db projection from verified events.jsonl ({count} event(s), head seq={last_event_seq})."
+            ),
+            "anvil-rs doctor",
+            now,
+        );
+
+        Ok(RepairReport {
+            events_replayed: count,
+            last_event_seq,
+            last_event_id: last_event_id.map(|id| id.to_string()),
+            state_sha256: snapshot.state_sha256,
+            quarantined_path: scan.quarantined_path,
+        })
+    }
+
     /// Return the root state directory path.
     #[must_use]
     pub fn state_dir(&self) -> &Path {
@@ -4688,13 +4747,191 @@ fn record_store_notice_best_effort(
     }
 }
 
+/// Strictly read-only diagnostic report across `state.db` and `events.jsonl` (`T109` / `R011`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct StoreHealthInspection {
+    /// Whether `state.db` exists as a regular non-symlink file.
+    pub db_exists: bool,
+    /// `PRAGMA user_version` read from `state.db` strictly read-only, if readable.
+    pub db_schema_version: Option<u32>,
+    /// Head event sequence recorded in `state.db` (`events_index`), if readable.
+    pub db_head_seq: Option<u64>,
+    /// Head event ID recorded in `state.db` (`events_index`), if readable.
+    pub db_head_event_id: Option<String>,
+    /// Whether `events.jsonl` exists as a regular non-symlink file.
+    pub events_exists: bool,
+    /// Number of valid hash-chained events in `events.jsonl`'s verified prefix.
+    pub log_valid_events: u64,
+    /// Last valid sequence number in `events.jsonl` (`0` if empty).
+    pub log_last_valid_seq: u64,
+    /// Last valid `EventId` in `events.jsonl`, if non-empty.
+    pub log_last_valid_event_id: Option<String>,
+    /// Timestamp of the last valid event in `events.jsonl`, if non-empty.
+    pub log_last_valid_timestamp: Option<String>,
+    /// True when `events.jsonl` ends with a crash-truncated/malformed/invalid-UTF-8 final line.
+    pub log_tail_truncated: bool,
+    /// Byte length of the truncated final line when `log_tail_truncated` is true.
+    pub log_tail_truncated_bytes: u64,
+    /// Non-recoverable interior log corruption, hash mismatch, or valid-JSON unknown action error.
+    pub log_interior_error: Option<String>,
+    /// Count of events present in `state.db` but missing from `events.jsonl` (shorter log).
+    pub missing_events_count: Option<u64>,
+    /// Starting sequence number of missing events (`log_last_valid_seq + 1`) when log is shorter.
+    pub missing_events_start_seq: Option<u64>,
+    /// Timestamp of the first missing event recorded in `state.db` (`events_index`), if available.
+    pub missing_events_start_timestamp: Option<String>,
+    /// Count of verified events in `events.jsonl` ahead of a lagging `state.db`.
+    pub lagging_db_events_count: Option<u64>,
+}
+
+/// Summary returned by [`Store::repair_from_verified_log`] (`T110` / `R012`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RepairReport {
+    /// Total verified events replayed into the rebuilt `state.db`.
+    pub events_replayed: u64,
+    /// Final head sequence after repair.
+    pub last_event_seq: u64,
+    /// Final head `EventId` after repair.
+    pub last_event_id: Option<String>,
+    /// Canonical SHA-256 digest of the rebuilt SQLite projection.
+    pub state_sha256: String,
+    /// Path of the `0o600` quarantine file if a truncated tail was quarantined.
+    pub quarantined_path: Option<PathBuf>,
+}
+
+/// Inspect `state.db` and `events.jsonl` strictly read-only without acquiring `state.lock`
+/// or modifying any file (`T109` / `R011`).
+pub fn inspect_store_health_readonly(
+    state_dir: impl AsRef<Path>,
+) -> Result<StoreHealthInspection, StoreError> {
+    let dir = state_dir.as_ref();
+    crate::prd_store::validate_native_state_path(dir)?;
+    let db_path = dir.join(STATE_DB_FILENAME);
+    let events_path = dir.join(EVENTS_LOG_FILENAME);
+
+    let db_exists = inspect_sqlite_files(&db_path)?;
+    let events_exists = inspect_regular_file(&events_path)?;
+
+    let db_schema_version = if db_exists {
+        crate::schema::inspect_readonly_schema_version(&db_path).ok()
+    } else {
+        None
+    };
+
+    let mut ro_conn = None;
+    let (db_head_seq, db_head_event_id) = if db_exists && db_schema_version == Some(SCHEMA_VERSION)
+    {
+        match crate::schema::open_readonly_connection(&db_path) {
+            Ok(conn) => {
+                let head: Option<(u64, String)> = conn
+                    .query_row(
+                        "SELECT seq, event_id FROM events_index ORDER BY seq DESC LIMIT 1",
+                        [],
+                        |row| {
+                            let seq_i64: i64 = row.get(0)?;
+                            let id: String = row.get(1)?;
+                            let seq = u64::try_from(seq_i64).unwrap_or(0);
+                            Ok((seq, id))
+                        },
+                    )
+                    .ok();
+                ro_conn = Some(conn);
+                match head {
+                    Some((seq, id)) => (Some(seq), Some(id)),
+                    None => (Some(0), None),
+                }
+            }
+            Err(_) => (None, None),
+        }
+    } else {
+        (None, None)
+    };
+
+    let mut log_valid_events = 0u64;
+    let mut log_last_valid_seq = 0u64;
+    let mut log_last_valid_event_id = None;
+    let mut log_last_valid_timestamp = None;
+    let mut log_tail_truncated = false;
+    let mut log_tail_truncated_bytes = 0u64;
+    let mut log_interior_error = None;
+
+    if events_exists {
+        match scan_and_verify_event_log(&events_path, ScanMode::InspectOnly) {
+            Ok(scan) => {
+                log_valid_events = scan.events.len() as u64;
+                if let Some((_, last)) = scan.events.last() {
+                    log_last_valid_seq = last.seq;
+                    log_last_valid_event_id = Some(last.id.to_string());
+                    log_last_valid_timestamp = Some(last.timestamp.to_string());
+                }
+                if scan.truncated_tail_bytes > 0 {
+                    log_tail_truncated = true;
+                    log_tail_truncated_bytes = scan.truncated_tail_bytes;
+                }
+            }
+            Err(err) => {
+                log_interior_error = Some(err.to_string());
+            }
+        }
+    }
+
+    let mut missing_events_count = None;
+    let mut missing_events_start_seq = None;
+    let mut missing_events_start_timestamp = None;
+    let mut lagging_db_events_count = None;
+
+    if log_interior_error.is_none()
+        && let Some(db_seq) = db_head_seq
+    {
+        if db_seq > log_last_valid_seq {
+            let start_seq = log_last_valid_seq.saturating_add(1);
+            missing_events_count = Some(db_seq - log_last_valid_seq);
+            missing_events_start_seq = Some(start_seq);
+            if let Some(conn) = ro_conn.as_ref()
+                && let Ok(start_i64) = i64::try_from(start_seq)
+            {
+                missing_events_start_timestamp = conn
+                    .query_row(
+                        "SELECT timestamp FROM events_index WHERE seq = ?1",
+                        [start_i64],
+                        |row| row.get::<_, String>(0),
+                    )
+                    .ok();
+            }
+        } else if log_last_valid_seq > db_seq {
+            lagging_db_events_count = Some(log_last_valid_seq - db_seq);
+        }
+    }
+
+    Ok(StoreHealthInspection {
+        db_exists,
+        db_schema_version,
+        db_head_seq,
+        db_head_event_id,
+        events_exists,
+        log_valid_events,
+        log_last_valid_seq,
+        log_last_valid_event_id,
+        log_last_valid_timestamp,
+        log_tail_truncated,
+        log_tail_truncated_bytes,
+        log_interior_error,
+        missing_events_count,
+        missing_events_start_seq,
+        missing_events_start_timestamp,
+        lagging_db_events_count,
+    })
+}
+
 struct VerifiedLogScan {
     events: Vec<(usize, Event)>,
     quarantined_path: Option<PathBuf>,
+    truncated_tail_bytes: u64,
 }
 
 enum ScanMode<'a> {
     Strict,
+    InspectOnly,
     RecoverTruncatedTail {
         state_dir: &'a Path,
         lock: &'a SidecarLockGuard,
@@ -4702,17 +4939,18 @@ enum ScanMode<'a> {
     },
 }
 
-/// Single shared full-log verifier used by both strict replay (`read_and_verify_event_log`) and
-/// under-lock crash recovery (`ensure_store_recovered_locked`).
+/// Single shared full-log verifier used by strict replay (`read_and_verify_event_log`),
+/// read-only health inspection (`inspect_store_health_readonly`), and under-lock crash recovery
+/// (`ensure_store_recovered_locked`).
 fn scan_and_verify_event_log(
     events_path: &Path,
     mode: ScanMode<'_>,
 ) -> Result<VerifiedLogScan, StoreError> {
-    if matches!(mode, ScanMode::RecoverTruncatedTail { .. }) && !inspect_regular_file(events_path)?
-    {
+    if !matches!(mode, ScanMode::Strict) && !inspect_regular_file(events_path)? {
         return Ok(VerifiedLogScan {
             events: Vec::new(),
             quarantined_path: None,
+            truncated_tail_bytes: 0,
         });
     }
     let (file, _) = open_regular_file(events_path, RegularOpenMode::ReadOnly)?;
@@ -4721,6 +4959,7 @@ fn scan_and_verify_event_log(
         return Ok(VerifiedLogScan {
             events: Vec::new(),
             quarantined_path: None,
+            truncated_tail_bytes: 0,
         });
     }
 
@@ -4733,7 +4972,7 @@ fn scan_and_verify_event_log(
     let mut line_no = 0usize;
     let mut raw_buf = Vec::new();
     let mut needs_quarantine = false;
-    let allow_tail_quarantine = matches!(mode, ScanMode::RecoverTruncatedTail { .. });
+    let allow_tail_quarantine = !matches!(mode, ScanMode::Strict);
 
     let read_cap = u64::try_from(MAX_EVENT_LINE_BYTES.saturating_add(2)).unwrap_or(u64::MAX);
     loop {
@@ -4880,6 +5119,24 @@ fn scan_and_verify_event_log(
         return Ok(VerifiedLogScan {
             events,
             quarantined_path: None,
+            truncated_tail_bytes: 0,
+        });
+    }
+
+    if last_valid_end == 0 || prev_id.is_none() {
+        return Err(StoreError::CorruptEventLog {
+            line: line_no,
+            kind: EventLogCorruptionKind::UnterminatedLine,
+            reason: "genesis line in events.jsonl is incomplete; refusing to empty event log"
+                .to_owned(),
+        });
+    }
+
+    if matches!(mode, ScanMode::InspectOnly) {
+        return Ok(VerifiedLogScan {
+            events,
+            quarantined_path: None,
+            truncated_tail_bytes: raw_buf.len() as u64,
         });
     }
 
@@ -4895,15 +5152,6 @@ fn scan_and_verify_event_log(
             reason: "events.jsonl ends with an unterminated line".to_owned(),
         });
     };
-
-    if last_valid_end == 0 || prev_id.is_none() {
-        return Err(StoreError::CorruptEventLog {
-            line: line_no,
-            kind: EventLogCorruptionKind::UnterminatedLine,
-            reason: "genesis line in events.jsonl is incomplete; refusing to empty event log"
-                .to_owned(),
-        });
-    }
 
     // Close the read-only handle before persisting `raw_buf` directly to a timestamped 0600
     // quarantine file using `O_CREAT | O_EXCL | O_NOFOLLOW` and truncating `events.jsonl`.
@@ -4978,6 +5226,7 @@ fn scan_and_verify_event_log(
     Ok(VerifiedLogScan {
         events,
         quarantined_path: Some(quarantine_path),
+        truncated_tail_bytes: raw_buf.len() as u64,
     })
 }
 

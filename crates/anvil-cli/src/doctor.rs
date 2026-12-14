@@ -6,16 +6,18 @@
 //! Exits `0` when healthy (`worst_severity != "error"`), or `1` when any ERROR finding exists.
 
 use std::collections::BTreeSet;
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::{BufRead, Write};
 use std::path::{Component, Path, PathBuf};
 
 use anvil_core::{
-    ConfigError, DriftClaimRef, DriftInputs, DriftKind, DriftTaskRef, PrdId, TaskId, Timestamp,
-    assess_behavioral_readiness, diagnose_local_drift, inspect_doctor_notices, redact_json_value,
-    redact_text,
+    ConfigError, DriftClaimRef, DriftInputs, DriftKind, DriftTaskRef, NoticeRecord, PrdId,
+    PrdStatus, TaskId, Timestamp, assess_behavioral_readiness, diagnose_local_drift,
+    inspect_doctor_notices, redact_json_value, redact_text, sha256_hex,
 };
 use anvil_store::{
-    EVENTS_LOG_FILENAME, ReadOnlyStore, SCHEMA_VERSION, STATE_DB_FILENAME, StoreError,
+    EVENTS_LOG_FILENAME, ReadOnlyStore, SCHEMA_VERSION, STATE_DB_FILENAME, Store, StoreError,
+    StoreHealthInspection, inspect_store_health_readonly,
 };
 use clap::Args;
 use serde::Serialize;
@@ -499,6 +501,14 @@ pub struct DoctorArgs {
     /// Additive GO/NO-GO preflight checks (PRD parsing, readiness advisories, key/trust probes).
     #[arg(long)]
     pub preflight: bool,
+
+    /// Repair recoverable store faults after backing up original state files and obtaining consent.
+    #[arg(long)]
+    pub repair: bool,
+
+    /// Confirm destructive repair non-interactively (used with `--repair`).
+    #[arg(long)]
+    pub yes: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
@@ -545,12 +555,16 @@ impl DoctorFinding {
     }
 }
 
-/// Run read-only health diagnosis across state, config, claims, parity, replay, and drift.
+/// Run read-only health diagnosis across state, config, claims, parity, replay, hooks, PRDs, and drift,
+/// or perform a consent- and backup-gated repair when `--repair` is passed (`T109`, `T110`).
 pub fn handle_doctor(
     args: DoctorArgs,
     global: &GlobalOpts,
     now: Timestamp,
 ) -> Result<CommandOutput, CliError> {
+    if args.repair {
+        return handle_doctor_repair(args, global, now);
+    }
     let (ws, config_error) = resolve_workspace_lenient_config(global)?;
     if !is_initialized_state_dir(&ws.state_dir) {
         return Err(CliError::Store(StoreError::NotInitialized(
@@ -598,10 +612,13 @@ pub fn handle_doctor(
             findings.push(DoctorFinding::new(
                 "config",
                 Severity::Error,
-                format!("config.yaml failed to load; defaults used for diagnosis: {err_msg}"),
+                format!(
+                    "config.yaml failed to load; defaults used for diagnosis: {err_msg}. Next: fix config.yaml and run `anvil-rs doctor`."
+                ),
                 json!({
                     "error": err_msg,
                     "security_violation": is_security_violation,
+                    "next_command": "anvil-rs doctor",
                 }),
             ));
         }
@@ -643,12 +660,20 @@ pub fn handle_doctor(
             findings.push(DoctorFinding::new(
                 "notices",
                 Severity::Error,
-                format!("notices.jsonl could not be inspected: {msg}"),
-                json!({ "error": msg }),
+                format!(
+                    "notices.jsonl could not be inspected: {msg}. Next: inspect permissions on notices.jsonl and run `anvil-rs doctor`."
+                ),
+                json!({
+                    "error": msg,
+                    "next_command": "anvil-rs doctor",
+                }),
             ));
             Vec::new()
         }
     };
+
+    // 1e. Read-only store health inspection across state.db and events.jsonl (zero locks, zero writes).
+    let health_opt = inspect_store_health_readonly(&ws.state_dir).ok();
 
     // 2. State DB reachability + schema version strictly read-only (`SQLITE_OPEN_READ_ONLY`).
     let mut ro_opt: Option<ReadOnlyStore> = None;
@@ -680,43 +705,59 @@ pub fn handle_doctor(
         Err(err) => {
             let found_schema = match &err {
                 StoreError::UnsupportedSchemaVersion { found, .. } => Some(*found),
-                _ => None,
+                _ => health_opt.as_ref().and_then(|h| h.db_schema_version),
+            };
+            let (msg, next_cmd) = match found_schema {
+                Some(found) if found > SCHEMA_VERSION => (
+                    format!(
+                        "state.db uses newer schema v{found} (this binary supports v{SCHEMA_VERSION}); refusing to open. Next: upgrade anvil-rs to support schema v{found}."
+                    ),
+                    format!("upgrade anvil-rs (requires schema v{found})"),
+                ),
+                Some(found) if found > 0 && found < SCHEMA_VERSION => (
+                    format!(
+                        "state.db uses older schema v{found} (expected v{SCHEMA_VERSION}); run `anvil-rs doctor --repair` to rebuild from verified events.jsonl."
+                    ),
+                    "anvil-rs doctor --repair".to_owned(),
+                ),
+                _ if health_opt.as_ref().is_some_and(|h| !h.db_exists) => (
+                    format!(
+                        "state.db is missing at {}; run `anvil-rs doctor --repair` to rebuild from verified events.jsonl.",
+                        db_path.display()
+                    ),
+                    "anvil-rs doctor --repair".to_owned(),
+                ),
+                _ => (
+                    format!(
+                        "state.db read-only check failed: {err}. Next: run `anvil-rs doctor --repair`."
+                    ),
+                    "anvil-rs doctor --repair".to_owned(),
+                ),
             };
             findings.push(DoctorFinding::new(
                 "state_db",
                 Severity::Error,
-                format!("state.db read-only check failed: {err}"),
+                msg,
                 json!({
                     "expected_schema_version": SCHEMA_VERSION,
                     "found_schema_version": found_schema,
+                    "db_exists": health_opt.as_ref().map(|h| h.db_exists),
                     "error": redact_text(&err.to_string()),
+                    "next_command": next_cmd,
                 }),
             ));
         }
     }
 
+    // 2b. Connected hooks & last invocation probe (strictly read-only, R005).
+    probe_hooks(&ws, &doctor_notices, ro_opt.as_ref(), &mut findings);
+
     if let Some(mut ro) = ro_opt {
         // 3. Active & stale claim probe (strictly read-only: NEVER reaps).
         probe_claims(&ro, now, &mut findings);
 
-        // 4. Head parity probe (`events.jsonl` vs `state.db`).
-        match ro.verify_head_parity_readonly() {
-            Ok((seq, event_id)) => findings.push(DoctorFinding::new(
-                "head_parity",
-                Severity::Ok,
-                format!("events.jsonl and state.db head match at seq={seq}"),
-                json!({
-                    "last_event_seq": seq,
-                    "last_event_id": event_id,
-                }),
-            )),
-            Err(err) => findings.push(DoctorFinding::new(
-                "head_parity",
-                Severity::Error,
-                format!("event log and SQLite projection head diverged: {err}"),
-                json!({ "error": redact_text(&err.to_string()) }),
-            )),
-        }
+        // 4. Head parity & event-log integrity probe (`events.jsonl` vs `state.db`).
+        probe_head_parity(&ro, health_opt.as_ref(), &mut findings);
 
         // 5. Replay integrity probe (in-memory SQLite v2 replay vs live read-only canonical snapshot).
         match ro.verify_replay_equivalence_readonly() {
@@ -733,18 +774,37 @@ pub fn handle_doctor(
                 "replay",
                 Severity::Error,
                 format!(
-                    "replay canonical snapshot mismatch (live={} vs replayed={})",
+                    "replay canonical snapshot mismatch (live={} vs replayed={}). Next: run `anvil-rs doctor --repair`.",
                     report.live_state_sha256, report.replayed_state_sha256
                 ),
-                serde_json::to_value(report)?,
+                json!({
+                    "report": report,
+                    "next_command": "anvil-rs doctor --repair",
+                }),
             )),
-            Err(err) => findings.push(DoctorFinding::new(
-                "replay",
-                Severity::Error,
-                format!("replay verification failed: {err}"),
-                json!({ "error": redact_text(&err.to_string()) }),
-            )),
+            Err(err) => {
+                let next_cmd = if health_opt
+                    .as_ref()
+                    .is_some_and(|h| h.log_tail_truncated && h.log_interior_error.is_none())
+                {
+                    "anvil-rs doctor --repair"
+                } else {
+                    "anvil-rs snapshot restore <backup-dir>"
+                };
+                findings.push(DoctorFinding::new(
+                    "replay",
+                    Severity::Error,
+                    format!("replay verification failed: {err}. Next: run `{next_cmd}`."),
+                    json!({
+                        "error": redact_text(&err.to_string()),
+                        "next_command": next_cmd,
+                    }),
+                ));
+            }
         }
+
+        // 5b. Approved PRD file readability on disk (warning-only per R011; never mutates notices.jsonl).
+        probe_prd_readability(&ro, &ws, &mut findings);
 
         // 6. Local reconciliation drift summary (read-only).
         probe_reconciliation(&mut ro, &ws, now, &mut findings);
@@ -754,7 +814,52 @@ pub fn handle_doctor(
             probe_preflight(&ro, &ws, global.prd.as_deref(), &mut findings);
         }
     } else {
-        for skipped in ["claims", "head_parity", "replay", "reconciliation"] {
+        // Still report event-log health when state.db is missing/older/newer without mutating anything.
+        if let Some(ref health) = health_opt {
+            if let Some(ref interior_err) = health.log_interior_error {
+                findings.push(DoctorFinding::new(
+                    "head_parity",
+                    Severity::Error,
+                    format!(
+                        "events.jsonl integrity error: {interior_err}. Next: run `anvil-rs snapshot restore <backup-dir>`."
+                    ),
+                    json!({
+                        "error": redact_text(interior_err),
+                        "next_command": "anvil-rs snapshot restore <backup-dir>",
+                    }),
+                ));
+            } else if health.log_tail_truncated {
+                findings.push(DoctorFinding::new(
+                    "head_parity",
+                    Severity::Error,
+                    format!(
+                        "events.jsonl ends with an incomplete final line ({} byte(s) after seq={}). Next: run `anvil-rs doctor --repair`.",
+                        health.log_tail_truncated_bytes, health.log_last_valid_seq
+                    ),
+                    json!({
+                        "log_tail_truncated": true,
+                        "truncated_tail_bytes": health.log_tail_truncated_bytes,
+                        "log_last_valid_seq": health.log_last_valid_seq,
+                        "next_command": "anvil-rs doctor --repair",
+                    }),
+                ));
+            } else {
+                findings.push(DoctorFinding::new(
+                    "head_parity",
+                    Severity::Info,
+                    format!(
+                        "events.jsonl verified ({} event(s), head seq={}); skipped DB parity because state.db could not be opened read-only",
+                        health.log_valid_events, health.log_last_valid_seq
+                    ),
+                    json!({
+                        "skipped": true,
+                        "log_valid_events": health.log_valid_events,
+                        "log_last_valid_seq": health.log_last_valid_seq,
+                    }),
+                ));
+            }
+        }
+        for skipped in ["claims", "replay", "reconciliation"] {
             findings.push(DoctorFinding::new(
                 skipped,
                 Severity::Info,
@@ -825,6 +930,621 @@ pub fn handle_doctor(
         raw_stdout: false,
         raw_stderr: None,
     })
+}
+
+fn handle_doctor_repair(
+    args: DoctorArgs,
+    global: &GlobalOpts,
+    now: Timestamp,
+) -> Result<CommandOutput, CliError> {
+    let (ws, config_error) = resolve_workspace_lenient_config(global)?;
+    if !is_initialized_state_dir(&ws.state_dir) {
+        return Err(CliError::Store(StoreError::NotInitialized(
+            ws.state_dir.display().to_string(),
+        )));
+    }
+    if let Some(cfg_err) = config_error {
+        return Err(CliError::InvalidInput(format!(
+            "cannot run `doctor --repair` while config.yaml is invalid: {}. Fix config.yaml and re-run `anvil-rs doctor`.",
+            redact_text(&cfg_err.to_string())
+        )));
+    }
+
+    let health = inspect_store_health_readonly(&ws.state_dir)?;
+    if let Some(found) = health.db_schema_version
+        && found > SCHEMA_VERSION
+    {
+        return Err(CliError::Store(StoreError::UnsupportedSchemaVersion {
+            found,
+            expected: SCHEMA_VERSION,
+        }));
+    }
+    if let Some(ref interior_err) = health.log_interior_error {
+        return Err(CliError::InvalidInput(format!(
+            "cannot automatically repair non-tail event log corruption: {}. Restore from a verified backup with `anvil-rs snapshot restore <backup-dir>`.",
+            redact_text(interior_err)
+        )));
+    }
+
+    let replay_mismatch = if health.db_exists
+        && health.db_schema_version == Some(SCHEMA_VERSION)
+        && !health.log_tail_truncated
+        && health.missing_events_count.is_none()
+        && health.lagging_db_events_count.is_none()
+    {
+        match ReadOnlyStore::open(&ws.state_dir)
+            .and_then(|mut ro| ro.verify_replay_equivalence_readonly())
+        {
+            Ok(report) => !report.matches,
+            Err(_) => true,
+        }
+    } else {
+        false
+    };
+
+    let mut planned_actions: Vec<String> = Vec::new();
+    let mut planned_losses: Vec<String> = Vec::new();
+
+    if health.log_tail_truncated {
+        planned_actions.push(format!(
+            "Quarantine truncated final line ({} byte(s) after seq={}) from events.jsonl into a 0600 side file.",
+            health.log_tail_truncated_bytes, health.log_last_valid_seq
+        ));
+        planned_losses.push(format!(
+            "Unfinished final log line ({} byte(s)) will be moved out of events.jsonl into a quarantine file.",
+            health.log_tail_truncated_bytes
+        ));
+    }
+    if !health.db_exists {
+        planned_actions.push(format!(
+            "Rebuild missing state.db from {} verified event(s) in events.jsonl.",
+            health.log_valid_events
+        ));
+    } else if let Some(found) = health.db_schema_version
+        && found > 0
+        && found < SCHEMA_VERSION
+    {
+        planned_actions.push(format!(
+            "Rebuild older state.db schema v{found} to v{SCHEMA_VERSION} from {} verified event(s) in events.jsonl.",
+            health.log_valid_events
+        ));
+    } else if let Some(lagging) = health.lagging_db_events_count {
+        planned_actions.push(format!(
+            "Catch up lagging state.db by {lagging} event(s) from verified events.jsonl (up to seq={}).",
+            health.log_last_valid_seq
+        ));
+    } else if let Some(missing) = health.missing_events_count {
+        let start_seq = health
+            .missing_events_start_seq
+            .unwrap_or_else(|| health.log_last_valid_seq.saturating_add(1));
+        let ts_note = health
+            .missing_events_start_timestamp
+            .as_deref()
+            .map(|t| format!(" starting at {t}"))
+            .unwrap_or_default();
+        planned_actions.push(format!(
+            "Reset and rebuild state.db from the {} verified event(s) in events.jsonl (head seq={}).",
+            health.log_valid_events, health.log_last_valid_seq
+        ));
+        planned_losses.push(format!(
+            "{missing} event(s) present in state.db starting at seq={start_seq}{ts_note} are missing from events.jsonl and will be dropped from state.db after backing up the originals."
+        ));
+    } else if replay_mismatch {
+        planned_actions.push(format!(
+            "Rebuild state.db from {} verified event(s) in events.jsonl to resolve projection mismatch.",
+            health.log_valid_events
+        ));
+    }
+
+    if planned_actions.is_empty() {
+        let msg = "Workspace state is already healthy; no repair needed.".to_owned();
+        return Ok(CommandOutput::ok(
+            msg,
+            json!({
+                "repaired": false,
+                "cancelled": false,
+                "state_dir": ws.state_dir.display().to_string(),
+                "actions": [],
+                "losses": [],
+            }),
+        ));
+    }
+
+    let mut summary_lines = Vec::new();
+    summary_lines.push("Planned repair actions:".to_owned());
+    for action in &planned_actions {
+        summary_lines.push(format!("  - {action}"));
+    }
+    if !planned_losses.is_empty() {
+        summary_lines.push("Expected data losses (originals will be backed up first):".to_owned());
+        for loss in &planned_losses {
+            summary_lines.push(format!("  ! {loss}"));
+        }
+    }
+
+    if !args.yes {
+        let mut stderr = std::io::stderr();
+        let _ = writeln!(stderr, "{}", summary_lines.join("\n"));
+        let _ = write!(stderr, "Proceed with repair? [y/N]: ");
+        let _ = stderr.flush();
+
+        let mut line = String::new();
+        let stdin = std::io::stdin();
+        let confirmed = stdin.lock().read_line(&mut line).ok().is_some_and(|n| {
+            n > 0 && matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes")
+        });
+        if !confirmed {
+            let cancel_text = format!(
+                "{}\nRepair cancelled; zero files were modified.",
+                summary_lines.join("\n")
+            );
+            return Ok(CommandOutput {
+                text: cancel_text,
+                data: json!({
+                    "repaired": false,
+                    "cancelled": true,
+                    "state_dir": ws.state_dir.display().to_string(),
+                    "actions": planned_actions,
+                    "losses": planned_losses,
+                }),
+                exit_code: 1,
+                silent: false,
+                raw_stdout: false,
+                raw_stderr: None,
+            });
+        }
+    }
+
+    // Create a recoverable 0600 non-symlink backup BEFORE any destructive modification.
+    let backup_dir = create_repair_backup(&ws.state_dir, now)?;
+
+    let report = Store::repair_from_verified_log(&ws.state_dir, now)?;
+    let mut out_lines = Vec::new();
+    out_lines.push(format!("Backup created at: {}", backup_dir.display()));
+    out_lines.push(format!(
+        "Repaired state.db from {} verified event(s) (head seq={}, state_sha256={}).",
+        report.events_replayed, report.last_event_seq, report.state_sha256
+    ));
+    if let Some(ref qpath) = report.quarantined_path {
+        out_lines.push(format!("Quarantined truncated tail: {}", qpath.display()));
+    }
+
+    Ok(CommandOutput::ok(
+        out_lines.join("\n"),
+        json!({
+            "repaired": true,
+            "cancelled": false,
+            "state_dir": ws.state_dir.display().to_string(),
+            "backup_dir": backup_dir.display().to_string(),
+            "events_replayed": report.events_replayed,
+            "last_event_seq": report.last_event_seq,
+            "last_event_id": report.last_event_id,
+            "state_sha256": report.state_sha256,
+            "quarantined_path": report.quarantined_path.map(|p| p.display().to_string()),
+            "actions": planned_actions,
+            "losses": planned_losses,
+        }),
+    ))
+}
+
+fn create_repair_backup(state_dir: &Path, now: Timestamp) -> Result<PathBuf, CliError> {
+    let backups_root = state_dir.join("backups");
+    match fs::symlink_metadata(&backups_root) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(CliError::InvalidInput(format!(
+                    "repair backup failed: {} must be a regular non-symlink directory",
+                    backups_root.display()
+                )));
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            fs::create_dir(&backups_root).map_err(|e| {
+                CliError::InvalidInput(format!(
+                    "repair backup failed: could not create {}: {e}",
+                    backups_root.display()
+                ))
+            })?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(&backups_root, fs::Permissions::from_mode(0o700));
+            }
+        }
+        Err(err) => {
+            return Err(CliError::InvalidInput(format!(
+                "repair backup failed: could not inspect {}: {err}",
+                backups_root.display()
+            )));
+        }
+    }
+
+    let ts_tag: String = now
+        .to_string()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    const MAX_ATTEMPTS: u32 = 1024;
+    let mut chosen_dir: Option<PathBuf> = None;
+    for attempt in 0..MAX_ATTEMPTS {
+        let name = if attempt == 0 {
+            format!("repair-{ts_tag}")
+        } else {
+            format!("repair-{ts_tag}-{attempt}")
+        };
+        let candidate = backups_root.join(name);
+        match fs::create_dir(&candidate) {
+            Ok(()) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = fs::set_permissions(&candidate, fs::Permissions::from_mode(0o700));
+                }
+                chosen_dir = Some(candidate);
+                break;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => {
+                return Err(CliError::InvalidInput(format!(
+                    "repair backup failed: could not create backup directory {}: {err}",
+                    candidate.display()
+                )));
+            }
+        }
+    }
+    let backup_dir = chosen_dir.ok_or_else(|| {
+        CliError::InvalidInput(format!(
+            "repair backup failed: exhausted {MAX_ATTEMPTS} backup directory names under {}",
+            backups_root.display()
+        ))
+    })?;
+
+    for filename in [
+        STATE_DB_FILENAME,
+        "state.db-wal",
+        "state.db-shm",
+        EVENTS_LOG_FILENAME,
+    ] {
+        let src = state_dir.join(filename);
+        let meta = match fs::symlink_metadata(&src) {
+            Ok(m) => m,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => {
+                return Err(CliError::InvalidInput(format!(
+                    "repair backup failed: could not inspect {}: {err}",
+                    src.display()
+                )));
+            }
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(CliError::InvalidInput(format!(
+                "repair backup failed: refusing to copy non-regular or symlink file {}",
+                src.display()
+            )));
+        }
+        let dst = backup_dir.join(filename);
+        let mut dst_opts = OpenOptions::new();
+        dst_opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            dst_opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        }
+        let mut src_file = fs::File::open(&src).map_err(|e| {
+            CliError::InvalidInput(format!(
+                "repair backup failed: could not read {}: {e}",
+                src.display()
+            ))
+        })?;
+        let mut dst_file = dst_opts.open(&dst).map_err(|e| {
+            CliError::InvalidInput(format!(
+                "repair backup failed: could not create {}: {e}",
+                dst.display()
+            ))
+        })?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            dst_file
+                .set_permissions(fs::Permissions::from_mode(0o600))
+                .map_err(|e| {
+                    CliError::InvalidInput(format!(
+                        "repair backup failed: could not set 0600 permissions on {}: {e}",
+                        dst.display()
+                    ))
+                })?;
+        }
+        std::io::copy(&mut src_file, &mut dst_file).map_err(|e| {
+            CliError::InvalidInput(format!(
+                "repair backup failed: could not copy {} to {}: {e}",
+                src.display(),
+                dst.display()
+            ))
+        })?;
+        dst_file.sync_all().map_err(|e| {
+            CliError::InvalidInput(format!(
+                "repair backup failed: could not fsync {}: {e}",
+                dst.display()
+            ))
+        })?;
+    }
+
+    if let Ok(dir_handle) = fs::File::open(&backup_dir) {
+        let _ = dir_handle.sync_all();
+    }
+    Ok(backup_dir)
+}
+
+fn probe_head_parity(
+    ro: &ReadOnlyStore,
+    health: Option<&StoreHealthInspection>,
+    findings: &mut Vec<DoctorFinding>,
+) {
+    if let Some(h) = health {
+        if let Some(ref interior_err) = h.log_interior_error {
+            findings.push(DoctorFinding::new(
+                "head_parity",
+                Severity::Error,
+                format!(
+                    "events.jsonl integrity error: {interior_err}. Next: run `anvil-rs snapshot restore <backup-dir>`."
+                ),
+                json!({
+                    "error": redact_text(interior_err),
+                    "next_command": "anvil-rs snapshot restore <backup-dir>",
+                }),
+            ));
+            return;
+        }
+        if h.log_tail_truncated {
+            findings.push(DoctorFinding::new(
+                "head_parity",
+                Severity::Error,
+                format!(
+                    "events.jsonl ends with an incomplete final line ({} byte(s) after seq={}). Next: run `anvil-rs doctor --repair`.",
+                    h.log_tail_truncated_bytes, h.log_last_valid_seq
+                ),
+                json!({
+                    "log_tail_truncated": true,
+                    "truncated_tail_bytes": h.log_tail_truncated_bytes,
+                    "log_last_valid_seq": h.log_last_valid_seq,
+                    "db_head_seq": h.db_head_seq,
+                    "next_command": "anvil-rs doctor --repair",
+                }),
+            ));
+            return;
+        }
+        if let Some(missing) = h.missing_events_count {
+            let start_seq = h
+                .missing_events_start_seq
+                .unwrap_or_else(|| h.log_last_valid_seq.saturating_add(1));
+            let ts_note = h
+                .missing_events_start_timestamp
+                .as_deref()
+                .map(|t| format!(" ({t})"))
+                .unwrap_or_default();
+            findings.push(DoctorFinding::new(
+                "head_parity",
+                Severity::Error,
+                format!(
+                    "events.jsonl is shorter than state.db: {missing} event(s) missing starting at seq={start_seq}{ts_note} (log seq={}, db seq={}). Next: run `anvil-rs doctor --repair` (will back up originals before resetting state.db to seq={}).",
+                    h.log_last_valid_seq,
+                    h.db_head_seq.unwrap_or(0),
+                    h.log_last_valid_seq
+                ),
+                json!({
+                    "missing_events_count": missing,
+                    "missing_events_start_seq": start_seq,
+                    "missing_events_start_timestamp": h.missing_events_start_timestamp,
+                    "log_last_valid_seq": h.log_last_valid_seq,
+                    "db_head_seq": h.db_head_seq,
+                    "next_command": "anvil-rs doctor --repair",
+                }),
+            ));
+            return;
+        }
+        if let Some(lagging) = h.lagging_db_events_count {
+            findings.push(DoctorFinding::new(
+                "head_parity",
+                Severity::Error,
+                format!(
+                    "state.db lags behind verified events.jsonl by {lagging} event(s) (db seq={}, log seq={}). Next: run `anvil-rs doctor --repair`.",
+                    h.db_head_seq.unwrap_or(0),
+                    h.log_last_valid_seq
+                ),
+                json!({
+                    "lagging_db_events_count": lagging,
+                    "log_last_valid_seq": h.log_last_valid_seq,
+                    "db_head_seq": h.db_head_seq,
+                    "next_command": "anvil-rs doctor --repair",
+                }),
+            ));
+            return;
+        }
+    }
+
+    match ro.verify_head_parity_readonly() {
+        Ok((seq, event_id)) => findings.push(DoctorFinding::new(
+            "head_parity",
+            Severity::Ok,
+            format!("events.jsonl and state.db head match at seq={seq}"),
+            json!({
+                "last_event_seq": seq,
+                "last_event_id": event_id,
+            }),
+        )),
+        Err(err) => findings.push(DoctorFinding::new(
+            "head_parity",
+            Severity::Error,
+            format!(
+                "event log and SQLite projection head diverged: {err}. Next: run `anvil-rs doctor --repair`."
+            ),
+            json!({
+                "error": redact_text(&err.to_string()),
+                "next_command": "anvil-rs doctor --repair",
+            }),
+        )),
+    }
+}
+
+fn probe_hooks(
+    ws: &ResolvedWorkspace,
+    doctor_notices: &[NoticeRecord],
+    _ro: Option<&ReadOnlyStore>,
+    findings: &mut Vec<DoctorFinding>,
+) {
+    let claude_path = ws.repo_root.join(".claude").join("settings.json");
+    let claude_connected = file_contains_anvil_hook(&claude_path);
+
+    let home_dir = std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()))
+        .map(PathBuf::from);
+    let agy_connected = home_dir.as_ref().is_some_and(|h| {
+        file_contains_anvil_hook(&h.join(".gemini").join("config").join("hooks.json"))
+    });
+
+    let last_hook_run_at = doctor_notices
+        .iter()
+        .filter(|n| n.source.starts_with("hook:"))
+        .map(|n| n.last_seen_at.to_string())
+        .max();
+
+    let mut connected_names: Vec<&str> = Vec::new();
+    if claude_connected {
+        connected_names.push("claude");
+    }
+    if agy_connected {
+        connected_names.push("antigravity");
+    }
+
+    let summary = if connected_names.is_empty() {
+        "0 connected hook harness(es) (supported: claude, antigravity; unsupported: codex, pi)"
+            .to_owned()
+    } else {
+        let last_note = last_hook_run_at
+            .as_deref()
+            .map(|t| format!("; last hook activity at {t}"))
+            .unwrap_or_else(|| "; no hook activity recorded yet".to_owned());
+        format!("connected hooks: {}{last_note}", connected_names.join(", "))
+    };
+
+    findings.push(DoctorFinding::new(
+        "hooks",
+        Severity::Ok,
+        summary,
+        json!({
+            "connected": connected_names,
+            "harnesses": {
+                "claude": { "supported": true, "connected": claude_connected },
+                "antigravity": { "supported": true, "connected": agy_connected },
+                "codex": { "supported": false, "connected": false },
+                "pi": { "supported": false, "connected": false },
+            },
+            "last_run_at": last_hook_run_at,
+        }),
+    ));
+}
+
+fn file_contains_anvil_hook(path: &Path) -> bool {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return false;
+    }
+    let Ok(raw) = read_bounded_utf8_with_limit(path, 512 * 1024) else {
+        return false;
+    };
+    raw.contains("anvil-rs") && (raw.contains("hook pre-edit") || raw.contains("hook post-edit"))
+}
+
+fn probe_prd_readability(
+    ro: &ReadOnlyStore,
+    ws: &ResolvedWorkspace,
+    findings: &mut Vec<DoctorFinding>,
+) {
+    let Ok(prds) = ro.list_prds() else {
+        return;
+    };
+    let mut issues: Vec<Value> = Vec::new();
+    let mut summaries: Vec<String> = Vec::new();
+
+    for prd in &prds {
+        if prd.status != PrdStatus::Approved || prd.prd_id.as_str() == "PRD-small" {
+            continue;
+        }
+        let managed_path = ws.managed_prd_path(&prd.prd_id);
+        match fs::symlink_metadata(&managed_path) {
+            Ok(meta) if meta.is_file() => {
+                match read_bounded_utf8_with_limit(&managed_path, 4 * 1024 * 1024) {
+                    Ok(raw) => {
+                        let current_sha = sha256_hex(raw.as_bytes());
+                        if current_sha != prd.content_sha256 {
+                            summaries.push(format!("{} edited on disk", prd.prd_id));
+                            issues.push(json!({
+                                "prd_id": prd.prd_id,
+                                "kind": "edited",
+                                "path": managed_path.display().to_string(),
+                            }));
+                        }
+                    }
+                    Err(err) => {
+                        summaries.push(format!("{} unreadable ({err})", prd.prd_id));
+                        issues.push(json!({
+                            "prd_id": prd.prd_id,
+                            "kind": "unreadable",
+                            "error": redact_text(&err.to_string()),
+                        }));
+                    }
+                }
+            }
+            Ok(_) => {
+                summaries.push(format!("{} is not a regular file", prd.prd_id));
+                issues.push(json!({
+                    "prd_id": prd.prd_id,
+                    "kind": "unreadable",
+                }));
+            }
+            Err(_) => {
+                summaries.push(format!("{} missing on disk", prd.prd_id));
+                issues.push(json!({
+                    "prd_id": prd.prd_id,
+                    "kind": "missing",
+                    "path": managed_path.display().to_string(),
+                }));
+            }
+        }
+    }
+
+    if issues.is_empty() {
+        findings.push(DoctorFinding::new(
+            "prd_readability",
+            Severity::Ok,
+            format!(
+                "all approved PRD file(s) readable on disk ({} PRD(s) checked)",
+                prds.len()
+            ),
+            json!({
+                "checked_count": prds.len(),
+                "issues": [],
+            }),
+        ));
+    } else {
+        findings.push(DoctorFinding::new(
+            "prd_readability",
+            Severity::Warning,
+            format!(
+                "approved PRD file issue(s): {}. Note: `anvil-rs packet` still requires the PRD file on disk. Next: restore the file and run `anvil-rs prd parse`.",
+                summaries.join("; ")
+            ),
+            json!({
+                "checked_count": prds.len(),
+                "issues": issues,
+                "packet_requires_disk_file": true,
+                "next_command": "anvil-rs prd parse",
+            }),
+        ));
+    }
 }
 
 fn probe_claims(ro: &ReadOnlyStore, now: Timestamp, findings: &mut Vec<DoctorFinding>) {
