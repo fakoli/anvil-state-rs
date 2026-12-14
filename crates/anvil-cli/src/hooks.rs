@@ -123,7 +123,7 @@ pub fn handle_hook(
     let antigravity = is_antigravity_payload(payload);
     match args.action {
         HookCommand::Smoke => handle_smoke(global),
-        HookCommand::SessionStart => Ok(handle_session_start(&ws, antigravity)),
+        HookCommand::SessionStart => Ok(handle_session_start(&ws, payload, antigravity)),
         HookCommand::PreEdit => Ok(handle_pre_edit(
             &ws,
             global,
@@ -241,7 +241,11 @@ fn handle_smoke(global: &GlobalOpts) -> Result<CommandOutput, CliError> {
     ))
 }
 
-fn handle_session_start(ws: &ResolvedWorkspace, antigravity: bool) -> CommandOutput {
+fn handle_session_start(
+    ws: &ResolvedWorkspace,
+    payload: &Map<String, Value>,
+    antigravity: bool,
+) -> CommandOutput {
     let Ok(ro) = ReadOnlyStore::open(&ws.state_dir) else {
         return CommandOutput::silent(0);
     };
@@ -251,7 +255,7 @@ fn handle_session_start(ws: &ResolvedWorkspace, antigravity: bool) -> CommandOut
 
     let language = detect_project_language(&ws.checkout_root);
     let worktree_kind = detect_worktree_kind(&ws.checkout_root);
-    let harness = detect_hook_harness(antigravity);
+    let harness = detect_hook_harness(payload, antigravity);
 
     let context_line = format!(
         "[anvil-rs] {} ({}) | schema v{} | lang={} | harness={} | worktree={} | prds={} | tasks={} | active_claims={}",
@@ -296,7 +300,7 @@ fn handle_pre_edit(
     antigravity: bool,
     now: Timestamp,
 ) -> CommandOutput {
-    let agent = detect_hook_harness(antigravity);
+    let agent = detect_hook_harness(payload, antigravity);
     let actor = resolve_hook_actor(global, payload);
 
     if stdin_state.is_malformed() {
@@ -438,7 +442,7 @@ fn handle_post_edit(
     antigravity: bool,
     now: Timestamp,
 ) -> CommandOutput {
-    let agent = detect_hook_harness(antigravity);
+    let agent = detect_hook_harness(payload, antigravity);
     let actor = resolve_hook_actor(global, payload);
 
     if stdin_state.is_malformed() {
@@ -471,18 +475,28 @@ fn handle_post_edit(
         return hook_ack(antigravity, warn);
     };
 
-    let warn = match run_coalesced_post_edit(ws, global, payload, raw_file, antigravity, now) {
-        Ok(()) => None,
-        Err(PostEditOutcome::NoMatchingClaim) => None,
-        Err(PostEditOutcome::StoreFailure(detail)) => record_hook_notice(
+    let warn = match actor.as_ref() {
+        None => None,
+        Some(resolved_actor) => match run_coalesced_post_edit(
             ws,
-            "post-edit",
+            global,
+            payload,
+            raw_file,
             &agent,
-            actor.as_ref(),
-            "hook_lease_renew_failed",
-            format!("Post-edit lease renewal failed for {agent}: {detail}"),
+            resolved_actor,
             now,
-        ),
+        ) {
+            Ok(()) | Err(PostEditOutcome::NoMatchingClaim) => None,
+            Err(PostEditOutcome::StoreFailure(detail)) => record_hook_notice(
+                ws,
+                "post-edit",
+                &agent,
+                Some(resolved_actor),
+                "hook_lease_renew_failed",
+                format!("Post-edit lease renewal failed for {agent}: {detail}"),
+                now,
+            ),
+        },
     };
     hook_ack(antigravity, warn)
 }
@@ -497,7 +511,8 @@ fn run_coalesced_post_edit(
     global: &GlobalOpts,
     payload: &Map<String, Value>,
     raw_file: &str,
-    antigravity: bool,
+    harness: &str,
+    actor: &ActorId,
     now: Timestamp,
 ) -> Result<(), PostEditOutcome> {
     let base_dir =
@@ -508,28 +523,26 @@ fn run_coalesced_post_edit(
         return Err(PostEditOutcome::NoMatchingClaim);
     };
 
-    let actor = resolve_hook_actor(global, payload).ok_or(PostEditOutcome::NoMatchingClaim)?;
     let session_id = extract_effective_session_id(payload);
     let ro = ReadOnlyStore::open(&ws.state_dir)
         .map_err(|err| PostEditOutcome::StoreFailure(err.to_string()))?;
     let claim = select_target_claim(
         &ro,
-        &actor,
+        actor,
         global.prd.as_deref(),
         session_id.as_deref(),
-        Some(&rel_path),
+        &rel_path,
     )?;
 
     let tool = extract_tool_name(payload);
     let lang = detect_project_language(&ws.checkout_root);
     let wt_kind = worktree_kind_label(detect_worktree_kind(&ws.checkout_root));
-    let harness = detect_hook_harness(antigravity);
     let raw_summary = format!("hook:post-edit {tool} ({lang}, {harness}, {wt_kind})");
     let summary = truncate_summary(&redact_text(&raw_summary));
 
     let store =
         Store::open(&ws.state_dir).map_err(|err| PostEditOutcome::StoreFailure(err.to_string()))?;
-    let renew = || renew_hook_claim(&store, ws, &claim, &actor, session_id.as_deref(), now);
+    let renew = || renew_hook_claim(&store, ws, &claim, actor, session_id.as_deref(), now);
     // A validated edit is fresh file progress. Restore an elapsed lease before
     // recording it, and never issue two renewals for the same edit.
     let resuming = now.max(Timestamp::now()) >= claim.lease_expires_at;
@@ -822,7 +835,7 @@ fn select_target_claim(
     actor: &ActorId,
     explicit_prd: Option<&str>,
     session_id: Option<&str>,
-    rel_file: Option<&str>,
+    rel_file: &str,
 ) -> Result<ClaimView, PostEditOutcome> {
     let candidates = matching_hook_claims(ro, actor, explicit_prd, session_id)?;
     if candidates.len() == 1 {
@@ -835,18 +848,20 @@ fn select_target_claim(
         return Err(PostEditOutcome::NoMatchingClaim);
     }
 
-    if let Some(rel) = rel_file {
-        let matching: Vec<ClaimView> = candidates
-            .iter()
-            .filter(|c| c.conflict_files.iter().any(|f| claim_paths_overlap(rel, f)))
-            .cloned()
-            .collect();
-        if matching.len() == 1 {
-            return matching
-                .into_iter()
-                .next()
-                .ok_or(PostEditOutcome::NoMatchingClaim);
-        }
+    let matching: Vec<ClaimView> = candidates
+        .iter()
+        .filter(|c| {
+            c.conflict_files
+                .iter()
+                .any(|f| claim_paths_overlap(rel_file, f))
+        })
+        .cloned()
+        .collect();
+    if matching.len() == 1 {
+        return matching
+            .into_iter()
+            .next()
+            .ok_or(PostEditOutcome::NoMatchingClaim);
     }
 
     Err(PostEditOutcome::NoMatchingClaim)
@@ -1040,8 +1055,13 @@ fn normalize_file_within_workspace(
     checkout_root: &Path,
     repo_root: &Path,
 ) -> Option<String> {
-    normalize_file_within_checkout(raw_file, base_dir, checkout_root)
-        .or_else(|| normalize_file_within_checkout(raw_file, base_dir, repo_root))
+    normalize_file_within_checkout(raw_file, base_dir, checkout_root).or_else(|| {
+        if checkout_root == repo_root {
+            None
+        } else {
+            normalize_file_within_checkout(raw_file, base_dir, repo_root)
+        }
+    })
 }
 
 fn normalize_file_within_checkout(
@@ -1103,11 +1123,17 @@ pub fn detect_project_language(root: &Path) -> &'static str {
     "unknown"
 }
 
-fn detect_hook_harness(antigravity: bool) -> String {
+fn detect_hook_harness(payload: &Map<String, Value>, antigravity: bool) -> String {
     if antigravity {
         return "antigravity".to_owned();
     }
-    detect_harness_name().unwrap_or_else(|| "claude-code".to_owned())
+    if let Some(name) = detect_harness_name() {
+        return name;
+    }
+    if payload.contains_key("hook_event_name") || payload.contains_key("tool_input") {
+        return "claude-code".to_owned();
+    }
+    "unknown".to_owned()
 }
 
 const fn worktree_kind_label(kind: WorktreeKind) -> &'static str {

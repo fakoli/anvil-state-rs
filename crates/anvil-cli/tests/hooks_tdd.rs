@@ -781,6 +781,60 @@ fn gap_trust_6_pre_edit_warns_on_active_claim_conflicts_for_relative_absolute_an
     assert_eq!(code, Some(0));
     assert!(stdout.is_empty());
     assert!(stderr.is_empty());
+
+    // 5. Linked git worktree path (`F9`): initialize git + add a linked worktree and invoke
+    //    `hook pre-edit` with the absolute path inside the linked worktree -> emits conflict!
+    let git = |dir: &Path, args: &[&str]| {
+        let out = Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    git(&repo, &["init", "-b", "main"]);
+    git(&repo, &["config", "user.name", "Test"]);
+    git(&repo, &["config", "user.email", "test@example.test"]);
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-m", "init"]);
+    let wt_dir = temp.path().join("linked-wt");
+    git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "wt-branch",
+            wt_dir.to_str().unwrap(),
+        ],
+    );
+    let wt_file = wt_dir.join("src").join("core.rs");
+    let wt_payload = json!({
+        "hook_event_name": "PreToolUse",
+        "cwd": wt_dir.to_str().unwrap(),
+        "tool_name": "Edit",
+        "tool_input": { "file_path": wt_file.to_str().unwrap() }
+    })
+    .to_string();
+    let (code, wt_parsed, _, wt_stderr) = run_cli_with_env_and_stdin(
+        Some(&wt_dir),
+        &[("HOME", home), ("ANVIL_ACTOR", "worker-other")],
+        &["hook", "pre-edit"],
+        Some(&wt_payload),
+    );
+    assert_eq!(code, Some(0), "worktree pre-edit failed: {wt_stderr}");
+    assert!(wt_stderr.is_empty());
+    let wt_ctx = wt_parsed["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap_or("");
+    assert!(
+        wt_ctx.contains("src/core.rs") && wt_ctx.contains("worker-owner"),
+        "expected conflict warning for linked worktree path: {wt_parsed}"
+    );
 }
 
 #[test]

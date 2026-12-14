@@ -2398,6 +2398,53 @@ fn gap_plan_9_install_wires_supported_hooks_preserves_siblings_avoids_duplicates
                 && !after_str.contains("anvil-rs hook post-edit"),
             "Anvil hooks must be removed on --rollback: {after_str}"
         );
+
+        // Pre-existing user matcher with empty `"hooks": []` must survive rollback untouched (F4).
+        let empty_matcher_bytes = r#"{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Read",
+        "hooks": []
+      }
+    ]
+  }
+}
+"#;
+        fs::write(&settings_path, empty_matcher_bytes).unwrap();
+        run_json_ok(&home, &project, &["install", "claude-code", "--write"], &[]);
+        run_json_ok(
+            &home,
+            &project,
+            &["install", "claude-code", "--rollback"],
+            &[],
+        );
+        assert_eq!(
+            fs::read_to_string(&settings_path).unwrap(),
+            empty_matcher_bytes,
+            "user-authored empty matcher must survive rollback byte-identically"
+        );
+
+        // Pre-existing empty/whitespace settings.json restores byte-identically on rollback (F3).
+        fs::write(&settings_path, "   \n").unwrap();
+        run_json_ok(&home, &project, &["install", "claude-code", "--write"], &[]);
+        run_json_ok(
+            &home,
+            &project,
+            &["install", "claude-code", "--rollback"],
+            &[],
+        );
+        assert_eq!(
+            fs::read_to_string(&settings_path).unwrap(),
+            "   \n",
+            "empty/whitespace settings.json must restore byte-identically on rollback"
+        );
+
+        // Duplicate JSON keys fail closed on install and are left untouched on rollback (F2).
+        let dup_json = "{\"hooks\": {}, \"hooks\": {}}\n";
+        fs::write(&settings_path, dup_json).unwrap();
+        run_json_err(&home, &project, &["install", "claude-code", "--write"], &[]);
+        assert_eq!(fs::read_to_string(&settings_path).unwrap(), dup_json);
     }
 
     // 2. Antigravity: preserves non-Anvil hooks, zero duplicates on repeat, byte-identical rollback.

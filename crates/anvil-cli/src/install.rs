@@ -850,9 +850,12 @@ const CLAUDE_HOOK_EDIT_MATCHER: &str = "Edit|Write|MultiEdit";
 
 fn shell_quote_binary(path: &Path) -> String {
     let raw = path.display().to_string();
-    if raw
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-' | b':' | b'\\'))
+    if !raw.is_empty()
+        && raw.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(b, b'/' | b'.' | b'_' | b'-' | b':')
+                || (cfg!(windows) && b == b'\\')
+        })
     {
         raw
     } else {
@@ -1047,25 +1050,8 @@ fn merge_json_hooks_config(
     post_cmd: &str,
 ) -> Result<String, CliError> {
     let mut root = match existing {
-        Some(raw) if !raw.trim().is_empty() => {
-            let parsed: Value = serde_json::from_str(raw).map_err(|err| {
-                CliError::InvalidInput(format!(
-                    "cannot merge hooks into {} (invalid JSON): {}",
-                    path.display(),
-                    redact_text(&err.to_string())
-                ))
-            })?;
-            match parsed {
-                Value::Object(map) => map,
-                _ => {
-                    return Err(CliError::InvalidInput(format!(
-                        "cannot merge hooks into {}: root must be a JSON object",
-                        path.display()
-                    )));
-                }
-            }
-        }
-        _ => Map::new(),
+        None => Map::new(),
+        Some(raw) => parse_strict_json_object(raw, path, target)?,
     };
 
     let hooks_val = root
@@ -1106,8 +1092,11 @@ fn strip_anvil_hooks_from_doc(
     target: InstallTarget,
     installed_entry: Option<&Value>,
 ) -> Option<(Map<String, Value>, bool)> {
-    let parsed: Value = serde_json::from_str(text).ok()?;
-    let Value::Object(mut root) = parsed else {
+    if text.trim().is_empty() {
+        return Some((Map::new(), true));
+    }
+    let parsed: StrictUniqueJson = serde_json::from_str(text).ok()?;
+    let Value::Object(mut root) = parsed.0 else {
         return None;
     };
     let pre_exact = installed_entry
@@ -1123,6 +1112,7 @@ fn strip_anvil_hooks_from_doc(
     let Some(hooks_obj) = hooks_val.as_object_mut() else {
         return Some((root, false));
     };
+    let mut removed_any_from_hooks = false;
 
     match target {
         InstallTarget::ClaudeCode => {
@@ -1131,20 +1121,29 @@ fn strip_anvil_hooks_from_doc(
                 ("PostToolUse", "post-edit", post_exact),
             ] {
                 if let Some(arr) = hooks_obj.get_mut(event_name).and_then(Value::as_array_mut) {
+                    let mut removed_in_event = false;
                     arr.retain_mut(|item| {
                         let Some(inner) = item.get_mut("hooks").and_then(Value::as_array_mut)
                         else {
                             return true;
                         };
+                        let before = inner.len();
                         inner.retain(|h| {
                             !h.get("command").and_then(Value::as_str).is_some_and(|c| {
                                 exact.is_some_and(|e| c == e) || is_anvil_hook_command(c, subcmd)
                             })
                         });
-                        !inner.is_empty()
+                        let removed_here = inner.len() < before;
+                        if removed_here {
+                            removed_in_event = true;
+                        }
+                        !(removed_here && inner.is_empty())
                     });
-                    if arr.is_empty() {
-                        hooks_obj.remove(event_name);
+                    if removed_in_event {
+                        removed_any_from_hooks = true;
+                        if arr.is_empty() {
+                            hooks_obj.remove(event_name);
+                        }
                     }
                 }
             }
@@ -1155,6 +1154,7 @@ fn strip_anvil_hooks_from_doc(
                 ("post_write_code", "post-edit", post_exact),
             ] {
                 if let Some(arr) = hooks_obj.get_mut(event_name).and_then(Value::as_array_mut) {
+                    let before = arr.len();
                     arr.retain(|item| {
                         !item
                             .get("command")
@@ -1163,8 +1163,11 @@ fn strip_anvil_hooks_from_doc(
                                 exact.is_some_and(|e| c == e) || is_anvil_hook_command(c, subcmd)
                             })
                     });
-                    if arr.is_empty() {
-                        hooks_obj.remove(event_name);
+                    if arr.len() < before {
+                        removed_any_from_hooks = true;
+                        if arr.is_empty() {
+                            hooks_obj.remove(event_name);
+                        }
                     }
                 }
             }
@@ -1172,7 +1175,7 @@ fn strip_anvil_hooks_from_doc(
         InstallTarget::Codex | InstallTarget::Pi => {}
     }
 
-    if hooks_obj.is_empty() {
+    if removed_any_from_hooks && hooks_obj.is_empty() {
         root.remove("hooks");
     }
     Some((root, true))
