@@ -252,20 +252,15 @@ pub fn validate_repo_id_hex(id: &str) -> Result<(), ServeCatalogError> {
     Ok(())
 }
 
-fn is_bidi_control(c: char) -> bool {
-    matches!(
-        c,
-        '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
-    )
-}
+use anvil_core::{contains_disallowed_secret_input, is_bidi_control, validate_workspace_label};
 
 fn reject_secret_or_control(raw: &str, field: &str) -> Result<(), ServeCatalogError> {
-    if raw.chars().any(|c| c.is_control()) {
+    if raw.chars().any(|c| c.is_control() || is_bidi_control(c)) {
         return Err(ServeCatalogError::InvalidInput(format!(
-            "{field} cannot contain control characters"
+            "{field} cannot contain control or bidirectional control characters"
         )));
     }
-    if contains_secret_literal(raw) {
+    if contains_disallowed_secret_input(raw) {
         return Err(ServeCatalogError::InvalidInput(format!(
             "{field} cannot contain secret literals"
         )));
@@ -273,21 +268,8 @@ fn reject_secret_or_control(raw: &str, field: &str) -> Result<(), ServeCatalogEr
     Ok(())
 }
 
-/// Validate a workspace or remote-host display label (`1..=256` bytes, no control/bidi/secret chars).
-pub fn validate_workspace_label(raw: &str) -> Result<String, ServeCatalogError> {
-    reject_secret_or_control(raw, "repository label")?;
-    if raw.chars().any(is_bidi_control) {
-        return Err(ServeCatalogError::InvalidInput(
-            "repository label cannot contain bidirectional control characters".to_owned(),
-        ));
-    }
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.len() > MAX_WORKSPACE_LABEL_BYTES {
-        return Err(ServeCatalogError::InvalidInput(format!(
-            "repository label length must be 1..={MAX_WORKSPACE_LABEL_BYTES} bytes"
-        )));
-    }
-    Ok(trimmed.to_owned())
+fn check_catalog_label(raw: &str) -> Result<String, ServeCatalogError> {
+    validate_workspace_label(raw).map_err(|e| ServeCatalogError::InvalidInput(e.to_string()))
 }
 
 fn reject_legacy_path(path: &Path) -> Result<(), ServeCatalogError> {
@@ -567,7 +549,7 @@ pub fn validate_serve_catalog(catalog: &ServeCatalogFile) -> Result<(), ServeCat
                 entry.id
             )));
         }
-        let _ = validate_workspace_label(&entry.label)?;
+        let _ = check_catalog_label(&entry.label)?;
         ProjectId::new(&entry.project_id).map_err(|e| {
             ServeCatalogError::InvalidInput(format!("invalid project_id in serve catalog: {e}"))
         })?;
@@ -599,7 +581,7 @@ pub fn validate_serve_catalog(catalog: &ServeCatalogFile) -> Result<(), ServeCat
                 host.id
             )));
         }
-        let _ = validate_workspace_label(&host.label)?;
+        let _ = check_catalog_label(&host.label)?;
         let _ = validate_remote_host_url(&host.url)?;
     }
     Ok(())
@@ -1125,8 +1107,8 @@ where
     let _lock = acquire_serve_catalog_lock(&catalog_path)?;
     let mut catalog = load_serve_catalog(&catalog_path)?;
     let repo_id = repository_id_for_root(&canonical_root);
-    let label = validate_workspace_label(project_name)
-        .or_else(|_| validate_workspace_label(project_id.as_str()))
+    let label = check_catalog_label(project_name)
+        .or_else(|_| check_catalog_label(project_id.as_str()))
         .unwrap_or_else(|_| repo_id.clone());
 
     if let Some(existing) = catalog.repositories.iter_mut().find(|r| r.id == repo_id) {

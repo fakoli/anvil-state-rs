@@ -21,12 +21,12 @@ use std::net::TcpStream;
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use anvil_core::{ActorId, Timestamp, redact_text};
+use anvil_core::{ActorId, Timestamp, redact_text, validate_workspace_label};
 use anvil_mcp::serve_catalog::{
     CatalogRemoteHostEntry, CatalogWorkspaceEntry, CatalogWorkspaceSource,
     MAX_ALLOWED_HTTPS_ORIGINS, MAX_MERGED_WORKSPACES, MAX_REMOTE_HOSTS, SERVE_CATALOG_FILENAME,
     SERVE_CATALOG_SCHEMA_V2, ServeCatalogError, ServeCatalogFile, ServeCatalogLockGuard,
-    acquire_serve_catalog_lock, load_serve_catalog, save_serve_catalog, validate_workspace_label,
+    acquire_serve_catalog_lock, load_serve_catalog, save_serve_catalog,
 };
 use anvil_server::settings::{WEB_SETTINGS_FILENAME, ensure_no_symlink_target};
 use anvil_server::{
@@ -571,6 +571,22 @@ fn load_catalog(loc: &CatalogLocation) -> Result<ServeCatalogFile, CliError> {
     load_serve_catalog(loc.path()).map_err(map_catalog_err)
 }
 
+fn load_catalog_for_server_startup(loc: &CatalogLocation) -> Result<ServeCatalogFile, CliError> {
+    let _ = check_catalog_not_symlink(loc)?;
+    let loaded = anvil_server::workspaces::load_serve_catalog_with_quarantine(loc.path())
+        .map_err(|e| CliError::InvalidInput(bound_error_message(&e.message)))?;
+    let json = serde_json::to_string(&loaded.catalog).map_err(|e| {
+        CliError::InvalidInput(bound_error_message(&format!(
+            "failed to project quarantined serve catalog: {e}"
+        )))
+    })?;
+    serde_json::from_str(&json).map_err(|e| {
+        CliError::InvalidInput(bound_error_message(&format!(
+            "failed to decode quarantined serve catalog: {e}"
+        )))
+    })
+}
+
 fn save_catalog(loc: &CatalogLocation, catalog: &ServeCatalogFile) -> Result<(), CliError> {
     let _ = check_catalog_not_symlink(loc)?;
     save_serve_catalog(loc.path(), catalog).map_err(map_catalog_err)
@@ -613,8 +629,11 @@ fn handle_enroll(
     let store = Store::open(&ws.state_dir)?;
     let status = store.status()?;
     let label = match explicit_label {
-        Some(raw) => validate_workspace_label(&raw).map_err(map_catalog_err)?,
-        None => validate_workspace_label(&status.name).map_err(map_catalog_err)?,
+        Some(raw) => {
+            validate_workspace_label(&raw).map_err(|e| CliError::InvalidInput(e.to_string()))?
+        }
+        None => validate_workspace_label(&status.name)
+            .map_err(|e| CliError::InvalidInput(e.to_string()))?,
     };
 
     let canonical_root = fs::canonicalize(&ws.repo_root)?;
@@ -772,7 +791,8 @@ fn handle_host_add(
         ParsedUpstreamOrigin::parse(trimmed_url).map_err(|e| CliError::InvalidInput(e.message))?;
 
     let label_source = explicit_label.unwrap_or(trimmed_id);
-    let label = validate_workspace_label(label_source).map_err(map_catalog_err)?;
+    let label = validate_workspace_label(label_source)
+        .map_err(|e| CliError::InvalidInput(e.to_string()))?;
 
     let entry = CatalogRemoteHostEntry {
         id: trimmed_id.to_owned(),
@@ -1280,7 +1300,7 @@ fn run_http_server(
     let (settings_path, using_default_settings_path) =
         resolve_settings_path(args.settings_path.as_deref(), global)?;
     let settings_path_str = settings_path.display().to_string();
-    let catalog = load_catalog(catalog_loc)?;
+    let catalog = load_catalog_for_server_startup(catalog_loc)?;
     let effective_port = args
         .port
         .unwrap_or_else(|| catalog.port.unwrap_or(DEFAULT_LOOPBACK_PORT));
@@ -1358,6 +1378,12 @@ fn run_http_server(
 
     rt.block_on(async move {
         let server = AnvilServer::new(config)?;
+        for item in server.quarantined_catalog_entries() {
+            eprintln!(
+                "warning: quarantined malformed serve-catalog {} '{}': {}",
+                item.kind, item.entry_id, item.reason
+            );
+        }
         let bound = server.bind().await?;
         let local_addr = bound.local_addr();
         let host_str = local_addr.ip().to_string();

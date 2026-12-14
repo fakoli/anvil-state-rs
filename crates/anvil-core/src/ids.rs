@@ -315,11 +315,51 @@ fn has_drive_prefix(s: &str) -> bool {
     bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
 }
 
-fn is_bidi_control(c: char) -> bool {
+/// Maximum byte length of a validated workspace or remote-host display label.
+pub const MAX_WORKSPACE_LABEL_BYTES: usize = 256;
+
+/// Returns `true` for Unicode bidirectional formatting/override control characters
+/// (`U+061C`, `U+200E`..=`U+200F`, `U+202A`..=`U+202E`, `U+2066`..=`U+2069`).
+#[must_use]
+pub const fn is_bidi_control(c: char) -> bool {
     matches!(
         c,
         '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
     )
+}
+
+/// Validate a workspace or remote-host display label (`1..=256` bytes after trimming,
+/// no control characters, no Unicode bidi controls including `U+061C`, and no disallowed
+/// secret literals including AWS key-ID shapes).
+///
+/// Errors never echo the rejected raw input.
+pub fn validate_workspace_label(raw: &str) -> Result<String, CoreError> {
+    if raw.chars().any(char::is_control) {
+        return Err(CoreError::InvalidWorkspaceLabel {
+            kind: crate::error::WorkspaceLabelViolation::ControlChars,
+            reason: "cannot contain control characters",
+        });
+    }
+    if raw.chars().any(is_bidi_control) {
+        return Err(CoreError::InvalidWorkspaceLabel {
+            kind: crate::error::WorkspaceLabelViolation::BidiControl,
+            reason: "cannot contain bidirectional control characters",
+        });
+    }
+    if crate::redact::contains_disallowed_secret_input(raw) {
+        return Err(CoreError::InvalidWorkspaceLabel {
+            kind: crate::error::WorkspaceLabelViolation::SecretLiteral,
+            reason: "cannot contain secret literals",
+        });
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_WORKSPACE_LABEL_BYTES {
+        return Err(CoreError::InvalidWorkspaceLabel {
+            kind: crate::error::WorkspaceLabelViolation::InvalidLength,
+            reason: "length must be 1..=256 bytes",
+        });
+    }
+    Ok(trimmed.to_owned())
 }
 
 /// Normalize and validate a repository-relative conflict-group file path without filesystem I/O.

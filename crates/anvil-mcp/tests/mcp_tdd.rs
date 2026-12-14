@@ -4020,3 +4020,84 @@ Token limit: 4096; password: hashed before storage.
 
     client.shutdown().await;
 }
+
+#[test]
+fn t105_mcp_serve_catalog_shares_core_label_policy_and_rejects_partial_writes() {
+    use anvil_core::validate_workspace_label;
+    use anvil_mcp::serve_catalog::{
+        CatalogWorkspaceEntry, CatalogWorkspaceSource, SERVE_CATALOG_SCHEMA_V2, ServeCatalogFile,
+        load_serve_catalog, save_serve_catalog,
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let catalog_path = tmp.path().join("serve-catalog.json");
+    let repo_root = tmp.path().join("repo-valid");
+    let state_dir = repo_root.join(".anvil-rs");
+    fs::create_dir_all(&state_dir).unwrap();
+
+    let valid_entry = |label: &str| CatalogWorkspaceEntry {
+        id: "a".repeat(24),
+        label: label.to_owned(),
+        project_id: "proj-valid".to_owned(),
+        repo_root: repo_root.clone(),
+        state_dir: state_dir.clone(),
+        native_writer: true,
+        source: CatalogWorkspaceSource::Config,
+        opened_at: None,
+    };
+
+    let initial = ServeCatalogFile {
+        schema_version: SERVE_CATALOG_SCHEMA_V2,
+        port: None,
+        allowed_https_origins: Vec::new(),
+        repositories: vec![valid_entry("Valid Repo")],
+        remote_hosts: Vec::new(),
+    };
+    save_serve_catalog(&catalog_path, &initial).unwrap();
+    let initial_bytes = fs::read(&catalog_path).unwrap();
+
+    let label_table = [
+        "Valid Repo",
+        "Payments: Core Service",
+        "repo\u{061C}bidi",
+        "repo\u{202E}rlo",
+        "repo\x1bctrl",
+        "AKIAIOSFODNN7EXAMPLE",
+        "ghp_0123456789abcdef0123456789abcdef0123",
+        "   ",
+    ];
+    for label in label_table {
+        let core_ok = validate_workspace_label(label).is_ok();
+        let candidate = ServeCatalogFile {
+            schema_version: SERVE_CATALOG_SCHEMA_V2,
+            port: None,
+            allowed_https_origins: Vec::new(),
+            repositories: vec![valid_entry(label)],
+            remote_hosts: Vec::new(),
+        };
+        let mcp_res = save_serve_catalog(&catalog_path, &candidate);
+        assert_eq!(
+            mcp_res.is_ok(),
+            core_ok,
+            "MCP catalog decision diverged from core for label {label:?}"
+        );
+    }
+
+    save_serve_catalog(&catalog_path, &initial).unwrap();
+    let bad = ServeCatalogFile {
+        schema_version: SERVE_CATALOG_SCHEMA_V2,
+        port: None,
+        allowed_https_origins: Vec::new(),
+        repositories: vec![valid_entry("bad\u{061C}label")],
+        remote_hosts: Vec::new(),
+    };
+    assert!(save_serve_catalog(&catalog_path, &bad).is_err());
+    assert_eq!(fs::read(&catalog_path).unwrap(), initial_bytes);
+    assert_eq!(
+        load_serve_catalog(&catalog_path)
+            .unwrap()
+            .repositories
+            .len(),
+        1
+    );
+}

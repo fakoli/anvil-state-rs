@@ -279,3 +279,72 @@ proptest! {
         }
     }
 }
+
+#[test]
+fn t104_shared_bidi_and_workspace_label_policy_enforces_unicode_controls_and_secrets() {
+    use anvil_core::{MAX_WORKSPACE_LABEL_BYTES, is_bidi_control, validate_workspace_label};
+
+    // Every canonical bidi control (including U+061C) must be detected.
+    for ch in [
+        '\u{061C}', '\u{200E}', '\u{200F}', '\u{202A}', '\u{202B}', '\u{202C}', '\u{202D}',
+        '\u{202E}', '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}',
+    ] {
+        assert!(
+            is_bidi_control(ch),
+            "expected bidi control U+{:04X}",
+            ch as u32
+        );
+    }
+    for ch in ['a', ' ', '-', '_', 'é', '日'] {
+        assert!(!is_bidi_control(ch));
+    }
+
+    // Valid documented labels are preserved verbatim (trimmed of outer ASCII whitespace).
+    for (raw, expected) in [
+        ("anvil-state-rs", "anvil-state-rs"),
+        ("  Anvil Workbench (Primary)  ", "Anvil Workbench (Primary)"),
+        ("Payments: Core Service", "Payments: Core Service"),
+        ("max_tokens: 4096", "max_tokens: 4096"),
+        (
+            "ssh://git@example.test/repo.git",
+            "ssh://git@example.test/repo.git",
+        ),
+    ] {
+        assert_eq!(validate_workspace_label(raw).unwrap(), expected);
+    }
+    let max_len = "a".repeat(MAX_WORKSPACE_LABEL_BYTES);
+    assert_eq!(validate_workspace_label(&max_len).unwrap(), max_len);
+
+    // Invalid table: U+061C, bidi overrides, C0/C1 controls, AWS key-IDs, tokens, PEM, empty/oversize.
+    let invalid_cases = [
+        "",
+        "   ",
+        &"a".repeat(MAX_WORKSPACE_LABEL_BYTES + 1),
+        "repo\u{061C}name",
+        "repo\u{202E}txt",
+        "repo\u{2066}iso",
+        "repo\0nul",
+        "repo\nline2",
+        "repo\x1b[31m",
+        "repo\u{0085}nel",
+        "AKIAIOSFODNN7EXAMPLE",
+        "prod ASIA1234567890ABCDEF",
+        "AROA1234567890ABCDEF",
+        "AIDA1234567890ABCDEF",
+        "ghp_0123456789abcdef0123456789abcdef0123",
+        "-----BEGIN PRIVATE KEY-----",
+        "token=12345678",
+    ];
+    for raw in invalid_cases {
+        let err = validate_workspace_label(raw).unwrap_err();
+        assert!(
+            matches!(err, CoreError::InvalidWorkspaceLabel { .. }),
+            "expected InvalidWorkspaceLabel for {raw:?}, got {err:?}"
+        );
+        // Must never echo secret literals in error text.
+        let msg = err.to_string();
+        assert!(!msg.contains("AKIAIOSFODNN7EXAMPLE"), "{msg}");
+        assert!(!msg.contains("ghp_0123456789"), "{msg}");
+        assert!(!msg.contains("12345678"), "{msg}");
+    }
+}

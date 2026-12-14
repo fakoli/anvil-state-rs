@@ -610,6 +610,9 @@ pub fn handle_doctor(
     let wal_mount = inspect_state_wal_mount(&ws.state_dir);
     findings.push(wal_mount_doctor_finding(&wal_mount));
 
+    // 1c. Global serve-catalog.json quarantine & readability probe (strictly read-only).
+    probe_serve_catalog(&mut findings);
+
     // 2. State DB reachability + schema version strictly read-only (`SQLITE_OPEN_READ_ONLY`).
     let mut ro_opt: Option<ReadOnlyStore> = None;
     match ReadOnlyStore::open(&ws.state_dir) {
@@ -835,6 +838,77 @@ fn probe_claims(ro: &ReadOnlyStore, now: Timestamp, findings: &mut Vec<DoctorFin
             format!("failed to read active claims: {err}"),
             json!({ "error": redact_text(&err.to_string()) }),
         )),
+    }
+}
+
+fn probe_serve_catalog(findings: &mut Vec<DoctorFinding>) {
+    let Ok(rust_home) = anvil_store::resolve_rust_home_dir_from_env() else {
+        return;
+    };
+    let catalog_path = rust_home.join(anvil_mcp::serve_catalog::SERVE_CATALOG_FILENAME);
+    if fs::symlink_metadata(&catalog_path).is_err() {
+        return;
+    }
+    match anvil_server::workspaces::load_serve_catalog_with_quarantine(&catalog_path) {
+        Ok(loaded) if loaded.quarantined.is_empty() => {
+            findings.push(DoctorFinding::new(
+                "serve_catalog",
+                Severity::Ok,
+                format!(
+                    "serve-catalog.json valid ({} workspace(s), 0 quarantined)",
+                    loaded.catalog.repositories.len()
+                ),
+                json!({
+                    "healthy_repositories": loaded.catalog.repositories.len(),
+                    "quarantined_count": 0,
+                    "quarantined": [],
+                }),
+            ));
+        }
+        Ok(loaded) => {
+            let summary = loaded
+                .quarantined
+                .iter()
+                .map(|q| format!("{} '{}' ({})", q.kind, q.entry_id, q.reason))
+                .collect::<Vec<_>>()
+                .join("; ");
+            let entries: Vec<Value> = loaded
+                .quarantined
+                .iter()
+                .map(|q| {
+                    json!({
+                        "kind": q.kind,
+                        "entry_id": q.entry_id,
+                        "reason": q.reason,
+                    })
+                })
+                .collect();
+            findings.push(DoctorFinding::new(
+                "serve_catalog",
+                Severity::Warning,
+                format!(
+                    "quarantined {} malformed serve-catalog entry(ies) while keeping {} healthy workspace(s): {summary}",
+                    loaded.quarantined.len(),
+                    loaded.catalog.repositories.len(),
+                ),
+                json!({
+                    "healthy_repositories": loaded.catalog.repositories.len(),
+                    "quarantined_count": loaded.quarantined.len(),
+                    "quarantined": entries,
+                }),
+            ));
+        }
+        Err(err) => {
+            let safe_err = redact_text(&err.message);
+            findings.push(DoctorFinding::new(
+                "serve_catalog",
+                Severity::Warning,
+                format!("serve-catalog.json could not be loaded: {safe_err}"),
+                json!({
+                    "error": safe_err,
+                }),
+            ));
+        }
     }
 }
 

@@ -4850,3 +4850,137 @@ fn t103_store_task_writes_enforce_shared_d001_input_rule_consistently() {
         "rejected secret-bearing task writes must append zero events"
     );
 }
+
+#[test]
+fn t106_store_claim_and_release_reject_u061c_and_controls_without_mutating_prior_claim() {
+    use anvil_core::ApprovalAuthority;
+    use anvil_store::ClaimTaskInput;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let state_dir = tmp.path().join(".anvil-rs");
+    let t0 = ts("2026-12-13T18:00:00Z");
+    let lead = actor("human:lead");
+    let worker = actor("agent:worker");
+    let store = Store::init(
+        &state_dir,
+        ProjectId::new("proj-t106").unwrap(),
+        "T106 Policy".to_owned(),
+        lead.clone(),
+        t0,
+        EvidenceGatePolicy::default(),
+    )
+    .unwrap();
+    let prd_id = PrdId::new("PRD-t106").unwrap();
+    store
+        .create_prd(
+            prd_id.clone(),
+            "T106 PRD".to_owned(),
+            "a".repeat(64),
+            lead.clone(),
+            t0.checked_add_secs(1).unwrap(),
+        )
+        .unwrap();
+    store
+        .transition_prd(
+            &prd_id,
+            PrdStatus::Reviewed,
+            None,
+            None,
+            lead.clone(),
+            t0.checked_add_secs(2).unwrap(),
+        )
+        .unwrap();
+    let authority = ApprovalAuthority::human_confirmed(lead.clone());
+    store
+        .transition_prd(
+            &prd_id,
+            PrdStatus::Approved,
+            None,
+            Some(&authority),
+            lead.clone(),
+            t0.checked_add_secs(3).unwrap(),
+        )
+        .unwrap();
+
+    let task_id = TaskId::new("T001").unwrap();
+    store
+        .create_task(
+            CreateTaskInput {
+                task_id: task_id.clone(),
+                prd_id: prd_id.clone(),
+                title: "Clean claimable task".to_owned(),
+                acceptance_criteria: vec!["Check policy".to_owned()],
+                conflict_files: vec!["src/lib.rs".to_owned()],
+                conflict_groups: Vec::new(),
+                depends_on: Vec::new(),
+                verification_contract: VerificationContract {
+                    required_commands: vec!["cargo test".to_owned()],
+                    ..VerificationContract::default()
+                },
+            },
+            lead.clone(),
+            t0.checked_add_secs(4).unwrap(),
+        )
+        .unwrap();
+    for to in [TaskStatus::Reviewed, TaskStatus::Ready] {
+        store
+            .transition_task(
+                &task_id,
+                to,
+                None,
+                lead.clone(),
+                t0.checked_add_secs(5).unwrap(),
+            )
+            .unwrap();
+    }
+
+    let claim_id = ClaimId::new("CLM-t106").unwrap();
+    store
+        .claim_task(ClaimTaskInput {
+            task_id: task_id.clone(),
+            claim_id: claim_id.clone(),
+            holder: worker.clone(),
+            lease_ttl_secs: 600,
+            max_claim_age_secs: 1800,
+            identity: ClaimIdentity {
+                session_tag: Some("sess-t106".to_owned()),
+                ..ClaimIdentity::default()
+            },
+            now: t0.checked_add_secs(6).unwrap(),
+        })
+        .unwrap();
+    let events_after_claim = std::fs::read(store.events_log_path()).unwrap();
+    let before_claim = store.get_claim(&claim_id).unwrap();
+
+    // U+061C and C0 controls in forced release reason fail closed without changing claim.
+    for bad in [
+        "release\u{061C}hidden",
+        "release\u{202E}override",
+        "release\x1b[31m",
+    ] {
+        assert!(
+            store
+                .force_release_claim(
+                    &claim_id,
+                    bad,
+                    lead.clone(),
+                    t0.checked_add_secs(10).unwrap(),
+                )
+                .is_err(),
+            "expected forced release with {bad:?} to fail"
+        );
+    }
+    assert_eq!(store.get_claim(&claim_id).unwrap(), before_claim);
+    assert_eq!(
+        std::fs::read(store.events_log_path()).unwrap(),
+        events_after_claim
+    );
+
+    // Valid claim replays identically.
+    let (replayed, _) = Store::replay_from_empty(&state_dir).unwrap();
+    assert_eq!(replayed.get_claim(&claim_id).unwrap(), before_claim);
+    assert_eq!(
+        replayed.get_task(&task_id).unwrap().status,
+        TaskStatus::Claimed
+    );
+}

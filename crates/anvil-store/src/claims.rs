@@ -635,12 +635,7 @@ fn normalize_identity_field(
     Ok(Some(trimmed.to_owned()))
 }
 
-fn is_bidi_control(c: char) -> bool {
-    matches!(
-        c,
-        '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
-    )
-}
+use anvil_core::is_bidi_control;
 
 /// Validate the operator's explanation before it becomes permanent history.
 pub fn validate_forced_release_reason(reason: &str) -> Result<(), StoreError> {

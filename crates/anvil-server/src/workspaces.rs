@@ -18,15 +18,17 @@ use std::io::{ErrorKind, Read, Write};
 #[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
-use std::sync::RwLock;
+use std::sync::{Arc, RwLock};
 use std::time::UNIX_EPOCH;
 
 use anvil_core::{
     ActorId, EvidenceGatePolicy, ProjectId, StateLayout, Timestamp, contains_secret_literal,
+    is_bidi_control, redact_text, validate_workspace_label,
 };
 use anvil_protocol::v2::{
     API_V2_VERSION, FilesystemBrowseResponseV2, FilesystemEntryV2, FilesystemRootV2,
-    RepositoryOpenActionV2, RepositorySourceV2, RepositorySummaryV2,
+    HostLogLevelV2, HostLogSourceV2, RepositoryOpenActionV2, RepositorySourceV2,
+    RepositorySummaryV2,
 };
 use anvil_store::{
     ANVIL_RS_HOME_ENV, ANVIL_STATE_DIRNAME, EVENTS_LOG_FILENAME, MANAGED_PRDS_DIRNAME,
@@ -39,7 +41,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::EnrolledRepository;
 use crate::error::{ApiError, ServerError, sanitize_message};
-use crate::security::validate_https_origin;
+use crate::security::{HostLogRing, validate_https_origin};
 use crate::settings::{
     ensure_no_symlink_target, ensure_no_symlink_under, reject_secret_or_control,
 };
@@ -343,29 +345,99 @@ fn validate_workspace_path(path: &Path, field: &str) -> Result<(), ApiError> {
     ensure_no_symlink_target(path)
 }
 
-fn is_bidi_control(c: char) -> bool {
-    matches!(
-        c,
-        '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
-    )
+fn check_workspace_label(raw: &str) -> Result<String, ApiError> {
+    validate_workspace_label(raw).map_err(|e| {
+        let code = match e {
+            anvil_core::CoreError::InvalidWorkspaceLabel {
+                kind: anvil_core::WorkspaceLabelViolation::SecretLiteral,
+                ..
+            } => "secret_literal_forbidden",
+            _ => "invalid_request",
+        };
+        ApiError::bad_request(code, e.to_string())
+    })
 }
 
-pub(crate) fn validate_workspace_label(raw: &str) -> Result<String, ApiError> {
-    reject_secret_or_control(raw, "label")?;
-    if raw.chars().any(is_bidi_control) {
+/// Safe, redacted diagnostic describing a quarantined catalog entry (never echoes raw secrets
+/// or raw control characters).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuarantinedCatalogEntry {
+    /// Entry kind (`"repository"` or `"remote_host"`).
+    pub kind: &'static str,
+    /// Safe identifier for the entry (validated ID, or fallback `"entry#<index>"`).
+    pub entry_id: String,
+    /// Stable API error code that caused this entry to be quarantined.
+    pub error_code: String,
+    /// Redacted human-readable reason why the entry was quarantined.
+    pub reason: String,
+}
+
+/// Outcome of loading `serve-catalog.json` with per-entry quarantine isolation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoadedServeCatalog {
+    /// Validated catalog with any malformed repository/remote-host entries removed.
+    pub catalog: ServeCatalogFile,
+    /// Quarantined entries skipped so healthy workspaces remain available.
+    pub quarantined: Vec<QuarantinedCatalogEntry>,
+}
+
+fn safe_quarantine_entry_id(raw_id: &str, index: usize) -> String {
+    if validate_repo_id(raw_id).is_ok() || validate_remote_host_id(raw_id).is_ok() {
+        raw_id.to_owned()
+    } else {
+        format!("entry#{index}")
+    }
+}
+
+fn sanitize_quarantine_reason(raw: &str, catalog_path: &Path) -> String {
+    let stripped: String = raw
+        .chars()
+        .filter(|c| !c.is_control() && !is_bidi_control(*c))
+        .collect();
+    let redacted = redact_text(&stripped);
+    sanitize_message(&redacted, &[catalog_path])
+}
+
+fn validate_catalog_repo_entry(
+    entry: &CatalogWorkspaceEntry,
+    seen_repo_ids: &mut BTreeSet<String>,
+) -> Result<(), ApiError> {
+    let _ = validate_repo_id(&entry.id)?;
+    if !seen_repo_ids.insert(entry.id.clone()) {
         return Err(ApiError::bad_request(
-            "invalid_request",
-            "label cannot contain bidirectional control characters.",
+            "duplicate_repository",
+            "Serve catalog contains duplicate repository identifiers.",
         ));
     }
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.len() > MAX_WORKSPACE_LABEL_BYTES {
+    let _ = check_workspace_label(&entry.label)?;
+    ProjectId::new(&entry.project_id).map_err(|e| {
+        ApiError::bad_request(
+            "invalid_catalog",
+            format!("Invalid project_id in catalog: {e}"),
+        )
+    })?;
+    validate_workspace_path(&entry.repo_root, "catalog repo_root")?;
+    validate_workspace_path(&entry.state_dir, "catalog state_dir")?;
+    if let Some(ref ts) = entry.opened_at {
+        reject_secret_or_control(ts, "opened_at")?;
+    }
+    Ok(())
+}
+
+fn validate_catalog_remote_host_entry(
+    host: &CatalogRemoteHostEntry,
+    seen_host_ids: &mut BTreeSet<String>,
+) -> Result<(), ApiError> {
+    validate_remote_host_id(&host.id)?;
+    if !seen_host_ids.insert(host.id.clone()) {
         return Err(ApiError::bad_request(
-            "invalid_request",
-            format!("label must be between 1 and {MAX_WORKSPACE_LABEL_BYTES} bytes."),
+            "invalid_catalog",
+            "Serve catalog contains duplicate remote_host identifiers.",
         ));
     }
-    Ok(trimmed.to_owned())
+    let _ = check_workspace_label(&host.label)?;
+    validate_remote_host_url(&host.url)?;
+    Ok(())
 }
 
 fn validate_remote_host_id(raw: &str) -> Result<(), ApiError> {
@@ -377,8 +449,7 @@ fn validate_remote_host_url(raw: &str) -> Result<(), ApiError> {
     Ok(())
 }
 
-/// Validate all schema, count, identifier, path, origin, and remote-host invariants on a [`ServeCatalogFile`].
-pub fn validate_serve_catalog(catalog: &ServeCatalogFile) -> Result<(), ApiError> {
+fn validate_catalog_envelope(catalog: &ServeCatalogFile) -> Result<(), ApiError> {
     if catalog.schema_version != SERVE_CATALOG_SCHEMA_V1
         && catalog.schema_version != SERVE_CATALOG_SCHEMA_V2
     {
@@ -396,28 +467,6 @@ pub fn validate_serve_catalog(catalog: &ServeCatalogFile) -> Result<(), ApiError
             format!("Serve catalog exceeds maximum of {MAX_MERGED_WORKSPACES} workspaces."),
         ));
     }
-    let mut seen_repo_ids = BTreeSet::new();
-    for entry in &catalog.repositories {
-        let _ = validate_repo_id(&entry.id)?;
-        if !seen_repo_ids.insert(entry.id.as_str()) {
-            return Err(ApiError::bad_request(
-                "duplicate_repository",
-                "Serve catalog contains duplicate repository identifiers.",
-            ));
-        }
-        let _ = validate_workspace_label(&entry.label)?;
-        ProjectId::new(&entry.project_id).map_err(|e| {
-            ApiError::bad_request(
-                "invalid_catalog",
-                format!("Invalid project_id in catalog: {e}"),
-            )
-        })?;
-        validate_workspace_path(&entry.repo_root, "catalog repo_root")?;
-        validate_workspace_path(&entry.state_dir, "catalog state_dir")?;
-        if let Some(ref ts) = entry.opened_at {
-            reject_secret_or_control(ts, "opened_at")?;
-        }
-    }
     if catalog.allowed_https_origins.len() > MAX_ALLOWED_HTTPS_ORIGINS {
         return Err(ApiError::bad_request(
             "invalid_catalog",
@@ -434,17 +483,19 @@ pub fn validate_serve_catalog(catalog: &ServeCatalogFile) -> Result<(), ApiError
             format!("remote_hosts cannot exceed {MAX_REMOTE_HOSTS} entries."),
         ));
     }
+    Ok(())
+}
+
+/// Validate all schema, count, identifier, path, origin, and remote-host invariants on a [`ServeCatalogFile`].
+pub fn validate_serve_catalog(catalog: &ServeCatalogFile) -> Result<(), ApiError> {
+    validate_catalog_envelope(catalog)?;
+    let mut seen_repo_ids = BTreeSet::new();
+    for entry in &catalog.repositories {
+        validate_catalog_repo_entry(entry, &mut seen_repo_ids)?;
+    }
     let mut seen_host_ids = BTreeSet::new();
     for host in &catalog.remote_hosts {
-        validate_remote_host_id(&host.id)?;
-        if !seen_host_ids.insert(host.id.as_str()) {
-            return Err(ApiError::bad_request(
-                "invalid_catalog",
-                "Serve catalog contains duplicate remote_host identifiers.",
-            ));
-        }
-        let _ = validate_workspace_label(&host.label)?;
-        validate_remote_host_url(&host.url)?;
+        validate_catalog_remote_host_entry(host, &mut seen_host_ids)?;
     }
     Ok(())
 }
@@ -588,8 +639,7 @@ pub fn acquire_serve_catalog_lock(catalog_path: &Path) -> Result<ServeCatalogLoc
     Ok(ServeCatalogLockGuard { _file: file })
 }
 
-/// Load `serve-catalog.json` (accepting schema v1 and v2 seamlessly) with `O_NOFOLLOW` and byte cap.
-pub fn load_serve_catalog(catalog_path: &Path) -> Result<ServeCatalogFile, ApiError> {
+fn read_raw_serve_catalog(catalog_path: &Path) -> Result<ServeCatalogFile, ApiError> {
     ensure_no_symlink_target(catalog_path)?;
     let mut opts = OpenOptions::new();
     opts.read(true);
@@ -662,15 +712,71 @@ pub fn load_serve_catalog(catalog_path: &Path) -> Result<ServeCatalogFile, ApiEr
     if text.trim().is_empty() {
         return Ok(ServeCatalogFile::default_v2());
     }
-    let parsed: ServeCatalogFile = serde_json::from_str(&text).map_err(|e| {
+    serde_json::from_str(&text).map_err(|e| {
         ApiError::bad_gateway(
             "catalog_parse_failed",
             format!("Invalid serve-catalog.json: {e}"),
             &[catalog_path],
         )
-    })?;
+    })
+}
+
+/// Load `serve-catalog.json` (accepting schema v1 and v2 seamlessly) with `O_NOFOLLOW` and byte cap.
+pub fn load_serve_catalog(catalog_path: &Path) -> Result<ServeCatalogFile, ApiError> {
+    let parsed = read_raw_serve_catalog(catalog_path)?;
     validate_serve_catalog(&parsed)?;
     Ok(parsed)
+}
+
+/// Load `serve-catalog.json` while isolating invalid repository or remote-host entries into
+/// [`LoadedServeCatalog::quarantined`] so healthy workspaces remain available (`T004` / `NEW-15`).
+///
+/// Unreadable, symlinked, corrupt JSON, or unsupported-schema catalog files still return `Err`.
+pub fn load_serve_catalog_with_quarantine(
+    catalog_path: &Path,
+) -> Result<LoadedServeCatalog, ApiError> {
+    let parsed = read_raw_serve_catalog(catalog_path)?;
+    validate_catalog_envelope(&parsed)?;
+
+    let mut quarantined = Vec::new();
+    let mut valid_repos = Vec::with_capacity(parsed.repositories.len());
+    let mut seen_repo_ids = BTreeSet::new();
+    for (idx, entry) in parsed.repositories.into_iter().enumerate() {
+        match validate_catalog_repo_entry(&entry, &mut seen_repo_ids) {
+            Ok(()) => valid_repos.push(entry),
+            Err(err) => quarantined.push(QuarantinedCatalogEntry {
+                kind: "repository",
+                entry_id: safe_quarantine_entry_id(&entry.id, idx),
+                error_code: err.code,
+                reason: sanitize_quarantine_reason(&err.message, catalog_path),
+            }),
+        }
+    }
+
+    let mut valid_hosts = Vec::with_capacity(parsed.remote_hosts.len());
+    let mut seen_host_ids = BTreeSet::new();
+    for (idx, host) in parsed.remote_hosts.into_iter().enumerate() {
+        match validate_catalog_remote_host_entry(&host, &mut seen_host_ids) {
+            Ok(()) => valid_hosts.push(host),
+            Err(err) => quarantined.push(QuarantinedCatalogEntry {
+                kind: "remote_host",
+                entry_id: safe_quarantine_entry_id(&host.id, idx),
+                error_code: err.code,
+                reason: sanitize_quarantine_reason(&err.message, catalog_path),
+            }),
+        }
+    }
+
+    Ok(LoadedServeCatalog {
+        catalog: ServeCatalogFile {
+            schema_version: parsed.schema_version,
+            port: parsed.port,
+            allowed_https_origins: parsed.allowed_https_origins,
+            repositories: valid_repos,
+            remote_hosts: valid_hosts,
+        },
+        quarantined,
+    })
 }
 
 /// Atomically persist `serve-catalog.json` as schema v2 (`0600` + `O_NOFOLLOW` + temp rename).
@@ -788,6 +894,9 @@ struct RegistryInner {
     merged: Vec<ManagedRepository>,
     in_memory_dynamic: Vec<CatalogWorkspaceEntry>,
     last_catalog_sig: Option<FileStatSig>,
+    quarantined: Vec<QuarantinedCatalogEntry>,
+    reported_quarantine_keys: BTreeSet<(String, String)>,
+    last_reload_error: Option<String>,
 }
 
 /// Thread-safe live workspace registry coordinating static `config` entries and dynamic
@@ -801,6 +910,7 @@ pub struct WorkspaceRegistry {
     browse_root_raw: Option<PathBuf>,
     browse_root: Option<PathBuf>,
     path_mappings: Vec<ValidatedPathMapping>,
+    host_logs: Option<Arc<HostLogRing>>,
     inner: RwLock<RegistryInner>,
 }
 
@@ -825,16 +935,20 @@ impl WorkspaceRegistry {
                     .map_err(|e| ServerError::InvalidConfig(e.message))?;
             }
         }
-        let (catalog_entries, last_sig) = if let Some(ref path) = catalog_path {
-            let loaded =
-                load_serve_catalog(path).map_err(|e| ServerError::InvalidConfig(e.message))?;
+        let (catalog_entries, quarantined, last_sig) = if let Some(ref path) = catalog_path {
+            let loaded = load_serve_catalog_with_quarantine(path)
+                .map_err(|e| ServerError::InvalidConfig(e.message))?;
             let sig = current_catalog_stat_sig(path);
-            (loaded.repositories, sig)
+            (loaded.catalog.repositories, loaded.quarantined, sig)
         } else {
-            (Vec::new(), None)
+            (Vec::new(), Vec::new(), None)
         };
         let merged = merge_static_and_catalog(&static_repos, &catalog_entries)
             .map_err(|e| ServerError::InvalidConfig(e.message))?;
+        let reported_quarantine_keys = quarantined
+            .iter()
+            .map(|q| (q.entry_id.clone(), q.reason.clone()))
+            .collect();
         Ok(Self {
             static_repos,
             catalog_path,
@@ -843,12 +957,77 @@ impl WorkspaceRegistry {
             browse_root_raw: None,
             browse_root: None,
             path_mappings: Vec::new(),
+            host_logs: None,
             inner: RwLock::new(RegistryInner {
                 merged,
                 in_memory_dynamic: Vec::new(),
                 last_catalog_sig: last_sig,
+                quarantined,
+                reported_quarantine_keys,
+                last_reload_error: None,
             }),
         })
+    }
+
+    /// Attach the controller [`HostLogRing`] and flush any startup catalog quarantine warnings
+    /// so `/api/v2/host` surfaces them immediately.
+    #[must_use]
+    pub fn with_host_logs(mut self, host_logs: Arc<HostLogRing>) -> Self {
+        let forbidden: Vec<&Path> = self.catalog_path.as_deref().into_iter().collect();
+        let startup_quarantined = {
+            let guard = self
+                .inner
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.quarantined.clone()
+        };
+        for item in &startup_quarantined {
+            Self::record_quarantine_log(&host_logs, item, &forbidden);
+        }
+        self.host_logs = Some(host_logs);
+        self
+    }
+
+    fn record_quarantine_log(
+        host_logs: &HostLogRing,
+        item: &QuarantinedCatalogEntry,
+        forbidden: &[&Path],
+    ) {
+        let msg = format!(
+            "Quarantined malformed serve-catalog {} '{}': {}",
+            item.kind, item.entry_id, item.reason
+        );
+        host_logs.record_with_forbidden_paths(
+            HostLogSourceV2::Controller,
+            HostLogLevelV2::Warn,
+            "catalog.quarantine",
+            Some(item.entry_id.clone()),
+            None,
+            None,
+            None,
+            &msg,
+            forbidden,
+        );
+    }
+
+    /// Return the current quarantined catalog entries skipped on startup or last reload.
+    #[must_use]
+    pub fn quarantined_entries(&self) -> Vec<QuarantinedCatalogEntry> {
+        let guard = self
+            .inner
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.quarantined.clone()
+    }
+
+    /// Return the last deduplicated catalog reload error, if the most recent reload failed.
+    #[must_use]
+    pub fn last_reload_error(&self) -> Option<String> {
+        let guard = self
+            .inner
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.last_reload_error.clone()
     }
 
     /// Explicitly configure the isolated Rust home root (takes precedence over `ANVIL_RS_HOME`
@@ -958,8 +1137,42 @@ impl WorkspaceRegistry {
         )
     }
 
+    fn record_reload_failure(&self, err: &ApiError, path: &Path, live_sig: Option<FileStatSig>) {
+        let safe_err = sanitize_quarantine_reason(&err.message, path);
+        let should_report = {
+            let mut guard = self
+                .inner
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let should_report = guard.last_reload_error.as_deref() != Some(safe_err.as_str());
+            guard.last_reload_error = Some(safe_err.clone());
+            guard.last_catalog_sig = live_sig;
+            should_report
+        };
+        if should_report && let Some(ref host_logs) = self.host_logs {
+            let forbidden = [path];
+            let msg =
+                format!("Serve catalog reload failed; keeping prior workspace list: {safe_err}");
+            host_logs.record_with_forbidden_paths(
+                HostLogSourceV2::Controller,
+                HostLogLevelV2::Warn,
+                "catalog.reload_error",
+                None,
+                None,
+                None,
+                None,
+                &msg,
+                &forbidden,
+            );
+        }
+    }
+
     /// Refresh in-memory merged workspaces if `serve-catalog.json` changed on disk (for example
     /// via external `anvil-rs prd parse` auto-enrollment). Returns `true` if the active list changed.
+    ///
+    /// Invalid individual entries are quarantined while keeping healthy workspaces available.
+    /// If the entire catalog file cannot be read or parsed, the prior workspace list is preserved
+    /// and the reload error is logged once until it changes or recovers.
     pub fn reload_from_disk_if_changed(&self) -> bool {
         let Some(ref path) = self.catalog_path else {
             return false;
@@ -974,20 +1187,53 @@ impl WorkspaceRegistry {
                 return false;
             }
         }
-        let Ok(loaded) = load_serve_catalog(path) else {
-            return false;
+        let forbidden = [path.as_path()];
+        let loaded = match load_serve_catalog_with_quarantine(path) {
+            Ok(loaded) => loaded,
+            Err(err) => {
+                self.record_reload_failure(&err, path, live_sig);
+                return false;
+            }
         };
-        let Ok(next_merged) = merge_static_and_catalog(&self.static_repos, &loaded.repositories)
-        else {
-            return false;
+        let next_merged =
+            match merge_static_and_catalog(&self.static_repos, &loaded.catalog.repositories) {
+                Ok(m) => m,
+                Err(err) => {
+                    self.record_reload_failure(&err, path, live_sig);
+                    return false;
+                }
+            };
+
+        let mut newly_quarantined = Vec::new();
+        let changed = {
+            let mut guard = self
+                .inner
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let changed = guard.merged != next_merged;
+            guard.merged = next_merged;
+            guard.last_catalog_sig = live_sig;
+            guard.last_reload_error = None;
+            let next_keys: BTreeSet<(String, String)> = loaded
+                .quarantined
+                .iter()
+                .map(|q| (q.entry_id.clone(), q.reason.clone()))
+                .collect();
+            for item in &loaded.quarantined {
+                let key = (item.entry_id.clone(), item.reason.clone());
+                if !guard.reported_quarantine_keys.contains(&key) {
+                    newly_quarantined.push(item.clone());
+                }
+            }
+            guard.reported_quarantine_keys = next_keys;
+            guard.quarantined = loaded.quarantined;
+            changed
         };
-        let mut guard = self
-            .inner
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let changed = guard.merged != next_merged;
-        guard.merged = next_merged;
-        guard.last_catalog_sig = live_sig;
+        for item in &newly_quarantined {
+            if let Some(ref host_logs) = self.host_logs {
+                Self::record_quarantine_log(host_logs, item, &forbidden);
+            }
+        }
         changed
     }
 
@@ -1299,7 +1545,7 @@ impl WorkspaceRegistry {
             ));
         }
         let validated_label = match explicit_label.map(str::trim).filter(|s| !s.is_empty()) {
-            Some(lbl) => Some(validate_workspace_label(lbl)?),
+            Some(lbl) => Some(check_workspace_label(lbl)?),
             None => None,
         };
 
@@ -1405,7 +1651,7 @@ impl WorkspaceRegistry {
                     .as_deref()
                     .or(Some(probe.project_id.as_str()))
                     .unwrap_or(repo_id.as_str());
-                validate_workspace_label(candidate).unwrap_or_else(|_| probe.project_id.clone())
+                check_workspace_label(candidate).unwrap_or_else(|_| probe.project_id.clone())
             }
         };
 

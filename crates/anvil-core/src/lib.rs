@@ -53,7 +53,7 @@ pub use drift::{
 };
 pub use error::{
     CanonicalJsonError, ConfigError, CoreError, SigningError, TransitionError, VerifyError,
-    YamlReferenceKind,
+    WorkspaceLabelViolation, YamlReferenceKind,
 };
 pub use gates::{
     ClaimBoundProofRequirement, ClaimVerdict, ClaimVerdictStatus, DelegatedReviewGateInput,
@@ -66,8 +66,9 @@ pub use gates::{
     is_verification_command, lint_intent, preview_evidence_gate,
 };
 pub use ids::{
-    ActorId, ClaimId, EventId, PrdId, ProjectId, ProofId, TaskId, claim_paths_overlap,
-    normalize_conflict_path, overlapping_path_owners,
+    ActorId, ClaimId, EventId, MAX_WORKSPACE_LABEL_BYTES, PrdId, ProjectId, ProofId, TaskId,
+    claim_paths_overlap, is_bidi_control, normalize_conflict_path, overlapping_path_owners,
+    validate_workspace_label,
 };
 pub use models::{
     AcceptanceDecision, AcceptanceProof, AssertionProof, ClaimGitContext,

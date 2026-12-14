@@ -5275,3 +5275,177 @@ fn implicit_web_workspace_reports_retired_settings_before_binding() {
         "{response}"
     );
 }
+
+#[test]
+fn gap_new_15_cli_doctor_reports_quarantined_catalog_entry_and_serve_add_rejects_u061c() {
+    use anvil_mcp::serve_catalog::{
+        CatalogWorkspaceEntry, CatalogWorkspaceSource, SERVE_CATALOG_FILENAME,
+        SERVE_CATALOG_SCHEMA_V2, ServeCatalogFile,
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let rust_home = tmp.path().join("rust-home");
+    fs::create_dir_all(&rust_home).unwrap();
+    let repo_a = tmp.path().join("repo-a");
+    let repo_b = tmp.path().join("repo-b");
+    let repo_c = tmp.path().join("repo-c");
+    for repo in [&repo_a, &repo_b, &repo_c] {
+        fs::create_dir_all(repo).unwrap();
+        let (ok, init, _, err) = run_cli(
+            repo,
+            tmp.path(),
+            &[("ANVIL_RS_HOME", rust_home.to_str().unwrap())],
+            &["--json", "init"],
+        );
+        assert!(ok, "init failed: {init} / {err}");
+    }
+
+    // 1. CLI `web add --label` rejects U+061C and AWS key-ID without partial catalog writes.
+    let catalog_path = rust_home.join(SERVE_CATALOG_FILENAME);
+    for bad_label in ["bad\u{061C}label", "AKIAIOSFODNN7EXAMPLE"] {
+        let (ok, out, _, err) = run_cli(
+            &repo_a,
+            tmp.path(),
+            &[("ANVIL_RS_HOME", rust_home.to_str().unwrap())],
+            &["--json", "web", "add", "--label", bad_label],
+        );
+        assert!(
+            !ok,
+            "expected web add to reject {bad_label:?}: {out} / {err}"
+        );
+        assert!(
+            !catalog_path.exists(),
+            "rejected label must not create partial catalog"
+        );
+    }
+
+    // 2. Seed a 3-entry serve-catalog.json with 1 malformed entry (U+061C label) and 2 healthy ones.
+    let state_of = |repo: &Path| {
+        let (ok, st, _, _) = run_cli(
+            repo,
+            tmp.path(),
+            &[("ANVIL_RS_HOME", rust_home.to_str().unwrap())],
+            &["--json", "status"],
+        );
+        assert!(ok);
+        let project_id = st["data"]["project_id"].as_str().unwrap().to_owned();
+        let ws = anvil_store::resolve_workspace_paths_in_rust_home(
+            repo,
+            &rust_home,
+            anvil_core::StateLayout::Home,
+        )
+        .unwrap();
+        (project_id, ws.canonical_repo_root, ws.state_dir)
+    };
+    let (pid_a, root_a, state_a) = state_of(&repo_a);
+    let (pid_b, root_b, state_b) = state_of(&repo_b);
+    let (pid_c, root_c, state_c) = state_of(&repo_c);
+
+    let catalog = ServeCatalogFile {
+        schema_version: SERVE_CATALOG_SCHEMA_V2,
+        port: None,
+        allowed_https_origins: Vec::new(),
+        repositories: vec![
+            CatalogWorkspaceEntry {
+                id: "111111111111111111111111".to_owned(),
+                label: "Healthy A".to_owned(),
+                project_id: pid_a,
+                repo_root: root_a,
+                state_dir: state_a,
+                native_writer: true,
+                source: CatalogWorkspaceSource::Config,
+                opened_at: None,
+            },
+            CatalogWorkspaceEntry {
+                id: "222222222222222222222222".to_owned(),
+                label: "Poisoned\u{061C}Label".to_owned(),
+                project_id: pid_b,
+                repo_root: root_b,
+                state_dir: state_b,
+                native_writer: true,
+                source: CatalogWorkspaceSource::Config,
+                opened_at: None,
+            },
+            CatalogWorkspaceEntry {
+                id: "333333333333333333333333".to_owned(),
+                label: "Healthy C".to_owned(),
+                project_id: pid_c,
+                repo_root: root_c,
+                state_dir: state_c,
+                native_writer: true,
+                source: CatalogWorkspaceSource::Config,
+                opened_at: None,
+            },
+        ],
+        remote_hosts: Vec::new(),
+    };
+    fs::write(
+        &catalog_path,
+        serde_json::to_string_pretty(&catalog).unwrap(),
+    )
+    .unwrap();
+
+    let (ok, doc, _, err) = run_cli(
+        &repo_a,
+        tmp.path(),
+        &[("ANVIL_RS_HOME", rust_home.to_str().unwrap())],
+        &["--json", "doctor"],
+    );
+    assert!(ok, "doctor failed: {doc} / {err}");
+    let findings = doc["data"]["findings"].as_array().unwrap();
+    let cat_finding = findings
+        .iter()
+        .find(|f| f["check"] == "serve_catalog")
+        .expect("serve_catalog doctor finding");
+    assert_eq!(cat_finding["severity"], "warning");
+    assert_eq!(cat_finding["detail"]["healthy_repositories"], 2);
+    assert_eq!(cat_finding["detail"]["quarantined_count"], 1);
+    assert_eq!(
+        cat_finding["detail"]["quarantined"][0]["entry_id"],
+        "222222222222222222222222"
+    );
+    assert!(
+        cat_finding["message"]
+            .as_str()
+            .unwrap()
+            .contains("222222222222222222222222")
+    );
+
+    // 3. Live `anvil-rs web` startup against the same mixed catalog succeeds, serves only the
+    // 2 healthy repos via `/api/v2/catalog`, and prints the structured quarantine warning to stderr.
+    let (mut guard, ready, _reader) = ServerGuard::spawn_with_env(
+        tmp.path(),
+        tmp.path(),
+        &[("ANVIL_RS_HOME", rust_home.to_str().unwrap())],
+        &["--json", "web", "--port", "0", "--no-fs-watcher"],
+    );
+    assert_eq!(ready["ok"], true, "{ready}");
+    let port = u16::try_from(ready["data"]["port"].as_u64().unwrap()).unwrap();
+    let cat_resp = http_get(port, "/api/v2/catalog");
+    assert_eq!(cat_resp.status, 200, "catalog resp: {:?}", cat_resp.body);
+    let cat_json: Value = serde_json::from_slice(&cat_resp.body).unwrap();
+    let repo_ids: Vec<&str> = cat_json["repositories"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        repo_ids,
+        vec!["111111111111111111111111", "333333333333333333333333"]
+    );
+    let mut stderr_pipe = guard.child.stderr.take().expect("piped stderr");
+    #[cfg(unix)]
+    let _ = guard.terminate_gracefully();
+    let mut stderr_text = String::new();
+    let _ = std::io::Read::read_to_string(&mut stderr_pipe, &mut stderr_text);
+    assert!(
+        stderr_text.contains("quarantined malformed serve-catalog")
+            && stderr_text.contains("222222222222222222222222"),
+        "expected quarantine warning on stderr, got: {stderr_text:?}"
+    );
+    assert!(
+        !stderr_text.contains('\u{061C}'),
+        "stderr warning must not echo raw U+061C control char: {stderr_text:?}"
+    );
+}

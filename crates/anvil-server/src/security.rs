@@ -449,12 +449,7 @@ pub fn load_api_key_from_env(var_name: &str) -> Result<ApiKeySecret, ServerError
     ApiKeySecret::new(raw)
 }
 
-fn is_bidi_control(c: char) -> bool {
-    matches!(
-        c,
-        '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
-    )
-}
+use anvil_core::is_bidi_control;
 
 /// Validate a configured `https://<host>[:port]` origin string and return `(origin, authority)`.
 pub fn validate_https_origin(raw: &str) -> Result<(String, String), ServerError> {
