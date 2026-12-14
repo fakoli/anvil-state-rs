@@ -9034,3 +9034,362 @@ async fn t101_verified_source_comparison_after_competing_write_and_divergent_loc
     assert_eq!(status, StatusCode::CONFLICT);
     assert_eq!(stale_redacted_err.error.code, "stale_state");
 }
+
+#[tokio::test]
+async fn t011_two_author_workbench_and_cli_rev5_to_rev7_both_directions_detached_recovery_and_replay()
+ {
+    async fn run_direction(workbench_wins_first: bool) {
+        let h = TestHarness::new();
+        let server = h.build_server(true);
+        let csrf = server.csrf_token().unwrap().to_owned();
+        let cli_store = Store::open(&h.state_dir).unwrap();
+        let uri = format!("/api/v2/repositories/{}/prds/collab", h.repo_id);
+        let pid = PrdId::new("PRD-collab").unwrap();
+
+        let rev_md = |rev: u64| {
+            format!(
+                "{}\n\n<!-- rev {rev} baseline -->\n",
+                SAMPLE_PRD_MD.replace("Demo Project PRD", &format!("Collab PRD v{rev}"))
+            )
+        };
+
+        // Advance PRD-collab to revision 5 and approve revision 5 via Workbench review -> approve.
+        let v1 = create_prd_document(&server, &h.repo_id, "collab", &rev_md(1)).await;
+        assert_eq!(v1.revision, 1);
+        let mut prev_sha = v1.source_digest.clone().unwrap();
+        for rev in 2..=5 {
+            let md = rev_md(rev);
+            let (st, doc): (_, PrdDocumentResponseV2) = read_json(
+                server
+                    .router()
+                    .oneshot(post_json_req(
+                        &format!("{uri}/revise"),
+                        &csrf,
+                        &PrdReviseRequestV2 {
+                            expected_revision: rev - 1,
+                            expected_source_digest: Some(prev_sha.clone()),
+                            markdown: md,
+                        },
+                    ))
+                    .await
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK);
+            assert_eq!(doc.revision, rev);
+            prev_sha = doc.source_digest.clone().unwrap();
+        }
+        let rev5_md = rev_md(5);
+        let rev5_sha = sha256_hex(rev5_md.as_bytes());
+        assert_eq!(prev_sha, rev5_sha);
+
+        for action in ["review", "approve"] {
+            let (st, preview): (_, PreviewResponseV2) = read_json(
+                server
+                    .router()
+                    .oneshot(post_json_req(
+                        &format!("{uri}/actions/preview"),
+                        &csrf,
+                        &serde_json::json!({
+                            "action": action,
+                            "expected_revision": 5,
+                        }),
+                    ))
+                    .await
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK);
+            let (st, _): (_, PrdDocumentResponseV2) = read_json(
+                server
+                    .router()
+                    .oneshot(post_json_req(
+                        &format!("{uri}/actions/confirm"),
+                        &csrf,
+                        &serde_json::json!({
+                            "preview_id": preview.preview_id,
+                            "confirmed": true,
+                        }),
+                    ))
+                    .await
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK);
+        }
+
+        // Both Workbench and CLI read verified rev 5.
+        let wb_v5 = request_prd_document(&server, get_req(&uri)).await;
+        assert_eq!(wb_v5.revision, 5);
+        assert_eq!(wb_v5.status, "approved");
+        assert_eq!(wb_v5.source_digest.as_deref(), Some(rev5_sha.as_str()));
+
+        let wb_edit = format!("{rev5_md}\n- Workbench Author Change: explicit reconcile.\n");
+        let cli_edit = format!("{rev5_md}\n- CLI Author Change: verify digest match.\n");
+        let reconciled_v7 = format!(
+            "{rev5_md}\n- Workbench Author Change: explicit reconcile.\n- CLI Author Change: verify digest match.\n"
+        );
+
+        if workbench_wins_first {
+            // Workbench wins rev 6.
+            let (st, v6): (_, PrdDocumentResponseV2) = read_json(
+                server
+                    .router()
+                    .oneshot(post_json_req(
+                        &format!("{uri}/revise"),
+                        &csrf,
+                        &PrdReviseRequestV2 {
+                            expected_revision: 5,
+                            expected_source_digest: Some(rev5_sha.clone()),
+                            markdown: wb_edit.clone(),
+                        },
+                    ))
+                    .await
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK);
+            assert_eq!(v6.revision, 6);
+            assert_eq!(v6.status, "draft");
+
+            // CLI submits stale rev 5 base -> recoverable PrdConflict.
+            let cli_conflict = cli_store
+                .sync_prd_bytes_if_base(
+                    pid.clone(),
+                    cli_edit.as_bytes(),
+                    ParsedPrdSyncMetadata::from_parsed_prd(&parse_prd(&cli_edit).unwrap()),
+                    &anvil_store::PrdWriteBase::revision(5, &rev5_sha),
+                    ActorId::new("cli:author").unwrap(),
+                    Timestamp::now(),
+                )
+                .expect_err("stale CLI write must fail with PrdConflict");
+            let conflict_detail = cli_conflict
+                .prd_conflict()
+                .expect("expected structured PrdConflict");
+            assert_eq!(conflict_detail.expected_revision, Some(5));
+            assert_eq!(conflict_detail.actual_revision, Some(6));
+
+            // CLI reads verified rev 6, merges both changes, and submits rev 7.
+            let verified_v6 = cli_store.read_verified_prd_source(&pid).unwrap();
+            assert_eq!(verified_v6.revision, 6);
+            assert_eq!(verified_v6.markdown, wb_edit);
+            let outcome_v7 = cli_store
+                .sync_prd_bytes_if_base(
+                    pid.clone(),
+                    reconciled_v7.as_bytes(),
+                    ParsedPrdSyncMetadata::from_parsed_prd(&parse_prd(&reconciled_v7).unwrap()),
+                    &anvil_store::PrdWriteBase::revision(6, &verified_v6.source_sha256),
+                    ActorId::new("cli:author").unwrap(),
+                    Timestamp::now(),
+                )
+                .unwrap();
+            assert_eq!(outcome_v7.prd().revision, 7);
+            assert_eq!(outcome_v7.prd().status, PrdStatus::Draft);
+        } else {
+            // CLI wins rev 6.
+            let outcome_v6 = cli_store
+                .sync_prd_bytes_if_base(
+                    pid.clone(),
+                    cli_edit.as_bytes(),
+                    ParsedPrdSyncMetadata::from_parsed_prd(&parse_prd(&cli_edit).unwrap()),
+                    &anvil_store::PrdWriteBase::revision(5, &rev5_sha),
+                    ActorId::new("cli:author").unwrap(),
+                    Timestamp::now(),
+                )
+                .unwrap();
+            assert_eq!(outcome_v6.prd().revision, 6);
+            assert_eq!(outcome_v6.prd().status, PrdStatus::Draft);
+            let events_at_rev6 = std::fs::read(cli_store.events_log_path()).unwrap();
+
+            // Workbench submits stale rev 5 base -> HTTP 409 stale_state, zero event writes.
+            let (st, conflict): (_, ApiV2ErrorEnvelope) = read_json(
+                server
+                    .router()
+                    .oneshot(post_json_req(
+                        &format!("{uri}/revise"),
+                        &csrf,
+                        &PrdReviseRequestV2 {
+                            expected_revision: 5,
+                            expected_source_digest: Some(rev5_sha.clone()),
+                            markdown: wb_edit.clone(),
+                        },
+                    ))
+                    .await
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(st, StatusCode::CONFLICT);
+            assert_eq!(conflict.error.code, "stale_state");
+            assert_eq!(
+                std::fs::read(cli_store.events_log_path()).unwrap(),
+                events_at_rev6
+            );
+
+            // Workbench reads verified rev 6, merges both changes, and submits rev 7.
+            let wb_v6 = request_prd_document(&server, get_req(&uri)).await;
+            assert_eq!(wb_v6.revision, 6);
+            assert_eq!(wb_v6.markdown.as_deref(), Some(cli_edit.as_str()));
+            let (st, v7): (_, PrdDocumentResponseV2) = read_json(
+                server
+                    .router()
+                    .oneshot(post_json_req(
+                        &format!("{uri}/revise"),
+                        &csrf,
+                        &PrdReviseRequestV2 {
+                            expected_revision: 6,
+                            expected_source_digest: wb_v6.source_digest.clone(),
+                            markdown: reconciled_v7.clone(),
+                        },
+                    ))
+                    .await
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK);
+            assert_eq!(v7.revision, 7);
+            assert_eq!(v7.status, "draft");
+        }
+
+        // Verify replay into a fresh DB + lineage on rev 7.
+        let expected_v7_sha = sha256_hex(reconciled_v7.as_bytes());
+        let replay_dir = h._tmp.path().join("replay-draft");
+        std::fs::create_dir_all(&replay_dir).unwrap();
+        let (replayed_snap, _) =
+            Store::replay_into_fresh_db(cli_store.events_log_path(), replay_dir.join("state.db"))
+                .unwrap();
+        let reopened = Store::open(&h.state_dir).unwrap();
+        assert_eq!(
+            reopened.canonical_snapshot().unwrap().state_sha256,
+            replayed_snap.state_sha256
+        );
+        let lineage = reopened.get_prd_lineage(&pid).unwrap();
+        assert_eq!(lineage.current.revision, 7);
+        assert_eq!(lineage.status, PrdStatus::Draft);
+        assert_eq!(lineage.current.source_sha256, expected_v7_sha);
+        let approved_rec = lineage
+            .approved
+            .as_ref()
+            .expect("earlier approved rev 5 preserved");
+        assert_eq!(approved_rec.revision, 5);
+        assert_eq!(approved_rec.source_sha256, rev5_sha);
+        let rev5_row = lineage
+            .revisions
+            .iter()
+            .find(|r| r.revision == 5)
+            .expect("rev 5 preserved in lineage");
+        assert_eq!(rev5_row.source_sha256, rev5_sha);
+
+        let verified_v7 = reopened.read_verified_prd_source(&pid).unwrap();
+        assert_eq!(verified_v7.markdown, reconciled_v7);
+        assert!(verified_v7.markdown.contains("Workbench Author Change"));
+        assert!(verified_v7.markdown.contains("CLI Author Change"));
+
+        // Separate Workbench review marks ONLY revision 7 `reviewed`, preserving rev 5 approval.
+        let (st, rev_preview): (_, PreviewResponseV2) = read_json(
+            server
+                .router()
+                .oneshot(post_json_req(
+                    &format!("{uri}/actions/preview"),
+                    &csrf,
+                    &serde_json::json!({
+                        "action": "review",
+                        "expected_revision": 7,
+                    }),
+                ))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let (st, reviewed_doc): (_, PrdDocumentResponseV2) = read_json(
+            server
+                .router()
+                .oneshot(post_json_req(
+                    &format!("{uri}/actions/confirm"),
+                    &csrf,
+                    &serde_json::json!({
+                        "preview_id": rev_preview.preview_id,
+                        "confirmed": true,
+                    }),
+                ))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(reviewed_doc.revision, 7);
+        assert_eq!(reviewed_doc.status, "reviewed");
+
+        let replay_rev_dir = h._tmp.path().join("replay-reviewed");
+        std::fs::create_dir_all(&replay_rev_dir).unwrap();
+        let (replayed_rev_snap, _) = Store::replay_into_fresh_db(
+            reopened.events_log_path(),
+            replay_rev_dir.join("state.db"),
+        )
+        .unwrap();
+        assert_eq!(
+            reopened.canonical_snapshot().unwrap().state_sha256,
+            replayed_rev_snap.state_sha256
+        );
+        let reviewed_lineage = reopened.get_prd_lineage(&pid).unwrap();
+        assert_eq!(reviewed_lineage.current.revision, 7);
+        assert_eq!(reviewed_lineage.status, PrdStatus::Reviewed);
+        let reviewed_approved = reviewed_lineage
+            .approved
+            .as_ref()
+            .expect("earlier approved rev 5 preserved after rev 7 review");
+        assert_eq!(reviewed_approved.revision, 5);
+        assert_eq!(reviewed_approved.source_sha256, rev5_sha);
+
+        // Unbound/detached draft recovery: missing base (`Absent`) fails closed without mutating events,
+        // then reading verified rev 7 and explicitly binding `(7, rev7_sha)` recovers cleanly to rev 8.
+        let detached_md = format!("{reconciled_v7}\n- Detached Workbench Recovery.\n");
+        let events_before_detached = std::fs::read(reopened.events_log_path()).unwrap();
+        let unbound_err = reopened
+            .sync_prd_bytes_if_base(
+                pid.clone(),
+                detached_md.as_bytes(),
+                ParsedPrdSyncMetadata::from_parsed_prd(&parse_prd(&detached_md).unwrap()),
+                &anvil_store::PrdWriteBase::Absent,
+                ActorId::new("cli:detached").unwrap(),
+                Timestamp::now(),
+            )
+            .expect_err("unbound Absent write must fail closed against existing rev 7");
+        let unbound_detail = unbound_err
+            .prd_conflict()
+            .expect("unbound Absent write must return structured PrdConflict");
+        assert_eq!(
+            unbound_detail.kind,
+            anvil_store::PrdConflictKind::AlreadyExists
+        );
+        assert_eq!(unbound_detail.actual_revision, Some(7));
+        assert_eq!(
+            std::fs::read(reopened.events_log_path()).unwrap(),
+            events_before_detached
+        );
+
+        let fresh_v7 = request_prd_document(&server, get_req(&uri)).await;
+        let (st, v8): (_, PrdDocumentResponseV2) = read_json(
+            server
+                .router()
+                .oneshot(post_json_req(
+                    &format!("{uri}/revise"),
+                    &csrf,
+                    &PrdReviseRequestV2 {
+                        expected_revision: fresh_v7.revision,
+                        expected_source_digest: fresh_v7.source_digest.clone(),
+                        markdown: detached_md,
+                    },
+                ))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(v8.revision, 8);
+        assert_eq!(v8.status, "draft");
+    }
+
+    run_direction(true).await;
+    run_direction(false).await;
+}

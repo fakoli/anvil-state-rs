@@ -271,6 +271,90 @@ draft text. Disable automatic restore if a stale save replaces a newer revision.
 Keep manual recovery available.
 ````
 
+## Collaborate across CLI, MCP, and Workbench
+
+Two authors or agents can edit the same PRD concurrently across the CLI, MCP, and
+Workbench without overwriting each other. Every submission is checked against the
+revision and SHA-256 digest the author started from, and every submitted revision
+is stored as an immutable verified copy.
+
+### Operations that never change submitted state
+
+The following operations are strictly local or read-only and leave the submitted
+PRD, revision number, status, and event log unchanged:
+
+- Editing a local Markdown file on disk or in the Workbench editor.
+- Exporting an independent draft with `anvil-rs prd show --id <slug> --out draft.md`
+  (which writes `draft.md` and its paired `draft.md.anvil-base.json` sidecar).
+- Inspecting or assessing a PRD with `anvil-rs prd show --id <slug> --profile <lean|standard|rich>`
+  or MCP `show_prd`.
+- Comparing a local draft against the latest submission with
+  `anvil-rs prd parse --id <slug> --file draft.md --compare`.
+- Rebinding a local draft's base with `--reconcile` or **Reconcile to vN**, or
+  discarding a local draft in Workbench.
+
+### Revision `5 -> 6 -> 7`: competing edits from the same base
+
+Suppose `PRD-collab` is currently at **revision 5** (`approved`), and two authors
+start from revision 5 at the same time:
+
+1. **Start from the verified revision 5 base.**
+   - **CLI:** export an independent draft and paired base sidecar:
+     ```console
+     anvil-rs prd show --id collab --out cli-draft.md
+     ```
+   - **MCP:** call `show_prd` with `{"prd": "collab"}` to receive the verified
+     `markdown` along with `base.expected_revision` (`5`), `base.expected_digest`,
+     and `base.workspace_key`.
+   - **Workbench:** open `PRD-collab` at `http://127.0.0.1:4173` (or your
+     configured loopback port). Local edits are saved per `(repository, prd)` in
+     browser storage alongside `{ baseRevision: 5, baseDigest }`.
+
+2. **First writer submits revision 6.**
+   Whichever author submits first against base revision 5 creates **revision 6**
+   in `draft` status. Earlier approved revision 5 remains recorded unchanged in
+   lineage.
+
+3. **Second writer hits a recoverable conflict, compares, reconciles, and submits revision 7.**
+   When the second author submits with stale base revision 5, Anvil rejects the
+   write with `stale_state` (HTTP `409` in Workbench), reports both expected
+   revision `5` and current revision `6`, and leaves the losing draft intact:
+   - **CLI:**
+     ```console
+     anvil-rs prd parse --id collab --file cli-draft.md --compare
+     # Merge both authors' changes into cli-draft.md, then rebind the base without submitting:
+     anvil-rs prd parse --id collab --file cli-draft.md --reconcile
+     # Submit the reconciled draft as revision 7:
+     anvil-rs prd parse --id collab --file cli-draft.md
+     ```
+   - **MCP:** call `show_prd` to read verified revision 6, merge both changes into
+     the local draft file, and call `parse_prd` with `expected_revision: 6`,
+     `expected_digest`, and `expected_workspace_key`.
+   - **Workbench:** review the side-by-side comparison of your local draft against
+     verified revision 6, merge the intended edits, click **Reconcile to v6**
+     (rebinds the local base without submitting), and then click
+     **Save New Version**.
+
+   Resubmitting against revision 6 creates **revision 7** in `draft` status
+   containing both authors' changes.
+
+### Recover an unbound or detached draft
+
+If a local Markdown file has no `.anvil-base.json` sidecar (or a legacy browser
+draft has no recorded base), automatic submission is refused fail-closed. Compare
+the draft against the current verified submission first (`--compare`, `show_prd`,
+or Workbench comparison), then explicitly bind the base (`--reconcile`, explicit
+`expected_revision` and `expected_digest`, or **Reconcile to vN**) before
+submitting.
+
+### Separate review and approval per revision
+
+Submitting revision 7 always creates a `draft` revision and never inherits
+revision 5's approval. Lineage continues to report revision 5 as the earlier
+approved revision unchanged. A separate review action bound to revision 7 marks
+only revision 7 `reviewed`, and explicit approval is required before planning
+against revision 7.
+
 ## Recover a native Rust checkpoint after a rich PRD upgrade
 
 Direct downgrade after writing rich events is unsupported. The v0.3 reader rejects
