@@ -263,6 +263,7 @@ enum BatchKind<'a> {
         inspected: &'a PrdView,
         expected: &'a ExpectedPrdRevision,
         priorities: &'a [TaskPriority],
+        from_approved_snapshot: bool,
     },
     Transitions,
     Reopen {
@@ -939,6 +940,28 @@ impl Store {
         .into())
     }
 
+    fn check_inspected_approved_snapshot(
+        inspected: &PrdView,
+        current: &PrdView,
+    ) -> Result<(), StoreError> {
+        if current == inspected
+            && current.status == PrdStatus::Approved
+            && current.approved_revision == Some(current.revision)
+            && current.approved_content_sha256.as_deref() == Some(current.content_sha256.as_str())
+            && current
+                .approved_markdown
+                .as_deref()
+                .is_some_and(|md| anvil_core::sha256_hex(md.as_bytes()) == current.content_sha256)
+        {
+            return Ok(());
+        }
+        Err(TransitionError::OwningPrdLineageMismatch {
+            prd_id: current.prd_id.to_string(),
+            reason: "approved PRD snapshot changed or is unavailable".to_owned(),
+        }
+        .into())
+    }
+
     /// Atomically allocate and publish a ready task. Its origin is part of the
     /// single durable event so replay never needs to infer approval or readiness.
     pub fn add_small_task(
@@ -1429,6 +1452,7 @@ impl Store {
     /// `expected.expected_revision` and `expected.expected_source_sha256` inside the store
     /// write lock before appending any task-creation events.
     /// Advisory extras have no approved checks and remain manual drafts.
+    #[allow(clippy::too_many_arguments)]
     pub fn create_prioritized_plan_for_revision(
         &self,
         inspected: &PrdView,
@@ -1437,6 +1461,36 @@ impl Store {
         extras: Vec<CreateTaskInput>,
         actor: ActorId,
         now: Timestamp,
+    ) -> Result<Vec<Event>, StoreError> {
+        self.create_prioritized_plan_inner(inspected, expected, planned, extras, actor, now, false)
+    }
+
+    /// Atomically commit a planned task batch strictly from the stored `approved_markdown`
+    /// snapshot (`R004`, `T104`), verifying the approved snapshot under the write lock without
+    /// reading any editable file on disk.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_prioritized_plan_from_approved_revision(
+        &self,
+        inspected: &PrdView,
+        expected: &ExpectedPrdRevision,
+        planned: Vec<(CreateTaskInput, TaskPriority)>,
+        extras: Vec<CreateTaskInput>,
+        actor: ActorId,
+        now: Timestamp,
+    ) -> Result<Vec<Event>, StoreError> {
+        self.create_prioritized_plan_inner(inspected, expected, planned, extras, actor, now, true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn create_prioritized_plan_inner(
+        &self,
+        inspected: &PrdView,
+        expected: &ExpectedPrdRevision,
+        planned: Vec<(CreateTaskInput, TaskPriority)>,
+        extras: Vec<CreateTaskInput>,
+        actor: ActorId,
+        now: Timestamp,
+        from_approved_snapshot: bool,
     ) -> Result<Vec<Event>, StoreError> {
         if planned
             .iter()
@@ -1472,6 +1526,7 @@ impl Store {
             inspected,
             expected,
             priorities: &priorities,
+            from_approved_snapshot,
         };
         self.run_batch_mutations(mutations, actor, now, kind)
     }
@@ -1558,16 +1613,24 @@ impl Store {
         kind: BatchKind<'_>,
     ) -> Result<Vec<Event>, StoreError> {
         use anvil_core::TaskOrigin;
-        let (audit_action, inspected_prd, expected_prd) = match kind {
-            BatchKind::Mixed => ("events_batch", None, None),
-            BatchKind::Manual => ("task_created_batch", None, None),
+        let (audit_action, inspected_prd, expected_prd, from_approved_snapshot) = match kind {
+            BatchKind::Mixed => ("events_batch", None, None, false),
+            BatchKind::Manual => ("task_created_batch", None, None, false),
             BatchKind::Plan {
                 inspected,
                 expected,
+                from_approved_snapshot,
                 ..
-            } => ("task_created_batch", Some(inspected), Some(expected)),
-            BatchKind::Transitions => ("task_status_changed_batch", None, None),
-            BatchKind::Reopen { inspected, .. } => ("task_status_changed_batch", inspected, None),
+            } => (
+                "task_created_batch",
+                Some(inspected),
+                Some(expected),
+                from_approved_snapshot,
+            ),
+            BatchKind::Transitions => ("task_status_changed_batch", None, None, false),
+            BatchKind::Reopen { inspected, .. } => {
+                ("task_status_changed_batch", inspected, None, false)
+            }
         };
         if mutations.is_empty() && inspected_prd.is_none() {
             return Ok(Vec::new());
@@ -1593,7 +1656,11 @@ impl Store {
                     }
                     .into());
                 }
-                self.check_inspected_prd(lock, inspected, &prd)?;
+                if from_approved_snapshot {
+                    Self::check_inspected_approved_snapshot(inspected, &prd)?;
+                } else {
+                    self.check_inspected_prd(lock, inspected, &prd)?;
+                }
                 let lineage = prd_approval_lineage_from_view(&prd);
                 lineage.validate_approved(&prd.prd_id)?;
                 prd_cache.insert(prd.prd_id.clone(), (prd, lineage));

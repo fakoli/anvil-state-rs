@@ -1858,7 +1858,9 @@ mod packet_context {
                 requirements: vec!["R001".into()],
                 line: 1,
             }),
+            requirements: Vec::new(),
             acceptance_criteria: task.acceptance_criteria,
+            prior_refusals: Vec::new(),
             likely_files: vec![],
             constraints: vec![],
             dependencies: vec![],
@@ -1886,12 +1888,19 @@ mod packet_context {
 
     #[test]
     fn lean_packets_preserve_task_proof_and_assumption_content_and_include_non_goals() {
+        use anvil_core::PacketRequirementRef;
+
         let input = input(PacketVariant::Lightweight);
         let original = render_work_packet(&input);
         let lean = parse_prd(LEAN).unwrap();
+        let mut expected_lean_input = input.clone();
+        expected_lean_input.requirements = vec![PacketRequirementRef {
+            id: "R001".into(),
+            text: "Save.".into(),
+        }];
         assert_eq!(
             render_work_packet_with_prd(&input, &lean).unwrap(),
-            original
+            render_work_packet(&expected_lean_input)
         );
         let prd = parse_prd(&format!("{LEAN}\n## Non-Goals\n- Remote writes.\n")).unwrap();
         let packet = render_work_packet_with_prd(&input, &prd).unwrap();

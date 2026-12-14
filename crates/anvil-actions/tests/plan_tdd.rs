@@ -539,3 +539,188 @@ fn gap_new_16_plan_with_expected_revision_rejects_intervening_revision_and_ident
     assert_eq!(tasks.len(), 1);
     assert_eq!(tasks[0].task_id, committed.outcome.created_tasks[0]);
 }
+
+#[test]
+fn t104_plan_approved_reads_only_stored_approved_revision_ignoring_unsubmitted_drafts_and_deleted_files()
+ {
+    use anvil_actions::plan::plan_approved;
+    use anvil_core::{EvidenceGatePolicy, PrdId, PrdStatus, ProjectId, parse_prd, sha256_hex};
+    use anvil_store::{ParsedPrdSyncMetadata, Store};
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::init(
+        dir.path(),
+        ProjectId::new("t104-plan-approved").unwrap(),
+        "T104 Plan Approved",
+        actor(),
+        Timestamp::now(),
+        EvidenceGatePolicy::default(),
+    )
+    .unwrap();
+    let now = Timestamp::now();
+    let prd_id = PrdId::new("PRD-approved-only").unwrap();
+
+    let v1_md = "\
+# Project: Approved Planning v1
+
+## Summary
+
+Plan strictly from stored approved text.
+
+## Goals
+
+- Read only approved PRD snapshots.
+
+## Requirements
+
+- R001: Ignore unsubmitted disk edits and newer drafts.
+
+## Features
+
+### F001: Approved Plan
+
+**Requirements:** R001
+
+## Tasks
+
+### T001: Approved task
+
+**Feature:** F001
+**Priority:** high
+**Acceptance criteria:**
+- Created from approved revision 1.
+**Verification:**
+- `echo approved-v1`
+";
+    let v2_unapproved_md = format!(
+        "{v1_md}\n### T002: Unapproved draft task\n\n**Feature:** F001\n**Priority:** high\n**Acceptance criteria:**\n- Must never be created from an unapproved draft.\n**Verification:**\n- `echo unapproved-v2`\n"
+    );
+
+    let parsed_v1 = parse_prd(v1_md).unwrap();
+    store
+        .sync_prd_bytes(
+            prd_id.clone(),
+            v1_md.as_bytes(),
+            ParsedPrdSyncMetadata::from_parsed_prd(&parsed_v1),
+            actor(),
+            now,
+        )
+        .unwrap();
+    let authority = ApprovalAuthority::human_confirmed(actor());
+    let inspected_v1 = store.get_prd(&prd_id).unwrap();
+    approve(&store, &inspected_v1, None, Some(&authority), actor(), now).unwrap();
+
+    // Mutate AND delete the editable managed file on disk; `plan_approved` must ignore it completely.
+    let managed = store.managed_prd_path(&prd_id);
+    std::fs::write(&managed, &v2_unapproved_md).unwrap();
+    std::fs::remove_file(&managed).unwrap();
+    assert!(!managed.exists());
+
+    let planned = plan_approved(&store, &prd_id, false, actor(), now).unwrap();
+    assert_eq!(planned.created_tasks.len(), 1);
+    assert_eq!(planned.created_tasks[0].as_str(), "approved-only:T001");
+    assert!(
+        !planned
+            .created_tasks
+            .iter()
+            .any(|id| id.bare_part() == "T002"),
+        "unsubmitted disk task T002 must never be planned"
+    );
+
+    // Syncing an unapproved rev 2 draft adds T002 to the draft; `plan_approved` must fail closed
+    // and create zero tasks from the unapproved revision.
+    let parsed_v2 = parse_prd(&v2_unapproved_md).unwrap();
+    store
+        .sync_prd_bytes(
+            prd_id.clone(),
+            v2_unapproved_md.as_bytes(),
+            ParsedPrdSyncMetadata::from_parsed_prd(&parsed_v2),
+            actor(),
+            now.checked_add_secs(10).unwrap(),
+        )
+        .unwrap();
+    let err_draft = plan_approved(
+        &store,
+        &prd_id,
+        false,
+        actor(),
+        now.checked_add_secs(11).unwrap(),
+    )
+    .unwrap_err();
+    assert_eq!(err_draft.kind, RefusalKind::PrdNotApproved);
+    assert_eq!(
+        store.list_tasks_for_prd(&prd_id).unwrap().len(),
+        1,
+        "unapproved draft must create zero new tasks"
+    );
+
+    // Historical/legacy approved PRD missing `approved_markdown` while a valid decoy file exists
+    // on disk: `plan_approved` must fail closed without loading the fallback file.
+    let missing_id = PrdId::new("PRD-missing-approved-md").unwrap();
+    store
+        .create_prd(
+            missing_id.clone(),
+            "Historical Approved PRD",
+            sha256_hex(v1_md.as_bytes()),
+            actor(),
+            now.checked_add_secs(12).unwrap(),
+        )
+        .unwrap();
+    store
+        .transition_prd(
+            &missing_id,
+            PrdStatus::Reviewed,
+            None,
+            None,
+            actor(),
+            now.checked_add_secs(13).unwrap(),
+        )
+        .unwrap();
+    store
+        .transition_prd(
+            &missing_id,
+            PrdStatus::Approved,
+            None,
+            Some(&authority),
+            actor(),
+            now.checked_add_secs(14).unwrap(),
+        )
+        .unwrap();
+    let decoy_managed = store.managed_prd_path(&missing_id);
+    std::fs::create_dir_all(decoy_managed.parent().unwrap()).unwrap();
+    std::fs::write(&decoy_managed, v1_md).unwrap();
+    let err_missing = plan_approved(
+        &store,
+        &missing_id,
+        false,
+        actor(),
+        now.checked_add_secs(15).unwrap(),
+    )
+    .unwrap_err();
+    assert_eq!(err_missing.kind, RefusalKind::StoreError);
+    assert!(
+        err_missing
+            .to_string()
+            .contains("approved Markdown is missing"),
+        "unexpected error for unreadable approved snapshot: {err_missing:?}"
+    );
+    assert!(
+        store.list_tasks_for_prd(&missing_id).unwrap().is_empty(),
+        "missing approved_markdown must create zero tasks from decoy file"
+    );
+
+    // F007: `plan_approved_with_expected_revision` checks expected base BEFORE `require_approved`,
+    // returning `StaleRevision` when a caller passes a stale rev-1 base against draft rev-2.
+    let stale_v1_expected = anvil_actions::plan::ExpectedPrdRevision::from_prd(&inspected_v1);
+    let err_stale = anvil_actions::plan::plan_approved_with_expected_revision(
+        &store,
+        &stale_v1_expected,
+        &prd_id,
+        false,
+        Vec::new(),
+        actor(),
+        now.checked_add_secs(16).unwrap(),
+    )
+    .unwrap_err();
+    assert_eq!(err_stale.kind, RefusalKind::StaleRevision);
+}

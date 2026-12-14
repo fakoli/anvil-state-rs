@@ -26,6 +26,8 @@ pub const DOMAIN_ATTEMPT_VIEW: &str = "anvil.state.attempt-view.v1\0";
 pub const EVIDENCE_PREFLIGHT_SCHEMA_ID: &str = "anvil.state.evidence-preflight.v1";
 /// Domain separator for `evidence-preflight` canonical SHA-256 digests.
 pub const DOMAIN_EVIDENCE_PREFLIGHT: &str = "anvil.state.evidence-preflight.v1\0";
+/// Maximum UTF-8 byte length of a single prior refusal's failing output excerpt (`R003`, `T105`).
+pub const MAX_REFUSAL_OUTPUT_BYTES: usize = 1024;
 
 /// Typed errors for packet / attempt-view / preflight rendering.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -94,6 +96,30 @@ pub struct RequiredProofSpec {
     pub passing_exit_codes: Vec<i32>,
 }
 
+/// Full requirement statement rendered next to acceptance criteria in a work packet (`R003`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PacketRequirementRef {
+    /// Canonical requirement ID (for example, `"R001"`).
+    pub id: String,
+    /// Complete requirement text from the approved PRD.
+    pub text: String,
+}
+
+/// Earlier refusal (review rejection or failed check) rendered into a work packet (`R003`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PacketRefusalRef {
+    /// Human-readable reason for the refusal.
+    pub reason: String,
+    /// Bounded failing command output excerpt, if captured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failing_output: Option<String>,
+    /// Optional timestamp when the refusal was recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recorded_at: Option<Timestamp>,
+}
+
 /// Active claim metadata rendered into a work packet.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -137,8 +163,12 @@ pub struct WorkPacketInput {
     pub description: String,
     /// Owning feature (used for requirement-scoped assumption filtering).
     pub feature: Option<ParsedFeature>,
+    /// Full requirements served by this task (populated from the approved PRD when empty).
+    pub requirements: Vec<PacketRequirementRef>,
     /// Acceptance criteria bullets.
     pub acceptance_criteria: Vec<String>,
+    /// Earlier refusals (review rejections and failed checks) for this task (`R003`).
+    pub prior_refusals: Vec<PacketRefusalRef>,
     /// Declared likely files.
     pub likely_files: Vec<String>,
     /// Constraints / non-goals / implementation notes.
@@ -186,8 +216,14 @@ pub struct WorkPacketJson {
     pub variant: PacketVariant,
     /// Goal description.
     pub description: String,
+    /// Full requirements served by this task (`R003`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub requirements: Vec<PacketRequirementRef>,
     /// Acceptance criteria.
     pub acceptance_criteria: Vec<String>,
+    /// Earlier refusals (review rejections and failed checks) for this task (`R003`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub prior_refusals: Vec<PacketRefusalRef>,
     /// Likely modified files.
     pub likely_files: Vec<String>,
     /// Constraints / non-goals.
@@ -528,6 +564,27 @@ pub fn render_work_packet_with_prd(
     prd: &ParsedPrd,
 ) -> Result<WorkPacket, PacketError> {
     let mut context = PacketContext::from_input(input);
+    let requirements_in_scope = feature_requirements(input.feature.as_ref());
+    let mut resolved_requirements = if !input.requirements.is_empty() {
+        input.requirements.clone()
+    } else if !requirements_in_scope.is_empty() {
+        prd.requirements
+            .iter()
+            .filter(|req| requirements_in_scope.contains(req.id.as_str()))
+            .map(|req| PacketRequirementRef {
+                id: req.id.clone(),
+                text: req.text.clone(),
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    if resolved_requirements
+        .iter()
+        .any(|r| unsafe_instruction(&r.id) || unsafe_instruction(&r.text))
+    {
+        return Err(PacketError::UnsafeMandatoryContext);
+    }
     context
         .constraints
         .extend(prd.non_goals.iter().map(|goal| format!("Non-goal: {goal}")));
@@ -539,7 +596,7 @@ pub fn render_work_packet_with_prd(
         });
     }
 
-    let requirements = feature_requirements(input.feature.as_ref());
+    let requirements = requirements_in_scope;
     let mut global_optional = Vec::new();
     for section in &prd.rich_context.sections {
         for block in &section.blocks {
@@ -612,9 +669,44 @@ pub fn render_work_packet_with_prd(
         return Err(PacketError::UnsafeMandatoryContext);
     }
 
-    let packet = render_packet(input, Some(context));
+    let mut effective_input = input.clone();
+    effective_input.requirements = std::mem::take(&mut resolved_requirements);
+    let packet = render_packet(&effective_input, Some(context));
     canonical_json_bytes(&packet).map_err(|_| PacketError::DeliveryLimit)?;
     Ok(packet)
+}
+
+fn bound_refusal_output(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let sanitized = sanitize_multiline(&redact_text(trimmed));
+    if sanitized.len() <= MAX_REFUSAL_OUTPUT_BYTES {
+        return Some(sanitized);
+    }
+    let suffix = "\n...(truncated)";
+    let mut end = MAX_REFUSAL_OUTPUT_BYTES.saturating_sub(suffix.len());
+    while end > 0 && !sanitized.is_char_boundary(end) {
+        end -= 1;
+    }
+    Some(format!("{}{suffix}", &sanitized[..end]))
+}
+
+fn fence_for_text(text: &str) -> String {
+    let mut max_run = 0usize;
+    let mut current = 0usize;
+    for b in text.bytes() {
+        if b == b'`' {
+            current += 1;
+            if current > max_run {
+                max_run = current;
+            }
+        } else {
+            current = 0;
+        }
+    }
+    "`".repeat(max_run.max(2) + 1)
 }
 
 /// Count partially included blocks as omitted. Reserve marker space only if
@@ -746,16 +838,70 @@ fn render_packet(input: &WorkPacketInput, context: Option<PacketContext>) -> Wor
     lines.push(format!("**Type:** {}", task_type_str(input.task_type)));
     lines.push(String::new());
 
-    lines.push("## Goal".to_owned());
-    lines.push(String::new());
-    lines.push(sanitize_multiline(&input.description));
-    lines.push(String::new());
+    if !input.description.trim().is_empty() {
+        lines.push("## Goal".to_owned());
+        lines.push(String::new());
+        lines.push(sanitize_multiline(&input.description));
+        lines.push(String::new());
+    }
+
+    if !input.requirements.is_empty() {
+        lines.push("## Requirements".to_owned());
+        lines.push(String::new());
+        for req in &input.requirements {
+            let text = if validated {
+                req.text.trim().to_owned()
+            } else {
+                sanitize_multiline(&req.text)
+            };
+            lines.push(format!("- **{}:** {text}", sanitize_single_line(&req.id)));
+        }
+        lines.push(String::new());
+    }
 
     if !input.acceptance_criteria.is_empty() {
         lines.push("## Acceptance criteria".to_owned());
         lines.push(String::new());
         for item in &input.acceptance_criteria {
             lines.push(format!("- {}", sanitize_single_line(item)));
+        }
+        lines.push(String::new());
+    }
+
+    let bounded_refusals: Vec<PacketRefusalRef> = input
+        .prior_refusals
+        .iter()
+        .map(|refusal| {
+            let reason = sanitize_single_line(&redact_text(&refusal.reason));
+            let failing_output = refusal
+                .failing_output
+                .as_deref()
+                .and_then(bound_refusal_output);
+            PacketRefusalRef {
+                reason,
+                failing_output,
+                recorded_at: refusal.recorded_at,
+            }
+        })
+        .collect();
+
+    if !bounded_refusals.is_empty() {
+        lines.push("## Earlier refusals".to_owned());
+        lines.push(String::new());
+        for refusal in &bounded_refusals {
+            if let Some(ts) = refusal.recorded_at {
+                lines.push(format!("- [{}] {}", ts, refusal.reason));
+            } else {
+                lines.push(format!("- {}", refusal.reason));
+            }
+            if let Some(ref output) = refusal.failing_output {
+                let fence = fence_for_text(output);
+                lines.push(format!("  {fence}text"));
+                for out_line in output.lines() {
+                    lines.push(format!("  {out_line}"));
+                }
+                lines.push(format!("  {fence}"));
+            }
         }
         lines.push(String::new());
     }
@@ -796,19 +942,19 @@ fn render_packet(input: &WorkPacketInput, context: Option<PacketContext>) -> Wor
         lines.push(String::new());
     }
 
-    lines.push("## Constraints / non-goals".to_owned());
-    lines.push(String::new());
-    if context.constraints.is_empty() {
-        lines.push("None declared.".to_owned());
-    } else if validated {
-        // Never flatten or indent required design fragments.
-        lines.extend(context.constraints.iter().cloned());
-    } else {
-        for c in &context.constraints {
-            lines.push(format!("- {}", sanitize_single_line(c)));
+    if !context.constraints.is_empty() {
+        lines.push("## Constraints / non-goals".to_owned());
+        lines.push(String::new());
+        if validated {
+            // Never flatten or indent required design fragments.
+            lines.extend(context.constraints.iter().cloned());
+        } else {
+            for c in &context.constraints {
+                lines.push(format!("- {}", sanitize_single_line(c)));
+            }
         }
+        lines.push(String::new());
     }
-    lines.push(String::new());
 
     if !context.decisions.is_empty() {
         lines.push("## Decisions affecting this task".to_owned());
@@ -854,9 +1000,19 @@ fn render_packet(input: &WorkPacketInput, context: Option<PacketContext>) -> Wor
         lines.push(String::new());
     }
 
-    // Verification & evidence contracts are ALWAYS rendered in full (never trimmed in compact mode).
-    lines.push("## Verification".to_owned());
-    lines.push(String::new());
+    // Verification & evidence contracts are ALWAYS rendered in full (never trimmed in compact mode),
+    // and omitted completely when nothing is declared (`R003`).
+    let has_verification = !input.verification.required_commands.is_empty()
+        || input.verification.require_independent_verification
+        || input.verification.require_diff_proof
+        || !input.required_evidence.is_empty()
+        || !input.required_proofs.is_empty()
+        || !input.claims.is_empty()
+        || !input.artifact_assertions.is_empty();
+    if has_verification {
+        lines.push("## Verification".to_owned());
+        lines.push(String::new());
+    }
     if !input.verification.required_commands.is_empty() {
         lines.push("Commands:".to_owned());
         for cmd in &input.verification.required_commands {
@@ -999,7 +1155,9 @@ fn render_packet(input: &WorkPacketInput, context: Option<PacketContext>) -> Wor
         task_type: input.task_type,
         variant,
         description: input.description.clone(),
+        requirements: input.requirements.clone(),
         acceptance_criteria: input.acceptance_criteria.clone(),
+        prior_refusals: bounded_refusals,
         likely_files: input.likely_files.clone(),
         constraints,
         dependencies_completed: deps_completed,

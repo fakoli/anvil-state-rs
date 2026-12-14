@@ -110,6 +110,98 @@ pub fn plan(
     Ok(plan_with_extras(store, inspected, markdown, qualify, Vec::new(), actor, now)?.outcome)
 }
 
+/// Plan strictly from the stored approved PRD snapshot (`prds.approved_markdown`),
+/// never reading any editable file on disk (`R004`, `T104`).
+pub fn plan_approved(
+    store: &Store,
+    prd_id: &PrdId,
+    qualify: bool,
+    actor: ActorId,
+    now: Timestamp,
+) -> Result<PlanOutcome, Refusal> {
+    Ok(plan_approved_with_extras(store, prd_id, qualify, Vec::new(), actor, now)?.outcome)
+}
+
+/// Plan strictly from the stored approved PRD snapshot with optional advisory extra tasks
+/// (`R004`, `T104`). Never reads or falls back to any file on disk.
+pub fn plan_approved_with_extras(
+    store: &Store,
+    prd_id: &PrdId,
+    qualify: bool,
+    extra_tasks: Vec<ExtraTask>,
+    actor: ActorId,
+    now: Timestamp,
+) -> Result<ExtendedPlanOutcome, Refusal> {
+    let inspected = store.get_prd(prd_id)?;
+    let expected = ExpectedPrdRevision::from_prd(&inspected);
+    plan_approved_inspected(
+        store,
+        &inspected,
+        &expected,
+        qualify,
+        extra_tasks,
+        actor,
+        now,
+    )
+}
+
+/// Plan strictly from the stored approved PRD snapshot while enforcing the caller's
+/// verified base (`expected_revision` + `expected_source_sha256`) both before parsing
+/// and under the store write lock (`R004`, `T104`).
+pub fn plan_approved_with_expected_revision(
+    store: &Store,
+    expected: &ExpectedPrdRevision,
+    prd_id: &PrdId,
+    qualify: bool,
+    extra_tasks: Vec<ExtraTask>,
+    actor: ActorId,
+    now: Timestamp,
+) -> Result<ExtendedPlanOutcome, Refusal> {
+    let inspected = store.get_prd(prd_id)?;
+    plan_approved_inspected(
+        store,
+        &inspected,
+        expected,
+        qualify,
+        extra_tasks,
+        actor,
+        now,
+    )
+}
+
+fn plan_approved_inspected(
+    store: &Store,
+    inspected: &PrdView,
+    expected: &ExpectedPrdRevision,
+    qualify: bool,
+    extra_tasks: Vec<ExtraTask>,
+    actor: ActorId,
+    now: Timestamp,
+) -> Result<ExtendedPlanOutcome, Refusal> {
+    if inspected.revision != expected.expected_revision
+        || inspected.content_sha256 != expected.expected_source_sha256
+    {
+        return Err(Refusal::new(RefusalKind::StaleRevision));
+    }
+    require_approved(inspected)?;
+    let approved = store.load_approved_prd(&inspected.prd_id)?;
+    if approved.revision != inspected.revision || approved.source_sha256 != inspected.content_sha256
+    {
+        return Err(Refusal::new(RefusalKind::StaleRevision));
+    }
+    plan_parsed_with_expected_revision(
+        store,
+        inspected,
+        expected,
+        approved.parsed,
+        qualify,
+        extra_tasks,
+        actor,
+        now,
+        true,
+    )
+}
+
 /// Advisory additions never supply proof commands or override a Markdown task.
 #[derive(Debug, Clone)]
 pub struct ExtraTask {
@@ -170,6 +262,31 @@ pub fn plan_with_expected_revision(
     }
     require_approved(inspected)?;
     let parsed = parse_inspected_source(inspected, markdown)?;
+    plan_parsed_with_expected_revision(
+        store,
+        inspected,
+        expected,
+        parsed,
+        qualify,
+        extra_tasks,
+        actor,
+        now,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn plan_parsed_with_expected_revision(
+    store: &Store,
+    inspected: &PrdView,
+    expected: &ExpectedPrdRevision,
+    parsed: ParsedPrd,
+    qualify: bool,
+    extra_tasks: Vec<ExtraTask>,
+    actor: ActorId,
+    now: Timestamp,
+    from_approved_snapshot: bool,
+) -> Result<ExtendedPlanOutcome, Refusal> {
     let feature_count = parsed.features.len();
     let prd_id = &inspected.prd_id;
     let mut known: BTreeSet<TaskId> = store
@@ -224,7 +341,15 @@ pub fn plan_with_expected_revision(
         });
     }
     let added_extras = extras.len();
-    store.create_prioritized_plan_for_revision(inspected, expected, planned, extras, actor, now)?;
+    if from_approved_snapshot {
+        store.create_prioritized_plan_from_approved_revision(
+            inspected, expected, planned, extras, actor, now,
+        )?;
+    } else {
+        store.create_prioritized_plan_for_revision(
+            inspected, expected, planned, extras, actor, now,
+        )?;
+    }
     Ok(ExtendedPlanOutcome {
         outcome: PlanOutcome {
             created_tasks,

@@ -712,3 +712,413 @@ fn r2_01_r2_04_claims_claim_branches_at_unlanded_prereq_and_next_handles_stacked
         "dependent worktree must contain prerequisite's committed file"
     );
 }
+
+#[test]
+fn t105_build_approved_work_packet_renders_approved_requirements_prior_refusal_and_fails_closed_when_missing()
+ {
+    use anvil_actions::apply::{Review, apply};
+    use anvil_actions::claims::build_approved_work_packet;
+    use anvil_actions::plan::{approve, plan_approved};
+    use anvil_core::{
+        AcceptanceDecision, ApprovalAuthority, CheckCompletedData, CheckOutcomeKind,
+        CheckReuseInputs, ClaimId, CommandProof, EvidenceBundle, PacketVariant, PrdId, ProofId,
+        parse_prd,
+    };
+    use anvil_store::ParsedPrdSyncMetadata;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let state_dir = tmp.path().join("state");
+    let actor = ActorId::new("packet-tester").unwrap();
+    let reviewer = ActorId::new("reviewer").unwrap();
+    let ts = Timestamp::now();
+
+    let store = Store::init(
+        &state_dir,
+        ProjectId::new("t105-packets").unwrap(),
+        "T105 Packets",
+        actor.clone(),
+        ts,
+        EvidenceGatePolicy::default(),
+    )
+    .unwrap();
+
+    let prd_id = PrdId::new("PRD-packet-approved").unwrap();
+    let v1_md = "\
+# Project: Approved Packet v1
+
+## Summary
+
+Build packets from approved PRD text.
+
+## Goals
+
+- Render approved requirements and earlier refusals.
+
+## Requirements
+
+- R001: Include the first approved requirement verbatim in packets.
+- R002: Include the second approved requirement verbatim in packets.
+
+## Features
+
+### F001: Approved packets
+
+**Requirements:** R001, R002
+
+## Tasks
+
+### T001: Render approved packet
+
+**Feature:** F001
+**Priority:** high
+**Acceptance criteria:**
+- Both approved requirements appear in the packet.
+**Verification:**
+- `echo packet-check`
+";
+    let v2_draft_md = v1_md.replace(
+        "Include the first approved requirement verbatim in packets.",
+        "UNAPPROVED DRAFT REQUIREMENT TEXT THAT MUST NOT APPEAR.",
+    );
+
+    let parsed_v1 = parse_prd(v1_md).unwrap();
+    store
+        .sync_prd_bytes(
+            prd_id.clone(),
+            v1_md.as_bytes(),
+            ParsedPrdSyncMetadata::from_parsed_prd(&parsed_v1),
+            actor.clone(),
+            ts,
+        )
+        .unwrap();
+    let authority = ApprovalAuthority::human_confirmed(actor.clone());
+    let inspected_v1 = store.get_prd(&prd_id).unwrap();
+    approve(
+        &store,
+        &inspected_v1,
+        None,
+        Some(&authority),
+        actor.clone(),
+        ts,
+    )
+    .unwrap();
+
+    let planned = plan_approved(&store, &prd_id, false, actor.clone(), ts).unwrap();
+    let task_id = planned.created_tasks[0].clone();
+
+    // Claim, record a failing check output, submit, and reject so an earlier refusal is persisted.
+    let claim_id = ClaimId::new("CLM-t105-refusal").unwrap();
+    let _ev = store
+        .claim_task(ClaimTaskInput {
+            task_id: task_id.clone(),
+            claim_id: claim_id.clone(),
+            holder: actor.clone(),
+            lease_ttl_secs: 3600,
+            max_claim_age_secs: 7200,
+            identity: ClaimIdentity::default(),
+            now: ts.checked_add_secs(1).unwrap(),
+        })
+        .unwrap();
+
+    let reuse_inputs = CheckReuseInputs {
+        tree: "2".repeat(40),
+        command: "echo packet-check".to_owned(),
+        working_dir_rel: ".".to_owned(),
+        os: "linux".to_owned(),
+        setup_commands: Vec::new(),
+        program_version: "test-1.0".to_owned(),
+        check_env: std::collections::BTreeMap::new(),
+    };
+    let reuse_key = reuse_inputs.reuse_key().unwrap();
+    store
+        .record_check_completed(
+            CheckCompletedData {
+                result_id: "CHK-fail-1".to_owned(),
+                check_id: None,
+                task_id: task_id.clone(),
+                claim_id: Some(claim_id.clone()),
+                commit_sha: Some("1".repeat(40)),
+                reuse_key,
+                reuse_inputs,
+                outcome: CheckOutcomeKind::CheckFailed,
+                exit_code: Some(1),
+                attempt_count: 1,
+                test_count: Some(1),
+                output_extract: "assertion failed: expected 2, got 1".to_owned(),
+                next_step: Some("Fix failing test".to_owned()),
+                reused_from_result_id: None,
+                duration_ms: 12,
+            },
+            actor.clone(),
+            ts.checked_add_secs(2).unwrap(),
+        )
+        .unwrap();
+
+    let bundle = EvidenceBundle {
+        command_proofs: vec![CommandProof {
+            id: ProofId::new("PRF-cmd-1").unwrap(),
+            command: "echo packet-check".to_owned(),
+            exit_code: 0,
+            stdout_sha256: "a".repeat(64),
+            stderr_sha256: "b".repeat(64),
+            duration_ms: 5,
+            working_dir_rel: None,
+            recorded_at: ts.checked_add_secs(3).unwrap(),
+        }],
+        diff_proofs: Vec::new(),
+        assertion_proofs: Vec::new(),
+    };
+    store
+        .submit_evidence(
+            &task_id,
+            &claim_id,
+            bundle,
+            actor.clone(),
+            ts.checked_add_secs(4).unwrap(),
+        )
+        .unwrap();
+    apply(
+        &store,
+        Review {
+            task_id: task_id.clone(),
+            claim_id,
+            reviewer: &reviewer,
+            decision: AcceptanceDecision::Rejected,
+            rationale: Some("Fix failing assertion before resubmitting".to_owned()),
+            no_complete: true,
+            checkout_root: tmp.path(),
+            parsed_prd: None,
+        },
+        ts.checked_add_secs(5).unwrap(),
+        |_, _| Ok(()),
+    )
+    .unwrap();
+
+    // F008: Reopen and record a second rejection whose failing check has empty `output_extract`
+    // so `format_check_output` is verified to still emit `$ <cmd> (exit <N>) [<outcome>]`.
+    let silent_ts = ts.checked_add_secs(6).unwrap();
+    let rejected_task = store.get_task(&task_id).unwrap();
+    store
+        .reopen_rejected_task(
+            &rejected_task,
+            "reopen for silent check test",
+            actor.clone(),
+            silent_ts,
+        )
+        .unwrap();
+    let silent_claim_id = ClaimId::new("CLM-t105-silent").unwrap();
+    let _ev = store
+        .claim_task(ClaimTaskInput {
+            task_id: task_id.clone(),
+            claim_id: silent_claim_id.clone(),
+            holder: actor.clone(),
+            lease_ttl_secs: 3600,
+            max_claim_age_secs: 7200,
+            identity: ClaimIdentity::default(),
+            now: silent_ts.checked_add_secs(1).unwrap(),
+        })
+        .unwrap();
+    let silent_reuse = CheckReuseInputs {
+        tree: "9".repeat(40),
+        command: "false".to_owned(),
+        working_dir_rel: ".".to_owned(),
+        os: "linux".to_owned(),
+        setup_commands: Vec::new(),
+        program_version: "test-1.0".to_owned(),
+        check_env: std::collections::BTreeMap::new(),
+    };
+    let silent_key = silent_reuse.reuse_key().unwrap();
+    store
+        .record_check_completed(
+            CheckCompletedData {
+                result_id: "CHK-silent-1".to_owned(),
+                check_id: None,
+                task_id: task_id.clone(),
+                claim_id: Some(silent_claim_id.clone()),
+                commit_sha: Some("8".repeat(40)),
+                reuse_key: silent_key,
+                reuse_inputs: silent_reuse,
+                outcome: CheckOutcomeKind::CheckFailed,
+                exit_code: Some(1),
+                attempt_count: 1,
+                test_count: None,
+                output_extract: String::new(),
+                next_step: None,
+                reused_from_result_id: None,
+                duration_ms: 4,
+            },
+            actor.clone(),
+            silent_ts.checked_add_secs(2).unwrap(),
+        )
+        .unwrap();
+    let silent_bundle = EvidenceBundle {
+        command_proofs: vec![CommandProof {
+            id: ProofId::new("PRF-cmd-2").unwrap(),
+            command: "echo packet-check".to_owned(),
+            exit_code: 0,
+            stdout_sha256: "a".repeat(64),
+            stderr_sha256: "b".repeat(64),
+            duration_ms: 5,
+            working_dir_rel: None,
+            recorded_at: silent_ts.checked_add_secs(3).unwrap(),
+        }],
+        diff_proofs: Vec::new(),
+        assertion_proofs: Vec::new(),
+    };
+    store
+        .submit_evidence(
+            &task_id,
+            &silent_claim_id,
+            silent_bundle,
+            actor.clone(),
+            silent_ts.checked_add_secs(4).unwrap(),
+        )
+        .unwrap();
+    apply(
+        &store,
+        Review {
+            task_id: task_id.clone(),
+            claim_id: silent_claim_id,
+            reviewer: &reviewer,
+            decision: AcceptanceDecision::Rejected,
+            rationale: Some("Silent failing check rejected".to_owned()),
+            no_complete: true,
+            checkout_root: tmp.path(),
+            parsed_prd: None,
+        },
+        silent_ts.checked_add_secs(5).unwrap(),
+        |_, _| Ok(()),
+    )
+    .unwrap();
+
+    // Sync an unapproved draft rev 2 AND delete the editable file on disk.
+    let parsed_v2 = parse_prd(&v2_draft_md).unwrap();
+    store
+        .sync_prd_bytes(
+            prd_id.clone(),
+            v2_draft_md.as_bytes(),
+            ParsedPrdSyncMetadata::from_parsed_prd(&parsed_v2),
+            actor.clone(),
+            silent_ts.checked_add_secs(6).unwrap(),
+        )
+        .unwrap();
+    let managed = store.managed_prd_path(&prd_id);
+    std::fs::remove_file(&managed).unwrap();
+
+    let packet = build_approved_work_packet(&store, &task_id, PacketVariant::Lightweight)
+        .expect("packet must build strictly from stored approved revision");
+    assert_eq!(packet.json.requirements.len(), 2);
+    assert!(
+        packet
+            .markdown
+            .contains("Include the first approved requirement verbatim in packets.")
+    );
+    assert!(
+        packet
+            .markdown
+            .contains("Include the second approved requirement verbatim in packets.")
+    );
+    assert!(
+        !packet
+            .markdown
+            .contains("UNAPPROVED DRAFT REQUIREMENT TEXT"),
+        "packet must never load unapproved draft text"
+    );
+    assert_eq!(packet.json.prior_refusals.len(), 2);
+    assert!(
+        packet
+            .markdown
+            .contains("Fix failing assertion before resubmitting")
+    );
+    assert!(
+        packet
+            .markdown
+            .contains("assertion failed: expected 2, got 1")
+    );
+    assert_eq!(
+        packet.json.prior_refusals[1].reason,
+        "Silent failing check rejected"
+    );
+    assert_eq!(
+        packet.json.prior_refusals[1].failing_output.as_deref(),
+        Some("$ false (exit 1) [check_failed]")
+    );
+    assert!(!packet.markdown.contains("None declared."));
+
+    // Historical/legacy approved PRD missing `approved_markdown` while a valid decoy file exists
+    // on disk: packet generation must return an error without emitting an incomplete packet.
+    let missing_prd = PrdId::new("PRD-missing-packet-md").unwrap();
+    store
+        .create_prd(
+            missing_prd.clone(),
+            "Historical Packet PRD",
+            anvil_core::sha256_hex(v1_md.as_bytes()),
+            actor.clone(),
+            ts.checked_add_secs(10).unwrap(),
+        )
+        .unwrap();
+    store
+        .transition_prd(
+            &missing_prd,
+            anvil_core::PrdStatus::Reviewed,
+            None,
+            None,
+            actor.clone(),
+            ts.checked_add_secs(11).unwrap(),
+        )
+        .unwrap();
+    store
+        .transition_prd(
+            &missing_prd,
+            anvil_core::PrdStatus::Approved,
+            None,
+            Some(&authority),
+            actor.clone(),
+            ts.checked_add_secs(12).unwrap(),
+        )
+        .unwrap();
+    let missing_task = TaskId::new("missing-packet-md:T001").unwrap();
+    store
+        .create_task(
+            CreateTaskInput {
+                task_id: missing_task.clone(),
+                prd_id: missing_prd.clone(),
+                title: "Historical packet task".to_owned(),
+                acceptance_criteria: vec!["Must fail closed".to_owned()],
+                conflict_files: Vec::new(),
+                conflict_groups: Vec::new(),
+                depends_on: Vec::new(),
+                verification_contract: VerificationContract::default(),
+            },
+            actor,
+            ts.checked_add_secs(13).unwrap(),
+        )
+        .unwrap();
+    let decoy_managed = store.managed_prd_path(&missing_prd);
+    std::fs::write(&decoy_managed, v1_md).unwrap();
+    assert!(
+        build_approved_work_packet(&store, &missing_task, PacketVariant::Lightweight).is_err(),
+        "missing approved_markdown must fail without emitting an incomplete packet"
+    );
+
+    // F006: Persisted `add_task_check` mutations are preserved in `build_approved_work_packet`.
+    let added_cmd = "echo added-check".to_owned();
+    store
+        .add_task_check(
+            &task_id,
+            &added_cmd,
+            ActorId::new("packet-tester").unwrap(),
+            ts.checked_add_secs(14).unwrap(),
+        )
+        .unwrap();
+    let updated_packet =
+        build_approved_work_packet(&store, &task_id, PacketVariant::Lightweight).unwrap();
+    assert!(
+        updated_packet
+            .json
+            .verification
+            .required_commands
+            .contains(&added_cmd),
+        "persisted add_task_check command must survive in build_approved_work_packet"
+    );
+}

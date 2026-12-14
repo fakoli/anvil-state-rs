@@ -1,10 +1,14 @@
 //! Shared Git isolation and lease actions. The store rechecks authority under
 //! the writer lock. Preflight here supplies diagnostics and avoids Git side effects.
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
+use anvil_core::packets::render_work_packet_with_prd;
 use anvil_core::{
-    ActorId, AnvilConfig, ClaimGitContext, ClaimId, ClaimStatus, Event, PrdId, TaskId, TaskStatus,
-    Timestamp, WorktreeKind, sha256_hex,
+    ActorId, AnvilConfig, ClaimGitContext, ClaimId, ClaimStatus, Event, PacketClaimRef,
+    PacketDependencyRef, PacketRefusalRef, PacketVariant, PrdId, ProofKind, RequiredProofSpec,
+    TaskId, TaskStatus, TaskType, Timestamp, WorkPacket, WorkPacketInput, WorktreeKind,
+    render_work_packet, sha256_hex,
 };
 use anvil_git::{
     ClaimIsolationInput, ClaimIsolationMode, ClaimWorktreeRequest, GitCommandConfig, GitError,
@@ -1335,4 +1339,312 @@ fn resolve_dependency_start_plan_readonly(
             unlanded_prerequisites: unlanded.into_iter().map(|(id, _)| id).collect(),
         }),
     }
+}
+
+/// Collect earlier refusals (review rejections + failing automatic check outputs) for `task_id`
+/// in chronological order (`R003`, `T105`).
+pub fn collect_task_prior_refusals(
+    evidence_records: &[anvil_store::EvidenceRecordView],
+    check_results: &[anvil_store::CheckResultView],
+    task_id: &TaskId,
+) -> Vec<PacketRefusalRef> {
+    let mut failing_by_claim: BTreeMap<ClaimId, Vec<&anvil_store::CheckResultView>> =
+        BTreeMap::new();
+    let mut standalone_failures: Vec<&anvil_store::CheckResultView> = Vec::new();
+    for check in check_results {
+        if &check.task_id != task_id || check.outcome.is_reusable_pass() {
+            continue;
+        }
+        if let Some(ref cid) = check.claim_id {
+            failing_by_claim.entry(cid.clone()).or_default().push(check);
+        } else {
+            standalone_failures.push(check);
+        }
+    }
+
+    let format_check_output = |checks: &[&anvil_store::CheckResultView]| -> Option<String> {
+        let mut parts = Vec::new();
+        for check in checks {
+            let trimmed = check.output_extract.trim();
+            let exit_label = check
+                .exit_code
+                .map(|c| format!(" (exit {c})"))
+                .unwrap_or_default();
+            let header = format!(
+                "$ {}{exit_label} [{}]",
+                check.command,
+                check.outcome.as_str()
+            );
+            if trimmed.is_empty() {
+                parts.push(header);
+            } else {
+                parts.push(format!("{header}\n{trimmed}"));
+            }
+        }
+        (!parts.is_empty()).then(|| parts.join("\n\n"))
+    };
+
+    let mut paired_claims: BTreeSet<ClaimId> = BTreeSet::new();
+    let mut refusals: Vec<PacketRefusalRef> = Vec::new();
+
+    for rec in evidence_records {
+        if &rec.task_id != task_id || rec.kind != "acceptance" {
+            continue;
+        }
+        if rec.payload.get("decision").and_then(|v| v.as_str()) != Some("rejected") {
+            continue;
+        }
+        let raw_rationale = rec
+            .payload
+            .get("rationale")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim();
+        let reason = if raw_rationale.is_empty() {
+            "Review rejected".to_owned()
+        } else {
+            raw_rationale.to_owned()
+        };
+        let failing_output = failing_by_claim.get(&rec.claim_id).and_then(|checks| {
+            paired_claims.insert(rec.claim_id.clone());
+            format_check_output(checks)
+        });
+        refusals.push(PacketRefusalRef {
+            reason,
+            failing_output,
+            recorded_at: Some(rec.recorded_at),
+        });
+    }
+
+    for (cid, checks) in failing_by_claim {
+        if paired_claims.contains(&cid) {
+            continue;
+        }
+        for check in checks {
+            let exit_label = check
+                .exit_code
+                .map(|c| format!(" (exit {c})"))
+                .unwrap_or_default();
+            let reason = format!(
+                "Check `{}` {}{exit_label}",
+                check.command,
+                check.outcome.as_str()
+            );
+            let failing_output = (!check.output_extract.trim().is_empty())
+                .then(|| check.output_extract.trim().to_owned());
+            refusals.push(PacketRefusalRef {
+                reason,
+                failing_output,
+                recorded_at: Some(check.recorded_at),
+            });
+        }
+    }
+
+    for check in standalone_failures {
+        let exit_label = check
+            .exit_code
+            .map(|c| format!(" (exit {c})"))
+            .unwrap_or_default();
+        let reason = format!(
+            "Check `{}` {}{exit_label}",
+            check.command,
+            check.outcome.as_str()
+        );
+        let failing_output = (!check.output_extract.trim().is_empty())
+            .then(|| check.output_extract.trim().to_owned());
+        refusals.push(PacketRefusalRef {
+            reason,
+            failing_output,
+            recorded_at: Some(check.recorded_at),
+        });
+    }
+
+    refusals.sort_by_key(|r| r.recorded_at);
+    refusals
+}
+
+fn build_work_packet_from_loaded(
+    task: &TaskView,
+    approved: Option<&anvil_store::ApprovedPrdRevision>,
+    all_tasks: &[TaskView],
+    active_claim: Option<&ClaimView>,
+    prior_refusals: Vec<PacketRefusalRef>,
+    variant: PacketVariant,
+) -> Result<WorkPacket, Refusal> {
+    let parsed_prd = approved.map(|a| &a.parsed);
+    let parsed_task = parsed_prd.and_then(|p| {
+        p.tasks
+            .iter()
+            .find(|t| t.id.as_str() == task.task_id.bare_part())
+    });
+    let feature = parsed_prd.and_then(|p| {
+        let fid = parsed_task.map(|t| t.feature_id.as_str())?;
+        p.features.iter().find(|f| f.id == fid).cloned()
+    });
+
+    let task_map: BTreeMap<&TaskId, &TaskView> =
+        all_tasks.iter().map(|t| (&t.task_id, t)).collect();
+    let dependencies: Vec<PacketDependencyRef> = task
+        .depends_on
+        .iter()
+        .map(|dep_id| {
+            let (title, status) = task_map.get(dep_id).map_or_else(
+                || ("(unknown)".to_owned(), TaskStatus::Drafted),
+                |t| (t.title.clone(), t.status),
+            );
+            PacketDependencyRef {
+                id: dep_id.clone(),
+                title,
+                status,
+            }
+        })
+        .collect();
+
+    let active_claim_ref = active_claim.map(|c| PacketClaimRef {
+        claim_id: c.claim_id.clone(),
+        claimed_by: c.holder.clone(),
+        generation: u32::try_from(c.generation).unwrap_or(u32::MAX),
+        lease_expires_at: c.lease_expires_at,
+        branch: c.branch.clone(),
+        worktree_path: c.git_context.as_ref().map(|ctx| ctx.worktree_root.clone()),
+    });
+
+    // Prefer non-empty persisted `verification_contract.required_commands` and
+    // `acceptance_criteria` so `add_task_check`, `replace_task_check`, and `revise_task`
+    // mutations are never silently overwritten (`F006`).
+    let required_commands = if !task.verification_contract.required_commands.is_empty() {
+        task.verification_contract.required_commands.clone()
+    } else {
+        parsed_task
+            .map(|t| t.verification_commands.clone())
+            .unwrap_or_default()
+    };
+    let mut verification = task.verification_contract.clone();
+    verification.required_commands = required_commands.clone();
+
+    let required_proofs: Vec<RequiredProofSpec> = required_commands
+        .iter()
+        .map(|cmd| RequiredProofSpec {
+            kind: ProofKind::Command,
+            label: format!("`{cmd}` exits 0"),
+            command: Some(cmd.clone()),
+            passing_exit_codes: vec![0],
+        })
+        .collect();
+
+    let acceptance_criteria = if !task.acceptance_criteria.is_empty() {
+        task.acceptance_criteria.clone()
+    } else {
+        parsed_task
+            .map(|t| t.acceptance_criteria.clone())
+            .unwrap_or_default()
+    };
+
+    let input = WorkPacketInput {
+        variant,
+        unplanned: task.unplanned,
+        task_id: task.task_id.clone(),
+        prd_id: task.prd_id.clone(),
+        title: task.title.clone(),
+        status: task.status,
+        priority: task.priority,
+        task_type: parsed_task.map_or(TaskType::Feature, |t| t.task_type),
+        description: parsed_task
+            .map(|t| t.description.clone())
+            .unwrap_or_default(),
+        feature,
+        requirements: Vec::new(),
+        acceptance_criteria,
+        prior_refusals,
+        likely_files: task.conflict_files.clone(),
+        constraints: Vec::new(),
+        dependencies,
+        decisions: Vec::new(),
+        prd_assumptions: parsed_prd
+            .map(|p| p.assumptions.clone())
+            .unwrap_or_default(),
+        verification,
+        required_proofs,
+        required_evidence: Vec::new(),
+        claims: parsed_task.map(|t| t.claims.clone()).unwrap_or_default(),
+        artifact_assertions: parsed_task
+            .map(|t| t.artifact_assertions.clone())
+            .unwrap_or_default(),
+        active_claim: active_claim_ref,
+    };
+
+    match parsed_prd {
+        Some(prd) => render_work_packet_with_prd(&input, prd)
+            .map_err(|err| Refusal::new(RefusalKind::InvalidInput).with_detail(err.to_string())),
+        None => Ok(render_work_packet(&input)),
+    }
+}
+
+/// Build a work packet strictly from the stored approved PRD revision (`prds.approved_markdown`),
+/// including full requirements served by the task and bounded earlier refusals (`R003`, `R004`, `T105`).
+///
+/// Fails closed if the approved PRD snapshot is missing or unreadable without emitting an incomplete packet.
+pub fn build_approved_work_packet(
+    store: &Store,
+    task_id: &TaskId,
+    variant: PacketVariant,
+) -> Result<WorkPacket, Refusal> {
+    let task = store.get_task(task_id)?;
+    let approved = if task.unplanned {
+        None
+    } else {
+        Some(store.load_approved_prd(&task.prd_id)?)
+    };
+    let snap = store.canonical_snapshot()?;
+    let active_claim = task
+        .active_claim_id
+        .as_ref()
+        .map(|cid| store.get_claim(cid))
+        .transpose()?;
+    let prior_refusals = collect_task_prior_refusals(
+        &snap.document.evidence_records,
+        &snap.document.check_results,
+        task_id,
+    );
+    build_work_packet_from_loaded(
+        &task,
+        approved.as_ref(),
+        &snap.document.tasks,
+        active_claim.as_ref(),
+        prior_refusals,
+        variant,
+    )
+}
+
+/// Read-only equivalent of [`build_approved_work_packet`] (`R003`, `R004`, `T105`).
+pub fn build_approved_work_packet_readonly(
+    store: &mut ReadOnlyStore,
+    task_id: &TaskId,
+    variant: PacketVariant,
+) -> Result<WorkPacket, Refusal> {
+    let task = store.get_task(task_id)?;
+    let approved = if task.unplanned {
+        None
+    } else {
+        Some(store.load_approved_prd(&task.prd_id)?)
+    };
+    let snap = store.canonical_snapshot()?;
+    let active_claim = task
+        .active_claim_id
+        .as_ref()
+        .map(|cid| store.get_claim(cid))
+        .transpose()?;
+    let prior_refusals = collect_task_prior_refusals(
+        &snap.document.evidence_records,
+        &snap.document.check_results,
+        task_id,
+    );
+    build_work_packet_from_loaded(
+        &task,
+        approved.as_ref(),
+        &snap.document.tasks,
+        active_claim.as_ref(),
+        prior_refusals,
+        variant,
+    )
 }
