@@ -2376,7 +2376,7 @@ pub(crate) fn handle_submit_completion_evidence(
         ));
     }
 
-    let use_legacy = !params.commands.is_empty();
+    let use_legacy = has_legacy_params;
     if use_legacy {
         let parsed_prd = load_managed_prd_if_present(server, &ws, &task)?;
         let submitted = anvil_actions::submit::submit(

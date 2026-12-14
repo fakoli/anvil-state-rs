@@ -4534,11 +4534,37 @@ async fn t104_t003_mcp_automatic_submit_background_check_only_add_check_and_unch
         .await;
     assert_eq!(shown["added_checks"], json!(["./scripts/extra"]));
 
-    // 3. Honest commit passes -> single submit returns done with checked commit.
+    // 3. R2-F01: Legacy `category: "diagnostic"` or `files_changed` without `commands` must route
+    // to legacy validation (`missing_evidence`), NEVER triggering automatic submit / `done`.
     fs::write(wt.join("extra.txt"), "extra\n").unwrap();
     git(&wt, &["add", "extra.txt"]);
     git(&wt, &["commit", "-q", "-m", "add extra"]);
     let commit_pass = git(&wt, &["rev-parse", "HEAD"]);
+
+    let err_cat = client
+        .call_tool_err(
+            "submit",
+            json!({
+                "task_id": &task_id,
+                "cwd": wt.display().to_string(),
+                "category": "diagnostic",
+            }),
+        )
+        .await;
+    assert_eq!(err_cat["code"], "missing_evidence");
+    let err_diff = client
+        .call_tool_err(
+            "submit",
+            json!({
+                "task_id": &task_id,
+                "cwd": wt.display().to_string(),
+                "files_changed": ["marker.txt"],
+            }),
+        )
+        .await;
+    assert_eq!(err_diff["code"], "missing_evidence");
+
+    // Honest commit passes -> single submit returns done with checked commit.
 
     let done = client
         .call_ok(

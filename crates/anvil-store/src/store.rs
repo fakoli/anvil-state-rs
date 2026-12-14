@@ -3472,6 +3472,10 @@ impl Store {
                         }));
                     }
                     TaskStatus::Done => {
+                        // Reject a stale worker carrying an old claim_id after another claim already finished (`R2-F02`).
+                        if claim_id.is_some() {
+                            return Err(StoreError::ClaimPreparationChanged);
+                        }
                         for data in results {
                             payloads.push(EventPayload::CheckCompleted(data));
                         }
@@ -3491,9 +3495,13 @@ impl Store {
     }
 
     /// Atomically record failed automatic check result(s) while keeping a claimed task `claimed`.
+    ///
+    /// When `claim_id` is `Some(expected_cid)`, verifies under `state.lock` that the task is still
+    /// `Claimed | InProgress` with `active_claim_id == Some(expected_cid)` (`R2-F02`).
     pub fn commit_automatic_submit_failure(
         &self,
         task_id: &TaskId,
+        claim_id: Option<&ClaimId>,
         results: Vec<CheckCompletedData>,
         pending_update: Option<CheckQueuedData>,
         actor: ActorId,
@@ -3509,7 +3517,13 @@ impl Store {
             &target_id,
             now,
             |lock, conn| {
-                let _ = projection::load_task(conn, task_id)?;
+                let task = projection::load_task(conn, task_id)?;
+                if let Some(expected_cid) = claim_id
+                    && (!matches!(task.status, TaskStatus::Claimed | TaskStatus::InProgress)
+                        || task.active_claim_id.as_ref() != Some(expected_cid))
+                {
+                    return Err(StoreError::ClaimPreparationChanged);
+                }
                 let mut payloads = Vec::with_capacity(results.len() + 1);
                 for data in results {
                     payloads.push(EventPayload::CheckCompleted(data));

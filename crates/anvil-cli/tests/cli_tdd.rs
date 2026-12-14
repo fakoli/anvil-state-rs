@@ -8663,11 +8663,35 @@ fn t104_t003_cli_automatic_submit_check_only_add_check_and_unchecked_resubmissio
         "show text must display added check: {txt_show}"
     );
 
-    // 3. Fix added check and submit once -> `done` with proof identifying checked commit (`T003`).
+    // 3. R2-F01: Legacy `--category diagnostic` or `--diff-file` without `--cmd` must route to
+    // legacy validation (`missing_evidence`), NEVER triggering automatic submit / `done`.
     fs::write(wt.join("extra.txt"), "extra\n").unwrap();
     git(&wt, &["add", "extra.txt"]);
     git(&wt, &["commit", "-q", "-m", "add extra.txt"]);
     let commit_pass = git(&wt, &["rev-parse", "HEAD"]);
+
+    let (ok_cat, j_cat, _, _) = run_cli_with_env(
+        Some(&wt),
+        &[("HOME", home_s), ("ANVIL_ACTOR", "alice")],
+        &["--json", "submit", &task_id, "--category", "diagnostic"],
+    );
+    assert!(
+        !ok_cat,
+        "legacy --category without --cmd must fail: {j_cat}"
+    );
+    assert_eq!(j_cat["error"]["code"], "missing_evidence");
+    let (ok_diff, j_diff, _, _) = run_cli_with_env(
+        Some(&wt),
+        &[("HOME", home_s), ("ANVIL_ACTOR", "alice")],
+        &["--json", "submit", &task_id, "--diff-file", "marker.txt"],
+    );
+    assert!(
+        !ok_diff,
+        "legacy --diff-file without --cmd must fail: {j_diff}"
+    );
+    assert_eq!(j_diff["error"]["code"], "missing_evidence");
+
+    // Fix added check and submit once -> `done` with proof identifying checked commit (`T003`).
 
     let (ok_done, j_done, _, err_done) = run_cli_with_env(
         Some(&wt),

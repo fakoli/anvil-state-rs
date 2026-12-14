@@ -1397,8 +1397,8 @@ pub fn handle_submit(
         ));
     }
 
-    // Preserve legacy explicit `--cmd` submission path until `BAP05` retires it.
-    let use_legacy = !args.cmds.is_empty();
+    // Preserve legacy explicit-evidence submission path until `BAP05` retires it (`R2-F01`).
+    let use_legacy = has_legacy_flags;
     if use_legacy {
         let parsed_prd = managed_evidence_source(ws, &task)?;
         let submission = anvil_actions::submit::Submission {

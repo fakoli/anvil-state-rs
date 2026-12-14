@@ -898,3 +898,212 @@ fn r1_f05_f06_done_wrong_branch_refused_and_reopen_contention_falls_back_to_read
         TaskStatus::Ready
     );
 }
+
+#[test]
+fn r2_f02_stale_claim_id_rejected_on_done_pass_and_displaced_failure() {
+    let (_tmp, store, task_id, wt) = setup_repo_and_claimed_task("grep -q pass marker.txt");
+    let head = git(&wt, &["rev-parse", "HEAD"]);
+    let tree = git(&wt, &["rev-parse", "HEAD^{tree}"]);
+    let config = AnvilConfig::default();
+    let actor = ActorId::new("builder-1").expect("actor");
+    let orig_cid = store
+        .get_task(&task_id)
+        .expect("task")
+        .active_claim_id
+        .expect("active claim");
+
+    // Finish task cleanly -> Done.
+    let done = submit_automatic_sync(
+        &store,
+        AutoSubmitRequest {
+            task_id: &task_id,
+            claim: None,
+            actor: actor.clone(),
+            session_id: None,
+            add_checks: Vec::new(),
+            check_only: false,
+            wait: true,
+            fresh: false,
+            timeout_secs: 30,
+            wait_budget: Duration::from_secs(60),
+            working_dir: &wt,
+            config: &config,
+            program_version_override: Some("sh-test".to_owned()),
+        },
+        Timestamp::now(),
+    )
+    .expect("pass");
+    assert!(matches!(done, AutoSubmitOutcome::Done { .. }));
+
+    let (reuse_inputs, reuse_key) = anvil_actions::checks::build_reuse_inputs(
+        &tree,
+        "./scripts/check",
+        &anvil_actions::checks::CheckRunnerConfig {
+            program_version_override: Some("sh-test".to_owned()),
+            ..Default::default()
+        },
+    )
+    .expect("reuse inputs");
+    let stale_pass = anvil_core::CheckCompletedData {
+        result_id: "chkres-stale-pass".to_owned(),
+        check_id: None,
+        task_id: task_id.clone(),
+        claim_id: Some(orig_cid.clone()),
+        commit_sha: Some(head.clone()),
+        reuse_inputs: reuse_inputs.clone(),
+        reuse_key: reuse_key.clone(),
+        outcome: CheckOutcomeKind::Passed,
+        exit_code: Some(0),
+        attempt_count: 1,
+        test_count: None,
+        output_extract: String::new(),
+        next_step: None,
+        reused_from_result_id: None,
+        duration_ms: 1,
+    };
+
+    // R2-F02: `commit_automatic_submit_pass` on Done task MUST reject `Some(&orig_cid)`.
+    let pass_err = store
+        .commit_automatic_submit_pass(
+            &task_id,
+            Some(&orig_cid),
+            vec![stale_pass],
+            actor.clone(),
+            Timestamp::now(),
+        )
+        .expect_err("stale claim_id on Done pass must be rejected");
+    assert!(matches!(
+        pass_err,
+        anvil_store::StoreError::ClaimPreparationChanged
+    ));
+
+    // R2-F02: `commit_automatic_submit_failure` with displaced `Some(&orig_cid)` MUST reject.
+    let stale_fail = anvil_core::CheckCompletedData {
+        result_id: "chkres-stale-fail".to_owned(),
+        check_id: None,
+        task_id: task_id.clone(),
+        claim_id: Some(orig_cid.clone()),
+        commit_sha: Some(head),
+        reuse_inputs,
+        reuse_key,
+        outcome: CheckOutcomeKind::CheckFailed,
+        exit_code: Some(1),
+        attempt_count: 1,
+        test_count: None,
+        output_extract: "stale failure".to_owned(),
+        next_step: Some("retry".to_owned()),
+        reused_from_result_id: None,
+        duration_ms: 1,
+    };
+    let fail_err = store
+        .commit_automatic_submit_failure(
+            &task_id,
+            Some(&orig_cid),
+            vec![stale_fail],
+            None,
+            actor,
+            Timestamp::now(),
+        )
+        .expect_err("displaced claim_id on failure must be rejected");
+    assert!(matches!(
+        fail_err,
+        anvil_store::StoreError::ClaimPreparationChanged
+    ));
+}
+
+#[test]
+fn r2_f03_f04_subdirectory_submit_and_check_only_and_spawn_failure_cancels() {
+    let (_tmp, store, task_id, wt) = setup_repo_and_claimed_task("grep -q pass marker.txt");
+    let config = AnvilConfig::default();
+    let actor = ActorId::new("builder-1").expect("actor");
+
+    // Create a committed subdirectory inside the worktree.
+    let subdir = wt.join("nested/sub");
+    fs::create_dir_all(&subdir).expect("mkdir subdir");
+    fs::write(subdir.join("note.txt"), "hello\n").expect("write note");
+    git(&wt, &["add", "nested/sub/note.txt"]);
+    git(&wt, &["commit", "-q", "-m", "add subdir"]);
+
+    // R2-F03: `--check-only` from a subdirectory succeeds cleanly.
+    fs::write(subdir.join("wip.txt"), "wip\n").expect("write wip");
+    let co = submit_automatic_sync(
+        &store,
+        AutoSubmitRequest {
+            task_id: &task_id,
+            claim: None,
+            actor: actor.clone(),
+            session_id: None,
+            add_checks: Vec::new(),
+            check_only: true,
+            wait: true,
+            fresh: false,
+            timeout_secs: 30,
+            wait_budget: Duration::from_secs(60),
+            working_dir: &subdir,
+            config: &config,
+            program_version_override: Some("sh-test".to_owned()),
+        },
+        Timestamp::now(),
+    )
+    .expect("subdir check-only succeeds");
+    assert!(matches!(
+        co,
+        AutoSubmitOutcome::CheckOnly { passed: true, .. }
+    ));
+    fs::remove_file(subdir.join("wip.txt")).expect("remove wip");
+
+    // R2-F03: full `submit_automatic` from a subdirectory succeeds and marks task Done.
+    let done = submit_automatic(
+        &store,
+        AutoSubmitRequest {
+            task_id: &task_id,
+            claim: None,
+            actor: actor.clone(),
+            session_id: None,
+            add_checks: Vec::new(),
+            check_only: false,
+            wait: true,
+            fresh: false,
+            timeout_secs: 30,
+            wait_budget: Duration::from_secs(60),
+            working_dir: &subdir,
+            config: &config,
+            program_version_override: Some("sh-test".to_owned()),
+        },
+        None,
+        Timestamp::now(),
+    )
+    .expect("subdir submit succeeds");
+    assert!(matches!(done, AutoSubmitOutcome::Done { .. }));
+
+    // R2-F04: Failed worker spawn best-effort cancels the queued row.
+    let err_spawn = submit_automatic(
+        &store,
+        AutoSubmitRequest {
+            task_id: &task_id,
+            claim: None,
+            actor,
+            session_id: None,
+            add_checks: Vec::new(),
+            check_only: false,
+            wait: true,
+            fresh: true,
+            timeout_secs: 30,
+            wait_budget: Duration::from_secs(60),
+            working_dir: &subdir,
+            config: &config,
+            program_version_override: Some("sh-test".to_owned()),
+        },
+        Some(Path::new("/nonexistent/anvil-rs-missing-worker")),
+        Timestamp::now(),
+    )
+    .expect_err("missing worker binary must return error");
+    assert_eq!(err_spawn.kind, RefusalKind::IoError);
+    let pending = store.list_pending_checks(Some(&task_id)).expect("pending");
+    assert!(
+        pending
+            .iter()
+            .all(|p| p.status != anvil_core::PendingCheckStatus::Queued),
+        "failed worker spawn must cancel queued row: {pending:?}"
+    );
+}

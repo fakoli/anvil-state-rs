@@ -32,7 +32,7 @@ use anvil_store::{
     CheckResultView, ClaimView, PendingCheckView, RecordEvidenceAttemptInput, ReopenClaimInput,
     Store, TaskView,
 };
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -687,6 +687,12 @@ fn validate_added_checks(add_checks: &[String]) -> Result<(), Refusal> {
     Ok(())
 }
 
+fn resolve_source_repo_root(working_dir: &Path) -> Result<PathBuf, Refusal> {
+    Ok(GitRepo::discover(working_dir)?
+        .worktree_root()
+        .to_path_buf())
+}
+
 fn build_runner_config(request: &AutoSubmitRequest<'_>) -> CheckRunnerConfig {
     let mut cfg = CheckRunnerConfig::from_anvil_config(request.config);
     cfg.timeout_secs = request.timeout_secs.max(1);
@@ -741,6 +747,7 @@ pub fn submit_automatic_sync(
     }
 
     let (task, active_claim, snapshot) = prepare_automatic_submit(store, &task, &request, now)?;
+    let source_repo_root = resolve_source_repo_root(request.working_dir)?;
     let runner_cfg = build_runner_config(&request);
     let commands = task.verification_contract.required_commands.clone();
 
@@ -753,7 +760,7 @@ pub fn submit_automatic_sync(
             command: command.clone(),
             commit_sha: snapshot.commit.clone(),
             tree_sha: snapshot.tree.clone(),
-            source_repo_dir: request.working_dir.to_path_buf(),
+            source_repo_dir: source_repo_root.clone(),
             actor: request.actor.clone(),
             now,
         };
@@ -858,6 +865,7 @@ pub fn submit_automatic(
     }
 
     // Enqueue pending check row in SQLite/event log before spawning detached worker.
+    let source_repo_root = resolve_source_repo_root(request.working_dir)?;
     let check_id = next_id("chk", &task.task_id, &snapshot.commit);
     let queued_data = CheckQueuedData {
         check_id: check_id.clone(),
@@ -871,27 +879,37 @@ pub fn submit_automatic(
         worker_pid: None,
         fresh: request.fresh,
     };
-    store.record_check_queued(queued_data, request.actor.clone(), now)?;
+    store.record_check_queued(queued_data.clone(), request.actor.clone(), now)?;
 
     // Spawn detached worker (external `anvil-rs` process when available, else detached thread
-    // for in-process test harnesses like `mcp_tdd`).
-    spawn_detached_check_worker(
+    // for in-process test harnesses like `mcp_tdd`). Best-effort cancel if spawning fails (`R2-F04`).
+    if let Err(spawn_err) = spawn_detached_check_worker(
         worker_binary,
         store.state_dir(),
-        request.working_dir,
+        &source_repo_root,
         &check_id,
         &request.actor,
         request.session_id,
         &runner_cfg,
         request.config,
-    )?;
+    ) {
+        let mut cancelled = queued_data;
+        cancelled.status = PendingCheckStatus::Cancelled;
+        let _ = store.record_check_queued(cancelled, request.actor.clone(), now);
+        return Err(spawn_err);
+    }
 
     // Poll until the worker finishes or the foreground wait budget expires.
+    // `--wait` budget covers `judge_with_retry` (2x) + `worktree_setup_commands` + 30s headroom (`R2-F04`).
     let max_wait = if request.wait {
+        let cmd_count = u64::try_from(commands.len().max(1)).unwrap_or(1);
+        let setup_count = u64::try_from(request.config.worktree_setup_commands.len()).unwrap_or(0);
         Duration::from_secs(
             request
                 .timeout_secs
-                .saturating_mul(u64::try_from(commands.len().max(1)).unwrap_or(1))
+                .saturating_mul(2)
+                .saturating_mul(cmd_count)
+                .saturating_add(request.timeout_secs.saturating_mul(setup_count))
                 .saturating_add(30),
         )
     } else {
@@ -951,6 +969,7 @@ pub fn run_queued_check_worker(
     // Validate runner config and acquire `runner.lock` BEFORE inspecting or transitioning any
     // `Queued -> Running` rows (`F01`, `@rev-security` #1).
     validate_runner_config(runner_cfg)?;
+    let source_repo_root = resolve_source_repo_root(source_repo_dir)?;
     let paths = RunnerPaths::for_state_dir(store.state_dir());
     let _lock = acquire_runner_lock(&paths)?;
 
@@ -1032,7 +1051,7 @@ pub fn run_queued_check_worker(
             &current,
             &task,
             next_attempts,
-            source_repo_dir,
+            &source_repo_root,
             runner_cfg,
             config,
             actor,
@@ -1189,6 +1208,7 @@ fn run_check_only(
     request: &AutoSubmitRequest<'_>,
     now: Timestamp,
 ) -> Result<AutoSubmitOutcome, Refusal> {
+    let source_repo_root = resolve_source_repo_root(request.working_dir)?;
     let folder = snapshot_working_folder(request.working_dir)?;
     let mut commands = task.verification_contract.required_commands.clone();
     for extra in &request.add_checks {
@@ -1213,7 +1233,7 @@ fn run_check_only(
             command,
             &folder.tree,
             folder.head_commit.as_deref(),
-            request.working_dir,
+            &source_repo_root,
             &runner_cfg,
             request.actor.clone(),
             now,
@@ -1392,6 +1412,7 @@ fn finalize_prepared_results(
 
     store.commit_automatic_submit_failure(
         &task.task_id,
+        active_claim.map(|c| &c.claim_id),
         completed_payloads,
         pending_update,
         actor.clone(),
@@ -1447,10 +1468,12 @@ fn collect_completed_worker_outcome(
             added_checks,
         });
     }
-    let reason = if pending_status == Some(PendingCheckStatus::Cancelled) {
-        "check run was cancelled because task custody or requirements changed".to_owned()
-    } else {
-        format_failure_reason(&summaries)
+    let reason = match pending_status {
+        Some(PendingCheckStatus::Cancelled) => {
+            "check run was cancelled because task custody or requirements changed".to_owned()
+        }
+        Some(PendingCheckStatus::Superseded) => "check superseded by a newer submission".to_owned(),
+        _ => format_failure_reason(&summaries),
     };
     let returned_to_claimed = prior_task.status == TaskStatus::Done
         && matches!(task.status, TaskStatus::Claimed | TaskStatus::InProgress);
