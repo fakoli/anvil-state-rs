@@ -12,15 +12,71 @@ fn anvil_bin() -> Command {
     Command::new(env!("CARGO_BIN_EXE_anvil-rs"))
 }
 
-fn run_json(state_dir: &Path, args: &[&str]) -> (bool, Value) {
-    // Keep state-only lifecycle tests outside the source checkout. A Git
-    // claim would otherwise create a real branch and linked worktree.
-    let root = state_dir.parent().unwrap();
-    let output = anvil_bin()
-        .current_dir(root)
-        .env("HOME", root)
-        .env("ANVIL_RS_HOME", root.join("home"))
-        .env_remove("ANVIL_RS_STATE_DIR")
+fn strip_ambient_git_anvil_and_harness_env(cmd: &mut Command) {
+    for (raw_key, _) in std::env::vars_os() {
+        let key = raw_key.to_string_lossy();
+        if key.starts_with("GIT_")
+            || key.starts_with("ANVIL_")
+            || key.starts_with("CLAUDE")
+            || key.starts_with("CODEX_")
+            || key.starts_with("ANTIGRAVITY_")
+            || key.starts_with("AGY_")
+            || key.starts_with("PI_")
+        {
+            cmd.env_remove(&raw_key);
+        }
+    }
+    for key in ["XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME"] {
+        cmd.env_remove(key);
+    }
+}
+
+fn isolated_git_cmd(dir: &Path, home: &Path, args: &[&str]) -> String {
+    let mut cmd = Command::new("git");
+    strip_ambient_git_anvil_and_harness_env(&mut cmd);
+    let out = cmd
+        .current_dir(dir)
+        .env("HOME", home)
+        .env("GIT_AUTHOR_NAME", "Anvil Test")
+        .env("GIT_AUTHOR_EMAIL", "anvil@example.test")
+        .env("GIT_COMMITTER_NAME", "Anvil Test")
+        .env("GIT_COMMITTER_EMAIL", "anvil@example.test")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .args(args)
+        .output()
+        .expect("spawn git");
+    assert!(
+        out.status.success(),
+        "git {:?} in {} failed: stdout={} stderr={}",
+        args,
+        dir.display(),
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_owned()
+}
+
+fn init_disposable_git_repo(repo_dir: &Path, home: &Path) -> String {
+    fs::create_dir_all(repo_dir).unwrap();
+    fs::create_dir_all(home).unwrap();
+    isolated_git_cmd(repo_dir, home, &["init", "-q", "-b", "main"]);
+    fs::write(repo_dir.join("README.md"), "# Disposable test repo\n").unwrap();
+    isolated_git_cmd(repo_dir, home, &["add", "README.md"]);
+    isolated_git_cmd(repo_dir, home, &["commit", "-q", "-m", "initial commit"]);
+    isolated_git_cmd(repo_dir, home, &["rev-parse", "HEAD"])
+}
+
+fn run_json_in_dir(cwd: &Path, home: &Path, state_dir: &Path, args: &[&str]) -> (bool, Value) {
+    let mut cmd = anvil_bin();
+    strip_ambient_git_anvil_and_harness_env(&mut cmd);
+    let output = cmd
+        .current_dir(cwd)
+        .env("HOME", home)
+        .env("ANVIL_RS_HOME", home.join(".anvil-rs"))
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .arg("--state-dir")
         .arg(state_dir)
         .arg("--json")
@@ -38,6 +94,13 @@ fn run_json(state_dir: &Path, args: &[&str]) -> (bool, Value) {
         panic!("expected JSON from anvil-rs {args:?}, parse err: {e}\nstdout: {stdout}\nstderr: {stderr}")
     });
     (output.status.success(), parsed)
+}
+
+fn run_json(state_dir: &Path, args: &[&str]) -> (bool, Value) {
+    // Keep state-only lifecycle tests outside the source checkout. A Git
+    // claim would otherwise create a real branch and linked worktree.
+    let root = state_dir.parent().unwrap();
+    run_json_in_dir(root, root, state_dir, args)
 }
 
 #[test]
@@ -123,27 +186,35 @@ fn record_passing_local_checks_in_store(
 #[test]
 fn cli_end_to_end_strict_lifecycle_verify_apply_and_replay() {
     let root = tempfile::tempdir().unwrap();
+    let home_dir = root.path().join("home");
+    let repo_dir = root.path().join("repo");
     let state_dir = root.path().join("state");
-    let work_dir = root.path().join("work");
-    fs::create_dir_all(&work_dir).unwrap();
+    let base_sha = init_disposable_git_repo(&repo_dir, &home_dir);
 
-    // 1. Init + Status
-    let (ok, init_json) = run_json(
+    // 1. Init + Status (all child processes isolated from caller repo/env)
+    let (ok, init_json) = run_json_in_dir(
+        &repo_dir,
+        &home_dir,
         &state_dir,
         &["init", "--name", "CLI E2E", "--project-id", "cli-e2e"],
     );
     assert!(ok, "init failed: {init_json}");
     assert_eq!(init_json["data"]["project_id"], "cli-e2e");
 
-    let (ok, status_json) = run_json(&state_dir, &["status"]);
+    let (ok, status_json) = run_json_in_dir(&repo_dir, &home_dir, &state_dir, &["status"]);
     assert!(ok, "status failed: {status_json}");
     assert_eq!(status_json["data"]["schema_version"], 2);
     let reason = status_json["data"]["state_reason"].as_str().unwrap();
     assert!(reason.contains("explicit"));
-    let human = anvil_bin()
-        .current_dir(root.path())
-        .env("HOME", root.path())
-        .env("ANVIL_RS_HOME", root.path().join("home"))
+    let mut human_cmd = anvil_bin();
+    strip_ambient_git_anvil_and_harness_env(&mut human_cmd);
+    let human = human_cmd
+        .current_dir(&repo_dir)
+        .env("HOME", &home_dir)
+        .env("ANVIL_RS_HOME", home_dir.join(".anvil-rs"))
+        .env("XDG_CONFIG_HOME", home_dir.join(".config"))
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .arg("--state-dir")
         .arg(&state_dir)
         .arg("status")
@@ -164,7 +235,7 @@ fn cli_end_to_end_strict_lifecycle_verify_apply_and_replay() {
     seed_sourceless_task(&state_dir, &[verify_cmd_1, verify_cmd_2]);
 
     // A manually created PRD and task have no managed source.
-    let (ok, packet) = run_json(&state_dir, &["packet", "T001"]);
+    let (ok, packet) = run_json_in_dir(&repo_dir, &home_dir, &state_dir, &["packet", "T001"]);
     assert!(ok, "{packet}");
     assert_eq!(packet["data"]["packet"]["packet_context_bytes"], 0);
     assert_eq!(
@@ -172,8 +243,10 @@ fn cli_end_to_end_strict_lifecycle_verify_apply_and_replay() {
         verify_cmd_2
     );
 
-    // Claim and submit without a separate progress step.
-    let (ok, claim) = run_json(
+    // Claim and submit inside the disposable Git repository without touching any outer repo.
+    let (ok, claim) = run_json_in_dir(
+        &repo_dir,
+        &home_dir,
         &state_dir,
         &[
             "claim",
@@ -185,9 +258,22 @@ fn cli_end_to_end_strict_lifecycle_verify_apply_and_replay() {
         ],
     );
     assert!(ok, "{claim}");
-    assert_eq!(claim["data"]["isolation_action"], "non_git");
+    assert_eq!(claim["data"]["isolation_action"], "create_anvil_worktree");
+    let claim_wt = Path::new(
+        claim["data"]["worktree_path"]
+            .as_str()
+            .expect("claim must return isolated worktree_path"),
+    )
+    .to_path_buf();
+    assert!(
+        claim_wt.starts_with(root.path()),
+        "claim worktree must stay inside disposable tempdir: {}",
+        claim_wt.display()
+    );
 
-    let (ok, submit_json) = run_json(
+    let (ok, submit_json) = run_json_in_dir(
+        &claim_wt,
+        &home_dir,
         &state_dir,
         &[
             "submit",
@@ -197,7 +283,7 @@ fn cli_end_to_end_strict_lifecycle_verify_apply_and_replay() {
             "--actor",
             "agent:worker",
             "--cwd",
-            work_dir.to_str().unwrap(),
+            claim_wt.to_str().unwrap(),
             "--cmd",
             verify_cmd_1,
             "--cmd",
@@ -221,7 +307,9 @@ fn cli_end_to_end_strict_lifecycle_verify_apply_and_replay() {
     assert_eq!(submit_digest, loaded_digest);
 
     // 6. Apply BEFORE verify MUST FAIL (strict evidence gate ON by default)
-    let (ok_early, _) = run_json(
+    let (ok_early, _) = run_json_in_dir(
+        &repo_dir,
+        &home_dir,
         &state_dir,
         &[
             "apply",
@@ -239,11 +327,13 @@ fn cli_end_to_end_strict_lifecycle_verify_apply_and_replay() {
         "apply before passing local check_results must fail"
     );
 
-    // 7. Record passing local check_results
-    record_passing_local_checks_in_store(&state_dir, "T001", Some("CLM-0001"), None);
+    // 7. Record passing local check_results for the exact claimed commit SHA
+    record_passing_local_checks_in_store(&state_dir, "T001", Some("CLM-0001"), Some(&base_sha));
 
     // 8. Self-review MUST FAIL
-    let (ok_self, _) = run_json(
+    let (ok_self, _) = run_json_in_dir(
+        &repo_dir,
+        &home_dir,
         &state_dir,
         &[
             "apply",
@@ -259,7 +349,9 @@ fn cli_end_to_end_strict_lifecycle_verify_apply_and_replay() {
     assert!(!ok_self, "self-review must be rejected");
 
     // 9. Explicit independent apply -> Done!
-    let (ok, apply_json) = run_json(
+    let (ok, apply_json) = run_json_in_dir(
+        &repo_dir,
+        &home_dir,
         &state_dir,
         &[
             "apply",
@@ -277,7 +369,7 @@ fn cli_end_to_end_strict_lifecycle_verify_apply_and_replay() {
     assert!(ok, "apply failed: {apply_json}");
     assert_eq!(apply_json["data"]["task_status"], "done");
 
-    // Replay must reproduce the entire lifecycle, including the signed decision.
+    // Replay must reproduce the entire lifecycle, including the decision.
     let expected_count = fs::read_to_string(state_dir.join("events.jsonl"))
         .unwrap()
         .lines()
@@ -288,13 +380,202 @@ fn cli_end_to_end_strict_lifecycle_verify_apply_and_replay() {
             fs::remove_file(p).unwrap();
         }
     }
-    let (ok, replay_json) = run_json(&state_dir, &["doctor", "--repair", "--yes"]);
+    let (ok, replay_json) = run_json_in_dir(
+        &repo_dir,
+        &home_dir,
+        &state_dir,
+        &["doctor", "--repair", "--yes"],
+    );
     assert!(ok, "doctor --repair failed: {replay_json}");
     assert_eq!(replay_json["data"]["events_replayed"], expected_count);
 
-    let (ok, task_json) = run_json(&state_dir, &["show", "T001"]);
+    let (ok, task_json) = run_json_in_dir(&repo_dir, &home_dir, &state_dir, &["show", "T001"]);
     assert!(ok, "task show after replay failed: {task_json}");
     assert_eq!(task_json["data"]["status"], "done");
+}
+
+fn snapshot_outer_repo_state(
+    repo: &Path,
+    home: &Path,
+    state_dir: &Path,
+    tracked_files: &[&str],
+) -> (String, String, String, Vec<(String, String)>, Vec<u8>) {
+    let status = isolated_git_cmd(repo, home, &["status", "--porcelain"]);
+    let index = isolated_git_cmd(repo, home, &["ls-files", "--stage"]);
+    let worktrees = isolated_git_cmd(repo, home, &["worktree", "list", "--porcelain"]);
+    let mut hashes = Vec::new();
+    for rel in tracked_files {
+        let bytes = fs::read(repo.join(rel)).expect("read outer file");
+        hashes.push(((*rel).to_owned(), anvil_core::sha256_hex(&bytes)));
+    }
+    let events = fs::read(state_dir.join("events.jsonl")).expect("read outer events.jsonl");
+    (status, index, worktrees, hashes, events)
+}
+
+#[test]
+fn t005_lifecycle_test_binary_isolated_from_clean_and_dirty_outer_repo_and_selectors() {
+    let outer = tempfile::tempdir().unwrap();
+    let outer_home = outer.path().join("outer-home");
+    let outer_repo = outer.path().join("outer-repo");
+    let outer_state = outer.path().join("outer-state");
+    let _outer_head = init_disposable_git_repo(&outer_repo, &outer_home);
+
+    let (ok_init, init_json) = run_json_in_dir(
+        &outer_repo,
+        &outer_home,
+        &outer_state,
+        &["init", "--name", "Outer Repo", "--project-id", "outer-repo"],
+    );
+    assert!(ok_init, "outer init failed: {init_json}");
+
+    let test_exe = std::env::current_exe().expect("current test binary");
+
+    // 1. Run from a clean outer repository.
+    let before_clean =
+        snapshot_outer_repo_state(&outer_repo, &outer_home, &outer_state, &["README.md"]);
+    let clean_out = Command::new(&test_exe)
+        .current_dir(&outer_repo)
+        .args([
+            "cli_end_to_end_strict_lifecycle_verify_apply_and_replay",
+            "--exact",
+            "--nocapture",
+        ])
+        .output()
+        .expect("spawn cli_tdd binary from clean outer repo");
+    let clean_stdout = String::from_utf8_lossy(&clean_out.stdout);
+    let clean_stderr = String::from_utf8_lossy(&clean_out.stderr);
+    assert!(
+        clean_out.status.success(),
+        "clean outer run failed: stdout={clean_stdout}\nstderr={clean_stderr}"
+    );
+    assert!(
+        clean_stdout.contains("1 passed; 0 failed"),
+        "expected one passing lifecycle test in clean outer run: {clean_stdout}"
+    );
+    let after_clean =
+        snapshot_outer_repo_state(&outer_repo, &outer_home, &outer_state, &["README.md"]);
+    assert_eq!(
+        before_clean, after_clean,
+        "clean outer repo git status, index, worktrees, file hashes, and Anvil state must be unchanged"
+    );
+
+    // 2. Add an unrelated untracked file AND inherited project/Git/harness selectors, then re-run.
+    fs::write(outer_repo.join("unrelated_untracked.txt"), "do not touch\n").unwrap();
+    let before_dirty = snapshot_outer_repo_state(
+        &outer_repo,
+        &outer_home,
+        &outer_state,
+        &["README.md", "unrelated_untracked.txt"],
+    );
+    assert!(
+        before_dirty.0.contains("?? unrelated_untracked.txt"),
+        "outer repo must contain untracked file before second invocation"
+    );
+
+    let dirty_out = Command::new(&test_exe)
+        .current_dir(&outer_repo)
+        .env("ANVIL_ROOT", &outer_repo)
+        .env("ANVIL_PRD", "outer-other-prd")
+        .env("ANVIL_ACTOR", "outer-actor")
+        .env("ANVIL_RS_HOME", outer_home.join(".anvil-rs"))
+        .env("ANVIL_RS_STATE_DIR", &outer_state)
+        .env("GIT_DIR", outer_repo.join(".git"))
+        .env("GIT_WORK_TREE", &outer_repo)
+        .env("CLAUDE_CODE_SESSION_ID", "outer-session-99")
+        .args([
+            "cli_end_to_end_strict_lifecycle_verify_apply_and_replay",
+            "--exact",
+            "--nocapture",
+        ])
+        .output()
+        .expect("spawn cli_tdd binary from dirty outer repo with selectors");
+    let dirty_stdout = String::from_utf8_lossy(&dirty_out.stdout);
+    let dirty_stderr = String::from_utf8_lossy(&dirty_out.stderr);
+    assert!(
+        dirty_out.status.success(),
+        "dirty outer run failed: stdout={dirty_stdout}\nstderr={dirty_stderr}"
+    );
+    assert!(
+        dirty_stdout.contains("1 passed; 0 failed"),
+        "expected one passing lifecycle test in dirty outer run: {dirty_stdout}"
+    );
+    let after_dirty = snapshot_outer_repo_state(
+        &outer_repo,
+        &outer_home,
+        &outer_state,
+        &["README.md", "unrelated_untracked.txt"],
+    );
+    assert_eq!(
+        before_dirty, after_dirty,
+        "dirty outer repo git status, index, worktrees, file hashes, and Anvil state must be unchanged"
+    );
+}
+
+#[test]
+fn t005_dirty_claim_target_control_refuses_dirty_shared_tree_without_clean_developer_checkout() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home_dir = tmp.path().join("home");
+    let repo_dir = tmp.path().join("repo");
+    let state_dir = tmp.path().join("state");
+    let _base = init_disposable_git_repo(&repo_dir, &home_dir);
+
+    let (ok_init, init_json) = run_json_in_dir(
+        &repo_dir,
+        &home_dir,
+        &state_dir,
+        &[
+            "init",
+            "--name",
+            "Dirty Control",
+            "--project-id",
+            "dirty-ctl",
+        ],
+    );
+    assert!(ok_init, "init failed: {init_json}");
+    seed_sourceless_task(&state_dir, &["printf 'ok'"]);
+
+    // Create a linked tool worktree as the claim target and dirty it before claiming.
+    let target_wt = tmp.path().join("tool-wt");
+    isolated_git_cmd(
+        &repo_dir,
+        &home_dir,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "tool/dirty-session",
+            target_wt.to_str().unwrap(),
+        ],
+    );
+    fs::write(target_wt.join("dirty_target.txt"), "uncommitted change\n").unwrap();
+
+    let (ok_claim, claim_json) = run_json_in_dir(
+        &target_wt,
+        &home_dir,
+        &state_dir,
+        &["claim", "T001", "--actor", "agent:dirty-control"],
+    );
+    assert!(
+        !ok_claim,
+        "dirty claim target must be refused by real CLI: {claim_json}"
+    );
+    assert_eq!(claim_json["ok"], false);
+    assert_eq!(
+        claim_json["error"]["code"],
+        RefusalKind::DirtySharedTree.code(),
+        "expected dirty_shared_tree refusal code: {claim_json}"
+    );
+
+    let (ok_show, show_json) = run_json_in_dir(&repo_dir, &home_dir, &state_dir, &["show", "T001"]);
+    assert!(ok_show, "show failed: {show_json}");
+    assert_eq!(
+        show_json["data"]["status"], "ready",
+        "dirty claim refusal must leave task unclaimed (ready): {show_json}"
+    );
+    assert!(
+        show_json["data"]["active_claim_id"].is_null(),
+        "dirty claim refusal must not leave an active claim: {show_json}"
+    );
 }
 
 fn run_cli_with_env(
@@ -314,32 +595,10 @@ fn run_cli_command_with_env(
     if let Some(dir) = cwd {
         cmd.current_dir(dir);
     }
-    // Isolate from any ambient ANVIL_* / harness env vars in the host test runner.
-    for key in [
-        "ANVIL_ROOT",
-        "ANVIL_HOME",
-        "ANVIL_RS_HOME",
-        "ANVIL_RS_MOUNTINFO_PATH",
-        "ANVIL_PRD",
-        "ANVIL_ACTOR",
-        "ANVIL_GATE_ACTOR",
-        "ANVIL_RS_STATE_DIR",
-        "ANVIL_STATE_LAYOUT",
-        "ANVIL_HARNESS",
-        "ANVIL_SESSION_ID",
-        "ANVIL_SESSION_TAG",
-        "CLAUDE_CODE",
-        "CLAUDECODE",
-        "CLAUDE_CODE_SESSION_ID",
-        "CODEX_SESSION_ID",
-        "CODEX_CLI",
-        "ANTIGRAVITY_SESSION_ID",
-        "AGY_SESSION_ID",
-        "PI_SESSION_ID",
-        "PI_CODING_AGENT",
-    ] {
-        cmd.env_remove(key);
-    }
+    // Isolate from any ambient GIT_* / ANVIL_* / harness env vars in the host test runner.
+    strip_ambient_git_anvil_and_harness_env(&mut cmd);
+    cmd.env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null");
     for &(k, v) in envs {
         cmd.env(k, v);
     }
