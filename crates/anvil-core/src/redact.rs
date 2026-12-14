@@ -253,6 +253,14 @@ fn is_already_redacted_or_env_ref(val: &str) -> bool {
     trimmed.is_empty() || is_exact_redacted_sentinel(trimmed) || is_strict_env_var_ref(trimmed)
 }
 
+/// Return `true` if `input` contains a disallowed D001 secret literal or a truncated PEM private
+/// key marker (`PRIVATE KEY-----`). Use this single shared predicate for all input-validation and
+/// stored-text readback boundaries across Store, CLI, MCP, and Workbench.
+#[must_use]
+pub fn contains_disallowed_secret_input(input: &str) -> bool {
+    contains_secret_literal(input) || input.contains("PRIVATE KEY-----")
+}
+
 /// Return a deep redacted copy of a JSON `Value` using [`DEFAULT_REDACT_MAX_DEPTH`].
 #[must_use]
 pub fn redact_json_value(value: &Value) -> Value {
@@ -262,7 +270,26 @@ pub fn redact_json_value(value: &Value) -> Value {
 /// Return a deep redacted copy of a JSON `Value`, bounding recursion at `max_depth`.
 #[must_use]
 pub fn redact_json_value_with_max_depth(value: &Value, max_depth: usize) -> Value {
-    redact_json_recursive(value, 0, max_depth.max(1), false)
+    redact_json_recursive(value, 0, max_depth.max(1), false, false, None)
+}
+
+/// Return a deep redacted copy of a JSON `Value` bounded by [`DEFAULT_REDACT_MAX_DEPTH`],
+/// preserving `is_sensitive_key` subtree redaction, `is_already_redacted_or_env_ref` handling,
+/// and object key scrubbing while gating string redaction under keys accepted by `preserve_field`
+/// on [`contains_disallowed_secret_input`]. All other strings continue to use broad [`redact_text`].
+#[must_use]
+pub fn redact_json_value_preserving_d001_fields(
+    value: &Value,
+    preserve_field: fn(&str) -> bool,
+) -> Value {
+    redact_json_recursive(
+        value,
+        0,
+        DEFAULT_REDACT_MAX_DEPTH,
+        false,
+        false,
+        Some(preserve_field),
+    )
 }
 
 fn redact_json_recursive(
@@ -270,6 +297,8 @@ fn redact_json_recursive(
     depth: usize,
     max_depth: usize,
     in_sensitive_subtree: bool,
+    preserve_d001_prose: bool,
+    preserve_field: Option<fn(&str) -> bool>,
 ) -> Value {
     match value {
         Value::Null | Value::Bool(_) => value.clone(),
@@ -283,6 +312,12 @@ fn redact_json_recursive(
         Value::String(s) => {
             if in_sensitive_subtree && !is_already_redacted_or_env_ref(s) {
                 Value::String(REDACTED.to_owned())
+            } else if !in_sensitive_subtree && preserve_d001_prose {
+                if contains_disallowed_secret_input(s) {
+                    Value::String(redact_text(s))
+                } else {
+                    Value::String(s.clone())
+                }
             } else {
                 Value::String(redact_text(s))
             }
@@ -296,7 +331,14 @@ fn redact_json_recursive(
                 items
                     .iter()
                     .map(|item| {
-                        redact_json_recursive(item, next_depth, max_depth, in_sensitive_subtree)
+                        redact_json_recursive(
+                            item,
+                            next_depth,
+                            max_depth,
+                            in_sensitive_subtree,
+                            preserve_d001_prose,
+                            preserve_field,
+                        )
                     })
                     .collect(),
             )
@@ -310,7 +352,15 @@ fn redact_json_recursive(
             for (k, v) in map {
                 let red_key = redact_text(k);
                 let child_sensitive = in_sensitive_subtree || is_sensitive_key(k);
-                let red_val = redact_json_recursive(v, next_depth, max_depth, child_sensitive);
+                let child_preserve = !child_sensitive && preserve_field.is_some_and(|pred| pred(k));
+                let red_val = redact_json_recursive(
+                    v,
+                    next_depth,
+                    max_depth,
+                    child_sensitive,
+                    child_preserve,
+                    preserve_field,
+                );
                 out.insert(red_key, red_val);
             }
             Value::Object(out)

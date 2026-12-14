@@ -8,7 +8,7 @@ use std::path::{Component, Path};
 
 use anvil_core::{
     AnvilConfig, DEFAULT_LEASE_SECS, DEFAULT_MAX_COMMAND_TIMEOUT_SECS, MAX_CONFIG_BYTES,
-    canonical_json_bytes, contains_secret_literal, parse_bounded_yaml_default, sha256_hex,
+    canonical_json_bytes, contains_disallowed_secret_input, parse_bounded_yaml_default, sha256_hex,
 };
 use anvil_protocol::v2::{API_V2_VERSION, GlobalSettingsResponseV2};
 use serde::{Deserialize, Serialize};
@@ -265,7 +265,7 @@ pub fn reject_secret_or_control(value: &str, field: &str) -> Result<(), ApiError
             format!("{field} cannot contain control characters."),
         ));
     }
-    if contains_secret_literal(value) || value.contains("PRIVATE KEY-----") {
+    if contains_disallowed_secret_input(value) {
         return Err(ApiError::bad_request(
             "secret_literal_forbidden",
             format!("{field} cannot contain a secret or credential value."),
@@ -286,7 +286,7 @@ pub fn reject_secret_or_control_multiline(value: &str, field: &str) -> Result<()
             format!("{field} cannot contain control characters."),
         ));
     }
-    if contains_secret_literal(value) || value.contains("PRIVATE KEY-----") {
+    if contains_disallowed_secret_input(value) {
         return Err(ApiError::bad_request(
             "secret_literal_forbidden",
             format!("{field} cannot contain a secret or credential value."),

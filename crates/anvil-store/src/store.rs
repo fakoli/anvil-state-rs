@@ -28,10 +28,11 @@ use anvil_core::{
     TaskClosure, TaskCompletedData, TaskCompletionInput, TaskCreatedData, TaskId, TaskPriority,
     TaskReviewInput, TaskReviewedData, TaskRevisedData, TaskStatus, TaskStatusChangedData,
     TaskTransitionContext, Timestamp, TransitionError, TrustList, VerificationContract,
-    VerificationRecordedData, VerifiedProof, canonical_json_bytes, contains_secret_literal,
-    redact_text, validate_evidence_submission, validate_prd_transition, validate_task_claim,
-    validate_task_closure, validate_task_completion, validate_task_progress, validate_task_review,
-    validate_task_status_transition, verify_verified_proof,
+    VerificationRecordedData, VerifiedProof, canonical_json_bytes,
+    contains_disallowed_secret_input, redact_text, validate_evidence_submission,
+    validate_prd_transition, validate_task_claim, validate_task_closure, validate_task_completion,
+    validate_task_progress, validate_task_review, validate_task_status_transition,
+    verify_verified_proof,
 };
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
@@ -3740,10 +3741,6 @@ fn validate_multiline_task_text(
         });
     }
     Ok(())
-}
-
-fn contains_disallowed_secret_input(value: &str) -> bool {
-    contains_secret_literal(value) || value.contains("PRIVATE KEY-----")
 }
 
 fn validate_task_creation_inputs(

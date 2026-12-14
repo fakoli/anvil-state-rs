@@ -20,7 +20,7 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 use anvil_core::{
     ClosureResolution, MAX_PRD_BYTES, ParsedPrd, PrdDecisionError, PrdId, ReadinessProfile, TaskId,
     TaskPriority, TaskStatus, Timestamp, VerificationContract,
-    assess_behavioral_readiness_with_profile, contains_secret_literal,
+    assess_behavioral_readiness_with_profile, contains_disallowed_secret_input,
     extract_prd_decisions_from_parsed, parse_prd, redact_text, sha256_hex,
 };
 use anvil_git::{
@@ -443,7 +443,7 @@ fn scrub_untruncated(raw: &str, forbidden_paths: &[&Path]) -> String {
 /// Preserves permitted D001 prose/flags/URLs while redacting secret literals, truncated PEM
 /// headers, and local host paths.
 fn scrub_stored_text_untruncated(raw: &str, forbidden_paths: &[&Path]) -> String {
-    let cleaned = if contains_secret_literal(raw) || raw.contains("PRIVATE KEY-----") {
+    let cleaned = if contains_disallowed_secret_input(raw) {
         redact_text(raw)
     } else {
         raw.to_owned()
@@ -3782,7 +3782,7 @@ pub async fn build_task_inspection(
             let safe_required_commands: Vec<String> = vc
                 .required_commands
                 .iter()
-                .map(|c| sanitize_message(c, &forbidden))
+                .map(|c| scrub_stored_text_untruncated(c, &forbidden))
                 .collect();
 
             let mut task_map = Map::new();

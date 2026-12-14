@@ -6152,15 +6152,17 @@ async fn host_diagnostics_merges_redacted_events_jsonl_tails_and_controller_logs
             "timestamp": "2026-12-08T12:20:01Z",
             "actor": "human:operator",
             "payload": {
-                "type": "task_transitioned",
-                "task_id": "T001",
-                "from": "drafted",
-                "to": "reviewed",
-                "reason": format!(
-                    "checked at {} and {} and /var/private/op-secret/data.txt and C:\\Users\\op\\secret.pem with token {secret_lit}",
-                    h.repo_root.display(),
-                    h.state_dir.display()
-                )
+                "action": "task_status_changed",
+                "data": {
+                    "task_id": "T001",
+                    "from": "drafted",
+                    "to": "reviewed",
+                    "reason": format!(
+                        "checked at {} and {} and /var/private/op-secret/data.txt and C:\\Users\\op\\secret.pem with token {secret_lit}",
+                        h.repo_root.display(),
+                        h.state_dir.display()
+                    )
+                }
             }
         });
         writeln!(f, "{legacy_event}").expect("append legacy event");
@@ -6207,6 +6209,15 @@ async fn host_diagnostics_merges_redacted_events_jsonl_tails_and_controller_logs
             .any(|l| l.source == HostLogSourceV2::Frontier
                 && l.repository_id.as_deref() == Some(h.repo_id.as_str())),
         "expected frontier events.jsonl tail entries in GET /api/v2/host: {:?}",
+        diag.logs
+    );
+    assert!(
+        diag.logs.iter().any(|l| {
+            l.source == HostLogSourceV2::Frontier
+                && l.action == "task_status_changed"
+                && l.message.contains("[REDACTED]")
+        }),
+        "expected rendered task_status_changed entry with [REDACTED] in GET /api/v2/host: {:?}",
         diag.logs
     );
     assert!(
@@ -6960,6 +6971,14 @@ Operators manage auth settings with Token limit: 4096.
     assert_eq!(rev_status, StatusCode::OK);
     assert_eq!(rev_body.task["title"], allowed_title);
     assert_eq!(rev_body.task["description"], updated_desc);
+    assert_eq!(
+        rev_body.task["verification_commands"],
+        json!(["cargo test -- --api-key-env=ANVIL_SERVER_TOKEN"])
+    );
+    assert_eq!(
+        rev_body.task["verification"]["commands"],
+        json!(["cargo test -- --api-key-env=ANVIL_SERVER_TOKEN"])
+    );
 
     let revised_task = store.get_task(&task.task_id).unwrap();
     assert_eq!(revised_task.title, allowed_title);
