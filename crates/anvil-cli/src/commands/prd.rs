@@ -793,6 +793,7 @@ pub fn handle_prd(
                     event,
                     managed_path,
                     prd,
+                    ..
                 } => ("created", Some(event.id.clone()), managed_path, prd),
                 PrdSyncOutcome::Revised {
                     event,
@@ -800,9 +801,9 @@ pub fn handle_prd(
                     prd,
                     ..
                 } => ("revised", Some(event.id.clone()), managed_path, prd),
-                PrdSyncOutcome::Unchanged { managed_path, prd } => {
-                    ("unchanged", None, managed_path, prd)
-                }
+                PrdSyncOutcome::Unchanged {
+                    managed_path, prd, ..
+                } => ("unchanged", None, managed_path, prd),
             };
 
             // Update ONLY the submitted draft's sidecar (and the managed default sidecar when

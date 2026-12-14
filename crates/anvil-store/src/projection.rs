@@ -19,9 +19,9 @@ use crate::error::{EventLogCorruptionKind, StoreError};
 use crate::schema::{self, SCHEMA_VERSION};
 use crate::snapshot::{
     CanonicalStateDocument, CanonicalStateSnapshot, CheckResultView, ClaimView, ConflictLockView,
-    EventIndexView, EvidenceAttemptView, EvidenceRecordView, PendingCheckView,
-    PrdRequirementStatus, PrdRequirementView, PrdRevisionView, PrdView, ProgressView,
-    ProjectStatus, TaskLabelView, TaskLandingView, TaskView,
+    EventIndexView, EvidenceAttemptView, EvidenceRecordView, PendingCheckView, PrdEligibility,
+    PrdPrerequisiteGraph, PrdRequirementStatus, PrdRequirementView, PrdRevisionView, PrdView,
+    ProgressView, ProjectStatus, TaskLabelView, TaskLandingView, TaskView, UnmetPrdPrerequisite,
 };
 
 // A task-created event owns this partition. No PRD or approval event is
@@ -43,10 +43,16 @@ fn prd_select_columns(conn: &Connection) -> Result<String, StoreError> {
     } else {
         "NULL"
     };
+    let prereqs_expr = if cols.contains("prerequisites_json") {
+        "prerequisites_json"
+    } else {
+        "NULL"
+    };
     Ok(format!(
         "prd_id, title, status, content_sha256, revision, material_sha256, \
          approved_revision, approved_content_sha256, approved_material_sha256, \
-         content_event_id, approved_content_event_id, {approved_md_expr}, created_at, updated_at"
+         content_event_id, approved_content_event_id, {approved_md_expr}, {prereqs_expr}, \
+         created_at, updated_at"
     ))
 }
 
@@ -222,11 +228,17 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
             )?;
         }
         EventPayload::PrdParsed(data) => {
+            let prereqs_json = encode_prd_prerequisites(
+                event.seq,
+                "prd_parsed",
+                &data.prd_id,
+                &data.prerequisites,
+            )?;
             tx.execute(
                 "INSERT INTO prds (
                     prd_id, title, status, content_sha256, revision, material_sha256,
-                    content_event_id, created_at, updated_at
-                 ) VALUES (?1, ?2, ?3, ?4, 1, ?5, ?6, ?7, ?8)",
+                    content_event_id, prerequisites_json, created_at, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, 1, ?5, ?6, ?7, ?8, ?9)",
                 params![
                     data.prd_id.as_str(),
                     &data.title,
@@ -234,6 +246,7 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
                     &data.source_sha256,
                     &data.material_sha256,
                     event.id.as_str(),
+                    prereqs_json.as_deref(),
                     &ts_str,
                     &ts_str,
                 ],
@@ -310,6 +323,12 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
                     reason: "prd_revised previous revision exceeds i64::MAX".to_owned(),
                 })?;
 
+            let prereqs_json = encode_prd_prerequisites(
+                event.seq,
+                "prd_revised",
+                &data.prd_id,
+                &data.prerequisites,
+            )?;
             // Demote status to `draft` and advance `(revision, content_sha256, material_sha256, content_event_id)`
             // while preserving historical `approved_*` lineage and never revoking active claims.
             let rows = tx.execute(
@@ -320,9 +339,10 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
                      revision = ?3,
                      material_sha256 = ?4,
                      content_event_id = ?5,
-                     updated_at = ?6
-                 WHERE prd_id = ?7
-                   AND revision = ?8
+                     prerequisites_json = ?6,
+                     updated_at = ?7
+                 WHERE prd_id = ?8
+                   AND revision = ?9
                    AND status NOT IN ('superseded', 'archived')",
                 params![
                     &data.title,
@@ -330,6 +350,7 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
                     rev_i64,
                     &data.material_sha256,
                     event.id.as_str(),
+                    prereqs_json.as_deref(),
                     &ts_str,
                     data.prd_id.as_str(),
                     prev_rev_i64,
@@ -1962,6 +1983,7 @@ struct RawPrdRow {
     content_event_id: Option<String>,
     approved_content_event_id: Option<String>,
     approved_markdown: Option<String>,
+    prerequisites_json: Option<String>,
     created_at: String,
     updated_at: String,
 }
@@ -1980,8 +2002,9 @@ fn read_raw_prd_row(r: &Row<'_>) -> rusqlite::Result<RawPrdRow> {
         content_event_id: r.get(9)?,
         approved_content_event_id: r.get(10)?,
         approved_markdown: r.get(11)?,
-        created_at: r.get(12)?,
-        updated_at: r.get(13)?,
+        prerequisites_json: r.get(12)?,
+        created_at: r.get(13)?,
+        updated_at: r.get(14)?,
     })
 }
 
@@ -1999,6 +2022,10 @@ fn decode_prd_row(row: RawPrdRow) -> Result<PrdView, StoreError> {
         Some(id) => Some(EventId::new(id)?),
         None => None,
     };
+    let prerequisites: Vec<PrdId> = match row.prerequisites_json {
+        Some(raw) => serde_json::from_str(&raw)?,
+        None => Vec::new(),
+    };
     Ok(PrdView {
         prd_id: PrdId::new(row.prd_id)?,
         title: row.title,
@@ -2012,6 +2039,7 @@ fn decode_prd_row(row: RawPrdRow) -> Result<PrdView, StoreError> {
         content_event_id,
         approved_content_event_id,
         approved_markdown: row.approved_markdown,
+        prerequisites,
         created_at: Timestamp::parse_rfc3339_z(&row.created_at)?,
         updated_at: Timestamp::parse_rfc3339_z(&row.updated_at)?,
     })
@@ -2054,6 +2082,170 @@ pub(crate) fn list_prds(conn: &Connection) -> Result<Vec<PrdView>, StoreError> {
         out.push(decode_prd_row(row?)?);
     }
     Ok(out)
+}
+
+fn encode_prd_prerequisites(
+    seq: u64,
+    event_name: &str,
+    prd_id: &PrdId,
+    prerequisites: &[PrdId],
+) -> Result<Option<String>, StoreError> {
+    if prerequisites.is_empty() {
+        return Ok(None);
+    }
+    let mut seen = BTreeSet::new();
+    for prereq in prerequisites {
+        if prereq == prd_id {
+            return Err(StoreError::CorruptEventLog {
+                line: 0,
+                kind: EventLogCorruptionKind::ProjectionInvariant,
+                reason: format!(
+                    "event seq {seq} ({event_name}) for {prd_id} lists itself as a prerequisite"
+                ),
+            });
+        }
+        if !seen.insert(prereq) {
+            return Err(StoreError::CorruptEventLog {
+                line: 0,
+                kind: EventLogCorruptionKind::ProjectionInvariant,
+                reason: format!(
+                    "event seq {seq} ({event_name}) for {prd_id} has duplicate prerequisite {prereq}"
+                ),
+            });
+        }
+    }
+    Ok(Some(serde_json::to_string(prerequisites)?))
+}
+
+/// Compute the deterministic PRD prerequisite DAG, topological execution order, and per-PRD
+/// eligibility across all submitted PRDs (`R011`).
+pub(crate) fn compute_prd_prerequisite_graph(
+    conn: &Connection,
+) -> Result<PrdPrerequisiteGraph, StoreError> {
+    let prds = list_prds(conn)?;
+    let tasks = list_tasks(conn)?;
+
+    let mut total_by_prd: BTreeMap<PrdId, usize> = BTreeMap::new();
+    let mut open_by_prd: BTreeMap<PrdId, usize> = BTreeMap::new();
+    for task in &tasks {
+        if task.unplanned {
+            continue;
+        }
+        *total_by_prd.entry(task.prd_id.clone()).or_insert(0) += 1;
+        if !matches!(task.status, TaskStatus::Done | TaskStatus::Closed) {
+            *open_by_prd.entry(task.prd_id.clone()).or_insert(0) += 1;
+        }
+    }
+
+    let submitted: BTreeSet<PrdId> = prds.iter().map(|p| p.prd_id.clone()).collect();
+    let mut in_degree: BTreeMap<PrdId, usize> = BTreeMap::new();
+    let mut dependents: BTreeMap<PrdId, Vec<PrdId>> = BTreeMap::new();
+    for prd in &prds {
+        in_degree.entry(prd.prd_id.clone()).or_insert(0);
+        for prereq in &prd.prerequisites {
+            if submitted.contains(prereq) {
+                *in_degree.entry(prd.prd_id.clone()).or_insert(0) += 1;
+                dependents
+                    .entry(prereq.clone())
+                    .or_default()
+                    .push(prd.prd_id.clone());
+            }
+        }
+    }
+
+    let mut ready: BTreeSet<PrdId> = in_degree
+        .iter()
+        .filter(|&(_id, &deg)| deg == 0)
+        .map(|(id, _)| id.clone())
+        .collect();
+    let mut topological_order = Vec::with_capacity(prds.len());
+    while let Some(next_id) = ready.pop_first() {
+        topological_order.push(next_id.clone());
+        if let Some(children) = dependents.get(&next_id) {
+            for child in children {
+                if let Some(deg) = in_degree.get_mut(child) {
+                    *deg = deg.saturating_sub(1);
+                    if *deg == 0 {
+                        ready.insert(child.clone());
+                    }
+                }
+            }
+        }
+    }
+    // Defensive fallback if an externally corrupted/legacy DB ever contained a cycle:
+    // append remaining PRDs in deterministic lexicographical order without panicking.
+    if topological_order.len() < prds.len() {
+        let placed: BTreeSet<PrdId> = topological_order.iter().cloned().collect();
+        for prd in &prds {
+            if !placed.contains(&prd.prd_id) {
+                topological_order.push(prd.prd_id.clone());
+            }
+        }
+    }
+
+    let mut prd_eligibility_map: BTreeMap<PrdId, PrdEligibility> = BTreeMap::new();
+    for prd in prds {
+        let mut unmet = Vec::new();
+        for prereq in &prd.prerequisites {
+            if !submitted.contains(prereq) {
+                unmet.push(UnmetPrdPrerequisite {
+                    prd_id: prereq.clone(),
+                    missing: true,
+                    open_task_count: 0,
+                    total_task_count: 0,
+                });
+                continue;
+            }
+            let total_task_count = total_by_prd.get(prereq).copied().unwrap_or(0);
+            let open_task_count = open_by_prd.get(prereq).copied().unwrap_or(0);
+            if total_task_count == 0 || open_task_count > 0 {
+                unmet.push(UnmetPrdPrerequisite {
+                    prd_id: prereq.clone(),
+                    missing: false,
+                    open_task_count,
+                    total_task_count,
+                });
+            }
+        }
+        let eligible = unmet.is_empty();
+        prd_eligibility_map.insert(
+            prd.prd_id.clone(),
+            PrdEligibility {
+                prd_id: prd.prd_id,
+                prerequisites: prd.prerequisites,
+                unmet_prerequisites: unmet,
+                eligible,
+            },
+        );
+    }
+
+    let eligible_prds = topological_order
+        .iter()
+        .filter(|id| prd_eligibility_map.get(*id).is_some_and(|e| e.eligible))
+        .cloned()
+        .collect();
+
+    Ok(PrdPrerequisiteGraph {
+        topological_order,
+        eligible_prds,
+        prds: prd_eligibility_map,
+    })
+}
+
+/// Compute prerequisite eligibility for a single submitted PRD (`R011`).
+pub(crate) fn compute_prd_eligibility(
+    conn: &Connection,
+    prd_id: &PrdId,
+) -> Result<PrdEligibility, StoreError> {
+    let graph = compute_prd_prerequisite_graph(conn)?;
+    graph
+        .prds
+        .get(prd_id)
+        .cloned()
+        .ok_or_else(|| StoreError::NotFound {
+            kind: "PRD",
+            id: prd_id.to_string(),
+        })
 }
 
 fn decode_rich_context(json: Option<String>) -> Result<PrdRichContext, StoreError> {

@@ -1294,6 +1294,9 @@ pub struct PrdParsedData {
     /// Initial requirement records declared at revision `1`.
     #[serde(default)]
     pub requirements: Vec<PrdRequirementRecord>,
+    /// Optional prerequisite PRD IDs declared at revision `1` (`R011`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub prerequisites: Vec<PrdId>,
     /// Rich Markdown for this source revision. Omitted to preserve lean event IDs.
     #[serde(default, skip_serializing_if = "PrdRichContext::is_empty")]
     pub rich_context: PrdRichContext,
@@ -1319,6 +1322,9 @@ pub struct PrdRevisedData {
     /// Complete active requirement set declared at this revision.
     #[serde(default)]
     pub requirements: Vec<PrdRequirementRecord>,
+    /// Optional prerequisite PRD IDs declared at this revision (`R011`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub prerequisites: Vec<PrdId>,
     /// Rich Markdown for this source revision. Omitted to preserve lean event IDs.
     #[serde(default, skip_serializing_if = "PrdRichContext::is_empty")]
     pub rich_context: PrdRichContext,
@@ -2085,6 +2091,7 @@ mod log_compat_tests {
                 source_sha256: "a".repeat(64),
                 material_sha256: "b".repeat(64),
                 requirements,
+                prerequisites: Vec::new(),
                 rich_context: PrdRichContext::default(),
                 rich_reference_bindings: bindings.clone(),
             }),

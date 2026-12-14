@@ -897,6 +897,7 @@ mod prd_lineage {
                 managed_path: synced_path,
                 prd,
                 previous_status,
+                ..
             } => {
                 assert_eq!(synced_path, managed_path);
                 assert_eq!(prd.status, PrdStatus::Draft);
@@ -1140,6 +1141,7 @@ mod prd_lineage {
             source_sha256: sha256_hex(md_v1.as_bytes()),
             rich_context: Default::default(),
             material_sha256: sha256_hex(b"dup"),
+            prerequisites: Vec::new(),
             requirements: vec![
                 PrdRequirementRecord {
                     requirement_id: "R001".to_owned(),
@@ -3786,6 +3788,7 @@ mod prd_concurrency {
                 source_sha256: sha256_hex(md_v1.as_bytes()),
                 material_sha256: parsed_h1.material_sha256.clone(),
                 requirements: Vec::new(),
+                prerequisites: Vec::new(),
                 rich_context: Default::default(),
                 rich_reference_bindings: Default::default(),
             }),
@@ -3841,6 +3844,7 @@ mod prd_concurrency {
                 source_sha256: sha256_hex(md_v3.as_bytes()),
                 material_sha256: parsed_h2.material_sha256.clone(),
                 requirements: Vec::new(),
+                prerequisites: Vec::new(),
                 rich_context: Default::default(),
                 rich_reference_bindings: Default::default(),
             }),
@@ -4329,5 +4333,307 @@ Persist full approved PRD text in the approval event so downstream reads never d
         let loaded_boundary = boundary_store.load_approved_prd(&boundary_id).unwrap();
         assert_eq!(loaded_boundary.revision, 1);
         assert_eq!(loaded_boundary.markdown.len(), exact_boundary.len());
+    }
+
+    #[test]
+    fn t108_prd_prerequisites_persist_replay_missing_warning_and_cycle_rejection() {
+        use anvil_core::{ApprovalAuthority, TaskStatus, VerificationContract};
+        use anvil_store::CreateTaskInput;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state_dir = tmp.path().join(".anvil-rs");
+        let t0 = ts("2026-06-01T12:00:00Z");
+        let store = Store::init(
+            &state_dir,
+            ProjectId::new("prereqs-proj").unwrap(),
+            "Prereqs Project".to_owned(),
+            actor("human:owner"),
+            t0,
+            EvidenceGatePolicy::default(),
+        )
+        .unwrap();
+
+        let prd_a = PrdId::new("PRD-a").unwrap();
+        let prd_b = PrdId::new("PRD-b").unwrap();
+        let prd_c = PrdId::new("PRD-c").unwrap();
+        let prd_self = PrdId::new("PRD-self").unwrap();
+
+        let md_b = "\
+# Project: PRD B
+
+**Depends on PRDs:** PRD-a
+
+## Summary
+
+Depends on PRD-a before PRD-a is submitted.
+
+## Goals
+
+- Wait for PRD-a.
+
+## Requirements
+
+- R001: Block until PRD-a finishes.
+";
+        let parsed_b = parse_prd(md_b).unwrap();
+        let outcome_b = store
+            .sync_prd_bytes(
+                prd_b.clone(),
+                md_b.as_bytes(),
+                ParsedPrdSyncMetadata::from_parsed_prd(&parsed_b),
+                actor("human:owner"),
+                t0.checked_add_secs(1).unwrap(),
+            )
+            .unwrap();
+        assert!(matches!(outcome_b, PrdSyncOutcome::Created { .. }));
+        assert_eq!(
+            outcome_b.warnings().len(),
+            1,
+            "missing prerequisite should emit a non-fatal warning"
+        );
+        assert!(outcome_b.warnings()[0].contains("PRD-a"));
+
+        // Missing prerequisite is reported as unmet until parsed and completed.
+        let elig_b = store.prd_eligibility(&prd_b).unwrap();
+        assert!(!elig_b.eligible);
+        assert_eq!(elig_b.unmet_prerequisites.len(), 1);
+        assert_eq!(elig_b.unmet_prerequisites[0].prd_id, prd_a);
+        assert!(elig_b.unmet_prerequisites[0].missing);
+
+        // Submit PRD-a (no prerequisites) and verify pre-v0.5 digest omission for empty prereqs.
+        let md_a = "\
+# Project: PRD A
+
+## Summary
+
+Foundation PRD with no prerequisites.
+
+## Goals
+
+- Land foundation.
+
+## Requirements
+
+- R001: Provide foundation.
+";
+        let parsed_a = parse_prd(md_a).unwrap();
+        let outcome_a = store
+            .sync_prd_bytes(
+                prd_a.clone(),
+                md_a.as_bytes(),
+                ParsedPrdSyncMetadata::from_parsed_prd(&parsed_a),
+                actor("human:owner"),
+                t0.checked_add_secs(2).unwrap(),
+            )
+            .unwrap();
+        assert!(outcome_a.warnings().is_empty());
+        let a_event_json = serde_json::to_string(outcome_a.event().unwrap()).unwrap();
+        assert!(
+            !a_event_json.contains("\"prerequisites\""),
+            "PRD without prerequisites must omit key from event JSON to preserve pre-v0.5 digests"
+        );
+        let a_view_json = serde_json::to_string(outcome_a.prd()).unwrap();
+        assert!(
+            !a_view_json.contains("\"prerequisites\""),
+            "PRD without prerequisites must omit key from PrdView JSON"
+        );
+
+        // Submit PRD-c depending on PRD-b -> chain PRD-a -> PRD-b -> PRD-c.
+        let md_c = "\
+# Project: PRD C
+
+## Summary
+
+Depends on PRD-b.
+
+## Prerequisites
+
+- PRD-b
+
+## Goals
+
+- Run after PRD-b.
+
+## Requirements
+
+- R001: Chain after PRD-b.
+";
+        let parsed_c = parse_prd(md_c).unwrap();
+        let outcome_c = store
+            .sync_prd_bytes(
+                prd_c.clone(),
+                md_c.as_bytes(),
+                ParsedPrdSyncMetadata::from_parsed_prd(&parsed_c),
+                actor("human:owner"),
+                t0.checked_add_secs(3).unwrap(),
+            )
+            .unwrap();
+        assert!(outcome_c.warnings().is_empty());
+
+        // Topological order puts prerequisites strictly before dependents.
+        let graph = store.prd_prerequisite_graph().unwrap();
+        assert_eq!(
+            graph.topological_order,
+            vec![prd_a.clone(), prd_b.clone(), prd_c.clone()]
+        );
+        assert_eq!(graph.eligible_prds, vec![prd_a.clone()]);
+
+        // Direct self-dependency rejected before any write.
+        let events_before = fs::read(store.events_log_path()).unwrap();
+        let snap_before = store.canonical_snapshot().unwrap().state_sha256;
+
+        let md_self = "\
+# Project: Self Cycle
+
+**Depends on PRDs:** PRD-self
+
+## Summary
+
+Invalid self-dependency.
+
+## Goals
+
+- Never persist.
+
+## Requirements
+
+- R001: Reject self cycle.
+";
+        let err_self = store
+            .sync_prd_bytes(
+                prd_self.clone(),
+                md_self.as_bytes(),
+                ParsedPrdSyncMetadata::from_parsed_prd(&parse_prd(md_self).unwrap()),
+                actor("human:owner"),
+                t0.checked_add_secs(4).unwrap(),
+            )
+            .unwrap_err();
+        match err_self {
+            StoreError::PrdPrerequisiteCycle { ref cycle, .. } => {
+                assert!(cycle.contains("PRD-self -> PRD-self"), "got {cycle}");
+            }
+            other => panic!("expected PrdPrerequisiteCycle, got {other:?}"),
+        }
+
+        // Transitive cycle (PRD-a revised to depend on PRD-c) rejected with named cycle and zero changes.
+        let md_a_cycle = "\
+# Project: PRD A
+
+**Depends on PRDs:** PRD-c
+
+## Summary
+
+Creates cycle PRD-a -> PRD-c -> PRD-b -> PRD-a.
+
+## Goals
+
+- Never persist.
+
+## Requirements
+
+- R001: Reject transitive cycle.
+";
+        let err_cycle = store
+            .sync_prd_bytes(
+                prd_a.clone(),
+                md_a_cycle.as_bytes(),
+                ParsedPrdSyncMetadata::from_parsed_prd(&parse_prd(md_a_cycle).unwrap()),
+                actor("human:owner"),
+                t0.checked_add_secs(5).unwrap(),
+            )
+            .unwrap_err();
+        match err_cycle {
+            StoreError::PrdPrerequisiteCycle {
+                ref cycle,
+                ref cycle_nodes,
+                ..
+            } => {
+                assert_eq!(
+                    cycle, "PRD-a -> PRD-c -> PRD-b -> PRD-a",
+                    "cycle path should name every participating PRD"
+                );
+                assert_eq!(cycle_nodes.len(), 4);
+            }
+            other => panic!("expected PrdPrerequisiteCycle, got {other:?}"),
+        }
+
+        assert_eq!(
+            fs::read(store.events_log_path()).unwrap(),
+            events_before,
+            "rejected cycles must record zero events"
+        );
+        assert_eq!(
+            store.canonical_snapshot().unwrap().state_sha256,
+            snap_before,
+            "rejected cycles must leave projection state untouched"
+        );
+
+        // Event replay rebuilds the exact pre-attempt dependency graph.
+        let replay_db = tmp.path().join("replay-prereqs.db");
+        let (replayed_snap, _) =
+            Store::replay_into_fresh_db(store.events_log_path(), &replay_db).unwrap();
+        assert_eq!(replayed_snap.state_sha256, snap_before);
+        let ro = ReadOnlyStore::open_consistent_read(&state_dir).unwrap();
+        assert_eq!(
+            ro.prd_prerequisite_graph().unwrap().topological_order,
+            vec![prd_a.clone(), prd_b.clone(), prd_c.clone()]
+        );
+
+        // Completing PRD-a's tasks makes PRD-b eligible.
+        let authority = ApprovalAuthority::human_confirmed(actor("human:owner"));
+        store
+            .transition_prd(
+                &prd_a,
+                PrdStatus::Reviewed,
+                None,
+                None,
+                actor("human:owner"),
+                t0.checked_add_secs(6).unwrap(),
+            )
+            .unwrap();
+        store
+            .transition_prd(
+                &prd_a,
+                PrdStatus::Approved,
+                None,
+                Some(&authority),
+                actor("human:owner"),
+                t0.checked_add_secs(7).unwrap(),
+            )
+            .unwrap();
+        let task_a = TaskId::new("a:T001").unwrap();
+        store
+            .create_task(
+                CreateTaskInput {
+                    task_id: task_a.clone(),
+                    prd_id: prd_a.clone(),
+                    title: "Foundation task".to_owned(),
+                    acceptance_criteria: vec!["Done".to_owned()],
+                    conflict_files: Vec::new(),
+                    conflict_groups: Vec::new(),
+                    depends_on: Vec::new(),
+                    verification_contract: VerificationContract::default(),
+                },
+                actor("human:owner"),
+                t0.checked_add_secs(8).unwrap(),
+            )
+            .unwrap();
+        let elig_b_open = store.prd_eligibility(&prd_b).unwrap();
+        assert!(!elig_b_open.eligible);
+        assert_eq!(elig_b_open.unmet_prerequisites[0].open_task_count, 1);
+        assert!(!elig_b_open.unmet_prerequisites[0].missing);
+
+        store
+            .transition_task(
+                &task_a,
+                TaskStatus::Closed,
+                Some("Completed foundation".to_owned()),
+                actor("human:owner"),
+                t0.checked_add_secs(9).unwrap(),
+            )
+            .unwrap();
+        let elig_b_done = store.prd_eligibility(&prd_b).unwrap();
+        assert!(elig_b_done.eligible);
+        assert!(elig_b_done.unmet_prerequisites.is_empty());
     }
 }

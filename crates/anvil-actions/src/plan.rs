@@ -63,6 +63,9 @@ pub fn inspect_for_display(
 
 /// A confirmation must come from the caller. The store validates its actor and
 /// the inspected revision together before it writes the approval event.
+///
+/// Refuses with [`RefusalKind::UnmetPrdPrerequisites`] when any prerequisite PRD is
+/// missing, unplanned, or still has unfinished tasks.
 pub fn approve(
     store: &Store,
     inspected: &PrdView,
@@ -71,6 +74,52 @@ pub fn approve(
     actor: ActorId,
     now: Timestamp,
 ) -> Result<Event, Refusal> {
+    approve_with_options(store, inspected, note, authority, false, actor, now)
+}
+
+/// Approve an inspected PRD with an explicit, separate prerequisite-override flag (`R011`, `T109`).
+///
+/// `force_prerequisites` bypasses ONLY the prerequisite-completion check. Normal approval
+/// authority (`authority`) and inspected-revision checks are always enforced unchanged.
+pub fn approve_with_options(
+    store: &Store,
+    inspected: &PrdView,
+    note: Option<String>,
+    authority: Option<&ApprovalAuthority>,
+    force_prerequisites: bool,
+    actor: ActorId,
+    now: Timestamp,
+) -> Result<Event, Refusal> {
+    if !force_prerequisites {
+        let eligibility = store.prd_eligibility(&inspected.prd_id)?;
+        if !eligibility.eligible {
+            let unmet: Vec<String> = eligibility
+                .unmet_prerequisites
+                .iter()
+                .map(|prereq| {
+                    if prereq.missing {
+                        format!("{} (not submitted yet)", prereq.prd_id)
+                    } else if prereq.total_task_count == 0 {
+                        format!("{} (0 open tasks; not yet planned)", prereq.prd_id)
+                    } else {
+                        let unit = if prereq.open_task_count == 1 {
+                            "task"
+                        } else {
+                            "tasks"
+                        };
+                        format!("{} ({} open {unit})", prereq.prd_id, prereq.open_task_count)
+                    }
+                })
+                .collect();
+            return Err(
+                Refusal::new(RefusalKind::UnmetPrdPrerequisites).with_detail(format!(
+                    "Cannot approve {}: unmet prerequisite PRDs: {}",
+                    inspected.prd_id,
+                    unmet.join(", ")
+                )),
+            );
+        }
+    }
     Ok(store.approve_inspected_prd(inspected, note, authority, actor, now)?)
 }
 

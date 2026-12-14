@@ -15,6 +15,7 @@ pub enum RefusalKind {
     ForceReasonRequired,
     StaleClaim,
     PrdNotApproved,
+    UnmetPrdPrerequisites,
     StaleRevision,
     ApprovalRequired,
     MissingEvidence,
@@ -89,6 +90,10 @@ impl RefusalKind {
             Self::PrdNotApproved => (
                 "prd_not_approved",
                 "Approve the current PRD revision before planning.",
+            ),
+            Self::UnmetPrdPrerequisites => (
+                "unmet_prd_prerequisites",
+                "Complete prerequisite PRDs before approving this PRD, or pass --force to override.",
             ),
             Self::StaleRevision => ("stale_revision", "The PRD changed after it was inspected."),
             Self::ApprovalRequired => (
@@ -184,7 +189,9 @@ impl RefusalKind {
             | Self::ClaimNotActive
             | Self::ClaimExpired
             | Self::ClaimPreparationChanged => Some("anvil-rs list"),
-            Self::PrdNotApproved | Self::StaleRevision => Some("anvil-rs prd list"),
+            Self::PrdNotApproved | Self::UnmetPrdPrerequisites | Self::StaleRevision => {
+                Some("anvil-rs prd list")
+            }
             Self::AlreadyInitialized => Some("anvil-rs status"),
             Self::NotInitialized => Some("anvil-rs init"),
             _ => None,
@@ -308,6 +315,7 @@ impl From<&StoreError> for RefusalKind {
             StoreError::NotInitialized(_) => Kind::NotInitialized,
             StoreError::AlreadyInitialized(_) => Kind::AlreadyInitialized,
             StoreError::AlreadyExists { .. } => Kind::AlreadyExists,
+            StoreError::PrdPrerequisiteCycle { .. } => Kind::InvalidInput,
             StoreError::Transition(TransitionError::InvalidTaskTransition { .. }) => {
                 Kind::InvalidInput
             }

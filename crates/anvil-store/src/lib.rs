@@ -47,10 +47,10 @@ pub use schema::{
 };
 pub use snapshot::{
     CanonicalStateDocument, CanonicalStateSnapshot, CheckResultView, ClaimView, ConflictLockView,
-    EventIndexView, EvidenceAttemptView, EvidenceRecordView, PendingCheckView,
-    PrdRequirementStatus, PrdRequirementView, PrdRevisionView, PrdView, ProgressView,
-    ProjectStatus, ReplayReport, SNAPSHOT_COVERED_TABLES, TaskLabelView, TaskLandingView, TaskView,
-    UNCHECKED_OVERLAP_WARNING,
+    EventIndexView, EvidenceAttemptView, EvidenceRecordView, PendingCheckView, PrdEligibility,
+    PrdPrerequisiteGraph, PrdRequirementStatus, PrdRequirementView, PrdRevisionView, PrdView,
+    ProgressView, ProjectStatus, ReplayReport, SNAPSHOT_COVERED_TABLES, TaskLabelView,
+    TaskLandingView, TaskView, UNCHECKED_OVERLAP_WARNING, UnmetPrdPrerequisite,
 };
 pub use store::{
     AUDIT_LOG_FILENAME, AuditKind, AuditRecord, BatchMutation, ClaimPreparation, ClaimTaskInput,

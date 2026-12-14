@@ -2698,3 +2698,160 @@ fn r2_f1_prd_json_encoded_len_matches_canonical_json_and_enforces_ingest_ceiling
         "expected InputTooLarge for encoded JSON ceiling, got: {err:?}"
     );
 }
+
+#[test]
+fn gap_new_18_prd_prerequisites_header_and_section_equivalent() {
+    use anvil_core::{PrdId, parse_prd_for_id, validate_prd_prerequisites};
+
+    let header_md = "\
+# Project: Checkout Cutover
+
+**Depends on PRDs:** v0.5-foundation, `PRD-v0.5.1-auth`, PRD-v0.5-foundation
+
+## Summary
+
+Roll out the new checkout flow after foundation and auth land.
+
+## Goals
+
+- Cut over checkout cleanly.
+
+## Requirements
+
+- R001: Require foundation and auth prerequisites before rollout.
+";
+    let section_md = "\
+# Project: Checkout Cutover
+
+## Summary
+
+Roll out the new checkout flow after foundation and auth land.
+
+## Prerequisites
+
+- `v0.5-foundation`
+- PRD-v0.5.1-auth
+- v0.5-foundation
+
+## Goals
+
+- Cut over checkout cleanly.
+
+## Requirements
+
+- R001: Require foundation and auth prerequisites before rollout.
+";
+    let summary_md = "\
+# Project: Checkout Cutover
+
+## Summary
+
+**Depends on PRDs:** PRD-v0.5-foundation, v0.5.1-auth
+Roll out the new checkout flow after foundation and auth land.
+
+## Goals
+
+- Cut over checkout cleanly.
+
+## Requirements
+
+- R001: Require foundation and auth prerequisites before rollout.
+";
+
+    let parsed_header = parse_prd(header_md).unwrap();
+    let parsed_section = parse_prd(section_md).unwrap();
+    let parsed_summary = parse_prd(summary_md).unwrap();
+
+    let expected = vec![
+        PrdId::new("PRD-v0.5-foundation").unwrap(),
+        PrdId::new("PRD-v0.5.1-auth").unwrap(),
+    ];
+    assert_eq!(parsed_header.prerequisites, expected);
+    assert_eq!(parsed_section.prerequisites, expected);
+    assert_eq!(parsed_summary.prerequisites, expected);
+    assert!(
+        parsed_header.notices.is_empty(),
+        "header **Depends on PRDs:** must not emit unused preamble notices: {:?}",
+        parsed_header.notices
+    );
+    assert!(
+        parsed_section.notices.is_empty(),
+        "## Prerequisites must not emit unrecognized section notices: {:?}",
+        parsed_section.notices
+    );
+    assert_eq!(
+        parsed_summary.summary,
+        "Roll out the new checkout flow after foundation and auth land."
+    );
+
+    // Explicit None / empty declarations produce empty prerequisites and omit the JSON key.
+    let none_md = "\
+# Project: Standalone
+
+**Depends on PRDs:** None
+
+## Summary
+
+Standalone PRD with no prerequisites.
+
+## Goals
+
+- Ship independently.
+
+## Requirements
+
+- R001: Stay backwards compatible.
+";
+    let parsed_none = parse_prd(none_md).unwrap();
+    assert!(parsed_none.prerequisites.is_empty());
+    let serialized = serde_json::to_string(&parsed_none).unwrap();
+    assert!(
+        !serialized.contains("\"prerequisites\""),
+        "empty prerequisites must be omitted from ParsedPrd JSON: {serialized}"
+    );
+
+    // Invalid PRD IDs fail offline with InvalidId naming the offending entry and 1-based line.
+    let bad_md = "\
+# Project: Bad Prereqs
+
+**Depends on PRDs:** v0..5-bad, ../escape, bad id
+
+## Summary
+
+Invalid prerequisites.
+
+## Goals
+
+- Reject malformed IDs offline.
+
+## Requirements
+
+- R001: Reject invalid prerequisite entries.
+";
+    let err = parse_prd(bad_md).unwrap_err();
+    assert_eq!(err.diagnostics.len(), 3);
+    for (diag, needle) in err
+        .diagnostics
+        .iter()
+        .zip(["v0..5-bad", "../escape", "bad id"])
+    {
+        assert_eq!(diag.code, PrdErrorCode::InvalidId);
+        assert_eq!(diag.line, 3);
+        assert!(
+            diag.message.contains(needle),
+            "diagnostic should name offending entry {needle:?}: {diag:?}"
+        );
+    }
+
+    // Self-dependency rejected offline by parse_prd_for_id / validate_prd_prerequisites.
+    let self_id = PrdId::new("PRD-v0.5-foundation").unwrap();
+    let self_err = parse_prd_for_id(&self_id, header_md).unwrap_err();
+    assert_eq!(self_err.diagnostics.len(), 1);
+    assert_eq!(self_err.diagnostics[0].code, PrdErrorCode::SelfDependency);
+    assert!(
+        self_err.diagnostics[0]
+            .message
+            .contains("PRD-v0.5-foundation")
+    );
+    assert!(validate_prd_prerequisites(&PrdId::new("PRD-other").unwrap(), &expected).is_ok());
+}

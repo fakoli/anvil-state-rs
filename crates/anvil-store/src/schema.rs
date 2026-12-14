@@ -49,10 +49,16 @@ const CLAIMS_ADDITIVE_COLUMNS: &[(&str, &str)] = &[
     ),
 ];
 
-const PRDS_ADDITIVE_COLUMNS: &[(&str, &str)] = &[(
-    "approved_markdown",
-    "ALTER TABLE prds ADD COLUMN approved_markdown TEXT;",
-)];
+const PRDS_ADDITIVE_COLUMNS: &[(&str, &str)] = &[
+    (
+        "approved_markdown",
+        "ALTER TABLE prds ADD COLUMN approved_markdown TEXT;",
+    ),
+    (
+        "prerequisites_json",
+        "ALTER TABLE prds ADD COLUMN prerequisites_json TEXT;",
+    ),
+];
 
 /// Authoritative sorted list of all tables required in a valid v2 projection database.
 pub const REQUIRED_TABLES: &[&str] = &[
@@ -203,6 +209,7 @@ CREATE TABLE IF NOT EXISTS prds (
     content_event_id          TEXT,
     approved_content_event_id TEXT,
     approved_markdown         TEXT,
+    prerequisites_json        TEXT,
     created_at                TEXT NOT NULL,
     updated_at                TEXT NOT NULL
 );

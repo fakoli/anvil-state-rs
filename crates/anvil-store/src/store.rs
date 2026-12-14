@@ -48,8 +48,8 @@ use crate::projection;
 use crate::schema::{SCHEMA_V2_DDL, SCHEMA_VERSION, open_readonly_connection};
 use crate::snapshot::{
     CanonicalStateSnapshot, CheckResultView, ClaimView, ConflictLockView, EvidenceAttemptView,
-    PendingCheckView, PrdView, ProjectStatus, ReplayReport, TaskLabelView, TaskLandingView,
-    TaskView,
+    PendingCheckView, PrdEligibility, PrdPrerequisiteGraph, PrdView, ProjectStatus, ReplayReport,
+    TaskLabelView, TaskLandingView, TaskView,
 };
 
 /// Event log filename inside a state directory.
@@ -3313,6 +3313,19 @@ impl Store {
         projection::list_prds(&conn)
     }
 
+    /// Compute the deterministic PRD prerequisite DAG, topological execution order, and
+    /// per-PRD eligibility across all submitted PRDs (`R011`).
+    pub fn prd_prerequisite_graph(&self) -> Result<PrdPrerequisiteGraph, StoreError> {
+        let conn = open_store_db(&self.db_path(), false)?;
+        projection::compute_prd_prerequisite_graph(&conn)
+    }
+
+    /// Compute prerequisite eligibility for a single submitted PRD (`R011`).
+    pub fn prd_eligibility(&self, prd_id: &PrdId) -> Result<PrdEligibility, StoreError> {
+        let conn = open_store_db(&self.db_path(), false)?;
+        projection::compute_prd_eligibility(&conn, prd_id)
+    }
+
     /// List all tasks ordered by `task_id`.
     pub fn list_tasks(&self) -> Result<Vec<TaskView>, StoreError> {
         let conn = open_store_db(&self.db_path(), false)?;
@@ -5817,6 +5830,17 @@ impl ReadOnlyStore {
     /// List all PRDs ordered by `prd_id`.
     pub fn list_prds(&self) -> Result<Vec<PrdView>, StoreError> {
         projection::list_prds(&self.conn)
+    }
+
+    /// Compute the deterministic PRD prerequisite DAG, topological execution order, and
+    /// per-PRD eligibility across all submitted PRDs (`R011`).
+    pub fn prd_prerequisite_graph(&self) -> Result<PrdPrerequisiteGraph, StoreError> {
+        projection::compute_prd_prerequisite_graph(&self.conn)
+    }
+
+    /// Compute prerequisite eligibility for a single submitted PRD (`R011`).
+    pub fn prd_eligibility(&self, prd_id: &PrdId) -> Result<PrdEligibility, StoreError> {
+        projection::compute_prd_eligibility(&self.conn, prd_id)
     }
 
     /// List all tasks ordered by `task_id`.

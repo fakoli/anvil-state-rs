@@ -18,7 +18,8 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 use crate::canonical::sha256_hex;
-use crate::ids::{TaskId, normalize_conflict_path};
+use crate::error::CoreError;
+use crate::ids::{PrdId, TaskId, normalize_conflict_path};
 use crate::redact::contains_secret_literal;
 
 /// Maximum accepted PRD markdown size in bytes (`4 MiB`).
@@ -683,6 +684,9 @@ pub struct ParsedPrd {
     /// Optional release marker.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub release: Option<ParsedRelease>,
+    /// Optional prerequisite PRD IDs declared via `**Depends on PRDs:**` or `## Prerequisites` (`R011`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub prerequisites: Vec<PrdId>,
     /// Project goals.
     pub goals: Vec<String>,
     /// Declared non-goals.
@@ -767,6 +771,7 @@ fn is_known_structured_section(norm_name: &str) -> bool {
         norm_name,
         "summary"
             | "release"
+            | "prerequisites"
             | "goals"
             | "non-goals"
             | "requirements"
@@ -902,6 +907,51 @@ pub fn compute_material_sha256(markdown: &str) -> Result<String, PrdParseError> 
     Ok(hash_material_bytes(markdown, title_start, title_end))
 }
 
+/// Parse and normalize one prerequisite PRD ID token (`R009`, `R011`).
+///
+/// Accepts either canonical `PRD-<slug>` or bare `<slug>` (with optional surrounding backticks)
+/// and validates it strictly via [`PrdId::new`].
+pub fn parse_prd_prerequisite_id(raw: &str) -> Result<PrdId, CoreError> {
+    let token = unwrap_backticks(raw);
+    if token.is_empty() {
+        return Err(CoreError::InvalidId {
+            kind: "PrdId",
+            value: raw.to_owned(),
+            reason: "empty prerequisite PRD ID",
+        });
+    }
+    if token.starts_with("PRD-") {
+        PrdId::new(token)
+    } else {
+        PrdId::new(format!("PRD-{token}"))
+    }
+}
+
+/// Reject self-dependencies for an owning PRD ID offline (`R011`).
+pub fn validate_prd_prerequisites(
+    owning_prd_id: &PrdId,
+    prerequisites: &[PrdId],
+) -> Result<(), PrdParseError> {
+    if prerequisites.iter().any(|prereq| prereq == owning_prd_id) {
+        let mut diags = DiagCollector::default();
+        diags.push(
+            "prerequisites",
+            0,
+            PrdErrorCode::SelfDependency,
+            format!("PRD '{owning_prd_id}' cannot list itself as a prerequisite."),
+        );
+        return Err(diags.into_error());
+    }
+    Ok(())
+}
+
+/// Parse a PRD offline and validate its prerequisites against `owning_prd_id` (`R011`).
+pub fn parse_prd_for_id(owning_prd_id: &PrdId, markdown: &str) -> Result<ParsedPrd, PrdParseError> {
+    let parsed = parse_prd(markdown)?;
+    validate_prd_prerequisites(owning_prd_id, &parsed.prerequisites)?;
+    Ok(parsed)
+}
+
 /// Parse and strictly validate a CommonMark PRD document offline with zero I/O.
 pub fn parse_prd(markdown: &str) -> Result<ParsedPrd, PrdParseError> {
     let mut diags = DiagCollector::default();
@@ -934,6 +984,8 @@ pub fn parse_prd(markdown: &str) -> Result<ParsedPrd, PrdParseError> {
 
     // 2. Partition document into root-level H2 sections
     let mut notices = NoticeCollector::default();
+    let mut prerequisites: Vec<PrdId> = Vec::new();
+    let mut seen_prerequisites: BTreeSet<PrdId> = BTreeSet::new();
     let first_h2_start = headings
         .iter()
         .find(|h| h.level == 2)
@@ -953,7 +1005,14 @@ pub fn parse_prd(markdown: &str) -> Result<ParsedPrd, PrdParseError> {
         if h1.end < first_h2_start {
             let start_line = byte_offset_to_line(&line_starts, h1.end);
             let after_h1 = strip_html_comments_preserving_lines(&markdown[h1.end..first_h2_start]);
-            for (rel_idx, block) in collect_non_empty_blocks(&after_h1) {
+            let remaining_after_h1 = extract_header_prerequisites(
+                &after_h1,
+                start_line,
+                &mut prerequisites,
+                &mut seen_prerequisites,
+                &mut diags,
+            );
+            for (rel_idx, block) in collect_non_empty_blocks(&remaining_after_h1) {
                 let preview = notice_preview(&block);
                 notices.push(
                     "preamble",
@@ -1047,12 +1106,19 @@ pub fn parse_prd(markdown: &str) -> Result<ParsedPrd, PrdParseError> {
         }
     }
 
-    // 4. Parse Summary & optional Release
+    // 4. Parse Summary & optional Release / Prerequisites
     let mut release: Option<ParsedRelease> = None;
     let summary = if let Some(&(_line, start, end)) = sections.get("summary") {
         let start_line = byte_offset_to_line(&line_starts, start);
         let body = strip_html_comments_preserving_lines(&markdown[start..end]);
-        parse_summary_section(&body, start_line, &mut release, &mut diags)
+        parse_summary_section(
+            &body,
+            start_line,
+            &mut release,
+            &mut prerequisites,
+            &mut seen_prerequisites,
+            &mut diags,
+        )
     } else {
         String::new()
     };
@@ -1061,6 +1127,19 @@ pub fn parse_prd(markdown: &str) -> Result<ParsedPrd, PrdParseError> {
         let start_line = byte_offset_to_line(&line_starts, start);
         let body = strip_html_comments_preserving_lines(&markdown[start..end]);
         parse_release_section(&body, start_line, &mut release, &mut diags);
+    }
+
+    if let Some(&(_line, start, end)) = sections.get("prerequisites") {
+        let start_line = byte_offset_to_line(&line_starts, start);
+        let body = strip_html_comments_preserving_lines(&markdown[start..end]);
+        parse_prerequisites_section(
+            &body,
+            start_line,
+            &mut prerequisites,
+            &mut seen_prerequisites,
+            &mut diags,
+            &mut notices,
+        );
     }
 
     // 5. Parse bullet sections
@@ -1197,6 +1276,7 @@ pub fn parse_prd(markdown: &str) -> Result<ParsedPrd, PrdParseError> {
         title,
         summary,
         release,
+        prerequisites,
         goals,
         non_goals,
         requirements,
@@ -2000,10 +2080,144 @@ fn strip_html_comments_preserving_lines(input: &str) -> String {
     out
 }
 
+fn is_none_prerequisite_token(token: &str) -> bool {
+    let trimmed = token.trim().trim_end_matches('.');
+    trimmed.eq_ignore_ascii_case("none") || trimmed.eq_ignore_ascii_case("n/a") || trimmed == "-"
+}
+
+fn strip_depends_on_prds_field(trimmed: &str) -> Option<&str> {
+    strip_bold_field(trimmed, "Depends on PRDs")
+        .or_else(|| strip_bold_field(trimmed, "Depends on PRD"))
+}
+
+fn parse_inline_prerequisites(
+    val: &str,
+    section: &str,
+    line_no: usize,
+    prerequisites: &mut Vec<PrdId>,
+    seen: &mut BTreeSet<PrdId>,
+    diags: &mut DiagCollector,
+) {
+    let trimmed = val.trim();
+    if trimmed.is_empty() || is_none_prerequisite_token(trimmed) {
+        return;
+    }
+    for raw_part in trimmed.split(',') {
+        let part = raw_part.trim();
+        if part.is_empty() {
+            diags.push(
+                section,
+                line_no,
+                PrdErrorCode::InvalidId,
+                format!("Empty prerequisite PRD ID entry in '{trimmed}'."),
+            );
+            continue;
+        }
+        match parse_prd_prerequisite_id(part) {
+            Ok(id) => {
+                if seen.insert(id.clone()) {
+                    prerequisites.push(id);
+                }
+            }
+            Err(err) => {
+                diags.push(
+                    section,
+                    line_no,
+                    PrdErrorCode::InvalidId,
+                    format!("Invalid prerequisite PRD ID '{part}': {err}"),
+                );
+            }
+        }
+    }
+}
+
+fn extract_header_prerequisites(
+    body: &str,
+    section_start_line: usize,
+    prerequisites: &mut Vec<PrdId>,
+    seen: &mut BTreeSet<PrdId>,
+    diags: &mut DiagCollector,
+) -> String {
+    let mut kept = Vec::new();
+    let mut fence: Option<(char, usize)> = None;
+    for (idx, line) in body.lines().enumerate() {
+        if let Some((ch, min_len)) = fence {
+            if is_fence_close(line, ch, min_len) {
+                fence = None;
+            }
+            kept.push(line);
+            continue;
+        }
+        if let Some((ch, len, _info)) = parse_fence_open(line) {
+            fence = Some((ch, len));
+            kept.push(line);
+            continue;
+        }
+        let trimmed = line.trim();
+        if let Some(val) = strip_depends_on_prds_field(trimmed) {
+            parse_inline_prerequisites(
+                val,
+                "preamble",
+                section_start_line + idx,
+                prerequisites,
+                seen,
+                diags,
+            );
+            kept.push("");
+            continue;
+        }
+        kept.push(line);
+    }
+    kept.join("\n")
+}
+
+fn parse_prerequisites_section(
+    body: &str,
+    section_start_line: usize,
+    prerequisites: &mut Vec<PrdId>,
+    seen: &mut BTreeSet<PrdId>,
+    diags: &mut DiagCollector,
+    notices: &mut NoticeCollector,
+) {
+    let ExtractedBullets { bullets, unclaimed } = extract_bullets_with_unclaimed(body);
+    for (rel_idx, block) in unclaimed {
+        let preview = notice_preview(&block);
+        notices.push(
+            "prerequisites",
+            section_start_line + rel_idx,
+            format!("Unused text in '## prerequisites': \"{preview}\""),
+        );
+    }
+    if bullets.len() == 1 && is_none_prerequisite_token(unwrap_backticks(bullets[0].text.trim())) {
+        return;
+    }
+    for bullet in bullets {
+        let raw = bullet.text.trim();
+        let line_no = section_start_line + bullet.start_idx;
+        match parse_prd_prerequisite_id(raw) {
+            Ok(id) => {
+                if seen.insert(id.clone()) {
+                    prerequisites.push(id);
+                }
+            }
+            Err(err) => {
+                diags.push(
+                    "prerequisites",
+                    line_no,
+                    PrdErrorCode::InvalidId,
+                    format!("Invalid prerequisite PRD ID '{raw}': {err}"),
+                );
+            }
+        }
+    }
+}
+
 fn parse_summary_section(
     body: &str,
     section_start_line: usize,
     release: &mut Option<ParsedRelease>,
+    prerequisites: &mut Vec<PrdId>,
+    seen_prerequisites: &mut BTreeSet<PrdId>,
     diags: &mut DiagCollector,
 ) -> String {
     let mut kept = Vec::new();
@@ -2032,6 +2246,17 @@ fn parse_summary_section(
                     "Malformed **Release:** line; expected '<version>' or '<version> (tag: <tag>)'.",
                 ),
             }
+            continue;
+        }
+        if let Some(val) = strip_depends_on_prds_field(trimmed) {
+            parse_inline_prerequisites(
+                val,
+                "summary",
+                section_start_line + idx,
+                prerequisites,
+                seen_prerequisites,
+                diags,
+            );
             continue;
         }
         kept.push(line);

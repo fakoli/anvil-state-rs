@@ -108,7 +108,8 @@ pub use prd_parser::{
     PrdParseError, PrdParseNotice, PrdRichContext, Predicate, PredicateOp, RichBlock, RichSection,
     RichSectionKind, TaskClaimKind, TaskClaimSpec, TaskPriority, TaskType,
     apply_prd_decision_resolution, compute_material_sha256, extract_prd_decisions,
-    extract_prd_decisions_from_parsed, parse_prd, prd_json_encoded_len,
+    extract_prd_decisions_from_parsed, parse_prd, parse_prd_for_id, parse_prd_prerequisite_id,
+    prd_json_encoded_len, validate_prd_prerequisites,
 };
 pub use readiness::{
     ReadinessFinding, ReadinessProfile, ReadinessProfileError, ReadinessReport, ReadinessSeverity,

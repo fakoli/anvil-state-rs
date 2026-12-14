@@ -384,6 +384,17 @@ pub enum StoreError {
         /// Actionable explanation (e.g. missing or mismatched legacy file).
         reason: String,
     },
+
+    /// Submitting or revising a PRD's prerequisites would introduce a self-dependency or cycle (`R011`).
+    #[error("PRD prerequisite cycle detected for {prd_id}: {cycle}")]
+    PrdPrerequisiteCycle {
+        /// Target PRD identifier whose prerequisites were rejected.
+        prd_id: String,
+        /// Ordered cycle path (for example, `"PRD-a -> PRD-b -> PRD-a"`).
+        cycle: String,
+        /// Ordered PRD IDs forming the cycle (including closing node).
+        cycle_nodes: Vec<anvil_core::PrdId>,
+    },
 }
 
 impl StoreError {

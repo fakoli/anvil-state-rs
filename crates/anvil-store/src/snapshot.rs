@@ -53,6 +53,10 @@ pub struct PrdView {
     /// Omitted when `None` to preserve pre-v0.5 canonical snapshot digests.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approved_markdown: Option<String>,
+    /// Optional prerequisite PRD IDs declared by this PRD revision (`R011`).
+    /// Omitted when empty to preserve pre-v0.5 canonical snapshot digests.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub prerequisites: Vec<PrdId>,
     /// Creation timestamp.
     pub created_at: Timestamp,
     /// Last update timestamp.
@@ -580,4 +584,53 @@ pub struct ReplayReport {
     pub last_event_id: Option<EventId>,
     /// Resulting canonical state SHA-256 digest.
     pub state_sha256: String,
+}
+
+/// Diagnostic explaining why a single prerequisite PRD is currently unmet (`R011`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UnmetPrdPrerequisite {
+    /// Prerequisite PRD identifier.
+    pub prd_id: PrdId,
+    /// True when the prerequisite PRD has not been submitted to the store yet.
+    pub missing: bool,
+    /// Number of unfinished (non-`done`, non-`closed`) tasks in the prerequisite PRD.
+    pub open_task_count: usize,
+    /// Total number of planned tasks in the prerequisite PRD (`0` if missing or unplanned).
+    pub total_task_count: usize,
+}
+
+/// Prerequisite eligibility summary for one PRD (`R011`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PrdEligibility {
+    /// Target PRD identifier.
+    pub prd_id: PrdId,
+    /// Declared prerequisite PRD IDs (in declaration order).
+    pub prerequisites: Vec<PrdId>,
+    /// Prerequisites that are not yet complete (missing, unplanned, or with open tasks).
+    pub unmet_prerequisites: Vec<UnmetPrdPrerequisite>,
+    /// True when all declared prerequisites are met.
+    pub eligible: bool,
+}
+
+/// Deterministic PRD prerequisite graph and topological build order across the store (`R011`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PrdPrerequisiteGraph {
+    /// Deterministic topological build order of submitted PRDs (prerequisites before dependents,
+    /// with lexicographical `PrdId` tie-breaking).
+    pub topological_order: Vec<PrdId>,
+    /// Submitted PRDs whose declared prerequisites are all met (in `topological_order` order).
+    pub eligible_prds: Vec<PrdId>,
+    /// Per-PRD eligibility status keyed by `PrdId`.
+    pub prds: BTreeMap<PrdId, PrdEligibility>,
+}
+
+impl PrdPrerequisiteGraph {
+    /// Return whether `prd_id` has all declared prerequisites met (`true` if unknown or has none).
+    #[must_use]
+    pub fn is_prd_eligible(&self, prd_id: &PrdId) -> bool {
+        self.prds.get(prd_id).is_none_or(|entry| entry.eligible)
+    }
 }

@@ -92,9 +92,11 @@ pub fn next_with_checkout(
     checkout: CheckoutOptions<'_>,
 ) -> Result<Option<TaskView>, Refusal> {
     let reader = ReadOnlyStore::open_consistent_read(state_dir)?;
+    let prd_graph = reader.prd_prerequisite_graph()?;
     let mut tasks = reader.list_tasks()?;
     tasks.retain(|task| {
         prd.is_none_or(|id| id == &task.prd_id)
+            && (task.unplanned || prd_graph.is_prd_eligible(&task.prd_id))
             && matches!(
                 task.status,
                 TaskStatus::Ready
