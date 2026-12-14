@@ -1206,6 +1206,10 @@ pub enum EventPayload {
     CheckCompleted(CheckCompletedData),
     /// Required verification check added to an existing task (`T104`, `--add-check`).
     TaskCheckAdded(TaskCheckAddedData),
+    /// Automatic proof label recorded on a task (`T004`, `R010`, `R011`, `R019`).
+    TaskLabelRecorded(TaskLabelRecordedData),
+    /// Task landing disposition recorded (`T008`, `R019`, `apply --landed`).
+    TaskLandedRecorded(TaskLandedRecordedData),
 }
 
 impl EventPayload {
@@ -1235,6 +1239,8 @@ impl EventPayload {
             Self::CheckQueued(_) => "check_queued",
             Self::CheckCompleted(_) => "check_completed",
             Self::TaskCheckAdded(_) => "task_check_added",
+            Self::TaskLabelRecorded(_) => "task_label_recorded",
+            Self::TaskLandedRecorded(_) => "task_landed_recorded",
         }
     }
 }
@@ -1921,6 +1927,52 @@ pub struct CheckCompletedData {
     pub reused_from_result_id: Option<String>,
     /// Elapsed execution duration in milliseconds.
     pub duration_ms: u64,
+}
+
+/// Payload for `task_label_recorded` (`T004`, `R010`, `R011`, `R019`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskLabelRecordedData {
+    /// Target task ID.
+    pub task_id: TaskId,
+    /// Human-visible label (`"tests changed"`, `"tests changed, not reviewed"`,
+    /// `"check replaced"`, `"merged with unchecked commits"`).
+    pub label: String,
+    /// Optional commit OID this label applies to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit_sha: Option<String>,
+    /// Optional detail message (changed test paths, failure/timeout summary).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    /// Original planned check command when `submit --replace-check` was used.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replaced_check_old: Option<String>,
+    /// Replacement check command when `submit --replace-check` was used.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replaced_check_new: Option<String>,
+    /// Operator `review_command` executed when applicable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_command: Option<String>,
+}
+
+/// Payload for `task_landed_recorded` (`T008`, `R019`, `apply --landed`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskLandedRecordedData {
+    /// Target task ID.
+    pub task_id: TaskId,
+    /// Checked or landed commit OID, if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit_sha: Option<String>,
+    /// True when recorded explicitly via `apply --landed`.
+    #[serde(default)]
+    pub manual: bool,
+    /// True when newer unchecked commits were merged (`"merged with unchecked commits"`).
+    #[serde(default)]
+    pub unchecked_commits: bool,
+    /// Optional operator reason or detection detail.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 #[cfg(test)]

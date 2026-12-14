@@ -4675,3 +4675,184 @@ async fn t104_t003_mcp_automatic_submit_background_check_only_add_check_and_unch
 
     client.shutdown().await;
 }
+
+#[tokio::test]
+async fn gap_trust_4_mcp_release_blocked_apply_reject_reopen_landed_and_refuse_failed_accept() {
+    let (_tmp, home, repo, mut env) = make_repo_and_home();
+    env.insert("ANVIL_ACTOR".to_owned(), "alice".to_owned());
+
+    for args in [
+        &["init", "-b", "main"][..],
+        &["config", "user.name", "Anvil Test"][..],
+        &["config", "user.email", "test@example.test"][..],
+    ] {
+        assert!(
+            std::process::Command::new("git")
+                .args(args)
+                .current_dir(&repo)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+    }
+    fs::create_dir_all(repo.join("scripts")).unwrap();
+    let script_path = repo.join("scripts/check");
+    fs::write(&script_path, "#!/bin/sh\ngrep -q '^ok$' check.txt\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&script_path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    fs::write(repo.join("check.txt"), "fail\n").unwrap();
+    for args in [&["add", "-A"][..], &["commit", "-m", "initial"][..]] {
+        assert!(
+            std::process::Command::new("git")
+                .args(args)
+                .current_dir(&repo)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+    }
+
+    let state_dir = init_fixture(&repo, &home);
+    let store = Store::open(&state_dir).unwrap();
+    let ts = Timestamp::parse_rfc3339_z("2026-12-14T00:00:00Z").unwrap();
+    let actor = ActorId::new("alice").unwrap();
+    let tid = store
+        .add_small_task("MCP exit path", "./scripts/check", &[], actor, ts)
+        .unwrap();
+    drop(store);
+
+    let mut client = LiveMcpClient::spawn(
+        McpServerConfig {
+            project_root: Some(repo.clone()),
+            ..McpServerConfig::default()
+        },
+        env,
+    )
+    .await;
+
+    // 1. Claim -> release(blocked) -> apply(reopen).
+    let claimed = client
+        .call_ok("claim", json!({ "task_id": tid.as_str() }))
+        .await;
+    let claim_id = claimed["claim"]["claim_id"].as_str().unwrap().to_owned();
+
+    let blocked = client
+        .call_ok(
+            "release",
+            json!({
+                "claim_id": claim_id,
+                "blocked": "waiting on upstream schema"
+            }),
+        )
+        .await;
+    assert_eq!(blocked["status"], "blocked");
+    assert_eq!(blocked["reason"], "waiting on upstream schema");
+
+    let reopened = client
+        .call_ok(
+            "apply",
+            json!({
+                "task_id": tid.as_str(),
+                "reopen": true,
+                "rationale": "schema ready"
+            }),
+        )
+        .await;
+    assert_eq!(reopened["status"], "ready");
+
+    // 2. Claim -> failed submit -> MCP `apply(decision: "approved")` MUST refuse without changing state.
+    let claimed2 = client
+        .call_ok("claim", json!({ "task_id": tid.as_str() }))
+        .await;
+    let wt2 = claimed2["worktree_path"]
+        .as_str()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| repo.clone());
+    let _ = client
+        .call_tool_err(
+            "submit",
+            json!({
+                "task_id": tid.as_str(),
+                "wait": true,
+                "cwd": wt2.display().to_string()
+            }),
+        )
+        .await;
+    let refused = client
+        .call_tool_err(
+            "apply",
+            json!({
+                "task_id": tid.as_str(),
+                "decision": "approved",
+                "reviewer": "bob"
+            }),
+        )
+        .await;
+    assert!(
+        refused["message"]
+            .as_str()
+            .unwrap_or_default()
+            .to_ascii_lowercase()
+            .contains("web inbox")
+            || refused["code"] == "evidence_gate_failed",
+        "MCP must refuse accepting failed checks: {refused}"
+    );
+    let inspected = client
+        .call_ok("get_task", json!({ "task_id": tid.as_str() }))
+        .await;
+    assert_eq!(inspected["task"]["status"], "claimed");
+
+    // 3. Fix -> submit -> done -> apply(landed) -> apply(reject).
+    fs::write(wt2.join("check.txt"), "ok\n").unwrap();
+    for args in [&["add", "-A"][..], &["commit", "-m", "fix"][..]] {
+        assert!(
+            std::process::Command::new("git")
+                .args(args)
+                .current_dir(&wt2)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+    }
+    let submitted = client
+        .call_ok(
+            "submit",
+            json!({
+                "task_id": tid.as_str(),
+                "wait": true,
+                "cwd": wt2.display().to_string()
+            }),
+        )
+        .await;
+    assert_eq!(submitted["status"], "done");
+
+    let landed = client
+        .call_ok(
+            "apply",
+            json!({ "task_id": tid.as_str(), "landed": true, "reviewer": "bob" }),
+        )
+        .await;
+    assert_eq!(landed["landed"], true);
+
+    let rejected = client
+        .call_ok(
+            "apply",
+            json!({
+                "task_id": tid.as_str(),
+                "reject": true,
+                "rationale": "regression in prod",
+                "reviewer": "bob"
+            }),
+        )
+        .await;
+    assert_eq!(rejected["status"], "ready");
+    assert_eq!(rejected["reason"], "regression in prod");
+
+    client.shutdown().await;
+}

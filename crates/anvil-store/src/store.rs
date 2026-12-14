@@ -23,12 +23,13 @@ use anvil_core::{
     ClaimGitContext, ClaimId, ClaimProgressRecordedData, ClaimReapedData, ClaimReleasedData,
     ClaimRenewedData, ClaimStatus, ClosureResolution, CommandProof, Event, EventId, EventPayload,
     EvidenceBundle, EvidenceGatePolicy, EvidenceSubmittedData, MAX_COMMAND_BYTES, MAX_TITLE_BYTES,
-    MAX_VERIFICATION_COMMANDS, PrdApprovalLineage, PrdCreatedData, PrdId, PrdStatus,
-    PrdStatusChangedData, ProgressAttestedData, ProjectId, ProjectInitializedData,
+    MAX_VERIFICATION_COMMANDS, PendingCheckStatus, PrdApprovalLineage, PrdCreatedData, PrdId,
+    PrdStatus, PrdStatusChangedData, ProgressAttestedData, ProjectId, ProjectInitializedData,
     TaskCheckAddedData, TaskClaimedData, TaskClosure, TaskCompletedData, TaskCompletionInput,
-    TaskCreatedData, TaskId, TaskPriority, TaskReviewInput, TaskReviewedData, TaskRevisedData,
-    TaskStatus, TaskStatusChangedData, TaskTransitionContext, Timestamp, TransitionError,
-    TrustList, VerificationContract, VerificationRecordedData, VerifiedProof, canonical_json_bytes,
+    TaskCreatedData, TaskId, TaskLabelRecordedData, TaskLandedRecordedData, TaskPriority,
+    TaskReviewInput, TaskReviewedData, TaskRevisedData, TaskStatus, TaskStatusChangedData,
+    TaskTransitionContext, Timestamp, TransitionError, TrustList, VerificationContract,
+    VerificationRecordedData, VerifiedProof, canonical_json_bytes,
     contains_disallowed_secret_input, redact_text, validate_evidence_submission,
     validate_prd_transition, validate_task_claim, validate_task_closure, validate_task_completion,
     validate_task_progress, validate_task_review, validate_task_status_transition,
@@ -45,7 +46,8 @@ use crate::projection;
 use crate::schema::{SCHEMA_V2_DDL, SCHEMA_VERSION, open_readonly_connection};
 use crate::snapshot::{
     CanonicalStateSnapshot, CheckResultView, ClaimView, ConflictLockView, EvidenceAttemptView,
-    PendingCheckView, PrdView, ProjectStatus, ReplayReport, TaskView,
+    PendingCheckView, PrdView, ProjectStatus, ReplayReport, TaskLabelView, TaskLandingView,
+    TaskView,
 };
 
 /// Event log filename inside a state directory.
@@ -3304,6 +3306,298 @@ impl Store {
         projection::find_reusable_pass(&conn, reuse_key)
     }
 
+    /// Record a task label (`"tests changed"`, `"tests changed, not reviewed"`,
+    /// `"check replaced"`, `"merged with unchecked commits"`).
+    pub fn record_task_label(
+        &self,
+        data: TaskLabelRecordedData,
+        actor: ActorId,
+        now: Timestamp,
+    ) -> Result<Event, StoreError> {
+        if data.label.trim().is_empty() {
+            return Err(StoreError::InvalidCheckResult {
+                reason: "task label must be non-empty".to_owned(),
+            });
+        }
+        let target_id = data.task_id.to_string();
+        self.run_locked_mutation(
+            &actor,
+            "task_label_recorded",
+            &target_id,
+            now,
+            |lock, conn| {
+                let _ = projection::load_task(conn, &data.task_id)?;
+                self.append_and_project_locked(
+                    lock,
+                    conn,
+                    actor.clone(),
+                    now,
+                    EventPayload::TaskLabelRecorded(data),
+                )
+            },
+        )
+    }
+
+    /// Record a task landing disposition (`T008`, `R019`, `apply --landed`).
+    pub fn record_task_landed(
+        &self,
+        data: TaskLandedRecordedData,
+        actor: ActorId,
+        now: Timestamp,
+    ) -> Result<Event, StoreError> {
+        let target_id = data.task_id.to_string();
+        self.run_locked_mutation(
+            &actor,
+            "task_landed_recorded",
+            &target_id,
+            now,
+            |lock, conn| {
+                let _ = projection::load_task(conn, &data.task_id)?;
+                self.append_and_project_locked(
+                    lock,
+                    conn,
+                    actor.clone(),
+                    now,
+                    EventPayload::TaskLandedRecorded(data),
+                )
+            },
+        )
+    }
+
+    /// List recorded labels for `task_id` (or all tasks when `None`).
+    pub fn list_task_labels(
+        &self,
+        task_id: Option<&TaskId>,
+    ) -> Result<Vec<TaskLabelView>, StoreError> {
+        let conn = open_store_db(&self.db_path(), false)?;
+        projection::list_task_labels(&conn, task_id)
+    }
+
+    /// List recorded task landings for `task_id` (or all tasks when `None`).
+    pub fn list_task_landings(
+        &self,
+        task_id: Option<&TaskId>,
+    ) -> Result<Vec<TaskLandingView>, StoreError> {
+        let conn = open_store_db(&self.db_path(), false)?;
+        projection::list_task_landings(&conn, task_id)
+    }
+
+    /// Atomically release an active claim, cancel any pending checks for that task, and mark
+    /// the task `blocked` with `reason` (`T112`, `T010`, `R009`).
+    pub fn block_claimed_task(
+        &self,
+        task_id: &TaskId,
+        claim_id: &ClaimId,
+        reason: &str,
+        forced: bool,
+        actor: ActorId,
+        now: Timestamp,
+    ) -> Result<Vec<Event>, StoreError> {
+        let trimmed = reason.trim();
+        if trimmed.is_empty() {
+            return Err(StoreError::Transition(TransitionError::ReasonRequired {
+                target: TaskStatus::Blocked.to_string(),
+            }));
+        }
+        let target_id = task_id.to_string();
+        self.run_locked_mutation(
+            &actor,
+            "block_claimed_task",
+            &target_id,
+            now,
+            |lock, conn| {
+                let task = projection::load_task(conn, task_id)?;
+                if !matches!(task.status, TaskStatus::Claimed | TaskStatus::InProgress) {
+                    return Err(StoreError::Transition(
+                        TransitionError::InvalidTaskTransition {
+                            from: task.status.to_string(),
+                            to: TaskStatus::Blocked.to_string(),
+                        },
+                    ));
+                }
+                if task.active_claim_id.as_ref() != Some(claim_id) {
+                    return Err(StoreError::ClaimPreparationChanged);
+                }
+                let mut payloads = Vec::new();
+                for row in projection::list_pending_checks(conn, Some(task_id))? {
+                    if matches!(
+                        row.status,
+                        PendingCheckStatus::Queued | PendingCheckStatus::Running
+                    ) {
+                        payloads.push(EventPayload::CheckQueued(CheckQueuedData {
+                            check_id: row.check_id,
+                            task_id: row.task_id,
+                            claim_id: row.claim_id,
+                            commit_sha: row.commit_sha,
+                            tree_sha: row.tree_sha,
+                            commands: row.commands,
+                            status: PendingCheckStatus::Cancelled,
+                            worker_attempts: row.worker_attempts,
+                            worker_pid: row.worker_pid,
+                            fresh: row.fresh,
+                        }));
+                    }
+                }
+                payloads.push(EventPayload::ClaimReleased(ClaimReleasedData {
+                    claim_id: claim_id.clone(),
+                    task_id: task_id.clone(),
+                    reason: trimmed.to_owned(),
+                    forced,
+                }));
+                payloads.push(EventPayload::TaskStatusChanged(TaskStatusChangedData {
+                    task_id: task_id.clone(),
+                    from: TaskStatus::Ready,
+                    to: TaskStatus::Blocked,
+                    reason: Some(trimmed.to_owned()),
+                    closure_resolution: None,
+                }));
+                self.append_and_project_batch_locked(lock, conn, actor.clone(), now, payloads)
+            },
+        )
+    }
+
+    /// Reopen a `blocked` task back to `ready` with a non-empty `reason` (`T112`, `T010`, `R012`).
+    pub fn reopen_blocked_task(
+        &self,
+        task_id: &TaskId,
+        reason: &str,
+        actor: ActorId,
+        now: Timestamp,
+    ) -> Result<Event, StoreError> {
+        let trimmed = reason.trim();
+        if trimmed.is_empty() {
+            return Err(StoreError::Transition(TransitionError::ReasonRequired {
+                target: TaskStatus::Ready.to_string(),
+            }));
+        }
+        let target_id = task_id.to_string();
+        self.run_locked_mutation(
+            &actor,
+            "reopen_blocked_task",
+            &target_id,
+            now,
+            |lock, conn| {
+                let task = projection::load_task(conn, task_id)?;
+                if task.status != TaskStatus::Blocked {
+                    return Err(StoreError::Transition(
+                        TransitionError::InvalidTaskTransition {
+                            from: task.status.to_string(),
+                            to: TaskStatus::Ready.to_string(),
+                        },
+                    ));
+                }
+                self.append_and_project_locked(
+                    lock,
+                    conn,
+                    actor.clone(),
+                    now,
+                    EventPayload::TaskStatusChanged(TaskStatusChangedData {
+                        task_id: task_id.clone(),
+                        from: TaskStatus::Blocked,
+                        to: TaskStatus::Ready,
+                        reason: Some(trimmed.to_owned()),
+                        closure_resolution: None,
+                    }),
+                )
+            },
+        )
+    }
+
+    /// Reject a `done` task back to `ready` with a non-empty `reason` (`T112`, `T010`, `R012`).
+    pub fn reject_done_task(
+        &self,
+        task_id: &TaskId,
+        reason: &str,
+        actor: ActorId,
+        now: Timestamp,
+    ) -> Result<Event, StoreError> {
+        let trimmed = reason.trim();
+        if trimmed.is_empty() {
+            return Err(StoreError::Transition(TransitionError::ReasonRequired {
+                target: TaskStatus::Ready.to_string(),
+            }));
+        }
+        let target_id = task_id.to_string();
+        self.run_locked_mutation(&actor, "reject_done_task", &target_id, now, |lock, conn| {
+            let task = projection::load_task(conn, task_id)?;
+            if task.status != TaskStatus::Done {
+                return Err(StoreError::Transition(
+                    TransitionError::InvalidTaskTransition {
+                        from: task.status.to_string(),
+                        to: TaskStatus::Ready.to_string(),
+                    },
+                ));
+            }
+            self.append_and_project_locked(
+                lock,
+                conn,
+                actor.clone(),
+                now,
+                EventPayload::TaskStatusChanged(TaskStatusChangedData {
+                    task_id: task_id.clone(),
+                    from: TaskStatus::Done,
+                    to: TaskStatus::Ready,
+                    reason: Some(trimmed.to_owned()),
+                    closure_resolution: None,
+                }),
+            )
+        })
+    }
+
+    /// Replace a planned check command on `task_id` (`submit --replace-check`, `T004`, `R003`)
+    /// and record the `"check replaced"` label naming both old and new commands.
+    pub fn replace_task_check(
+        &self,
+        task_id: &TaskId,
+        old_command: Option<&str>,
+        new_command: &str,
+        actor: ActorId,
+        now: Timestamp,
+    ) -> Result<(String, Event), StoreError> {
+        let new_trimmed = new_command.trim();
+        if new_trimmed.is_empty() {
+            return Err(StoreError::InvalidCheckResult {
+                reason: "replacement check command must be non-empty".to_owned(),
+            });
+        }
+        let target_id = task_id.to_string();
+        self.run_locked_mutation(
+            &actor,
+            "replace_task_check",
+            &target_id,
+            now,
+            |lock, conn| {
+                let task = projection::load_task(conn, task_id)?;
+                let old_resolved =
+                    if let Some(explicit) = old_command.map(str::trim).filter(|s| !s.is_empty()) {
+                        explicit.to_owned()
+                    } else {
+                        task.verification_contract
+                            .required_commands
+                            .first()
+                            .cloned()
+                            .unwrap_or_else(|| "(none)".to_owned())
+                    };
+                let ev = self.append_and_project_locked(
+                    lock,
+                    conn,
+                    actor.clone(),
+                    now,
+                    EventPayload::TaskLabelRecorded(TaskLabelRecordedData {
+                        task_id: task_id.clone(),
+                        label: "check replaced".to_owned(),
+                        commit_sha: None,
+                        detail: Some(format!("replaced `{old_resolved}` with `{new_trimmed}`")),
+                        replaced_check_old: Some(old_resolved.clone()),
+                        replaced_check_new: Some(new_trimmed.to_owned()),
+                        review_command: None,
+                    }),
+                )?;
+                Ok((old_resolved, ev))
+            },
+        )
+    }
+
     /// Add a required verification check command to an existing task (`T104`, `--add-check`).
     ///
     /// Idempotent: returns `Ok(None)` without appending a duplicate event when `command` is
@@ -4439,6 +4733,8 @@ fn payload_target_id(payload: &EventPayload) -> String {
         EventPayload::CheckQueued(d) => d.task_id.to_string(),
         EventPayload::CheckCompleted(d) => d.task_id.to_string(),
         EventPayload::TaskCheckAdded(d) => d.task_id.to_string(),
+        EventPayload::TaskLabelRecorded(d) => d.task_id.to_string(),
+        EventPayload::TaskLandedRecorded(d) => d.task_id.to_string(),
     }
 }
 
@@ -5094,6 +5390,22 @@ impl ReadOnlyStore {
     /// List check commands added to `task_id` via `submit --add-check` strictly read-only (`T104`).
     pub fn list_added_checks(&self, task_id: &TaskId) -> Result<Vec<String>, StoreError> {
         projection::list_added_checks(&self.conn, task_id)
+    }
+
+    /// List recorded task labels strictly read-only (`T004`, `T008`).
+    pub fn list_task_labels(
+        &self,
+        task_id: Option<&TaskId>,
+    ) -> Result<Vec<TaskLabelView>, StoreError> {
+        projection::list_task_labels(&self.conn, task_id)
+    }
+
+    /// List recorded task landings strictly read-only (`T008`, `R019`).
+    pub fn list_task_landings(
+        &self,
+        task_id: Option<&TaskId>,
+    ) -> Result<Vec<TaskLandingView>, StoreError> {
+        projection::list_task_landings(&self.conn, task_id)
     }
 
     /// Build a point-in-time read-only canonical snapshot of the live SQLite projection.

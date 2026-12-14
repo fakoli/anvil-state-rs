@@ -1418,14 +1418,36 @@ fn finalize_prepared_results(
         actor.clone(),
         now,
     )?;
+
+    // Apply the R009 three-refusal auto-blocking rule when the same check fails 3 times in a row.
+    let mut final_status = task.status;
+    let mut final_reason = reason;
+    if let Some(claim) = active_claim
+        && let Some(first_fail) = summaries
+            .iter()
+            .find(|s| !s.outcome.is_reusable_pass() && s.outcome != CheckOutcomeKind::CouldNotRun)
+        && let Some(blocked) = crate::release::maybe_block_after_check_refusal(
+            store,
+            &task.task_id,
+            &claim.claim_id,
+            &first_fail.command,
+            first_fail.outcome,
+            actor,
+            now,
+        )?
+    {
+        final_status = blocked.to;
+        final_reason = blocked.reason;
+    }
+
     Ok(AutoSubmitOutcome::Failed {
         task_id: task.task_id.clone(),
         claim_id: active_claim.map(|c| c.claim_id.clone()),
         commit_sha: commit_sha.to_owned(),
         tree_sha: tree_sha.to_owned(),
-        status: task.status,
+        status: final_status,
         returned_to_claimed: false,
-        reason,
+        reason: final_reason,
         checks: summaries,
     })
 }

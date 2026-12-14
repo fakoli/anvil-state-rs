@@ -80,10 +80,10 @@ pub use models::{
     EvidenceBundle, EvidenceGatePolicy, EvidenceSubmittedData, MIN_DELEGATED_REVIEW_RECEIPTS,
     PendingCheckStatus, PrdCreatedData, PrdParsedData, PrdRequirementRecord, PrdRevisedData,
     PrdStatus, PrdStatusChangedData, ProgressAttestedData, ProjectInitializedData, ProofKind,
-    TaskCheckAddedData, TaskClaimedData, TaskCompletedData, TaskCreatedData, TaskOrigin,
-    TaskReviewedData, TaskRevisedData, TaskStatus, TaskStatusChangedData, VerificationContract,
-    VerificationRecordedData, VerifiedCommandResult, VerifiedProof, WorktreeKind,
-    validate_check_env_key,
+    TaskCheckAddedData, TaskClaimedData, TaskCompletedData, TaskCreatedData, TaskLabelRecordedData,
+    TaskLandedRecordedData, TaskOrigin, TaskReviewedData, TaskRevisedData, TaskStatus,
+    TaskStatusChangedData, VerificationContract, VerificationRecordedData, VerifiedCommandResult,
+    VerifiedProof, WorktreeKind, validate_check_env_key,
 };
 pub use notices::{
     MAX_NOTICE_AUDIENCE_BYTES, MAX_NOTICE_CODE_BYTES, MAX_NOTICE_FILE_BYTES, MAX_NOTICE_LOSS_BYTES,

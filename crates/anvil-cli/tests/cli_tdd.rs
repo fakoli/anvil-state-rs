@@ -8908,3 +8908,178 @@ fn t104_cli_detached_worker_survives_exit_and_wait_returns_final_result() {
     assert!(ok_wait, "--wait submit failed: {j_wait} / {err_wait}");
     assert_eq!(j_wait["data"]["status"], "done");
 }
+
+#[test]
+fn gap_trust_4_cli_release_blocked_apply_reject_reopen_landed_and_refuse_failed_accept() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&repo).unwrap();
+    let home_s = home.to_str().unwrap();
+
+    for args in [
+        &["init", "-b", "main"][..],
+        &["config", "user.name", "Anvil Test"][..],
+        &["config", "user.email", "test@example.test"][..],
+    ] {
+        assert!(
+            Command::new("git")
+                .args(args)
+                .current_dir(&repo)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+    }
+    fs::create_dir_all(repo.join("scripts")).unwrap();
+    let script_path = repo.join("scripts/check");
+    fs::write(&script_path, "#!/bin/sh\ngrep -q '^ok$' check.txt\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&script_path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    fs::write(repo.join("check.txt"), "fail\n").unwrap();
+    for args in [&["add", "-A"][..], &["commit", "-m", "initial"][..]] {
+        assert!(
+            Command::new("git")
+                .args(args)
+                .current_dir(&repo)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+    }
+
+    let (ok_init, j_init, _, err_init) = run_cli_with_env(
+        Some(&repo),
+        &[("HOME", home_s), ("ANVIL_ACTOR", "alice")],
+        &["--json", "init"],
+    );
+    assert!(ok_init, "init failed: {j_init} / {err_init}");
+    let state_dir = std::path::PathBuf::from(j_init["data"]["state_dir"].as_str().unwrap());
+
+    let store = anvil_store::Store::open(&state_dir).unwrap();
+    let ts = anvil_core::Timestamp::parse_rfc3339_z("2026-12-14T00:00:00Z").unwrap();
+    let actor = anvil_core::ActorId::new("alice").unwrap();
+    let tid = store
+        .add_small_task("Exit path test", "./scripts/check", &[], actor, ts)
+        .unwrap();
+    drop(store);
+
+    // 1. Claim -> release --blocked -> apply --reopen.
+    let (ok_clm, j_clm, _, err_clm) = run_cli_with_env(
+        Some(&repo),
+        &[("HOME", home_s), ("ANVIL_ACTOR", "alice")],
+        &["--json", "claim", tid.as_str()],
+    );
+    assert!(ok_clm, "claim failed: {j_clm} / {err_clm}");
+
+    let (ok_blk, j_blk, _, err_blk) = run_cli_with_env(
+        Some(&repo),
+        &[("HOME", home_s), ("ANVIL_ACTOR", "alice")],
+        &[
+            "--json",
+            "release",
+            tid.as_str(),
+            "--blocked",
+            "waiting on upstream schema",
+        ],
+    );
+    assert!(ok_blk, "release --blocked failed: {j_blk} / {err_blk}");
+    assert_eq!(j_blk["data"]["status"], "blocked");
+    assert_eq!(j_blk["data"]["reason"], "waiting on upstream schema");
+
+    let (ok_reo, j_reo, _, err_reo) = run_cli_with_env(
+        Some(&repo),
+        &[("HOME", home_s), ("ANVIL_ACTOR", "alice")],
+        &[
+            "--json",
+            "apply",
+            tid.as_str(),
+            "--reopen",
+            "--rationale",
+            "schema ready",
+        ],
+    );
+    assert!(ok_reo, "apply --reopen failed: {j_reo} / {err_reo}");
+    assert_eq!(j_reo["data"]["status"], "ready");
+
+    // 2. Claim -> failed submit -> CLI `apply --decision approved` MUST refuse without changing state.
+    let (ok_clm2, j_clm2, _, err_clm2) = run_cli_with_env(
+        Some(&repo),
+        &[("HOME", home_s), ("ANVIL_ACTOR", "alice")],
+        &["--json", "claim", tid.as_str()],
+    );
+    assert!(ok_clm2, "claim2 failed: {j_clm2} / {err_clm2}");
+    let wt2 = j_clm2["data"]["worktree_path"]
+        .as_str()
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| repo.clone());
+    let (_ok_sub_fail, _, _, _) = run_cli_with_env(
+        Some(&wt2),
+        &[("HOME", home_s), ("ANVIL_ACTOR", "alice")],
+        &["--json", "submit", tid.as_str(), "--wait"],
+    );
+    let (ok_acc, j_acc, _, _) = run_cli_with_env(
+        Some(&wt2),
+        &[("HOME", home_s), ("ANVIL_ACTOR", "bob")],
+        &["--json", "apply", tid.as_str(), "--decision", "approved"],
+    );
+    assert!(!ok_acc, "CLI must refuse accepting failed checks: {j_acc}");
+    let (ok_show, j_show, _, _) = run_cli_with_env(
+        Some(&wt2),
+        &[("HOME", home_s), ("ANVIL_ACTOR", "alice")],
+        &["--json", "show", tid.as_str()],
+    );
+    assert!(ok_show);
+    assert_eq!(j_show["data"]["status"], "claimed");
+
+    // 3. Fix check -> submit -> done -> apply --landed -> show reports landed -> apply --reject -> ready.
+    fs::write(wt2.join("check.txt"), "ok\n").unwrap();
+    for args in [&["add", "-A"][..], &["commit", "-m", "fix"][..]] {
+        assert!(
+            Command::new("git")
+                .args(args)
+                .current_dir(&wt2)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+    }
+    let (ok_sub, j_sub, _, err_sub) = run_cli_with_env(
+        Some(&wt2),
+        &[("HOME", home_s), ("ANVIL_ACTOR", "alice")],
+        &["--json", "submit", tid.as_str(), "--wait"],
+    );
+    assert!(ok_sub, "submit failed: {j_sub} / {err_sub}");
+    assert_eq!(j_sub["data"]["status"], "done");
+
+    let (ok_land, j_land, _, err_land) = run_cli_with_env(
+        Some(&repo),
+        &[("HOME", home_s), ("ANVIL_ACTOR", "bob")],
+        &["--json", "apply", tid.as_str(), "--landed"],
+    );
+    assert!(ok_land, "apply --landed failed: {j_land} / {err_land}");
+    assert_eq!(j_land["data"]["landed"], true);
+
+    let (ok_rej, j_rej, _, err_rej) = run_cli_with_env(
+        Some(&repo),
+        &[("HOME", home_s), ("ANVIL_ACTOR", "bob")],
+        &[
+            "--json",
+            "apply",
+            tid.as_str(),
+            "--reject",
+            "--rationale",
+            "regression in prod",
+        ],
+    );
+    assert!(ok_rej, "apply --reject failed: {j_rej} / {err_rej}");
+    assert_eq!(j_rej["data"]["status"], "ready");
+    assert_eq!(j_rej["data"]["reason"], "regression in prod");
+}

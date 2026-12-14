@@ -43,9 +43,6 @@ mod config_security {
             "api_key_env",
             "llm_allow_api",
             "llm_base_url",
-            "review_command",
-            "review_scope",
-            "check_env",
         ] {
             let yaml = format!(
                 "# {key}: ignored\r\nproject_name: '{key}: example'\r\n\r\n'{key}':\r\n  null\r\n"
@@ -92,6 +89,9 @@ evidence_gate:
   strict_evidence_gate: true
 keys_dir: keys
 trust_list_path: trust.json
+review_command: "my-reviewer --check"
+review_scope: all
+check_env: ["RUST_LOG"]
 "#;
         let layer = load_config_layer_from_str(yaml, YamlLimits::default()).unwrap();
         let empty = ConfigLayer::default();

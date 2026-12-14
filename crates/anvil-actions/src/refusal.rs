@@ -198,6 +198,7 @@ pub struct Refusal {
     pub kind: RefusalKind,
     pub(crate) gate: Option<Box<crate::submit::GateDetail>>,
     detail: Option<String>,
+    custom_next: Option<Box<str>>,
     holder: Option<ActorId>,
     created_task_id: Option<TaskId>,
     source: Option<Box<dyn std::error::Error + Send + Sync>>,
@@ -209,6 +210,7 @@ impl Refusal {
             kind,
             gate: None,
             detail: None,
+            custom_next: None,
             holder: None,
             created_task_id: None,
             source: None,
@@ -217,6 +219,15 @@ impl Refusal {
     pub fn with_detail(mut self, detail: impl Into<String>) -> Self {
         self.detail = Some(detail.into());
         self
+    }
+    pub fn with_next(mut self, next: impl Into<String>) -> Self {
+        self.custom_next = Some(next.into().into_boxed_str());
+        self
+    }
+    pub fn next(&self) -> Option<&str> {
+        self.custom_next
+            .as_deref()
+            .or_else(|| self.kind.next_command())
     }
     pub fn with_holder(mut self, holder: ActorId) -> Self {
         self.holder = Some(holder);

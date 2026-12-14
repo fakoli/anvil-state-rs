@@ -708,3 +708,301 @@ pub fn release(
             .map_err(|error| claim_write_error(store, &claim, error))
     }
 }
+
+/// Start-commit plan for a dependent task based on whether its `done` prerequisites have landed (`R020`, `T012`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DependencyStartPlan {
+    /// All prerequisites have landed (or there are no prerequisites): start from `main`.
+    FromMain,
+    /// Exactly one prerequisite is `done` and has not landed yet: start from its checked commit.
+    FromUnlandedPrerequisite {
+        prereq_task_id: TaskId,
+        checked_commit: String,
+    },
+    /// Two or more prerequisites are `done` and have not landed yet: withhold from `next`.
+    WithheldMultipleUnlanded { unlanded_prerequisites: Vec<TaskId> },
+}
+
+/// Cleaned-up worktree and local branch of a landed task (`R021`, `T012`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CleanedWorktree {
+    pub task_id: TaskId,
+    pub worktree_path: std::path::PathBuf,
+    pub branch: Option<String>,
+}
+
+/// Dirty worktree of a landed task retained without deletion (`R021`, `T012`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RetainedDirtyWorktree {
+    pub task_id: TaskId,
+    pub worktree_path: std::path::PathBuf,
+    pub branch: Option<String>,
+    pub dirty_paths: Vec<String>,
+}
+
+/// Result of cleaning up worktrees left behind by landed tasks (`R021`, `T012`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LandedCleanupReport {
+    pub deleted: Vec<CleanedWorktree>,
+    pub retained_dirty: Vec<RetainedDirtyWorktree>,
+}
+
+/// Determine the start-commit policy for `task_id` per `R020` (`T012`).
+pub fn resolve_dependency_start_plan(
+    store: &Store,
+    repo_dir: &Path,
+    main_ref: &str,
+    task_id: &TaskId,
+) -> Result<DependencyStartPlan, Refusal> {
+    let task = store.get_task(task_id)?;
+    if task.depends_on.is_empty() {
+        return Ok(DependencyStartPlan::FromMain);
+    }
+
+    let mut unlanded: Vec<(TaskId, Option<String>)> = Vec::new();
+    for dep_id in &task.depends_on {
+        let dep_task = store.get_task(dep_id)?;
+        if dep_task.status != TaskStatus::Done {
+            continue;
+        }
+        let landing = crate::apply::inspect_task_landing(store, repo_dir, main_ref, dep_id)?;
+        if !landing.landed {
+            let checked_commit = store
+                .list_check_results(Some(dep_id))?
+                .into_iter()
+                .rev()
+                .find(|r| r.outcome.is_reusable_pass())
+                .and_then(|r| r.commit_sha);
+            unlanded.push((dep_id.clone(), checked_commit));
+        }
+    }
+
+    match unlanded.len() {
+        0 => Ok(DependencyStartPlan::FromMain),
+        1 => {
+            if let Some((prereq_task_id, Some(checked_commit))) = unlanded.into_iter().next() {
+                Ok(DependencyStartPlan::FromUnlandedPrerequisite {
+                    prereq_task_id,
+                    checked_commit,
+                })
+            } else {
+                Ok(DependencyStartPlan::FromMain)
+            }
+        }
+        _ => Ok(DependencyStartPlan::WithheldMultipleUnlanded {
+            unlanded_prerequisites: unlanded.into_iter().map(|(id, _)| id).collect(),
+        }),
+    }
+}
+
+/// Verify that `head_commit` in an externally created worktree contains `prereq_checked_commit` (`R020`, `T012`).
+pub fn verify_branch_contains_prerequisite(
+    repo_dir: &Path,
+    head_commit: &str,
+    prereq_task_id: &TaskId,
+    prereq_checked_commit: &str,
+) -> Result<(), Refusal> {
+    let out = std::process::Command::new("git")
+        .args([
+            "merge-base",
+            "--is-ancestor",
+            prereq_checked_commit.trim(),
+            head_commit.trim(),
+        ])
+        .current_dir(repo_dir)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|err| Refusal::new(RefusalKind::GitError).with_detail(err.to_string()))?;
+
+    if out.status.code() == Some(0) {
+        return Ok(());
+    }
+    Err(Refusal::new(RefusalKind::GateRejected)
+        .with_detail(format!(
+            "Current branch does not contain prerequisite {prereq_task_id}'s checked commit {prereq_checked_commit}."
+        ))
+        .with_next(format!("git merge {prereq_checked_commit}")))
+}
+
+/// Select the next ready task while withholding any task with 2+ unlanded prerequisites (`R020`, `T012`).
+pub fn next_with_landing_policy(
+    store: &Store,
+    repo_dir: &Path,
+    main_ref: &str,
+    prd_id: Option<&PrdId>,
+) -> Result<Option<TaskView>, Refusal> {
+    let tasks = match prd_id {
+        Some(pid) => store.list_tasks_for_prd(pid)?,
+        None => store.list_tasks()?,
+    };
+    let all_tasks = store.list_tasks()?;
+    let done_ids: std::collections::BTreeSet<TaskId> = all_tasks
+        .iter()
+        .filter(|t| t.status == TaskStatus::Done)
+        .map(|t| t.task_id.clone())
+        .collect();
+
+    for task in tasks {
+        if task.status != TaskStatus::Ready {
+            continue;
+        }
+        if !task.depends_on.iter().all(|dep| done_ids.contains(dep)) {
+            continue;
+        }
+        let plan = resolve_dependency_start_plan(store, repo_dir, main_ref, &task.task_id)?;
+        if matches!(plan, DependencyStartPlan::WithheldMultipleUnlanded { .. }) {
+            continue;
+        }
+        return Ok(Some(task));
+    }
+    Ok(None)
+}
+
+/// Create a linked worktree branch starting at `prereq_checked_commit` (when 1 prerequisite is
+/// unlanded) or `main_ref` (when all prerequisites have landed) (`R020`, `T012`).
+pub fn create_dependent_worktree_branch(
+    repo_dir: &Path,
+    worktree_dir: &Path,
+    branch_name: &str,
+    start_commit_or_ref: &str,
+) -> Result<(), Refusal> {
+    if branch_name.trim().is_empty()
+        || branch_name.starts_with('-')
+        || start_commit_or_ref.trim().is_empty()
+        || start_commit_or_ref.starts_with('-')
+    {
+        return Err(Refusal::new(RefusalKind::InvalidInput)
+            .with_detail("branch_name and start_commit_or_ref must be safe non-empty git refs"));
+    }
+    let out = std::process::Command::new("git")
+        .args([
+            "worktree",
+            "add",
+            "-b",
+            branch_name.trim(),
+            &worktree_dir.to_string_lossy(),
+            start_commit_or_ref.trim(),
+        ])
+        .current_dir(repo_dir)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|err| Refusal::new(RefusalKind::GitError).with_detail(err.to_string()))?;
+    if !out.status.success() {
+        return Err(
+            Refusal::new(RefusalKind::GitError).with_detail(anvil_core::redact_text(
+                &String::from_utf8_lossy(&out.stderr),
+            )),
+        );
+    }
+    Ok(())
+}
+
+/// Remove clean worktrees and local branches left behind by landed tasks, while reporting and
+/// retaining any dirty worktree (`R021`, `T012`).
+pub fn cleanup_landed_worktrees(
+    store: &Store,
+    repo_dir: &Path,
+    main_ref: &str,
+) -> Result<LandedCleanupReport, Refusal> {
+    let mut report = LandedCleanupReport::default();
+    let canonical_primary =
+        std::fs::canonicalize(repo_dir).unwrap_or_else(|_| repo_dir.to_path_buf());
+
+    for task in store.list_tasks()? {
+        if task.status != TaskStatus::Done {
+            continue;
+        }
+        let landing = crate::apply::inspect_task_landing(store, repo_dir, main_ref, &task.task_id)?;
+        if !landing.landed {
+            continue;
+        }
+        let Some(claim) = store.latest_git_claim_for_task(&task.task_id)? else {
+            continue;
+        };
+        let Some(ref git_ctx) = claim.git_context else {
+            continue;
+        };
+        let wt_path = std::path::PathBuf::from(&git_ctx.worktree_root);
+        if !wt_path.exists() {
+            continue;
+        }
+        let canonical_wt = std::fs::canonicalize(&wt_path).unwrap_or_else(|_| wt_path.clone());
+        if canonical_wt == canonical_primary {
+            // Never delete the primary repository checkout.
+            continue;
+        }
+
+        // Check whether the linked worktree has uncommitted changes.
+        let status_out = std::process::Command::new("git")
+            .args(["status", "--porcelain=v1", "--untracked-files=all"])
+            .current_dir(&wt_path)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .stdin(std::process::Stdio::null())
+            .output()
+            .map_err(|err| Refusal::new(RefusalKind::GitError).with_detail(err.to_string()))?;
+        let status_str = String::from_utf8_lossy(&status_out.stdout);
+        let dirty_paths: Vec<String> = status_str
+            .lines()
+            .filter(|line| line.len() >= 4)
+            .map(|line| line[3..].trim().to_owned())
+            .collect();
+
+        if !dirty_paths.is_empty() {
+            report.retained_dirty.push(RetainedDirtyWorktree {
+                task_id: task.task_id,
+                worktree_path: wt_path,
+                branch: claim.branch.clone(),
+                dirty_paths,
+            });
+            continue;
+        }
+
+        // Clean worktree: delete worktree and local branch.
+        let rm_wt = std::process::Command::new("git")
+            .args(["worktree", "remove", &wt_path.to_string_lossy()])
+            .current_dir(repo_dir)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .stdin(std::process::Stdio::null())
+            .output()
+            .map_err(|err| Refusal::new(RefusalKind::GitError).with_detail(err.to_string()))?;
+        if rm_wt.status.success() {
+            if let Some(ref branch) = claim.branch
+                && !branch.trim().is_empty()
+                && !branch.starts_with('-')
+                && branch != "main"
+                && branch != "master"
+            {
+                let _ = std::process::Command::new("git")
+                    .args(["branch", "-D", branch.trim()])
+                    .current_dir(repo_dir)
+                    .env("GIT_TERMINAL_PROMPT", "0")
+                    .env_remove("GIT_DIR")
+                    .env_remove("GIT_WORK_TREE")
+                    .env_remove("GIT_INDEX_FILE")
+                    .stdin(std::process::Stdio::null())
+                    .output();
+            }
+            report.deleted.push(CleanedWorktree {
+                task_id: task.task_id,
+                worktree_path: wt_path,
+                branch: claim.branch,
+            });
+        }
+    }
+
+    Ok(report)
+}

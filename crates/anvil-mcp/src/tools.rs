@@ -580,6 +580,9 @@ pub struct ReleaseTaskParams {
     /// Human-readable release reason (CLI: `--reason`).
     #[serde(default)]
     pub reason: Option<String>,
+    /// Voluntarily block the task with a reason and release the active claim (CLI: `--blocked`).
+    #[serde(default)]
+    pub blocked: Option<String>,
     /// Working directory or repository root (CLI: `--cwd` / `--root`).
     #[serde(default, alias = "root")]
     pub cwd: Option<String>,
@@ -750,6 +753,18 @@ pub struct ApplyReviewDecisionParams {
     /// Close specified tasks as superseded (`closed`) (CLI: `--supersede`).
     #[serde(default)]
     pub supersede: bool,
+    /// Reopen a `blocked` or `rejected` task back to `ready` with rationale (CLI: `--reopen`).
+    #[serde(default)]
+    pub reopen: bool,
+    /// Reject a `done` task back to `ready` with rationale (CLI: `--reject`).
+    #[serde(default)]
+    pub reject: bool,
+    /// Explicitly record that a `done` task has landed on `main` (CLI: `--landed`).
+    #[serde(default)]
+    pub landed: bool,
+    /// Optional commit OID recorded with `landed: true` (CLI: `--commit`).
+    #[serde(default)]
+    pub commit: Option<String>,
     /// Working directory or repository root (CLI: `--cwd` / `--root`).
     #[serde(default, alias = "root")]
     pub cwd: Option<String>,
@@ -1847,6 +1862,13 @@ pub(crate) fn handle_get_task(
         &ws.working_dir,
     );
 
+    let labels = store.list_task_labels(Some(&task_id)).unwrap_or_default();
+    let landing = store
+        .list_task_landings(Some(&task_id))
+        .unwrap_or_default()
+        .into_iter()
+        .next();
+
     let mut payload = json!({
         "task": task,
         "active_claim": active_claim.map(mcp_claim),
@@ -1859,6 +1881,9 @@ pub(crate) fn handle_get_task(
         "head_status": check_status.head_status,
         "dirty_paths": check_status.dirty_paths,
         "pending_check": check_status.pending_check,
+        "labels": labels,
+        "landing": landing,
+        "landed": landing.is_some(),
     });
     attach_mcp_notices(
         &mut payload,
@@ -1994,8 +2019,35 @@ pub(crate) fn handle_release_task(
     };
     let ws = resolve_workspace(server, &scope)?;
     let store = Store::open(&ws.state_dir)?;
-    let claim_id = ClaimId::new(params.claim_id)?;
     let actor = resolve_actor(server, scope.actor, "agent")?;
+
+    if let Some(blocked_reason) = params.blocked {
+        let (task_id, explicit_claim) = if let Ok(cid) = ClaimId::new(&params.claim_id) {
+            let claim = store.get_claim(&cid)?;
+            (claim.task_id, Some(cid))
+        } else {
+            let tid = resolve_task_id(&store, &params.claim_id, None)?;
+            (tid, None)
+        };
+        let res = anvil_actions::release::release_blocked(
+            &store,
+            &task_id,
+            explicit_claim.as_ref(),
+            &blocked_reason,
+            params.force,
+            &actor,
+            now,
+        )?;
+        return Ok(json!({
+            "task_id": res.task_id,
+            "status": res.to,
+            "from": res.from,
+            "reason": res.reason,
+            "released_claim_id": res.released_claim_id,
+        }));
+    }
+
+    let claim_id = ClaimId::new(params.claim_id)?;
 
     let session = params
         .session_id
@@ -2724,14 +2776,112 @@ pub(crate) fn handle_apply_review_decision(
         return Ok(json!({"closed": closed, "failed": []}));
     }
 
+    if params.reopen {
+        let [raw] = target_ids.as_slice() else {
+            return Err(ToolError::InvalidInput(
+                "Reopen one blocked or rejected task at a time.".to_owned(),
+            ));
+        };
+        let task_id = resolve_task_id(&store, raw, prd_opt.as_deref())?;
+        let reviewer = resolve_actor(
+            server,
+            params.reviewer.as_deref().or(scope.actor),
+            "human:reviewer",
+        )?;
+        let reason = params.rationale.as_deref().unwrap_or_default().trim();
+        let task = store.get_task(&task_id)?;
+        if task.status == TaskStatus::Blocked {
+            let res = anvil_actions::apply::apply_reopen(&store, &task_id, reason, &reviewer, now)?;
+            return Ok(json!({
+                "task_id": res.task_id,
+                "status": res.to,
+                "from": res.from,
+                "reason": redact_text(&res.reason),
+            }));
+        }
+        anvil_actions::apply::reopen(&store, &task_id, reviewer, reason, now)?;
+        return Ok(json!({
+            "task_id": task_id,
+            "status": TaskStatus::Ready,
+            "reason": redact_text(reason),
+        }));
+    }
+
+    if params.reject {
+        let [raw] = target_ids.as_slice() else {
+            return Err(ToolError::InvalidInput(
+                "Reject one done task at a time.".to_owned(),
+            ));
+        };
+        let task_id = resolve_task_id(&store, raw, prd_opt.as_deref())?;
+        let reviewer = resolve_actor(
+            server,
+            params.reviewer.as_deref().or(scope.actor),
+            "human:reviewer",
+        )?;
+        let reason = params.rationale.as_deref().unwrap_or_default().trim();
+        let res = anvil_actions::apply::apply_reject(&store, &task_id, reason, &reviewer, now)?;
+        return Ok(json!({
+            "task_id": res.task_id,
+            "status": res.to,
+            "from": res.from,
+            "reason": redact_text(&res.reason),
+        }));
+    }
+
+    if params.landed {
+        let [raw] = target_ids.as_slice() else {
+            return Err(ToolError::InvalidInput(
+                "Mark one done task landed at a time.".to_owned(),
+            ));
+        };
+        let task_id = resolve_task_id(&store, raw, prd_opt.as_deref())?;
+        let reviewer = resolve_actor(
+            server,
+            params.reviewer.as_deref().or(scope.actor),
+            "human:reviewer",
+        )?;
+        let report = anvil_actions::apply::apply_landed(
+            &store,
+            &task_id,
+            params.commit.as_deref(),
+            params.rationale.as_deref(),
+            &reviewer,
+            now,
+        )?;
+        return Ok(json!({
+            "task_id": report.task_id,
+            "landed": report.landed,
+            "manual": report.manual,
+            "matched_commit": report.matched_commit,
+            "reason": report.reason,
+        }));
+    }
+
     let decision: AcceptanceDecision = params
         .decision
         .ok_or_else(|| {
             ToolError::InvalidInput(
-                "missing required `decision` (`approved` or `rejected`); pass explicitly or set `supersede: true`".to_owned(),
+                "missing required `decision` (`approved` or `rejected`); pass explicitly or set `supersede`/`reopen`/`reject`/`landed`".to_owned(),
             )
         })?
         .into();
+
+    if decision == AcceptanceDecision::Approved {
+        for raw in &target_ids {
+            if let Ok(tid) = resolve_task_id(&store, raw, prd_opt.as_deref())
+                && let Ok(task) = store.get_task(&tid)
+                && task.status != TaskStatus::NeedsReview
+                && store
+                    .list_check_results(Some(&tid))
+                    .ok()
+                    .and_then(|rows| rows.into_iter().last())
+                    .is_some_and(|r| !r.outcome.is_reusable_pass())
+            {
+                return Err(anvil_actions::apply::refuse_accept_failed_checks(&tid).into());
+            }
+        }
+    }
 
     let reviewer = resolve_actor(
         server,

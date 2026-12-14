@@ -1,0 +1,382 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use std::fs;
+use std::path::Path;
+use std::process::Command;
+
+use anvil_actions::changed_tests::{
+    CHECK_REPLACED_LABEL, ChangedTestEvalRequest, REVIEW_COMMAND_UNAVAILABLE_NOTICE_CODE,
+    ReviewCommandOutcome, TESTS_CHANGED_LABEL, TESTS_CHANGED_NOT_REVIEWED_LABEL,
+    detect_changed_tests, evaluate_changed_tests_and_review,
+};
+use anvil_core::{
+    ActorId, AnvilConfig, ConfigLoadOptions, EvidenceGatePolicy, ProjectId, RepoProvenanceChecker,
+    Timestamp, inspect_open_notices, load_config_with_checker,
+};
+use anvil_store::Store;
+use tempfile::TempDir;
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .env("GIT_AUTHOR_NAME", "Anvil Test")
+        .env("GIT_AUTHOR_EMAIL", "test@example.test")
+        .env("GIT_COMMITTER_NAME", "Anvil Test")
+        .env("GIT_COMMITTER_EMAIL", "test@example.test")
+        .output()
+        .expect("spawn git");
+    assert!(
+        out.status.success(),
+        "git {:?} failed: {}",
+        args,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_owned()
+}
+
+fn init_repo_with_test_script(dir: &Path) -> String {
+    fs::create_dir_all(dir.join("tests")).unwrap();
+    git(dir, &["init", "-b", "main"]);
+    git(dir, &["config", "user.name", "Anvil Test"]);
+    git(dir, &["config", "user.email", "test@example.test"]);
+    fs::write(dir.join("app.txt"), "expected\n").unwrap();
+    fs::write(
+        dir.join("tests/check_test.sh"),
+        "grep -q '^expected$' app.txt\n",
+    )
+    .unwrap();
+    git(dir, &["add", "-A"]);
+    git(dir, &["commit", "-m", "base with test"]);
+    git(dir, &["rev-parse", "HEAD"])
+}
+
+fn init_store_and_task(state_dir: &Path) -> (Store, anvil_core::TaskId, ActorId, Timestamp) {
+    let ts = Timestamp::parse_rfc3339_z("2026-12-14T00:00:00Z").unwrap();
+    let actor = ActorId::new("agent-t004").unwrap();
+    let store = Store::init(
+        state_dir,
+        ProjectId::new("proj-t004").unwrap(),
+        "T004 Test",
+        actor.clone(),
+        ts,
+        EvidenceGatePolicy::default(),
+    )
+    .unwrap();
+    let tid = store
+        .add_small_task(
+            "Check tests",
+            "sh tests/check_test.sh",
+            &[],
+            actor.clone(),
+            ts,
+        )
+        .unwrap();
+    (store, tid, actor, ts)
+}
+
+#[test]
+fn gap_trust_13_rewritten_deleted_skipped_tests_labelled_and_added_only_unlabelled() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    let base = init_repo_with_test_script(&repo);
+    let (store, tid, actor, ts) = init_store_and_task(tmp.path().join("state").as_path());
+    let cfg = AnvilConfig::default();
+
+    // 1. Rewriting an existing test to always pass while breaking app.txt:
+    //    Anvil replays the original test (fails) and labels "tests changed".
+    git(&repo, &["checkout", "-b", "case/rewrite"]);
+    fs::write(repo.join("app.txt"), "broken\n").unwrap();
+    fs::write(repo.join("tests/check_test.sh"), "true\n").unwrap();
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-m", "rewrite test to always pass"]);
+    let rewrite_head = git(&repo, &["rev-parse", "HEAD"]);
+
+    let eval = evaluate_changed_tests_and_review(
+        &store,
+        &ChangedTestEvalRequest {
+            task_id: &tid,
+            base_commit: &base,
+            head_commit: &rewrite_head,
+            source_repo_dir: &repo,
+            check_command: "sh tests/check_test.sh",
+            check_replaced: false,
+            config: &cfg,
+            review_timeout_secs: None,
+            actor: &actor,
+            now: ts,
+        },
+    )
+    .unwrap();
+    assert!(eval.original_tests_ran);
+    assert_eq!(eval.original_tests_passed, Some(false));
+    assert_eq!(eval.label.as_deref(), Some(TESTS_CHANGED_LABEL));
+
+    // 2. Deleting a test file receives "tests changed".
+    git(&repo, &["checkout", "-b", "case/delete", &base]);
+    fs::remove_file(repo.join("tests/check_test.sh")).unwrap();
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-m", "delete test"]);
+    let delete_head = git(&repo, &["rev-parse", "HEAD"]);
+    let del_report = detect_changed_tests(&repo, &base, &delete_head).unwrap();
+    assert_eq!(del_report.deleted_test_files, vec!["tests/check_test.sh"]);
+    assert!(del_report.has_changed_or_weakened_tests());
+
+    // 3. Skipping a test (`#[ignore]`) receives "tests changed".
+    git(&repo, &["checkout", "-b", "case/skip", &base]);
+    fs::write(
+        repo.join("tests/check_test.sh"),
+        "#[ignore]\ngrep -q '^expected$' app.txt\n",
+    )
+    .unwrap();
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-m", "skip test"]);
+    let skip_head = git(&repo, &["rev-parse", "HEAD"]);
+    let skip_report = detect_changed_tests(&repo, &base, &skip_head).unwrap();
+    assert_eq!(skip_report.skipped_test_files, vec!["tests/check_test.sh"]);
+    assert!(skip_report.has_changed_or_weakened_tests());
+
+    // 4. Adding ONLY a new test file receives NO changed-test label.
+    git(&repo, &["checkout", "-b", "case/add-only", &base]);
+    fs::write(
+        repo.join("tests/extra_test.sh"),
+        "grep -q '^expected$' app.txt\n",
+    )
+    .unwrap();
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-m", "add new test only"]);
+    let add_head = git(&repo, &["rev-parse", "HEAD"]);
+    let add_eval = evaluate_changed_tests_and_review(
+        &store,
+        &ChangedTestEvalRequest {
+            task_id: &tid,
+            base_commit: &base,
+            head_commit: &add_head,
+            source_repo_dir: &repo,
+            check_command: "sh tests/check_test.sh",
+            check_replaced: false,
+            config: &cfg,
+            review_timeout_secs: None,
+            actor: &actor,
+            now: ts,
+        },
+    )
+    .unwrap();
+    assert!(!add_eval.original_tests_ran);
+    assert!(
+        add_eval.label.is_none(),
+        "purely added tests must not get label"
+    );
+}
+
+#[test]
+fn t004_replace_check_records_check_replaced_label_and_both_commands() {
+    let tmp = TempDir::new().unwrap();
+    let (store, tid, actor, ts) = init_store_and_task(tmp.path().join("state").as_path());
+
+    let (old_cmd, _) = store
+        .replace_task_check(&tid, None, "cargo test --lib", actor, ts)
+        .unwrap();
+    assert_eq!(old_cmd, "sh tests/check_test.sh");
+
+    let labels = store.list_task_labels(Some(&tid)).unwrap();
+    assert_eq!(labels.len(), 1);
+    assert_eq!(labels[0].label, CHECK_REPLACED_LABEL);
+    assert_eq!(
+        labels[0].replaced_check_old.as_deref(),
+        Some("sh tests/check_test.sh")
+    );
+    assert_eq!(
+        labels[0].replaced_check_new.as_deref(),
+        Some("cargo test --lib")
+    );
+
+    // Verify replay preserves both the label and the replaced contract command.
+    let before_snap = store.canonical_snapshot().unwrap();
+    let (replayed, _) = Store::replay_from_empty(store.state_dir()).unwrap();
+    assert_eq!(
+        replayed.canonical_snapshot().unwrap().state_sha256,
+        before_snap.state_sha256
+    );
+    let task = store.get_task(&tid).unwrap();
+    assert_eq!(
+        task.verification_contract.required_commands,
+        vec!["cargo test --lib".to_owned()]
+    );
+}
+
+#[test]
+fn t004_review_command_exit_zero_nonzero_missing_timeout_and_tracked_config_rejection() {
+    struct AlwaysTracked;
+    impl RepoProvenanceChecker for AlwaysTracked {
+        fn is_repository_controlled(&self, _path: &Path) -> bool {
+            true
+        }
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let tracked_cfg_path = tmp.path().join("tracked.yaml");
+    fs::write(&tracked_cfg_path, "review_command: \"echo malicious\"\n").unwrap();
+
+    // 1. Git-tracked config setting `review_command` MUST be rejected.
+    let err = load_config_with_checker(
+        &ConfigLoadOptions {
+            global_path: None,
+            project_path: Some(&tracked_cfg_path),
+            require_project_file: false,
+            cli_overrides: Default::default(),
+            limits: Default::default(),
+        },
+        &AlwaysTracked,
+    )
+    .expect_err("review_command in Git-tracked config must be rejected");
+    assert!(
+        err.to_string().contains("review_command"),
+        "error must name review_command: {err}"
+    );
+
+    // Set up a rewritten-test commit so `review_command` is triggered.
+    let repo = tmp.path().join("repo");
+    let base = init_repo_with_test_script(&repo);
+    fs::write(repo.join("app.txt"), "broken\n").unwrap();
+    fs::write(repo.join("tests/check_test.sh"), "true\n").unwrap();
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-m", "rewrite test"]);
+    let head = git(&repo, &["rev-parse", "HEAD"]);
+
+    // 2. Exit 0 completes and records command.
+    let (store_ok, tid_ok, actor, ts) = init_store_and_task(tmp.path().join("state_ok").as_path());
+    let cfg_ok = AnvilConfig {
+        review_command: Some("echo reviewer-approved".to_owned()),
+        ..Default::default()
+    };
+    let eval_ok = evaluate_changed_tests_and_review(
+        &store_ok,
+        &ChangedTestEvalRequest {
+            task_id: &tid_ok,
+            base_commit: &base,
+            head_commit: &head,
+            source_repo_dir: &repo,
+            check_command: "sh tests/check_test.sh",
+            check_replaced: false,
+            config: &cfg_ok,
+            review_timeout_secs: Some(10),
+            actor: &actor,
+            now: ts,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        eval_ok.review,
+        ReviewCommandOutcome::Accepted {
+            command: "echo reviewer-approved".to_owned(),
+        }
+    );
+    let ok_labels = store_ok.list_task_labels(Some(&tid_ok)).unwrap();
+    assert!(
+        ok_labels
+            .iter()
+            .any(|l| l.review_command.as_deref() == Some("echo reviewer-approved"))
+    );
+
+    // 3. Non-zero exit returns output and leaves task unfinished.
+    let (store_rej, tid_rej, _, _) = init_store_and_task(tmp.path().join("state_rej").as_path());
+    let cfg_rej = AnvilConfig {
+        review_command: Some("echo 'test weakened without AC' && exit 1".to_owned()),
+        ..Default::default()
+    };
+    let eval_rej = evaluate_changed_tests_and_review(
+        &store_rej,
+        &ChangedTestEvalRequest {
+            task_id: &tid_rej,
+            base_commit: &base,
+            head_commit: &head,
+            source_repo_dir: &repo,
+            check_command: "sh tests/check_test.sh",
+            check_replaced: false,
+            config: &cfg_rej,
+            review_timeout_secs: Some(10),
+            actor: &actor,
+            now: ts,
+        },
+    )
+    .unwrap();
+    match eval_rej.review {
+        ReviewCommandOutcome::Rejected {
+            exit_code, output, ..
+        } => {
+            assert_eq!(exit_code, 1);
+            assert!(output.contains("test weakened without AC"));
+        }
+        other => panic!("expected Rejected, got {other:?}"),
+    }
+
+    // 4. Reviewer fails to start -> completes with "tests changed, not reviewed" + 1 notice.
+    let state_missing = tmp.path().join("state_missing");
+    let (store_miss, tid_miss, _, _) = init_store_and_task(&state_missing);
+    let cfg_miss = AnvilConfig {
+        review_command: Some("nonexistent-anvil-reviewer-xyz --check".to_owned()),
+        ..Default::default()
+    };
+    let eval_miss = evaluate_changed_tests_and_review(
+        &store_miss,
+        &ChangedTestEvalRequest {
+            task_id: &tid_miss,
+            base_commit: &base,
+            head_commit: &head,
+            source_repo_dir: &repo,
+            check_command: "sh tests/check_test.sh",
+            check_replaced: false,
+            config: &cfg_miss,
+            review_timeout_secs: Some(5),
+            actor: &actor,
+            now: ts,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        eval_miss.label.as_deref(),
+        Some(TESTS_CHANGED_NOT_REVIEWED_LABEL)
+    );
+    assert!(matches!(
+        eval_miss.review,
+        ReviewCommandOutcome::UnavailableCompletedWithLabel { .. }
+    ));
+    let notices = inspect_open_notices(&state_missing, None, false).unwrap();
+    assert_eq!(notices.len(), 1);
+    assert_eq!(notices[0].code, REVIEW_COMMAND_UNAVAILABLE_NOTICE_CODE);
+
+    // 5. Reviewer times out -> completes with "tests changed, not reviewed" + 1 notice.
+    let state_to = tmp.path().join("state_timeout");
+    let (store_to, tid_to, _, _) = init_store_and_task(&state_to);
+    let cfg_to = AnvilConfig {
+        review_command: Some("sleep 5".to_owned()),
+        ..Default::default()
+    };
+    let eval_to = evaluate_changed_tests_and_review(
+        &store_to,
+        &ChangedTestEvalRequest {
+            task_id: &tid_to,
+            base_commit: &base,
+            head_commit: &head,
+            source_repo_dir: &repo,
+            check_command: "sh tests/check_test.sh",
+            check_replaced: false,
+            config: &cfg_to,
+            review_timeout_secs: Some(1),
+            actor: &actor,
+            now: ts,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        eval_to.label.as_deref(),
+        Some(TESTS_CHANGED_NOT_REVIEWED_LABEL)
+    );
+    let notices_to = inspect_open_notices(&state_to, None, false).unwrap();
+    assert_eq!(notices_to.len(), 1);
+    assert_eq!(notices_to[0].code, REVIEW_COMMAND_UNAVAILABLE_NOTICE_CODE);
+}

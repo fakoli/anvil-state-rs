@@ -63,12 +63,19 @@ pub const REQUIRED_TABLES: &[&str] = &[
     "prds",
     "progress_entries",
     "task_evidence",
+    "task_labels",
+    "task_landings",
     "tasks",
 ];
 
 /// Additive v2 tables introduced after initial v2 rollout; auto-created on writable open and
 /// tolerated as absent when inspecting older v2 databases strictly read-only.
-const ADDITIVE_V2_TABLES: &[&str] = &["check_results", "pending_checks"];
+const ADDITIVE_V2_TABLES: &[&str] = &[
+    "check_results",
+    "pending_checks",
+    "task_labels",
+    "task_landings",
+];
 
 const ADDITIVE_V2_TABLES_DDL: &str = r#"
 CREATE TABLE IF NOT EXISTS pending_checks (
@@ -120,6 +127,33 @@ CREATE INDEX IF NOT EXISTS idx_check_results_reuse_key
 
 CREATE INDEX IF NOT EXISTS idx_check_results_task
     ON check_results(task_id, event_seq);
+
+CREATE TABLE IF NOT EXISTS task_labels (
+    seq                INTEGER PRIMARY KEY CHECK (seq >= 1),
+    task_id            TEXT NOT NULL REFERENCES tasks(task_id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+    label              TEXT NOT NULL,
+    commit_sha         TEXT,
+    detail             TEXT,
+    replaced_check_old TEXT,
+    replaced_check_new TEXT,
+    review_command     TEXT,
+    recorded_by        TEXT NOT NULL,
+    recorded_at        TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_task_labels_task
+    ON task_labels(task_id, seq);
+
+CREATE TABLE IF NOT EXISTS task_landings (
+    task_id            TEXT PRIMARY KEY REFERENCES tasks(task_id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+    commit_sha         TEXT,
+    manual             INTEGER NOT NULL CHECK (manual IN (0, 1)),
+    unchecked_commits  INTEGER NOT NULL CHECK (unchecked_commits IN (0, 1)),
+    reason             TEXT,
+    recorded_by        TEXT NOT NULL,
+    recorded_at        TEXT NOT NULL,
+    event_seq          INTEGER NOT NULL CHECK (event_seq >= 1)
+);
 "#;
 
 /// Observed SQLite connection PRAGMA configuration verified at open/init time.
@@ -413,6 +447,33 @@ CREATE INDEX IF NOT EXISTS idx_check_results_reuse_key
 
 CREATE INDEX IF NOT EXISTS idx_check_results_task
     ON check_results(task_id, event_seq);
+
+CREATE TABLE IF NOT EXISTS task_labels (
+    seq                INTEGER PRIMARY KEY CHECK (seq >= 1),
+    task_id            TEXT NOT NULL REFERENCES tasks(task_id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+    label              TEXT NOT NULL,
+    commit_sha         TEXT,
+    detail             TEXT,
+    replaced_check_old TEXT,
+    replaced_check_new TEXT,
+    review_command     TEXT,
+    recorded_by        TEXT NOT NULL,
+    recorded_at        TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_task_labels_task
+    ON task_labels(task_id, seq);
+
+CREATE TABLE IF NOT EXISTS task_landings (
+    task_id            TEXT PRIMARY KEY REFERENCES tasks(task_id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+    commit_sha         TEXT,
+    manual             INTEGER NOT NULL CHECK (manual IN (0, 1)),
+    unchecked_commits  INTEGER NOT NULL CHECK (unchecked_commits IN (0, 1)),
+    reason             TEXT,
+    recorded_by        TEXT NOT NULL,
+    recorded_at        TEXT NOT NULL,
+    event_seq          INTEGER NOT NULL CHECK (event_seq >= 1)
+);
 "#;
 
 /// Open and validate a clean v2 SQLite WAL projection connection.

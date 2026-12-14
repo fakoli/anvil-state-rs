@@ -453,6 +453,62 @@ pub struct CheckResultView {
     pub event_seq: u64,
 }
 
+/// Materialized task label record covering every column of `task_labels` (`T004`, `T008`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskLabelView {
+    /// Event sequence number.
+    pub seq: u64,
+    /// Owning task ID.
+    pub task_id: TaskId,
+    /// Human-visible label (`"tests changed"`, `"tests changed, not reviewed"`,
+    /// `"check replaced"`, `"merged with unchecked commits"`).
+    pub label: String,
+    /// Optional checked commit OID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit_sha: Option<String>,
+    /// Optional detail text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    /// Original planned check command replaced via `submit --replace-check`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replaced_check_old: Option<String>,
+    /// Replacement check command supplied via `submit --replace-check`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replaced_check_new: Option<String>,
+    /// Operator `review_command` executed for this task.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_command: Option<String>,
+    /// Actor recording the label.
+    pub recorded_by: ActorId,
+    /// Timestamp recorded.
+    pub recorded_at: Timestamp,
+}
+
+/// Materialized task landing record covering every column of `task_landings` (`T008`, `R019`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskLandingView {
+    /// Owning task ID.
+    pub task_id: TaskId,
+    /// Checked or landed commit OID, if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit_sha: Option<String>,
+    /// True when recorded explicitly via `apply --landed`.
+    pub manual: bool,
+    /// True when newer unchecked commits were merged (`"merged with unchecked commits"`).
+    pub unchecked_commits: bool,
+    /// Optional reason or detection detail.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// Actor recording the landing.
+    pub recorded_by: ActorId,
+    /// Timestamp recorded.
+    pub recorded_at: Timestamp,
+    /// Event sequence number.
+    pub event_seq: u64,
+}
+
 /// Full zero-skip-list deterministic projection payload covering all v2 SQLite tables
 /// for `replay_from_empty()` equivalence checks.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -486,6 +542,12 @@ pub struct CanonicalStateDocument {
     /// All completed automatic check results sorted by `(event_seq, result_id)`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub check_results: Vec<CheckResultView>,
+    /// All recorded task labels sorted by `seq`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub task_labels: Vec<TaskLabelView>,
+    /// All recorded task landings sorted by `task_id`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub task_landings: Vec<TaskLandingView>,
     /// All projected events sorted by `seq`.
     pub events_index: Vec<EventIndexView>,
 }
