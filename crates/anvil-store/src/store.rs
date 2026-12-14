@@ -405,6 +405,11 @@ impl Store {
     }
 
     /// Open an existing initialized v2 state directory.
+    ///
+    /// Automatically recovers under `state.lock` if `state.db` is missing or uses an older
+    /// schema version (`0 < version < SCHEMA_VERSION`) when a verified `events.jsonl` exists.
+    /// Refuses newer schema versions (`version > SCHEMA_VERSION`) fail-closed without mutating
+    /// any file (`T007`).
     pub fn open(state_dir: impl AsRef<Path>) -> Result<Self, StoreError> {
         let dir = state_dir.as_ref().to_path_buf();
         crate::prd_store::validate_native_state_path(&dir)?;
@@ -416,11 +421,35 @@ impl Store {
         let db_exists = inspect_sqlite_files(&db_path)?;
         let _ = inspect_regular_file(&audit_path)?;
         let _ = inspect_regular_file(&lock_path)?;
-        if !events_exists || !db_exists {
+        if !events_exists {
             return Err(StoreError::NotInitialized(dir.display().to_string()));
         }
-        let _conn = open_store_db(&db_path, false)?;
-        Ok(Self { state_dir: dir })
+        let store = Self { state_dir: dir };
+        if !db_exists {
+            let lock = acquire_sidecar_lock(&store.state_dir)?;
+            let _ = store.ensure_store_recovered_locked(&lock, Timestamp::now())?;
+            return Ok(store);
+        }
+        match open_store_db(&db_path, false) {
+            Ok(_conn) => Ok(store),
+            Err(StoreError::UnsupportedSchemaVersion { found, expected })
+                if found > 0 && found < expected =>
+            {
+                let lock = acquire_sidecar_lock(&store.state_dir)?;
+                let _ = store.ensure_store_recovered_locked(&lock, Timestamp::now())?;
+                Ok(store)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Run crash-recovery checks under `state.lock` (quarantining a truncated final log line,
+    /// rebuilding an older or missing SQLite projection, or catching up a lagging projection
+    /// from verified ahead `events.jsonl`). Returns `true` if any repair was performed.
+    pub fn recover_if_needed(&self, now: Timestamp) -> Result<bool, StoreError> {
+        let lock = acquire_sidecar_lock(&self.state_dir)?;
+        let (_conn, repaired) = self.ensure_store_recovered_locked(&lock, now)?;
+        Ok(repaired)
     }
 
     /// Return the root state directory path.
@@ -3169,8 +3198,9 @@ impl Store {
         projection::build_canonical_snapshot(&mut conn)
     }
 
-    /// Execute a mutating closure strictly inside `state.lock`, verifying log/DB head parity
-    /// first and routing rejections to sibling `audit.jsonl`.
+    /// Execute a mutating closure strictly inside `state.lock`, performing safe under-lock
+    /// crash recovery (truncated tail quarantine, older/missing/lagging projection catch-up)
+    /// and routing rejections to sibling `audit.jsonl`.
     pub(crate) fn run_locked_mutation<T, F>(
         &self,
         actor: &ActorId,
@@ -3183,10 +3213,8 @@ impl Store {
         F: FnOnce(&SidecarLockGuard, &mut Connection) -> Result<T, StoreError>,
     {
         let lock = acquire_sidecar_lock(&self.state_dir)?;
-        let mut conn = open_store_db(&self.db_path(), false)?;
-
         let result = (|| -> Result<T, StoreError> {
-            let _ = verify_db_and_log_head(&self.events_log_path(), &conn)?;
+            let (mut conn, _repaired) = self.ensure_store_recovered_locked(&lock, now)?;
             f(&lock, &mut conn)
         })();
 
@@ -3209,6 +3237,129 @@ impl Store {
                 }
                 Err(err)
             }
+        }
+    }
+
+    fn ensure_store_recovered_locked(
+        &self,
+        lock: &SidecarLockGuard,
+        now: Timestamp,
+    ) -> Result<(Connection, bool), StoreError> {
+        let events_path = self.events_log_path();
+        let db_path = self.db_path();
+        let mut repaired = false;
+
+        // 1. Quarantine a truncated/incomplete final line of `events.jsonl` only (interior
+        //    corruption fails closed without modifying the log).
+        if quarantine_truncated_tail_locked(&self.state_dir, &events_path, lock, now)?.is_some() {
+            repaired = true;
+        }
+
+        // 2. Open or rebuild `state.db` if missing or on an older schema version (`0 < v < SCHEMA_VERSION`).
+        //    Newer schema versions (`v > SCHEMA_VERSION`) fail closed without touching any file.
+        let db_exists = inspect_sqlite_files(&db_path)?;
+        let mut conn = if !db_exists {
+            let (rebuilt_conn, count) =
+                rebuild_projection_from_log_locked(&self.state_dir, &db_path, &events_path, lock)?;
+            record_store_notice_best_effort(
+                &self.state_dir,
+                "projection_rebuilt",
+                format!(
+                    "Rebuilt missing state.db projection ({count} event(s)) from verified events.jsonl."
+                ),
+                "anvil-rs status",
+                now,
+            );
+            return Ok((rebuilt_conn, true));
+        } else {
+            match open_store_db(&db_path, false) {
+                Ok(conn) => conn,
+                Err(StoreError::UnsupportedSchemaVersion { found, expected })
+                    if found > 0 && found < expected =>
+                {
+                    let (rebuilt_conn, count) = rebuild_projection_from_log_locked(
+                        &self.state_dir,
+                        &db_path,
+                        &events_path,
+                        lock,
+                    )?;
+                    record_store_notice_best_effort(
+                        &self.state_dir,
+                        "schema_rebuilt",
+                        format!(
+                            "Rebuilt older state.db schema v{found} to v{expected} ({count} event(s)) from verified events.jsonl."
+                        ),
+                        "anvil-rs status",
+                        now,
+                    );
+                    return Ok((rebuilt_conn, true));
+                }
+                Err(err) => return Err(err),
+            }
+        };
+
+        // 3. Verify head parity; if verified `events.jsonl` is strictly ahead of `state.db`,
+        //    catch up `state.db` atomically under lock while keeping active claims intact.
+        match verify_db_and_log_head(&events_path, &conn) {
+            Ok(_) => Ok((conn, repaired)),
+            Err(StoreError::LogDbDivergence {
+                log_seq,
+                db_seq,
+                db_event_id,
+                ..
+            }) if log_seq > db_seq => {
+                let verified = read_and_verify_event_log(&events_path)?;
+                if verified.len() as u64 != log_seq {
+                    return Err(StoreError::LogDbDivergence {
+                        log_seq: verified.len() as u64,
+                        log_event_id: verified.last().map(|(_, e)| e.id.to_string()),
+                        db_seq,
+                        db_event_id,
+                        reason: "verified events.jsonl length disagreed with tail seq".to_owned(),
+                    });
+                }
+                if db_seq > 0 {
+                    let prefix_idx = usize::try_from(db_seq - 1).map_err(|_overflow| {
+                        StoreError::LogDbDivergence {
+                            log_seq,
+                            log_event_id: verified.last().map(|(_, e)| e.id.to_string()),
+                            db_seq,
+                            db_event_id: db_event_id.clone(),
+                            reason: "db_seq overflow during catch-up".to_owned(),
+                        }
+                    })?;
+                    let prefix_id = verified.get(prefix_idx).map(|(_, e)| e.id.as_str());
+                    if prefix_id != db_event_id.as_deref() {
+                        return Err(StoreError::LogDbDivergence {
+                            log_seq,
+                            log_event_id: verified.last().map(|(_, e)| e.id.to_string()),
+                            db_seq,
+                            db_event_id,
+                            reason:
+                                "events.jsonl diverges from state.db at db_seq; refusing catch-up"
+                                    .to_owned(),
+                        });
+                    }
+                }
+                let start_idx = usize::try_from(db_seq).unwrap_or(verified.len());
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                for (_, event) in verified.iter().skip(start_idx) {
+                    projection::apply_event_to_tx(&tx, event)?;
+                }
+                tx.commit()?;
+                let _ = verify_db_and_log_head(&events_path, &conn)?;
+                record_store_notice_best_effort(
+                    &self.state_dir,
+                    "projection_rebuilt",
+                    format!(
+                        "Caught up lagging state.db projection from seq {db_seq} to seq {log_seq} using verified events.jsonl."
+                    ),
+                    "anvil-rs status",
+                    now,
+                );
+                Ok((conn, true))
+            }
+            Err(err) => Err(err),
         }
     }
 
@@ -3305,7 +3456,18 @@ impl Store {
             targets.push(target_id);
         }
 
-        // Step 1 (Log-First): append entire batch in one buffered write + single fsync BEFORE SQLite.
+        // Step 1 (R008 / T107): open SQLite `BEGIN IMMEDIATE` transaction and validate/apply
+        // ALL events BEFORE appending to `events.jsonl`. If SQLite projection/constraints fail,
+        // the transaction rolls back with zero bytes written to `events.jsonl` and zero rows
+        // changed in `state.db`.
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        for event in &events {
+            projection::apply_event_to_tx(&tx, event)?;
+        }
+
+        // Step 2: append entire batch in one buffered write + single fsync BEFORE committing SQLite.
+        // On IO/ENOSPC error, truncate `events.jsonl` back to `prev_len`, drop uncommitted `tx`,
+        // and return a clear error naming the affected path.
         let events_path = self.events_log_path();
         let (mut log_file, created) =
             open_regular_file(&events_path, RegularOpenMode::AppendOrCreate)?;
@@ -3313,37 +3475,28 @@ impl Store {
         write_batch_or_truncate_with(&mut log_file, prev_len, |file| {
             file.write_all(&buffer)?;
             file.sync_all()
+        })
+        .map_err(|err| match err {
+            StoreError::Io(io_err) => StoreError::Io(std::io::Error::new(
+                io_err.kind(),
+                format!(
+                    "failed to append/fsync event log {}: {io_err}",
+                    events_path.display()
+                ),
+            )),
+            other => other,
         })?;
         if created {
             sync_dir(&self.state_dir)?;
         }
 
-        // Step 2: atomically project the entire batch into SQLite inside ONE `BEGIN IMMEDIATE` tx.
-        let proj_res: Result<(), (usize, StoreError)> = (|| {
-            let tx = conn
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(|e| (0usize, StoreError::from(e)))?;
-            for (idx, event) in events.iter().enumerate() {
-                projection::apply_event_to_tx(&tx, event).map_err(|e| (idx, e))?;
-            }
-            tx.commit()
-                .map_err(|e| (events.len().saturating_sub(1), StoreError::from(e)))?;
-            Ok(())
-        })();
-
-        if let Err((failed_idx, proj_err)) = proj_res {
+        // Step 3: commit the already-validated SQLite transaction.
+        if let Err(commit_err) = tx.commit() {
+            let proj_err = StoreError::from(commit_err);
+            let failed_idx = events.len().saturating_sub(1);
             let failed_event = events.get(failed_idx).or_else(|| events.first());
             let failed_target = targets.get(failed_idx).map(String::as_str).unwrap_or("*");
-            let raw_reason = if events.len() > 1 {
-                format!(
-                    "batch event {}/{} failed projection: {proj_err}",
-                    failed_idx.saturating_add(1),
-                    events.len()
-                )
-            } else {
-                proj_err.to_string()
-            };
-            let reason = sanitize_audit_text(&raw_reason, MAX_AUDIT_REASON_BYTES);
+            let reason = sanitize_audit_text(&proj_err.to_string(), MAX_AUDIT_REASON_BYTES);
             if let Some(ev) = failed_event {
                 let _ = self.append_audit_locked(
                     lock,
@@ -3868,11 +4021,10 @@ fn verify_db_and_log_head(
     }
 }
 
-/// Decode a bounded log line strictly. Only inspect the discriminant on
-/// failure, so older histories get a recovery diagnostic without migrating
-/// or silently dropping an event.
+/// Decode a bounded log line, tolerating additive unknown fields from newer releases (`T112`)
+/// while continuing to reject retired `bundle_*` actions with [`StoreError::UnsupportedExecutionHistory`].
 pub(crate) fn parse_event_line(line: &str, line_number: usize) -> Result<Event, StoreError> {
-    serde_json::from_str(line).map_err(|error| {
+    Event::decode_from_log_line(line).map_err(|error| {
         if error.is_data()
             && let Ok(value) = serde_json::from_str::<serde_json::Value>(line)
             && value
@@ -3913,18 +4065,12 @@ fn read_verified_log_tail(events_path: &Path) -> Result<Option<(u64, EventId)>, 
         });
     }
 
-    let recomputed_id = Event::compute_id(
-        tail.seq,
-        tail.parent_id.as_ref(),
-        tail.timestamp,
-        &tail.actor,
-        &tail.payload,
-    )
-    .map_err(|e| StoreError::CorruptEventLog {
-        line: 0,
-        kind: EventLogCorruptionKind::EventIdMismatch,
-        reason: format!("failed to recompute tail EventId: {e}"),
-    })?;
+    let recomputed_id =
+        Event::compute_id_from_stored_json(&line).map_err(|e| StoreError::CorruptEventLog {
+            line: 0,
+            kind: EventLogCorruptionKind::EventIdMismatch,
+            reason: format!("failed to recompute tail EventId: {e}"),
+        })?;
     if recomputed_id != tail.id {
         return Err(StoreError::CorruptEventLog {
             line: 0,
@@ -4147,18 +4293,12 @@ pub(crate) fn read_and_verify_event_log(
                 reason: format!("duplicate project_initialized at seq {}", event.seq),
             });
         }
-        let recomputed_id = Event::compute_id(
-            event.seq,
-            event.parent_id.as_ref(),
-            event.timestamp,
-            &event.actor,
-            &event.payload,
-        )
-        .map_err(|e| StoreError::CorruptEventLog {
-            line: line_no,
-            kind: EventLogCorruptionKind::EventIdMismatch,
-            reason: format!("failed to recompute EventId: {e}"),
-        })?;
+        let recomputed_id =
+            Event::compute_id_from_stored_json(&line).map_err(|e| StoreError::CorruptEventLog {
+                line: line_no,
+                kind: EventLogCorruptionKind::EventIdMismatch,
+                reason: format!("failed to recompute EventId: {e}"),
+            })?;
         if recomputed_id != event.id {
             return Err(StoreError::CorruptEventLog {
                 line: line_no,
@@ -4546,6 +4686,261 @@ fn prd_approval_lineage_from_view(prd: &PrdView) -> PrdApprovalLineage {
         approved_content_sha256: prd.approved_content_sha256.clone(),
         approved_material_sha256: prd.approved_material_sha256.clone(),
     }
+}
+
+fn record_store_notice_best_effort(
+    state_dir: &Path,
+    code: &str,
+    loss: String,
+    next_command: &str,
+    now: Timestamp,
+) {
+    let input = anvil_core::NoticeInput {
+        kind: anvil_core::NoticeKind::OneTimeEvent,
+        code: code.to_owned(),
+        source: "anvil-store".to_owned(),
+        audience: None,
+        loss,
+        next_command: next_command.to_owned(),
+    };
+    if let Err(err) = anvil_core::record_notice(state_dir, input, now) {
+        let _ = err;
+    }
+}
+
+fn quarantine_truncated_tail_locked(
+    state_dir: &Path,
+    events_path: &Path,
+    _lock: &SidecarLockGuard,
+    now: Timestamp,
+) -> Result<Option<PathBuf>, StoreError> {
+    if !inspect_regular_file(events_path)? {
+        return Ok(None);
+    }
+    let (file, _) = open_regular_file(events_path, RegularOpenMode::ReadOnly)?;
+    let file_len = file.metadata()?.len();
+    if file_len == 0 {
+        return Ok(None);
+    }
+
+    let mut reader = BufReader::new(file);
+    let mut offset = 0u64;
+    let mut last_valid_end = 0u64;
+    let mut expected_seq = 1u64;
+    let mut prev_id: Option<EventId> = None;
+    let mut line_no = 0usize;
+    let mut raw_buf = Vec::new();
+    let mut needs_quarantine = false;
+
+    loop {
+        raw_buf.clear();
+        let bytes_read = reader.read_until(b'\n', &mut raw_buf)?;
+        if bytes_read == 0 {
+            break;
+        }
+        line_no += 1;
+        let next_offset = offset.saturating_add(bytes_read as u64);
+        let is_last_line = next_offset >= file_len;
+        let ends_with_newline = raw_buf.ends_with(b"\n");
+
+        if !ends_with_newline {
+            if is_last_line {
+                needs_quarantine = true;
+                break;
+            }
+            return Err(StoreError::CorruptEventLog {
+                line: line_no,
+                kind: EventLogCorruptionKind::UnterminatedLine,
+                reason: "interior line missing newline".to_owned(),
+            });
+        }
+
+        if raw_buf.len() > MAX_EVENT_LINE_BYTES.saturating_add(1) {
+            return Err(StoreError::CorruptEventLog {
+                line: line_no,
+                kind: EventLogCorruptionKind::LineEncoding,
+                reason: format!(
+                    "events.jsonl line {line_no} exceeds maximum size ({MAX_EVENT_LINE_BYTES} bytes)"
+                ),
+            });
+        }
+
+        let line_str = match std::str::from_utf8(&raw_buf) {
+            Ok(s) => s.trim_end_matches(['\r', '\n']),
+            Err(utf8_err) => {
+                if is_last_line {
+                    needs_quarantine = true;
+                    break;
+                }
+                return Err(StoreError::CorruptEventLog {
+                    line: line_no,
+                    kind: EventLogCorruptionKind::MalformedJson,
+                    reason: format!("invalid UTF-8 at line {line_no}: {utf8_err}"),
+                });
+            }
+        };
+
+        if line_str.trim().is_empty() {
+            offset = next_offset;
+            last_valid_end = next_offset;
+            continue;
+        }
+
+        let event = match parse_event_line(line_str, line_no) {
+            Ok(ev) => ev,
+            Err(StoreError::CorruptEventLog {
+                kind: EventLogCorruptionKind::MalformedJson,
+                ..
+            }) if is_last_line => {
+                needs_quarantine = true;
+                break;
+            }
+            Err(err) => return Err(err),
+        };
+
+        if event.seq != expected_seq {
+            return Err(StoreError::CorruptEventLog {
+                line: line_no,
+                kind: EventLogCorruptionKind::SequenceGap,
+                reason: format!(
+                    "non-monotonic sequence: expected {expected_seq}, got {}",
+                    event.seq
+                ),
+            });
+        }
+        if event.parent_id != prev_id {
+            return Err(StoreError::CorruptEventLog {
+                line: line_no,
+                kind: EventLogCorruptionKind::BrokenHashChain,
+                reason: format!(
+                    "broken parent_id chain: expected {:?}, got {:?}",
+                    prev_id, event.parent_id
+                ),
+            });
+        }
+        if expected_seq == 1 && !matches!(event.payload, EventPayload::ProjectInitialized(_)) {
+            return Err(StoreError::CorruptEventLog {
+                line: line_no,
+                kind: EventLogCorruptionKind::InvalidGenesis,
+                reason: format!(
+                    "event seq 1 must be project_initialized, got {}",
+                    event.payload.action_name()
+                ),
+            });
+        }
+        let recomputed_id = Event::compute_id_from_stored_json(line_str).map_err(|e| {
+            StoreError::CorruptEventLog {
+                line: line_no,
+                kind: EventLogCorruptionKind::EventIdMismatch,
+                reason: format!("failed to recompute EventId: {e}"),
+            }
+        })?;
+        if recomputed_id != event.id {
+            return Err(StoreError::CorruptEventLog {
+                line: line_no,
+                kind: EventLogCorruptionKind::EventIdMismatch,
+                reason: format!(
+                    "EventId mismatch at seq {}: stored {}, recomputed {}",
+                    event.seq, event.id, recomputed_id
+                ),
+            });
+        }
+
+        expected_seq = expected_seq.saturating_add(1);
+        prev_id = Some(event.id);
+        offset = next_offset;
+        last_valid_end = next_offset;
+    }
+
+    if !needs_quarantine {
+        return Ok(None);
+    }
+    if last_valid_end == 0 {
+        return Err(StoreError::CorruptEventLog {
+            line: 1,
+            kind: EventLogCorruptionKind::UnterminatedLine,
+            reason: "genesis line in events.jsonl is incomplete; refusing to empty event log"
+                .to_owned(),
+        });
+    }
+
+    // Read the removed trailing bytes and persist them to a timestamped 0600 quarantine file.
+    let (mut rw_file, _) = open_regular_file(events_path, RegularOpenMode::ReadWriteOrCreate)?;
+    rw_file.seek(SeekFrom::Start(last_valid_end))?;
+    let mut trailing = Vec::new();
+    rw_file.read_to_end(&mut trailing)?;
+
+    let ts_tag: String = now
+        .to_string()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    let mut quarantine_name = format!("events.quarantine.{ts_tag}.jsonl");
+    let mut quarantine_path = state_dir.join(&quarantine_name);
+    let mut suffix = 1u32;
+    while quarantine_path.exists() {
+        quarantine_name = format!("events.quarantine.{ts_tag}-{suffix}.jsonl");
+        quarantine_path = state_dir.join(&quarantine_name);
+        suffix = suffix.saturating_add(1);
+    }
+
+    {
+        let mut q_opts = OpenOptions::new();
+        q_opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            q_opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        }
+        let mut q_file = q_opts.open(&quarantine_path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            q_file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        }
+        q_file.write_all(&trailing)?;
+        q_file.sync_all()?;
+    }
+    sync_dir(state_dir)?;
+
+    rw_file.set_len(last_valid_end)?;
+    rw_file.sync_all()?;
+
+    record_store_notice_best_effort(
+        state_dir,
+        "event_log_tail_quarantined",
+        format!(
+            "Quarantined truncated final line ({} bytes) from events.jsonl into {quarantine_name}.",
+            trailing.len()
+        ),
+        "anvil-rs doctor",
+        now,
+    );
+
+    Ok(Some(quarantine_path))
+}
+
+fn rebuild_projection_from_log_locked(
+    state_dir: &Path,
+    db_path: &Path,
+    events_path: &Path,
+    _lock: &SidecarLockGuard,
+) -> Result<(Connection, u64), StoreError> {
+    let events = read_and_verify_event_log(events_path)?;
+    if events.is_empty() {
+        return Err(StoreError::CorruptEventLog {
+            line: 0,
+            kind: EventLogCorruptionKind::EmptyLog,
+            reason: "events.jsonl is empty; cannot rebuild SQLite projection".to_owned(),
+        });
+    }
+    let staging_db = state_dir.join(format!(".state.db.recover.{}.tmp", std::process::id()));
+    replay_events_into_staging_db(&events, &staging_db)?;
+    remove_wal_sidecars(db_path)?;
+    fs::rename(&staging_db, db_path)?;
+    sync_dir(state_dir)?;
+    let conn = open_store_db(db_path, false)?;
+    Ok((conn, events.len() as u64))
 }
 
 fn write_batch_or_truncate_with<F>(

@@ -1,0 +1,11 @@
+{
+  "schema_version": 1,
+  "releases": [
+    {
+      "release": "0.5.0-lean-core-6d55984",
+      "dir": "v05_lean_core",
+      "events_file": "events.jsonl",
+      "expected_state_file": "expected_state.json"
+    }
+  ]
+}

@@ -752,6 +752,137 @@ impl Event {
             payload,
         })
     }
+
+    /// Deterministically compute the hash-chained `EventId` directly from a stored JSON log line
+    /// (`R010` / `T112`).
+    ///
+    /// Removes only the top-level `"id"` key and hashes the exact canonical representation of all
+    /// remaining stored JSON fields (including any additive unknown fields from newer releases),
+    /// ensuring both forward-compatible verification and fail-closed tamper detection.
+    pub fn compute_id_from_stored_json(raw_line: &str) -> Result<EventId, CoreError> {
+        let mut value: serde_json::Value = serde_json::from_str(raw_line)
+            .map_err(|e| crate::error::CanonicalJsonError::SerializeFailed(e.to_string()))?;
+        let Some(obj) = value.as_object_mut() else {
+            return Err(crate::error::CanonicalJsonError::SerializeFailed(
+                "stored event line must be a JSON object".to_owned(),
+            )
+            .into());
+        };
+        let _ = obj.remove("id");
+        let digest = domain_separated_sha256(DOMAIN_EVENT_ID, &value)?;
+        let short = digest.get(..16).unwrap_or("");
+        EventId::new(format!("E-{short}"))
+    }
+
+    /// Decode an event line from `events.jsonl` while tolerating additive unknown fields from
+    /// newer releases (`R010` / `T112`).
+    ///
+    /// Callers MUST still verify [`Event::compute_id_from_stored_json`] against `event.id` over
+    /// the original unmodified `raw_line` so tampered or forged additive fields fail closed.
+    pub fn decode_from_log_line(raw_line: &str) -> Result<Self, serde_json::Error> {
+        let first_err = match serde_json::from_str::<Self>(raw_line) {
+            Ok(event) => return Ok(event),
+            Err(err) => err,
+        };
+        let Some(mut unknown_field) = extract_serde_unknown_field(&first_err.to_string()) else {
+            return Err(first_err);
+        };
+        let mut value: serde_json::Value = match serde_json::from_str(raw_line) {
+            Ok(v) => v,
+            Err(_) => return Err(first_err),
+        };
+        // Never tolerate retired execution-group (`bundle_*`) actions.
+        if value
+            .pointer("/payload/action")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|name| name.starts_with("bundle_"))
+        {
+            return Err(first_err);
+        }
+
+        const MAX_ADDITIVE_UNKNOWN_FIELDS: usize = 32;
+        for _ in 0..MAX_ADDITIVE_UNKNOWN_FIELDS {
+            if !strip_unknown_field_from_event_value(&mut value, &unknown_field) {
+                return Err(first_err);
+            }
+            match serde_json::from_value::<Self>(value.clone()) {
+                Ok(event) => return Ok(event),
+                Err(next_err) => {
+                    let Some(next_field) = extract_serde_unknown_field(&next_err.to_string())
+                    else {
+                        return Err(next_err);
+                    };
+                    unknown_field = next_field;
+                }
+            }
+        }
+        Err(first_err)
+    }
+}
+
+fn extract_serde_unknown_field(msg: &str) -> Option<String> {
+    let prefix = "unknown field `";
+    let start = msg.find(prefix)?.checked_add(prefix.len())?;
+    let rest = msg.get(start..)?;
+    let end = rest.find('`')?;
+    let field = rest.get(..end)?;
+    if field.is_empty() {
+        None
+    } else {
+        Some(field.to_owned())
+    }
+}
+
+fn strip_unknown_field_from_event_value(value: &mut serde_json::Value, field: &str) -> bool {
+    const TOP_LEVEL_KNOWN: &[&str] = &["id", "seq", "parent_id", "timestamp", "actor", "payload"];
+    if let Some(obj) = value.as_object_mut()
+        && !TOP_LEVEL_KNOWN.contains(&field)
+        && obj.remove(field).is_some()
+    {
+        return true;
+    }
+    if let Some(payload) = value.get_mut("payload") {
+        if let Some(p_obj) = payload.as_object_mut()
+            && field != "action"
+            && field != "data"
+            && p_obj.remove(field).is_some()
+        {
+            return true;
+        }
+        if let Some(data) = payload.get_mut("data") {
+            return strip_key_recursive(data, field, 0);
+        }
+    }
+    false
+}
+
+fn strip_key_recursive(value: &mut serde_json::Value, field: &str, depth: usize) -> bool {
+    const MAX_DEPTH: usize = 16;
+    if depth >= MAX_DEPTH {
+        return false;
+    }
+    match value {
+        serde_json::Value::Object(map) => {
+            if map.remove(field).is_some() {
+                return true;
+            }
+            for child in map.values_mut() {
+                if strip_key_recursive(child, field, depth + 1) {
+                    return true;
+                }
+            }
+            false
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                if strip_key_recursive(item, field, depth + 1) {
+                    return true;
+                }
+            }
+            false
+        }
+        _ => false,
+    }
 }
 
 /// Tagged union of all Anvil State-RS v2 domain events.

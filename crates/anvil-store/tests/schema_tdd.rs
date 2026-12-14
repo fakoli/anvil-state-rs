@@ -933,3 +933,263 @@ fn schema_rejects_retired_indexed_events_even_when_the_tail_is_ordinary() {
         );
     }
 }
+
+#[test]
+fn t111_release_log_fixtures_replay_with_exact_head_and_active_claim() {
+    use anvil_core::{ClaimId, ClaimStatus, TaskId, TaskStatus};
+    use anvil_store::Store;
+
+    let logs_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/logs");
+    let manifest_path = logs_root.join("manifest.json");
+    assert!(
+        manifest_path.is_file(),
+        "missing release log fixture manifest at {}",
+        manifest_path.display()
+    );
+    let manifest: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&manifest_path).unwrap()).unwrap();
+    let releases = manifest["releases"]
+        .as_array()
+        .expect("manifest.releases array");
+    assert!(
+        !releases.is_empty(),
+        "release log fixture manifest must list at least one release"
+    );
+
+    for entry in releases {
+        let release = entry["release"].as_str().expect("release");
+        let dir = entry["dir"].as_str().expect("dir");
+        let events_file = entry["events_file"].as_str().expect("events_file");
+        let expected_state_file = entry["expected_state_file"]
+            .as_str()
+            .expect("expected_state_file");
+
+        let rel_dir = logs_root.join(dir);
+        let events_src = rel_dir.join(events_file);
+        let expected_src = rel_dir.join(expected_state_file);
+        assert!(
+            events_src.is_file(),
+            "missing listed release fixture events file for {release}: {}",
+            events_src.display()
+        );
+        assert!(
+            expected_src.is_file(),
+            "missing listed release fixture expected_state file for {release}: {}",
+            expected_src.display()
+        );
+
+        let expected: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&expected_src).unwrap()).unwrap();
+
+        let tmp = tempfile::tempdir().unwrap();
+        let state_dir = tmp.path().join(".anvil-rs");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        std::fs::copy(&events_src, state_dir.join("events.jsonl")).unwrap();
+
+        let (store, report) = Store::replay_from_empty(&state_dir).unwrap();
+        assert_eq!(
+            report.events_replayed,
+            expected["events_count"].as_u64().unwrap(),
+            "release {release} event count mismatch"
+        );
+        assert_eq!(
+            store.status().unwrap().last_event_seq,
+            expected["last_event_seq"].as_u64().unwrap(),
+            "release {release} head seq mismatch"
+        );
+        assert_eq!(
+            report.last_event_id.as_ref().map(|id| id.as_str()),
+            expected["last_event_id"].as_str(),
+            "release {release} head event_id mismatch"
+        );
+        assert_eq!(
+            store.canonical_snapshot().unwrap().state_sha256,
+            expected["state_sha256"].as_str().unwrap(),
+            "release {release} canonical state_sha256 mismatch"
+        );
+
+        let claim_id = ClaimId::new(expected["active_claim_id"].as_str().unwrap()).unwrap();
+        let task_id = TaskId::new(expected["active_task_id"].as_str().unwrap()).unwrap();
+        let claim = store.get_claim(&claim_id).unwrap();
+        assert_eq!(claim.status, ClaimStatus::Active);
+        assert_eq!(claim.task_id, task_id);
+        assert_eq!(
+            claim.holder.as_str(),
+            expected["active_claim_holder"].as_str().unwrap()
+        );
+        let task = store.get_task(&task_id).unwrap();
+        assert_eq!(task.status, TaskStatus::Claimed);
+        assert_eq!(task.active_claim_id.as_ref(), Some(&claim_id));
+    }
+}
+
+#[test]
+fn gap_state_10_older_schema_rebuilds_from_log_preserving_active_claims_and_newer_schema_fails_closed()
+ {
+    use anvil_core::{
+        ActorId, ApprovalAuthority, ClaimId, ClaimStatus, EvidenceGatePolicy, NoticeKind, PrdId,
+        PrdStatus, ProjectId, TaskId, TaskStatus, Timestamp, VerificationContract, sha256_hex,
+    };
+    use anvil_store::{ClaimIdentity, ClaimTaskInput, CreateTaskInput, Store};
+
+    let dir = tempfile::tempdir().unwrap();
+    let t0 = Timestamp::parse_rfc3339_z("2026-12-08T17:00:00Z").unwrap();
+    let lead = ActorId::new("human:lead").unwrap();
+    let worker = ActorId::new("agent:worker").unwrap();
+    let prd_id = PrdId::new("PRD-001").unwrap();
+    let task_id = TaskId::new("T001").unwrap();
+    let claim_id = ClaimId::new("CLM-T007-LIVE").unwrap();
+
+    let store = Store::init(
+        dir.path(),
+        ProjectId::new("schema-rebuild-test").unwrap(),
+        "Schema Rebuild Test",
+        lead.clone(),
+        t0,
+        EvidenceGatePolicy::default(),
+    )
+    .unwrap();
+    store
+        .create_prd(
+            prd_id.clone(),
+            "Schema PRD",
+            sha256_hex(b"schema-prd"),
+            lead.clone(),
+            t0.checked_add_secs(1).unwrap(),
+        )
+        .unwrap();
+    store
+        .transition_prd(
+            &prd_id,
+            PrdStatus::Reviewed,
+            None,
+            None,
+            lead.clone(),
+            t0.checked_add_secs(2).unwrap(),
+        )
+        .unwrap();
+    let authority = ApprovalAuthority::human_confirmed(lead.clone());
+    store
+        .transition_prd(
+            &prd_id,
+            PrdStatus::Approved,
+            None,
+            Some(&authority),
+            lead.clone(),
+            t0.checked_add_secs(3).unwrap(),
+        )
+        .unwrap();
+    store
+        .create_task(
+            CreateTaskInput {
+                task_id: task_id.clone(),
+                prd_id: prd_id.clone(),
+                title: "Preserve active claim across schema rebuild".to_owned(),
+                acceptance_criteria: vec!["Active claim survives".to_owned()],
+                conflict_files: vec!["src/lib.rs".to_owned()],
+                conflict_groups: Vec::new(),
+                depends_on: Vec::new(),
+                verification_contract: VerificationContract {
+                    required_commands: vec!["cargo test".to_owned()],
+                    ..VerificationContract::default()
+                },
+            },
+            lead.clone(),
+            t0.checked_add_secs(4).unwrap(),
+        )
+        .unwrap();
+    for to in [TaskStatus::Reviewed, TaskStatus::Ready] {
+        store
+            .transition_task(
+                &task_id,
+                to,
+                None,
+                lead.clone(),
+                t0.checked_add_secs(5).unwrap(),
+            )
+            .unwrap();
+    }
+    store
+        .claim_task(ClaimTaskInput {
+            task_id: task_id.clone(),
+            claim_id: claim_id.clone(),
+            holder: worker.clone(),
+            identity: ClaimIdentity::default(),
+            lease_ttl_secs: 600,
+            max_claim_age_secs: 1800,
+            now: t0.checked_add_secs(6).unwrap(),
+        })
+        .unwrap();
+    let expected_snapshot = store.canonical_snapshot().unwrap().state_sha256;
+    let db_path = store.db_path().to_path_buf();
+    let log_path = store.events_log_path().to_path_buf();
+    drop(store);
+
+    // Part A: Older SQLite schema (0 < user_version < SCHEMA_VERSION) rebuilds automatically
+    // from verified events.jsonl under writer lock, keeping active claims intact and recording a notice.
+    {
+        let raw = Connection::open(&db_path).unwrap();
+        raw.pragma_update(None, "user_version", 1i64).unwrap();
+    }
+    let rebuilt = Store::open(dir.path()).unwrap();
+    assert_eq!(
+        rebuilt.canonical_snapshot().unwrap().state_sha256,
+        expected_snapshot
+    );
+    let claim = rebuilt.get_claim(&claim_id).unwrap();
+    assert_eq!(claim.status, ClaimStatus::Active);
+    assert_eq!(claim.holder, worker);
+    assert_eq!(
+        rebuilt.get_task(&task_id).unwrap().status,
+        TaskStatus::Claimed
+    );
+    assert_eq!(rebuilt.verify_head_parity().unwrap().0, 8);
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        assert_eq!(inspect_pragmas(&conn).unwrap().user_version, SCHEMA_VERSION);
+    }
+    let notices = anvil_core::inspect_open_notices(dir.path(), None, true).unwrap();
+    assert!(
+        notices
+            .iter()
+            .any(|n| n.kind == NoticeKind::OneTimeEvent && n.code == "schema_rebuilt"),
+        "older schema rebuild must record a OneTimeEvent schema_rebuilt notice; got {notices:?}"
+    );
+    drop(rebuilt);
+
+    // Part B: Newer SQLite schema (user_version > SCHEMA_VERSION) fails closed naming the
+    // required version and changes zero files.
+    {
+        let raw = Connection::open(&db_path).unwrap();
+        raw.pragma_update(None, "user_version", 99i64).unwrap();
+    }
+    let db_bytes_before = std::fs::read(&db_path).unwrap();
+    let log_bytes_before = std::fs::read(&log_path).unwrap();
+
+    let err = Store::open(dir.path()).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            StoreError::UnsupportedSchemaVersion {
+                found: 99,
+                expected: SCHEMA_VERSION,
+            }
+        ),
+        "newer schema must fail closed with UnsupportedSchemaVersion(99), got: {err:?}"
+    );
+    let err_msg = err.to_string();
+    assert!(
+        err_msg.contains("99") && err_msg.contains(&SCHEMA_VERSION.to_string()),
+        "error message must name both found and supported versions: {err_msg}"
+    );
+    assert_eq!(
+        std::fs::read(&db_path).unwrap(),
+        db_bytes_before,
+        "refusing newer schema must not modify state.db"
+    );
+    assert_eq!(
+        std::fs::read(&log_path).unwrap(),
+        log_bytes_before,
+        "refusing newer schema must not modify events.jsonl"
+    );
+}
