@@ -1695,10 +1695,34 @@ pub(crate) fn handle_get_project_status(
         .collect();
     let default_prd_id = PrdId::new("PRD-default")?;
     let active_prd_id = prd_filter.as_ref().unwrap_or(&default_prd_id);
-    let managed_prds: Vec<Value> = prds
+    let prereq_graph = store.prd_prerequisite_graph()?;
+    let topo_pos: BTreeMap<&PrdId, usize> = prereq_graph
+        .topological_order
+        .iter()
+        .enumerate()
+        .map(|(idx, id)| (id, idx))
+        .collect();
+    let mut ordered_prds: Vec<&anvil_store::PrdView> = prds
         .iter()
         .filter(|p| prd_filter.as_ref().is_none_or(|pid| &p.prd_id == pid))
+        .collect();
+    ordered_prds.sort_by_key(|p| {
+        (
+            topo_pos.get(&p.prd_id).copied().unwrap_or(usize::MAX),
+            &p.prd_id,
+        )
+    });
+    let managed_prds: Vec<Value> = ordered_prds
+        .into_iter()
         .map(|p| {
+            let eligibility = prereq_graph.prds.get(&p.prd_id);
+            let prerequisites = eligibility
+                .map(|e| e.prerequisites.clone())
+                .unwrap_or_default();
+            let unmet_prerequisites = eligibility
+                .map(|e| e.unmet_prerequisites.clone())
+                .unwrap_or_default();
+            let eligible = eligibility.is_none_or(|e| e.eligible);
             let managed_path = ws.managed_prd_path(&p.prd_id);
             let editable_missing = matches!(
                 fs::symlink_metadata(&managed_path),
@@ -1723,6 +1747,9 @@ pub(crate) fn handle_get_project_status(
                 "has_unapproved_draft": has_unapproved_draft,
                 "editable_diverged": editable_diverged,
                 "editable_missing": editable_missing,
+                "prerequisites": prerequisites,
+                "unmet_prerequisites": unmet_prerequisites,
+                "eligible": eligible,
                 "managed_prd_path": managed_path.display().to_string(),
             })
         })
@@ -1803,6 +1830,8 @@ pub(crate) fn handle_get_project_status(
             "worktree_kind": c.worktree_kind,
             "lease_expires_at": c.lease_expires_at,
         })).collect::<Vec<_>>()) },
+        "build_order": prereq_graph.topological_order,
+        "eligible_prds": prereq_graph.eligible_prds,
         "prds": managed_prds,
         "notices": open_notices,
         "open_notice_count": open_notices.len(),
@@ -2811,6 +2840,19 @@ pub(crate) fn handle_show_prd(
             Err(err) if err.kind() == std::io::ErrorKind::NotFound
         ),
     };
+    let prereq_graph = store.prd_prerequisite_graph()?;
+    let any_prerequisites = prereq_graph
+        .prds
+        .values()
+        .any(|entry| !entry.prerequisites.is_empty());
+    let eligibility = prereq_graph.prds.get(&prd_id);
+    let prerequisites = eligibility
+        .map(|e| e.prerequisites.clone())
+        .unwrap_or_default();
+    let unmet_prerequisites = eligibility
+        .map(|e| e.unmet_prerequisites.clone())
+        .unwrap_or_default();
+    let eligible = eligibility.is_none_or(|e| e.eligible);
     let mut payload = json!({
         "workspace_key": ws.workspace_key,
         "prd_id": prd_id,
@@ -2837,8 +2879,15 @@ pub(crate) fn handle_show_prd(
         "parse_notices": display.as_ref().map(|view| view.notices.as_slice()).unwrap_or(&[]),
         "managed_prd_path": managed.display().to_string(),
         "is_approval_current": approval_current,
+        "prerequisites": prerequisites,
+        "unmet_prerequisites": unmet_prerequisites,
+        "eligible": eligible,
         "lineage": lineage,
     });
+    if any_prerequisites {
+        payload["build_order"] = json!(prereq_graph.topological_order);
+        payload["eligible_prds"] = json!(prereq_graph.eligible_prds);
+    }
     attach_mcp_notices(
         &mut payload,
         deliver_mcp_notices(&ws.state_dir, actor.as_str(), now),

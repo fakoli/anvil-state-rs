@@ -257,4 +257,132 @@ describe("LeftPane, PRD selector, and StagesView", () => {
     const requests = fetchMock.mock.calls.map(([input]) => new URL(String(input), window.location.href));
     expect(requests.some(({ pathname }) => pathname.split("/").includes("bundles"))).toBe(false);
   });
+
+  it("gap_new_18: displays PRDs in topological dependency order, marks next eligible, and names unmet prerequisites", async () => {
+    const fetchMock = vi.fn<typeof fetch>().mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.endsWith("/api/v2/catalog")) {
+        return jsonResponse({
+          api_version: "2.0",
+          machine: { id: "local", kind: "local", label: "dev" },
+          repositories: [
+            {
+              id: REPO_ID,
+              label: "anvil",
+              project_id: "anvil-ui-v2",
+              expected_schema_version: 28,
+              native_writer: true,
+              writable: true,
+            },
+          ],
+          workflow: { enabled: true, actor: "operator", reason: null },
+          csrf_token: "csrf-1",
+        });
+      }
+      if (url.endsWith("/api/v2/inbox")) {
+        return jsonResponse({
+          api_version: "2.0",
+          observed_at: "2026-12-07T15:00:00Z",
+          summary: {
+            repositories_total: 1,
+            repositories_ok: 1,
+            repositories_failed: 0,
+            needs_review_count: 0,
+            decision_count: 0,
+          },
+          tasks: [],
+          decisions: [],
+          repository_errors: [],
+        });
+      }
+      if (url.includes(`/api/v2/repositories/${REPO_ID}/snapshot`)) {
+        return jsonResponse({
+          api_version: "2.0",
+          observed_at: "2026-12-07T15:00:00Z",
+          machine: { id: "local", kind: "local", label: "dev" },
+          repository: {
+            id: REPO_ID,
+            label: "anvil",
+            project_id: "anvil-ui-v2",
+            expected_schema_version: 28,
+            native_writer: true,
+            writable: true,
+          },
+          snapshot: {
+            payload: {
+              build_order: ["PRD-zeta", "PRD-mid", "PRD-alpha"],
+              eligible_prds: ["PRD-zeta"],
+              prds: [
+                {
+                  id: "PRD-zeta",
+                  ref: { prd_id: "zeta" },
+                  title: "Zeta Base",
+                  status: "approved",
+                  prerequisites: [],
+                  unmet_prerequisites: [],
+                  eligible: true,
+                },
+                {
+                  id: "PRD-mid",
+                  ref: { prd_id: "mid" },
+                  title: "Mid Layer",
+                  status: "draft",
+                  prerequisites: ["PRD-zeta"],
+                  unmet_prerequisites: [
+                    { prd_id: "PRD-zeta", missing: false, open_task_count: 1, total_task_count: 1 },
+                  ],
+                  eligible: false,
+                },
+                {
+                  id: "PRD-alpha",
+                  ref: { prd_id: "alpha" },
+                  title: "Alpha Top",
+                  status: "draft",
+                  prerequisites: ["PRD-mid"],
+                  unmet_prerequisites: [
+                    { prd_id: "PRD-mid", missing: false, open_task_count: 0, total_task_count: 0 },
+                  ],
+                  eligible: false,
+                },
+              ],
+              features: [],
+              tasks: [],
+            },
+          },
+          task_revisions: {},
+          task_editability: {},
+          workflow: { enabled: true, actions: {}, versions: {}, closures: {}, review_blockers: {} },
+        });
+      }
+      return jsonResponse({});
+    });
+
+    const client = new AnvilApiClient({ fetchImpl: fetchMock });
+    render(<App client={client} createEventSource={passiveSource} />);
+
+    const selector = (await screen.findByLabelText("Active PRD")) as HTMLSelectElement;
+    await waitFor(() => {
+      expect(selector.options.length).toBe(3);
+    });
+    const optionValues = Array.from(selector.options).map((o) => o.value);
+    expect(optionValues).toEqual(["zeta", "mid", "alpha"]);
+    expect(selector.options[0]?.textContent).toContain("next eligible");
+    expect(selector.options[1]?.textContent).toContain("waiting on PRD-zeta (1 open)");
+    expect(selector.options[2]?.textContent).toContain("waiting on PRD-mid (unplanned)");
+
+    // Active PRD defaults to first in topological order (`zeta`) -> marked next eligible.
+    expect(screen.getByTestId("prd-eligible-badge").textContent).toContain("next eligible");
+
+    // Switching to `mid` displays unmet prerequisite `PRD-zeta (1 open)`.
+    fireEvent.change(selector, { target: { value: "mid" } });
+    expect(screen.getByTestId("prd-unmet-prerequisites").textContent).toContain(
+      "waiting on PRD-zeta (1 open)",
+    );
+
+    // Switching to `alpha` displays unmet prerequisite `PRD-mid (unplanned)`.
+    fireEvent.change(selector, { target: { value: "alpha" } });
+    expect(screen.getByTestId("prd-unmet-prerequisites").textContent).toContain(
+      "waiting on PRD-mid (unplanned)",
+    );
+  });
 });

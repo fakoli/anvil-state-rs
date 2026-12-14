@@ -93,7 +93,7 @@ impl RefusalKind {
             ),
             Self::UnmetPrdPrerequisites => (
                 "unmet_prd_prerequisites",
-                "Complete prerequisite PRDs before approving this PRD.",
+                "Complete prerequisite PRDs before approving this PRD, or pass --force on `anvil-rs prd approve`.",
             ),
             Self::StaleRevision => ("stale_revision", "The PRD changed after it was inspected."),
             Self::ApprovalRequired => (

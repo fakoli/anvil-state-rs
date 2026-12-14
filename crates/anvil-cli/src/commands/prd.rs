@@ -128,6 +128,9 @@ pub enum PrdCommand {
         /// Optional review note.
         #[arg(long)]
         note: Option<String>,
+        /// Approve even when prerequisite PRDs have unfinished tasks (`next` still withholds dependent tasks until prerequisites complete).
+        #[arg(long)]
+        force: bool,
     },
 }
 
@@ -994,6 +997,55 @@ pub fn handle_prd(
             } else if editable_diverged && source_available {
                 text.push_str("\nUnsubmitted local edits exist in the editable PRD file; submitted revision is unchanged.");
             }
+            let prereq_graph = store.prd_prerequisite_graph()?;
+            let any_prerequisites = prereq_graph
+                .prds
+                .values()
+                .any(|entry| !entry.prerequisites.is_empty());
+            let eligibility = prereq_graph.prds.get(&prd_id);
+            let prerequisites = eligibility
+                .map(|e| e.prerequisites.clone())
+                .unwrap_or_default();
+            let unmet_prerequisites = eligibility
+                .map(|e| e.unmet_prerequisites.clone())
+                .unwrap_or_default();
+            let eligible = eligibility.is_none_or(|e| e.eligible);
+            if !prerequisites.is_empty() {
+                let deps_str = prerequisites
+                    .iter()
+                    .map(PrdId::as_str)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                text.push_str(&format!("\nPrerequisites: {deps_str}"));
+                if unmet_prerequisites.is_empty() {
+                    text.push_str("\nPrerequisite status: eligible");
+                } else {
+                    let unmet_str = unmet_prerequisites
+                        .iter()
+                        .map(format_unmet_prerequisite)
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    text.push_str(&format!("\nUnmet prerequisites: {unmet_str}"));
+                }
+            }
+            if any_prerequisites && !prereq_graph.topological_order.is_empty() {
+                let order_str = prereq_graph
+                    .topological_order
+                    .iter()
+                    .map(PrdId::as_str)
+                    .collect::<Vec<_>>()
+                    .join(" -> ");
+                text.push_str(&format!("\nBuild order: {order_str}"));
+                if !prereq_graph.eligible_prds.is_empty() {
+                    let next_str = prereq_graph
+                        .eligible_prds
+                        .iter()
+                        .map(PrdId::as_str)
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    text.push_str(&format!("\nNext eligible: {next_str}"));
+                }
+            }
             let (readiness, open_decisions, context, parse_notices) = if let Some(
                 anvil_actions::plan::PrdDisplay {
                     context,
@@ -1068,8 +1120,15 @@ pub fn handle_prd(
                 "parse_notices": parse_notices,
                 "managed_prd_path": managed_path.display().to_string(),
                 "is_approval_current": approval_current,
+                "prerequisites": prerequisites,
+                "unmet_prerequisites": unmet_prerequisites,
+                "eligible": eligible,
                 "lineage": lineage,
             });
+            if any_prerequisites {
+                raw_json["build_order"] = json!(prereq_graph.topological_order);
+                raw_json["eligible_prds"] = json!(prereq_graph.eligible_prds);
+            }
             if let Some(ref draft_str) = exported_draft_path {
                 raw_json["exported_draft_path"] = json!(draft_str);
             }
@@ -1081,7 +1140,24 @@ pub fn handle_prd(
         }
         PrdCommand::List => {
             let store = super::open_lookup(ws)?;
-            let prds = store.list_prds()?;
+            let mut prds = store.list_prds()?;
+            let prereq_graph = store.prd_prerequisite_graph()?;
+            let topo_pos: BTreeMap<&PrdId, usize> = prereq_graph
+                .topological_order
+                .iter()
+                .enumerate()
+                .map(|(idx, id)| (id, idx))
+                .collect();
+            prds.sort_by_key(|p| {
+                (
+                    topo_pos.get(&p.prd_id).copied().unwrap_or(usize::MAX),
+                    p.prd_id.clone(),
+                )
+            });
+            let any_prerequisites = prereq_graph
+                .prds
+                .values()
+                .any(|entry| !entry.prerequisites.is_empty());
             let mut holders_by_prd = BTreeMap::<PrdId, BTreeSet<String>>::new();
             for claim in store.list_blocking_claims(Timestamp::now())? {
                 holders_by_prd
@@ -1092,17 +1168,37 @@ pub fn handle_prd(
             let mut rows = Vec::new();
             let mut items = Vec::new();
             for prd in prds {
+                let eligibility = prereq_graph.prds.get(&prd.prd_id);
+                let prerequisites = eligibility
+                    .map(|e| e.prerequisites.clone())
+                    .unwrap_or_default();
+                let unmet_prerequisites = eligibility
+                    .map(|e| e.unmet_prerequisites.clone())
+                    .unwrap_or_default();
+                let eligible = eligibility.is_none_or(|e| e.eligible);
                 let holders: Vec<_> = holders_by_prd
                     .remove(&prd.prd_id)
                     .unwrap_or_default()
                     .into_iter()
                     .collect();
                 if !global.json {
+                    let display_title = if !unmet_prerequisites.is_empty() {
+                        let unmet_str = unmet_prerequisites
+                            .iter()
+                            .map(format_unmet_prerequisite)
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        format!("{} [waiting on: {unmet_str}]", prd.title)
+                    } else if any_prerequisites && eligible {
+                        format!("{} [next eligible]", prd.title)
+                    } else {
+                        prd.title.clone()
+                    };
                     rows.push(super::lookup_row(
                         prd.prd_id.as_str(),
                         &prd.status.to_string(),
                         &holders,
-                        &prd.title,
+                        &display_title,
                         false,
                     ));
                     continue;
@@ -1121,9 +1217,21 @@ pub fn handle_prd(
                 item["managed_prd_path"] =
                     json!(ws.managed_prd_path(&prd.prd_id).display().to_string());
                 item["holders"] = json!(holders);
+                item["prerequisites"] = json!(prerequisites);
+                item["unmet_prerequisites"] = json!(unmet_prerequisites);
+                item["eligible"] = json!(eligible);
                 items.push(item);
             }
             if !global.json {
+                if any_prerequisites && !prereq_graph.eligible_prds.is_empty() {
+                    let next_str = prereq_graph
+                        .eligible_prds
+                        .iter()
+                        .map(PrdId::as_str)
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    rows.push(format!("Next eligible: {next_str}"));
+                }
                 return Ok((rows.join("\n"), Value::Null));
             }
             Ok((
@@ -1131,22 +1239,25 @@ pub fn handle_prd(
                 json!({
                     "compact": !global.full,
                     "managed_prds_dir": ws.managed_prds_dir.display().to_string(),
+                    "build_order": prereq_graph.topological_order,
+                    "eligible_prds": prereq_graph.eligible_prds,
                     "prds": items,
                 }),
             ))
         }
-        PrdCommand::Approve { id, note } => {
+        PrdCommand::Approve { id, note, force } => {
             let store = Store::open(&ws.state_dir)?;
             let prd_id = resolve_target_prd(&store, id.as_deref().or(global.prd.as_deref()))?;
             let actor = resolve_actor(global.actor.as_deref(), "cli:prd")?;
             let inspected = store.get_prd(&prd_id)?;
             let authority = ApprovalAuthority::human_confirmed(actor.clone());
             let target = PrdStatus::Approved;
-            let ev = anvil_actions::plan::approve(
+            let ev = anvil_actions::plan::approve_with_options(
                 &store,
                 &inspected,
                 note,
                 Some(&authority),
+                force,
                 actor,
                 now,
             )?;
@@ -1157,6 +1268,7 @@ pub fn handle_prd(
                     "event_id": ev.id,
                     "prd_id": prd_id,
                     "status": target,
+                    "forced_prerequisites": force,
                     "managed_prd_path": managed_path.display().to_string(),
                 }),
             ))
@@ -1203,4 +1315,16 @@ pub fn handle_plan(
             "existing_tasks": existing,
         }),
     ))
+}
+
+pub(crate) fn format_unmet_prerequisite(u: &anvil_store::UnmetPrdPrerequisite) -> String {
+    if u.missing {
+        format!("{} (missing)", u.prd_id)
+    } else if u.total_task_count == 0 {
+        format!("{} (unplanned)", u.prd_id)
+    } else if u.open_task_count > 0 {
+        format!("{} ({} open)", u.prd_id, u.open_task_count)
+    } else {
+        format!("{} (unmet)", u.prd_id)
+    }
 }

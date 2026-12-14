@@ -733,10 +733,36 @@ fn handle_status(
 
     let unplanned = tasks.iter().filter(|task| task.unplanned).count();
     let status_counts = count_tasks_by_status(&tasks);
+    let prereq_graph = store.prd_prerequisite_graph()?;
+    let topo_pos: BTreeMap<&anvil_core::PrdId, usize> = prereq_graph
+        .topological_order
+        .iter()
+        .enumerate()
+        .map(|(idx, id)| (id, idx))
+        .collect();
+    let mut ordered_prds = prds.clone();
+    ordered_prds.sort_by_key(|p| {
+        (
+            topo_pos.get(&p.prd_id).copied().unwrap_or(usize::MAX),
+            p.prd_id.clone(),
+        )
+    });
+    let any_prerequisites = prereq_graph
+        .prds
+        .values()
+        .any(|entry| !entry.prerequisites.is_empty());
     let mut prd_divergence_notes: Vec<String> = Vec::new();
-    let prd_entries: Vec<Value> = prds
+    let prd_entries: Vec<Value> = ordered_prds
         .iter()
         .map(|p| {
+            let eligibility = prereq_graph.prds.get(&p.prd_id);
+            let prerequisites = eligibility
+                .map(|e| e.prerequisites.clone())
+                .unwrap_or_default();
+            let unmet_prerequisites = eligibility
+                .map(|e| e.unmet_prerequisites.clone())
+                .unwrap_or_default();
+            let eligible = eligibility.is_none_or(|e| e.eligible);
             let managed_path = ws.managed_prd_path(&p.prd_id);
             let editable_missing = matches!(
                 fs::symlink_metadata(&managed_path),
@@ -773,6 +799,14 @@ fn handle_status(
                     ));
                 }
             }
+            if !unmet_prerequisites.is_empty() {
+                let unmet_str = unmet_prerequisites
+                    .iter()
+                    .map(prd::format_unmet_prerequisite)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                prd_divergence_notes.push(format!("{}: waiting on {unmet_str}", p.prd_id));
+            }
             json!({
                 "prd_id": p.prd_id,
                 "title": p.title,
@@ -782,6 +816,9 @@ fn handle_status(
                 "has_unapproved_draft": has_unapproved_draft,
                 "editable_diverged": editable_diverged,
                 "editable_missing": editable_missing,
+                "prerequisites": prerequisites,
+                "unmet_prerequisites": unmet_prerequisites,
+                "eligible": eligible,
                 "managed_prd_path": managed_path.display().to_string(),
             })
         })
@@ -801,6 +838,24 @@ fn handle_status(
         ws.state_dir.display(),
         ws.state_reason,
     );
+    if any_prerequisites && !prereq_graph.topological_order.is_empty() {
+        let order_str = prereq_graph
+            .topological_order
+            .iter()
+            .map(anvil_core::PrdId::as_str)
+            .collect::<Vec<_>>()
+            .join(" -> ");
+        text.push_str(&format!("\nPRD build order: {order_str}"));
+        if !prereq_graph.eligible_prds.is_empty() {
+            let next_str = prereq_graph
+                .eligible_prds
+                .iter()
+                .map(anvil_core::PrdId::as_str)
+                .collect::<Vec<_>>()
+                .join(", ");
+            text.push_str(&format!("\nNext eligible PRDs: {next_str}"));
+        }
+    }
     for note in &prd_divergence_notes {
         text.push_str(&format!("\nPRD note: {note}"));
     }
@@ -857,6 +912,8 @@ fn handle_status(
         "managed_prds_dir": ws.managed_prds_dir.display().to_string(),
         "prd_path": default_prd_path.display().to_string(),
         "task_counts_by_status": status_counts,
+        "build_order": prereq_graph.topological_order,
+        "eligible_prds": prereq_graph.eligible_prds,
         "prds": prd_entries,
         "notices": open_notices,
         "open_notice_count": open_notices.len(),

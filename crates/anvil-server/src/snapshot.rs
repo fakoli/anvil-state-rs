@@ -2164,6 +2164,9 @@ pub async fn build_repository_snapshot_json_bytes_with_source(
         content_sha256: &'a str,
         revision: u64,
         approved_revision: Option<u64>,
+        prerequisites: Vec<String>,
+        unmet_prerequisites: Vec<anvil_store::UnmetPrdPrerequisite>,
+        eligible: bool,
         created_at: &'a str,
         updated_at: &'a str,
     }
@@ -2879,10 +2882,43 @@ pub async fn build_repository_snapshot_json_bytes_with_source(
         closures_buf.push(b'}');
         review_blockers_buf.push(b'}');
 
+        let prereq_graph = anvil_store::ReadOnlyStore::open(&repo_clone.state_dir)
+            .and_then(|ro| ro.prd_prerequisite_graph())
+            .ok();
+        if let Some(ref graph) = prereq_graph {
+            let topo_pos: HashMap<&str, usize> = graph
+                .topological_order
+                .iter()
+                .enumerate()
+                .map(|(idx, id)| (id.as_str(), idx))
+                .collect();
+            prds.sort_by_key(|p| {
+                (
+                    topo_pos.get(p.prd_id.as_str()).copied().unwrap_or(usize::MAX),
+                    p.prd_id.clone(),
+                )
+            });
+        }
         let fast_prds: Vec<FastPrd<'_>> = prds
             .iter()
             .map(|p| {
                 let slug = prd_slug(&p.prd_id);
+                let eligibility = prereq_graph
+                    .as_ref()
+                    .and_then(|g| g.prds.iter().find(|(id, _)| id.as_str() == p.prd_id))
+                    .map(|(_, e)| e);
+                let prerequisites = eligibility
+                    .map(|e| {
+                        e.prerequisites
+                            .iter()
+                            .map(|id| id.as_str().to_owned())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let unmet_prerequisites = eligibility
+                    .map(|e| e.unmet_prerequisites.clone())
+                    .unwrap_or_default();
+                let eligible = eligibility.is_none_or(|e| e.eligible);
                 FastPrd {
                     id: &p.prd_id,
                     prd_id: slug,
@@ -2893,11 +2929,32 @@ pub async fn build_repository_snapshot_json_bytes_with_source(
                     content_sha256: &p.content_sha256,
                     revision: p.revision,
                     approved_revision: p.approved_revision,
+                    prerequisites,
+                    unmet_prerequisites,
+                    eligible,
                     created_at: &p.created_at,
                     updated_at: &p.updated_at,
                 }
             })
             .collect();
+        let build_order: Vec<&str> = prereq_graph
+            .as_ref()
+            .map(|g| {
+                g.topological_order
+                    .iter()
+                    .map(anvil_core::PrdId::as_str)
+                    .collect()
+            })
+            .unwrap_or_else(|| prds.iter().map(|p| p.prd_id.as_str()).collect());
+        let eligible_prds: Vec<&str> = prereq_graph
+            .as_ref()
+            .map(|g| {
+                g.eligible_prds
+                    .iter()
+                    .map(anvil_core::PrdId::as_str)
+                    .collect()
+            })
+            .unwrap_or_else(|| prds.iter().map(|p| p.prd_id.as_str()).collect());
 
         let fast_features: Vec<FastFeature<'_>> = parsed_features
             .iter()
@@ -2989,6 +3046,12 @@ pub async fn build_repository_snapshot_json_bytes_with_source(
         push_json_str(&mut out, &project_name);
         out.extend_from_slice(br#"},"prds":"#);
         serde_json::to_writer(&mut out, &fast_prds)
+            .map_err(|e| ApiError::bad_gateway("serialize_failed", e.to_string(), &forbidden))?;
+        out.extend_from_slice(br#","build_order":"#);
+        serde_json::to_writer(&mut out, &build_order)
+            .map_err(|e| ApiError::bad_gateway("serialize_failed", e.to_string(), &forbidden))?;
+        out.extend_from_slice(br#","eligible_prds":"#);
+        serde_json::to_writer(&mut out, &eligible_prds)
             .map_err(|e| ApiError::bad_gateway("serialize_failed", e.to_string(), &forbidden))?;
         out.extend_from_slice(br#","features":"#);
         serde_json::to_writer(&mut out, &fast_features)
