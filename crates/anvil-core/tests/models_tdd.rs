@@ -241,6 +241,9 @@ fn models_all_event_payload_variants_and_outer_envelope_deny_unknown_fields() {
                 from: PrdStatus::Draft,
                 to: PrdStatus::Reviewed,
                 note: Some("Reviewed".to_owned()),
+                approved_markdown: None,
+                approved_revision: None,
+                approved_source_sha256: None,
             }),
         ),
         (

@@ -36,9 +36,19 @@ pub fn small_list_owner(conn: &Connection) -> Result<Option<PrdId>, StoreError> 
     Ok(owner.map(PrdId::new).transpose()?)
 }
 
-const PRD_SELECT_COLUMNS: &str = "prd_id, title, status, content_sha256, revision, material_sha256, \
-     approved_revision, approved_content_sha256, approved_material_sha256, \
-     content_event_id, approved_content_event_id, created_at, updated_at";
+fn prd_select_columns(conn: &Connection) -> Result<String, StoreError> {
+    let cols = schema::table_column_names(conn, "prds")?;
+    let approved_md_expr = if cols.contains("approved_markdown") {
+        "approved_markdown"
+    } else {
+        "NULL"
+    };
+    Ok(format!(
+        "prd_id, title, status, content_sha256, revision, material_sha256, \
+         approved_revision, approved_content_sha256, approved_material_sha256, \
+         content_event_id, approved_content_event_id, {approved_md_expr}, created_at, updated_at"
+    ))
+}
 
 fn task_select_columns(conn: &Connection) -> Result<String, StoreError> {
     let cols = schema::table_column_names(conn, "tasks")?;
@@ -417,23 +427,86 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
             }
         }
         EventPayload::PrdStatusChanged(data) => {
-            let rows = tx.execute(
-                "UPDATE prds
-                 SET status = ?1,
-                     approved_revision = CASE WHEN ?1 = 'approved' THEN revision ELSE approved_revision END,
-                     approved_content_sha256 = CASE WHEN ?1 = 'approved' THEN content_sha256 ELSE approved_content_sha256 END,
-                     approved_material_sha256 = CASE WHEN ?1 = 'approved' THEN material_sha256 ELSE approved_material_sha256 END,
-                     approved_content_event_id = CASE WHEN ?1 = 'approved' THEN content_event_id ELSE approved_content_event_id END,
-                     updated_at = ?2
-                 WHERE prd_id = ?3 AND status = ?4",
-                params![
-                    data.to.to_string(),
-                    &ts_str,
-                    data.prd_id.as_str(),
-                    data.from.to_string(),
-                ],
-            )?;
-            expect_one_row(rows, event.seq, "prd_status_changed")?;
+            if data.to != PrdStatus::Approved
+                && (data.approved_markdown.is_some()
+                    || data.approved_revision.is_some()
+                    || data.approved_source_sha256.is_some())
+            {
+                return Err(projection_invariant(
+                    event.seq,
+                    "prd_status_changed non-approval event must not carry approved snapshot fields",
+                ));
+            }
+            if data.to == PrdStatus::Approved {
+                let current_row: Option<(i64, String)> = tx
+                    .query_row(
+                        "SELECT revision, content_sha256 FROM prds WHERE prd_id = ?1 AND status = ?2",
+                        params![data.prd_id.as_str(), data.from.to_string()],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()?;
+                let (cur_rev_raw, cur_sha) = current_row
+                    .ok_or_else(|| projection_invariant(event.seq, "prd_status_changed"))?;
+                let cur_rev = decode_non_negative_u64(cur_rev_raw, "prds.revision")?;
+
+                if let Some(expected_rev) = data.approved_revision
+                    && expected_rev != cur_rev
+                {
+                    return Err(projection_invariant(
+                        event.seq,
+                        "prd_status_changed approved_revision does not match current PRD revision",
+                    ));
+                }
+                if let Some(ref expected_sha) = data.approved_source_sha256
+                    && expected_sha != &cur_sha
+                {
+                    return Err(projection_invariant(
+                        event.seq,
+                        "prd_status_changed approved_source_sha256 does not match current PRD digest",
+                    ));
+                }
+                if let Some(ref md) = data.approved_markdown {
+                    let actual_sha = anvil_core::sha256_hex(md.as_bytes());
+                    if actual_sha != cur_sha {
+                        return Err(projection_invariant(
+                            event.seq,
+                            "prd_status_changed approved_markdown digest does not match current PRD digest",
+                        ));
+                    }
+                }
+                let rows = tx.execute(
+                    "UPDATE prds
+                     SET status = 'approved',
+                         approved_revision = revision,
+                         approved_content_sha256 = content_sha256,
+                         approved_material_sha256 = material_sha256,
+                         approved_content_event_id = content_event_id,
+                         approved_markdown = ?1,
+                         updated_at = ?2
+                     WHERE prd_id = ?3 AND status = ?4",
+                    params![
+                        data.approved_markdown.as_deref(),
+                        &ts_str,
+                        data.prd_id.as_str(),
+                        data.from.to_string(),
+                    ],
+                )?;
+                expect_one_row(rows, event.seq, "prd_status_changed")?;
+            } else {
+                let rows = tx.execute(
+                    "UPDATE prds
+                     SET status = ?1,
+                         updated_at = ?2
+                     WHERE prd_id = ?3 AND status = ?4",
+                    params![
+                        data.to.to_string(),
+                        &ts_str,
+                        data.prd_id.as_str(),
+                        data.from.to_string(),
+                    ],
+                )?;
+                expect_one_row(rows, event.seq, "prd_status_changed")?;
+            }
         }
         EventPayload::TaskCreated(data) => {
             let unplanned = data.origin == Some(anvil_core::TaskOrigin::Unplanned);
@@ -1888,6 +1961,7 @@ struct RawPrdRow {
     approved_material_sha256: Option<String>,
     content_event_id: Option<String>,
     approved_content_event_id: Option<String>,
+    approved_markdown: Option<String>,
     created_at: String,
     updated_at: String,
 }
@@ -1905,8 +1979,9 @@ fn read_raw_prd_row(r: &Row<'_>) -> rusqlite::Result<RawPrdRow> {
         approved_material_sha256: r.get(8)?,
         content_event_id: r.get(9)?,
         approved_content_event_id: r.get(10)?,
-        created_at: r.get(11)?,
-        updated_at: r.get(12)?,
+        approved_markdown: r.get(11)?,
+        created_at: r.get(12)?,
+        updated_at: r.get(13)?,
     })
 }
 
@@ -1936,6 +2011,7 @@ fn decode_prd_row(row: RawPrdRow) -> Result<PrdView, StoreError> {
         approved_material_sha256: row.approved_material_sha256,
         content_event_id,
         approved_content_event_id,
+        approved_markdown: row.approved_markdown,
         created_at: Timestamp::parse_rfc3339_z(&row.created_at)?,
         updated_at: Timestamp::parse_rfc3339_z(&row.updated_at)?,
     })
@@ -1954,7 +2030,8 @@ pub(crate) fn load_prd(conn: &Connection, prd_id: &PrdId) -> Result<PrdView, Sto
 }
 
 pub(crate) fn load_task_owner(conn: &Connection, prd_id: &PrdId) -> Result<PrdView, StoreError> {
-    let sql = format!("SELECT {PRD_SELECT_COLUMNS} FROM prds WHERE prd_id = ?1");
+    let cols = prd_select_columns(conn)?;
+    let sql = format!("SELECT {cols} FROM prds WHERE prd_id = ?1");
     let row = conn
         .query_row(&sql, params![prd_id.as_str()], read_raw_prd_row)
         .optional()?
@@ -1966,8 +2043,9 @@ pub(crate) fn load_task_owner(conn: &Connection, prd_id: &PrdId) -> Result<PrdVi
 }
 
 pub(crate) fn list_prds(conn: &Connection) -> Result<Vec<PrdView>, StoreError> {
+    let cols = prd_select_columns(conn)?;
     let sql = format!(
-        "SELECT {PRD_SELECT_COLUMNS} FROM prds WHERE prd_id NOT IN ({SMALL_OWNER_QUERY}) ORDER BY prd_id ASC"
+        "SELECT {cols} FROM prds WHERE prd_id NOT IN ({SMALL_OWNER_QUERY}) ORDER BY prd_id ASC"
     );
     let mut stmt = conn.prepare(&sql)?;
     let rows = stmt.query_map([], read_raw_prd_row)?;

@@ -3665,4 +3665,669 @@ mod prd_concurrency {
             dashed_id
         );
     }
+
+    #[test]
+    fn t101_two_approvals_later_draft_and_historical_missing_bytes_replay_schema_v2() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state_dir = tmp.path().join("state");
+        let t0 = ts("2026-12-14T12:00:00Z");
+        let store = Store::init(
+            &state_dir,
+            ProjectId::new("proj-t101").unwrap(),
+            "T101 Replay Approved Markdown",
+            actor("human:owner"),
+            t0,
+            EvidenceGatePolicy::default(),
+        )
+        .unwrap();
+        let prd_id = PrdId::new("PRD-t101").unwrap();
+        let authority = ApprovalAuthority::human_confirmed(actor("human:owner"));
+
+        // 1. Two approvals (rev 1 approved, rev 2 approved) followed by a later draft (rev 3).
+        let md_v1 = sample_prd_markdown("T101 v1", &[("R001", "First approved version.")]);
+        let md_v2 = sample_prd_markdown("T101 v2", &[("R001", "Second approved version.")]);
+        let md_v3 = sample_prd_markdown("T101 v3 Draft", &[("R001", "Later unapproved draft.")]);
+
+        for (idx, (md, approve)) in [(&md_v1, true), (&md_v2, true), (&md_v3, false)]
+            .into_iter()
+            .enumerate()
+        {
+            let base = t0.checked_add_secs(10 + idx as i64 * 10).unwrap();
+            let parsed = parse_prd(md).unwrap();
+            store
+                .sync_prd_bytes(
+                    prd_id.clone(),
+                    md.as_bytes(),
+                    ParsedPrdSyncMetadata::from_parsed_prd(&parsed),
+                    actor("human:owner"),
+                    base,
+                )
+                .unwrap();
+            if approve {
+                store
+                    .transition_prd(
+                        &prd_id,
+                        PrdStatus::Reviewed,
+                        None,
+                        None,
+                        actor("human:owner"),
+                        base.checked_add_secs(1).unwrap(),
+                    )
+                    .unwrap();
+                store
+                    .transition_prd(
+                        &prd_id,
+                        PrdStatus::Approved,
+                        Some(format!("Approve rev {}", idx + 1)),
+                        Some(&authority),
+                        actor("human:owner"),
+                        base.checked_add_secs(2).unwrap(),
+                    )
+                    .unwrap();
+            }
+        }
+
+        // Verify schema version remains 2 and replay returns the SECOND approved text independently of draft rev 3.
+        assert_eq!(
+            anvil_store::inspect_readonly_schema_version(&store.db_path()).unwrap(),
+            anvil_store::SCHEMA_VERSION
+        );
+        assert_eq!(anvil_store::SCHEMA_VERSION, 2);
+
+        let before_snap = store.canonical_snapshot().unwrap();
+        let replay_db = tmp.path().join("replay-v2.db");
+        let (fresh_snap, _) =
+            Store::replay_into_fresh_db(store.events_log_path(), &replay_db).unwrap();
+        assert_eq!(fresh_snap.state_sha256, before_snap.state_sha256);
+
+        let (replayed, _) = Store::replay_from_empty(&state_dir).unwrap();
+        let prd_view = replayed.get_prd(&prd_id).unwrap();
+        assert_eq!(prd_view.revision, 3);
+        assert_eq!(prd_view.status, PrdStatus::Draft);
+        assert_eq!(prd_view.approved_revision, Some(2));
+        assert_eq!(
+            prd_view.approved_content_sha256.as_deref(),
+            Some(sha256_hex(md_v2.as_bytes()).as_str())
+        );
+        assert_eq!(prd_view.approved_markdown.as_deref(), Some(md_v2.as_str()));
+
+        let approved = replayed.load_approved_prd(&prd_id).unwrap();
+        assert_eq!(approved.revision, 2);
+        assert_eq!(approved.source_sha256, sha256_hex(md_v2.as_bytes()));
+        assert_eq!(approved.markdown, md_v2);
+        assert_eq!(approved.parsed.title, "T101 v2");
+
+        // 2. Historical pre-v0.5 approval event lacking approved_markdown replays without rewriting
+        //    events.jsonl and reports missing verified bytes without substituting the later draft.
+        let hist_dir = tmp.path().join("historical");
+        fs::create_dir_all(&hist_dir).unwrap();
+        let init_ev = anvil_core::Event::new(
+            1,
+            None,
+            t0,
+            actor("human:owner"),
+            anvil_core::EventPayload::ProjectInitialized(anvil_core::ProjectInitializedData {
+                project_id: ProjectId::new("proj-hist").unwrap(),
+                name: "Historical v0.4".to_owned(),
+                policy: EvidenceGatePolicy::default(),
+            }),
+        )
+        .unwrap();
+        let parsed_h1 = parse_prd(&md_v1).unwrap();
+        let parsed_h2 = parse_prd(&md_v3).unwrap();
+        let ev_parse1 = anvil_core::Event::new(
+            2,
+            Some(init_ev.id.clone()),
+            t0.checked_add_secs(1).unwrap(),
+            actor("human:owner"),
+            anvil_core::EventPayload::PrdParsed(anvil_core::PrdParsedData {
+                prd_id: prd_id.clone(),
+                title: parsed_h1.title.clone(),
+                source_sha256: sha256_hex(md_v1.as_bytes()),
+                material_sha256: parsed_h1.material_sha256.clone(),
+                requirements: Vec::new(),
+                rich_context: Default::default(),
+                rich_reference_bindings: Default::default(),
+            }),
+        )
+        .unwrap();
+        let ev_rev = anvil_core::Event::new(
+            3,
+            Some(ev_parse1.id.clone()),
+            t0.checked_add_secs(2).unwrap(),
+            actor("human:owner"),
+            anvil_core::EventPayload::PrdStatusChanged(anvil_core::PrdStatusChangedData {
+                prd_id: prd_id.clone(),
+                from: PrdStatus::Draft,
+                to: PrdStatus::Reviewed,
+                note: None,
+                approved_markdown: None,
+                approved_revision: None,
+                approved_source_sha256: None,
+            }),
+        )
+        .unwrap();
+        let ev_app = anvil_core::Event::new(
+            4,
+            Some(ev_rev.id.clone()),
+            t0.checked_add_secs(3).unwrap(),
+            actor("human:owner"),
+            anvil_core::EventPayload::PrdStatusChanged(anvil_core::PrdStatusChangedData {
+                prd_id: prd_id.clone(),
+                from: PrdStatus::Reviewed,
+                to: PrdStatus::Approved,
+                note: Some("Pre-v0.5 approval".to_owned()),
+                approved_markdown: None,
+                approved_revision: None,
+                approved_source_sha256: None,
+            }),
+        )
+        .unwrap();
+        // Verify pre-v0.5 approval event omits all new optional fields so historical hashes are preserved.
+        let ev_app_json = serde_json::to_string(&ev_app).unwrap();
+        assert!(!ev_app_json.contains("approved_markdown"));
+        assert!(!ev_app_json.contains("approved_revision"));
+        assert!(!ev_app_json.contains("approved_source_sha256"));
+
+        let ev_draft2 = anvil_core::Event::new(
+            5,
+            Some(ev_app.id.clone()),
+            t0.checked_add_secs(4).unwrap(),
+            actor("human:owner"),
+            anvil_core::EventPayload::PrdRevised(anvil_core::PrdRevisedData {
+                prd_id: prd_id.clone(),
+                title: parsed_h2.title.clone(),
+                revision: 2,
+                source_sha256: sha256_hex(md_v3.as_bytes()),
+                material_sha256: parsed_h2.material_sha256.clone(),
+                requirements: Vec::new(),
+                rich_context: Default::default(),
+                rich_reference_bindings: Default::default(),
+            }),
+        )
+        .unwrap();
+        let log_lines: String = [&init_ev, &ev_parse1, &ev_rev, &ev_app, &ev_draft2]
+            .into_iter()
+            .map(|e| format!("{}\n", serde_json::to_string(e).unwrap()))
+            .collect();
+        let hist_events_path = hist_dir.join("events.jsonl");
+        fs::write(&hist_events_path, &log_lines).unwrap();
+        let hist_events_before = fs::read(&hist_events_path).unwrap();
+
+        let (hist_store, _) = Store::replay_from_empty(&hist_dir).unwrap();
+        assert_eq!(fs::read(&hist_events_path).unwrap(), hist_events_before);
+        let hist_prd = hist_store.get_prd(&prd_id).unwrap();
+        assert_eq!(hist_prd.approved_revision, Some(1));
+        assert_eq!(hist_prd.approved_markdown, None);
+        let missing_err = hist_store.load_approved_prd(&prd_id).unwrap_err();
+        assert!(
+            matches!(
+                missing_err,
+                StoreError::PrdSourceUnavailable {
+                    revision: 1,
+                    ref reason,
+                    ..
+                } if reason.contains("missing")
+            ),
+            "expected PrdSourceUnavailable reporting missing historical bytes, got {missing_err:?}"
+        );
+    }
+
+    #[test]
+    fn t002_store_approved_markdown_from_verified_copy_survives_delete_draft_replay_and_reports_corrupt()
+     {
+        let tmp = tempfile::tempdir().unwrap();
+        let state_dir = tmp.path().join("state");
+        let t0 = ts("2026-12-14T12:10:00Z");
+        let store = Store::init(
+            &state_dir,
+            ProjectId::new("proj-t002").unwrap(),
+            "T002 Stored Approved Plan",
+            actor("human:owner"),
+            t0,
+            EvidenceGatePolicy::default(),
+        )
+        .unwrap();
+        let prd_id = PrdId::new("PRD-plan-fidelity").unwrap();
+        let authority = ApprovalAuthority::human_confirmed(actor("human:owner"));
+
+        let approved_md = "\
+# Project: Plan Fidelity Storage
+
+## Summary
+
+Persist full approved PRD text in the approval event so downstream reads never depend on disk files.
+
+## Goals
+
+- Keep task descriptions, priorities, and verification checks faithful to the approved PRD.
+
+## Non-Goals
+
+- Reading unsubmitted local edits during planning.
+
+## Requirements
+
+- R001: Store exact verified approved Markdown on approval.
+
+## Features
+
+### F001: Stored Approved Snapshot
+**Requirements:** R001
+
+## Tasks
+
+### T001: Persist approved bytes
+**Feature:** F001
+**Priority:** critical
+**Description:** Capture the exact verified Markdown copy on approval and never read the editable file.
+**Acceptance criteria:**
+- Deleting the editable file leaves the parsed approved plan identical.
+**Verification:**
+- `cargo test --locked -p anvil-store --test prd_lineage_tdd`
+
+### T002: Load parsed approved revision
+**Feature:** F001
+**Priority:** high
+**Description:** Return the parsed approved revision strictly from stored bytes.
+**Acceptance criteria:**
+- Corrupt stored bytes fail closed with a named cause.
+**Verification:**
+- `cargo test --locked -p anvil-store --test store_tdd`
+";
+        let expected_parsed = parse_prd(approved_md).unwrap();
+        let approved_sha = sha256_hex(approved_md.as_bytes());
+        store
+            .sync_prd_bytes(
+                prd_id.clone(),
+                approved_md.as_bytes(),
+                ParsedPrdSyncMetadata::from_parsed_prd(&expected_parsed),
+                actor("human:owner"),
+                t0.checked_add_secs(1).unwrap(),
+            )
+            .unwrap();
+        store
+            .transition_prd(
+                &prd_id,
+                PrdStatus::Reviewed,
+                None,
+                None,
+                actor("human:owner"),
+                t0.checked_add_secs(2).unwrap(),
+            )
+            .unwrap();
+
+        // Tamper with the editable file BEFORE approving: approval MUST read strictly from the
+        // immutable verified copy (`prd-sources/<sha>.md`) and NEVER from `prds/<id>.md`.
+        let editable_path = store.managed_prd_path(&prd_id);
+        let tampered_editable = approved_md.replace("critical", "low");
+        fs::write(&editable_path, &tampered_editable).unwrap();
+
+        let approve_ev = store
+            .transition_prd(
+                &prd_id,
+                PrdStatus::Approved,
+                Some("Owner approved rev 1".to_owned()),
+                Some(&authority),
+                actor("human:owner"),
+                t0.checked_add_secs(3).unwrap(),
+            )
+            .unwrap();
+        match &approve_ev.payload {
+            anvil_core::EventPayload::PrdStatusChanged(data) => {
+                assert_eq!(data.approved_markdown.as_deref(), Some(approved_md));
+                assert_eq!(data.approved_revision, Some(1));
+                assert_eq!(
+                    data.approved_source_sha256.as_deref(),
+                    Some(approved_sha.as_str())
+                );
+            }
+            other => panic!("expected PrdStatusChanged, got {other:?}"),
+        }
+
+        // AC #1: Delete BOTH the editable file AND verified copy on disk -> store still returns the
+        // exact same parsed plan (descriptions, priorities, and verification checks).
+        fs::remove_file(&editable_path).unwrap();
+        fs::remove_dir_all(store.verified_prd_sources_dir()).unwrap();
+
+        let loaded = store.load_approved_prd(&prd_id).unwrap();
+        assert_eq!(loaded.revision, 1);
+        assert_eq!(loaded.source_sha256, approved_sha);
+        assert_eq!(loaded.markdown, approved_md);
+        assert_eq!(loaded.parsed.tasks.len(), 2);
+        assert_eq!(
+            loaded.parsed.tasks[0].description,
+            expected_parsed.tasks[0].description
+        );
+        assert_eq!(
+            loaded.parsed.tasks[0].priority,
+            anvil_core::TaskPriority::Critical
+        );
+        assert_eq!(
+            loaded.parsed.tasks[0].verification_commands,
+            vec!["cargo test --locked -p anvil-store --test prd_lineage_tdd"]
+        );
+        assert_eq!(
+            loaded.parsed.tasks[1].description,
+            expected_parsed.tasks[1].description
+        );
+        assert_eq!(
+            loaded.parsed.tasks[1].priority,
+            anvil_core::TaskPriority::High
+        );
+        assert_eq!(
+            loaded.parsed.tasks[1].verification_commands,
+            vec!["cargo test --locked -p anvil-store --test store_tdd"]
+        );
+
+        let ro_loaded = anvil_store::ReadOnlyStore::open(&state_dir)
+            .unwrap()
+            .load_approved_prd(&prd_id)
+            .unwrap();
+        assert_eq!(ro_loaded, loaded);
+
+        // AC #2: Submit a newer draft (rev 2) -> store STILL returns rev 1 approved text & parsed plan.
+        let draft_v2 = approved_md.replace("Plan Fidelity Storage", "Newer Unapproved Draft v2");
+        let parsed_v2 = parse_prd(&draft_v2).unwrap();
+        store
+            .sync_prd_bytes(
+                prd_id.clone(),
+                draft_v2.as_bytes(),
+                ParsedPrdSyncMetadata::from_parsed_prd(&parsed_v2),
+                actor("human:owner"),
+                t0.checked_add_secs(4).unwrap(),
+            )
+            .unwrap();
+        assert_eq!(store.get_prd(&prd_id).unwrap().revision, 2);
+        let after_draft = store.load_approved_prd(&prd_id).unwrap();
+        assert_eq!(after_draft.revision, 1);
+        assert_eq!(after_draft.markdown, approved_md);
+        assert_eq!(after_draft.parsed, loaded.parsed);
+
+        // Verify approving rev 2 fails closed if verified copy is deleted (never reads editable file).
+        store
+            .transition_prd(
+                &prd_id,
+                PrdStatus::Reviewed,
+                None,
+                None,
+                actor("human:owner"),
+                t0.checked_add_secs(5).unwrap(),
+            )
+            .unwrap();
+        fs::remove_dir_all(store.verified_prd_sources_dir()).unwrap();
+        assert!(editable_path.is_file());
+        let missing_verified_err = store
+            .transition_prd(
+                &prd_id,
+                PrdStatus::Approved,
+                None,
+                Some(&authority),
+                actor("human:owner"),
+                t0.checked_add_secs(6).unwrap(),
+            )
+            .unwrap_err();
+        assert!(
+            matches!(
+                missing_verified_err,
+                StoreError::PrdSourceUnavailable { ref reason, .. }
+                    if reason.contains("verified copy") && reason.contains("editable file")
+            ),
+            "expected fail-closed verified copy error, got {missing_verified_err:?}"
+        );
+
+        // AC #3: Rebuild database from events.jsonl -> returns exact approved bytes & rev 1.
+        let (rebuilt, _) = Store::replay_from_empty(&state_dir).unwrap();
+        let rebuilt_approved = rebuilt.load_approved_prd(&prd_id).unwrap();
+        assert_eq!(rebuilt_approved.revision, 1);
+        assert_eq!(rebuilt_approved.source_sha256, approved_sha);
+        assert_eq!(rebuilt_approved.markdown, approved_md);
+        assert_eq!(rebuilt_approved.parsed, loaded.parsed);
+
+        // AC #4: Corrupt/unparseable stored text returns an error naming the cause, never an empty plan.
+        let conn = rusqlite::Connection::open(store.db_path()).unwrap();
+        conn.execute(
+            "UPDATE prds SET approved_markdown = 'corrupted bytes' WHERE prd_id = ?1",
+            [prd_id.as_str()],
+        )
+        .unwrap();
+        let digest_err = store.load_approved_prd(&prd_id).unwrap_err();
+        assert!(
+            matches!(
+                digest_err,
+                StoreError::PrdSourceUnavailable { ref reason, .. }
+                    if reason.contains("digest") && reason.contains("corrupt")
+            ),
+            "expected digest-mismatch error, got {digest_err:?}"
+        );
+
+        let unparseable = "not a valid prd without title heading";
+        let unparseable_sha = sha256_hex(unparseable.as_bytes());
+        conn.execute(
+            "UPDATE prds SET approved_markdown = ?1, approved_content_sha256 = ?2 WHERE prd_id = ?3",
+            [unparseable, unparseable_sha.as_str(), prd_id.as_str()],
+        )
+        .unwrap();
+        let parse_err = store.load_approved_prd(&prd_id).unwrap_err();
+        assert!(
+            matches!(
+                parse_err,
+                StoreError::PrdSourceUnavailable { ref reason, .. }
+                    if reason.contains("could not be parsed")
+            ),
+            "expected parse-failure error naming cause, got {parse_err:?}"
+        );
+    }
+
+    #[test]
+    fn r1_f1_near_max_prd_bytes_with_json_escapes_approves_and_replays_cleanly() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state_dir = tmp.path().join("state");
+        let t0 = ts("2026-12-14T12:30:00Z");
+        let store = Store::init(
+            &state_dir,
+            ProjectId::new("proj-f1-big").unwrap(),
+            "Near-4MiB PRD Approval",
+            actor("human:owner"),
+            t0,
+            EvidenceGatePolicy::default(),
+        )
+        .unwrap();
+        let prd_id = PrdId::new("PRD-large").unwrap();
+        let authority = ApprovalAuthority::human_confirmed(actor("human:owner"));
+
+        // Build a ~3.9 MiB PRD heavy with newlines, quotes, and backslashes so its JSON-encoded
+        // `PrdStatusChanged` event line exceeds 4 MiB while raw Markdown stays under MAX_PRD_BYTES.
+        let mut large_md = String::with_capacity(4 * 1024 * 1024);
+        large_md.push_str(
+            "# Project: Large Escaped PRD\n\n\
+             ## Summary\n\n\
+             Verify near-4MiB approved Markdown survives JSON escaping in events.jsonl and replay.\n\n\
+             ## Goals\n\n\
+             - Approve and replay large Markdown PRDs without hitting the event line ceiling.\n\n\
+             ## Requirements\n\n\
+             - R001: Persist full verified approved Markdown up to MAX_PRD_BYTES.\n\n\
+             ## Features\n\n\
+             ### F001: Large Plan\n\
+             **Requirements:** R001\n\n\
+             ## Tasks\n\n\
+             ### T001: Verify large approval\n\
+             **Feature:** F001\n\
+             **Priority:** high\n\
+             **Acceptance criteria:**\n\
+             - Replays cleanly.\n\
+             **Verification:**\n\
+             - `cargo test --locked -p anvil-store --test prd_lineage_tdd`\n\n\
+             ## Appendix\n\n",
+        );
+        let chunk = "line with \"quotes\" and \\backslash\\ and newline\n";
+        while large_md.len() + chunk.len() < 3_950_000 {
+            large_md.push_str(chunk);
+        }
+        assert!(large_md.len() > 3_900_000 && large_md.len() < anvil_core::MAX_PRD_BYTES);
+
+        let parsed = parse_prd(&large_md).unwrap();
+        let expected_sha = sha256_hex(large_md.as_bytes());
+        store
+            .sync_prd_bytes(
+                prd_id.clone(),
+                large_md.as_bytes(),
+                ParsedPrdSyncMetadata::from_parsed_prd(&parsed),
+                actor("human:owner"),
+                t0.checked_add_secs(1).unwrap(),
+            )
+            .unwrap();
+        store
+            .transition_prd(
+                &prd_id,
+                PrdStatus::Reviewed,
+                None,
+                None,
+                actor("human:owner"),
+                t0.checked_add_secs(2).unwrap(),
+            )
+            .unwrap();
+        let ev = store
+            .transition_prd(
+                &prd_id,
+                PrdStatus::Approved,
+                Some("Approve near-4MiB PRD".to_owned()),
+                Some(&authority),
+                actor("human:owner"),
+                t0.checked_add_secs(3).unwrap(),
+            )
+            .unwrap();
+        let encoded_len = serde_json::to_string(&ev).unwrap().len();
+        assert!(
+            encoded_len > 4 * 1024 * 1024,
+            "expected JSON-escaped approval event to exceed 4 MiB, got {encoded_len} bytes"
+        );
+
+        let replay_db = tmp.path().join("replay-large.db");
+        let (replayed_snap, _) =
+            Store::replay_into_fresh_db(store.events_log_path(), &replay_db).unwrap();
+        assert_eq!(
+            store.canonical_snapshot().unwrap().state_sha256,
+            replayed_snap.state_sha256
+        );
+        let loaded = store.load_approved_prd(&prd_id).unwrap();
+        assert_eq!(loaded.revision, 1);
+        assert_eq!(loaded.source_sha256, expected_sha);
+        assert_eq!(loaded.markdown.len(), large_md.len());
+        assert_eq!(loaded.parsed.tasks.len(), 1);
+
+        // Also verify heavy-escape PRDs:
+        // (a) exceeding MAX_PRD_ENCODED_JSON_BYTES (even when raw < MAX_PRD_BYTES) fails closed at sync_prd_bytes;
+        let mut over_encoded = String::from(
+            "# Project: Over Encoded\n\n\
+             ## Summary\n\n\
+             Heavy escapes.\n\n\
+             ## Goals\n\n\
+             - Reject over-encoded PRD at ingest.\n\n\
+             ## Requirements\n\n\
+             - R001: Stay below encoded ceiling.\n\n\
+             ## Appendix\n\n",
+        );
+        let over_base_len = anvil_core::prd_json_encoded_len(&over_encoded);
+        let over_quotes =
+            (anvil_core::MAX_PRD_ENCODED_JSON_BYTES.saturating_sub(over_base_len)) / 2 + 128;
+        over_encoded.push_str(&"\"".repeat(over_quotes));
+        assert!(over_encoded.len() < anvil_core::MAX_PRD_BYTES);
+        assert!(
+            anvil_core::prd_json_encoded_len(&over_encoded)
+                > anvil_core::MAX_PRD_ENCODED_JSON_BYTES
+        );
+        let over_err = store
+            .sync_prd_bytes(
+                PrdId::new("PRD-over-encoded").unwrap(),
+                over_encoded.as_bytes(),
+                ParsedPrdSyncMetadata::from_parsed_prd(&parsed),
+                actor("human:owner"),
+                t0.checked_add_secs(4).unwrap(),
+            )
+            .unwrap_err();
+        assert!(
+            matches!(
+                over_err,
+                StoreError::Io(ref io_err)
+                    if io_err.kind() == std::io::ErrorKind::InvalidData
+                        && io_err.to_string().contains("JSON-encoded")
+            ),
+            "expected InvalidData naming JSON-encoded ceiling, got {over_err:?}"
+        );
+
+        // (b) heavy-escape PRD right at the MAX_PRD_ENCODED_JSON_BYTES boundary passes parse, sync, approve, and replay.
+        let mut exact_boundary = String::from(
+            "# Project: Exact Encoded Boundary\n\n\
+             ## Summary\n\n\
+             Heavy quotes right at MAX_PRD_ENCODED_JSON_BYTES.\n\n\
+             ## Goals\n\n\
+             - Approve and replay at exact encoded boundary.\n\n\
+             ## Requirements\n\n\
+             - R001: Boundary PRD must approve cleanly.\n\n\
+             ## Appendix\n\n",
+        );
+        let boundary_base_len = anvil_core::prd_json_encoded_len(&exact_boundary);
+        let remaining = anvil_core::MAX_PRD_ENCODED_JSON_BYTES - boundary_base_len;
+        exact_boundary.push_str(&"\"".repeat(remaining / 2));
+        if remaining % 2 == 1 {
+            exact_boundary.push('a');
+        }
+        assert_eq!(
+            anvil_core::prd_json_encoded_len(&exact_boundary),
+            anvil_core::MAX_PRD_ENCODED_JSON_BYTES
+        );
+        let boundary_parsed = parse_prd(&exact_boundary).unwrap();
+        let boundary_state_dir = tmp.path().join("boundary-state");
+        let boundary_store = Store::init(
+            &boundary_state_dir,
+            ProjectId::new("proj-f1-boundary").unwrap(),
+            "Exact Encoded Boundary",
+            actor("human:owner"),
+            t0,
+            EvidenceGatePolicy::default(),
+        )
+        .unwrap();
+        let boundary_id = PrdId::new("PRD-exact-boundary").unwrap();
+        boundary_store
+            .sync_prd_bytes(
+                boundary_id.clone(),
+                exact_boundary.as_bytes(),
+                ParsedPrdSyncMetadata::from_parsed_prd(&boundary_parsed),
+                actor("human:owner"),
+                t0.checked_add_secs(5).unwrap(),
+            )
+            .unwrap();
+        boundary_store
+            .transition_prd(
+                &boundary_id,
+                PrdStatus::Reviewed,
+                None,
+                None,
+                actor("human:owner"),
+                t0.checked_add_secs(6).unwrap(),
+            )
+            .unwrap();
+        boundary_store
+            .transition_prd(
+                &boundary_id,
+                PrdStatus::Approved,
+                Some("Approve exact encoded boundary".to_owned()),
+                Some(&authority),
+                actor("human:owner"),
+                t0.checked_add_secs(7).unwrap(),
+            )
+            .unwrap();
+        let boundary_replay_db = tmp.path().join("replay-exact-boundary.db");
+        let (boundary_snap, _) =
+            Store::replay_into_fresh_db(boundary_store.events_log_path(), &boundary_replay_db)
+                .unwrap();
+        assert_eq!(
+            boundary_store.canonical_snapshot().unwrap().state_sha256,
+            boundary_snap.state_sha256
+        );
+        let loaded_boundary = boundary_store.load_approved_prd(&boundary_id).unwrap();
+        assert_eq!(loaded_boundary.revision, 1);
+        assert_eq!(loaded_boundary.markdown.len(), exact_boundary.len());
+    }
 }

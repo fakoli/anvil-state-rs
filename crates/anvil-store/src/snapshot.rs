@@ -49,6 +49,10 @@ pub struct PrdView {
     /// EventId of the PRD content event captured when approved, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approved_content_event_id: Option<EventId>,
+    /// Full approved PRD Markdown stored at approval time, if recorded (`T101`/`T002`).
+    /// Omitted when `None` to preserve pre-v0.5 canonical snapshot digests.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approved_markdown: Option<String>,
     /// Creation timestamp.
     pub created_at: Timestamp,
     /// Last update timestamp.

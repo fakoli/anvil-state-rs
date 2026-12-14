@@ -66,7 +66,11 @@ const SMALL_CHECK_HINT: &str = "Use a supported direct check such as cargo test 
 /// Bounded chunk size when scanning the tail of `events.jsonl` in O(1).
 const TAIL_SCAN_CHUNK_BYTES: usize = 8 * 1024;
 /// Maximum allowed byte length for a single event line in `events.jsonl`.
-pub(crate) const MAX_EVENT_LINE_BYTES: usize = 4 * 1024 * 1024;
+/// Accommodates up to `MAX_PRD_ENCODED_JSON_BYTES` (`5 MiB - 64 KiB`) of JSON-escaped
+/// `approved_markdown` plus `64 KiB` of envelope headroom, while ensuring a boundary-sized
+/// `PrdCreated` event stored 3x (`prds`, `prd_revisions`, `events_index` <= `15 MiB`) stays
+/// strictly below `CanonicalLimits::default().max_bytes` (`16 MiB`).
+pub(crate) const MAX_EVENT_LINE_BYTES: usize = 5 * 1024 * 1024;
 /// Maximum allowed byte length for a single diagnostic line in `audit.jsonl`.
 const MAX_AUDIT_LINE_BYTES: usize = 64 * 1024;
 /// Maximum UTF-8 byte length stored in `AuditRecord::action`.
@@ -806,11 +810,30 @@ impl Store {
                 }
                 validate_prd_transition(prd.status, to, Some(&actor), authority)?;
 
+                let (approved_markdown, approved_revision, approved_source_sha256) =
+                    if to == PrdStatus::Approved && prd.material_sha256.is_some() {
+                        let verified_md =
+                            crate::prd_store::read_strict_verified_prd_copy_for_approval(
+                                &self.state_dir,
+                                &prd,
+                            )?;
+                        (
+                            Some(verified_md),
+                            Some(prd.revision),
+                            Some(prd.content_sha256.clone()),
+                        )
+                    } else {
+                        (None, None, None)
+                    };
+
                 let payload = EventPayload::PrdStatusChanged(PrdStatusChangedData {
                     prd_id: prd_id.clone(),
                     from: prd.status,
                     to,
                     note,
+                    approved_markdown,
+                    approved_revision,
+                    approved_source_sha256,
                 });
                 self.append_and_project_locked(lock, conn, actor, now, payload)
             },
@@ -5795,6 +5818,15 @@ impl ReadOnlyStore {
         prd_id: &PrdId,
     ) -> Result<VerifiedPrdSource, StoreError> {
         read_verified_prd_source_on_conn(&self.state_dir, &self.conn, prd_id)
+    }
+
+    /// Load and parse the stored approved PRD revision strictly from the persisted approval
+    /// snapshot (`prds.approved_markdown`) — never from any editable file on disk (`T002`).
+    pub fn load_approved_prd(
+        &self,
+        prd_id: &PrdId,
+    ) -> Result<crate::prd_store::ApprovedPrdRevision, StoreError> {
+        crate::prd_store::load_approved_prd_on_conn(&self.conn, prd_id)
     }
 
     /// List lossless evidence capture attempts for `task_id` (optionally filtered to `claim_id`).

@@ -49,6 +49,11 @@ const CLAIMS_ADDITIVE_COLUMNS: &[(&str, &str)] = &[
     ),
 ];
 
+const PRDS_ADDITIVE_COLUMNS: &[(&str, &str)] = &[(
+    "approved_markdown",
+    "ALTER TABLE prds ADD COLUMN approved_markdown TEXT;",
+)];
+
 /// Authoritative sorted list of all tables required in a valid v2 projection database.
 pub const REQUIRED_TABLES: &[&str] = &[
     "check_results",
@@ -197,6 +202,7 @@ CREATE TABLE IF NOT EXISTS prds (
     approved_material_sha256  TEXT,
     content_event_id          TEXT,
     approved_content_event_id TEXT,
+    approved_markdown         TEXT,
     created_at                TEXT NOT NULL,
     updated_at                TEXT NOT NULL
 );
@@ -930,13 +936,17 @@ pub(crate) fn table_column_names(
 fn ensure_v2_additive_columns(conn: &mut Connection) -> Result<(), StoreError> {
     let task_cols = table_column_names(conn, "tasks")?;
     let claim_cols = table_column_names(conn, "claims")?;
+    let prd_cols = table_column_names(conn, "prds")?;
     let needs_tasks_upgrade = TASKS_ADDITIVE_COLUMNS
         .iter()
         .any(|(col, _)| !task_cols.contains(*col));
     let needs_claims_upgrade = CLAIMS_ADDITIVE_COLUMNS
         .iter()
         .any(|(col, _)| !claim_cols.contains(*col));
-    if !needs_tasks_upgrade && !needs_claims_upgrade {
+    let needs_prds_upgrade = PRDS_ADDITIVE_COLUMNS
+        .iter()
+        .any(|(col, _)| !prd_cols.contains(*col));
+    if !needs_tasks_upgrade && !needs_claims_upgrade && !needs_prds_upgrade {
         return Ok(());
     }
 
@@ -950,6 +960,12 @@ fn ensure_v2_additive_columns(conn: &mut Connection) -> Result<(), StoreError> {
     let tx_claim_cols = table_column_names(&tx, "claims")?;
     for (col, ddl) in CLAIMS_ADDITIVE_COLUMNS {
         if !tx_claim_cols.contains(*col) {
+            tx.execute_batch(ddl)?;
+        }
+    }
+    let tx_prd_cols = table_column_names(&tx, "prds")?;
+    for (col, ddl) in PRDS_ADDITIVE_COLUMNS {
+        if !tx_prd_cols.contains(*col) {
             tx.execute_batch(ddl)?;
         }
     }

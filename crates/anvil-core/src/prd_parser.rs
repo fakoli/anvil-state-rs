@@ -23,6 +23,26 @@ use crate::redact::contains_secret_literal;
 
 /// Maximum accepted PRD markdown size in bytes (`4 MiB`).
 pub const MAX_PRD_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum canonical JSON-encoded byte length accepted for PRD markdown (`5 MiB - 64 KiB`),
+/// guaranteeing `PrdStatusChanged` approval events always fit within `MAX_EVENT_LINE_BYTES`
+/// (`5 MiB`) with `64 KiB` of envelope headroom.
+pub const MAX_PRD_ENCODED_JSON_BYTES: usize = 5 * 1024 * 1024 - 64 * 1024;
+
+/// Compute the exact canonical JSON-encoded byte length of `markdown` (matching
+/// `crate::canonical::canonical_json_bytes`), in O(n) with zero allocations.
+#[must_use]
+pub fn prd_json_encoded_len(markdown: &str) -> usize {
+    let mut len: usize = 2; // outer quotes
+    for b in markdown.bytes() {
+        let delta = match b {
+            b'"' | b'\\' | b'\n' | b'\r' | b'\t' | 0x08 | 0x0C => 2,
+            0x00..=0x1F => 6,
+            _ => 1,
+        };
+        len = len.saturating_add(delta);
+    }
+    len
+}
 /// Maximum canonical H1 project title size in UTF-8 bytes.
 pub const MAX_TITLE_BYTES: usize = 512;
 /// Maximum decision identifier length in UTF-8 bytes.
@@ -1584,6 +1604,18 @@ fn validate_raw_input(markdown: &str, diags: &mut DiagCollector) {
                 markdown.len()
             ),
         );
+    } else {
+        let encoded_len = prd_json_encoded_len(markdown);
+        if encoded_len > MAX_PRD_ENCODED_JSON_BYTES {
+            diags.push(
+                "document",
+                0,
+                PrdErrorCode::InputTooLarge,
+                format!(
+                    "PRD JSON-encoded size {encoded_len} bytes exceeds maximum ceiling of {MAX_PRD_ENCODED_JSON_BYTES} bytes."
+                ),
+            );
+        }
     }
     if markdown.contains('\0') {
         diags.push(

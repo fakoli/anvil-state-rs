@@ -748,7 +748,7 @@ fn symlink_and_non_regular_file_guards_fail_closed() {
 
 #[test]
 fn event_line_size_cap_matches_readers_exactly_and_never_bricks_log() {
-    const MAX_LINE_BYTES: usize = 4 * 1024 * 1024;
+    const MAX_LINE_BYTES: usize = 5 * 1024 * 1024;
 
     let dir = TempDir::new().unwrap();
     let store = init_store(&dir);
