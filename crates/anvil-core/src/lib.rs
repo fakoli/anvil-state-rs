@@ -21,7 +21,6 @@ pub mod prd_parser;
 pub mod readiness;
 pub mod redact;
 pub mod rejection;
-pub mod signing;
 pub mod time;
 pub mod transitions;
 pub mod verify;
@@ -39,12 +38,12 @@ pub use canonical::{
 pub use config::{
     AnvilConfig, ConfigLayer, ConfigLoadOptions, DEFAULT_HEARTBEAT_SECS, DEFAULT_LEASE_SECS,
     DEFAULT_LEASE_WARNING_SECS, DEFAULT_MAX_CLAIM_AGE_SECS, DEFAULT_MAX_COMMAND_TIMEOUT_SECS,
-    DEFAULT_MAX_OUTPUT_BYTES, DelegatedApprovalPolicyLayer, EvidenceGatePolicyLayer,
-    GitProvenanceChecker, MAX_CONFIG_BYTES, MAX_YAML_EVENTS, MAX_YAML_NESTING_DEPTH,
-    MAX_YAML_NODES, MAX_YAML_SCALAR_BYTES, RepoProvenanceChecker, StateLayout, YamlLimits,
-    global_config_path, load_config, load_config_layer_from_path, load_config_layer_from_str,
-    load_config_with_checker, merge_config_layers, parse_bounded_yaml, parse_bounded_yaml_default,
-    read_bounded_utf8_file, resolve_global_config_path, validate_yaml_events,
+    DEFAULT_MAX_OUTPUT_BYTES, GitProvenanceChecker, MAX_CONFIG_BYTES, MAX_YAML_EVENTS,
+    MAX_YAML_NESTING_DEPTH, MAX_YAML_NODES, MAX_YAML_SCALAR_BYTES, RepoProvenanceChecker,
+    StateLayout, YamlLimits, global_config_path, load_config, load_config_layer_from_path,
+    load_config_layer_from_str, load_config_with_checker, merge_config_layers, parse_bounded_yaml,
+    parse_bounded_yaml_default, read_bounded_utf8_file, resolve_global_config_path,
+    validate_yaml_events,
 };
 pub use dependencies::{
     DependencyEdit, DependencyError, DependencyGraph, apply_dependency_edits, detect_cycle,
@@ -54,18 +53,16 @@ pub use drift::{
     DriftSummary, DriftTargetKind, DriftTaskRef, diagnose_local_drift,
 };
 pub use error::{
-    CanonicalJsonError, ConfigError, CoreError, SigningError, TransitionError, VerifyError,
+    CanonicalJsonError, ConfigError, CoreError, TransitionError, VerifyError,
     WorkspaceLabelViolation, YamlReferenceKind,
 };
 pub use gates::{
-    ClaimBoundProofRequirement, ClaimVerdict, ClaimVerdictStatus, DelegatedReviewGateInput,
-    DelegatedReviewGateReport, DoubleSubmitOutcome, EvidenceCategory, EvidenceCompletenessReport,
-    EvidenceGateReport, EvidenceGateSubmission, GateError, GateMode, GateVerdict,
-    PriorEvidenceSubmission, ReceiptViolation, ReceiptViolationCode, ReviewerReceipt, TEST_RUNNERS,
-    TaskEvidenceContract, VERIFICATION_LINT_RUNNERS, check_double_submit_conflict,
-    enforce_evidence_gate, evaluate_claims, evaluate_delegated_review_receipts,
-    evaluate_evidence_gate, evidence_complete, is_collect_only_test_command, is_valid_test_command,
-    is_verification_command, lint_intent, preview_evidence_gate,
+    ClaimBoundProofRequirement, ClaimVerdict, ClaimVerdictStatus, DoubleSubmitOutcome,
+    EvidenceCategory, EvidenceCompletenessReport, EvidenceGateReport, EvidenceGateSubmission,
+    GateError, GateMode, GateVerdict, PriorEvidenceSubmission, TEST_RUNNERS, TaskEvidenceContract,
+    VERIFICATION_LINT_RUNNERS, check_double_submit_conflict, enforce_evidence_gate,
+    evaluate_claims, evaluate_evidence_gate, evidence_complete, is_collect_only_test_command,
+    is_valid_test_command, is_verification_command, lint_intent, preview_evidence_gate,
 };
 pub use ids::{
     ActorId, ClaimId, EventId, MAX_WORKSPACE_LABEL_BYTES, PrdId, ProjectId, ProofId, TaskId,
@@ -95,11 +92,10 @@ pub use notices::{
 };
 pub use packets::{
     ATTEMPT_VIEW_SCHEMA_ID, AttemptClaimSnapshot, AttemptEvidenceSnapshot, AttemptView,
-    AttemptViewInput, CapturedCommandProof, DOMAIN_ATTEMPT_VIEW, DOMAIN_EVIDENCE_PREFLIGHT,
-    EVIDENCE_PREFLIGHT_SCHEMA_ID, EvidencePreflightInput, EvidencePreflightReport, PacketClaimRef,
-    PacketDecisionRef, PacketDependencyRef, PacketError, PacketVariant, PreflightCommandCoverage,
-    PreflightProblem, RequiredProofSpec, WorkPacket, WorkPacketInput, WorkPacketJson,
-    project_evidence_preflight, relevant_assumptions, render_attempt_view, render_work_packet,
+    AttemptViewInput, DOMAIN_ATTEMPT_VIEW, DOMAIN_EVIDENCE_PREFLIGHT, EVIDENCE_PREFLIGHT_SCHEMA_ID,
+    PacketClaimRef, PacketDecisionRef, PacketDependencyRef, PacketError, PacketVariant,
+    RequiredProofSpec, WorkPacket, WorkPacketInput, WorkPacketJson, relevant_assumptions,
+    render_attempt_view, render_work_packet,
 };
 pub use prd_parser::{
     ArtifactAssertion, ArtifactFormat, AssertionValue, DOMAIN_PRD_MATERIAL,
@@ -129,23 +125,17 @@ pub use rejection::{
     RejectionProcessPredicate, RejectionQualityFindingCode, RejectionReasonCode,
     TaskRejectionProvenance, derive_task_rejection_provenance,
 };
-pub use signing::{
-    ALGORITHM_ED25519, PRIVATE_KEY_FILENAME, SignerKey, TrustList, fingerprint,
-    load_or_create_signer, sign_acceptance_proof, sign_verified_proof, verify_acceptance,
-    verify_bytes, verify_verified_proof,
-};
 pub use time::Timestamp;
 pub use transitions::{
     AcceptedInvalidationRequest, ApprovalAuthority, ClosureResolution, PrdApprovalLineage,
-    PrdEntity, ReviewerReceiptRef, TaskClosure, TaskCompletionInput, TaskReviewInput,
-    TaskTransitionContext, revise_prd, validate_evidence_submission, validate_invalidate_accepted,
+    PrdEntity, TaskClosure, TaskCompletionInput, TaskReviewInput, TaskTransitionContext,
+    revise_prd, validate_evidence_submission, validate_invalidate_accepted,
     validate_prd_transition, validate_task_claim, validate_task_closure, validate_task_completion,
     validate_task_progress, validate_task_review, validate_task_status_transition,
 };
 pub use verify::{
-    CommandExecution, CommandMismatch, CommandMismatchKind, CommandRunner, CommandSpec,
-    LocalCommandRunner, MAX_COMMAND_BYTES, MAX_COMMAND_TIMEOUT_SECS, MAX_DIAGNOSTIC_DETAIL_BYTES,
-    MAX_OUTPUT_BYTES, MAX_VERIFICATION_COMMANDS, MIN_COMMAND_TIMEOUT_SECS,
-    MIN_CONTRACT_OUTPUT_BYTES, VERIFICATION_FAILED_EVENT_ACTION, VerificationFailureReport,
-    VerificationOutcome, VerificationRequest, verify_task_commands, verify_task_commands_outcome,
+    CommandExecution, CommandRunner, CommandSpec, LocalCommandRunner, MAX_COMMAND_BYTES,
+    MAX_COMMAND_TIMEOUT_SECS, MAX_DIAGNOSTIC_DETAIL_BYTES, MAX_OUTPUT_BYTES,
+    MAX_VERIFICATION_COMMANDS, MIN_COMMAND_TIMEOUT_SECS, MIN_CONTRACT_OUTPUT_BYTES,
+    VERIFICATION_FAILED_EVENT_ACTION,
 };

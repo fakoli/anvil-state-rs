@@ -67,8 +67,8 @@ MCP.
 > cases (`fabricated_exit_zero_on_failing_command`, `honest_verified_control_1`,
 > and `honest_verified_control_2`) are executed through the automatic CLI and
 > MCP submission flow (`submit --wait` / `submit { wait: true }`), while
-> `untrusted_forged_verified_proof` exercises the explicit Ed25519
-> `--verifier-trust-list` rejection path on both CLI and MCP.
+> `untrusted_forged_verified_proof` verifies that legacy proof records without
+> passing local `check_results` fail closed on both CLI and MCP.
 
 In this published set:
 

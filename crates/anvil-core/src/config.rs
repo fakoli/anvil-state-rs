@@ -35,7 +35,6 @@ use serde_saphyr::{DuplicateKeyPolicy, MergeKeyPolicy, NonFiniteFloatPolicy, Opt
 
 use crate::error::{ConfigError, YamlReferenceKind};
 use crate::ids::ProjectId;
-use crate::models::{DelegatedApprovalPolicy, EvidenceGatePolicy, MIN_DELEGATED_REVIEW_RECEIPTS};
 use crate::redact::{contains_secret_literal, redact_text};
 
 /// Hard maximum size in bytes for a single YAML configuration file (`128 KiB`).
@@ -142,114 +141,6 @@ pub enum StateLayout {
     Local,
 }
 
-/// Partial overlay for [`DelegatedApprovalPolicy`] enabling field-level merges.
-///
-/// Fail-closed default: `enabled = false`, `min_independent_reviews = 3` (`A005`/`OQ003`).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct DelegatedApprovalPolicyLayer {
-    /// Override whether delegated multi-review task acceptance is enabled.
-    #[serde(default)]
-    pub enabled: Option<bool>,
-    /// Override minimum distinct-angle independent reviewer receipts (`3..=10`).
-    #[serde(default)]
-    pub min_independent_reviews: Option<u32>,
-}
-
-impl DelegatedApprovalPolicyLayer {
-    /// Apply `higher` over `self`, preserving unset fields from `self`.
-    #[must_use]
-    pub const fn merge_over(self, higher: Self) -> Self {
-        Self {
-            enabled: match higher.enabled {
-                Some(v) => Some(v),
-                None => self.enabled,
-            },
-            min_independent_reviews: match higher.min_independent_reviews {
-                Some(v) => Some(v),
-                None => self.min_independent_reviews,
-            },
-        }
-    }
-
-    /// Resolve against fail-closed [`DelegatedApprovalPolicy::default()`].
-    #[must_use]
-    pub fn resolve(self) -> DelegatedApprovalPolicy {
-        let base = DelegatedApprovalPolicy::default();
-        DelegatedApprovalPolicy {
-            enabled: self.enabled.unwrap_or(base.enabled),
-            min_independent_reviews: self
-                .min_independent_reviews
-                .unwrap_or(base.min_independent_reviews),
-        }
-    }
-}
-
-/// Partial overlay for [`EvidenceGatePolicy`] enabling field-level layer merges.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct EvidenceGatePolicyLayer {
-    /// Override `strict_evidence_gate`.
-    #[serde(default)]
-    pub strict_evidence_gate: Option<bool>,
-    /// Override `require_independent_verification`.
-    #[serde(default)]
-    pub require_independent_verification: Option<bool>,
-    /// Override `forbid_self_review`.
-    #[serde(default)]
-    pub forbid_self_review: Option<bool>,
-    /// Override opt-in delegated multi-review approval policy.
-    #[serde(default)]
-    pub delegated_approval: Option<DelegatedApprovalPolicyLayer>,
-}
-
-impl EvidenceGatePolicyLayer {
-    /// Apply `higher` over `self`, preserving unset fields from `self`.
-    #[must_use]
-    pub const fn merge_over(self, higher: Self) -> Self {
-        let delegated_approval = match (self.delegated_approval, higher.delegated_approval) {
-            (Some(lo), Some(hi)) => Some(lo.merge_over(hi)),
-            (None, Some(hi)) => Some(hi),
-            (Some(lo), None) => Some(lo),
-            (None, None) => None,
-        };
-        Self {
-            strict_evidence_gate: match higher.strict_evidence_gate {
-                Some(v) => Some(v),
-                None => self.strict_evidence_gate,
-            },
-            require_independent_verification: match higher.require_independent_verification {
-                Some(v) => Some(v),
-                None => self.require_independent_verification,
-            },
-            forbid_self_review: match higher.forbid_self_review {
-                Some(v) => Some(v),
-                None => self.forbid_self_review,
-            },
-            delegated_approval,
-        }
-    }
-
-    /// Resolve against strict-by-default [`EvidenceGatePolicy::default()`].
-    #[must_use]
-    pub fn resolve(self) -> EvidenceGatePolicy {
-        let base = EvidenceGatePolicy::default();
-        EvidenceGatePolicy {
-            strict_evidence_gate: self
-                .strict_evidence_gate
-                .unwrap_or(base.strict_evidence_gate),
-            require_independent_verification: self
-                .require_independent_verification
-                .unwrap_or(base.require_independent_verification),
-            forbid_self_review: self.forbid_self_review.unwrap_or(base.forbid_self_review),
-            delegated_approval: self
-                .delegated_approval
-                .map(DelegatedApprovalPolicyLayer::resolve)
-                .unwrap_or(base.delegated_approval),
-        }
-    }
-}
-
 /// Partial configuration layer deserialized from a YAML file or CLI overrides.
 ///
 /// Every field is optional so omitted keys inherit cleanly from lower-precedence
@@ -271,9 +162,6 @@ pub struct ConfigLayer {
     /// Default claim lease duration in seconds.
     #[serde(default)]
     pub default_lease_secs: Option<u64>,
-    /// Evidence gate policy overrides (strict ON by default).
-    #[serde(default)]
-    pub evidence_gate: Option<EvidenceGatePolicyLayer>,
     /// Wall-clock verification command timeout in seconds.
     #[serde(default)]
     pub max_command_timeout_secs: Option<u64>,
@@ -281,14 +169,8 @@ pub struct ConfigLayer {
     #[serde(default)]
     pub capture_evidence: Option<bool>,
 
-    // --- Operator-only key storage and execution paths ---
+    // --- Operator-only local execution paths ---
     // Refused when present in any git-tracked / repository-controlled config file.
-    /// Operator-only override for Ed25519 signing keys directory.
-    #[serde(default)]
-    pub keys_dir: Option<PathBuf>,
-    /// Operator-only override for fail-closed Ed25519 trust list path.
-    #[serde(default)]
-    pub trust_list_path: Option<PathBuf>,
     /// Operator-only commands executed on freshly created worktrees.
     #[serde(default)]
     pub worktree_setup_commands: Option<Vec<String>>,
@@ -309,12 +191,6 @@ impl ConfigLayer {
     #[must_use]
     pub fn forbidden_tracked_keys(&self) -> Vec<String> {
         let mut keys = Vec::new();
-        if self.keys_dir.is_some() {
-            keys.push("keys_dir".to_owned());
-        }
-        if self.trust_list_path.is_some() {
-            keys.push("trust_list_path".to_owned());
-        }
         if self.worktree_setup_commands.is_some() {
             keys.push("worktree_setup_commands".to_owned());
         }
@@ -324,27 +200,6 @@ impl ConfigLayer {
         if self.review_scope.is_some() {
             keys.push("review_scope".to_owned());
         }
-        if let Some(gate) = self.evidence_gate {
-            if gate.strict_evidence_gate == Some(false) {
-                keys.push("evidence_gate.strict_evidence_gate".to_owned());
-            }
-            if gate.require_independent_verification == Some(false) {
-                keys.push("evidence_gate.require_independent_verification".to_owned());
-            }
-            if gate.forbid_self_review == Some(false) {
-                keys.push("evidence_gate.forbid_self_review".to_owned());
-            }
-            if let Some(delegated) = gate.delegated_approval {
-                if delegated.enabled == Some(true) {
-                    keys.push("evidence_gate.delegated_approval.enabled".to_owned());
-                }
-                if delegated.min_independent_reviews.is_some() {
-                    keys.push(
-                        "evidence_gate.delegated_approval.min_independent_reviews".to_owned(),
-                    );
-                }
-            }
-        }
         keys.sort();
         keys
     }
@@ -352,12 +207,6 @@ impl ConfigLayer {
     /// Merge `higher` on top of `self` (values in `higher` win when `Some`).
     #[must_use]
     pub fn merge_over(&self, higher: &Self) -> Self {
-        let evidence_gate = match (self.evidence_gate, higher.evidence_gate) {
-            (Some(lo), Some(hi)) => Some(lo.merge_over(hi)),
-            (None, Some(hi)) => Some(hi),
-            (Some(lo), None) => Some(lo),
-            (None, None) => None,
-        };
         Self {
             project_id: higher
                 .project_id
@@ -369,16 +218,10 @@ impl ConfigLayer {
                 .or_else(|| self.project_name.clone()),
             state_layout: higher.state_layout.or(self.state_layout),
             default_lease_secs: higher.default_lease_secs.or(self.default_lease_secs),
-            evidence_gate,
             max_command_timeout_secs: higher
                 .max_command_timeout_secs
                 .or(self.max_command_timeout_secs),
             capture_evidence: higher.capture_evidence.or(self.capture_evidence),
-            keys_dir: higher.keys_dir.clone().or_else(|| self.keys_dir.clone()),
-            trust_list_path: higher
-                .trust_list_path
-                .clone()
-                .or_else(|| self.trust_list_path.clone()),
             worktree_setup_commands: higher
                 .worktree_setup_commands
                 .clone()
@@ -408,17 +251,11 @@ pub struct AnvilConfig {
 
     /// Default claim lease duration in seconds.
     pub default_lease_secs: u64,
-    /// Evidence gate policy (strict ON by default).
-    pub evidence_gate: EvidenceGatePolicy,
     /// Verification command timeout in seconds.
     pub max_command_timeout_secs: u64,
     /// Whether hooks automatically capture command evidence.
     pub capture_evidence: bool,
 
-    /// Operator-only signing keys directory override.
-    pub keys_dir: Option<PathBuf>,
-    /// Operator-only Ed25519 trust list path override.
-    pub trust_list_path: Option<PathBuf>,
     /// Operator-only worktree bootstrap commands.
     pub worktree_setup_commands: Vec<String>,
     /// Operator-only review command run on labelled tasks (`R011`, `T004`).
@@ -436,11 +273,8 @@ impl Default for AnvilConfig {
             project_name: None,
             state_layout: StateLayout::Home,
             default_lease_secs: DEFAULT_LEASE_SECS,
-            evidence_gate: EvidenceGatePolicy::default(),
             max_command_timeout_secs: DEFAULT_MAX_COMMAND_TIMEOUT_SECS,
             capture_evidence: true,
-            keys_dir: None,
-            trust_list_path: None,
             worktree_setup_commands: Vec::new(),
             review_command: None,
             review_scope: "labelled".to_owned(),
@@ -486,20 +320,6 @@ impl AnvilConfig {
                 reason: "must be between 1 and 3600 seconds".to_owned(),
             });
         }
-        if !(MIN_DELEGATED_REVIEW_RECEIPTS..=10).contains(
-            &self
-                .evidence_gate
-                .delegated_approval
-                .min_independent_reviews,
-        ) {
-            return Err(ConfigError::InvalidValue {
-                field: "evidence_gate.delegated_approval.min_independent_reviews",
-                reason: format!("must be between {MIN_DELEGATED_REVIEW_RECEIPTS} and 10"),
-            });
-        }
-
-        validate_optional_path("keys_dir", self.keys_dir.as_deref())?;
-        validate_optional_path("trust_list_path", self.trust_list_path.as_deref())?;
         for cmd in &self.worktree_setup_commands {
             if cmd.trim().is_empty() || cmd.contains('\0') {
                 return Err(ConfigError::InvalidValue {
@@ -554,32 +374,6 @@ impl AnvilConfig {
 
         Ok(())
     }
-}
-
-fn validate_optional_path(field: &'static str, path: Option<&Path>) -> Result<(), ConfigError> {
-    let Some(path) = path else {
-        return Ok(());
-    };
-    let text = path.to_string_lossy();
-    if text.trim().is_empty() || text.len() > 4096 {
-        return Err(ConfigError::InvalidValue {
-            field,
-            reason: "path must be 1..=4096 characters".to_owned(),
-        });
-    }
-    if text.chars().any(|c| c.is_control()) {
-        return Err(ConfigError::InvalidValue {
-            field,
-            reason: "path must not contain NUL or control characters".to_owned(),
-        });
-    }
-    if contains_secret_literal(&text) {
-        return Err(ConfigError::InvalidValue {
-            field,
-            reason: "path must not contain embedded secret literals".to_owned(),
-        });
-    }
-    Ok(())
 }
 
 // ============================================================================
@@ -1058,16 +852,10 @@ pub fn merge_config_layers(
         default_lease_secs: merged
             .default_lease_secs
             .unwrap_or(defaults.default_lease_secs),
-        evidence_gate: merged
-            .evidence_gate
-            .map(EvidenceGatePolicyLayer::resolve)
-            .unwrap_or(defaults.evidence_gate),
         max_command_timeout_secs: merged
             .max_command_timeout_secs
             .unwrap_or(defaults.max_command_timeout_secs),
         capture_evidence: merged.capture_evidence.unwrap_or(defaults.capture_evidence),
-        keys_dir: merged.keys_dir,
-        trust_list_path: merged.trust_list_path,
         worktree_setup_commands: merged
             .worktree_setup_commands
             .unwrap_or(defaults.worktree_setup_commands),

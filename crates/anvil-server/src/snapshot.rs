@@ -4076,7 +4076,6 @@ pub async fn build_task_inspection(
             let mut files_changed: Vec<String> = Vec::new();
             let mut files_seen: HashSet<String> = HashSet::new();
             let mut has_submission_proof = false;
-            let mut has_verified_pass = false;
             let mut latest_proof_id: Option<String> = None;
             let mut latest_recorded_at: Option<String> = None;
             let mut diff_proof_base: Option<String> = None;
@@ -4157,21 +4156,15 @@ pub async fn build_task_inspection(
                         }
                     }
                     "verified" => {
-                        if in_target_claim {
-                            if row.payload.get("all_passed").and_then(Value::as_bool) == Some(true)
-                            {
-                                has_verified_pass = true;
-                            }
-                            if let Some(results) =
+                        if in_target_claim
+                            && let Some(results) =
                                 row.payload.get("results").and_then(Value::as_array)
-                            {
-                                for res in results {
-                                    if res.get("passed").and_then(Value::as_bool) == Some(true)
-                                        && let Some(cmd) =
-                                            res.get("command").and_then(Value::as_str)
-                                    {
-                                        passed_commands.insert(cmd.to_owned());
-                                    }
+                        {
+                            for res in results {
+                                if res.get("passed").and_then(Value::as_bool) == Some(true)
+                                    && let Some(cmd) = res.get("command").and_then(Value::as_str)
+                                {
+                                    passed_commands.insert(cmd.to_owned());
                                 }
                             }
                         }
@@ -4578,13 +4571,6 @@ pub async fn build_task_inspection(
                     "passing_exit_codes": [0],
                     "satisfied": satisfied,
                 }));
-            }
-            if task_row.status == "needs_review"
-                && !vc.required_commands.is_empty()
-                && vc.require_independent_verification
-                && !has_verified_pass
-            {
-                problems.push("missing_verified_proof".to_owned());
             }
             if let Some(ref claim) = active_claim
                 && let Ok(exp) = Timestamp::parse_rfc3339_z(&claim.lease_expires_at)

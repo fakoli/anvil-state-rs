@@ -9,10 +9,10 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use anvil_core::{
-    AcceptanceDecision, AcceptanceProof, ActorId, ApprovalAuthority, ClaimId, ClaimStatus,
-    CommandProof, EvidenceBundle, EvidenceGatePolicy, LocalCommandRunner, PrdId, PrdStatus,
-    ProjectId, ProofId, SignerKey, TaskId, TaskStatus, Timestamp, TrustList, VerificationContract,
-    VerificationRequest, WorktreeKind, sha256_hex, sign_acceptance_proof, verify_task_commands,
+    AcceptanceDecision, AcceptanceProof, ActorId, ApprovalAuthority, CheckCompletedData,
+    CheckOutcomeKind, CheckReuseInputs, ClaimId, ClaimStatus, CommandProof, EvidenceBundle,
+    EvidenceGatePolicy, PrdId, PrdStatus, ProjectId, ProofId, TaskId, TaskStatus, Timestamp,
+    VerificationContract, WorktreeKind, sha256_hex,
 };
 use anvil_store::{
     AUDIT_LOG_FILENAME, AttestProgressInput, AuditKind, AuditRecord, ClaimIdentity, ClaimTaskInput,
@@ -1562,7 +1562,7 @@ fn concurrency_progress_gated_renewal_4x_ceiling_free_text_noop_and_consume_once
 #[test]
 fn concurrency_generation_session_fail_fast_auto_reap_and_accepted_protection() {
     let state_dir = tempfile::tempdir().unwrap();
-    let work_dir = tempfile::tempdir().unwrap();
+    let _work_dir = tempfile::tempdir().unwrap();
     let t0 = ts("2026-12-08T10:00:00Z");
     let project_id = ProjectId::new("reap-and-discriminators").unwrap();
     let store = init_store_with_approved_prds(
@@ -1797,37 +1797,42 @@ fn concurrency_generation_session_fail_fast_auto_reap_and_accepted_protection() 
         )
         .unwrap();
 
-    let verifier_key = SignerKey::generate().unwrap();
-    let reviewer_key = SignerKey::generate().unwrap();
-    let verifier_trust = TrustList::from_entries([verifier_key.public_key_hex()]);
-    let reviewer_trust = TrustList::from_entries([reviewer_key.public_key_hex()]);
-    let task_view = store.get_task(&t_acc).unwrap();
-    let vp = verify_task_commands(
-        &VerificationRequest {
-            proof_id: ProofId::new("PRF-ver-acc").unwrap(),
-            task_id: t_acc.clone(),
-            claim_id: clm_acc.clone(),
-            verifier_id: actor("agent:verifier"),
-            verified_at: acc_t.checked_add_secs(12).unwrap(),
-            cwd: work_dir.path().to_path_buf(),
-            contract: &task_view.verification_contract,
-            recorded_proofs: &ev.command_proofs,
-            signer: &verifier_key,
-        },
-        &LocalCommandRunner,
-    )
-    .unwrap();
+    let acc_reuse = CheckReuseInputs {
+        tree: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_owned(),
+        command: "printf 'ok'".to_owned(),
+        working_dir_rel: ".".to_owned(),
+        os: "linux-x86_64".to_owned(),
+        program_version: "unknown".to_owned(),
+        setup_commands: Vec::new(),
+        check_env: std::collections::BTreeMap::new(),
+    };
+    let acc_reuse_key = acc_reuse.reuse_key().unwrap();
     store
-        .record_verification(
-            vp.clone(),
-            &verifier_trust,
-            actor("agent:verifier"),
-            acc_t.checked_add_secs(13).unwrap(),
+        .record_check_completed(
+            CheckCompletedData {
+                result_id: "CHK-ACC-1".to_owned(),
+                check_id: None,
+                task_id: t_acc.clone(),
+                claim_id: Some(clm_acc.clone()),
+                commit_sha: Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned()),
+                reuse_inputs: acc_reuse,
+                reuse_key: acc_reuse_key,
+                outcome: CheckOutcomeKind::Passed,
+                exit_code: Some(0),
+                attempt_count: 1,
+                test_count: None,
+                output_extract: "ok".to_owned(),
+                next_step: None,
+                reused_from_result_id: None,
+                duration_ms: 2,
+            },
+            actor("agent:checker"),
+            acc_t.checked_add_secs(12).unwrap(),
         )
         .unwrap();
     let reviewer_actor = actor("human:reviewer");
     let reviewer_auth = ApprovalAuthority::human_confirmed(reviewer_actor.clone());
-    let mut acceptance = AcceptanceProof {
+    let acceptance = AcceptanceProof {
         id: ProofId::new("PRF-acc-1").unwrap(),
         project_id,
         prd_id: PrdId::new("PRD-001").unwrap(),
@@ -1837,19 +1842,16 @@ fn concurrency_generation_session_fail_fast_auto_reap_and_accepted_protection() 
         reviewer_id: reviewer_actor.clone(),
         accepted_at: acc_t.checked_add_secs(15).unwrap(),
         evidence_digest: ev.digest().unwrap(),
-        verified_proof_id: Some(vp.id),
+        verified_proof_id: None,
         rationale: Some("Accepted".to_owned()),
         algorithm: String::new(),
         public_key: String::new(),
         signer_id: String::new(),
         signature: String::new(),
     };
-    sign_acceptance_proof(&reviewer_key, &mut acceptance).unwrap();
     store
         .apply_review(
             acceptance,
-            &reviewer_trust,
-            &verifier_trust,
             Some(&reviewer_auth),
             reviewer_actor,
             acc_t.checked_add_secs(15).unwrap(),

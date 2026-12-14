@@ -1309,10 +1309,6 @@ fn cli_and_mcp_refuse_the_same_unverified_submission_without_mutating_it() {
         json!({"task_id":"T001","commands":[":"],"files_changed":["src/bench_001.rs"]}),
     );
     assert_eq!(submission["status"], "needs_review");
-    let keys = tmp.path().join("keys");
-    let trust = tmp.path().join("reviewers.txt");
-    let reviewer = anvil_core::load_or_create_signer(&keys).unwrap();
-    fs::write(&trust, format!("{}\n", reviewer.public_key_hex())).unwrap();
     let state = anvil_store::Store::open(init["data"]["state_dir"].as_str().unwrap()).unwrap();
     let before = state.canonical_snapshot().unwrap();
     let out = run_cli(
@@ -1326,16 +1322,15 @@ fn cli_and_mcp_refuse_the_same_unverified_submission_without_mutating_it() {
             "human:reviewer",
             "--decision",
             "approved",
-            "--keys-dir",
-            keys.to_str().unwrap(),
-            "--trust-list",
-            trust.to_str().unwrap(),
         ],
         &home,
     );
     assert!(!out.status.success());
     let cli: Value = serde_json::from_slice(&out.stdout).unwrap();
-    let (response, _) = mcp.call_raw_timed("apply",json!({"task_id":"T001","reviewer":"human:reviewer","decision":"approved","keys_dir":keys,"trust_list":trust}));
+    let (response, _) = mcp.call_raw_timed(
+        "apply",
+        json!({"task_id":"T001","reviewer":"human:reviewer","decision":"approved"}),
+    );
     assert_eq!(mcp.shutdown_cleanly(), (String::new(), String::new()));
     assert_eq!(cli["error"]["code"], "evidence_gate_failed", "{cli}");
     assert_eq!(

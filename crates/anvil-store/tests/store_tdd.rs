@@ -6,12 +6,11 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use anvil_core::{
-    AcceptanceDecision, AcceptanceProof, ActorId, ApprovalAuthority, ClaimId, ClaimStatus,
-    ClosureResolution, CommandProof, DiffProof, EvidenceBundle, EvidenceGatePolicy,
-    LocalCommandRunner, PrdId, PrdStatus, ProjectId, ProofId, SignerKey, TaskId, TaskPriority,
-    TaskRevisedData, TaskStatus, Timestamp, TransitionError, TrustList, VerificationContract,
-    VerificationRequest, canonical_json_bytes, sha256_hex, sign_acceptance_proof,
-    verify_task_commands,
+    AcceptanceDecision, AcceptanceProof, ActorId, ApprovalAuthority, CheckCompletedData,
+    CheckOutcomeKind, CheckReuseInputs, ClaimId, ClaimStatus, ClosureResolution, CommandProof,
+    DiffProof, EvidenceBundle, EvidenceGatePolicy, PrdId, PrdStatus, ProjectId, ProofId, TaskId,
+    TaskPriority, TaskRevisedData, TaskStatus, Timestamp, TransitionError, VerificationContract,
+    canonical_json_bytes, sha256_hex,
 };
 use anvil_store::{
     AuditKind, BUSY_TIMEOUT_MS, BatchMutation, ClaimIdentity, ClaimTaskInput, ConflictKind,
@@ -28,6 +27,55 @@ fn ts(iso: &str) -> Timestamp {
 
 fn actor(s: &str) -> ActorId {
     ActorId::new(s).unwrap()
+}
+
+fn record_passing_checks_for_task(
+    store: &Store,
+    task_id: &TaskId,
+    claim_id: &ClaimId,
+    now: Timestamp,
+) {
+    let task = store.get_task(task_id).unwrap();
+    for (idx, cmd) in task
+        .verification_contract
+        .required_commands
+        .iter()
+        .enumerate()
+    {
+        let reuse_inputs = CheckReuseInputs {
+            tree: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_owned(),
+            command: cmd.clone(),
+            working_dir_rel: ".".to_owned(),
+            os: "linux-x86_64".to_owned(),
+            program_version: "unknown".to_owned(),
+            setup_commands: Vec::new(),
+            check_env: std::collections::BTreeMap::new(),
+        };
+        let reuse_key = reuse_inputs.reuse_key().unwrap();
+        store
+            .record_check_completed(
+                CheckCompletedData {
+                    result_id: format!("CHK-{}-{idx}", task_id.as_str()),
+                    check_id: None,
+                    task_id: task_id.clone(),
+                    claim_id: Some(claim_id.clone()),
+                    commit_sha: Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned()),
+                    reuse_inputs,
+                    reuse_key,
+                    outcome: CheckOutcomeKind::Passed,
+                    exit_code: Some(0),
+                    attempt_count: 1,
+                    test_count: None,
+                    output_extract: "ok".to_owned(),
+                    next_step: None,
+                    reused_from_result_id: None,
+                    duration_ms: 5,
+                },
+                actor("agent:checker"),
+                now,
+            )
+            .unwrap();
+    }
 }
 
 #[test]
@@ -122,7 +170,7 @@ fn sqlite_uses_wal_foreign_keys_v2_schema_and_sidecar_lock() {
 #[test]
 fn day1_multi_prd_lifecycle_guards_and_replay_from_empty_equivalence() {
     let state_dir = tempfile::tempdir().unwrap();
-    let work_dir = tempfile::tempdir().unwrap();
+    let _work_dir = tempfile::tempdir().unwrap();
 
     let project_id = ProjectId::new("anvil-state-rs").unwrap();
     let t0 = ts("2026-12-08T10:00:00Z");
@@ -485,14 +533,8 @@ fn day1_multi_prd_lifecycle_guards_and_replay_from_empty_equivalence() {
         .unwrap();
     assert_eq!(store.get_task(&t1).unwrap().status, TaskStatus::NeedsReview);
 
-    // Prepare independent verifier and reviewer signers
-    let verifier_key = SignerKey::generate().unwrap();
-    let reviewer_key = SignerKey::generate().unwrap();
-    let verifier_trust = TrustList::from_entries([verifier_key.public_key_hex()]);
-    let reviewer_trust = TrustList::from_entries([reviewer_key.public_key_hex()]);
-
-    // Attempting apply_review BEFORE independent verification MUST fail strict gate
-    let mut acceptance = AcceptanceProof {
+    // Attempting apply_review BEFORE passing local check_results MUST fail closed (`T108`)
+    let acceptance = AcceptanceProof {
         id: ProofId::new("PRF-acc-1").unwrap(),
         project_id: project_id.clone(),
         prd_id: prd1.clone(),
@@ -502,22 +544,19 @@ fn day1_multi_prd_lifecycle_guards_and_replay_from_empty_equivalence() {
         reviewer_id: actor("human:reviewer"),
         accepted_at: ev_time.checked_add_secs(30).unwrap(),
         evidence_digest: evidence.digest().unwrap(),
-        verified_proof_id: Some(ProofId::new("PRF-ver-1").unwrap()),
+        verified_proof_id: None,
         rationale: Some("Verified cleanly".to_owned()),
         algorithm: String::new(),
         public_key: String::new(),
         signer_id: String::new(),
         signature: String::new(),
     };
-    sign_acceptance_proof(&reviewer_key, &mut acceptance).unwrap();
 
     let reviewer_actor = actor("human:reviewer");
     let reviewer_authority = ApprovalAuthority::human_confirmed(reviewer_actor.clone());
     assert!(matches!(
         store.apply_review(
             acceptance.clone(),
-            &reviewer_trust,
-            &verifier_trust,
             Some(&reviewer_authority),
             reviewer_actor.clone(),
             ev_time.checked_add_secs(30).unwrap(),
@@ -527,42 +566,15 @@ fn day1_multi_prd_lifecycle_guards_and_replay_from_empty_equivalence() {
         ))
     ));
 
-    // Run independent S1 verification and persist countersigned VerifiedProof
-    let task1_view = store.get_task(&t1).unwrap();
-    let verified_proof = verify_task_commands(
-        &VerificationRequest {
-            proof_id: ProofId::new("PRF-ver-1").unwrap(),
-            task_id: t1.clone(),
-            claim_id: clm1.clone(),
-            verifier_id: actor("agent:verifier"),
-            verified_at: ev_time.checked_add_secs(20).unwrap(),
-            cwd: work_dir.path().to_path_buf(),
-            contract: &task1_view.verification_contract,
-            recorded_proofs: &evidence.command_proofs,
-            signer: &verifier_key,
-        },
-        &LocalCommandRunner,
-    )
-    .unwrap();
-    assert!(verified_proof.all_passed);
-    store
-        .record_verification(
-            verified_proof,
-            &verifier_trust,
-            actor("agent:verifier"),
-            ev_time.checked_add_secs(21).unwrap(),
-        )
-        .unwrap();
+    // Record passing local check_results for every required command
+    record_passing_checks_for_task(&store, &t1, &clm1, ev_time.checked_add_secs(21).unwrap());
 
-    // Mismatched evidence_digest in AcceptanceProof MUST fail even after independent verification!
+    // Mismatched evidence_digest in AcceptanceProof MUST fail even after local checks pass!
     let mut bad_digest_acc = acceptance.clone();
     bad_digest_acc.evidence_digest = sha256_hex(b"wrong-evidence-bundle");
-    sign_acceptance_proof(&reviewer_key, &mut bad_digest_acc).unwrap();
     assert!(matches!(
         store.apply_review(
             bad_digest_acc,
-            &reviewer_trust,
-            &verifier_trust,
             Some(&reviewer_authority),
             reviewer_actor.clone(),
             ev_time.checked_add_secs(29).unwrap(),
@@ -576,8 +588,6 @@ fn day1_multi_prd_lifecycle_guards_and_replay_from_empty_equivalence() {
     assert!(matches!(
         store.apply_review(
             acceptance.clone(),
-            &reviewer_trust,
-            &verifier_trust,
             None,
             reviewer_actor.clone(),
             ev_time.checked_add_secs(29).unwrap(),
@@ -591,8 +601,6 @@ fn day1_multi_prd_lifecycle_guards_and_replay_from_empty_equivalence() {
     store
         .apply_review(
             acceptance,
-            &reviewer_trust,
-            &verifier_trust,
             Some(&reviewer_authority),
             reviewer_actor.clone(),
             ev_time.checked_add_secs(30).unwrap(),
@@ -614,27 +622,10 @@ fn day1_multi_prd_lifecycle_guards_and_replay_from_empty_equivalence() {
         ))
     ));
 
-    // Completion with empty/untrusted trust list MUST fail closed (zero backend bypass path)!
-    assert!(matches!(
-        store.complete_task(
-            &t1,
-            &clm1,
-            &TrustList::empty(),
-            &verifier_trust,
-            reviewer_actor.clone(),
-            ev_time.checked_add_secs(33).unwrap(),
-        ),
-        Err(StoreError::Transition(
-            TransitionError::ProofVerificationFailed { .. }
-        ))
-    ));
-
     store
         .complete_task(
             &t1,
             &clm1,
-            &reviewer_trust,
-            &verifier_trust,
             reviewer_actor,
             ev_time.checked_add_secs(35).unwrap(),
         )
@@ -794,7 +785,7 @@ fn day1_multi_prd_lifecycle_guards_and_replay_from_empty_equivalence() {
             t3_time.checked_add_secs(10).unwrap(),
         )
         .unwrap();
-    let mut rejection = AcceptanceProof {
+    let rejection = AcceptanceProof {
         id: ProofId::new("PRF-rej-3").unwrap(),
         project_id,
         prd_id: prd1.clone(),
@@ -811,12 +802,9 @@ fn day1_multi_prd_lifecycle_guards_and_replay_from_empty_equivalence() {
         signer_id: String::new(),
         signature: String::new(),
     };
-    sign_acceptance_proof(&reviewer_key, &mut rejection).unwrap();
     store
         .apply_review(
             rejection,
-            &reviewer_trust,
-            &verifier_trust,
             None,
             actor("human:reviewer"),
             t3_time.checked_add_secs(15).unwrap(),
@@ -1015,7 +1003,7 @@ fn concurrent_writers_serialize_cleanly_via_sidecar_lock_and_replay_identically(
 #[test]
 fn regression_evidence_digest_order_duplicate_proofs_expiry_self_verify_and_accepted_stranding() {
     let state_dir = tempfile::tempdir().unwrap();
-    let work_dir = tempfile::tempdir().unwrap();
+    let _work_dir = tempfile::tempdir().unwrap();
     let project_id = ProjectId::new("regression-guards").unwrap();
     let t0 = ts("2026-12-08T12:00:00Z");
 
@@ -1245,67 +1233,17 @@ fn regression_evidence_digest_order_duplicate_proofs_expiry_self_verify_and_acce
         "stored bundle digest must match submit-time digest regardless of ProofId insertion order"
     );
 
-    // 4. Self-verification MUST be rejected at record_verification time!
-    let verifier_key = SignerKey::generate().unwrap();
-    let reviewer_key = SignerKey::generate().unwrap();
-    let verifier_trust = TrustList::from_entries([verifier_key.public_key_hex()]);
-    let reviewer_trust = TrustList::from_entries([reviewer_key.public_key_hex()]);
-    let task_view = store.get_task(&task_id).unwrap();
-
-    let self_vp = verify_task_commands(
-        &VerificationRequest {
-            proof_id: ProofId::new("PRF-ver-self").unwrap(),
-            task_id: task_id.clone(),
-            claim_id: claim_id.clone(),
-            verifier_id: worker.clone(),
-            verified_at: claim_t.checked_add_secs(25).unwrap(),
-            cwd: work_dir.path().to_path_buf(),
-            contract: &task_view.verification_contract,
-            recorded_proofs: &valid_reverse_id_bundle.command_proofs,
-            signer: &verifier_key,
-        },
-        &LocalCommandRunner,
-    )
-    .unwrap();
-    assert!(matches!(
-        store.record_verification(
-            self_vp,
-            &verifier_trust,
-            worker,
-            claim_t.checked_add_secs(25).unwrap(),
-        ),
-        Err(StoreError::Transition(
-            TransitionError::SelfReviewForbidden { .. }
-        ))
-    ));
-
-    // Independent verification succeeds
-    let vp = verify_task_commands(
-        &VerificationRequest {
-            proof_id: ProofId::new("PRF-ver-indep").unwrap(),
-            task_id: task_id.clone(),
-            claim_id: claim_id.clone(),
-            verifier_id: actor("agent:verifier"),
-            verified_at: claim_t.checked_add_secs(26).unwrap(),
-            cwd: work_dir.path().to_path_buf(),
-            contract: &task_view.verification_contract,
-            recorded_proofs: &valid_reverse_id_bundle.command_proofs,
-            signer: &verifier_key,
-        },
-        &LocalCommandRunner,
-    )
-    .unwrap();
-    store
-        .record_verification(
-            vp.clone(),
-            &verifier_trust,
-            actor("agent:verifier"),
-            claim_t.checked_add_secs(26).unwrap(),
-        )
-        .unwrap();
+    // 4. Record passing local checks before applying review
+    let _ = worker;
+    record_passing_checks_for_task(
+        &store,
+        &task_id,
+        &claim_id,
+        claim_t.checked_add_secs(26).unwrap(),
+    );
 
     // 5. Apply review using submit_digest -> moves task to Accepted
-    let mut acc = AcceptanceProof {
+    let acc = AcceptanceProof {
         id: ProofId::new("PRF-acc-1").unwrap(),
         project_id,
         prd_id,
@@ -1315,21 +1253,18 @@ fn regression_evidence_digest_order_duplicate_proofs_expiry_self_verify_and_acce
         reviewer_id: actor("human:reviewer"),
         accepted_at: claim_t.checked_add_secs(30).unwrap(),
         evidence_digest: submit_digest,
-        verified_proof_id: Some(vp.id),
+        verified_proof_id: None,
         rationale: Some("Verified".to_owned()),
         algorithm: String::new(),
         public_key: String::new(),
         signer_id: String::new(),
         signature: String::new(),
     };
-    sign_acceptance_proof(&reviewer_key, &mut acc).unwrap();
     let reviewer_actor = actor("human:reviewer");
     let reviewer_authority = ApprovalAuthority::human_confirmed(reviewer_actor.clone());
     store
         .apply_review(
             acc,
-            &reviewer_trust,
-            &verifier_trust,
             Some(&reviewer_authority),
             reviewer_actor.clone(),
             claim_t.checked_add_secs(30).unwrap(),
@@ -1367,8 +1302,6 @@ fn regression_evidence_digest_order_duplicate_proofs_expiry_self_verify_and_acce
         .complete_task(
             &task_id,
             &claim_id,
-            &reviewer_trust,
-            &verifier_trust,
             reviewer_actor,
             claim_t.checked_add_secs(502).unwrap(),
         )
@@ -4095,10 +4028,9 @@ fn task_revised_rejects_stale_cas_non_editable_statuses_and_invalid_inputs() {
         .unwrap();
     assert_not_editable(&t_cas, 23);
 
-    // Accepted & Done (relax independent verification in policy for this status-lock test)
-    let signer = SignerKey::generate().unwrap();
-    let trust = TrustList::from_entries([signer.public_key_hex()]);
-    let mut proof = AcceptanceProof {
+    // Accepted & Done
+    record_passing_checks_for_task(&store, &t_cas, &claim_id, t0.checked_add_secs(24).unwrap());
+    let proof = AcceptanceProof {
         id: ProofId::new("PRF-ACC-1").unwrap(),
         project_id: ProjectId::new("anvil-v03-guards").unwrap(),
         prd_id: prd_id.clone(),
@@ -4115,13 +4047,10 @@ fn task_revised_rejects_stale_cas_non_editable_statuses_and_invalid_inputs() {
         signer_id: String::new(),
         signature: String::new(),
     };
-    sign_acceptance_proof(&signer, &mut proof).unwrap();
     let reviewer_auth = ApprovalAuthority::human_confirmed(reviewer.clone());
     store
         .apply_review(
             proof,
-            &trust,
-            &trust,
             Some(&reviewer_auth),
             reviewer.clone(),
             t0.checked_add_secs(25).unwrap(),
@@ -4133,8 +4062,6 @@ fn task_revised_rejects_stale_cas_non_editable_statuses_and_invalid_inputs() {
         .complete_task(
             &t_cas,
             &claim_id,
-            &trust,
-            &trust,
             lead.clone(),
             t0.checked_add_secs(27).unwrap(),
         )

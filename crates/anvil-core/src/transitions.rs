@@ -14,10 +14,9 @@ use serde::{Deserialize, Serialize};
 use crate::error::TransitionError;
 use crate::ids::{ActorId, ClaimId, PrdId, ProjectId, ProofId, TaskId};
 use crate::models::{
-    AcceptanceDecision, AcceptanceProof, EvidenceBundle, EvidenceGatePolicy,
-    MIN_DELEGATED_REVIEW_RECEIPTS, PrdStatus, TaskStatus, VerificationContract, VerifiedProof,
+    AcceptanceDecision, AcceptanceProof, EvidenceBundle, EvidenceGatePolicy, PrdStatus, TaskStatus,
+    VerificationContract,
 };
-use crate::signing::{TrustList, verify_acceptance, verify_verified_proof};
 use crate::time::Timestamp;
 
 /// Approval lineage snapshot binding a PRD's current revision and content digests
@@ -179,31 +178,8 @@ impl PrdApprovalLineage {
     }
 }
 
-/// Independent reviewer receipt reference bound to an exact task/claim/evidence attempt
-/// for opt-in delegated acceptance policies (`A005` / `OQ003`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ReviewerReceiptRef {
-    /// Unique receipt proof ID.
-    pub receipt_id: ProofId,
-    /// Reviewed task ID.
-    pub task_id: TaskId,
-    /// Reviewed active claim ID.
-    pub claim_id: ClaimId,
-    /// Exact evidence bundle digest reviewed.
-    pub evidence_digest: String,
-    /// Independent reviewer actor ID (cannot match the active claim holder).
-    pub reviewer_id: ActorId,
-    /// Distinct review angle (for example, `"verification"`, `"security"`, `"architecture"`).
-    pub angle: String,
-    /// Reviewer decision (must be `Approved` to authorize delegated acceptance).
-    pub decision: AcceptanceDecision,
-    /// Canonical UTC timestamp when this review receipt was issued.
-    pub reviewed_at: Timestamp,
-}
-
 /// Explicit authorization mode for permanent PRD approvals, task acceptances,
-/// and accepted-task invalidations (`R002`, `A005`, `OQ003`).
+/// and accepted-task invalidations (`R002`).
 ///
 /// Single-step explicit human confirmation is the fail-closed default.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -215,18 +191,6 @@ pub enum ApprovalAuthority {
         approver: ActorId,
         /// Explicit confirmation bit; must be `true` (fails closed if `false`).
         confirmed: bool,
-    },
-    /// Policy-bound delegated multi-review acceptance (`A005` / `OQ003`).
-    ///
-    /// Valid ONLY for task acceptance when `EvidenceGatePolicy::delegated_approval.enabled`
-    /// is `true`, a passing `VerifiedProof` is attached, and `receipts` contains at least
-    /// `N >= 3` distinct-angle, distinct-reviewer, non-self passing receipts bound to the
-    /// exact `(task_id, claim_id, evidence_digest)` attempt.
-    DelegatedReview {
-        /// Non-empty campaign / wave policy identifier authorizing delegated acceptance.
-        policy_id: String,
-        /// Independent reviewer receipts backing delegated acceptance.
-        receipts: Vec<ReviewerReceiptRef>,
     },
 }
 
@@ -367,16 +331,9 @@ pub struct TaskReviewInput<'a> {
     pub claim_id: &'a ClaimId,
     /// Submitted evidence bundle bound to the claim.
     pub evidence: &'a EvidenceBundle,
-    /// Signed Ed25519 acceptance or rejection proof.
+    /// Acceptance or rejection decision record.
     pub acceptance: &'a AcceptanceProof,
-    /// Fail-closed trust list for reviewer keys.
-    pub reviewer_trust: &'a TrustList,
-    /// Optional independent countersigned `VerifiedProof`.
-    pub verified_proof: Option<&'a VerifiedProof>,
-    /// Fail-closed trust list for independent verifier keys.
-    pub verifier_trust: &'a TrustList,
-    /// Explicit approval authority (`Some(HumanConfirmed)` by default for `Approved`,
-    /// or `Some(DelegatedReview)` when explicitly opted in; `None` allowed for `Rejected`).
+    /// Explicit approval authority (`Some(HumanConfirmed)` for `Approved`; `None` allowed for `Rejected`).
     pub authority: Option<&'a ApprovalAuthority>,
 }
 
@@ -387,14 +344,8 @@ pub struct TaskCompletionInput<'a> {
     pub claim_id: &'a ClaimId,
     /// Submitted evidence bundle bound to the claim.
     pub evidence: &'a EvidenceBundle,
-    /// Signed Ed25519 approved `AcceptanceProof`.
+    /// Approved acceptance decision record.
     pub acceptance: &'a AcceptanceProof,
-    /// Fail-closed trust list for reviewer keys.
-    pub reviewer_trust: &'a TrustList,
-    /// Optional independent countersigned `VerifiedProof`.
-    pub verified_proof: Option<&'a VerifiedProof>,
-    /// Fail-closed trust list for independent verifier keys.
-    pub verifier_trust: &'a TrustList,
 }
 
 /// Read-only snapshot of a task's domain attributes needed by the pure state machine.
@@ -728,7 +679,7 @@ pub fn validate_evidence_submission(
 ///
 /// Enforces:
 /// - exact `project_id`/`prd_id`/`task_id`/`claim_id` and `evidence_digest` bindings,
-/// - fail-closed Ed25519 signature + `TrustList` verification,
+/// - strict acceptance binding checks (project, PRD, task, claim, evidence digest),
 /// - strict evidence bundle satisfaction (ON by default),
 /// - independent countersigned `VerifiedProof` re-execution (ON by default),
 /// - `forbid_self_review` (ON by default),
@@ -760,13 +711,7 @@ pub fn validate_task_review(
     }
 
     let claim_holder = require_active_claim_with_holder(ctx, input.claim_id)?;
-    verify_acceptance_bindings_and_signature(
-        ctx,
-        input.claim_id,
-        input.evidence,
-        input.acceptance,
-        input.reviewer_trust,
-    )?;
+    check_acceptance_bindings(ctx, input.claim_id, input.evidence, input.acceptance)?;
 
     match input.acceptance.decision {
         AcceptanceDecision::Rejected => {
@@ -776,22 +721,13 @@ pub fn validate_task_review(
         AcceptanceDecision::Approved => {
             validate_approved_proof_chain(
                 ctx,
-                input.claim_id,
                 claim_holder,
                 input.evidence,
                 input.acceptance,
-                input.verified_proof,
-                input.verifier_trust,
                 policy,
-                matches!(
-                    input.authority,
-                    Some(ApprovalAuthority::DelegatedReview { .. })
-                ),
             )?;
 
             validate_task_acceptance_authority(
-                ctx,
-                input.claim_id,
                 claim_holder,
                 input.acceptance,
                 input.authority,
@@ -803,8 +739,7 @@ pub fn validate_task_review(
     }
 }
 
-/// Validate finalizing an accepted task (`accepted -> done`), re-verifying the full
-/// evidence, `AcceptanceProof`, and independent `VerifiedProof` chain with zero bypass path.
+/// Validate finalizing an accepted task (`accepted -> done`).
 pub fn validate_task_completion(
     ctx: &TaskTransitionContext,
     input: &TaskCompletionInput<'_>,
@@ -824,25 +759,8 @@ pub fn validate_task_completion(
         });
     }
 
-    verify_acceptance_bindings_and_signature(
-        ctx,
-        input.claim_id,
-        input.evidence,
-        input.acceptance,
-        input.reviewer_trust,
-    )?;
-
-    validate_approved_proof_chain(
-        ctx,
-        input.claim_id,
-        claim_holder,
-        input.evidence,
-        input.acceptance,
-        input.verified_proof,
-        input.verifier_trust,
-        policy,
-        false,
-    )?;
+    check_acceptance_bindings(ctx, input.claim_id, input.evidence, input.acceptance)?;
+    validate_approved_proof_chain(ctx, claim_holder, input.evidence, input.acceptance, policy)?;
 
     Ok(())
 }
@@ -1040,12 +958,6 @@ fn require_human_approval(
             operation: operation.to_owned(),
             reason: "explicit human confirmation flag is false".to_owned(),
         }),
-        Some(ApprovalAuthority::DelegatedReview { .. }) => {
-            Err(TransitionError::HumanApprovalRequired {
-                operation: operation.to_owned(),
-                reason: "delegated review authority is not permitted for this operation".to_owned(),
-            })
-        }
         None => Err(TransitionError::HumanApprovalRequired {
             operation: operation.to_owned(),
             reason: "missing explicit human confirmation authority".to_owned(),
@@ -1153,12 +1065,11 @@ fn validate_evidence_bundle(
     Ok(())
 }
 
-fn verify_acceptance_bindings_and_signature(
+fn check_acceptance_bindings(
     ctx: &TaskTransitionContext,
     claim_id: &ClaimId,
     evidence: &EvidenceBundle,
     acceptance: &AcceptanceProof,
-    reviewer_trust: &TrustList,
 ) -> Result<(), TransitionError> {
     if acceptance.project_id != ctx.project_id
         || acceptance.task_id != ctx.task_id
@@ -1185,148 +1096,29 @@ fn verify_acceptance_bindings_and_signature(
         });
     }
 
-    verify_acceptance(acceptance, reviewer_trust)
-        .map_err(|problems| TransitionError::ProofVerificationFailed { problems })?;
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 fn validate_approved_proof_chain(
     ctx: &TaskTransitionContext,
-    claim_id: &ClaimId,
     claim_holder: &ActorId,
     evidence: &EvidenceBundle,
     acceptance: &AcceptanceProof,
-    verified_proof: Option<&VerifiedProof>,
-    verifier_trust: &TrustList,
     policy: EvidenceGatePolicy,
-    force_independent_verification: bool,
 ) -> Result<(), TransitionError> {
-    let effective_policy = EvidenceGatePolicy {
-        strict_evidence_gate: policy.strict_evidence_gate || force_independent_verification,
-        ..policy
-    };
-    validate_evidence_bundle(ctx, evidence, effective_policy)?;
+    validate_evidence_bundle(ctx, evidence, policy)?;
 
-    if (policy.forbid_self_review || force_independent_verification)
-        && *claim_holder == acceptance.reviewer_id
-    {
+    if policy.forbid_self_review && *claim_holder == acceptance.reviewer_id {
         return Err(TransitionError::SelfReviewForbidden {
             reviewer: acceptance.reviewer_id.to_string(),
             holder: claim_holder.to_string(),
         });
     }
 
-    let needs_independent = force_independent_verification
-        || verified_proof.is_some()
-        || acceptance.verified_proof_id.is_some()
-        || (policy.strict_evidence_gate
-            && (policy.require_independent_verification
-                || ctx.verification_contract.require_independent_verification));
-
-    if needs_independent {
-        let Some(vp) = verified_proof else {
-            return Err(TransitionError::EvidenceGateFailed {
-                reason:
-                    "strict evidence gate requires an independent VerifiedProof before approval"
-                        .to_owned(),
-            });
-        };
-        if vp.task_id != ctx.task_id || vp.claim_id != *claim_id {
-            return Err(TransitionError::EvidenceGateFailed {
-                reason: "VerifiedProof task/claim binding does not match active claim".to_owned(),
-            });
-        }
-        if (policy.forbid_self_review || force_independent_verification)
-            && *claim_holder == vp.verifier_id
-        {
-            return Err(TransitionError::SelfReviewForbidden {
-                reviewer: vp.verifier_id.to_string(),
-                holder: claim_holder.to_string(),
-            });
-        }
-        match acceptance.verified_proof_id.as_ref() {
-            Some(expected_vp_id) if *expected_vp_id == vp.id => {}
-            Some(expected_vp_id) => {
-                return Err(TransitionError::EvidenceGateFailed {
-                    reason: format!(
-                        "AcceptanceProof references VerifiedProof {expected_vp_id}, got {}",
-                        vp.id
-                    ),
-                });
-            }
-            None => {
-                return Err(TransitionError::EvidenceGateFailed {
-                    reason:
-                        "AcceptanceProof must bind verified_proof_id when independent verification is required"
-                            .to_owned(),
-                });
-            }
-        }
-        if !vp.all_passed || vp.results.is_empty() {
-            return Err(TransitionError::EvidenceGateFailed {
-                reason: "VerifiedProof did not pass all commands".to_owned(),
-            });
-        }
-        if vp
-            .results
-            .iter()
-            .any(|r| !r.passed || r.timed_out || r.actual_exit_code != r.expected_exit_code)
-        {
-            return Err(TransitionError::EvidenceGateFailed {
-                reason: "VerifiedProof contains a failing, timed-out, or mismatched command result"
-                    .to_owned(),
-            });
-        }
-        verify_verified_proof(vp, verifier_trust)
-            .map_err(|problems| TransitionError::ProofVerificationFailed { problems })?;
-
-        if ctx.verification_contract.required_commands.is_empty()
-            || ctx
-                .verification_contract
-                .required_commands
-                .iter()
-                .any(|cmd| cmd.trim().is_empty())
-        {
-            return Err(TransitionError::EvidenceGateFailed {
-                reason:
-                    "verification contract must declare non-empty required commands for VerifiedProof checks"
-                        .to_owned(),
-            });
-        }
-
-        for required_cmd in &ctx.verification_contract.required_commands {
-            let mut found_matching = false;
-            for result in vp.results.iter().filter(|r| r.command == *required_cmd) {
-                found_matching = true;
-                if !result.passed
-                    || result.timed_out
-                    || result.expected_exit_code != 0
-                    || result.actual_exit_code != 0
-                {
-                    return Err(TransitionError::EvidenceGateFailed {
-                        reason: format!(
-                            "VerifiedProof recorded non-passing re-execution for required command {required_cmd:?}"
-                        ),
-                    });
-                }
-            }
-            if !found_matching {
-                return Err(TransitionError::EvidenceGateFailed {
-                    reason: format!(
-                        "VerifiedProof lacks passing re-execution for required command {required_cmd:?}"
-                    ),
-                });
-            }
-        }
-    }
-
     Ok(())
 }
 
 fn validate_task_acceptance_authority(
-    ctx: &TaskTransitionContext,
-    claim_id: &ClaimId,
     claim_holder: &ActorId,
     acceptance: &AcceptanceProof,
     authority: Option<&ApprovalAuthority>,
@@ -1362,129 +1154,7 @@ fn validate_task_acceptance_authority(
         }),
         None => Err(TransitionError::HumanApprovalRequired {
             operation: "task_acceptance".to_owned(),
-            reason: "missing explicit human confirmation or opted-in delegated approval authority"
-                .to_owned(),
+            reason: "missing explicit human confirmation authority".to_owned(),
         }),
-        Some(ApprovalAuthority::DelegatedReview {
-            policy_id,
-            receipts,
-        }) => validate_delegated_review_authority(
-            ctx,
-            claim_id,
-            claim_holder,
-            acceptance,
-            policy_id,
-            receipts,
-            policy,
-        ),
     }
-}
-
-fn validate_delegated_review_authority(
-    ctx: &TaskTransitionContext,
-    claim_id: &ClaimId,
-    claim_holder: &ActorId,
-    acceptance: &AcceptanceProof,
-    policy_id: &str,
-    receipts: &[ReviewerReceiptRef],
-    policy: EvidenceGatePolicy,
-) -> Result<(), TransitionError> {
-    if !policy.delegated_approval.enabled {
-        return Err(TransitionError::DelegatedApprovalDenied {
-            reason:
-                "delegated approval policy is disabled; explicit human confirmation is required"
-                    .to_owned(),
-        });
-    }
-    if policy.delegated_approval.min_independent_reviews < MIN_DELEGATED_REVIEW_RECEIPTS {
-        return Err(TransitionError::DelegatedApprovalDenied {
-            reason: format!(
-                "delegated approval policy min_independent_reviews ({}) violates hard floor N >= {MIN_DELEGATED_REVIEW_RECEIPTS}",
-                policy.delegated_approval.min_independent_reviews
-            ),
-        });
-    }
-    if policy_id.trim().is_empty() {
-        return Err(TransitionError::DelegatedApprovalDenied {
-            reason: "delegated approval policy_id cannot be empty".to_owned(),
-        });
-    }
-
-    let mut seen_receipt_ids = BTreeSet::new();
-    let mut seen_reviewers = BTreeSet::new();
-    let mut seen_angles = BTreeSet::new();
-
-    for receipt in receipts {
-        if !seen_receipt_ids.insert(receipt.receipt_id.as_str()) {
-            return Err(TransitionError::DelegatedApprovalDenied {
-                reason: format!("duplicate reviewer receipt_id {}", receipt.receipt_id),
-            });
-        }
-        if receipt.task_id != ctx.task_id || receipt.claim_id != *claim_id {
-            return Err(TransitionError::DelegatedApprovalDenied {
-                reason: format!(
-                    "reviewer receipt {} task/claim binding does not match {}/{claim_id}",
-                    receipt.receipt_id, ctx.task_id
-                ),
-            });
-        }
-        if receipt.evidence_digest != acceptance.evidence_digest {
-            return Err(TransitionError::DelegatedApprovalDenied {
-                reason: format!(
-                    "reviewer receipt {} evidence_digest does not match accepted evidence digest",
-                    receipt.receipt_id
-                ),
-            });
-        }
-        if receipt.decision != AcceptanceDecision::Approved {
-            return Err(TransitionError::DelegatedApprovalDenied {
-                reason: format!(
-                    "reviewer receipt {} has non-approving decision {}",
-                    receipt.receipt_id, receipt.decision
-                ),
-            });
-        }
-        if receipt.reviewer_id == *claim_holder {
-            return Err(TransitionError::SelfReviewForbidden {
-                reviewer: receipt.reviewer_id.to_string(),
-                holder: claim_holder.to_string(),
-            });
-        }
-        if !seen_reviewers.insert(receipt.reviewer_id.as_str()) {
-            return Err(TransitionError::DelegatedApprovalDenied {
-                reason: format!(
-                    "duplicate independent reviewer {} in delegated review receipts",
-                    receipt.reviewer_id
-                ),
-            });
-        }
-        let normalized_angle = receipt.angle.trim().to_ascii_lowercase();
-        if normalized_angle.is_empty() || receipt.angle.chars().any(char::is_control) {
-            return Err(TransitionError::DelegatedApprovalDenied {
-                reason: format!(
-                    "reviewer receipt {} has blank or control-character review angle",
-                    receipt.receipt_id
-                ),
-            });
-        }
-        if !seen_angles.insert(normalized_angle.clone()) {
-            return Err(TransitionError::DelegatedApprovalDenied {
-                reason: format!(
-                    "duplicate review angle {normalized_angle:?} in delegated review receipts"
-                ),
-            });
-        }
-    }
-
-    let required = policy.delegated_approval.min_independent_reviews;
-    let verified_count = u32::try_from(seen_angles.len()).unwrap_or(u32::MAX);
-    if verified_count < required {
-        return Err(TransitionError::DelegatedApprovalDenied {
-            reason: format!(
-                "delegated approval requires at least {required} distinct-angle independent reviewer receipts, got {verified_count}"
-            ),
-        });
-    }
-
-    Ok(())
 }

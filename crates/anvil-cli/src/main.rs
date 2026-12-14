@@ -54,10 +54,6 @@ Other commands
   mcp               Start the stdio server
   hook              Process one harness event
   web               Serve the Workbench or manage the catalog (alias: serve)
-  verify            Verify submitted evidence
-  evidence-preflight  Preview evidence requirements
-  keygen            Create signing keys
-  proof             Inspect and export proofs
 
 Options:
 {options}
@@ -276,33 +272,13 @@ mod tests {
         assert_eq!(
             registered,
             [
-                "add",
-                "apply",
-                "claim",
-                "doctor",
-                "evidence-preflight",
-                "hook",
-                "init",
-                "install",
-                "keygen",
-                "list",
-                "mcp",
-                "next",
-                "packet",
-                "plan",
-                "prd",
-                "proof",
-                "release",
-                "show",
-                "snapshot",
-                "status",
-                "submit",
-                "verify",
+                "add", "apply", "claim", "doctor", "hook", "init", "install", "list", "mcp",
+                "next", "packet", "plan", "prd", "release", "show", "snapshot", "status", "submit",
                 "web"
             ]
         );
         for command in root.get_subcommands() {
-            if !matches!(command.get_name(), "prd" | "snapshot" | "proof" | "web") {
+            if !matches!(command.get_name(), "prd" | "snapshot" | "web") {
                 assert!(!command.has_subcommands(), "{}", command.get_name());
             }
         }

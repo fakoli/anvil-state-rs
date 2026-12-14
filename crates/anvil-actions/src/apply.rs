@@ -1,22 +1,15 @@
-//! Apply signed decisions with the same evidence and authority rules across clients.
+//! Apply explicit review decisions without signing keys or delegated approval receipts.
 use crate::{
     Refusal, RefusalKind,
     submit::{GateDetail, build_task_evidence_contract},
 };
 use anvil_core::{
-    AcceptanceDecision, AcceptanceProof, ActorId, ApprovalAuthority, ClaimId,
-    DelegatedReviewGateInput, EventId, EvidenceCategory, EvidenceGateSubmission, ParsedPrd,
-    ProofId, ReviewerReceipt, SignerKey, TaskId, TaskStatus, Timestamp, TrustList,
-    enforce_evidence_gate, evaluate_delegated_review_receipts, sha256_hex, sign_acceptance_proof,
+    AcceptanceDecision, AcceptanceProof, ActorId, ApprovalAuthority, ClaimId, EventId,
+    EvidenceCategory, EvidenceGateSubmission, ParsedPrd, ProofId, TaskId, TaskStatus, Timestamp,
+    enforce_evidence_gate, sha256_hex,
 };
 use anvil_store::{Store, TransitionTaskInput};
 use std::path::Path;
-
-impl From<anvil_core::SigningError> for Refusal {
-    fn from(error: anvil_core::SigningError) -> Self {
-        Self::new(RefusalKind::CoreError).with_detail(error.to_string())
-    }
-}
 
 /// Historical claims are considered only when explicitly requested.
 pub fn resolve_review_claim(
@@ -40,14 +33,8 @@ pub struct Review<'a> {
     pub claim_id: ClaimId,
     pub reviewer: &'a ActorId,
     pub decision: AcceptanceDecision,
-    pub signer: &'a SignerKey,
-    pub reviewer_trust: &'a TrustList,
-    pub verifier_trust: &'a TrustList,
     pub rationale: Option<String>,
     pub no_complete: bool,
-    pub delegated_policy_id: Option<&'a str>,
-    pub receipts: Option<&'a [ReviewerReceipt]>,
-    pub is_batch: bool,
     pub checkout_root: &'a Path,
     pub parsed_prd: Option<&'a ParsedPrd>,
 }
@@ -61,8 +48,7 @@ pub struct Applied<Export> {
     pub status: TaskStatus,
 }
 
-/// Persist the decision, export its signed proof, then complete eligible approvals.
-/// An export failure leaves the review available for proof regeneration.
+/// Persist the decision, export its receipt if requested, then complete eligible approvals.
 pub fn apply<Export>(
     store: &Store,
     request: Review<'_>,
@@ -74,14 +60,8 @@ pub fn apply<Export>(
         claim_id,
         reviewer,
         decision,
-        signer,
-        reviewer_trust,
-        verifier_trust,
         rationale,
         no_complete,
-        delegated_policy_id,
-        receipts: all_receipts,
-        is_batch,
         checkout_root,
         parsed_prd,
     } = request;
@@ -91,9 +71,7 @@ pub fn apply<Export>(
 
     let evidence = store.get_evidence_bundle(&task_id, &claim_id)?;
     let evidence_digest = evidence.digest()?;
-    let latest_vp = store.get_latest_verified_proof(&task_id, &claim_id)?;
 
-    // Enforce the exact same shared evidence gate predicate as `evidence-preflight` on approval!
     let inspected = (decision == AcceptanceDecision::Approved)
         .then(|| store.inspect_evidence_source(&task, parsed_prd))
         .transpose()?;
@@ -118,7 +96,7 @@ pub fn apply<Export>(
                 submitted_by: claim.holder.clone(),
                 category: EvidenceCategory::Completion,
                 bundle: evidence,
-                verified_proof: latest_vp.clone(),
+                verified_proof: None,
                 commands_run: cmds,
                 files_changed: files,
                 pr_url: None,
@@ -141,51 +119,7 @@ pub fn apply<Export>(
 
     let authority = match decision {
         AcceptanceDecision::Rejected => None,
-        AcceptanceDecision::Approved => match (delegated_policy_id, all_receipts) {
-            (Some(policy_id), Some(receipts)) => {
-                // On single-task apply, pass EVERY receipt verbatim so mismatched task receipts
-                // fail loudly; on multi-task batch apply, partition by target task_id cleanly.
-                let task_receipts: Vec<ReviewerReceipt> = if is_batch {
-                    receipts
-                        .iter()
-                        .filter(|r| r.receipt.task_id == task_id)
-                        .cloned()
-                        .collect()
-                } else {
-                    receipts.to_vec()
-                };
-                let gate = evaluate_delegated_review_receipts(
-                    &status.policy.delegated_approval,
-                    &DelegatedReviewGateInput {
-                        policy_id: policy_id.to_owned(),
-                        task_id: task_id.clone(),
-                        claim_id: claim_id.clone(),
-                        author: claim.holder.clone(),
-                        evidence_digest: evidence_digest.clone(),
-                        required_angles: Vec::new(),
-                        receipts: task_receipts.clone(),
-                    },
-                );
-                if !gate.passed {
-                    return Err(Refusal::gate_rejected(
-                        format!(
-                            "delegated review receipt gate rejected {task_id}/{claim_id} ({} violation(s))",
-                            gate.violations.len()
-                        ),
-                        GateDetail::Delegated(gate),
-                    ));
-                }
-                Some(ApprovalAuthority::DelegatedReview {
-                    policy_id: policy_id.to_owned(),
-                    receipts: task_receipts.into_iter().map(|r| r.receipt).collect(),
-                })
-            }
-            (None, None) => Some(ApprovalAuthority::human_confirmed(reviewer.clone())),
-            _ => {
-                return Err(Refusal::new(RefusalKind::InvalidInput)
-                    .with_detail("Supply both the delegated policy and receipts."));
-            }
-        },
+        AcceptanceDecision::Approved => Some(ApprovalAuthority::human_confirmed(reviewer.clone())),
     };
 
     let proof_id = ProofId::new(format!(
@@ -193,7 +127,7 @@ pub fn apply<Export>(
         &sha256_hex(format!("{task_id}:{claim_id}:{}", now.to_rfc3339_z()).as_bytes())[..12]
     ))?;
 
-    let mut acceptance = AcceptanceProof {
+    let acceptance = AcceptanceProof {
         id: proof_id,
         project_id: status.project_id.clone(),
         prd_id: task.prd_id,
@@ -203,27 +137,24 @@ pub fn apply<Export>(
         reviewer_id: reviewer.clone(),
         accepted_at: now,
         evidence_digest,
-        verified_proof_id: latest_vp.map(|vp| vp.id),
+        verified_proof_id: None,
         rationale,
         algorithm: String::new(),
         public_key: String::new(),
         signer_id: String::new(),
         signature: String::new(),
     };
-    sign_acceptance_proof(signer, &mut acceptance)?;
 
     let review_ev = store.apply_inspected_review(
         inspected.as_ref(),
         acceptance.clone(),
-        reviewer_trust,
-        verifier_trust,
         authority.as_ref(),
         reviewer.clone(),
         now,
     )?;
     let proof_export = export_proof(&review_ev.id, &acceptance).map_err(|error| {
         let detail = format!(
-            "The decision for {task_id} was recorded, but its proof could not be exported. {}",
+            "The decision for {task_id} was recorded, but its receipt could not be exported. {}",
             error.detail().unwrap_or(error.message())
         );
         error.with_detail(detail)
@@ -236,14 +167,7 @@ pub fn apply<Export>(
     let mut completion_event_id = None;
 
     if decision == AcceptanceDecision::Approved && !no_complete {
-        let complete_ev = store.complete_task(
-            &task_id,
-            &claim_id,
-            reviewer_trust,
-            verifier_trust,
-            reviewer.clone(),
-            now,
-        )?;
+        let complete_ev = store.complete_task(&task_id, &claim_id, reviewer.clone(), now)?;
         completion_event_id = Some(complete_ev.id);
         final_status = TaskStatus::Done;
     }

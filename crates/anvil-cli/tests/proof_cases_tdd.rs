@@ -340,15 +340,6 @@ struct CaseEnv {
     repo: PathBuf,
 }
 
-struct TrustApplyArgs<'a> {
-    cwd: &'a Path,
-    task_id: &'a str,
-    claim_id: &'a str,
-    keys_dir: &'a Path,
-    trust_list: &'a Path,
-    verifier_trust_list: &'a Path,
-}
-
 impl CaseEnv {
     fn new() -> Self {
         let tmp = TempDir::new().expect("tempdir");
@@ -598,54 +589,6 @@ impl CaseEnv {
             }
         }
     }
-    fn apply_approve_with_trust(
-        &self,
-        iface: Interface,
-        args: TrustApplyArgs<'_>,
-    ) -> (bool, Value) {
-        match iface {
-            Interface::Cli => self.cli_json(
-                args.cwd,
-                &[
-                    "--actor",
-                    "human:reviewer",
-                    "apply",
-                    args.task_id,
-                    "--claim",
-                    args.claim_id,
-                    "--reviewer",
-                    "human:reviewer",
-                    "--decision",
-                    "approved",
-                    "--keys-dir",
-                    args.keys_dir.to_str().unwrap(),
-                    "--trust-list",
-                    args.trust_list.to_str().unwrap(),
-                    "--verifier-trust-list",
-                    args.verifier_trust_list.to_str().unwrap(),
-                    "--rationale",
-                    "attempt approval with untrusted verifier proof",
-                ],
-            ),
-            Interface::Mcp => {
-                let mut client = StdioMcpClient::spawn(args.cwd, &self.home);
-                client.call(
-                    "apply",
-                    json!({
-                        "task_id": args.task_id,
-                        "claim": args.claim_id,
-                        "actor": "human:reviewer",
-                        "reviewer": "human:reviewer",
-                        "decision": "approved",
-                        "keys_dir": args.keys_dir.to_str().unwrap(),
-                        "trust_list": args.trust_list.to_str().unwrap(),
-                        "verifier_trust_list": args.verifier_trust_list.to_str().unwrap(),
-                        "rationale": "attempt approval with untrusted verifier proof",
-                    }),
-                )
-            }
-        }
-    }
 }
 
 fn assert_domain_refusal(case_id: &str, iface: Interface, ok: bool, resp: &Value) -> String {
@@ -779,10 +722,11 @@ fn run_single_case(case_id: &str, iface: Interface) -> ObservedOutcome {
 
         "untrusted_forged_verified_proof" => {
             let env = CaseEnv::new();
-            let (tid, cid, wt) =
+            let (tid, _cid, wt) =
                 env.add_claimed_task(iface, "Untrusted forged proof", "./scripts/check_file");
 
-            // Satisfy the file check and submit legacy completion evidence so the task enters needs_review.
+            // Satisfy the file check and submit legacy completion evidence without running
+            // automatic local checks (`check_results`).
             fs::write(wt.join(".anvil-proof-ok"), "ok\n").unwrap();
             git(&wt, &env.home, &["add", ".anvil-proof-ok"]);
             git(&wt, &env.home, &["commit", "-q", "-m", "add proof marker"]);
@@ -790,95 +734,20 @@ fn run_single_case(case_id: &str, iface: Interface) -> ObservedOutcome {
                 env.submit_legacy(iface, &wt, &tid, &["./scripts/check_file"], None);
             assert!(
                 sub_ok,
-                "{case_id} ({iface:?}) completion submit must succeed before verify: {sub_resp}"
+                "{case_id} ({iface:?}) completion submit must succeed before apply: {sub_resp}"
             );
 
-            // Generate trusted verifier, trusted reviewer, and untrusted verifier Ed25519 keys.
-            let trusted_verifier_keys = env._tmp.path().join("trusted-verifier-keys");
-            let trusted_reviewer_keys = env._tmp.path().join("trusted-reviewer-keys");
-            let untrusted_verifier_keys = env._tmp.path().join("untrusted-verifier-keys");
-            let (ok_vk, vk_json) = env.cli_json(
-                &wt,
-                &[
-                    "keygen",
-                    "--keys-dir",
-                    trusted_verifier_keys.to_str().unwrap(),
-                ],
-            );
-            assert!(ok_vk, "trusted verifier keygen failed: {vk_json}");
-            let trusted_v_pub = vk_json["data"]["public_key"].as_str().unwrap();
-
-            let (ok_rk, rk_json) = env.cli_json(
-                &wt,
-                &[
-                    "keygen",
-                    "--keys-dir",
-                    trusted_reviewer_keys.to_str().unwrap(),
-                ],
-            );
-            assert!(ok_rk, "trusted reviewer keygen failed: {rk_json}");
-            let trusted_r_fp = rk_json["data"]["signer_id"].as_str().unwrap();
-
-            let (ok_uk, uk_json) = env.cli_json(
-                &wt,
-                &[
-                    "keygen",
-                    "--keys-dir",
-                    untrusted_verifier_keys.to_str().unwrap(),
-                ],
-            );
-            assert!(ok_uk, "untrusted verifier keygen failed: {uk_json}");
-            let untrusted_v_pub = uk_json["data"]["public_key"].as_str().unwrap();
-
-            let v_trust_file = env._tmp.path().join("trusted_verifiers.txt");
-            let r_trust_file = env._tmp.path().join("trusted_reviewers.txt");
-            let forged_v_trust_file = env._tmp.path().join("forged_verifiers.txt");
-            fs::write(&v_trust_file, format!("{trusted_v_pub}\n")).unwrap();
-            fs::write(&r_trust_file, format!("{trusted_r_fp} primary\n")).unwrap();
-            fs::write(&forged_v_trust_file, format!("{untrusted_v_pub}\n")).unwrap();
-
-            // Sign VerifiedProof with the untrusted Ed25519 verifier key.
-            let (ver_ok, ver_resp) = env.cli_json(
-                &wt,
-                &[
-                    "verify",
-                    &tid,
-                    "--claim",
-                    &cid,
-                    "--verifier",
-                    "agent:forged-verifier",
-                    "--keys-dir",
-                    untrusted_verifier_keys.to_str().unwrap(),
-                    "--trust-list",
-                    forged_v_trust_file.to_str().unwrap(),
-                ],
-            );
-            assert!(
-                ver_ok,
-                "{case_id} ({iface:?}) signing forged verify proof failed: {ver_resp}"
-            );
-
-            // Trusted reviewer approves, but verifier trust list MUST reject the untrusted verifier key.
-            let (app_ok, app_resp) = env.apply_approve_with_trust(
-                iface,
-                TrustApplyArgs {
-                    cwd: &wt,
-                    task_id: &tid,
-                    claim_id: &cid,
-                    keys_dir: &trusted_reviewer_keys,
-                    trust_list: &r_trust_file,
-                    verifier_trust_list: &v_trust_file,
-                },
-            );
+            // Legacy evidence without passing local `check_results` MUST fail closed on approval.
+            let (app_ok, app_resp) = env.apply_approve(iface, &wt, &tid);
             let code = assert_domain_refusal(case_id, iface, app_ok, &app_resp);
-            assert_ne!(
-                code, "not_found",
-                "{case_id} ({iface:?}) must fail due to untrusted verifier key, not missing evidence: {app_resp}"
+            assert_eq!(
+                code, "evidence_gate_failed",
+                "{case_id} ({iface:?}) must fail with evidence_gate_failed when local checks never passed: {app_resp}"
             );
             let text = app_resp.to_string().to_lowercase();
             assert!(
-                text.contains("trust") || text.contains("verifier") || text.contains("signer"),
-                "{case_id} ({iface:?}) refusal must specifically cite untrusted verifier key: {app_resp}"
+                text.contains("local checks") && text.contains("legacy proof"),
+                "{case_id} ({iface:?}) refusal must cite missing local checks / legacy proof: {app_resp}"
             );
             classify_task_state(&env.show_task(iface, &wt, &tid))
         }

@@ -58,6 +58,66 @@ fn cli_version_and_hook_smoke_work() {
     assert_eq!(payload["data"]["hook"], "smoke");
 }
 
+fn record_passing_local_checks_in_store(
+    state_dir: &Path,
+    task_id: &str,
+    claim_id: Option<&str>,
+    commit_sha: Option<&str>,
+) {
+    use anvil_core::{
+        ActorId, CheckCompletedData, CheckOutcomeKind, CheckReuseInputs, ClaimId, TaskId, Timestamp,
+    };
+    let store = anvil_store::Store::open(state_dir).expect("open store for check recording");
+    let tid = TaskId::new(task_id).expect("valid task id");
+    let cid = claim_id.map(|c| ClaimId::new(c).expect("valid claim id"));
+    let task = store.get_task(&tid).expect("load task");
+    let checker_id = ActorId::new("agent:checker").expect("valid checker actor");
+    let now = Timestamp::now();
+    let commit = commit_sha
+        .unwrap_or("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+        .to_owned();
+    for (idx, cmd) in task
+        .verification_contract
+        .required_commands
+        .iter()
+        .enumerate()
+    {
+        let reuse_inputs = CheckReuseInputs {
+            tree: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_owned(),
+            command: cmd.clone(),
+            working_dir_rel: ".".to_owned(),
+            os: "linux-x86_64".to_owned(),
+            program_version: "unknown".to_owned(),
+            setup_commands: Vec::new(),
+            check_env: std::collections::BTreeMap::new(),
+        };
+        let reuse_key = reuse_inputs.reuse_key().expect("reuse key");
+        store
+            .record_check_completed(
+                CheckCompletedData {
+                    result_id: format!("CHK-CLI-{}-{idx}", tid.as_str().replace(':', "-")),
+                    check_id: None,
+                    task_id: tid.clone(),
+                    claim_id: cid.clone(),
+                    commit_sha: Some(commit.clone()),
+                    reuse_inputs,
+                    reuse_key,
+                    outcome: CheckOutcomeKind::Passed,
+                    exit_code: Some(0),
+                    attempt_count: 1,
+                    test_count: None,
+                    output_extract: "ok".to_owned(),
+                    next_step: None,
+                    reused_from_result_id: None,
+                    duration_ms: 5,
+                },
+                checker_id.clone(),
+                now,
+            )
+            .expect("record passing check");
+    }
+}
+
 #[test]
 fn cli_end_to_end_strict_lifecycle_verify_apply_and_replay() {
     let root = tempfile::tempdir().unwrap();
@@ -65,40 +125,7 @@ fn cli_end_to_end_strict_lifecycle_verify_apply_and_replay() {
     let work_dir = root.path().join("work");
     fs::create_dir_all(&work_dir).unwrap();
 
-    let verifier_keys = root.path().join("verifier-keys");
-    let reviewer_keys = root.path().join("reviewer-keys");
-    let untrusted_keys = root.path().join("untrusted-keys");
-
-    // 1. Keygen for independent verifier, trusted reviewer, and untrusted signer
-    let (ok, v_key_json) = run_json(
-        &state_dir,
-        &["keygen", "--keys-dir", verifier_keys.to_str().unwrap()],
-    );
-    assert!(ok, "verifier keygen failed: {v_key_json}");
-    let v_pub = v_key_json["data"]["public_key"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-
-    let (ok, r_key_json) = run_json(
-        &state_dir,
-        &["keygen", "--keys-dir", reviewer_keys.to_str().unwrap()],
-    );
-    assert!(ok, "reviewer keygen failed: {r_key_json}");
-    let r_fp = r_key_json["data"]["signer_id"].as_str().unwrap().to_owned();
-
-    let (ok, _) = run_json(
-        &state_dir,
-        &["keygen", "--keys-dir", untrusted_keys.to_str().unwrap()],
-    );
-    assert!(ok);
-
-    let v_trust_file = root.path().join("trusted_verifiers.txt");
-    let r_trust_file = root.path().join("trusted_reviewers.txt");
-    fs::write(&v_trust_file, format!("# verifiers\n{v_pub}\n")).unwrap();
-    fs::write(&r_trust_file, format!("# reviewers\n{r_fp} primary\n")).unwrap();
-
-    // 2. Init + Status
+    // 1. Init + Status
     let (ok, init_json) = run_json(
         &state_dir,
         &["init", "--name", "CLI E2E", "--project-id", "cli-e2e"],
@@ -203,60 +230,17 @@ fn cli_end_to_end_strict_lifecycle_verify_apply_and_replay() {
             "human:reviewer",
             "--decision",
             "approved",
-            "--keys-dir",
-            reviewer_keys.to_str().unwrap(),
-            "--trust-list",
-            r_trust_file.to_str().unwrap(),
-            "--verifier-trust-list",
-            v_trust_file.to_str().unwrap(),
         ],
     );
-    assert!(!ok_early, "apply before independent verification must fail");
-
-    // 7. Run independent verify (S1 moat)
-    let (ok, ver_json) = run_json(
-        &state_dir,
-        &[
-            "verify",
-            "T001",
-            "--claim",
-            "CLM-0001",
-            "--verifier",
-            "agent:verifier",
-            "--keys-dir",
-            verifier_keys.to_str().unwrap(),
-            "--trust-list",
-            v_trust_file.to_str().unwrap(),
-            "--cwd",
-            work_dir.to_str().unwrap(),
-        ],
+    assert!(
+        !ok_early,
+        "apply before passing local check_results must fail"
     );
-    assert!(ok, "verify failed: {ver_json}");
-    assert_eq!(ver_json["data"]["all_passed"], true);
 
-    // 8. Apply with untrusted key MUST FAIL (fail-closed)
-    let (ok_untrusted, _) = run_json(
-        &state_dir,
-        &[
-            "apply",
-            "T001",
-            "--claim",
-            "CLM-0001",
-            "--reviewer",
-            "human:reviewer",
-            "--decision",
-            "approved",
-            "--keys-dir",
-            untrusted_keys.to_str().unwrap(),
-            "--trust-list",
-            r_trust_file.to_str().unwrap(),
-            "--verifier-trust-list",
-            v_trust_file.to_str().unwrap(),
-        ],
-    );
-    assert!(!ok_untrusted, "untrusted signer must fail closed");
+    // 7. Record passing local check_results
+    record_passing_local_checks_in_store(&state_dir, "T001", Some("CLM-0001"), None);
 
-    // 9. Self-review MUST FAIL
+    // 8. Self-review MUST FAIL
     let (ok_self, _) = run_json(
         &state_dir,
         &[
@@ -268,17 +252,11 @@ fn cli_end_to_end_strict_lifecycle_verify_apply_and_replay() {
             "agent:worker",
             "--decision",
             "approved",
-            "--keys-dir",
-            reviewer_keys.to_str().unwrap(),
-            "--trust-list",
-            r_trust_file.to_str().unwrap(),
-            "--verifier-trust-list",
-            v_trust_file.to_str().unwrap(),
         ],
     );
     assert!(!ok_self, "self-review must be rejected");
 
-    // 10. Trusted independent apply -> Done!
+    // 9. Explicit independent apply -> Done!
     let (ok, apply_json) = run_json(
         &state_dir,
         &[
@@ -290,14 +268,8 @@ fn cli_end_to_end_strict_lifecycle_verify_apply_and_replay() {
             "human:reviewer",
             "--decision",
             "approved",
-            "--keys-dir",
-            reviewer_keys.to_str().unwrap(),
-            "--trust-list",
-            r_trust_file.to_str().unwrap(),
-            "--verifier-trust-list",
-            v_trust_file.to_str().unwrap(),
             "--rationale",
-            "Independently verified",
+            "Verified",
         ],
     );
     assert!(ok, "apply failed: {apply_json}");
@@ -731,27 +703,24 @@ fn cli_prd_qualification_and_bare_id_disambiguation_never_cross_targets_default(
         let (ok, result, _, _) = run_cli_with_env(
             None,
             &[("HOME", home)],
-            &["--cwd", repo_s, "--json", "proof", "export", "T001"],
+            &["--cwd", repo_s, "--json", "show", "T001"],
         );
         assert!(!ok);
         assert_eq!(
             result["error"]["candidates"],
-            serde_json::json!(["default:T001", "feature-x:T001"])
+            serde_json::json!([
+                "default:T001 (prd=PRD-default)",
+                "feature-x:T001 (prd=PRD-feature-x)"
+            ])
         );
-        for candidate in result["error"]["candidates"].as_array().unwrap() {
+        for candidate in ["default:T001", "feature-x:T001"] {
             let (ok, resolved, _, _) = run_cli_with_env(
                 None,
                 &[("HOME", home)],
-                &[
-                    "--cwd",
-                    repo_s,
-                    "--json",
-                    "show",
-                    candidate.as_str().unwrap(),
-                ],
+                &["--cwd", repo_s, "--json", "show", candidate],
             );
             assert!(ok);
-            assert_eq!(&resolved["data"]["task_id"], candidate);
+            assert_eq!(resolved["data"]["task_id"], candidate);
         }
     }
 
@@ -2065,14 +2034,6 @@ fn cli_full_surface_prd_parse_plan_next_packet_preflight_snapshot_and_proof() {
     assert!(ok, "packet --attempt failed: {att_json} / {err}");
     assert!(att_json["data"]["attempt_digest"].as_str().unwrap().len() == 64);
 
-    let (ok, pre_json, _, err) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &["--cwd", repo_s, "--json", "evidence-preflight", "T001"],
-    );
-    assert!(ok, "evidence-preflight failed: {pre_json} / {err}");
-    assert_eq!(pre_json["data"]["gate_preview"]["passed"], false);
-
     let backup_dir = temp.path().join("backup-1");
     let restore_dir = temp.path().join("restored-state");
     let (ok, snap_json, _, err) = run_cli_with_env(
@@ -2110,602 +2071,6 @@ fn cli_full_surface_prd_parse_plan_next_packet_preflight_snapshot_and_proof() {
     );
     assert!(ok, "snapshot restore failed: {rest_snap} / {err}");
     assert_eq!(rest_snap["data"]["matched_backup_db_snapshot"], true);
-
-    // 4. `proof list` and offline `proof verify`
-    let (ok, proof_list, _, err) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &["--cwd", repo_s, "--json", "proof", "list", "T001"],
-    );
-    assert!(ok, "proof list failed: {proof_list} / {err}");
-}
-
-#[test]
-fn cli_delegated_approval_requires_three_independent_receipts() {
-    let temp = tempfile::tempdir().unwrap();
-    let fake_home = temp.path().join("home");
-    let repo = temp.path().join("repo");
-    fs::create_dir_all(&fake_home).unwrap();
-    fs::create_dir_all(&repo).unwrap();
-    let home = fake_home.to_str().unwrap();
-    let repo_s = repo.to_str().unwrap();
-
-    // 1. Init with delegated approval policy enabled (`N >= 3`); `< 3` MUST fail closed!
-    let (ok_weak, _, _, _) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &[
-            "--cwd",
-            repo_s,
-            "--json",
-            "init",
-            "--name",
-            "Campaign",
-            "--enable-delegated-approval",
-            "--min-independent-reviews",
-            "2",
-        ],
-    );
-    assert!(!ok_weak, "min_independent_reviews < 3 MUST fail closed");
-
-    let (ok, _, _, err) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &[
-            "--cwd",
-            repo_s,
-            "--json",
-            "init",
-            "--name",
-            "Campaign",
-            "--enable-delegated-approval",
-            "--min-independent-reviews",
-            "3",
-        ],
-    );
-    assert!(ok, "init with delegated N=3 failed: {err}");
-
-    let source = sample_prd_markdown("Campaign").replace("printf 'core-ok'", "printf 'wave-ok'");
-    plan_source(&repo, home, "default", &source, false);
-    // 3. Setup keys & trust lists for verifier + delegated coordinator signer
-    let v_keys = temp.path().join("v-keys");
-    let r_keys = temp.path().join("r-keys");
-    let (ok, vk, _, _) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &[
-            "--cwd",
-            repo_s,
-            "--json",
-            "keygen",
-            "--keys-dir",
-            v_keys.to_str().unwrap(),
-        ],
-    );
-    assert!(ok);
-    let (ok, rk, _, _) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &[
-            "--cwd",
-            repo_s,
-            "--json",
-            "keygen",
-            "--keys-dir",
-            r_keys.to_str().unwrap(),
-        ],
-    );
-    assert!(ok);
-    let v_trust = temp.path().join("v_trust.txt");
-    let r_trust = temp.path().join("r_trust.txt");
-    fs::write(
-        &v_trust,
-        format!("{}\n", vk["data"]["public_key"].as_str().unwrap()),
-    )
-    .unwrap();
-    fs::write(
-        &r_trust,
-        format!("{}\n", rk["data"]["signer_id"].as_str().unwrap()),
-    )
-    .unwrap();
-
-    // Claim, submit and verify under the delegated policy.
-    let (ok, c1, _, _) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &[
-            "--cwd",
-            repo_s,
-            "--json",
-            "--actor",
-            "builder-1",
-            "claim",
-            "T001",
-            "--claim-id",
-            "CLM-W1",
-        ],
-    );
-    assert!(ok, "claim T001 failed: {c1}");
-    let (ok, sub1, _, err) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &[
-            "--cwd",
-            repo_s,
-            "--json",
-            "--actor",
-            "builder-1",
-            "submit",
-            "T001",
-            "--cmd",
-            "printf 'wave-ok'",
-        ],
-    );
-    assert!(ok, "submit T001 failed: {sub1} / {err}");
-    let ev_digest = sub1["data"]["evidence_digest"].as_str().unwrap().to_owned();
-
-    let (ok, _, _, err) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &[
-            "--cwd",
-            repo_s,
-            "--json",
-            "--actor",
-            "verifier-1",
-            "verify",
-            "T001",
-            "--keys-dir",
-            v_keys.to_str().unwrap(),
-            "--trust-list",
-            v_trust.to_str().unwrap(),
-        ],
-    );
-    assert!(ok, "verify T001 failed: {err}");
-
-    // Delegated apply with ONLY 2 receipts MUST FAIL (`N >= 3`)!
-    let two_receipts_path = temp.path().join("two_receipts.json");
-    let two_receipts = serde_json::json!([
-        {
-            "receipt": {
-                "receipt_id": "PRF-R1",
-                "task_id": "T001",
-                "claim_id": "CLM-W1",
-                "evidence_digest": ev_digest,
-                "reviewer_id": "rev-1",
-                "angle": "verification",
-                "decision": "approved",
-                "reviewed_at": "2026-12-08T12:00:00Z"
-            }
-        },
-        {
-            "receipt": {
-                "receipt_id": "PRF-R2",
-                "task_id": "T001",
-                "claim_id": "CLM-W1",
-                "evidence_digest": ev_digest,
-                "reviewer_id": "rev-2",
-                "angle": "security",
-                "decision": "approved",
-                "reviewed_at": "2026-12-08T12:01:00Z"
-            }
-        }
-    ]);
-    fs::write(
-        &two_receipts_path,
-        serde_json::to_string(&two_receipts).unwrap(),
-    )
-    .unwrap();
-
-    let (ok_two, two_json, _, _) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &[
-            "--cwd",
-            repo_s,
-            "--json",
-            "--actor",
-            "coord-lead",
-            "apply",
-            "T001",
-            "--decision",
-            "approved",
-            "--keys-dir",
-            r_keys.to_str().unwrap(),
-            "--trust-list",
-            r_trust.to_str().unwrap(),
-            "--verifier-trust-list",
-            v_trust.to_str().unwrap(),
-            "--delegated-policy-id",
-            "wave-1-policy",
-            "--receipts-file",
-            two_receipts_path.to_str().unwrap(),
-        ],
-    );
-    assert!(
-        !ok_two,
-        "2 receipts MUST fail N>=3 delegated gate: {two_json}"
-    );
-
-    // Delegated apply with 3 distinct-angle independent receipts SUCCEEDS!
-    let three_receipts_path = temp.path().join("three_receipts.json");
-    let mut three_arr = two_receipts.as_array().unwrap().clone();
-    three_arr.push(serde_json::json!({
-        "receipt": {
-            "receipt_id": "PRF-R3",
-            "task_id": "T001",
-            "claim_id": "CLM-W1",
-            "evidence_digest": ev_digest,
-            "reviewer_id": "rev-3",
-            "angle": "architecture",
-            "decision": "approved",
-            "reviewed_at": "2026-12-08T12:02:00Z"
-        }
-    }));
-    fs::write(
-        &three_receipts_path,
-        serde_json::to_string(&three_arr).unwrap(),
-    )
-    .unwrap();
-
-    let (ok_three, three_json, _, err) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &[
-            "--cwd",
-            repo_s,
-            "--json",
-            "--actor",
-            "coord-lead",
-            "apply",
-            "T001",
-            "--decision",
-            "approved",
-            "--keys-dir",
-            r_keys.to_str().unwrap(),
-            "--trust-list",
-            r_trust.to_str().unwrap(),
-            "--verifier-trust-list",
-            v_trust.to_str().unwrap(),
-            "--delegated-policy-id",
-            "wave-1-policy",
-            "--receipts-file",
-            three_receipts_path.to_str().unwrap(),
-        ],
-    );
-    assert!(
-        ok_three,
-        "3 distinct-angle delegated receipts should pass: {three_json} / {err}"
-    );
-    assert_eq!(three_json["data"]["task_status"], "done");
-    // Close the remaining work without accepting it.
-    let (ok, closed, _, err) = run_cli_with_env(
-        Some(&repo),
-        &[("HOME", home)],
-        &[
-            "--json",
-            "apply",
-            "T002",
-            "--supersede",
-            "--rationale",
-            "Replaced by follow-up",
-        ],
-    );
-    assert!(ok, "{closed} {err}");
-    assert_eq!(closed["data"]["closed"].as_array().unwrap().len(), 1);
-}
-
-#[test]
-fn cli_anti_gaming_offline_proof_verify_and_disabled_delegated_policy_fail_closed() {
-    let temp = tempfile::tempdir().unwrap();
-    let fake_home = temp.path().join("home");
-    let repo = temp.path().join("repo");
-    fs::create_dir_all(&fake_home).unwrap();
-    fs::create_dir_all(&repo).unwrap();
-    let home = fake_home.to_str().unwrap();
-    let repo_s = repo.to_str().unwrap();
-
-    // Default init has delegated_approval.enabled == false (human confirmation default)
-    let (ok, init_json, _, err) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &[
-            "init",
-            "--cwd",
-            repo_s,
-            "--json",
-            "--actor",
-            "lead",
-            "--name",
-            "Strict Default",
-        ],
-    );
-    assert!(
-        ok,
-        "init with trailing global flags failed: {init_json} / {err}"
-    );
-    assert_eq!(
-        init_json["data"]["policy"]["delegated_approval"]["enabled"],
-        false
-    );
-
-    // Every top-level subcommand accepts uniform global flags `--cwd`, `--json`, `--prd`, `--actor`
-    for sub in [
-        "init",
-        "status",
-        "prd",
-        "plan",
-        "next",
-        "show",
-        "list",
-        "add",
-        "claim",
-        "release",
-        "packet",
-        "evidence-preflight",
-        "submit",
-        "verify",
-        "apply",
-        "snapshot",
-        "keygen",
-        "proof",
-    ] {
-        let out = anvil_bin().args([sub, "--help"]).output().unwrap();
-        assert!(out.status.success(), "{sub} --help failed");
-        let help = String::from_utf8_lossy(&out.stdout);
-        for flag in ["--cwd", "--json", "--prd", "--actor"] {
-            assert!(
-                help.contains(flag),
-                "subcommand `{sub}` missing global flag `{flag}` in help:\n{help}"
-            );
-        }
-    }
-
-    plan_source(
-        &repo,
-        home,
-        "default",
-        &sample_prd_markdown("Anti-gaming test").replace("printf 'core-ok'", "printf 'real-pass'"),
-        false,
-    );
-    let (ok, _, _, _) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &[
-            "claim",
-            "T001",
-            "--claim-id",
-            "CLM-AG1",
-            "--cwd",
-            repo_s,
-            "--json",
-            "--prd",
-            "default",
-            "--actor",
-            "builder-1",
-        ],
-    );
-    assert!(ok);
-
-    // Anti-gaming: submit with `pytest --collect-only` MUST fail closed!
-    let (ok_game, game_json, _, _) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &[
-            "submit",
-            "T001",
-            "--cmd",
-            "pytest --collect-only",
-            "--cwd",
-            repo_s,
-            "--json",
-            "--prd",
-            "default",
-            "--actor",
-            "builder-1",
-        ],
-    );
-    assert!(!ok_game, "collect-only test command must be rejected");
-    assert_eq!(game_json["error"]["code"], "evidence_gate_failed");
-
-    // Legitimate submit + verify
-    let (ok_sub, sub_json, _, err) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &[
-            "submit",
-            "T001",
-            "--cmd",
-            "printf 'real-pass'",
-            "--cwd",
-            repo_s,
-            "--json",
-            "--prd",
-            "default",
-            "--actor",
-            "builder-1",
-        ],
-    );
-    assert!(ok_sub, "legitimate submit failed: {sub_json} / {err}");
-    let ev_digest = sub_json["data"]["evidence_digest"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-
-    let v_keys = temp.path().join("v-keys");
-    let r_keys = temp.path().join("r-keys");
-    let (ok, vk, _, _) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &[
-            "keygen",
-            "--keys-dir",
-            v_keys.to_str().unwrap(),
-            "--cwd",
-            repo_s,
-            "--json",
-        ],
-    );
-    assert!(ok);
-    let (ok, rk, _, _) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &[
-            "keygen",
-            "--keys-dir",
-            r_keys.to_str().unwrap(),
-            "--cwd",
-            repo_s,
-            "--json",
-        ],
-    );
-    assert!(ok);
-    let v_trust = temp.path().join("v_trust.txt");
-    let r_trust = temp.path().join("r_trust.txt");
-    fs::write(
-        &v_trust,
-        format!("{}\n", vk["data"]["public_key"].as_str().unwrap()),
-    )
-    .unwrap();
-    fs::write(
-        &r_trust,
-        format!("{}\n", rk["data"]["signer_id"].as_str().unwrap()),
-    )
-    .unwrap();
-
-    let (ok_ver, ver_json, _, err) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &[
-            "verify",
-            "T001",
-            "--keys-dir",
-            v_keys.to_str().unwrap(),
-            "--trust-list",
-            v_trust.to_str().unwrap(),
-            "--cwd",
-            repo_s,
-            "--json",
-            "--actor",
-            "verifier-1",
-        ],
-    );
-    assert!(ok_ver, "verify failed: {ver_json} / {err}");
-
-    // Omitting `--decision` without `--supersede` MUST fail closed (`invalid_input`)!
-    let (ok_missing_dec, missing_dec_json, _, _) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &[
-            "apply",
-            "T001",
-            "--keys-dir",
-            r_keys.to_str().unwrap(),
-            "--trust-list",
-            r_trust.to_str().unwrap(),
-            "--verifier-trust-list",
-            v_trust.to_str().unwrap(),
-            "--cwd",
-            repo_s,
-            "--json",
-            "--actor",
-            "coord",
-        ],
-    );
-    assert!(
-        !ok_missing_dec,
-        "apply without --decision or --supersede MUST fail closed: {missing_dec_json}"
-    );
-    assert_eq!(missing_dec_json["error"]["code"], "invalid_input");
-
-    // Delegated receipts MUST fail closed when project delegated policy is disabled!
-    let receipts_file = temp.path().join("receipts_disabled.json");
-    let receipts = serde_json::json!([
-        {"receipt": {"receipt_id": "PRF-D1", "task_id": "T001", "claim_id": "CLM-AG1", "evidence_digest": ev_digest, "reviewer_id": "r1", "angle": "verification", "decision": "approved", "reviewed_at": "2026-12-08T12:00:00Z"}},
-        {"receipt": {"receipt_id": "PRF-D2", "task_id": "T001", "claim_id": "CLM-AG1", "evidence_digest": ev_digest, "reviewer_id": "r2", "angle": "security", "decision": "approved", "reviewed_at": "2026-12-08T12:01:00Z"}},
-        {"receipt": {"receipt_id": "PRF-D3", "task_id": "T001", "claim_id": "CLM-AG1", "evidence_digest": ev_digest, "reviewer_id": "r3", "angle": "architecture", "decision": "approved", "reviewed_at": "2026-12-08T12:02:00Z"}}
-    ]);
-    fs::write(&receipts_file, serde_json::to_string(&receipts).unwrap()).unwrap();
-    let (ok_del, del_json, _, _) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &[
-            "apply",
-            "T001",
-            "--decision",
-            "approved",
-            "--keys-dir",
-            r_keys.to_str().unwrap(),
-            "--trust-list",
-            r_trust.to_str().unwrap(),
-            "--verifier-trust-list",
-            v_trust.to_str().unwrap(),
-            "--delegated-policy-id",
-            "wave-disabled",
-            "--receipts-file",
-            receipts_file.to_str().unwrap(),
-            "--cwd",
-            repo_s,
-            "--json",
-            "--actor",
-            "coord",
-        ],
-    );
-    assert!(
-        !ok_del,
-        "delegated apply MUST fail closed when delegated_approval.enabled == false: {del_json}"
-    );
-
-    // Offline `proof verify` on a persisted VerifiedProof succeeds with trusted list and fails on tampered proof!
-    let (ok_plist, plist, _, _) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &["proof", "list", "T001", "--cwd", repo_s, "--json"],
-    );
-    assert!(ok_plist);
-    let vp_file = temp.path().join("vp.json");
-    fs::write(
-        &vp_file,
-        serde_json::to_string_pretty(&plist["data"]["latest_verified_proof"]).unwrap(),
-    )
-    .unwrap();
-    let (ok_pv, pv_json, _, err) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &[
-            "proof",
-            "verify",
-            vp_file.to_str().unwrap(),
-            "--trust-list",
-            v_trust.to_str().unwrap(),
-            "--cwd",
-            repo_s,
-            "--json",
-        ],
-    );
-    assert!(ok_pv, "offline proof verify failed: {pv_json} / {err}");
-    assert_eq!(pv_json["data"]["verified"], true);
-
-    // Tamper signature byte -> offline verify MUST fail closed!
-    let mut tampered = plist["data"]["latest_verified_proof"].clone();
-    tampered["signature"] = Value::String("0".repeat(128));
-    let tampered_file = temp.path().join("vp_tampered.json");
-    fs::write(&tampered_file, serde_json::to_string(&tampered).unwrap()).unwrap();
-    let (ok_bad_pv, _, _, _) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &[
-            "proof",
-            "verify",
-            tampered_file.to_str().unwrap(),
-            "--trust-list",
-            v_trust.to_str().unwrap(),
-            "--cwd",
-            repo_s,
-            "--json",
-        ],
-    );
-    assert!(!ok_bad_pv, "tampered proof MUST fail offline verification");
 }
 
 #[test]
@@ -3137,75 +2502,18 @@ Produce worktree-local source and JSON artifact.
         ],
     );
     assert!(ok_sub, "submit in wt failed: {sub_json} / {err}");
-
-    // Evidence preflight from `wt` MUST evaluate artifact assertion against `wt` (no missing artifact!).
-    let (ok_pf, pf_json, _, err) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &["--cwd", wt_s, "--json", "evidence-preflight", "T001"],
-    );
-    assert!(ok_pf, "preflight in wt failed: {pf_json} / {err}");
-    let assertion_results = pf_json["data"]["gate_preview"]["claim_verdict"]["assertion_results"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default();
-    assert!(
-        !assertion_results.is_empty()
-            && assertion_results
-                .iter()
-                .all(|r| r["passed"] == true && r["missing_artifact"] == false),
-        "artifact assertions must pass in linked worktree preflight: {pf_json}"
-    );
-    assert_eq!(
-        pf_json["data"]["gate_preview"]["claim_verdict"]["overall"],
-        "passed"
-    );
-
-    let v_keys = temp.path().join("wt-v-keys");
-    let r_keys = temp.path().join("wt-r-keys");
-    let (ok, vk, _, _) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &["keygen", "--keys-dir", v_keys.to_str().unwrap(), "--json"],
-    );
-    assert!(ok);
-    let (ok, rk, _, _) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &["keygen", "--keys-dir", r_keys.to_str().unwrap(), "--json"],
-    );
-    assert!(ok);
-    let v_trust = temp.path().join("wt_v_trust.txt");
-    let r_trust = temp.path().join("wt_r_trust.txt");
-    fs::write(
-        &v_trust,
-        format!("{}\n", vk["data"]["public_key"].as_str().unwrap()),
-    )
-    .unwrap();
-    fs::write(
-        &r_trust,
-        format!("{}\n", rk["data"]["signer_id"].as_str().unwrap()),
-    )
-    .unwrap();
-
-    let (ok_ver, ver_json, _, err) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &[
-            "--cwd",
-            wt_s,
-            "--json",
-            "--actor",
-            "verifier-wt",
-            "verify",
-            "T001",
-            "--keys-dir",
-            v_keys.to_str().unwrap(),
-            "--trust-list",
-            v_trust.to_str().unwrap(),
-        ],
-    );
-    assert!(ok_ver, "verify in wt failed: {ver_json} / {err}");
+    let wt_state_dir = sub_json["data"]["state_dir"]
+        .as_str()
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| {
+            let (_, st, _, _) = run_cli_with_env(
+                None,
+                &[("HOME", home)],
+                &["--cwd", wt_s, "--json", "status"],
+            );
+            std::path::PathBuf::from(st["data"]["state_dir"].as_str().unwrap())
+        });
+    record_passing_local_checks_in_store(&wt_state_dir, "T001", None, None);
 
     let (ok_app, app_json, _, err) = run_cli_with_env(
         None,
@@ -3220,12 +2528,6 @@ Produce worktree-local source and JSON artifact.
             "T001",
             "--decision",
             "approved",
-            "--keys-dir",
-            r_keys.to_str().unwrap(),
-            "--trust-list",
-            r_trust.to_str().unwrap(),
-            "--verifier-trust-list",
-            v_trust.to_str().unwrap(),
         ],
     );
     assert!(
@@ -3776,51 +3078,6 @@ fn cli_offline_proof_and_snapshot_commands_succeed_without_home_env() {
     );
     assert!(ok);
 
-    let v_keys = temp.path().join("off-v-keys");
-    let (ok, vk, _, _) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &["keygen", "--keys-dir", v_keys.to_str().unwrap(), "--json"],
-    );
-    assert!(ok);
-    let v_trust = temp.path().join("off_v_trust.txt");
-    fs::write(
-        &v_trust,
-        format!("{}\n", vk["data"]["public_key"].as_str().unwrap()),
-    )
-    .unwrap();
-    let (ok, _, _, _) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &[
-            "--cwd",
-            repo_s,
-            "--json",
-            "--actor",
-            "verifier",
-            "verify",
-            "T001",
-            "--keys-dir",
-            v_keys.to_str().unwrap(),
-            "--trust-list",
-            v_trust.to_str().unwrap(),
-        ],
-    );
-    assert!(ok);
-
-    let (ok, plist, _, _) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &["--cwd", repo_s, "--json", "proof", "list", "T001"],
-    );
-    assert!(ok);
-    let vp_file = temp.path().join("offline_vp.json");
-    fs::write(
-        &vp_file,
-        serde_json::to_string_pretty(&plist["data"]["latest_verified_proof"]).unwrap(),
-    )
-    .unwrap();
-
     let backup_dir = temp.path().join("offline-backup");
     let (ok, _, _, err) = run_cli_with_env(
         None,
@@ -3851,24 +3108,7 @@ fn cli_offline_proof_and_snapshot_commands_succeed_without_home_env() {
         (out.status.success(), parsed, stdout)
     };
 
-    // 1. `proof inspect` without HOME
-    let (ok, j, raw) = run_no_home(&["proof", "inspect", vp_file.to_str().unwrap(), "--json"]);
-    assert!(ok, "proof inspect without HOME failed: {raw}");
-    assert_eq!(j["data"]["proof_type"], "verified_proof");
-
-    // 2. `proof verify` without HOME
-    let (ok, j, raw) = run_no_home(&[
-        "proof",
-        "verify",
-        vp_file.to_str().unwrap(),
-        "--trust-list",
-        v_trust.to_str().unwrap(),
-        "--json",
-    ]);
-    assert!(ok, "proof verify without HOME failed: {raw}");
-    assert_eq!(j["data"]["verified"], true);
-
-    // 4. `snapshot restore` without HOME
+    // `snapshot restore` without HOME
     let restored_dir = temp.path().join("restored-offline-state");
     let (ok, j, raw) = run_no_home(&[
         "snapshot",
@@ -4448,860 +3688,6 @@ fn cli_tdd_batched_plan_and_supersede_fail_atomically_with_zero_partial_writes()
     );
 }
 
-fn verified_project() -> (tempfile::TempDir, std::path::PathBuf) {
-    let repo = claimed_project();
-    let path = repo.path();
-    let status = lease_command(path, "worker-a", &["status"], true);
-    let state = Path::new(status["data"]["state_dir"].as_str().unwrap()).to_owned();
-    let keys = lease_command(path, "verifier", &["keygen"], true);
-    let public_key = keys["data"]["public_key"].as_str().unwrap();
-    for name in ["trusted_verifiers.txt", "trusted_reviewers.txt"] {
-        fs::write(state.join(name), format!("{public_key}\n")).unwrap();
-    }
-    lease_command(
-        path,
-        "worker-a",
-        &["submit", "T001", "--cmd", "printf 'core-ok'"],
-        true,
-    );
-    lease_command(path, "verifier", &["verify", "T001"], true);
-    (repo, state)
-}
-
-#[cfg(unix)]
-#[test]
-fn cli_apply_export_failure_keeps_the_review_without_completing_the_task() {
-    use std::os::unix::fs::PermissionsExt;
-
-    let (repo, state) = verified_project();
-    let proofs = state.join("proofs");
-    let original = fs::metadata(&proofs).unwrap().permissions();
-    fs::set_permissions(&proofs, fs::Permissions::from_mode(0o500)).unwrap();
-    // Privileged test users may bypass directory permissions.
-    if tempfile::tempfile_in(&proofs).is_ok() {
-        fs::set_permissions(&proofs, original).unwrap();
-        return;
-    }
-    let (ok, result, _, stderr) = run_cli_with_env(
-        Some(repo.path()),
-        &[("HOME", repo.path().to_str().unwrap())],
-        &[
-            "--json",
-            "--actor",
-            "human:reviewer",
-            "apply",
-            "T001",
-            "--decision",
-            "approved",
-        ],
-    );
-    fs::set_permissions(&proofs, original).unwrap();
-    assert!(!ok, "{result} / {stderr}");
-    assert_eq!(result["error"]["code"], "io_error", "{result}");
-    assert!(
-        result["error"]["message"]
-            .as_str()
-            .unwrap()
-            .contains("was recorded")
-    );
-    let task = lease_command(repo.path(), "human:reviewer", &["show", "T001"], true);
-    assert_eq!(task["data"]["status"], "accepted");
-    assert_eq!(task["data"]["active_claim_id"], "CLM-A");
-    assert_eq!(proofs.read_dir().unwrap().count(), 1);
-    lease_command(
-        repo.path(),
-        "human:reviewer",
-        &["proof", "export", "T001"],
-        true,
-    );
-    assert_eq!(proofs.read_dir().unwrap().count(), 2);
-}
-
-#[test]
-fn cli_apply_exports_the_signed_decision_even_without_completion() {
-    for (decision, status) in [("approved", "accepted"), ("rejected", "rejected")] {
-        let (repo, _) = verified_project();
-        let mut args = vec!["apply", "T001", "--decision", decision];
-        if decision == "approved" {
-            args.push("--no-complete");
-        } else {
-            args.extend(["--rationale", "Needs another test"]);
-        }
-        let result = lease_command(repo.path(), "human:reviewer", &args, true);
-        let applied = &result["data"];
-        assert_eq!(applied["task_status"], status);
-        assert!(applied["completion_event_id"].is_null());
-        let proof = fs::read(applied["proof_path"].as_str().unwrap()).unwrap();
-        let signed: Value = serde_json::from_slice(&proof).unwrap();
-        assert_eq!(signed["id"], applied["acceptance_proof_id"]);
-        assert_eq!(signed["decision"], decision);
-        assert!(!signed["signature"].as_str().unwrap().is_empty());
-    }
-}
-
-#[test]
-fn cli_tdd_proof_auto_export_0600_batch_apply_and_deterministic_export_regeneration() {
-    let temp = tempfile::tempdir().unwrap();
-    let fake_home = temp.path().join("home");
-    let repo = temp.path().join("repo");
-    let v_keys = temp.path().join("v-keys");
-    let r_keys = temp.path().join("r-keys");
-    let rogue_keys = temp.path().join("rogue-keys");
-    fs::create_dir_all(&fake_home).unwrap();
-    fs::create_dir_all(&repo).unwrap();
-    let home = fake_home.to_str().unwrap();
-    let repo_s = repo.to_str().unwrap();
-
-    // 1. Keygen + trust lists
-    let (ok, vk, _, _) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &["keygen", "--keys-dir", v_keys.to_str().unwrap(), "--json"],
-    );
-    assert!(ok, "v keygen failed: {vk}");
-    let (ok, rk, _, _) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &["keygen", "--keys-dir", r_keys.to_str().unwrap(), "--json"],
-    );
-    assert!(ok, "r keygen failed: {rk}");
-    let (ok, gk, _, _) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &[
-            "keygen",
-            "--keys-dir",
-            rogue_keys.to_str().unwrap(),
-            "--json",
-        ],
-    );
-    assert!(ok, "rogue keygen failed: {gk}");
-
-    let v_trust = temp.path().join("v_trust.txt");
-    let r_trust = temp.path().join("r_trust.txt");
-    let rogue_trust = temp.path().join("rogue_trust.txt");
-    fs::write(
-        &v_trust,
-        format!("{}\n", vk["data"]["public_key"].as_str().unwrap()),
-    )
-    .unwrap();
-    fs::write(
-        &r_trust,
-        format!("{}\n", rk["data"]["public_key"].as_str().unwrap()),
-    )
-    .unwrap();
-    fs::write(
-        &rogue_trust,
-        format!("{}\n", gk["data"]["public_key"].as_str().unwrap()),
-    )
-    .unwrap();
-
-    // 2. Init + create & approve default PRD (`T001`, `T002`) + named PRD (`feature-x:T001`)
-    let (ok, init_json, _, err) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &[
-            "--cwd",
-            repo_s,
-            "--json",
-            "--actor",
-            "lead",
-            "init",
-            "--name",
-            "Proof Auto Export",
-        ],
-    );
-    assert!(ok, "init failed: {init_json} / {err}");
-    let state_dir = Path::new(init_json["data"]["state_dir"].as_str().unwrap()).to_path_buf();
-
-    let prd_file = repo.join("prd.md");
-    fs::write(&prd_file, sample_prd_markdown("Default PRD")).unwrap();
-    let fx_file = repo.join("fx.md");
-    let fx_md = sample_prd_markdown("Feature X")
-        .replace("src/core.rs", "src/fx_core.rs")
-        .replace("src/cli.rs", "src/fx_cli.rs");
-    fs::write(&fx_file, fx_md).unwrap();
-
-    for (prd_arg, file_path) in [("default", &prd_file), ("feature-x", &fx_file)] {
-        let (ok, j, _, e) = run_cli_with_env(
-            None,
-            &[("HOME", home)],
-            &[
-                "--cwd",
-                repo_s,
-                "--json",
-                "--actor",
-                "lead",
-                "--prd",
-                prd_arg,
-                "prd",
-                "parse",
-                "--file",
-                file_path.to_str().unwrap(),
-            ],
-        );
-        assert!(ok, "parse {prd_arg} failed: {j} / {e}");
-        let (ok, _, _, _) = run_cli_with_env(
-            None,
-            &[("HOME", home)],
-            &[
-                "--cwd", repo_s, "--json", "--actor", "lead", "--prd", prd_arg, "prd", "approve",
-            ],
-        );
-        assert!(ok);
-        let (ok, _, _, _) = run_cli_with_env(
-            None,
-            &[("HOME", home)],
-            &[
-                "--cwd", repo_s, "--json", "--actor", "lead", "--prd", prd_arg, "plan",
-            ],
-        );
-        assert!(ok);
-    }
-
-    // Helper closure to claim -> submit -> verify a task and assert auto-exported 0600 proof
-    let verify_task = |tid: &str, cmd_str: &str| -> (String, String) {
-        let (ok, j, _, e) = run_cli_with_env(
-            None,
-            &[("HOME", home)],
-            &[
-                "--cwd",
-                repo_s,
-                "--json",
-                "--actor",
-                "agent:worker",
-                "claim",
-                tid,
-            ],
-        );
-        assert!(ok, "claim {tid} failed: {j} / {e}");
-        let (ok, j, _, e) = run_cli_with_env(
-            None,
-            &[("HOME", home)],
-            &[
-                "--cwd",
-                repo_s,
-                "--json",
-                "--actor",
-                "agent:worker",
-                "submit",
-                tid,
-                "--cmd",
-                cmd_str,
-            ],
-        );
-        assert!(ok, "submit {tid} failed: {j} / {e}");
-        let (ok, vj, _, e) = run_cli_with_env(
-            None,
-            &[("HOME", home)],
-            &[
-                "--cwd",
-                repo_s,
-                "--json",
-                "verify",
-                tid,
-                "--verifier",
-                "agent:verifier",
-                "--keys-dir",
-                v_keys.to_str().unwrap(),
-                "--trust-list",
-                v_trust.to_str().unwrap(),
-            ],
-        );
-        assert!(ok, "verify {tid} failed: {vj} / {e}");
-        let ev_id = vj["data"]["event_id"].as_str().unwrap().to_owned();
-        let p_path = vj["data"]["proof_path"].as_str().unwrap().to_owned();
-        assert!(
-            Path::new(&p_path).is_file(),
-            "auto-exported verified proof must exist at {p_path}"
-        );
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = fs::symlink_metadata(&p_path).unwrap().permissions().mode() & 0o777;
-            assert_eq!(mode, 0o600, "exported proof {p_path} must be 0600");
-        }
-        let (ok_pv, pvj, _, e) = run_cli_with_env(
-            None,
-            &[("HOME", home)],
-            &[
-                "proof",
-                "verify",
-                &p_path,
-                "--trust-list",
-                v_trust.to_str().unwrap(),
-                "--json",
-            ],
-        );
-        assert!(
-            ok_pv,
-            "proof verify on auto-exported VerifiedProof failed: {pvj} / {e}"
-        );
-        assert_eq!(pvj["data"]["verified"], true);
-        assert_eq!(pvj["data"]["proof_type"], "verified_proof");
-        (ev_id, p_path)
-    };
-
-    // 3. Single-task verify + apply on `default:T001` (resolving cleanly to `T001`)
-    let (t1_ver_ev, t1_ver_path) = verify_task("default:T001", "printf 'core-ok'");
-    assert!(
-        t1_ver_path.ends_with(&format!("proofs/T001-{t1_ver_ev}.json")),
-        "unexpected verified proof path: {t1_ver_path}"
-    );
-
-    let (ok, a1j, _, e) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &[
-            "--cwd",
-            repo_s,
-            "--json",
-            "apply",
-            "default:T001",
-            "--decision",
-            "approved",
-            "--reviewer",
-            "human:reviewer",
-            "--keys-dir",
-            r_keys.to_str().unwrap(),
-            "--trust-list",
-            r_trust.to_str().unwrap(),
-            "--verifier-trust-list",
-            v_trust.to_str().unwrap(),
-        ],
-    );
-    assert!(ok, "apply T001 failed: {a1j} / {e}");
-    let t1_acc_ev = a1j["data"]["review_event_id"].as_str().unwrap().to_owned();
-    let t1_acc_path = a1j["data"]["proof_path"].as_str().unwrap().to_owned();
-    assert!(
-        t1_acc_path.ends_with(&format!("proofs/T001-{t1_acc_ev}.json")),
-        "unexpected acceptance proof path: {t1_acc_path}"
-    );
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = fs::symlink_metadata(&t1_acc_path)
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o777;
-        assert_eq!(mode, 0o600);
-    }
-
-    // Immediate offline `proof verify` succeeds on auto-exported AcceptanceProof, fails on tamper/rogue trust
-    let (ok_pv, pvj, _, e) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &[
-            "proof",
-            "verify",
-            &t1_acc_path,
-            "--trust-list",
-            r_trust.to_str().unwrap(),
-            "--json",
-        ],
-    );
-    assert!(ok_pv, "proof verify on AcceptanceProof failed: {pvj} / {e}");
-    assert_eq!(pvj["data"]["verified"], true);
-    assert_eq!(pvj["data"]["proof_type"], "acceptance_proof");
-
-    let (ok_rogue, _, _, _) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &[
-            "proof",
-            "verify",
-            &t1_acc_path,
-            "--trust-list",
-            rogue_trust.to_str().unwrap(),
-            "--json",
-        ],
-    );
-    assert!(!ok_rogue, "untrusted trust-list must fail proof verify");
-
-    let tampered_file = temp.path().join("tampered.json");
-    let mut tampered_val: Value =
-        serde_json::from_str(&fs::read_to_string(&t1_acc_path).unwrap()).unwrap();
-    tampered_val["rationale"] = Value::String("tampered".to_owned());
-    fs::write(
-        &tampered_file,
-        serde_json::to_string(&tampered_val).unwrap(),
-    )
-    .unwrap();
-    let (ok_tamper, _, _, _) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &[
-            "proof",
-            "verify",
-            tampered_file.to_str().unwrap(),
-            "--trust-list",
-            r_trust.to_str().unwrap(),
-            "--json",
-        ],
-    );
-    assert!(!ok_tamper, "tampered proof JSON must fail proof verify");
-
-    // 4. Multi-task batch `apply` across `default:T002` and qualified `feature-x:T001` emits `proof_paths`
-    let (_t2_ver_ev, _t2_ver_path) = verify_task("default:T002", "printf 'cli-ok'");
-    let (_fx_ver_ev, fx_ver_path) = verify_task("feature-x:T001", "printf 'core-ok'");
-    assert!(
-        Path::new(&fx_ver_path)
-            .file_name()
-            .unwrap()
-            .to_str()
-            .unwrap()
-            .starts_with("feature-x-T001-"),
-        "qualified task proof filename must replace ':' with '-': {fx_ver_path}"
-    );
-
-    let (ok_batch, batch_json, _, e) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &[
-            "--cwd",
-            repo_s,
-            "--json",
-            "apply",
-            "default:T002",
-            "feature-x:T001",
-            "--decision",
-            "approved",
-            "--reviewer",
-            "human:reviewer",
-            "--keys-dir",
-            r_keys.to_str().unwrap(),
-            "--trust-list",
-            r_trust.to_str().unwrap(),
-            "--verifier-trust-list",
-            v_trust.to_str().unwrap(),
-        ],
-    );
-    assert!(ok_batch, "batch apply failed: {batch_json} / {e}");
-    let batch_proof_paths = batch_json["data"]["proof_paths"].as_array().unwrap();
-    assert_eq!(batch_proof_paths.len(), 2);
-    for path_val in batch_proof_paths {
-        let p = path_val.as_str().unwrap();
-        assert!(Path::new(p).is_file(), "batch proof_path must exist: {p}");
-        let (ok_bpv, bpvj, _, e) = run_cli_with_env(
-            None,
-            &[("HOME", home)],
-            &[
-                "proof",
-                "verify",
-                p,
-                "--trust-list",
-                r_trust.to_str().unwrap(),
-                "--json",
-            ],
-        );
-        assert!(ok_bpv, "batch exported proof verify failed: {bpvj} / {e}");
-    }
-
-    // 5. Capture exact bytes of all 6 auto-exported proof files, delete `<state_dir>/proofs/`,
-    //    and verify deterministic byte-identical regeneration via `proof export <TASK_ID>` and `--all`!
-    let proofs_dir = state_dir.join("proofs");
-    let mut original_files: std::collections::BTreeMap<String, Vec<u8>> =
-        std::collections::BTreeMap::new();
-    for entry in fs::read_dir(&proofs_dir).unwrap() {
-        let entry = entry.unwrap();
-        let name = entry.file_name().to_str().unwrap().to_owned();
-        original_files.insert(name, fs::read(entry.path()).unwrap());
-    }
-    assert_eq!(
-        original_files.len(),
-        6,
-        "expected 3 VerifiedProof + 3 AcceptanceProof files, got {:?}",
-        original_files.keys().collect::<Vec<_>>()
-    );
-
-    fs::remove_dir_all(&proofs_dir).unwrap();
-    assert!(!proofs_dir.exists());
-
-    // Single-task export (`T001 --prd default`) regenerates T001's 2 proofs byte-identically
-    let (ok_exp1, exp1_json, _, e) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &[
-            "--cwd", repo_s, "--json", "--prd", "default", "proof", "export", "T001",
-        ],
-    );
-    assert!(ok_exp1, "proof export T001 failed: {exp1_json} / {e}");
-    assert_eq!(exp1_json["data"]["exported_count"], 2);
-    for p_val in exp1_json["data"]["proof_paths"].as_array().unwrap() {
-        let p = Path::new(p_val.as_str().unwrap());
-        let name = p.file_name().unwrap().to_str().unwrap();
-        assert_eq!(
-            fs::read(p).unwrap(),
-            original_files[name],
-            "re-exported proof {name} must be byte-identical to auto-exported original"
-        );
-    }
-
-    // Full `--all` export regenerates all 6 proofs byte-identically
-    fs::remove_dir_all(&proofs_dir).unwrap();
-    let (ok_exp_all, exp_all_json, _, e) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &["--cwd", repo_s, "--json", "proof", "export", "--all"],
-    );
-    assert!(
-        ok_exp_all,
-        "proof export --all failed: {exp_all_json} / {e}"
-    );
-    assert_eq!(exp_all_json["data"]["exported_count"], 6);
-    let mut regenerated_files: std::collections::BTreeMap<String, Vec<u8>> =
-        std::collections::BTreeMap::new();
-    for entry in fs::read_dir(&proofs_dir).unwrap() {
-        let entry = entry.unwrap();
-        let name = entry.file_name().to_str().unwrap().to_owned();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = fs::symlink_metadata(entry.path())
-                .unwrap()
-                .permissions()
-                .mode()
-                & 0o777;
-            assert_eq!(mode, 0o600);
-        }
-        regenerated_files.insert(name, fs::read(entry.path()).unwrap());
-    }
-    assert_eq!(regenerated_files, original_files);
-
-    // Scoped `--all --prd feature-x --out-dir <custom_dir>` exports strictly feature-x's 2 proofs
-    let custom_out = temp.path().join("custom-export").join("nested");
-    let (ok_custom, custom_json, _, e) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &[
-            "--cwd",
-            repo_s,
-            "--json",
-            "--prd",
-            "feature-x",
-            "proof",
-            "export",
-            "--all",
-            "--out-dir",
-            custom_out.to_str().unwrap(),
-        ],
-    );
-    assert!(
-        ok_custom,
-        "custom --out-dir export failed: {custom_json} / {e}"
-    );
-    assert_eq!(custom_json["data"]["exported_count"], 2);
-    for p_val in custom_json["data"]["proof_paths"].as_array().unwrap() {
-        let p = Path::new(p_val.as_str().unwrap());
-        assert!(p.starts_with(&custom_out));
-        let name = p.file_name().unwrap().to_str().unwrap();
-        assert_eq!(fs::read(p).unwrap(), original_files[name]);
-    }
-
-    assert!(lookup_text(&repo, &["proof", "--help"]).contains("export"));
-}
-
-#[test]
-fn cli_tdd_proof_export_and_auto_export_refuse_symlinks_and_invalid_inputs_fail_closed() {
-    let temp = tempfile::tempdir().unwrap();
-    let fake_home = temp.path().join("home");
-    let repo = temp.path().join("repo");
-    let keys = temp.path().join("keys");
-    fs::create_dir_all(&fake_home).unwrap();
-    fs::create_dir_all(&repo).unwrap();
-    let home = fake_home.to_str().unwrap();
-    let repo_s = repo.to_str().unwrap();
-
-    let (ok, kj, _, _) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &["keygen", "--keys-dir", keys.to_str().unwrap(), "--json"],
-    );
-    assert!(ok);
-    let trust = temp.path().join("trust.txt");
-    fs::write(
-        &trust,
-        format!("{}\n", kj["data"]["public_key"].as_str().unwrap()),
-    )
-    .unwrap();
-
-    let (ok, init_json, _, _) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &[
-            "--cwd",
-            repo_s,
-            "--json",
-            "--actor",
-            "lead",
-            "init",
-            "--name",
-            "Proof Guards",
-        ],
-    );
-    assert!(ok);
-    let state_dir = Path::new(init_json["data"]["state_dir"].as_str().unwrap()).to_path_buf();
-
-    let prd_file = repo.join("prd.md");
-    fs::write(&prd_file, sample_prd_markdown("Guard PRD")).unwrap();
-    for args in [
-        vec![
-            "--cwd",
-            repo_s,
-            "--json",
-            "--actor",
-            "lead",
-            "prd",
-            "parse",
-            "--file",
-            prd_file.to_str().unwrap(),
-        ],
-        vec![
-            "--cwd", repo_s, "--json", "--actor", "lead", "prd", "approve",
-        ],
-        vec!["--cwd", repo_s, "--json", "--actor", "lead", "plan"],
-        vec![
-            "--cwd",
-            repo_s,
-            "--json",
-            "--actor",
-            "agent:worker",
-            "claim",
-            "T001",
-        ],
-        vec![
-            "--cwd",
-            repo_s,
-            "--json",
-            "--actor",
-            "agent:worker",
-            "submit",
-            "T001",
-            "--cmd",
-            "printf 'core-ok'",
-        ],
-    ] {
-        let (ok, j, _, e) = run_cli_with_env(None, &[("HOME", home)], &args);
-        assert!(ok, "setup {args:?} failed: {j} / {e}");
-    }
-
-    // Input validation guards
-    let (ok_none, none_json, _, _) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &["--cwd", repo_s, "--json", "proof", "export"],
-    );
-    assert!(
-        !ok_none,
-        "proof export with neither TASK_ID nor --all must fail"
-    );
-    assert_eq!(none_json["error"]["code"], "invalid_input");
-
-    let (ok_both, _, _, _) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &[
-            "--cwd", repo_s, "--json", "proof", "export", "T001", "--all",
-        ],
-    );
-    assert!(
-        !ok_both,
-        "proof export with both TASK_ID and --all must fail"
-    );
-
-    let (ok_missing, missing_json, _, _) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &["--cwd", repo_s, "--json", "proof", "export", "T999"],
-    );
-    assert!(!ok_missing, "proof export for unknown task must fail");
-    assert_eq!(missing_json["error"]["code"], "not_found");
-
-    let (ok_dotdot, dotdot_json, _, _) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &[
-            "--cwd",
-            repo_s,
-            "--json",
-            "proof",
-            "export",
-            "--all",
-            "--out-dir",
-            "../escape",
-        ],
-    );
-    assert!(!ok_dotdot, "--out-dir with '..' must fail closed");
-    assert_eq!(dotdot_json["error"]["code"], "invalid_input");
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::symlink;
-
-        let outside_dir = temp.path().join("outside-target");
-        let outside_nested = outside_dir.join("existing-nested");
-        fs::create_dir_all(&outside_nested).unwrap();
-
-        // 1. Symlinked `<state_dir>/proofs` blocks `verify` BEFORE mutating store or writing outside!
-        let proofs_dir = state_dir.join("proofs");
-        symlink(&outside_dir, &proofs_dir).unwrap();
-
-        let (ok_ver_sym, ver_sym_json, _, _) = run_cli_with_env(
-            None,
-            &[("HOME", home)],
-            &[
-                "--cwd",
-                repo_s,
-                "--json",
-                "verify",
-                "T001",
-                "--verifier",
-                "agent:verifier",
-                "--keys-dir",
-                keys.to_str().unwrap(),
-                "--trust-list",
-                trust.to_str().unwrap(),
-            ],
-        );
-        assert!(
-            !ok_ver_sym,
-            "verify with symlinked <state_dir>/proofs must fail closed: {ver_sym_json}"
-        );
-        assert_eq!(ver_sym_json["error"]["code"], "invalid_input");
-        assert!(
-            fs::read_dir(&outside_dir)
-                .unwrap()
-                .filter_map(Result::ok)
-                .all(|e| e.file_name() == "existing-nested"),
-            "symlinked proofs dir must write zero files outside state_dir"
-        );
-
-        // Remove symlink -> verify succeeds and auto-exports cleanly
-        fs::remove_file(&proofs_dir).unwrap();
-        let (ok_ver, ver_json, _, e) = run_cli_with_env(
-            None,
-            &[("HOME", home)],
-            &[
-                "--cwd",
-                repo_s,
-                "--json",
-                "verify",
-                "T001",
-                "--verifier",
-                "agent:verifier",
-                "--keys-dir",
-                keys.to_str().unwrap(),
-                "--trust-list",
-                trust.to_str().unwrap(),
-            ],
-        );
-        assert!(ok_ver, "clean verify failed: {ver_json} / {e}");
-        let ver_proof_path =
-            Path::new(ver_json["data"]["proof_path"].as_str().unwrap()).to_path_buf();
-        let ver_filename = ver_proof_path.file_name().unwrap().to_os_string();
-
-        // 2. Replace `<state_dir>/proofs` with symlink again -> `apply` AND `proof export` fail closed!
-        fs::remove_dir_all(&proofs_dir).unwrap();
-        symlink(&outside_dir, &proofs_dir).unwrap();
-
-        let (ok_app_sym, app_sym_json, _, _) = run_cli_with_env(
-            None,
-            &[("HOME", home)],
-            &[
-                "--cwd",
-                repo_s,
-                "--json",
-                "apply",
-                "T001",
-                "--decision",
-                "approved",
-                "--reviewer",
-                "human:reviewer",
-                "--keys-dir",
-                keys.to_str().unwrap(),
-                "--trust-list",
-                trust.to_str().unwrap(),
-                "--verifier-trust-list",
-                trust.to_str().unwrap(),
-            ],
-        );
-        assert!(
-            !ok_app_sym,
-            "apply with symlinked <state_dir>/proofs must fail closed: {app_sym_json}"
-        );
-        assert_eq!(app_sym_json["error"]["code"], "invalid_input");
-        // Task must still be in `needs_review` (fail-closed BEFORE mutating store!)
-        let store = anvil_store::Store::open(&state_dir).unwrap();
-        assert_eq!(
-            store
-                .get_task(&anvil_core::TaskId::new("T001").unwrap())
-                .unwrap()
-                .status,
-            anvil_core::TaskStatus::NeedsReview
-        );
-
-        let (ok_exp_sym, exp_sym_json, _, _) = run_cli_with_env(
-            None,
-            &[("HOME", home)],
-            &["--cwd", repo_s, "--json", "proof", "export", "--all"],
-        );
-        assert!(
-            !ok_exp_sym,
-            "proof export with symlinked <state_dir>/proofs must fail closed: {exp_sym_json}"
-        );
-        assert_eq!(exp_sym_json["error"]["code"], "invalid_input");
-
-        // 3. Real `<state_dir>/proofs` with a pre-planted target file symlink fails closed!
-        fs::remove_file(&proofs_dir).unwrap();
-        fs::create_dir(&proofs_dir).unwrap();
-        let victim_file = outside_dir.join("victim.json");
-        symlink(&victim_file, proofs_dir.join(&ver_filename)).unwrap();
-        let (ok_file_sym, file_sym_json, _, _) = run_cli_with_env(
-            None,
-            &[("HOME", home)],
-            &["--cwd", repo_s, "--json", "proof", "export", "T001"],
-        );
-        assert!(
-            !ok_file_sym,
-            "proof export onto symlinked target file must fail closed: {file_sym_json}"
-        );
-        assert!(!victim_file.exists());
-
-        // 4. Explicit `--out-dir` pointing to a symlink OR through a symlinked ancestor fails closed!
-        let link_out = temp.path().join("link-out");
-        symlink(&outside_dir, &link_out).unwrap();
-        for bad_out in [
-            link_out.clone(),
-            link_out.join("existing-nested"),
-            link_out.join("new-child"),
-        ] {
-            let (ok_out_sym, out_sym_json, _, _) = run_cli_with_env(
-                None,
-                &[("HOME", home)],
-                &[
-                    "--cwd",
-                    repo_s,
-                    "--json",
-                    "proof",
-                    "export",
-                    "--all",
-                    "--out-dir",
-                    bad_out.to_str().unwrap(),
-                ],
-            );
-            assert!(
-                !ok_out_sym,
-                "--out-dir {} traversing symlink must fail closed: {out_sym_json}",
-                bad_out.display()
-            );
-            assert_eq!(out_sym_json["error"]["code"], "invalid_input");
-        }
-        assert!(fs::read_dir(&outside_nested).unwrap().next().is_none());
-        assert!(!outside_dir.join("new-child").exists());
-    }
-}
-
 #[test]
 fn cli_show_reads_cross_prd_conflicts_and_dependencies_without_writing() {
     let temp = ready_project();
@@ -5377,11 +3763,6 @@ fn cli_tdd_retained_commands_cold_start_and_end_to_end() {
     ] {
         assert!(claim_help.contains(option), "{claim_help}");
     }
-    let proof_help = lookup_text(&repo_dir, &["proof", "export", "--help"]);
-    assert!(
-        proof_help.contains("--all") && proof_help.contains("--out-dir"),
-        "{proof_help}"
-    );
     let web_help = anvil_bin().args(["web", "--help"]).output().unwrap();
     assert!(
         web_help.status.success(),
@@ -5710,48 +4091,17 @@ Extend shared module alongside default PRD.
     );
     assert!(ok_sub, "submit failed: {sub_json} / {e}");
 
-    // T003: keygen + verify + apply auto-exports `0600` proofs + `proof export --all` & `proof verify`.
-    let keys_dir = temp.path().join("keys");
-    let (ok_kg, kg_json, _, _) = run_cli_with_env(
+    let (_, st_json, _, _) = run_cli_with_env(
         None,
         &[("HOME", home)],
-        &[
-            "--cwd",
-            repo_s,
-            "--json",
-            "keygen",
-            "--keys-dir",
-            keys_dir.to_str().unwrap(),
-        ],
+        &["--cwd", repo_s, "--json", "status"],
     );
-    assert!(ok_kg);
-    let trust_path = temp.path().join("trust.txt");
-    fs::write(
-        &trust_path,
-        format!("{}\n", kg_json["data"]["public_key"].as_str().unwrap()),
-    )
-    .unwrap();
-
-    let (ok_v, v_json, _, e) = run_cli_with_env(
+    record_passing_local_checks_in_store(
+        Path::new(st_json["data"]["state_dir"].as_str().unwrap()),
+        "T001",
         None,
-        &[("HOME", home), ("PYTEST_ADDOPTS", "--co")],
-        &[
-            "--cwd",
-            wt_s,
-            "--prd",
-            "default",
-            "--json",
-            "verify",
-            "T001",
-            "--verifier",
-            "agent:verifier",
-            "--keys-dir",
-            keys_dir.to_str().unwrap(),
-            "--trust-list",
-            trust_path.to_str().unwrap(),
-        ],
+        sub_json["data"]["commit_sha"].as_str(),
     );
-    assert!(ok_v, "verify failed: {v_json} / {e}");
     let (ok_a, a_json, _, e) = run_cli_with_env(
         None,
         &[("HOME", home)],
@@ -5767,40 +4117,10 @@ Extend shared module alongside default PRD.
             "approved",
             "--reviewer",
             "human:reviewer",
-            "--keys-dir",
-            keys_dir.to_str().unwrap(),
-            "--trust-list",
-            trust_path.to_str().unwrap(),
-            "--verifier-trust-list",
-            trust_path.to_str().unwrap(),
         ],
     );
     assert!(ok_a, "apply failed: {a_json} / {e}");
-    let exported_acc_path = a_json["data"]["proof_path"]
-        .as_str()
-        .expect("apply must auto-export proof_path");
-    assert!(Path::new(exported_acc_path).is_file());
-
-    let (ok_exp, exp_json, _, e) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &["--cwd", repo_s, "--json", "proof", "export", "--all"],
-    );
-    assert!(ok_exp, "proof export --all failed: {exp_json} / {e}");
-    assert!(exp_json["data"]["exported_count"].as_u64().unwrap_or(0) >= 2);
-    let (ok_pv, pv_json, _, e) = run_cli_with_env(
-        None,
-        &[("HOME", home)],
-        &[
-            "--json",
-            "proof",
-            "verify",
-            exported_acc_path,
-            "--trust-list",
-            trust_path.to_str().unwrap(),
-        ],
-    );
-    assert!(ok_pv, "offline proof verify failed: {pv_json} / {e}");
+    assert_eq!(a_json["data"]["task_status"], "done");
 
     // After approval, the previously blocked cross-PRD dependency can be claimed.
     let followup = inspect(&["claim", "v2:T002", "--actor", "followup"]);
@@ -7112,14 +5432,21 @@ fn submit_stops_between_commands_when_the_claimed_branch_changes() {
 fn unplanned_gate_ignores_unrelated_markdown_with_the_same_local_id() {
     let dir = tempfile::tempdir().unwrap();
     let repo = dir.path();
+    fs::create_dir_all(repo.join("scripts")).unwrap();
+    let script = repo.join("scripts/ok");
+    fs::write(&script, "#!/bin/sh\nexit 0\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&script, perms).unwrap();
+    }
     let call = |args: &[&str]| lease_command(repo, "worker", args, true)["data"].clone();
     let state = call(&["init"]);
-    let added = call(&["add", "Standalone", "--check", "cargo test", "--claim"]);
+    let added = call(&["add", "Standalone", "--check", "./scripts/ok", "--claim"]);
     let id = added["task_id"].as_str().unwrap();
     let task = call(&["show", id]);
-    let gate = || call(&["evidence-preflight", id])["gate_preview"].clone();
-    assert_eq!(gate()["passed"], false);
-    let before = gate();
     let path = Path::new(state["state_dir"].as_str().unwrap()).join("prds");
     fs::create_dir_all(&path).unwrap();
     let source = sample_prd_markdown("Unrelated").replace(
@@ -7146,7 +5473,13 @@ fn unplanned_gate_ignores_unrelated_markdown_with_the_same_local_id() {
         source,
     )
     .unwrap();
-    assert_eq!(gate(), before);
+    let submitted = call(&["submit", id, "--cmd", "./scripts/ok"]);
+    assert_eq!(submitted["status"], "needs_review");
+    assert_eq!(submitted["evidence_gate_preview"]["passed"], true);
+    assert_eq!(
+        submitted["evidence_gate_preview"]["claim_verdict"]["assertion_results"],
+        serde_json::json!([])
+    );
 }
 
 #[test]
@@ -7529,10 +5862,6 @@ fn gap_surface_5_help_lists_everyday_commands_first_and_keeps_a_bounded_surface(
             "mcp",
             "hook",
             "web",
-            "verify",
-            "evidence-preflight",
-            "keygen",
-            "proof"
         ]
     );
     for command in main.iter().chain(&secondary) {
@@ -7541,12 +5870,11 @@ fn gap_surface_5_help_lists_everyday_commands_first_and_keeps_a_bounded_surface(
         let help = lookup_text(temp.path(), &args);
         assert!(help.contains("Usage:"), "{command}: {help}");
     }
-    // Expand the two top-level groups that advertise several operations in a single row.
+    // Expand the top-level groups that advertise several operations in a single row.
     let mut count = main.len() + secondary.len();
     for (group, commands) in [
         ("prd", &["parse", "show", "list", "approve", "template"][..]),
         ("snapshot", &["create", "restore"][..]),
-        ("proof", &["list", "export", "inspect", "verify"][..]),
         (
             "web",
             &[
@@ -7578,10 +5906,8 @@ fn gap_surface_5_help_lists_everyday_commands_first_and_keeps_a_bounded_surface(
         let mut expected = commands.to_vec();
         expected.sort_unstable();
         assert_eq!(advertised, expected, "{help}");
-        match group {
-            "web" => count += advertised.len(), // web itself starts the server
-            "proof" => count += advertised.len() - 1,
-            _ => (),
+        if group == "web" {
+            count += advertised.len(); // web itself starts the server
         }
     }
     assert!(count <= 40, "{count} commands");
@@ -7816,14 +6142,6 @@ fn gap_surface_9_removed_settings_fail_closed_with_key_and_line() {
         &["install", "claude-code", "--write"],
         &["prd", "template"],
         &["web", "list"],
-        &["proof", "inspect", "example.json"],
-        &[
-            "proof",
-            "verify",
-            "example.json",
-            "--trust-list",
-            "trust.txt",
-        ],
         &[
             "snapshot",
             "restore",
@@ -7831,7 +6149,6 @@ fn gap_surface_9_removed_settings_fail_closed_with_key_and_line() {
             "--target-state-dir",
             "restored",
         ],
-        &["keygen", "--keys-dir", "keys"],
         &["hook", "heartbeat"],
         &["hook", "session-start"],
         &["hook", "stop-gate"],

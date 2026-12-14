@@ -11,9 +11,9 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anvil_core::{
-    ActorId, CommandProof, EvidenceBundle, EvidenceGatePolicy, PrdId, PrdStatus, ProjectId,
-    ProofId, TaskId, TaskStatus, Timestamp, TrustList, VerificationContract, VerifiedCommandResult,
-    VerifiedProof, load_or_create_signer, parse_prd, sha256_hex, sign_verified_proof,
+    ActorId, CheckCompletedData, CheckOutcomeKind, CheckReuseInputs, CommandProof, EvidenceBundle,
+    EvidenceGatePolicy, PrdId, PrdStatus, ProjectId, ProofId, TaskId, TaskStatus, Timestamp,
+    VerificationContract, parse_prd, sha256_hex,
 };
 use anvil_protocol::v2::{
     API_V2_ACCEPTANCE_NOT_GRANTED, API_V2_ENDPOINT_COUNT, ActionConfirmation, ApiV2ErrorEnvelope,
@@ -2662,45 +2662,53 @@ async fn gap_surface_1_web_approval_requires_trust_independent_proof_and_current
             .expect("submit");
     }
 
-    // Create an INDEPENDENT verifier key in a separate directory and countersign T001's VerifiedProof.
-    let verifier_keys_dir = h._tmp.path().join("independent_verifier_keys");
-    let verifier_signer = load_or_create_signer(&verifier_keys_dir).expect("verifier signer");
-    let verifier_trust_only = TrustList::from_entries([verifier_signer.public_key_hex()]);
+    // Record passing local check_results for T001 (T002 stays unchecked to prove fail-closed gate).
     let cid1 = anvil_core::ClaimId::new("CLM-APP1").expect("cid1");
-    let mut vp = VerifiedProof {
-        id: ProofId::new("PRF-VER1").expect("vp id"),
-        task_id: t1.clone(),
-        claim_id: cid1.clone(),
-        verifier_id: verifier_actor.clone(),
-        verified_at: now,
-        results: vec![VerifiedCommandResult {
-            command: "cargo test -p anvil-server".to_owned(),
-            expected_exit_code: 0,
-            actual_exit_code: 0,
-            stdout_sha256: sha256_hex(b"ok"),
-            stderr_sha256: sha256_hex(b""),
-            output_sha256: sha256_hex(b"ok"),
-            duration_ms: 12,
-            timed_out: false,
-            truncated: false,
-            passed: true,
-        }],
-        all_passed: true,
-        algorithm: String::new(),
-        public_key: String::new(),
-        signer_id: String::new(),
-        signature: String::new(),
+    let reuse1 = CheckReuseInputs {
+        tree: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_owned(),
+        command: "cargo test -p anvil-server".to_owned(),
+        working_dir_rel: ".".to_owned(),
+        os: "linux-x86_64".to_owned(),
+        program_version: "unknown".to_owned(),
+        setup_commands: Vec::new(),
+        check_env: BTreeMap::new(),
     };
-    sign_verified_proof(&verifier_signer, &mut vp).expect("sign vp");
+    let reuse1_key = reuse1.reuse_key().expect("reuse key");
     store
-        .record_verification(vp, &verifier_trust_only, verifier_actor, now)
-        .expect("record verification");
+        .record_check_completed(
+            CheckCompletedData {
+                result_id: "CHK-APP1".to_owned(),
+                check_id: None,
+                task_id: t1.clone(),
+                claim_id: Some(cid1),
+                commit_sha: Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned()),
+                reuse_inputs: reuse1,
+                reuse_key: reuse1_key,
+                outcome: CheckOutcomeKind::Passed,
+                exit_code: Some(0),
+                attempt_count: 1,
+                test_count: None,
+                output_extract: "ok".to_owned(),
+                next_step: None,
+                reused_from_result_id: None,
+                duration_ms: 12,
+            },
+            verifier_actor,
+            now,
+        )
+        .expect("record check");
 
     let server = h.build_server(true);
     let router = server.router();
     let csrf = server.csrf_token().expect("csrf").to_owned();
 
-    // 1. Without `trusted_reviewers.txt`, Approve MUST fail closed (403) and NEVER write keys into `<state_dir>/`.
+    // Owner actions require no signing keys or trusted_reviewers.txt, and never write key files into state_dir.
+    assert!(
+        !h.state_dir.join("anvil_ed25519.key").exists()
+            && !h.state_dir.join("ed25519.pem").exists()
+            && !h.state_dir.join("trusted_reviewers.txt").exists(),
+        "no signing keys or trust lists should exist in state_dir"
+    );
     let (_, snap): (_, RepositorySnapshotResponseV2) = read_json(
         router
             .clone()
@@ -2716,72 +2724,6 @@ async fn gap_surface_1_web_approval_requires_trust_independent_proof_and_current
         .as_str()
         .expect("t1 ver")
         .to_owned();
-    let (st, prev_untrusted): (_, PreviewResponseV2) = read_json(
-        router
-            .clone()
-            .oneshot(post_json_req(
-                &format!(
-                    "/api/v2/repositories/{}/tasks/default/T001/preview",
-                    h.repo_id
-                ),
-                &csrf,
-                &TaskActionPreviewRequestV2 {
-                    action: TaskActionKind::Approve,
-                    task_version: t1_ver.clone(),
-                    snapshot_digest: None,
-                },
-            ))
-            .await
-            .expect("prev approve untrusted"),
-    )
-    .await;
-    assert_eq!(st, StatusCode::OK);
-    let (st, err_untrusted): (_, ApiV2ErrorEnvelope) = read_json(
-        router
-            .clone()
-            .oneshot(post_json_req(
-                &format!(
-                    "/api/v2/repositories/{}/tasks/default/T001/confirm",
-                    h.repo_id
-                ),
-                &csrf,
-                &ActionConfirmation {
-                    preview_id: prev_untrusted.preview_id,
-                    confirmed: true,
-                    reason: None,
-                    resolution: None,
-                    duplicate_of: None,
-                },
-            ))
-            .await
-            .expect("confirm approve untrusted"),
-    )
-    .await;
-    assert_eq!(st, StatusCode::FORBIDDEN);
-    assert_eq!(err_untrusted.error.code, "trust_verification_failed");
-    assert!(
-        !h.state_dir.join("anvil_ed25519.key").exists()
-            && !h.state_dir.join("ed25519.pem").exists(),
-        "signer keys must never be placed directly in state_dir"
-    );
-    assert_eq!(
-        store.get_task(&t1).expect("t1").status,
-        TaskStatus::NeedsReview
-    );
-
-    // 2. Provision reviewer key in `<state_dir>/keys/` and list BOTH reviewer and independent verifier keys
-    //    in `<state_dir>/trusted_reviewers.txt`.
-    let keys_dir = h.state_dir.join("keys");
-    let reviewer_signer = load_or_create_signer(&keys_dir).expect("reviewer signer");
-    std::fs::write(
-        h.state_dir.join("trusted_reviewers.txt"),
-        format!(
-            "{}\n{}\n",
-            reviewer_signer.public_key_hex(),
-            verifier_signer.public_key_hex()
-        ),
-    )
-    .expect("write trust list");
 
     // Even a trusted reviewer must approve the inspected evidence contract.
     let source = store.managed_prd_path(&PrdId::new("PRD-default").unwrap());
@@ -4966,14 +4908,6 @@ async fn kanban_six_column_moves_preview_and_confirm_cleanly_without_column_mism
     let store = Store::open(&h.state_dir).expect("open store");
     let now = Timestamp::now();
 
-    // Configure fail-closed reviewer trust list so `needs_review -> closed (approve)` & `reject` work cleanly.
-    let signer = load_or_create_signer(&h.state_dir.join("keys")).expect("signer");
-    std::fs::write(
-        h.state_dir.join("trusted_reviewers.txt"),
-        format!("{}\n", signer.public_key_hex()),
-    )
-    .expect("write trust list");
-
     // Add a non-default approved PRD `kanban-v2` with two drafted tasks.
     let k_pid = PrdId::new("PRD-kanban-v2").expect("k pid");
     let parsed = parse_prd(SAMPLE_PRD_MD).expect("parse");
@@ -5417,36 +5351,40 @@ async fn kanban_six_column_moves_preview_and_confirm_cleanly_without_column_mism
                 ts,
             )
             .expect("submit kt2");
-        let v_actor = ActorId::new("agent:kanban-verifier").expect("v actor");
-        let mut vp = VerifiedProof {
-            id: ProofId::new(prf_v).expect("vp"),
-            task_id: kt2.clone(),
-            claim_id: cid,
-            verifier_id: v_actor.clone(),
-            verified_at: ts,
-            results: vec![VerifiedCommandResult {
-                command: "cargo test -p anvil-server".to_owned(),
-                expected_exit_code: 0,
-                actual_exit_code: 0,
-                stdout_sha256: sha256_hex(b"ok"),
-                stderr_sha256: sha256_hex(b""),
-                output_sha256: sha256_hex(b"ok"),
-                duration_ms: 4,
-                timed_out: false,
-                truncated: false,
-                passed: true,
-            }],
-            all_passed: true,
-            algorithm: String::new(),
-            public_key: String::new(),
-            signer_id: String::new(),
-            signature: String::new(),
+        let v_actor = ActorId::new("agent:kanban-checker").expect("v actor");
+        let reuse = CheckReuseInputs {
+            tree: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_owned(),
+            command: "cargo test -p anvil-server".to_owned(),
+            working_dir_rel: ".".to_owned(),
+            os: "linux-x86_64".to_owned(),
+            program_version: "unknown".to_owned(),
+            setup_commands: Vec::new(),
+            check_env: BTreeMap::new(),
         };
-        sign_verified_proof(&signer, &mut vp).expect("sign vp");
-        let trust = TrustList::from_entries([signer.public_key_hex()]);
+        let reuse_key = reuse.reuse_key().expect("reuse key");
         store
-            .record_verification(vp, &trust, v_actor, ts)
-            .expect("record vp");
+            .record_check_completed(
+                CheckCompletedData {
+                    result_id: format!("CHK-{prf_v}"),
+                    check_id: None,
+                    task_id: kt2.clone(),
+                    claim_id: Some(cid),
+                    commit_sha: Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned()),
+                    reuse_inputs: reuse,
+                    reuse_key,
+                    outcome: CheckOutcomeKind::Passed,
+                    exit_code: Some(0),
+                    attempt_count: 1,
+                    test_count: None,
+                    output_extract: "ok".to_owned(),
+                    next_step: None,
+                    reused_from_result_id: None,
+                    duration_ms: 4,
+                },
+                v_actor,
+                ts,
+            )
+            .expect("record check");
     };
     worker_claim_and_submit(&store, "CLM-KANBAN-1", "PRF-K-C1", "PRF-K-V1");
 

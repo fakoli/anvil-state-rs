@@ -22,10 +22,6 @@ fn approval_requires_the_same_actor_and_an_explicit_human_decision() {
         Some(ApprovalAuthority::human_confirmed(
             ActorId::new("other").unwrap(),
         )),
-        Some(ApprovalAuthority::DelegatedReview {
-            policy_id: "policy".to_owned(),
-            receipts: Vec::new(),
-        }),
     ] {
         let error = approve(
             &store,

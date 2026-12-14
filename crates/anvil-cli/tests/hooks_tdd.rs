@@ -1042,40 +1042,6 @@ fn hooks_stop_gate_is_strictly_readonly_and_enforces_shared_evidence_gate() {
     );
     assert_eq!(code, Some(0));
 
-    let v_keys = temp.path().join("gc-v-keys");
-    let (code, vk, _, _) = run_cli_with_env_and_stdin(
-        None,
-        &[("HOME", home)],
-        &["keygen", "--keys-dir", v_keys.to_str().unwrap(), "--json"],
-        None,
-    );
-    assert_eq!(code, Some(0));
-    let v_trust = temp.path().join("gc_v_trust.txt");
-    fs::write(
-        &v_trust,
-        format!("{}\n", vk["data"]["public_key"].as_str().unwrap()),
-    )
-    .unwrap();
-    let (code, _, out, err) = run_cli_with_env_and_stdin(
-        None,
-        &[("HOME", home)],
-        &[
-            "--cwd",
-            repo_s,
-            "--json",
-            "--actor",
-            "verifier-1",
-            "verify",
-            "T001",
-            "--keys-dir",
-            v_keys.to_str().unwrap(),
-            "--trust-list",
-            v_trust.to_str().unwrap(),
-        ],
-        None,
-    );
-    assert_eq!(code, Some(0), "verify failed: {out} / {err}");
-
     let (code, _, sg_ok_out, sg_ok_err) = run_cli_with_env_and_stdin(
         None,
         &[("HOME", home)],

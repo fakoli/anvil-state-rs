@@ -280,12 +280,6 @@ pub fn map_store_error(err: &StoreError, forbidden_paths: &[&Path]) -> ApiError 
             err.to_string(),
             forbidden_paths,
         ),
-        StoreError::Signing(_) => ApiError::with_forbidden_paths(
-            StatusCode::FORBIDDEN,
-            "trust_verification_failed",
-            err.to_string(),
-            forbidden_paths,
-        ),
         StoreError::Core(_)
         | StoreError::InvalidClaimMetadata(_)
         | StoreError::InvalidAttestation(_)

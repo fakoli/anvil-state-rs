@@ -8,7 +8,6 @@ pub enum GateDetail {
         report: EvidenceGateReport,
         commands: Vec<CommandProof>,
     },
-    Delegated(anvil_core::DelegatedReviewGateReport),
 }
 
 use crate::checks::{

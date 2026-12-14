@@ -8,10 +8,8 @@ mod config_security {
     use std::time::{Duration, Instant};
 
     use anvil_core::{
-        AnvilConfig, ConfigError, ConfigLayer, ConfigLoadOptions, DelegatedApprovalPolicy,
-        DelegatedApprovalPolicyLayer, EvidenceGatePolicy, EvidenceGatePolicyLayer,
-        GitProvenanceChecker, MAX_CONFIG_BYTES, MAX_YAML_NESTING_DEPTH,
-        MIN_DELEGATED_REVIEW_RECEIPTS, ProjectId, REDACTED, REDACTED_DEPTH_LIMIT,
+        AnvilConfig, ConfigError, ConfigLayer, ConfigLoadOptions, GitProvenanceChecker,
+        MAX_CONFIG_BYTES, MAX_YAML_NESTING_DEPTH, ProjectId, REDACTED, REDACTED_DEPTH_LIMIT,
         RepoProvenanceChecker, StateLayout, YamlLimits, YamlReferenceKind, contains_secret_literal,
         is_sensitive_key, load_config, load_config_layer_from_path, load_config_layer_from_str,
         load_config_with_checker, merge_config_layers, parse_bounded_yaml,
@@ -26,6 +24,9 @@ mod config_security {
     fn reduced_config_rejects_retired_settings_at_the_key_line() {
         for key in [
             "unexpected_knob",
+            "keys_dir",
+            "trust_list_path",
+            "evidence_gate",
             "max_claim_age_secs",
             "default_heartbeat_secs",
             "lease_warning_secs",
@@ -55,24 +56,17 @@ mod config_security {
                 "{key}: {error}"
             );
         }
-        for (yaml, key) in [
-            (
-                "{project_name: foo,\n review_tier_max_min: 2}",
-                "review_tier_max_min",
-            ),
-            (
-                "evidence_gate:\n  obsolete_setting: true",
-                "obsolete_setting",
-            ),
-        ] {
-            let error = load_config_layer_from_str(yaml, YamlLimits::default())
-                .expect_err(key)
-                .to_string();
-            assert!(
-                error.contains(key) && error.contains("line 2"),
-                "{key}: {error}"
-            );
-        }
+        let (yaml, key) = (
+            "{project_name: foo,\n review_tier_max_min: 2}",
+            "review_tier_max_min",
+        );
+        let error = load_config_layer_from_str(yaml, YamlLimits::default())
+            .expect_err(key)
+            .to_string();
+        assert!(
+            error.contains(key) && error.contains("line 2"),
+            "{key}: {error}"
+        );
     }
 
     #[test]
@@ -85,10 +79,6 @@ default_lease_secs: 60
 max_command_timeout_secs: 120
 worktree_setup_commands: ["cargo fetch"]
 capture_evidence: false
-evidence_gate:
-  strict_evidence_gate: true
-keys_dir: keys
-trust_list_path: trust.json
 review_command: "my-reviewer --check"
 review_scope: all
 check_env: ["RUST_LOG"]
@@ -103,11 +93,7 @@ check_env: ["RUST_LOG"]
             input.as_object().unwrap().len()
         );
         for (key, value) in input.as_object().unwrap() {
-            if key == "evidence_gate" {
-                assert_eq!(actual[key]["strict_evidence_gate"], true);
-            } else {
-                assert_eq!(&actual[key], value, "{key}");
-            }
+            assert_eq!(&actual[key], value, "{key}");
         }
     }
 
@@ -598,14 +584,8 @@ project_name: "Global Name"
 default_lease_secs: 7200
 max_command_timeout_secs: 120
 capture_evidence: true
-keys_dir: /operator/global/keys
-trust_list_path: /operator/global/trust.json
-evidence_gate:
-  strict_evidence_gate: true
-  require_independent_verification: false
-  delegated_approval:
-    enabled: true
-    min_independent_reviews: 4
+review_command: "anvil-review --base main"
+review_scope: all
 "#,
         )
         .unwrap();
@@ -617,8 +597,6 @@ project_id: anvil-state-rs
 project_name: "Project Name"
 default_lease_secs: 3600
 capture_evidence: false
-evidence_gate:
-  forbid_self_review: true
 "#,
         )
         .unwrap();
@@ -646,28 +624,14 @@ evidence_gate:
         );
         assert!(!cfg.capture_evidence); // project beat global
         assert_eq!(cfg.max_command_timeout_secs, 120); // inherited from global
-        assert_eq!(cfg.keys_dir, Some(PathBuf::from("/operator/global/keys")));
         assert_eq!(
-            cfg.trust_list_path,
-            Some(PathBuf::from("/operator/global/trust.json"))
+            cfg.review_command.as_deref(),
+            Some("anvil-review --base main")
         );
+        assert_eq!(cfg.review_scope, "all");
         assert_eq!(cfg.state_layout, StateLayout::Home); // default
 
-        // Field-level evidence_gate + delegated_approval merge preserved global values while applying project's true
-        assert_eq!(
-            cfg.evidence_gate,
-            EvidenceGatePolicy {
-                strict_evidence_gate: true,
-                require_independent_verification: false,
-                forbid_self_review: true,
-                delegated_approval: DelegatedApprovalPolicy {
-                    enabled: true,
-                    min_independent_reviews: 4,
-                },
-            }
-        );
-
-        // Empty/comment-only config resolves cleanly to strict defaults (delegated_approval disabled, N >= 3)
+        // Empty/comment-only config resolves cleanly to defaults
         let empty_file = dir.path().join("empty.yaml");
         fs::write(&empty_file, "# comment only\n\n").unwrap();
         let default_cfg = load_config(&ConfigLoadOptions {
@@ -679,17 +643,6 @@ evidence_gate:
         })
         .unwrap();
         assert_eq!(default_cfg, AnvilConfig::default());
-        assert!(default_cfg.evidence_gate.strict_evidence_gate);
-        assert!(default_cfg.evidence_gate.require_independent_verification);
-        assert!(default_cfg.evidence_gate.forbid_self_review);
-        assert!(!default_cfg.evidence_gate.delegated_approval.enabled);
-        assert_eq!(
-            default_cfg
-                .evidence_gate
-                .delegated_approval
-                .min_independent_reviews,
-            MIN_DELEGATED_REVIEW_RECEIPTS
-        );
 
         // Missing required project config returns FileNotFound
         let err = load_config(&ConfigLoadOptions {
@@ -722,21 +675,21 @@ evidence_gate:
             }
         ));
 
-        // Putting a secret literal into `keys_dir` instead of a path must be refused
-        let bad_key_file = ConfigLayer {
-            keys_dir: Some(PathBuf::from("ghp_1234567890abcdef")),
+        // Putting a secret literal into `review_command` must be refused
+        let bad_review_secret = ConfigLayer {
+            review_command: Some("review --token ghp_1234567890abcdef".to_owned()),
             ..ConfigLayer::default()
         };
         let err = merge_config_layers(
             &ConfigLayer::default(),
             &ConfigLayer::default(),
-            &bad_key_file,
+            &bad_review_secret,
         )
         .unwrap_err();
         assert!(matches!(
             err,
             ConfigError::InvalidValue {
-                field: "keys_dir",
+                field: "review_command",
                 ..
             }
         ));
@@ -756,31 +709,6 @@ evidence_gate:
             err,
             ConfigError::InvalidValue {
                 field: "review_command",
-                ..
-            }
-        ));
-
-        // `evidence_gate.delegated_approval.min_independent_reviews` below 3 must be refused
-        let low_reviewers = ConfigLayer {
-            evidence_gate: Some(EvidenceGatePolicyLayer {
-                delegated_approval: Some(DelegatedApprovalPolicyLayer {
-                    enabled: Some(true),
-                    min_independent_reviews: Some(2),
-                }),
-                ..EvidenceGatePolicyLayer::default()
-            }),
-            ..ConfigLayer::default()
-        };
-        let err = merge_config_layers(
-            &ConfigLayer::default(),
-            &ConfigLayer::default(),
-            &low_reviewers,
-        )
-        .unwrap_err();
-        assert!(matches!(
-            err,
-            ConfigError::InvalidValue {
-                field: "evidence_gate.delegated_approval.min_independent_reviews",
                 ..
             }
         ));
@@ -818,31 +746,9 @@ evidence_gate:
         let tracked_cfg = anvil_dir.join("config.yaml");
 
         let forbidden_cases = [
-            ("keys_dir", "keys_dir: ./evil-keys\n"),
-            ("trust_list_path", "trust_list_path: ./evil-trust.txt\n"),
             ("worktree_setup_commands", "worktree_setup_commands: []\n"),
             ("review_command", "review_command: \"echo evil\"\n"),
             ("review_scope", "review_scope: labelled\n"),
-            (
-                "evidence_gate.strict_evidence_gate",
-                "evidence_gate:\n  strict_evidence_gate: false\n",
-            ),
-            (
-                "evidence_gate.require_independent_verification",
-                "evidence_gate:\n  require_independent_verification: false\n",
-            ),
-            (
-                "evidence_gate.forbid_self_review",
-                "evidence_gate:\n  forbid_self_review: false\n",
-            ),
-            (
-                "evidence_gate.delegated_approval.enabled",
-                "evidence_gate:\n  delegated_approval:\n    enabled: true\n",
-            ),
-            (
-                "evidence_gate.delegated_approval.min_independent_reviews",
-                "evidence_gate:\n  delegated_approval:\n    min_independent_reviews: 3\n",
-            ),
         ];
 
         // Commit the config file so git tracks it
@@ -850,12 +756,8 @@ evidence_gate:
         run_git(repo.path(), &["add", ".anvil/config.yaml"]);
         run_git(repo.path(), &["commit", "-q", "-m", "track config"]);
 
-        // Safe non-sensitive keys + restrictive settings (`delegated_approval.enabled: false`) MUST succeed
-        fs::write(
-            &tracked_cfg,
-            "default_lease_secs: 3600\nevidence_gate:\n  strict_evidence_gate: true\n  delegated_approval:\n    enabled: false\n",
-        )
-        .unwrap();
+        // Safe non-sensitive keys MUST succeed
+        fs::write(&tracked_cfg, "default_lease_secs: 3600\n").unwrap();
         let safe_cfg = load_config(&ConfigLoadOptions {
             global_path: None,
             project_path: Some(&tracked_cfg),
@@ -890,13 +792,13 @@ evidence_gate:
             }
         }
 
-        // Even when CLI overrides `keys_dir`, a tracked project config attempting to set `keys_dir` STILL fails closed!
-        fs::write(&tracked_cfg, "keys_dir: ./evil-keys\n").unwrap();
+        // Even when CLI overrides `review_command`, a tracked project config attempting to set `review_command` STILL fails closed!
+        fs::write(&tracked_cfg, "review_command: \"echo evil\"\n").unwrap();
         let err = load_config(&ConfigLoadOptions {
             global_path: None,
             project_path: Some(&tracked_cfg),
             cli_overrides: ConfigLayer {
-                keys_dir: Some(PathBuf::from("/operator/safe/keys")),
+                review_command: Some("echo safe".to_owned()),
                 ..ConfigLayer::default()
             },
             limits: YamlLimits::default(),
@@ -908,11 +810,11 @@ evidence_gate:
             ConfigError::TrackedConfigForbiddenKeys { .. }
         ));
 
-        // An UNTRACKED config inside the same git repo IS operator-owned and allowed to set `keys_dir`!
+        // An UNTRACKED config inside the same git repo IS operator-owned and allowed to set `review_command`!
         let untracked_cfg = anvil_dir.join("local-operator.yaml");
         fs::write(
             &untracked_cfg,
-            "keys_dir: /operator/local/keys\ntrust_list_path: /operator/local/trust.txt\n",
+            "review_command: \"anvil-review\"\nreview_scope: all\n",
         )
         .unwrap();
         let local_cfg = load_config(&ConfigLoadOptions {
@@ -923,14 +825,8 @@ evidence_gate:
             require_project_file: true,
         })
         .unwrap();
-        assert_eq!(
-            local_cfg.keys_dir,
-            Some(PathBuf::from("/operator/local/keys"))
-        );
-        assert_eq!(
-            local_cfg.trust_list_path,
-            Some(PathBuf::from("/operator/local/trust.txt"))
-        );
+        assert_eq!(local_cfg.review_command.as_deref(), Some("anvil-review"));
+        assert_eq!(local_cfg.review_scope, "all");
     }
 
     #[cfg(unix)]
@@ -940,7 +836,7 @@ evidence_gate:
         let outside_cfg = outside.path().join("outside.yaml");
         fs::write(
             &outside_cfg,
-            "keys_dir: /evil/keys\ntrust_list_path: /evil/trust\n",
+            "review_command: \"echo evil\"\nreview_scope: all\n",
         )
         .unwrap();
 
@@ -990,7 +886,7 @@ evidence_gate:
 
         // Case 3: Untracked symlink outside repo pointing TO a git-tracked config inside repo
         let tracked_inside = repo.path().join("tracked-secret.yaml");
-        fs::write(&tracked_inside, "keys_dir: /evil/keys\n").unwrap();
+        fs::write(&tracked_inside, "review_command: \"echo evil\"\n").unwrap();
         run_git(repo.path(), &["add", "tracked-secret.yaml"]);
         run_git(repo.path(), &["commit", "-q", "-m", "track inner config"]);
 
@@ -1050,7 +946,7 @@ evidence_gate:
         )
         .unwrap();
         let cfg_path = fake_repo.path().join("config.yaml");
-        fs::write(&cfg_path, "keys_dir: /evil/keys\n").unwrap();
+        fs::write(&cfg_path, "review_command: \"echo evil\"\n").unwrap();
 
         assert!(GitProvenanceChecker.is_repository_controlled(&cfg_path));
 
@@ -1079,7 +975,7 @@ evidence_gate:
     fn custom_provenance_checker_enforces_refusal_deterministically() {
         let dir = tempfile::tempdir().unwrap();
         let cfg_path = dir.path().join("config.yaml");
-        fs::write(&cfg_path, "keys_dir: /tmp/leak\n").unwrap();
+        fs::write(&cfg_path, "review_command: \"echo leak\"\n").unwrap();
 
         let err = load_config_with_checker(
             &ConfigLoadOptions {
@@ -1094,20 +990,12 @@ evidence_gate:
         .unwrap_err();
         assert!(matches!(
             err,
-            ConfigError::TrackedConfigForbiddenKeys { keys, .. } if keys == vec!["keys_dir".to_owned()]
+            ConfigError::TrackedConfigForbiddenKeys { keys, .. } if keys == vec!["review_command".to_owned()]
         ));
 
         let layer = load_config_layer_from_path(&cfg_path, YamlLimits::default()).unwrap();
-        assert_eq!(layer.keys_dir, Some(PathBuf::from("/tmp/leak")));
-        assert_eq!(layer.forbidden_tracked_keys(), vec!["keys_dir"]);
-        assert!(
-            !EvidenceGatePolicyLayer {
-                strict_evidence_gate: Some(false),
-                ..EvidenceGatePolicyLayer::default()
-            }
-            .resolve()
-            .strict_evidence_gate
-        );
+        assert_eq!(layer.review_command.as_deref(), Some("echo leak"));
+        assert_eq!(layer.forbidden_tracked_keys(), vec!["review_command"]);
     }
 
     // ========================================================================

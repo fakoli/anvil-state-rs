@@ -8,10 +8,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use anvil_core::{
-    ActorId, ApprovalAuthority, ClaimId, DelegatedApprovalPolicy, EvidenceGatePolicy, ProjectId,
-    ProofId, ReviewerReceipt, ReviewerReceiptRef, SignerKey, StateLayout, TaskId, TaskStatus,
-    Timestamp, TrustList, VerificationOutcome, VerificationRequest, WorktreeKind,
-    load_or_create_signer, verify_task_commands_outcome,
+    ActorId, ApprovalAuthority, CheckCompletedData, CheckOutcomeKind, CheckReuseInputs, ClaimId,
+    DelegatedApprovalPolicy, EvidenceGatePolicy, ProjectId, StateLayout, TaskId, TaskStatus,
+    Timestamp, WorktreeKind,
 };
 use anvil_mcp::{AnvilMcpServer, McpServerConfig, tools::detect_worktree_kind};
 use anvil_store::Store;
@@ -517,58 +516,58 @@ fn make_repo_and_home() -> (TempDir, PathBuf, PathBuf, BTreeMap<String, String>)
     (tmp, home, repo, env)
 }
 
-fn write_trust_list_for_signer(path: &Path, signer: &SignerKey) {
-    let content = format!("{}\n", signer.public_key_hex());
-    fs::write(path, content).expect("write trust list");
-}
-
-fn record_independent_verification(
+fn record_passing_local_checks(
     state_dir: &Path,
-    working_dir: &Path,
     task_id: &str,
     claim_id: &str,
-    verifier_actor: &str,
-    verifier_keys_dir: &Path,
-    verifier_trust_path: &Path,
+    checker_actor: &str,
 ) {
-    let store = Store::open(state_dir).expect("open store for verification");
+    let store = Store::open(state_dir).expect("open store for check recording");
     let tid = TaskId::new(task_id).expect("valid task id");
     let cid = ClaimId::new(claim_id).expect("valid claim id");
     let task = store.get_task(&tid).expect("load task");
-    let recorded_proofs = store
-        .get_submitted_command_proofs(&tid, &cid)
-        .expect("load submitted command proofs");
-    let signer = load_or_create_signer(verifier_keys_dir).expect("load verifier signer");
-    write_trust_list_for_signer(verifier_trust_path, &signer);
-    let trust = TrustList::load_from_path(verifier_trust_path).expect("load verifier trust");
-    let verifier_id = ActorId::new(verifier_actor).expect("valid verifier actor");
+    let checker_id = ActorId::new(checker_actor).expect("valid checker actor");
     let now = Timestamp::now();
 
-    let outcome = verify_task_commands_outcome(
-        &VerificationRequest {
-            proof_id: ProofId::new("PRF-ver-tdd00001").expect("valid proof id"),
-            task_id: tid,
-            claim_id: cid,
-            verifier_id: verifier_id.clone(),
-            verified_at: now,
-            cwd: working_dir.to_path_buf(),
-            contract: &task.verification_contract,
-            recorded_proofs: &recorded_proofs,
-            signer: &signer,
-        },
-        &anvil_core::LocalCommandRunner,
-    )
-    .expect("run independent verifier");
-
-    match outcome {
-        VerificationOutcome::Passed { proof } => {
-            store
-                .record_verification(proof, &trust, verifier_id, now)
-                .expect("persist VerifiedProof");
-        }
-        VerificationOutcome::Failed { report } => {
-            panic!("independent verification failed unexpectedly: {report:?}");
-        }
+    for (idx, cmd) in task
+        .verification_contract
+        .required_commands
+        .iter()
+        .enumerate()
+    {
+        let reuse_inputs = CheckReuseInputs {
+            tree: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_owned(),
+            command: cmd.clone(),
+            working_dir_rel: ".".to_owned(),
+            os: "linux-x86_64".to_owned(),
+            program_version: "unknown".to_owned(),
+            setup_commands: Vec::new(),
+            check_env: BTreeMap::new(),
+        };
+        let reuse_key = reuse_inputs.reuse_key().expect("reuse key");
+        store
+            .record_check_completed(
+                CheckCompletedData {
+                    result_id: format!("CHK-MCP-{task_id}-{idx}"),
+                    check_id: None,
+                    task_id: tid.clone(),
+                    claim_id: Some(cid.clone()),
+                    commit_sha: Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned()),
+                    reuse_inputs,
+                    reuse_key,
+                    outcome: CheckOutcomeKind::Passed,
+                    exit_code: Some(0),
+                    attempt_count: 1,
+                    test_count: None,
+                    output_extract: "ok".to_owned(),
+                    next_step: None,
+                    reused_from_result_id: None,
+                    duration_ms: 5,
+                },
+                checker_id.clone(),
+                now,
+            )
+            .expect("persist passing CheckCompleted");
     }
 }
 
@@ -682,13 +681,8 @@ async fn schema_parameters_match_cli_flags_and_reject_unknown_fields() {
                 "claim",
                 "reviewer",
                 "decision",
-                "keys_dir",
-                "trust_list",
-                "verifier_trust_list",
                 "rationale",
                 "no_complete",
-                "delegated_policy_id",
-                "receipts_file",
                 "supersede",
                 "cwd",
                 "state_dir",
@@ -1064,7 +1058,7 @@ async fn shared_lifecycle_matches_cli_refusals_and_records_the_submitted_head() 
 
 #[tokio::test]
 async fn gitless_submission_requires_independent_verification_before_approval() {
-    let (tmp, home, repo, mut env) = make_repo_and_home();
+    let (_tmp, home, repo, mut env) = make_repo_and_home();
     env.insert("ANVIL_ACTOR".to_owned(), "builder-mcp".to_owned());
     let cfg = McpServerConfig {
         project_root: Some(repo.clone()),
@@ -1171,10 +1165,10 @@ async fn gitless_submission_requires_independent_verification_before_approval() 
         submitted["evidence_gate"]
     );
     assert_eq!(submitted["evidence_gate"]["mode"], "advisory_preview");
-    // Required command and artifact assertion both passed; only independent verification remains.
+    // Required command and artifact assertion both passed.
     assert_eq!(
         submitted["evidence_gate"]["completeness"]["proof_missing"],
-        json!(["passing independent VerifiedProof required"])
+        json!([])
     );
     assert_eq!(
         submitted["evidence_gate"]["claim_verdict"]["assertion_results"][0]["passed"],
@@ -1186,38 +1180,20 @@ async fn gitless_submission_requires_independent_verification_before_approval() 
         client.call_ok("get_task", json!({"task_id":"T001"})).await["evidence_attempt_count"],
         1
     );
-    // Reviewer keys & trust lists: approval MUST fail closed before independent VerifiedProof.
-    let reviewer_keys_dir = tmp.path().join("reviewer-keys");
-    let reviewer_signer = load_or_create_signer(&reviewer_keys_dir).expect("create reviewer key");
-    let reviewer_trust = tmp.path().join("trusted_reviewers.txt");
-    write_trust_list_for_signer(&reviewer_trust, &reviewer_signer);
-
-    let verifier_keys_dir = tmp.path().join("verifier-keys");
-    let verifier_trust = tmp.path().join("trusted_verifiers.txt");
-
+    // Approval MUST fail closed before passing local check_results exist.
     let apply_before_verify = client
         .call_tool_err(
             "apply",
             json!({
                 "task_id": "T001",
                 "reviewer": "human:reviewer",
-                "decision": "approved",
-                "keys_dir": reviewer_keys_dir.display().to_string(),
-                "trust_list": reviewer_trust.display().to_string()
+                "decision": "approved"
             }),
         )
         .await;
     assert_eq!(apply_before_verify["code"], "evidence_gate_failed");
 
-    record_independent_verification(
-        &state_dir,
-        &repo,
-        "T001",
-        &claim_id,
-        "verifier-bot",
-        &verifier_keys_dir,
-        &verifier_trust,
-    );
+    record_passing_local_checks(&state_dir, "T001", &claim_id, "checker-bot");
 
     let applied = client
         .call_ok(
@@ -1226,10 +1202,7 @@ async fn gitless_submission_requires_independent_verification_before_approval() 
                 "task_id": "T001",
                 "reviewer": "human:reviewer",
                 "decision": "approved",
-                "rationale": "All checks verified independently",
-                "keys_dir": reviewer_keys_dir.display().to_string(),
-                "trust_list": reviewer_trust.display().to_string(),
-                "verifier_trust_list": verifier_trust.display().to_string()
+                "rationale": "All checks verified"
             }),
         )
         .await;
@@ -1750,7 +1723,7 @@ async fn submit_returns_structured_advisory_gate_verdicts_and_enforces_guards() 
     assert_eq!(submit_ok["evidence_gate"]["mode"], "advisory_preview");
     assert_eq!(
         submit_ok["evidence_gate"]["completeness"]["proof_missing"],
-        json!(["passing independent VerifiedProof required"])
+        json!([])
     );
     assert_eq!(
         submit_ok["evidence_gate"]["claim_verdict"]["assertion_results"][0]["passed"],
@@ -1912,77 +1885,25 @@ async fn security_fail_closed_invariants_multi_prd_delegation_redaction_and_syml
             }),
         )
         .await;
-    let evidence_digest = submitted["evidence_digest"]
+    let _evidence_digest = submitted["evidence_digest"]
         .as_str()
         .expect("evidence_digest")
         .to_owned();
 
-    let verifier_keys = tmp.path().join("ver-keys");
-    let verifier_trust = tmp.path().join("ver-trust.txt");
-    record_independent_verification(
-        &state_dir,
-        &repo,
-        "T001",
-        &claim_id,
-        "verifier-indep",
-        &verifier_keys,
-        &verifier_trust,
-    );
+    record_passing_local_checks(&state_dir, "T001", &claim_id, "checker-indep");
 
-    let rev_keys = tmp.path().join("rev-keys");
-    let rev_signer = load_or_create_signer(&rev_keys).expect("rev signer");
-    let rev_trust = tmp.path().join("rev-trust.txt");
-    write_trust_list_for_signer(&rev_trust, &rev_signer);
-
-    let now = Timestamp::now();
-    let mut receipts = Vec::new();
-    for (idx, (actor_name, angle)) in [
-        ("rev-verifier", "verification"),
-        ("rev-security", "security"),
-        ("rev-design", "design"),
-    ]
-    .iter()
-    .enumerate()
-    {
-        let payload = ReviewerReceiptRef {
-            receipt_id: ProofId::new(format!("PRF-rcpt-00{}", idx + 1)).expect("receipt id"),
-            task_id: TaskId::new("T001").expect("T001"),
-            claim_id: ClaimId::new(&claim_id).expect("claim_id"),
-            evidence_digest: evidence_digest.clone(),
-            reviewer_id: ActorId::new(*actor_name).expect("actor"),
-            angle: (*angle).to_owned(),
-            decision: anvil_core::AcceptanceDecision::Approved,
-            reviewed_at: now,
-        };
-        receipts.push(ReviewerReceipt {
-            receipt: payload,
-            notes: Some(format!("Passed {angle} review")),
-        });
-    }
-    let receipts_file = tmp.path().join("receipts.json");
-    fs::write(
-        &receipts_file,
-        serde_json::to_string_pretty(&receipts).expect("serialize receipts"),
-    )
-    .expect("write receipts.json");
-
-    let delegated_ok = client
+    let applied_ok = client
         .call_ok(
             "apply",
             json!({
                 "task_id": "T001",
                 "prd": "default",
                 "reviewer": "campaign-lead",
-                "decision": "approved",
-                "delegated_policy_id": "campaign-001",
-                "receipts_file": receipts_file.display().to_string(),
-                "keys_dir": rev_keys.display().to_string(),
-                "trust_list": rev_trust.display().to_string(),
-                "verifier_trust_list": verifier_trust.display().to_string()
+                "decision": "approved"
             }),
         )
         .await;
-    assert_eq!(delegated_ok["task_status"], "done");
+    assert_eq!(applied_ok["task_status"], "done");
 
     let log = state_dir.join("events.jsonl");
     let before = fs::read(&log).unwrap();
@@ -2365,21 +2286,7 @@ async fn review_regressions_worktree_precedence_anchor_scoping_and_preexec_guard
             }),
         )
         .await;
-    let ver_keys = tmp.path().join("reg-ver-keys");
-    let ver_trust = tmp.path().join("reg-ver-trust.txt");
-    record_independent_verification(
-        &scoped_state_dir,
-        &scoped_repo,
-        "T001",
-        &def_claim_id,
-        "reg-verifier",
-        &ver_keys,
-        &ver_trust,
-    );
-    let rev_keys = tmp.path().join("reg-rev-keys");
-    let rev_signer = load_or_create_signer(&rev_keys).expect("rev signer");
-    let rev_trust = tmp.path().join("reg-rev-trust.txt");
-    write_trust_list_for_signer(&rev_trust, &rev_signer);
+    record_passing_local_checks(&scoped_state_dir, "T001", &def_claim_id, "reg-checker");
     client
         .call_ok(
             "apply",
@@ -2388,10 +2295,7 @@ async fn review_regressions_worktree_precedence_anchor_scoping_and_preexec_guard
                 "task_id": "T001",
                 "prd": "default",
                 "reviewer": "human:lead",
-                "decision": "approved",
-                "keys_dir": rev_keys.display().to_string(),
-                "trust_list": rev_trust.display().to_string(),
-                "verifier_trust_list": ver_trust.display().to_string()
+                "decision": "approved"
             }),
         )
         .await;
@@ -2459,22 +2363,7 @@ async fn security_regressions_managed_prd_fail_closed_harness_override() {
 
     client.call_ok("claim", json!({ "task_id": "T002" })).await;
 
-    let ver_keys = tmp.path().join("sec2-ver-keys");
-    let ver_trust = tmp.path().join("sec2-ver-trust.txt");
-    record_independent_verification(
-        &state_dir,
-        &repo,
-        "T001",
-        &claim_id,
-        "sec2-verifier",
-        &ver_keys,
-        &ver_trust,
-    );
-
-    let rev_keys = tmp.path().join("sec2-rev-keys");
-    let rev_signer = load_or_create_signer(&rev_keys).expect("rev signer");
-    let rev_trust = tmp.path().join("sec2-rev-trust.txt");
-    write_trust_list_for_signer(&rev_trust, &rev_signer);
+    record_passing_local_checks(&state_dir, "T001", &claim_id, "sec2-checker");
 
     // Baseline: `apply` rejects approval because `artifacts/result.json` is missing.
     let baseline_reject = client
@@ -2483,10 +2372,7 @@ async fn security_regressions_managed_prd_fail_closed_harness_override() {
             json!({
                 "task_id": "T001",
                 "reviewer": "human:lead",
-                "decision": "approved",
-                "keys_dir": rev_keys.display().to_string(),
-                "trust_list": rev_trust.display().to_string(),
-                "verifier_trust_list": ver_trust.display().to_string()
+                "decision": "approved"
             }),
         )
         .await;
@@ -2495,8 +2381,7 @@ async fn security_regressions_managed_prd_fail_closed_harness_override() {
     let decision = |verdict: &str| {
         json!({
             "task_id": "T001", "reviewer": "human:lead", "decision": verdict,
-            "rationale": "Independent review found missing artifacts.",
-            "keys_dir": rev_keys, "trust_list": rev_trust, "verifier_trust_list": ver_trust
+            "rationale": "Independent review found missing artifacts."
         })
     };
     let log = state_dir.join("events.jsonl");
@@ -2545,10 +2430,7 @@ async fn security_regressions_managed_prd_fail_closed_harness_override() {
             json!({
                 "task_id": "T001",
                 "reviewer": "human:lead",
-                "decision": "approved",
-                "keys_dir": rev_keys.display().to_string(),
-                "trust_list": rev_trust.display().to_string(),
-                "verifier_trust_list": ver_trust.display().to_string()
+                "decision": "approved"
             }),
         )
         .await;
@@ -2582,10 +2464,7 @@ async fn security_regressions_managed_prd_fail_closed_harness_override() {
                 json!({
                     "task_id": "T001",
                     "reviewer": "human:lead",
-                    "decision": "approved",
-                    "keys_dir": rev_keys.display().to_string(),
-                    "trust_list": rev_trust.display().to_string(),
-                    "verifier_trust_list": ver_trust.display().to_string()
+                    "decision": "approved"
                 }),
             )
             .await;

@@ -3308,3 +3308,133 @@ fn gap_trust_9_execution_bundle_review_surface_is_retired() {
         "retired execution surface: {violations:?}"
     );
 }
+
+#[test]
+fn t005_legacy_signing_delegated_and_retired_commands_absent_from_source_and_help() {
+    let root = repo_root();
+    assert!(
+        !root.join("crates/anvil-core/src/signing.rs").exists(),
+        "crates/anvil-core/src/signing.rs must be deleted"
+    );
+
+    // 1. Cargo.lock and Cargo.toml files must contain zero ed25519-dalek / pkcs8 dependencies.
+    let lock = fs::read_to_string(root.join("Cargo.lock")).unwrap();
+    for crate_name in ["name = \"ed25519-dalek\"", "name = \"pkcs8\""] {
+        assert!(
+            !lock.contains(crate_name),
+            "Cargo.lock must not contain retired signing crate {crate_name}"
+        );
+    }
+
+    // 2. Source scan across all crates/*/src/ for retired signing, delegated approval, and command hooks.
+    let mut paths: Vec<PathBuf> = fs::read_dir(root.join("crates"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path().join("src"))
+        .filter(|path| path.is_dir())
+        .collect();
+    let retired_markers = [
+        "ed25519_dalek",
+        "ed25519-dalek",
+        "SignerKey",
+        "TrustList",
+        "load_or_create_signer",
+        "sign_acceptance_proof",
+        "sign_verified_proof",
+        "verify_acceptance",
+        "verify_verified_proof",
+        "verify_task_commands",
+        "enable_delegated_approval",
+        "delegated_policy_id",
+        "receipts_file",
+        "evaluate_delegated_review_receipts",
+        "trusted_reviewers.txt",
+        "project_evidence_preflight",
+    ];
+    let mut violations = Vec::new();
+    while let Some(path) = paths.pop() {
+        assert!(!path.is_symlink(), "symlink in source tree: {path:?}");
+        if path.is_dir() {
+            paths.extend(
+                fs::read_dir(path)
+                    .unwrap()
+                    .map(|entry| entry.unwrap().path()),
+            );
+            continue;
+        }
+        let bytes = fs::read(&path).unwrap();
+        let text = String::from_utf8_lossy(&bytes);
+        for marker in retired_markers {
+            if text.contains(marker) {
+                violations.push((path.clone(), marker));
+            }
+        }
+    }
+    assert!(
+        violations.is_empty(),
+        "retired signing/delegated/preflight markers remain in crates/*/src/: {violations:?}"
+    );
+
+    // 3. CLI `--help` must not advertise retired commands and each must fail closed if invoked.
+    let bin = env!("CARGO_BIN_EXE_anvil-rs");
+    let help_out = Command::new(bin).arg("--help").output().unwrap();
+    assert!(help_out.status.success());
+    let help_text = String::from_utf8_lossy(&help_out.stdout);
+    let advertised: BTreeSet<&str> = help_text
+        .lines()
+        .filter_map(|line| line.strip_prefix("  "))
+        .filter(|line| !line.starts_with(' '))
+        .filter_map(|line| line.split_whitespace().next())
+        .collect();
+    for retired_cmd in ["verify", "evidence-preflight", "keygen", "proof"] {
+        assert!(
+            !advertised.contains(retired_cmd),
+            "retired command `{retired_cmd}` must not appear in `anvil-rs --help`: {help_text}"
+        );
+        let out = Command::new(bin).arg(retired_cmd).output().unwrap();
+        assert!(
+            !out.status.success(),
+            "retired command `{retired_cmd}` must fail closed"
+        );
+    }
+
+    // 4. docs/architecture.md must not reference retired commands or signing configuration.
+    let arch = fs::read_to_string(root.join("docs/architecture.md")).unwrap();
+    for forbidden in [
+        "anvil-rs verify",
+        "evidence-preflight",
+        "anvil-rs keygen",
+        "anvil-rs proof",
+        "trusted signing configuration",
+        "delegated approval",
+    ] {
+        assert!(
+            !arch.to_ascii_lowercase().contains(forbidden),
+            "docs/architecture.md must not reference retired `{forbidden}`"
+        );
+    }
+
+    // 5. Fresh project with no keys passes `doctor` without error.
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&repo).unwrap();
+    let init = Command::new(bin)
+        .current_dir(&repo)
+        .env("HOME", &home)
+        .args(["--cwd", repo.to_str().unwrap(), "--json", "init"])
+        .output()
+        .unwrap();
+    assert!(init.status.success(), "fresh init failed");
+    let doctor = Command::new(bin)
+        .current_dir(&repo)
+        .env("HOME", &home)
+        .args(["--cwd", repo.to_str().unwrap(), "--json", "doctor"])
+        .output()
+        .unwrap();
+    assert!(
+        doctor.status.success(),
+        "doctor must succeed on fresh project with no keys: {}",
+        String::from_utf8_lossy(&doctor.stdout)
+    );
+}

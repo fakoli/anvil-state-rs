@@ -240,21 +240,10 @@ function seedAlphaRepo(anvilBin, repoDir, actor, env) {
       env,
     },
   );
-  const keygenData = runAnvilJson(anvilBin, ["keygen", "--actor", actor], {
-    cwd: repoDir,
-    env,
-  });
-  const stateDir = initData.state_dir ?? keygenData.state_dir;
-  const pubKeyHex = keygenData.public_key ?? keygenData.public_key_hex;
-  if (!stateDir || !pubKeyHex) {
-    throw new Error(
-      `Expected state_dir and public_key_hex from init/keygen, got: ${JSON.stringify({ initData, keygenData })}`,
-    );
+  const stateDir = initData.state_dir;
+  if (!stateDir) {
+    throw new Error(`Expected state_dir from init, got: ${JSON.stringify({ initData })}`);
   }
-  fs.writeFileSync(path.join(stateDir, "trusted_reviewers.txt"), `${pubKeyHex}\n`, {
-    encoding: "utf8",
-    mode: 0o600,
-  });
 
   const prdMarkdown = `# Alpha App
 

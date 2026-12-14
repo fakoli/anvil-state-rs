@@ -28,12 +28,11 @@ use anvil_core::{
     TaskCheckAddedData, TaskClaimedData, TaskClosure, TaskCompletedData, TaskCompletionInput,
     TaskCreatedData, TaskId, TaskLabelRecordedData, TaskLandedRecordedData, TaskPriority,
     TaskReviewInput, TaskReviewedData, TaskRevisedData, TaskStatus, TaskStatusChangedData,
-    TaskTransitionContext, Timestamp, TransitionError, TrustList, VerificationContract,
-    VerificationRecordedData, VerifiedProof, canonical_json_bytes,
-    contains_disallowed_secret_input, redact_text, validate_evidence_submission,
-    validate_prd_transition, validate_task_claim, validate_task_closure, validate_task_completion,
-    validate_task_progress, validate_task_review, validate_task_status_transition,
-    verify_verified_proof,
+    TaskTransitionContext, Timestamp, TransitionError, VerificationContract, VerifiedProof,
+    canonical_json_bytes, contains_disallowed_secret_input, redact_text,
+    validate_evidence_submission, validate_prd_transition, validate_task_claim,
+    validate_task_closure, validate_task_completion, validate_task_progress, validate_task_review,
+    validate_task_status_transition,
 };
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
@@ -2903,96 +2902,28 @@ impl Store {
         )
     }
 
-    /// Persist a countersigned `VerifiedProof` from independent command re-execution.
-    pub fn record_verification(
-        &self,
-        verified_proof: VerifiedProof,
-        verifier_trust: &TrustList,
-        actor: ActorId,
-        now: Timestamp,
-    ) -> Result<Event, StoreError> {
-        let target_id = verified_proof.task_id.as_str().to_owned();
-        let actor_ref = actor.clone();
-        self.run_locked_mutation(
-            &actor_ref,
-            "verification_recorded",
-            &target_id,
-            now,
-            |lock, conn| {
-                let policy = projection::load_policy(conn)?;
-                let ctx = projection::load_task_transition_context(conn, &verified_proof.task_id)?;
-                if ctx.status != TaskStatus::NeedsReview {
-                    return Err(StoreError::Transition(
-                        TransitionError::InvalidTaskTransition {
-                            from: ctx.status.to_string(),
-                            to: "verification_recorded".to_owned(),
-                        },
-                    ));
-                }
-                if ctx.active_claim_id.as_ref() != Some(&verified_proof.claim_id) {
-                    return Err(StoreError::Transition(
-                        TransitionError::ClaimInvariantFailed {
-                            reason: format!(
-                                "VerifiedProof claim {} does not match active claim for {}",
-                                verified_proof.claim_id, verified_proof.task_id
-                            ),
-                        },
-                    ));
-                }
-                if policy.forbid_self_review
-                    && ctx.active_claim_holder.as_ref() == Some(&verified_proof.verifier_id)
-                {
-                    return Err(StoreError::Transition(
-                        TransitionError::SelfReviewForbidden {
-                            reviewer: verified_proof.verifier_id.to_string(),
-                            holder: verified_proof.verifier_id.to_string(),
-                        },
-                    ));
-                }
-                verify_verified_proof(&verified_proof, verifier_trust).map_err(|problems| {
-                    StoreError::Transition(TransitionError::ProofVerificationFailed { problems })
-                })?;
-
-                let payload = EventPayload::VerificationRecorded(VerificationRecordedData {
-                    task_id: verified_proof.task_id.clone(),
-                    claim_id: verified_proof.claim_id.clone(),
-                    verified_proof,
-                });
-                self.append_and_project_locked(lock, conn, actor, now, payload)
-            },
-        )
-    }
-
-    /// Apply a signed `AcceptanceProof` (`needs_review -> accepted | rejected`).
-    #[allow(clippy::too_many_arguments)]
+    /// Apply an explicit `AcceptanceProof` decision (`needs_review -> accepted | rejected`) without keys.
+    ///
+    /// Approvals require passing local `check_results` rows for all required commands; legacy
+    /// `evidence_bundles` / `verified_proofs` records alone never authorize an unchecked commit (`T108`).
     pub fn apply_review(
         &self,
         acceptance: AcceptanceProof,
-        reviewer_trust: &TrustList,
-        verifier_trust: &TrustList,
         authority: Option<&ApprovalAuthority>,
         actor: ActorId,
         now: Timestamp,
     ) -> Result<Event, StoreError> {
-        self.apply_inspected_review(
-            None,
-            acceptance,
-            reviewer_trust,
-            verifier_trust,
-            authority,
-            actor,
-            now,
-        )
+        self.apply_inspected_review(None, acceptance, authority, actor, now)
     }
 
     /// Commit a decision only if the contract inspected by the reviewer is still current.
-    #[allow(clippy::too_many_arguments)]
+    ///
+    /// Approvals require passing local `check_results` rows for all required commands; legacy
+    /// `evidence_bundles` / `verified_proofs` records alone never authorize an unchecked commit (`T108`).
     pub fn apply_inspected_review(
         &self,
         inspected: Option<&PrdView>,
         acceptance: AcceptanceProof,
-        reviewer_trust: &TrustList,
-        verifier_trust: &TrustList,
         authority: Option<&ApprovalAuthority>,
         actor: ActorId,
         now: Timestamp,
@@ -3010,12 +2941,10 @@ impl Store {
                 if let Some(inspected) = inspected {
                     self.check_evidence_source(lock, conn, &ctx.prd_id, inspected)?;
                 }
+                if acceptance.decision == anvil_core::AcceptanceDecision::Approved {
+                    require_passing_local_check_results(conn, &ctx)?;
+                }
                 let submitted_evidence = projection::load_evidence_bundle(
-                    conn,
-                    &acceptance.task_id,
-                    &acceptance.claim_id,
-                )?;
-                let verified_proof = projection::load_latest_verified_proof(
                     conn,
                     &acceptance.task_id,
                     &acceptance.claim_id,
@@ -3025,9 +2954,6 @@ impl Store {
                     claim_id: &acceptance.claim_id,
                     evidence: &submitted_evidence,
                     acceptance: &acceptance,
-                    reviewer_trust,
-                    verified_proof: verified_proof.as_ref(),
-                    verifier_trust,
                     authority,
                 };
                 let target_status = validate_task_review(&ctx, &review_input, policy)?;
@@ -3043,14 +2969,14 @@ impl Store {
         )
     }
 
-    /// Finalize an accepted task (`accepted -> done`) and release its conflict locks,
-    /// re-verifying the full evidence, `AcceptanceProof`, and `VerifiedProof` chain.
+    /// Finalize an accepted task (`accepted -> done`) and release its conflict locks.
+    ///
+    /// Requires passing local `check_results` rows; legacy `evidence_bundles` / `verified_proofs`
+    /// records alone never authorize completion (`T108`).
     pub fn complete_task(
         &self,
         task_id: &TaskId,
         claim_id: &ClaimId,
-        reviewer_trust: &TrustList,
-        verifier_trust: &TrustList,
         actor: ActorId,
         now: Timestamp,
     ) -> Result<Event, StoreError> {
@@ -3063,6 +2989,7 @@ impl Store {
             |lock, conn| {
                 let policy = projection::load_policy(conn)?;
                 let ctx = projection::load_task_transition_context(conn, task_id)?;
+                require_passing_local_check_results(conn, &ctx)?;
                 let submitted_evidence = projection::load_evidence_bundle(conn, task_id, claim_id)?;
                 let acceptance = projection::load_latest_acceptance_proof(conn, task_id, claim_id)?
                     .ok_or_else(|| {
@@ -3070,16 +2997,11 @@ impl Store {
                             reason: format!("no AcceptanceProof recorded for {task_id}/{claim_id}"),
                         })
                     })?;
-                let verified_proof =
-                    projection::load_latest_verified_proof(conn, task_id, claim_id)?;
 
                 let completion_input = TaskCompletionInput {
                     claim_id,
                     evidence: &submitted_evidence,
                     acceptance: &acceptance,
-                    reviewer_trust,
-                    verified_proof: verified_proof.as_ref(),
-                    verifier_trust,
                 };
                 validate_task_completion(&ctx, &completion_input, policy)?;
 
@@ -6887,6 +6809,69 @@ fn is_collect_only_command_text(cmd: &str) -> bool {
         }
     }
     false
+}
+
+/// Enforce `T108` criterion 2: old `evidence_bundles` / `verified_proofs` records alone can NEVER
+/// authorize or complete an unchecked commit lacking passing local `check_results` rows.
+fn require_passing_local_check_results(
+    conn: &Connection,
+    ctx: &TaskTransitionContext,
+) -> Result<(), StoreError> {
+    let results = projection::list_check_results(conn, Some(&ctx.task_id))?;
+    let required_cmds: Vec<&str> = ctx
+        .verification_contract
+        .required_commands
+        .iter()
+        .map(|c| c.trim())
+        .filter(|c| !c.is_empty())
+        .collect();
+    if required_cmds.is_empty() {
+        let any_pass = results.iter().any(|r| r.outcome.is_reusable_pass());
+        if !any_pass {
+            return Err(StoreError::Transition(
+                TransitionError::EvidenceGateFailed {
+                    reason: format!(
+                        "task {} has no passing local check results; legacy proof records do not authorize completion",
+                        ctx.task_id
+                    ),
+                },
+            ));
+        }
+        return Ok(());
+    }
+    let mut latest_by_commit_cmd: std::collections::BTreeMap<
+        (&str, &str),
+        anvil_core::CheckOutcomeKind,
+    > = std::collections::BTreeMap::new();
+    let mut commit_order: Vec<&str> = Vec::new();
+    for r in &results {
+        if let Some(ref sha) = r.commit_sha {
+            latest_by_commit_cmd.insert((sha.as_str(), r.command.trim()), r.outcome);
+            commit_order.push(sha.as_str());
+        }
+    }
+    let mut seen_commits = std::collections::BTreeSet::new();
+    let has_checked_commit = commit_order.into_iter().rev().any(|sha| {
+        if !seen_commits.insert(sha) {
+            return false;
+        }
+        required_cmds.iter().all(|cmd| {
+            latest_by_commit_cmd
+                .get(&(sha, *cmd))
+                .is_some_and(|outcome| outcome.is_reusable_pass())
+        })
+    });
+    if !has_checked_commit {
+        return Err(StoreError::Transition(
+            TransitionError::EvidenceGateFailed {
+                reason: format!(
+                    "task {} has no commit where all required local checks passed; legacy proof records do not authorize completion",
+                    ctx.task_id
+                ),
+            },
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

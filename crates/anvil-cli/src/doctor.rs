@@ -582,15 +582,12 @@ pub fn handle_doctor(
             "config",
             Severity::Ok,
             format!(
-                "config valid (lease={}s, timeout={}s, strict_gate={})",
-                ws.config.default_lease_secs,
-                ws.config.max_command_timeout_secs,
-                ws.config.evidence_gate.strict_evidence_gate,
+                "config valid (lease={}s, timeout={}s)",
+                ws.config.default_lease_secs, ws.config.max_command_timeout_secs,
             ),
             json!({
                 "default_lease_secs": ws.config.default_lease_secs,
                 "max_command_timeout_secs": ws.config.max_command_timeout_secs,
-                "strict_evidence_gate": ws.config.evidence_gate.strict_evidence_gate,
                 "capture_evidence": ws.config.capture_evidence,
             }),
         )),
@@ -1679,30 +1676,6 @@ fn probe_preflight(
             json!({ "skipped": true }),
         )),
     }
-
-    let keys_dir = ws
-        .config
-        .keys_dir
-        .clone()
-        .unwrap_or_else(|| ws.state_dir.join("keys"));
-    let trust_path = ws
-        .config
-        .trust_list_path
-        .clone()
-        .unwrap_or_else(|| ws.state_dir.join("trusted_reviewers.txt"));
-    let has_key = Path::new(&keys_dir).join("ed25519.pem").is_file();
-    let has_trust = trust_path.is_file();
-    findings.push(DoctorFinding::new(
-        "keys_and_trust",
-        Severity::Info,
-        format!("signing key present={has_key}, trust list present={has_trust}"),
-        json!({
-            "keys_dir": keys_dir.display().to_string(),
-            "signing_key_present": has_key,
-            "trust_list_path": trust_path.display().to_string(),
-            "trust_list_present": has_trust,
-        }),
-    ));
 }
 
 fn resolve_preflight_prd_id(

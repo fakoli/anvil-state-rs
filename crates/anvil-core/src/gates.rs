@@ -2,21 +2,17 @@
 //! anti-gaming proof guards (`pytest --collect-only` / `--co`, double-submit conflict),
 //! and structured `N >= 3` independent reviewer receipt validation (`R006`, `A005`, `OQ003`, `T005`).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::assertions::{AssertionResult, evaluate_assertions};
-use crate::ids::{ActorId, ClaimId, ProofId, TaskId};
-use crate::models::{
-    AcceptanceDecision, DelegatedApprovalPolicy, EvidenceBundle, MIN_DELEGATED_REVIEW_RECEIPTS,
-    ProofKind, VerificationContract, VerifiedProof,
-};
+use crate::ids::{ActorId, ClaimId, TaskId};
+use crate::models::{EvidenceBundle, ProofKind, VerificationContract, VerifiedProof};
 use crate::packets::RequiredProofSpec;
 use crate::prd_parser::{ArtifactAssertion, TaskClaimSpec};
-use crate::transitions::ReviewerReceiptRef;
 
 /// Shared test-runner command phrases recognized by both the evidence gate (`evidence_complete`,
 /// `gate-check`) and coalesced `hook post-bash` capture (`R006`, `R017`).
@@ -308,102 +304,6 @@ pub struct EvidenceGateReport {
     /// Advisory intent-mismatch warnings (never block).
     #[serde(default)]
     pub advisory_warnings: Vec<String>,
-}
-
-/// Structured independent reviewer receipt wrapping [`ReviewerReceiptRef`] with optional notes.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ReviewerReceipt {
-    /// Core target-bound reviewer receipt reference (`T002`).
-    pub receipt: ReviewerReceiptRef,
-    /// Optional concise reviewer summary or finding notes.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub notes: Option<String>,
-}
-
-/// Typed rejection code for an invalid or insufficient delegated review receipt set.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ReceiptViolationCode {
-    /// Delegated approval policy is disabled (`enabled = false`); explicit human confirmation required.
-    PolicyDisabled,
-    /// Campaign policy identifier is missing or blank.
-    MissingPolicyId,
-    /// Receipt targets a different task ID than the attempt under review.
-    TargetTaskMismatch,
-    /// Receipt targets a different claim ID than the attempt under review.
-    TargetClaimMismatch,
-    /// Receipt targets a different evidence bundle digest than the attempt under review.
-    TargetDigestMismatch,
-    /// Author attempted to review their own work (`reviewer_id == author`).
-    SelfReviewForbidden,
-    /// Duplicate `receipt_id` submitted in the receipt set.
-    DuplicateReceiptId,
-    /// Same reviewer submitted multiple receipts for the same attempt.
-    DuplicateReviewer,
-    /// Multiple receipts reused the same normalized review angle.
-    DuplicateAngle,
-    /// Review angle is empty or contains unsafe control characters.
-    InvalidAngle,
-    /// At least one independent reviewer returned a non-approving (`Rejected`) verdict.
-    BlockingVerdict,
-    /// Fewer than `N >= 3` valid independent distinct-angle approvals were supplied.
-    InsufficientIndependentReceipts,
-    /// A policy-required review angle was not covered by an approving receipt.
-    MissingRequiredAngle,
-}
-
-/// One typed diagnostic explaining why delegated reviewer receipts failed validation.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ReceiptViolation {
-    /// Machine-readable violation code.
-    pub code: ReceiptViolationCode,
-    /// Optional offending receipt ID.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub receipt_id: Option<ProofId>,
-    /// Human-readable explanation.
-    pub message: String,
-}
-
-/// Inputs for validating delegated campaign approval receipts (`N >= 3`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DelegatedReviewGateInput {
-    /// Non-empty campaign / wave policy ID.
-    pub policy_id: String,
-    /// Target task ID.
-    pub task_id: TaskId,
-    /// Target active claim ID.
-    pub claim_id: ClaimId,
-    /// Author / claim-holder actor ID (forbidden as reviewer).
-    pub author: ActorId,
-    /// Exact canonical evidence bundle digest (64 lowercase hex).
-    pub evidence_digest: String,
-    /// Optional explicit set of required review angles (normalized lowercase).
-    pub required_angles: Vec<String>,
-    /// Candidate independent reviewer receipts.
-    pub receipts: Vec<ReviewerReceipt>,
-}
-
-/// Deterministic verdict of [`evaluate_delegated_review_receipts`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct DelegatedReviewGateReport {
-    /// True iff policy is enabled, zero violations occurred, and `valid_approvals >= required_min_reviews`.
-    pub passed: bool,
-    /// Enforced minimum independent reviews (`>= 3`).
-    pub required_min_reviews: u32,
-    /// Count of valid distinct-reviewer, distinct-angle approving receipts.
-    pub valid_approvals: usize,
-    /// Distinct approved normalized angles.
-    #[serde(default)]
-    pub approved_angles: Vec<String>,
-    /// Distinct independent approving reviewers.
-    #[serde(default)]
-    pub approved_reviewers: Vec<ActorId>,
-    /// Structured violations (empty iff `passed == true`).
-    #[serde(default)]
-    pub violations: Vec<ReceiptViolation>,
 }
 
 fn is_lower_hex_64(s: &str) -> bool {
@@ -1056,8 +956,7 @@ pub fn check_double_submit_conflict(
 
 /// Structural, binding, and anti-self-verification check for an attached [`VerifiedProof`].
 ///
-/// Note: cryptographic Ed25519 signature + `TrustList` verification is enforced by
-/// `transitions::validate_task_review` / `verify::verify_verified_proof`.
+/// Check whether an explicit `ProofKind::Verified` spec is satisfied.
 fn verified_proof_satisfied(
     contract: &TaskEvidenceContract,
     submission: &EvidenceGateSubmission,
@@ -1214,17 +1113,9 @@ pub fn evidence_complete(
         }
     }
 
-    // 2. Contract-level diff proof and independent verification requirements
+    // 2. Contract-level diff proof requirement
     if contract.verification.require_diff_proof && submission.bundle.diff_proofs.is_empty() {
         push_unique(&mut proof_missing, "required diff proof missing".to_owned());
-    }
-    if contract.verification.require_independent_verification
-        && !verified_proof_satisfied(contract, submission)
-    {
-        push_unique(
-            &mut proof_missing,
-            "passing independent VerifiedProof required".to_owned(),
-        );
     }
 
     // 3. Explicit typed required_proofs
@@ -1525,12 +1416,6 @@ pub fn evaluate_evidence_gate(
             if contract.verification.require_diff_proof {
                 push_unique(&mut proof_missing, "required diff proof missing".to_owned());
             }
-            if contract.verification.require_independent_verification {
-                push_unique(
-                    &mut proof_missing,
-                    "passing independent VerifiedProof required".to_owned(),
-                );
-            }
             for req in &contract.required_proofs {
                 push_unique(&mut proof_missing, req.spec.label.clone());
             }
@@ -1651,195 +1536,4 @@ pub fn enforce_evidence_gate(
         prior_submission,
         project_root,
     )
-}
-
-/// Validate delegated campaign approval reviewer receipts (`N >= 3` distinct-angle independent
-/// reviewers bound to the exact `(task_id, claim_id, evidence_digest)` attempt).
-#[must_use]
-pub fn evaluate_delegated_review_receipts(
-    policy: &DelegatedApprovalPolicy,
-    input: &DelegatedReviewGateInput,
-) -> DelegatedReviewGateReport {
-    let required_min_reviews = policy
-        .min_independent_reviews
-        .max(MIN_DELEGATED_REVIEW_RECEIPTS);
-    let mut violations = Vec::new();
-
-    if !policy.enabled {
-        violations.push(ReceiptViolation {
-            code: ReceiptViolationCode::PolicyDisabled,
-            receipt_id: None,
-            message:
-                "delegated approval policy is disabled; explicit human confirmation is required"
-                    .to_owned(),
-        });
-    }
-    if input.policy_id.trim().is_empty() || input.policy_id.chars().any(char::is_control) {
-        violations.push(ReceiptViolation {
-            code: ReceiptViolationCode::MissingPolicyId,
-            receipt_id: None,
-            message: "delegated approval requires a non-empty campaign policy_id".to_owned(),
-        });
-    }
-    if !is_lower_hex_64(&input.evidence_digest) {
-        violations.push(ReceiptViolation {
-            code: ReceiptViolationCode::TargetDigestMismatch,
-            receipt_id: None,
-            message: "target evidence_digest must be a 64-char lowercase hex SHA-256".to_owned(),
-        });
-    }
-
-    let mut seen_receipt_ids: BTreeSet<&ProofId> = BTreeSet::new();
-    let mut seen_reviewers: BTreeSet<&ActorId> = BTreeSet::new();
-    let mut seen_angles: BTreeSet<String> = BTreeSet::new();
-    let mut approved_angles: BTreeSet<String> = BTreeSet::new();
-    let mut approved_reviewers: BTreeSet<ActorId> = BTreeSet::new();
-    let mut valid_approvals = 0usize;
-
-    for wrapper in &input.receipts {
-        let r = &wrapper.receipt;
-        let mut receipt_ok = true;
-
-        if !seen_receipt_ids.insert(&r.receipt_id) {
-            violations.push(ReceiptViolation {
-                code: ReceiptViolationCode::DuplicateReceiptId,
-                receipt_id: Some(r.receipt_id.clone()),
-                message: format!("duplicate receipt_id '{}'", r.receipt_id),
-            });
-            receipt_ok = false;
-        }
-        if r.task_id != input.task_id {
-            violations.push(ReceiptViolation {
-                code: ReceiptViolationCode::TargetTaskMismatch,
-                receipt_id: Some(r.receipt_id.clone()),
-                message: format!(
-                    "receipt '{}' targets task '{}', expected '{}'",
-                    r.receipt_id, r.task_id, input.task_id
-                ),
-            });
-            receipt_ok = false;
-        }
-        if r.claim_id != input.claim_id {
-            violations.push(ReceiptViolation {
-                code: ReceiptViolationCode::TargetClaimMismatch,
-                receipt_id: Some(r.receipt_id.clone()),
-                message: format!(
-                    "receipt '{}' targets claim '{}', expected '{}'",
-                    r.receipt_id, r.claim_id, input.claim_id
-                ),
-            });
-            receipt_ok = false;
-        }
-        if r.evidence_digest != input.evidence_digest {
-            violations.push(ReceiptViolation {
-                code: ReceiptViolationCode::TargetDigestMismatch,
-                receipt_id: Some(r.receipt_id.clone()),
-                message: format!(
-                    "receipt '{}' evidence_digest does not match target attempt digest",
-                    r.receipt_id
-                ),
-            });
-            receipt_ok = false;
-        }
-        if r.reviewer_id == input.author {
-            violations.push(ReceiptViolation {
-                code: ReceiptViolationCode::SelfReviewForbidden,
-                receipt_id: Some(r.receipt_id.clone()),
-                message: format!(
-                    "author '{}' cannot self-review via receipt '{}'",
-                    input.author, r.receipt_id
-                ),
-            });
-            receipt_ok = false;
-        }
-
-        let norm_angle = r.angle.trim().to_ascii_lowercase();
-        let angle_valid = !norm_angle.is_empty()
-            && norm_angle.len() <= 64
-            && !norm_angle.chars().any(char::is_control);
-        if !angle_valid {
-            violations.push(ReceiptViolation {
-                code: ReceiptViolationCode::InvalidAngle,
-                receipt_id: Some(r.receipt_id.clone()),
-                message: format!(
-                    "receipt '{}' has empty or unsafe review angle",
-                    r.receipt_id
-                ),
-            });
-            receipt_ok = false;
-        }
-
-        if !seen_reviewers.insert(&r.reviewer_id) {
-            violations.push(ReceiptViolation {
-                code: ReceiptViolationCode::DuplicateReviewer,
-                receipt_id: Some(r.receipt_id.clone()),
-                message: format!("duplicate independent reviewer '{}'", r.reviewer_id),
-            });
-            receipt_ok = false;
-        }
-        if angle_valid && !seen_angles.insert(norm_angle.clone()) {
-            violations.push(ReceiptViolation {
-                code: ReceiptViolationCode::DuplicateAngle,
-                receipt_id: Some(r.receipt_id.clone()),
-                message: format!("duplicate review angle '{norm_angle}'"),
-            });
-            receipt_ok = false;
-        }
-
-        if r.decision != AcceptanceDecision::Approved {
-            violations.push(ReceiptViolation {
-                code: ReceiptViolationCode::BlockingVerdict,
-                receipt_id: Some(r.receipt_id.clone()),
-                message: format!(
-                    "receipt '{}' from '{}' returned non-approving decision '{}'",
-                    r.receipt_id, r.reviewer_id, r.decision
-                ),
-            });
-            receipt_ok = false;
-        }
-
-        if receipt_ok {
-            valid_approvals += 1;
-            approved_angles.insert(norm_angle);
-            approved_reviewers.insert(r.reviewer_id.clone());
-        }
-    }
-
-    for req_angle in &input.required_angles {
-        let norm = req_angle.trim().to_ascii_lowercase();
-        if norm.is_empty() || norm.len() > 64 || norm.chars().any(char::is_control) {
-            violations.push(ReceiptViolation {
-                code: ReceiptViolationCode::InvalidAngle,
-                receipt_id: None,
-                message: "policy required_angles contains an empty or unsafe angle".to_owned(),
-            });
-        } else if !approved_angles.contains(&norm) {
-            violations.push(ReceiptViolation {
-                code: ReceiptViolationCode::MissingRequiredAngle,
-                receipt_id: None,
-                message: format!("required review angle '{norm}' was not approved"),
-            });
-        }
-    }
-
-    if valid_approvals < required_min_reviews as usize {
-        violations.push(ReceiptViolation {
-            code: ReceiptViolationCode::InsufficientIndependentReceipts,
-            receipt_id: None,
-            message: format!(
-                "delegated approval requires at least {required_min_reviews} valid independent distinct-angle receipts, found {valid_approvals}"
-            ),
-        });
-    }
-
-    let passed = violations.is_empty() && valid_approvals >= required_min_reviews as usize;
-
-    DelegatedReviewGateReport {
-        passed,
-        required_min_reviews,
-        valid_approvals,
-        approved_angles: approved_angles.into_iter().collect(),
-        approved_reviewers: approved_reviewers.into_iter().collect(),
-        violations,
-    }
 }

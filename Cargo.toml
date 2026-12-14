@@ -31,11 +31,9 @@ anvil-server = { path = "crates/anvil-server" }
 anvil-store = { path = "crates/anvil-store" }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
 clap = { version = "4.6", features = ["derive", "env"] }
-ed25519-dalek = { version = "3.0", features = ["pem", "pkcs8", "zeroize"] }
 getrandom = "0.4"
 hex = "0.4"
 libc = "0.2"
-pkcs8 = { version = "0.11", features = ["pem", "std"] }
 proptest = "1.12"
 pulldown-cmark = { version = "0.13", default-features = false }
 rmcp = { version = "3.12", default-features = false, features = ["server", "macros", "transport-io"] }
@@ -48,7 +46,6 @@ shlex = "2"
 tempfile = "3.27"
 thiserror = "2.0"
 tokio = { version = "1", default-features = false, features = ["rt", "macros", "io-std", "io-util", "sync"] }
-zeroize = "1.8"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
