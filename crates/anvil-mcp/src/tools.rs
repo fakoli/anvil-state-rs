@@ -2316,7 +2316,9 @@ fn deliver_packet(
             .map(|t| t.description.clone())
             .unwrap_or_default(),
         feature,
+        requirements: Vec::new(),
         acceptance_criteria: task.acceptance_criteria.clone(),
+        prior_refusals: Vec::new(),
         likely_files: task.conflict_files.clone(),
         constraints: Vec::new(),
         dependencies,

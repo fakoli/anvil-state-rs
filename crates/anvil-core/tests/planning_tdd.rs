@@ -380,7 +380,9 @@ fn planning_compact_work_packet_preserves_verification_proofs_and_scoped_assumpt
         description: "Render deterministic compact and full packets.".to_owned(),
         variant: PacketVariant::Lightweight,
         feature: Some(feature),
+        requirements: Vec::new(),
         acceptance_criteria: vec!["Compact packets preserve every constraint.".to_owned()],
+        prior_refusals: Vec::new(),
         likely_files: vec!["crates/anvil-core/src/packets.rs".to_owned()],
         constraints: vec![
             "Never truncate verification commands or required proofs.".to_owned(),
@@ -1126,4 +1128,128 @@ Migration: backfill drafts.
             );
         }
     }
+}
+
+#[test]
+fn t105_packet_renders_full_requirements_bounded_prior_refusals_real_commands_and_omits_empty_sections()
+ {
+    use anvil_core::{MAX_REFUSAL_OUTPUT_BYTES, PacketRefusalRef, PacketRequirementRef};
+
+    let oversized_output = format!(
+        "failing assertion line 1\ntoken=ghp_0123456789abcdef0123456789abcdef0123\n{}",
+        "x".repeat(MAX_REFUSAL_OUTPUT_BYTES + 400)
+    );
+    let input = WorkPacketInput {
+        variant: PacketVariant::Lightweight,
+        unplanned: false,
+        task_id: tid("T011"),
+        prd_id: pid("v0.5-plan-fidelity"),
+        title: "Include requirements and prior refusals".to_owned(),
+        status: TaskStatus::Ready,
+        priority: TaskPriority::High,
+        task_type: TaskType::Feature,
+        description: String::new(),
+        feature: Some(ParsedFeature {
+            id: "F002".to_owned(),
+            title: "Packets".to_owned(),
+            description: String::new(),
+            requirements: vec!["R001".to_owned(), "R002".to_owned()],
+            line: 10,
+        }),
+        requirements: vec![
+            PacketRequirementRef {
+                id: "R001".to_owned(),
+                text: "First full requirement statement served by this task.".to_owned(),
+            },
+            PacketRequirementRef {
+                id: "R002".to_owned(),
+                text: "Second full requirement statement served by this task.".to_owned(),
+            },
+        ],
+        acceptance_criteria: vec!["Displays both requirements and earlier refusal.".to_owned()],
+        prior_refusals: vec![PacketRefusalRef {
+            reason: "Unit test assertion failed in parser".to_owned(),
+            failing_output: Some(oversized_output),
+            recorded_at: Some(ts("2026-12-14T12:00:00Z")),
+        }],
+        likely_files: Vec::new(),
+        constraints: Vec::new(),
+        dependencies: Vec::new(),
+        decisions: Vec::new(),
+        prd_assumptions: Vec::new(),
+        verification: VerificationContract {
+            required_commands: Vec::new(),
+            require_independent_verification: false,
+            require_diff_proof: false,
+            ..VerificationContract::default()
+        },
+        required_proofs: Vec::new(),
+        required_evidence: Vec::new(),
+        claims: Vec::new(),
+        artifact_assertions: Vec::new(),
+        active_claim: None,
+    };
+
+    let packet = render_work_packet(&input);
+    // Both full requirements rendered right next to acceptance criteria
+    let req_idx = packet
+        .markdown
+        .find("## Requirements")
+        .expect("Requirements section must be present");
+    let ac_idx = packet
+        .markdown
+        .find("## Acceptance criteria")
+        .expect("Acceptance criteria section must be present");
+    assert!(
+        req_idx < ac_idx,
+        "Requirements must appear next to Acceptance criteria"
+    );
+    assert!(
+        packet
+            .markdown
+            .contains("- **R001:** First full requirement statement served by this task.")
+    );
+    assert!(
+        packet
+            .markdown
+            .contains("- **R002:** Second full requirement statement served by this task.")
+    );
+    assert_eq!(packet.json.requirements.len(), 2);
+
+    // Earlier refusal reason + bounded, redacted failing output
+    assert!(packet.markdown.contains("## Earlier refusals"));
+    assert!(
+        packet
+            .markdown
+            .contains("Unit test assertion failed in parser")
+    );
+    assert!(
+        !packet
+            .markdown
+            .contains("ghp_0123456789abcdef0123456789abcdef0123"),
+        "secret in refusal output must be redacted"
+    );
+    assert_eq!(packet.json.prior_refusals.len(), 1);
+    let bounded_out = packet.json.prior_refusals[0]
+        .failing_output
+        .as_deref()
+        .expect("bounded failing output must be present");
+    assert!(bounded_out.len() <= MAX_REFUSAL_OUTPUT_BYTES);
+    assert!(bounded_out.ends_with("...(truncated)"));
+
+    // Real anvil-rs command name
+    assert!(
+        packet
+            .markdown
+            .contains("anvil-rs submit T011 --prd PRD-v0.5-plan-fidelity")
+    );
+
+    // Empty sections MUST be omitted cleanly (`R003`)
+    assert!(!packet.markdown.contains("## Goal"));
+    assert!(!packet.markdown.contains("## Constraints / non-goals"));
+    assert!(!packet.markdown.contains("None declared."));
+    assert!(!packet.markdown.contains("## Verification"));
+    assert!(!packet.markdown.contains("## Dependencies"));
+    assert!(!packet.markdown.contains("## Scope (likely files)"));
+    assert!(!packet.markdown.contains("## Active PRD assumptions"));
 }

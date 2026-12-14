@@ -1102,3 +1102,222 @@ fn r4_f001_f003_fresh_multicommand_bypasses_reuse_for_cmd2_and_os_includes_arch(
         "command 2 must actually execute under --fresh"
     );
 }
+
+#[test]
+fn t104_approved_checks_execute_only_approved_commands_and_fail_closed_when_approved_snapshot_missing()
+ {
+    use anvil_actions::checks::{
+        ApprovedChecksRequest, resolve_approved_check_commands, run_approved_checks_for_task,
+    };
+    use anvil_actions::plan::{approve, plan_approved};
+    use anvil_core::{ApprovalAuthority, PrdId, VerificationContract, parse_prd};
+    use anvil_store::{CreateTaskInput, ParsedPrdSyncMetadata};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    let state_dir = tmp.path().join("state");
+    init_git_repo(&repo);
+    fs::write(repo.join("hello.txt"), "v1\n").unwrap();
+    let (commit_sha, tree_sha) = commit_all(&repo, "initial");
+
+    let actor = ActorId::new("check-tester").unwrap();
+    let ts = Timestamp::now();
+    let store = Store::init(
+        &state_dir,
+        ProjectId::new("t104-checks").unwrap(),
+        "T104 Checks",
+        actor.clone(),
+        ts,
+        EvidenceGatePolicy::default(),
+    )
+    .unwrap();
+
+    let prd_id = PrdId::new("PRD-check-approved").unwrap();
+    let approved_marker = tmp.path().join("approved_ran.txt");
+    let unapproved_marker = tmp.path().join("unapproved_ran.txt");
+    let approved_cmd = format!("echo approved >> {}", approved_marker.display());
+    let unapproved_cmd = format!("echo unapproved >> {}", unapproved_marker.display());
+
+    let v1_md = format!(
+        "\
+# Project: Approved Checks v1
+
+## Summary
+
+Run only approved verification commands.
+
+## Goals
+
+- Never run commands from unapproved drafts or edited files.
+
+## Requirements
+
+- R001: Execute only approved verification commands.
+
+## Features
+
+### F001: Checks
+
+**Requirements:** R001
+
+## Tasks
+
+### T001: Run approved check
+
+**Feature:** F001
+**Priority:** high
+**Acceptance criteria:**
+- Only the approved command runs.
+**Verification:**
+- `{approved_cmd}`
+"
+    );
+    let v2_unapproved_md = format!("{v1_md}- `{unapproved_cmd}`\n");
+
+    let parsed_v1 = parse_prd(&v1_md).unwrap();
+    store
+        .sync_prd_bytes(
+            prd_id.clone(),
+            v1_md.as_bytes(),
+            ParsedPrdSyncMetadata::from_parsed_prd(&parsed_v1),
+            actor.clone(),
+            ts,
+        )
+        .unwrap();
+    let authority = ApprovalAuthority::human_confirmed(actor.clone());
+    let inspected_v1 = store.get_prd(&prd_id).unwrap();
+    approve(
+        &store,
+        &inspected_v1,
+        None,
+        Some(&authority),
+        actor.clone(),
+        ts,
+    )
+    .unwrap();
+
+    let planned = plan_approved(&store, &prd_id, false, actor.clone(), ts).unwrap();
+    let task_id = planned.created_tasks[0].clone();
+
+    // Sync an unapproved draft rev 2 that adds `unapproved_cmd`, AND delete the editable file.
+    let parsed_v2 = parse_prd(&v2_unapproved_md).unwrap();
+    store
+        .sync_prd_bytes(
+            prd_id.clone(),
+            v2_unapproved_md.as_bytes(),
+            ParsedPrdSyncMetadata::from_parsed_prd(&parsed_v2),
+            actor.clone(),
+            ts.checked_add_secs(5).unwrap(),
+        )
+        .unwrap();
+    let managed = store.managed_prd_path(&prd_id);
+    fs::remove_file(&managed).unwrap();
+
+    let resolved = resolve_approved_check_commands(&store, &task_id).unwrap();
+    assert_eq!(resolved, vec![approved_cmd.clone()]);
+
+    let cfg = CheckRunnerConfig {
+        program_version_override: Some("test-1.0".to_owned()),
+        ..CheckRunnerConfig::default()
+    };
+    let outcomes = run_approved_checks_for_task(
+        &store,
+        &ApprovedChecksRequest {
+            task_id: task_id.clone(),
+            claim_id: None,
+            commit_sha: commit_sha.clone(),
+            tree_sha: tree_sha.clone(),
+            source_repo_dir: repo.clone(),
+            actor: actor.clone(),
+            now: ts.checked_add_secs(10).unwrap(),
+        },
+        &cfg,
+    )
+    .expect("approved check must run from stored snapshot");
+    assert_eq!(outcomes.len(), 1);
+    assert_eq!(outcomes[0].result.outcome, CheckOutcomeKind::Passed);
+    assert!(
+        approved_marker.exists(),
+        "approved check must have executed"
+    );
+    assert!(
+        !unapproved_marker.exists(),
+        "unapproved draft check must NEVER execute"
+    );
+
+    // Historical/legacy approved PRD missing `approved_markdown` while a valid decoy file exists
+    // on disk: check resolution and execution must fail closed without loading the fallback file.
+    let missing_prd = PrdId::new("PRD-missing-check-md").unwrap();
+    store
+        .create_prd(
+            missing_prd.clone(),
+            "Historical Check PRD",
+            anvil_core::sha256_hex(v1_md.as_bytes()),
+            actor.clone(),
+            ts.checked_add_secs(12).unwrap(),
+        )
+        .unwrap();
+    store
+        .transition_prd(
+            &missing_prd,
+            anvil_core::PrdStatus::Reviewed,
+            None,
+            None,
+            actor.clone(),
+            ts.checked_add_secs(13).unwrap(),
+        )
+        .unwrap();
+    store
+        .transition_prd(
+            &missing_prd,
+            anvil_core::PrdStatus::Approved,
+            None,
+            Some(&authority),
+            actor.clone(),
+            ts.checked_add_secs(14).unwrap(),
+        )
+        .unwrap();
+    let missing_task = TaskId::new("missing-check-md:T001").unwrap();
+    store
+        .create_task(
+            CreateTaskInput {
+                task_id: missing_task.clone(),
+                prd_id: missing_prd.clone(),
+                title: "Historical task".to_owned(),
+                acceptance_criteria: vec!["Fails closed when approved text is missing".to_owned()],
+                conflict_files: Vec::new(),
+                conflict_groups: Vec::new(),
+                depends_on: Vec::new(),
+                verification_contract: VerificationContract {
+                    required_commands: vec![approved_cmd.clone()],
+                    ..VerificationContract::default()
+                },
+            },
+            actor.clone(),
+            ts.checked_add_secs(15).unwrap(),
+        )
+        .unwrap();
+    let decoy_managed = store.managed_prd_path(&missing_prd);
+    fs::write(&decoy_managed, &v1_md).unwrap();
+
+    assert!(
+        resolve_approved_check_commands(&store, &missing_task).is_err(),
+        "missing approved_markdown must fail closed without loading editable fallback"
+    );
+    assert!(
+        run_approved_checks_for_task(
+            &store,
+            &ApprovedChecksRequest {
+                task_id: missing_task,
+                claim_id: None,
+                commit_sha,
+                tree_sha,
+                source_repo_dir: repo,
+                actor,
+                now: ts.checked_add_secs(16).unwrap(),
+            },
+            &cfg,
+        )
+        .is_err()
+    );
+}

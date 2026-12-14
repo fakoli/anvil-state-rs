@@ -92,9 +92,9 @@ pub use notices::{
 pub use packets::{
     ATTEMPT_VIEW_SCHEMA_ID, AttemptClaimSnapshot, AttemptEvidenceSnapshot, AttemptView,
     AttemptViewInput, DOMAIN_ATTEMPT_VIEW, DOMAIN_EVIDENCE_PREFLIGHT, EVIDENCE_PREFLIGHT_SCHEMA_ID,
-    PacketClaimRef, PacketDecisionRef, PacketDependencyRef, PacketError, PacketVariant,
-    RequiredProofSpec, WorkPacket, WorkPacketInput, WorkPacketJson, relevant_assumptions,
-    render_attempt_view, render_work_packet,
+    MAX_REFUSAL_OUTPUT_BYTES, PacketClaimRef, PacketDecisionRef, PacketDependencyRef, PacketError,
+    PacketRefusalRef, PacketRequirementRef, PacketVariant, RequiredProofSpec, WorkPacket,
+    WorkPacketInput, WorkPacketJson, relevant_assumptions, render_attempt_view, render_work_packet,
 };
 pub use prd_parser::{
     ArtifactAssertion, ArtifactFormat, AssertionValue, DOMAIN_PRD_MATERIAL,

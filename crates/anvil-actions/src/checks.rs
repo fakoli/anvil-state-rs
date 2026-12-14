@@ -25,7 +25,10 @@ use anvil_core::{
     ClaimId, PendingCheckStatus, TaskId, TaskStatus, Timestamp, normalize_conflict_path,
     redact_text, sha256_hex, validate_check_env_key,
 };
-use anvil_store::{CheckResultView, PendingCheckView, Store, StoreError};
+use anvil_store::{
+    ApprovedPrdRevision, CheckResultView, PendingCheckView, ReadOnlyStore, Store, StoreError,
+    TaskView,
+};
 
 use crate::judge::{CheckJudgment, judge_with_retry};
 
@@ -1512,6 +1515,110 @@ fn run_git(dir: &Path, args: &[&str], extra_env: &[(&str, &str)]) -> Result<Stri
         )));
     }
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// Request to execute all approved verification checks for a task strictly from
+/// its stored approved PRD revision (`R004`, `T104`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApprovedChecksRequest {
+    /// Target task ID.
+    pub task_id: TaskId,
+    /// Optional active claim ID associated with the checks.
+    pub claim_id: Option<ClaimId>,
+    /// Exact Git commit SHA to materialize in the clean copy.
+    pub commit_sha: String,
+    /// Exact Git tree SHA of `commit_sha`.
+    pub tree_sha: String,
+    /// Path to the local Git repository containing `commit_sha`.
+    pub source_repo_dir: PathBuf,
+    /// Actor recording the check events.
+    pub actor: ActorId,
+    /// Timestamp for recorded events.
+    pub now: Timestamp,
+}
+
+fn resolve_approved_commands_for_task(
+    task: &TaskView,
+    approved: &ApprovedPrdRevision,
+) -> Vec<String> {
+    if let Some(parsed_task) = approved
+        .parsed
+        .tasks
+        .iter()
+        .find(|t| t.id.as_str() == task.task_id.bare_part())
+    {
+        parsed_task.verification_commands.clone()
+    } else {
+        task.verification_contract.required_commands.clone()
+    }
+}
+
+/// Resolve verification commands for `task_id` strictly from the stored approved PRD
+/// snapshot (`prds.approved_markdown`), never from any editable file on disk (`R004`, `T104`).
+///
+/// Unplanned tasks (with no owning PRD) return their frozen `verification_contract.required_commands`.
+/// If the approved PRD record is missing or unreadable, fails closed without loading any fallback file.
+pub fn resolve_approved_check_commands(
+    store: &Store,
+    task_id: &TaskId,
+) -> Result<Vec<String>, CheckError> {
+    let task = store.get_task(task_id)?;
+    if task.unplanned {
+        return Ok(task.verification_contract.required_commands);
+    }
+    let approved = store.load_approved_prd(&task.prd_id)?;
+    Ok(resolve_approved_commands_for_task(&task, &approved))
+}
+
+/// Read-only equivalent of [`resolve_approved_check_commands`] (`R004`, `T104`).
+pub fn resolve_approved_check_commands_readonly(
+    store: &ReadOnlyStore,
+    task_id: &TaskId,
+) -> Result<Vec<String>, CheckError> {
+    let task = store.get_task(task_id)?;
+    if task.unplanned {
+        return Ok(task.verification_contract.required_commands);
+    }
+    let approved = store.load_approved_prd(&task.prd_id)?;
+    Ok(resolve_approved_commands_for_task(&task, &approved))
+}
+
+/// Execute every approved verification check for `req.task_id`, reading check commands
+/// strictly from the stored approved PRD revision (`prds.approved_markdown`) and never
+/// from any unapproved draft or editable file on disk (`R004`, `T104`).
+pub fn run_approved_checks_for_task(
+    store: &Store,
+    req: &ApprovedChecksRequest,
+    config: &CheckRunnerConfig,
+) -> Result<Vec<CheckRunOutcome>, CheckError> {
+    let commands = resolve_approved_check_commands(store, &req.task_id)?;
+    if commands.is_empty() {
+        return Err(CheckError::InvalidInput(format!(
+            "task `{}` has no approved verification commands",
+            req.task_id
+        )));
+    }
+    let mut outcomes = Vec::with_capacity(commands.len());
+    for (idx, command) in commands.into_iter().enumerate() {
+        let mut cmd_cfg = config.clone();
+        cmd_cfg.fresh = config.fresh && idx == 0;
+        let outcome = run_check(
+            store,
+            &CheckRequest {
+                task_id: req.task_id.clone(),
+                claim_id: req.claim_id.clone(),
+                command,
+                commit_sha: req.commit_sha.clone(),
+                tree_sha: req.tree_sha.clone(),
+                source_repo_dir: req.source_repo_dir.clone(),
+                actor: req.actor.clone(),
+                now: req.now,
+            },
+            &cmd_cfg,
+        )?;
+        outcomes.push(outcome);
+    }
+    Ok(outcomes)
 }
 
 fn is_valid_git_oid(raw: &str) -> bool {
