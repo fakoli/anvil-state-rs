@@ -1288,6 +1288,27 @@ async fn rich_prd_document_tracks_managed_source_across_create_revise_and_read()
 
     let managed = h.state_dir.join("prds/PRD-design.md");
     std::fs::write(&managed, &source).expect("external edit");
+    // T101: with immutable verified copy intact, local edits to `prds/PRD-design.md` return the
+    // exact verified submitted Markdown + revision + digest and report the divergence in
+    // `parse_warnings` while leaving the editable file untouched and refusing unrelated saves.
+    let diverged = request_prd_document(&server, get_req(&uri)).await;
+    assert_eq!(diverged.content_digest, revised.content_digest);
+    assert_eq!(diverged.source_digest, revised.content_digest);
+    assert!(diverged.content_available);
+    assert_eq!(diverged.markdown.as_deref(), Some(edited.as_str()));
+    assert!(!diverged.parse_warnings.is_empty());
+    let stale_write = revise_prd_request(&server, &uri, &revised, edited.clone());
+    let response = server
+        .router()
+        .oneshot(stale_write)
+        .await
+        .expect("divergent local save");
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    assert_eq!(std::fs::read_to_string(&managed).expect("managed"), source);
+
+    // T101 missing verified bytes: removing `prd-sources/` with a diverged editable file reports
+    // unavailability + digest mismatch without returning editable text or stale rich context.
+    std::fs::remove_dir_all(h.state_dir.join("prd-sources")).expect("remove verified copies");
     let stale = request_prd_document(&server, get_req(&uri)).await;
     assert_eq!(stale.content_digest, revised.content_digest);
     assert_eq!(stale.source_digest, created.content_digest);
@@ -1321,8 +1342,8 @@ async fn rich_prd_document_tracks_managed_source_across_create_revise_and_read()
         .oneshot(save)
         .await
         .expect("missing source save");
-    assert_eq!(response.status(), StatusCode::CONFLICT);
-    assert!(!managed.exists());
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(managed.exists());
 }
 
 async fn read_prd_inbox(server: &AnvilServer) -> InboxResponseV2 {
@@ -1411,6 +1432,9 @@ async fn rich_prd_document_review_rechecks_source_after_status_transition() {
     )
     .await;
     let managed = h.state_dir.join("prds/PRD-pending.md");
+    // Simulate a legacy state without verified copies so the file-only change on disk triggers
+    // the exact digest-mismatch withholding behavior required by T004 AC #2.
+    std::fs::remove_dir_all(h.state_dir.join("prd-sources")).expect("remove verified copies");
     let confirm = post_json_req(
         &format!("{uri}/actions/confirm"),
         csrf,
@@ -1448,49 +1472,105 @@ async fn approval_and_plan_refuse_source_changes_under_the_writer_lock() {
     let base = format!("/api/v2/repositories/{}", h.repo_id);
     let authority = anvil_core::ApprovalAuthority::human_confirmed(h.actor.clone());
 
-    for (status, path, input) in [
-        (
+    // 1. Committed PRD revision while `approve` confirmation is pending -> HTTP 409 `stale_state`
+    //    and zero approval events added to the newer revision (T004).
+    store
+        .transition_prd(
+            &prd,
             PrdStatus::Reviewed,
-            "prds/pending/actions",
-            json!({"action": "approve", "expected_revision": created.revision}),
-        ),
-        (PrdStatus::Approved, "plan", json!({"prd_id": "pending"})),
-    ] {
-        store
-            .transition_prd(
-                &prd,
-                status,
-                None,
-                (status == PrdStatus::Approved).then_some(&authority),
-                h.actor.clone(),
-                Timestamp::now(),
-            )
-            .unwrap();
-        let before = std::fs::read(store.events_log_path()).unwrap();
-        let preview = post_json_req(&format!("{base}/{path}/preview"), csrf, &input);
-        let (status, preview): (_, PreviewResponseV2) =
-            read_json(server.router().oneshot(preview).await.unwrap()).await;
-        assert_eq!(status, StatusCode::OK);
-        let confirm = post_json_req(
-            &format!("{base}/{path}/confirm"),
-            csrf,
-            &json!({"preview_id": preview.preview_id, "confirmed": true}),
-        );
-        let response = confirm_while_source_changes(
-            &h,
-            &server,
-            confirm,
-            &managed,
-            SAMPLE_PRD_MD.replace("cargo test", "cargo check"),
+            None,
+            None,
+            h.actor.clone(),
+            Timestamp::now(),
         )
-        .await;
-        assert_eq!(response.status(), StatusCode::CONFLICT, "{path}");
-        let (_, error): (_, ApiV2ErrorEnvelope) = read_json(response).await;
-        assert_eq!(error.error.code, "stale_revision", "{path}");
-        assert_eq!(std::fs::read(store.events_log_path()).unwrap(), before);
-        assert!(store.list_tasks_for_prd(&prd).unwrap().is_empty());
-        std::fs::write(&managed, SAMPLE_PRD_MD).unwrap();
-    }
+        .unwrap();
+    let approve_preview = post_json_req(
+        &format!("{base}/prds/pending/actions/preview"),
+        csrf,
+        &json!({"action": "approve", "expected_revision": created.revision}),
+    );
+    let (status, approve_preview): (_, PreviewResponseV2) =
+        read_json(server.router().oneshot(approve_preview).await.unwrap()).await;
+    assert_eq!(status, StatusCode::OK);
+    let competing_md = SAMPLE_PRD_MD.replace("cargo test", "cargo check");
+    let competing_meta = ParsedPrdSyncMetadata::from_parsed_prd(&parse_prd(&competing_md).unwrap());
+    store
+        .sync_prd_bytes_if_base(
+            prd.clone(),
+            competing_md.as_bytes(),
+            competing_meta,
+            &anvil_store::PrdWriteBase::from_prd(&store.get_prd(&prd).unwrap()),
+            h.actor.clone(),
+            Timestamp::now(),
+        )
+        .unwrap();
+    let rev2 = store.get_prd(&prd).unwrap();
+    store
+        .transition_prd_if_base(
+            &prd,
+            PrdStatus::Reviewed,
+            &anvil_store::ExpectedPrdRevision::from_prd(&rev2),
+            None,
+            None,
+            h.actor.clone(),
+            Timestamp::now(),
+        )
+        .unwrap();
+    let before_approve = std::fs::read(store.events_log_path()).unwrap();
+    let approve_confirm = post_json_req(
+        &format!("{base}/prds/pending/actions/confirm"),
+        csrf,
+        &json!({"preview_id": approve_preview.preview_id, "confirmed": true}),
+    );
+    let approve_resp = server.router().oneshot(approve_confirm).await.unwrap();
+    assert_eq!(approve_resp.status(), StatusCode::CONFLICT);
+    let (_, approve_err): (_, ApiV2ErrorEnvelope) = read_json(approve_resp).await;
+    assert_eq!(approve_err.error.code, "stale_state");
+    assert_eq!(
+        std::fs::read(store.events_log_path()).unwrap(),
+        before_approve
+    );
+    assert_eq!(store.get_prd(&prd).unwrap().status, PrdStatus::Reviewed);
+
+    // 2. Plan confirmation refuses unsubmitted managed file changes under `state.lock`.
+    store
+        .transition_prd(
+            &prd,
+            PrdStatus::Approved,
+            None,
+            Some(&authority),
+            h.actor.clone(),
+            Timestamp::now(),
+        )
+        .unwrap();
+    let before = std::fs::read(store.events_log_path()).unwrap();
+    let preview = post_json_req(
+        &format!("{base}/plan/preview"),
+        csrf,
+        &json!({"prd_id": "pending"}),
+    );
+    let (status, preview): (_, PreviewResponseV2) =
+        read_json(server.router().oneshot(preview).await.unwrap()).await;
+    assert_eq!(status, StatusCode::OK);
+    let confirm = post_json_req(
+        &format!("{base}/plan/confirm"),
+        csrf,
+        &json!({"preview_id": preview.preview_id, "confirmed": true}),
+    );
+    let response = confirm_while_source_changes(
+        &h,
+        &server,
+        confirm,
+        &managed,
+        SAMPLE_PRD_MD.replace("cargo test", "cargo clippy"),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CONFLICT, "plan");
+    let (_, error): (_, ApiV2ErrorEnvelope) = read_json(response).await;
+    assert_eq!(error.error.code, "stale_revision", "plan");
+    assert_eq!(std::fs::read(store.events_log_path()).unwrap(), before);
+    assert!(store.list_tasks_for_prd(&prd).unwrap().is_empty());
+    std::fs::write(&managed, competing_md).unwrap();
 }
 
 #[tokio::test]
@@ -8436,4 +8516,521 @@ async fn t110_r3_anvil_review_fixes_f002_f003_f004_f005_f006() {
         !proof2.labels[0].dismissed,
         "F006 landed non-dismissed label must have dismissed == false"
     );
+}
+
+#[tokio::test]
+async fn t003_competing_create_save_and_decision_resolution_return_409_and_preserve_winner() {
+    let h = TestHarness::new();
+    let server = h.build_server(true);
+    let competing_store = Store::open(&h.state_dir).unwrap();
+    let csrf = server.csrf_token().unwrap();
+    let base_url = format!("/api/v2/repositories/{}/prds", h.repo_id);
+    let prd_uri = format!("{base_url}/compete");
+    let pid = PrdId::new("PRD-compete").unwrap();
+    let host_prefix = h.state_dir.display().to_string();
+
+    // 1. Competing create: HTTP previews create for `compete`, independent writer creates it
+    //    first, then HTTP confirm returns 409 `prd_already_exists` and keeps winner intact.
+    let md_winner_v1 = SAMPLE_PRD_MD.to_owned();
+    let md_loser_v1 = SAMPLE_PRD_MD.replace("Demo Project PRD", "Loser Create Title");
+    let (status, create_preview): (_, PreviewResponseV2) = read_json(
+        server
+            .router()
+            .oneshot(post_json_req(
+                &format!("{base_url}/create/preview"),
+                csrf,
+                &PrdCreatePreviewRequestV2 {
+                    prd_id: "compete".to_owned(),
+                    title: None,
+                    summary: None,
+                    markdown: Some(md_loser_v1.clone()),
+                },
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    competing_store
+        .sync_prd_bytes_if_base(
+            pid.clone(),
+            md_winner_v1.as_bytes(),
+            ParsedPrdSyncMetadata::from_parsed_prd(&parse_prd(&md_winner_v1).unwrap()),
+            &anvil_store::PrdWriteBase::Absent,
+            ActorId::new("human:competitor").unwrap(),
+            Timestamp::now(),
+        )
+        .unwrap();
+    let events_after_v1 = std::fs::read(competing_store.events_log_path()).unwrap();
+
+    let (status, err_create): (_, ApiV2ErrorEnvelope) = read_json(
+        server
+            .router()
+            .oneshot(post_json_req(
+                &format!("{base_url}/create/confirm"),
+                csrf,
+                &PrdCreateConfirmRequestV2 {
+                    preview_id: create_preview.preview_id,
+                    confirmed: true,
+                },
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(err_create.error.code, "prd_already_exists");
+    assert!(err_create.error.message.contains("PRD-compete"));
+    assert!(!err_create.error.message.contains(&host_prefix));
+    assert!(!err_create.error.message.contains("Loser Create Title"));
+    assert_eq!(
+        std::fs::read(competing_store.events_log_path()).unwrap(),
+        events_after_v1
+    );
+    assert_eq!(
+        competing_store
+            .read_verified_prd_source(&pid)
+            .unwrap()
+            .markdown,
+        md_winner_v1
+    );
+
+    // 2. Missing base digest on existing PRD update rejects without writing (T003 AC #2).
+    let (status, err_no_base): (_, ApiV2ErrorEnvelope) = read_json(
+        server
+            .router()
+            .oneshot(post_json_req(
+                &format!("{prd_uri}/revise"),
+                csrf,
+                &PrdReviseRequestV2 {
+                    expected_revision: 1,
+                    expected_source_digest: None,
+                    markdown: md_loser_v1.clone(),
+                },
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(err_no_base.error.code, "stale_state");
+    assert!(err_no_base.error.message.contains("Reload"));
+    assert_eq!(
+        std::fs::read(competing_store.events_log_path()).unwrap(),
+        events_after_v1
+    );
+
+    // 3. Competing save: HTTP reads rev 1, competing writer commits rev 2, HTTP saves against
+    //    rev 1 -> 409 `stale_state` reporting PRD ID + expected/current revisions, preserving rev 2.
+    let read_v1 = request_prd_document(&server, get_req(&prd_uri)).await;
+    assert_eq!(read_v1.revision, 1);
+    let md_winner_v2 = md_winner_v1.replace("Demo Project PRD", "Winner Rev 2");
+    competing_store
+        .sync_prd_bytes_if_base(
+            pid.clone(),
+            md_winner_v2.as_bytes(),
+            ParsedPrdSyncMetadata::from_parsed_prd(&parse_prd(&md_winner_v2).unwrap()),
+            &anvil_store::PrdWriteBase::from_prd(&competing_store.get_prd(&pid).unwrap()),
+            ActorId::new("human:competitor").unwrap(),
+            Timestamp::now(),
+        )
+        .unwrap();
+    let events_after_v2 = std::fs::read(competing_store.events_log_path()).unwrap();
+
+    let (status, err_save): (_, ApiV2ErrorEnvelope) = read_json(
+        server
+            .router()
+            .oneshot(revise_prd_request(&server, &prd_uri, &read_v1, md_loser_v1))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(err_save.error.code, "stale_state");
+    assert!(err_save.error.message.contains("PRD-compete"));
+    assert!(err_save.error.message.contains("expected revision 1"));
+    assert!(err_save.error.message.contains("current revision 2"));
+    assert!(!err_save.error.message.contains(&host_prefix));
+    assert_eq!(
+        std::fs::read(competing_store.events_log_path()).unwrap(),
+        events_after_v2
+    );
+
+    // 4. Client reads winner for comparison (digest & context agree) and submits reconciled rev 3.
+    let winner_v2 = request_prd_document(&server, get_req(&prd_uri)).await;
+    assert_eq!(winner_v2.revision, 2);
+    assert_eq!(winner_v2.source_digest, winner_v2.content_digest);
+    assert_eq!(winner_v2.markdown.as_deref(), Some(md_winner_v2.as_str()));
+    let md_reconciled_v3 = md_winner_v2.replace("Winner Rev 2", "Reconciled Rev 3");
+    let rev3 = request_prd_document(
+        &server,
+        revise_prd_request(&server, &prd_uri, &winner_v2, md_reconciled_v3.clone()),
+    )
+    .await;
+    assert_eq!(rev3.revision, 3);
+    assert!(!rev3.decisions.is_empty());
+
+    // 5. Competing decision edit: preview ResolveDecision on rev 3, competing writer commits rev 4,
+    //    confirm ResolveDecision -> 409 `stale_state`, rev 4 stays intact across replay.
+    let dec_id = rev3.decisions[0].id.clone();
+    let (status, dec_preview): (_, PreviewResponseV2) = read_json(
+        server
+            .router()
+            .oneshot(post_json_req(
+                &format!("{prd_uri}/actions/preview"),
+                csrf,
+                &serde_json::json!({
+                    "action": "resolve_decision",
+                    "expected_revision": rev3.revision,
+                    "decision_id": dec_id,
+                    "resolution": "Yes, keep winner.",
+                }),
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let md_winner_v4 = md_reconciled_v3.replace("Reconciled Rev 3", "Competing Rev 4");
+    competing_store
+        .sync_prd_bytes_if_base(
+            pid.clone(),
+            md_winner_v4.as_bytes(),
+            ParsedPrdSyncMetadata::from_parsed_prd(&parse_prd(&md_winner_v4).unwrap()),
+            &anvil_store::PrdWriteBase::from_prd(&competing_store.get_prd(&pid).unwrap()),
+            ActorId::new("human:competitor").unwrap(),
+            Timestamp::now(),
+        )
+        .unwrap();
+    let events_after_v4 = std::fs::read(competing_store.events_log_path()).unwrap();
+
+    let (status, err_dec): (_, ApiV2ErrorEnvelope) = read_json(
+        server
+            .router()
+            .oneshot(post_json_req(
+                &format!("{prd_uri}/actions/confirm"),
+                csrf,
+                &serde_json::json!({
+                    "preview_id": dec_preview.preview_id,
+                    "confirmed": true,
+                }),
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(err_dec.error.code, "stale_state");
+    assert!(err_dec.error.message.contains("expected revision 3"));
+    assert!(err_dec.error.message.contains("current revision 4"));
+    assert_eq!(
+        std::fs::read(competing_store.events_log_path()).unwrap(),
+        events_after_v4
+    );
+
+    let (replayed, _) = Store::replay_from_empty(&h.state_dir).unwrap();
+    let replayed_prd = replayed.get_prd(&pid).unwrap();
+    assert_eq!(replayed_prd.revision, 4);
+    assert_eq!(
+        replayed.read_verified_prd_source(&pid).unwrap().markdown,
+        md_winner_v4
+    );
+}
+
+#[tokio::test]
+async fn t004_stale_review_and_approval_confirmations_rejected_even_when_newer_revision_regains_status()
+ {
+    let h = TestHarness::new();
+    let server = h.build_server(true);
+    let competing_store = Store::open(&h.state_dir).unwrap();
+    let csrf = server.csrf_token().unwrap();
+    let uri = format!("/api/v2/repositories/{}/prds/status-race", h.repo_id);
+    let pid = PrdId::new("PRD-status-race").unwrap();
+
+    let v1 = create_prd_document(&server, &h.repo_id, "status-race", SAMPLE_PRD_MD).await;
+    assert_eq!(v1.revision, 1);
+    assert_eq!(v1.status, "draft");
+
+    // 1. Preview `review` on rev 1, competing writer commits rev 2 (`draft`), confirm returns
+    //    409 `stale_state` and rev 2 remains `draft` with zero status events added.
+    let (status, rev_preview): (_, PreviewResponseV2) = read_json(
+        server
+            .router()
+            .oneshot(post_json_req(
+                &format!("{uri}/actions/preview"),
+                csrf,
+                &serde_json::json!({
+                    "action": "review",
+                    "expected_revision": 1,
+                }),
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let md_v2 = SAMPLE_PRD_MD.replace("Demo Project PRD", "Status Race v2");
+    competing_store
+        .sync_prd_bytes_if_base(
+            pid.clone(),
+            md_v2.as_bytes(),
+            ParsedPrdSyncMetadata::from_parsed_prd(&parse_prd(&md_v2).unwrap()),
+            &anvil_store::PrdWriteBase::from_prd(&competing_store.get_prd(&pid).unwrap()),
+            ActorId::new("human:competitor").unwrap(),
+            Timestamp::now(),
+        )
+        .unwrap();
+    let events_after_v2 = std::fs::read(competing_store.events_log_path()).unwrap();
+
+    let (status, err_rev): (_, ApiV2ErrorEnvelope) = read_json(
+        server
+            .router()
+            .oneshot(post_json_req(
+                &format!("{uri}/actions/confirm"),
+                csrf,
+                &serde_json::json!({
+                    "preview_id": rev_preview.preview_id,
+                    "confirmed": true,
+                }),
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(err_rev.error.code, "stale_state");
+    assert_eq!(
+        competing_store.get_prd(&pid).unwrap().status,
+        PrdStatus::Draft
+    );
+    assert_eq!(
+        std::fs::read(competing_store.events_log_path()).unwrap(),
+        events_after_v2
+    );
+
+    // 2. Mark rev 2 `reviewed`, preview `approve` on rev 2, then competing writer commits rev 3
+    //    and marks rev 3 `reviewed` too -> stale rev 2 `approve` confirm MUST return 409
+    //    `stale_state` and rev 3 MUST stay `reviewed`!
+    competing_store
+        .transition_prd_if_base(
+            &pid,
+            PrdStatus::Reviewed,
+            &anvil_store::ExpectedPrdRevision::from_prd(&competing_store.get_prd(&pid).unwrap()),
+            None,
+            None,
+            ActorId::new("human:competitor").unwrap(),
+            Timestamp::now(),
+        )
+        .unwrap();
+    let (status, app_preview): (_, PreviewResponseV2) = read_json(
+        server
+            .router()
+            .oneshot(post_json_req(
+                &format!("{uri}/actions/preview"),
+                csrf,
+                &serde_json::json!({
+                    "action": "approve",
+                    "expected_revision": 2,
+                }),
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let md_v3 = SAMPLE_PRD_MD.replace("Demo Project PRD", "Status Race v3");
+    competing_store
+        .sync_prd_bytes_if_base(
+            pid.clone(),
+            md_v3.as_bytes(),
+            ParsedPrdSyncMetadata::from_parsed_prd(&parse_prd(&md_v3).unwrap()),
+            &anvil_store::PrdWriteBase::from_prd(&competing_store.get_prd(&pid).unwrap()),
+            ActorId::new("human:competitor").unwrap(),
+            Timestamp::now(),
+        )
+        .unwrap();
+    competing_store
+        .transition_prd_if_base(
+            &pid,
+            PrdStatus::Reviewed,
+            &anvil_store::ExpectedPrdRevision::from_prd(&competing_store.get_prd(&pid).unwrap()),
+            None,
+            None,
+            ActorId::new("human:competitor").unwrap(),
+            Timestamp::now(),
+        )
+        .unwrap();
+    let events_after_v3_reviewed = std::fs::read(competing_store.events_log_path()).unwrap();
+
+    let (status, err_app): (_, ApiV2ErrorEnvelope) = read_json(
+        server
+            .router()
+            .oneshot(post_json_req(
+                &format!("{uri}/actions/confirm"),
+                csrf,
+                &serde_json::json!({
+                    "preview_id": app_preview.preview_id,
+                    "confirmed": true,
+                }),
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(err_app.error.code, "stale_state");
+    assert_eq!(
+        competing_store.get_prd(&pid).unwrap().status,
+        PrdStatus::Reviewed
+    );
+    assert_eq!(
+        std::fs::read(competing_store.events_log_path()).unwrap(),
+        events_after_v3_reviewed
+    );
+
+    // 3. Refreshing on rev 3 and confirming approve succeeds with one status event.
+    let (status, fresh_preview): (_, PreviewResponseV2) = read_json(
+        server
+            .router()
+            .oneshot(post_json_req(
+                &format!("{uri}/actions/preview"),
+                csrf,
+                &serde_json::json!({
+                    "action": "approve",
+                    "expected_revision": 3,
+                }),
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, approved_doc): (_, PrdDocumentResponseV2) = read_json(
+        server
+            .router()
+            .oneshot(post_json_req(
+                &format!("{uri}/actions/confirm"),
+                csrf,
+                &serde_json::json!({
+                    "preview_id": fresh_preview.preview_id,
+                    "confirmed": true,
+                }),
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(approved_doc.revision, 3);
+    assert_eq!(approved_doc.status, "approved");
+}
+
+#[tokio::test]
+async fn t101_verified_source_comparison_after_competing_write_and_divergent_local_edit() {
+    let h = TestHarness::new();
+    let server = h.build_server(true);
+    let competing_store = Store::open(&h.state_dir).unwrap();
+    let uri = format!("/api/v2/repositories/{}/prds/compare", h.repo_id);
+    let pid = PrdId::new("PRD-compare").unwrap();
+
+    let v1 = create_prd_document(&server, &h.repo_id, "compare", SAMPLE_PRD_MD).await;
+    assert_eq!(v1.revision, 1);
+
+    // Competing writer commits rev 2, then local user edits editable file without submitting.
+    let md_v2 = format!(
+        "{}\n## Problem Statement\n\nSubmitted rev 2 prose.\n",
+        SAMPLE_PRD_MD.replace("Demo Project PRD", "Compare v2")
+    );
+    competing_store
+        .sync_prd_bytes_if_base(
+            pid.clone(),
+            md_v2.as_bytes(),
+            ParsedPrdSyncMetadata::from_parsed_prd(&parse_prd(&md_v2).unwrap()),
+            &anvil_store::PrdWriteBase::from_prd(&competing_store.get_prd(&pid).unwrap()),
+            ActorId::new("human:competitor").unwrap(),
+            Timestamp::now(),
+        )
+        .unwrap();
+
+    let managed = competing_store.managed_prd_path(&pid);
+    let md_local_draft = SAMPLE_PRD_MD.replace("Demo Project PRD", "Unsubmitted Local Draft");
+    std::fs::write(&managed, &md_local_draft).unwrap();
+
+    // T101 AC #1: GET returns exact verified rev 2 Markdown + digest + revision, reports
+    // divergence in parse_warnings, and leaves editable file untouched.
+    let doc = request_prd_document(&server, get_req(&uri)).await;
+    assert_eq!(doc.revision, 2);
+    assert!(doc.content_available);
+    assert_eq!(doc.markdown.as_deref(), Some(md_v2.as_str()));
+    assert_eq!(doc.content_digest, Some(sha256_hex(md_v2.as_bytes())));
+    assert_eq!(doc.source_digest, doc.content_digest);
+    assert!(
+        doc.parse_warnings
+            .iter()
+            .any(|w| w.contains("diverge") || w.contains("unsubmitted")),
+        "expected divergence warning, got {:?}",
+        doc.parse_warnings
+    );
+    assert_eq!(std::fs::read_to_string(&managed).unwrap(), md_local_draft);
+
+    // T101 AC #2: When verified bytes are missing, API reports unavailability without returning
+    // editable text or stale rich context.
+    std::fs::remove_dir_all(competing_store.verified_prd_sources_dir()).unwrap();
+    let missing = request_prd_document(&server, get_req(&uri)).await;
+    assert_eq!(missing.revision, 2);
+    assert!(!missing.content_available);
+    assert!(missing.markdown.is_none());
+    assert!(missing.rich_context.is_none());
+    assert!(missing.readiness.is_none());
+    assert_ne!(missing.source_digest, missing.content_digest);
+    assert!(!missing.parse_warnings.is_empty());
+    assert_eq!(std::fs::read_to_string(&managed).unwrap(), md_local_draft);
+
+    // F001: Revising a non-existent PRD returns HTTP 404 `prd_not_found` (not 409 `stale_state`).
+    let csrf = server.csrf_token().unwrap();
+    let (status, not_found_err): (_, ApiV2ErrorEnvelope) = read_json(
+        server
+            .router()
+            .oneshot(post_json_req(
+                &format!("/api/v2/repositories/{}/prds/no-such-prd/revise", h.repo_id),
+                csrf,
+                &PrdReviseRequestV2 {
+                    expected_revision: 1,
+                    expected_source_digest: Some(sha256_hex(SAMPLE_PRD_MD.as_bytes())),
+                    markdown: SAMPLE_PRD_MD.to_owned(),
+                },
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(not_found_err.error.code, "prd_not_found");
+    assert!(not_found_err.error.message.contains("PRD-no-such-prd"));
+    assert!(!not_found_err.error.message.contains("Reload"));
+
+    // F003: A stale request carrying `[REDACTED]` on an unavailable PRD returns 409 `stale_state`
+    // rather than `content_unavailable`.
+    let (status, stale_redacted_err): (_, ApiV2ErrorEnvelope) = read_json(
+        server
+            .router()
+            .oneshot(post_json_req(
+                &format!("{uri}/revise"),
+                csrf,
+                &PrdReviseRequestV2 {
+                    expected_revision: 1,
+                    expected_source_digest: Some(sha256_hex(SAMPLE_PRD_MD.as_bytes())),
+                    markdown: format!("{SAMPLE_PRD_MD}\n{}\n", anvil_core::REDACTED),
+                },
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(stale_redacted_err.error.code, "stale_state");
 }

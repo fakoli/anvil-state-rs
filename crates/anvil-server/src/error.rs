@@ -5,7 +5,7 @@ use std::path::Path;
 
 use anvil_core::{redact_json_value, redact_text};
 use anvil_protocol::v2::{ApiV2ErrorDetail, ApiV2ErrorEnvelope};
-use anvil_store::StoreError;
+use anvil_store::{PrdConflictDetails, PrdConflictKind, StoreError};
 use axum::Json;
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
@@ -258,6 +258,17 @@ pub fn map_store_error(err: &StoreError, forbidden_paths: &[&Path]) -> ApiError 
                 forbidden_paths,
             )
         }
+        StoreError::PrdConflict(details) => map_prd_conflict(details, forbidden_paths),
+        StoreError::PrdSourceUnavailable {
+            prd_id, revision, ..
+        } => ApiError::with_forbidden_paths(
+            StatusCode::CONFLICT,
+            "content_unavailable",
+            format!(
+                "Verified source for PRD {prd_id} revision {revision} is unavailable. Reload or reconcile before resubmitting."
+            ),
+            forbidden_paths,
+        ),
         StoreError::TaskRevisionConflict { .. } => ApiError::with_forbidden_paths(
             StatusCode::CONFLICT,
             "stale_state",
@@ -293,4 +304,47 @@ pub fn map_store_error(err: &StoreError, forbidden_paths: &[&Path]) -> ApiError 
         ),
         _ => ApiError::bad_gateway("store_error", err.to_string(), forbidden_paths),
     }
+}
+
+fn map_prd_conflict(details: &PrdConflictDetails, forbidden_paths: &[&Path]) -> ApiError {
+    let rev_context = match (details.expected_revision, details.actual_revision) {
+        (Some(exp), Some(act)) => format!(" (expected revision {exp}, current revision {act})"),
+        (None, Some(act)) => format!(" (current revision {act})"),
+        (Some(exp), None) => format!(" (expected revision {exp}, PRD not found)"),
+        (None, None) => String::new(),
+    };
+    let (status, code, message) = match details.kind {
+        PrdConflictKind::Missing => (
+            StatusCode::NOT_FOUND,
+            "prd_not_found",
+            format!("PRD {} was not found.", details.prd_id),
+        ),
+        PrdConflictKind::AlreadyExists => (
+            StatusCode::CONFLICT,
+            "prd_already_exists",
+            format!(
+                "PRD {} already exists{rev_context}. Reload the existing PRD to compare before resubmitting.",
+                details.prd_id
+            ),
+        ),
+        PrdConflictKind::LocalSourceDiverged => (
+            StatusCode::CONFLICT,
+            "stale_state",
+            format!(
+                "PRD {} has unsubmitted local edits that diverge from the stored revision{rev_context}. Reload to compare and reconcile before resubmitting.",
+                details.prd_id
+            ),
+        ),
+        PrdConflictKind::RevisionMismatch
+        | PrdConflictKind::DigestMismatch
+        | PrdConflictKind::InputChangedSinceRead => (
+            StatusCode::CONFLICT,
+            "stale_state",
+            format!(
+                "PRD {} changed since read{rev_context}. Reload the latest submitted PRD to compare and resubmit.",
+                details.prd_id
+            ),
+        ),
+    };
+    ApiError::with_forbidden_paths(status, code, message, forbidden_paths)
 }
