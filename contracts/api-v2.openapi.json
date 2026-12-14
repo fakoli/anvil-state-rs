@@ -4240,6 +4240,11 @@
             "default": null,
             "title": "Detail"
           },
+          "dismissed": {
+            "default": false,
+            "title": "Dismissed",
+            "type": "boolean"
+          },
           "label": {
             "title": "Label",
             "type": "string"

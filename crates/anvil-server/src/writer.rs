@@ -854,6 +854,7 @@ fn exec_confirm_task_action(
                 .filter(|l| l.label == "owner:dismiss_label")
                 .map(|l| l.seq)
                 .max();
+            let mut seen_labels = std::collections::HashSet::new();
             let active_visible: Vec<String> = labels
                 .iter()
                 .filter(|l| {
@@ -861,6 +862,7 @@ fn exec_confirm_task_action(
                         && l.label != "review rejected"
                         && l.label != "reviewed"
                         && last_dismiss_seq.is_none_or(|d| l.seq > d)
+                        && seen_labels.insert(l.label.clone())
                 })
                 .map(|l| l.label.clone())
                 .collect();
@@ -870,9 +872,20 @@ fn exec_confirm_task_action(
                     "Task has no active labels to dismiss.",
                 ));
             }
-            let dismissed_summary = active_visible.join(", ");
-            let detail =
-                trimmed_reason.or_else(|| Some(format!("Dismissed label(s): {dismissed_summary}")));
+            let cap_utf8 = |raw: &str, max_bytes: usize| -> String {
+                let mut end = raw.len().min(max_bytes);
+                while end > 0 && !raw.is_char_boundary(end) {
+                    end -= 1;
+                }
+                raw[..end].trim_end().to_owned()
+            };
+            let dismissed_summary = cap_utf8(&active_visible.join(", "), 2048);
+            let detail = trimmed_reason.or_else(|| {
+                Some(cap_utf8(
+                    &format!("Dismissed label(s): {dismissed_summary}"),
+                    2048,
+                ))
+            });
             store
                 .record_task_label(
                     anvil_core::TaskLabelRecordedData {

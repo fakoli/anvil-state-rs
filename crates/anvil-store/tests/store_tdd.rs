@@ -5477,7 +5477,9 @@ fn t110_r2_accept_failed_task_guards_status_zero_failures_cancels_pending_and_ca
         .unwrap();
 
     for i in 0..35 {
-        let cmd = if i % 2 == 0 {
+        let cmd = if i == 0 {
+            "sh -c \"echo a; exit 1\"".to_owned()
+        } else if i % 2 == 0 {
             format!("cargo test --features a,b --test suite_{i:02}_very_long_name_for_cap_check")
         } else {
             "cargo test --features a,b".to_owned() // duplicate
@@ -5540,10 +5542,16 @@ fn t110_r2_accept_failed_task_guards_status_zero_failures_cancels_pending_and_ca
         .expect("owner:accept_failure label");
     let stored_failed = owner_lbl.replaced_check_old.as_deref().unwrap();
     assert!(stored_failed.len() <= 2048);
-    assert!(stored_failed.contains("cargo test --features a,b (check_failed)"));
+    let parsed_failed: Vec<String> =
+        serde_json::from_str(stored_failed).expect("failed_checks stored as JSON array");
     assert_eq!(
-        stored_failed
-            .matches("cargo test --features a,b (check_failed)")
+        parsed_failed[0], "sh -c \"echo a; exit 1\" (check_failed)",
+        "semicolon-containing command must roundtrip intact as one element"
+    );
+    assert_eq!(
+        parsed_failed
+            .iter()
+            .filter(|s| s.as_str() == "cargo test --features a,b (check_failed)")
             .count(),
         1,
         "duplicates must be deduplicated"

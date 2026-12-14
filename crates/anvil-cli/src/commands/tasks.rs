@@ -626,13 +626,20 @@ pub fn handle_show(
             let failed_checks: Vec<String> = if decision_kind == "accept_failure" {
                 lbl.replaced_check_old
                     .as_deref()
-                    .map(|joined| {
-                        joined
-                            .split(';')
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_owned)
-                            .collect()
+                    .map(|raw| {
+                        if let Ok(parsed) = serde_json::from_str::<Vec<String>>(raw) {
+                            parsed
+                                .into_iter()
+                                .map(|s| s.trim().to_owned())
+                                .filter(|s| !s.is_empty())
+                                .collect()
+                        } else {
+                            raw.split(';')
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_owned)
+                                .collect()
+                        }
                     })
                     .unwrap_or_default()
             } else {
@@ -681,8 +688,7 @@ pub fn handle_show(
                 }
             }
         }
-        let dismissed = landing.is_none()
-            && !lbl.label.starts_with("owner:")
+        let dismissed = !lbl.label.starts_with("owner:")
             && lbl.label != "review rejected"
             && lbl.label != "reviewed"
             && last_dismiss_seq.is_some_and(|ds| lbl.seq <= ds);

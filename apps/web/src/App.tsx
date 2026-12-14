@@ -20,8 +20,8 @@ import type {
   TaskInspectionResponseV2,
   TaskReviseRequestV2,
 } from "./api/schema.generated";
-import { normalizePrdTargetKey, parseSnapshotData } from "./api/snapshotTypes";
-import type { TaskEntry, WorkflowActionEntry } from "./api/snapshotTypes";
+import { isWebTaskAction, normalizePrdTargetKey, parseSnapshotData } from "./api/snapshotTypes";
+import type { KanbanColumnId, TaskEntry, WorkflowActionEntry } from "./api/snapshotTypes";
 import { useFrontierEvents } from "./api/useFrontierEvents";
 import type { UseFrontierEventsOptions } from "./api/useFrontierEvents";
 import { ActionConfirmModal } from "./components/ActionConfirmModal";
@@ -1880,7 +1880,33 @@ export function App({ client: providedClient, createEventSource }: AppProps) {
       const key = `${prdId}:${taskId}`;
       const taskEntry = parsedSnapshot.tasks.find((t) => t.key === key);
       const actions = parsedSnapshot.actionsByTask[key] ?? [];
-      const matched = actions.find((a) => a.id === actionId);
+      let matched: WorkflowActionEntry | undefined = actions.find((a) => a.id === actionId);
+      if (
+        !matched &&
+        taskInspection &&
+        taskInspection.prd_id === prdId &&
+        taskInspection.task_id === taskId
+      ) {
+        const rawAction = taskInspection.actions.find((a) => a.id === actionId);
+        if (rawAction && isWebTaskAction(rawAction.id)) {
+          const rawCol = typeof rawAction.column === "string" ? rawAction.column : "active";
+          const col: KanbanColumnId =
+            rawCol === "backlog" ||
+            rawCol === "ready" ||
+            rawCol === "active" ||
+            rawCol === "needs_review" ||
+            rawCol === "blocked" ||
+            rawCol === "closed"
+              ? rawCol
+              : "active";
+          matched = {
+            id: rawAction.id,
+            label: typeof rawAction.label === "string" ? rawAction.label : rawAction.id,
+            column: col,
+            requires_reason: rawAction.requires_reason === true,
+          };
+        }
+      }
       const version = parsedSnapshot.versions[key];
       if (!taskEntry || !matched || !version) {
         setNoticeBanner("Current action metadata is unavailable; refresh state and retry.");
@@ -1888,7 +1914,7 @@ export function App({ client: providedClient, createEventSource }: AppProps) {
       }
       void handleRequestTransition(taskEntry, matched, version);
     },
-    [parsedSnapshot, handleRequestTransition],
+    [parsedSnapshot, taskInspection, handleRequestTransition],
   );
 
   const handleTaskActionById = useCallback(

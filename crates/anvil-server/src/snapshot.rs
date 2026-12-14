@@ -805,13 +805,20 @@ fn load_task_proof_summary(
                 let failed_checks = if decision_kind == "accept_failure" {
                     replaced_check_old
                         .as_deref()
-                        .map(|joined| {
-                            joined
-                                .split(';')
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty())
-                                .map(|s| sanitize_message(s, forbidden))
-                                .collect()
+                        .map(|raw| {
+                            if let Ok(parsed) = serde_json::from_str::<Vec<String>>(raw) {
+                                parsed
+                                    .into_iter()
+                                    .map(|s| sanitize_message(s.trim(), forbidden))
+                                    .filter(|s| !s.is_empty())
+                                    .collect()
+                            } else {
+                                raw.split(';')
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .map(|s| sanitize_message(s, forbidden))
+                                    .collect()
+                            }
                         })
                         .unwrap_or_default()
                 } else {
@@ -826,7 +833,8 @@ fn load_task_proof_summary(
                     failed_checks,
                 });
             } else if is_visible_proof_label(&label) {
-                let active = !landed && dismiss_seq.is_none_or(|ds| seq > ds);
+                let dismissed = dismiss_seq.is_some_and(|ds| seq <= ds);
+                let active = !landed && !dismissed;
                 if label == "tests changed"
                     && let Some(ref d) = detail
                 {
@@ -840,6 +848,7 @@ fn load_task_proof_summary(
                 labels.push(TaskProofLabelV2 {
                     label: sanitize_message(&label, forbidden),
                     active,
+                    dismissed,
                     commit_sha,
                     detail: detail.as_deref().map(|s| sanitize_message(s, forbidden)),
                     replaced_check_old: replaced_check_old
@@ -3617,15 +3626,19 @@ pub async fn build_inbox(
                                 false,
                             ));
                         }
-                        let last_failing_output = if inbox_kind == "blocked"
-                            || inbox_kind == "needs_review"
-                        {
+                        let last_failing_output = if matches!(
+                            status.as_str(),
+                            "blocked" | "needs_review" | "in_progress" | "claimed"
+                        ) {
                             load_last_failing_output(conn, &stored_id, inbox_has_checks, &forbidden)?
                         } else {
                             None
                         };
                         if writable
-                            && matches!(status.as_str(), "blocked" | "needs_review" | "in_progress")
+                            && matches!(
+                                status.as_str(),
+                                "blocked" | "needs_review" | "in_progress" | "claimed"
+                            )
                             && last_failing_output.is_some()
                         {
                             actions.push(build_action_descriptor(
@@ -3745,7 +3758,7 @@ pub async fn build_inbox(
         .count();
     let needs_review_count = tasks
         .iter()
-        .filter(|t| t.inbox_kind.as_deref() == Some("needs_review"))
+        .filter(|t| t.status.as_deref() == Some("needs_review"))
         .count();
 
     let summary = InboxSummaryV2 {
@@ -4638,7 +4651,7 @@ pub async fn build_task_inspection(
                 }
                 if matches!(
                     task_row.status.as_str(),
-                    "blocked" | "needs_review" | "in_progress"
+                    "blocked" | "needs_review" | "in_progress" | "claimed"
                 ) && proof.as_ref().is_some_and(|p| {
                     p.checks
                         .iter()

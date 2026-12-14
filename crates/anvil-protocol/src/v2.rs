@@ -668,6 +668,8 @@ pub struct TaskProofLabelV2 {
     #[serde(default)]
     pub active: bool,
     #[serde(default)]
+    pub dismissed: bool,
+    #[serde(default)]
     pub commit_sha: Option<String>,
     #[serde(default)]
     pub detail: Option<String>,

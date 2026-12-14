@@ -3639,12 +3639,46 @@ impl Store {
                         reason: "task has no recorded failed checks to accept".to_owned(),
                     });
                 }
-                let joined = unique_failed.join("; ");
-                let mut capped_end = joined.len().min(MAX_COMMAND_BYTES);
-                while capped_end > 0 && !joined.is_char_boundary(capped_end) {
-                    capped_end -= 1;
+                let mut bounded_failed: Vec<String> = Vec::new();
+                for entry in unique_failed {
+                    let mut candidate = bounded_failed.clone();
+                    candidate.push(entry.clone());
+                    let serialized = serde_json::to_string(&candidate).map_err(|e| {
+                        StoreError::InvalidCheckResult {
+                            reason: format!("failed to serialize failed_checks: {e}"),
+                        }
+                    })?;
+                    if serialized.len() <= MAX_COMMAND_BYTES {
+                        bounded_failed = candidate;
+                    } else if bounded_failed.is_empty() {
+                        // Single entry exceeds cap; UTF-8-safely shrink until JSON array fits.
+                        let mut end = entry.len().min(MAX_COMMAND_BYTES);
+                        loop {
+                            while end > 0 && !entry.is_char_boundary(end) {
+                                end -= 1;
+                            }
+                            let single = vec![entry[..end].trim_end().to_owned()];
+                            if let Ok(s) = serde_json::to_string(&single)
+                                && s.len() <= MAX_COMMAND_BYTES
+                            {
+                                bounded_failed = single;
+                                break;
+                            }
+                            if end == 0 {
+                                break;
+                            }
+                            end = end.saturating_sub(1);
+                        }
+                        break;
+                    } else {
+                        break;
+                    }
                 }
-                let failed_summary = joined[..capped_end].trim_end().to_owned();
+                let failed_summary = serde_json::to_string(&bounded_failed).map_err(|e| {
+                    StoreError::InvalidCheckResult {
+                        reason: format!("failed to serialize failed_checks: {e}"),
+                    }
+                })?;
                 validate_safe_text_field("failed_checks", &failed_summary, 1, MAX_COMMAND_BYTES)?;
 
                 let mut payloads = Vec::new();

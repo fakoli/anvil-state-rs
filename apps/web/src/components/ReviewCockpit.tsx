@@ -308,7 +308,7 @@ export function ReviewCockpit({
                       <span
                         className={`verdict-pill ${lbl.active ? "is-warn" : "is-pass"}`}
                       >
-                        {lbl.active ? "active" : "dismissed"}
+                        {lbl.active ? "active" : lbl.dismissed ? "dismissed" : "landed"}
                       </span>
                     </li>
                   ))}

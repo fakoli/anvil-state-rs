@@ -1178,6 +1178,7 @@ fn all_api_v2_dtos_roundtrip_golden_fixtures_deny_unknown_fields_and_match_opena
     let proof_label = json!({
         "label": "tests changed",
         "active": true,
+        "dismissed": false,
         "commit_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         "detail": "modified: tests/foo_test.rs",
         "replaced_check_old": null,

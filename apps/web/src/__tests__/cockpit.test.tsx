@@ -834,4 +834,235 @@ describe("Review & Evidence cockpit and preview-first Agentic Strip", () => {
     expect(onRequestAction).toHaveBeenCalledWith("accept_failure");
     expect(onRequestAction).toHaveBeenCalledWith("resume");
   });
+
+  it("f001_app_executes_dismiss_label_and_accept_failure_from_inspection_actions_via_preview_confirm", async () => {
+    const previewBodies: unknown[] = [];
+    const confirmBodies: unknown[] = [];
+    const fetchMock = vi.fn<typeof fetch>().mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.endsWith("/api/v2/catalog")) {
+        return jsonResponse({
+          api_version: "2.0",
+          machine: { id: "local", kind: "local", label: "dev" },
+          repositories: [
+            {
+              id: REPO_ID,
+              label: "anvil",
+              project_id: "anvil-ui-v2",
+              expected_schema_version: 28,
+              native_writer: true,
+              writable: true,
+            },
+          ],
+          workflow: { enabled: true, actor: "owner-alice", reason: null },
+          csrf_token: "csrf-f001",
+        });
+      }
+      if (url.endsWith("/api/v2/inbox")) {
+        return jsonResponse({
+          api_version: "2.0",
+          observed_at: "2026-12-14T06:00:00Z",
+          summary: {
+            repositories_total: 1,
+            repositories_ok: 1,
+            repositories_failed: 0,
+            needs_review_count: 0,
+            blocked_count: 1,
+            labelled_count: 0,
+            notice_count: 0,
+            decision_count: 0,
+          },
+          tasks: [],
+          decisions: [],
+          notices: [],
+          repository_errors: [],
+        });
+      }
+      if (url.includes(`/repositories/${REPO_ID}/snapshot`)) {
+        return jsonResponse({
+          api_version: "2.0",
+          observed_at: "2026-12-14T06:00:00Z",
+          machine: { id: "local", kind: "local", label: "dev" },
+          repository: {
+            id: REPO_ID,
+            label: "anvil",
+            project_id: "anvil-ui-v2",
+            expected_schema_version: 28,
+            native_writer: true,
+            writable: true,
+          },
+          snapshot: {
+            payload: {
+              prds: [{ ref: { prd_id: "default" }, title: "Main", status: "approved" }],
+              features: [],
+              tasks: [
+                {
+                  ref: { prd_id: "default", task_id: "T001" },
+                  unplanned: false,
+                  local_id: "T001",
+                  prd_ref: { prd_id: "default" },
+                  title: "Blocked labelled task",
+                  status: "blocked",
+                  priority: "high",
+                  dependency_refs: [],
+                  acceptance_criteria: [],
+                },
+              ],
+            },
+          },
+          task_revisions: { "default:T001": 1 },
+          task_editability: { "default:T001": { editable: false, reason: "Blocked" } },
+          workflow: {
+            enabled: true,
+            versions: { "default:T001": "b".repeat(64) },
+            // Snapshot intentionally omits dismiss_label and accept_failure to keep snapshot lean!
+            actions: {
+              "default:T001": [
+                { id: "resume", label: "Resume to ready", column: "ready", requires_reason: false },
+              ],
+            },
+          },
+        });
+      }
+      if (url.endsWith(`/tasks/default/T001/inspection`)) {
+        return jsonResponse({
+          api_version: "2.0",
+          repository_id: REPO_ID,
+          prd_id: "default",
+          task_id: "T001",
+          stored_task_id: "T001",
+          revision: 1,
+          editable: false,
+          editability_reason: "Blocked",
+          task: {
+            unplanned: false,
+            id: "T001",
+            title: "Blocked labelled task",
+            status: "blocked",
+            priority: "high",
+            description: "F001 live wiring test",
+            updated_at: "2026-12-14T06:00:00Z",
+          },
+          actions: [
+            { id: "resume", label: "Resume to ready", column: "ready", requires_reason: false },
+            { id: "dismiss_label", label: "Dismiss label", column: "active", requires_reason: false },
+            { id: "accept_failure", label: "Accept failure", column: "closed", requires_reason: true },
+          ],
+          execution: { run: false },
+          evidence: null,
+          attempt_view: {},
+          evidence_preflight: {},
+          reviews: [],
+          git_diff: { available: false, files_changed_count: 0 },
+          proof: {
+            checked_commit: null,
+            head_commit: null,
+            head_unchecked: false,
+            checks: [
+              {
+                command: "cargo test",
+                outcome: "check_failed",
+                display_label: "check failed",
+                reused: false,
+                flaky: false,
+                attempt_count: 1,
+                retries: 0,
+                test_count: 3,
+                exit_code: 1,
+                duration_ms: 50,
+                output_extract: "boom",
+                recorded_at: "2026-12-14T06:00:00Z",
+              },
+            ],
+            reused_count: 0,
+            flaky_count: 0,
+            total_retries: 0,
+            changed_tests: [],
+            labels: [
+              {
+                label: "tests changed",
+                active: true,
+                dismissed: false,
+                recorded_by: "agent-1",
+                recorded_at: "2026-12-14T06:00:00Z",
+              },
+              {
+                label: "check replaced",
+                active: false,
+                dismissed: false,
+                recorded_by: "agent-1",
+                recorded_at: "2026-12-14T06:00:00Z",
+              },
+            ],
+            undeclared_changed_files: [],
+            local_machine_statement:
+              "Checks ran on this local machine, not in an external CI environment.",
+            owner_decisions: [],
+            landed: false,
+          },
+        });
+      }
+      if (url.endsWith(`/tasks/default/T001/preview`)) {
+        const body = JSON.parse(String(init?.body ?? "{}")) as { action?: string };
+        previewBodies.push(body);
+        const isAccept = body.action === "accept_failure";
+        return jsonResponse({
+          preview_id: (isAccept ? "a" : "d").repeat(43),
+          title: isAccept ? "AcceptFailure task T001" : "DismissLabel task T001",
+          details: ["Task: T001"],
+          requires_confirmation: true,
+          requires_reason: isAccept,
+        });
+      }
+      if (url.endsWith(`/tasks/default/T001/confirm`)) {
+        const body = JSON.parse(String(init?.body ?? "{}"));
+        confirmBodies.push(body);
+        return jsonResponse({ ok: true });
+      }
+      return jsonResponse({});
+    });
+
+    const client = new AnvilApiClient({ fetchImpl: fetchMock });
+    render(<App client={client} createEventSource={passiveSource} />);
+
+    fireEvent.click(await screen.findByRole("button", { name: /T001/ }));
+    fireEvent.click(await screen.findByRole("tab", { name: "Review & Evidence" }));
+
+    // F006: non-dismissed inactive label renders "landed" rather than "dismissed"
+    expect(screen.getByText("landed")).toBeTruthy();
+
+    // 1. Click Dismiss label -> preview + confirm invoked
+    fireEvent.click(screen.getByRole("button", { name: "Dismiss label" }));
+    const dismissDialog = await screen.findByRole("dialog");
+    expect(within(dismissDialog).getByText("DismissLabel task T001")).toBeTruthy();
+    fireEvent.click(within(dismissDialog).getByRole("button", { name: "Confirm" }));
+    await waitFor(() => {
+      expect(screen.queryByRole("dialog")).toBeNull();
+    });
+
+    // 2. Click Accept failure -> fill reason -> preview + confirm invoked
+    fireEvent.click(screen.getByRole("button", { name: "Accept failure" }));
+    const acceptDialog = await screen.findByRole("dialog");
+    expect(within(acceptDialog).getByText("AcceptFailure task T001")).toBeTruthy();
+    fireEvent.change(within(acceptDialog).getByRole("textbox"), {
+      target: { value: "Known flake accepted" },
+    });
+    fireEvent.click(within(acceptDialog).getByRole("button", { name: "Confirm" }));
+    await waitFor(() => {
+      expect(screen.queryByRole("dialog")).toBeNull();
+    });
+
+    expect(previewBodies).toEqual([
+      expect.objectContaining({ action: "dismiss_label" }),
+      expect.objectContaining({ action: "accept_failure" }),
+    ]);
+    expect(confirmBodies).toEqual([
+      expect.objectContaining({ preview_id: "d".repeat(43), confirmed: true }),
+      expect.objectContaining({
+        preview_id: "a".repeat(43),
+        confirmed: true,
+        reason: "Known flake accepted",
+      }),
+    ]);
+  });
 });
