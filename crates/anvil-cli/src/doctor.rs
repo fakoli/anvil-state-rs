@@ -6,7 +6,7 @@
 //! Exits `0` when healthy (`worst_severity != "error"`), or `1` when any ERROR finding exists.
 
 use std::collections::BTreeSet;
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::{BufRead, Write};
 use std::path::{Component, Path, PathBuf};
 
@@ -750,14 +750,14 @@ pub fn handle_doctor(
     }
 
     // 2b. Connected hooks & last invocation probe (strictly read-only, R005).
-    probe_hooks(&ws, &doctor_notices, ro_opt.as_ref(), &mut findings);
+    probe_hooks(&ws, &doctor_notices, &mut findings);
 
     if let Some(mut ro) = ro_opt {
         // 3. Active & stale claim probe (strictly read-only: NEVER reaps).
         probe_claims(&ro, now, &mut findings);
 
         // 4. Head parity & event-log integrity probe (`events.jsonl` vs `state.db`).
-        probe_head_parity(&ro, health_opt.as_ref(), &mut findings);
+        probe_head_parity(Some(&ro), health_opt.as_ref(), &mut findings);
 
         // 5. Replay integrity probe (in-memory SQLite v2 replay vs live read-only canonical snapshot).
         match ro.verify_replay_equivalence_readonly() {
@@ -815,50 +815,7 @@ pub fn handle_doctor(
         }
     } else {
         // Still report event-log health when state.db is missing/older/newer without mutating anything.
-        if let Some(ref health) = health_opt {
-            if let Some(ref interior_err) = health.log_interior_error {
-                findings.push(DoctorFinding::new(
-                    "head_parity",
-                    Severity::Error,
-                    format!(
-                        "events.jsonl integrity error: {interior_err}. Next: run `anvil-rs snapshot restore <backup-dir>`."
-                    ),
-                    json!({
-                        "error": redact_text(interior_err),
-                        "next_command": "anvil-rs snapshot restore <backup-dir>",
-                    }),
-                ));
-            } else if health.log_tail_truncated {
-                findings.push(DoctorFinding::new(
-                    "head_parity",
-                    Severity::Error,
-                    format!(
-                        "events.jsonl ends with an incomplete final line ({} byte(s) after seq={}). Next: run `anvil-rs doctor --repair`.",
-                        health.log_tail_truncated_bytes, health.log_last_valid_seq
-                    ),
-                    json!({
-                        "log_tail_truncated": true,
-                        "truncated_tail_bytes": health.log_tail_truncated_bytes,
-                        "log_last_valid_seq": health.log_last_valid_seq,
-                        "next_command": "anvil-rs doctor --repair",
-                    }),
-                ));
-            } else {
-                findings.push(DoctorFinding::new(
-                    "head_parity",
-                    Severity::Info,
-                    format!(
-                        "events.jsonl verified ({} event(s), head seq={}); skipped DB parity because state.db could not be opened read-only",
-                        health.log_valid_events, health.log_last_valid_seq
-                    ),
-                    json!({
-                        "skipped": true,
-                        "log_valid_events": health.log_valid_events,
-                        "log_last_valid_seq": health.log_last_valid_seq,
-                    }),
-                ));
-            }
-        }
+        probe_head_parity(None, health_opt.as_ref(), &mut findings);
         for skipped in ["claims", "replay", "reconciliation"] {
             findings.push(DoctorFinding::new(
                 skipped,
@@ -1008,6 +965,11 @@ fn handle_doctor_repair(
             "Rebuild older state.db schema v{found} to v{SCHEMA_VERSION} from {} verified event(s) in events.jsonl.",
             health.log_valid_events
         ));
+    } else if health.db_schema_version != Some(SCHEMA_VERSION) || health.db_head_seq.is_none() {
+        planned_actions.push(format!(
+            "Rebuild corrupted or uninitialized state.db projection from {} verified event(s) in events.jsonl.",
+            health.log_valid_events
+        ));
     } else if let Some(lagging) = health.lagging_db_events_count {
         planned_actions.push(format!(
             "Catch up lagging state.db by {lagging} event(s) from verified events.jsonl (up to seq={}).",
@@ -1095,12 +1057,13 @@ fn handle_doctor_repair(
         }
     }
 
-    // Create a recoverable 0600 non-symlink backup BEFORE any destructive modification.
-    let backup_dir = create_repair_backup(&ws.state_dir, now)?;
-
+    // Backup + repair run atomically under `state.lock` inside `Store::repair_from_verified_log`.
     let report = Store::repair_from_verified_log(&ws.state_dir, now)?;
     let mut out_lines = Vec::new();
-    out_lines.push(format!("Backup created at: {}", backup_dir.display()));
+    out_lines.push(format!(
+        "Backup created at: {}",
+        report.backup_dir.display()
+    ));
     out_lines.push(format!(
         "Repaired state.db from {} verified event(s) (head seq={}, state_sha256={}).",
         report.events_replayed, report.last_event_seq, report.state_sha256
@@ -1115,7 +1078,8 @@ fn handle_doctor_repair(
             "repaired": true,
             "cancelled": false,
             "state_dir": ws.state_dir.display().to_string(),
-            "backup_dir": backup_dir.display().to_string(),
+            "backup_dir": report.backup_dir.display().to_string(),
+            "backed_up_files": report.backed_up_files,
             "events_replayed": report.events_replayed,
             "last_event_seq": report.last_event_seq,
             "last_event_id": report.last_event_id,
@@ -1127,156 +1091,8 @@ fn handle_doctor_repair(
     ))
 }
 
-fn create_repair_backup(state_dir: &Path, now: Timestamp) -> Result<PathBuf, CliError> {
-    let backups_root = state_dir.join("backups");
-    match fs::symlink_metadata(&backups_root) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() || !meta.is_dir() {
-                return Err(CliError::InvalidInput(format!(
-                    "repair backup failed: {} must be a regular non-symlink directory",
-                    backups_root.display()
-                )));
-            }
-        }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            fs::create_dir(&backups_root).map_err(|e| {
-                CliError::InvalidInput(format!(
-                    "repair backup failed: could not create {}: {e}",
-                    backups_root.display()
-                ))
-            })?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = fs::set_permissions(&backups_root, fs::Permissions::from_mode(0o700));
-            }
-        }
-        Err(err) => {
-            return Err(CliError::InvalidInput(format!(
-                "repair backup failed: could not inspect {}: {err}",
-                backups_root.display()
-            )));
-        }
-    }
-
-    let ts_tag: String = now
-        .to_string()
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
-        .collect();
-    const MAX_ATTEMPTS: u32 = 1024;
-    let mut chosen_dir: Option<PathBuf> = None;
-    for attempt in 0..MAX_ATTEMPTS {
-        let name = if attempt == 0 {
-            format!("repair-{ts_tag}")
-        } else {
-            format!("repair-{ts_tag}-{attempt}")
-        };
-        let candidate = backups_root.join(name);
-        match fs::create_dir(&candidate) {
-            Ok(()) => {
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    let _ = fs::set_permissions(&candidate, fs::Permissions::from_mode(0o700));
-                }
-                chosen_dir = Some(candidate);
-                break;
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(err) => {
-                return Err(CliError::InvalidInput(format!(
-                    "repair backup failed: could not create backup directory {}: {err}",
-                    candidate.display()
-                )));
-            }
-        }
-    }
-    let backup_dir = chosen_dir.ok_or_else(|| {
-        CliError::InvalidInput(format!(
-            "repair backup failed: exhausted {MAX_ATTEMPTS} backup directory names under {}",
-            backups_root.display()
-        ))
-    })?;
-
-    for filename in [
-        STATE_DB_FILENAME,
-        "state.db-wal",
-        "state.db-shm",
-        EVENTS_LOG_FILENAME,
-    ] {
-        let src = state_dir.join(filename);
-        let meta = match fs::symlink_metadata(&src) {
-            Ok(m) => m,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(err) => {
-                return Err(CliError::InvalidInput(format!(
-                    "repair backup failed: could not inspect {}: {err}",
-                    src.display()
-                )));
-            }
-        };
-        if meta.file_type().is_symlink() || !meta.is_file() {
-            return Err(CliError::InvalidInput(format!(
-                "repair backup failed: refusing to copy non-regular or symlink file {}",
-                src.display()
-            )));
-        }
-        let dst = backup_dir.join(filename);
-        let mut dst_opts = OpenOptions::new();
-        dst_opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            dst_opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-        }
-        let mut src_file = fs::File::open(&src).map_err(|e| {
-            CliError::InvalidInput(format!(
-                "repair backup failed: could not read {}: {e}",
-                src.display()
-            ))
-        })?;
-        let mut dst_file = dst_opts.open(&dst).map_err(|e| {
-            CliError::InvalidInput(format!(
-                "repair backup failed: could not create {}: {e}",
-                dst.display()
-            ))
-        })?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            dst_file
-                .set_permissions(fs::Permissions::from_mode(0o600))
-                .map_err(|e| {
-                    CliError::InvalidInput(format!(
-                        "repair backup failed: could not set 0600 permissions on {}: {e}",
-                        dst.display()
-                    ))
-                })?;
-        }
-        std::io::copy(&mut src_file, &mut dst_file).map_err(|e| {
-            CliError::InvalidInput(format!(
-                "repair backup failed: could not copy {} to {}: {e}",
-                src.display(),
-                dst.display()
-            ))
-        })?;
-        dst_file.sync_all().map_err(|e| {
-            CliError::InvalidInput(format!(
-                "repair backup failed: could not fsync {}: {e}",
-                dst.display()
-            ))
-        })?;
-    }
-
-    if let Ok(dir_handle) = fs::File::open(&backup_dir) {
-        let _ = dir_handle.sync_all();
-    }
-    Ok(backup_dir)
-}
-
 fn probe_head_parity(
-    ro: &ReadOnlyStore,
+    ro: Option<&ReadOnlyStore>,
     health: Option<&StoreHealthInspection>,
     findings: &mut Vec<DoctorFinding>,
 ) {
@@ -1362,6 +1178,34 @@ fn probe_head_parity(
         }
     }
 
+    let Some(ro) = ro else {
+        let (msg, detail) = match health {
+            Some(h) => (
+                format!(
+                    "events.jsonl verified ({} event(s), head seq={}); skipped DB parity because state.db could not be opened read-only",
+                    h.log_valid_events, h.log_last_valid_seq
+                ),
+                json!({
+                    "skipped": true,
+                    "log_valid_events": h.log_valid_events,
+                    "log_last_valid_seq": h.log_last_valid_seq,
+                }),
+            ),
+            None => (
+                "skipped 'head_parity' probe because state.db could not be opened read-only"
+                    .to_owned(),
+                json!({ "skipped": true }),
+            ),
+        };
+        findings.push(DoctorFinding::new(
+            "head_parity",
+            Severity::Info,
+            msg,
+            detail,
+        ));
+        return;
+    };
+
     match ro.verify_head_parity_readonly() {
         Ok((seq, event_id)) => findings.push(DoctorFinding::new(
             "head_parity",
@@ -1389,7 +1233,6 @@ fn probe_head_parity(
 fn probe_hooks(
     ws: &ResolvedWorkspace,
     doctor_notices: &[NoticeRecord],
-    _ro: Option<&ReadOnlyStore>,
     findings: &mut Vec<DoctorFinding>,
 ) {
     let claude_path = ws.repo_root.join(".claude").join("settings.json");
@@ -1470,7 +1313,7 @@ fn probe_prd_readability(
     let mut summaries: Vec<String> = Vec::new();
 
     for prd in &prds {
-        if prd.status != PrdStatus::Approved || prd.prd_id.as_str() == "PRD-small" {
+        if prd.status != PrdStatus::Approved || prd.material_sha256.is_none() {
             continue;
         }
         let managed_path = ws.managed_prd_path(&prd.prd_id);

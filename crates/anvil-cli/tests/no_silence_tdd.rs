@@ -9,11 +9,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use anvil_core::{
-    ActorId, ApprovalAuthority, Event, EventPayload, EvidenceGatePolicy, PrdId, PrdStatus,
-    ProjectId, TaskId, TaskOrigin, TaskPriority, TaskStatus, Timestamp, VerificationContract,
-    inspect_open_notices, sha256_hex,
+    ActorId, Event, EventPayload, PrdId, TaskId, TaskOrigin, TaskPriority, TaskStatus, Timestamp,
+    VerificationContract, inspect_open_notices,
 };
-use anvil_store::{CreateTaskInput, Store, open_connection};
+use anvil_store::{Store, open_connection};
 use serde_json::Value;
 use tempfile::TempDir;
 
@@ -521,93 +520,62 @@ fn failure_06_07_08_09_10_log_recovery_write_order_stored_byte_hash_and_schema_v
 
 #[test]
 fn failure_11_12_blocked_tasks_hooks_and_clean_lifecycle_emits_zero_notices() {
-    // Failure 11: blocked task + open notice surface in status.
+    // Failure 11 (F005): blocked task + open notice surface end-to-end in built `anvil-rs status` CLI.
     {
-        let tmp = TempDir::new().unwrap();
-        let state_dir = tmp.path().join("state");
-        let t0 = Timestamp::parse_rfc3339_z("2026-12-14T00:00:00Z").unwrap();
+        let (_tmp, home, repo, state_dir) = setup_workspace();
+        let store = Store::open(&state_dir).unwrap();
+        let t0 = Timestamp::parse_rfc3339_z("2026-12-14T00:05:00Z").unwrap();
         let lead = ActorId::new("human:lead").unwrap();
-        let store = Store::init(
-            &state_dir,
-            ProjectId::new("blocked-test").unwrap(),
-            "Blocked Test",
-            lead.clone(),
-            t0,
-            EvidenceGatePolicy::default(),
-        )
-        .unwrap();
-        let prd_id = PrdId::new("PRD-default").unwrap();
-        store
-            .create_prd(
-                prd_id.clone(),
-                "Blocked PRD",
-                sha256_hex(b"blocked"),
-                lead.clone(),
-                t0.checked_add_secs(1).unwrap(),
-            )
-            .unwrap();
-        store
-            .transition_prd(
-                &prd_id,
-                PrdStatus::Reviewed,
-                None,
-                None,
-                lead.clone(),
-                t0.checked_add_secs(2).unwrap(),
-            )
-            .unwrap();
-        let auth = ApprovalAuthority::human_confirmed(lead.clone());
-        store
-            .transition_prd(
-                &prd_id,
-                PrdStatus::Approved,
-                None,
-                Some(&auth),
-                lead.clone(),
-                t0.checked_add_secs(3).unwrap(),
-            )
-            .unwrap();
         let tid = TaskId::new("T001").unwrap();
-        store
-            .create_task(
-                CreateTaskInput {
-                    task_id: tid.clone(),
-                    prd_id,
-                    title: "Blocked task".to_owned(),
-                    acceptance_criteria: vec!["ok".to_owned()],
-                    conflict_files: Vec::new(),
-                    conflict_groups: Vec::new(),
-                    depends_on: Vec::new(),
-                    verification_contract: VerificationContract {
-                        required_commands: vec!["true".to_owned()],
-                        ..VerificationContract::default()
-                    },
-                },
-                lead.clone(),
-                t0.checked_add_secs(4).unwrap(),
-            )
-            .unwrap();
-        for to in [TaskStatus::Reviewed, TaskStatus::Ready] {
-            store
-                .transition_task(
-                    &tid,
-                    to,
-                    None,
-                    lead.clone(),
-                    t0.checked_add_secs(5).unwrap(),
-                )
-                .unwrap();
-        }
         store
             .transition_task(
                 &tid,
                 TaskStatus::Blocked,
                 Some("waiting on upstream token".to_owned()),
                 lead,
-                t0.checked_add_secs(6).unwrap(),
+                t0,
             )
             .unwrap();
-        assert_eq!(store.get_task(&tid).unwrap().status, TaskStatus::Blocked);
+        anvil_core::record_notice(
+            &state_dir,
+            anvil_core::NoticeInput {
+                kind: anvil_core::NoticeKind::LastingFault,
+                code: "upstream_blocked".to_owned(),
+                source: "test:no_silence".to_owned(),
+                loss: "T001 blocked waiting on upstream token".to_owned(),
+                next_command: "anvil-rs show T001".to_owned(),
+                audience: None,
+            },
+            t0,
+        )
+        .unwrap();
+
+        // Check JSON `anvil-rs status` output
+        let (ok, status_json, _, err) = run_cli(&repo, &home, &["status"], None);
+        assert!(ok, "status failed: {status_json} / {err}");
+        assert_eq!(status_json["data"]["task_counts_by_status"]["blocked"], 1);
+        assert!(
+            status_json["data"]["notices"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|n| n["code"] == "upstream_blocked"),
+            "status JSON must surface open notice: {status_json}"
+        );
+
+        // Check human text `anvil-rs status` output
+        let out = anvil_bin()
+            .env("HOME", &home)
+            .env("USERPROFILE", &home)
+            .args(["--cwd", repo.to_str().unwrap(), "status"])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            text.contains("blocked") && text.contains("upstream_blocked"),
+            "status text must surface both blocked tasks and open notices:\n{text}"
+        );
     }
 
     // Failure 12: install --write connects hooks reported by doctor, AND an ordinary clean task

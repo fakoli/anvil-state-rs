@@ -453,6 +453,7 @@ impl Store {
     }
 
     /// Perform an operator-approved repair under `state.lock`: reject newer schemas fail-closed,
+    /// create a `0o700`/`0o600` non-symlink backup of all original state files under `state.lock`,
     /// quarantine any truncated final line in `events.jsonl`, and atomically rebuild `state.db`
     /// from the verified event log (`T110` / `R012`).
     pub fn repair_from_verified_log(
@@ -468,7 +469,7 @@ impl Store {
         }
 
         let lock = acquire_sidecar_lock(&dir)?;
-        // Refuse newer schemas fail-closed BEFORE any tail quarantine or rebuild.
+        // Refuse newer schemas fail-closed BEFORE any backup, tail quarantine, or rebuild.
         if inspect_sqlite_files(&db_path)?
             && let Ok(found) = crate::schema::inspect_readonly_schema_version(&db_path)
             && found > SCHEMA_VERSION
@@ -478,6 +479,9 @@ impl Store {
                 expected: SCHEMA_VERSION,
             });
         }
+
+        // Create a lock-protected, symlink-safe 0700/0600 backup BEFORE any destructive change.
+        let (backup_dir, backed_up_files) = create_repair_backup_locked(&dir, &lock, now)?;
 
         let scan = scan_and_verify_event_log(
             &events_path,
@@ -503,6 +507,8 @@ impl Store {
         );
 
         Ok(RepairReport {
+            backup_dir,
+            backed_up_files,
             events_replayed: count,
             last_event_seq,
             last_event_id: last_event_id.map(|id| id.to_string()),
@@ -4787,6 +4793,10 @@ pub struct StoreHealthInspection {
 /// Summary returned by [`Store::repair_from_verified_log`] (`T110` / `R012`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct RepairReport {
+    /// Directory containing the `0o600` pre-repair backup copies created under `state.lock`.
+    pub backup_dir: PathBuf,
+    /// Filenames backed up into `backup_dir` before any destructive repair step.
+    pub backed_up_files: Vec<String>,
     /// Total verified events replayed into the rebuilt `state.db`.
     pub events_replayed: u64,
     /// Final head sequence after repair.
@@ -4797,6 +4807,255 @@ pub struct RepairReport {
     pub state_sha256: String,
     /// Path of the `0o600` quarantine file if a truncated tail was quarantined.
     pub quarantined_path: Option<PathBuf>,
+}
+
+fn create_repair_backup_locked(
+    state_dir: &Path,
+    _lock: &SidecarLockGuard,
+    now: Timestamp,
+) -> Result<(PathBuf, Vec<String>), StoreError> {
+    let backups_root = state_dir.join("backups");
+    match fs::symlink_metadata(&backups_root) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(StoreError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!(
+                        "repair backup failed: {} must be a regular non-symlink directory",
+                        backups_root.display()
+                    ),
+                )));
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            let mut builder = fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            builder.create(&backups_root).map_err(|e| {
+                StoreError::Io(std::io::Error::new(
+                    e.kind(),
+                    format!(
+                        "repair backup failed: could not create {}: {e}",
+                        backups_root.display()
+                    ),
+                ))
+            })?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&backups_root, fs::Permissions::from_mode(0o700)).map_err(
+                    |e| {
+                        StoreError::Io(std::io::Error::new(
+                            e.kind(),
+                            format!(
+                                "repair backup failed: could not enforce 0700 permissions on {}: {e}",
+                                backups_root.display()
+                            ),
+                        ))
+                    },
+                )?;
+            }
+        }
+        Err(err) => {
+            return Err(StoreError::Io(std::io::Error::new(
+                err.kind(),
+                format!(
+                    "repair backup failed: could not inspect {}: {err}",
+                    backups_root.display()
+                ),
+            )));
+        }
+    }
+
+    let ts_tag: String = now
+        .to_string()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    const MAX_ATTEMPTS: u32 = 1024;
+    let mut chosen_dir: Option<PathBuf> = None;
+    for attempt in 0..MAX_ATTEMPTS {
+        let name = if attempt == 0 {
+            format!("repair-{ts_tag}")
+        } else {
+            format!("repair-{ts_tag}-{attempt}")
+        };
+        let candidate = backups_root.join(name);
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        match builder.create(&candidate) {
+            Ok(()) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    fs::set_permissions(&candidate, fs::Permissions::from_mode(0o700)).map_err(
+                        |e| {
+                            StoreError::Io(std::io::Error::new(
+                                e.kind(),
+                                format!(
+                                    "repair backup failed: could not enforce 0700 permissions on {}: {e}",
+                                    candidate.display()
+                                ),
+                            ))
+                        },
+                    )?;
+                }
+                chosen_dir = Some(candidate);
+                break;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => {
+                return Err(StoreError::Io(std::io::Error::new(
+                    err.kind(),
+                    format!(
+                        "repair backup failed: could not create backup directory {}: {err}",
+                        candidate.display()
+                    ),
+                )));
+            }
+        }
+    }
+    let backup_dir = chosen_dir.ok_or_else(|| {
+        StoreError::Io(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            format!(
+                "repair backup failed: exhausted {MAX_ATTEMPTS} backup directory names under {}",
+                backups_root.display()
+            ),
+        ))
+    })?;
+
+    let mut backed_up_files = Vec::new();
+    for filename in [
+        STATE_DB_FILENAME,
+        "state.db-wal",
+        "state.db-shm",
+        EVENTS_LOG_FILENAME,
+    ] {
+        let src = state_dir.join(filename);
+        let meta = match fs::symlink_metadata(&src) {
+            Ok(m) => m,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => {
+                return Err(StoreError::Io(std::io::Error::new(
+                    err.kind(),
+                    format!(
+                        "repair backup failed: could not inspect {}: {err}",
+                        src.display()
+                    ),
+                )));
+            }
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(StoreError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "repair backup failed: refusing to copy non-regular or symlink file {}",
+                    src.display()
+                ),
+            )));
+        }
+        // Open source under `state.lock` with `O_NOFOLLOW | O_NONBLOCK` + post-open fstat
+        // regular-file check (supports backing up even corrupted/unopenable SQLite files safely).
+        let mut src_opts = OpenOptions::new();
+        src_opts.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            src_opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        }
+        let mut src_file = src_opts.open(&src).map_err(|io_err| {
+            StoreError::Io(std::io::Error::new(
+                io_err.kind(),
+                format!(
+                    "repair backup failed: could not read {}: {io_err}",
+                    src.display()
+                ),
+            ))
+        })?;
+        let src_meta = src_file.metadata().map_err(|io_err| {
+            StoreError::Io(std::io::Error::new(
+                io_err.kind(),
+                format!(
+                    "repair backup failed: could not stat {}: {io_err}",
+                    src.display()
+                ),
+            ))
+        })?;
+        if !src_meta.is_file() {
+            return Err(StoreError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "repair backup failed: {} is not a regular file",
+                    src.display()
+                ),
+            )));
+        }
+
+        let dst = backup_dir.join(filename);
+        let mut dst_opts = OpenOptions::new();
+        dst_opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            dst_opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        }
+        let mut dst_file = dst_opts.open(&dst).map_err(|e| {
+            StoreError::Io(std::io::Error::new(
+                e.kind(),
+                format!(
+                    "repair backup failed: could not create {}: {e}",
+                    dst.display()
+                ),
+            ))
+        })?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            dst_file
+                .set_permissions(fs::Permissions::from_mode(0o600))
+                .map_err(|e| {
+                    StoreError::Io(std::io::Error::new(
+                        e.kind(),
+                        format!(
+                            "repair backup failed: could not set 0600 permissions on {}: {e}",
+                            dst.display()
+                        ),
+                    ))
+                })?;
+        }
+        std::io::copy(&mut src_file, &mut dst_file).map_err(|e| {
+            StoreError::Io(std::io::Error::new(
+                e.kind(),
+                format!(
+                    "repair backup failed: could not copy {} to {}: {e}",
+                    src.display(),
+                    dst.display()
+                ),
+            ))
+        })?;
+        dst_file.sync_all().map_err(|e| {
+            StoreError::Io(std::io::Error::new(
+                e.kind(),
+                format!(
+                    "repair backup failed: could not fsync {}: {e}",
+                    dst.display()
+                ),
+            ))
+        })?;
+        backed_up_files.push(filename.to_owned());
+    }
+
+    sync_dir(&backup_dir)?;
+    sync_dir(&backups_root)?;
+    Ok((backup_dir, backed_up_files))
 }
 
 /// Inspect `state.db` and `events.jsonl` strictly read-only without acquiring `state.lock`
@@ -4823,7 +5082,7 @@ pub fn inspect_store_health_readonly(
     {
         match crate::schema::open_readonly_connection(&db_path) {
             Ok(conn) => {
-                let head: Option<(u64, String)> = conn
+                let head_res: rusqlite::Result<Option<(u64, String)>> = conn
                     .query_row(
                         "SELECT seq, event_id FROM events_index ORDER BY seq DESC LIMIT 1",
                         [],
@@ -4834,11 +5093,12 @@ pub fn inspect_store_health_readonly(
                             Ok((seq, id))
                         },
                     )
-                    .ok();
+                    .optional();
                 ro_conn = Some(conn);
-                match head {
-                    Some((seq, id)) => (Some(seq), Some(id)),
-                    None => (Some(0), None),
+                match head_res {
+                    Ok(Some((seq, id))) => (Some(seq), Some(id)),
+                    Ok(None) => (Some(0), None),
+                    Err(_) => (None, None),
                 }
             }
             Err(_) => (None, None),

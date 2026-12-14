@@ -541,3 +541,95 @@ fn t110_standalone_replay_command_is_removed_with_doctor_repair_guidance() {
         "removed `replay` must point to `doctor --repair`: {stderr}"
     );
 }
+
+#[test]
+fn f001_f003_f004_corrupt_or_v0_db_rebuilds_cleanly_and_approved_prd_small_is_checked() {
+    // 1. F001: user_version = 0 causes doctor to exit 1 and doctor --repair --yes to back up & rebuild.
+    {
+        let (_tmp, home, repo, state_dir) = init_git_repo_with_ready_task();
+        let db_path = state_dir.join("state.db");
+        {
+            let conn = open_connection(&db_path, false).unwrap();
+            conn.pragma_update(None, "user_version", 0i64).unwrap();
+        }
+        let (ok_doc, doc_j, _, _) = run_cli(&repo, &home, &["doctor"], None);
+        assert!(!ok_doc, "doctor must exit 1 on user_version = 0: {doc_j}");
+        let (ok_rep, rep_j, _, err) = run_cli(&repo, &home, &["doctor", "--repair", "--yes"], None);
+        assert!(
+            ok_rep,
+            "doctor --repair must rebuild user_version = 0: {rep_j} / {err}"
+        );
+        assert_eq!(rep_j["data"]["repaired"], true);
+        assert!(PathBuf::from(rep_j["data"]["backup_dir"].as_str().unwrap()).is_dir());
+        assert!(run_cli(&repo, &home, &["doctor"], None).0);
+    }
+
+    // 2. F001 + F003: corrupt state.db bytes -> inspect_store_health_readonly yields db_head_seq = None,
+    //    doctor exits 1, and doctor --repair --yes backs up & rebuilds cleanly.
+    {
+        let (_tmp, home, repo, state_dir) = init_git_repo_with_ready_task();
+        let db_path = state_dir.join("state.db");
+        fs::write(&db_path, b"not-a-valid-sqlite-database-file").unwrap();
+        let health = anvil_store::inspect_store_health_readonly(&state_dir).unwrap();
+        assert_eq!(health.db_head_seq, None);
+        assert_eq!(health.lagging_db_events_count, None);
+
+        let (ok_doc, _, _, _) = run_cli(&repo, &home, &["doctor"], None);
+        assert!(!ok_doc, "doctor must exit 1 on corrupt state.db");
+        let (ok_rep, rep_j, _, err) = run_cli(&repo, &home, &["doctor", "--repair", "--yes"], None);
+        assert!(
+            ok_rep,
+            "doctor --repair must rebuild corrupt state.db: {rep_j} / {err}"
+        );
+        assert_eq!(rep_j["data"]["repaired"], true);
+        assert!(run_cli(&repo, &home, &["doctor"], None).0);
+    }
+
+    // 3. F004: user-created approved PRD-small (with material_sha256) IS checked by probe_prd_readability.
+    {
+        let (_tmp, home, repo, state_dir) = init_git_repo_with_ready_task();
+        let small_prd = repo.join("small-prd.md");
+        fs::write(&small_prd, sample_prd_markdown("Small Approved PRD")).unwrap();
+        let (ok, j, _, err) = run_cli(
+            &repo,
+            &home,
+            &[
+                "--actor",
+                "lead",
+                "--prd",
+                "small",
+                "prd",
+                "parse",
+                "--file",
+                small_prd.to_str().unwrap(),
+            ],
+            None,
+        );
+        assert!(ok, "prd parse --prd small failed: {j} / {err}");
+        let (ok, j, _, err) = run_cli(
+            &repo,
+            &home,
+            &["--actor", "lead", "--prd", "small", "prd", "approve"],
+            None,
+        );
+        assert!(ok, "prd approve --prd small failed: {j} / {err}");
+
+        fs::remove_file(state_dir.join("prds/PRD-small.md")).unwrap();
+        let (ok_doc, doc_j, _, err) = run_cli(&repo, &home, &["doctor"], None);
+        assert!(
+            ok_doc,
+            "missing approved PRD-small is warning-only: {doc_j} / {err}"
+        );
+        let prd_f = doc_j["data"]["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["check"] == "prd_readability")
+            .unwrap();
+        assert_eq!(prd_f["severity"], "warning");
+        assert!(
+            prd_f["message"].as_str().unwrap().contains("PRD-small"),
+            "approved PRD-small missing on disk must be warned: {prd_f}"
+        );
+    }
+}
