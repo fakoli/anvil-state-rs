@@ -784,6 +784,45 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
                     ],
                 )?;
                 expect_one_row(rows, event.seq, "task_status_changed_closed")?;
+            } else if data.to == TaskStatus::Done {
+                // Complete any active claim and release conflict locks when finishing a task (`T103`).
+                let active_claim: Option<String> = tx
+                    .query_row(
+                        "SELECT active_claim_id FROM tasks WHERE task_id = ?1 AND status = ?2",
+                        params![data.task_id.as_str(), data.from.to_string()],
+                        |r| r.get(0),
+                    )
+                    .optional()?
+                    .flatten();
+                if let Some(claim_id) = active_claim {
+                    let claim_rows = tx.execute(
+                        "UPDATE claims SET status = ?1, updated_at = ?2
+                         WHERE claim_id = ?3 AND task_id = ?4 AND status = 'active'",
+                        params![
+                            ClaimStatus::Completed.to_string(),
+                            &ts_str,
+                            &claim_id,
+                            data.task_id.as_str(),
+                        ],
+                    )?;
+                    expect_one_row(claim_rows, event.seq, "task_done_complete_claim")?;
+                    tx.execute(
+                        "DELETE FROM conflict_locks WHERE claim_id = ?1",
+                        params![&claim_id],
+                    )?;
+                }
+                let rows = tx.execute(
+                    "UPDATE tasks
+                     SET status = ?1, block_reason = NULL, active_claim_id = NULL, updated_at = ?2
+                     WHERE task_id = ?3 AND status = ?4",
+                    params![
+                        data.to.to_string(),
+                        &ts_str,
+                        data.task_id.as_str(),
+                        data.from.to_string(),
+                    ],
+                )?;
+                expect_one_row(rows, event.seq, "task_status_changed_done")?;
             } else {
                 let rows = tx.execute(
                     "UPDATE tasks SET status = ?1, block_reason = ?2, updated_at = ?3
@@ -1448,6 +1487,40 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
                     params![&ts_str, seq_i64, cid],
                 )?;
             }
+        }
+        EventPayload::TaskCheckAdded(data) => {
+            let trimmed = data.command.trim();
+            if trimmed.is_empty() {
+                return Err(StoreError::InvalidCheckResult {
+                    reason: "added check command must be non-empty".to_owned(),
+                });
+            }
+            let cur_contract_json: String = tx
+                .query_row(
+                    "SELECT verification_contract_json FROM tasks WHERE task_id = ?1",
+                    params![data.task_id.as_str()],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .ok_or_else(|| {
+                    projection_invariant(
+                        event.seq,
+                        format!(
+                            "task_check_added target task {} does not exist",
+                            data.task_id
+                        ),
+                    )
+                })?;
+            let mut contract: VerificationContract = serde_json::from_str(&cur_contract_json)?;
+            if !contract.required_commands.iter().any(|c| c == trimmed) {
+                contract.required_commands.push(trimmed.to_owned());
+            }
+            let updated_json = canonical_json_string(&contract)?;
+            let rows = tx.execute(
+                "UPDATE tasks SET verification_contract_json = ?1, updated_at = ?2 WHERE task_id = ?3",
+                params![updated_json, &ts_str, data.task_id.as_str()],
+            )?;
+            expect_one_row(rows, event.seq, "task_check_added")?;
         }
     }
 
@@ -2982,6 +3055,32 @@ pub(crate) fn find_reusable_pass(
     } else {
         Ok(None)
     }
+}
+
+/// List commands explicitly added to `task_id` via `submit --add-check` (`T104`), in order.
+pub(crate) fn list_added_checks(
+    conn: &Connection,
+    task_id: &TaskId,
+) -> Result<Vec<String>, StoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT json_extract(payload_json, '$.data.command')
+         FROM events_index
+         WHERE action = 'task_check_added'
+           AND json_extract(payload_json, '$.data.task_id') = ?1
+         ORDER BY seq ASC",
+    )?;
+    let mut rows = stmt.query(params![task_id.as_str()])?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next()? {
+        let cmd: Option<String> = row.get(0)?;
+        if let Some(cmd) = cmd {
+            let trimmed = cmd.trim();
+            if !trimmed.is_empty() && !out.iter().any(|existing: &String| existing == trimmed) {
+                out.push(trimmed.to_owned());
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// Build an atomic MVCC point-in-time canonical snapshot covering every projected v2 table

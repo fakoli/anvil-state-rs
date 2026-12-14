@@ -276,6 +276,13 @@ fn git_details(error: &GitError) -> Value {
             "dirty_paths": dirty_paths,
             "truncated": truncated,
         }),
+        GitError::UncommittedChanges {
+            repo_root,
+            dirty_paths,
+        } => json!({
+            "repo_root": repo_root.display().to_string(),
+            "dirty_paths": dirty_paths,
+        }),
         GitError::WorktreeAlreadyExists { path } => json!({
             "path": path.display().to_string(),
         }),

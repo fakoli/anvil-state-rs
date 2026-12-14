@@ -80,8 +80,8 @@ pub use models::{
     EvidenceBundle, EvidenceGatePolicy, EvidenceSubmittedData, MIN_DELEGATED_REVIEW_RECEIPTS,
     PendingCheckStatus, PrdCreatedData, PrdParsedData, PrdRequirementRecord, PrdRevisedData,
     PrdStatus, PrdStatusChangedData, ProgressAttestedData, ProjectInitializedData, ProofKind,
-    TaskClaimedData, TaskCompletedData, TaskCreatedData, TaskOrigin, TaskReviewedData,
-    TaskRevisedData, TaskStatus, TaskStatusChangedData, VerificationContract,
+    TaskCheckAddedData, TaskClaimedData, TaskCompletedData, TaskCreatedData, TaskOrigin,
+    TaskReviewedData, TaskRevisedData, TaskStatus, TaskStatusChangedData, VerificationContract,
     VerificationRecordedData, VerifiedCommandResult, VerifiedProof, WorktreeKind,
     validate_check_env_key,
 };

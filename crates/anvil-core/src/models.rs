@@ -1204,6 +1204,8 @@ pub enum EventPayload {
     CheckQueued(CheckQueuedData),
     /// Automatic proof check completed with exact tree and `R004` reuse inputs (`T101`, `R004`).
     CheckCompleted(CheckCompletedData),
+    /// Required verification check added to an existing task (`T104`, `--add-check`).
+    TaskCheckAdded(TaskCheckAddedData),
 }
 
 impl EventPayload {
@@ -1232,6 +1234,7 @@ impl EventPayload {
             Self::TaskCompleted(_) => "task_completed",
             Self::CheckQueued(_) => "check_queued",
             Self::CheckCompleted(_) => "check_completed",
+            Self::TaskCheckAdded(_) => "task_check_added",
         }
     }
 }
@@ -1643,6 +1646,16 @@ pub struct TaskCompletedData {
     pub claim_id: ClaimId,
     /// Linked `AcceptanceProof` ID that authorized completion.
     pub acceptance_proof_id: ProofId,
+}
+
+/// Payload for `task_check_added` (`T104`, `submit --add-check`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskCheckAddedData {
+    /// Target task ID.
+    pub task_id: TaskId,
+    /// Non-empty verification command added to the task.
+    pub command: String,
 }
 
 /// Domain separation prefix for deterministic `R004` check reuse keys.

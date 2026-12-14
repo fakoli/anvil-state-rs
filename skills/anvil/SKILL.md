@@ -9,16 +9,16 @@ Read the project's `AGENTS.md` and contribution rules first. In the intended che
 
 For planned work, inspect the current revision with `anvil-rs prd show`. After an authorized reviewer approves it with `anvil-rs prd approve`, use `anvil-rs plan` to create tasks. Select the intended PRD with `--prd` when needed.
 
-1. **Claim.** Run `anvil-rs next` to preview eligible work. Use `anvil-rs claim` for the next task or `anvil-rs claim T001` for a specific one. Substitute the returned task ID throughout and include the indicated `--prd` scope when required. For a small unplanned fix, use `anvil-rs add "Fix the parser" --check "cargo test" --file src/parser.rs --claim` instead.
-2. **Work.** Enter the returned checkout. Read `anvil-rs packet T001`, including dependencies, acceptance criteria and checks. Inspect the branch and existing changes. Preserve other people's work. Implement and test the change, review the diff and commit only the intended files.
-3. **Submit.** From the same checkout and session, repeat any explicit `--session-id` override. Run `anvil-rs submit T001 --cmd "cargo test"`, using the exact check from `anvil-rs show T001 --json`. Repeat `--cmd` for each additional check. Confirm the recorded commit and results. Fix failures and retry. An independent verifier runs `anvil-rs verify T001`. Only an authorized independent reviewer may approve with `anvil-rs apply T001 --decision approved`. Use the project's trusted keys and trust lists. Never approve your own work.
-4. **Deliver.** When authorized, push the task branch and open a pull request against the default branch. Follow project rules for review and merge. Wait for required CI and approvals, resolve findings and recheck the head commit. Merge only the approved head and confirm it landed. Report the pull request, checks and merge commit.
+1. **Claim.** Run `anvil-rs next` to preview work. Use `anvil-rs claim` or `anvil-rs claim T001`, keeping the returned task ID and any `--prd` scope. For a small unplanned fix, use `anvil-rs add "Fix the parser" --check "cargo test" --file src/parser.rs --claim`.
+2. **Work.** Enter the returned checkout and read `anvil-rs packet T001`. Preserve unrelated changes, implement and test the fix, review the diff, and commit only the task files.
+3. **Submit.** From the same checkout and session (repeating any `--session-id`), commit first or run `anvil-rs submit T001 --check-only` on uncommitted edits with no status change. Run `anvil-rs submit T001` to run task checks on the committed snapshot and mark the task `done` on pass. Use `anvil-rs submit T001 --add-check "cargo test"` to add a check, `anvil-rs submit T001 --fresh` to skip cached passes, or `anvil-rs submit T001 --wait` to wait past 60s. Otherwise `submit` returns `still checking`, keeps the claim live, and finishes in the background. Confirm the checked commit with `anvil-rs show T001` or `anvil-rs status`, fix failures, and resubmit.
+4. **Deliver.** When authorized, push the branch and open a pull request against the default branch. Follow project review and merge rules, wait for CI and approvals, resolve findings, and recheck the head commit before merging.
 
-If the branch falls behind, fetch the remote and merge main into the task branch. Use the fetched tip, such as `origin/main`. Resolve conflicts without discarding edits. After any head change, refresh evidence, review and CI for the new commit.
+If the branch falls behind, fetch and merge the remote default tip (such as `origin/main`) without discarding edits, then recheck the new head.
 
 ## Recover from a refusal
 
-Read the reason and follow the suggested command within your authority. Inspect `anvil-rs show T001` for blockers. If ownership changed, stop editing and coordinate a handoff. For overlapping claims, take unrelated work. Ask the owner only for decisions that require their authority.
+Read the reason and follow the suggested command within your authority. Inspect `anvil-rs status` and `anvil-rs show T001` for blockers, background checks, dirty paths, or unchecked head commits. If ownership changed, stop and coordinate a handoff. For overlapping claims, take unrelated work. Ask the owner only for decisions needing their authority.
 
 ## Client setup
 

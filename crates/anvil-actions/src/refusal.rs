@@ -10,6 +10,7 @@ pub enum RefusalKind {
     ClaimConflict,
     FileConflict,
     DirtySharedTree,
+    UncommittedChanges,
     ClaimNotHolder,
     ForceReasonRequired,
     StaleClaim,
@@ -71,6 +72,10 @@ impl RefusalKind {
             Self::DirtySharedTree => (
                 "dirty_shared_tree",
                 "Commit or stash the changes in this worktree before claiming.",
+            ),
+            Self::UncommittedChanges => (
+                "uncommitted_changes",
+                "Commit your changes before submitting, or pass --check-only to check the working folder.",
             ),
             Self::ClaimNotHolder => (
                 "claim_not_holder",
@@ -331,6 +336,7 @@ impl From<&GitError> for RefusalKind {
         use RefusalKind as Kind;
         match error {
             GitError::DirtySharedTree { .. } => Kind::DirtySharedTree,
+            GitError::UncommittedChanges { .. } => Kind::UncommittedChanges,
             GitError::NotARepository { .. } => Kind::NotAGitRepository,
             GitError::BareRepositoryUnsupported { .. } => Kind::BareRepositoryUnsupported,
             GitError::UnbornHead { .. } => Kind::UnbornHead,

@@ -56,7 +56,7 @@ pub enum DecisionArg {
     Rejected,
 }
 
-#[derive(Debug, Clone, Copy, ValueEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum EvidenceCategoryArg {
     Completion,
     Diagnostic,
@@ -228,6 +228,30 @@ pub struct SubmitArgs {
 
     /// Per-command timeout in seconds (defaults to configured `max_command_timeout_secs`).
     #[arg(long)]
+    pub timeout_secs: Option<u64>,
+
+    /// Wait for checks to finish instead of returning "still checking" after 60 seconds.
+    #[arg(long)]
+    pub wait: bool,
+
+    /// Ignore stored reusable check passes and start from a fresh clean copy.
+    #[arg(long)]
+    pub fresh: bool,
+
+    /// Run checks on the current working folder (including uncommitted edits) with no task state change.
+    #[arg(long)]
+    pub check_only: bool,
+
+    /// Add a required verification check command to this task before running checks (repeatable).
+    #[arg(long = "add-check")]
+    pub add_checks: Vec<String>,
+}
+
+/// Internal arguments for the detached background check worker (`T104`).
+#[derive(Debug)]
+pub struct RunCheckWorkerArgs {
+    pub check_id: Option<String>,
+    pub session_id: Option<String>,
     pub timeout_secs: Option<u64>,
 }
 
@@ -422,15 +446,67 @@ pub fn handle_show(
             &dependencies
         }
     );
+    let added_checks = store.list_added_checks(&task_id)?;
+    let check_results = store.list_check_results(Some(&task_id))?;
+    let pending_checks = store.list_pending_checks(Some(&task_id))?;
+    let claim_for_status = match task
+        .active_claim_id
+        .as_ref()
+        .and_then(|id| store.get_claim(id).ok())
+    {
+        Some(active) => Some(active),
+        None => store.latest_git_claim_for_task(&task_id)?,
+    };
+    let check_status = anvil_actions::submit::inspect_task_check_status(
+        task,
+        claim_for_status.as_ref(),
+        added_checks,
+        &check_results,
+        &pending_checks,
+        &ws.working_dir,
+    );
     text.push_str("\nChecks:");
     if task.verification_contract.required_commands.is_empty() {
         text.push_str(" none");
     }
     for command in &task.verification_contract.required_commands {
+        let added_tag = if check_status.added_checks.iter().any(|c| c == command) {
+            " [added]"
+        } else {
+            ""
+        };
         let _ = write!(
             text,
-            "\n  - {}",
-            anvil_core::packets::display_verification_command(command)
+            "\n  - {}{}",
+            anvil_core::packets::display_verification_command(command),
+            added_tag
+        );
+    }
+    if let Some(ref checked) = check_status.checked_commit {
+        if check_status.head_unchecked {
+            let head = check_status.head_commit.as_deref().unwrap_or("unknown");
+            let _ = write!(
+                text,
+                "\nProof: checked {checked}; branch head {head} is unchecked"
+            );
+        } else {
+            let _ = write!(text, "\nProof: checked {checked}");
+        }
+    }
+    if !check_status.dirty_paths.is_empty() {
+        let _ = write!(
+            text,
+            "\nUncommitted changes: {}",
+            check_status.dirty_paths.join(", ")
+        );
+    }
+    if let Some(ref pending) = check_status.pending_check {
+        let _ = write!(
+            text,
+            "\nPending check: {} ({}) for {}",
+            pending.check_id,
+            pending.status.as_str(),
+            pending.commit_sha
         );
     }
     let overlaps = task_overlaps(task, &tasks, &holders, &mut text);
@@ -465,6 +541,13 @@ pub fn handle_show(
         json!((!task.unplanned).then(|| ws.managed_prd_path(&task.prd_id).display().to_string()));
     payload["holder"] = json!(holder);
     payload["overlaps"] = Value::Array(overlaps);
+    payload["added_checks"] = json!(check_status.added_checks);
+    payload["checked_commit"] = json!(check_status.checked_commit);
+    payload["head_commit"] = json!(check_status.head_commit);
+    payload["head_unchecked"] = json!(check_status.head_unchecked);
+    payload["head_status"] = json!(check_status.head_status);
+    payload["dirty_paths"] = json!(check_status.dirty_paths);
+    payload["pending_check"] = serde_json::to_value(&check_status.pending_check)?;
     Ok((text, payload))
 }
 
@@ -1244,6 +1327,48 @@ fn managed_evidence_source(
     }
 }
 
+fn auto_check_summary_json(s: &anvil_actions::submit::AutoCheckSummary) -> Value {
+    json!({
+        "command": s.command,
+        "outcome": s.outcome.as_str(),
+        "display_label": s.display_label,
+        "exit_code": s.exit_code,
+        "attempt_count": s.attempt_count,
+        "test_count": s.test_count,
+        "reused": s.reused,
+        "output_extract": s.output_extract,
+        "next_step": s.next_step,
+        "duration_ms": s.duration_ms,
+    })
+}
+
+pub fn handle_run_check_worker(
+    args: RunCheckWorkerArgs,
+    global: &GlobalOpts,
+    ws: &ResolvedWorkspace,
+    now: Timestamp,
+) -> Result<(String, Value), CliError> {
+    let store = Store::open(&ws.state_dir)?;
+    let actor = resolve_actor(global.actor.as_deref(), "agent")?;
+    let mut runner_cfg = anvil_actions::checks::CheckRunnerConfig::from_anvil_config(&ws.config);
+    runner_cfg.timeout_secs = anvil_actions::submit::command_timeout(
+        args.timeout_secs,
+        ws.config.max_command_timeout_secs,
+    )?;
+    anvil_actions::submit::run_queued_check_worker(
+        &store,
+        &ws.working_dir,
+        args.check_id.as_deref(),
+        &runner_cfg,
+        &ws.config,
+        &actor,
+        args.session_id.as_deref(),
+        now,
+    )
+    .map_err(action_error)?;
+    Ok((String::new(), json!({"ok": true})))
+}
+
 pub fn handle_submit(
     args: SubmitArgs,
     global: &GlobalOpts,
@@ -1253,41 +1378,197 @@ pub fn handle_submit(
     let store = Store::open(&ws.state_dir)?;
     let task_id = resolve_task_id(&store, &args.task_id, global.prd.as_deref())?;
     let task = store.get_task(&task_id)?;
-    let parsed_prd = managed_evidence_source(ws, &task)?;
     let session_id = args.session_id.or_else(crate::workspace::detect_session_id);
-    let submission = anvil_actions::submit::Submission {
-        task_id: &task_id,
-        claim: args.claim.as_deref(),
-        actor: resolve_actor(global.actor.as_deref(), "agent")?,
-        session_id: session_id.as_deref(),
-        commands: args.cmds,
-        diff_files: args.diff_files,
-        category: args.category.into(),
-        timeout_secs: anvil_actions::submit::command_timeout(
-            args.timeout_secs,
-            ws.config.max_command_timeout_secs,
-        )?,
-        working_dir: &ws.working_dir,
-        checkout_root: &ws.checkout_root,
-        parsed_prd: parsed_prd.as_ref(),
-    };
-    let submitted = anvil_actions::submit::submit(&store, submission, now).map_err(action_error)?;
-    Ok((
-        format!(
-            "Submitted evidence for {task_id}/{} (digest={})",
-            submitted.claim_id, submitted.evidence_digest
-        ),
-        json!({
-            "event_id": submitted.event_id,
-            "unplanned": task.unplanned,
-            "task_id": task_id,
-            "claim_id": submitted.claim_id,
-            "commit_sha": submitted.commit_sha,
-            "evidence_digest": submitted.evidence_digest,
-            "status": TaskStatus::NeedsReview,
-            "evidence_gate_preview": submitted.gate_preview,
-        }),
-    ))
+    let actor = resolve_actor(global.actor.as_deref(), "agent")?;
+    let timeout_secs = anvil_actions::submit::command_timeout(
+        args.timeout_secs,
+        ws.config.max_command_timeout_secs,
+    )?;
+
+    // Reject mixing legacy explicit-evidence flags with automatic-submit options (`F09`).
+    let has_legacy_flags = !args.cmds.is_empty()
+        || !args.diff_files.is_empty()
+        || args.category != EvidenceCategoryArg::Completion;
+    let has_auto_flags = args.check_only || args.wait || args.fresh || !args.add_checks.is_empty();
+    if has_legacy_flags && has_auto_flags {
+        return Err(CliError::InvalidInput(
+            "Cannot combine legacy `--cmd`/`--diff-file`/`--category` flags with `--wait`, `--fresh`, `--check-only`, or `--add-check`."
+                .to_owned(),
+        ));
+    }
+
+    // Preserve legacy explicit-evidence submission path until `BAP05` retires it (`R2-F01`).
+    let use_legacy = has_legacy_flags;
+    if use_legacy {
+        let parsed_prd = managed_evidence_source(ws, &task)?;
+        let submission = anvil_actions::submit::Submission {
+            task_id: &task_id,
+            claim: args.claim.as_deref(),
+            actor,
+            session_id: session_id.as_deref(),
+            commands: args.cmds,
+            diff_files: args.diff_files,
+            category: args.category.into(),
+            timeout_secs,
+            working_dir: &ws.working_dir,
+            checkout_root: &ws.checkout_root,
+            parsed_prd: parsed_prd.as_ref(),
+        };
+        let submitted =
+            anvil_actions::submit::submit(&store, submission, now).map_err(action_error)?;
+        return Ok((
+            format!(
+                "Submitted evidence for {task_id}/{} (digest={})",
+                submitted.claim_id, submitted.evidence_digest
+            ),
+            json!({
+                "event_id": submitted.event_id,
+                "unplanned": task.unplanned,
+                "task_id": task_id,
+                "claim_id": submitted.claim_id,
+                "commit_sha": submitted.commit_sha,
+                "evidence_digest": submitted.evidence_digest,
+                "status": TaskStatus::NeedsReview,
+                "evidence_gate_preview": submitted.gate_preview,
+            }),
+        ));
+    }
+
+    let wait_budget = anvil_actions::submit::resolve_submit_wait_budget(|k| std::env::var(k).ok());
+    let worker_exe = std::env::current_exe().ok();
+    let outcome = anvil_actions::submit::submit_automatic(
+        &store,
+        anvil_actions::submit::AutoSubmitRequest {
+            task_id: &task_id,
+            claim: args.claim.as_deref(),
+            actor: actor.clone(),
+            session_id: session_id.as_deref(),
+            add_checks: args.add_checks,
+            check_only: args.check_only,
+            wait: args.wait,
+            fresh: args.fresh,
+            timeout_secs,
+            wait_budget,
+            working_dir: &ws.working_dir,
+            config: &ws.config,
+            program_version_override: None,
+        },
+        worker_exe.as_deref(),
+        now,
+    )
+    .map_err(action_error)?;
+
+    match outcome {
+        anvil_actions::submit::AutoSubmitOutcome::Done {
+            task_id,
+            claim_id,
+            commit_sha,
+            tree_sha,
+            checks,
+            added_checks,
+        } => {
+            let checks_json: Vec<Value> = checks.iter().map(auto_check_summary_json).collect();
+            let text = format!("Done {task_id} (commit {commit_sha})");
+            Ok((
+                text,
+                json!({
+                    "task_id": task_id,
+                    "unplanned": task.unplanned,
+                    "claim_id": claim_id,
+                    "commit_sha": commit_sha,
+                    "tree_sha": tree_sha,
+                    "status": TaskStatus::Done,
+                    "checks": checks_json,
+                    "added_checks": added_checks,
+                }),
+            ))
+        }
+        anvil_actions::submit::AutoSubmitOutcome::StillChecking {
+            task_id,
+            claim_id,
+            check_id,
+            commit_sha,
+            tree_sha,
+            message,
+        } => {
+            let text = format!(
+                "{message} {task_id} (check {check_id}, commit {commit_sha}); claim stays live"
+            );
+            Ok((
+                text,
+                json!({
+                    "task_id": task_id,
+                    "unplanned": task.unplanned,
+                    "claim_id": claim_id,
+                    "check_id": check_id,
+                    "commit_sha": commit_sha,
+                    "tree_sha": tree_sha,
+                    "status": "still_checking",
+                    "still_checking": true,
+                    "message": message,
+                }),
+            ))
+        }
+        anvil_actions::submit::AutoSubmitOutcome::CheckOnly {
+            task_id,
+            status,
+            passed,
+            tree_sha,
+            head_commit,
+            has_uncommitted_changes,
+            checks,
+        } => {
+            let checks_json: Vec<Value> = checks.iter().map(auto_check_summary_json).collect();
+            let verdict = if passed { "passed" } else { "failed" };
+            let text = format!(
+                "Check-only for {task_id}: {verdict} (tree {tree_sha}, status unchanged: {status})"
+            );
+            Ok((
+                text,
+                json!({
+                    "task_id": task_id,
+                    "unplanned": task.unplanned,
+                    "check_only": true,
+                    "passed": passed,
+                    "status": status,
+                    "tree_sha": tree_sha,
+                    "head_commit": head_commit,
+                    "has_uncommitted_changes": has_uncommitted_changes,
+                    "checks": checks_json,
+                }),
+            ))
+        }
+        anvil_actions::submit::AutoSubmitOutcome::Failed {
+            task_id,
+            claim_id,
+            commit_sha,
+            tree_sha,
+            status,
+            returned_to_claimed,
+            reason,
+            checks,
+        } => {
+            let checks_json: Vec<Value> = checks.iter().map(auto_check_summary_json).collect();
+            let message = if returned_to_claimed {
+                format!("Returned {task_id} to {actor} as claimed: {reason}")
+            } else {
+                format!("Checks failed for {task_id}: {reason}")
+            };
+            Err(CliError::GateRejected {
+                message,
+                details: json!({
+                    "task_id": task_id,
+                    "claim_id": claim_id,
+                    "commit_sha": commit_sha,
+                    "tree_sha": tree_sha,
+                    "status": status,
+                    "returned_to_claimed": returned_to_claimed,
+                    "reason": reason,
+                    "checks": checks_json,
+                }),
+            })
+        }
+    }
 }
 
 pub fn handle_verify(
