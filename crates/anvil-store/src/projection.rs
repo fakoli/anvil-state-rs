@@ -6,11 +6,11 @@ use std::path::Path;
 
 use anvil_core::prd_parser::PrdRichContext;
 use anvil_core::{
-    AcceptanceProof, ActorId, ClaimId, ClaimStatus, ClosureResolution, DOMAIN_STATE_SNAPSHOT,
-    Event, EventId, EventPayload, EvidenceGatePolicy, PrdApprovalLineage, PrdId, PrdStatus,
-    ProjectId, ProofId, TaskId, TaskPriority, TaskStatus, TaskTransitionContext, Timestamp,
-    VerificationContract, VerifiedProof, WorktreeKind, canonical_json_bytes,
-    domain_separated_sha256,
+    AcceptanceProof, ActorId, CheckOutcomeKind, CheckReuseInputs, ClaimId, ClaimStatus,
+    ClosureResolution, DOMAIN_STATE_SNAPSHOT, Event, EventId, EventPayload, EvidenceGatePolicy,
+    PendingCheckStatus, PrdApprovalLineage, PrdId, PrdStatus, ProjectId, ProofId, TaskId,
+    TaskPriority, TaskStatus, TaskTransitionContext, Timestamp, VerificationContract,
+    VerifiedProof, WorktreeKind, canonical_json_bytes, domain_separated_sha256,
 };
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
 
@@ -18,9 +18,10 @@ use crate::claims;
 use crate::error::{EventLogCorruptionKind, StoreError};
 use crate::schema::{self, SCHEMA_VERSION};
 use crate::snapshot::{
-    CanonicalStateDocument, CanonicalStateSnapshot, ClaimView, ConflictLockView, EventIndexView,
-    EvidenceAttemptView, EvidenceRecordView, PrdRequirementStatus, PrdRequirementView,
-    PrdRevisionView, PrdView, ProgressView, ProjectStatus, TaskView,
+    CanonicalStateDocument, CanonicalStateSnapshot, CheckResultView, ClaimView, ConflictLockView,
+    EventIndexView, EvidenceAttemptView, EvidenceRecordView, PendingCheckView,
+    PrdRequirementStatus, PrdRequirementView, PrdRevisionView, PrdView, ProgressView,
+    ProjectStatus, TaskView,
 };
 
 // A task-created event owns this partition. No PRD or approval event is
@@ -1327,6 +1328,126 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
                 ],
             )?;
             expect_one_row(task_rows, event.seq, "task_completed_task")?;
+        }
+        EventPayload::CheckQueued(data) => {
+            let seq_i64 = i64::try_from(event.seq)
+                .map_err(|_| projection_invariant(event.seq, "event seq exceeds i64::MAX"))?;
+            if data.check_id.trim().is_empty() {
+                return Err(StoreError::InvalidCheckResult {
+                    reason: "check_id must be non-empty".to_owned(),
+                });
+            }
+            if data.status == PendingCheckStatus::Queued {
+                // Coalesce queued waiting checks per task: keep only the newest waiting commit
+                // for this task (`T002`).
+                tx.execute(
+                    "UPDATE pending_checks
+                     SET status = 'superseded', updated_at = ?1, last_event_seq = ?2
+                     WHERE task_id = ?3 AND status = 'queued' AND check_id != ?4",
+                    params![&ts_str, seq_i64, data.task_id.as_str(), &data.check_id],
+                )?;
+            }
+            let existing_queued_at: Option<String> = tx
+                .query_row(
+                    "SELECT queued_at FROM pending_checks WHERE check_id = ?1",
+                    params![&data.check_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let queued_at = existing_queued_at.unwrap_or_else(|| ts_str.clone());
+            let commands_json = serde_json::to_string(&data.commands)?;
+            tx.execute(
+                "INSERT OR REPLACE INTO pending_checks (
+                    check_id, task_id, claim_id, commit_sha, tree_sha, commands_json,
+                    status, worker_attempts, worker_pid, fresh, queued_at, updated_at, last_event_seq
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                params![
+                    &data.check_id,
+                    data.task_id.as_str(),
+                    data.claim_id.as_ref().map(ClaimId::as_str),
+                    &data.commit_sha,
+                    &data.tree_sha,
+                    commands_json,
+                    data.status.as_str(),
+                    i64::from(data.worker_attempts),
+                    data.worker_pid.map(i64::from),
+                    i64::from(data.fresh),
+                    queued_at,
+                    &ts_str,
+                    seq_i64,
+                ],
+            )?;
+        }
+        EventPayload::CheckCompleted(data) => {
+            let seq_i64 = i64::try_from(event.seq)
+                .map_err(|_| projection_invariant(event.seq, "event seq exceeds i64::MAX"))?;
+            if data.result_id.trim().is_empty() {
+                return Err(StoreError::InvalidCheckResult {
+                    reason: "result_id must be non-empty".to_owned(),
+                });
+            }
+            data.reuse_inputs
+                .validate()
+                .map_err(|reason| StoreError::InvalidCheckResult {
+                    reason: reason.to_owned(),
+                })?;
+            let expected_key = data.reuse_inputs.reuse_key()?;
+            if data.reuse_key != expected_key {
+                return Err(StoreError::InvalidCheckResult {
+                    reason: "reuse_key does not match canonical R004 reuse_inputs digest"
+                        .to_owned(),
+                });
+            }
+            let reuse_inputs_json = serde_json::to_string(&data.reuse_inputs)?;
+            let test_count_i64 = data
+                .test_count
+                .map(i64::try_from)
+                .transpose()
+                .map_err(|_| StoreError::InvalidCheckResult {
+                    reason: "test_count exceeds i64::MAX".to_owned(),
+                })?;
+            let duration_i64 =
+                i64::try_from(data.duration_ms).map_err(|_| StoreError::InvalidCheckResult {
+                    reason: "duration_ms exceeds i64::MAX".to_owned(),
+                })?;
+            tx.execute(
+                "INSERT INTO check_results (
+                    result_id, check_id, task_id, claim_id, commit_sha, tree_sha, command,
+                    reuse_key, reuse_inputs_json, outcome, exit_code, attempt_count, test_count,
+                    output_extract, next_step, reused_from_result_id, duration_ms, recorded_at, event_seq
+                 ) VALUES (
+                    ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19
+                 )",
+                params![
+                    &data.result_id,
+                    data.check_id.as_deref(),
+                    data.task_id.as_str(),
+                    data.claim_id.as_ref().map(ClaimId::as_str),
+                    data.commit_sha.as_deref(),
+                    &data.reuse_inputs.tree,
+                    &data.reuse_inputs.command,
+                    &data.reuse_key,
+                    reuse_inputs_json,
+                    data.outcome.as_str(),
+                    data.exit_code,
+                    i64::from(data.attempt_count),
+                    test_count_i64,
+                    &data.output_extract,
+                    data.next_step.as_deref(),
+                    data.reused_from_result_id.as_deref(),
+                    duration_i64,
+                    &ts_str,
+                    seq_i64,
+                ],
+            )?;
+            if let Some(ref cid) = data.check_id {
+                tx.execute(
+                    "UPDATE pending_checks
+                     SET status = 'completed', updated_at = ?1, last_event_seq = ?2
+                     WHERE check_id = ?3",
+                    params![&ts_str, seq_i64, cid],
+                )?;
+            }
         }
     }
 
@@ -2675,6 +2796,194 @@ pub(crate) fn normalize_unique_paths(raw_paths: &[String]) -> Result<Vec<String>
     Ok(set.into_iter().collect())
 }
 
+pub(crate) fn table_exists(conn: &Connection, name: &str) -> Result<bool, StoreError> {
+    let exists: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+        params![name],
+        |row| row.get(0),
+    )?;
+    Ok(exists)
+}
+
+fn row_to_pending_check(row: &Row<'_>) -> Result<PendingCheckView, StoreError> {
+    let check_id: String = row.get(0)?;
+    let task_id_raw: String = row.get(1)?;
+    let claim_id_raw: Option<String> = row.get(2)?;
+    let commit_sha: String = row.get(3)?;
+    let tree_sha: String = row.get(4)?;
+    let commands_json: String = row.get(5)?;
+    let status_raw: String = row.get(6)?;
+    let worker_attempts_i64: i64 = row.get(7)?;
+    let worker_pid_opt: Option<i64> = row.get(8)?;
+    let fresh_i64: i64 = row.get(9)?;
+    let queued_at_raw: String = row.get(10)?;
+    let updated_at_raw: String = row.get(11)?;
+    let last_event_seq_i64: i64 = row.get(12)?;
+
+    let status = PendingCheckStatus::parse(&status_raw).ok_or_else(|| {
+        StoreError::InvalidSchema(format!("unknown pending_checks status: {status_raw:?}"))
+    })?;
+    Ok(PendingCheckView {
+        check_id,
+        task_id: TaskId::new(task_id_raw)?,
+        claim_id: claim_id_raw.map(ClaimId::new).transpose()?,
+        commit_sha,
+        tree_sha,
+        commands: serde_json::from_str(&commands_json)?,
+        status,
+        worker_attempts: u32::try_from(worker_attempts_i64).unwrap_or(0),
+        worker_pid: worker_pid_opt.and_then(|v| u32::try_from(v).ok()),
+        fresh: fresh_i64 != 0,
+        queued_at: Timestamp::parse_rfc3339_z(&queued_at_raw)?,
+        updated_at: Timestamp::parse_rfc3339_z(&updated_at_raw)?,
+        last_event_seq: u64::try_from(last_event_seq_i64).unwrap_or(0),
+    })
+}
+
+fn row_to_check_result(row: &Row<'_>) -> Result<CheckResultView, StoreError> {
+    let result_id: String = row.get(0)?;
+    let check_id: Option<String> = row.get(1)?;
+    let task_id_raw: String = row.get(2)?;
+    let claim_id_raw: Option<String> = row.get(3)?;
+    let commit_sha: Option<String> = row.get(4)?;
+    let tree_sha: String = row.get(5)?;
+    let command: String = row.get(6)?;
+    let reuse_key: String = row.get(7)?;
+    let reuse_inputs_json: String = row.get(8)?;
+    let outcome_raw: String = row.get(9)?;
+    let exit_code: Option<i32> = row.get(10)?;
+    let attempt_count_i64: i64 = row.get(11)?;
+    let test_count_opt: Option<i64> = row.get(12)?;
+    let output_extract: String = row.get(13)?;
+    let next_step: Option<String> = row.get(14)?;
+    let reused_from_result_id: Option<String> = row.get(15)?;
+    let duration_ms_i64: i64 = row.get(16)?;
+    let recorded_at_raw: String = row.get(17)?;
+    let event_seq_i64: i64 = row.get(18)?;
+
+    let outcome = CheckOutcomeKind::parse(&outcome_raw).ok_or_else(|| {
+        StoreError::InvalidSchema(format!("unknown check_results outcome: {outcome_raw:?}"))
+    })?;
+    let reuse_inputs: CheckReuseInputs = serde_json::from_str(&reuse_inputs_json)?;
+    Ok(CheckResultView {
+        result_id,
+        check_id,
+        task_id: TaskId::new(task_id_raw)?,
+        claim_id: claim_id_raw.map(ClaimId::new).transpose()?,
+        commit_sha,
+        tree_sha,
+        command,
+        reuse_key,
+        reuse_inputs,
+        outcome,
+        exit_code,
+        attempt_count: u32::try_from(attempt_count_i64).unwrap_or(1),
+        test_count: test_count_opt.and_then(|v| u64::try_from(v).ok()),
+        output_extract,
+        next_step,
+        reused_from_result_id,
+        duration_ms: u64::try_from(duration_ms_i64).unwrap_or(0),
+        recorded_at: Timestamp::parse_rfc3339_z(&recorded_at_raw)?,
+        event_seq: u64::try_from(event_seq_i64).unwrap_or(0),
+    })
+}
+
+pub(crate) fn list_pending_checks(
+    conn: &Connection,
+    task_id: Option<&TaskId>,
+) -> Result<Vec<PendingCheckView>, StoreError> {
+    if !table_exists(conn, "pending_checks")? {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    if let Some(tid) = task_id {
+        let mut stmt = conn.prepare(
+            "SELECT check_id, task_id, claim_id, commit_sha, tree_sha, commands_json,
+                    status, worker_attempts, worker_pid, fresh, queued_at, updated_at, last_event_seq
+             FROM pending_checks
+             WHERE task_id = ?1
+             ORDER BY last_event_seq ASC, check_id ASC",
+        )?;
+        let mut rows = stmt.query(params![tid.as_str()])?;
+        while let Some(row) = rows.next()? {
+            out.push(row_to_pending_check(row)?);
+        }
+    } else {
+        let mut stmt = conn.prepare(
+            "SELECT check_id, task_id, claim_id, commit_sha, tree_sha, commands_json,
+                    status, worker_attempts, worker_pid, fresh, queued_at, updated_at, last_event_seq
+             FROM pending_checks
+             ORDER BY last_event_seq ASC, check_id ASC",
+        )?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            out.push(row_to_pending_check(row)?);
+        }
+    }
+    Ok(out)
+}
+
+pub(crate) fn list_check_results(
+    conn: &Connection,
+    task_id: Option<&TaskId>,
+) -> Result<Vec<CheckResultView>, StoreError> {
+    if !table_exists(conn, "check_results")? {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    if let Some(tid) = task_id {
+        let mut stmt = conn.prepare(
+            "SELECT result_id, check_id, task_id, claim_id, commit_sha, tree_sha, command,
+                    reuse_key, reuse_inputs_json, outcome, exit_code, attempt_count, test_count,
+                    output_extract, next_step, reused_from_result_id, duration_ms, recorded_at, event_seq
+             FROM check_results
+             WHERE task_id = ?1
+             ORDER BY event_seq ASC, result_id ASC",
+        )?;
+        let mut rows = stmt.query(params![tid.as_str()])?;
+        while let Some(row) = rows.next()? {
+            out.push(row_to_check_result(row)?);
+        }
+    } else {
+        let mut stmt = conn.prepare(
+            "SELECT result_id, check_id, task_id, claim_id, commit_sha, tree_sha, command,
+                    reuse_key, reuse_inputs_json, outcome, exit_code, attempt_count, test_count,
+                    output_extract, next_step, reused_from_result_id, duration_ms, recorded_at, event_seq
+             FROM check_results
+             ORDER BY event_seq ASC, result_id ASC",
+        )?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            out.push(row_to_check_result(row)?);
+        }
+    }
+    Ok(out)
+}
+
+pub(crate) fn find_reusable_pass(
+    conn: &Connection,
+    reuse_key: &str,
+) -> Result<Option<CheckResultView>, StoreError> {
+    if !table_exists(conn, "check_results")? {
+        return Ok(None);
+    }
+    let mut stmt = conn.prepare(
+        "SELECT result_id, check_id, task_id, claim_id, commit_sha, tree_sha, command,
+                reuse_key, reuse_inputs_json, outcome, exit_code, attempt_count, test_count,
+                output_extract, next_step, reused_from_result_id, duration_ms, recorded_at, event_seq
+         FROM check_results
+         WHERE reuse_key = ?1 AND outcome IN ('passed', 'passed_flaky')
+         ORDER BY event_seq DESC
+         LIMIT 1",
+    )?;
+    let mut rows = stmt.query(params![reuse_key])?;
+    if let Some(row) = rows.next()? {
+        Ok(Some(row_to_check_result(row)?))
+    } else {
+        Ok(None)
+    }
+}
+
 /// Build an atomic MVCC point-in-time canonical snapshot covering every projected v2 table
 /// in one read view. A savepoint also works inside a caller's pinned read transaction.
 pub(crate) fn build_canonical_snapshot(
@@ -2693,6 +3002,8 @@ pub(crate) fn build_canonical_snapshot(
         progress_entries: list_progress_entries(&tx)?,
         evidence_records: list_evidence_records(&tx)?,
         evidence_attempts: list_evidence_attempts(&tx, None, None)?,
+        pending_checks: list_pending_checks(&tx, None)?,
+        check_results: list_check_results(&tx, None)?,
         events_index: list_events_index(&tx)?,
     };
     drop(tx);

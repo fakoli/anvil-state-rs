@@ -72,13 +72,14 @@ pub use ids::{
     validate_workspace_label,
 };
 pub use models::{
-    AcceptanceDecision, AcceptanceProof, AssertionProof, ClaimGitContext,
-    ClaimProgressRecordedData, ClaimReapedData, ClaimReleasedData, ClaimRenewedData, ClaimStatus,
-    CommandProof, DelegatedApprovalPolicy, DiffProof, Event, EventPayload,
-    EvidenceAttemptRecordedData, EvidenceBundle, EvidenceGatePolicy, EvidenceSubmittedData,
-    MIN_DELEGATED_REVIEW_RECEIPTS, PrdCreatedData, PrdParsedData, PrdRequirementRecord,
-    PrdRevisedData, PrdStatus, PrdStatusChangedData, ProgressAttestedData, ProjectInitializedData,
-    ProofKind, TaskClaimedData, TaskCompletedData, TaskCreatedData, TaskOrigin, TaskReviewedData,
+    AcceptanceDecision, AcceptanceProof, AssertionProof, CheckCompletedData, CheckOutcomeKind,
+    CheckQueuedData, CheckReuseInputs, ClaimGitContext, ClaimProgressRecordedData, ClaimReapedData,
+    ClaimReleasedData, ClaimRenewedData, ClaimStatus, CommandProof, DOMAIN_CHECK_REUSE_KEY,
+    DelegatedApprovalPolicy, DiffProof, Event, EventPayload, EvidenceAttemptRecordedData,
+    EvidenceBundle, EvidenceGatePolicy, EvidenceSubmittedData, MIN_DELEGATED_REVIEW_RECEIPTS,
+    PendingCheckStatus, PrdCreatedData, PrdParsedData, PrdRequirementRecord, PrdRevisedData,
+    PrdStatus, PrdStatusChangedData, ProgressAttestedData, ProjectInitializedData, ProofKind,
+    TaskClaimedData, TaskCompletedData, TaskCreatedData, TaskOrigin, TaskReviewedData,
     TaskRevisedData, TaskStatus, TaskStatusChangedData, VerificationContract,
     VerificationRecordedData, VerifiedCommandResult, VerifiedProof, WorktreeKind,
 };

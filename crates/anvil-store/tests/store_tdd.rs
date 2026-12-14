@@ -1538,15 +1538,17 @@ fn replay_snapshot_zero_skip_lists_covers_all_11_schema_tables_and_columns() {
         .collect();
     assert_eq!(actual_tables, expected_tables);
     assert_eq!(SNAPSHOT_COVERED_TABLES, REQUIRED_TABLES);
-    assert_eq!(actual_tables.len(), 11);
+    assert_eq!(actual_tables.len(), 13);
 
-    // Assert every single column of all 11 tables is accounted for (zero skipped).
-    let expected_col_counts: [(&str, usize); 11] = [
+    // Assert every single column of all 13 tables is accounted for (zero skipped).
+    let expected_col_counts: [(&str, usize); 13] = [
+        ("check_results", 19),
         ("claims", 21),
         ("conflict_locks", 4),
         ("events_index", 7),
         ("evidence_attempts", 12),
         ("meta", 2),
+        ("pending_checks", 13),
         ("prd_requirements", 8),
         ("prd_revisions", 7),
         ("prds", 13),
@@ -5116,4 +5118,224 @@ fn gap_state_14_stored_byte_event_hashing_decodes_additive_unknown_fields_and_re
         ),
         "tampering with additive unknown field must fail closed with EventIdMismatch, got: {err:?}"
     );
+}
+
+#[test]
+fn t101_replay_pending_checks_and_proof_results_and_reject_missing_reuse_inputs() {
+    use anvil_core::{
+        CheckCompletedData, CheckOutcomeKind, CheckQueuedData, CheckReuseInputs, PendingCheckStatus,
+    };
+    use std::collections::BTreeMap;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let t0 = ts("2026-12-13T10:00:00Z");
+    let lead = actor("human:lead");
+    let prd_id = PrdId::new("PRD-001").unwrap();
+    let task_id = TaskId::new("T001").unwrap();
+
+    let store = Store::init(
+        tmp.path(),
+        ProjectId::new("ap-t101").unwrap(),
+        "AP T101",
+        lead.clone(),
+        t0,
+        EvidenceGatePolicy::default(),
+    )
+    .unwrap();
+    store
+        .create_prd(
+            prd_id.clone(),
+            "Auto Proof",
+            sha256_hex(b"ap"),
+            lead.clone(),
+            t0.checked_add_secs(1).unwrap(),
+        )
+        .unwrap();
+    store
+        .create_task(
+            CreateTaskInput {
+                task_id: task_id.clone(),
+                prd_id,
+                title: "Check replay".to_owned(),
+                acceptance_criteria: vec!["Replays cleanly".to_owned()],
+                conflict_files: Vec::new(),
+                conflict_groups: Vec::new(),
+                depends_on: Vec::new(),
+                verification_contract: VerificationContract {
+                    required_commands: vec!["cargo test".to_owned()],
+                    ..VerificationContract::default()
+                },
+            },
+            lead.clone(),
+            t0.checked_add_secs(2).unwrap(),
+        )
+        .unwrap();
+
+    let commit_1 = "1".repeat(40);
+    let tree_1 = "a".repeat(40);
+    let commit_2 = "2".repeat(40);
+    let tree_2 = "b".repeat(40);
+
+    // 1. Queue a check, then queue a second check for the same task (coalesces older to superseded).
+    store
+        .record_check_queued(
+            CheckQueuedData {
+                check_id: "CHK-0001".to_owned(),
+                task_id: task_id.clone(),
+                claim_id: None,
+                commit_sha: commit_1.clone(),
+                tree_sha: tree_1.clone(),
+                commands: vec!["cargo test".to_owned()],
+                status: PendingCheckStatus::Queued,
+                worker_attempts: 0,
+                worker_pid: None,
+                fresh: false,
+            },
+            lead.clone(),
+            t0.checked_add_secs(3).unwrap(),
+        )
+        .unwrap();
+    store
+        .record_check_queued(
+            CheckQueuedData {
+                check_id: "CHK-0002".to_owned(),
+                task_id: task_id.clone(),
+                claim_id: None,
+                commit_sha: commit_2.clone(),
+                tree_sha: tree_2.clone(),
+                commands: vec!["cargo test".to_owned()],
+                status: PendingCheckStatus::Queued,
+                worker_attempts: 0,
+                worker_pid: None,
+                fresh: false,
+            },
+            lead.clone(),
+            t0.checked_add_secs(4).unwrap(),
+        )
+        .unwrap();
+
+    // 2. Complete CHK-0002 with full R004 reuse inputs.
+    let mut env_map = BTreeMap::new();
+    env_map.insert("RUSTFLAGS".to_owned(), "-Dwarnings".to_owned());
+    let reuse_inputs = CheckReuseInputs {
+        tree: tree_2.clone(),
+        command: "cargo test".to_owned(),
+        working_dir_rel: ".".to_owned(),
+        os: "linux-x86_64".to_owned(),
+        program_version: "rustc 1.98.1".to_owned(),
+        setup_commands: vec!["npm ci".to_owned()],
+        check_env: env_map,
+    };
+    let reuse_key = reuse_inputs.reuse_key().unwrap();
+    store
+        .record_check_completed(
+            CheckCompletedData {
+                result_id: "CHKRES-0002".to_owned(),
+                check_id: Some("CHK-0002".to_owned()),
+                task_id: task_id.clone(),
+                claim_id: None,
+                commit_sha: Some(commit_2.clone()),
+                reuse_inputs: reuse_inputs.clone(),
+                reuse_key: reuse_key.clone(),
+                outcome: CheckOutcomeKind::Passed,
+                exit_code: Some(0),
+                attempt_count: 1,
+                test_count: Some(12),
+                output_extract: "12 passed; 0 failed".to_owned(),
+                next_step: None,
+                reused_from_result_id: None,
+                duration_ms: 420,
+            },
+            lead.clone(),
+            t0.checked_add_secs(5).unwrap(),
+        )
+        .unwrap();
+
+    // 3. Reject a completed result missing its checked tree or required reuse input without
+    //    publishing a reusable pass.
+    let events_before = fs::read(store.events_log_path()).unwrap();
+    let bad_missing_tree = CheckReuseInputs {
+        tree: "".to_owned(),
+        ..reuse_inputs.clone()
+    };
+    let bad_err = store
+        .record_check_completed(
+            CheckCompletedData {
+                result_id: "CHKRES-BAD1".to_owned(),
+                check_id: None,
+                task_id: task_id.clone(),
+                claim_id: None,
+                commit_sha: Some(commit_2.clone()),
+                reuse_key: bad_missing_tree.reuse_key().unwrap(),
+                reuse_inputs: bad_missing_tree,
+                outcome: CheckOutcomeKind::Passed,
+                exit_code: Some(0),
+                attempt_count: 1,
+                test_count: Some(1),
+                output_extract: "ok".to_owned(),
+                next_step: None,
+                reused_from_result_id: None,
+                duration_ms: 10,
+            },
+            lead.clone(),
+            t0.checked_add_secs(6).unwrap(),
+        )
+        .unwrap_err();
+    assert!(matches!(bad_err, StoreError::InvalidCheckResult { .. }));
+
+    let bad_missing_ver = CheckReuseInputs {
+        program_version: "   ".to_owned(),
+        ..reuse_inputs.clone()
+    };
+    let bad_err2 = store
+        .record_check_completed(
+            CheckCompletedData {
+                result_id: "CHKRES-BAD2".to_owned(),
+                check_id: None,
+                task_id: task_id.clone(),
+                claim_id: None,
+                commit_sha: Some(commit_2.clone()),
+                reuse_key: bad_missing_ver.reuse_key().unwrap(),
+                reuse_inputs: bad_missing_ver,
+                outcome: CheckOutcomeKind::Passed,
+                exit_code: Some(0),
+                attempt_count: 1,
+                test_count: Some(1),
+                output_extract: "ok".to_owned(),
+                next_step: None,
+                reused_from_result_id: None,
+                duration_ms: 10,
+            },
+            lead.clone(),
+            t0.checked_add_secs(7).unwrap(),
+        )
+        .unwrap_err();
+    assert!(matches!(bad_err2, StoreError::InvalidCheckResult { .. }));
+    assert_eq!(
+        fs::read(store.events_log_path()).unwrap(),
+        events_before,
+        "rejected invalid check results must not append to events.jsonl"
+    );
+
+    // 4. Replay from empty preserves both original pending-check identities AND completed result!
+    let live_snap = store.canonical_snapshot().unwrap();
+    let (replayed, _) = Store::replay_from_empty(tmp.path()).unwrap();
+    let replayed_snap = replayed.canonical_snapshot().unwrap();
+    assert_eq!(replayed_snap.state_sha256, live_snap.state_sha256);
+
+    let pending = replayed.list_pending_checks(Some(&task_id)).unwrap();
+    assert_eq!(pending.len(), 2);
+    assert_eq!(pending[0].check_id, "CHK-0001");
+    assert_eq!(pending[0].status, PendingCheckStatus::Superseded);
+    assert_eq!(pending[1].check_id, "CHK-0002");
+    assert_eq!(pending[1].status, PendingCheckStatus::Completed);
+
+    let results = replayed.list_check_results(Some(&task_id)).unwrap();
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].result_id, "CHKRES-0002");
+    assert_eq!(results[0].tree_sha, tree_2);
+    assert_eq!(results[0].outcome, CheckOutcomeKind::Passed);
+
+    let reused = replayed.find_reusable_pass(&reuse_key).unwrap().unwrap();
+    assert_eq!(reused.result_id, "CHKRES-0002");
 }

@@ -5,7 +5,9 @@ pub use refusal::{COMMON_MISTAKES, Refusal, RefusalKind};
 
 pub mod add;
 pub mod apply;
+pub mod checks;
 pub mod claims;
+pub mod judge;
 pub mod plan;
 pub mod submit;
 pub mod workspace;

@@ -740,8 +740,69 @@ fn handle_status(
     now: Timestamp,
 ) -> Result<(String, Value), CliError> {
     let store = open_lookup(ws)?;
+    let initial_pending = store.list_pending_checks(None).unwrap_or_default();
+    let actor = cli_notice_actor(global);
+    let mut recovered_checks: Vec<Value> = Vec::new();
+
+    let has_dead_running = initial_pending.iter().any(|row| {
+        row.status == anvil_core::PendingCheckStatus::Running
+            && !row
+                .worker_pid
+                .is_some_and(anvil_actions::checks::default_is_pid_alive)
+    });
+    if has_dead_running
+        && let Ok(writable_store) = Store::open(&ws.state_dir)
+        && let Ok(actor_id) = anvil_core::ActorId::new(actor.clone())
+            .or_else(|_| anvil_core::ActorId::new("cli:status"))
+    {
+        let runner_cfg = anvil_actions::checks::CheckRunnerConfig::from_anvil_config(&ws.config);
+        if let Ok(recoveries) = anvil_actions::checks::recover_interrupted_checks(
+            &writable_store,
+            &ws.workspace_dir,
+            &runner_cfg,
+            &actor_id,
+            now,
+        ) {
+            for rec in recoveries {
+                let entry = match rec.action {
+                    anvil_actions::checks::RecoveryAction::Restarted(outcome) => json!({
+                        "check_id": rec.check_id,
+                        "task_id": rec.task_id,
+                        "commit_sha": rec.commit_sha,
+                        "action": "restarted",
+                        "outcome": outcome.result.outcome,
+                        "result_id": outcome.result.result_id,
+                        "next_step": outcome.result.next_step,
+                    }),
+                    anvil_actions::checks::RecoveryAction::ExhaustedCouldNotRun {
+                        result_id,
+                        next_step,
+                        task_still_claimed,
+                    } => json!({
+                        "check_id": rec.check_id,
+                        "task_id": rec.task_id,
+                        "commit_sha": rec.commit_sha,
+                        "action": "could_not_run",
+                        "outcome": anvil_core::CheckOutcomeKind::CouldNotRun,
+                        "result_id": result_id,
+                        "task_still_claimed": task_still_claimed,
+                        "next_step": next_step,
+                    }),
+                };
+                recovered_checks.push(entry);
+            }
+        }
+    }
+
+    let store = if recovered_checks.is_empty() {
+        store
+    } else {
+        open_lookup(ws)?
+    };
     let status = store.status()?;
     let prds = store.list_prds()?;
+    let pending_checks = store.list_pending_checks(None).unwrap_or_default();
+    let check_results = store.list_check_results(None).unwrap_or_default();
     let tasks = if let Some(ref raw_prd) = global.prd {
         let pid = normalize_prd_input(raw_prd)?;
         store.list_tasks_for_prd(&pid)?
@@ -750,7 +811,6 @@ fn handle_status(
     };
 
     let fallback_prd_notice = check_managed_prd_readability(&store, ws, &prds, now);
-    let actor = cli_notice_actor(global);
     let mut open_notices =
         inspect_open_notices(&ws.state_dir, Some(&actor), false).unwrap_or_default();
     if let Some(fallback) = fallback_prd_notice
@@ -800,6 +860,20 @@ fn handle_status(
         }
     }
 
+    if !recovered_checks.is_empty() {
+        text.push_str(&format!("\nRecovered checks ({}):", recovered_checks.len()));
+        for rec in &recovered_checks {
+            let task_id = rec.get("task_id").and_then(Value::as_str).unwrap_or("?");
+            let outcome = rec.get("outcome").and_then(Value::as_str).unwrap_or("?");
+            let next_step = rec.get("next_step").and_then(Value::as_str).unwrap_or("");
+            if next_step.is_empty() {
+                text.push_str(&format!("\n  - {task_id}: {outcome}"));
+            } else {
+                text.push_str(&format!("\n  - {task_id}: {outcome} | next: {next_step}"));
+            }
+        }
+    }
+
     let mut payload = json!({
         "project_id": status.project_id,
         "name": status.name,
@@ -822,6 +896,9 @@ fn handle_status(
         "prds": prd_entries,
         "notices": open_notices,
         "open_notice_count": open_notices.len(),
+        "pending_checks": pending_checks,
+        "check_results": check_results,
+        "recovered_checks": recovered_checks,
         "compact": !global.full,
     });
 

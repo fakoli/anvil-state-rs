@@ -100,6 +100,13 @@ pub enum StoreError {
     #[error("invalid SQLite v2 projection schema: {0}")]
     InvalidSchema(String),
 
+    /// Completed check result failed fail-closed `R004` tree/reuse-input validation (`T101`).
+    #[error("invalid check result: {reason}")]
+    InvalidCheckResult {
+        /// Explanation of the missing/invalid field.
+        reason: String,
+    },
+
     /// Requested entity does not exist.
     #[error("{kind} {id} not found")]
     NotFound {
