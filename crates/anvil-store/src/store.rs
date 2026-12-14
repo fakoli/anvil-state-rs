@@ -3254,9 +3254,20 @@ impl Store {
         //    any quarantine or notice write can run.
         let db_exists = inspect_sqlite_files(&db_path)?;
         let mut conn = if !db_exists {
-            let _ = quarantine_truncated_tail_locked(&self.state_dir, &events_path, lock, now)?;
-            let (rebuilt_conn, count) =
-                rebuild_projection_from_log_locked(&self.state_dir, &db_path, &events_path, lock)?;
+            let scan = scan_and_verify_event_log(
+                &events_path,
+                ScanMode::RecoverTruncatedTail {
+                    state_dir: &self.state_dir,
+                    lock,
+                    now,
+                },
+            )?;
+            let (rebuilt_conn, count) = rebuild_projection_from_events_locked(
+                &self.state_dir,
+                &db_path,
+                &scan.events,
+                lock,
+            )?;
             record_store_notice_best_effort(
                 &self.state_dir,
                 "projection_rebuilt",
@@ -3273,12 +3284,18 @@ impl Store {
                 Err(StoreError::UnsupportedSchemaVersion { found, expected })
                     if found > 0 && found < expected =>
                 {
-                    let _ =
-                        quarantine_truncated_tail_locked(&self.state_dir, &events_path, lock, now)?;
-                    let (rebuilt_conn, count) = rebuild_projection_from_log_locked(
+                    let scan = scan_and_verify_event_log(
+                        &events_path,
+                        ScanMode::RecoverTruncatedTail {
+                            state_dir: &self.state_dir,
+                            lock,
+                            now,
+                        },
+                    )?;
+                    let (rebuilt_conn, count) = rebuild_projection_from_events_locked(
                         &self.state_dir,
                         &db_path,
-                        &events_path,
+                        &scan.events,
                         lock,
                     )?;
                     record_store_notice_best_effort(
@@ -3301,6 +3318,7 @@ impl Store {
         //    (`full_log_verify = true`) always scans the log after `user_version` is validated so
         //    interior log corruption fails closed even if the tail matches `state.db`.
         let mut repaired = false;
+        let mut scanned_events: Option<Vec<(usize, Event)>> = None;
         let head_res = if !full_log_verify {
             let head_res = verify_db_and_log_head(&events_path, &conn);
             if head_res.is_ok() {
@@ -3311,31 +3329,48 @@ impl Store {
                     StoreError::CorruptEventLog {
                         kind:
                             EventLogCorruptionKind::UnterminatedLine
-                            | EventLogCorruptionKind::MalformedJson,
+                            | EventLogCorruptionKind::MalformedJson
+                            | EventLogCorruptionKind::LineEncoding,
                         ..
                     }
                     | StoreError::LogDbDivergence { .. },
                 ) => {
-                    if quarantine_truncated_tail_locked(&self.state_dir, &events_path, lock, now)?
-                        .is_some()
-                    {
+                    let scan = scan_and_verify_event_log(
+                        &events_path,
+                        ScanMode::RecoverTruncatedTail {
+                            state_dir: &self.state_dir,
+                            lock,
+                            now,
+                        },
+                    )?;
+                    if scan.quarantined_path.is_some() {
                         repaired = true;
                     }
+                    scanned_events = Some(scan.events);
                     verify_db_and_log_head(&events_path, &conn)
                 }
                 other => other,
             }
         } else {
-            if quarantine_truncated_tail_locked(&self.state_dir, &events_path, lock, now)?.is_some()
-            {
+            let scan = scan_and_verify_event_log(
+                &events_path,
+                ScanMode::RecoverTruncatedTail {
+                    state_dir: &self.state_dir,
+                    lock,
+                    now,
+                },
+            )?;
+            if scan.quarantined_path.is_some() {
                 repaired = true;
             }
+            scanned_events = Some(scan.events);
             verify_db_and_log_head(&events_path, &conn)
         };
 
         // 3. If head parity now holds after tail quarantine, we are recovered.
         //    If verified `events.jsonl` is strictly ahead of `state.db`, catch up `state.db`
-        //    atomically under lock while keeping active claims intact.
+        //    atomically under lock while keeping active claims intact, reusing the already-verified
+        //    events from Step 2 (single O(N) pass).
         match head_res {
             Ok(_) => Ok((conn, repaired)),
             Err(StoreError::LogDbDivergence {
@@ -3344,7 +3379,10 @@ impl Store {
                 db_event_id,
                 ..
             }) if log_seq > db_seq => {
-                let verified = read_and_verify_event_log(&events_path)?;
+                let verified = match scanned_events {
+                    Some(events) => events,
+                    None => read_and_verify_event_log(&events_path)?,
+                };
                 if verified.len() as u64 != log_seq {
                     return Err(StoreError::LogDbDivergence {
                         log_seq: verified.len() as u64,
@@ -3399,8 +3437,8 @@ impl Store {
         }
     }
 
-    /// Append a hash-chained event to `events.jsonl` first (`fsync` via `sync_all`),
-    /// then commit SQLite via `BEGIN IMMEDIATE`.
+    /// Validate and project a hash-chained event inside SQLite `BEGIN IMMEDIATE` first (`R008`),
+    /// then append and `fsync` (`sync_all`) `events.jsonl`, then commit the SQLite transaction.
     ///
     /// Taking `&SidecarLockGuard` proves at compile time that `state.lock` is held.
     pub(crate) fn append_and_project_locked(
@@ -3420,9 +3458,10 @@ impl Store {
         })
     }
 
-    /// Append one or more hash-chained events to `events.jsonl` first in a single buffered write
-    /// and a single `fsync` (`sync_all`), then project all events atomically inside one SQLite
-    /// `BEGIN IMMEDIATE` transaction (`R003`, `A003`).
+    /// Validate and project one or more hash-chained events inside a single SQLite
+    /// `BEGIN IMMEDIATE` transaction first (`R008`, `T107`), then append all events to
+    /// `events.jsonl` in a single buffered write and `fsync` (`sync_all`), then commit the
+    /// SQLite transaction.
     ///
     /// Taking `&SidecarLockGuard` proves at compile time that `state.lock` is held.
     pub(crate) fn append_and_project_batch_locked(
@@ -3505,14 +3544,7 @@ impl Store {
         // On IO/ENOSPC error, truncate `events.jsonl` back to `prev_len`, drop uncommitted `tx`,
         // and return a clear error naming the affected path.
         let events_path = self.events_log_path();
-        let (mut log_file, created) =
-            open_regular_file(&events_path, RegularOpenMode::AppendOrCreate)?;
-        let prev_len = log_file.metadata()?.len();
-        write_batch_or_truncate_with(&mut log_file, prev_len, |file| {
-            file.write_all(&buffer)?;
-            file.sync_all()
-        })
-        .map_err(|err| match err {
+        let wrap_log_io = |err: StoreError| match err {
             StoreError::Io(io_err) => StoreError::Io(std::io::Error::new(
                 io_err.kind(),
                 format!(
@@ -3521,7 +3553,19 @@ impl Store {
                 ),
             )),
             other => other,
-        })?;
+        };
+        let (mut log_file, created) =
+            open_regular_file(&events_path, RegularOpenMode::AppendOrCreate)
+                .map_err(&wrap_log_io)?;
+        let prev_len = log_file
+            .metadata()
+            .map_err(|io_err| wrap_log_io(StoreError::Io(io_err)))?
+            .len();
+        write_batch_or_truncate_with(&mut log_file, prev_len, |file| {
+            file.write_all(&buffer)?;
+            file.sync_all()
+        })
+        .map_err(&wrap_log_io)?;
         if created {
             sync_dir(&self.state_dir)?;
         }
@@ -4257,107 +4301,7 @@ pub(crate) fn read_bounded_line<R: BufRead>(
 pub(crate) fn read_and_verify_event_log(
     events_path: &Path,
 ) -> Result<Vec<(usize, Event)>, StoreError> {
-    let (mut file, _) = open_regular_file(events_path, RegularOpenMode::ReadOnly)?;
-    let len = file.metadata()?.len();
-    if len > 0 {
-        let mut last_byte = [0u8; 1];
-        file.seek(SeekFrom::End(-1))?;
-        file.read_exact(&mut last_byte)?;
-        if last_byte[0] != b'\n' {
-            return Err(StoreError::CorruptEventLog {
-                line: 0,
-                kind: EventLogCorruptionKind::UnterminatedLine,
-                reason: "events.jsonl ends with an unterminated line (missing trailing newline)"
-                    .to_owned(),
-            });
-        }
-        file.seek(SeekFrom::Start(0))?;
-    }
-
-    let mut reader = BufReader::new(file);
-    let mut events = Vec::new();
-    let mut expected_seq = 1u64;
-    let mut prev_id: Option<EventId> = None;
-    let mut line_no = 0usize;
-
-    while let Some(line) = read_bounded_line(
-        &mut reader,
-        MAX_EVENT_LINE_BYTES,
-        "events.jsonl",
-        line_no + 1,
-    )? {
-        line_no += 1;
-        if line.trim().is_empty() {
-            continue;
-        }
-        let event = parse_event_line(&line, line_no)?;
-
-        if event.seq != expected_seq {
-            return Err(StoreError::CorruptEventLog {
-                line: line_no,
-                kind: EventLogCorruptionKind::SequenceGap,
-                reason: format!(
-                    "non-monotonic sequence: expected {expected_seq}, got {}",
-                    event.seq
-                ),
-            });
-        }
-        if event.parent_id != prev_id {
-            return Err(StoreError::CorruptEventLog {
-                line: line_no,
-                kind: EventLogCorruptionKind::BrokenHashChain,
-                reason: format!(
-                    "broken parent_id chain: expected {:?}, got {:?}",
-                    prev_id, event.parent_id
-                ),
-            });
-        }
-        if expected_seq == 1 && !matches!(event.payload, EventPayload::ProjectInitialized(_)) {
-            return Err(StoreError::CorruptEventLog {
-                line: line_no,
-                kind: EventLogCorruptionKind::InvalidGenesis,
-                reason: format!(
-                    "event seq 1 must be project_initialized, got {}",
-                    event.payload.action_name()
-                ),
-            });
-        }
-        if expected_seq > 1 && matches!(event.payload, EventPayload::ProjectInitialized(_)) {
-            return Err(StoreError::CorruptEventLog {
-                line: line_no,
-                kind: EventLogCorruptionKind::InvalidGenesis,
-                reason: format!("duplicate project_initialized at seq {}", event.seq),
-            });
-        }
-        let recomputed_id =
-            Event::compute_id_from_stored_json(&line).map_err(|e| StoreError::CorruptEventLog {
-                line: line_no,
-                kind: EventLogCorruptionKind::EventIdMismatch,
-                reason: format!("failed to recompute EventId: {e}"),
-            })?;
-        if recomputed_id != event.id {
-            return Err(StoreError::CorruptEventLog {
-                line: line_no,
-                kind: EventLogCorruptionKind::EventIdMismatch,
-                reason: format!(
-                    "EventId digest mismatch: expected {}, got {}",
-                    recomputed_id, event.id
-                ),
-            });
-        }
-
-        prev_id = Some(event.id.clone());
-        expected_seq = expected_seq
-            .checked_add(1)
-            .ok_or_else(|| StoreError::CorruptEventLog {
-                line: line_no,
-                kind: EventLogCorruptionKind::SequenceGap,
-                reason: "event sequence overflow during replay".to_owned(),
-            })?;
-        events.push((line_no, event));
-    }
-
-    Ok(events)
+    Ok(scan_and_verify_event_log(events_path, ScanMode::Strict)?.events)
 }
 
 pub(crate) fn replay_events_into_staging_db(
@@ -4744,22 +4688,44 @@ fn record_store_notice_best_effort(
     }
 }
 
-fn quarantine_truncated_tail_locked(
-    state_dir: &Path,
+struct VerifiedLogScan {
+    events: Vec<(usize, Event)>,
+    quarantined_path: Option<PathBuf>,
+}
+
+enum ScanMode<'a> {
+    Strict,
+    RecoverTruncatedTail {
+        state_dir: &'a Path,
+        lock: &'a SidecarLockGuard,
+        now: Timestamp,
+    },
+}
+
+/// Single shared full-log verifier used by both strict replay (`read_and_verify_event_log`) and
+/// under-lock crash recovery (`ensure_store_recovered_locked`).
+fn scan_and_verify_event_log(
     events_path: &Path,
-    _lock: &SidecarLockGuard,
-    now: Timestamp,
-) -> Result<Option<PathBuf>, StoreError> {
-    if !inspect_regular_file(events_path)? {
-        return Ok(None);
+    mode: ScanMode<'_>,
+) -> Result<VerifiedLogScan, StoreError> {
+    if matches!(mode, ScanMode::RecoverTruncatedTail { .. }) && !inspect_regular_file(events_path)?
+    {
+        return Ok(VerifiedLogScan {
+            events: Vec::new(),
+            quarantined_path: None,
+        });
     }
     let (file, _) = open_regular_file(events_path, RegularOpenMode::ReadOnly)?;
     let file_len = file.metadata()?.len();
     if file_len == 0 {
-        return Ok(None);
+        return Ok(VerifiedLogScan {
+            events: Vec::new(),
+            quarantined_path: None,
+        });
     }
 
     let mut reader = BufReader::new(file);
+    let mut events = Vec::new();
     let mut offset = 0u64;
     let mut last_valid_end = 0u64;
     let mut expected_seq = 1u64;
@@ -4767,6 +4733,7 @@ fn quarantine_truncated_tail_locked(
     let mut line_no = 0usize;
     let mut raw_buf = Vec::new();
     let mut needs_quarantine = false;
+    let allow_tail_quarantine = matches!(mode, ScanMode::RecoverTruncatedTail { .. });
 
     let read_cap = u64::try_from(MAX_EVENT_LINE_BYTES.saturating_add(2)).unwrap_or(u64::MAX);
     loop {
@@ -4793,28 +4760,29 @@ fn quarantine_truncated_tail_locked(
         let ends_with_newline = raw_buf.ends_with(b"\n");
 
         if !ends_with_newline {
-            if is_last_line {
+            if allow_tail_quarantine {
                 needs_quarantine = true;
                 break;
             }
             return Err(StoreError::CorruptEventLog {
                 line: line_no,
                 kind: EventLogCorruptionKind::UnterminatedLine,
-                reason: "interior line missing newline".to_owned(),
+                reason: "events.jsonl ends with an unterminated line (missing trailing newline)"
+                    .to_owned(),
             });
         }
 
         let line_str = match std::str::from_utf8(&raw_buf) {
             Ok(s) => s.trim_end_matches(['\r', '\n']),
             Err(utf8_err) => {
-                if is_last_line {
+                if allow_tail_quarantine && is_last_line {
                     needs_quarantine = true;
                     break;
                 }
                 return Err(StoreError::CorruptEventLog {
                     line: line_no,
-                    kind: EventLogCorruptionKind::MalformedJson,
-                    reason: format!("invalid UTF-8 at line {line_no}: {utf8_err}"),
+                    kind: EventLogCorruptionKind::LineEncoding,
+                    reason: format!("events.jsonl line {line_no} is not valid UTF-8: {utf8_err}"),
                 });
             }
         };
@@ -4830,7 +4798,7 @@ fn quarantine_truncated_tail_locked(
             Err(StoreError::CorruptEventLog {
                 kind: EventLogCorruptionKind::MalformedJson,
                 ..
-            }) if is_last_line => {
+            }) if allow_tail_quarantine && is_last_line => {
                 needs_quarantine = true;
                 break;
             }
@@ -4867,6 +4835,13 @@ fn quarantine_truncated_tail_locked(
                 ),
             });
         }
+        if expected_seq > 1 && matches!(event.payload, EventPayload::ProjectInitialized(_)) {
+            return Err(StoreError::CorruptEventLog {
+                line: line_no,
+                kind: EventLogCorruptionKind::InvalidGenesis,
+                reason: format!("duplicate project_initialized at seq {}", event.seq),
+            });
+        }
         let recomputed_id = Event::compute_id_from_stored_json(line_str).map_err(|e| {
             StoreError::CorruptEventLog {
                 line: line_no,
@@ -4879,57 +4854,57 @@ fn quarantine_truncated_tail_locked(
                 line: line_no,
                 kind: EventLogCorruptionKind::EventIdMismatch,
                 reason: format!(
-                    "EventId mismatch at seq {}: stored {}, recomputed {}",
-                    event.seq, event.id, recomputed_id
+                    "EventId digest mismatch at seq {}: expected {}, got {}",
+                    event.seq, recomputed_id, event.id
                 ),
             });
         }
 
-        expected_seq = expected_seq.saturating_add(1);
-        prev_id = Some(event.id);
+        prev_id = Some(event.id.clone());
+        expected_seq = expected_seq
+            .checked_add(1)
+            .ok_or_else(|| StoreError::CorruptEventLog {
+                line: line_no,
+                kind: EventLogCorruptionKind::SequenceGap,
+                reason: "event sequence overflow during replay".to_owned(),
+            })?;
         offset = next_offset;
         last_valid_end = next_offset;
+        events.push((line_no, event));
     }
 
     if !needs_quarantine {
-        return Ok(None);
+        return Ok(VerifiedLogScan {
+            events,
+            quarantined_path: None,
+        });
     }
-    if last_valid_end == 0 {
+
+    let ScanMode::RecoverTruncatedTail {
+        state_dir,
+        lock: _lock,
+        now,
+    } = mode
+    else {
         return Err(StoreError::CorruptEventLog {
-            line: 1,
+            line: line_no,
+            kind: EventLogCorruptionKind::UnterminatedLine,
+            reason: "events.jsonl ends with an unterminated line".to_owned(),
+        });
+    };
+
+    if last_valid_end == 0 || prev_id.is_none() {
+        return Err(StoreError::CorruptEventLog {
+            line: line_no,
             kind: EventLogCorruptionKind::UnterminatedLine,
             reason: "genesis line in events.jsonl is incomplete; refusing to empty event log"
                 .to_owned(),
         });
     }
 
-    // Read the removed trailing bytes (strictly bounded) and persist them to a timestamped
-    // 0600 quarantine file using `O_CREAT | O_EXCL | O_NOFOLLOW` without ever following symlinks.
-    let trailing_len = file_len.saturating_sub(last_valid_end);
-    if trailing_len > u64::try_from(MAX_EVENT_LINE_BYTES.saturating_add(1)).unwrap_or(u64::MAX) {
-        return Err(StoreError::CorruptEventLog {
-            line: line_no,
-            kind: EventLogCorruptionKind::LineEncoding,
-            reason: format!(
-                "events.jsonl trailing line ({trailing_len} bytes) exceeds maximum size ({MAX_EVENT_LINE_BYTES} bytes)"
-            ),
-        });
-    }
-    let (mut rw_file, _) = open_regular_file(events_path, RegularOpenMode::ReadWriteOrCreate)?;
-    rw_file.seek(SeekFrom::Start(last_valid_end))?;
-    let mut trailing = Vec::new();
-    std::io::Read::by_ref(&mut rw_file)
-        .take(read_cap)
-        .read_to_end(&mut trailing)?;
-    if trailing.len() > MAX_EVENT_LINE_BYTES.saturating_add(1) {
-        return Err(StoreError::CorruptEventLog {
-            line: line_no,
-            kind: EventLogCorruptionKind::LineEncoding,
-            reason: format!(
-                "events.jsonl trailing line exceeds maximum size ({MAX_EVENT_LINE_BYTES} bytes)"
-            ),
-        });
-    }
+    // Close the read-only handle before persisting `raw_buf` directly to a timestamped 0600
+    // quarantine file using `O_CREAT | O_EXCL | O_NOFOLLOW` and truncating `events.jsonl`.
+    drop(reader);
 
     let ts_tag: String = now
         .to_string()
@@ -4976,12 +4951,13 @@ fn quarantine_truncated_tail_locked(
             use std::os::unix::fs::PermissionsExt;
             q_file.set_permissions(fs::Permissions::from_mode(0o600))?;
         }
-        q_file.write_all(&trailing)?;
+        q_file.write_all(&raw_buf)?;
         q_file.sync_all()?;
     }
     drop(q_file);
     sync_dir(state_dir)?;
 
+    let (rw_file, _) = open_regular_file(events_path, RegularOpenMode::ReadWriteOrCreate)?;
     rw_file.set_len(last_valid_end)?;
     rw_file.sync_all()?;
 
@@ -4990,22 +4966,24 @@ fn quarantine_truncated_tail_locked(
         "event_log_tail_quarantined",
         format!(
             "Quarantined truncated final line ({} bytes) from events.jsonl into {quarantine_name}.",
-            trailing.len()
+            raw_buf.len()
         ),
         "anvil-rs doctor",
         now,
     );
 
-    Ok(Some(quarantine_path))
+    Ok(VerifiedLogScan {
+        events,
+        quarantined_path: Some(quarantine_path),
+    })
 }
 
-fn rebuild_projection_from_log_locked(
+fn rebuild_projection_from_events_locked(
     state_dir: &Path,
     db_path: &Path,
-    events_path: &Path,
+    events: &[(usize, Event)],
     _lock: &SidecarLockGuard,
 ) -> Result<(Connection, u64), StoreError> {
-    let events = read_and_verify_event_log(events_path)?;
     if events.is_empty() {
         return Err(StoreError::CorruptEventLog {
             line: 0,
@@ -5014,7 +4992,7 @@ fn rebuild_projection_from_log_locked(
         });
     }
     let staging_db = state_dir.join(format!(".state.db.recover.{}.tmp", std::process::id()));
-    replay_events_into_staging_db(&events, &staging_db)?;
+    replay_events_into_staging_db(events, &staging_db)?;
     remove_wal_sidecars(db_path)?;
     fs::rename(&staging_db, db_path)?;
     sync_dir(state_dir)?;

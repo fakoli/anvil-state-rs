@@ -567,3 +567,143 @@ fn gap_state_2_oversize_truncated_tail_fails_closed_and_dangling_symlink_quarant
         assert_eq!(fs::read(store.events_log_path()).unwrap(), valid_log);
     }
 }
+
+#[test]
+fn f002_f003_f006_hot_path_utf8_tail_quarantine_duplicate_genesis_and_leading_newline_genesis() {
+    let t0 = ts("2026-12-14T00:10:00Z");
+    let lead = actor("human:lead");
+
+    // 1. F002: Newline-terminated invalid-UTF-8 final line quarantines cleanly on a hot-path
+    //    locked write (`Store::open` + `create_prd`), without requiring explicit `recover_if_needed`.
+    {
+        let dir = TempDir::new().unwrap();
+        let (store, _, _, _) = seed_store_with_active_claim(dir.path());
+        {
+            let mut f = fs::OpenOptions::new()
+                .append(true)
+                .open(store.events_log_path())
+                .unwrap();
+            f.write_all(&[0xff, 0xfe, b'{', b'\n']).unwrap();
+            f.sync_all().unwrap();
+        }
+        drop(store);
+
+        let reopened = Store::open(dir.path()).unwrap();
+        let ev = reopened
+            .create_prd(
+                PrdId::new("PRD-after-utf8-tail").unwrap(),
+                "After UTF-8 Tail",
+                sha256_hex(b"after-utf8-tail"),
+                lead.clone(),
+                t0.checked_add_secs(10).unwrap(),
+            )
+            .unwrap();
+        assert_eq!(ev.seq, 9);
+        assert_eq!(reopened.verify_head_parity().unwrap().0, 9);
+        let notices = inspect_open_notices(dir.path(), None, true).unwrap();
+        assert!(
+            notices
+                .iter()
+                .any(|n| n.code == "event_log_tail_quarantined"),
+            "hot-path UTF-8 tail quarantine must record notice; got {notices:?}"
+        );
+    }
+
+    // 2. F003: Duplicate `ProjectInitialized` at `seq > 1` fails closed in `recover_if_needed`.
+    {
+        let dir = TempDir::new().unwrap();
+        let store = Store::init(
+            dir.path(),
+            ProjectId::new("dup-genesis").unwrap(),
+            "Dup Genesis",
+            lead.clone(),
+            t0,
+            EvidenceGatePolicy::default(),
+        )
+        .unwrap();
+        let head = store.verify_head_parity().unwrap();
+        let dup_genesis = Event::new(
+            2,
+            head.1,
+            t0.checked_add_secs(1).unwrap(),
+            lead.clone(),
+            EventPayload::ProjectInitialized(anvil_core::ProjectInitializedData {
+                project_id: ProjectId::new("dup-genesis").unwrap(),
+                name: "Dup Genesis 2".to_owned(),
+                policy: EvidenceGatePolicy::default(),
+            }),
+        )
+        .unwrap();
+        {
+            let mut f = fs::OpenOptions::new()
+                .append(true)
+                .open(store.events_log_path())
+                .unwrap();
+            f.write_all(&canonical_json_bytes(&dup_genesis).unwrap())
+                .unwrap();
+            f.write_all(b"\n").unwrap();
+            f.sync_all().unwrap();
+        }
+        let err = store
+            .recover_if_needed(t0.checked_add_secs(5).unwrap())
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                StoreError::CorruptEventLog {
+                    kind: EventLogCorruptionKind::InvalidGenesis,
+                    ..
+                }
+            ),
+            "duplicate ProjectInitialized at seq > 1 must fail closed with InvalidGenesis, got: {err:?}"
+        );
+    }
+
+    // 3. F006: Leading `\n` followed by a truncated genesis line MUST fail closed without
+    //    emptying the event log or creating a quarantine file.
+    {
+        let dir = TempDir::new().unwrap();
+        let store = Store::init(
+            dir.path(),
+            ProjectId::new("leading-nl-genesis").unwrap(),
+            "Leading NL Genesis",
+            lead,
+            t0,
+            EvidenceGatePolicy::default(),
+        )
+        .unwrap();
+        let raw_bad = b"\n{\"seq\":1,\"truncated_genesis\":true";
+        fs::write(store.events_log_path(), raw_bad).unwrap();
+        let err = store
+            .recover_if_needed(t0.checked_add_secs(5).unwrap())
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                StoreError::CorruptEventLog {
+                    kind: EventLogCorruptionKind::UnterminatedLine,
+                    ..
+                }
+            ),
+            "leading newline + truncated genesis must fail closed with UnterminatedLine, got: {err:?}"
+        );
+        assert_eq!(
+            fs::read(store.events_log_path()).unwrap(),
+            raw_bad,
+            "failed incomplete-genesis recovery must not mutate events.jsonl"
+        );
+        let q_count = fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with("events.quarantine.")
+            })
+            .count();
+        assert_eq!(
+            q_count, 0,
+            "incomplete genesis must not create a quarantine file"
+        );
+    }
+}
