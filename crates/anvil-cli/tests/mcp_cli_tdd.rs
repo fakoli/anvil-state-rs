@@ -1963,3 +1963,203 @@ fn t011_two_author_cli_and_mcp_rev5_to_rev7_both_directions_detached_recovery_an
     run_direction(true);
     run_direction(false);
 }
+
+#[test]
+fn t008_cli_and_mcp_return_byte_identical_approved_packets_with_requirements_and_prior_refusal() {
+    let _serial = STDIO_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (tmp, home, repo) = make_temp_workspace();
+    let cwd = repo.to_str().unwrap();
+    let cli = |args: &[&str]| {
+        run_cli_ok(&[&["--cwd", cwd, "--json"][..], args].concat(), &home)["data"].clone()
+    };
+
+    cli(&["init", "--name", "T008 Parity"]);
+    let v1_md = "\
+# Project: T008 Approved Packet Parity
+
+## Summary
+
+Prove CLI and MCP serve byte-identical approved packets with requirements and earlier refusals.
+
+## Goals
+
+- Serve every execution step strictly from stored approved Markdown.
+
+## Requirements
+
+- R001: Include the full text of the first requirement served by the task.
+- R002: Include the full text of the second requirement served by the task.
+
+## Features
+
+### F001: Dual-Requirement Delivery
+**Requirements:** R001, R002
+
+## Tasks
+
+### T001: Deliver approved packet
+**Feature:** F001
+**Priority:** high
+**Description:** Build approved packets identically in CLI and MCP.
+**Acceptance criteria:**
+- Both clients return byte-identical packet Markdown.
+**Verification:**
+- `test -f ok.txt || (echo 'missing ok.txt sentinel' >&2; exit 1)`
+";
+    let prd_file = repo.join("prd.md");
+    fs::write(&prd_file, v1_md).unwrap();
+    let p1 = cli(&[
+        "prd",
+        "parse",
+        "--file",
+        prd_file.to_str().unwrap(),
+        "--expect-absent",
+    ]);
+    let managed = PathBuf::from(p1["managed_prd_path"].as_str().unwrap());
+    let rev1_sha = p1["source_sha256"].as_str().unwrap().to_owned();
+    cli(&["prd", "approve"]);
+    cli(&["plan"]);
+
+    let checkout = tmp.path().join("worker");
+    add_linked_checkout(&repo, &home, &checkout);
+    let worker_cwd = checkout.to_str().unwrap();
+    let cli_worker = |args: &[&str]| {
+        run_cli_ok(
+            &[&["--cwd", worker_cwd, "--json"][..], args].concat(),
+            &home,
+        )["data"]
+            .clone()
+    };
+
+    // Claim and run automatic submit while `ok.txt` is absent so the approved check fails
+    // and records a real earlier refusal with failing command output.
+    let c1 = cli_worker(&["--actor", "worker", "claim", "T001"]);
+    let claim2_id = c1["claim"]["claim_id"].as_str().unwrap().to_owned();
+    let failed_submit = run_cli(
+        &[
+            "--cwd", worker_cwd, "--json", "--actor", "worker", "submit", "T001", "--wait",
+        ],
+        &home,
+    );
+    assert!(
+        !failed_submit.status.success(),
+        "submit must fail when ok.txt is missing"
+    );
+
+    let mut mcp = StdioMcpProcess::spawn(
+        &["--cwd", worker_cwd, "--actor", "worker", "mcp"],
+        &[("HOME", home.to_str().unwrap())],
+        false,
+    );
+
+    let baseline_cli_md = cli_worker(&["packet", "T001"])["markdown"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let (baseline_mcp, _) = mcp.call_ok_timed("get_packet", json!({ "task_id": "T001" }));
+    let baseline_mcp_md = baseline_mcp["markdown"].as_str().unwrap().to_owned();
+
+    // Byte-identical Markdown with BOTH requirements and the prior refusal output.
+    assert_eq!(baseline_cli_md, baseline_mcp_md);
+    assert!(baseline_cli_md.contains("Include the full text of the first requirement"));
+    assert!(baseline_cli_md.contains("Include the full text of the second requirement"));
+    assert!(baseline_cli_md.contains("## Earlier refusals"));
+    assert!(baseline_cli_md.contains("missing ok.txt sentinel"));
+    assert!(baseline_cli_md.contains("anvil-rs submit"));
+    // Empty sections omitted (no Non-Goals -> no `## Constraints / non-goals`).
+    assert!(!baseline_cli_md.contains("## Constraints / non-goals"));
+
+    // 1. Delete editable file on disk while rev 1 is approved -> both clients return byte-identical
+    //    rev 1 packet, and release + claim + submit all succeed with the file missing!
+    fs::remove_file(&managed).unwrap();
+    assert_eq!(
+        cli_worker(&["packet", "T001"])["markdown"]
+            .as_str()
+            .unwrap(),
+        baseline_cli_md
+    );
+    let (mcp_deleted, _) = mcp.call_ok_timed("get_packet", json!({ "task_id": "T001" }));
+    assert_eq!(mcp_deleted["markdown"].as_str().unwrap(), baseline_cli_md);
+
+    mcp.call_ok_timed("release", json!({ "claim_id": claim2_id }));
+    let (reclaimed, _) = mcp.call_ok_timed("claim", json!({ "task_id": "T001" }));
+    assert_eq!(reclaimed["claim"]["task_id"], "T001");
+    let reclaimed_cli_md = cli_worker(&["packet", "T001"])["markdown"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let (reclaimed_mcp, _) = mcp.call_ok_timed("get_packet", json!({ "task_id": "T001" }));
+    assert_eq!(
+        reclaimed_cli_md,
+        reclaimed_mcp["markdown"].as_str().unwrap()
+    );
+    fs::write(checkout.join("ok.txt"), "ok\n").unwrap();
+    let git_add = std::process::Command::new("git")
+        .args(["add", "ok.txt"])
+        .current_dir(&checkout)
+        .status()
+        .unwrap();
+    assert!(git_add.success());
+    let git_commit = std::process::Command::new("git")
+        .args(["commit", "-m", "add ok.txt"])
+        .current_dir(&checkout)
+        .status()
+        .unwrap();
+    assert!(git_commit.success());
+    let (submitted_missing_file, _) =
+        mcp.call_ok_timed("submit", json!({ "task_id": "T001", "wait": true }));
+    assert_eq!(submitted_missing_file["status"], "done");
+    let post_submit_cli_md = cli_worker(&["packet", "T001"])["markdown"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // 2. Edit editable file on disk -> both clients return byte-identical rev 1 packet.
+    let v2_md = v1_md.replace(
+        "Include the full text of the first requirement served by the task.",
+        "UPDATED DRAFT R001 TEXT NOT YET APPROVED.",
+    );
+    fs::write(&managed, &v2_md).unwrap();
+    assert_eq!(
+        cli_worker(&["packet", "T001"])["markdown"]
+            .as_str()
+            .unwrap(),
+        post_submit_cli_md
+    );
+    let (mcp_edited, _) = mcp.call_ok_timed("get_packet", json!({ "task_id": "T001" }));
+    assert_eq!(mcp_edited["markdown"].as_str().unwrap(), post_submit_cli_md);
+
+    // 3. Parse edited file as rev 2 (unapproved) -> both clients STILL return byte-identical rev 1 packet.
+    let p2 = cli(&[
+        "prd",
+        "parse",
+        "--base-revision",
+        "1",
+        "--base-digest",
+        &rev1_sha,
+    ]);
+    assert_eq!(p2["revision"], 2);
+    assert_eq!(
+        cli_worker(&["packet", "T001"])["markdown"]
+            .as_str()
+            .unwrap(),
+        post_submit_cli_md
+    );
+    let (mcp_reparsed, _) = mcp.call_ok_timed("get_packet", json!({ "task_id": "T001" }));
+    assert_eq!(
+        mcp_reparsed["markdown"].as_str().unwrap(),
+        post_submit_cli_md
+    );
+
+    // 4. Approve rev 2 -> NOW both CLI and MCP reflect rev 2 identically!
+    cli(&["prd", "approve"]);
+    let rev2_cli_md = cli_worker(&["packet", "T001"])["markdown"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let (rev2_mcp, _) = mcp.call_ok_timed("get_packet", json!({ "task_id": "T001" }));
+    assert_eq!(rev2_cli_md, rev2_mcp["markdown"].as_str().unwrap());
+    assert!(rev2_cli_md.contains("UPDATED DRAFT R001 TEXT NOT YET APPROVED."));
+
+    assert_eq!(mcp.shutdown_cleanly(), (String::new(), String::new()));
+}

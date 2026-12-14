@@ -862,6 +862,7 @@ impl Store {
             }
             return Ok(prd);
         };
+        prd.validate_approval()?;
         if prd.content_sha256 != source.source_sha256
             || prd.material_sha256.as_ref() != Some(&source.material_sha256)
             || projection::load_prd_rich_context(&conn, prd.content_event_id.as_ref())?
@@ -869,7 +870,6 @@ impl Store {
         {
             return Err(stale("Restore the managed PRD or parse it again.").into());
         }
-        prd.validate_approval()?;
         if !source
             .tasks
             .iter()
@@ -910,9 +910,21 @@ impl Store {
         inspected: &PrdView,
     ) -> Result<(), StoreError> {
         let current = projection::load_task_owner(conn, prd_id)?;
-        self.check_inspected_prd(lock, inspected, &current)?;
-        if current.material_sha256.is_some() {
+        if current.material_sha256.is_some() && current.approved_markdown.is_some() {
+            if current != *inspected {
+                return Err(TransitionError::OwningPrdLineageMismatch {
+                    prd_id: current.prd_id.to_string(),
+                    reason: "PRD state or source changed since inspection".to_owned(),
+                }
+                .into());
+            }
             current.validate_approval()?;
+            Self::check_inspected_approved_snapshot(inspected, &current)?;
+        } else {
+            self.check_inspected_prd(lock, inspected, &current)?;
+            if current.material_sha256.is_some() {
+                current.validate_approval()?;
+            }
         }
         Ok(())
     }

@@ -11,7 +11,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use anvil_actions::add::{AddClaim, AddRequest, add};
 use anvil_actions::claims;
 use anvil_actions::workspace::{ResolvedWorkspace, is_default_prd, resolve_scoped_task};
-use anvil_core::packets::render_work_packet_with_prd;
 use anvil_core::{
     AcceptanceDecision, ActorId, CanonicalLimits, ClaimId, EvidenceCategory, MAX_PRD_BYTES,
     NoticeInput, NoticeKind, NoticeRecord, PacketClaimRef, PacketDependencyRef, PacketError,
@@ -1343,36 +1342,27 @@ fn resolve_task_id<S: TaskLookup>(
     }
 }
 
-fn load_managed_prd_if_present(
+fn approved_evidence_source(
     server: &AnvilMcpServer,
-    ws: &ResolvedWorkspace,
+    store: &Store,
     task: &TaskView,
 ) -> Result<Option<ParsedPrd>, ToolError> {
     if task.unplanned {
         return Ok(None);
     }
-    let path = ws.managed_prd_path(&task.prd_id);
-    match fs::symlink_metadata(&path) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() || !meta.is_file() {
-                return Err(ToolError::InvalidInput(format!(
-                    "managed PRD path is a symlink or non-regular file: {}",
-                    path.display()
-                )));
-            }
-            let raw = read_bounded_utf8_with_limit(&path, MAX_PRD_BYTES)?;
-            match server.cached_parse_prd(&raw) {
-                Ok(parsed) => Ok(Some(parsed)),
-                Err(err) => Err(ToolError::PrdParseFailed {
-                    count: err.diagnostics.len(),
-                    summary: err.summary(),
-                    diagnostics: serde_json::to_value(&err.diagnostics)?,
-                }),
-            }
-        }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(err) => Err(ToolError::Io(err)),
+    let prd = store.get_prd(&task.prd_id)?;
+    if prd.material_sha256.is_none() {
+        return Ok(None);
     }
+    if prd.approved_markdown.is_some()
+        && let Some(digest) = prd.approved_content_sha256.as_deref()
+        && let Some(cached) = server.cached_approved_prd(digest)
+    {
+        return Ok(Some(cached));
+    }
+    let approved = store.load_approved_prd(&task.prd_id)?;
+    server.store_cached_approved_prd(approved.source_sha256, approved.parsed.clone());
+    Ok(Some(approved.parsed))
 }
 
 /// Select the sole registered PRD for implicit assessment in both the CLI and
@@ -2216,7 +2206,7 @@ pub(crate) fn handle_generate_work_packet(
 }
 
 fn deliver_packet(
-    server: &AnvilMcpServer,
+    _server: &AnvilMcpServer,
     store: &Store,
     ws: &ResolvedWorkspace,
     task_id: &TaskId,
@@ -2225,120 +2215,93 @@ fn deliver_packet(
     write_to_packets_dir: bool,
 ) -> Result<CallToolResult, ToolError> {
     let task = store.get_task(task_id)?;
-    // A manually created PRD has no material hash and needs no source.
-    // A parsed PRD must match the managed file and the current event projection.
-    let invalid_source = || {
-        PacketError::InvalidInput(
-            "managed PRD is missing, invalid or stale. Restore the source or parse it again".into(),
-        )
-    };
-    if !task.unplanned
-        && fs::symlink_metadata(&ws.managed_prds_dir).is_ok_and(|meta| !meta.is_dir())
-    {
-        return Err(invalid_source().into());
-    }
-    let parsed_prd =
-        load_managed_prd_if_present(server, ws, &task).map_err(|_| invalid_source())?;
-    if !task.unplanned
-        && !store
-            .get_prd_lineage(&task.prd_id)?
-            .matches_managed_source(parsed_prd.as_ref())
-    {
-        return Err(invalid_source().into());
-    }
-    let parsed_task = parsed_prd.as_ref().and_then(|p| {
-        p.tasks
+    let is_sourceless_prd =
+        !task.unplanned && store.get_prd(&task.prd_id)?.material_sha256.is_none();
+    let packet = if is_sourceless_prd {
+        let snap = store.canonical_snapshot()?;
+        let task_map: BTreeMap<&TaskId, &TaskView> = snap
+            .document
+            .tasks
             .iter()
-            .find(|t| t.id.as_str() == task.task_id.bare_part())
-    });
-    let feature = parsed_prd.as_ref().and_then(|p| {
-        let fid = parsed_task.map(|t| t.feature_id.as_str())?;
-        p.features.iter().find(|f| f.id == fid).cloned()
-    });
-    let tasks = if task.depends_on.is_empty() {
-        Vec::new()
-    } else {
-        store.list_tasks()?
-    };
-    let task_map: BTreeMap<&TaskId, &TaskView> = tasks.iter().map(|t| (&t.task_id, t)).collect();
-    let dependencies: Vec<PacketDependencyRef> = task
-        .depends_on
-        .iter()
-        .map(|dep_id| {
-            let (title, status) = task_map.get(dep_id).map_or_else(
-                || ("(unknown)".to_owned(), TaskStatus::Drafted),
-                |t| (t.title.clone(), t.status),
-            );
-            PacketDependencyRef {
-                id: dep_id.clone(),
-                title,
-                status,
-            }
-        })
-        .collect();
-
-    let active_claim = task
-        .active_claim_id
-        .as_ref()
-        .map(|cid| store.get_claim(cid))
-        .transpose()?
-        .map(|c| PacketClaimRef {
-            claim_id: c.claim_id,
-            claimed_by: c.holder,
-            generation: u32::try_from(c.generation).unwrap_or(u32::MAX),
-            lease_expires_at: c.lease_expires_at,
-            branch: None,
-            worktree_path: None,
-        });
-
-    let required_proofs: Vec<RequiredProofSpec> = task
-        .verification_contract
-        .required_commands
-        .iter()
-        .map(|cmd| RequiredProofSpec {
-            kind: ProofKind::Command,
-            label: format!("`{cmd}` exits 0"),
-            command: Some(cmd.clone()),
-            passing_exit_codes: vec![0],
-        })
-        .collect();
-
-    let input = WorkPacketInput {
-        variant: anvil_core::PacketVariant::Lightweight,
-        unplanned: task.unplanned,
-        task_id: task.task_id.clone(),
-        prd_id: task.prd_id.clone(),
-        title: task.title.clone(),
-        status: task.status,
-        priority: task.priority,
-        task_type: parsed_task.map_or(TaskType::Feature, |t| t.task_type),
-        description: parsed_task
-            .map(|t| t.description.clone())
-            .unwrap_or_default(),
-        feature,
-        requirements: Vec::new(),
-        acceptance_criteria: task.acceptance_criteria.clone(),
-        prior_refusals: Vec::new(),
-        likely_files: task.conflict_files.clone(),
-        constraints: Vec::new(),
-        dependencies,
-        decisions: Vec::new(),
-        prd_assumptions: parsed_prd
+            .map(|t| (&t.task_id, t))
+            .collect();
+        let dependencies: Vec<PacketDependencyRef> = task
+            .depends_on
+            .iter()
+            .map(|dep_id| {
+                let (title, status) = task_map.get(dep_id).map_or_else(
+                    || ("(unknown)".to_owned(), TaskStatus::Drafted),
+                    |t| (t.title.clone(), t.status),
+                );
+                PacketDependencyRef {
+                    id: dep_id.clone(),
+                    title,
+                    status,
+                }
+            })
+            .collect();
+        let active_claim = task
+            .active_claim_id
             .as_ref()
-            .map(|p| p.assumptions.clone())
-            .unwrap_or_default(),
-        verification: task.verification_contract.clone(),
-        required_proofs,
-        required_evidence: Vec::new(),
-        claims: parsed_task.map(|t| t.claims.clone()).unwrap_or_default(),
-        artifact_assertions: parsed_task
-            .map(|t| t.artifact_assertions.clone())
-            .unwrap_or_default(),
-        active_claim,
-    };
-    let packet = match &parsed_prd {
-        Some(prd) => render_work_packet_with_prd(&input, prd)?,
-        None => render_work_packet(&input),
+            .map(|cid| store.get_claim(cid))
+            .transpose()?
+            .map(|c| PacketClaimRef {
+                claim_id: c.claim_id,
+                claimed_by: c.holder,
+                generation: u32::try_from(c.generation).unwrap_or(u32::MAX),
+                lease_expires_at: c.lease_expires_at,
+                branch: c.branch,
+                worktree_path: c.git_context.map(|ctx| ctx.worktree_root),
+            });
+        let required_proofs: Vec<RequiredProofSpec> = task
+            .verification_contract
+            .required_commands
+            .iter()
+            .map(|cmd| RequiredProofSpec {
+                kind: ProofKind::Command,
+                label: format!("`{cmd}` exits 0"),
+                command: Some(cmd.clone()),
+                passing_exit_codes: vec![0],
+            })
+            .collect();
+        let prior_refusals = anvil_actions::claims::collect_task_prior_refusals(
+            &snap.document.evidence_records,
+            &snap.document.check_results,
+            task_id,
+        );
+        let input = WorkPacketInput {
+            variant: anvil_core::PacketVariant::Lightweight,
+            unplanned: false,
+            task_id: task.task_id.clone(),
+            prd_id: task.prd_id.clone(),
+            title: task.title.clone(),
+            status: task.status,
+            priority: task.priority,
+            task_type: TaskType::Feature,
+            description: task.description.clone(),
+            feature: None,
+            requirements: Vec::new(),
+            acceptance_criteria: task.acceptance_criteria.clone(),
+            prior_refusals,
+            likely_files: task.conflict_files.clone(),
+            constraints: Vec::new(),
+            dependencies,
+            decisions: Vec::new(),
+            prd_assumptions: Vec::new(),
+            verification: task.verification_contract.clone(),
+            required_proofs,
+            required_evidence: Vec::new(),
+            claims: Vec::new(),
+            artifact_assertions: Vec::new(),
+            active_claim,
+        };
+        render_work_packet(&input)
+    } else {
+        anvil_actions::claims::build_approved_work_packet(
+            store,
+            task_id,
+            anvil_core::PacketVariant::Lightweight,
+        )?
     };
     let written_path = write_to_packets_dir.then(|| {
         ws.state_dir
@@ -2472,7 +2435,7 @@ pub(crate) fn handle_submit_completion_evidence(
 
     let use_legacy = has_legacy_params;
     if use_legacy {
-        let parsed_prd = load_managed_prd_if_present(server, &ws, &task)?;
+        let parsed_prd = approved_evidence_source(server, &store, &task)?;
         let submitted = anvil_actions::submit::submit(
             &store,
             anvil_actions::submit::Submission {
@@ -2868,15 +2831,36 @@ pub(crate) fn handle_show_prd(
     for row in &mut lineage.revisions {
         row.rich_context = Default::default();
     }
+    let approved_revision = lineage.approved.as_ref().map(|a| a.revision);
+    let has_unapproved_draft = lineage
+        .approved
+        .as_ref()
+        .is_some_and(|a| a.revision != lineage.current.revision || !approval_current);
+    let editable_missing = match verified_opt.as_ref() {
+        Some(verified) => {
+            verified.editable_sha256.is_none()
+                && matches!(
+                    fs::symlink_metadata(&managed),
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound
+                )
+        }
+        None => matches!(
+            fs::symlink_metadata(&managed),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound
+        ),
+    };
     let mut payload = json!({
         "workspace_key": ws.workspace_key,
         "prd_id": prd_id,
         "title": lineage.title,
         "status": lineage.status,
         "revision": lineage.current.revision,
+        "approved_revision": approved_revision,
+        "has_unapproved_draft": has_unapproved_draft,
         "source_sha256": lineage.current.source_sha256,
         "source_available": source_available,
         "editable_diverged": editable_diverged,
+        "editable_missing": editable_missing,
         "markdown": safe_markdown,
         "base": {
             "workspace_key": ws.workspace_key,
@@ -3155,7 +3139,7 @@ fn apply_single_task(
     let claim_id = anvil_actions::apply::resolve_review_claim(&task, explicit_claim)?;
 
     let parsed = if decision == AcceptanceDecision::Approved {
-        load_managed_prd_if_present(server, ws, &task)?
+        approved_evidence_source(server, store, &task)?
     } else {
         None
     };

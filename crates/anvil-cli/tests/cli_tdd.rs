@@ -5372,6 +5372,15 @@ fn cli_packet_context_preserves_controls_and_refuses_unverified_source_or_unsafe
         "🌍".repeat(3_000)
     );
     parse(&rich);
+    // R004: before approving the newer `rich` draft, packet still serves the approved `lean` revision.
+    let before_approve = success(&["packet", "T001"]);
+    assert!(
+        before_approve["packet"]["decisions"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    success(&["prd", "approve"]);
     for (task_id, options, variant, limit) in [
         ("T001", &[][..], "lightweight", 2048),
         ("T002", &["--full"][..], "full", 8192),
@@ -5423,29 +5432,41 @@ fn cli_packet_context_preserves_controls_and_refuses_unverified_source_or_unsafe
     }
 
     let previous = fs::read(written).unwrap();
+    // R004: editing, corrupting, or deleting the editable file on disk leaves approved packet intact.
+    for mutation in [Some(lean.as_str()), Some("malformed PRD"), None] {
+        match mutation {
+            Some(content) => fs::write(&managed, content).unwrap(),
+            None => fs::remove_file(&managed).unwrap(),
+        }
+        let still_ok = success(&packet_args);
+        assert_eq!(still_ok["markdown"].as_str().unwrap().as_bytes(), previous);
+    }
+
     let refuses = || {
         let (ok, response, stdout, stderr) = run(&packet_args);
         assert!(!ok);
-        assert_eq!(response["error"]["code"], "packet_error");
+        assert!(
+            matches!(
+                response["error"]["code"].as_str(),
+                Some("packet_error" | "invalid_input")
+            ),
+            "unexpected error code: {response}"
+        );
         assert!(response.get("data").is_none());
         assert!(!stdout.contains("unsafe_fixture") && !stderr.contains("unsafe_fixture"));
         assert_eq!(fs::read(written).unwrap(), previous);
     };
-    fs::write(&managed, &lean).unwrap();
-    refuses();
-    fs::write(&managed, "malformed PRD").unwrap();
-    refuses();
-    fs::remove_file(&managed).unwrap();
-    refuses();
     parse(&format!(
         "{lean}\n## Decisions\n- Stay local\n  password=unsafe_fixture\n"
     ));
+    success(&["prd", "approve"]);
     refuses();
     // Assumptions and proofs also must not be changed by envelope redaction.
     parse(&lean.replace(
         "Local verification runs offline.",
         "Use password=unsafe_fixture",
     ));
+    success(&["prd", "approve"]);
     refuses();
 }
 
@@ -5772,17 +5793,17 @@ fn shared_lifecycle_returns_the_expected_code_and_runnable_remedy() {
             ),
             SubmitWithoutChecks => ("author", &["submit", "T001", "--cmd", ""]),
             Submit => {
+                // R004: corrupting the editable file on disk does not break approved-snapshot submit.
                 let original = fs::read(managed).unwrap();
                 fs::write(managed, "malformed source").unwrap();
-                let refused = run(
+                let res = run(
                     "author",
-                    &["submit", "T001", "--cmd", "echo ran > probe"],
-                    false,
+                    &["submit", "T001", "--cmd", "printf 'core-ok'"],
+                    true,
                 );
-                assert_eq!(refused["error"]["code"], "prd_parse_failed", "{refused}");
-                assert!(!checkout.join("probe").exists());
+                assert_eq!(res["data"]["status"], "needs_review");
                 fs::write(managed, original).unwrap();
-                ("author", &["submit", "T001", "--cmd", "printf 'core-ok'"])
+                continue;
             }
         };
         let response = run(actor, args, expected.is_none());
@@ -9271,4 +9292,201 @@ Introductory note before tasks.
         Some("PRD-v0.5-cutover"),
         "unexpected show payload: {task_json}"
     );
+}
+
+#[test]
+fn t106_divergent_or_missing_draft_reported_in_status_and_prd_show_without_changing_approved_work()
+{
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("home");
+    let repo = temp.path().join("repo");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&repo).unwrap();
+    let state = repo.join(".anvil-rs");
+
+    assert!(run_json_in_dir(&repo, &home, &state, &["init", "--name", "T106 Approved"]).0);
+
+    let v1_md = "\
+# Project: T106 Plan Fidelity
+
+## Summary
+
+Keep approved work immutable while reporting divergent or missing editable drafts.
+
+## Goals
+
+- Serve plan, claim, and packet strictly from stored approved Markdown.
+
+## Non-Goals
+
+- Reading unsubmitted disk edits during execution.
+
+## Requirements
+
+- R001: Keep approved requirements visible in packets.
+- R002: Report divergent and missing editable drafts in status and prd show.
+
+## Features
+
+### F001: Approved Execution
+**Requirements:** R001, R002
+
+## Tasks
+
+### T001: Implement approved read path
+**Feature:** F001
+**Priority:** high
+**Description:** Serve packet and checks from the approved snapshot.
+**Acceptance criteria:**
+- Packet stays identical when the editable file changes or disappears.
+**Verification:**
+- `printf 'approved-ok'`
+";
+    let seed = repo.join("prd.md");
+    fs::write(&seed, v1_md).unwrap();
+    let (ok_p1, p1_json) = run_json_in_dir(
+        &repo,
+        &home,
+        &state,
+        &[
+            "prd",
+            "parse",
+            "--file",
+            seed.to_str().unwrap(),
+            "--expect-absent",
+        ],
+    );
+    assert!(ok_p1, "{p1_json}");
+    let managed = PathBuf::from(p1_json["data"]["managed_prd_path"].as_str().unwrap());
+    let rev1_sha = p1_json["data"]["source_sha256"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    assert!(run_json_in_dir(&repo, &home, &state, &["prd", "approve"]).0);
+    let (ok_plan1, plan1) = run_json_in_dir(&repo, &home, &state, &["plan"]);
+    assert!(ok_plan1, "{plan1}");
+    assert_eq!(plan1["data"]["created_count"], 1);
+
+    let (ok_claim1, claim1) = run_json_in_dir(&repo, &home, &state, &["claim", "T001"]);
+    assert!(ok_claim1, "{claim1}");
+    let claim_id = claim1["data"]["claim"]["claim_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let (ok_pkt1, pkt1) = run_json_in_dir(&repo, &home, &state, &["packet", "T001"]);
+    assert!(ok_pkt1, "{pkt1}");
+    let baseline_md = pkt1["data"]["markdown"].as_str().unwrap().to_owned();
+    assert!(baseline_md.contains("R001"));
+    assert!(baseline_md.contains("R002"));
+
+    // Scenario A: Editable copy edited on disk (adds T002) without parsing.
+    let v2_md = format!(
+        "{v1_md}\n### T002: Draft-only task\n**Feature:** F001\n**Priority:** low\n**Acceptance criteria:**\n- Must not be planned while unapproved.\n**Verification:**\n- `printf 'draft-only'`\n"
+    );
+    fs::write(&managed, &v2_md).unwrap();
+
+    let (ok_st_a, st_a) = run_json_in_dir(&repo, &home, &state, &["status"]);
+    assert!(ok_st_a, "{st_a}");
+    assert_eq!(st_a["data"]["prds"][0]["editable_diverged"], true);
+    assert_eq!(st_a["data"]["prds"][0]["editable_missing"], false);
+    let (_, _, st_a_text, _) = run_cli_with_env(
+        Some(&repo),
+        &[
+            ("HOME", home.to_str().unwrap()),
+            ("ANVIL_WEB_AUTO_ENROLL", "0"),
+        ],
+        &["--state-dir", state.to_str().unwrap(), "status"],
+    );
+    assert!(
+        st_a_text.contains("unsubmitted local edits"),
+        "status text must report local edits: {st_a_text}"
+    );
+
+    let (ok_sh_a, sh_a) = run_json_in_dir(&repo, &home, &state, &["prd", "show"]);
+    assert!(ok_sh_a, "{sh_a}");
+    assert_eq!(sh_a["data"]["editable_diverged"], true);
+    assert_eq!(sh_a["data"]["editable_missing"], false);
+
+    // Packet returns exact same approved Markdown; plan creates 0 new tasks.
+    let (ok_pkt_a, pkt_a) = run_json_in_dir(&repo, &home, &state, &["packet", "T001"]);
+    assert!(ok_pkt_a, "{pkt_a}");
+    assert_eq!(pkt_a["data"]["markdown"].as_str().unwrap(), baseline_md);
+    let (ok_plan_a, plan_a) = run_json_in_dir(&repo, &home, &state, &["plan"]);
+    assert!(ok_plan_a, "{plan_a}");
+    assert_eq!(plan_a["data"]["created_count"], 0);
+
+    // Scenario B: Editable copy deleted on disk while rev 1 is approved.
+    fs::remove_file(&managed).unwrap();
+    let (ok_st_c, st_c) = run_json_in_dir(&repo, &home, &state, &["status"]);
+    assert!(ok_st_c, "{st_c}");
+    assert_eq!(st_c["data"]["prds"][0]["editable_missing"], true);
+    let (_, _, st_c_text, _) = run_cli_with_env(
+        Some(&repo),
+        &[
+            ("HOME", home.to_str().unwrap()),
+            ("ANVIL_WEB_AUTO_ENROLL", "0"),
+        ],
+        &["--state-dir", state.to_str().unwrap(), "status"],
+    );
+    assert!(
+        st_c_text.contains("editable PRD file is missing"),
+        "status text must report missing editable file: {st_c_text}"
+    );
+
+    let (ok_sh_c, sh_c) = run_json_in_dir(&repo, &home, &state, &["prd", "show"]);
+    assert!(ok_sh_c, "{sh_c}");
+    assert_eq!(sh_c["data"]["editable_missing"], true);
+
+    let (ok_pkt_c, pkt_c) = run_json_in_dir(&repo, &home, &state, &["packet", "T001"]);
+    assert!(ok_pkt_c, "{pkt_c}");
+    assert_eq!(pkt_c["data"]["markdown"].as_str().unwrap(), baseline_md);
+
+    // Missing editable file does not prevent releasing and re-claiming T001.
+    assert!(run_json_in_dir(&repo, &home, &state, &["release", &claim_id]).0);
+    let (ok_reclaim, reclaim) = run_json_in_dir(&repo, &home, &state, &["claim", "T001"]);
+    assert!(
+        ok_reclaim,
+        "claim must succeed with missing editable file: {reclaim}"
+    );
+
+    // Scenario C: Newer draft parsed as rev 2 (unapproved).
+    fs::write(&managed, &v2_md).unwrap();
+    let (ok_p2, p2_json) = run_json_in_dir(
+        &repo,
+        &home,
+        &state,
+        &[
+            "prd",
+            "parse",
+            "--base-revision",
+            "1",
+            "--base-digest",
+            &rev1_sha,
+        ],
+    );
+    assert!(ok_p2, "{p2_json}");
+    assert_eq!(p2_json["data"]["revision"], 2);
+
+    let (ok_st_b, st_b) = run_json_in_dir(&repo, &home, &state, &["status"]);
+    assert!(ok_st_b, "{st_b}");
+    assert_eq!(st_b["data"]["prds"][0]["has_unapproved_draft"], true);
+    assert_eq!(st_b["data"]["prds"][0]["approved_revision"], 1);
+
+    let (ok_sh_b, sh_b) = run_json_in_dir(&repo, &home, &state, &["prd", "show"]);
+    assert!(ok_sh_b, "{sh_b}");
+    assert_eq!(sh_b["data"]["has_unapproved_draft"], true);
+    assert_eq!(sh_b["data"]["approved_revision"], 1);
+
+    // Packet STILL returns exact approved rev 1 Markdown; plan on unapproved draft creates 0 tasks.
+    let (ok_pkt_b, pkt_b) = run_json_in_dir(&repo, &home, &state, &["packet", "T001"]);
+    assert!(ok_pkt_b, "{pkt_b}");
+    assert_eq!(
+        pkt_b["data"]["packet"]["requirements"],
+        pkt1["data"]["packet"]["requirements"]
+    );
+    let (ok_plan_b, plan_b) = run_json_in_dir(&repo, &home, &state, &["plan"]);
+    assert!(!ok_plan_b, "plan on unapproved draft must fail: {plan_b}");
+    let (_, list_b) = run_json_in_dir(&repo, &home, &state, &["list"]);
+    assert_eq!(list_b["data"]["tasks"].as_array().unwrap().len(), 1);
 }
