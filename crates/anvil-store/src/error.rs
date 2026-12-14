@@ -61,10 +61,6 @@ pub enum StoreError {
     #[error(transparent)]
     Transition(#[from] anvil_core::TransitionError),
 
-    /// Signing or trust verification error.
-    #[error(transparent)]
-    Signing(#[from] anvil_core::SigningError),
-
     /// SQLite database error.
     #[error("SQLite error: {0}")]
     Sqlite(#[from] rusqlite::Error),

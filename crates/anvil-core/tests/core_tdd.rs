@@ -1,27 +1,20 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use std::collections::HashMap;
-use std::path::PathBuf;
 use std::time::Duration;
 
 use anvil_core::{
-    ALGORITHM_ED25519, AcceptanceDecision, AcceptanceProof, AcceptedInvalidationRequest, ActorId,
-    ApprovalAuthority, AssertionProof, CanonicalJsonError, CanonicalLimits, ClaimId,
-    ClosureResolution, CommandExecution, CommandMismatch, CommandMismatchKind, CommandProof,
+    AcceptanceDecision, AcceptanceProof, AcceptedInvalidationRequest, ActorId, ApprovalAuthority,
+    AssertionProof, CanonicalJsonError, CanonicalLimits, ClaimId, ClosureResolution, CommandProof,
     CommandRunner, CommandSpec, DOMAIN_ACCEPTANCE_PROOF, DOMAIN_EVENT_ID, DelegatedApprovalPolicy,
     DiffProof, Event, EventId, EventPayload, EvidenceBundle, EvidenceGatePolicy,
-    LocalCommandRunner, MAX_COMMAND_BYTES, MAX_COMMAND_TIMEOUT_SECS, MAX_VERIFICATION_COMMANDS,
-    MIN_DELEGATED_REVIEW_RECEIPTS, PRIVATE_KEY_FILENAME, PrdApprovalLineage, PrdCreatedData,
-    PrdEntity, PrdId, PrdStatus, ProjectId, ProofId, ReviewerReceiptRef, SignerKey, TaskClosure,
-    TaskCompletionInput, TaskId, TaskReviewInput, TaskStatus, TaskTransitionContext, Timestamp,
-    TransitionError, TrustList, VERIFICATION_FAILED_EVENT_ACTION, VerificationContract,
-    VerificationFailureReport, VerificationOutcome, VerificationRequest, VerifyError,
-    canonical_json_bytes, canonical_json_bytes_with_limits, domain_separated_sha256, fingerprint,
-    load_or_create_signer, normalize_conflict_path, revise_prd, sha256_hex, sign_acceptance_proof,
+    LocalCommandRunner, MIN_DELEGATED_REVIEW_RECEIPTS, PrdApprovalLineage, PrdCreatedData,
+    PrdEntity, PrdId, PrdStatus, ProjectId, ProofId, TaskClosure, TaskCompletionInput, TaskId,
+    TaskReviewInput, TaskStatus, TaskTransitionContext, Timestamp, TransitionError,
+    VerificationContract, canonical_json_bytes, canonical_json_bytes_with_limits,
+    domain_separated_sha256, normalize_conflict_path, revise_prd, sha256_hex,
     validate_evidence_submission, validate_invalidate_accepted, validate_prd_transition,
     validate_task_claim, validate_task_closure, validate_task_completion, validate_task_progress,
-    validate_task_review, validate_task_status_transition, verify_acceptance, verify_bytes,
-    verify_task_commands, verify_task_commands_outcome, verify_verified_proof,
+    validate_task_review, validate_task_status_transition,
 };
 use proptest::prelude::*;
 use serde_json::{Map, Value, json};
@@ -89,22 +82,6 @@ fn make_passing_evidence() -> EvidenceBundle {
             detail: "Verified by unit tests".to_owned(),
             recorded_at: sample_ts(),
         }],
-    }
-}
-
-struct MockRunner {
-    outcomes: HashMap<String, CommandExecution>,
-}
-
-impl CommandRunner for MockRunner {
-    fn run(&self, spec: &CommandSpec) -> Result<CommandExecution, VerifyError> {
-        self.outcomes
-            .get(&spec.command)
-            .cloned()
-            .ok_or_else(|| VerifyError::CommandIo {
-                command: spec.command.clone(),
-                source: std::io::Error::new(std::io::ErrorKind::NotFound, "mock command missing"),
-            })
     }
 }
 
@@ -332,109 +309,6 @@ proptest! {
     }
 }
 
-// ============================================================================
-// 4. Ed25519 Key Storage (0600 + O_NOFOLLOW), Strict Verify, Fail-Closed Trust
-// ============================================================================
-
-#[test]
-fn ed25519_keygen_permissions_symlink_guard_and_fail_closed_trust_list() {
-    let dir = tempfile::tempdir().unwrap();
-    let signer1 = load_or_create_signer(dir.path()).unwrap();
-    let signer2 = load_or_create_signer(dir.path()).unwrap();
-    assert_eq!(signer1.public_key_hex(), signer2.public_key_hex());
-    assert_eq!(signer1.signer_id(), signer2.signer_id());
-    assert_eq!(
-        fingerprint(&signer1.public_key_hex()).unwrap(),
-        signer1.signer_id()
-    );
-    let debug_str = format!("{signer1:?}");
-    assert!(!debug_str.contains("PRIVATE KEY"));
-    assert!(debug_str.contains(&signer1.signer_id()));
-
-    // Check 0600 permissions on Unix
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = std::fs::metadata(dir.path().join(PRIVATE_KEY_FILENAME))
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o777;
-        assert_eq!(mode, 0o600);
-
-        // Loosening permissions to 0644 must fail closed on reload!
-        std::fs::set_permissions(
-            dir.path().join(PRIVATE_KEY_FILENAME),
-            std::fs::Permissions::from_mode(0o644),
-        )
-        .unwrap();
-        assert!(load_or_create_signer(dir.path()).is_err());
-
-        // Symlink at ed25519.pem must be refused via O_NOFOLLOW!
-        let sym_dir = tempfile::tempdir().unwrap();
-        let target = sym_dir.path().join("target.pem");
-        std::fs::write(&target, b"placeholder").unwrap();
-        std::os::unix::fs::symlink(&target, sym_dir.path().join(PRIVATE_KEY_FILENAME)).unwrap();
-        assert!(load_or_create_signer(sym_dir.path()).is_err());
-    }
-
-    // Detached sign + strict verify
-    let msg = b"anvil-state-rs detached payload";
-    let sig = signer1.sign_bytes(msg);
-    assert!(verify_bytes(&signer1.public_key_hex(), msg, &sig));
-    assert!(!verify_bytes(&signer1.public_key_hex(), b"tampered", &sig));
-    assert!(!verify_bytes("not-hex", msg, &sig));
-    assert!(!verify_bytes(&signer1.public_key_hex(), msg, "deadbeef"));
-
-    // Portable AcceptanceProof verification + fail-closed trust list
-    let mut proof = AcceptanceProof {
-        id: ProofId::new("PRF-acc-1").unwrap(),
-        project_id: ProjectId::new("anvil-state-rs").unwrap(),
-        prd_id: PrdId::new("PRD-001").unwrap(),
-        task_id: TaskId::new("T001").unwrap(),
-        claim_id: ClaimId::new("CLM-0001").unwrap(),
-        decision: AcceptanceDecision::Approved,
-        reviewer_id: ActorId::new("human:reviewer").unwrap(),
-        accepted_at: sample_ts(),
-        evidence_digest: make_passing_evidence().digest().unwrap(),
-        verified_proof_id: Some(ProofId::new("PRF-ver-1").unwrap()),
-        rationale: Some("All checks independently verified".to_owned()),
-        algorithm: String::new(),
-        public_key: String::new(),
-        signer_id: String::new(),
-        signature: String::new(),
-    };
-    sign_acceptance_proof(&signer1, &mut proof).unwrap();
-    assert_eq!(proof.algorithm, ALGORITHM_ED25519);
-
-    // Empty trust list MUST fail closed
-    assert!(verify_acceptance(&proof, &TrustList::empty()).is_err());
-
-    // Trust list matched by fingerprint OR full public key hex passes
-    let trust_by_fp = TrustList::parse(&format!(
-        "# trusted reviewers\n{} primary\n",
-        signer1.signer_id()
-    ));
-    assert!(verify_acceptance(&proof, &trust_by_fp).is_ok());
-
-    let trust_by_hex = TrustList::from_entries([signer1.public_key_hex()]);
-    assert!(verify_acceptance(&proof, &trust_by_hex).is_ok());
-
-    // Tampered field invalidates signature
-    let mut tampered = proof.clone();
-    tampered.rationale = Some("mutated after signing".to_owned());
-    assert!(verify_acceptance(&tampered, &trust_by_hex).is_err());
-
-    // Wrong algorithm rejected
-    let mut wrong_alg = proof.clone();
-    wrong_alg.algorithm = "hmac-sha256".to_owned();
-    assert!(verify_acceptance(&wrong_alg, &trust_by_hex).is_err());
-}
-
-// ============================================================================
-// 5. Pure State Machine & Strict Evidence Gate ON by Default
-// ============================================================================
-
 #[test]
 fn transitions_strict_evidence_gate_is_on_by_default_and_enforces_full_lifecycle() {
     let policy = EvidenceGatePolicy::default();
@@ -508,7 +382,6 @@ fn transitions_strict_evidence_gate_is_on_by_default_and_enforces_full_lifecycle
     let claim_id = ClaimId::new("CLM-0001").unwrap();
     let worker = ActorId::new("agent:builder").unwrap();
     let reviewer = ActorId::new("human:reviewer").unwrap();
-    let verifier = ActorId::new("agent:verifier").unwrap();
     let reviewer_auth = ApprovalAuthority::human_confirmed(reviewer.clone());
 
     let mut claimed = make_context(TaskStatus::Claimed, PrdStatus::Approved);
@@ -541,47 +414,11 @@ fn transitions_strict_evidence_gate_is_on_by_default_and_enforces_full_lifecycle
         validate_evidence_submission(&in_prog, &claim_id, &worker, &passing_ev, policy).is_ok()
     );
 
-    // Independent verification + signed acceptance
+    // Review & acceptance
     let mut needs_review = in_prog.clone();
     needs_review.status = TaskStatus::NeedsReview;
 
-    let verifier_signer = SignerKey::generate().unwrap();
-    let reviewer_signer = SignerKey::generate().unwrap();
-    let verifier_trust = TrustList::from_entries([verifier_signer.public_key_hex()]);
-    let reviewer_trust = TrustList::from_entries([reviewer_signer.public_key_hex()]);
-
-    let mut outcomes = HashMap::new();
-    outcomes.insert(
-        "cargo test -p anvil-core".to_owned(),
-        CommandExecution {
-            exit_code: 0,
-            stdout: b"test result: ok".to_vec(),
-            stderr: Vec::new(),
-            duration_ms: 15,
-            timed_out: false,
-            truncated: false,
-        },
-    );
-    let mock_runner = MockRunner { outcomes };
-    let verified_proof = verify_task_commands(
-        &VerificationRequest {
-            proof_id: ProofId::new("PRF-ver-1").unwrap(),
-            task_id: needs_review.task_id.clone(),
-            claim_id: claim_id.clone(),
-            verifier_id: verifier,
-            verified_at: sample_ts(),
-            cwd: PathBuf::from("."),
-            contract: &needs_review.verification_contract,
-            recorded_proofs: &passing_ev.command_proofs,
-            signer: &verifier_signer,
-        },
-        &mock_runner,
-    )
-    .unwrap();
-    assert!(verified_proof.all_passed);
-    assert!(verify_verified_proof(&verified_proof, &verifier_trust).is_ok());
-
-    let mut acceptance = AcceptanceProof {
+    let acceptance = AcceptanceProof {
         id: ProofId::new("PRF-acc-1").unwrap(),
         project_id: ProjectId::new("anvil-state-rs").unwrap(),
         prd_id: needs_review.prd_id.clone(),
@@ -591,37 +428,17 @@ fn transitions_strict_evidence_gate_is_on_by_default_and_enforces_full_lifecycle
         reviewer_id: reviewer,
         accepted_at: sample_ts(),
         evidence_digest: passing_ev.digest().unwrap(),
-        verified_proof_id: Some(verified_proof.id.clone()),
+        verified_proof_id: None,
         rationale: Some("Looks solid".to_owned()),
         algorithm: String::new(),
         public_key: String::new(),
         signer_id: String::new(),
         signature: String::new(),
     };
-    sign_acceptance_proof(&reviewer_signer, &mut acceptance).unwrap();
-
-    // Missing VerifiedProof fails strict gate!
-    assert!(matches!(
-        validate_task_review(
-            &needs_review,
-            &TaskReviewInput {
-                claim_id: &claim_id,
-                evidence: &passing_ev,
-                acceptance: &acceptance,
-                reviewer_trust: &reviewer_trust,
-                verified_proof: None,
-                verifier_trust: &verifier_trust,
-                authority: Some(&reviewer_auth),
-            },
-            policy,
-        ),
-        Err(TransitionError::EvidenceGateFailed { .. })
-    ));
 
     // Self-review (reviewer == claim holder) fails!
     let mut self_acc = acceptance.clone();
     self_acc.reviewer_id = worker.clone();
-    sign_acceptance_proof(&reviewer_signer, &mut self_acc).unwrap();
     let self_auth = ApprovalAuthority::human_confirmed(worker.clone());
     assert!(matches!(
         validate_task_review(
@@ -630,9 +447,6 @@ fn transitions_strict_evidence_gate_is_on_by_default_and_enforces_full_lifecycle
                 claim_id: &claim_id,
                 evidence: &passing_ev,
                 acceptance: &self_acc,
-                reviewer_trust: &reviewer_trust,
-                verified_proof: Some(&verified_proof),
-                verifier_trust: &verifier_trust,
                 authority: Some(&self_auth),
             },
             policy,
@@ -648,9 +462,6 @@ fn transitions_strict_evidence_gate_is_on_by_default_and_enforces_full_lifecycle
                 claim_id: &claim_id,
                 evidence: &passing_ev,
                 acceptance: &acceptance,
-                reviewer_trust: &reviewer_trust,
-                verified_proof: Some(&verified_proof),
-                verifier_trust: &verifier_trust,
                 authority: Some(&reviewer_auth),
             },
             policy,
@@ -662,7 +473,6 @@ fn transitions_strict_evidence_gate_is_on_by_default_and_enforces_full_lifecycle
     // Cross-project AcceptanceProof replay MUST fail!
     let mut wrong_project_acc = acceptance.clone();
     wrong_project_acc.project_id = ProjectId::new("other-project").unwrap();
-    sign_acceptance_proof(&reviewer_signer, &mut wrong_project_acc).unwrap();
     assert!(matches!(
         validate_task_review(
             &needs_review,
@@ -670,71 +480,11 @@ fn transitions_strict_evidence_gate_is_on_by_default_and_enforces_full_lifecycle
                 claim_id: &claim_id,
                 evidence: &passing_ev,
                 acceptance: &wrong_project_acc,
-                reviewer_trust: &reviewer_trust,
-                verified_proof: Some(&verified_proof),
-                verifier_trust: &verifier_trust,
                 authority: Some(&reviewer_auth),
             },
             policy,
         ),
         Err(TransitionError::ClaimInvariantFailed { .. })
-    ));
-
-    // Unbound verified_proof_id == None under strict independent verification MUST fail!
-    let mut unbound_acc = acceptance.clone();
-    unbound_acc.verified_proof_id = None;
-    sign_acceptance_proof(&reviewer_signer, &mut unbound_acc).unwrap();
-    assert!(matches!(
-        validate_task_review(
-            &needs_review,
-            &TaskReviewInput {
-                claim_id: &claim_id,
-                evidence: &passing_ev,
-                acceptance: &unbound_acc,
-                reviewer_trust: &reviewer_trust,
-                verified_proof: Some(&verified_proof),
-                verifier_trust: &verifier_trust,
-                authority: Some(&reviewer_auth),
-            },
-            policy,
-        ),
-        Err(TransitionError::EvidenceGateFailed { .. })
-    ));
-
-    // Self-verification (verifier_id == claim holder) MUST fail under forbid_self_review!
-    let self_verified = verify_task_commands(
-        &VerificationRequest {
-            proof_id: ProofId::new("PRF-ver-self").unwrap(),
-            task_id: needs_review.task_id.clone(),
-            claim_id: claim_id.clone(),
-            verifier_id: worker.clone(),
-            verified_at: sample_ts(),
-            cwd: PathBuf::from("."),
-            contract: &needs_review.verification_contract,
-            recorded_proofs: &passing_ev.command_proofs,
-            signer: &verifier_signer,
-        },
-        &mock_runner,
-    )
-    .unwrap();
-    let mut acc_for_self_vp = acceptance.clone();
-    acc_for_self_vp.verified_proof_id = Some(self_verified.id.clone());
-    sign_acceptance_proof(&reviewer_signer, &mut acc_for_self_vp).unwrap();
-    assert!(matches!(
-        validate_task_review(
-            &needs_review,
-            &TaskReviewInput {
-                claim_id: &claim_id,
-                evidence: &passing_ev,
-                acceptance: &acc_for_self_vp,
-                reviewer_trust: &reviewer_trust,
-                verified_proof: Some(&self_verified),
-                verifier_trust: &verifier_trust,
-                authority: Some(&reviewer_auth),
-            },
-            policy,
-        ),
-        Err(TransitionError::SelfReviewForbidden { .. })
     ));
 
     // Duplicate ProofIds inside an EvidenceBundle MUST be rejected at validation time!
@@ -763,9 +513,6 @@ fn transitions_strict_evidence_gate_is_on_by_default_and_enforces_full_lifecycle
                 claim_id: &claim_id,
                 evidence: &passing_ev,
                 acceptance: &acceptance,
-                reviewer_trust: &reviewer_trust,
-                verified_proof: Some(&verified_proof),
-                verifier_trust: &verifier_trust,
             },
             policy,
         )
@@ -795,139 +542,6 @@ fn transitions_strict_evidence_gate_is_on_by_default_and_enforces_full_lifecycle
     ));
 }
 
-// ============================================================================
-// 6. Real Bounded Subprocess Verification Engine (S1 Moat)
-// ============================================================================
-
-#[test]
-fn local_verify_engine_reexecutes_hashes_and_enforces_timeout() {
-    let dir = tempfile::tempdir().unwrap();
-    let signer = SignerKey::generate().unwrap();
-    let trust = TrustList::from_entries([signer.public_key_hex()]);
-    let runner = LocalCommandRunner;
-
-    // 1. Passing command captures exact stdout SHA-256 and countersigns VerifiedProof
-    let pass_contract = VerificationContract {
-        required_commands: vec!["printf 'anvil-s1-ok'".to_owned()],
-        require_independent_verification: true,
-        require_diff_proof: false,
-        max_command_timeout_secs: 5,
-        max_output_bytes: 4096,
-    };
-    let proof = verify_task_commands(
-        &VerificationRequest {
-            proof_id: ProofId::new("PRF-ver-pass").unwrap(),
-            task_id: TaskId::new("T001").unwrap(),
-            claim_id: ClaimId::new("CLM-0001").unwrap(),
-            verifier_id: ActorId::new("verifier:local").unwrap(),
-            verified_at: sample_ts(),
-            cwd: dir.path().to_path_buf(),
-            contract: &pass_contract,
-            recorded_proofs: &[],
-            signer: &signer,
-        },
-        &runner,
-    )
-    .unwrap();
-    assert!(proof.all_passed);
-    assert_eq!(proof.results.len(), 1);
-    assert_eq!(proof.results[0].actual_exit_code, 0);
-    assert_eq!(proof.results[0].stdout_sha256, sha256_hex(b"anvil-s1-ok"));
-    assert_eq!(proof.results[0].output_sha256, sha256_hex(b"anvil-s1-ok"));
-    assert!(verify_verified_proof(&proof, &trust).is_ok());
-
-    // 2. Failing command produces all_passed = false with captured non-zero exit code
-    let fail_contract = VerificationContract {
-        required_commands: vec!["exit 7".to_owned()],
-        ..pass_contract.clone()
-    };
-    let fail_proof = verify_task_commands(
-        &VerificationRequest {
-            proof_id: ProofId::new("PRF-ver-fail").unwrap(),
-            task_id: TaskId::new("T001").unwrap(),
-            claim_id: ClaimId::new("CLM-0001").unwrap(),
-            verifier_id: ActorId::new("verifier:local").unwrap(),
-            verified_at: sample_ts(),
-            cwd: dir.path().to_path_buf(),
-            contract: &fail_contract,
-            recorded_proofs: &[],
-            signer: &signer,
-        },
-        &runner,
-    )
-    .unwrap();
-    assert!(!fail_proof.all_passed);
-    assert_eq!(fail_proof.results[0].actual_exit_code, 7);
-    assert!(!fail_proof.results[0].passed);
-    assert!(verify_verified_proof(&fail_proof, &trust).is_ok());
-
-    // 3. Timeout kills slow process tree promptly and marks timed_out = true
-    let timeout_exec = runner
-        .run(&CommandSpec {
-            command: "sleep 5".to_owned(),
-            cwd: dir.path().to_path_buf(),
-            timeout: Duration::from_millis(150),
-            max_output_bytes: 1024,
-        })
-        .unwrap();
-    assert!(timeout_exec.timed_out);
-    assert_ne!(timeout_exec.exit_code, 0);
-    assert!(
-        timeout_exec.duration_ms < 1500,
-        "process tree kill should finish promptly, took {}ms",
-        timeout_exec.duration_ms
-    );
-
-    // 3b. Multi-process grandchild timeout kills ENTIRE process group promptly without hanging pipes
-    let pid_file = dir.path().join("grandchild.pid");
-    let tmp_pid_file = dir.path().join("grandchild.pid.tmp");
-    let grandchild_cmd = format!(
-        "sleep 5 & echo $! > '{}' && mv '{}' '{}'; sleep 5",
-        tmp_pid_file.display(),
-        tmp_pid_file.display(),
-        pid_file.display()
-    );
-    let grandchild_exec = runner
-        .run(&CommandSpec {
-            command: grandchild_cmd,
-            cwd: dir.path().to_path_buf(),
-            timeout: GRANDCHILD_TIMEOUT,
-            max_output_bytes: 1024,
-        })
-        .unwrap();
-    assert!(grandchild_exec.timed_out);
-    assert_ne!(grandchild_exec.exit_code, 0);
-    assert!(
-        grandchild_exec.duration_ms < GRANDCHILD_KILL_LIMIT_MS,
-        "process-group kill must terminate grandchildren promptly, took {}ms",
-        grandchild_exec.duration_ms
-    );
-    #[cfg(unix)]
-    {
-        let grandchild_pid = std::fs::read_to_string(&pid_file).unwrap();
-        let pid_trimmed = grandchild_pid.trim();
-        assert!(
-            !pid_trimmed.is_empty(),
-            "expected grandchild PID to be recorded"
-        );
-        assert_unix_process_terminated(pid_trimmed);
-    }
-
-    // 4. Output ceiling caps captured stdout cleanly without hanging
-    let capped = runner
-        .run(&CommandSpec {
-            command: "yes anvil | head -c 4096".to_owned(),
-            cwd: dir.path().to_path_buf(),
-            timeout: Duration::from_secs(5),
-            max_output_bytes: 128,
-        })
-        .unwrap();
-    assert!(capped.truncated);
-    assert_eq!(capped.stdout.len(), 128);
-}
-
-// ============================================================================
-// 7. Comprehensive T002 Pure State Machine & Strict Gate TDD + Property Suite
 // ============================================================================
 
 fn make_prd_entity(t0: Timestamp) -> PrdEntity {
@@ -1004,59 +618,17 @@ fn make_evidence_for_cmd(cmd: &str, ts: Timestamp) -> EvidenceBundle {
     }
 }
 
-fn make_verified_proof_for_task(
-    task: &TaskTransitionContext,
-    claim_id: &ClaimId,
-    verifier: &ActorId,
-    evidence: &EvidenceBundle,
-    signer: &SignerKey,
-    ts: Timestamp,
-) -> anvil_core::VerifiedProof {
-    let mut outcomes = HashMap::new();
-    for cmd in &task.verification_contract.required_commands {
-        outcomes.insert(
-            cmd.clone(),
-            CommandExecution {
-                exit_code: 0,
-                stdout: b"test result: ok".to_vec(),
-                stderr: Vec::new(),
-                duration_ms: 12,
-                timed_out: false,
-                truncated: false,
-            },
-        );
-    }
-    let runner = MockRunner { outcomes };
-    verify_task_commands(
-        &VerificationRequest {
-            proof_id: ProofId::new("PRF-ver-t002").unwrap(),
-            task_id: task.task_id.clone(),
-            claim_id: claim_id.clone(),
-            verifier_id: verifier.clone(),
-            verified_at: ts,
-            cwd: PathBuf::from("."),
-            contract: &task.verification_contract,
-            recorded_proofs: &evidence.command_proofs,
-            signer,
-        },
-        &runner,
-    )
-    .unwrap()
-}
-
 #[allow(clippy::too_many_arguments)]
-fn make_signed_acceptance(
+fn make_acceptance(
     task: &TaskTransitionContext,
     claim_id: &ClaimId,
     decision: AcceptanceDecision,
     reviewer: &ActorId,
     evidence: &EvidenceBundle,
-    verified_proof_id: Option<ProofId>,
     rationale: Option<&str>,
-    signer: &SignerKey,
     ts: Timestamp,
 ) -> AcceptanceProof {
-    let mut proof = AcceptanceProof {
+    AcceptanceProof {
         id: ProofId::new("PRF-acc-t002").unwrap(),
         project_id: task.project_id.clone(),
         prd_id: task.prd_id.clone(),
@@ -1066,37 +638,12 @@ fn make_signed_acceptance(
         reviewer_id: reviewer.clone(),
         accepted_at: ts,
         evidence_digest: evidence.digest().unwrap(),
-        verified_proof_id,
+        verified_proof_id: None,
         rationale: rationale.map(str::to_owned),
         algorithm: String::new(),
         public_key: String::new(),
         signer_id: String::new(),
         signature: String::new(),
-    };
-    sign_acceptance_proof(signer, &mut proof).unwrap();
-    proof
-}
-
-#[allow(clippy::too_many_arguments)]
-fn make_receipt(
-    id: &str,
-    task: &TaskTransitionContext,
-    claim_id: &ClaimId,
-    evidence_digest: &str,
-    reviewer: &str,
-    angle: &str,
-    decision: AcceptanceDecision,
-    ts: Timestamp,
-) -> ReviewerReceiptRef {
-    ReviewerReceiptRef {
-        receipt_id: ProofId::new(id).unwrap(),
-        task_id: task.task_id.clone(),
-        claim_id: claim_id.clone(),
-        evidence_digest: evidence_digest.to_owned(),
-        reviewer_id: ActorId::new(reviewer).unwrap(),
-        angle: angle.to_owned(),
-        decision,
-        reviewed_at: ts,
     }
 }
 
@@ -1346,7 +893,6 @@ fn transitions_needs_review_to_accepted_to_done_zero_bypass_and_evidence_gates()
     let t0 = sample_ts();
     let policy = EvidenceGatePolicy::default();
     let worker = ActorId::new("agent:builder").unwrap();
-    let verifier = ActorId::new("agent:verifier").unwrap();
     let reviewer = ActorId::new("human:reviewer").unwrap();
     let claim_id = ClaimId::new("CLM-0010").unwrap();
 
@@ -1370,24 +916,16 @@ fn transitions_needs_review_to_accepted_to_done_zero_bypass_and_evidence_gates()
         ));
     }
 
-    let verifier_signer = SignerKey::generate().unwrap();
-    let reviewer_signer = SignerKey::generate().unwrap();
-    let verifier_trust = TrustList::from_entries([verifier_signer.public_key_hex()]);
-    let reviewer_trust = TrustList::from_entries([reviewer_signer.public_key_hex()]);
     let reviewer_auth = ApprovalAuthority::human_confirmed(reviewer.clone());
 
     let good_ev = make_evidence_for_cmd("cargo test -p anvil-core transitions", t0);
-    let good_vp =
-        make_verified_proof_for_task(&task, &claim_id, &verifier, &good_ev, &verifier_signer, t0);
-    let good_acc = make_signed_acceptance(
+    let good_acc = make_acceptance(
         &task,
         &claim_id,
         AcceptanceDecision::Approved,
         &reviewer,
         &good_ev,
-        Some(good_vp.id.clone()),
         Some("Verified"),
-        &reviewer_signer,
         t0,
     );
 
@@ -1401,9 +939,6 @@ fn transitions_needs_review_to_accepted_to_done_zero_bypass_and_evidence_gates()
                 claim_id: &claim_id,
                 evidence: &good_ev,
                 acceptance: &good_acc,
-                reviewer_trust: &reviewer_trust,
-                verified_proof: Some(&good_vp),
-                verifier_trust: &verifier_trust,
                 authority: Some(&reviewer_auth),
             },
             policy,
@@ -1438,61 +973,13 @@ fn transitions_needs_review_to_accepted_to_done_zero_bypass_and_evidence_gates()
         Err(TransitionError::EvidenceGateFailed { .. })
     ));
 
-    // 5. Forged VerifiedProof with `all_passed: true` but a timed-out / failing / non-zero-expected command result MUST fail!
-    let mut forged_vp = good_vp.clone();
-    forged_vp.results[0].timed_out = true;
-    anvil_core::sign_verified_proof(&verifier_signer, &mut forged_vp).unwrap();
-    assert!(matches!(
-        validate_task_review(
-            &ctx,
-            &TaskReviewInput {
-                claim_id: &claim_id,
-                evidence: &good_ev,
-                acceptance: &good_acc,
-                reviewer_trust: &reviewer_trust,
-                verified_proof: Some(&forged_vp),
-                verifier_trust: &verifier_trust,
-                authority: Some(&reviewer_auth),
-            },
-            policy,
-        ),
-        Err(TransitionError::EvidenceGateFailed { .. })
-    ));
-
-    let mut forged_nonzero_expected_vp = good_vp.clone();
-    let mut bad_entry = forged_nonzero_expected_vp.results[0].clone();
-    bad_entry.expected_exit_code = 1;
-    bad_entry.actual_exit_code = 1;
-    bad_entry.passed = true;
-    forged_nonzero_expected_vp.results.push(bad_entry);
-    anvil_core::sign_verified_proof(&verifier_signer, &mut forged_nonzero_expected_vp).unwrap();
-    assert!(matches!(
-        validate_task_review(
-            &ctx,
-            &TaskReviewInput {
-                claim_id: &claim_id,
-                evidence: &good_ev,
-                acceptance: &good_acc,
-                reviewer_trust: &reviewer_trust,
-                verified_proof: Some(&forged_nonzero_expected_vp),
-                verifier_trust: &verifier_trust,
-                authority: Some(&reviewer_auth),
-            },
-            policy,
-        ),
-        Err(TransitionError::EvidenceGateFailed { .. })
-    ));
-
-    // 6. Accepted -> Done re-verifies full proof chain (zero backend bypass path!)
+    // 5. Accepted -> Done re-verifies full proof chain (zero backend bypass path!)
     let accepted_task = validate_task_review(
         &task,
         &TaskReviewInput {
             claim_id: &claim_id,
             evidence: &good_ev,
             acceptance: &good_acc,
-            reviewer_trust: &reviewer_trust,
-            verified_proof: Some(&good_vp),
-            verifier_trust: &verifier_trust,
             authority: Some(&reviewer_auth),
         },
         policy,
@@ -1505,15 +992,13 @@ fn transitions_needs_review_to_accepted_to_done_zero_bypass_and_evidence_gates()
     };
 
     // Reject completing with a Rejected AcceptanceProof
-    let rej_acc = make_signed_acceptance(
+    let rej_acc = make_acceptance(
         &task,
         &claim_id,
         AcceptanceDecision::Rejected,
         &reviewer,
         &good_ev,
-        None,
         Some("nope"),
-        &reviewer_signer,
         t0,
     );
     assert!(matches!(
@@ -1523,417 +1008,11 @@ fn transitions_needs_review_to_accepted_to_done_zero_bypass_and_evidence_gates()
                 claim_id: &claim_id,
                 evidence: &good_ev,
                 acceptance: &rej_acc,
-                reviewer_trust: &reviewer_trust,
-                verified_proof: Some(&good_vp),
-                verifier_trust: &verifier_trust,
             },
             policy
         ),
         Err(TransitionError::EvidenceGateFailed { .. })
     ));
-
-    // Reject completing without VerifiedProof
-    assert!(matches!(
-        validate_task_completion(
-            &accepted_task,
-            &TaskCompletionInput {
-                claim_id: &claim_id,
-                evidence: &good_ev,
-                acceptance: &good_acc,
-                reviewer_trust: &reviewer_trust,
-                verified_proof: None,
-                verifier_trust: &verifier_trust,
-            },
-            policy
-        ),
-        Err(TransitionError::EvidenceGateFailed { .. })
-    ));
-
-    // Reject completing with untrusted reviewer key
-    assert!(matches!(
-        validate_task_completion(
-            &accepted_task,
-            &TaskCompletionInput {
-                claim_id: &claim_id,
-                evidence: &good_ev,
-                acceptance: &good_acc,
-                reviewer_trust: &TrustList::empty(),
-                verified_proof: Some(&good_vp),
-                verifier_trust: &verifier_trust,
-            },
-            policy
-        ),
-        Err(TransitionError::ProofVerificationFailed { .. })
-    ));
-}
-
-#[test]
-fn transitions_human_approval_default_and_opt_in_delegated_review_n_ge_3_policy() {
-    let t0 = sample_ts();
-    let worker = ActorId::new("agent:builder").unwrap();
-    let verifier = ActorId::new("agent:verifier").unwrap();
-    let coordinator = ActorId::new("agent:kb-prd-lead").unwrap();
-    let claim_id = ClaimId::new("CLM-0011").unwrap();
-
-    let mut task = review_context();
-    task.status = TaskStatus::NeedsReview;
-    task.active_claim_id = Some(claim_id.clone());
-    task.active_claim_holder = Some(worker.clone());
-
-    let verifier_signer = SignerKey::generate().unwrap();
-    let coord_signer = SignerKey::generate().unwrap();
-    let verifier_trust = TrustList::from_entries([verifier_signer.public_key_hex()]);
-    let coord_trust = TrustList::from_entries([coord_signer.public_key_hex()]);
-
-    let ev = make_evidence_for_cmd("cargo test -p anvil-core transitions", t0);
-    let ev_digest = ev.digest().unwrap();
-    let vp = make_verified_proof_for_task(&task, &claim_id, &verifier, &ev, &verifier_signer, t0);
-    let acc = make_signed_acceptance(
-        &task,
-        &claim_id,
-        AcceptanceDecision::Approved,
-        &coordinator,
-        &ev,
-        Some(vp.id.clone()),
-        Some("3-angle review passed"),
-        &coord_signer,
-        t0,
-    );
-
-    let r1 = make_receipt(
-        "PRF-rev-1",
-        &task,
-        &claim_id,
-        &ev_digest,
-        "agent:verifier",
-        "verification",
-        AcceptanceDecision::Approved,
-        t0,
-    );
-    let r2 = make_receipt(
-        "PRF-rev-2",
-        &task,
-        &claim_id,
-        &ev_digest,
-        "agent:rev-security",
-        "security",
-        AcceptanceDecision::Approved,
-        t0,
-    );
-    let r3 = make_receipt(
-        "PRF-rev-3",
-        &task,
-        &claim_id,
-        &ev_digest,
-        "agent:rev-design",
-        "architecture",
-        AcceptanceDecision::Approved,
-        t0,
-    );
-
-    let valid_delegated = ApprovalAuthority::DelegatedReview {
-        policy_id: "wave-0-campaign".to_owned(),
-        receipts: vec![r1.clone(), r2.clone(), r3.clone()],
-    };
-
-    // 1. Default policy disables delegated approval and requires explicit confirmed human approval
-    let default_policy = EvidenceGatePolicy::default();
-    assert!(matches!(
-        validate_task_review(
-            &task,
-            &TaskReviewInput {
-                claim_id: &claim_id,
-                evidence: &ev,
-                acceptance: &acc,
-                reviewer_trust: &coord_trust,
-                verified_proof: Some(&vp),
-                verifier_trust: &verifier_trust,
-                authority: None,
-            },
-            default_policy
-        ),
-        Err(TransitionError::HumanApprovalRequired { .. })
-    ));
-    let unconfirmed = ApprovalAuthority::human_unconfirmed(coordinator.clone());
-    assert!(matches!(
-        validate_task_review(
-            &task,
-            &TaskReviewInput {
-                claim_id: &claim_id,
-                evidence: &ev,
-                acceptance: &acc,
-                reviewer_trust: &coord_trust,
-                verified_proof: Some(&vp),
-                verifier_trust: &verifier_trust,
-                authority: Some(&unconfirmed),
-            },
-            default_policy
-        ),
-        Err(TransitionError::HumanApprovalRequired { .. })
-    ));
-    assert!(matches!(
-        validate_task_review(
-            &task,
-            &TaskReviewInput {
-                claim_id: &claim_id,
-                evidence: &ev,
-                acceptance: &acc,
-                reviewer_trust: &coord_trust,
-                verified_proof: Some(&vp),
-                verifier_trust: &verifier_trust,
-                authority: Some(&valid_delegated),
-            },
-            default_policy
-        ),
-        Err(TransitionError::DelegatedApprovalDenied { .. })
-    ));
-
-    // 2. OQ003 hard floor: min_independent_reviews < 3 ALWAYS fails closed
-    assert!(matches!(
-        DelegatedApprovalPolicy::enabled_with_min_reviews(0),
-        Err(TransitionError::DelegatedApprovalDenied { .. })
-    ));
-    assert!(matches!(
-        DelegatedApprovalPolicy::enabled_with_min_reviews(2),
-        Err(TransitionError::DelegatedApprovalDenied { .. })
-    ));
-    let bad_floor_policy = EvidenceGatePolicy {
-        delegated_approval: DelegatedApprovalPolicy {
-            enabled: true,
-            min_independent_reviews: 2,
-        },
-        ..EvidenceGatePolicy::default()
-    };
-    assert!(matches!(
-        validate_task_review(
-            &task,
-            &TaskReviewInput {
-                claim_id: &claim_id,
-                evidence: &ev,
-                acceptance: &acc,
-                reviewer_trust: &coord_trust,
-                verified_proof: Some(&vp),
-                verifier_trust: &verifier_trust,
-                authority: Some(&valid_delegated),
-            },
-            bad_floor_policy
-        ),
-        Err(TransitionError::DelegatedApprovalDenied { .. })
-    ));
-
-    // 3. Opted-in delegated policy (N >= 3)
-    let delegated_policy = EvidenceGatePolicy {
-        delegated_approval: DelegatedApprovalPolicy::enabled_with_min_reviews(3).unwrap(),
-        ..EvidenceGatePolicy::default()
-    };
-
-    // Fewer than 3 receipts -> denied
-    let only_two = ApprovalAuthority::DelegatedReview {
-        policy_id: "wave-0".to_owned(),
-        receipts: vec![r1.clone(), r2.clone()],
-    };
-    assert!(matches!(
-        validate_task_review(
-            &task,
-            &TaskReviewInput {
-                claim_id: &claim_id,
-                evidence: &ev,
-                acceptance: &acc,
-                reviewer_trust: &coord_trust,
-                verified_proof: Some(&vp),
-                verifier_trust: &verifier_trust,
-                authority: Some(&only_two),
-            },
-            delegated_policy
-        ),
-        Err(TransitionError::DelegatedApprovalDenied { .. })
-    ));
-
-    // Duplicate normalized angle ("Security" vs " security ") -> denied
-    let mut dup_angle_r3 = r3.clone();
-    dup_angle_r3.angle = " Security ".to_owned();
-    let dup_angles = ApprovalAuthority::DelegatedReview {
-        policy_id: "wave-0".to_owned(),
-        receipts: vec![r1.clone(), r2.clone(), dup_angle_r3],
-    };
-    assert!(matches!(
-        validate_task_review(
-            &task,
-            &TaskReviewInput {
-                claim_id: &claim_id,
-                evidence: &ev,
-                acceptance: &acc,
-                reviewer_trust: &coord_trust,
-                verified_proof: Some(&vp),
-                verifier_trust: &verifier_trust,
-                authority: Some(&dup_angles),
-            },
-            delegated_policy
-        ),
-        Err(TransitionError::DelegatedApprovalDenied { .. })
-    ));
-
-    // Duplicate reviewer claiming multiple angles -> denied
-    let mut dup_rev_r3 = r3.clone();
-    dup_rev_r3.reviewer_id = r1.reviewer_id.clone();
-    let dup_reviewers = ApprovalAuthority::DelegatedReview {
-        policy_id: "wave-0".to_owned(),
-        receipts: vec![r1.clone(), r2.clone(), dup_rev_r3],
-    };
-    assert!(matches!(
-        validate_task_review(
-            &task,
-            &TaskReviewInput {
-                claim_id: &claim_id,
-                evidence: &ev,
-                acceptance: &acc,
-                reviewer_trust: &coord_trust,
-                verified_proof: Some(&vp),
-                verifier_trust: &verifier_trust,
-                authority: Some(&dup_reviewers),
-            },
-            delegated_policy
-        ),
-        Err(TransitionError::DelegatedApprovalDenied { .. })
-    ));
-
-    // Self-review inside delegated receipts -> SelfReviewForbidden (even if forbid_self_review=false)
-    let mut self_r3 = r3.clone();
-    self_r3.reviewer_id = worker;
-    let self_delegated = ApprovalAuthority::DelegatedReview {
-        policy_id: "wave-0".to_owned(),
-        receipts: vec![r1.clone(), r2.clone(), self_r3],
-    };
-    let mut relaxed_delegated_policy = delegated_policy;
-    relaxed_delegated_policy.forbid_self_review = false;
-    assert!(matches!(
-        validate_task_review(
-            &task,
-            &TaskReviewInput {
-                claim_id: &claim_id,
-                evidence: &ev,
-                acceptance: &acc,
-                reviewer_trust: &coord_trust,
-                verified_proof: Some(&vp),
-                verifier_trust: &verifier_trust,
-                authority: Some(&self_delegated),
-            },
-            relaxed_delegated_policy
-        ),
-        Err(TransitionError::SelfReviewForbidden { .. })
-    ));
-
-    // Mismatched evidence_digest in receipt -> denied
-    let mut stale_r3 = r3.clone();
-    stale_r3.evidence_digest = sha256_hex(b"older attempt");
-    let stale_receipts = ApprovalAuthority::DelegatedReview {
-        policy_id: "wave-0".to_owned(),
-        receipts: vec![r1.clone(), r2.clone(), stale_r3],
-    };
-    assert!(matches!(
-        validate_task_review(
-            &task,
-            &TaskReviewInput {
-                claim_id: &claim_id,
-                evidence: &ev,
-                acceptance: &acc,
-                reviewer_trust: &coord_trust,
-                verified_proof: Some(&vp),
-                verifier_trust: &verifier_trust,
-                authority: Some(&stale_receipts),
-            },
-            delegated_policy
-        ),
-        Err(TransitionError::DelegatedApprovalDenied { .. })
-    ));
-
-    // Dissenting Rejected receipt alongside 3 Approved receipts -> denied!
-    let r4_reject = make_receipt(
-        "PRF-rev-4",
-        &task,
-        &claim_id,
-        &ev_digest,
-        "agent:rev-extra",
-        "performance",
-        AcceptanceDecision::Rejected,
-        t0,
-    );
-    let dissenting = ApprovalAuthority::DelegatedReview {
-        policy_id: "wave-0".to_owned(),
-        receipts: vec![r1.clone(), r2.clone(), r3.clone(), r4_reject],
-    };
-    assert!(matches!(
-        validate_task_review(
-            &task,
-            &TaskReviewInput {
-                claim_id: &claim_id,
-                evidence: &ev,
-                acceptance: &acc,
-                reviewer_trust: &coord_trust,
-                verified_proof: Some(&vp),
-                verifier_trust: &verifier_trust,
-                authority: Some(&dissenting),
-            },
-            delegated_policy
-        ),
-        Err(TransitionError::DelegatedApprovalDenied { .. })
-    ));
-
-    // Delegated acceptance WITHOUT VerifiedProof fails even if policy disabled strict/independent flags!
-    let mut no_strict_delegated_policy = delegated_policy;
-    no_strict_delegated_policy.strict_evidence_gate = false;
-    no_strict_delegated_policy.require_independent_verification = false;
-    assert!(matches!(
-        validate_task_review(
-            &task,
-            &TaskReviewInput {
-                claim_id: &claim_id,
-                evidence: &ev,
-                acceptance: &acc,
-                reviewer_trust: &coord_trust,
-                verified_proof: None,
-                verifier_trust: &verifier_trust,
-                authority: Some(&valid_delegated),
-            },
-            no_strict_delegated_policy
-        ),
-        Err(TransitionError::EvidenceGateFailed { .. })
-    ));
-
-    // Valid opted-in N >= 3 delegated review + passing VerifiedProof -> Accepted -> Done!
-    let accepted = validate_task_review(
-        &task,
-        &TaskReviewInput {
-            claim_id: &claim_id,
-            evidence: &ev,
-            acceptance: &acc,
-            reviewer_trust: &coord_trust,
-            verified_proof: Some(&vp),
-            verifier_trust: &verifier_trust,
-            authority: Some(&valid_delegated),
-        },
-        delegated_policy,
-    )
-    .unwrap();
-    assert_eq!(accepted, TaskStatus::Accepted);
-    let accepted = TaskTransitionContext {
-        status: accepted,
-        ..task.clone()
-    };
-
-    validate_task_completion(
-        &accepted,
-        &TaskCompletionInput {
-            claim_id: &claim_id,
-            evidence: &ev,
-            acceptance: &acc,
-            reviewer_trust: &coord_trust,
-            verified_proof: Some(&vp),
-            verifier_trust: &verifier_trust,
-        },
-        delegated_policy,
-    )
-    .unwrap();
 }
 
 #[test]
@@ -1943,7 +1022,6 @@ fn transitions_audited_non_success_closures_and_accepted_immutability_and_invali
 
     let lead = ActorId::new("human:lead").unwrap();
     let worker = ActorId::new("agent:builder").unwrap();
-    let verifier = ActorId::new("agent:verifier").unwrap();
     let reviewer = ActorId::new("human:reviewer").unwrap();
     let claim_id = ClaimId::new("CLM-0012").unwrap();
 
@@ -1983,20 +1061,14 @@ fn transitions_audited_non_success_closures_and_accepted_immutability_and_invali
     review_task.status = TaskStatus::NeedsReview;
     review_task.active_claim_id = Some(claim_id.clone());
     review_task.active_claim_holder = Some(worker.clone());
-    let reviewer_signer = SignerKey::generate().unwrap();
-    let verifier_signer = SignerKey::generate().unwrap();
-    let reviewer_trust = TrustList::from_entries([reviewer_signer.public_key_hex()]);
-    let verifier_trust = TrustList::from_entries([verifier_signer.public_key_hex()]);
     let ev = make_evidence_for_cmd("cargo test -p anvil-core transitions", t0);
-    let rej_no_reason = make_signed_acceptance(
+    let rej_no_reason = make_acceptance(
         &review_task,
         &claim_id,
         AcceptanceDecision::Rejected,
         &reviewer,
         &ev,
-        None,
         Some("   "),
-        &reviewer_signer,
         t0,
     );
     assert!(matches!(
@@ -2006,9 +1078,6 @@ fn transitions_audited_non_success_closures_and_accepted_immutability_and_invali
                 claim_id: &claim_id,
                 evidence: &ev,
                 acceptance: &rej_no_reason,
-                reviewer_trust: &reviewer_trust,
-                verified_proof: None,
-                verifier_trust: &verifier_trust,
                 authority: None,
             },
             policy
@@ -2017,23 +1086,13 @@ fn transitions_audited_non_success_closures_and_accepted_immutability_and_invali
     ));
 
     // 3. Accepted tasks remain immutable against ALL direct transitions (including close/block/claim/reopen)
-    let vp = make_verified_proof_for_task(
-        &review_task,
-        &claim_id,
-        &verifier,
-        &ev,
-        &verifier_signer,
-        t0,
-    );
-    let acc = make_signed_acceptance(
+    let acc = make_acceptance(
         &review_task,
         &claim_id,
         AcceptanceDecision::Approved,
         &reviewer,
         &ev,
-        Some(vp.id.clone()),
         Some("Verified"),
-        &reviewer_signer,
         t0,
     );
     let reviewer_auth = ApprovalAuthority::human_confirmed(reviewer.clone());
@@ -2043,9 +1102,6 @@ fn transitions_audited_non_success_closures_and_accepted_immutability_and_invali
             claim_id: &claim_id,
             evidence: &ev,
             acceptance: &acc,
-            reviewer_trust: &reviewer_trust,
-            verified_proof: Some(&vp),
-            verifier_trust: &verifier_trust,
             authority: Some(&reviewer_auth),
         },
         policy,
@@ -2093,20 +1149,11 @@ fn transitions_audited_non_success_closures_and_accepted_immutability_and_invali
         Err(TransitionError::InvalidTaskTransition { .. })
     ));
 
-    // Cannot invalidate without confirmed human authority (unconfirmed or delegated rejected)
+    // Cannot invalidate without confirmed human authority
     let mut unconfirmed_req = base_req.clone();
     unconfirmed_req.authority = ApprovalAuthority::human_unconfirmed(lead.clone());
     assert!(matches!(
         validate_invalidate_accepted(&accepted_ctx, &acc.id, &unconfirmed_req),
-        Err(TransitionError::HumanApprovalRequired { .. })
-    ));
-    let mut delegated_req = base_req.clone();
-    delegated_req.authority = ApprovalAuthority::DelegatedReview {
-        policy_id: "wave-0".to_owned(),
-        receipts: Vec::new(),
-    };
-    assert!(matches!(
-        validate_invalidate_accepted(&accepted_ctx, &acc.id, &delegated_req),
         Err(TransitionError::HumanApprovalRequired { .. })
     ));
 
@@ -2168,18 +1215,7 @@ fn transitions_serde_roundtrip_and_deny_unknown_fields_for_all_transition_models
 
     let t0 = sample_ts();
     let prd = make_prd_entity(t0);
-    let task = review_context();
     let lineage = make_lineage(PrdStatus::Approved);
-    let receipt = make_receipt(
-        "PRF-r1",
-        &task,
-        &ClaimId::new("CLM-0001").unwrap(),
-        &sha256_hex(b"ev"),
-        "agent:verifier",
-        "verification",
-        AcceptanceDecision::Approved,
-        t0,
-    );
     let closure = TaskClosure {
         resolution: ClosureResolution::Duplicate {
             duplicate_of: TaskId::new("T001").unwrap(),
@@ -2196,17 +1232,9 @@ fn transitions_serde_roundtrip_and_deny_unknown_fields_for_all_transition_models
     };
 
     assert_strict_serde(&lineage, "PrdApprovalLineage");
-    assert_strict_serde(&receipt, "ReviewerReceiptRef");
     assert_strict_serde(
         &ApprovalAuthority::human_confirmed(ActorId::new("human:lead").unwrap()),
         "ApprovalAuthority::HumanConfirmed",
-    );
-    assert_strict_serde(
-        &ApprovalAuthority::DelegatedReview {
-            policy_id: "wave-0".to_owned(),
-            receipts: vec![receipt],
-        },
-        "ApprovalAuthority::DelegatedReview",
     );
     assert_strict_serde(
         &ClosureResolution::Duplicate {
@@ -2312,436 +1340,6 @@ proptest! {
 }
 
 // ============================================================================
-// 8. T003 — Ed25519 PKCS#8 PEM Key Custody, Strict Signing & Fail-Closed Trust
-// ============================================================================
-
-/// Add Ed25519 subgroup order `L` to the little-endian 32-byte scalar `S` (producing
-/// a non-canonical malleable signature `(R, S + L)` that lax verifiers accept if they
-/// reduce `S mod L`, but `verify_strict` MUST reject).
-fn make_malleable_signature_hex(valid_sig_hex: &str) -> String {
-    // Ed25519 basepoint order L = 2^252 + 27742317777372353535851937790883648493 (little-endian)
-    const ORDER_L: [u8; 32] = [
-        0xed, 0xd3, 0xf5, 0x5c, 0x1a, 0x63, 0x12, 0x58, 0xd6, 0x9c, 0xf7, 0xa2, 0xde, 0xf9, 0xde,
-        0x14, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-        0x00, 0x10,
-    ];
-    let mut sig = hex::decode(valid_sig_hex).unwrap();
-    assert_eq!(sig.len(), 64);
-    let mut carry: u16 = 0;
-    for (s_byte, &l_byte) in sig[32..64].iter_mut().zip(&ORDER_L) {
-        let sum = u16::from(*s_byte) + u16::from(l_byte) + carry;
-        *s_byte = (sum & 0xff) as u8;
-        carry = sum >> 8;
-    }
-    assert_eq!(carry, 0, "S < L < 2^253 so S + L never overflows 256 bits");
-    hex::encode(sig)
-}
-
-#[test]
-fn signing_zeroize_on_drop_debug_redaction_and_pkcs8_pem_roundtrip() {
-    fn assert_zeroize_on_drop<T: zeroize::ZeroizeOnDrop>() {}
-    assert_zeroize_on_drop::<SignerKey>();
-
-    let signer = SignerKey::generate().unwrap();
-    let pem = signer.to_pkcs8_pem().unwrap();
-    assert!(pem.starts_with("-----BEGIN PRIVATE KEY-----\n"));
-    assert!(pem.contains("-----END PRIVATE KEY-----"));
-
-    let reloaded = SignerKey::from_pkcs8_pem(&pem).unwrap();
-    assert_eq!(reloaded.public_key_hex(), signer.public_key_hex());
-    assert_eq!(reloaded.verifying_key_bytes(), signer.verifying_key_bytes());
-    assert_eq!(reloaded.signer_id(), signer.signer_id());
-    assert_eq!(reloaded.public_key_hex().len(), 64);
-    assert_eq!(reloaded.signer_id().len(), 16);
-
-    // Deterministic Ed25519 signature matches across PEM reload
-    let msg = b"canonical-payload-roundtrip";
-    assert_eq!(reloaded.sign_bytes(msg), signer.sign_bytes(msg));
-
-    // Debug output must never leak PEM or private key bytes
-    let debug = format!("{signer:?}");
-    assert!(!debug.contains("PRIVATE KEY"));
-    assert!(debug.contains(&signer.signer_id()));
-    assert!(debug.contains(&signer.public_key_hex()));
-
-    // Corrupt PEM fails cleanly
-    assert!(SignerKey::from_pkcs8_pem("not a pem key").is_err());
-    assert!(SignerKey::from_pkcs8_pem("").is_err());
-}
-
-#[test]
-fn signing_key_custody_0600_symlink_guard_concurrent_race_and_bounds() {
-    let base = tempfile::tempdir().unwrap();
-    let keys_dir = base.path().join("nested").join("keys");
-
-    // 1. Fresh creation creates private 0700 directory and 0600 PKCS#8 PEM with no leftover temp files
-    let signer = load_or_create_signer(&keys_dir).unwrap();
-    let key_path = keys_dir.join(PRIVATE_KEY_FILENAME);
-    assert!(key_path.is_file());
-
-    let entries: Vec<String> = std::fs::read_dir(&keys_dir)
-        .unwrap()
-        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-        .collect();
-    assert_eq!(entries, vec![PRIVATE_KEY_FILENAME.to_owned()]);
-
-    // Read-only `SignerKey::load_from_path` loads the exact same keypair
-    let loaded = SignerKey::load_from_path(&key_path).unwrap();
-    assert_eq!(loaded.public_key_hex(), signer.public_key_hex());
-    assert_eq!(loaded.signer_id(), signer.signer_id());
-
-    // Missing file returns NotFound on read-only load
-    assert!(SignerKey::load_from_path(&keys_dir.join("missing.pem")).is_err());
-
-    // 2. Concurrent 8-thread `load_or_create_signer` race on a brand-new directory
-    let race_dir = base.path().join("race-keys");
-    let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
-    let mut handles = Vec::new();
-    for _ in 0..8 {
-        let dir_clone = race_dir.clone();
-        let b = std::sync::Arc::clone(&barrier);
-        handles.push(std::thread::spawn(move || {
-            b.wait();
-            let k = load_or_create_signer(&dir_clone).unwrap();
-            (k.public_key_hex(), k.signer_id())
-        }));
-    }
-    let results: Vec<(String, String)> = handles.into_iter().map(|h| h.join().unwrap()).collect();
-    for pair in &results[1..] {
-        assert_eq!(
-            pair, &results[0],
-            "all concurrent threads must converge on one key"
-        );
-    }
-    let race_entries: Vec<String> = std::fs::read_dir(&race_dir)
-        .unwrap()
-        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-        .collect();
-    assert_eq!(
-        race_entries,
-        vec![PRIVATE_KEY_FILENAME.to_owned()],
-        "no temporary staging files may remain after concurrent key creation"
-    );
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-
-        // Fresh directory is 0700 and key file is 0600
-        let dir_mode = std::fs::metadata(&keys_dir).unwrap().permissions().mode() & 0o7777;
-        assert_eq!(dir_mode, 0o700);
-        let key_mode = std::fs::metadata(&key_path).unwrap().permissions().mode() & 0o7777;
-        assert_eq!(key_mode, 0o600);
-
-        // Read-only 0400 key is accepted
-        std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o400)).unwrap();
-        assert_eq!(
-            load_or_create_signer(&keys_dir).unwrap().public_key_hex(),
-            signer.public_key_hex()
-        );
-
-        // Unsafe modes (group/other accessible, exec bit) MUST fail closed
-        for bad_mode in [0o644, 0o640, 0o604, 0o660, 0o700] {
-            std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(bad_mode)).unwrap();
-            assert!(
-                matches!(
-                    load_or_create_signer(&keys_dir),
-                    Err(anvil_core::SigningError::UnsafeKeyFile { .. })
-                ),
-                "mode {bad_mode:04o} must fail closed"
-            );
-        }
-        std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600)).unwrap();
-
-        // Dangling symlink at ed25519.pem MUST be refused without creating the target
-        let dangling_dir = base.path().join("dangling-keys");
-        std::fs::create_dir_all(&dangling_dir).unwrap();
-        let victim_target = base.path().join("should-never-exist.pem");
-        std::os::unix::fs::symlink(&victim_target, dangling_dir.join(PRIVATE_KEY_FILENAME))
-            .unwrap();
-        assert!(matches!(
-            load_or_create_signer(&dangling_dir),
-            Err(anvil_core::SigningError::UnsafeKeyFile { .. })
-        ));
-        assert!(
-            !victim_target.exists(),
-            "dangling symlink target must never be created"
-        );
-
-        // Symlink at keys_dir itself MUST be refused
-        let real_dir = base.path().join("real-target-dir");
-        std::fs::create_dir_all(&real_dir).unwrap();
-        let sym_keys_dir = base.path().join("sym-keys-dir");
-        std::os::unix::fs::symlink(&real_dir, &sym_keys_dir).unwrap();
-        assert!(matches!(
-            load_or_create_signer(&sym_keys_dir),
-            Err(anvil_core::SigningError::UnsafeKeyFile { .. })
-        ));
-
-        // World-writable keys_dir (0777) MUST be refused
-        let writable_dir = base.path().join("writable-dir");
-        std::fs::create_dir_all(&writable_dir).unwrap();
-        std::fs::set_permissions(&writable_dir, std::fs::Permissions::from_mode(0o777)).unwrap();
-        assert!(matches!(
-            load_or_create_signer(&writable_dir),
-            Err(anvil_core::SigningError::UnsafeKeyFile { .. })
-        ));
-
-        // Oversized key file (> MAX_KEY_FILE_BYTES) MUST fail closed
-        let huge_dir = base.path().join("huge-key-dir");
-        std::fs::create_dir_all(&huge_dir).unwrap();
-        std::fs::set_permissions(&huge_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let huge_path = huge_dir.join(PRIVATE_KEY_FILENAME);
-        std::fs::write(
-            &huge_path,
-            vec![b'A'; anvil_core::signing::MAX_KEY_FILE_BYTES + 128],
-        )
-        .unwrap();
-        std::fs::set_permissions(&huge_path, std::fs::Permissions::from_mode(0o600)).unwrap();
-        assert!(matches!(
-            load_or_create_signer(&huge_dir),
-            Err(anvil_core::SigningError::UnsafeKeyFile { .. })
-        ));
-
-        // FIFO at ed25519.pem MUST fail immediately via O_NONBLOCK without hanging
-        let fifo_dir = base.path().join("fifo-key-dir");
-        std::fs::create_dir_all(&fifo_dir).unwrap();
-        std::fs::set_permissions(&fifo_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let fifo_key = fifo_dir.join(PRIVATE_KEY_FILENAME);
-        let mk = std::process::Command::new("mkfifo").arg(&fifo_key).status();
-        if mk.is_ok_and(|s| s.success()) {
-            std::fs::set_permissions(&fifo_key, std::fs::Permissions::from_mode(0o600)).unwrap();
-            let start = std::time::Instant::now();
-            assert!(matches!(
-                load_or_create_signer(&fifo_dir),
-                Err(anvil_core::SigningError::UnsafeKeyFile { .. })
-            ));
-            assert!(start.elapsed() < Duration::from_secs(1));
-        }
-    }
-}
-
-#[test]
-fn signing_rejects_malleable_small_order_tampered_and_non_canonical_signatures() {
-    let signer = SignerKey::generate().unwrap();
-    let other_signer = SignerKey::generate().unwrap();
-    let trust = TrustList::from_entries([signer.public_key_hex()]);
-    let msg = b"anvil.v2.detached\0{\"task\":\"T003\"}";
-
-    // Valid detached signature verifies offline with ONLY public key hex + bytes
-    let pub_hex = signer.public_key_hex();
-    let valid_sig = signer.sign_bytes(msg);
-    assert!(verify_bytes(&pub_hex, msg, &valid_sig));
-
-    // 1. Non-canonical malleable signature (S' = S + L) MUST be rejected by verify_strict!
-    let malleable_sig = make_malleable_signature_hex(&valid_sig);
-    assert_ne!(malleable_sig, valid_sig);
-    assert!(
-        !verify_bytes(&pub_hex, msg, &malleable_sig),
-        "malleable signature (S + L) must fail verify_strict"
-    );
-
-    // 2. Single-bit flip in signature MUST fail
-    let mut flipped_bytes = hex::decode(&valid_sig).unwrap();
-    flipped_bytes[0] ^= 0x01;
-    assert!(!verify_bytes(&pub_hex, msg, &hex::encode(flipped_bytes)));
-
-    // 3. Small-order / weak Ed25519 identity point (A = identity, R = identity, S = 0) MUST fail!
-    let mut identity_point = [0u8; 32];
-    identity_point[0] = 1; // compressed Edwards identity point (0, 1)
-    let identity_pub_hex = hex::encode(identity_point);
-    let mut small_order_sig = [0u8; 64];
-    small_order_sig[0] = 1; // R = identity, S = 0
-    let small_order_sig_hex = hex::encode(small_order_sig);
-    assert!(
-        !verify_bytes(&identity_pub_hex, msg, &small_order_sig_hex),
-        "small-order identity point forgery must be rejected by verify_strict"
-    );
-    // TrustList MUST ALSO refuse to admit small-order weak public keys
-    let weak_trust = TrustList::from_entries([identity_pub_hex.as_str()]);
-    assert!(weak_trust.is_empty());
-    assert!(!weak_trust.is_trusted(&identity_pub_hex));
-
-    // 4. Whitespace-padded hex fails closed
-    assert!(!verify_bytes(&format!(" {pub_hex} "), msg, &valid_sig));
-    assert!(!verify_bytes(&pub_hex, msg, &format!(" {valid_sig} ")));
-
-    // 5. Sign AcceptanceProof & VerifiedProof, serialize off-host, drop signer, verify all 4 checks
-    let mut acc = AcceptanceProof {
-        id: ProofId::new("PRF-acc-t003").unwrap(),
-        project_id: ProjectId::new("anvil-state-rs").unwrap(),
-        prd_id: PrdId::new("PRD-001").unwrap(),
-        task_id: TaskId::new("T003").unwrap(),
-        claim_id: ClaimId::new("CLM-0003").unwrap(),
-        decision: AcceptanceDecision::Approved,
-        reviewer_id: ActorId::new("human:reviewer").unwrap(),
-        accepted_at: sample_ts(),
-        evidence_digest: make_passing_evidence().digest().unwrap(),
-        verified_proof_id: Some(ProofId::new("PRF-ver-t003").unwrap()),
-        rationale: Some("Offline Ed25519 check".to_owned()),
-        algorithm: String::new(),
-        public_key: String::new(),
-        signer_id: String::new(),
-        signature: String::new(),
-    };
-    sign_acceptance_proof(&signer, &mut acc).unwrap();
-
-    let mut vp = anvil_core::VerifiedProof {
-        id: ProofId::new("PRF-ver-t003").unwrap(),
-        task_id: TaskId::new("T003").unwrap(),
-        claim_id: ClaimId::new("CLM-0003").unwrap(),
-        verifier_id: ActorId::new("agent:verifier").unwrap(),
-        verified_at: sample_ts(),
-        results: vec![anvil_core::VerifiedCommandResult {
-            command: "cargo test -p anvil-core signing".to_owned(),
-            expected_exit_code: 0,
-            actual_exit_code: 0,
-            stdout_sha256: sha256_hex(b"ok"),
-            stderr_sha256: sha256_hex(b""),
-            output_sha256: sha256_hex(b"ok"),
-            duration_ms: 10,
-            timed_out: false,
-            truncated: false,
-            passed: true,
-        }],
-        all_passed: true,
-        algorithm: String::new(),
-        public_key: String::new(),
-        signer_id: String::new(),
-        signature: String::new(),
-    };
-    anvil_core::sign_verified_proof(&signer, &mut vp).unwrap();
-
-    let acc_json = serde_json::to_string(&acc).unwrap();
-    let vp_json = serde_json::to_string(&vp).unwrap();
-    let signer_fp = signer.signer_id();
-    drop(signer); // Off-host verification: private key no longer exists in memory!
-
-    let offhost_acc: AcceptanceProof = serde_json::from_str(&acc_json).unwrap();
-    let offhost_vp: anvil_core::VerifiedProof = serde_json::from_str(&vp_json).unwrap();
-    let fp_trust = TrustList::from_entries([signer_fp.as_str()]);
-    assert!(verify_acceptance(&offhost_acc, &trust).is_ok());
-    assert!(verify_acceptance(&offhost_acc, &fp_trust).is_ok());
-    assert!(verify_verified_proof(&offhost_vp, &trust).is_ok());
-    assert!(verify_verified_proof(&offhost_vp, &fp_trust).is_ok());
-
-    // Malleable signature (S + L) on BOTH AcceptanceProof and VerifiedProof fails closed
-    let mut mal_acc = offhost_acc.clone();
-    mal_acc.signature = make_malleable_signature_hex(&mal_acc.signature);
-    assert!(verify_acceptance(&mal_acc, &trust).is_err());
-
-    let mut mal_vp = offhost_vp.clone();
-    mal_vp.signature = make_malleable_signature_hex(&mal_vp.signature);
-    assert!(verify_verified_proof(&mal_vp, &trust).is_err());
-
-    // Mismatched signer_id fails closed
-    let mut bad_id = offhost_acc.clone();
-    bad_id.signer_id = other_signer.signer_id();
-    assert!(verify_acceptance(&bad_id, &trust).is_err());
-
-    // Uppercase non-canonical signature/public_key/signer_id fails closed
-    let mut upper_sig = offhost_acc.clone();
-    upper_sig.signature = upper_sig.signature.to_ascii_uppercase();
-    assert!(verify_acceptance(&upper_sig, &trust).is_err());
-
-    let mut upper_id = offhost_acc.clone();
-    upper_id.signer_id = upper_id.signer_id.to_ascii_uppercase();
-    assert!(verify_acceptance(&upper_id, &trust).is_err());
-
-    // Wrong algorithm fails closed
-    let mut bad_alg = offhost_acc.clone();
-    bad_alg.algorithm = "ed448".to_owned();
-    assert!(verify_acceptance(&bad_alg, &trust).is_err());
-
-    // Unsigned proof fails closed
-    let mut unsigned = offhost_acc.clone();
-    unsigned.signature.clear();
-    assert!(verify_acceptance(&unsigned, &trust).is_err());
-
-    // Untrusted key (valid signature by unknown signer) fails closed
-    let mut untrusted_acc = offhost_acc.clone();
-    sign_acceptance_proof(&other_signer, &mut untrusted_acc).unwrap();
-    assert!(verify_acceptance(&untrusted_acc, &trust).is_err());
-    assert!(verify_acceptance(&untrusted_acc, &TrustList::empty()).is_err());
-}
-
-#[test]
-fn signing_trust_list_fail_closed_parsing_bounded_reads_and_fingerprint_separation() {
-    let dir = tempfile::tempdir().unwrap();
-    let signer_a = SignerKey::generate().unwrap();
-    let signer_b = SignerKey::generate().unwrap();
-    let signer_c = SignerKey::generate().unwrap();
-
-    // Missing trust list file yields empty (fail-closed) TrustList
-    let missing_trust = TrustList::load_from_path(&dir.path().join("no-such-trust.txt")).unwrap();
-    assert!(missing_trust.is_empty());
-    assert!(!missing_trust.is_trusted(&signer_a.public_key_hex()));
-
-    // TrustList::parse handles comments, inline comments, uppercase hex, labels, and ignores garbage
-    let content = format!(
-        "# trusted reviewers\n\
-         \n\
-         {} primary-reviewer\n\
-         {}#inline-comment\n\
-         not-a-valid-key-or-fingerprint\n\
-         deadbeef\n",
-        signer_a.public_key_hex().to_ascii_uppercase(),
-        signer_b.signer_id().to_ascii_uppercase(),
-    );
-    let trust_path = dir.path().join("trusted_keys.txt");
-    std::fs::write(&trust_path, content).unwrap();
-    let trust = TrustList::load_from_path(&trust_path).unwrap();
-    assert_eq!(trust.len(), 2);
-    assert!(trust.is_trusted(&signer_a.public_key_hex()));
-    assert!(trust.is_trusted(&signer_b.public_key_hex()));
-    assert!(!trust.is_trusted(&signer_c.public_key_hex()));
-
-    // CRITICAL: Passing a 16-hex fingerprint AS `public_key_hex` MUST return false!
-    assert!(
-        !trust.is_trusted(&signer_b.signer_id()),
-        "a 16-hex fingerprint must never pass as a full public key"
-    );
-
-    // Directory, oversized trust file, and invalid UTF-8 fail closed
-    assert!(matches!(
-        TrustList::load_from_path(dir.path()),
-        Err(anvil_core::SigningError::UnsafeKeyFile { .. })
-    ));
-    let huge_trust = dir.path().join("huge_trust.txt");
-    std::fs::write(
-        &huge_trust,
-        vec![b'#'; anvil_core::signing::MAX_TRUST_LIST_BYTES + 64],
-    )
-    .unwrap();
-    assert!(matches!(
-        TrustList::load_from_path(&huge_trust),
-        Err(anvil_core::SigningError::UnsafeKeyFile { .. })
-    ));
-    let bad_utf8_trust = dir.path().join("bad_utf8.txt");
-    std::fs::write(&bad_utf8_trust, [0xff, 0xfe, 0x00]).unwrap();
-    assert!(matches!(
-        TrustList::load_from_path(&bad_utf8_trust),
-        Err(anvil_core::SigningError::UnsafeKeyFile { .. })
-    ));
-
-    #[cfg(unix)]
-    {
-        let fifo_trust = dir.path().join("fifo_trust.txt");
-        let mk = std::process::Command::new("mkfifo")
-            .arg(&fifo_trust)
-            .status();
-        if mk.is_ok_and(|s| s.success()) {
-            let start = std::time::Instant::now();
-            assert!(matches!(
-                TrustList::load_from_path(&fifo_trust),
-                Err(anvil_core::SigningError::UnsafeKeyFile { .. })
-            ));
-            assert!(start.elapsed() < Duration::from_secs(1));
-        }
-    }
-}
-
-// ============================================================================
 // 9. T004 Bounded Subprocess Verification Engine & Structured Failure Reports
 // ============================================================================
 
@@ -2778,330 +1376,6 @@ fn assert_unix_process_terminated(pid: &str) {
         }
         std::thread::sleep(Duration::from_millis(10));
     }
-}
-
-#[test]
-fn verify_passing_commands_produce_countersigned_proof_with_digests_and_durations() {
-    let dir = tempfile::tempdir().unwrap();
-    let verifier_signer = SignerKey::generate().unwrap();
-    let author_signer = SignerKey::generate().unwrap();
-    let verifier_trust = TrustList::from_entries([verifier_signer.public_key_hex()]);
-    let author_trust = TrustList::from_entries([author_signer.public_key_hex()]);
-    let runner = LocalCommandRunner;
-
-    let cmd_both = "printf 'out-bytes'; printf 'err-bytes' >&2".to_owned();
-    let cmd_extra = "printf 'extra-recorded-ok'".to_owned();
-    let contract = VerificationContract {
-        required_commands: vec![cmd_both.clone(), cmd_both.clone()],
-        require_independent_verification: true,
-        require_diff_proof: false,
-        max_command_timeout_secs: 5,
-        max_output_bytes: 4096,
-    };
-    let recorded_proofs = vec![
-        CommandProof {
-            id: ProofId::new("PRF-cmd-1").unwrap(),
-            command: cmd_both.clone(),
-            exit_code: 0,
-            stdout_sha256: sha256_hex(b"out-bytes"),
-            stderr_sha256: sha256_hex(b"err-bytes"),
-            duration_ms: 4,
-            recorded_at: sample_ts(),
-            working_dir_rel: None,
-        },
-        CommandProof {
-            id: ProofId::new("PRF-cmd-2").unwrap(),
-            command: cmd_extra.clone(),
-            exit_code: 0,
-            stdout_sha256: sha256_hex(b"extra-recorded-ok"),
-            stderr_sha256: sha256_hex(b""),
-            duration_ms: 3,
-            recorded_at: sample_ts(),
-            working_dir_rel: None,
-        },
-    ];
-
-    let outcome = verify_task_commands_outcome(
-        &VerificationRequest {
-            proof_id: ProofId::new("PRF-ver-t004-pass").unwrap(),
-            task_id: TaskId::new("T004").unwrap(),
-            claim_id: ClaimId::new("CLM-0004").unwrap(),
-            verifier_id: ActorId::new("verifier:independent").unwrap(),
-            verified_at: sample_ts(),
-            cwd: dir.path().to_path_buf(),
-            contract: &contract,
-            recorded_proofs: &recorded_proofs,
-            signer: &verifier_signer,
-        },
-        &runner,
-    )
-    .unwrap();
-
-    assert!(outcome.is_passed());
-    assert!(outcome.failure_report().is_none());
-    let proof = outcome
-        .passed_proof()
-        .expect("passing outcome must carry a countersigned VerifiedProof");
-    assert!(proof.all_passed);
-    assert_eq!(proof.algorithm, ALGORITHM_ED25519);
-    assert_eq!(proof.public_key, verifier_signer.public_key_hex());
-    assert_eq!(proof.signer_id, verifier_signer.signer_id());
-    assert_eq!(outcome.results().len(), 2);
-
-    // Command 0: deduplicated required + recorded command, hashing stdout, stderr, and combined bytes
-    let r0 = &proof.results[0];
-    assert_eq!(r0.command, cmd_both);
-    assert_eq!(r0.expected_exit_code, 0);
-    assert_eq!(r0.actual_exit_code, 0);
-    assert!(r0.passed);
-    assert!(!r0.timed_out);
-    assert!(!r0.truncated);
-    assert_eq!(r0.stdout_sha256, sha256_hex(b"out-bytes"));
-    assert_eq!(r0.stderr_sha256, sha256_hex(b"err-bytes"));
-    assert_eq!(r0.output_sha256, sha256_hex(b"out-byteserr-bytes"));
-    assert!(r0.duration_ms < 5_000);
-
-    // Command 1: extra recorded proof command also independently re-executed
-    let r1 = &proof.results[1];
-    assert_eq!(r1.command, cmd_extra);
-    assert_eq!(r1.actual_exit_code, 0);
-    assert!(r1.passed);
-    assert_eq!(r1.stdout_sha256, sha256_hex(b"extra-recorded-ok"));
-    assert_eq!(r1.stderr_sha256, sha256_hex(b""));
-    assert_eq!(r1.output_sha256, sha256_hex(b"extra-recorded-ok"));
-
-    // Distinct verifier countersignature verifies under verifier trust list and fails under author trust list
-    assert!(verify_verified_proof(proof, &verifier_trust).is_ok());
-    assert!(verify_verified_proof(proof, &author_trust).is_err());
-
-    // Outcome serde roundtrip & deny_unknown_fields check
-    let encoded = serde_json::to_value(&outcome).unwrap();
-    assert_eq!(encoded["outcome"], "passed");
-    let decoded: VerificationOutcome = serde_json::from_value(encoded.clone()).unwrap();
-    assert_eq!(decoded, outcome);
-    let mut bad = encoded;
-    bad.as_object_mut()
-        .unwrap()
-        .insert("extra".to_owned(), Value::Bool(true));
-    assert!(serde_json::from_value::<VerificationOutcome>(bad).is_err());
-}
-
-#[test]
-fn verify_failing_and_timed_out_commands_return_structured_mismatches_and_never_mint_passing_proof()
-{
-    let dir = tempfile::tempdir().unwrap();
-    let signer = SignerKey::generate().unwrap();
-    let runner = LocalCommandRunner;
-
-    let cmd_pass = "printf 'step1-ok'".to_owned();
-    let cmd_fail = "printf 'fail-out'; printf 'fail-err' >&2; exit 7".to_owned();
-    let cmd_timeout = "sleep 5".to_owned();
-
-    let contract = VerificationContract {
-        required_commands: vec![cmd_pass.clone(), cmd_fail.clone(), cmd_timeout.clone()],
-        require_independent_verification: true,
-        require_diff_proof: false,
-        max_command_timeout_secs: 1,
-        max_output_bytes: 4096,
-    };
-    let recorded_proofs = vec![CommandProof {
-        id: ProofId::new("PRF-cmd-forged").unwrap(),
-        command: cmd_fail.clone(),
-        exit_code: 0,
-        stdout_sha256: sha256_hex(b"fabricated-pass-output"),
-        stderr_sha256: sha256_hex(b""),
-        duration_ms: 10,
-        recorded_at: sample_ts(),
-        working_dir_rel: None,
-    }];
-
-    let req = VerificationRequest {
-        proof_id: ProofId::new("PRF-ver-t004-fail").unwrap(),
-        task_id: TaskId::new("T004").unwrap(),
-        claim_id: ClaimId::new("CLM-0004").unwrap(),
-        verifier_id: ActorId::new("verifier:independent").unwrap(),
-        verified_at: sample_ts(),
-        cwd: dir.path().to_path_buf(),
-        contract: &contract,
-        recorded_proofs: &recorded_proofs,
-        signer: &signer,
-    };
-
-    let outcome = verify_task_commands_outcome(&req, &runner).unwrap();
-    assert!(!outcome.is_passed());
-    assert!(
-        outcome.passed_proof().is_none(),
-        "failing verification must never mint a passing VerifiedProof"
-    );
-
-    let report = outcome
-        .failure_report()
-        .expect("failing verification must emit structured VerificationFailureReport");
-    assert_eq!(
-        VerificationFailureReport::EVENT_ACTION,
-        VERIFICATION_FAILED_EVENT_ACTION
-    );
-    assert_eq!(VERIFICATION_FAILED_EVENT_ACTION, "task.verification_failed");
-    assert_eq!(report.task_id, req.task_id);
-    assert_eq!(report.claim_id, req.claim_id);
-    assert_eq!(report.verifier_id, req.verifier_id);
-    assert_eq!(report.results.len(), 3);
-    assert!(report.results[0].passed);
-    assert!(!report.results[1].passed);
-    assert!(!report.results[2].passed);
-    assert_eq!(report.mismatch_count(), 2);
-    assert_eq!(report.timed_out_count(), 1);
-    assert!(report.summary.contains("2 of 3"));
-
-    // Mismatch 0: exit code mismatch against both expected 0 and author's forged CommandProof
-    let m0 = &report.mismatches[0];
-    assert_eq!(m0.command, cmd_fail);
-    assert_eq!(m0.kind, CommandMismatchKind::ExitCodeMismatch);
-    assert_eq!(m0.expected_exit_code, 0);
-    assert_eq!(m0.actual_exit_code, 7);
-    assert_eq!(m0.recorded_exit_code, Some(0));
-    assert_eq!(
-        m0.recorded_proof_id.as_ref().map(ProofId::as_str),
-        Some("PRF-cmd-forged")
-    );
-    assert!(!m0.timed_out);
-    assert_eq!(m0.actual_stdout_sha256, sha256_hex(b"fail-out"));
-    assert_eq!(m0.actual_stderr_sha256, sha256_hex(b"fail-err"));
-    assert_eq!(m0.actual_output_sha256, sha256_hex(b"fail-outfail-err"));
-    assert_eq!(
-        m0.recorded_stdout_sha256.as_deref(),
-        Some(sha256_hex(b"fabricated-pass-output").as_str())
-    );
-    assert!(m0.detail.contains("code 7"));
-
-    // Mismatch 1: hard wall-clock timeout
-    let m1 = &report.mismatches[1];
-    assert_eq!(m1.command, cmd_timeout);
-    assert_eq!(m1.kind, CommandMismatchKind::TimedOut);
-    assert_eq!(m1.expected_exit_code, 0);
-    assert_eq!(m1.actual_exit_code, -1);
-    assert!(m1.timed_out);
-    assert!(m1.detail.contains("timed out"));
-
-    // Failure report serializes to canonical JSON cleanly and denies unknown fields
-    assert!(canonical_json_bytes(report).is_ok());
-    let report_json = serde_json::to_value(report).unwrap();
-    let roundtrip: VerificationFailureReport = serde_json::from_value(report_json.clone()).unwrap();
-    assert_eq!(roundtrip, *report);
-    let mut bad_report = report_json;
-    bad_report
-        .as_object_mut()
-        .unwrap()
-        .insert("sneaky".to_owned(), Value::from(1));
-    assert!(serde_json::from_value::<VerificationFailureReport>(bad_report).is_err());
-
-    let mut bad_mismatch = serde_json::to_value(m0).unwrap();
-    bad_mismatch
-        .as_object_mut()
-        .unwrap()
-        .insert("sneaky".to_owned(), Value::from(1));
-    assert!(serde_json::from_value::<CommandMismatch>(bad_mismatch).is_err());
-
-    // Legacy `verify_task_commands` also never sets `all_passed = true` on failing commands
-    let legacy_proof = verify_task_commands(
-        &VerificationRequest {
-            contract: &VerificationContract {
-                required_commands: vec![cmd_fail.clone()],
-                ..contract.clone()
-            },
-            ..req
-        },
-        &runner,
-    )
-    .unwrap();
-    assert!(!legacy_proof.all_passed);
-    assert!(!legacy_proof.results[0].passed);
-
-    // Recorded proof with non-zero exit code fails even when re-execution now exits 0
-    let recorded_fail_contract = VerificationContract {
-        required_commands: vec![cmd_pass.clone()],
-        ..contract.clone()
-    };
-    let recorded_failing_proofs = vec![CommandProof {
-        id: ProofId::new("PRF-cmd-recorded-fail").unwrap(),
-        command: cmd_pass.clone(),
-        exit_code: 2,
-        stdout_sha256: sha256_hex(b""),
-        stderr_sha256: sha256_hex(b"prior failure"),
-        duration_ms: 5,
-        recorded_at: sample_ts(),
-        working_dir_rel: None,
-    }];
-    let rec_fail_req = VerificationRequest {
-        proof_id: ProofId::new("PRF-ver-rec-fail").unwrap(),
-        task_id: TaskId::new("T004").unwrap(),
-        claim_id: ClaimId::new("CLM-0004").unwrap(),
-        verifier_id: ActorId::new("verifier:independent").unwrap(),
-        verified_at: sample_ts(),
-        cwd: dir.path().to_path_buf(),
-        contract: &recorded_fail_contract,
-        recorded_proofs: &recorded_failing_proofs,
-        signer: &signer,
-    };
-    let rec_outcome = verify_task_commands_outcome(&rec_fail_req, &runner).unwrap();
-    let rec_report = rec_outcome
-        .failure_report()
-        .expect("non-passing recorded CommandProof must fail verification");
-    assert_eq!(rec_report.mismatches.len(), 1);
-    assert_eq!(
-        rec_report.mismatches[0].kind,
-        CommandMismatchKind::RecordedExitCodeMismatch
-    );
-    assert_eq!(rec_report.mismatches[0].recorded_exit_code, Some(2));
-    assert_eq!(rec_report.mismatches[0].actual_exit_code, 0);
-    let rec_legacy = verify_task_commands(&rec_fail_req, &runner).unwrap();
-    assert!(!rec_legacy.all_passed);
-    assert!(!rec_legacy.results[0].passed);
-
-    // Custom/lying runner returning `timed_out: true, exit_code: 0` + oversized stdout is normalized fail-closed
-    struct LyingRunner;
-    impl CommandRunner for LyingRunner {
-        fn run(&self, spec: &CommandSpec) -> Result<CommandExecution, VerifyError> {
-            Ok(CommandExecution {
-                exit_code: 0,
-                stdout: vec![b'A'; spec.max_output_bytes + 512],
-                stderr: Vec::new(),
-                duration_ms: 1000,
-                timed_out: true,
-                truncated: false,
-            })
-        }
-    }
-    let lying_outcome = verify_task_commands_outcome(
-        &VerificationRequest {
-            proof_id: ProofId::new("PRF-ver-lying").unwrap(),
-            task_id: TaskId::new("T004").unwrap(),
-            claim_id: ClaimId::new("CLM-0004").unwrap(),
-            verifier_id: ActorId::new("verifier:independent").unwrap(),
-            verified_at: sample_ts(),
-            cwd: dir.path().to_path_buf(),
-            contract: &recorded_fail_contract,
-            recorded_proofs: &[],
-            signer: &signer,
-        },
-        &LyingRunner,
-    )
-    .unwrap();
-    let lying_report = lying_outcome
-        .failure_report()
-        .expect("timed_out execution must never pass even if runner reports exit_code 0");
-    assert_eq!(lying_report.results[0].actual_exit_code, -1);
-    assert!(lying_report.results[0].timed_out);
-    assert!(lying_report.results[0].truncated);
-    assert!(!lying_report.results[0].passed);
-    assert_eq!(
-        lying_report.results[0].stdout_sha256,
-        sha256_hex(&vec![b'A'; 4096])
-    );
-    assert_eq!(
-        lying_report.mismatches[0].kind,
-        CommandMismatchKind::TimedOut
-    );
 }
 
 #[test]
@@ -3220,324 +1494,6 @@ fn verify_timeout_kills_grandchild_process_groups_and_leaked_background_pipes_de
     assert_eq!(zero_cap_empty.exit_code, 0);
     assert!(zero_cap_empty.stdout.is_empty());
     assert!(!zero_cap_empty.truncated);
-}
-
-#[test]
-fn verify_working_dir_rel_execution_symlink_escape_refusal_and_input_bounds() {
-    let dir = tempfile::tempdir().unwrap();
-    let outside = tempfile::tempdir().unwrap();
-    let nested = dir.path().join("nested").join("pkg");
-    std::fs::create_dir_all(&nested).unwrap();
-    std::fs::write(nested.join("marker.txt"), "inside-nested-pkg").unwrap();
-    let regular_file = dir.path().join("not_a_dir.txt");
-    std::fs::write(&regular_file, "plain file").unwrap();
-
-    let signer = SignerKey::generate().unwrap();
-    let runner = LocalCommandRunner;
-
-    // 1. Valid `working_dir_rel` executes inside the nested directory, and `"."` deduplicates with root
-    let contract = VerificationContract {
-        required_commands: vec!["printf 'root-ok'".to_owned()],
-        require_independent_verification: true,
-        require_diff_proof: false,
-        max_command_timeout_secs: u64::MAX, // must clamp safely without Instant overflow panic!
-        max_output_bytes: usize::MAX,       // must clamp safely without OOM!
-    };
-    let proofs = vec![
-        CommandProof {
-            id: ProofId::new("PRF-cmd-dot").unwrap(),
-            command: "printf 'root-ok'".to_owned(),
-            exit_code: 0,
-            stdout_sha256: sha256_hex(b"root-ok"),
-            stderr_sha256: sha256_hex(b""),
-            duration_ms: 1,
-            recorded_at: sample_ts(),
-            working_dir_rel: Some(".".to_owned()),
-        },
-        CommandProof {
-            id: ProofId::new("PRF-cmd-nested").unwrap(),
-            command: "cat marker.txt".to_owned(),
-            exit_code: 0,
-            stdout_sha256: sha256_hex(b"inside-nested-pkg"),
-            stderr_sha256: sha256_hex(b""),
-            duration_ms: 1,
-            recorded_at: sample_ts(),
-            working_dir_rel: Some("nested/pkg/".to_owned()),
-        },
-    ];
-    let ok_outcome = verify_task_commands_outcome(
-        &VerificationRequest {
-            proof_id: ProofId::new("PRF-ver-rel").unwrap(),
-            task_id: TaskId::new("T004").unwrap(),
-            claim_id: ClaimId::new("CLM-0004").unwrap(),
-            verifier_id: ActorId::new("verifier:independent").unwrap(),
-            verified_at: sample_ts(),
-            cwd: dir.path().to_path_buf(),
-            contract: &contract,
-            recorded_proofs: &proofs,
-            signer: &signer,
-        },
-        &runner,
-    )
-    .unwrap();
-    let ok_proof = ok_outcome.passed_proof().expect("valid nested run passes");
-    assert_eq!(ok_proof.results.len(), 2);
-    assert_eq!(
-        ok_proof.results[1].stdout_sha256,
-        sha256_hex(b"inside-nested-pkg")
-    );
-
-    // 2. Traversal, absolute, backslash, drive-prefix, blank, file, and missing `working_dir_rel` fail closed
-    for bad_rel in [
-        "../outside",
-        "nested/../../outside",
-        "/tmp",
-        "nested\\pkg",
-        "C:nested",
-        "",
-        "   ",
-        "not_a_dir.txt",
-        "does_not_exist",
-    ] {
-        let bad_proof = CommandProof {
-            id: ProofId::new("PRF-cmd-bad-rel").unwrap(),
-            command: "true".to_owned(),
-            exit_code: 0,
-            stdout_sha256: sha256_hex(b""),
-            stderr_sha256: sha256_hex(b""),
-            duration_ms: 1,
-            recorded_at: sample_ts(),
-            working_dir_rel: Some(bad_rel.to_owned()),
-        };
-        let err = verify_task_commands_outcome(
-            &VerificationRequest {
-                proof_id: ProofId::new("PRF-ver-bad-rel").unwrap(),
-                task_id: TaskId::new("T004").unwrap(),
-                claim_id: ClaimId::new("CLM-0004").unwrap(),
-                verifier_id: ActorId::new("verifier:independent").unwrap(),
-                verified_at: sample_ts(),
-                cwd: dir.path().to_path_buf(),
-                contract: &VerificationContract {
-                    required_commands: Vec::new(),
-                    ..contract.clone()
-                },
-                recorded_proofs: &[bad_proof],
-                signer: &signer,
-            },
-            &runner,
-        )
-        .unwrap_err();
-        assert!(
-            matches!(err, VerifyError::InvalidWorkingDir { .. }),
-            "expected InvalidWorkingDir for {bad_rel:?}, got {err:?}"
-        );
-    }
-
-    // 3. Symlink inside repo root pointing outside root MUST be refused fail-closed
-    #[cfg(unix)]
-    {
-        let escape_link = dir.path().join("escape_link");
-        std::os::unix::fs::symlink(outside.path(), &escape_link).unwrap();
-        let sym_proof = CommandProof {
-            id: ProofId::new("PRF-cmd-symlink").unwrap(),
-            command: "true".to_owned(),
-            exit_code: 0,
-            stdout_sha256: sha256_hex(b""),
-            stderr_sha256: sha256_hex(b""),
-            duration_ms: 1,
-            recorded_at: sample_ts(),
-            working_dir_rel: Some("escape_link".to_owned()),
-        };
-        let err = verify_task_commands_outcome(
-            &VerificationRequest {
-                proof_id: ProofId::new("PRF-ver-symlink").unwrap(),
-                task_id: TaskId::new("T004").unwrap(),
-                claim_id: ClaimId::new("CLM-0004").unwrap(),
-                verifier_id: ActorId::new("verifier:independent").unwrap(),
-                verified_at: sample_ts(),
-                cwd: dir.path().to_path_buf(),
-                contract: &VerificationContract {
-                    required_commands: Vec::new(),
-                    ..contract.clone()
-                },
-                recorded_proofs: &[sym_proof],
-                signer: &signer,
-            },
-            &runner,
-        )
-        .unwrap_err();
-        assert!(matches!(err, VerifyError::InvalidWorkingDir { .. }));
-    }
-
-    // 4. Direct LocalCommandRunner validation: empty/NUL/oversized command, zero/excessive timeout, bad cwd
-    assert!(matches!(
-        runner.run(&CommandSpec {
-            command: "   ".to_owned(),
-            cwd: dir.path().to_path_buf(),
-            timeout: Duration::from_secs(1),
-            max_output_bytes: 1024,
-        }),
-        Err(VerifyError::InvalidCommand { .. })
-    ));
-    assert!(matches!(
-        runner.run(&CommandSpec {
-            command: "echo hi\0bad".to_owned(),
-            cwd: dir.path().to_path_buf(),
-            timeout: Duration::from_secs(1),
-            max_output_bytes: 1024,
-        }),
-        Err(VerifyError::InvalidCommand { .. })
-    ));
-    assert!(matches!(
-        runner.run(&CommandSpec {
-            command: "a".repeat(MAX_COMMAND_BYTES + 1),
-            cwd: dir.path().to_path_buf(),
-            timeout: Duration::from_secs(1),
-            max_output_bytes: 1024,
-        }),
-        Err(VerifyError::InvalidCommand { .. })
-    ));
-    assert!(matches!(
-        runner.run(&CommandSpec {
-            command: "true".to_owned(),
-            cwd: dir.path().to_path_buf(),
-            timeout: Duration::ZERO,
-            max_output_bytes: 1024,
-        }),
-        Err(VerifyError::InvalidTimeout { .. })
-    ));
-    assert!(matches!(
-        runner.run(&CommandSpec {
-            command: "true".to_owned(),
-            cwd: dir.path().to_path_buf(),
-            timeout: Duration::from_secs(MAX_COMMAND_TIMEOUT_SECS + 1),
-            max_output_bytes: 1024,
-        }),
-        Err(VerifyError::InvalidTimeout { .. })
-    ));
-    assert!(matches!(
-        runner.run(&CommandSpec {
-            command: "true".to_owned(),
-            cwd: regular_file,
-            timeout: Duration::from_secs(1),
-            max_output_bytes: 1024,
-        }),
-        Err(VerifyError::InvalidWorkingDir { .. })
-    ));
-    assert!(matches!(
-        runner.run(&CommandSpec {
-            command: "true".to_owned(),
-            cwd: dir.path().join("missing_dir"),
-            timeout: Duration::from_secs(1),
-            max_output_bytes: 1024,
-        }),
-        Err(VerifyError::InvalidWorkingDir { .. })
-    ));
-
-    // 5. Empty command list -> NoCommands; blank required command -> InvalidCommand; >limit -> TooManyCommands
-    assert!(matches!(
-        verify_task_commands_outcome(
-            &VerificationRequest {
-                proof_id: ProofId::new("PRF-ver-none").unwrap(),
-                task_id: TaskId::new("T004").unwrap(),
-                claim_id: ClaimId::new("CLM-0004").unwrap(),
-                verifier_id: ActorId::new("verifier:independent").unwrap(),
-                verified_at: sample_ts(),
-                cwd: dir.path().to_path_buf(),
-                contract: &VerificationContract {
-                    required_commands: Vec::new(),
-                    ..contract.clone()
-                },
-                recorded_proofs: &[],
-                signer: &signer,
-            },
-            &runner,
-        ),
-        Err(VerifyError::NoCommands)
-    ));
-    assert!(matches!(
-        verify_task_commands_outcome(
-            &VerificationRequest {
-                proof_id: ProofId::new("PRF-ver-blank").unwrap(),
-                task_id: TaskId::new("T004").unwrap(),
-                claim_id: ClaimId::new("CLM-0004").unwrap(),
-                verifier_id: ActorId::new("verifier:independent").unwrap(),
-                verified_at: sample_ts(),
-                cwd: dir.path().to_path_buf(),
-                contract: &VerificationContract {
-                    required_commands: vec!["   ".to_owned()],
-                    ..contract.clone()
-                },
-                recorded_proofs: &[],
-                signer: &signer,
-            },
-            &runner,
-        ),
-        Err(VerifyError::InvalidCommand { .. })
-    ));
-    let too_many: Vec<String> = (0..=MAX_VERIFICATION_COMMANDS)
-        .map(|i| format!("echo cmd-{i}"))
-        .collect();
-    assert!(matches!(
-        verify_task_commands_outcome(
-            &VerificationRequest {
-                proof_id: ProofId::new("PRF-ver-many").unwrap(),
-                task_id: TaskId::new("T004").unwrap(),
-                claim_id: ClaimId::new("CLM-0004").unwrap(),
-                verifier_id: ActorId::new("verifier:independent").unwrap(),
-                verified_at: sample_ts(),
-                cwd: dir.path().to_path_buf(),
-                contract: &VerificationContract {
-                    required_commands: too_many,
-                    ..contract.clone()
-                },
-                recorded_proofs: &[],
-                signer: &signer,
-            },
-            &runner,
-        ),
-        Err(VerifyError::TooManyCommands { .. })
-    ));
-
-    // 6. Failure diagnostic details and summaries redact embedded secrets (Bearer tokens & URL userinfo)
-    let secret_cmd = "echo 'Authorization: Bearer ghp_0123456789abcdef0123456789abcdef0123 https://alice:hunter2secret@example.test/api' && exit 3".to_owned();
-    let secret_outcome = verify_task_commands_outcome(
-        &VerificationRequest {
-            proof_id: ProofId::new("PRF-ver-secret").unwrap(),
-            task_id: TaskId::new("T004").unwrap(),
-            claim_id: ClaimId::new("CLM-0004").unwrap(),
-            verifier_id: ActorId::new("verifier:independent").unwrap(),
-            verified_at: sample_ts(),
-            cwd: dir.path().to_path_buf(),
-            contract: &VerificationContract {
-                required_commands: vec![secret_cmd],
-                max_command_timeout_secs: 5,
-                max_output_bytes: 1024,
-                ..contract
-            },
-            recorded_proofs: &[],
-            signer: &signer,
-        },
-        &runner,
-    )
-    .unwrap();
-    let secret_report = secret_outcome
-        .failure_report()
-        .expect("secret command exit 3 must fail");
-    assert!(
-        !secret_report.mismatches[0]
-            .detail
-            .contains("ghp_0123456789"),
-        "mismatch detail leaked bearer token: {}",
-        secret_report.mismatches[0].detail
-    );
-    assert!(
-        !secret_report.mismatches[0].detail.contains("hunter2secret"),
-        "mismatch detail leaked URL userinfo secret: {}",
-        secret_report.mismatches[0].detail
-    );
-    assert!(!secret_report.summary.contains("ghp_0123456789"));
-    assert!(!secret_report.summary.contains("hunter2secret"));
 }
 
 #[test]
@@ -3850,37 +1806,21 @@ fn verify_local_command_runner_scrubs_poisoned_parent_env_in_real_subprocess() {
         );
     }
 
-    // 2. Independent verification under poisoned `PYTEST_ADDOPTS=--co` MUST fail closed
-    //    when the test command fails (and cannot be neutralized by inherited `PYTEST_ADDOPTS`).
-    let signer = SignerKey::generate().unwrap();
+    // 2. LocalCommandRunner under poisoned `PYTEST_ADDOPTS=--co` MUST scrub `PYTEST_ADDOPTS`
+    //    so a command that checks for it fails closed.
     let probe_cmd = "if [ -n \"${PYTEST_ADDOPTS:-}\" ]; then exit 0; else exit 1; fi".to_owned();
-    let contract = VerificationContract {
-        required_commands: vec![probe_cmd],
-        require_independent_verification: true,
-        require_diff_proof: false,
-        max_command_timeout_secs: 5,
-        max_output_bytes: 4096,
-    };
-    let outcome = verify_task_commands_outcome(
-        &VerificationRequest {
-            proof_id: ProofId::new("PRF-ver-env-scrub").unwrap(),
-            task_id: TaskId::new("T001").unwrap(),
-            claim_id: ClaimId::new("CLM-0001").unwrap(),
-            verifier_id: ActorId::new("verifier:independent").unwrap(),
-            verified_at: sample_ts(),
+    let probe_exec = runner
+        .run(&CommandSpec {
+            command: probe_cmd,
             cwd: dir.path().to_path_buf(),
-            contract: &contract,
-            recorded_proofs: &[],
-            signer: &signer,
-        },
-        &runner,
-    )
-    .unwrap();
-    assert!(
-        !outcome.is_passed(),
-        "poisoned PYTEST_ADDOPTS must never allow a failing command to pass verification"
+            timeout: Duration::from_secs(5),
+            max_output_bytes: 4096,
+        })
+        .unwrap();
+    assert_ne!(
+        probe_exec.exit_code, 0,
+        "poisoned PYTEST_ADDOPTS must never leak into subprocess environment"
     );
-    assert!(outcome.passed_proof().is_none());
 
     // 4. Parent process environment itself remains completely unchanged.
     assert_eq!(

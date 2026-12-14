@@ -15,11 +15,10 @@ use anvil_core::packets::render_work_packet_with_prd;
 use anvil_core::{
     AcceptanceDecision, ActorId, CanonicalLimits, ClaimId, EvidenceCategory, MAX_PRD_BYTES,
     NoticeInput, NoticeKind, NoticeRecord, PacketClaimRef, PacketDependencyRef, PacketError,
-    ParsedPrd, PrdId, ProofKind, RequiredProofSpec, ReviewerReceipt, TaskId, TaskStatus, TaskType,
-    Timestamp, TrustList, WorkPacketInput, WorktreeKind, canonical_json_bytes_with_limits,
-    clear_lasting_notices_at, consume_notices_for_actor, inspect_open_notices, parse_prd,
-    record_notice, redact_json_value, redact_json_value_preserving_d001_fields, redact_text,
-    render_work_packet,
+    ParsedPrd, PrdId, ProofKind, RequiredProofSpec, TaskId, TaskStatus, TaskType, Timestamp,
+    WorkPacketInput, WorktreeKind, canonical_json_bytes_with_limits, clear_lasting_notices_at,
+    consume_notices_for_actor, inspect_open_notices, parse_prd, record_notice, redact_json_value,
+    redact_json_value_preserving_d001_fields, redact_text, render_work_packet,
 };
 use anvil_store::is_initialized_state_dir;
 use anvil_store::{
@@ -37,7 +36,6 @@ use thiserror::Error;
 use crate::{AnvilMcpServer, EnvLookup, HarnessKind, detect_harness_from_env};
 
 const MAX_GITDIR_POINTER_BYTES: usize = 4 * 1024;
-const MAX_LOCAL_JSON_FILE_BYTES: usize = 4 * 1024 * 1024;
 const DEFAULT_COMPACT_TASK_LIMIT: usize = 50;
 const ANVIL_MANAGED_WORKTREE_MARKER: &str = "anvil-managed";
 const ANVIL_WORKTREES_DIRNAME: &str = ".worktrees";
@@ -56,9 +54,6 @@ pub enum ToolError {
 
     #[error(transparent)]
     Canonical(#[from] anvil_core::CanonicalJsonError),
-
-    #[error(transparent)]
-    Signing(#[from] anvil_core::SigningError),
 
     #[error(transparent)]
     Packet(#[from] anvil_core::PacketError),
@@ -132,7 +127,6 @@ impl ToolError {
             Self::PrdParseFailed { .. } => "prd_parse_failed",
             Self::BatchPartialFailure { .. } => "batch_partial_failure",
             Self::CheckFailed { .. } => "evidence_gate_failed",
-            Self::Signing(_) => "signing_error",
             Self::Core(_) => "core_error",
             Self::Canonical(_) => "canonical_json_error",
             Self::Packet(_) => "packet_error",
@@ -198,7 +192,6 @@ impl ToolError {
                             json!({"advisory_only": true,"command_results": command_results(commands),"evidence_gate": report,"evidence_gate_preview": report})
                         }
                         GateDetail::Evidence(report) => json!(report),
-                        GateDetail::Delegated(report) => json!(report),
                     };
                     obj.insert("details".into(), details);
                 }
@@ -732,27 +725,12 @@ pub struct ApplyReviewDecisionParams {
     /// Review decision (`approved` or `rejected`); required unless `supersede` is true (CLI: `--decision`).
     #[serde(default)]
     pub decision: Option<DecisionParam>,
-    /// Directory containing reviewer `ed25519.pem` (CLI: `--keys-dir`).
-    #[serde(default)]
-    pub keys_dir: Option<String>,
-    /// Fail-closed trust list file for reviewer keys (CLI: `--trust-list`).
-    #[serde(default)]
-    pub trust_list: Option<String>,
-    /// Fail-closed trust list file for verifier keys (CLI: `--verifier-trust-list`).
-    #[serde(default)]
-    pub verifier_trust_list: Option<String>,
     /// Optional reviewer rationale (CLI: `--rationale`).
     #[serde(default)]
     pub rationale: Option<String>,
     /// Leave approved task in `accepted` instead of finalizing `accepted -> done` (CLI: `--no-complete`).
     #[serde(default)]
     pub no_complete: bool,
-    /// Opt-in delegated campaign policy ID (`N >= 3` receipts) (CLI: `--delegated-policy-id`).
-    #[serde(default)]
-    pub delegated_policy_id: Option<String>,
-    /// Path to JSON array of structured `ReviewerReceipt`s (CLI: `--receipts-file`).
-    #[serde(default)]
-    pub receipts_file: Option<String>,
     /// Close specified tasks as superseded (`closed`) (CLI: `--supersede`).
     #[serde(default)]
     pub supersede: bool,
@@ -780,22 +758,6 @@ pub struct ApplyReviewDecisionParams {
     /// Actor identity (CLI: `--actor`).
     #[serde(default)]
     pub actor: Option<String>,
-}
-
-fn regular_config_if_present(path: &Path) -> Result<Option<PathBuf>, ToolError> {
-    match fs::symlink_metadata(path) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() || !meta.is_file() {
-                return Err(ToolError::InvalidInput(format!(
-                    "refusing to load symlink or non-regular config file: {}",
-                    path.display()
-                )));
-            }
-            Ok(Some(path.to_path_buf()))
-        }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(err) => Err(ToolError::Io(err)),
-    }
 }
 
 fn resolve_workspace(
@@ -2926,54 +2888,6 @@ pub(crate) fn handle_apply_review_decision(
         params.reviewer.as_deref().or(scope.actor),
         "human:reviewer",
     )?;
-    let resolve_user_path = |raw: &str| -> PathBuf {
-        let p = PathBuf::from(raw);
-        if p.is_absolute() {
-            p
-        } else {
-            ws.working_dir.join(p)
-        }
-    };
-    let keys_dir = params
-        .keys_dir
-        .as_deref()
-        .map(resolve_user_path)
-        .or_else(|| ws.config.keys_dir.clone())
-        .unwrap_or_else(|| ws.state_dir.join("keys"));
-    let trust_list_path = params
-        .trust_list
-        .as_deref()
-        .map(resolve_user_path)
-        .or_else(|| ws.config.trust_list_path.clone())
-        .unwrap_or_else(|| ws.state_dir.join("trusted_reviewers.txt"));
-
-    let signer = anvil_core::load_or_create_signer(&keys_dir)?;
-    let _ = regular_config_if_present(&trust_list_path)?;
-    let reviewer_trust = TrustList::load_from_path(&trust_list_path)?;
-    let verifier_trust = match params.verifier_trust_list.as_deref() {
-        Some(path) => {
-            let resolved = resolve_user_path(path);
-            let _ = regular_config_if_present(&resolved)?;
-            TrustList::load_from_path(&resolved)?
-        }
-        None => reviewer_trust.clone(),
-    };
-
-    let all_receipts: Option<Vec<ReviewerReceipt>> = match params.receipts_file.as_deref() {
-        Some(path) => {
-            let resolved = resolve_user_path(path);
-            let raw = read_bounded_utf8_with_limit(&resolved, MAX_LOCAL_JSON_FILE_BYTES)?;
-            Some(serde_json::from_str(&raw)?)
-        }
-        None => None,
-    };
-
-    if params.delegated_policy_id.is_some() != all_receipts.is_some() {
-        return Err(ToolError::InvalidInput(
-            "`delegated_policy_id` and `receipts_file` must be supplied together".to_owned(),
-        ));
-    }
-
     let is_batch = target_ids.len() > 1;
     let mut applied = Vec::new();
     let mut failed = Vec::new();
@@ -2988,14 +2902,8 @@ pub(crate) fn handle_apply_review_decision(
             params.claim.as_deref(),
             &reviewer,
             decision,
-            &signer,
-            &reviewer_trust,
-            &verifier_trust,
             params.rationale.clone(),
             params.no_complete,
-            params.delegated_policy_id.as_deref(),
-            all_receipts.as_deref(),
-            is_batch,
             now,
         );
         if !is_batch {
@@ -3034,14 +2942,8 @@ fn apply_single_task(
     explicit_claim: Option<&str>,
     reviewer: &ActorId,
     decision: AcceptanceDecision,
-    signer: &anvil_core::SignerKey,
-    reviewer_trust: &TrustList,
-    verifier_trust: &TrustList,
     rationale: Option<String>,
     no_complete: bool,
-    delegated_policy_id: Option<&str>,
-    all_receipts: Option<&[ReviewerReceipt]>,
-    is_batch: bool,
     now: Timestamp,
 ) -> Result<Value, ToolError> {
     let task_id = resolve_task_id(store, raw_task_id, prd_opt)?;
@@ -3053,45 +2955,17 @@ fn apply_single_task(
     } else {
         None
     };
-    let proofs = ws.state_dir.join("proofs");
-    if fs::symlink_metadata(&proofs).is_ok_and(|m| !m.is_dir()) {
-        return Err(ToolError::InvalidInput(
-            "Proofs path must be a directory, not a symlink or file.".into(),
-        ));
-    }
     let request = anvil_actions::apply::Review {
         task_id: task_id.clone(),
         claim_id: claim_id.clone(),
         reviewer,
         decision,
-        signer,
-        reviewer_trust,
-        verifier_trust,
         rationale,
         no_complete,
-        delegated_policy_id,
-        receipts: all_receipts,
-        is_batch,
         checkout_root: &ws.checkout_root,
         parsed_prd: parsed.as_ref(),
     };
-    let result = anvil_actions::apply::apply(store, request, now, |event, proof| {
-        let path = proofs.join(format!(
-            "{}-{event}.json",
-            task_id.as_str().replace(':', "-")
-        ));
-        let mut text =
-            String::from_utf8(anvil_core::canonical_json_bytes(proof)?).map_err(|e| {
-                anvil_actions::Refusal::new(anvil_actions::RefusalKind::CoreError)
-                    .with_detail(e.to_string())
-            })?;
-        text.push('\n');
-        write_symlink_safe_file(&path, &text).map_err(|error| {
-            anvil_actions::Refusal::new(anvil_actions::RefusalKind::IoError)
-                .with_detail(error.to_string())
-        })?;
-        Ok(path)
-    })?;
+    let result = anvil_actions::apply::apply(store, request, now, |_, _| Ok(()))?;
     Ok(json!({
         "task_id": task_id,
         "unplanned": task.unplanned,
@@ -3101,7 +2975,6 @@ fn apply_single_task(
         "proof_id": result.acceptance.id,
         "review_event_id": result.review_event_id,
         "completed_event_id": result.completion_event_id,
-        "proof_path": result.proof_export.display().to_string(),
     }))
 }
 

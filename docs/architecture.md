@@ -14,7 +14,7 @@ Treat a stalled build as an operational problem. If work is ready and nobody can
 | --- | --- | --- |
 | What did the owner approve? | A PRD revision records the requirements. Approval is tied to that revision and its content. | [PRD lineage](../crates/anvil-store/src/prd_store.rs) |
 | Which tasks can proceed together? | Dependencies determine readiness. Leased claims protect conflicting files and groups across PRDs in a project. | [Claim rules](../crates/anvil-core/src/transitions.rs) and [store operations](../crates/anvil-store/src/store.rs) |
-| What justifies completion? | A submission records evidence. The review decision applies the task's evidence policy. A successful command alone cannot waive required proof. | [Evidence rules](../crates/anvil-core/src/gates.rs) and [review application](../crates/anvil-store/src/store.rs) |
+| What justifies completion? | Submitting a clean commit runs every planned check locally in an isolated clean copy of that Git tree. Passing local `check_results` and completion commit atomically; changed tests or replaced checks attach visible labels, and an owner can handle exceptions in the web inbox. | [Automatic submission](../crates/anvil-actions/src/submit.rs) and [store operations](../crates/anvil-store/src/store.rs) |
 | What survives a restart? | The store records events and maintains a SQLite projection. Replay lets the operator check the resulting state. | [Event store](../crates/anvil-store/src/store.rs) |
 
 A [PRD](prd-template.md) defines the user outcome and the checks that make it observable. An agent who encounters a defect while working should fix it or report a blocker. Listing a limitation cannot satisfy a failed acceptance criterion.
@@ -43,9 +43,13 @@ A reservation for `src` conflicts with `src/lib.rs` in either order. A reservati
 
 ### From a claim to main
 
-Read the packet in the claimed checkout, implement and commit the change, then submit the required checks. For example, `anvil-rs submit T001 --cmd "cargo test"` records the Git commit and command evidence. Repeat `--cmd` for additional checks. The independent verifier uses `anvil-rs verify T001`. An authorized reviewer can then use `anvil-rs apply T001 --decision approved` with the project's trusted signing configuration.
+Read the packet in the claimed checkout, implement and commit the change, then run `anvil-rs submit T001 --wait` (or `submit` via MCP). Anvil verifies the checkout is clean, checks out that exact Git tree into an isolated clean copy with its own build directory (`CARGO_TARGET_DIR`), and runs every planned check itself with a scrubbed environment (`PYTEST_ADDOPTS` and similar overrides removed).
 
-Task approval and Git integration are separate. Follow the project's `AGENTS.md` to open a pull request when authorized. If the branch falls behind, merge main into the task branch and refresh evidence. Resolve findings and wait for required CI and reviews on the current head before merging. Confirm the merge on the default branch.
+When all planned checks pass on that commit, Anvil atomically records the local `check_results` and marks the task `Done` — no signing keys, trust lists, or separate verification command are required. Identical trees with identical check inputs reuse stored passes without re-running. If existing tests were rewritten, deleted, or skipped, Anvil replays the base tests and attaches a `tests changed` label (or blocks completion if an owner-configured `review_command` rejects the diff). Replacing a planned check via `--replace-check` attaches a `check replaced` label, and adding an extra check via `--add-check` requires it to pass too. Legacy `evidence_bundles` or historical `verified_proofs` records alone never authorize completion of an unchecked commit.
+
+Automatic proof is a local-machine boundary: it proves what passed on this host for that exact Git tree, not formal correctness or remote CI parity. When a check fails or a label needs human judgment, the owner can inspect the check output and decide explicitly in the web inbox (`anvil-rs web --allow-writes --actor operator`) — including accepting a failed task with recorded rationale, dismissing a review label, rejecting, or reopening.
+
+Task completion and Git integration are separate. Follow the project's `AGENTS.md` to open a pull request when authorized. If the branch falls behind, merge main into the task branch and re-run `anvil-rs submit T001 --wait` on the new head. Resolve findings and wait for required CI and reviews before merging. Confirm the merge on the default branch.
 
 ### Resume interrupted work
 

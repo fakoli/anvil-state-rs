@@ -1,19 +1,16 @@
-//! Command dispatcher and root-level commands (`init`, `status`, `replay`, `snapshot`,
-//! `keygen`, `proof`, `hook`).
+//! Command dispatcher and root-level commands (`init`, `status`, `snapshot`, `hook`).
 
 pub mod prd;
 pub mod tasks;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use anvil_core::{
-    AcceptanceProof, DelegatedApprovalPolicy, EventPayload, EvidenceGatePolicy,
-    MIN_DELEGATED_REVIEW_RECEIPTS, NoticeInput, NoticeKind, NoticeRecord, ProjectId, StateLayout,
-    TaskId, Timestamp, TrustList, VerifiedProof, clear_lasting_notices_at,
-    consume_notices_for_actor, inspect_open_notices, load_or_create_signer, record_notice,
-    redact_text, verify_acceptance, verify_verified_proof,
+    EvidenceGatePolicy, NoticeInput, NoticeKind, NoticeRecord, ProjectId, StateLayout, TaskId,
+    Timestamp, clear_lasting_notices_at, consume_notices_for_actor, inspect_open_notices,
+    record_notice, redact_text,
 };
 use anvil_store::{ReadOnlyStore, Store, restore_from_snapshot_backup};
 use clap::{Args, Subcommand, ValueEnum};
@@ -21,10 +18,9 @@ use serde_json::{Value, json};
 
 use self::prd::{PlanArgs, PrdAction, PrdArgs, handle_plan, handle_prd};
 use self::tasks::{
-    AddArgs, ApplyArgs, ClaimArgs, ListArgs, PacketArgs, PreflightArgs, ReleaseArgs, ShowArgs,
-    SubmitArgs, VerifyArgs, handle_add, handle_apply, handle_claim, handle_evidence_preflight,
-    handle_list, handle_next, handle_packet, handle_release, handle_show, handle_submit,
-    handle_verify,
+    AddArgs, ApplyArgs, ClaimArgs, ListArgs, PacketArgs, ReleaseArgs, ShowArgs, SubmitArgs,
+    handle_add, handle_apply, handle_claim, handle_list, handle_next, handle_packet,
+    handle_release, handle_show, handle_submit,
 };
 use crate::doctor::{DoctorArgs, handle_doctor};
 use crate::hooks::{HookArgs, handle_hook};
@@ -32,11 +28,8 @@ use crate::install::{InstallArgs, handle_install};
 use crate::mcp::{McpArgs, handle_mcp};
 use crate::serve::{ServeArgs, handle_serve};
 use crate::workspace::{
-    CliError, GlobalOpts, PROOFS_DIRNAME, ResolvedWorkspace, count_tasks_by_status,
-    encode_canonical_proof_json, is_initialized_state_dir, normalize_prd_input,
-    proof_export_filename, read_bounded_json_file, resolve_actor, resolve_task_id,
-    resolve_task_id_from_views, resolve_workspace, resolve_workspace_lenient_config,
-    validate_proofs_dir_under, validate_symlink_safe_out_dir, write_symlink_safe_file_under,
+    CliError, GlobalOpts, ResolvedWorkspace, count_tasks_by_status, is_initialized_state_dir,
+    normalize_prd_input, resolve_actor, resolve_workspace, resolve_workspace_lenient_config,
 };
 
 /// Uniform rendered output & exit code produced by every CLI command handler.
@@ -147,14 +140,6 @@ pub enum Commands {
     /// Serve the Workbench or manage its catalog.
     #[command(name = "web", visible_alias = "serve")]
     Serve(ServeArgs),
-    /// Verify evidence independently.
-    Verify(VerifyArgs),
-    /// Preview the evidence checks for a task.
-    EvidencePreflight(PreflightArgs),
-    /// Generate or load a signing key.
-    Keygen(KeygenArgs),
-    /// Inspect, export and verify signed proofs.
-    Proof(ProofArgs),
 }
 
 #[derive(Debug, Args)]
@@ -170,14 +155,6 @@ pub struct InitArgs {
     /// Explicit workspace layout (`home` default, or `local` for in-repo `.anvil-rs/`).
     #[arg(long, value_enum)]
     pub layout: Option<LayoutArg>,
-
-    /// Opt in to policy-bound delegated multi-review task acceptance (`A005` / `OQ003`).
-    #[arg(long)]
-    pub enable_delegated_approval: bool,
-
-    /// Minimum distinct-angle independent reviewer receipts when delegated approval is enabled (hard floor: 3).
-    #[arg(long, default_value_t = MIN_DELEGATED_REVIEW_RECEIPTS)]
-    pub min_independent_reviews: u32,
 }
 
 #[derive(Debug, Args)]
@@ -204,53 +181,6 @@ pub enum SnapshotCommand {
     },
 }
 
-#[derive(Debug, Args)]
-pub struct KeygenArgs {
-    /// Directory where `ed25519.pem` will be loaded or atomically created with `0600` mode (defaults to `<state_dir>/keys`).
-    #[arg(long)]
-    pub keys_dir: Option<PathBuf>,
-}
-
-#[derive(Debug, Args)]
-pub struct ProofArgs {
-    #[command(subcommand)]
-    pub action: ProofCommand,
-}
-
-#[derive(Debug, Subcommand)]
-pub enum ProofCommand {
-    /// List recorded command proofs, lossless attempts, and verified proofs for a task.
-    List {
-        /// Task ID (bare or PRD-qualified).
-        task_id: String,
-    },
-    /// Export signed `VerifiedProof` and `AcceptanceProof` JSON files (`0600`) from canonical store records.
-    Export {
-        /// Target task ID (bare or PRD-qualified; omit when passing `--all`).
-        #[arg(value_name = "TASK_ID", conflicts_with = "all")]
-        task_id: Option<String>,
-        /// Export all signed proofs across the workspace (or scoped to `--prd`).
-        #[arg(long, conflicts_with = "task_id")]
-        all: bool,
-        /// Optional destination directory (defaults to `<state_dir>/proofs`).
-        #[arg(long)]
-        out_dir: Option<PathBuf>,
-    },
-    /// Inspect a portable `AcceptanceProof` or `VerifiedProof` JSON file without trusting it.
-    Inspect {
-        /// Path to proof JSON file.
-        file: PathBuf,
-    },
-    /// Offline fail-closed Ed25519 signature + `TrustList` verification for a portable proof JSON file.
-    Verify {
-        /// Path to proof JSON file (`AcceptanceProof` or `VerifiedProof`).
-        file: PathBuf,
-        /// Explicit fail-closed `TrustList` file.
-        #[arg(long)]
-        trust_list: PathBuf,
-    },
-}
-
 #[must_use]
 pub const fn command_label(cmd: &Commands) -> &'static str {
     match cmd {
@@ -268,14 +198,10 @@ pub const fn command_label(cmd: &Commands) -> &'static str {
 
         Commands::Release(_) => "release",
         Commands::Packet(_) => "packet",
-        Commands::EvidencePreflight(_) => "evidence-preflight",
         Commands::Submit(_) => "submit",
-        Commands::Verify(_) => "verify",
         Commands::Apply(_) => "apply",
         Commands::Snapshot(_) => "snapshot",
 
-        Commands::Keygen(_) => "keygen",
-        Commands::Proof(_) => "proof",
         Commands::Hook(_) => "hook",
 
         Commands::Doctor(_) => "doctor",
@@ -518,14 +444,8 @@ pub fn dispatch(command: Commands, global: &GlobalOpts) -> Result<CommandOutput,
             action: PrdAction::Template { .. },
             ..
         })
-        | Commands::Keygen(KeygenArgs {
-            keys_dir: Some(_), ..
-        })
         | Commands::Snapshot(SnapshotArgs {
             action: SnapshotCommand::Restore { .. },
-        })
-        | Commands::Proof(ProofArgs {
-            action: ProofCommand::Inspect { .. } | ProofCommand::Verify { .. },
         }) => true,
         Commands::Serve(args) => {
             matches!(args.action, Some(ref action) if !matches!(action, crate::serve::ServeCommand::Enroll {..}))
@@ -588,34 +508,6 @@ pub fn dispatch(command: Commands, global: &GlobalOpts) -> Result<CommandOutput,
             let (text, data) = handle_init(args, global, &ws, now)?;
             Ok(CommandOutput::ok(text, data))
         }
-        Commands::Keygen(args) => {
-            let keys_dir = match args.keys_dir {
-                Some(dir) => resolve_offline_path(global, &dir),
-                None => {
-                    let ws = resolve_workspace(global, None)?;
-                    ws.config
-                        .keys_dir
-                        .unwrap_or_else(|| ws.state_dir.join("keys"))
-                }
-            };
-            let (text, data) = handle_keygen(&keys_dir)?;
-            Ok(CommandOutput::ok(text, data))
-        }
-        Commands::Proof(ProofArgs {
-            action: ProofCommand::Inspect { file },
-        }) => {
-            let (text, data) = handle_proof_inspect(&resolve_offline_path(global, &file))?;
-            Ok(CommandOutput::ok(text, data))
-        }
-        Commands::Proof(ProofArgs {
-            action: ProofCommand::Verify { file, trust_list },
-        }) => {
-            let (text, data) = handle_proof_verify(
-                &resolve_offline_path(global, &file),
-                &resolve_offline_path(global, &trust_list),
-            )?;
-            Ok(CommandOutput::ok(text, data))
-        }
         Commands::Snapshot(SnapshotArgs {
             action:
                 SnapshotCommand::Restore {
@@ -642,17 +534,11 @@ pub fn dispatch(command: Commands, global: &GlobalOpts) -> Result<CommandOutput,
                 Commands::Claim(args) => handle_claim(args, global, &ws, now)?,
                 Commands::Release(args) => handle_release(args, global, &ws, now)?,
                 Commands::Packet(args) => handle_packet(args, global, &ws, now)?,
-                Commands::EvidencePreflight(args) => {
-                    handle_evidence_preflight(args, global, &ws, now)?
-                }
                 Commands::Submit(args) => handle_submit(args, global, &ws, now)?,
-                Commands::Verify(args) => handle_verify(args, global, &ws, now)?,
                 Commands::Apply(args) => handle_apply(*args, global, &ws, now)?,
                 Commands::Snapshot(args) => handle_snapshot(args, &ws, now)?,
-                Commands::Proof(args) => handle_proof(args, global, &ws)?,
                 Commands::Init(_)
                 | Commands::Prd(_)
-                | Commands::Keygen(_)
                 | Commands::Hook(_)
                 | Commands::Doctor(_)
                 | Commands::Mcp(_)
@@ -693,17 +579,7 @@ fn handle_init(
     let project_id = ProjectId::new(slug)?;
     let actor = resolve_actor(global.actor.as_deref(), "cli:init")?;
 
-    let delegated_approval = if args.enable_delegated_approval {
-        DelegatedApprovalPolicy::enabled_with_min_reviews(args.min_independent_reviews)
-            .map_err(|e| CliError::Store(anvil_store::StoreError::Transition(e)))?
-    } else {
-        DelegatedApprovalPolicy::disabled()
-    };
-
-    let policy = EvidenceGatePolicy {
-        delegated_approval,
-        ..EvidenceGatePolicy::default()
-    };
+    let policy = EvidenceGatePolicy::default();
 
     let store = Store::init(&ws.state_dir, project_id, name, actor, now, policy)?;
     fs::create_dir_all(&ws.managed_prds_dir)?;
@@ -1001,299 +877,6 @@ fn handle_snapshot_restore(
             "matched_backup_db_snapshot": report.matched_backup_db_snapshot,
         }),
     ))
-}
-
-fn handle_keygen(keys_dir: &Path) -> Result<(String, Value), CliError> {
-    let signer = load_or_create_signer(keys_dir)?;
-    let pub_hex = signer.public_key_hex();
-    let signer_id = signer.signer_id();
-    let text = format!("signer_id={signer_id} public_key={pub_hex}");
-    Ok((
-        text,
-        json!({
-            "signer_id": signer_id,
-            "public_key": pub_hex,
-            "keys_dir": keys_dir.display().to_string(),
-        }),
-    ))
-}
-
-fn handle_proof(
-    args: ProofArgs,
-    global: &GlobalOpts,
-    ws: &ResolvedWorkspace,
-) -> Result<(String, Value), CliError> {
-    match args.action {
-        ProofCommand::List { task_id } => {
-            let store = Store::open(&ws.state_dir)?;
-            let tid = resolve_task_id(&store, &task_id, global.prd.as_deref())?;
-            let task = store.get_task(&tid)?;
-            let attempts = store.list_evidence_attempts(&tid, None)?;
-            let latest_verified = match task.active_claim_id {
-                Some(ref cid) => store.get_latest_verified_proof(&tid, cid)?,
-                None => None,
-            };
-            let text = format!(
-                "Proofs for {tid}: {} attempt(s), verified_proof={}",
-                attempts.len(),
-                latest_verified.is_some()
-            );
-            Ok((
-                text,
-                json!({
-                    "task_id": tid,
-                    "attempt_count": attempts.len(),
-                    "evidence_attempts": attempts,
-                    "latest_verified_proof": latest_verified,
-                }),
-            ))
-        }
-        ProofCommand::Export {
-            task_id,
-            all,
-            out_dir,
-        } => handle_proof_export(task_id.as_deref(), all, out_dir.as_deref(), global, ws),
-        ProofCommand::Inspect { file } => handle_proof_inspect(&file),
-        ProofCommand::Verify { file, trust_list } => handle_proof_verify(&file, &trust_list),
-    }
-}
-
-fn handle_proof_export(
-    raw_task_id: Option<&str>,
-    all: bool,
-    out_dir: Option<&Path>,
-    global: &GlobalOpts,
-    ws: &ResolvedWorkspace,
-) -> Result<(String, Value), CliError> {
-    if raw_task_id.is_none() && !all {
-        return Err(CliError::InvalidInput(
-            "proof export requires either <TASK_ID> or --all".to_owned(),
-        ));
-    }
-
-    let (base_dir, subdirs, resolved_out_dir): (PathBuf, Vec<String>, PathBuf) = match out_dir {
-        Some(explicit) => validate_symlink_safe_out_dir(explicit, &ws.working_dir)?,
-        None => {
-            let proofs_dir = validate_proofs_dir_under(&ws.state_dir)?;
-            (
-                ws.state_dir.clone(),
-                vec![PROOFS_DIRNAME.to_owned()],
-                proofs_dir,
-            )
-        }
-    };
-
-    let mut store = ReadOnlyStore::open(&ws.state_dir)?;
-    let _ = store.verify_head_parity_readonly()?;
-    let snap = store.canonical_snapshot()?;
-
-    let target_task_id: Option<TaskId> = match raw_task_id {
-        Some(raw) => Some(resolve_task_id_from_views(
-            &snap.document.tasks,
-            raw,
-            global.prd.as_deref(),
-            |task| task.task_id.to_string(),
-        )?),
-        None => None,
-    };
-
-    let target_prd_id = if all {
-        match global
-            .prd
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            Some(raw_prd) => Some(normalize_prd_input(raw_prd)?),
-            None => None,
-        }
-    } else {
-        None
-    };
-
-    let prd_task_ids: Option<BTreeSet<&TaskId>> = target_prd_id.as_ref().map(|pid| {
-        snap.document
-            .tasks
-            .iter()
-            .filter(|t| t.prd_id == *pid)
-            .map(|t| &t.task_id)
-            .collect()
-    });
-
-    let subdir_refs: Vec<&str> = subdirs.iter().map(String::as_str).collect();
-    let mut exported = Vec::new();
-    let mut proof_paths = Vec::new();
-
-    for ev in &snap.document.events_index {
-        match ev.action.as_str() {
-            "verification_recorded" => {
-                let EventPayload::VerificationRecorded(data) =
-                    serde_json::from_str::<EventPayload>(&ev.payload_json)?
-                else {
-                    continue;
-                };
-                if let Some(ref want) = target_task_id
-                    && data.task_id != *want
-                {
-                    continue;
-                }
-                if let Some(ref allowed) = prd_task_ids
-                    && !allowed.contains(&data.task_id)
-                {
-                    continue;
-                }
-                let content = encode_canonical_proof_json(&data.verified_proof)?;
-                let filename = proof_export_filename(&data.task_id, &ev.event_id);
-                let out_path =
-                    write_symlink_safe_file_under(&base_dir, &subdir_refs, &filename, &content)?;
-                let path_str = out_path.display().to_string();
-                proof_paths.push(path_str.clone());
-                exported.push(json!({
-                    "task_id": data.task_id,
-                    "event_id": ev.event_id,
-                    "proof_id": data.verified_proof.id,
-                    "proof_type": "verified_proof",
-                    "signer_id": data.verified_proof.signer_id,
-                    "proof_path": path_str,
-                }));
-            }
-            "task_reviewed" => {
-                let EventPayload::TaskReviewed(data) =
-                    serde_json::from_str::<EventPayload>(&ev.payload_json)?
-                else {
-                    continue;
-                };
-                if let Some(ref want) = target_task_id
-                    && data.task_id != *want
-                {
-                    continue;
-                }
-                if let Some(ref allowed) = prd_task_ids
-                    && !allowed.contains(&data.task_id)
-                {
-                    continue;
-                }
-                let content = encode_canonical_proof_json(&data.acceptance_proof)?;
-                let filename = proof_export_filename(&data.task_id, &ev.event_id);
-                let out_path =
-                    write_symlink_safe_file_under(&base_dir, &subdir_refs, &filename, &content)?;
-                let path_str = out_path.display().to_string();
-                proof_paths.push(path_str.clone());
-                exported.push(json!({
-                    "task_id": data.task_id,
-                    "event_id": ev.event_id,
-                    "proof_id": data.acceptance_proof.id,
-                    "proof_type": "acceptance_proof",
-                    "signer_id": data.acceptance_proof.signer_id,
-                    "proof_path": path_str,
-                }));
-            }
-            _ => {}
-        }
-    }
-
-    let text = format!(
-        "Exported {} proof file(s) to {}",
-        exported.len(),
-        resolved_out_dir.display()
-    );
-    Ok((
-        text,
-        json!({
-            "out_dir": resolved_out_dir.display().to_string(),
-            "exported_count": exported.len(),
-            "proof_paths": proof_paths,
-            "proofs": exported,
-        }),
-    ))
-}
-
-fn handle_proof_inspect(file: &Path) -> Result<(String, Value), CliError> {
-    let raw = read_bounded_json_file(file)?;
-    if let Ok(acc) = serde_json::from_str::<AcceptanceProof>(&raw) {
-        let text = format!(
-            "AcceptanceProof {} task={} decision={:?} signer={}",
-            acc.id, acc.task_id, acc.decision, acc.signer_id
-        );
-        return Ok((
-            text,
-            json!({
-                "proof_type": "acceptance_proof",
-                "proof": acc,
-            }),
-        ));
-    }
-    if let Ok(vp) = serde_json::from_str::<VerifiedProof>(&raw) {
-        let text = format!(
-            "VerifiedProof {} task={} all_passed={} signer={}",
-            vp.id, vp.task_id, vp.all_passed, vp.signer_id
-        );
-        return Ok((
-            text,
-            json!({
-                "proof_type": "verified_proof",
-                "proof": vp,
-            }),
-        ));
-    }
-    Err(CliError::InvalidInput(format!(
-        "file {} is neither a valid AcceptanceProof nor VerifiedProof JSON document",
-        file.display()
-    )))
-}
-
-fn handle_proof_verify(file: &Path, trust_list: &Path) -> Result<(String, Value), CliError> {
-    let raw = read_bounded_json_file(file)?;
-    let trust = TrustList::load_from_path(trust_list)?;
-    if let Ok(acc) = serde_json::from_str::<AcceptanceProof>(&raw) {
-        return match verify_acceptance(&acc, &trust) {
-            Ok(()) => Ok((
-                format!(
-                    "Verified AcceptanceProof {} (signer={})",
-                    acc.id, acc.signer_id
-                ),
-                json!({
-                    "proof_type": "acceptance_proof",
-                    "proof_id": acc.id,
-                    "signer_id": acc.signer_id,
-                    "verified": true,
-                }),
-            )),
-            Err(problems) => Err(CliError::GateRejected {
-                message: format!(
-                    "AcceptanceProof {} failed offline verification ({} problem(s))",
-                    acc.id,
-                    problems.len()
-                ),
-                details: json!({ "problems": problems }),
-            }),
-        };
-    }
-    if let Ok(vp) = serde_json::from_str::<VerifiedProof>(&raw) {
-        return match verify_verified_proof(&vp, &trust) {
-            Ok(()) => Ok((
-                format!("Verified VerifiedProof {} (signer={})", vp.id, vp.signer_id),
-                json!({
-                    "proof_type": "verified_proof",
-                    "proof_id": vp.id,
-                    "signer_id": vp.signer_id,
-                    "verified": true,
-                }),
-            )),
-            Err(problems) => Err(CliError::GateRejected {
-                message: format!(
-                    "VerifiedProof {} failed offline verification ({} problem(s))",
-                    vp.id,
-                    problems.len()
-                ),
-                details: json!({ "problems": problems }),
-            }),
-        };
-    }
-    Err(CliError::InvalidInput(format!(
-        "file {} is neither a valid AcceptanceProof nor VerifiedProof JSON document",
-        file.display()
-    )))
 }
 
 fn slugify_project_id(name: &str) -> String {

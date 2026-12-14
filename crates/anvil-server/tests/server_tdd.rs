@@ -14,10 +14,10 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anvil_core::{
-    AcceptanceDecision, ActorId, ApprovalAuthority, ClaimId, ClosureResolution, CommandProof,
-    DiffProof, EvidenceBundle, EvidenceGatePolicy, PrdId, PrdStatus, ProjectId, ProofId, TaskId,
-    TaskPriority, TaskStatus, Timestamp, TrustList, VerificationContract, VerifiedCommandResult,
-    VerifiedProof, load_or_create_signer, parse_prd, sha256_hex, sign_verified_proof,
+    AcceptanceDecision, ActorId, ApprovalAuthority, CheckCompletedData, CheckOutcomeKind,
+    CheckReuseInputs, ClaimId, ClosureResolution, CommandProof, DiffProof, EvidenceBundle,
+    EvidenceGatePolicy, PrdId, PrdStatus, ProjectId, ProofId, TaskId, TaskPriority, TaskStatus,
+    Timestamp, VerificationContract, parse_prd, sha256_hex,
 };
 use anvil_protocol::v2::{
     ActionConfirmation, ApiV2ErrorEnvelope, CatalogResponseV2, CloseResolution,
@@ -1726,37 +1726,40 @@ async fn server_tdd_task_inspection_aligns_review_cockpit_task_editor_and_real_b
         })
         .expect("record attempt T002");
 
-    let signer = load_or_create_signer(&tmp.path().join("verifier_keys")).expect("signer");
-    let trust = TrustList::from_entries([signer.public_key_hex()]);
-    let v_actor = ActorId::new("agent:verifier").expect("v actor");
-    let mut vp = VerifiedProof {
-        id: ProofId::new("PRF-VER-C1").expect("vprf"),
-        task_id: tid.clone(),
-        claim_id: active_cid,
-        verifier_id: v_actor.clone(),
-        verified_at: now,
-        results: vec![VerifiedCommandResult {
-            command: "cargo test -p anvil-server".to_owned(),
-            expected_exit_code: 0,
-            actual_exit_code: 0,
-            stdout_sha256: sha256_hex(b"ok"),
-            stderr_sha256: sha256_hex(b""),
-            output_sha256: sha256_hex(b"ok"),
-            duration_ms: 12,
-            timed_out: false,
-            truncated: false,
-            passed: true,
-        }],
-        all_passed: true,
-        algorithm: String::new(),
-        public_key: String::new(),
-        signer_id: String::new(),
-        signature: String::new(),
+    let v_actor = ActorId::new("agent:checker").expect("v actor");
+    let reuse = CheckReuseInputs {
+        tree: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_owned(),
+        command: "cargo test -p anvil-server".to_owned(),
+        working_dir_rel: ".".to_owned(),
+        os: "linux-x86_64".to_owned(),
+        program_version: "unknown".to_owned(),
+        setup_commands: Vec::new(),
+        check_env: std::collections::BTreeMap::new(),
     };
-    sign_verified_proof(&signer, &mut vp).expect("sign vp");
+    let reuse_key = reuse.reuse_key().expect("reuse key");
     store
-        .record_verification(vp, &trust, v_actor, now)
-        .expect("record vp");
+        .record_check_completed(
+            CheckCompletedData {
+                result_id: "CHK-C1".to_owned(),
+                check_id: None,
+                task_id: tid.clone(),
+                claim_id: Some(active_cid),
+                commit_sha: Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned()),
+                reuse_inputs: reuse,
+                reuse_key,
+                outcome: CheckOutcomeKind::Passed,
+                exit_code: Some(0),
+                attempt_count: 1,
+                test_count: None,
+                output_extract: "ok".to_owned(),
+                next_step: None,
+                reused_from_result_id: None,
+                duration_ms: 12,
+            },
+            v_actor,
+            now,
+        )
+        .expect("record check");
 
     let enrolled = EnrolledRepository::new(
         "cockpit-repo",
@@ -3592,45 +3595,43 @@ async fn server_tdd_task_revise_enforces_cas_non_editable_csrf_origin_readonly_a
     assert_409_not_editable("T001").await; // needs_review
 
     // Independently verify, accept, and complete T001 -> verify both `accepted` and `done` return 409!
-    let verifier_actor = ActorId::new("agent:verifier").expect("verifier");
+    let verifier_actor = ActorId::new("agent:checker").expect("checker");
     let reviewer_actor = ActorId::new("human:reviewer").expect("reviewer");
-    let key_dir = TempDir::new().expect("keys");
-    let verifier_key = load_or_create_signer(key_dir.path()).expect("vkey");
-    let v_trust = TrustList::from_entries([verifier_key.public_key_hex()]);
-    let mut vp = VerifiedProof {
-        id: ProofId::new("PRF-VER-G1").expect("vprf"),
-        task_id: t1.clone(),
-        claim_id: claim_id.clone(),
-        verifier_id: verifier_actor.clone(),
-        verified_at: now,
-        results: vec![VerifiedCommandResult {
-            command: "cargo test -p anvil-server server_tdd".to_owned(),
-            expected_exit_code: 0,
-            actual_exit_code: 0,
-            stdout_sha256: sha256_hex(b"ok"),
-            stderr_sha256: sha256_hex(b""),
-            output_sha256: sha256_hex(b"ok"),
-            duration_ms: 5,
-            timed_out: false,
-            truncated: false,
-            passed: true,
-        }],
-        all_passed: true,
-        algorithm: String::new(),
-        public_key: String::new(),
-        signer_id: String::new(),
-        signature: String::new(),
+    let reuse = CheckReuseInputs {
+        tree: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_owned(),
+        command: "cargo test -p anvil-server server_tdd".to_owned(),
+        working_dir_rel: ".".to_owned(),
+        os: "linux-x86_64".to_owned(),
+        program_version: "unknown".to_owned(),
+        setup_commands: Vec::new(),
+        check_env: std::collections::BTreeMap::new(),
     };
-    sign_verified_proof(&verifier_key, &mut vp).expect("sign vp");
-    let vp_id = vp.id.clone();
+    let reuse_key = reuse.reuse_key().expect("reuse key");
     store
-        .record_verification(vp, &v_trust, verifier_actor, now)
-        .expect("record verification");
+        .record_check_completed(
+            CheckCompletedData {
+                result_id: "CHK-G1".to_owned(),
+                check_id: None,
+                task_id: t1.clone(),
+                claim_id: Some(claim_id.clone()),
+                commit_sha: Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned()),
+                reuse_inputs: reuse,
+                reuse_key,
+                outcome: CheckOutcomeKind::Passed,
+                exit_code: Some(0),
+                attempt_count: 1,
+                test_count: None,
+                output_extract: "ok".to_owned(),
+                next_step: None,
+                reused_from_result_id: None,
+                duration_ms: 5,
+            },
+            verifier_actor,
+            now,
+        )
+        .expect("record check");
 
-    let rev_key_dir = TempDir::new().expect("rev keys");
-    let reviewer_key = load_or_create_signer(rev_key_dir.path()).expect("rkey");
-    let r_trust = TrustList::from_entries([reviewer_key.public_key_hex()]);
-    let mut acc = anvil_core::AcceptanceProof {
+    let acc = anvil_core::AcceptanceProof {
         id: ProofId::new("PRF-ACC-G1").expect("aprf"),
         project_id: ProjectId::new("revise-guards-proj").expect("pid"),
         prd_id,
@@ -3640,24 +3641,16 @@ async fn server_tdd_task_revise_enforces_cas_non_editable_csrf_origin_readonly_a
         reviewer_id: reviewer_actor.clone(),
         accepted_at: now,
         evidence_digest: ev_bundle.digest().expect("digest"),
-        verified_proof_id: Some(vp_id),
+        verified_proof_id: None,
         rationale: Some("verified".to_owned()),
         algorithm: String::new(),
         public_key: String::new(),
         signer_id: String::new(),
         signature: String::new(),
     };
-    anvil_core::sign_acceptance_proof(&reviewer_key, &mut acc).expect("sign acc");
     let rev_auth = ApprovalAuthority::human_confirmed(reviewer_actor.clone());
     store
-        .apply_review(
-            acc,
-            &r_trust,
-            &v_trust,
-            Some(&rev_auth),
-            reviewer_actor,
-            now,
-        )
+        .apply_review(acc, Some(&rev_auth), reviewer_actor, now)
         .expect("apply review");
     assert_409_not_editable("T001").await; // accepted
 
@@ -3686,7 +3679,7 @@ async fn server_tdd_task_revise_enforces_cas_non_editable_csrf_origin_readonly_a
     assert_eq!(review["summary"], "verified");
 
     store
-        .complete_task(&t1, &claim_id, &r_trust, &v_trust, seeded.actor, now)
+        .complete_task(&t1, &claim_id, seeded.actor, now)
         .expect("complete T001");
     assert_409_not_editable("T001").await; // done
 }

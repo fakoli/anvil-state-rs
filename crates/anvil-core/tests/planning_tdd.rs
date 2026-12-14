@@ -4,16 +4,15 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use anvil_core::{
     ActorId, ArtifactAssertion, ArtifactFormat, AssertionValue, AttemptClaimSnapshot,
-    AttemptEvidenceSnapshot, AttemptViewInput, CapturedCommandProof, ClaimId, ClaimStatus,
-    CommandProof, DependencyEdit, DependencyError, DependencyGraph, DriftClaimRef, DriftInputs,
-    DriftKind, DriftTaskRef, EvidencePreflightInput, PacketClaimRef, PacketDecisionRef,
-    PacketDependencyRef, PacketVariant, ParsedAssumption, ParsedFeature, PrdId, Predicate,
-    PredicateOp, PreflightProblem, ProofId, ProofKind, RejectionCategory, RejectionDerivationInput,
-    RejectionProcessPredicate, RejectionQualityFindingCode, RejectionReasonCode, RequiredProofSpec,
-    TaskClaimKind, TaskClaimSpec, TaskId, TaskPriority, TaskStatus, TaskType, Timestamp,
-    VerificationContract, WorkPacketInput, apply_dependency_edits, canonical_json_bytes,
-    derive_task_rejection_provenance, detect_cycle, diagnose_local_drift,
-    project_evidence_preflight, relevant_assumptions, render_attempt_view, render_work_packet,
+    AttemptEvidenceSnapshot, AttemptViewInput, ClaimId, ClaimStatus, DependencyEdit,
+    DependencyError, DependencyGraph, DriftClaimRef, DriftInputs, DriftKind, DriftTaskRef,
+    PacketClaimRef, PacketDecisionRef, PacketDependencyRef, PacketVariant, ParsedAssumption,
+    ParsedFeature, PrdId, Predicate, PredicateOp, ProofKind, RejectionCategory,
+    RejectionDerivationInput, RejectionProcessPredicate, RejectionQualityFindingCode,
+    RejectionReasonCode, RequiredProofSpec, TaskClaimKind, TaskClaimSpec, TaskId, TaskPriority,
+    TaskStatus, TaskType, Timestamp, VerificationContract, WorkPacketInput, apply_dependency_edits,
+    canonical_json_bytes, derive_task_rejection_provenance, detect_cycle, diagnose_local_drift,
+    relevant_assumptions, render_attempt_view, render_work_packet,
 };
 use proptest::prelude::*;
 
@@ -35,10 +34,6 @@ fn cid(s: &str) -> ClaimId {
 
 fn pid(s: &str) -> PrdId {
     PrdId::new(format!("PRD-{s}")).unwrap()
-}
-
-fn prfid(s: &str) -> ProofId {
-    ProofId::new(format!("PRF-{s}")).unwrap()
 }
 
 fn hex64(ch: char) -> String {
@@ -573,170 +568,6 @@ fn planning_attempt_view_and_evidence_preflight_enforce_boundaries_and_canonical
     assert!(attempt.lease_active);
     assert_eq!(attempt.digest_sha256.len(), 64);
     assert!(canonical_json_bytes(&attempt).is_ok());
-
-    let valid_proof_1 = CapturedCommandProof {
-        proof: CommandProof {
-            id: prfid("001"),
-            command: "cargo test -p anvil-core planning".to_owned(),
-            exit_code: 0,
-            stdout_sha256: hex64('a'),
-            stderr_sha256: hex64('b'),
-            duration_ms: 120,
-            recorded_at: ts("2026-12-08T10:31:00Z"),
-            working_dir_rel: None,
-        },
-        claim_id: cid("C500"),
-        task_id: tid("T010"),
-        actor: aid("rust-builder"),
-        generation: 1,
-    };
-    let valid_proof_2 = CapturedCommandProof {
-        proof: CommandProof {
-            id: prfid("002"),
-            command: "cargo clippy -p anvil-core --all-targets -- -D warnings".to_owned(),
-            exit_code: 0,
-            stdout_sha256: hex64('c'),
-            stderr_sha256: hex64('d'),
-            duration_ms: 250,
-            recorded_at: ts("2026-12-08T10:33:00Z"),
-            working_dir_rel: None,
-        },
-        claim_id: cid("C500"),
-        task_id: tid("T010"),
-        actor: aid("rust-builder"),
-        generation: 1,
-    };
-
-    let preflight_ok = project_evidence_preflight(&EvidencePreflightInput {
-        task_id: tid("T010"),
-        prd_id: pid("default"),
-        prd_revision: 5,
-        verification: VerificationContract {
-            required_commands: vec![
-                "cargo test -p anvil-core planning".to_owned(),
-                "cargo clippy -p anvil-core --all-targets -- -D warnings".to_owned(),
-            ],
-            ..VerificationContract::default()
-        },
-        claim: Some(claim.clone()),
-        claim_prd_id: Some(pid("default")),
-        claim_prd_revision: Some(5),
-        as_of: now,
-        captured_proofs: vec![valid_proof_1.clone(), valid_proof_2.clone()],
-    })
-    .unwrap();
-    assert!(preflight_ok.advisory_only);
-    assert!(preflight_ok.ready_to_submit);
-    assert!(preflight_ok.problems.is_empty());
-    assert!(preflight_ok.coverage.iter().all(|c| c.satisfied));
-    assert_eq!(preflight_ok.digest_sha256.len(), 64);
-    assert!(canonical_json_bytes(&preflight_ok).is_ok());
-
-    // Wrong actor attribution MUST fail closed (0 satisfied coverage)
-    let mut wrong_actor_proof = valid_proof_1.clone();
-    wrong_actor_proof.actor = aid("impostor");
-    let preflight_bad_attr = project_evidence_preflight(&EvidencePreflightInput {
-        task_id: tid("T010"),
-        prd_id: pid("default"),
-        prd_revision: 5,
-        verification: VerificationContract {
-            required_commands: vec!["cargo test -p anvil-core planning".to_owned()],
-            ..VerificationContract::default()
-        },
-        claim: Some(claim.clone()),
-        claim_prd_id: Some(pid("default")),
-        claim_prd_revision: Some(5),
-        as_of: now,
-        captured_proofs: vec![wrong_actor_proof],
-    })
-    .unwrap();
-    assert!(!preflight_bad_attr.ready_to_submit);
-    assert!(
-        preflight_bad_attr
-            .problems
-            .contains(&PreflightProblem::AttributionMismatch)
-    );
-    assert!(preflight_bad_attr.coverage.iter().all(|c| !c.satisfied));
-
-    // Expired claim MUST fail closed with ClaimOutsideLease
-    let preflight_expired = project_evidence_preflight(&EvidencePreflightInput {
-        task_id: tid("T010"),
-        prd_id: pid("default"),
-        prd_revision: 5,
-        verification: VerificationContract {
-            required_commands: vec!["cargo test -p anvil-core planning".to_owned()],
-            ..VerificationContract::default()
-        },
-        claim: Some(claim.clone()),
-        claim_prd_id: Some(pid("default")),
-        claim_prd_revision: Some(5),
-        as_of: ts("2026-12-08T15:00:00Z"),
-        captured_proofs: vec![valid_proof_1.clone()],
-    })
-    .unwrap();
-    assert!(!preflight_expired.ready_to_submit);
-    assert!(
-        preflight_expired
-            .problems
-            .contains(&PreflightProblem::ClaimOutsideLease)
-    );
-    assert!(preflight_expired.coverage.iter().all(|c| !c.satisfied));
-
-    // Duplicate proof ID, future timestamp, malformed SHA-256 hex, non-zero exit code, and PRD mismatch all fail closed
-    let mut bad_hex = valid_proof_1.clone();
-    bad_hex.proof.stdout_sha256 = "not-hex".to_owned();
-    let mut future_proof = valid_proof_1.clone();
-    future_proof.proof.id = prfid("003");
-    future_proof.proof.recorded_at = ts("2026-12-08T11:30:00Z"); // > as_of (11:00)
-    let mut failed_cmd = valid_proof_2.clone();
-    failed_cmd.proof.id = prfid("004");
-    failed_cmd.proof.exit_code = 1;
-
-    let preflight_multi_fail = project_evidence_preflight(&EvidencePreflightInput {
-        task_id: tid("T010"),
-        prd_id: pid("default"),
-        prd_revision: 5,
-        verification: VerificationContract {
-            required_commands: vec![
-                "cargo test -p anvil-core planning".to_owned(),
-                "cargo clippy -p anvil-core --all-targets -- -D warnings".to_owned(),
-            ],
-            ..VerificationContract::default()
-        },
-        claim: Some(claim),
-        claim_prd_id: Some(pid("default")),
-        claim_prd_revision: Some(4), // stale PRD revision
-        as_of: ts("2026-12-08T11:00:00Z"),
-        captured_proofs: vec![valid_proof_1.clone(), bad_hex, future_proof, failed_cmd],
-    })
-    .unwrap();
-    assert!(!preflight_multi_fail.ready_to_submit);
-    assert!(
-        preflight_multi_fail
-            .problems
-            .contains(&PreflightProblem::ClaimPrdMismatch)
-    );
-    assert!(
-        preflight_multi_fail
-            .problems
-            .contains(&PreflightProblem::DuplicateProof)
-    );
-    assert!(
-        preflight_multi_fail
-            .problems
-            .contains(&PreflightProblem::MalformedProof)
-    );
-    assert!(
-        preflight_multi_fail
-            .problems
-            .contains(&PreflightProblem::CaptureOutsideBoundary)
-    );
-    assert!(
-        preflight_multi_fail
-            .problems
-            .contains(&PreflightProblem::RequiredCommandProofMissing)
-    );
-    assert!(preflight_multi_fail.coverage.iter().all(|c| !c.satisfied));
 }
 
 #[test]

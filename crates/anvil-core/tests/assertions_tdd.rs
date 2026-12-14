@@ -3,16 +3,14 @@
 use std::fs;
 
 use anvil_core::{
-    AcceptanceDecision, ActorId, ArtifactAssertion, ArtifactFormat, AssertionProof, AssertionValue,
-    ClaimBoundProofRequirement, ClaimId, ClaimVerdictStatus, CommandProof, DelegatedApprovalPolicy,
-    DelegatedReviewGateInput, DiffProof, DoubleSubmitOutcome, EvidenceBundle, EvidenceCategory,
-    EvidenceGateSubmission, GateError, GateMode, MAX_ARTIFACT_FILE_BYTES, Predicate, PredicateOp,
-    PriorEvidenceSubmission, ProofId, ProofKind, ReceiptViolationCode, RequiredProofSpec,
-    ReviewerReceipt, ReviewerReceiptRef, TaskClaimKind, TaskClaimSpec, TaskEvidenceContract,
-    TaskId, Timestamp, VerificationContract, VerifiedCommandResult, VerifiedProof,
-    canonical_json_bytes, check_double_submit_conflict, enforce_evidence_gate,
-    evaluate_assertion_value, evaluate_assertions, evaluate_delegated_review_receipts,
-    evidence_complete, is_collect_only_test_command, is_valid_test_command,
+    ActorId, ArtifactAssertion, ArtifactFormat, AssertionProof, AssertionValue,
+    ClaimBoundProofRequirement, ClaimId, ClaimVerdictStatus, CommandProof, DiffProof,
+    DoubleSubmitOutcome, EvidenceBundle, EvidenceCategory, EvidenceGateSubmission, GateError,
+    GateMode, MAX_ARTIFACT_FILE_BYTES, Predicate, PredicateOp, PriorEvidenceSubmission, ProofId,
+    ProofKind, RequiredProofSpec, TaskClaimKind, TaskClaimSpec, TaskEvidenceContract, TaskId,
+    Timestamp, VerificationContract, VerifiedCommandResult, VerifiedProof, canonical_json_bytes,
+    check_double_submit_conflict, enforce_evidence_gate, evaluate_assertion_value,
+    evaluate_assertions, evidence_complete, is_collect_only_test_command, is_valid_test_command,
     json_value_to_assertion_value, lint_intent, preview_evidence_gate,
 };
 use proptest::prelude::*;
@@ -1029,12 +1027,6 @@ fn gates_anti_gaming_rejects_collect_only_and_double_submit_conflicts() {
     assert!(
         comp_fail
             .proof_missing
-            .iter()
-            .any(|m| m.contains("VerifiedProof"))
-    );
-    assert!(
-        comp_fail
-            .proof_missing
             .contains(&"assertion passes".to_owned())
     );
 
@@ -1055,159 +1047,6 @@ fn gates_anti_gaming_rejects_collect_only_and_double_submit_conflicts() {
         comp_ok.passed,
         "expected pass, got missing: {:?}",
         comp_ok.missing
-    );
-}
-
-fn make_receipt(
-    id: &str,
-    reviewer: &str,
-    angle: &str,
-    decision: AcceptanceDecision,
-) -> ReviewerReceipt {
-    ReviewerReceipt {
-        receipt: ReviewerReceiptRef {
-            receipt_id: prfid(id),
-            task_id: tid("T005"),
-            claim_id: cid("500"),
-            evidence_digest: hex64('e'),
-            reviewer_id: aid(reviewer),
-            angle: angle.to_owned(),
-            decision,
-            reviewed_at: ts("2026-12-08T12:30:00Z"),
-        },
-        notes: Some("independent review passed".to_owned()),
-    }
-}
-
-#[test]
-fn gates_delegated_review_receipts_enforce_n_ge_3_distinct_angles_and_no_self_review() {
-    let policy_enabled = DelegatedApprovalPolicy::enabled_with_min_reviews(3).unwrap();
-    let valid_input = DelegatedReviewGateInput {
-        policy_id: "campaign-wave-1".to_owned(),
-        task_id: tid("T005"),
-        claim_id: cid("500"),
-        author: aid("rust-builder"),
-        evidence_digest: hex64('e'),
-        required_angles: vec![
-            "verification".to_owned(),
-            "security".to_owned(),
-            "architecture".to_owned(),
-        ],
-        receipts: vec![
-            make_receipt(
-                "R1",
-                "verifier",
-                "verification",
-                AcceptanceDecision::Approved,
-            ),
-            make_receipt(
-                "R2",
-                "rev-security",
-                "security",
-                AcceptanceDecision::Approved,
-            ),
-            make_receipt(
-                "R3",
-                "rev-design",
-                "architecture",
-                AcceptanceDecision::Approved,
-            ),
-        ],
-    };
-
-    // 1. Disabled policy fails closed
-    let disabled_rep =
-        evaluate_delegated_review_receipts(&DelegatedApprovalPolicy::disabled(), &valid_input);
-    assert!(!disabled_rep.passed);
-    assert!(
-        disabled_rep
-            .violations
-            .iter()
-            .any(|v| v.code == ReceiptViolationCode::PolicyDisabled)
-    );
-
-    // 2. 3 distinct independent reviewers + 3 distinct angles passes cleanly
-    let ok_rep = evaluate_delegated_review_receipts(&policy_enabled, &valid_input);
-    assert!(ok_rep.passed, "expected pass, got {:?}", ok_rep.violations);
-    assert_eq!(ok_rep.valid_approvals, 3);
-    assert_eq!(ok_rep.required_min_reviews, 3);
-    assert!(canonical_json_bytes(&ok_rep).is_ok());
-
-    // 3. Hard N >= 3 floor holds even if policy struct is hand-constructed with min_independent_reviews = 1
-    let mut only_two = valid_input.clone();
-    only_two.required_angles.clear();
-    only_two.receipts.pop();
-    let weak_policy = DelegatedApprovalPolicy {
-        enabled: true,
-        min_independent_reviews: 1,
-    };
-    let weak_rep = evaluate_delegated_review_receipts(&weak_policy, &only_two);
-    assert!(!weak_rep.passed);
-    assert_eq!(weak_rep.required_min_reviews, 3);
-    assert!(
-        weak_rep
-            .violations
-            .iter()
-            .any(|v| v.code == ReceiptViolationCode::InsufficientIndependentReceipts)
-    );
-
-    // 4. Author self-review rejected
-    let mut self_rev = valid_input.clone();
-    self_rev.receipts[0].receipt.reviewer_id = aid("rust-builder");
-    let sr_rep = evaluate_delegated_review_receipts(&policy_enabled, &self_rev);
-    assert!(!sr_rep.passed);
-    assert!(
-        sr_rep
-            .violations
-            .iter()
-            .any(|v| v.code == ReceiptViolationCode::SelfReviewForbidden)
-    );
-
-    // 5. Duplicate normalized angle rejected
-    let mut dup_angle = valid_input.clone();
-    dup_angle.receipts[2].receipt.angle = " SECURITY ".to_owned();
-    let da_rep = evaluate_delegated_review_receipts(&policy_enabled, &dup_angle);
-    assert!(!da_rep.passed);
-    assert!(
-        da_rep
-            .violations
-            .iter()
-            .any(|v| v.code == ReceiptViolationCode::DuplicateAngle)
-    );
-
-    // 6. Duplicate reviewer rejected
-    let mut dup_rev = valid_input.clone();
-    dup_rev.receipts[2].receipt.reviewer_id = aid("verifier");
-    let dr_rep = evaluate_delegated_review_receipts(&policy_enabled, &dup_rev);
-    assert!(!dr_rep.passed);
-    assert!(
-        dr_rep
-            .violations
-            .iter()
-            .any(|v| v.code == ReceiptViolationCode::DuplicateReviewer)
-    );
-
-    // 7. Target digest mismatch & blocking rejection verdict rejected
-    let mut wrong_digest = valid_input.clone();
-    wrong_digest.receipts[1].receipt.evidence_digest = hex64('f');
-    let wd_rep = evaluate_delegated_review_receipts(&policy_enabled, &wrong_digest);
-    assert!(!wd_rep.passed);
-    assert!(
-        wd_rep
-            .violations
-            .iter()
-            .any(|v| v.code == ReceiptViolationCode::TargetDigestMismatch)
-    );
-
-    let mut blocking = valid_input;
-    blocking.receipts[2].receipt.decision = AcceptanceDecision::Rejected;
-    let blk_rep = evaluate_delegated_review_receipts(&policy_enabled, &blocking);
-    assert!(!blk_rep.passed);
-    assert!(
-        blk_rep
-            .violations
-            .iter()
-            .any(|v| v.code == ReceiptViolationCode::BlockingVerdict)
     );
 }
 

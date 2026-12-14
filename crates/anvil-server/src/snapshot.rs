@@ -1847,6 +1847,27 @@ fn can_manage_claim(holder: Option<&str>, actor: Option<&str>) -> bool {
     holder.is_some_and(|holder| actor.is_none_or(|actor| actor == holder))
 }
 
+fn needs_review_local_checks_passed(
+    conn: &Connection,
+    task_id_raw: &str,
+    active_claim_id: Option<&str>,
+    verification_contract_json: &str,
+) -> bool {
+    let Some(claim_raw) = active_claim_id else {
+        return false;
+    };
+    let (Ok(tid), Ok(cid)) = (
+        TaskId::new(task_id_raw),
+        anvil_core::ClaimId::new(claim_raw),
+    ) else {
+        return false;
+    };
+    let vc: VerificationContract =
+        serde_json::from_str(verification_contract_json).unwrap_or_default();
+    anvil_store::task_has_passing_local_check_results_on_conn(conn, &tid, &cid, &vc)
+        .unwrap_or(false)
+}
+
 /// Compute allowed workflow action descriptors purely in-memory from task + PRD + claim state.
 #[must_use]
 pub fn compute_task_actions(
@@ -1856,6 +1877,7 @@ pub fn compute_task_actions(
     claim_holder: Option<&str>,
     actor: Option<&str>,
     writable: bool,
+    local_checks_passed: bool,
 ) -> Vec<Map<String, Value>> {
     if !writable {
         return Vec::new();
@@ -1914,7 +1936,9 @@ pub fn compute_task_actions(
             ids.push("close");
         }
         "needs_review" => {
-            ids.push("approve");
+            if local_checks_passed {
+                ids.push("approve");
+            }
             ids.push("reject");
             ids.push("block");
             ids.push("close");
@@ -2519,6 +2543,13 @@ pub async fn build_repository_snapshot_json_bytes_with_source(
                 None
             };
             let has_active_claim = active_claim.is_some() || t.active_claim_id.is_some();
+            let needs_review_passed = t.status == "needs_review"
+                && needs_review_local_checks_passed(
+                    conn,
+                    &t.task_id,
+                    t.active_claim_id.as_deref(),
+                    &t.verification_contract_json,
+                );
             let ev_seq = latest_evidence_seq.get(&t.task_id).copied();
             let feature_id = if has_parsed_meta {
                 task_feature_by_key.get(&key_buf).map(String::as_str)
@@ -2676,7 +2707,9 @@ pub async fn build_repository_snapshot_json_bytes_with_source(
                         push_act(ACT_CLOSE);
                     }
                     "needs_review" => {
+                        if needs_review_passed {
                             push_act(ACT_APPROVE);
+                        }
                         push_act(ACT_REJECT);
                         push_act(ACT_BLOCK);
                         push_act(ACT_CLOSE);
@@ -2692,14 +2725,19 @@ pub async fn build_repository_snapshot_json_bytes_with_source(
             ver_buf.extend_from_slice(version.as_bytes());
             ver_buf.push(b'"');
 
-            if t.status == "needs_review" && ev_seq.is_none() {
-                    if !first_blocker {
-                        review_blockers_buf.push(b',');
-                    }
-                    first_blocker = false;
-                    push_json_str(&mut review_blockers_buf, &key_buf);
-                    review_blockers_buf.push(b':');
-                    push_json_str(&mut review_blockers_buf, "Submit completion evidence before approval.");
+            if t.status == "needs_review" && !needs_review_passed {
+                if !first_blocker {
+                    review_blockers_buf.push(b',');
+                }
+                first_blocker = false;
+                push_json_str(&mut review_blockers_buf, &key_buf);
+                review_blockers_buf.push(b':');
+                let blocker_msg = if ev_seq.is_none() {
+                    "Submit completion evidence before approval."
+                } else {
+                    "Run local checks before approval; legacy proof records do not authorize completion."
+                };
+                push_json_str(&mut review_blockers_buf, blocker_msg);
             }
 
             // workflow.closures & task.closure entry (closed tasks only)
@@ -3610,6 +3648,24 @@ pub async fn build_inbox(
                         let unplanned = small_owner.as_ref() == Some(&prd_id);
                         let approved =
                             unplanned || prd_approved.get(&prd_id).copied().unwrap_or(false);
+                        let inbox_checks_passed = if status == "needs_review" {
+                            conn.query_row(
+                                "SELECT active_claim_id, verification_contract_json FROM tasks WHERE task_id = ?1",
+                                params![&stored_id],
+                                |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, String>(1)?)),
+                            )
+                            .ok()
+                            .is_some_and(|(cid, vc_json)| {
+                                needs_review_local_checks_passed(
+                                    conn,
+                                    &stored_id,
+                                    cid.as_deref(),
+                                    &vc_json,
+                                )
+                            })
+                        } else {
+                            false
+                        };
                         let mut actions = compute_task_actions(
                             &status,
                             approved,
@@ -3617,6 +3673,7 @@ pub async fn build_inbox(
                             None,
                             actor_clone.as_deref(),
                             writable,
+                            inbox_checks_passed,
                         );
                         if writable && !active_labels.is_empty() {
                             actions.push(build_action_descriptor(
@@ -4076,7 +4133,6 @@ pub async fn build_task_inspection(
             let mut files_changed: Vec<String> = Vec::new();
             let mut files_seen: HashSet<String> = HashSet::new();
             let mut has_submission_proof = false;
-            let mut has_verified_pass = false;
             let mut latest_proof_id: Option<String> = None;
             let mut latest_recorded_at: Option<String> = None;
             let mut diff_proof_base: Option<String> = None;
@@ -4157,21 +4213,15 @@ pub async fn build_task_inspection(
                         }
                     }
                     "verified" => {
-                        if in_target_claim {
-                            if row.payload.get("all_passed").and_then(Value::as_bool) == Some(true)
-                            {
-                                has_verified_pass = true;
-                            }
-                            if let Some(results) =
+                        if in_target_claim
+                            && let Some(results) =
                                 row.payload.get("results").and_then(Value::as_array)
-                            {
-                                for res in results {
-                                    if res.get("passed").and_then(Value::as_bool) == Some(true)
-                                        && let Some(cmd) =
-                                            res.get("command").and_then(Value::as_str)
-                                    {
-                                        passed_commands.insert(cmd.to_owned());
-                                    }
+                        {
+                            for res in results {
+                                if res.get("passed").and_then(Value::as_bool) == Some(true)
+                                    && let Some(cmd) = res.get("command").and_then(Value::as_str)
+                                {
+                                    passed_commands.insert(cmd.to_owned());
                                 }
                             }
                         }
@@ -4290,6 +4340,13 @@ pub async fn build_task_inspection(
                 has_active_claim,
                 writable,
             );
+            let inspect_checks_passed = task_row.status == "needs_review"
+                && needs_review_local_checks_passed(
+                    conn,
+                    &task_row.task_id,
+                    task_row.active_claim_id.as_deref(),
+                    &task_row.verification_contract_json,
+                );
             let actions = compute_task_actions(
                 &task_row.status,
                 ready_allowed,
@@ -4297,6 +4354,7 @@ pub async fn build_task_inspection(
                 web_claim_holder(active_claim.as_ref()),
                 actor.as_deref(),
                 writable,
+                inspect_checks_passed,
             );
 
             let claim_telemetry = active_claim.as_ref().map(|c| ClaimTelemetryV2 {
@@ -4578,13 +4636,6 @@ pub async fn build_task_inspection(
                     "passing_exit_codes": [0],
                     "satisfied": satisfied,
                 }));
-            }
-            if task_row.status == "needs_review"
-                && !vc.required_commands.is_empty()
-                && vc.require_independent_verification
-                && !has_verified_pass
-            {
-                problems.push("missing_verified_proof".to_owned());
             }
             if let Some(ref claim) = active_claim
                 && let Ok(exp) = Timestamp::parse_rfc3339_z(&claim.lease_expires_at)

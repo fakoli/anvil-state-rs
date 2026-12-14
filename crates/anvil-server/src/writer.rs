@@ -7,7 +7,7 @@
 
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Component, Path};
 use std::sync::Arc;
 use std::thread;
 
@@ -15,8 +15,8 @@ pub use anvil_actions::plan::ExtraTask as LlmProposedPlanTask;
 use anvil_actions::{Refusal, RefusalKind, apply, claims, plan};
 use anvil_core::{
     AcceptanceDecision, ActorId, ApprovalAuthority, ClaimId, ClosureResolution, ConfigError,
-    ConfigLayer, EventPayload, PrdId, PrdStatus, TaskId, TaskStatus, Timestamp, TrustList,
-    YamlLimits, load_or_create_signer, normalize_conflict_path, parse_prd,
+    ConfigLayer, EventPayload, PrdId, PrdStatus, TaskId, TaskStatus, Timestamp, YamlLimits,
+    normalize_conflict_path, parse_prd,
 };
 use anvil_protocol::v2::{
     ActionOutcomeV2, ClaimRenewOutcomeV2, CloseResolution, ConfirmTaskActionOutcomeV2,
@@ -35,9 +35,7 @@ use tokio::sync::{broadcast, mpsc, oneshot};
 use crate::error::{ApiError, ServerError, map_store_error, sanitize_message};
 use crate::execution::LocalHarnessCli;
 use crate::security::{HostLogRing, probe_local_cli_binaries};
-use crate::settings::{
-    ensure_no_symlink_target, ensure_no_symlink_under, reject_secret_or_control,
-};
+use crate::settings::{ensure_no_symlink_under, reject_secret_or_control};
 use crate::snapshot::{
     apply_prd_decision_resolution, compute_task_version, normalize_prd_id, project_prd_document,
     read_managed_prd_markdown, resolve_stored_task_id_in_conn, snapshot_stamp, task_revision_sql,
@@ -556,48 +554,6 @@ fn repository_config(
     }
 }
 
-/// Resolve symlink-safe `keys_dir` and `trust_list_path` for a repository, honoring `<state_dir>/config.yaml`
-/// overrides if present and matching `anvil-cli` (`<state_dir>/keys` and `<state_dir>/trusted_reviewers.txt`).
-fn resolve_signing_and_trust_paths(
-    repo: &EnrolledRepository,
-    forbidden: &[&Path],
-) -> Result<(PathBuf, PathBuf), ApiError> {
-    let layer = repository_config(repo, forbidden)?;
-    let keys_dir = match layer.keys_dir {
-        Some(custom) => {
-            if custom.is_absolute() {
-                ensure_no_symlink_target(&custom)?;
-                custom
-            } else {
-                ensure_no_symlink_under(&repo.state_dir, &custom)?;
-                repo.state_dir.join(custom)
-            }
-        }
-        None => {
-            ensure_no_symlink_under(&repo.state_dir, Path::new("keys"))?;
-            repo.state_dir.join("keys")
-        }
-    };
-
-    let trust_list_path = match layer.trust_list_path {
-        Some(custom) => {
-            if custom.is_absolute() {
-                ensure_no_symlink_target(&custom)?;
-                custom
-            } else {
-                ensure_no_symlink_under(&repo.state_dir, &custom)?;
-                repo.state_dir.join(custom)
-            }
-        }
-        None => {
-            ensure_no_symlink_under(&repo.state_dir, Path::new("trusted_reviewers.txt"))?;
-            repo.state_dir.join("trusted_reviewers.txt")
-        }
-    };
-
-    Ok((keys_dir, trust_list_path))
-}
-
 #[allow(clippy::too_many_arguments)]
 fn exec_confirm_task_action(
     repo: &EnrolledRepository,
@@ -1008,32 +964,6 @@ fn exec_confirm_task_action(
             } else {
                 None
             };
-            let (keys_dir, trust_list_path) = resolve_signing_and_trust_paths(repo, &forbidden)?;
-            // Fail closed BEFORE touching keys_dir when trusted_reviewers.txt is missing/empty/invalid.
-            let reviewer_trust = TrustList::load_from_path(&trust_list_path).map_err(|e| {
-                ApiError::with_forbidden_paths(
-                    StatusCode::FORBIDDEN,
-                    "trust_verification_failed",
-                    e.to_string(),
-                    &forbidden,
-                )
-            })?;
-            if reviewer_trust.is_empty() {
-                return Err(ApiError::with_forbidden_paths(
-                    StatusCode::FORBIDDEN,
-                    "trust_verification_failed",
-                    "Fail-closed trust list is missing or empty; configure trusted_reviewers.txt before approving or rejecting tasks.",
-                    &forbidden,
-                ));
-            }
-            let signer = load_or_create_signer(&keys_dir).map_err(|e| {
-                ApiError::with_forbidden_paths(
-                    StatusCode::FORBIDDEN,
-                    "signer_error",
-                    e.to_string(),
-                    &forbidden,
-                )
-            })?;
             let review = apply::Review {
                 task_id: tid,
                 claim_id: active_cid,
@@ -1043,19 +973,13 @@ fn exec_confirm_task_action(
                 } else {
                     AcceptanceDecision::Rejected
                 },
-                signer: &signer,
-                reviewer_trust: &reviewer_trust,
-                verifier_trust: &reviewer_trust,
                 rationale: Some(trimmed_reason.unwrap_or_else(|| "Approved via API v2".to_owned())),
                 no_complete: true,
-                delegated_policy_id: None,
-                receipts: None,
-                is_batch: false,
                 checkout_root: &repo.repo_root,
                 parsed_prd: parsed.as_ref(),
             };
-            // Workbench records the signed proof in the event log without
-            // exporting files or completing an accepted task.
+            // Workbench records the explicit review decision in the event log without
+            // requiring signing keys, exporting files, or completing an accepted task.
             apply::apply(&store, review, now, |_, _| Ok(())).map_err(action_error)?;
             Ok(ConfirmTaskActionOutcomeV2::Action(ActionOutcomeV2 {
                 ok: true,

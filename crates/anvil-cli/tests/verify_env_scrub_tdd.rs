@@ -2,7 +2,7 @@
 
 //! End-to-end CLI regression tests proving `LocalCommandRunner` scrubs inherited
 //! test-runner and shell injection environment variables (such as `PYTEST_ADDOPTS=--co`)
-//! across both `anvil-rs submit` and `anvil-rs verify`.
+//! across `anvil-rs submit`.
 
 #[cfg(unix)]
 mod unix_tests {
@@ -133,12 +133,11 @@ exit 1
     }
 
     #[test]
-    fn cli_submit_and_verify_reject_failing_test_under_poisoned_pytest_addopts() {
+    fn cli_submit_rejects_failing_test_under_poisoned_pytest_addopts() {
         let root = tempfile::tempdir().unwrap();
         let state_dir = root.path().join("state");
         let work_dir = root.path().join("repo");
         let shim_bin = root.path().join("shim-bin");
-        let verifier_keys = root.path().join("verifier-keys");
 
         fs::create_dir_all(work_dir.join("src")).unwrap();
         fs::create_dir_all(work_dir.join("tests")).unwrap();
@@ -170,18 +169,6 @@ exit 1
             &[],
         );
         assert!(ok);
-
-        // Generate verifier key & trust list
-        let (ok, key_json) = run_cli(
-            &state_dir,
-            &work_dir,
-            &["keygen", "--keys-dir", verifier_keys.to_str().unwrap()],
-            &[],
-        );
-        assert!(ok);
-        let pub_hex = key_json["data"]["public_key"].as_str().unwrap();
-        let trust_file = root.path().join("trust.txt");
-        fs::write(&trust_file, format!("{pub_hex}\n")).unwrap();
 
         let poisoned_env = [
             ("PATH", shim_path.as_str()),
@@ -235,53 +222,6 @@ exit 1
             pass_submit_ok,
             "passing test must still succeed under scrubbed env: {pass_submit_json}"
         );
-
-        // 3. Now break the test again (remove `.pass_tests`) and run `anvil-rs verify`
-        //    under poisoned `PYTEST_ADDOPTS=--co`: MUST exit non-zero and refuse verification!
-        fs::remove_file(work_dir.join(".pass_tests")).unwrap();
-        let (verify_ok, verify_json) = run_cli(
-            &state_dir,
-            &work_dir,
-            &[
-                "verify",
-                "T001",
-                "--verifier",
-                "independent-verifier",
-                "--keys-dir",
-                verifier_keys.to_str().unwrap(),
-                "--trust-list",
-                trust_file.to_str().unwrap(),
-            ],
-            &poisoned_env,
-        );
-        assert!(
-            !verify_ok,
-            "anvil-rs verify MUST fail closed when PYTEST_ADDOPTS=--co is inherited against a failing test: {verify_json}"
-        );
-        assert_eq!(verify_json["ok"], false);
-
-        // 4. Restore passing test -> `anvil-rs verify` succeeds cleanly under poisoned parent env!
-        fs::write(work_dir.join(".pass_tests"), "ok\n").unwrap();
-        let (verify_pass_ok, verify_pass_json) = run_cli(
-            &state_dir,
-            &work_dir,
-            &[
-                "verify",
-                "T001",
-                "--verifier",
-                "independent-verifier",
-                "--keys-dir",
-                verifier_keys.to_str().unwrap(),
-                "--trust-list",
-                trust_file.to_str().unwrap(),
-            ],
-            &poisoned_env,
-        );
-        assert!(
-            verify_pass_ok,
-            "anvil-rs verify must pass when test genuinely passes: {verify_pass_json}"
-        );
-        assert_eq!(verify_pass_json["data"]["all_passed"], true);
     }
 
     #[test]

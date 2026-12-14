@@ -6,29 +6,24 @@ use std::path::PathBuf;
 
 use anvil_actions::add::{AddClaim, AddRequest, add};
 use anvil_actions::claims::{self, ClaimRequest, ClaimResult};
-use anvil_actions::submit::build_task_evidence_contract;
 use anvil_core::packets::render_work_packet_with_prd;
 use anvil_core::{
     AcceptanceDecision, ActorId, AttemptClaimSnapshot, AttemptEvidenceSnapshot, AttemptViewInput,
-    CapturedCommandProof, ClaimId, ClaimStatus, CommandProof, EvidenceCategory,
-    EvidenceGateSubmission, EvidencePreflightInput, LocalCommandRunner, PacketClaimRef,
-    PacketDependencyRef, PacketError, ProofId, ProofKind, RequiredProofSpec, ReviewerReceipt,
-    TaskId, TaskStatus, TaskType, Timestamp, TrustList, VerificationOutcome, VerificationRequest,
-    WorkPacketInput, WorktreeKind, canonical_json_bytes, load_or_create_signer,
-    normalize_conflict_path, preview_evidence_gate, project_evidence_preflight, redact_json_value,
-    redact_text, render_attempt_view, render_work_packet, sha256_hex, verify_task_commands_outcome,
+    ClaimId, ClaimStatus, EvidenceCategory, PacketClaimRef, PacketDependencyRef, PacketError,
+    ProofKind, RequiredProofSpec, TaskId, TaskStatus, TaskType, Timestamp, WorkPacketInput,
+    WorktreeKind, canonical_json_bytes, normalize_conflict_path, redact_json_value, redact_text,
+    render_attempt_view, render_work_packet,
 };
 use anvil_git::{ClaimIsolationMode, IsolationAction};
 use anvil_store::{Store, TaskView, normalize_conflict_group_id};
 use clap::{Args, ValueEnum};
 use serde_json::{Value, json};
 
-use crate::commands::prd::{read_and_parse_prd_file, try_load_task_prd};
+use crate::commands::prd::read_and_parse_prd_file;
 use crate::workspace::{
     CliError, GlobalOpts, JsonOkEnvelope, ResolvedWorkspace, build_claim_identity,
-    export_proof_to_state_dir, normalize_prd_input, read_bounded_json_file, resolve_actor,
-    resolve_task_id, resolve_task_id_from_views, safe_task_filename, validate_proofs_dir_under,
-    write_symlink_safe_file,
+    normalize_prd_input, resolve_actor, resolve_task_id, resolve_task_id_from_views,
+    safe_task_filename, write_symlink_safe_file,
 };
 
 const DEFAULT_LIST_LIMIT: usize = 50;
@@ -200,12 +195,6 @@ pub struct PacketArgs {
 }
 
 #[derive(Debug, Args)]
-pub struct PreflightArgs {
-    /// Task ID to inspect (strictly read-only; grants no submission or approval authority).
-    pub task_id: String,
-}
-
-#[derive(Debug, Args)]
 pub struct SubmitArgs {
     /// Task ID.
     pub task_id: String,
@@ -264,28 +253,6 @@ pub struct RunCheckWorkerArgs {
 }
 
 #[derive(Debug, Args)]
-pub struct VerifyArgs {
-    /// Task ID to verify.
-    pub task_id: String,
-
-    /// Active claim ID (auto-resolved from task's active claim if omitted).
-    #[arg(long)]
-    pub claim: Option<String>,
-
-    /// Independent verifier actor ID (defaults to global `--actor`).
-    #[arg(long)]
-    pub verifier: Option<String>,
-
-    /// Directory containing (or creating) `ed25519.pem` (defaults to `<state_dir>/keys`).
-    #[arg(long)]
-    pub keys_dir: Option<PathBuf>,
-
-    /// Fail-closed trust list file containing trusted verifier keys/fingerprints.
-    #[arg(long)]
-    pub trust_list: Option<PathBuf>,
-}
-
-#[derive(Debug, Args)]
 pub struct ApplyArgs {
     /// Tasks to accept, reject, or supersede, or one rejected task to reopen.
     #[arg(required = true)]
@@ -303,18 +270,6 @@ pub struct ApplyArgs {
     #[arg(long, value_enum)]
     pub decision: Option<DecisionArg>,
 
-    /// Directory containing reviewer `ed25519.pem` (defaults to `<state_dir>/keys`).
-    #[arg(long)]
-    pub keys_dir: Option<PathBuf>,
-
-    /// Fail-closed trust list file for reviewer keys.
-    #[arg(long)]
-    pub trust_list: Option<PathBuf>,
-
-    /// Fail-closed trust list file for independent verifier keys (defaults to `--trust-list`).
-    #[arg(long)]
-    pub verifier_trust_list: Option<PathBuf>,
-
     /// Optional reviewer rationale.
     #[arg(long)]
     pub rationale: Option<String>,
@@ -323,39 +278,25 @@ pub struct ApplyArgs {
     #[arg(long)]
     pub no_complete: bool,
 
-    /// Opt-in delegated campaign policy ID (`A005` / `OQ003`); requires `--receipts-file` with `N >= 3`.
-    #[arg(long)]
-    pub delegated_policy_id: Option<String>,
-
-    /// Path to JSON array of structured `ReviewerReceipt`s bound to the target attempt digest.
-    #[arg(long)]
-    pub receipts_file: Option<PathBuf>,
-
     /// Close all specified tasks as superseded (`closed`) instead of applying an acceptance verdict.
     #[arg(long)]
     pub supersede: bool,
 
     /// Return a rejected or blocked task to the ready queue with an audited rationale.
     #[arg(long, requires = "rationale", conflicts_with_all = [
-        "supersede", "decision", "claim", "keys_dir", "trust_list",
-        "verifier_trust_list", "no_complete", "delegated_policy_id", "receipts_file",
-        "reject", "landed"
+        "supersede", "decision", "claim", "no_complete", "reject", "landed"
     ])]
     pub reopen: bool,
 
     /// Reject a `done` task back to `ready` with a rationale (`R012`, `T010`).
     #[arg(long, requires = "rationale", conflicts_with_all = [
-        "supersede", "decision", "claim", "keys_dir", "trust_list",
-        "verifier_trust_list", "no_complete", "delegated_policy_id", "receipts_file",
-        "reopen", "landed"
+        "supersede", "decision", "claim", "no_complete", "reopen", "landed"
     ])]
     pub reject: bool,
 
     /// Explicitly record that a `done` task has landed on `main` (`R019`, `T008`).
     #[arg(long, conflicts_with_all = [
-        "supersede", "decision", "claim", "keys_dir", "trust_list",
-        "verifier_trust_list", "no_complete", "delegated_policy_id", "receipts_file",
-        "reopen", "reject"
+        "supersede", "decision", "claim", "no_complete", "reopen", "reject"
     ])]
     pub landed: bool,
 
@@ -1454,128 +1395,6 @@ pub fn handle_packet(
     Ok((packet.markdown, data))
 }
 
-pub fn handle_evidence_preflight(
-    args: PreflightArgs,
-    global: &GlobalOpts,
-    ws: &ResolvedWorkspace,
-    now: Timestamp,
-) -> Result<(String, Value), CliError> {
-    let store = Store::open(&ws.state_dir)?;
-    let status = store.status()?;
-    let task_id = resolve_task_id(&store, &args.task_id, global.prd.as_deref())?;
-    let task = store.get_task(&task_id)?;
-    let prd = if task.unplanned {
-        store.inspect_evidence_source(&task, None)?
-    } else {
-        store.get_prd(&task.prd_id)?
-    };
-    let parsed_prd = try_load_task_prd(ws, &task);
-
-    let active_claim = task
-        .active_claim_id
-        .as_ref()
-        .and_then(|cid| store.get_claim(cid).ok());
-    let claim_snapshot = active_claim.as_ref().map(|c| AttemptClaimSnapshot {
-        claim_id: c.claim_id.clone(),
-        claimed_by: c.holder.clone(),
-        status: c.status,
-        generation: u32::try_from(c.generation).unwrap_or(u32::MAX),
-        created_at: c.claimed_at,
-        lease_expires_at: c.lease_expires_at,
-        released_at: (c.status != ClaimStatus::Active).then_some(c.updated_at),
-        branch: None,
-        worktree_path: None,
-    });
-
-    let mut captured_proofs = Vec::new();
-    let mut gate_submission: Option<EvidenceGateSubmission> = None;
-
-    if let Some(ref claim) = active_claim {
-        let attempts = store.list_evidence_attempts(&task_id, Some(&claim.claim_id))?;
-        for att in &attempts {
-            captured_proofs.push(CapturedCommandProof {
-                proof: CommandProof {
-                    id: att.attempt_id.clone(),
-                    command: att.command.clone(),
-                    exit_code: att.exit_code,
-                    stdout_sha256: att.stdout_sha256.clone(),
-                    stderr_sha256: att.stderr_sha256.clone(),
-                    duration_ms: att.duration_ms,
-                    recorded_at: att.recorded_at,
-                    working_dir_rel: att.working_dir_rel.clone(),
-                },
-                claim_id: claim.claim_id.clone(),
-                task_id: task.task_id.clone(),
-                actor: claim.holder.clone(),
-                generation: u32::try_from(claim.generation).unwrap_or(u32::MAX),
-            });
-        }
-
-        if let Ok(bundle) = store.get_evidence_bundle(&task_id, &claim.claim_id) {
-            let latest_vp = store.get_latest_verified_proof(&task_id, &claim.claim_id)?;
-            let cmds: Vec<String> = bundle
-                .command_proofs
-                .iter()
-                .map(|p| p.command.clone())
-                .collect();
-            let files: Vec<String> = bundle
-                .diff_proofs
-                .iter()
-                .flat_map(|d| d.files_changed.clone())
-                .collect();
-            gate_submission = Some(EvidenceGateSubmission {
-                evidence_id: format!("PREFLIGHT-{}", claim.claim_id),
-                claim_id: claim.claim_id.clone(),
-                submitted_by: claim.holder.clone(),
-                category: EvidenceCategory::Completion,
-                bundle,
-                verified_proof: latest_vp,
-                commands_run: cmds,
-                files_changed: files,
-                pr_url: None,
-                output_excerpt: None,
-                known_limitations: None,
-            });
-        }
-    }
-
-    let preflight = project_evidence_preflight(&EvidencePreflightInput {
-        task_id: task.task_id.clone(),
-        prd_id: task.prd_id.clone(),
-        prd_revision: u32::try_from(prd.revision).unwrap_or(1),
-        verification: task.verification_contract.clone(),
-        claim: claim_snapshot,
-        claim_prd_id: active_claim.as_ref().map(|_| task.prd_id.clone()),
-        claim_prd_revision: active_claim
-            .as_ref()
-            .map(|_| u32::try_from(prd.revision).unwrap_or(1)),
-        as_of: now,
-        captured_proofs,
-    })?;
-
-    let contract = build_task_evidence_contract(
-        &task,
-        parsed_prd.as_ref(),
-        status.policy.strict_evidence_gate,
-    );
-    let gate_preview =
-        preview_evidence_gate(&contract, gate_submission.as_ref(), None, &ws.checkout_root)?;
-
-    let text = format!(
-        "Evidence preflight for {}: ready_to_submit={}, gate_preview.passed={}",
-        task.task_id, preflight.ready_to_submit, gate_preview.passed
-    );
-    Ok((
-        text,
-        json!({
-            "unplanned": task.unplanned,
-            "advisory_only": true,
-            "preflight": preflight,
-            "gate_preview": gate_preview,
-        }),
-    ))
-}
-
 fn action_error(refusal: anvil_actions::Refusal) -> CliError {
     use anvil_actions::submit::GateDetail;
     let Some(gate) = refusal.gate_detail() else {
@@ -1584,7 +1403,6 @@ fn action_error(refusal: anvil_actions::Refusal) -> CliError {
     let details = match gate {
         GateDetail::RejectedCommand(command) => json!({"rejected_command": command}),
         GateDetail::Evidence(report) | GateDetail::Submission { report, .. } => json!(report),
-        GateDetail::Delegated(report) => json!(report),
     };
     CliError::GateRejected {
         message: refusal.to_string(),
@@ -1861,92 +1679,6 @@ pub fn handle_submit(
     }
 }
 
-pub fn handle_verify(
-    args: VerifyArgs,
-    global: &GlobalOpts,
-    ws: &ResolvedWorkspace,
-    now: Timestamp,
-) -> Result<(String, Value), CliError> {
-    let store = Store::open(&ws.state_dir)?;
-    let task_id = resolve_task_id(&store, &args.task_id, global.prd.as_deref())?;
-    let task = store.get_task(&task_id)?;
-    let claim_id = anvil_actions::apply::resolve_review_claim(&task, args.claim.as_deref())?;
-    let verifier = resolve_actor(
-        args.verifier.as_deref().or(global.actor.as_deref()),
-        "verifier",
-    )?;
-
-    let keys_dir = args
-        .keys_dir
-        .or_else(|| ws.config.keys_dir.clone())
-        .unwrap_or_else(|| ws.state_dir.join("keys"));
-    let trust_list_path = args
-        .trust_list
-        .or_else(|| ws.config.trust_list_path.clone())
-        .unwrap_or_else(|| ws.state_dir.join("trusted_verifiers.txt"));
-
-    let recorded_proofs = store.get_submitted_command_proofs(&task_id, &claim_id)?;
-    let signer = load_or_create_signer(&keys_dir)?;
-    let trust = TrustList::load_from_path(&trust_list_path)?;
-
-    let proof_id = ProofId::new(format!(
-        "PRF-ver-{}",
-        sha256_hex(format!("{task_id}:{claim_id}:{}", now.to_rfc3339_z()).as_bytes())
-            .get(..12)
-            .unwrap_or("000000000000")
-    ))?;
-
-    let outcome = verify_task_commands_outcome(
-        &VerificationRequest {
-            proof_id,
-            task_id: task_id.clone(),
-            claim_id: claim_id.clone(),
-            verifier_id: verifier.clone(),
-            verified_at: now,
-            cwd: ws.working_dir.clone(),
-            contract: &task.verification_contract,
-            recorded_proofs: &recorded_proofs,
-            signer: &signer,
-        },
-        &LocalCommandRunner,
-    )?;
-
-    match outcome {
-        VerificationOutcome::Passed {
-            proof: verified_proof,
-        } => {
-            let _ = validate_proofs_dir_under(&ws.state_dir)?;
-            let ev = store.record_verification(verified_proof.clone(), &trust, verifier, now)?;
-            let proof_path =
-                export_proof_to_state_dir(&ws.state_dir, &task_id, &ev.id, &verified_proof)?;
-            let text = format!(
-                "Verified {task_id}/{claim_id}: all_passed={} (proof={}, path={})",
-                verified_proof.all_passed,
-                verified_proof.id,
-                proof_path.display()
-            );
-            Ok((
-                text,
-                json!({
-                    "event_id": ev.id,
-                    "proof_id": verified_proof.id,
-                    "proof_path": proof_path.display().to_string(),
-                    "all_passed": verified_proof.all_passed,
-                    "results": verified_proof.results,
-                    "signer_id": verified_proof.signer_id,
-                }),
-            ))
-        }
-        VerificationOutcome::Failed { report } => Err(CliError::GateRejected {
-            message: format!(
-                "independent verification failed for {task_id}/{claim_id}: {}",
-                report.summary
-            ),
-            details: serde_json::to_value(report)?,
-        }),
-    }
-}
-
 pub fn handle_apply(
     args: ApplyArgs,
     global: &GlobalOpts,
@@ -2058,24 +1790,6 @@ pub fn handle_apply(
             }
         }
     }
-    let keys_dir = args
-        .keys_dir
-        .clone()
-        .or_else(|| ws.config.keys_dir.clone())
-        .unwrap_or_else(|| ws.state_dir.join("keys"));
-    let trust_list_path = args
-        .trust_list
-        .clone()
-        .or_else(|| ws.config.trust_list_path.clone())
-        .unwrap_or_else(|| ws.state_dir.join("trusted_reviewers.txt"));
-
-    let signer = load_or_create_signer(&keys_dir)?;
-    let reviewer_trust = TrustList::load_from_path(&trust_list_path)?;
-    let verifier_trust = match args.verifier_trust_list {
-        Some(ref path) => TrustList::load_from_path(path)?,
-        None => reviewer_trust.clone(),
-    };
-
     let decision = match args.decision {
         Some(DecisionArg::Approved) => AcceptanceDecision::Approved,
         Some(DecisionArg::Rejected) => AcceptanceDecision::Rejected,
@@ -2085,21 +1799,6 @@ pub fn handle_apply(
             ));
         }
     };
-
-    let all_receipts: Option<Vec<ReviewerReceipt>> = match args.receipts_file {
-        Some(ref path) => {
-            let raw = read_bounded_json_file(path)?;
-            let parsed: Vec<ReviewerReceipt> = serde_json::from_str(&raw)?;
-            Some(parsed)
-        }
-        None => None,
-    };
-
-    if args.delegated_policy_id.is_some() != all_receipts.is_some() {
-        return Err(CliError::InvalidInput(
-            "--delegated-policy-id and --receipts-file must be supplied together".to_owned(),
-        ));
-    }
 
     if args.task_ids.len() == 1 {
         let raw_tid = &args.task_ids[0];
@@ -2111,14 +1810,8 @@ pub fn handle_apply(
             args.claim.as_deref(),
             &reviewer,
             decision,
-            &signer,
-            &reviewer_trust,
-            &verifier_trust,
             args.rationale.clone(),
             args.no_complete,
-            args.delegated_policy_id.as_deref(),
-            all_receipts.as_deref(),
-            false,
             now,
         )?;
         let text = format!(
@@ -2139,14 +1832,8 @@ pub fn handle_apply(
             args.claim.as_deref(),
             &reviewer,
             decision,
-            &signer,
-            &reviewer_trust,
-            &verifier_trust,
             args.rationale.clone(),
             args.no_complete,
-            args.delegated_policy_id.as_deref(),
-            all_receipts.as_deref(),
-            true,
             now,
         ) {
             Ok(val) => applied.push(val),
@@ -2156,11 +1843,6 @@ pub fn handle_apply(
             })),
         }
     }
-
-    let proof_paths: Vec<String> = applied
-        .iter()
-        .filter_map(|v| v["proof_path"].as_str().map(ToOwned::to_owned))
-        .collect();
 
     if !failed.is_empty() {
         return Err(CliError::BatchPartialFailure {
@@ -2172,7 +1854,6 @@ pub fn handle_apply(
             details: json!({
                 "applied": applied,
                 "failed": failed,
-                "proof_paths": proof_paths,
             }),
         });
     }
@@ -2183,7 +1864,6 @@ pub fn handle_apply(
         json!({
             "applied": applied,
             "failed": failed,
-            "proof_paths": proof_paths,
         }),
     ))
 }
@@ -2197,14 +1877,8 @@ fn apply_single_task(
     explicit_claim: Option<&str>,
     reviewer: &ActorId,
     decision: AcceptanceDecision,
-    signer: &anvil_core::SignerKey,
-    reviewer_trust: &TrustList,
-    verifier_trust: &TrustList,
     rationale: Option<String>,
     no_complete: bool,
-    delegated_policy_id: Option<&str>,
-    all_receipts: Option<&[ReviewerReceipt]>,
-    is_batch: bool,
     now: Timestamp,
 ) -> Result<Value, CliError> {
     let task_id = resolve_task_id(store, raw_task_id, global.prd.as_deref())?;
@@ -2215,36 +1889,18 @@ fn apply_single_task(
     } else {
         None
     };
-    validate_proofs_dir_under(&ws.state_dir)?;
     let request = anvil_actions::apply::Review {
         task_id: task_id.clone(),
         claim_id: claim_id.clone(),
         reviewer,
         decision,
-        signer,
-        reviewer_trust,
-        verifier_trust,
         rationale,
         no_complete,
-        delegated_policy_id,
-        receipts: all_receipts,
-        is_batch,
         checkout_root: &ws.checkout_root,
         parsed_prd: parsed_prd.as_ref(),
     };
-    let applied = anvil_actions::apply::apply(store, request, now, |event_id, proof| {
-        use anvil_actions::{Refusal, RefusalKind};
-        export_proof_to_state_dir(&ws.state_dir, &proof.task_id, event_id, proof).map_err(|error| {
-            match error {
-                CliError::Io(source) => source.into(),
-                CliError::InvalidInput(detail) => {
-                    Refusal::new(RefusalKind::InvalidInput).with_detail(detail)
-                }
-                other => Refusal::new(RefusalKind::CoreError).with_detail(other.to_string()),
-            }
-        })
-    })
-    .map_err(action_error)?;
+    let applied =
+        anvil_actions::apply::apply(store, request, now, |_, _| Ok(())).map_err(action_error)?;
     Ok(json!({
         "task_id": task_id,
         "claim_id": claim_id,
@@ -2252,7 +1908,6 @@ fn apply_single_task(
         "review_event_id": applied.review_event_id,
         "completion_event_id": applied.completion_event_id,
         "acceptance_proof_id": applied.acceptance.id,
-        "proof_path": applied.proof_export.display().to_string(),
         "task_status": applied.status,
     }))
 }

@@ -3,10 +3,10 @@
 //! and redacted structured error envelopes.
 
 use std::collections::BTreeMap;
-use std::fs::{self, DirBuilder, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::io::Read;
 #[cfg(unix)]
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -15,8 +15,7 @@ pub(crate) use anvil_actions::workspace::{
     resolve_rust_home_dir as resolve_cli_rust_home_dir,
 };
 use anvil_core::{
-    ActorId, EventId, PrdId, StateLayout, TaskId, WorktreeKind, canonical_json_bytes,
-    redact_json_value, redact_text,
+    ActorId, PrdId, StateLayout, TaskId, WorktreeKind, redact_json_value, redact_text,
 };
 use anvil_git::GitError;
 use anvil_server::ServerError;
@@ -28,9 +27,6 @@ use serde_json::{Value, json};
 use thiserror::Error;
 
 const MAX_GITDIR_POINTER_BYTES: usize = 4 * 1024;
-const MAX_LOCAL_JSON_FILE_BYTES: usize = 4 * 1024 * 1024;
-/// Subdirectory under `<state_dir>` storing auto-exported `0600` portable Ed25519 proof files (`R004`).
-pub const PROOFS_DIRNAME: &str = "proofs";
 static TEMP_WRITE_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 /// Uniform global options accepted by EVERY read and mutation subcommand (`R015`).
@@ -76,9 +72,6 @@ pub enum CliError {
 
     #[error(transparent)]
     Canonical(#[from] anvil_core::CanonicalJsonError),
-
-    #[error(transparent)]
-    Signing(#[from] anvil_core::SigningError),
 
     #[error(transparent)]
     Verify(#[from] anvil_core::VerifyError),
@@ -169,7 +162,6 @@ impl CliError {
             Self::Server(ServerError::Runtime(_)) => "server_runtime_error",
             Self::Core(_) => anvil_actions::RefusalKind::CoreError.code(),
             Self::Canonical(_) => "canonical_json_error",
-            Self::Signing(_) => "signing_error",
             Self::Verify(_) => "verify_error",
             Self::Config(_) => anvil_actions::RefusalKind::ConfigError.code(),
             Self::Gate(_) => "gate_error",
@@ -610,11 +602,6 @@ pub fn read_bounded_utf8_with_limit(path: &Path, max_bytes: usize) -> Result<Str
         .map_err(|e| CliError::InvalidInput(format!("file is not valid UTF-8: {e}")))
 }
 
-/// Read a bounded regular UTF-8 JSON file (used for `--receipts-file` and `proof` files).
-pub fn read_bounded_json_file(path: &Path) -> Result<String, CliError> {
-    read_bounded_utf8_with_limit(path, MAX_LOCAL_JSON_FILE_BYTES)
-}
-
 pub(crate) use anvil_actions::workspace::{is_default_prd, resolve_scoped_task};
 
 pub fn normalize_prd_input(raw: &str) -> Result<PrdId, CliError> {
@@ -718,47 +705,6 @@ pub fn resolve_task_id_from_views(
 #[must_use]
 pub fn safe_task_filename(task_id: &TaskId) -> String {
     task_id.as_str().replace(':', "-")
-}
-
-/// Deterministic portable proof filename (`<safe_task_id>-<event_id>.json`, `R004`).
-#[must_use]
-pub fn proof_export_filename(task_id: &TaskId, event_id: &EventId) -> String {
-    format!("{}-{}.json", safe_task_filename(task_id), event_id.as_str())
-}
-
-/// Encode a signed proof (`AcceptanceProof` or `VerifiedProof`) into deterministic canonical
-/// UTF-8 JSON ending with a newline (`R004`, `A004`).
-pub fn encode_canonical_proof_json<T: Serialize>(proof: &T) -> Result<String, CliError> {
-    let mut bytes = canonical_json_bytes(proof)?;
-    bytes.push(b'\n');
-    String::from_utf8(bytes)
-        .map_err(|e| CliError::InvalidInput(format!("canonical proof JSON is not UTF-8: {e}")))
-}
-
-/// Verify `<state_dir>` and (if present) `<state_dir>/proofs` are real directories (never symlinks)
-/// before mutating or exporting proof artifacts (`R004`).
-pub fn validate_proofs_dir_under(state_dir: &Path) -> Result<PathBuf, CliError> {
-    let base_meta = fs::symlink_metadata(state_dir)?;
-    if base_meta.file_type().is_symlink() || !base_meta.is_dir() {
-        return Err(CliError::InvalidInput(format!(
-            "refusing to export proofs under symlink or non-directory state root {}",
-            state_dir.display()
-        )));
-    }
-    let proofs_dir = state_dir.join(PROOFS_DIRNAME);
-    match fs::symlink_metadata(&proofs_dir) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() || !meta.is_dir() {
-                return Err(CliError::InvalidInput(format!(
-                    "refusing to traverse symlink or non-directory proofs path at {}",
-                    proofs_dir.display()
-                )));
-            }
-        }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-        Err(err) => return Err(CliError::Io(err)),
-    }
-    Ok(proofs_dir)
 }
 
 /// Validate an explicit export `--out-dir` path component-by-component, refusing control chars,
@@ -876,20 +822,6 @@ pub fn validate_symlink_safe_out_dir(
     Ok((base_dir, missing_subdirs, cur))
 }
 
-/// Atomically export a canonical signed proof JSON artifact (`0600`) to
-/// `<state_dir>/proofs/<safe_task_id>-<event_id>.json` with symlink-safe directory traversal (`R004`).
-pub fn export_proof_to_state_dir<T: Serialize>(
-    state_dir: &Path,
-    task_id: &TaskId,
-    event_id: &EventId,
-    proof: &T,
-) -> Result<PathBuf, CliError> {
-    let _ = validate_proofs_dir_under(state_dir)?;
-    let content = encode_canonical_proof_json(proof)?;
-    let filename = proof_export_filename(task_id, event_id);
-    write_symlink_safe_file_under(state_dir, &[PROOFS_DIRNAME], &filename, &content)
-}
-
 struct TempFileCleanupGuard {
     path: Option<PathBuf>,
 }
@@ -910,75 +842,6 @@ impl Drop for TempFileCleanupGuard {
             let _ = fs::remove_file(p);
         }
     }
-}
-
-/// Create nested subdirectories one level at a time under `base_dir`, failing closed if `base_dir`
-/// or any intermediate component is a symlink or non-directory, then atomically write `filename`
-/// (`0600` + `O_NOFOLLOW` + unique temp + rename).
-pub fn write_symlink_safe_file_under(
-    base_dir: &Path,
-    subdirs: &[&str],
-    filename: &str,
-    content: &str,
-) -> Result<PathBuf, CliError> {
-    let base_meta = fs::symlink_metadata(base_dir)?;
-    if base_meta.file_type().is_symlink() || !base_meta.is_dir() {
-        return Err(CliError::InvalidInput(format!(
-            "refusing to write under symlink or non-directory root {}",
-            base_dir.display()
-        )));
-    }
-    let mut cur = base_dir.to_path_buf();
-    for segment in subdirs {
-        if segment.is_empty()
-            || *segment == "."
-            || *segment == ".."
-            || segment.contains('/')
-            || segment.contains('\\')
-        {
-            return Err(CliError::InvalidInput(format!(
-                "invalid subdirectory component {segment:?}"
-            )));
-        }
-        cur.push(segment);
-        match fs::symlink_metadata(&cur) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() || !meta.is_dir() {
-                    return Err(CliError::InvalidInput(format!(
-                        "refusing to traverse symlink or non-directory component at {}",
-                        cur.display()
-                    )));
-                }
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                let mut builder = DirBuilder::new();
-                #[cfg(unix)]
-                builder.mode(0o700);
-                builder.create(&cur)?;
-                let created_meta = fs::symlink_metadata(&cur)?;
-                if created_meta.file_type().is_symlink() || !created_meta.is_dir() {
-                    return Err(CliError::InvalidInput(format!(
-                        "refusing to traverse symlink or non-directory component at {}",
-                        cur.display()
-                    )));
-                }
-            }
-            Err(err) => return Err(CliError::Io(err)),
-        }
-    }
-    if filename.is_empty()
-        || filename == "."
-        || filename == ".."
-        || filename.contains('/')
-        || filename.contains('\\')
-    {
-        return Err(CliError::InvalidInput(format!(
-            "invalid output filename {filename:?}"
-        )));
-    }
-    let out_path = cur.join(filename);
-    write_symlink_safe_file(&out_path, content)?;
-    Ok(out_path)
 }
 
 /// Write UTF-8 text atomically and symlink-safely (`0600` + `O_NOFOLLOW` + unique temp + rename).

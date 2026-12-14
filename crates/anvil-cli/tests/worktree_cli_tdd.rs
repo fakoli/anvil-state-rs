@@ -1458,18 +1458,6 @@ fn resume_rejected_task_requires_explicit_reopen() {
         &["submit", "T001", "--cmd", "git diff --check"],
     );
 
-    let keys = tmp.path().join("reviewer");
-    let trust = tmp.path().join("reviewers.txt");
-    let reviewer = claim_command(
-        &repo,
-        &home,
-        &["keygen", "--keys-dir", keys.to_str().unwrap()],
-    );
-    fs::write(
-        &trust,
-        format!("{}\n", reviewer["public_key"].as_str().unwrap()),
-    )
-    .unwrap();
     let (ok, response, _, err) = run_cli(
         &repo,
         &home,
@@ -1484,10 +1472,6 @@ fn resume_rejected_task_requires_explicit_reopen() {
             "rejected",
             "--rationale",
             "Needs another test",
-            "--keys-dir",
-            keys.to_str().unwrap(),
-            "--trust-list",
-            trust.to_str().unwrap(),
         ],
     );
     assert!(ok, "{response} {err}");

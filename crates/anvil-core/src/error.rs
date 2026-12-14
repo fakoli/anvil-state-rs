@@ -64,10 +64,6 @@ pub enum CoreError {
     #[error(transparent)]
     Transition(#[from] TransitionError),
 
-    /// Cryptographic signing, key storage, or verification failed.
-    #[error(transparent)]
-    Signing(#[from] SigningError),
-
     /// Independent command verification failed.
     #[error(transparent)]
     Verify(#[from] VerifyError),
@@ -274,40 +270,7 @@ pub enum TransitionError {
     },
 }
 
-/// Errors produced by Ed25519 key management, signing, or trust verification.
-#[derive(Debug, Error)]
-pub enum SigningError {
-    /// OS cryptographic random number generation failed.
-    #[error("CSPRNG failure: {0}")]
-    RandomFailure(String),
-
-    /// PEM/PKCS#8 encoding or decoding failed.
-    #[error("PKCS#8 PEM error: {0}")]
-    Pkcs8Error(String),
-
-    /// Public key hex encoding or length was invalid.
-    #[error("invalid public key hex: {0}")]
-    InvalidPublicKey(String),
-
-    /// Key file I/O failed.
-    #[error("key storage I/O error: {0}")]
-    Io(#[from] std::io::Error),
-
-    /// Key file violated Unix safety requirements (symlink or overly permissive mode).
-    #[error("unsafe key file {path}: {reason}")]
-    UnsafeKeyFile {
-        /// Path that failed safety checks.
-        path: String,
-        /// Specific violation.
-        reason: String,
-    },
-
-    /// Signing payload canonicalization failed.
-    #[error(transparent)]
-    Canonical(#[from] CanonicalJsonError),
-}
-
-/// Errors produced by the independent command verification engine.
+/// Errors produced by the local command execution engine.
 #[derive(Debug, Error)]
 pub enum VerifyError {
     /// No verification commands were available to execute.
@@ -355,10 +318,6 @@ pub enum VerifyError {
         #[source]
         source: std::io::Error,
     },
-
-    /// Signing the resulting `VerifiedProof` failed.
-    #[error(transparent)]
-    Signing(#[from] SigningError),
 }
 
 /// Kind of forbidden YAML reference construct encountered during event scanning.

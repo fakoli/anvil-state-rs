@@ -586,9 +586,9 @@ fn duplicate_work_cannot_restore_a_submitted_lease() {
 }
 
 #[test]
-fn reopening_requires_a_rejection_and_keeps_its_signed_proof() {
+fn reopening_requires_a_rejection_and_keeps_its_proof() {
     use anvil_actions::apply::{Review, apply, reopen};
-    use anvil_core::{AcceptanceDecision, ActorId, ClaimStatus, SignerKey, TrustList};
+    use anvil_core::{AcceptanceDecision, ActorId, ClaimStatus};
 
     let now = Timestamp::now();
     let (dir, store, task_id, claim_id) = claimed_task(now);
@@ -617,8 +617,6 @@ fn reopening_requires_a_rejection_and_keeps_its_signed_proof() {
         now,
     )
     .unwrap();
-    let signer = SignerKey::generate().unwrap();
-    let trust = TrustList::from_entries([signer.public_key_hex()]);
     let reviewer = ActorId::new("human:reviewer").unwrap();
     apply(
         &store,
@@ -627,14 +625,8 @@ fn reopening_requires_a_rejection_and_keeps_its_signed_proof() {
             claim_id: claim_id.clone(),
             reviewer: &reviewer,
             decision: AcceptanceDecision::Rejected,
-            signer: &signer,
-            reviewer_trust: &trust,
-            verifier_trust: &trust,
             rationale: Some("Missing a case".into()),
             no_complete: false,
-            delegated_policy_id: None,
-            receipts: None,
-            is_batch: false,
             checkout_root: dir.path(),
             parsed_prd: Some(&parsed),
         },
