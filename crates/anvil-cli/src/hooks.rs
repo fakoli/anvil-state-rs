@@ -34,7 +34,6 @@ use clap::{Args, ValueEnum};
 use serde_json::{Map, Value, json};
 
 use crate::commands::CommandOutput;
-use crate::commands::prd::try_load_task_prd;
 use crate::workspace::{
     CliError, GlobalOpts, ResolvedWorkspace, detect_harness_name, detect_session_id,
     detect_worktree_kind, is_initialized_state_dir, normalize_prd_input, resolve_actor,
@@ -706,7 +705,13 @@ fn evaluate_actor_gate_readonly(
         let Ok(task) = ro.get_task(&claim.task_id) else {
             continue;
         };
-        let parsed_prd = try_load_task_prd(ws, &task);
+        let parsed_prd = if task.unplanned {
+            None
+        } else {
+            ro.load_approved_prd(&task.prd_id)
+                .ok()
+                .map(|approved| approved.parsed)
+        };
         let contract = build_task_evidence_contract(
             &task,
             parsed_prd.as_ref(),

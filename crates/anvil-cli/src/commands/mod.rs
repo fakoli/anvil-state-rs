@@ -372,6 +372,15 @@ fn check_managed_prd_readability(
         if lineage.current.material_sha256.is_none() {
             continue;
         }
+        // R004: Once a PRD has an approved snapshot in the store, execution
+        // reads strictly from that stored copy. Editable-file drift or deletion
+        // is surfaced via divergence flags / `PRD note:`, not `prd_unreadable`.
+        if prd.approved_markdown.is_some() {
+            if store.load_approved_prd(&prd.prd_id).is_err() {
+                unreadable_prds.push(prd.prd_id.to_string());
+            }
+            continue;
+        }
         let managed_path = ws.managed_prd_path(&prd.prd_id);
         let parsed_ok = match fs::symlink_metadata(&managed_path) {
             Ok(meta) if meta.is_file() => prd::read_and_parse_prd_file(&managed_path)
@@ -724,15 +733,56 @@ fn handle_status(
 
     let unplanned = tasks.iter().filter(|task| task.unplanned).count();
     let status_counts = count_tasks_by_status(&tasks);
+    let mut prd_divergence_notes: Vec<String> = Vec::new();
     let prd_entries: Vec<Value> = prds
         .iter()
         .map(|p| {
+            let managed_path = ws.managed_prd_path(&p.prd_id);
+            let editable_missing = matches!(
+                fs::symlink_metadata(&managed_path),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound
+            );
+            let editable_diverged = if p.material_sha256.is_none() {
+                false
+            } else {
+                store
+                    .read_verified_prd_source(&p.prd_id)
+                    .map_or(true, |v| v.editable_diverged)
+            };
+            let has_unapproved_draft = p.approved_revision.is_some_and(|app_rev| {
+                app_rev != p.revision || p.status != anvil_core::PrdStatus::Approved
+            });
+            if p.material_sha256.is_some() {
+                if let Some(app_rev) = p.approved_revision
+                    && has_unapproved_draft
+                {
+                    prd_divergence_notes.push(format!(
+                        "{}: rev {} is an unapproved draft (approved rev {app_rev} remains active)",
+                        p.prd_id, p.revision
+                    ));
+                }
+                if editable_missing {
+                    prd_divergence_notes.push(format!(
+                        "{}: editable PRD file is missing (stored verified/approved copy remains intact)",
+                        p.prd_id
+                    ));
+                } else if editable_diverged {
+                    prd_divergence_notes.push(format!(
+                        "{}: unsubmitted local edits in editable PRD file (submitted rev {} unchanged)",
+                        p.prd_id, p.revision
+                    ));
+                }
+            }
             json!({
                 "prd_id": p.prd_id,
                 "title": p.title,
                 "status": p.status,
                 "revision": p.revision,
-                "managed_prd_path": ws.managed_prd_path(&p.prd_id).display().to_string(),
+                "approved_revision": p.approved_revision,
+                "has_unapproved_draft": has_unapproved_draft,
+                "editable_diverged": editable_diverged,
+                "editable_missing": editable_missing,
+                "managed_prd_path": managed_path.display().to_string(),
             })
         })
         .collect();
@@ -751,6 +801,9 @@ fn handle_status(
         ws.state_dir.display(),
         ws.state_reason,
     );
+    for note in &prd_divergence_notes {
+        text.push_str(&format!("\nPRD note: {note}"));
+    }
     if !open_notices.is_empty() {
         text.push_str(&format!("\nOpen notices ({}):", open_notices.len()));
         for notice in &open_notices {

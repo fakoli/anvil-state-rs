@@ -74,7 +74,43 @@ fn a_changed_source_invalidates_the_inspected_contract_under_the_writer_lock() {
     let (_dir, store, task, claim_id) = claimed_task(now);
     let claim = store.get_claim(&claim_id).unwrap();
     let inspected = store.get_prd(&claim.prd_id).unwrap();
+
+    // R004: Mutating the editable managed file on disk does NOT invalidate the
+    // stored approved snapshot; submission proceeds against the approved contract
+    // (failing here only because the empty evidence bundle lacks proofs).
     std::fs::write(store.managed_prd_path(&claim.prd_id), SOURCE).unwrap();
+    let disk_edit_result = store.submit_captured_evidence(
+        &inspected,
+        &claim,
+        None,
+        vec![],
+        anvil_core::EvidenceBundle::default(),
+        None,
+        actor(),
+        now,
+    );
+    assert!(
+        matches!(
+            disk_edit_result,
+            Err(anvil_store::StoreError::Transition(
+                anvil_core::TransitionError::EvidenceGateFailed { .. }
+            ))
+        ),
+        "editing disk file should not invalidate approved snapshot: {disk_edit_result:?}"
+    );
+
+    // Committing a newer PRD revision in the store DOES invalidate the stale
+    // inspected contract under the writer lock.
+    let parsed_v2 = anvil_core::parse_prd(SOURCE).unwrap();
+    store
+        .sync_prd_bytes(
+            claim.prd_id.clone(),
+            SOURCE.as_bytes(),
+            anvil_store::ParsedPrdSyncMetadata::from_parsed_prd(&parsed_v2),
+            actor(),
+            now,
+        )
+        .unwrap();
     let before = store.canonical_snapshot().unwrap();
     let result = store.submit_captured_evidence(
         &inspected,

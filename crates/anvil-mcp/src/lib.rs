@@ -9,10 +9,7 @@ use std::fmt;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use anvil_core::{
-    ParsedPrd, PrdParseError, Timestamp, contains_secret_literal, parse_prd, redact_text,
-    sha256_hex,
-};
+use anvil_core::{ParsedPrd, Timestamp, contains_secret_literal, redact_text};
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{CallToolResult, Implementation, ServerCapabilities, ServerConfig, Tool};
@@ -37,7 +34,6 @@ pub const HARNESS_ENV_VAR: &str = "ANVIL_HARNESS";
 
 /// Maximum byte length permitted for a custom harness identifier.
 pub const MAX_HARNESS_NAME_BYTES: usize = 64;
-const MAX_PARSED_PRD_CACHE_ENTRIES: usize = 16;
 
 const SNAPSHOT_ENV_KEYS: &[&str] = &[
     HARNESS_ENV_VAR,
@@ -243,8 +239,10 @@ pub struct AnvilMcpServer {
     tool_router: ToolRouter<Self>,
     config: McpServerConfig,
     env: EnvLookup,
-    prd_parse_cache: Arc<Mutex<BTreeMap<String, ParsedPrd>>>,
+    approved_prd_cache: Arc<Mutex<BTreeMap<String, ParsedPrd>>>,
 }
+
+const MAX_APPROVED_PRD_CACHE_ENTRIES: usize = 16;
 
 impl AnvilMcpServer {
     /// Construct a server using the current process environment.
@@ -273,7 +271,7 @@ impl AnvilMcpServer {
             tool_router: Self::build_tool_router(),
             config,
             env: EnvLookup(Arc::new(snapshot)),
-            prd_parse_cache: Arc::new(Mutex::new(BTreeMap::new())),
+            approved_prd_cache: Arc::new(Mutex::new(BTreeMap::new())),
         }
     }
 
@@ -293,27 +291,23 @@ impl AnvilMcpServer {
         &self.env
     }
 
-    /// Parse Markdown PRD bytes through a bounded SHA-256 content-addressed cache.
-    ///
-    /// Callers MUST always read fresh bytes via `O_NOFOLLOW` symlink-safe I/O before
-    /// calling this pure parser helper; parse failures are never cached.
-    pub(crate) fn cached_parse_prd(&self, raw: &str) -> Result<ParsedPrd, PrdParseError> {
-        let digest = sha256_hex(raw.as_bytes());
-        if let Ok(guard) = self.prd_parse_cache.lock()
-            && let Some(hit) = guard.get(&digest)
-        {
-            return Ok(hit.clone());
+    pub(crate) fn cached_approved_prd(&self, digest: &str) -> Option<ParsedPrd> {
+        let guard = self
+            .approved_prd_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.get(digest).cloned()
+    }
+
+    pub(crate) fn store_cached_approved_prd(&self, digest: String, parsed: ParsedPrd) {
+        let mut guard = self
+            .approved_prd_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.len() >= MAX_APPROVED_PRD_CACHE_ENTRIES && !guard.contains_key(&digest) {
+            guard.clear();
         }
-        let parsed = parse_prd(raw)?;
-        if let Ok(mut guard) = self.prd_parse_cache.lock() {
-            if guard.len() >= MAX_PARSED_PRD_CACHE_ENTRIES
-                && let Some(oldest) = guard.keys().next().cloned()
-            {
-                guard.remove(&oldest);
-            }
-            guard.insert(digest, parsed.clone());
-        }
-        Ok(parsed)
+        guard.insert(digest, parsed);
     }
 
     /// Return a reference to the underlying `rmcp` [`ToolRouter`].

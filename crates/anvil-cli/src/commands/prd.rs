@@ -10,7 +10,7 @@ use anvil_core::{
 };
 use anvil_store::{
     DivergentLocalPolicy, ParsedPrdSyncMetadata, PrdConflictDetails, PrdConflictKind,
-    PrdSyncOutcome, PrdWriteBase, Store, StoreError, TaskView,
+    PrdSyncOutcome, PrdWriteBase, Store, StoreError,
 };
 use clap::builder::{PossibleValue, StringValueParser, TypedValueParser};
 use clap::{Args, Subcommand};
@@ -140,16 +140,6 @@ pub struct PlanArgs {
     /// Always qualify created task IDs with `<prd-slug>:T###` even for `PRD-default`.
     #[arg(long)]
     pub qualify: bool,
-}
-
-/// Unplanned tasks have no source, even if an unrelated file matches their storage ID.
-pub fn try_load_task_prd(ws: &ResolvedWorkspace, task: &TaskView) -> Option<ParsedPrd> {
-    if task.unplanned {
-        return None;
-    }
-    let path = ws.managed_prd_path(&task.prd_id);
-    let raw = read_bounded_utf8_with_limit(&path, MAX_PRD_BYTES).ok()?;
-    parse_prd(&raw).ok()
 }
 
 pub(crate) fn resolve_prd_source_file(
@@ -953,6 +943,24 @@ pub fn handle_prd(
             for row in &mut lineage.revisions {
                 row.rich_context = Default::default();
             }
+            let approved_revision = lineage.approved.as_ref().map(|a| a.revision);
+            let has_unapproved_draft = lineage
+                .approved
+                .as_ref()
+                .is_some_and(|a| a.revision != lineage.current.revision || !approval_current);
+            let editable_missing = match verified_opt.as_ref() {
+                Some(verified) => {
+                    verified.editable_sha256.is_none()
+                        && matches!(
+                            fs::symlink_metadata(&managed_path),
+                            Err(err) if err.kind() == std::io::ErrorKind::NotFound
+                        )
+                }
+                None => matches!(
+                    fs::symlink_metadata(&managed_path),
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound
+                ),
+            };
             let mut text = format!(
                 "{} [{}] rev {} ({}) | managed={}",
                 lineage.prd_id,
@@ -964,7 +972,19 @@ pub fn handle_prd(
             if let Some(ref draft_str) = exported_draft_path {
                 text.push_str(&format!("\nExported draft -> {draft_str}"));
             }
-            if editable_diverged && source_available {
+            if let Some(app_rev) = approved_revision
+                && has_unapproved_draft
+            {
+                text.push_str(&format!(
+                    "\nUnapproved draft at rev {}; approved rev {app_rev} remains active for claim, packet, and checks (approve rev {} before running plan).",
+                    lineage.current.revision, lineage.current.revision
+                ));
+            }
+            if editable_missing {
+                text.push_str(
+                    "\nEditable PRD file is missing; stored verified/approved copy remains intact.",
+                );
+            } else if editable_diverged && source_available {
                 text.push_str("\nUnsubmitted local edits exist in the editable PRD file; submitted revision is unchanged.");
             }
             let (readiness, open_decisions, context, parse_notices) = if let Some(
@@ -1022,9 +1042,12 @@ pub fn handle_prd(
                 "workspace_key": ws.workspace_key,
                 "prd_id": lineage.prd_id,
                 "revision": lineage.current.revision,
+                "approved_revision": approved_revision,
+                "has_unapproved_draft": has_unapproved_draft,
                 "source_sha256": lineage.current.source_sha256,
                 "source_available": source_available,
                 "editable_diverged": editable_diverged,
+                "editable_missing": editable_missing,
                 "markdown": safe_markdown,
                 "base": {
                     "workspace_key": ws.workspace_key,
@@ -1143,14 +1166,18 @@ pub fn handle_plan(
     let store = Store::open(&ws.state_dir)?;
     let prd_id = resolve_target_prd(&store, global.prd.as_deref())?;
     let actor = resolve_actor(global.actor.as_deref(), "cli:plan")?;
-    let inspected = store.get_prd(&prd_id)?;
-    anvil_actions::plan::require_approved(&inspected)?;
-    let source_path = resolve_scoped_prd_source_file(ws, &prd_id, args.file.as_deref())?;
-    let markdown = read_bounded_utf8_with_limit(&source_path, MAX_PRD_BYTES)?;
     let anvil_actions::plan::PlanOutcome {
         created_tasks: created,
         existing_tasks: existing,
-    } = anvil_actions::plan::plan(&store, &inspected, &markdown, args.qualify, actor, now)?;
+    } = if let Some(explicit_file) = args.file.as_deref() {
+        let inspected = store.get_prd(&prd_id)?;
+        anvil_actions::plan::require_approved(&inspected)?;
+        let source_path = resolve_scoped_prd_source_file(ws, &prd_id, Some(explicit_file))?;
+        let markdown = read_bounded_utf8_with_limit(&source_path, MAX_PRD_BYTES)?;
+        anvil_actions::plan::plan(&store, &inspected, &markdown, args.qualify, actor, now)?
+    } else {
+        anvil_actions::plan::plan_approved(&store, &prd_id, args.qualify, actor, now)?
+    };
 
     let managed_path = ws.managed_prd_path(&prd_id);
     let text = format!(

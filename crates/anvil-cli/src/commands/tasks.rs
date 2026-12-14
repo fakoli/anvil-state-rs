@@ -6,20 +6,17 @@ use std::path::PathBuf;
 
 use anvil_actions::add::{AddClaim, AddRequest, add};
 use anvil_actions::claims::{self, ClaimRequest, ClaimResult};
-use anvil_core::packets::render_work_packet_with_prd;
 use anvil_core::{
     AcceptanceDecision, ActorId, AttemptClaimSnapshot, AttemptEvidenceSnapshot, AttemptViewInput,
-    ClaimId, ClaimStatus, EvidenceCategory, PacketClaimRef, PacketDependencyRef, PacketError,
-    ProofKind, RequiredProofSpec, TaskId, TaskStatus, TaskType, Timestamp, WorkPacketInput,
+    ClaimId, ClaimStatus, EvidenceCategory, PacketError, TaskId, TaskStatus, Timestamp,
     WorktreeKind, canonical_json_bytes, normalize_conflict_path, redact_json_value, redact_text,
-    render_attempt_view, render_work_packet,
+    render_attempt_view,
 };
 use anvil_git::{ClaimIsolationMode, IsolationAction};
 use anvil_store::{Store, TaskView, normalize_conflict_group_id};
 use clap::{Args, ValueEnum};
 use serde_json::{Value, json};
 
-use crate::commands::prd::read_and_parse_prd_file;
 use crate::workspace::{
     CliError, GlobalOpts, JsonOkEnvelope, ResolvedWorkspace, build_claim_identity,
     normalize_prd_input, resolve_actor, resolve_task_id, resolve_task_id_from_views,
@@ -1157,9 +1154,9 @@ pub fn handle_packet(
     let store = Store::open(&ws.state_dir)?;
     let task_id = resolve_task_id(&store, &args.task_id, global.prd.as_deref())?;
     let task = store.get_task(&task_id)?;
-    let snap = store.canonical_snapshot()?;
 
     if args.attempt {
+        let snap = store.canonical_snapshot()?;
         let prd = if task.unplanned {
             store.inspect_evidence_source(&task, None)?
         } else {
@@ -1252,122 +1249,12 @@ pub fn handle_packet(
         ));
     }
 
-    // A manually created PRD has no material hash and needs no source.
-    // A parsed PRD must match the managed file and the current event projection.
-    let invalid_source = || {
-        PacketError::InvalidInput(
-            "managed PRD is missing, invalid or stale. Restore the source or parse it again".into(),
-        )
+    let variant = if global.full {
+        anvil_core::PacketVariant::Full
+    } else {
+        anvil_core::PacketVariant::Lightweight
     };
-    if !task.unplanned
-        && std::fs::symlink_metadata(&ws.managed_prds_dir).is_ok_and(|meta| !meta.is_dir())
-    {
-        return Err(invalid_source().into());
-    }
-    let parsed_prd = managed_evidence_source(ws, &task).map_err(|_| invalid_source())?;
-    if !task.unplanned
-        && !store
-            .get_prd_lineage(&task.prd_id)?
-            .matches_managed_source(parsed_prd.as_ref())
-    {
-        return Err(invalid_source().into());
-    }
-    let parsed_task = parsed_prd.as_ref().and_then(|p| {
-        p.tasks
-            .iter()
-            .find(|t| t.id.as_str() == task.task_id.bare_part())
-    });
-    let feature = parsed_prd.as_ref().and_then(|p| {
-        let fid = parsed_task.map(|t| t.feature_id.as_str())?;
-        p.features.iter().find(|f| f.id == fid).cloned()
-    });
-    let task_map: BTreeMap<&TaskId, &TaskView> = snap
-        .document
-        .tasks
-        .iter()
-        .map(|t| (&t.task_id, t))
-        .collect();
-    let dependencies: Vec<PacketDependencyRef> = task
-        .depends_on
-        .iter()
-        .map(|dep_id| {
-            let (title, status) = task_map.get(dep_id).map_or_else(
-                || ("(unknown)".to_owned(), TaskStatus::Drafted),
-                |t| (t.title.clone(), t.status),
-            );
-            PacketDependencyRef {
-                id: dep_id.clone(),
-                title,
-                status,
-            }
-        })
-        .collect();
-
-    let active_claim = task.active_claim_id.as_ref().and_then(|cid| {
-        let c = store.get_claim(cid).ok()?;
-        Some(PacketClaimRef {
-            claim_id: c.claim_id,
-            claimed_by: c.holder,
-            generation: u32::try_from(c.generation).unwrap_or(u32::MAX),
-            lease_expires_at: c.lease_expires_at,
-            branch: None,
-            worktree_path: None,
-        })
-    });
-
-    let required_proofs: Vec<RequiredProofSpec> = task
-        .verification_contract
-        .required_commands
-        .iter()
-        .map(|cmd| RequiredProofSpec {
-            kind: ProofKind::Command,
-            label: format!("`{cmd}` exits 0"),
-            command: Some(cmd.clone()),
-            passing_exit_codes: vec![0],
-        })
-        .collect();
-
-    let input = WorkPacketInput {
-        variant: if global.full {
-            anvil_core::PacketVariant::Full
-        } else {
-            anvil_core::PacketVariant::Lightweight
-        },
-        unplanned: task.unplanned,
-        task_id: task.task_id.clone(),
-        prd_id: task.prd_id.clone(),
-        title: task.title.clone(),
-        status: task.status,
-        priority: task.priority,
-        task_type: parsed_task.map_or(TaskType::Feature, |t| t.task_type),
-        description: parsed_task
-            .map(|t| t.description.clone())
-            .unwrap_or_default(),
-        feature,
-        requirements: Vec::new(),
-        acceptance_criteria: task.acceptance_criteria.clone(),
-        prior_refusals: Vec::new(),
-        likely_files: task.conflict_files.clone(),
-        constraints: Vec::new(),
-        dependencies,
-        decisions: Vec::new(),
-        prd_assumptions: parsed_prd
-            .as_ref()
-            .map(|p| p.assumptions.clone())
-            .unwrap_or_default(),
-        verification: task.verification_contract.clone(),
-        required_proofs,
-        required_evidence: Vec::new(),
-        claims: parsed_task.map(|t| t.claims.clone()).unwrap_or_default(),
-        artifact_assertions: parsed_task
-            .map(|t| t.artifact_assertions.clone())
-            .unwrap_or_default(),
-        active_claim,
-    };
-    let packet = match &parsed_prd {
-        Some(prd) => render_work_packet_with_prd(&input, prd)?,
-        None => render_work_packet(&input),
-    };
+    let packet = anvil_actions::claims::build_work_packet(&store, &task.task_id, variant)?;
     let written_path = args.write_to_packets_dir.then(|| {
         ws.state_dir
             .join("packets")
@@ -1412,24 +1299,18 @@ fn action_error(refusal: anvil_actions::Refusal) -> CliError {
     }
 }
 
-fn managed_evidence_source(
-    ws: &ResolvedWorkspace,
+fn approved_evidence_source(
+    store: &Store,
     task: &anvil_store::TaskView,
 ) -> Result<Option<anvil_core::ParsedPrd>, CliError> {
     if task.unplanned {
         return Ok(None);
     }
-    let path = ws.managed_prd_path(&task.prd_id);
-    match std::fs::symlink_metadata(&path) {
-        Ok(meta) if meta.is_file() => {
-            read_and_parse_prd_file(&path).map(|(_, parsed)| Some(parsed))
-        }
-        Ok(_) => Err(CliError::InvalidInput(
-            "Managed PRD must be a regular file.".to_owned(),
-        )),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error.into()),
+    let prd = store.get_prd(&task.prd_id)?;
+    if prd.material_sha256.is_none() {
+        return Ok(None);
     }
+    Ok(Some(store.load_approved_prd(&task.prd_id)?.parsed))
 }
 
 fn auto_check_summary_json(s: &anvil_actions::submit::AutoCheckSummary) -> Value {
@@ -1509,7 +1390,7 @@ pub fn handle_submit(
     // Preserve legacy explicit-evidence submission path until `BAP05` retires it (`R2-F01`).
     let use_legacy = has_legacy_flags;
     if use_legacy {
-        let parsed_prd = managed_evidence_source(ws, &task)?;
+        let parsed_prd = approved_evidence_source(&store, &task)?;
         let submission = anvil_actions::submit::Submission {
             task_id: &task_id,
             claim: args.claim.as_deref(),
@@ -1887,7 +1768,7 @@ fn apply_single_task(
     let task = store.get_task(&task_id)?;
     let claim_id = anvil_actions::apply::resolve_review_claim(&task, explicit_claim)?;
     let parsed_prd = if decision == anvil_core::AcceptanceDecision::Approved {
-        managed_evidence_source(ws, &task)?
+        approved_evidence_source(store, &task)?
     } else {
         None
     };
