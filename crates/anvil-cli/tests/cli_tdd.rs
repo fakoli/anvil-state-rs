@@ -8349,10 +8349,11 @@ fn t102_cli_notice_delivery_readonly_fallback_unreadable_plan_and_clean_zero_not
         );
     }
 
-    // Re-parsing restores the managed PRD and clears the lasting `prd_unreadable` fault.
+    // Re-parsing restores the managed PRD and clears `prd_unreadable` immediately before any
+    // intervening `status`, without printing a stale `prd_unreadable` notice on stderr (`F10`).
     let (ok_reparse, j_reparse, _, err_reparse) = run_cli_with_env(
         Some(&repo),
-        &[("HOME", home_s), ("ANVIL_ACTOR", "alice")],
+        &[("HOME", home_s), ("ANVIL_ACTOR", "bob")],
         &[
             "--json",
             "prd",
@@ -8364,6 +8365,16 @@ fn t102_cli_notice_delivery_readonly_fallback_unreadable_plan_and_clean_zero_not
     assert!(
         ok_reparse,
         "prd re-parse failed: {j_reparse} / {err_reparse}"
+    );
+    assert!(
+        !err_reparse.contains("prd_unreadable"),
+        "fixing prd parse must not print stale prd_unreadable on stderr: {err_reparse}"
+    );
+    assert!(
+        anvil_core::inspect_open_notices(&state_dir, Some("alice"), false)
+            .unwrap()
+            .is_empty(),
+        "prd_unreadable must clear immediately after prd parse without waiting for status"
     );
     let (ok_st_fixed, j_st_fixed, _, _) = run_cli_with_env(
         Some(&repo),

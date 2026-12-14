@@ -7334,8 +7334,8 @@ async fn t105_inbox_populates_notices_and_blocked_reasons_readonly_with_strict_a
         "GET /api/v2/inbox must remain strictly non-mutating"
     );
 
-    // 3. Authenticated HTTP write command by `alice` (`POST .../tasks/default/T001/revise`)
-    // acknowledges ONLY alice's deliverable notices, leaving bob's targeted notice intact (`F5`).
+    // 3. Unrelated Workbench write (`POST .../tasks/default/T001/revise`) does NOT display
+    // notices and must leave unread OneTimeEvent notices intact (`F9`).
     let alice_rw_router = make_router(true, Some("alice"));
     let (st_cat, catalog): (_, CatalogResponseV2) = read_json(
         alice_rw_router
@@ -7372,15 +7372,39 @@ async fn t105_inbox_populates_notices_and_blocked_reasons_readonly_with_strict_a
         .unwrap();
     assert_eq!(revise_resp.status(), StatusCode::OK);
 
-    let alice_open = inspect_open_notices(&h.state_dir, Some("alice"), false).unwrap();
+    let alice_open_after_revise = inspect_open_notices(&h.state_dir, Some("alice"), false).unwrap();
     assert!(
-        !alice_open.iter().any(|n| n.code == "alice_private_notice"),
-        "alice's one-time notice must be acknowledged after alice's write command"
+        alice_open_after_revise
+            .iter()
+            .any(|n| n.code == "alice_private_notice"),
+        "unrelated Workbench write must not silently swallow unread OneTimeEvent notices"
+    );
+
+    // When an eligible displaying surface acknowledges delivery for `alice`, alice's one-time
+    // notice closes in subsequent GET /api/v2/inbox while bob's private notice stays open.
+    let acked = anvil_core::consume_notices_for_actor(&h.state_dir, "alice", now).unwrap();
+    assert!(acked.iter().any(|n| n.code == "alice_private_notice"));
+    assert!(!acked.iter().any(|n| n.code == "bob_private_notice"));
+
+    let (st_a2, alice_inbox_after_ack): (_, InboxResponseV2) = read_json(
+        make_router(false, Some("alice"))
+            .oneshot(get_req("/api/v2/inbox"))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st_a2, StatusCode::OK);
+    assert!(
+        !alice_inbox_after_ack
+            .notices
+            .iter()
+            .any(|n| n.code == "alice_private_notice"),
+        "acknowledged one-time notice must close in subsequent GET /api/v2/inbox"
     );
     let bob_open = inspect_open_notices(&h.state_dir, Some("bob"), false).unwrap();
     assert!(
         bob_open.iter().any(|n| n.code == "bob_private_notice"),
-        "acknowledging alice's notices via write command must leave bob's notice intact"
+        "acknowledging alice's notices must leave bob's private notice intact"
     );
 
     // 4. Corrupted/unavailable store: GET /api/v2/inbox STILL surfaces open notices from

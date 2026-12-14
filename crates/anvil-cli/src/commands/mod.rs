@@ -565,7 +565,14 @@ pub fn dispatch(command: Commands, global: &GlobalOpts) -> Result<CommandOutput,
                 PrdAction::Managed(action) => {
                     let ws = resolve_workspace_recording_config_notice(global, now)?;
                     let list = matches!(action, prd::PrdCommand::List);
+                    let is_parse = matches!(action, prd::PrdCommand::Parse { .. });
                     let (text, data) = handle_prd(action, global, &ws, now)?;
+                    if is_parse
+                        && let Ok(store) = open_lookup(&ws)
+                        && let Ok(prds) = store.list_prds()
+                    {
+                        drop(check_managed_prd_readability(&store, &ws, &prds, now));
+                    }
                     let actor = cli_notice_actor(global);
                     let mut out = if list {
                         list_output(text, data, global)

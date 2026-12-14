@@ -16,8 +16,7 @@ use anvil_actions::{Refusal, RefusalKind, apply, claims, plan};
 use anvil_core::{
     AcceptanceDecision, ActorId, ApprovalAuthority, ClaimId, ClosureResolution, ConfigError,
     ConfigLayer, EventPayload, PrdId, PrdStatus, TaskId, TaskStatus, Timestamp, TrustList,
-    YamlLimits, consume_notices_for_actor, load_or_create_signer, normalize_conflict_path,
-    parse_prd,
+    YamlLimits, load_or_create_signer, normalize_conflict_path, parse_prd,
 };
 use anvil_protocol::v2::{
     ActionOutcomeV2, ClaimRenewOutcomeV2, CloseResolution, ConfirmTaskActionOutcomeV2,
@@ -276,11 +275,6 @@ fn handle_command(
                     Some(stored_task_id),
                     "Task action confirmed and committed.",
                 );
-                drop(consume_notices_for_actor(
-                    &repo.state_dir,
-                    actor.as_str(),
-                    Timestamp::now(),
-                ));
                 emit_frontier(frontier_tx, Some(&repo.id), "task_action");
             }
             let _ = reply.send(res);
@@ -313,11 +307,6 @@ fn handle_command(
                     Some(claim_id),
                     "Active claim lease renewed.",
                 );
-                drop(consume_notices_for_actor(
-                    &repo.state_dir,
-                    actor.as_str(),
-                    Timestamp::now(),
-                ));
                 emit_frontier(frontier_tx, Some(&repo.id), "claim_renew");
             }
             let _ = reply.send(res);
@@ -352,11 +341,6 @@ fn handle_command(
                     Some(stored_task_id),
                     &format!("Task revised to revision {new_revision}."),
                 );
-                drop(consume_notices_for_actor(
-                    &repo.state_dir,
-                    actor.as_str(),
-                    Timestamp::now(),
-                ));
                 emit_frontier(frontier_tx, Some(&repo.id), "task_revise");
             }
             let _ = reply.send(res);
@@ -380,11 +364,6 @@ fn handle_command(
                     Some(prd_id),
                     "PRD created and synced.",
                 );
-                drop(consume_notices_for_actor(
-                    &repo.state_dir,
-                    actor.as_str(),
-                    Timestamp::now(),
-                ));
                 emit_frontier(frontier_tx, Some(&repo.id), "prd_create");
             }
             let _ = reply.send(res);
@@ -417,11 +396,6 @@ fn handle_command(
                     Some(prd_id),
                     "PRD revised non-destructively.",
                 );
-                drop(consume_notices_for_actor(
-                    &repo.state_dir,
-                    actor.as_str(),
-                    Timestamp::now(),
-                ));
                 emit_frontier(frontier_tx, Some(&repo.id), "prd_revise");
             }
             let _ = reply.send(res);
@@ -460,11 +434,6 @@ fn handle_command(
                     Some(prd_id),
                     "PRD action confirmed.",
                 );
-                drop(consume_notices_for_actor(
-                    &repo.state_dir,
-                    actor.as_str(),
-                    Timestamp::now(),
-                ));
                 emit_frontier(frontier_tx, Some(&repo.id), "prd_action");
             }
             let _ = reply.send(res);
@@ -503,11 +472,6 @@ fn handle_command(
                     "PRD tasks planned into store.",
                     &forbidden,
                 );
-                drop(consume_notices_for_actor(
-                    &repo.state_dir,
-                    actor.as_str(),
-                    Timestamp::now(),
-                ));
                 emit_frontier(frontier_tx, Some(&repo.id), "plan_prd");
             }
             let _ = reply.send(res);

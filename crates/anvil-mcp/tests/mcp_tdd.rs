@@ -4338,5 +4338,39 @@ async fn t103_f1_f3_multi_prd_unreadable_clearing_and_show_prd_notice_delivery()
             .any(|n| n["code"] == "show_prd_delivery_check"),
         "show_prd must deliver pending caller notices on success: {shown}"
     );
+
+    // Failed MCP `status` call (invalid `prd` parameter) must NOT consume pending OneTimeEvent (`F11`).
+    anvil_core::record_notice(
+        &state_dir,
+        anvil_core::NoticeInput {
+            kind: anvil_core::NoticeKind::OneTimeEvent,
+            code: "survives_failed_status".to_owned(),
+            loss: "must remain open if status fails validation".to_owned(),
+            next_command: "anvil-rs status".to_owned(),
+            source: "hook:post-edit".to_owned(),
+            audience: Some("alice".to_owned()),
+        },
+        Timestamp::now(),
+    )
+    .unwrap();
+    let _err = client
+        .call_tool_err("status", json!({ "prd": "../invalid prd!" }))
+        .await;
+    let still_open = anvil_core::inspect_open_notices(&state_dir, Some("alice"), false).unwrap();
+    assert!(
+        still_open
+            .iter()
+            .any(|n| n.code == "survives_failed_status"),
+        "failed MCP status must leave pending OneTimeEvent unconsumed"
+    );
+    let st_ok = client.call_ok("status", json!({})).await;
+    assert!(
+        st_ok["notices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|n| n["code"] == "survives_failed_status"),
+        "subsequent valid MCP status must deliver the preserved OneTimeEvent: {st_ok}"
+    );
     client.shutdown().await;
 }

@@ -1608,29 +1608,13 @@ pub(crate) fn handle_get_project_status(
         None,
         now,
     ));
-    let store = open_ro_store_or_notices(&ws.state_dir, actor.as_str(), now)?;
-    let status = store.status()?;
-    let prds = store.list_prds()?;
-    let fallback_prd_notice =
-        check_mcp_managed_prd_readability_with(&ws, &prds, |id| store.get_prd_lineage(id), now);
-    let mut open_notices =
-        inspect_open_notices(&ws.state_dir, Some(actor.as_str()), false).unwrap_or_default();
-    if let Some(fallback) = fallback_prd_notice
-        && !open_notices
-            .iter()
-            .any(|n| n.kind == NoticeKind::LastingFault && n.code == fallback.code)
-    {
-        open_notices.push(fallback);
-    }
-    drop(consume_notices_for_actor(
-        &ws.state_dir,
-        actor.as_str(),
-        now,
-    ));
     let prd_filter = match effective_prd(scope.prd, server.env_lookup()) {
         Some(raw) => Some(normalize_prd_input(&raw)?),
         None => None,
     };
+    let store = open_ro_store_or_notices(&ws.state_dir, actor.as_str(), now)?;
+    let status = store.status()?;
+    let prds = store.list_prds()?;
     let all_tasks = store.list_tasks()?;
     let tasks: Vec<TaskView> = match prd_filter {
         Some(ref pid) => all_tasks.into_iter().filter(|t| &t.prd_id == pid).collect(),
@@ -1658,6 +1642,31 @@ pub(crate) fn handle_get_project_status(
             })
         })
         .collect();
+
+    // Only inspect/consume notices after all parameter validation and fallible queries succeed
+    // so a failing `status` call never swallows pending one-time notices (`F11`).
+    let fallback_prd_notice =
+        check_mcp_managed_prd_readability_with(&ws, &prds, |id| store.get_prd_lineage(id), now);
+    let mut open_notices =
+        inspect_open_notices(&ws.state_dir, Some(actor.as_str()), false).unwrap_or_default();
+    if let Some(fallback) = fallback_prd_notice
+        && !open_notices
+            .iter()
+            .any(|n| n.kind == NoticeKind::LastingFault && n.code == fallback.code)
+    {
+        open_notices.push(fallback);
+    }
+    if let Ok(delivered) = consume_notices_for_actor(&ws.state_dir, actor.as_str(), now) {
+        for notice in delivered {
+            if notice.kind == NoticeKind::OneTimeEvent
+                && !open_notices.iter().any(|n| {
+                    n.kind == notice.kind && n.code == notice.code && n.audience == notice.audience
+                })
+            {
+                open_notices.push(notice);
+            }
+        }
+    }
 
     Ok(json!({
         "project_id": status.project_id,
