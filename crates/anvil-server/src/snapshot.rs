@@ -3360,22 +3360,58 @@ pub(crate) fn project_prd_document(
         parse_warnings: Vec::new(),
     };
 
-    let Some(markdown) = read_managed_prd_markdown(&repo.state_dir, &document.prd_id)? else {
-        return Ok(document);
+    let pid = anvil_core::PrdId::new(&document.prd_id)
+        .map_err(|e| ApiError::bad_gateway("invalid_prd_id", e.to_string(), &forbidden))?;
+    let ro = anvil_store::ReadOnlyStore::open(&repo.state_dir)
+        .map_err(|e| crate::error::map_store_error(&e, &forbidden))?;
+    let verified = match ro.read_verified_prd_source(&pid) {
+        Ok(verified) => verified,
+        Err(anvil_store::StoreError::PrdSourceUnavailable { .. }) => {
+            if let Ok(Some(editable)) = read_managed_prd_markdown(&repo.state_dir, &document.prd_id)
+            {
+                document.source_digest = Some(sha256_hex(editable.as_bytes()));
+                document.source_size_bytes = Some(editable.len() as u64);
+                document.parse_warnings.push(
+                    "Verified PRD source is unavailable and the local editable file differs from the stored revision."
+                        .to_owned(),
+                );
+            } else {
+                document
+                    .parse_warnings
+                    .push("Verified PRD source is unavailable for the stored revision.".to_owned());
+            }
+            return Ok(document);
+        }
+        Err(err) => return Err(crate::error::map_store_error(&err, &forbidden)),
     };
-    document.source_digest = Some(sha256_hex(markdown.as_bytes()));
-    document.source_size_bytes = Some(markdown.len() as u64);
-    if document.source_digest != document.content_digest {
+
+    if Some(verified.source_sha256.as_str()) != document.content_digest.as_deref()
+        || verified.revision != document.revision
+    {
+        document.source_digest = Some(verified.source_sha256);
+        document.source_size_bytes = Some(verified.bytes.len() as u64);
         document.parse_warnings.push(
-            "Managed PRD source differs from the stored revision. Synchronize and refresh."
+            "Verified PRD source differs from the inspected revision. Refresh and retry."
                 .to_owned(),
         );
         return Ok(document);
     }
+
+    let markdown = verified.markdown;
+    document.source_digest = Some(verified.source_sha256);
+    document.source_size_bytes = Some(verified.bytes.len() as u64);
+    if verified.editable_diverged {
+        let warning = if verified.editable_sha256.is_some() {
+            "Local editable PRD file has unsubmitted changes that diverge from the stored revision; showing the verified submitted source."
+        } else {
+            "Local editable PRD file is missing or unreadable; showing the verified submitted source."
+        };
+        document.parse_warnings.push(warning.to_owned());
+    }
     let source = match inspect_prd(&document.prd_id, &markdown, &forbidden) {
         Ok(source) => source,
         Err(warnings) => {
-            document.parse_warnings = warnings;
+            document.parse_warnings.extend(warnings);
             return Ok(document);
         }
     };

@@ -1503,13 +1503,12 @@ async fn preview_prd_action(
                         "decision_id is required when resolving a PRD decision.",
                     ));
                 }
-                let Some(md) = read_managed_prd_markdown(&state_dir_c, &pid_c)? else {
-                    return Err(ApiError::conflict(
-                        "content_unavailable",
-                        "Managed PRD markdown is unavailable.",
-                    ));
-                };
-                let (open_decisions, _, _) = extract_prd_decisions(&pid_c, &md);
+                let ro = anvil_store::ReadOnlyStore::open(&state_dir_c)
+                    .map_err(|e| crate::error::map_store_error(&e, &forbidden))?;
+                let verified = ro
+                    .read_verified_prd_source(&canon_prd)
+                    .map_err(|e| crate::error::map_store_error(&e, &forbidden))?;
+                let (open_decisions, _, _) = extract_prd_decisions(&pid_c, &verified.markdown);
                 if !open_decisions.iter().any(|item| item.id == dec_id) {
                     return Err(ApiError::not_found(
                         "decision_not_found",

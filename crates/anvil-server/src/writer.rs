@@ -1172,35 +1172,6 @@ fn project_stored_prd(
     )
 }
 
-fn check_prd_revision(
-    repo: &EnrolledRepository,
-    store: &Store,
-    prd_id: &PrdId,
-    expected_revision: u64,
-    expected_source_digest: Option<&str>,
-) -> Result<(PrdView, PrdDocumentResponseV2), ApiError> {
-    let forbidden = [repo.repo_root.as_path(), repo.state_dir.as_path()];
-    let current = store
-        .get_prd(prd_id)
-        .map_err(|e| map_store_error(&e, &forbidden))?;
-    let stale = || {
-        ApiError::conflict(
-            "stale_state",
-            "PRD revision or content changed since read. Refresh and retry.",
-        )
-    };
-    if current.revision != expected_revision
-        || expected_source_digest.is_some_and(|digest| digest != current.content_sha256)
-    {
-        return Err(stale());
-    }
-    let document = project_stored_prd(repo, &current)?;
-    if document.source_digest != document.content_digest {
-        return Err(stale());
-    }
-    Ok((current, document))
-}
-
 fn exec_confirm_prd_create(
     repo: &EnrolledRepository,
     actor: ActorId,
@@ -1210,19 +1181,14 @@ fn exec_confirm_prd_create(
     let forbidden = [repo.repo_root.as_path(), repo.state_dir.as_path()];
     let store = Store::open(&repo.state_dir).map_err(|e| map_store_error(&e, &forbidden))?;
     let pid = normalize_prd_id(prd_id)?;
-    if store.get_prd(&pid).is_ok() {
-        return Err(ApiError::conflict(
-            "prd_already_exists",
-            "A PRD with this identifier already exists.",
-        ));
-    }
     let parsed =
         parse_prd(markdown).map_err(|e| ApiError::bad_request("parse_error", e.to_string()))?;
     let synced = store
-        .sync_prd_bytes(
+        .sync_prd_bytes_if_base(
             pid,
             markdown.as_bytes(),
             ParsedPrdSyncMetadata::from_parsed_prd(&parsed),
+            &anvil_store::PrdWriteBase::Absent,
             actor,
             Timestamp::now(),
         )
@@ -1241,17 +1207,22 @@ fn exec_revise_prd(
     let forbidden = [repo.repo_root.as_path(), repo.state_dir.as_path()];
     let store = Store::open(&repo.state_dir).map_err(|e| map_store_error(&e, &forbidden))?;
     let pid = normalize_prd_id(prd_id)?;
-    let (_, current) = check_prd_revision(
-        repo,
-        &store,
-        &pid,
-        expected_revision,
-        expected_source_digest,
-    )?;
-    // A deliberate replacement with the original digest can repair a withheld
-    // document. A blind save or a masked buffer must not replace the source.
-    if !current.content_available
-        && (expected_source_digest.is_none() || markdown.contains(anvil_core::REDACTED))
+    let Some(expected_sha) = expected_source_digest
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Err(ApiError::conflict(
+            "stale_state",
+            format!(
+                "PRD {} update requires expected_revision and expected_source_digest from the version you read. Reload the latest submitted PRD to compare and resubmit.",
+                pid
+            ),
+        ));
+    };
+    if markdown.contains(anvil_core::REDACTED)
+        && let Ok(existing_prd) = store.get_prd(&pid)
+        && let Ok(current_doc) = project_stored_prd(repo, &existing_prd)
+        && !current_doc.content_available
     {
         return Err(ApiError::conflict(
             "content_unavailable",
@@ -1260,11 +1231,13 @@ fn exec_revise_prd(
     }
     let parsed =
         parse_prd(markdown).map_err(|e| ApiError::bad_request("parse_error", e.to_string()))?;
+    let expected_base = anvil_store::PrdWriteBase::revision(expected_revision, expected_sha);
     let synced = store
-        .sync_prd_bytes(
+        .sync_prd_bytes_if_base(
             pid,
             markdown.as_bytes(),
             ParsedPrdSyncMetadata::from_parsed_prd(&parsed),
+            &expected_base,
             actor,
             Timestamp::now(),
         )
@@ -1290,26 +1263,33 @@ fn exec_confirm_prd_action(
     }
     let store = Store::open(&repo.state_dir).map_err(|e| map_store_error(&e, &forbidden))?;
     let pid = normalize_prd_id(prd_id)?;
-    let (inspected, current) = check_prd_revision(
-        repo,
-        &store,
-        &pid,
+    let expected_rev = anvil_store::ExpectedPrdRevision {
         expected_revision,
-        Some(expected_source_sha256),
-    )?;
+        expected_source_sha256: expected_source_sha256.to_owned(),
+    };
 
     let now = Timestamp::now();
     match action {
         PrdActionKind::Review | PrdActionKind::Approve => {
-            if action == PrdActionKind::Approve {
-                let authority = ApprovalAuthority::human_confirmed(actor.clone());
-                plan::approve(&store, &inspected, notes, Some(&authority), actor, now)
-                    .map_err(action_error)?;
+            let (target_status, authority) = if action == PrdActionKind::Approve {
+                (
+                    PrdStatus::Approved,
+                    Some(ApprovalAuthority::human_confirmed(actor.clone())),
+                )
             } else {
-                store
-                    .transition_prd(&pid, PrdStatus::Reviewed, notes, None, actor, now)
-                    .map_err(|e| map_store_error(&e, &forbidden))?;
-            }
+                (PrdStatus::Reviewed, None)
+            };
+            store
+                .transition_prd_if_base(
+                    &pid,
+                    target_status,
+                    &expected_rev,
+                    notes,
+                    authority.as_ref(),
+                    actor,
+                    now,
+                )
+                .map_err(|e| map_store_error(&e, &forbidden))?;
             // Other writers can change the revision or managed file while the
             // transition waits for state.lock. Never relabel the previous read.
             let committed = store
@@ -1330,21 +1310,31 @@ fn exec_confirm_prd_action(
                     "resolution text is required to resolve a PRD decision.",
                 ));
             };
-            let Some(existing_md) = current.markdown else {
+            let verified = store
+                .read_verified_prd_source(&pid)
+                .map_err(|e| map_store_error(&e, &forbidden))?;
+            if verified.revision != expected_revision
+                || verified.source_sha256 != expected_source_sha256
+            {
                 return Err(ApiError::conflict(
-                    "content_unavailable",
-                    "Managed PRD markdown is unavailable.",
+                    "stale_state",
+                    format!(
+                        "PRD {} changed since read (expected revision {}, current revision {}). Reload the latest submitted PRD to compare and resubmit.",
+                        pid, expected_revision, verified.revision
+                    ),
                 ));
-            };
+            }
             let updated_md =
-                apply_prd_decision_resolution(pid.as_str(), &existing_md, dec_id, res_text)?;
+                apply_prd_decision_resolution(pid.as_str(), &verified.markdown, dec_id, res_text)?;
             let parsed = parse_prd(&updated_md)
                 .map_err(|e| ApiError::bad_request("parse_error", e.to_string()))?;
+            let expected_base = anvil_store::PrdWriteBase::Revision(expected_rev);
             let synced = store
-                .sync_prd_bytes(
+                .sync_prd_bytes_if_base(
                     pid,
                     updated_md.as_bytes(),
                     ParsedPrdSyncMetadata::from_parsed_prd(&parsed),
+                    &expected_base,
                     actor,
                     now,
                 )
