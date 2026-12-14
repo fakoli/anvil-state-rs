@@ -108,6 +108,9 @@ jobs:
           print(f"Verified pyproject.toml maturin bin metadata (version={ws_version}, bin=anvil-rs)")
           PY
 
+      - name: Run published proof cases (CLI and MCP)
+        run: cargo test --locked -p anvil-cli --test proof_cases_tdd
+
       - name: Run workspace tests (debug)
         shell: bash
         run: |

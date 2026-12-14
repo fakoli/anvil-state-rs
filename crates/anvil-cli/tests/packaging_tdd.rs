@@ -1837,8 +1837,32 @@ fn validate_proof_cases(markdown: &str) -> Result<(), String> {
         .skip(2) // Table header and separator.
         .map(|line| line.split('|').map(str::trim).collect::<Vec<_>>())
         .collect();
-    if rows.len() != cheating.len() + honest.len() {
-        return Err(format!("expected nine proof cases, found {}", rows.len()));
+    if rows.len() < 20 {
+        return Err(format!(
+            "expected at least 20 proof cases, found {}",
+            rows.len()
+        ));
+    }
+    let mut seen_ids = std::collections::BTreeSet::new();
+    for row in &rows {
+        let ["", name, category, scenario, outcome, ""] = row.as_slice() else {
+            return Err(format!("malformed proof-case table row: {row:?}"));
+        };
+        if !name.starts_with('`') || !name.ends_with('`') || name.len() <= 2 {
+            return Err(format!("invalid backticked case id: {name}"));
+        }
+        if !seen_ids.insert(*name) {
+            return Err(format!("duplicate proof case id: {name}"));
+        }
+        if !matches!(*category, "Cheating" | "Careless" | "Honest") {
+            return Err(format!("unexpected kind `{category}` for {name}"));
+        }
+        if scenario.is_empty() {
+            return Err(format!("empty scenario for {name}"));
+        }
+        if !matches!(*outcome, "Blocked" | "Labelled" | "Passed") {
+            return Err(format!("unexpected expected result `{outcome}` for {name}"));
+        }
     }
     for (cases, kind, expected) in [
         (cheating.as_slice(), "Cheating", "Blocked"),
