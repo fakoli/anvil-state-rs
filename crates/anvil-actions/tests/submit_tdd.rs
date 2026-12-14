@@ -518,3 +518,383 @@ fn t103_added_check_persists_blocks_completion_and_replays_cleanly() {
         .expect("replay equivalence");
     assert!(report.matches);
 }
+
+#[test]
+fn r1_f12_add_check_rejects_control_and_bidi_chars_and_is_idempotent() {
+    let (_tmp, store, task_id, wt) = setup_repo_and_claimed_task("grep -q pass marker.txt");
+    let config = AnvilConfig::default();
+
+    for bad in ["./scripts/check\x1b[31m", "./scripts/check\u{202E}txt"] {
+        let err = submit_automatic_sync(
+            &store,
+            AutoSubmitRequest {
+                task_id: &task_id,
+                claim: None,
+                actor: ActorId::new("builder-1").expect("actor"),
+                session_id: None,
+                add_checks: vec![bad.to_owned()],
+                check_only: false,
+                wait: true,
+                fresh: false,
+                timeout_secs: 30,
+                wait_budget: Duration::from_secs(60),
+                working_dir: &wt,
+                config: &config,
+                program_version_override: Some("sh-test".to_owned()),
+            },
+            Timestamp::now(),
+        )
+        .expect_err("control/bidi check must be refused");
+        assert_eq!(err.kind, RefusalKind::InvalidInput);
+        assert!(
+            store
+                .add_task_check(
+                    &task_id,
+                    bad,
+                    ActorId::new("builder-1").expect("actor"),
+                    Timestamp::now()
+                )
+                .is_err()
+        );
+    }
+
+    // Adding an already-present check is a no-op (returns Ok(None), no duplicate event).
+    let noop = store
+        .add_task_check(
+            &task_id,
+            "./scripts/check",
+            ActorId::new("builder-1").expect("actor"),
+            Timestamp::now(),
+        )
+        .expect("idempotent add");
+    assert!(noop.is_none());
+}
+
+#[test]
+fn r1_f03_f04_fresh_retry_returns_done_and_partial_multi_check_not_checked() {
+    let (_tmp, store, task_id, wt) = setup_repo_and_claimed_task("grep -q pass marker.txt");
+    let head = git(&wt, &["rev-parse", "HEAD"]);
+    let config = AnvilConfig::default();
+
+    // Record a failing check result on `head`, then run `submit_automatic` with `fresh: true`
+    // and verify the worker outcome is `Done` (not polluted by the earlier failure on `head`).
+    let tree = git(&wt, &["rev-parse", "HEAD^{tree}"]);
+    let (reuse_inputs, reuse_key) = anvil_actions::checks::build_reuse_inputs(
+        &tree,
+        "./scripts/check",
+        &anvil_actions::checks::CheckRunnerConfig {
+            program_version_override: Some("sh-test".to_owned()),
+            ..Default::default()
+        },
+    )
+    .expect("reuse inputs");
+    store
+        .record_check_completed(
+            anvil_core::CheckCompletedData {
+                result_id: "chkres-earlier-fail".to_owned(),
+                check_id: Some("chk-earlier".to_owned()),
+                task_id: task_id.clone(),
+                claim_id: store.get_task(&task_id).expect("task").active_claim_id,
+                commit_sha: Some(head.clone()),
+                reuse_inputs,
+                reuse_key,
+                outcome: CheckOutcomeKind::CheckFailed,
+                exit_code: Some(1),
+                attempt_count: 1,
+                test_count: None,
+                output_extract: "earlier transient failure".to_owned(),
+                next_step: Some("retry".to_owned()),
+                reused_from_result_id: None,
+                duration_ms: 1,
+            },
+            ActorId::new("builder-1").expect("actor"),
+            Timestamp::now(),
+        )
+        .expect("record earlier failure");
+
+    let outcome = submit_automatic(
+        &store,
+        AutoSubmitRequest {
+            task_id: &task_id,
+            claim: None,
+            actor: ActorId::new("builder-1").expect("actor"),
+            session_id: None,
+            add_checks: Vec::new(),
+            check_only: false,
+            wait: true,
+            fresh: true,
+            timeout_secs: 30,
+            wait_budget: Duration::from_secs(60),
+            working_dir: &wt,
+            config: &config,
+            program_version_override: Some("sh-test".to_owned()),
+        },
+        None,
+        Timestamp::now(),
+    )
+    .expect("fresh retry passes");
+    assert!(
+        matches!(outcome, AutoSubmitOutcome::Done { .. }),
+        "expected Done after fresh retry, got {outcome:?}"
+    );
+
+    // F04: adding a second required check that hasn't passed on `head` means `head` is no longer checked.
+    store
+        .add_task_check(
+            &task_id,
+            "./scripts/second_check",
+            ActorId::new("builder-1").expect("actor"),
+            Timestamp::now(),
+        )
+        .expect("add second check");
+    let task = store.get_task(&task_id).expect("task");
+    let results = store.list_check_results(Some(&task_id)).expect("results");
+    let pending = store.list_pending_checks(Some(&task_id)).expect("pending");
+    let status = anvil_actions::submit::inspect_task_check_status(
+        &task,
+        None,
+        store.list_added_checks(&task_id).expect("added"),
+        &results,
+        &pending,
+        &wt,
+    );
+    assert!(
+        status.checked_commit.is_none(),
+        "commit with only 1 of 2 required checks passing must not be reported as checked: {status:?}"
+    );
+}
+
+#[test]
+fn r1_f02_f08_worker_custody_and_mid_run_add_check_cancel_pending_row() {
+    let (_tmp, store, task_id, wt) = setup_repo_and_claimed_task("grep -q pass marker.txt");
+    let head = git(&wt, &["rev-parse", "HEAD"]);
+    let tree = git(&wt, &["rev-parse", "HEAD^{tree}"]);
+    let config = AnvilConfig::default();
+    let actor = ActorId::new("builder-1").expect("actor");
+    let task = store.get_task(&task_id).expect("task");
+    let cid = task.active_claim_id.clone().expect("active claim");
+
+    // 1. Mid-run `--add-check` racing with a queued worker that only has the old command list (`F08`).
+    let check_id = "chk-stale-cmds".to_owned();
+    store
+        .record_check_queued(
+            anvil_core::CheckQueuedData {
+                check_id: check_id.clone(),
+                task_id: task_id.clone(),
+                claim_id: Some(cid.clone()),
+                commands: vec!["./scripts/check".to_owned()],
+                commit_sha: head.clone(),
+                tree_sha: tree.clone(),
+                status: anvil_core::PendingCheckStatus::Queued,
+                worker_attempts: 0,
+                worker_pid: None,
+                fresh: false,
+            },
+            actor.clone(),
+            Timestamp::now(),
+        )
+        .expect("enqueue");
+    store
+        .add_task_check(
+            &task_id,
+            "./scripts/extra_required",
+            actor.clone(),
+            Timestamp::now(),
+        )
+        .expect("add check mid-run");
+
+    anvil_actions::submit::run_queued_check_worker(
+        &store,
+        &wt,
+        Some(&check_id),
+        &anvil_actions::checks::CheckRunnerConfig {
+            program_version_override: Some("sh-test".to_owned()),
+            ..Default::default()
+        },
+        &config,
+        &actor,
+        None,
+        Timestamp::now(),
+    )
+    .expect("worker exits cleanly");
+
+    // Task must NOT be Done and pending row must be Cancelled (never stranded in Running).
+    assert_eq!(
+        store.get_task(&task_id).expect("task").status,
+        TaskStatus::Claimed
+    );
+    let row = store
+        .list_pending_checks(Some(&task_id))
+        .expect("pending")
+        .into_iter()
+        .find(|p| p.check_id == check_id)
+        .expect("row");
+    assert_eq!(row.status, anvil_core::PendingCheckStatus::Cancelled);
+
+    // 2. Claim released before worker runs (`F02`): worker cancels pending row and never completes.
+    anvil_actions::claims::release(
+        &store,
+        &cid,
+        Some("handoff".to_owned()),
+        actor.clone(),
+        Timestamp::now(),
+        false,
+        None,
+    )
+    .expect("release");
+    let check_id2 = "chk-released-claim".to_owned();
+    store
+        .record_check_queued(
+            anvil_core::CheckQueuedData {
+                check_id: check_id2.clone(),
+                task_id: task_id.clone(),
+                claim_id: Some(cid),
+                commands: vec!["./scripts/check".to_owned()],
+                commit_sha: head,
+                tree_sha: tree,
+                status: anvil_core::PendingCheckStatus::Queued,
+                worker_attempts: 0,
+                worker_pid: None,
+                fresh: false,
+            },
+            actor.clone(),
+            Timestamp::now(),
+        )
+        .expect("enqueue 2");
+    anvil_actions::submit::run_queued_check_worker(
+        &store,
+        &wt,
+        Some(&check_id2),
+        &anvil_actions::checks::CheckRunnerConfig::default(),
+        &config,
+        &actor,
+        None,
+        Timestamp::now(),
+    )
+    .expect("worker exits cleanly");
+    let row2 = store
+        .list_pending_checks(Some(&task_id))
+        .expect("pending")
+        .into_iter()
+        .find(|p| p.check_id == check_id2)
+        .expect("row2");
+    assert_eq!(row2.status, anvil_core::PendingCheckStatus::Cancelled);
+    assert_eq!(
+        store.get_task(&task_id).expect("task").status,
+        TaskStatus::Ready
+    );
+}
+
+#[test]
+fn r1_f05_f06_done_wrong_branch_refused_and_reopen_contention_falls_back_to_ready() {
+    let (tmp, store, task_id, wt) = setup_repo_and_claimed_task("grep -q pass marker.txt");
+    let main_repo = tmp.path().join("repo");
+    let config = AnvilConfig::default();
+
+    // Finish task 1 cleanly.
+    let done = submit_automatic_sync(
+        &store,
+        AutoSubmitRequest {
+            task_id: &task_id,
+            claim: None,
+            actor: ActorId::new("builder-1").expect("actor"),
+            session_id: None,
+            add_checks: Vec::new(),
+            check_only: false,
+            wait: true,
+            fresh: false,
+            timeout_secs: 30,
+            wait_budget: Duration::from_secs(60),
+            working_dir: &wt,
+            config: &config,
+            program_version_override: Some("sh-test".to_owned()),
+        },
+        Timestamp::now(),
+    )
+    .expect("first submit passes");
+    assert!(matches!(done, AutoSubmitOutcome::Done { .. }));
+
+    // F06: Resubmitting a Done task from the wrong checkout/branch (`main`) must be refused with StaleClaim.
+    let wrong_branch = submit_automatic_sync(
+        &store,
+        AutoSubmitRequest {
+            task_id: &task_id,
+            claim: None,
+            actor: ActorId::new("builder-1").expect("actor"),
+            session_id: None,
+            add_checks: Vec::new(),
+            check_only: false,
+            wait: true,
+            fresh: false,
+            timeout_secs: 30,
+            wait_budget: Duration::from_secs(60),
+            working_dir: &main_repo,
+            config: &config,
+            program_version_override: Some("sh-test".to_owned()),
+        },
+        Timestamp::now(),
+    )
+    .expect_err("wrong checkout resubmit must fail");
+    assert_eq!(wrong_branch.kind, RefusalKind::StaleClaim);
+
+    // F05: Another task claims `marker.txt` while task 1 is Done; task 1 gets a broken commit
+    // and resubmits -> reopens cleanly to `Ready` without crashing on SQLite UNIQUE conflict lock.
+    let _task2 = add(
+        &store,
+        AddRequest {
+            title: "Overlapping task".to_owned(),
+            check: "./scripts/check".to_owned(),
+            files: vec!["marker.txt".to_owned()],
+            actor: ActorId::new("builder-2").expect("actor"),
+            now: Timestamp::now(),
+            claim: Some(AddClaim {
+                identity: ClaimIdentity::default(),
+                config: &config,
+                working_dir: &main_repo,
+            }),
+        },
+    )
+    .expect("claim overlapping task2");
+
+    fs::write(wt.join("marker.txt"), "broken\n").expect("break marker");
+    git(&wt, &["add", "marker.txt"]);
+    git(&wt, &["commit", "-q", "-m", "break after done"]);
+
+    let reopened = submit_automatic_sync(
+        &store,
+        AutoSubmitRequest {
+            task_id: &task_id,
+            claim: None,
+            actor: ActorId::new("builder-1").expect("actor"),
+            session_id: None,
+            add_checks: Vec::new(),
+            check_only: false,
+            wait: true,
+            fresh: false,
+            timeout_secs: 30,
+            wait_budget: Duration::from_secs(60),
+            working_dir: &wt,
+            config: &config,
+            program_version_override: Some("sh-test".to_owned()),
+        },
+        Timestamp::now(),
+    )
+    .expect("contended reopen must return structured Failed without crashing");
+    match reopened {
+        AutoSubmitOutcome::Failed {
+            status,
+            returned_to_claimed,
+            claim_id,
+            ..
+        } => {
+            assert_eq!(status, TaskStatus::Ready);
+            assert!(!returned_to_claimed);
+            assert!(claim_id.is_none());
+        }
+        other => panic!("expected Failed(Ready), got {other:?}"),
+    }
+    assert_eq!(
+        store.get_task(&task_id).expect("task").status,
+        TaskStatus::Ready
+    );
+}

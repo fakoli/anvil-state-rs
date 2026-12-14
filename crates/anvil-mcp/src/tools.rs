@@ -1834,9 +1834,13 @@ pub(crate) fn handle_get_task(
     let added_checks = store.list_added_checks(&task_id)?;
     let check_results = store.list_check_results(Some(&task_id))?;
     let pending_checks = store.list_pending_checks(Some(&task_id))?;
+    let claim_for_status = match active_claim.as_ref() {
+        Some(active) => Some(active.clone()),
+        None => store.latest_git_claim_for_task(&task_id)?,
+    };
     let check_status = anvil_actions::submit::inspect_task_check_status(
         &task,
-        active_claim.as_ref(),
+        claim_for_status.as_ref(),
         added_checks,
         &check_results,
         &pending_checks,
@@ -2359,11 +2363,20 @@ pub(crate) fn handle_submit_completion_evidence(
         ws.config.max_command_timeout_secs,
     )?;
 
-    let use_legacy = !params.commands.is_empty()
-        && !params.check_only
-        && !params.wait
-        && !params.fresh
-        && params.add_check.is_empty();
+    // Reject mixing legacy explicit-evidence parameters with automatic-submit options (`F09`).
+    let has_legacy_params = !params.commands.is_empty()
+        || !params.files_changed.is_empty()
+        || params.category != EvidenceCategoryParam::Completion;
+    let has_auto_params =
+        params.check_only || params.wait || params.fresh || !params.add_check.is_empty();
+    if has_legacy_params && has_auto_params {
+        return Err(ToolError::InvalidInput(
+            "Cannot combine legacy `commands`/`files_changed`/`category` with `wait`, `fresh`, `check_only`, or `add_check`."
+                .to_owned(),
+        ));
+    }
+
+    let use_legacy = !params.commands.is_empty();
     if use_legacy {
         let parsed_prd = load_managed_prd_if_present(server, &ws, &task)?;
         let submitted = anvil_actions::submit::submit(

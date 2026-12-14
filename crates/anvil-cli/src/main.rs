@@ -128,7 +128,78 @@ fn replacement(args: impl Iterator<Item = std::ffi::OsString>) -> Option<&'stati
     None
 }
 
+/// Pre-clap internal dispatch for the detached background check worker (`CI`, `F07`, `F12`).
+/// Runs outside clap so `registered_commands_match_the_help_groups` stays exact and outside
+/// `dispatch()` so notices are never consumed into `/dev/null`.
+fn try_run_internal_check_worker() -> Option<ExitCode> {
+    let mut args = std::env::args_os();
+    let _bin = args.next()?;
+    let first = args.next()?;
+    if first.to_str() != Some("__run-check-worker") {
+        return None;
+    }
+
+    let mut state_dir: Option<std::path::PathBuf> = None;
+    let mut cwd: Option<std::path::PathBuf> = None;
+    let mut actor: Option<String> = None;
+    let mut check_id: Option<String> = None;
+    let mut timeout_secs: Option<u64> = None;
+
+    while let Some(flag) = args.next() {
+        let Some(flag_str) = flag.to_str() else {
+            return Some(ExitCode::FAILURE);
+        };
+        let Some(val) = args.next() else {
+            return Some(ExitCode::FAILURE);
+        };
+        match flag_str {
+            "--state-dir" => state_dir = Some(std::path::PathBuf::from(val)),
+            "--cwd" => cwd = Some(std::path::PathBuf::from(val)),
+            "--actor" => actor = val.into_string().ok(),
+            "--check-id" => check_id = val.into_string().ok(),
+            "--timeout-secs" => {
+                timeout_secs = val.into_string().ok().and_then(|s| s.parse::<u64>().ok());
+            }
+            _ => return Some(ExitCode::FAILURE),
+        }
+    }
+
+    let global = GlobalOpts {
+        cwd,
+        state_dir,
+        prd: None,
+        actor,
+        session_tag: None,
+        json: false,
+        full: false,
+    };
+    let Ok(ws) = crate::workspace::resolve_workspace(&global, None) else {
+        return Some(ExitCode::FAILURE);
+    };
+    let session_id = std::env::var("ANVIL_SESSION_ID")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let worker_args = crate::commands::tasks::RunCheckWorkerArgs {
+        check_id,
+        session_id,
+        timeout_secs,
+    };
+    match crate::commands::tasks::handle_run_check_worker(
+        worker_args,
+        &global,
+        &ws,
+        anvil_core::Timestamp::now(),
+    ) {
+        Ok(_) => Some(ExitCode::SUCCESS),
+        Err(_) => Some(ExitCode::FAILURE),
+    }
+}
+
 fn main() -> ExitCode {
+    if let Some(code) = try_run_internal_check_worker() {
+        return code;
+    }
     let cli = Cli::try_parse().unwrap_or_else(|error| {
         if error.use_stderr()
             && let Some(guidance) = replacement(std::env::args_os().skip(1))

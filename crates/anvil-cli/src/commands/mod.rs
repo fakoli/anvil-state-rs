@@ -21,10 +21,10 @@ use serde_json::{Value, json};
 
 use self::prd::{PlanArgs, PrdAction, PrdArgs, handle_plan, handle_prd};
 use self::tasks::{
-    AddArgs, ApplyArgs, ClaimArgs, ListArgs, PacketArgs, PreflightArgs, ReleaseArgs,
-    RunCheckWorkerArgs, ShowArgs, SubmitArgs, VerifyArgs, handle_add, handle_apply, handle_claim,
-    handle_evidence_preflight, handle_list, handle_next, handle_packet, handle_release,
-    handle_run_check_worker, handle_show, handle_submit, handle_verify,
+    AddArgs, ApplyArgs, ClaimArgs, ListArgs, PacketArgs, PreflightArgs, ReleaseArgs, ShowArgs,
+    SubmitArgs, VerifyArgs, handle_add, handle_apply, handle_claim, handle_evidence_preflight,
+    handle_list, handle_next, handle_packet, handle_release, handle_show, handle_submit,
+    handle_verify,
 };
 use crate::doctor::{DoctorArgs, handle_doctor};
 use crate::hooks::{HookArgs, handle_hook};
@@ -155,9 +155,6 @@ pub enum Commands {
     Keygen(KeygenArgs),
     /// Inspect, export and verify signed proofs.
     Proof(ProofArgs),
-    /// Internal detached background check worker (hidden from public help).
-    #[command(name = "__run-check-worker", hide = true)]
-    RunCheckWorker(RunCheckWorkerArgs),
 }
 
 #[derive(Debug, Args)]
@@ -286,7 +283,6 @@ pub const fn command_label(cmd: &Commands) -> &'static str {
 
         Commands::Install(_) => "install",
         Commands::Serve(_) => "serve",
-        Commands::RunCheckWorker(_) => "__run-check-worker",
     }
 }
 
@@ -650,7 +646,6 @@ pub fn dispatch(command: Commands, global: &GlobalOpts) -> Result<CommandOutput,
                     handle_evidence_preflight(args, global, &ws, now)?
                 }
                 Commands::Submit(args) => handle_submit(args, global, &ws, now)?,
-                Commands::RunCheckWorker(args) => handle_run_check_worker(args, global, &ws, now)?,
                 Commands::Verify(args) => handle_verify(args, global, &ws, now)?,
                 Commands::Apply(args) => handle_apply(*args, global, &ws, now)?,
                 Commands::Snapshot(args) => handle_snapshot(args, &ws, now)?,

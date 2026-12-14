@@ -3305,13 +3305,16 @@ impl Store {
     }
 
     /// Add a required verification check command to an existing task (`T104`, `--add-check`).
+    ///
+    /// Idempotent: returns `Ok(None)` without appending a duplicate event when `command` is
+    /// already present in the task's required verification commands (`F12`).
     pub fn add_task_check(
         &self,
         task_id: &TaskId,
         command: &str,
         actor: ActorId,
         now: Timestamp,
-    ) -> Result<Event, StoreError> {
+    ) -> Result<Option<Event>, StoreError> {
         let trimmed = command.trim();
         if trimmed.is_empty() {
             return Err(StoreError::InvalidCheckResult {
@@ -3321,6 +3324,15 @@ impl Store {
         if trimmed.len() > MAX_COMMAND_BYTES {
             return Err(StoreError::InvalidCheckResult {
                 reason: format!("added check command exceeds {MAX_COMMAND_BYTES} bytes"),
+            });
+        }
+        if trimmed
+            .chars()
+            .any(|c| c.is_control() || anvil_core::is_bidi_control(c))
+        {
+            return Err(StoreError::InvalidCheckResult {
+                reason: "added check command cannot contain control or bidirectional characters"
+                    .to_owned(),
             });
         }
         if contains_disallowed_secret_input(trimmed) {
@@ -3339,20 +3351,22 @@ impl Store {
                     },
                 ));
             }
-            if task.verification_contract.required_commands.len() >= MAX_VERIFICATION_COMMANDS
-                && !task
-                    .verification_contract
-                    .required_commands
-                    .iter()
-                    .any(|c| c == trimmed)
+            if task
+                .verification_contract
+                .required_commands
+                .iter()
+                .any(|c| c == trimmed)
             {
+                return Ok(None);
+            }
+            if task.verification_contract.required_commands.len() >= MAX_VERIFICATION_COMMANDS {
                 return Err(StoreError::InvalidCheckResult {
                     reason: format!(
                         "task already has the maximum {MAX_VERIFICATION_COMMANDS} checks"
                     ),
                 });
             }
-            self.append_and_project_locked(
+            let ev = self.append_and_project_locked(
                 lock,
                 conn,
                 actor.clone(),
@@ -3361,7 +3375,8 @@ impl Store {
                     task_id: task_id.clone(),
                     command: trimmed.to_owned(),
                 }),
-            )
+            )?;
+            Ok(Some(ev))
         })
     }
 
@@ -3389,8 +3404,22 @@ impl Store {
                 reason: "cannot complete task without at least one passing check result".to_owned(),
             });
         }
+        let expected_tree = results[0].reuse_inputs.tree.as_str();
         for data in &results {
             validate_check_completed_data(data)?;
+            if data.task_id != *task_id {
+                return Err(StoreError::InvalidCheckResult {
+                    reason: format!(
+                        "check result task_id `{}` does not match target task `{task_id}`",
+                        data.task_id
+                    ),
+                });
+            }
+            if data.reuse_inputs.tree != expected_tree {
+                return Err(StoreError::InvalidCheckResult {
+                    reason: "all passing check results in one completion batch must share the same Git tree".to_owned(),
+                });
+            }
             if !data.outcome.is_reusable_pass() {
                 return Err(StoreError::InvalidCheckResult {
                     reason: format!(
@@ -3408,12 +3437,27 @@ impl Store {
             now,
             |lock, conn| {
                 let task = projection::load_task(conn, task_id)?;
+                // Verify every currently required command is satisfied by a passing result in this batch (`F08`).
+                for required_cmd in &task.verification_contract.required_commands {
+                    let trimmed = required_cmd.trim();
+                    if !results.iter().any(|r| {
+                        r.reuse_inputs.command.trim() == trimmed && r.outcome.is_reusable_pass()
+                    }) {
+                        return Err(StoreError::InvalidCheckResult {
+                            reason: format!(
+                                "missing passing check result for required command `{trimmed}`"
+                            ),
+                        });
+                    }
+                }
                 let mut payloads = Vec::with_capacity(results.len() + 1);
                 match task.status {
                     TaskStatus::Claimed | TaskStatus::InProgress => {
-                        if let Some(expected_cid) = claim_id
-                            && task.active_claim_id.as_ref() != Some(expected_cid)
-                        {
+                        // Require explicit matching active claim custody (`F02`).
+                        let Some(expected_cid) = claim_id else {
+                            return Err(StoreError::ClaimPreparationChanged);
+                        };
+                        if task.active_claim_id.as_ref() != Some(expected_cid) {
                             return Err(StoreError::ClaimPreparationChanged);
                         }
                         for data in results {
@@ -3492,7 +3536,7 @@ impl Store {
         reason: String,
         actor: ActorId,
         now: Timestamp,
-    ) -> Result<(ClaimId, Vec<Event>), StoreError> {
+    ) -> Result<(Option<ClaimId>, Vec<Event>), StoreError> {
         for data in &results {
             validate_check_completed_data(data)?;
         }
@@ -3503,6 +3547,8 @@ impl Store {
             &target_id,
             now,
             |lock, conn| {
+                // Reap expired leases first so stale locks do not block valid reopening (`F05`).
+                let _ = self.reap_stale_claims_locked(lock, conn, &actor, now, false)?;
                 let task = projection::load_task(conn, task_id)?;
                 if task.status != TaskStatus::Done {
                     return Err(StoreError::Transition(
@@ -3537,9 +3583,32 @@ impl Store {
                 let git_context = reopen
                     .git_context
                     .or_else(|| prev_claim.as_ref().and_then(|c| c.git_context.clone()));
-                let session_id = reopen
-                    .session_id
-                    .or_else(|| prev_claim.as_ref().and_then(|c| c.session_id.clone()));
+                // Only inherit `prev_claim.session_id` when the same actor is reopening (`F05`).
+                let session_id = reopen.session_id.or_else(|| {
+                    prev_claim
+                        .as_ref()
+                        .filter(|c| c.holder == actor)
+                        .and_then(|c| c.session_id.clone())
+                });
+
+                let conflict_files = projection::normalize_unique_paths(&task.conflict_files)?;
+                let conflict_groups =
+                    claims::normalize_unique_conflict_groups(&task.conflict_groups)?;
+
+                // Check file/group/checkout contention before emitting `TaskClaimed` (`F05`).
+                // If another active claim holds an overlapping lock, still record the failed
+                // checks and reopen to `Ready` instead of crashing with a raw SQLite error.
+                let can_claim = claims::check_claim_contention(
+                    conn,
+                    &task,
+                    &conflict_files,
+                    &conflict_groups,
+                    now,
+                )
+                .is_ok()
+                    && git_context.as_ref().is_none_or(|git| {
+                        projection::check_checkout_available(conn, git, branch.as_deref()).is_ok()
+                    });
 
                 let mut payloads = Vec::with_capacity(results.len() + 3);
                 for data in results {
@@ -3555,26 +3624,31 @@ impl Store {
                     reason: Some(reason),
                     closure_resolution: None,
                 }));
-                payloads.push(EventPayload::TaskClaimed(TaskClaimedData {
-                    claim_id: new_claim_id.clone(),
-                    task_id: task_id.clone(),
-                    prd_id: task.prd_id.clone(),
-                    holder: actor.clone(),
-                    generation: next_generation,
-                    harness_name: prev_claim.as_ref().and_then(|c| c.harness_name.clone()),
-                    session_id,
-                    session_tag: prev_claim.as_ref().and_then(|c| c.session_tag.clone()),
-                    worktree_kind: prev_claim.as_ref().and_then(|c| c.worktree_kind),
-                    branch,
-                    lease_expires_at,
-                    max_expires_at,
-                    conflict_files: task.conflict_files.clone(),
-                    conflict_groups: task.conflict_groups.clone(),
-                    git_context,
-                }));
+                let claimed_id = if can_claim {
+                    payloads.push(EventPayload::TaskClaimed(TaskClaimedData {
+                        claim_id: new_claim_id.clone(),
+                        task_id: task_id.clone(),
+                        prd_id: task.prd_id.clone(),
+                        holder: actor.clone(),
+                        generation: next_generation,
+                        harness_name: prev_claim.as_ref().and_then(|c| c.harness_name.clone()),
+                        session_id,
+                        session_tag: prev_claim.as_ref().and_then(|c| c.session_tag.clone()),
+                        worktree_kind: prev_claim.as_ref().and_then(|c| c.worktree_kind),
+                        branch,
+                        lease_expires_at,
+                        max_expires_at,
+                        conflict_files,
+                        conflict_groups,
+                        git_context,
+                    }));
+                    Some(new_claim_id)
+                } else {
+                    None
+                };
                 let events =
                     self.append_and_project_batch_locked(lock, conn, actor.clone(), now, payloads)?;
-                Ok((new_claim_id, events))
+                Ok((claimed_id, events))
             },
         )
     }

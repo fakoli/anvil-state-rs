@@ -8698,6 +8698,35 @@ fn t104_t003_cli_automatic_submit_check_only_add_check_and_unchecked_resubmissio
     assert_eq!(j_show_un["data"]["head_unchecked"], true);
     assert_eq!(j_show_un["data"]["head_status"], "unchecked");
 
+    // F11: `show` from main repo CWD (outside worktree) on a Done task still inspects the managed worktree!
+    let (ok_show_main, j_show_main, _, err_sm) = run_cli_with_env(
+        Some(&repo),
+        &[("HOME", home_s), ("ANVIL_ACTOR", "alice")],
+        &["--json", "show", &task_id],
+    );
+    assert!(
+        ok_show_main,
+        "show from main failed: {j_show_main} / {err_sm}"
+    );
+    assert_eq!(j_show_main["data"]["head_unchecked"], true);
+    assert_eq!(j_show_main["data"]["head_commit"], commit_broken);
+
+    // F09: Mixing legacy `--cmd` with automatic `--wait` is rejected with `invalid_input`.
+    let (ok_mix, j_mix, _, _) = run_cli_with_env(
+        Some(&wt),
+        &[("HOME", home_s), ("ANVIL_ACTOR", "alice")],
+        &[
+            "--json",
+            "submit",
+            &task_id,
+            "--cmd",
+            "./scripts/check",
+            "--wait",
+        ],
+    );
+    assert!(!ok_mix, "mixed legacy+auto flags must fail: {j_mix}");
+    assert_eq!(j_mix["error"]["code"], "invalid_input");
+
     let (ok_resub, j_resub, _, _) = run_cli_with_env(
         Some(&wt),
         &[("HOME", home_s), ("ANVIL_ACTOR", "alice")],

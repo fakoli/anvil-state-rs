@@ -56,7 +56,7 @@ pub enum DecisionArg {
     Rejected,
 }
 
-#[derive(Debug, Clone, Copy, ValueEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum EvidenceCategoryArg {
     Completion,
     Diagnostic,
@@ -247,14 +247,11 @@ pub struct SubmitArgs {
     pub add_checks: Vec<String>,
 }
 
-/// Hidden internal arguments for the detached background check worker (`T104`).
-#[derive(Debug, Args)]
+/// Internal arguments for the detached background check worker (`T104`).
+#[derive(Debug)]
 pub struct RunCheckWorkerArgs {
-    #[arg(long)]
     pub check_id: Option<String>,
-    #[arg(long)]
     pub session_id: Option<String>,
-    #[arg(long)]
     pub timeout_secs: Option<u64>,
 }
 
@@ -452,13 +449,17 @@ pub fn handle_show(
     let added_checks = store.list_added_checks(&task_id)?;
     let check_results = store.list_check_results(Some(&task_id))?;
     let pending_checks = store.list_pending_checks(Some(&task_id))?;
-    let active_claim_for_status = task
+    let claim_for_status = match task
         .active_claim_id
         .as_ref()
-        .and_then(|id| store.get_claim(id).ok());
+        .and_then(|id| store.get_claim(id).ok())
+    {
+        Some(active) => Some(active),
+        None => store.latest_git_claim_for_task(&task_id)?,
+    };
     let check_status = anvil_actions::submit::inspect_task_check_status(
         task,
-        active_claim_for_status.as_ref(),
+        claim_for_status.as_ref(),
         added_checks,
         &check_results,
         &pending_checks,
@@ -1384,12 +1385,20 @@ pub fn handle_submit(
         ws.config.max_command_timeout_secs,
     )?;
 
+    // Reject mixing legacy explicit-evidence flags with automatic-submit options (`F09`).
+    let has_legacy_flags = !args.cmds.is_empty()
+        || !args.diff_files.is_empty()
+        || args.category != EvidenceCategoryArg::Completion;
+    let has_auto_flags = args.check_only || args.wait || args.fresh || !args.add_checks.is_empty();
+    if has_legacy_flags && has_auto_flags {
+        return Err(CliError::InvalidInput(
+            "Cannot combine legacy `--cmd`/`--diff-file`/`--category` flags with `--wait`, `--fresh`, `--check-only`, or `--add-check`."
+                .to_owned(),
+        ));
+    }
+
     // Preserve legacy explicit `--cmd` submission path until `BAP05` retires it.
-    let use_legacy = !args.cmds.is_empty()
-        && !args.check_only
-        && !args.wait
-        && !args.fresh
-        && args.add_checks.is_empty();
+    let use_legacy = !args.cmds.is_empty();
     if use_legacy {
         let parsed_prd = managed_evidence_source(ws, &task)?;
         let submission = anvil_actions::submit::Submission {

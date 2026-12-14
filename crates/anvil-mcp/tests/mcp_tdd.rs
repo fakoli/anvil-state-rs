@@ -4570,6 +4570,27 @@ async fn t104_t003_mcp_automatic_submit_background_check_only_add_check_and_unch
     assert_eq!(shown_un["head_unchecked"], true);
     assert_eq!(shown_un["head_status"], "unchecked");
 
+    // F11: `get_task` from main repo CWD on Done task still falls back to its managed worktree.
+    let shown_from_main = client
+        .call_ok("get_task", json!({ "task_id": &task_id }))
+        .await;
+    assert_eq!(shown_from_main["head_unchecked"], true);
+    assert_eq!(shown_from_main["head_commit"], commit_broken);
+
+    // F09: Mixing legacy `commands` with automatic `wait` is rejected with `invalid_input`.
+    let err_mix = client
+        .call_tool_err(
+            "submit",
+            json!({
+                "task_id": &task_id,
+                "cwd": wt.display().to_string(),
+                "commands": ["./scripts/check"],
+                "wait": true,
+            }),
+        )
+        .await;
+    assert_eq!(err_mix["code"], "invalid_input");
+
     let err_resub = client
         .call_tool_err(
             "submit",

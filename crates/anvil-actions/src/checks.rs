@@ -231,11 +231,11 @@ impl RunnerPaths {
     }
 }
 
-struct RunnerLockGuard {
+pub(crate) struct RunnerLockGuard {
     _file: File,
 }
 
-fn acquire_runner_lock(paths: &RunnerPaths) -> Result<RunnerLockGuard, CheckError> {
+pub(crate) fn acquire_runner_lock(paths: &RunnerPaths) -> Result<RunnerLockGuard, CheckError> {
     // Handle concurrent first-time callers racing on `create_private_dir` (`F001`).
     match create_private_dir(&paths.root_dir) {
         Ok(()) => {}
@@ -497,7 +497,7 @@ pub fn execute_check_for_tree_no_record(
     Ok(prepared)
 }
 
-fn execute_check_locked_no_record(
+pub(crate) fn execute_check_locked_no_record(
     store: &Store,
     paths: &RunnerPaths,
     req: &CheckRequest,

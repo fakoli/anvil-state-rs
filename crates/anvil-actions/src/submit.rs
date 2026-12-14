@@ -12,8 +12,10 @@ pub enum GateDetail {
 }
 
 use crate::checks::{
-    CheckError, CheckRequest, CheckRunnerConfig, PreparedCheckResult, build_reuse_inputs,
-    execute_check_for_commit_no_record, execute_check_for_tree_no_record, next_id,
+    CheckError, CheckRequest, CheckRunnerConfig, PreparedCheckResult, RunnerPaths,
+    acquire_runner_lock, build_reuse_inputs, execute_check_for_commit_no_record,
+    execute_check_for_tree_no_record, execute_check_locked_no_record, next_id,
+    validate_runner_config,
 };
 use crate::{Refusal, RefusalKind};
 use anvil_core::{
@@ -572,19 +574,47 @@ pub struct TaskCheckStatus {
 /// pending check strictly read-only (`T104`).
 #[must_use]
 pub fn inspect_task_check_status(
-    _task: &TaskView,
+    task: &TaskView,
     active_claim: Option<&ClaimView>,
     added_checks: Vec<String>,
     check_results: &[CheckResultView],
     pending_checks: &[PendingCheckView],
     working_dir: &Path,
 ) -> TaskCheckStatus {
-    // Latest passing check with a recorded commit_sha identifies the last checked commit.
-    let checked_commit = check_results
+    // Compute `checked_commit` ONLY from commits (newest-to-oldest) where EVERY currently
+    // required command has a latest result on that commit that passed (`F04`).
+    let mut latest_by_commit_cmd: std::collections::BTreeMap<(&str, &str), CheckOutcomeKind> =
+        std::collections::BTreeMap::new();
+    let mut commit_order: Vec<&str> = Vec::new();
+    for r in check_results {
+        if let Some(ref sha) = r.commit_sha {
+            latest_by_commit_cmd.insert((sha.as_str(), r.command.trim()), r.outcome);
+            commit_order.push(sha.as_str());
+        }
+    }
+    let required_cmds: Vec<&str> = task
+        .verification_contract
+        .required_commands
         .iter()
-        .rev()
-        .find(|r| r.outcome.is_reusable_pass() && r.commit_sha.is_some())
-        .and_then(|r| r.commit_sha.clone());
+        .map(|c| c.trim())
+        .filter(|c| !c.is_empty())
+        .collect();
+    let mut seen_commits = std::collections::BTreeSet::new();
+    let checked_commit = if required_cmds.is_empty() {
+        None
+    } else {
+        commit_order.into_iter().rev().find_map(|sha| {
+            if !seen_commits.insert(sha) {
+                return None;
+            }
+            let all_required_passed = required_cmds.iter().all(|cmd| {
+                latest_by_commit_cmd
+                    .get(&(sha, *cmd))
+                    .is_some_and(|outcome| outcome.is_reusable_pass())
+            });
+            all_required_passed.then(|| sha.to_owned())
+        })
+    };
 
     let pending_check = pending_checks
         .iter()
@@ -606,11 +636,10 @@ pub fn inspect_task_check_status(
     let (head_commit, dirty_paths) = match GitRepo::discover(inspect_dir) {
         Ok(repo) => {
             let head = repo.head_info().ok().and_then(|h| h.commit_sha);
-            let dirty = match snapshot_clean_checkout(repo.worktree_root()) {
-                Ok(_) => Vec::new(),
-                Err(GitError::UncommittedChanges { dirty_paths, .. }) => dirty_paths,
-                Err(_) => Vec::new(),
-            };
+            let dirty = repo
+                .status(&anvil_git::StatusOptions::default())
+                .map(|s| s.all_paths())
+                .unwrap_or_default();
             (head, dirty)
         }
         Err(_) => (None, Vec::new()),
@@ -635,11 +664,20 @@ pub fn inspect_task_check_status(
 
 fn validate_added_checks(add_checks: &[String]) -> Result<(), Refusal> {
     for cmd in add_checks {
-        if cmd.trim().is_empty() {
+        let trimmed = cmd.trim();
+        if trimmed.is_empty() {
             return Err(Refusal::new(RefusalKind::InvalidInput)
                 .with_detail("Added check command must be non-empty."));
         }
-        if is_collect_only_test_command(cmd) {
+        if trimmed
+            .chars()
+            .any(|c| c.is_control() || anvil_core::is_bidi_control(c))
+        {
+            return Err(Refusal::new(RefusalKind::InvalidInput).with_detail(
+                "Added check command cannot contain control or bidirectional characters.",
+            ));
+        }
+        if is_collect_only_test_command(trimmed) {
             return Err(Refusal::gate_rejected(
                 "Run the tests instead of collecting them.",
                 GateDetail::RejectedCommand(cmd.clone()),
@@ -910,19 +948,24 @@ pub fn run_queued_check_worker(
     session_id: Option<&str>,
     now: Timestamp,
 ) -> Result<(), Refusal> {
+    // Validate runner config and acquire `runner.lock` BEFORE inspecting or transitioning any
+    // `Queued -> Running` rows (`F01`, `@rev-security` #1).
+    validate_runner_config(runner_cfg)?;
+    let paths = RunnerPaths::for_state_dir(store.state_dir());
+    let _lock = acquire_runner_lock(&paths)?;
+
     let mut rows = store.list_pending_checks(None)?;
-    rows.retain(|r| r.status == PendingCheckStatus::Queued);
+    rows.retain(|r| {
+        r.status == PendingCheckStatus::Queued
+            && target_check_id.is_none_or(|cid| r.check_id == cid)
+    });
     rows.sort_by(|a, b| {
-        let a_prio = u8::from(target_check_id != Some(a.check_id.as_str()));
-        let b_prio = u8::from(target_check_id != Some(b.check_id.as_str()));
-        a_prio
-            .cmp(&b_prio)
-            .then(a.queued_at.cmp(&b.queued_at))
+        a.queued_at
+            .cmp(&b.queued_at)
             .then(a.check_id.cmp(&b.check_id))
     });
 
     for row in rows {
-        // Re-check row status to avoid duplicate execution if another worker already took it.
         let latest = store
             .list_pending_checks(Some(&row.task_id))?
             .into_iter()
@@ -931,6 +974,35 @@ pub fn run_queued_check_worker(
             continue;
         };
         if current.status != PendingCheckStatus::Queued || current.commands.is_empty() {
+            continue;
+        }
+
+        let task = store.get_task(&current.task_id)?;
+        // Enforce strict claim custody binding (`F02`): never complete another holder's active claim.
+        let custody_ok = match (&current.claim_id, task.status) {
+            (Some(expected_cid), TaskStatus::Claimed | TaskStatus::InProgress) => {
+                task.active_claim_id.as_ref() == Some(expected_cid)
+            }
+            (None, TaskStatus::Done) => true,
+            _ => false,
+        };
+        if !custody_ok {
+            let _ = store.record_check_queued(
+                CheckQueuedData {
+                    check_id: current.check_id.clone(),
+                    task_id: current.task_id.clone(),
+                    claim_id: current.claim_id.clone(),
+                    commands: current.commands.clone(),
+                    commit_sha: current.commit_sha.clone(),
+                    tree_sha: current.tree_sha.clone(),
+                    status: PendingCheckStatus::Cancelled,
+                    worker_attempts: current.worker_attempts,
+                    worker_pid: Some(std::process::id()),
+                    fresh: current.fresh,
+                },
+                actor.clone(),
+                now,
+            );
             continue;
         }
 
@@ -952,122 +1024,162 @@ pub fn run_queued_check_worker(
             now,
         )?;
 
-        let task = store.get_task(&current.task_id)?;
-        let active_claim = task
-            .active_claim_id
-            .as_ref()
-            .and_then(|cid| store.get_claim(cid).ok());
-        let mut row_cfg = runner_cfg.clone();
-        if current.fresh {
-            row_cfg.fresh = true;
+        // Any failure after transitioning to `Running` must transition the row out of `Running`
+        // (`Cancelled`) so rows are never stranded with a dead PID (`F01`).
+        let run_result = execute_and_finalize_worker_row(
+            store,
+            &paths,
+            &current,
+            &task,
+            next_attempts,
+            source_repo_dir,
+            runner_cfg,
+            config,
+            actor,
+            session_id,
+            now,
+        );
+        if run_result.is_err() {
+            let _ = store.record_check_queued(
+                CheckQueuedData {
+                    check_id: current.check_id.clone(),
+                    task_id: current.task_id.clone(),
+                    claim_id: current.claim_id.clone(),
+                    commands: current.commands.clone(),
+                    commit_sha: current.commit_sha.clone(),
+                    tree_sha: current.tree_sha.clone(),
+                    status: PendingCheckStatus::Cancelled,
+                    worker_attempts: next_attempts,
+                    worker_pid: Some(std::process::id()),
+                    fresh: current.fresh,
+                },
+                actor.clone(),
+                Timestamp::now().max(now),
+            );
         }
+    }
+    Ok(())
+}
 
-        let total = current.commands.len();
-        let mut prepared_results = Vec::with_capacity(total);
-        let mut all_passed = true;
-        for (idx, command) in current.commands.iter().enumerate() {
-            let is_last = idx + 1 == total;
-            let req = CheckRequest {
-                task_id: current.task_id.clone(),
-                claim_id: current.claim_id.clone(),
-                command: command.clone(),
-                commit_sha: current.commit_sha.clone(),
-                tree_sha: current.tree_sha.clone(),
-                source_repo_dir: source_repo_dir.to_path_buf(),
-                actor: actor.clone(),
-                now,
-            };
-            let link_id = if is_last {
-                Some(current.check_id.clone())
-            } else {
-                None
-            };
-            let wipe_clean_copy = row_cfg.fresh && idx == 0;
-            match execute_check_for_commit_no_record(
-                store,
-                &req,
-                &row_cfg,
-                link_id,
-                wipe_clean_copy,
-            ) {
-                Ok(prepared) => {
-                    let passed = prepared.completed.outcome.is_reusable_pass();
-                    prepared_results.push(prepared);
-                    if !passed {
-                        all_passed = false;
-                        break;
-                    }
-                }
-                Err(err) => {
+#[allow(clippy::too_many_arguments)]
+fn execute_and_finalize_worker_row(
+    store: &Store,
+    paths: &RunnerPaths,
+    current: &PendingCheckView,
+    task: &TaskView,
+    next_attempts: u32,
+    source_repo_dir: &Path,
+    runner_cfg: &CheckRunnerConfig,
+    config: &AnvilConfig,
+    actor: &ActorId,
+    session_id: Option<&str>,
+    now: Timestamp,
+) -> Result<(), Refusal> {
+    let active_claim = current
+        .claim_id
+        .as_ref()
+        .and_then(|cid| store.get_claim(cid).ok());
+    let mut row_cfg = runner_cfg.clone();
+    if current.fresh {
+        row_cfg.fresh = true;
+    }
+
+    let total = current.commands.len();
+    let mut prepared_results = Vec::with_capacity(total);
+    let mut all_passed = true;
+    for (idx, command) in current.commands.iter().enumerate() {
+        let req = CheckRequest {
+            task_id: current.task_id.clone(),
+            claim_id: current.claim_id.clone(),
+            command: command.clone(),
+            commit_sha: current.commit_sha.clone(),
+            tree_sha: current.tree_sha.clone(),
+            source_repo_dir: source_repo_dir.to_path_buf(),
+            actor: actor.clone(),
+            now,
+        };
+        // Tag EVERY command result in this batch with `check_id` (`F03`, `@rev-security` #3).
+        let link_id = Some(current.check_id.clone());
+        let wipe_clean_copy = row_cfg.fresh && idx == 0;
+        match execute_check_locked_no_record(store, paths, &req, &row_cfg, link_id, wipe_clean_copy)
+        {
+            Ok(prepared) => {
+                let passed = prepared.completed.outcome.is_reusable_pass();
+                prepared_results.push(prepared);
+                if !passed {
                     all_passed = false;
-                    if let Ok((reuse_inputs, reuse_key)) =
-                        build_reuse_inputs(&current.tree_sha, command, &row_cfg)
-                    {
-                        let result_id = next_id("chkres", &current.task_id, &current.commit_sha);
-                        prepared_results.push(PreparedCheckResult {
-                            completed: CheckCompletedData {
-                                result_id,
-                                check_id: Some(current.check_id.clone()),
-                                task_id: current.task_id.clone(),
-                                claim_id: current.claim_id.clone(),
-                                commit_sha: Some(current.commit_sha.clone()),
-                                reuse_inputs,
-                                reuse_key,
-                                outcome: CheckOutcomeKind::CouldNotRun,
-                                exit_code: None,
-                                attempt_count: 1,
-                                test_count: None,
-                                output_extract: anvil_core::redact_text(&format!(
-                                    "Check could not run: {err}"
-                                )),
-                                next_step: Some("anvil-rs submit --wait".to_owned()),
-                                reused_from_result_id: None,
-                                duration_ms: 0,
-                            },
-                            reused: false,
-                            judgment: None,
-                        });
-                    }
                     break;
                 }
             }
+            Err(err) => {
+                all_passed = false;
+                if let Ok((reuse_inputs, reuse_key)) =
+                    build_reuse_inputs(&current.tree_sha, command, &row_cfg)
+                {
+                    let result_id = next_id("chkres", &current.task_id, &current.commit_sha);
+                    prepared_results.push(PreparedCheckResult {
+                        completed: CheckCompletedData {
+                            result_id,
+                            check_id: Some(current.check_id.clone()),
+                            task_id: current.task_id.clone(),
+                            claim_id: current.claim_id.clone(),
+                            commit_sha: Some(current.commit_sha.clone()),
+                            reuse_inputs,
+                            reuse_key,
+                            outcome: CheckOutcomeKind::CouldNotRun,
+                            exit_code: None,
+                            attempt_count: 1,
+                            test_count: None,
+                            output_extract: anvil_core::redact_text(&format!(
+                                "Check could not run: {err}"
+                            )),
+                            next_step: Some("anvil-rs submit --wait".to_owned()),
+                            reused_from_result_id: None,
+                            duration_ms: 0,
+                        },
+                        reused: false,
+                        judgment: None,
+                    });
+                }
+                break;
+            }
         }
-
-        let pending_complete = if prepared_results
-            .iter()
-            .any(|r| r.completed.check_id.as_deref() == Some(current.check_id.as_str()))
-        {
-            None
-        } else {
-            Some(CheckQueuedData {
-                check_id: current.check_id.clone(),
-                task_id: current.task_id.clone(),
-                claim_id: current.claim_id.clone(),
-                commands: current.commands.clone(),
-                commit_sha: current.commit_sha.clone(),
-                tree_sha: current.tree_sha.clone(),
-                status: PendingCheckStatus::Completed,
-                worker_attempts: next_attempts,
-                worker_pid: Some(std::process::id()),
-                fresh: current.fresh,
-            })
-        };
-
-        let _ = finalize_prepared_results(
-            store,
-            &task,
-            active_claim.as_ref(),
-            &current.commit_sha,
-            &current.tree_sha,
-            prepared_results,
-            all_passed,
-            pending_complete,
-            actor,
-            session_id,
-            config,
-            Timestamp::now().max(now),
-        )?;
     }
+
+    let pending_complete = if prepared_results
+        .iter()
+        .any(|r| r.completed.check_id.as_deref() == Some(current.check_id.as_str()))
+    {
+        None
+    } else {
+        Some(CheckQueuedData {
+            check_id: current.check_id.clone(),
+            task_id: current.task_id.clone(),
+            claim_id: current.claim_id.clone(),
+            commands: current.commands.clone(),
+            commit_sha: current.commit_sha.clone(),
+            tree_sha: current.tree_sha.clone(),
+            status: PendingCheckStatus::Completed,
+            worker_attempts: next_attempts,
+            worker_pid: Some(std::process::id()),
+            fresh: current.fresh,
+        })
+    };
+
+    let _ = finalize_prepared_results(
+        store,
+        task,
+        active_claim.as_ref(),
+        &current.commit_sha,
+        &current.tree_sha,
+        prepared_results,
+        all_passed,
+        pending_complete,
+        actor,
+        session_id,
+        config,
+        Timestamp::now().max(now),
+    )?;
     Ok(())
 }
 
@@ -1142,35 +1254,51 @@ fn prepare_automatic_submit(
     ),
     Refusal,
 > {
-    let active_claim = match task.status {
-        TaskStatus::Claimed | TaskStatus::InProgress => {
-            let claim = crate::claims::resolve_holder(
+    let (active_claim, snapshot) = if task.status == TaskStatus::Done {
+        // Verify Done-task resubmissions run inside the task's original claimed checkout/branch (`F06`).
+        if let Some(prior_git_claim) = store.latest_git_claim_for_task(&task.task_id)? {
+            let _ = checked_commit(&prior_git_claim, request.working_dir)?;
+        }
+        let snapshot = snapshot_clean_checkout(request.working_dir)?;
+        (None, snapshot)
+    } else {
+        // Mirror legacy `submit`: resolve holder, verify clean Git checkout BEFORE mutating
+        // state via `resume_if_elapsed`, so a refused submit never mutates the store (`F06`).
+        let claim = crate::claims::resolve_holder(
+            store,
+            task,
+            &request.actor,
+            request.claim,
+            None,
+            request.session_id,
+        )?;
+        let _ = checked_commit(&claim, request.working_dir)?;
+        let snapshot = snapshot_clean_checkout(request.working_dir)?;
+        crate::claims::resume_if_elapsed(store, &claim, now, request.session_id)?;
+        let refreshed = store.get_task(&task.task_id)?;
+        if refreshed.active_claim_id.as_ref() != Some(&claim.claim_id) {
+            return Err(crate::claims::handoff_refusal(
                 store,
-                task,
+                &task.task_id,
                 &request.actor,
-                request.claim,
-                None,
-                request.session_id,
-            )?;
-            crate::claims::resume_if_elapsed(store, &claim, now, request.session_id)?;
-            Some(claim)
+                Some(&claim.claim_id),
+            )?
+            .unwrap_or_else(|| Refusal::new(RefusalKind::StaleClaim)));
         }
-        TaskStatus::Done => None,
-        other => {
-            return Err(Refusal::new(RefusalKind::InvalidInput)
-                .with_detail(format!("Cannot submit a task in state {other}.")));
+        if !matches!(
+            refreshed.status,
+            TaskStatus::Claimed | TaskStatus::InProgress
+        ) {
+            return Err(Refusal::new(RefusalKind::InvalidInput).with_detail(format!(
+                "Cannot submit a task in state {}.",
+                refreshed.status
+            )));
         }
+        (Some(claim), snapshot)
     };
 
-    // Snapshot clean committed checkout BEFORE persisting any added checks or running commands.
-    let snapshot = snapshot_clean_checkout(request.working_dir)?;
-
-    if let Some(ref claim) = active_claim {
-        let _ = checked_commit(claim, request.working_dir)?;
-    }
-
     for cmd in &request.add_checks {
-        store.add_task_check(&task.task_id, cmd, request.actor.clone(), now)?;
+        let _ = store.add_task_check(&task.task_id, cmd, request.actor.clone(), now)?;
     }
 
     let updated_task = store.get_task(&task.task_id)?;
@@ -1245,13 +1373,18 @@ fn finalize_prepared_results(
             actor.clone(),
             now,
         )?;
+        let (status, returned_to_claimed) = if new_claim_id.is_some() {
+            (TaskStatus::Claimed, true)
+        } else {
+            (TaskStatus::Ready, false)
+        };
         return Ok(AutoSubmitOutcome::Failed {
             task_id: task.task_id.clone(),
-            claim_id: Some(new_claim_id),
+            claim_id: new_claim_id,
             commit_sha: commit_sha.to_owned(),
             tree_sha: tree_sha.to_owned(),
-            status: TaskStatus::Claimed,
-            returned_to_claimed: true,
+            status,
+            returned_to_claimed,
             reason,
             checks: summaries,
         });
@@ -1285,16 +1418,22 @@ fn collect_completed_worker_outcome(
     tree_sha: &str,
 ) -> Result<AutoSubmitOutcome, Refusal> {
     let task = store.get_task(&prior_task.task_id)?;
+    let pending_status = store
+        .list_pending_checks(Some(&prior_task.task_id))?
+        .into_iter()
+        .find(|p| p.check_id == check_id)
+        .map(|p| p.status);
+    // Filter STRICTLY by `check_id` so earlier failed runs on the same commit_sha never pollute
+    // a passing `--fresh` retry, and `Cancelled` rows never return `Done` (`F03`, `@rev-security` #3).
     let results: Vec<CheckResultView> = store
         .list_check_results(Some(&prior_task.task_id))?
         .into_iter()
-        .filter(|r| {
-            r.check_id.as_deref() == Some(check_id) || r.commit_sha.as_deref() == Some(commit_sha)
-        })
+        .filter(|r| r.check_id.as_deref() == Some(check_id))
         .collect();
     let summaries: Vec<AutoCheckSummary> =
         results.iter().map(AutoCheckSummary::from_view).collect();
-    let all_passed = !summaries.is_empty()
+    let all_passed = pending_status == Some(PendingCheckStatus::Completed)
+        && !summaries.is_empty()
         && summaries.iter().all(|s| s.outcome.is_reusable_pass())
         && task.status == TaskStatus::Done;
     if all_passed {
@@ -1308,7 +1447,11 @@ fn collect_completed_worker_outcome(
             added_checks,
         });
     }
-    let reason = format_failure_reason(&summaries);
+    let reason = if pending_status == Some(PendingCheckStatus::Cancelled) {
+        "check run was cancelled because task custody or requirements changed".to_owned()
+    } else {
+        format_failure_reason(&summaries)
+    };
     let returned_to_claimed = prior_task.status == TaskStatus::Done
         && matches!(task.status, TaskStatus::Claimed | TaskStatus::InProgress);
     Ok(AutoSubmitOutcome::Failed {
@@ -1338,32 +1481,46 @@ fn spawn_detached_check_worker(
 ) -> Result<(), Refusal> {
     if let Some(bin) = worker_binary {
         let mut cmd = Command::new(bin);
-        cmd.arg("--state-dir")
+        // Pre-clap internal worker dispatch + scrubbed Git env + session via env (`CI`, `F07`, `F12`).
+        cmd.arg("__run-check-worker")
+            .arg("--state-dir")
             .arg(state_dir)
             .arg("--cwd")
             .arg(working_dir)
             .arg("--actor")
             .arg(actor.as_str())
-            .arg("__run-check-worker")
             .arg("--check-id")
             .arg(check_id)
             .arg("--timeout-secs")
             .arg(runner_cfg.timeout_secs.to_string())
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .env_remove("GIT_COMMON_DIR")
+            .env_remove("GIT_OBJECT_DIRECTORY")
+            .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
         if let Some(sid) = session_id {
-            cmd.arg("--session-id").arg(sid);
+            cmd.env("ANVIL_SESSION_ID", sid);
+        } else {
+            cmd.env_remove("ANVIL_SESSION_ID");
         }
         #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt;
             cmd.process_group(0);
         }
-        let _child = cmd.spawn().map_err(|err| {
+        let mut child = cmd.spawn().map_err(|err| {
             Refusal::new(RefusalKind::IoError)
                 .with_detail(format!("Failed to spawn background check worker: {err}"))
         })?;
+        // Reap the detached child in a lightweight thread so long-lived MCP servers do not leak
+        // `<defunct>` zombies while short-lived CLI processes still exit immediately (`F10`).
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
         return Ok(());
     }
 
