@@ -748,3 +748,182 @@ fn f003_f004_f008_f009_security_hardening_regressions() {
         "R014 exhaustion must preserve Cancelled status in pending_checks"
     );
 }
+
+#[test]
+fn r2_f001_f002_f003_f005_f006_regressions() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    let state = tmp.path().join("state");
+    init_git_repo(&repo);
+    let (store, tasks, actor, ts) = setup_store_with_tasks(&state, 2);
+    let t1_id = tasks[0].clone();
+    let t2_id = tasks[1].clone();
+
+    fs::write(repo.join("ok.txt"), "pass\n").unwrap();
+    let (c1, t1) = commit_all(&repo, "initial");
+
+    // F001: Concurrent first-time `run_check` calls racing on `create_private_dir(&paths.root_dir)`
+    // must both succeed cleanly without `AlreadyExists` failure.
+    let cfg = CheckRunnerConfig {
+        program_version_override: Some("sh-test-1.0".to_owned()),
+        ..Default::default()
+    };
+    let mut handles = Vec::new();
+    for _ in 0..4 {
+        let state_clone = state.clone();
+        let repo_clone = repo.clone();
+        let tid_clone = t1_id.clone();
+        let actor_clone = actor.clone();
+        let c1_clone = c1.clone();
+        let t1_clone = t1.clone();
+        let cfg_clone = cfg.clone();
+        handles.push(std::thread::spawn(move || {
+            let st = Store::open(&state_clone).unwrap();
+            let req = CheckRequest {
+                task_id: tid_clone,
+                claim_id: None,
+                command: "grep -q '^pass$' ok.txt".to_owned(),
+                commit_sha: c1_clone,
+                tree_sha: t1_clone,
+                source_repo_dir: repo_clone,
+                actor: actor_clone,
+                now: ts,
+            };
+            run_check(&st, &req, &cfg_clone).expect("concurrent run_check must succeed")
+        }));
+    }
+    for h in handles {
+        let out = h.join().unwrap();
+        assert_eq!(out.result.outcome, CheckOutcomeKind::Passed);
+    }
+
+    // F002a: Multi-command pending check failing on command 1 of 2 records exactly ONE
+    // `check_results` row for that failure and marks the pending row `Completed`.
+    let before_count = store.list_check_results(Some(&t1_id)).unwrap().len();
+    store
+        .record_check_queued(
+            CheckQueuedData {
+                check_id: "chk-multi-fail-early".to_owned(),
+                task_id: t1_id.clone(),
+                claim_id: None,
+                commands: vec![
+                    "grep -q '^nope$' ok.txt".to_owned(),
+                    "grep -q '^pass$' ok.txt".to_owned(),
+                ],
+                commit_sha: c1.clone(),
+                tree_sha: t1.clone(),
+                status: PendingCheckStatus::Queued,
+                worker_attempts: 0,
+                worker_pid: None,
+                fresh: false,
+            },
+            actor.clone(),
+            ts,
+        )
+        .unwrap();
+
+    // F002b: Malformed queued row (invalid tree_sha) cannot form R004 reuse inputs -> transitions
+    // to `Cancelled` without stranding in `Running` AND does not block T002 in the queue.
+    store
+        .record_check_queued(
+            CheckQueuedData {
+                check_id: "chk-malformed".to_owned(),
+                task_id: t2_id.clone(),
+                claim_id: None,
+                commands: vec!["grep -q '^pass$' ok.txt".to_owned()],
+                commit_sha: "not-a-valid-oid".to_owned(),
+                tree_sha: "not-a-valid-tree".to_owned(),
+                status: PendingCheckStatus::Queued,
+                worker_attempts: 0,
+                worker_pid: None,
+                fresh: false,
+            },
+            actor.clone(),
+            ts,
+        )
+        .unwrap();
+
+    let drained = drain_queued_checks(&store, &repo, &cfg, &actor, ts).expect("drain queue");
+    assert_eq!(drained.len(), 1);
+    assert_eq!(drained[0].result.outcome, CheckOutcomeKind::CheckFailed);
+    let after_count = store.list_check_results(Some(&t1_id)).unwrap().len();
+    assert_eq!(
+        after_count,
+        before_count + 1,
+        "early multi-command failure must not record duplicate check_results rows"
+    );
+    let multi_row = store
+        .list_pending_checks(Some(&t1_id))
+        .unwrap()
+        .into_iter()
+        .find(|r| r.check_id == "chk-multi-fail-early")
+        .unwrap();
+    assert_eq!(multi_row.status, PendingCheckStatus::Completed);
+    let malformed_row = store
+        .list_pending_checks(Some(&t2_id))
+        .unwrap()
+        .into_iter()
+        .find(|r| r.check_id == "chk-malformed")
+        .unwrap();
+    assert_eq!(
+        malformed_row.status,
+        PendingCheckStatus::Cancelled,
+        "malformed row must be cancelled rather than stranded in Running"
+    );
+
+    // F003: Repeated `--fresh` runs on identical (task, commit) produce distinct `result_id`s.
+    let fresh_cfg = CheckRunnerConfig {
+        fresh: true,
+        program_version_override: Some("sh-test-1.0".to_owned()),
+        ..Default::default()
+    };
+    let req_fresh = CheckRequest {
+        task_id: t1_id.clone(),
+        claim_id: None,
+        command: "grep -q '^pass$' ok.txt".to_owned(),
+        commit_sha: c1.clone(),
+        tree_sha: t1.clone(),
+        source_repo_dir: repo.clone(),
+        actor: actor.clone(),
+        now: ts,
+    };
+    let f1 = run_check(&store, &req_fresh, &fresh_cfg).unwrap();
+    let f2 = run_check(&store, &req_fresh, &fresh_cfg).unwrap();
+    assert_ne!(f1.result.result_id, f2.result.result_id);
+
+    // F005: Symlinked lockfile in repo is skipped (not followed outside clean copy).
+    #[cfg(unix)]
+    {
+        let external_secret = tmp.path().join("external.secret");
+        fs::write(&external_secret, "do-not-read-me\n").unwrap();
+        std::os::unix::fs::symlink(&external_secret, repo.join("Cargo.lock")).unwrap();
+        let (c_sym, t_sym) = commit_all(&repo, "symlinked Cargo.lock");
+        let setup_cfg = CheckRunnerConfig {
+            setup_commands: vec!["true".to_owned()],
+            program_version_override: Some("sh-test-1.0".to_owned()),
+            ..Default::default()
+        };
+        let sym_req = CheckRequest {
+            task_id: t1_id,
+            claim_id: None,
+            command: "grep -q '^pass$' ok.txt".to_owned(),
+            commit_sha: c_sym,
+            tree_sha: t_sym,
+            source_repo_dir: repo.clone(),
+            actor,
+            now: ts,
+        };
+        let out = run_check(&store, &sym_req, &setup_cfg)
+            .expect("symlinked lockfile must be safely skipped");
+        assert_eq!(out.result.outcome, CheckOutcomeKind::Passed);
+    }
+
+    // F006: Allowlisted tool returning non-zero exit (e.g. missing binary or failure) yields "unknown".
+    let missing_ver = anvil_actions::checks::probe_program_version("poetry run pytest");
+    // Either poetry is installed and exited 0 (valid version) or missing/non-zero -> "unknown",
+    // never a shell error message like "not found".
+    assert!(
+        !missing_ver.to_ascii_lowercase().contains("not found"),
+        "probe_program_version must never return shell error text: {missing_ver}"
+    );
+}

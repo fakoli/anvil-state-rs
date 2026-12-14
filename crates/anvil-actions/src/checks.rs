@@ -5,13 +5,16 @@
 //! interrupted worker restart/exhaustion).
 
 use std::collections::BTreeMap;
+use std::collections::hash_map::RandomState;
 use std::ffi::OsString;
 use std::fmt;
 use std::fs::{self, File};
+use std::hash::{BuildHasher, Hasher};
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anvil_core::fs_safe::{
     create_private_dir, ensure_not_symlink, open_private_nofollow_lock, write_private_nofollow_file,
@@ -53,6 +56,9 @@ const PROBED_TOOLCHAIN_ALLOWLIST: &[&str] = &[
     "cargo", "rustc", "pytest", "python", "python3", "node", "npm", "pnpm", "yarn", "npx",
     "vitest", "go", "uv", "poetry",
 ];
+
+/// Upper byte cap when streaming a lockfile into the setup fingerprint (`16 MiB`, `F005`).
+const MAX_LOCKFILE_FINGERPRINT_BYTES: u64 = 16 * 1024 * 1024;
 
 static ID_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -230,11 +236,26 @@ struct RunnerLockGuard {
 }
 
 fn acquire_runner_lock(paths: &RunnerPaths) -> Result<RunnerLockGuard, CheckError> {
-    ensure_not_symlink(&paths.root_dir)
-        .map_err(|err| CheckError::Io(format!("root_dir {}: {err}", paths.root_dir.display())))?;
-    if !paths.root_dir.exists() {
-        create_private_dir(&paths.root_dir)
-            .map_err(|err| CheckError::Io(format!("create {}: {err}", paths.root_dir.display())))?;
+    // Handle concurrent first-time callers racing on `create_private_dir` (`F001`).
+    match create_private_dir(&paths.root_dir) {
+        Ok(()) => {}
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+            let meta = fs::symlink_metadata(&paths.root_dir).map_err(|meta_err| {
+                CheckError::Io(format!("stat {}: {meta_err}", paths.root_dir.display()))
+            })?;
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(CheckError::Io(format!(
+                    "root_dir {} must be a real non-symlink directory",
+                    paths.root_dir.display()
+                )));
+            }
+        }
+        Err(err) => {
+            return Err(CheckError::Io(format!(
+                "create {}: {err}",
+                paths.root_dir.display()
+            )));
+        }
     }
     ensure_not_symlink(&paths.clean_copy_dir).map_err(|err| {
         CheckError::Io(format!(
@@ -320,7 +341,7 @@ pub fn probe_program_version(command: &str) -> String {
     let Ok(exec) = LocalCommandRunner.run_with_env_overrides(&spec, &[], &[]) else {
         return "unknown".to_owned();
     };
-    if exec.timed_out {
+    if exec.timed_out || exec.exit_code != 0 {
         return "unknown".to_owned();
     }
     let combined = if !exec.stdout.is_empty() {
@@ -387,6 +408,8 @@ pub fn drain_queued_checks(
     actor: &ActorId,
     now: Timestamp,
 ) -> Result<Vec<CheckRunOutcome>, CheckError> {
+    // Validate runner configuration before transitioning any queued row to `Running` (`F002`).
+    let _ = normalize_working_dir_rel(&config.working_dir_rel)?;
     let paths = RunnerPaths::for_state_dir(store.state_dir());
     let _lock = acquire_runner_lock(&paths)?;
 
@@ -413,6 +436,7 @@ pub fn drain_queued_checks(
         }
 
         // Transition to Running with current PID and incremented attempt count.
+        let next_attempts = current.worker_attempts.saturating_add(1);
         let running_data = CheckQueuedData {
             check_id: current.check_id.clone(),
             task_id: current.task_id.clone(),
@@ -421,22 +445,24 @@ pub fn drain_queued_checks(
             commit_sha: current.commit_sha.clone(),
             tree_sha: current.tree_sha.clone(),
             status: PendingCheckStatus::Running,
-            worker_attempts: current.worker_attempts.saturating_add(1),
+            worker_attempts: next_attempts,
             worker_pid: Some(std::process::id()),
             fresh: current.fresh,
         };
         store.record_check_queued(running_data, actor.clone(), now)?;
 
-        let outcome = run_pending_row_or_record_could_not_run(
+        if let Some(outcome) = run_pending_row_or_record_could_not_run(
             store,
             &paths,
             &current,
+            next_attempts,
             source_repo_dir,
             config,
             actor,
             now,
-        )?;
-        outcomes.push(outcome);
+        )? {
+            outcomes.push(outcome);
+        }
     }
 
     Ok(outcomes)
@@ -472,6 +498,7 @@ pub fn recover_interrupted_checks_with_liveness<F>(
 where
     F: Fn(u32) -> bool,
 {
+    let _ = normalize_working_dir_rel(&config.working_dir_rel)?;
     let paths = RunnerPaths::for_state_dir(store.state_dir());
     let _lock = acquire_runner_lock(&paths)?;
 
@@ -521,21 +548,23 @@ where
             };
             store.record_check_queued(restart_data, actor.clone(), now)?;
 
-            let outcome = run_pending_row_or_record_could_not_run(
+            if let Some(outcome) = run_pending_row_or_record_could_not_run(
                 store,
                 &paths,
                 &row,
+                next_attempt,
                 source_repo_dir,
                 config,
                 actor,
                 now,
-            )?;
-            recoveries.push(PendingCheckRecovery {
-                check_id: row.check_id,
-                task_id: row.task_id,
-                commit_sha: row.commit_sha,
-                action: RecoveryAction::Restarted(Box::new(outcome)),
-            });
+            )? {
+                recoveries.push(PendingCheckRecovery {
+                    check_id: row.check_id,
+                    task_id: row.task_id,
+                    commit_sha: row.commit_sha,
+                    action: RecoveryAction::Restarted(Box::new(outcome)),
+                });
+            }
         } else {
             // Second interruption on the same commit: mark Cancelled (preserved by projection)
             // and record CouldNotRun + submit --wait while keeping the task claimed.
@@ -600,17 +629,24 @@ where
     Ok(recoveries)
 }
 
-/// Execute all commands in a pending check row in order under `runner.lock`.
-/// Pre-execution errors are recorded as `CouldNotRun` so the row is never stranded in `Running`.
+/// Execute all commands in a pending check row in order under `runner.lock` (`F002`).
+///
+/// - On early non-passing command, transitions the pending row to `Completed` without emitting a
+///   duplicate `check_results` row.
+/// - On pre-execution error, records a `CouldNotRun` result; if the malformed row cannot even form
+///   valid `CheckReuseInputs`, transitions the pending row to `Cancelled` so it is never stranded
+///   in `Running` and subsequent queued tasks still run.
+#[allow(clippy::too_many_arguments)]
 fn run_pending_row_or_record_could_not_run(
     store: &Store,
     paths: &RunnerPaths,
     row: &PendingCheckView,
+    worker_attempts: u32,
     source_repo_dir: &Path,
     config: &CheckRunnerConfig,
     actor: &ActorId,
     now: Timestamp,
-) -> Result<CheckRunOutcome, CheckError> {
+) -> Result<Option<CheckRunOutcome>, CheckError> {
     let mut row_cfg = config.clone();
     if row.fresh {
         row_cfg.fresh = true;
@@ -639,19 +675,21 @@ fn run_pending_row_or_record_could_not_run(
             Ok(outcome) => {
                 let passed = outcome.result.outcome.is_reusable_pass();
                 if !passed && !is_last {
-                    // Mark the pending check Completed on early non-passing command.
-                    let _ = record_pending_terminal_result(
-                        store,
-                        paths,
-                        row,
-                        command,
-                        &row_cfg,
-                        actor,
-                        now,
-                        outcome.result.outcome,
-                        outcome.result.output_extract.clone(),
-                        outcome.result.next_step.clone(),
-                    );
+                    // `run_check_locked` already recorded the single `check_results` row; mark the
+                    // pending row `Completed` without duplicating `check_results` (`F002`).
+                    let completed_pending = CheckQueuedData {
+                        check_id: row.check_id.clone(),
+                        task_id: row.task_id.clone(),
+                        claim_id: row.claim_id.clone(),
+                        commands: row.commands.clone(),
+                        commit_sha: row.commit_sha.clone(),
+                        tree_sha: row.tree_sha.clone(),
+                        status: PendingCheckStatus::Completed,
+                        worker_attempts,
+                        worker_pid: Some(std::process::id()),
+                        fresh: row.fresh,
+                    };
+                    store.record_check_queued(completed_pending, actor.clone(), now)?;
                 }
                 last_outcome = Some(outcome);
                 if !passed {
@@ -664,7 +702,7 @@ fn run_pending_row_or_record_could_not_run(
                 let extract = redact_text(&format!(
                     "Check could not run before command execution: {err}"
                 ));
-                let fallback = record_pending_terminal_result(
+                match record_pending_terminal_result(
                     store,
                     paths,
                     row,
@@ -675,15 +713,32 @@ fn run_pending_row_or_record_could_not_run(
                     CheckOutcomeKind::CouldNotRun,
                     extract,
                     Some("anvil-rs submit --wait".to_owned()),
-                )?;
-                return Ok(fallback);
+                ) {
+                    Ok(fallback) => return Ok(Some(fallback)),
+                    Err(_) => {
+                        // Malformed pending row cannot produce valid R004 reuse inputs: cancel it
+                        // so it is never stranded in `Running` or blocking other tasks (`F002`).
+                        let cancel_data = CheckQueuedData {
+                            check_id: row.check_id.clone(),
+                            task_id: row.task_id.clone(),
+                            claim_id: row.claim_id.clone(),
+                            commands: row.commands.clone(),
+                            commit_sha: row.commit_sha.clone(),
+                            tree_sha: row.tree_sha.clone(),
+                            status: PendingCheckStatus::Cancelled,
+                            worker_attempts,
+                            worker_pid: Some(std::process::id()),
+                            fresh: row.fresh,
+                        };
+                        store.record_check_queued(cancel_data, actor.clone(), now)?;
+                        return Ok(None);
+                    }
+                }
             }
         }
     }
 
-    last_outcome.ok_or_else(|| {
-        CheckError::InvalidInput(format!("pending check `{}` had no commands", row.check_id))
-    })
+    Ok(last_outcome)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1106,16 +1161,44 @@ fn compute_setup_fingerprint(
     }
     for name in LOCKFILE_NAMES {
         let path = clean_copy_dir.join(name);
-        if path.is_file() {
-            let bytes = fs::read(&path).map_err(|err| {
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(m) => m,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+            Err(err) => {
+                return Err(CheckError::Io(format!(
+                    "stat lockfile {}: {err}",
+                    path.display()
+                )));
+            }
+        };
+        // Never follow symlinks outside `clean_copy_dir` (`F005`).
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if !meta.file_type().is_file() {
+            return Err(CheckError::Io(format!(
+                "lockfile {} is not a regular file",
+                path.display()
+            )));
+        }
+        let file = File::open(&path)
+            .map_err(|err| CheckError::Io(format!("open lockfile {}: {err}", path.display())))?;
+        let mut bounded = file.take(MAX_LOCKFILE_FINGERPRINT_BYTES);
+        let mut buf = [0u8; 8192];
+        material.extend_from_slice(b"lock:");
+        material.extend_from_slice(name.as_bytes());
+        material.push(0);
+        loop {
+            let n = bounded.read(&mut buf).map_err(|err| {
                 CheckError::Io(format!("read lockfile {}: {err}", path.display()))
             })?;
-            material.extend_from_slice(b"lock:");
-            material.extend_from_slice(name.as_bytes());
-            material.push(0);
-            material.extend_from_slice(&bytes);
-            material.push(0);
+            if n == 0 {
+                break;
+            }
+            let chunk_digest = sha256_hex(&buf[..n]);
+            material.extend_from_slice(chunk_digest.as_bytes());
         }
+        material.push(0);
     }
     Ok(sha256_hex(&material))
 }
@@ -1238,8 +1321,14 @@ fn normalize_working_dir_rel(raw: &str) -> Result<String, CheckError> {
 fn next_id(prefix: &str, task_id: &TaskId, commit_sha: &str) -> String {
     let seq = ID_COUNTER.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let entropy = RandomState::new().build_hasher().finish();
     let short_commit: String = commit_sha.chars().take(8).collect();
-    let digest = sha256_hex(format!("{prefix}:{task_id}:{commit_sha}:{pid}:{seq}").as_bytes());
-    let short_digest: String = digest.chars().take(10).collect();
+    let digest = sha256_hex(
+        format!("{prefix}:{task_id}:{commit_sha}:{pid}:{seq}:{nanos}:{entropy}").as_bytes(),
+    );
+    let short_digest: String = digest.chars().take(12).collect();
     format!("{prefix}-{short_commit}-{short_digest}")
 }

@@ -194,7 +194,10 @@ fn judge_execution(command: &str, exec: &CommandExecution) -> CheckJudgment {
     if exec.exit_code == 0 {
         if let Some(kind) = runner {
             match parse_runner_test_count(kind, &combined) {
-                Some(0) => return no_tests_ran_judgment(command, exec.exit_code, extract),
+                Some(0) if !exec.truncated => {
+                    return no_tests_ran_judgment(command, exec.exit_code, extract);
+                }
+                Some(0) => {}
                 Some(count) => {
                     return CheckJudgment {
                         outcome: CheckOutcomeKind::Passed,
@@ -339,12 +342,14 @@ pub fn parse_runner_test_count(runner: TestRunnerKind, output: &str) -> Option<u
 fn parse_cargo_test_count(output: &str) -> Option<u64> {
     let mut saw_marker = false;
     let mut total: u64 = 0;
+    let mut unmatched_nonzero_running: u64 = 0;
 
     for line in output.lines() {
         let trimmed = line.trim();
         // `test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out`
         if let Some(rest) = trimmed.strip_prefix("test result:") {
             saw_marker = true;
+            unmatched_nonzero_running = unmatched_nonzero_running.saturating_sub(1);
             if let Some(passed) = extract_number_before_word(rest, "passed") {
                 total = total.saturating_add(passed);
             }
@@ -357,14 +362,21 @@ fn parse_cargo_test_count(output: &str) -> Option<u64> {
                 .split_whitespace()
                 .next()
                 .and_then(|s| s.parse::<u64>().ok())
-            && n == 0
         {
-            // Only treat `running 0 tests` as an explicit zero-test marker (F011).
-            // Truncated output after `running N tests` (N > 0) falls back to `None`.
-            saw_marker = true;
+            if n == 0 {
+                // Only treat `running 0 tests` as an explicit zero-test marker (F011).
+                saw_marker = true;
+            } else {
+                // Track unmatched `running N tests` (N > 0) so truncated multi-binary output
+                // after an earlier 0-test binary cannot falsely report `Some(0)` (F004).
+                unmatched_nonzero_running = unmatched_nonzero_running.saturating_add(1);
+            }
         }
     }
 
+    if total == 0 && unmatched_nonzero_running > 0 {
+        return None;
+    }
     saw_marker.then_some(total)
 }
 

@@ -318,3 +318,34 @@ fn f002_f006_f007_f011_judge_regression_cases() {
     assert_eq!(cargo_truncated.outcome, CheckOutcomeKind::Passed);
     assert_eq!(cargo_truncated.test_count, None);
 }
+
+#[test]
+fn f004_truncated_multi_binary_cargo_test_and_truncated_zero_fallback_to_passed() {
+    // F004a: Exit 0 with `truncated = true` and only an earlier 0-test binary visible must NOT
+    // falsely classify as NoTestsRan; falls back to Passed (`test_count: None`).
+    let truncated_zero = judge_single_attempt(
+        "cargo test",
+        &Ok(CommandExecution {
+            exit_code: 0,
+            stdout: b"running 0 tests\ntest result: ok. 0 passed; 0 failed\n".to_vec(),
+            stderr: Vec::new(),
+            duration_ms: 20,
+            timed_out: false,
+            truncated: true,
+        }),
+    );
+    assert_eq!(truncated_zero.outcome, CheckOutcomeKind::Passed);
+    assert_eq!(truncated_zero.test_count, None);
+
+    // F004b: Multi-binary output where binary 1 ran 0 tests and binary 2 started `running 4 tests`
+    // before truncation (no second `test result:` line) must fall back to Passed (`test_count: None`).
+    let multi_bin_truncated = judge_single_attempt(
+        "cargo test",
+        &exec_ok(
+            "running 0 tests\ntest result: ok. 0 passed; 0 failed\nrunning 4 tests\ntest alpha ... ok\n",
+            "",
+        ),
+    );
+    assert_eq!(multi_bin_truncated.outcome, CheckOutcomeKind::Passed);
+    assert_eq!(multi_bin_truncated.test_count, None);
+}
