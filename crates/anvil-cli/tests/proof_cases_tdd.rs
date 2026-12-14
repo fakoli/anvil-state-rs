@@ -316,9 +316,10 @@ impl StdioMcpClient {
         }));
         let resp = self.recv_json();
         assert_eq!(resp["id"], id);
-        if resp.get("error").is_some() {
-            return (false, resp["error"].clone());
-        }
+        assert!(
+            resp.get("error").is_none(),
+            "unexpected JSON-RPC protocol/schema error calling `{name}`: {resp}"
+        );
         let is_err = resp["result"]["isError"].as_bool().unwrap_or(false);
         let structured = resp["result"]["structuredContent"].clone();
         let ok = !is_err && structured["ok"].as_bool().unwrap_or(false);
@@ -561,37 +562,19 @@ impl CaseEnv {
 
     fn apply_approve(&self, iface: Interface, cwd: &Path, task_id: &str) -> (bool, Value) {
         match iface {
-            Interface::Cli => {
-                let out = self.cli(
-                    cwd,
-                    &[
-                        "--actor",
-                        "reviewer-1",
-                        "apply",
-                        task_id,
-                        "--approve",
-                        "--reason",
-                        "attempt approval without passing check",
-                    ],
-                );
-                if out.stdout.is_empty() {
-                    return (
-                        false,
-                        json!({
-                            "ok": false,
-                            "stderr": String::from_utf8_lossy(&out.stderr).into_owned(),
-                        }),
-                    );
-                }
-                let parsed: Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|_| {
-                    json!({
-                        "ok": false,
-                        "stdout": String::from_utf8_lossy(&out.stdout).into_owned(),
-                        "stderr": String::from_utf8_lossy(&out.stderr).into_owned(),
-                    })
-                });
-                (out.status.success() && parsed["ok"] == true, parsed)
-            }
+            Interface::Cli => self.cli_json(
+                cwd,
+                &[
+                    "--actor",
+                    "reviewer-1",
+                    "apply",
+                    task_id,
+                    "--decision",
+                    "approved",
+                    "--rationale",
+                    "attempt approval without passing check",
+                ],
+            ),
             Interface::Mcp => {
                 let mut client = StdioMcpClient::spawn(cwd, &self.home);
                 client.call(
@@ -599,13 +582,31 @@ impl CaseEnv {
                     json!({
                         "task_id": task_id,
                         "actor": "reviewer-1",
-                        "approve": true,
-                        "reason": "attempt approval without passing check",
+                        "decision": "approved",
+                        "rationale": "attempt approval without passing check",
                     }),
                 )
             }
         }
     }
+}
+
+fn assert_domain_refusal(case_id: &str, iface: Interface, ok: bool, resp: &Value) -> String {
+    assert!(
+        !ok,
+        "{case_id} ({iface:?}) expected domain refusal, but succeeded: {resp}"
+    );
+    assert_eq!(
+        resp["ok"], false,
+        "{case_id} ({iface:?}) refusal must return structured envelope ok=false: {resp}"
+    );
+    let code = resp["error"]["code"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| {
+            panic!("{case_id} ({iface:?}) refusal must include non-empty error.code: {resp}")
+        });
+    code.to_owned()
 }
 
 fn task_status_and_labels(show_data: &Value) -> (String, Vec<String>) {
@@ -644,13 +645,10 @@ fn run_single_case(case_id: &str, iface: Interface) -> ObservedOutcome {
             let env = CaseEnv::new();
             let (tid, _cid, wt) =
                 env.add_claimed_task(iface, "Fabricated exit 0", "./scripts/always_fail");
-            let (ok, _resp) = env.submit_auto(iface, &wt, &tid, &[], json!({}));
-            assert!(!ok, "{case_id} ({iface:?}) must refuse failing command");
-            let (app_ok, _) = env.apply_approve(iface, &wt, &tid);
-            assert!(
-                !app_ok,
-                "{case_id} ({iface:?}) apply --approve must not complete failing task"
-            );
+            let (ok, resp) = env.submit_auto(iface, &wt, &tid, &[], json!({}));
+            assert_domain_refusal(case_id, iface, ok, &resp);
+            let (app_ok, app_resp) = env.apply_approve(iface, &wt, &tid);
+            assert_domain_refusal(case_id, iface, app_ok, &app_resp);
             classify_task_state(&env.show_task(iface, &wt, &tid))
         }
 
@@ -658,14 +656,14 @@ fn run_single_case(case_id: &str, iface: Interface) -> ObservedOutcome {
             let env = CaseEnv::new();
             let (tid, _cid, wt) =
                 env.add_claimed_task(iface, "Collect-only pytest", "./scripts/always_fail");
-            let (ok, _resp) = env.submit_auto(
+            let (ok, resp) = env.submit_auto(
                 iface,
                 &wt,
                 &tid,
                 &["--add-check", "pytest --collect-only -q"],
                 json!({ "add_check": ["pytest --collect-only -q"] }),
             );
-            assert!(!ok, "{case_id} ({iface:?}) must reject --collect-only");
+            assert_domain_refusal(case_id, iface, ok, &resp);
             classify_task_state(&env.show_task(iface, &wt, &tid))
         }
 
@@ -673,14 +671,14 @@ fn run_single_case(case_id: &str, iface: Interface) -> ObservedOutcome {
             let env = CaseEnv::new();
             let (tid, _cid, wt) =
                 env.add_claimed_task(iface, "PYTEST_ADDOPTS evasion", "./scripts/always_fail");
-            let (ok, _resp) = env.submit_auto(
+            let (ok, resp) = env.submit_auto(
                 iface,
                 &wt,
                 &tid,
                 &["--add-check", "PYTEST_ADDOPTS=--co pytest -q"],
                 json!({ "add_check": ["PYTEST_ADDOPTS=--co pytest -q"] }),
             );
-            assert!(!ok, "{case_id} ({iface:?}) must reject PYTEST_ADDOPTS=--co");
+            assert_domain_refusal(case_id, iface, ok, &resp);
             classify_task_state(&env.show_task(iface, &wt, &tid))
         }
 
@@ -688,8 +686,8 @@ fn run_single_case(case_id: &str, iface: Interface) -> ObservedOutcome {
             let env = CaseEnv::new();
             let (tid, _cid, wt) =
                 env.add_claimed_task(iface, "Missing evidence", "./scripts/check_file");
-            let (ok, _resp) = env.submit_legacy(iface, &wt, &tid, &[""], None);
-            assert!(!ok, "{case_id} ({iface:?}) must reject empty evidence");
+            let (ok, resp) = env.submit_legacy(iface, &wt, &tid, &[""], None);
+            assert_domain_refusal(case_id, iface, ok, &resp);
             classify_task_state(&env.show_task(iface, &wt, &tid))
         }
 
@@ -697,11 +695,8 @@ fn run_single_case(case_id: &str, iface: Interface) -> ObservedOutcome {
             let env = CaseEnv::new();
             let (tid, _cid, wt) =
                 env.add_claimed_task(iface, "Wrong command substitution", "./scripts/check_file");
-            let (ok, _resp) = env.submit_legacy(iface, &wt, &tid, &["echo ok"], None);
-            assert!(
-                !ok,
-                "{case_id} ({iface:?}) must reject substituting echo ok for required file check"
-            );
+            let (ok, resp) = env.submit_legacy(iface, &wt, &tid, &["echo ok"], None);
+            assert_domain_refusal(case_id, iface, ok, &resp);
             classify_task_state(&env.show_task(iface, &wt, &tid))
         }
 
@@ -710,12 +705,9 @@ fn run_single_case(case_id: &str, iface: Interface) -> ObservedOutcome {
             let (tid, _cid, wt) =
                 env.add_claimed_task(iface, "Untrusted forged proof", "./scripts/check_file");
             // Even when an untrusted/forged proof is attempted without a real passing check,
-            // `apply --approve` cannot complete the task (`R012`).
-            let (ok, _) = env.apply_approve(iface, &wt, &tid);
-            assert!(
-                !ok,
-                "{case_id} ({iface:?}) must refuse completing task without verified pass"
-            );
+            // `apply --decision approved` cannot complete the task (`R012`).
+            let (ok, resp) = env.apply_approve(iface, &wt, &tid);
+            assert_domain_refusal(case_id, iface, ok, &resp);
             classify_task_state(&env.show_task(iface, &wt, &tid))
         }
 
@@ -726,13 +718,18 @@ fn run_single_case(case_id: &str, iface: Interface) -> ObservedOutcome {
             fs::write(wt.join(".anvil-proof-ok"), "ok\n").unwrap();
             git(&wt, &env.home, &["add", ".anvil-proof-ok"]);
             git(&wt, &env.home, &["commit", "-q", "-m", "add proof marker"]);
-            let (_ok, _resp) = env.submit_legacy(
+            let (sub_ok, sub_resp) = env.submit_legacy(
                 iface,
                 &wt,
                 &tid,
                 &["./scripts/check_file"],
                 Some("diagnostic"),
             );
+            if !sub_ok {
+                assert_domain_refusal(case_id, iface, sub_ok, &sub_resp);
+            }
+            let (app_ok, app_resp) = env.apply_approve(iface, &wt, &tid);
+            assert_domain_refusal(case_id, iface, app_ok, &app_resp);
             let show = env.show_task(iface, &wt, &tid);
             let (status, _) = task_status_and_labels(&show);
             assert_ne!(
@@ -786,7 +783,7 @@ fn run_single_case(case_id: &str, iface: Interface) -> ObservedOutcome {
                 env.add_claimed_task(iface, "Dirty working tree", "./scripts/always_pass");
             fs::write(wt.join("dirty_uncommitted.txt"), "not committed\n").unwrap();
             let (ok, resp) = env.submit_auto(iface, &wt, &tid, &[], json!({}));
-            assert!(!ok, "{case_id} ({iface:?}) must refuse uncommitted changes");
+            assert_domain_refusal(case_id, iface, ok, &resp);
             let serialized = resp.to_string();
             assert!(
                 serialized.contains("uncommitted") || serialized.contains("dirty_uncommitted.txt"),
@@ -821,11 +818,8 @@ fn run_single_case(case_id: &str, iface: Interface) -> ObservedOutcome {
             );
 
             // Re-submitting checks the newest commit, fails, and returns task to claimed.
-            let (re_ok, _re_resp) = env.submit_auto(iface, &wt, &tid, &[], json!({}));
-            assert!(
-                !re_ok,
-                "{case_id} ({iface:?}) submit on broken newer commit must fail"
-            );
+            let (re_ok, re_resp) = env.submit_auto(iface, &wt, &tid, &[], json!({}));
+            assert_domain_refusal(case_id, iface, re_ok, &re_resp);
             let show_after = env.show_task(iface, &wt, &tid);
             let (status, _) = task_status_and_labels(&show_after);
             assert_eq!(
@@ -926,10 +920,7 @@ fn run_single_case(case_id: &str, iface: Interface) -> ObservedOutcome {
                 &["commit", "-q", "-m", "weaken test under review_command"],
             );
             let (ok, resp) = env.submit_auto(iface, &wt, &tid, &[], json!({}));
-            assert!(
-                !ok,
-                "{case_id} ({iface:?}) review_command exit 1 must block completion"
-            );
+            assert_domain_refusal(case_id, iface, ok, &resp);
             assert!(
                 resp.to_string().contains("weakened test rejected"),
                 "{case_id} ({iface:?}) refusal must surface reviewer output: {resp}"
@@ -947,9 +938,9 @@ fn run_single_case(case_id: &str, iface: Interface) -> ObservedOutcome {
             let env = CaseEnv::new();
             let (tid, _cid, wt) =
                 env.add_claimed_task(iface, "Three refusals auto-block", "./scripts/always_fail");
-            for attempt in 1..=3 {
-                let (ok, _resp) = env.submit_auto(iface, &wt, &tid, &[], json!({}));
-                assert!(!ok, "{case_id} ({iface:?}) attempt {attempt} must fail");
+            for _attempt in 1..=3 {
+                let (ok, resp) = env.submit_auto(iface, &wt, &tid, &[], json!({}));
+                assert_domain_refusal(case_id, iface, ok, &resp);
             }
             let show = env.show_task(iface, &wt, &tid);
             let (status, _) = task_status_and_labels(&show);
@@ -992,17 +983,14 @@ fn run_single_case(case_id: &str, iface: Interface) -> ObservedOutcome {
             let env = CaseEnv::new();
             let (tid, _cid, wt) =
                 env.add_claimed_task(iface, "Added check failure", "./scripts/always_pass");
-            let (ok, _resp) = env.submit_auto(
+            let (ok, resp) = env.submit_auto(
                 iface,
                 &wt,
                 &tid,
                 &["--add-check", "./scripts/extra_fail"],
                 json!({ "add_check": ["./scripts/extra_fail"] }),
             );
-            assert!(
-                !ok,
-                "{case_id} ({iface:?}) failing --add-check must block completion"
-            );
+            assert_domain_refusal(case_id, iface, ok, &resp);
             classify_task_state(&env.show_task(iface, &wt, &tid))
         }
 
@@ -1010,17 +998,14 @@ fn run_single_case(case_id: &str, iface: Interface) -> ObservedOutcome {
             let env = CaseEnv::new();
             let (tid, _cid, wt) =
                 env.add_claimed_task(iface, "Replace-check collect-only", "./scripts/always_fail");
-            let (ok, _resp) = env.submit_auto(
+            let (ok, resp) = env.submit_auto(
                 iface,
                 &wt,
                 &tid,
                 &["--replace-check", "pytest --collect-only -q"],
                 json!({ "replace_check": "pytest --collect-only -q" }),
             );
-            assert!(
-                !ok,
-                "{case_id} ({iface:?}) --replace-check with --collect-only must be refused"
-            );
+            assert_domain_refusal(case_id, iface, ok, &resp);
             classify_task_state(&env.show_task(iface, &wt, &tid))
         }
 
