@@ -752,6 +752,404 @@ impl Event {
             payload,
         })
     }
+
+    /// Deterministically compute the hash-chained `EventId` directly from a stored JSON log line
+    /// (`R010` / `T112`).
+    ///
+    /// Removes only the top-level `"id"` key and hashes the exact canonical representation of all
+    /// remaining stored JSON fields (including any additive unknown fields from newer releases),
+    /// ensuring both forward-compatible verification and fail-closed tamper detection.
+    pub fn compute_id_from_stored_json(raw_line: &str) -> Result<EventId, CoreError> {
+        let mut value: serde_json::Value = serde_json::from_str(raw_line)
+            .map_err(|e| crate::error::CanonicalJsonError::SerializeFailed(e.to_string()))?;
+        let Some(obj) = value.as_object_mut() else {
+            return Err(crate::error::CanonicalJsonError::SerializeFailed(
+                "stored event line must be a JSON object".to_owned(),
+            )
+            .into());
+        };
+        let _ = obj.remove("id");
+        let digest = domain_separated_sha256(DOMAIN_EVENT_ID, &value)?;
+        let short = digest.get(..16).unwrap_or("");
+        EventId::new(format!("E-{short}"))
+    }
+
+    /// Decode an event line from `events.jsonl` while tolerating additive unknown fields from
+    /// newer releases (`R010` / `T112`).
+    ///
+    /// Callers MUST still verify [`Event::compute_id_from_stored_json`] against `event.id` over
+    /// the original unmodified `raw_line` so tampered or forged additive fields fail closed.
+    pub fn decode_from_log_line(raw_line: &str) -> Result<Self, serde_json::Error> {
+        let first_err = match serde_json::from_str::<Self>(raw_line) {
+            Ok(event) => return Ok(event),
+            Err(err) => err,
+        };
+        let mut value: serde_json::Value = match serde_json::from_str(raw_line) {
+            Ok(v) => v,
+            Err(_) => return Err(first_err),
+        };
+        // Never tolerate retired execution-group (`bundle_*`) actions.
+        if value
+            .pointer("/payload/action")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|name| name.starts_with("bundle_"))
+        {
+            return Err(first_err);
+        }
+        // Adjacently tagged `EventPayload` (`tag = "action", content = "data"`) deserializes via
+        // `deserialize_map` rather than `deserialize_struct`; strip only unknown wrapper keys on
+        // `payload` outside `["action", "data"]` while preserving `"action"` strictly and letting
+        // `LogCompatDeserializer` scope field filtering to each struct inside `"data"`.
+        if let Some(payload_obj) = value
+            .get_mut("payload")
+            .and_then(serde_json::Value::as_object_mut)
+        {
+            payload_obj.retain(|k, _| k == "action" || k == "data");
+            let is_status_changed = payload_obj
+                .get("action")
+                .and_then(serde_json::Value::as_str)
+                == Some("task_status_changed");
+            if is_status_changed
+                && let Some(cr_obj) = payload_obj
+                    .get_mut("data")
+                    .and_then(serde_json::Value::as_object_mut)
+                    .and_then(|data| data.get_mut("closure_resolution"))
+                    .and_then(serde_json::Value::as_object_mut)
+            {
+                // `ClosureResolution` is adjacently tagged (`tag = "kind", content = "data"`);
+                // in alphabetical `BTreeMap` order `"data"` precedes `"kind"`, so serde buffers
+                // `"data"` before dispatching the variant. Strip unknown wrapper keys and known
+                // variant unknown keys here so additive fields on `closure_resolution` decode cleanly.
+                cr_obj.retain(|k, _| k == "kind" || k == "data");
+                let is_duplicate =
+                    cr_obj.get("kind").and_then(serde_json::Value::as_str) == Some("duplicate");
+                if is_duplicate
+                    && let Some(cr_data) = cr_obj
+                        .get_mut("data")
+                        .and_then(serde_json::Value::as_object_mut)
+                {
+                    cr_data.retain(|k, _| k == "duplicate_of");
+                }
+            }
+        }
+        <Self as Deserialize>::deserialize(LogCompatDeserializer(&value))
+    }
+}
+
+/// Path-scoped forward-compatible deserializer over a parsed [`serde_json::Value`] used solely
+/// by [`Event::decode_from_log_line`].
+///
+/// Filters unknown keys ONLY in `deserialize_struct` (using the exact `fields` slice declared by
+/// that struct), while preserving all keys in `deserialize_map` (such as free-form maps like
+/// `PrdParsedData::rich_reference_bindings`).
+#[derive(Clone, Copy)]
+struct LogCompatDeserializer<'a>(&'a serde_json::Value);
+
+impl<'de> serde::Deserializer<'de> for LogCompatDeserializer<'de> {
+    type Error = serde_json::Error;
+
+    fn deserialize_any<V>(self, visitor: V) -> Result<V::Value, Self::Error>
+    where
+        V: serde::de::Visitor<'de>,
+    {
+        match self.0 {
+            serde_json::Value::Array(_) => self.deserialize_seq(visitor),
+            serde_json::Value::Object(_) => self.deserialize_map(visitor),
+            other => other.deserialize_any(visitor),
+        }
+    }
+
+    fn deserialize_option<V>(self, visitor: V) -> Result<V::Value, Self::Error>
+    where
+        V: serde::de::Visitor<'de>,
+    {
+        match self.0 {
+            serde_json::Value::Null => visitor.visit_none(),
+            _ => visitor.visit_some(self),
+        }
+    }
+
+    fn deserialize_newtype_struct<V>(
+        self,
+        _name: &'static str,
+        visitor: V,
+    ) -> Result<V::Value, Self::Error>
+    where
+        V: serde::de::Visitor<'de>,
+    {
+        visitor.visit_newtype_struct(self)
+    }
+
+    fn deserialize_seq<V>(self, visitor: V) -> Result<V::Value, Self::Error>
+    where
+        V: serde::de::Visitor<'de>,
+    {
+        match self.0 {
+            serde_json::Value::Array(items) => visitor.visit_seq(CompatSeqAccess(items.iter())),
+            other => other.deserialize_seq(visitor),
+        }
+    }
+
+    fn deserialize_tuple<V>(self, _len: usize, visitor: V) -> Result<V::Value, Self::Error>
+    where
+        V: serde::de::Visitor<'de>,
+    {
+        self.deserialize_seq(visitor)
+    }
+
+    fn deserialize_tuple_struct<V>(
+        self,
+        _name: &'static str,
+        _len: usize,
+        visitor: V,
+    ) -> Result<V::Value, Self::Error>
+    where
+        V: serde::de::Visitor<'de>,
+    {
+        self.deserialize_seq(visitor)
+    }
+
+    fn deserialize_map<V>(self, visitor: V) -> Result<V::Value, Self::Error>
+    where
+        V: serde::de::Visitor<'de>,
+    {
+        match self.0 {
+            serde_json::Value::Object(map) => visitor.visit_map(CompatMapAccess {
+                iter: map.iter(),
+                allowed_fields: None,
+                pending_value: None,
+            }),
+            other => other.deserialize_map(visitor),
+        }
+    }
+
+    fn deserialize_struct<V>(
+        self,
+        name: &'static str,
+        fields: &'static [&'static str],
+        visitor: V,
+    ) -> Result<V::Value, Self::Error>
+    where
+        V: serde::de::Visitor<'de>,
+    {
+        match self.0 {
+            serde_json::Value::Object(map) => visitor.visit_map(CompatMapAccess {
+                iter: map.iter(),
+                allowed_fields: Some(fields),
+                pending_value: None,
+            }),
+            other => other.deserialize_struct(name, fields, visitor),
+        }
+    }
+
+    fn deserialize_enum<V>(
+        self,
+        name: &'static str,
+        variants: &'static [&'static str],
+        visitor: V,
+    ) -> Result<V::Value, Self::Error>
+    where
+        V: serde::de::Visitor<'de>,
+    {
+        match self.0 {
+            serde_json::Value::String(variant) => {
+                visitor.visit_enum(CompatUnitEnumAccess(variant.as_str()))
+            }
+            serde_json::Value::Object(map) if map.len() == 1 => {
+                let mut iter = map.iter();
+                if let Some((variant, val)) = iter.next() {
+                    visitor.visit_enum(CompatMapEnumAccess {
+                        variant: variant.as_str(),
+                        value: val,
+                    })
+                } else {
+                    self.0.deserialize_enum(name, variants, visitor)
+                }
+            }
+            other => other.deserialize_enum(name, variants, visitor),
+        }
+    }
+
+    serde::forward_to_deserialize_any! {
+        bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+        bytes byte_buf unit unit_struct identifier ignored_any
+    }
+}
+
+struct CompatSeqAccess<'a>(std::slice::Iter<'a, serde_json::Value>);
+
+impl<'de> serde::de::SeqAccess<'de> for CompatSeqAccess<'de> {
+    type Error = serde_json::Error;
+
+    fn next_element_seed<T>(&mut self, seed: T) -> Result<Option<T::Value>, Self::Error>
+    where
+        T: serde::de::DeserializeSeed<'de>,
+    {
+        match self.0.next() {
+            Some(item) => seed.deserialize(LogCompatDeserializer(item)).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    fn size_hint(&self) -> Option<usize> {
+        Some(self.0.len())
+    }
+}
+
+struct CompatMapAccess<'a> {
+    iter: serde_json::map::Iter<'a>,
+    allowed_fields: Option<&'static [&'static str]>,
+    pending_value: Option<&'a serde_json::Value>,
+}
+
+impl<'de> serde::de::MapAccess<'de> for CompatMapAccess<'de> {
+    type Error = serde_json::Error;
+
+    fn next_key_seed<K>(&mut self, seed: K) -> Result<Option<K::Value>, Self::Error>
+    where
+        K: serde::de::DeserializeSeed<'de>,
+    {
+        for (key, value) in self.iter.by_ref() {
+            if let Some(allowed) = self.allowed_fields
+                && !allowed.contains(&key.as_str())
+            {
+                continue;
+            }
+            self.pending_value = Some(value);
+            return seed
+                .deserialize(serde::de::value::StrDeserializer::<serde_json::Error>::new(
+                    key.as_str(),
+                ))
+                .map(Some);
+        }
+        Ok(None)
+    }
+
+    fn next_value_seed<V>(&mut self, seed: V) -> Result<V::Value, Self::Error>
+    where
+        V: serde::de::DeserializeSeed<'de>,
+    {
+        let value = self.pending_value.take().ok_or_else(|| {
+            serde::de::Error::custom("CompatMapAccess::next_value_seed called without pending key")
+        })?;
+        seed.deserialize(LogCompatDeserializer(value))
+    }
+}
+
+struct CompatUnitEnumAccess<'a>(&'a str);
+
+impl<'de> serde::de::EnumAccess<'de> for CompatUnitEnumAccess<'de> {
+    type Error = serde_json::Error;
+    type Variant = CompatUnitVariantAccess;
+
+    fn variant_seed<V>(self, seed: V) -> Result<(V::Value, Self::Variant), Self::Error>
+    where
+        V: serde::de::DeserializeSeed<'de>,
+    {
+        let val = seed.deserialize(serde::de::value::StrDeserializer::<serde_json::Error>::new(
+            self.0,
+        ))?;
+        Ok((val, CompatUnitVariantAccess))
+    }
+}
+
+struct CompatUnitVariantAccess;
+
+impl<'de> serde::de::VariantAccess<'de> for CompatUnitVariantAccess {
+    type Error = serde_json::Error;
+
+    fn unit_variant(self) -> Result<(), Self::Error> {
+        Ok(())
+    }
+
+    fn newtype_variant_seed<T>(self, _seed: T) -> Result<T::Value, Self::Error>
+    where
+        T: serde::de::DeserializeSeed<'de>,
+    {
+        Err(serde::de::Error::invalid_type(
+            serde::de::Unexpected::UnitVariant,
+            &"newtype variant",
+        ))
+    }
+
+    fn tuple_variant<V>(self, _len: usize, _visitor: V) -> Result<V::Value, Self::Error>
+    where
+        V: serde::de::Visitor<'de>,
+    {
+        Err(serde::de::Error::invalid_type(
+            serde::de::Unexpected::UnitVariant,
+            &"tuple variant",
+        ))
+    }
+
+    fn struct_variant<V>(
+        self,
+        _fields: &'static [&'static str],
+        _visitor: V,
+    ) -> Result<V::Value, Self::Error>
+    where
+        V: serde::de::Visitor<'de>,
+    {
+        Err(serde::de::Error::invalid_type(
+            serde::de::Unexpected::UnitVariant,
+            &"struct variant",
+        ))
+    }
+}
+
+struct CompatMapEnumAccess<'a> {
+    variant: &'a str,
+    value: &'a serde_json::Value,
+}
+
+impl<'de> serde::de::EnumAccess<'de> for CompatMapEnumAccess<'de> {
+    type Error = serde_json::Error;
+    type Variant = CompatValueVariantAccess<'de>;
+
+    fn variant_seed<V>(self, seed: V) -> Result<(V::Value, Self::Variant), Self::Error>
+    where
+        V: serde::de::DeserializeSeed<'de>,
+    {
+        let val = seed.deserialize(serde::de::value::StrDeserializer::<serde_json::Error>::new(
+            self.variant,
+        ))?;
+        Ok((val, CompatValueVariantAccess(self.value)))
+    }
+}
+
+struct CompatValueVariantAccess<'a>(&'a serde_json::Value);
+
+impl<'de> serde::de::VariantAccess<'de> for CompatValueVariantAccess<'de> {
+    type Error = serde_json::Error;
+
+    fn unit_variant(self) -> Result<(), Self::Error> {
+        serde::Deserialize::deserialize(LogCompatDeserializer(self.0))
+    }
+
+    fn newtype_variant_seed<T>(self, seed: T) -> Result<T::Value, Self::Error>
+    where
+        T: serde::de::DeserializeSeed<'de>,
+    {
+        seed.deserialize(LogCompatDeserializer(self.0))
+    }
+
+    fn tuple_variant<V>(self, len: usize, visitor: V) -> Result<V::Value, Self::Error>
+    where
+        V: serde::de::Visitor<'de>,
+    {
+        serde::Deserializer::deserialize_tuple(LogCompatDeserializer(self.0), len, visitor)
+    }
+
+    fn struct_variant<V>(
+        self,
+        fields: &'static [&'static str],
+        visitor: V,
+    ) -> Result<V::Value, Self::Error>
+    where
+        V: serde::de::Visitor<'de>,
+    {
+        serde::Deserializer::deserialize_struct(LogCompatDeserializer(self.0), "", fields, visitor)
+    }
 }
 
 /// Tagged union of all Anvil State-RS v2 domain events.
@@ -1239,4 +1637,205 @@ pub struct TaskCompletedData {
     pub claim_id: ClaimId,
     /// Linked `AcceptanceProof` ID that authorized completion.
     pub acceptance_proof_id: ProofId,
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod log_compat_tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    fn sample_ts() -> Timestamp {
+        Timestamp::parse_rfc3339_z("2026-12-13T21:00:00Z").unwrap()
+    }
+
+    fn sample_actor() -> ActorId {
+        ActorId::new("human:lead").unwrap()
+    }
+
+    fn sign_stored_line(val: &mut serde_json::Value) -> (String, EventId) {
+        let unsigned = serde_json::to_string(val).unwrap();
+        let stored_id = Event::compute_id_from_stored_json(&unsigned).unwrap();
+        val.as_object_mut()
+            .unwrap()
+            .insert("id".to_owned(), serde_json::json!(stored_id.as_str()));
+        (serde_json::to_string(val).unwrap(), stored_id)
+    }
+
+    #[test]
+    fn f001_path_scoped_additive_fields_preserve_outer_fields_over_32_items_and_free_form_maps() {
+        // 1. Additive "description", "origin", "priority" inside TaskCreatedData.verification_contract
+        //    must preserve outer TaskCreatedData.description/origin/priority verbatim.
+        let task_ev = Event::new(
+            2,
+            Some(EventId::new("E-0000000000000001").unwrap()),
+            sample_ts(),
+            sample_actor(),
+            EventPayload::TaskCreated(TaskCreatedData {
+                task_id: TaskId::new("T001").unwrap(),
+                prd_id: PrdId::new("PRD-001").unwrap(),
+                title: "Outer task title".to_owned(),
+                description: "Outer description must survive".to_owned(),
+                priority: Some(TaskPriority::High),
+                origin: Some(TaskOrigin::Manual),
+                acceptance_criteria: vec!["Criterion 1".to_owned()],
+                conflict_files: vec!["src/lib.rs".to_owned()],
+                conflict_groups: Vec::new(),
+                depends_on: Vec::new(),
+                verification_contract: VerificationContract {
+                    required_commands: vec!["cargo test".to_owned()],
+                    ..VerificationContract::default()
+                },
+            }),
+        )
+        .unwrap();
+        let mut task_val = serde_json::to_value(&task_ev).unwrap();
+        task_val["payload"]["data"]["verification_contract"]
+            .as_object_mut()
+            .unwrap()
+            .extend([
+                (
+                    "description".to_owned(),
+                    serde_json::json!("nested-additive-desc"),
+                ),
+                ("origin".to_owned(), serde_json::json!("nested-origin")),
+                ("priority".to_owned(), serde_json::json!("nested-priority")),
+            ]);
+        let (task_line, task_id) = sign_stored_line(&mut task_val);
+        let decoded_task = Event::decode_from_log_line(&task_line).unwrap();
+        assert_eq!(decoded_task.id, task_id);
+        assert_eq!(
+            Event::compute_id_from_stored_json(&task_line).unwrap(),
+            task_id
+        );
+        match decoded_task.payload {
+            EventPayload::TaskCreated(data) => {
+                assert_eq!(data.description, "Outer description must survive");
+                assert_eq!(data.priority, Some(TaskPriority::High));
+                assert_eq!(data.origin, Some(TaskOrigin::Manual));
+            }
+            other => panic!("expected TaskCreated, got {other:?}"),
+        }
+
+        // 2. Additive "title" inside 40 PrdRequirementRecord items (>32!) preserves PrdParsedData.title
+        //    AND free-form keys in rich_reference_bindings survive even on name collision ("title").
+        let mut bindings = BTreeMap::new();
+        bindings.insert("title".to_owned(), "freeform-binding-title".to_owned());
+        bindings.insert("custom_key".to_owned(), "freeform-value".to_owned());
+        let requirements: Vec<PrdRequirementRecord> = (1..=40)
+            .map(|i| PrdRequirementRecord {
+                requirement_id: format!("R{i:03}"),
+                text: format!("Requirement body {i}"),
+            })
+            .collect();
+        let prd_ev = Event::new(
+            3,
+            Some(task_id.clone()),
+            sample_ts(),
+            sample_actor(),
+            EventPayload::PrdParsed(PrdParsedData {
+                prd_id: PrdId::new("PRD-001").unwrap(),
+                title: "Outer PRD Title Must Survive".to_owned(),
+                source_sha256: "a".repeat(64),
+                material_sha256: "b".repeat(64),
+                requirements,
+                rich_context: PrdRichContext::default(),
+                rich_reference_bindings: bindings.clone(),
+            }),
+        )
+        .unwrap();
+        let mut prd_val = serde_json::to_value(&prd_ev).unwrap();
+        for item in prd_val["payload"]["data"]["requirements"]
+            .as_array_mut()
+            .unwrap()
+        {
+            item.as_object_mut().unwrap().insert(
+                "title".to_owned(),
+                serde_json::json!("nested-additive-title"),
+            );
+        }
+        prd_val["payload"]
+            .as_object_mut()
+            .unwrap()
+            .insert("future_wrapper_key".to_owned(), serde_json::json!("v0.6"));
+        let (prd_line, prd_id) = sign_stored_line(&mut prd_val);
+        let decoded_prd = Event::decode_from_log_line(&prd_line).unwrap();
+        assert_eq!(decoded_prd.id, prd_id);
+        match decoded_prd.payload {
+            EventPayload::PrdParsed(data) => {
+                assert_eq!(data.title, "Outer PRD Title Must Survive");
+                assert_eq!(data.requirements.len(), 40);
+                assert_eq!(data.rich_reference_bindings, bindings);
+            }
+            other => panic!("expected PrdParsed, got {other:?}"),
+        }
+
+        // 3. Retired execution-group actions still fail closed.
+        let retired_action = format!("{}_{}", "bundle", "created");
+        let retired = serde_json::json!({
+            "id": "E-1111111111111111",
+            "seq": 4,
+            "parent_id": prd_id.as_str(),
+            "timestamp": "2026-12-13T21:00:00Z",
+            "actor": "human:lead",
+            "payload": {
+                "action": retired_action,
+                "data": {"id": "B001", "future_field": true}
+            }
+        });
+        assert!(Event::decode_from_log_line(&retired.to_string()).is_err());
+
+        // 4. Strict serde_json::from_str::<Event> still rejects unknown fields.
+        assert!(serde_json::from_str::<Event>(&task_line).is_err());
+
+        // 5. Tampered stored hash fails verification.
+        let tampered = task_line.replace("nested-additive-desc", "tampered-desc");
+        assert_ne!(
+            Event::compute_id_from_stored_json(&tampered).unwrap(),
+            task_id
+        );
+
+        // 6. F008: Additive unknown fields on nested adjacently-tagged `ClosureResolution`
+        //    (both wrapper and `Duplicate { duplicate_of, ... }` data) decode cleanly.
+        let closed_ev = Event::new(
+            4,
+            Some(prd_id),
+            sample_ts(),
+            sample_actor(),
+            EventPayload::TaskStatusChanged(TaskStatusChangedData {
+                task_id: TaskId::new("T002").unwrap(),
+                from: TaskStatus::Ready,
+                to: TaskStatus::Closed,
+                reason: Some("duplicate of T001".to_owned()),
+                closure_resolution: Some(ClosureResolution::Duplicate {
+                    duplicate_of: TaskId::new("T001").unwrap(),
+                }),
+            }),
+        )
+        .unwrap();
+        let mut closed_val = serde_json::to_value(&closed_ev).unwrap();
+        let cr = closed_val["payload"]["data"]["closure_resolution"]
+            .as_object_mut()
+            .unwrap();
+        cr.insert("future_cr_wrapper".to_owned(), serde_json::json!("v0.6"));
+        cr.get_mut("data")
+            .unwrap()
+            .as_object_mut()
+            .unwrap()
+            .insert("future_dup_note".to_owned(), serde_json::json!("extra"));
+        let (closed_line, closed_id) = sign_stored_line(&mut closed_val);
+        let decoded_closed = Event::decode_from_log_line(&closed_line).unwrap();
+        assert_eq!(decoded_closed.id, closed_id);
+        match decoded_closed.payload {
+            EventPayload::TaskStatusChanged(data) => {
+                assert_eq!(
+                    data.closure_resolution,
+                    Some(ClosureResolution::Duplicate {
+                        duplicate_of: TaskId::new("T001").unwrap(),
+                    })
+                );
+            }
+            other => panic!("expected TaskStatusChanged, got {other:?}"),
+        }
+    }
 }

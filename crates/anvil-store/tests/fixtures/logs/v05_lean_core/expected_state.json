@@ -1,0 +1,11 @@
+{
+  "release": "0.5.0-lean-core-6d55984",
+  "project_id": "fixture-release-log",
+  "events_count": 7,
+  "last_event_seq": 7,
+  "last_event_id": "E-e8a583e33ae8dd57",
+  "state_sha256": "e4d286babffa145bd858d09be8ae2692a4a672cfd47b0e3369907b41cca545fb",
+  "active_claim_id": "CLM-d64432ac021a",
+  "active_task_id": "T001",
+  "active_claim_holder": "fixture:v05"
+}

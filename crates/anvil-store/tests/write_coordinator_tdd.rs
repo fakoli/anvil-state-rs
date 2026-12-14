@@ -151,96 +151,43 @@ fn log_first_append_and_fsync_precedes_sqlite_commit_and_logs_write_failed_after
     .unwrap();
     drop(conn);
 
-    // Attempt mutation: `events.jsonl` MUST be appended + fsynced BEFORE SQLite fails.
+    let log_before_fault = fs::read(store.events_log_path()).unwrap();
+
+    // Under R008 / T107, SQLite projection validates inside `BEGIN IMMEDIATE` BEFORE appending
+    // to `events.jsonl`, so a projection error preserves prior state cleanly with zero divergence.
     let err = store
         .create_prd(
             PrdId::new("PRD-FAULT").unwrap(),
-            "Should survive in events.jsonl",
+            "Should roll back before log append",
             sha256_hex(b"fault"),
             actor("human:lead"),
             ts("2026-01-01T00:00:02Z"),
         )
         .unwrap_err();
-    let (durable_seq, durable_event_id) = match err {
-        StoreError::ProjectionFailedAfterLog {
-            seq,
-            event_id,
-            reason,
-        } => {
-            assert_eq!(seq, 3);
-            assert!(
-                reason.contains("simulated sqlite projection crash"),
-                "unexpected projection failure reason: {reason}"
-            );
-            (seq, event_id)
-        }
-        other => panic!("expected ProjectionFailedAfterLog, got {other:?}"),
-    };
+    assert!(
+        err.to_string()
+            .contains("simulated sqlite projection crash"),
+        "unexpected projection failure reason: {err}"
+    );
 
-    // 1. Event seq=3 is already durably written to `events.jsonl` with trailing newline!
-    let raw_log = fs::read_to_string(store.events_log_path()).unwrap();
-    assert!(raw_log.ends_with('\n'));
-    let log_lines = non_empty_lines(&store.events_log_path());
-    assert_eq!(log_lines.len(), 3);
-    let tail_ev: Event = serde_json::from_str(&log_lines[2]).unwrap();
-    assert_eq!(tail_ev.seq, durable_seq);
-    assert_eq!(tail_ev.id.as_str(), durable_event_id);
+    // 1. `events.jsonl` is completely unchanged (still at seq=2, zero divergence).
+    assert_eq!(fs::read(store.events_log_path()).unwrap(), log_before_fault);
+    assert_eq!(non_empty_lines(&store.events_log_path()).len(), 2);
 
     // 2. SQLite rolled back atomically: `state.db` is still at seq=2 without `PRD-FAULT`.
     assert_eq!(store.list_prds().unwrap().len(), 1);
     assert_eq!(store.status().unwrap().last_event_seq, 2);
+    assert_eq!(store.verify_head_parity().unwrap().0, 2);
 
-    // 3. `audit.jsonl` recorded exactly ONE `write_failed_after_log` entry carrying `event_id`
-    //    (and NOT a duplicate `rejection` entry).
+    // 3. `audit.jsonl` recorded the rejection cleanly.
     let audit = store.read_audit_log().unwrap();
     assert_eq!(audit.len(), 1);
-    assert_eq!(audit[0].kind, AuditKind::WriteFailedAfterLog);
+    assert_eq!(audit[0].kind, AuditKind::Rejection);
     assert_eq!(audit[0].action, "prd_created");
     assert_eq!(audit[0].target_id, "PRD-FAULT");
-    assert_eq!(
-        audit[0].event_id.as_ref().map(|id| id.as_str()),
-        Some(durable_event_id.as_str())
-    );
 
-    // 4. Subsequent mutations MUST fail closed with typed `LogDbDivergence` without
-    //    overwriting sequence numbers or appending to `events.jsonl`.
-    let div_err = store
-        .create_prd(
-            PrdId::new("PRD-BLOCKED-AFTER-CRASH").unwrap(),
-            "Must fail closed",
-            sha256_hex(b"blocked2"),
-            actor("human:lead"),
-            ts("2026-01-01T00:00:03Z"),
-        )
-        .unwrap_err();
-    assert!(matches!(
-        div_err,
-        StoreError::LogDbDivergence {
-            log_seq: 3,
-            db_seq: 2,
-            ref log_event_id,
-            ..
-        } if log_event_id.as_deref() == Some(durable_event_id.as_str())
-    ));
-    assert_eq!(
-        non_empty_lines(&store.events_log_path()).len(),
-        3,
-        "diverged mutation must not append to events.jsonl"
-    );
-    let audit_after = store.read_audit_log().unwrap();
-    assert_eq!(audit_after.len(), 2);
-    assert_eq!(audit_after[1].kind, AuditKind::Rejection);
-    assert_eq!(audit_after[1].target_id, "PRD-BLOCKED-AFTER-CRASH");
-    assert_eq!(audit_after[1].event_id, None);
-
-    // 5. `replay_from_empty` recovers `PRD-FAULT` cleanly and restores head parity.
-    let (recovered, report) = Store::replay_from_empty(dir.path()).unwrap();
-    assert_eq!(report.events_replayed, 3);
-    assert_eq!(recovered.list_prds().unwrap().len(), 2);
-    assert_eq!(recovered.verify_head_parity().unwrap().0, 3);
-
-    // Normal writes work again at seq=4.
-    let next_ev = recovered
+    // 4. Subsequent normal writes continue cleanly at seq=3 with zero divergence.
+    let next_ev = store
         .create_prd(
             PrdId::new("PRD-RECOVERED").unwrap(),
             "Post-recovery PRD",
@@ -249,8 +196,8 @@ fn log_first_append_and_fsync_precedes_sqlite_commit_and_logs_write_failed_after
             ts("2026-01-01T00:00:04Z"),
         )
         .unwrap();
-    assert_eq!(next_ev.seq, 4);
-    assert_eq!(next_ev.parent_id, Some(tail_ev.id));
+    assert_eq!(next_ev.seq, 3);
+    assert_eq!(next_ev.parent_id, Some(prd1_ev.id));
 }
 
 #[test]

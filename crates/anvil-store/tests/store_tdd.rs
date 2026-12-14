@@ -1399,29 +1399,29 @@ fn regression_evidence_digest_order_duplicate_proofs_expiry_self_verify_and_acce
     std::io::Write::write_all(&mut f, &log_line).unwrap();
     drop(f);
 
-    // Next normal write MUST refuse instead of duplicating seq!
-    let desync_err = store
+    // Next normal write automatically catches up the verified ahead log under lock (R009 / T108)
+    // and commits `PRD-NEXT` at `next_seq + 1` without duplicating `next_seq`, recording a notice!
+    let next_ev = store
         .create_prd(
             PrdId::new("PRD-NEXT").unwrap(),
-            "Should refuse",
+            "Should catch up and succeed",
             sha256_hex(b"next"),
             actor("human:lead"),
             claim_t.checked_add_secs(601).unwrap(),
         )
-        .unwrap_err();
-    assert!(matches!(
-        desync_err,
-        StoreError::LogDbDivergence {
-            log_seq,
-            db_seq,
-            ..
-        } if log_seq == next_seq && db_seq == next_seq - 1
-    ));
+        .unwrap();
+    assert_eq!(next_ev.seq, next_seq + 1);
+    assert_eq!(store.list_prds().unwrap().len(), 3);
+    let notices = anvil_core::inspect_open_notices(state_dir.path(), None, true).unwrap();
+    assert!(
+        notices.iter().any(|n| n.code == "projection_rebuilt"),
+        "expected projection_rebuilt notice after catching up lagging DB: {notices:?}"
+    );
 
-    // And replay_from_empty cleanly recovers the committed log-ahead event!
+    // And replay_from_empty cleanly reproduces all events!
     let (recovered, report) = Store::replay_from_empty(state_dir.path()).unwrap();
-    assert_eq!(report.events_replayed, next_seq);
-    assert_eq!(recovered.list_prds().unwrap().len(), 2);
+    assert_eq!(report.events_replayed, next_seq + 1);
+    assert_eq!(recovered.list_prds().unwrap().len(), 3);
 }
 
 #[test]
@@ -1797,7 +1797,7 @@ fn replay_rejects_sequence_gaps_hash_chain_tamper_genesis_and_projection_errors(
         ));
     }
 
-    // 7. Unknown field on event JSON -> MalformedJson at line 2
+    // 7. Tampered unknown field on event JSON without recomputing stored-byte EventId -> EventIdMismatch at line 2
     {
         let dir = tempfile::tempdir().unwrap();
         let ev2 = prd_ev(2, Some(init_ev.id.clone()), "PRD-2");
@@ -1815,7 +1815,7 @@ fn replay_rejects_sequence_gaps_hash_chain_tamper_genesis_and_projection_errors(
             Store::replay_from_empty(dir.path()),
             Err(StoreError::CorruptEventLog {
                 line: 2,
-                kind: EventLogCorruptionKind::MalformedJson,
+                kind: EventLogCorruptionKind::EventIdMismatch,
                 ..
             })
         ));
@@ -2997,57 +2997,42 @@ fn store_tdd_batched_writes_fail_atomically_on_mid_batch_domain_oversize_and_pos
             t0.checked_add_secs(30).unwrap(),
         )
         .unwrap_err();
-    let failed_event_id = match post_err {
-        StoreError::ProjectionFailedAfterLog {
-            seq,
-            event_id,
-            reason,
-        } => {
-            assert_eq!(seq, seq_after_seed + 3);
-            assert!(
-                reason.contains("injected mid-batch sqlite fault"),
-                "unexpected reason: {reason}"
-            );
-            event_id
-        }
-        other => panic!("expected ProjectionFailedAfterLog, got {other:?}"),
-    };
+    assert!(
+        post_err
+            .to_string()
+            .contains("injected mid-batch sqlite fault"),
+        "unexpected reason: {post_err}"
+    );
 
-    // ZERO partial rows from T0020..T0023 may appear in state.db!
+    // Under R008 / T107, SQLite validation runs BEFORE appending to events.jsonl:
+    // ZERO partial rows in state.db AND ZERO bytes appended to events.jsonl!
     assert_eq!(
         store.list_tasks().unwrap().len(),
         3,
         "SQLite transaction must roll back T0020 & T0021 completely when T0022 fails"
     );
-
-    // Sibling audit.jsonl MUST contain WriteFailedAfterLog bound to the exact failing event_id.
-    let audits = store.read_audit_log().unwrap();
-    assert!(
-        audits.iter().any(|rec| {
-            rec.kind == AuditKind::WriteFailedAfterLog
-                && rec.event_id.as_ref().map(ToString::to_string).as_deref()
-                    == Some(failed_event_id.as_str())
-        }),
-        "audit.jsonl must record WriteFailedAfterLog for mid-batch SQLite failure"
+    assert_eq!(
+        fs::read(store.events_log_path()).unwrap(),
+        log_after_seed,
+        "failed SQLite validation must leave events.jsonl untouched (zero divergence)"
     );
+    assert_eq!(store.verify_head_parity().unwrap().0, seq_after_seed);
 
-    // Subsequent writes fail closed on LogDbDivergence until replay recovers state.db.
-    assert!(matches!(
-        store.create_task(
+    // Subsequent unrelated writes continue succeeding immediately without divergence!
+    let ok_ev = store
+        .create_task(
             make_task_input(&prd_id, 99),
             lead,
             t0.checked_add_secs(31).unwrap(),
-        ),
-        Err(StoreError::LogDbDivergence { .. })
-    ));
-
-    // Replay recovers all 4 durable batched log events cleanly with exact parity!
+        )
+        .unwrap();
+    assert_eq!(ok_ev.seq, seq_after_seed + 1);
     let (recovered, report) = Store::replay_from_empty(dir.path()).unwrap();
-    assert_eq!(report.events_replayed, seq_after_seed + 4);
-    assert_eq!(recovered.list_tasks().unwrap().len(), 7);
+    assert_eq!(report.events_replayed, seq_after_seed + 1);
+    assert_eq!(recovered.list_tasks().unwrap().len(), 4);
     assert_eq!(
         recovered.verify_head_parity().unwrap().0,
-        seq_after_seed + 4
+        seq_after_seed + 1
     );
 }
 
@@ -4982,5 +4967,153 @@ fn t106_store_claim_and_release_reject_u061c_and_controls_without_mutating_prior
     assert_eq!(
         replayed.get_task(&task_id).unwrap().status,
         TaskStatus::Claimed
+    );
+}
+
+#[test]
+fn gap_state_14_stored_byte_event_hashing_decodes_additive_unknown_fields_and_rejects_tampering() {
+    use anvil_core::{Event, EventId, EventPayload};
+    use anvil_store::EventLogCorruptionKind;
+
+    let dir = tempfile::tempdir().unwrap();
+    let t0 = ts("2026-12-08T16:00:00Z");
+    let lead = actor("human:lead");
+    let store = Store::init(
+        dir.path(),
+        ProjectId::new("stored-byte-hash").unwrap(),
+        "Stored Byte Hash",
+        lead.clone(),
+        t0,
+        EvidenceGatePolicy::default(),
+    )
+    .unwrap();
+    let prd_id = PrdId::new("PRD-001").unwrap();
+    store
+        .create_prd(
+            prd_id.clone(),
+            "Stored Byte PRD",
+            sha256_hex(b"prd"),
+            lead.clone(),
+            t0.checked_add_secs(1).unwrap(),
+        )
+        .unwrap();
+    store
+        .transition_prd(
+            &prd_id,
+            PrdStatus::Reviewed,
+            None,
+            None,
+            lead.clone(),
+            t0.checked_add_secs(2).unwrap(),
+        )
+        .unwrap();
+    let authority = ApprovalAuthority::human_confirmed(lead.clone());
+    let head = store
+        .transition_prd(
+            &prd_id,
+            PrdStatus::Approved,
+            None,
+            Some(&authority),
+            lead.clone(),
+            t0.checked_add_secs(3).unwrap(),
+        )
+        .unwrap();
+
+    // Synthesize a future-version event line carrying additive unknown fields at both the
+    // top level and inside `payload.data`, with its `id` hashed over the exact stored JSON bytes.
+    let base_ev = Event::new(
+        head.seq + 1,
+        Some(head.id.clone()),
+        t0.checked_add_secs(4).unwrap(),
+        lead.clone(),
+        EventPayload::TaskCreated(anvil_core::TaskCreatedData {
+            task_id: TaskId::new("T001").unwrap(),
+            prd_id: prd_id.clone(),
+            title: "Future additive event".to_owned(),
+            description: String::new(),
+            priority: Some(anvil_core::TaskPriority::Medium),
+            origin: Some(anvil_core::TaskOrigin::Planned),
+            acceptance_criteria: vec!["Replays cleanly".to_owned()],
+            conflict_files: vec!["src/lib.rs".to_owned()],
+            conflict_groups: Vec::new(),
+            depends_on: Vec::new(),
+            verification_contract: VerificationContract {
+                required_commands: vec!["cargo test".to_owned()],
+                ..VerificationContract::default()
+            },
+        }),
+    )
+    .unwrap();
+
+    let mut future_val = serde_json::to_value(&base_ev).unwrap();
+    future_val.as_object_mut().unwrap().insert(
+        "future_envelope_meta".to_owned(),
+        serde_json::json!({"schema_hint": "v0.6"}),
+    );
+    future_val["payload"]["data"]
+        .as_object_mut()
+        .unwrap()
+        .insert(
+            "future_task_tag".to_owned(),
+            serde_json::json!("additive-v0.6"),
+        );
+    let unsigned_line = serde_json::to_string(&future_val).unwrap();
+    let stored_id: EventId = Event::compute_id_from_stored_json(&unsigned_line).unwrap();
+    assert_ne!(
+        stored_id, base_ev.id,
+        "stored-byte hash must commit to additive unknown fields"
+    );
+    future_val
+        .as_object_mut()
+        .unwrap()
+        .insert("id".to_owned(), serde_json::json!(stored_id.as_str()));
+    let signed_future_line = serde_json::to_string(&future_val).unwrap();
+
+    // Append the additive future line to events.jsonl and replay from empty.
+    {
+        use std::io::Write as _;
+        let mut f = fs::OpenOptions::new()
+            .append(true)
+            .open(store.events_log_path())
+            .unwrap();
+        writeln!(f, "{signed_future_line}").unwrap();
+        f.sync_all().unwrap();
+    }
+
+    let (replayed, report) = Store::replay_from_empty(dir.path()).unwrap();
+    assert_eq!(report.events_replayed, head.seq + 1);
+    assert_eq!(report.last_event_id.as_ref(), Some(&stored_id));
+    let task = replayed.get_task(&TaskId::new("T001").unwrap()).unwrap();
+    assert_eq!(task.title, "Future additive event");
+
+    // Subsequent writes chain cleanly off the stored-byte event ID.
+    let next_ev = replayed
+        .transition_task(
+            &TaskId::new("T001").unwrap(),
+            TaskStatus::Reviewed,
+            None,
+            lead.clone(),
+            t0.checked_add_secs(5).unwrap(),
+        )
+        .unwrap();
+    assert_eq!(next_ev.parent_id.as_ref(), Some(&stored_id));
+    assert_eq!(replayed.verify_head_parity().unwrap().0, next_ev.seq);
+
+    // Tampering with an additive unknown field without recomputing `id` MUST fail closed.
+    let tampered_dir = tempfile::tempdir().unwrap();
+    let tampered_log = fs::read_to_string(store.events_log_path())
+        .unwrap()
+        .replace("additive-v0.6", "additive-TAMPERED");
+    fs::write(tampered_dir.path().join("events.jsonl"), tampered_log).unwrap();
+    let err = Store::replay_from_empty(tampered_dir.path()).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            StoreError::CorruptEventLog {
+                kind: EventLogCorruptionKind::EventIdMismatch,
+                ..
+            }
+        ),
+        "tampering with additive unknown field must fail closed with EventIdMismatch, got: {err:?}"
     );
 }

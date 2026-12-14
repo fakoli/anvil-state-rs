@@ -2264,3 +2264,218 @@ fn claim_preparation_preserves_custody_and_coordinates_across_replay() {
         store.canonical_snapshot().unwrap().canonical_json
     );
 }
+
+#[test]
+fn t003_concurrent_kill_worker_helper() {
+    if env::var_os("ANVIL_T003_KILL_ROLE").as_deref() != Some(std::ffi::OsStr::new("worker")) {
+        return;
+    }
+
+    let state_dir = PathBuf::from(env::var("ANVIL_T003_STATE_DIR").unwrap());
+    let coord_dir = PathBuf::from(env::var("ANVIL_T003_COORD_DIR").unwrap());
+    let worker_idx: usize = env::var("ANVIL_T003_WORKER").unwrap().parse().unwrap();
+    let tasks_per_worker: usize = env::var("ANVIL_T003_TASKS").unwrap().parse().unwrap();
+
+    let store = Store::open(&state_dir).unwrap();
+    let prd_id = PrdId::new("PRD-001").unwrap();
+    let base_time = ts("2026-12-08T15:00:00Z");
+
+    fs::write(coord_dir.join(format!("ready-w{worker_idx}")), b"ready").unwrap();
+    wait_for_file(&coord_dir.join("go"), Duration::from_secs(30));
+
+    let confirmed_path = coord_dir.join(format!("confirmed-w{worker_idx}.jsonl"));
+    let mut confirmed_file = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&confirmed_path)
+        .unwrap();
+
+    for step in 0..tasks_per_worker {
+        let task_num = 100 + worker_idx * 10 + step;
+        let task_id = TaskId::new(format!("T{task_num:04}")).unwrap();
+        let now = base_time
+            .checked_add_secs(i64::try_from(worker_idx * 10 + step + 10).unwrap())
+            .unwrap();
+        if let Ok(ev) = store.create_task(
+            CreateTaskInput {
+                task_id: task_id.clone(),
+                prd_id: prd_id.clone(),
+                title: format!("Worker {worker_idx} task {step}"),
+                acceptance_criteria: vec!["monotonic".to_owned()],
+                conflict_files: vec![format!("src/w{worker_idx}_s{step}.rs")],
+                conflict_groups: Vec::new(),
+                depends_on: Vec::new(),
+                verification_contract: VerificationContract::default(),
+            },
+            actor(&format!("agent:w{worker_idx}")),
+            now,
+        ) {
+            use std::io::Write as _;
+            let line = serde_json::json!({
+                "seq": ev.seq,
+                "event_id": ev.id.as_str(),
+                "task_id": task_id.as_str(),
+            });
+            writeln!(confirmed_file, "{line}").unwrap();
+            confirmed_file.flush().unwrap();
+        }
+    }
+}
+
+#[test]
+fn t003_twenty_four_concurrent_writers_with_half_killed_preserve_monotonic_log_and_zero_lost_confirmed()
+ {
+    const WORKERS: usize = 24;
+    const TASKS_PER_WORKER: usize = 4;
+
+    let state_dir = tempfile::tempdir().unwrap();
+    let coord_dir = tempfile::tempdir().unwrap();
+    let t0 = ts("2026-12-08T15:00:00Z");
+    let store = init_store_with_approved_prds(state_dir.path(), "t003-24-kill", &["PRD-001"], t0);
+    let baseline_seq = store.status().unwrap().last_event_seq;
+
+    let exe = env::current_exe().unwrap();
+    let mut children = Vec::with_capacity(WORKERS);
+    for w in 0..WORKERS {
+        let child = Command::new(&exe)
+            .arg("--exact")
+            .arg("t003_concurrent_kill_worker_helper")
+            .arg("--nocapture")
+            .env("ANVIL_T003_KILL_ROLE", "worker")
+            .env("ANVIL_T003_STATE_DIR", state_dir.path())
+            .env("ANVIL_T003_COORD_DIR", coord_dir.path())
+            .env("ANVIL_T003_WORKER", w.to_string())
+            .env("ANVIL_T003_TASKS", TASKS_PER_WORKER.to_string())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        children.push((w, child));
+    }
+
+    for w in 0..WORKERS {
+        wait_for_file(
+            &coord_dir.path().join(format!("ready-w{w}")),
+            Duration::from_secs(30),
+        );
+    }
+
+    // Release all 24 concurrent writer processes simultaneously.
+    fs::write(coord_dir.path().join("go"), b"go").unwrap();
+
+    // Kill half the writers (odd indices = 12 processes) mid-flight with SIGKILL.
+    for (w, child) in &mut children {
+        if *w % 2 == 1 {
+            thread::sleep(Duration::from_millis(2));
+            let _ = child.kill();
+        }
+    }
+
+    // Wait for all 24 processes to exit; surviving even-indexed workers must succeed cleanly.
+    let mut killed_count = 0usize;
+    let mut survived_count = 0usize;
+    for (w, mut child) in children {
+        let status = child.wait().unwrap();
+        if w % 2 == 1 {
+            killed_count += 1;
+        } else {
+            assert!(
+                status.success(),
+                "surviving worker {w} exited unexpectedly with {status}"
+            );
+            survived_count += 1;
+        }
+    }
+    assert_eq!(killed_count, 12);
+    assert_eq!(survived_count, 12);
+
+    // Run lock-protected recovery (no-op if clean; quarantines truncated tail if SIGKILL struck mid-write).
+    let repaired = store
+        .recover_if_needed(t0.checked_add_secs(500).unwrap())
+        .unwrap();
+
+    // Collect every confirmed event from all 24 workers (12 survivors * 4 + any pre-kill confirmations).
+    let mut confirmed: Vec<(u64, String, String)> = Vec::new();
+    for w in 0..WORKERS {
+        let path = coord_dir.path().join(format!("confirmed-w{w}.jsonl"));
+        if !path.is_file() {
+            continue;
+        }
+        let raw = fs::read_to_string(&path).unwrap();
+        for line in raw.lines().filter(|l| !l.trim().is_empty()) {
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+                // A killed worker may have been SIGKILL'd while writing its own sidecar.
+                assert_eq!(w % 2, 1, "surviving worker {w} wrote partial sidecar");
+                continue;
+            };
+            confirmed.push((
+                v["seq"].as_u64().unwrap(),
+                v["event_id"].as_str().unwrap().to_owned(),
+                v["task_id"].as_str().unwrap().to_owned(),
+            ));
+        }
+    }
+    assert!(
+        confirmed.len() >= 12 * TASKS_PER_WORKER,
+        "all 12 surviving workers must confirm all {} tasks each; got {}",
+        TASKS_PER_WORKER,
+        confirmed.len()
+    );
+
+    // Verify strictly monotonic seq 1..=N with zero gaps, zero duplicates, valid parent chain.
+    let log_raw = fs::read_to_string(store.events_log_path()).unwrap();
+    let mut seen_seqs = std::collections::BTreeSet::new();
+    let mut log_by_seq = std::collections::BTreeMap::new();
+    let mut prev_id: Option<String> = None;
+    for (idx, line) in log_raw.lines().enumerate() {
+        let ev = anvil_core::Event::decode_from_log_line(line).unwrap();
+        let expected_seq = u64::try_from(idx + 1).unwrap();
+        assert_eq!(
+            ev.seq,
+            expected_seq,
+            "non-monotonic seq at line {}",
+            idx + 1
+        );
+        assert!(seen_seqs.insert(ev.seq), "duplicate seq {}", ev.seq);
+        assert_eq!(
+            ev.parent_id.as_ref().map(|p| p.as_str()),
+            prev_id.as_deref(),
+            "broken parent_id chain at seq {}",
+            ev.seq
+        );
+        prev_id = Some(ev.id.as_str().to_owned());
+        log_by_seq.insert(ev.seq, ev.id.as_str().to_owned());
+    }
+    assert!(log_by_seq.len() as u64 >= baseline_seq + (12 * TASKS_PER_WORKER) as u64);
+
+    // Every confirmed event must exist in BOTH events.jsonl and state.db with zero loss.
+    for (seq, event_id, task_id) in &confirmed {
+        assert_eq!(
+            log_by_seq.get(seq).map(String::as_str),
+            Some(event_id.as_str()),
+            "confirmed event seq={seq} ({task_id}) missing or mismatched in events.jsonl"
+        );
+        assert!(
+            store.get_task(&TaskId::new(task_id).unwrap()).is_ok(),
+            "confirmed task {task_id} missing from state.db"
+        );
+    }
+
+    // Head parity and full replay parity must hold cleanly.
+    let (head_seq, _) = store.verify_head_parity().unwrap();
+    assert_eq!(head_seq, log_by_seq.len() as u64);
+    let (replayed, report) = Store::replay_from_empty(state_dir.path()).unwrap();
+    assert_eq!(report.events_replayed, head_seq);
+    assert_eq!(
+        replayed.canonical_snapshot().unwrap().canonical_json,
+        store.canonical_snapshot().unwrap().canonical_json
+    );
+
+    if repaired {
+        let notices = anvil_core::inspect_open_notices(state_dir.path(), None, true).unwrap();
+        assert!(
+            !notices.is_empty(),
+            "recovery after SIGKILL must record a OneTimeEvent notice"
+        );
+    }
+}
