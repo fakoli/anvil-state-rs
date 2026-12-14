@@ -13,11 +13,12 @@ use anvil_core::{
 };
 use anvil_store::{
     ANVIL_STATE_DIRNAME, AuditKind, ClaimIdentity, ClaimTaskInput, CreateTaskInput,
-    LEGACY_ANVIL_STATE_DIRNAME, ParsedPrdSyncMetadata, PrdRequirementStatus, PrdSyncOutcome,
-    RecordEvidenceAttemptInput, RecordProgressInput, SNAPSHOT_DB_FILENAME,
+    DivergentLocalPolicy, ExpectedPrdRevision, LEGACY_ANVIL_STATE_DIRNAME, ParsedPrdSyncMetadata,
+    PrdConflictKind, PrdRequirementStatus, PrdSyncOutcome, PrdWriteBase, ReadOnlyStore,
+    RecordEvidenceAttemptInput, RecordProgressInput, SCHEMA_VERSION, SNAPSHOT_DB_FILENAME,
     SNAPSHOT_EVENTS_FILENAME, SNAPSHOT_MANIFEST_FILENAME, SnapshotBackupManifest, Store,
-    StoreError, resolve_rust_home_dir, resolve_workspace_paths,
-    resolve_workspace_paths_in_rust_home, restore_from_snapshot_backup,
+    StoreError, VerifiedPrdSourceOrigin, inspect_readonly_schema_version, resolve_rust_home_dir,
+    resolve_workspace_paths, resolve_workspace_paths_in_rust_home, restore_from_snapshot_backup,
     validate_direct_rust_state_dir, verify_snapshot_backup,
 };
 
@@ -2420,6 +2421,1105 @@ mod backup {
             SNAPSHOT_MANIFEST_FILENAME,
         ] {
             fs::copy(src.join(name), dst.join(name)).unwrap();
+        }
+    }
+}
+
+mod prd_concurrency {
+    use super::*;
+
+    #[test]
+    fn t001_two_handle_create_race_rejects_second_without_touching_files_or_events() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state_dir = tmp.path().join(".anvil-rs");
+        let t0 = ts("2026-12-14T10:00:00Z");
+
+        let store_a = Store::init(
+            &state_dir,
+            ProjectId::new("t001-create-race").unwrap(),
+            "T001 Create Race",
+            actor("human:alice"),
+            t0,
+            EvidenceGatePolicy::default(),
+        )
+        .unwrap();
+        let store_b = Store::open(&state_dir).unwrap();
+
+        let prd_id = PrdId::new("PRD-race").unwrap();
+        assert!(matches!(
+            store_a.get_prd(&prd_id),
+            Err(StoreError::NotFound { kind: "PRD", .. })
+        ));
+        assert!(matches!(
+            store_b.get_prd(&prd_id),
+            Err(StoreError::NotFound { kind: "PRD", .. })
+        ));
+
+        let md_a = sample_prd_markdown("Alpha Create", &[("R001", "First writer wins.")]);
+        let meta_a = ParsedPrdSyncMetadata::from_parsed_prd(&parse_prd(&md_a).unwrap());
+        let md_b = sample_prd_markdown("Beta Create", &[("R001", "Second writer loses.")]);
+        let meta_b = ParsedPrdSyncMetadata::from_parsed_prd(&parse_prd(&md_b).unwrap());
+
+        let created = store_a
+            .sync_prd_bytes_if_base(
+                prd_id.clone(),
+                md_a.as_bytes(),
+                meta_a.clone(),
+                &PrdWriteBase::Absent,
+                actor("human:alice"),
+                t0.checked_add_secs(1).unwrap(),
+            )
+            .unwrap();
+        assert!(matches!(created, PrdSyncOutcome::Created { ref prd, .. } if prd.revision == 1));
+
+        let events_after_create = fs::read(store_a.events_log_path()).unwrap();
+        let managed_after_create = fs::read(store_a.managed_prd_path(&prd_id)).unwrap();
+
+        // Second handle with different bytes expecting Absent -> AlreadyExists conflict.
+        let err_diff = store_b
+            .sync_prd_bytes_if_base(
+                prd_id.clone(),
+                md_b.as_bytes(),
+                meta_b,
+                &PrdWriteBase::Absent,
+                actor("human:bob"),
+                t0.checked_add_secs(2).unwrap(),
+            )
+            .unwrap_err();
+        let conflict_diff = err_diff.prd_conflict().expect("expected PrdConflict");
+        assert_eq!(conflict_diff.kind, PrdConflictKind::AlreadyExists);
+        assert_eq!(conflict_diff.expected_revision, None);
+        assert_eq!(conflict_diff.actual_revision, Some(1));
+
+        // Second handle with IDENTICAL bytes expecting Absent -> still AlreadyExists conflict.
+        let err_same = store_b
+            .sync_prd_bytes_if_base(
+                prd_id.clone(),
+                md_a.as_bytes(),
+                meta_a,
+                &PrdWriteBase::Absent,
+                actor("human:bob"),
+                t0.checked_add_secs(3).unwrap(),
+            )
+            .unwrap_err();
+        let conflict_same = err_same.prd_conflict().expect("expected PrdConflict");
+        assert_eq!(conflict_same.kind, PrdConflictKind::AlreadyExists);
+        assert_eq!(conflict_same.expected_revision, None);
+        assert_eq!(conflict_same.actual_revision, Some(1));
+
+        assert_eq!(
+            fs::read(store_a.events_log_path()).unwrap(),
+            events_after_create
+        );
+        assert_eq!(
+            fs::read(store_a.managed_prd_path(&prd_id)).unwrap(),
+            managed_after_create
+        );
+    }
+
+    #[test]
+    fn t001_two_handle_edit_race_and_stale_base_matrix() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state_dir = tmp.path().join(".anvil-rs");
+        let t0 = ts("2026-12-14T10:10:00Z");
+
+        let store_a = Store::init(
+            &state_dir,
+            ProjectId::new("t001-edit-race").unwrap(),
+            "T001 Edit Race",
+            actor("human:alice"),
+            t0,
+            EvidenceGatePolicy::default(),
+        )
+        .unwrap();
+        let store_b = Store::open(&state_dir).unwrap();
+
+        let prd_id = PrdId::new("PRD-edit").unwrap();
+        let md_v1 = sample_prd_markdown("Edit Race v1", &[("R001", "Initial contract.")]);
+        let meta_v1 = ParsedPrdSyncMetadata::from_parsed_prd(&parse_prd(&md_v1).unwrap());
+        let sha_v1 = sha256_hex(md_v1.as_bytes());
+
+        store_a
+            .sync_prd_bytes_if_base(
+                prd_id.clone(),
+                md_v1.as_bytes(),
+                meta_v1,
+                &PrdWriteBase::Absent,
+                actor("human:alice"),
+                t0.checked_add_secs(1).unwrap(),
+            )
+            .unwrap();
+
+        // Both handles observe revision 1 before either writes.
+        let inspected_a = store_a.get_prd(&prd_id).unwrap();
+        let inspected_b = store_b.get_prd(&prd_id).unwrap();
+        assert_eq!(inspected_a.revision, 1);
+        assert_eq!(inspected_b.revision, 1);
+
+        let md_v2 = sample_prd_markdown("Edit Race v2", &[("R001", "Handle A updated contract.")]);
+        let meta_v2 = ParsedPrdSyncMetadata::from_parsed_prd(&parse_prd(&md_v2).unwrap());
+        let sha_v2 = sha256_hex(md_v2.as_bytes());
+        let md_v2_b =
+            sample_prd_markdown("Edit Race v2b", &[("R001", "Handle B stale replacement.")]);
+        let meta_v2_b = ParsedPrdSyncMetadata::from_parsed_prd(&parse_prd(&md_v2_b).unwrap());
+
+        let rev2 = store_a
+            .sync_prd_bytes_if_base(
+                prd_id.clone(),
+                md_v2.as_bytes(),
+                meta_v2.clone(),
+                &PrdWriteBase::from_prd(&inspected_a),
+                actor("human:alice"),
+                t0.checked_add_secs(2).unwrap(),
+            )
+            .unwrap();
+        assert!(matches!(rev2, PrdSyncOutcome::Revised { ref prd, .. } if prd.revision == 2));
+
+        let events_after_v2 = fs::read(store_a.events_log_path()).unwrap();
+        let managed_after_v2 = fs::read(store_a.managed_prd_path(&prd_id)).unwrap();
+
+        // (a) Stale base with different bytes -> RevisionMismatch.
+        let err_stale = store_b
+            .sync_prd_bytes_if_base(
+                prd_id.clone(),
+                md_v2_b.as_bytes(),
+                meta_v2_b.clone(),
+                &PrdWriteBase::from_prd(&inspected_b),
+                actor("human:bob"),
+                t0.checked_add_secs(3).unwrap(),
+            )
+            .unwrap_err();
+        let c_stale = err_stale.prd_conflict().expect("expected PrdConflict");
+        assert_eq!(c_stale.kind, PrdConflictKind::RevisionMismatch);
+        assert_eq!(c_stale.expected_revision, Some(1));
+        assert_eq!(c_stale.actual_revision, Some(2));
+
+        // (b) Stale base carrying IDENTICAL proposed bytes to rev 2 -> still RevisionMismatch!
+        let err_stale_same_bytes = store_b
+            .sync_prd_bytes_if_base(
+                prd_id.clone(),
+                md_v2.as_bytes(),
+                meta_v2.clone(),
+                &PrdWriteBase::from_prd(&inspected_b),
+                actor("human:bob"),
+                t0.checked_add_secs(4).unwrap(),
+            )
+            .unwrap_err();
+        let c_same = err_stale_same_bytes
+            .prd_conflict()
+            .expect("expected PrdConflict");
+        assert_eq!(c_same.kind, PrdConflictKind::RevisionMismatch);
+        assert_eq!(c_same.expected_revision, Some(1));
+        assert_eq!(c_same.actual_revision, Some(2));
+
+        // (c) Old revision number paired with current digest -> RevisionMismatch.
+        let err_old_rev_new_sha = store_b
+            .sync_prd_bytes_if_base(
+                prd_id.clone(),
+                md_v2_b.as_bytes(),
+                meta_v2_b.clone(),
+                &PrdWriteBase::revision(1, sha_v2.clone()),
+                actor("human:bob"),
+                t0.checked_add_secs(5).unwrap(),
+            )
+            .unwrap_err();
+        let c_old_rev = err_old_rev_new_sha
+            .prd_conflict()
+            .expect("expected PrdConflict");
+        assert_eq!(c_old_rev.kind, PrdConflictKind::RevisionMismatch);
+        assert_eq!(c_old_rev.expected_revision, Some(1));
+        assert_eq!(c_old_rev.actual_revision, Some(2));
+
+        // (d) Current revision number paired with wrong digest -> DigestMismatch.
+        let err_cur_rev_old_sha = store_b
+            .sync_prd_bytes_if_base(
+                prd_id.clone(),
+                md_v2_b.as_bytes(),
+                meta_v2_b.clone(),
+                &PrdWriteBase::revision(2, sha_v1),
+                actor("human:bob"),
+                t0.checked_add_secs(6).unwrap(),
+            )
+            .unwrap_err();
+        let c_digest = err_cur_rev_old_sha
+            .prd_conflict()
+            .expect("expected PrdConflict");
+        assert_eq!(c_digest.kind, PrdConflictKind::DigestMismatch);
+        assert_eq!(c_digest.expected_revision, Some(2));
+        assert_eq!(c_digest.actual_revision, Some(2));
+
+        // (e) Explicit `--file` replacement with stale base -> RevisionMismatch.
+        let ext_file = tmp.path().join("external.md");
+        fs::write(&ext_file, &md_v2_b).unwrap();
+        let err_file_stale = store_b
+            .sync_prd_from_file_if_base(
+                prd_id.clone(),
+                &ext_file,
+                meta_v2_b.clone(),
+                &PrdWriteBase::from_prd(&inspected_b),
+                DivergentLocalPolicy::RejectIfDiverged,
+                actor("human:bob"),
+                t0.checked_add_secs(7).unwrap(),
+            )
+            .unwrap_err();
+        let c_file = err_file_stale.prd_conflict().expect("expected PrdConflict");
+        assert_eq!(c_file.kind, PrdConflictKind::RevisionMismatch);
+        assert_eq!(c_file.expected_revision, Some(1));
+        assert_eq!(c_file.actual_revision, Some(2));
+
+        // (f) Revision base targeting a missing PRD -> Missing conflict.
+        let missing_id = PrdId::new("PRD-missing").unwrap();
+        let err_missing = store_b
+            .sync_prd_bytes_if_base(
+                missing_id,
+                md_v2_b.as_bytes(),
+                meta_v2_b,
+                &PrdWriteBase::revision(1, sha_v2),
+                actor("human:bob"),
+                t0.checked_add_secs(8).unwrap(),
+            )
+            .unwrap_err();
+        let c_missing = err_missing.prd_conflict().expect("expected PrdConflict");
+        assert_eq!(c_missing.kind, PrdConflictKind::Missing);
+        assert_eq!(c_missing.expected_revision, Some(1));
+        assert_eq!(c_missing.actual_revision, None);
+
+        // Zero events appended and zero file changes across every rejected write.
+        assert_eq!(
+            fs::read(store_a.events_log_path()).unwrap(),
+            events_after_v2
+        );
+        assert_eq!(
+            fs::read(store_a.managed_prd_path(&prd_id)).unwrap(),
+            managed_after_v2
+        );
+    }
+
+    #[test]
+    fn t001_other_prd_change_does_not_invalidate_and_prose_vs_unchanged_semantics() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state_dir = tmp.path().join(".anvil-rs");
+        let t0 = ts("2026-12-14T10:20:00Z");
+
+        let store_a = Store::init(
+            &state_dir,
+            ProjectId::new("t001-isolation").unwrap(),
+            "T001 Isolation",
+            actor("human:alice"),
+            t0,
+            EvidenceGatePolicy::default(),
+        )
+        .unwrap();
+        let store_b = Store::open(&state_dir).unwrap();
+
+        let prd_alpha = PrdId::new("PRD-alpha").unwrap();
+        let prd_beta = PrdId::new("PRD-beta").unwrap();
+
+        let md_a1 = sample_prd_markdown("Alpha", &[("R001", "Core behavior.")]);
+        let meta_a1 = ParsedPrdSyncMetadata::from_parsed_prd(&parse_prd(&md_a1).unwrap());
+        store_a
+            .sync_prd_bytes_if_base(
+                prd_alpha.clone(),
+                md_a1.as_bytes(),
+                meta_a1.clone(),
+                &PrdWriteBase::Absent,
+                actor("human:alice"),
+                t0.checked_add_secs(1).unwrap(),
+            )
+            .unwrap();
+        // Review and approve Alpha rev 1.
+        let base_a1 = ExpectedPrdRevision::from_prd(&store_a.get_prd(&prd_alpha).unwrap());
+        store_a
+            .transition_prd_if_base(
+                &prd_alpha,
+                PrdStatus::Reviewed,
+                &base_a1,
+                None,
+                None,
+                actor("human:alice"),
+                t0.checked_add_secs(2).unwrap(),
+            )
+            .unwrap();
+        let auth = ApprovalAuthority::human_confirmed(actor("human:alice"));
+        store_a
+            .transition_prd_if_base(
+                &prd_alpha,
+                PrdStatus::Approved,
+                &base_a1,
+                None,
+                Some(&auth),
+                actor("human:alice"),
+                t0.checked_add_secs(3).unwrap(),
+            )
+            .unwrap();
+
+        // Handle A inspects Alpha at rev 1; Handle B creates and revises Beta concurrently.
+        let inspected_a1 = store_a.get_prd(&prd_alpha).unwrap();
+        let md_b1 = sample_prd_markdown("Beta", &[("R001", "Unrelated PRD.")]);
+        let meta_b1 = ParsedPrdSyncMetadata::from_parsed_prd(&parse_prd(&md_b1).unwrap());
+        store_b
+            .sync_prd_bytes_if_base(
+                prd_beta.clone(),
+                md_b1.as_bytes(),
+                meta_b1,
+                &PrdWriteBase::Absent,
+                actor("human:bob"),
+                t0.checked_add_secs(4).unwrap(),
+            )
+            .unwrap();
+
+        // Unchanged bytes + metadata on current base returns same revision with zero extra events.
+        let events_before_noop = fs::read(store_a.events_log_path()).unwrap();
+        let noop = store_a
+            .sync_prd_bytes_if_base(
+                prd_alpha.clone(),
+                md_a1.as_bytes(),
+                meta_a1,
+                &PrdWriteBase::from_prd(&inspected_a1),
+                actor("human:alice"),
+                t0.checked_add_secs(5).unwrap(),
+            )
+            .unwrap();
+        assert!(matches!(
+            noop,
+            PrdSyncOutcome::Unchanged { ref prd, .. }
+                if prd.revision == 1 && prd.status == PrdStatus::Approved
+        ));
+        assert_eq!(
+            fs::read(store_a.events_log_path()).unwrap(),
+            events_before_noop
+        );
+
+        // Prose/title-only change (identical material_sha256) on current base records ONE new draft
+        // revision while preserving prior approval history.
+        let md_a2_prose = md_a1.replace("# Project: Alpha", "# Project: Alpha Clarified");
+        let parsed_a2 = parse_prd(&md_a2_prose).unwrap();
+        let meta_a2 = ParsedPrdSyncMetadata::from_parsed_prd(&parsed_a2);
+        assert_eq!(
+            meta_a2.material_sha256,
+            inspected_a1.material_sha256.clone().unwrap(),
+            "test fixture must be prose-only (identical material_sha256)"
+        );
+        assert_ne!(meta_a2.source_sha256, inspected_a1.content_sha256);
+
+        let lines_before_prose = fs::read_to_string(store_a.events_log_path())
+            .unwrap()
+            .lines()
+            .count();
+        let revised = store_a
+            .sync_prd_bytes_if_base(
+                prd_alpha.clone(),
+                md_a2_prose.as_bytes(),
+                meta_a2,
+                &PrdWriteBase::from_prd(&inspected_a1),
+                actor("human:alice"),
+                t0.checked_add_secs(6).unwrap(),
+            )
+            .unwrap();
+        match revised {
+            PrdSyncOutcome::Revised {
+                prd,
+                previous_status,
+                ..
+            } => {
+                assert_eq!(previous_status, PrdStatus::Approved);
+                assert_eq!(prd.revision, 2);
+                assert_eq!(prd.status, PrdStatus::Draft);
+                assert_eq!(prd.approved_revision, Some(1));
+                assert_eq!(
+                    prd.approved_content_sha256.as_deref(),
+                    Some(inspected_a1.content_sha256.as_str())
+                );
+                assert_eq!(prd.approved_material_sha256, inspected_a1.material_sha256);
+            }
+            other => panic!("expected Revised outcome, got {other:?}"),
+        }
+        let lines_after_prose = fs::read_to_string(store_a.events_log_path())
+            .unwrap()
+            .lines()
+            .count();
+        assert_eq!(lines_after_prose, lines_before_prose + 1);
+    }
+
+    #[test]
+    fn t002_status_transitions_bound_to_inspected_revision_and_authority() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state_dir = tmp.path().join(".anvil-rs");
+        let t0 = ts("2026-12-14T10:30:00Z");
+
+        let store_a = Store::init(
+            &state_dir,
+            ProjectId::new("t002-status-bind").unwrap(),
+            "T002 Status Bind",
+            actor("human:alice"),
+            t0,
+            EvidenceGatePolicy::default(),
+        )
+        .unwrap();
+        let store_b = Store::open(&state_dir).unwrap();
+
+        let prd_id = PrdId::new("PRD-status").unwrap();
+        let md_v1 = sample_prd_markdown("Status v1", &[("R001", "v1")]);
+        let meta_v1 = ParsedPrdSyncMetadata::from_parsed_prd(&parse_prd(&md_v1).unwrap());
+        store_a
+            .sync_prd_bytes_if_base(
+                prd_id.clone(),
+                md_v1.as_bytes(),
+                meta_v1,
+                &PrdWriteBase::Absent,
+                actor("human:alice"),
+                t0.checked_add_secs(1).unwrap(),
+            )
+            .unwrap();
+
+        let base_v1 = ExpectedPrdRevision::from_prd(&store_b.get_prd(&prd_id).unwrap());
+
+        // Handle A replaces draft v1 with draft v2.
+        let md_v2 = sample_prd_markdown("Status v2", &[("R001", "v2")]);
+        let meta_v2 = ParsedPrdSyncMetadata::from_parsed_prd(&parse_prd(&md_v2).unwrap());
+        store_a
+            .sync_prd_bytes_if_base(
+                prd_id.clone(),
+                md_v2.as_bytes(),
+                meta_v2,
+                &PrdWriteBase::Revision(base_v1.clone()),
+                actor("human:alice"),
+                t0.checked_add_secs(2).unwrap(),
+            )
+            .unwrap();
+
+        // Handle B tries to mark stale v1 as Reviewed -> RevisionMismatch, zero events appended.
+        let events_before_stale_review = fs::read(store_a.events_log_path()).unwrap();
+        let err_stale_review = store_b
+            .transition_prd_if_base(
+                &prd_id,
+                PrdStatus::Reviewed,
+                &base_v1,
+                Some("stale review".to_owned()),
+                None,
+                actor("human:bob"),
+                t0.checked_add_secs(3).unwrap(),
+            )
+            .unwrap_err();
+        let c_stale_rev = err_stale_review
+            .prd_conflict()
+            .expect("expected PrdConflict");
+        assert_eq!(c_stale_rev.kind, PrdConflictKind::RevisionMismatch);
+        assert_eq!(c_stale_rev.expected_revision, Some(1));
+        assert_eq!(c_stale_rev.actual_revision, Some(2));
+        assert_eq!(
+            fs::read(store_a.events_log_path()).unwrap(),
+            events_before_stale_review
+        );
+
+        // Handle A reviews v2, then revises to v3 and reviews v3 (newer revision also in Reviewed).
+        let base_v2 = ExpectedPrdRevision::from_prd(&store_a.get_prd(&prd_id).unwrap());
+        store_a
+            .transition_prd_if_base(
+                &prd_id,
+                PrdStatus::Reviewed,
+                &base_v2,
+                None,
+                None,
+                actor("human:alice"),
+                t0.checked_add_secs(4).unwrap(),
+            )
+            .unwrap();
+
+        let md_v3 = sample_prd_markdown("Status v3", &[("R001", "v3")]);
+        let meta_v3 = ParsedPrdSyncMetadata::from_parsed_prd(&parse_prd(&md_v3).unwrap());
+        store_a
+            .sync_prd_bytes_if_base(
+                prd_id.clone(),
+                md_v3.as_bytes(),
+                meta_v3,
+                &PrdWriteBase::Revision(base_v2.clone()),
+                actor("human:alice"),
+                t0.checked_add_secs(5).unwrap(),
+            )
+            .unwrap();
+        let base_v3 = ExpectedPrdRevision::from_prd(&store_a.get_prd(&prd_id).unwrap());
+        store_a
+            .transition_prd_if_base(
+                &prd_id,
+                PrdStatus::Reviewed,
+                &base_v3,
+                None,
+                None,
+                actor("human:alice"),
+                t0.checked_add_secs(6).unwrap(),
+            )
+            .unwrap();
+
+        let events_before_approve_checks = fs::read(store_a.events_log_path()).unwrap();
+        let auth = ApprovalAuthority::human_confirmed(actor("human:bob"));
+
+        // Handle B tries to approve stale v2 even though v3 is already Reviewed -> RevisionMismatch.
+        let err_stale_approve = store_b
+            .transition_prd_if_base(
+                &prd_id,
+                PrdStatus::Approved,
+                &base_v2,
+                None,
+                Some(&auth),
+                actor("human:bob"),
+                t0.checked_add_secs(7).unwrap(),
+            )
+            .unwrap_err();
+        let c_stale_app = err_stale_approve
+            .prd_conflict()
+            .expect("expected PrdConflict");
+        assert_eq!(c_stale_app.kind, PrdConflictKind::RevisionMismatch);
+        assert_eq!(c_stale_app.expected_revision, Some(2));
+        assert_eq!(c_stale_app.actual_revision, Some(3));
+
+        // Wrong digest on current rev 3 -> DigestMismatch.
+        let err_wrong_digest = store_b
+            .transition_prd_if_base(
+                &prd_id,
+                PrdStatus::Approved,
+                &ExpectedPrdRevision {
+                    expected_revision: 3,
+                    expected_source_sha256: base_v2.expected_source_sha256.clone(),
+                },
+                None,
+                Some(&auth),
+                actor("human:bob"),
+                t0.checked_add_secs(8).unwrap(),
+            )
+            .unwrap_err();
+        let c_wrong_dig = err_wrong_digest
+            .prd_conflict()
+            .expect("expected PrdConflict");
+        assert_eq!(c_wrong_dig.kind, PrdConflictKind::DigestMismatch);
+        assert_eq!(c_wrong_dig.expected_revision, Some(3));
+        assert_eq!(c_wrong_dig.actual_revision, Some(3));
+
+        // Current rev 3 without human approval authority -> HumanApprovalRequired.
+        let err_no_auth = store_b
+            .transition_prd_if_base(
+                &prd_id,
+                PrdStatus::Approved,
+                &base_v3,
+                None,
+                None,
+                actor("human:bob"),
+                t0.checked_add_secs(9).unwrap(),
+            )
+            .unwrap_err();
+        assert!(matches!(
+            err_no_auth,
+            StoreError::Transition(TransitionError::HumanApprovalRequired { .. })
+        ));
+        assert_eq!(
+            fs::read(store_a.events_log_path()).unwrap(),
+            events_before_approve_checks
+        );
+
+        // Refreshing and re-confirming at rev 3 records exactly one status event.
+        let lines_before_ok = fs::read_to_string(store_a.events_log_path())
+            .unwrap()
+            .lines()
+            .count();
+        let ev = store_b
+            .transition_prd_if_base(
+                &prd_id,
+                PrdStatus::Approved,
+                &base_v3,
+                Some("confirmed v3".to_owned()),
+                Some(&auth),
+                actor("human:bob"),
+                t0.checked_add_secs(10).unwrap(),
+            )
+            .unwrap();
+        assert_eq!(ev.payload.action_name(), "prd_status_changed");
+        let lines_after_ok = fs::read_to_string(store_a.events_log_path())
+            .unwrap()
+            .lines()
+            .count();
+        assert_eq!(lines_after_ok, lines_before_ok + 1);
+        assert_eq!(
+            store_a.get_prd(&prd_id).unwrap().status,
+            PrdStatus::Approved
+        );
+    }
+
+    #[test]
+    fn t007_verified_copy_survives_local_divergence_reopen_replay_and_legacy_fallback() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state_dir = tmp.path().join(".anvil-rs");
+        let t0 = ts("2026-12-14T10:40:00Z");
+
+        let store = Store::init(
+            &state_dir,
+            ProjectId::new("t007-verified").unwrap(),
+            "T007 Verified Copy",
+            actor("human:alice"),
+            t0,
+            EvidenceGatePolicy::default(),
+        )
+        .unwrap();
+
+        let prd_id = PrdId::new("PRD-ver").unwrap();
+        let md_v1 = sample_prd_markdown("Verified v1", &[("R001", "Submitted contract bytes.")]);
+        let meta_v1 = ParsedPrdSyncMetadata::from_parsed_prd(&parse_prd(&md_v1).unwrap());
+        let sha_v1 = sha256_hex(md_v1.as_bytes());
+
+        store
+            .sync_prd_bytes_if_base(
+                prd_id.clone(),
+                md_v1.as_bytes(),
+                meta_v1,
+                &PrdWriteBase::Absent,
+                actor("human:alice"),
+                t0.checked_add_secs(1).unwrap(),
+            )
+            .unwrap();
+
+        let verified_clean = store.read_verified_prd_source(&prd_id).unwrap();
+        assert_eq!(verified_clean.revision, 1);
+        assert_eq!(verified_clean.source_sha256, sha_v1);
+        assert_eq!(verified_clean.bytes, md_v1.as_bytes());
+        assert_eq!(verified_clean.markdown, md_v1);
+        assert_eq!(verified_clean.origin, VerifiedPrdSourceOrigin::VerifiedCopy);
+        assert!(!verified_clean.editable_diverged);
+        assert_eq!(
+            verified_clean.editable_sha256.as_deref(),
+            Some(sha_v1.as_str())
+        );
+
+        // Modify editable managed file after submission.
+        let md_local_edit =
+            sample_prd_markdown("Local Unsubmitted Edit", &[("R001", "Draft edit.")]);
+        let sha_local = sha256_hex(md_local_edit.as_bytes());
+        let editable_path = store.managed_prd_path(&prd_id);
+        fs::write(&editable_path, &md_local_edit).unwrap();
+
+        // Verified read returns submitted bytes + divergence flag while leaving both files intact.
+        let verified_div = store.read_verified_prd_source(&prd_id).unwrap();
+        assert_eq!(verified_div.bytes, md_v1.as_bytes());
+        assert_eq!(verified_div.source_sha256, sha_v1);
+        assert_eq!(verified_div.revision, 1);
+        assert_eq!(verified_div.origin, VerifiedPrdSourceOrigin::VerifiedCopy);
+        assert!(verified_div.editable_diverged);
+        assert_eq!(
+            verified_div.editable_sha256.as_deref(),
+            Some(sha_local.as_str())
+        );
+        assert_eq!(fs::read_to_string(&editable_path).unwrap(), md_local_edit);
+
+        // Survives reopen (Store & ReadOnlyStore) and replay_from_empty() with schema v2 intact.
+        let ro = ReadOnlyStore::open(&state_dir).unwrap();
+        let ro_verified = ro.read_verified_prd_source(&prd_id).unwrap();
+        assert_eq!(ro_verified, verified_div);
+        drop(ro);
+
+        let events_before_replay = fs::read(store.events_log_path()).unwrap();
+        let (replayed, report) = Store::replay_from_empty(&state_dir).unwrap();
+        assert!(report.events_replayed >= 2);
+        assert_eq!(
+            inspect_readonly_schema_version(&replayed.db_path()).unwrap(),
+            SCHEMA_VERSION
+        );
+        assert_eq!(
+            fs::read(replayed.events_log_path()).unwrap(),
+            events_before_replay
+        );
+        let after_replay = replayed.read_verified_prd_source(&prd_id).unwrap();
+        assert_eq!(after_replay, verified_div);
+        assert_eq!(fs::read_to_string(&editable_path).unwrap(), md_local_edit);
+
+        // Legacy fallback: remove verified copies directory to simulate an older state dir.
+        fs::remove_dir_all(replayed.verified_prd_sources_dir()).unwrap();
+
+        // Legacy file mismatched -> PrdSourceUnavailable (never invents content).
+        let err_mismatch = replayed.read_verified_prd_source(&prd_id).unwrap_err();
+        assert!(matches!(
+            err_mismatch,
+            StoreError::PrdSourceUnavailable { revision: 1, .. }
+        ));
+
+        // Legacy file restored to exact recorded digest -> LegacyManagedFile fallback succeeds.
+        fs::write(&editable_path, &md_v1).unwrap();
+        let legacy_ok = replayed.read_verified_prd_source(&prd_id).unwrap();
+        assert_eq!(legacy_ok.bytes, md_v1.as_bytes());
+        assert_eq!(legacy_ok.origin, VerifiedPrdSourceOrigin::LegacyManagedFile);
+        assert!(!legacy_ok.editable_diverged);
+
+        // Legacy file missing -> PrdSourceUnavailable.
+        fs::remove_file(&editable_path).unwrap();
+        let err_missing = replayed.read_verified_prd_source(&prd_id).unwrap_err();
+        assert!(matches!(
+            err_missing,
+            StoreError::PrdSourceUnavailable { revision: 1, .. }
+        ));
+    }
+
+    #[test]
+    fn t007_divergent_local_conflict_and_explicit_local_submit_with_final_check() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state_dir = tmp.path().join(".anvil-rs");
+        let t0 = ts("2026-12-14T10:50:00Z");
+
+        let store = Store::init(
+            &state_dir,
+            ProjectId::new("t007-div-submit").unwrap(),
+            "T007 Divergent Submit",
+            actor("human:alice"),
+            t0,
+            EvidenceGatePolicy::default(),
+        )
+        .unwrap();
+
+        let prd_id = PrdId::new("PRD-div").unwrap();
+        let md_v1 = sample_prd_markdown("Div v1", &[("R001", "Base version.")]);
+        let meta_v1 = ParsedPrdSyncMetadata::from_parsed_prd(&parse_prd(&md_v1).unwrap());
+        store
+            .sync_prd_bytes_if_base(
+                prd_id.clone(),
+                md_v1.as_bytes(),
+                meta_v1,
+                &PrdWriteBase::Absent,
+                actor("human:alice"),
+                t0.checked_add_secs(1).unwrap(),
+            )
+            .unwrap();
+        let base_v1 = PrdWriteBase::from_prd(&store.get_prd(&prd_id).unwrap());
+
+        // Local user edits editable managed Markdown on disk.
+        let editable_path = store.managed_prd_path(&prd_id);
+        let md_local_v2 = sample_prd_markdown("Div Local v2", &[("R001", "Local edit v2.")]);
+        fs::write(&editable_path, &md_local_v2).unwrap();
+
+        let events_before = fs::read(store.events_log_path()).unwrap();
+
+        // 1. Unrelated byte edit on valid base MUST conflict rather than clobber local Markdown.
+        let md_unrelated = sample_prd_markdown("Unrelated API Edit", &[("R001", "API edit.")]);
+        let meta_unrelated =
+            ParsedPrdSyncMetadata::from_parsed_prd(&parse_prd(&md_unrelated).unwrap());
+        let err_div_bytes = store
+            .sync_prd_bytes_if_base(
+                prd_id.clone(),
+                md_unrelated.as_bytes(),
+                meta_unrelated.clone(),
+                &base_v1,
+                actor("human:bob"),
+                t0.checked_add_secs(2).unwrap(),
+            )
+            .unwrap_err();
+        let c_div_bytes = err_div_bytes.prd_conflict().expect("expected PrdConflict");
+        assert_eq!(c_div_bytes.kind, PrdConflictKind::LocalSourceDiverged);
+        assert_eq!(c_div_bytes.actual_revision, Some(1));
+
+        // 2. Unrelated external `--file` edit with RejectIfDiverged MUST also conflict.
+        let other_file = tmp.path().join("other.md");
+        fs::write(&other_file, &md_unrelated).unwrap();
+        let err_div_file = store
+            .sync_prd_from_file_if_base(
+                prd_id.clone(),
+                &other_file,
+                meta_unrelated,
+                &base_v1,
+                DivergentLocalPolicy::RejectIfDiverged,
+                actor("human:bob"),
+                t0.checked_add_secs(3).unwrap(),
+            )
+            .unwrap_err();
+        let c_div_file = err_div_file.prd_conflict().expect("expected PrdConflict");
+        assert_eq!(c_div_file.kind, PrdConflictKind::LocalSourceDiverged);
+        assert_eq!(c_div_file.actual_revision, Some(1));
+
+        // Both local file and submitted verified copy remain untouched.
+        assert_eq!(fs::read_to_string(&editable_path).unwrap(), md_local_v2);
+        assert_eq!(
+            store.read_verified_prd_source(&prd_id).unwrap().markdown,
+            md_v1
+        );
+        assert_eq!(fs::read(store.events_log_path()).unwrap(), events_before);
+
+        // 3. Explicit submission of divergent local file STILL requires a valid base.
+        let meta_local_v2 =
+            ParsedPrdSyncMetadata::from_parsed_prd(&parse_prd(&md_local_v2).unwrap());
+        let err_stale_explicit = store
+            .sync_prd_from_file_if_base(
+                prd_id.clone(),
+                &editable_path,
+                meta_local_v2.clone(),
+                &PrdWriteBase::revision(99, sha256_hex(md_v1.as_bytes())),
+                DivergentLocalPolicy::AllowExplicitLocalSubmit,
+                actor("human:alice"),
+                t0.checked_add_secs(4).unwrap(),
+            )
+            .unwrap_err();
+        let c_stale_exp = err_stale_explicit
+            .prd_conflict()
+            .expect("expected PrdConflict");
+        assert_eq!(c_stale_exp.kind, PrdConflictKind::RevisionMismatch);
+
+        // 4. Deterministic under-lock final check: hold `state.lock` while the caller enters
+        // `sync_prd_from_file_if_base`, mutate `editable_path` before releasing the lock, and
+        // prove the final under-lock re-read rejects with `InputChangedSinceRead`!
+        let lock_file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(store.lock_path())
+            .unwrap();
+        lock_file.lock().unwrap();
+
+        let md_local_v3 = sample_prd_markdown("Div Local v3", &[("R001", "Changed mid-flight.")]);
+        let barrier = Arc::new(Barrier::new(2));
+        let barrier_worker = Arc::clone(&barrier);
+        let state_dir_worker = state_dir.clone();
+        let prd_id_worker = prd_id.clone();
+        let editable_worker = editable_path.clone();
+        let meta_worker = meta_local_v2;
+        let base_worker = base_v1.clone();
+        let t_worker = t0.checked_add_secs(5).unwrap();
+
+        let handle = thread::spawn(move || {
+            let store_worker = Store::open(&state_dir_worker).unwrap();
+            // Signal before entering `sync_prd_from_file_if_base`, which reads `source_file`
+            // strictly under `state.lock`. While the main thread holds `state.lock` and mutates
+            // `editable_path` to `md_local_v3`, the worker deterministically observes the drift
+            // under lock and returns `PrdConflictKind::InputChangedSinceRead`.
+            barrier_worker.wait();
+            store_worker.sync_prd_from_file_if_base(
+                prd_id_worker,
+                &editable_worker,
+                meta_worker,
+                &base_worker,
+                DivergentLocalPolicy::AllowExplicitLocalSubmit,
+                actor("human:alice"),
+                t_worker,
+            )
+        });
+
+        barrier.wait();
+        fs::write(&editable_path, &md_local_v3).unwrap();
+        lock_file.unlock().unwrap();
+
+        let midflight_err = handle.join().unwrap().unwrap_err();
+        let midflight_conflict = midflight_err
+            .prd_conflict()
+            .expect("mid-flight input change must return typed PrdConflict");
+        assert_eq!(
+            midflight_conflict.kind,
+            PrdConflictKind::InputChangedSinceRead
+        );
+        assert_eq!(midflight_conflict.prd_id, prd_id.as_str());
+        assert_eq!(midflight_conflict.expected_revision, Some(1));
+        assert_eq!(midflight_conflict.actual_revision, Some(1));
+        assert!(
+            !midflight_conflict
+                .reason
+                .contains(&tmp.path().display().to_string()),
+            "InputChangedSinceRead reason leaked host path: {}",
+            midflight_conflict.reason
+        );
+        assert_eq!(fs::read(store.events_log_path()).unwrap(), events_before);
+
+        // 5. Re-parse current local file (`md_local_v3`) and explicitly submit with valid base -> succeeds!
+        let meta_local_v3 =
+            ParsedPrdSyncMetadata::from_parsed_prd(&parse_prd(&md_local_v3).unwrap());
+        let committed = store
+            .sync_prd_from_file_if_base(
+                prd_id.clone(),
+                &editable_path,
+                meta_local_v3,
+                &base_v1,
+                DivergentLocalPolicy::AllowExplicitLocalSubmit,
+                actor("human:alice"),
+                t0.checked_add_secs(6).unwrap(),
+            )
+            .unwrap();
+        assert!(matches!(committed, PrdSyncOutcome::Revised { ref prd, .. } if prd.revision == 2));
+
+        let verified_v2 = store.read_verified_prd_source(&prd_id).unwrap();
+        assert_eq!(verified_v2.revision, 2);
+        assert_eq!(verified_v2.markdown, md_local_v3);
+        assert!(!verified_v2.editable_diverged);
+    }
+
+    #[test]
+    fn t001_read_error_never_turns_into_create() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state_dir = tmp.path().join(".anvil-rs");
+        let t0 = ts("2026-12-14T11:00:00Z");
+
+        let store = Store::init(
+            &state_dir,
+            ProjectId::new("t001-read-err").unwrap(),
+            "T001 Read Error",
+            actor("human:alice"),
+            t0,
+            EvidenceGatePolicy::default(),
+        )
+        .unwrap();
+
+        // Corrupt the projection's `prds` table so reading the PRD row fails with a SQLite error
+        // (not `NotFound`). Guarded create MUST propagate the read error and NEVER append events
+        // or write managed files.
+        {
+            let conn = rusqlite::Connection::open(store.db_path()).unwrap();
+            conn.execute_batch("DROP TABLE prds;").unwrap();
+        }
+        let events_before = fs::read(store.events_log_path()).unwrap();
+
+        let prd_id = PrdId::new("PRD-readerr").unwrap();
+        let md = sample_prd_markdown("Read Error", &[("R001", "Should not be created.")]);
+        let meta = ParsedPrdSyncMetadata::from_parsed_prd(&parse_prd(&md).unwrap());
+        let err = store
+            .sync_prd_bytes_if_base(
+                prd_id.clone(),
+                md.as_bytes(),
+                meta,
+                &PrdWriteBase::Absent,
+                actor("human:alice"),
+                t0.checked_add_secs(1).unwrap(),
+            )
+            .unwrap_err();
+        assert!(
+            err.prd_conflict().is_none(),
+            "a database read error must not masquerade as a conflict or succeed as create, got {err:?}"
+        );
+        assert_eq!(fs::read(store.events_log_path()).unwrap(), events_before);
+        assert!(!store.managed_prd_path(&prd_id).exists());
+    }
+
+    #[test]
+    fn t007_verified_read_resilient_to_corrupt_oversized_editable_file_and_omits_host_paths() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state_dir = tmp.path().join(".anvil-rs");
+        let t0 = ts("2026-12-14T11:10:00Z");
+
+        let store = Store::init(
+            &state_dir,
+            ProjectId::new("t007-resilience").unwrap(),
+            "T007 Resilience",
+            actor("human:alice"),
+            t0,
+            EvidenceGatePolicy::default(),
+        )
+        .unwrap();
+
+        let prd_id = PrdId::new("PRD-res").unwrap();
+        let md_v1 = sample_prd_markdown("Resilient v1", &[("R001", "Verified source bytes.")]);
+        let meta_v1 = ParsedPrdSyncMetadata::from_parsed_prd(&parse_prd(&md_v1).unwrap());
+        let sha_v1 = sha256_hex(md_v1.as_bytes());
+
+        store
+            .sync_prd_bytes_if_base(
+                prd_id.clone(),
+                md_v1.as_bytes(),
+                meta_v1,
+                &PrdWriteBase::Absent,
+                actor("human:alice"),
+                t0.checked_add_secs(1).unwrap(),
+            )
+            .unwrap();
+        let base_v1 = PrdWriteBase::from_prd(&store.get_prd(&prd_id).unwrap());
+        let editable_path = store.managed_prd_path(&prd_id);
+
+        // 1. Oversized (> MAX_PRD_BYTES) local editable file must NOT break verified reads,
+        // MUST trigger `LocalSourceDiverged` under `RejectIfDiverged`, and MUST allow
+        // `AllowExplicitLocalSubmit` to overwrite it with valid PRD bytes (F2).
+        let oversized = vec![b'x'; MAX_PRD_BYTES + 64];
+        fs::write(&editable_path, &oversized).unwrap();
+        let res_oversized = store.read_verified_prd_source(&prd_id).unwrap();
+        assert_eq!(res_oversized.origin, VerifiedPrdSourceOrigin::VerifiedCopy);
+        assert_eq!(res_oversized.bytes, md_v1.as_bytes());
+        assert_eq!(res_oversized.source_sha256, sha_v1);
+        assert!(res_oversized.editable_diverged);
+        assert_eq!(res_oversized.editable_sha256, None);
+        assert_eq!(fs::read(&editable_path).unwrap().len(), MAX_PRD_BYTES + 64);
+
+        let host_prefix = tmp.path().display().to_string();
+        let md_other = sample_prd_markdown("Other Edit", &[("R001", "Other.")]);
+        let meta_other = ParsedPrdSyncMetadata::from_parsed_prd(&parse_prd(&md_other).unwrap());
+        let err_oversized_reject = store
+            .sync_prd_bytes_if_base(
+                prd_id.clone(),
+                md_other.as_bytes(),
+                meta_other.clone(),
+                &base_v1,
+                actor("human:bob"),
+                t0.checked_add_secs(2).unwrap(),
+            )
+            .unwrap_err();
+        let oversized_conflict = err_oversized_reject
+            .prd_conflict()
+            .expect("oversized editable file under RejectIfDiverged must return PrdConflict");
+        assert_eq!(
+            oversized_conflict.kind,
+            PrdConflictKind::LocalSourceDiverged
+        );
+        assert!(
+            !oversized_conflict.reason.contains(&host_prefix),
+            "oversized LocalSourceDiverged reason leaked host path: {}",
+            oversized_conflict.reason
+        );
+
+        // 2. Non-UTF-8 / binary corrupt local editable file must NOT break verified reads.
+        let non_utf8 = vec![0xff, 0xfe, 0x00, 0x80, b'b', b'a', b'd'];
+        fs::write(&editable_path, &non_utf8).unwrap();
+        let res_non_utf8 = store.read_verified_prd_source(&prd_id).unwrap();
+        assert_eq!(res_non_utf8.origin, VerifiedPrdSourceOrigin::VerifiedCopy);
+        assert_eq!(res_non_utf8.bytes, md_v1.as_bytes());
+        assert!(res_non_utf8.editable_diverged);
+        assert_eq!(fs::read(&editable_path).unwrap(), non_utf8);
+
+        // 3. Verify `LocalSourceDiverged` and `PrdSourceUnavailable` (including oversized legacy
+        // fallback, F6) reason strings omit raw absolute host paths (R005).
+        let md_local = sample_prd_markdown("Local Diverged", &[("R001", "Diverged.")]);
+        fs::write(&editable_path, &md_local).unwrap();
+        let err_div = store
+            .sync_prd_bytes_if_base(
+                prd_id.clone(),
+                md_other.as_bytes(),
+                meta_other.clone(),
+                &base_v1,
+                actor("human:bob"),
+                t0.checked_add_secs(3).unwrap(),
+            )
+            .unwrap_err();
+        let div_reason = &err_div.prd_conflict().expect("PrdConflict").reason;
+        assert!(
+            !div_reason.contains(&host_prefix),
+            "LocalSourceDiverged reason leaked host path: {div_reason}"
+        );
+
+        // Explicitly overwriting an oversized editable file via AllowExplicitLocalSubmit succeeds.
+        fs::write(&editable_path, &oversized).unwrap();
+        let recovered = store
+            .sync_prd_bytes_if_base_with_policy(
+                prd_id.clone(),
+                md_other.as_bytes(),
+                meta_other,
+                &base_v1,
+                DivergentLocalPolicy::AllowExplicitLocalSubmit,
+                actor("human:alice"),
+                t0.checked_add_secs(4).unwrap(),
+            )
+            .unwrap();
+        assert!(matches!(recovered, PrdSyncOutcome::Revised { ref prd, .. } if prd.revision == 2));
+        assert_eq!(fs::read_to_string(&editable_path).unwrap(), md_other);
+
+        // Legacy fallback with oversized editable file returns PrdSourceUnavailable (F6), not Io(InvalidData).
+        fs::remove_dir_all(store.verified_prd_sources_dir()).unwrap();
+        fs::write(&editable_path, &oversized).unwrap();
+        let err_unavail = store.read_verified_prd_source(&prd_id).unwrap_err();
+        match err_unavail {
+            StoreError::PrdSourceUnavailable {
+                revision: 2,
+                reason,
+                ..
+            } => {
+                assert!(
+                    !reason.contains(&host_prefix),
+                    "PrdSourceUnavailable reason leaked host path: {reason}"
+                );
+            }
+            other => panic!("expected PrdSourceUnavailable, got {other:?}"),
         }
     }
 }

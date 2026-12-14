@@ -35,7 +35,7 @@ use anvil_core::{
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
-use crate::error::StoreError;
+use crate::error::{PrdConflictDetails, PrdConflictKind, StoreError};
 use crate::projection;
 use crate::schema::SCHEMA_VERSION;
 use crate::snapshot::{
@@ -43,13 +43,16 @@ use crate::snapshot::{
     TaskView,
 };
 use crate::store::{
-    AuditKind, AuditRecord, EVENTS_LOG_FILENAME, ReadOnlyStore, RegularOpenMode, STATE_DB_FILENAME,
-    STATE_LOCK_FILENAME, Store, ensure_real_directory, inspect_regular_file, open_regular_file,
-    open_store_db, sync_dir,
+    AuditKind, AuditRecord, EVENTS_LOG_FILENAME, ExpectedPrdRevision, ReadOnlyStore,
+    RegularOpenMode, STATE_DB_FILENAME, STATE_LOCK_FILENAME, Store, ensure_real_directory,
+    inspect_regular_file, open_regular_file, open_store_db, sync_dir,
 };
 
 /// Subdirectory inside a state directory holding atomically synced managed PRD source files.
 pub const MANAGED_PRDS_DIRNAME: &str = "prds";
+/// Subdirectory inside a state directory holding immutable content-addressed verified copies
+/// of submitted PRD Markdown bytes (`T007`).
+pub const VERIFIED_PRD_SOURCES_DIRNAME: &str = "prd-sources";
 /// Default isolated Rust state directory name nested inside a Rust workspace or local repository root.
 pub const ANVIL_STATE_DIRNAME: &str = ".anvil-rs";
 /// Legacy Anvil state directory name (never silently opened or mutated by Rust commands).
@@ -504,6 +507,20 @@ fn validate_existing_state_entries_not_legacy(state_dir: &Path) -> Result<(), St
         Err(err) => return Err(StoreError::Io(err)),
     }
 
+    let verified_entry = state_dir.join(VERIFIED_PRD_SOURCES_DIRNAME);
+    match fs::symlink_metadata(&verified_entry) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(invalid_path_input(format!(
+                    "refusing symlink or non-directory verified prd-sources path: {}",
+                    verified_entry.display()
+                )));
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(StoreError::Io(err)),
+    }
+
     let db_path = state_dir.join(STATE_DB_FILENAME);
     let events_path = state_dir.join(EVENTS_LOG_FILENAME);
     let events_exists = fs::symlink_metadata(&events_path).is_ok();
@@ -948,6 +965,93 @@ impl ParsedPrdSyncMetadata {
     }
 }
 
+/// Expected current state of a PRD before a guarded create or source replacement (`T001`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PrdWriteBase {
+    /// Expect the PRD to not exist yet (create-only).
+    Absent,
+    /// Expect the PRD to exist at this exact `(revision, source_sha256)`.
+    Revision(ExpectedPrdRevision),
+}
+
+impl PrdWriteBase {
+    /// Construct a `Revision` base from an inspected [`PrdView`].
+    #[must_use]
+    pub fn from_prd(prd: &PrdView) -> Self {
+        Self::Revision(ExpectedPrdRevision::from_prd(prd))
+    }
+
+    /// Construct a `Revision` base from an explicit revision number and source SHA-256.
+    #[must_use]
+    pub fn revision(expected_revision: u64, expected_source_sha256: impl Into<String>) -> Self {
+        Self::Revision(ExpectedPrdRevision {
+            expected_revision,
+            expected_source_sha256: expected_source_sha256.into(),
+        })
+    }
+}
+
+/// Policy for handling a locally diverged editable managed PRD file `<state_dir>/prds/<prd_id>.md`
+/// during a guarded PRD write (`T007`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DivergentLocalPolicy {
+    /// Refuse with [`StoreError::PrdConflict`] (`LocalSourceDiverged`) if the editable managed
+    /// file exists and its SHA-256 differs from the current submitted `content_sha256`.
+    #[default]
+    RejectIfDiverged,
+    /// Explicitly allow submitting or replacing a locally diverged editable managed file
+    /// (still requires a valid [`PrdWriteBase`] and final input-bytes verification).
+    AllowExplicitLocalSubmit,
+}
+
+/// Provenance of the verified submitted Markdown bytes returned by `read_verified_prd_source`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VerifiedPrdSourceOrigin {
+    /// Loaded from the immutable managed verified copy (`<state_dir>/prd-sources/<sha256>.md`).
+    VerifiedCopy,
+    /// Legacy fallback: no verified copy existed yet, and the editable managed file
+    /// `<state_dir>/prds/<prd_id>.md` matched the recorded `content_sha256`.
+    LegacyManagedFile,
+}
+
+/// Exact verified submitted Markdown bytes and base identity for a PRD (`T007`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedPrdSource {
+    /// Owning PRD identifier.
+    pub prd_id: PrdId,
+    /// Authoritative current PRD revision number.
+    pub revision: u64,
+    /// Authoritative current submitted Markdown SHA-256 digest (lowercase hex).
+    pub source_sha256: String,
+    /// Authoritative current material SHA-256 digest, if present.
+    pub material_sha256: Option<String>,
+    /// Authoritative current PRD lifecycle status.
+    pub status: PrdStatus,
+    /// Exact verified submitted Markdown bytes (validated UTF-8, matching `source_sha256`).
+    pub bytes: Vec<u8>,
+    /// Exact verified submitted Markdown UTF-8 text (identical to `bytes`).
+    pub markdown: String,
+    /// Where the verified bytes were loaded from (`VerifiedCopy` vs `LegacyManagedFile`).
+    pub origin: VerifiedPrdSourceOrigin,
+    /// Path to the user-editable managed file `<state_dir>/prds/<prd_id>.md`.
+    pub editable_path: PathBuf,
+    /// SHA-256 of the editable managed file if it currently exists as a readable regular file.
+    pub editable_sha256: Option<String>,
+    /// True when the editable managed file is missing or its SHA-256 differs from `source_sha256`.
+    pub editable_diverged: bool,
+}
+
+impl VerifiedPrdSource {
+    /// Construct an [`ExpectedPrdRevision`] base identity from this verified source.
+    #[must_use]
+    pub fn expected_base(&self) -> ExpectedPrdRevision {
+        ExpectedPrdRevision {
+            expected_revision: self.revision,
+            expected_source_sha256: self.source_sha256.clone(),
+        }
+    }
+}
+
 /// Result returned by [`Store::sync_prd_from_file`] and [`Store::sync_prd_bytes`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PrdSyncOutcome {
@@ -1069,11 +1173,27 @@ impl Store {
         self.state_dir().join(MANAGED_PRDS_DIRNAME)
     }
 
+    /// Return the immutable verified PRD source directory (`<state_dir>/prd-sources`).
+    #[must_use]
+    pub fn verified_prd_sources_dir(&self) -> PathBuf {
+        self.state_dir().join(VERIFIED_PRD_SOURCES_DIRNAME)
+    }
+
     /// Return the managed PRD Markdown path for `prd_id` (`<state_dir>/prds/<prd_id>.md`).
     #[must_use]
     pub fn managed_prd_path(&self, prd_id: &PrdId) -> PathBuf {
         self.managed_prds_dir()
             .join(format!("{}.md", prd_id.as_str()))
+    }
+
+    /// Return the exact verified submitted Markdown bytes and base identity for `prd_id`,
+    /// independent of local edits to `<state_dir>/prds/<prd_id>.md` (`T007`).
+    pub fn read_verified_prd_source(
+        &self,
+        prd_id: &PrdId,
+    ) -> Result<VerifiedPrdSource, StoreError> {
+        let conn = open_store_db(&self.db_path(), false)?;
+        read_verified_prd_source_on_conn(self.state_dir(), &conn, prd_id)
     }
 
     /// Fetch a single PRD by ID.
@@ -1135,7 +1255,40 @@ impl Store {
         now: Timestamp,
     ) -> Result<PrdSyncOutcome, StoreError> {
         let raw_bytes = read_bounded_prd_source_file(source_file.as_ref())?;
-        self.sync_prd_bytes(prd_id, &raw_bytes, metadata, actor, now)
+        self.sync_prd_bytes_inner(
+            prd_id,
+            PrdSyncInput::Bytes(&raw_bytes),
+            metadata,
+            None,
+            DivergentLocalPolicy::AllowExplicitLocalSubmit,
+            actor,
+            now,
+        )
+    }
+
+    /// Atomically sync a PRD from a file under the store lock, enforcing `expected_base`,
+    /// `divergent_policy`, and an under-lock read and digest check that `source_file` still
+    /// matches `metadata.source_sha256` (`T001`, `T007`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn sync_prd_from_file_if_base(
+        &self,
+        prd_id: PrdId,
+        source_file: impl AsRef<Path>,
+        metadata: ParsedPrdSyncMetadata,
+        expected_base: &PrdWriteBase,
+        divergent_policy: DivergentLocalPolicy,
+        actor: ActorId,
+        now: Timestamp,
+    ) -> Result<PrdSyncOutcome, StoreError> {
+        self.sync_prd_bytes_inner(
+            prd_id,
+            PrdSyncInput::File(source_file.as_ref()),
+            metadata,
+            Some(expected_base),
+            divergent_policy,
+            actor,
+            now,
+        )
     }
 
     /// Atomically sync exact UTF-8 PRD source bytes into `<state_dir>/prds/<prd_id>.md`
@@ -1148,32 +1301,217 @@ impl Store {
         actor: ActorId,
         now: Timestamp,
     ) -> Result<PrdSyncOutcome, StoreError> {
-        let source = validate_prd_source_bytes(raw_bytes)?;
-        let source_sha256 = sha256_hex(raw_bytes);
-        if source_sha256 != metadata.source_sha256 {
-            return Err(StoreError::Io(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "PRD source changed since parsing",
-            )));
-        }
-        let rich_reference_bindings = validate_sync_metadata(&metadata, source)?;
+        self.sync_prd_bytes_inner(
+            prd_id,
+            PrdSyncInput::Bytes(raw_bytes),
+            metadata,
+            None,
+            DivergentLocalPolicy::AllowExplicitLocalSubmit,
+            actor,
+            now,
+        )
+    }
+
+    /// Atomically sync exact UTF-8 PRD source bytes under the store lock only when the
+    /// current PRD state matches `expected_base` and the local editable file has not diverged
+    /// (`T001`, `T007`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn sync_prd_bytes_if_base(
+        &self,
+        prd_id: PrdId,
+        raw_bytes: &[u8],
+        metadata: ParsedPrdSyncMetadata,
+        expected_base: &PrdWriteBase,
+        actor: ActorId,
+        now: Timestamp,
+    ) -> Result<PrdSyncOutcome, StoreError> {
+        self.sync_prd_bytes_inner(
+            prd_id,
+            PrdSyncInput::Bytes(raw_bytes),
+            metadata,
+            Some(expected_base),
+            DivergentLocalPolicy::RejectIfDiverged,
+            actor,
+            now,
+        )
+    }
+
+    /// Atomically sync exact UTF-8 PRD source bytes under the store lock with an explicit
+    /// [`PrdWriteBase`] and [`DivergentLocalPolicy`] (`T001`, `T007`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn sync_prd_bytes_if_base_with_policy(
+        &self,
+        prd_id: PrdId,
+        raw_bytes: &[u8],
+        metadata: ParsedPrdSyncMetadata,
+        expected_base: &PrdWriteBase,
+        divergent_policy: DivergentLocalPolicy,
+        actor: ActorId,
+        now: Timestamp,
+    ) -> Result<PrdSyncOutcome, StoreError> {
+        self.sync_prd_bytes_inner(
+            prd_id,
+            PrdSyncInput::Bytes(raw_bytes),
+            metadata,
+            Some(expected_base),
+            divergent_policy,
+            actor,
+            now,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn sync_prd_bytes_inner(
+        &self,
+        prd_id: PrdId,
+        input: PrdSyncInput<'_>,
+        metadata: ParsedPrdSyncMetadata,
+        expected_base: Option<&PrdWriteBase>,
+        divergent_policy: DivergentLocalPolicy,
+        actor: ActorId,
+        now: Timestamp,
+    ) -> Result<PrdSyncOutcome, StoreError> {
+        let prevalidated_bindings = match input {
+            PrdSyncInput::Bytes(raw_bytes) => {
+                let source = validate_prd_source_bytes(raw_bytes)?;
+                let source_sha256 = sha256_hex(raw_bytes);
+                if source_sha256 != metadata.source_sha256 {
+                    return Err(StoreError::Io(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "PRD source changed since parsing",
+                    )));
+                }
+                Some(validate_sync_metadata(&metadata, source)?)
+            }
+            PrdSyncInput::File(_) => None,
+        };
+        let source_sha256 = metadata.source_sha256.clone();
         let prds_dir = self.managed_prds_dir();
+        let verified_dir = self.verified_prd_sources_dir();
         let managed_path = self.managed_prd_path(&prd_id);
+        let verified_path = verified_prd_source_path(&verified_dir, &source_sha256)?;
         let target_id = prd_id.as_str().to_owned();
         let actor_ref = actor.clone();
 
         self.run_locked_mutation(&actor_ref, "prd_synced", &target_id, now, |lock, conn| {
-            ensure_managed_prds_dir(&prds_dir)?;
-            let managed_exists = inspect_regular_file(&managed_path)?;
-
+            // 1. Load current PRD state under lock; any non-NotFound read error fails closed
+            // and never degrades into a create.
             let existing = match projection::load_prd(conn, &prd_id) {
                 Ok(prd) => Some(prd),
                 Err(StoreError::NotFound { kind: "PRD", .. }) => None,
                 Err(err) => return Err(err),
             };
 
+            // 2. Enforce expected base BEFORE touching any file, repairing files, or appending
+            // any event (T001).
+            if let Some(base) = expected_base {
+                check_prd_write_base(&prd_id, base, existing.as_ref())?;
+            }
+
+            // 3. For file-backed guarded writes, read the selected input file once under the
+            // lock and verify its digest still matches `metadata.source_sha256` (T007).
+            let owned_file_bytes: Vec<u8>;
+            let (raw_bytes, rich_reference_bindings) = match input {
+                PrdSyncInput::Bytes(bytes) => {
+                    let bindings = prevalidated_bindings.unwrap_or_default();
+                    (bytes, bindings)
+                }
+                PrdSyncInput::File(source_path) => {
+                    owned_file_bytes = read_bounded_prd_source_file(source_path)?;
+                    let current_sha256 = sha256_hex(&owned_file_bytes);
+                    if current_sha256 != source_sha256 {
+                        let (expected_revision, expected_source_sha256) = match expected_base {
+                            Some(PrdWriteBase::Revision(exp)) => (
+                                Some(exp.expected_revision),
+                                Some(exp.expected_source_sha256.clone()),
+                            ),
+                            _ => (None, None),
+                        };
+                        let source_label = source_path
+                            .file_name()
+                            .and_then(|name| name.to_str())
+                            .unwrap_or("source file");
+                        return Err(StoreError::PrdConflict(Box::new(PrdConflictDetails {
+                            prd_id: prd_id.to_string(),
+                            kind: PrdConflictKind::InputChangedSinceRead,
+                            expected_revision,
+                            expected_source_sha256,
+                            actual_revision: existing.as_ref().map(|p| p.revision),
+                            actual_source_sha256: existing
+                                .as_ref()
+                                .map(|p| p.content_sha256.clone()),
+                            reason: format!(
+                                "selected PRD input file `{source_label}` changed before commit (parsed {source_sha256}, current {current_sha256})"
+                            ),
+                        })));
+                    }
+                    let source = validate_prd_source_bytes(&owned_file_bytes)?;
+                    let bindings = validate_sync_metadata(&metadata, source)?;
+                    (owned_file_bytes.as_slice(), bindings)
+                }
+            };
+
+            // 4. Inspect editable managed file ONLY when `RejectIfDiverged` needs it on an
+            // existing PRD; treat oversized (`InvalidData`) local files as diverged (T007).
+            let mut cached_editable_sha256: Option<Option<String>> = None;
+            if let Some(ref current_prd) = existing
+                && divergent_policy == DivergentLocalPolicy::RejectIfDiverged
+            {
+                let managed_exists = inspect_regular_file(&managed_path)?;
+                if managed_exists {
+                    let divergence_detail = match read_managed_file_sha256(&managed_path) {
+                        Ok(local_sha) if local_sha == current_prd.content_sha256 => {
+                            cached_editable_sha256 = Some(Some(local_sha));
+                            None
+                        }
+                        Ok(local_sha) => Some(format!(
+                            "editable PRD file {MANAGED_PRDS_DIRNAME}/{}.md diverged from submitted revision {} (submitted {}, local {}); submit or reconcile local edits explicitly before replacing",
+                            prd_id.as_str(),
+                            current_prd.revision,
+                            current_prd.content_sha256,
+                            local_sha
+                        )),
+                        Err(StoreError::Io(ref io_err))
+                            if io_err.kind() == std::io::ErrorKind::InvalidData =>
+                        {
+                            Some(format!(
+                                "editable PRD file {MANAGED_PRDS_DIRNAME}/{}.md diverged from submitted revision {} (local file exceeds size limit); submit or reconcile local edits explicitly before replacing",
+                                prd_id.as_str(),
+                                current_prd.revision
+                            ))
+                        }
+                        Err(err) => return Err(err),
+                    };
+                    if let Some(reason) = divergence_detail {
+                        let (expected_revision, expected_source_sha256) = match expected_base {
+                            Some(PrdWriteBase::Revision(exp)) => (
+                                Some(exp.expected_revision),
+                                Some(exp.expected_source_sha256.clone()),
+                            ),
+                            _ => (None, None),
+                        };
+                        return Err(StoreError::PrdConflict(Box::new(PrdConflictDetails {
+                            prd_id: prd_id.to_string(),
+                            kind: PrdConflictKind::LocalSourceDiverged,
+                            expected_revision,
+                            expected_source_sha256,
+                            actual_revision: Some(current_prd.revision),
+                            actual_source_sha256: Some(current_prd.content_sha256.clone()),
+                            reason,
+                        })));
+                    }
+                } else {
+                    cached_editable_sha256 = Some(None);
+                }
+            }
+
+            ensure_managed_prds_dir(&prds_dir)?;
+            ensure_managed_prds_dir(&verified_dir)?;
+
             match existing {
                 None => {
+                    let staged_verified =
+                        stage_verified_copy_if_missing(&verified_dir, &verified_path, raw_bytes)?;
                     let staged = stage_temp_file(&prds_dir, prd_id.as_str(), raw_bytes)?;
                     let payload = EventPayload::PrdParsed(PrdParsedData {
                         prd_id: prd_id.clone(),
@@ -1185,6 +1523,9 @@ impl Store {
                         rich_reference_bindings,
                     });
                     let event = self.append_and_project_locked(lock, conn, actor, now, payload)?;
+                    if let Some(staged_v) = staged_verified {
+                        staged_v.commit_atomic(&verified_path, &verified_dir)?;
+                    }
                     staged.commit_atomic(&managed_path, &prds_dir)?;
                     let prd = projection::load_prd(conn, &prd_id)?;
                     Ok(PrdSyncOutcome::Created {
@@ -1218,8 +1559,31 @@ impl Store {
                             == metadata.rich_context;
 
                     if unchanged {
-                        let needs_file_sync = !managed_exists
-                            || read_managed_file_sha256(&managed_path)? != source_sha256;
+                        if let Some(staged_v) = stage_verified_copy_if_missing(
+                            &verified_dir,
+                            &verified_path,
+                            raw_bytes,
+                        )? {
+                            staged_v.commit_atomic(&verified_path, &verified_dir)?;
+                        }
+                        let needs_file_sync = match cached_editable_sha256 {
+                            Some(ref cached) => cached.as_deref() != Some(source_sha256.as_str()),
+                            None => {
+                                if !inspect_regular_file(&managed_path)? {
+                                    true
+                                } else {
+                                    match read_managed_file_sha256(&managed_path) {
+                                        Ok(sha) => sha != source_sha256,
+                                        Err(StoreError::Io(ref io_err))
+                                            if io_err.kind() == std::io::ErrorKind::InvalidData =>
+                                        {
+                                            true
+                                        }
+                                        Err(err) => return Err(err),
+                                    }
+                                }
+                            }
+                        };
                         if needs_file_sync {
                             let staged = stage_temp_file(&prds_dir, prd_id.as_str(), raw_bytes)?;
                             staged.commit_atomic(&managed_path, &prds_dir)?;
@@ -1269,6 +1633,8 @@ impl Store {
                     )?;
                     let previous_status = current_prd.status;
 
+                    let staged_verified =
+                        stage_verified_copy_if_missing(&verified_dir, &verified_path, raw_bytes)?;
                     let staged = stage_temp_file(&prds_dir, prd_id.as_str(), raw_bytes)?;
                     let payload = EventPayload::PrdRevised(PrdRevisedData {
                         prd_id: prd_id.clone(),
@@ -1281,6 +1647,9 @@ impl Store {
                         rich_reference_bindings,
                     });
                     let event = self.append_and_project_locked(lock, conn, actor, now, payload)?;
+                    if let Some(staged_v) = staged_verified {
+                        staged_v.commit_atomic(&verified_path, &verified_dir)?;
+                    }
                     staged.commit_atomic(&managed_path, &prds_dir)?;
                     let prd = projection::load_prd(conn, &prd_id)?;
                     Ok(PrdSyncOutcome::Revised {
@@ -1789,4 +2158,232 @@ fn is_valid_sha256_hex(s: &str) -> bool {
     s.len() == 64
         && s.bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+enum PrdSyncInput<'a> {
+    Bytes(&'a [u8]),
+    File(&'a Path),
+}
+
+pub(crate) fn check_prd_write_base(
+    prd_id: &PrdId,
+    expected: &PrdWriteBase,
+    existing: Option<&PrdView>,
+) -> Result<(), StoreError> {
+    match (expected, existing) {
+        (PrdWriteBase::Absent, None) => Ok(()),
+        (PrdWriteBase::Absent, Some(current)) => {
+            Err(StoreError::PrdConflict(Box::new(PrdConflictDetails {
+                prd_id: prd_id.to_string(),
+                kind: PrdConflictKind::AlreadyExists,
+                expected_revision: None,
+                expected_source_sha256: None,
+                actual_revision: Some(current.revision),
+                actual_source_sha256: Some(current.content_sha256.clone()),
+                reason: format!(
+                    "PRD {} already exists at revision {} (digest {})",
+                    prd_id, current.revision, current.content_sha256
+                ),
+            })))
+        }
+        (PrdWriteBase::Revision(exp), None) => {
+            Err(StoreError::PrdConflict(Box::new(PrdConflictDetails {
+                prd_id: prd_id.to_string(),
+                kind: PrdConflictKind::Missing,
+                expected_revision: Some(exp.expected_revision),
+                expected_source_sha256: Some(exp.expected_source_sha256.clone()),
+                actual_revision: None,
+                actual_source_sha256: None,
+                reason: format!(
+                    "PRD {} does not exist (expected revision {} with digest {})",
+                    prd_id, exp.expected_revision, exp.expected_source_sha256
+                ),
+            })))
+        }
+        (PrdWriteBase::Revision(exp), Some(current)) => {
+            if current.revision != exp.expected_revision {
+                return Err(StoreError::PrdConflict(Box::new(PrdConflictDetails {
+                    prd_id: prd_id.to_string(),
+                    kind: PrdConflictKind::RevisionMismatch,
+                    expected_revision: Some(exp.expected_revision),
+                    expected_source_sha256: Some(exp.expected_source_sha256.clone()),
+                    actual_revision: Some(current.revision),
+                    actual_source_sha256: Some(current.content_sha256.clone()),
+                    reason: format!(
+                        "PRD {} revision changed (expected revision {}, current revision {})",
+                        prd_id, exp.expected_revision, current.revision
+                    ),
+                })));
+            }
+            if current.content_sha256 != exp.expected_source_sha256 {
+                return Err(StoreError::PrdConflict(Box::new(PrdConflictDetails {
+                    prd_id: prd_id.to_string(),
+                    kind: PrdConflictKind::DigestMismatch,
+                    expected_revision: Some(exp.expected_revision),
+                    expected_source_sha256: Some(exp.expected_source_sha256.clone()),
+                    actual_revision: Some(current.revision),
+                    actual_source_sha256: Some(current.content_sha256.clone()),
+                    reason: format!(
+                        "PRD {} source digest mismatch at revision {} (expected {}, current {})",
+                        prd_id,
+                        current.revision,
+                        exp.expected_source_sha256,
+                        current.content_sha256
+                    ),
+                })));
+            }
+            Ok(())
+        }
+    }
+}
+
+fn verified_prd_source_path(
+    verified_dir: &Path,
+    source_sha256: &str,
+) -> Result<PathBuf, StoreError> {
+    if !is_valid_sha256_hex(source_sha256) {
+        return Err(invalid_path_input(format!(
+            "invalid PRD source_sha256 digest: {source_sha256}"
+        )));
+    }
+    Ok(verified_dir.join(format!("{source_sha256}.md")))
+}
+
+fn stage_verified_copy_if_missing(
+    verified_dir: &Path,
+    verified_path: &Path,
+    raw_bytes: &[u8],
+) -> Result<Option<StagedTempFile>, StoreError> {
+    if inspect_regular_file(verified_path)? {
+        let existing_bytes = read_bounded_prd_source_file(verified_path)?;
+        if existing_bytes.as_slice() == raw_bytes {
+            return Ok(None);
+        }
+    }
+    let stem = verified_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("verified");
+    Ok(Some(stage_temp_file(verified_dir, stem, raw_bytes)?))
+}
+
+pub(crate) fn read_verified_prd_source_on_conn(
+    state_dir: &Path,
+    conn: &Connection,
+    prd_id: &PrdId,
+) -> Result<VerifiedPrdSource, StoreError> {
+    let prd = projection::load_prd(conn, prd_id)?;
+    let verified_dir = state_dir.join(VERIFIED_PRD_SOURCES_DIRNAME);
+    let verified_path = verified_prd_source_path(&verified_dir, &prd.content_sha256)?;
+    let editable_path = state_dir
+        .join(MANAGED_PRDS_DIRNAME)
+        .join(format!("{}.md", prd_id.as_str()));
+
+    // Validate verified_dir is not a symlink if it exists.
+    match fs::symlink_metadata(&verified_dir) {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
+            return Err(invalid_path_input(format!(
+                "refusing symlink or non-directory verified {VERIFIED_PRD_SOURCES_DIRNAME} path"
+            )));
+        }
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(StoreError::Io(err)),
+    }
+
+    // 1. Attempt to load exact submitted bytes from the immutable verified copy.
+    let mut verified_copy_bytes: Option<(Vec<u8>, String)> = None;
+    if inspect_regular_file(&verified_path)? {
+        let candidate_bytes = read_bounded_prd_source_file(&verified_path)?;
+        if sha256_hex(&candidate_bytes) == prd.content_sha256
+            && let Ok(markdown) = std::str::from_utf8(&candidate_bytes)
+        {
+            verified_copy_bytes = Some((candidate_bytes.clone(), markdown.to_owned()));
+        }
+    }
+
+    // 2. If the immutable verified copy succeeded, inspect the editable file best-effort so
+    // local corruption, oversizing, symlinks, or unreadable edits never break verified reads
+    // (T007 independence guarantee).
+    if let Some((bytes, markdown)) = verified_copy_bytes {
+        let editable_sha256 = match inspect_regular_file(&editable_path) {
+            Ok(true) => read_bounded_prd_source_file(&editable_path)
+                .ok()
+                .map(|buf| sha256_hex(&buf)),
+            _ => None,
+        };
+        let editable_diverged = editable_sha256.as_deref() != Some(prd.content_sha256.as_str());
+        return Ok(VerifiedPrdSource {
+            prd_id: prd.prd_id,
+            revision: prd.revision,
+            source_sha256: prd.content_sha256,
+            material_sha256: prd.material_sha256,
+            status: prd.status,
+            bytes,
+            markdown,
+            origin: VerifiedPrdSourceOrigin::VerifiedCopy,
+            editable_path,
+            editable_sha256,
+            editable_diverged,
+        });
+    }
+
+    // 3. Legacy fallback: if no verified copy exists yet, accept the editable managed file
+    // ONLY when its exact bytes hash to the recorded `content_sha256`.
+    let verified_rel = format!("{VERIFIED_PRD_SOURCES_DIRNAME}/{}.md", prd.content_sha256);
+    let editable_rel = format!("{MANAGED_PRDS_DIRNAME}/{}.md", prd_id.as_str());
+    let editable_bytes: Option<Vec<u8>> = if inspect_regular_file(&editable_path)? {
+        match read_bounded_prd_source_file(&editable_path) {
+            Ok(bytes) => Some(bytes),
+            Err(StoreError::Io(ref io_err)) if io_err.kind() == std::io::ErrorKind::InvalidData => {
+                return Err(StoreError::PrdSourceUnavailable {
+                    prd_id: prd.prd_id.to_string(),
+                    revision: prd.revision,
+                    expected_source_sha256: prd.content_sha256,
+                    reason: format!(
+                        "no verified copy at {verified_rel} and editable managed file {editable_rel} exceeds size limit"
+                    ),
+                });
+            }
+            Err(err) => return Err(err),
+        }
+    } else {
+        None
+    };
+    let editable_sha256 = editable_bytes.as_deref().map(sha256_hex);
+
+    if let Some(bytes) = editable_bytes
+        && editable_sha256.as_deref() == Some(prd.content_sha256.as_str())
+    {
+        let markdown = validate_prd_source_bytes(&bytes)?.to_owned();
+        return Ok(VerifiedPrdSource {
+            prd_id: prd.prd_id,
+            revision: prd.revision,
+            source_sha256: prd.content_sha256,
+            material_sha256: prd.material_sha256,
+            status: prd.status,
+            bytes,
+            markdown,
+            origin: VerifiedPrdSourceOrigin::LegacyManagedFile,
+            editable_path,
+            editable_sha256,
+            editable_diverged: false,
+        });
+    }
+
+    let reason = match editable_sha256 {
+        None => format!(
+            "no verified copy at {verified_rel} and editable managed file {editable_rel} is missing"
+        ),
+        Some(local_sha) => format!(
+            "no verified copy at {verified_rel} and editable managed file {editable_rel} digest {local_sha} does not match recorded {}",
+            prd.content_sha256
+        ),
+    };
+    Err(StoreError::PrdSourceUnavailable {
+        prd_id: prd.prd_id.to_string(),
+        revision: prd.revision,
+        expected_source_sha256: prd.content_sha256,
+        reason,
+    })
 }

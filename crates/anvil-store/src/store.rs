@@ -41,6 +41,9 @@ use crate::claims::{
     self, AttestProgressInput, ClaimIdentity, ConflictHolderDiagnostics, RenewalOutcome,
 };
 use crate::error::{EventLogCorruptionKind, StoreError};
+use crate::prd_store::{
+    PrdWriteBase, VerifiedPrdSource, check_prd_write_base, read_verified_prd_source_on_conn,
+};
 use crate::projection;
 use crate::schema::{SCHEMA_V2_DDL, SCHEMA_VERSION, open_readonly_connection};
 use crate::snapshot::{
@@ -241,6 +244,12 @@ fn validate_check_completed_data(data: &CheckCompletedData) -> Result<(), StoreE
         });
     }
     Ok(())
+}
+
+enum PrdTransitionGuard<'a> {
+    None,
+    Inspected(&'a PrdView),
+    ExpectedBase(&'a ExpectedPrdRevision),
 }
 
 enum BatchKind<'a> {
@@ -701,7 +710,41 @@ impl Store {
         actor: ActorId,
         now: Timestamp,
     ) -> Result<Event, StoreError> {
-        self.transition_prd_inner(prd_id, None, to, note, authority, actor, now)
+        self.transition_prd_inner(
+            prd_id,
+            PrdTransitionGuard::None,
+            to,
+            note,
+            authority,
+            actor,
+            now,
+        )
+    }
+
+    /// Transition an existing PRD status only when the current persisted revision and source
+    /// digest match `expected_base` under the store write lock (`T002`).
+    ///
+    /// Preserves all existing transition and human-approval authority checks.
+    #[allow(clippy::too_many_arguments)]
+    pub fn transition_prd_if_base(
+        &self,
+        prd_id: &PrdId,
+        to: PrdStatus,
+        expected_base: &ExpectedPrdRevision,
+        note: Option<String>,
+        authority: Option<&ApprovalAuthority>,
+        actor: ActorId,
+        now: Timestamp,
+    ) -> Result<Event, StoreError> {
+        self.transition_prd_inner(
+            prd_id,
+            PrdTransitionGuard::ExpectedBase(expected_base),
+            to,
+            note,
+            authority,
+            actor,
+            now,
+        )
     }
 
     /// Approve exactly the inspected PRD with the normal transition and authority checks.
@@ -715,7 +758,7 @@ impl Store {
     ) -> Result<Event, StoreError> {
         self.transition_prd_inner(
             &inspected.prd_id,
-            Some(inspected),
+            PrdTransitionGuard::Inspected(inspected),
             PrdStatus::Approved,
             note,
             authority,
@@ -728,7 +771,7 @@ impl Store {
     fn transition_prd_inner(
         &self,
         prd_id: &PrdId,
-        inspected: Option<&PrdView>,
+        guard: PrdTransitionGuard<'_>,
         to: PrdStatus,
         note: Option<String>,
         authority: Option<&ApprovalAuthority>,
@@ -742,8 +785,23 @@ impl Store {
             prd_id.as_str(),
             now,
             |lock, conn| {
-                let prd = projection::load_prd(conn, prd_id)?;
-                if let Some(inspected) = inspected {
+                let existing = match projection::load_prd(conn, prd_id) {
+                    Ok(prd) => Some(prd),
+                    Err(StoreError::NotFound { kind: "PRD", .. }) => None,
+                    Err(err) => return Err(err),
+                };
+                if let PrdTransitionGuard::ExpectedBase(expected) = guard {
+                    check_prd_write_base(
+                        prd_id,
+                        &PrdWriteBase::Revision(expected.clone()),
+                        existing.as_ref(),
+                    )?;
+                }
+                let prd = existing.ok_or_else(|| StoreError::NotFound {
+                    kind: "PRD",
+                    id: prd_id.to_string(),
+                })?;
+                if let PrdTransitionGuard::Inspected(inspected) = guard {
                     self.check_inspected_prd(lock, inspected, &prd)?;
                 }
                 validate_prd_transition(prd.status, to, Some(&actor), authority)?;
@@ -5728,6 +5786,15 @@ impl ReadOnlyStore {
         claim_id: &ClaimId,
     ) -> Result<Option<VerifiedProof>, StoreError> {
         projection::load_latest_verified_proof(&self.conn, task_id, claim_id)
+    }
+
+    /// Return the exact verified submitted Markdown bytes and base identity for `prd_id`,
+    /// independent of local edits to `<state_dir>/prds/<prd_id>.md` (`T007`).
+    pub fn read_verified_prd_source(
+        &self,
+        prd_id: &PrdId,
+    ) -> Result<VerifiedPrdSource, StoreError> {
+        read_verified_prd_source_on_conn(&self.state_dir, &self.conn, prd_id)
     }
 
     /// List lossless evidence capture attempts for `task_id` (optionally filtered to `claim_id`).
