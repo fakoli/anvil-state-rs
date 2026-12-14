@@ -1423,6 +1423,10 @@ impl Store {
                         ),
                         _ => (None, None),
                     };
+                    let source_label = source_path
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .unwrap_or("source file");
                     return Err(StoreError::PrdConflict(Box::new(PrdConflictDetails {
                         prd_id: prd_id.to_string(),
                         kind: PrdConflictKind::InputChangedSinceRead,
@@ -1431,10 +1435,7 @@ impl Store {
                         actual_revision: existing.as_ref().map(|p| p.revision),
                         actual_source_sha256: existing.as_ref().map(|p| p.content_sha256.clone()),
                         reason: format!(
-                            "selected PRD input file {} changed before commit (parsed {}, current {})",
-                            source_path.display(),
-                            source_sha256,
-                            reread_sha256
+                            "selected PRD input file `{source_label}` changed before commit (parsed {source_sha256}, current {reread_sha256})"
                         ),
                     })));
                 }
@@ -1468,8 +1469,8 @@ impl Store {
                     actual_revision: Some(current_prd.revision),
                     actual_source_sha256: Some(current_prd.content_sha256.clone()),
                     reason: format!(
-                        "editable PRD file {} diverged from submitted revision {} (submitted {}, local {}); submit or reconcile local edits explicitly before replacing",
-                        managed_path.display(),
+                        "editable PRD file {MANAGED_PRDS_DIRNAME}/{}.md diverged from submitted revision {} (submitted {}, local {}); submit or reconcile local edits explicitly before replacing",
+                        prd_id.as_str(),
                         current_prd.revision,
                         current_prd.content_sha256,
                         local_sha
@@ -2234,8 +2235,7 @@ pub(crate) fn read_verified_prd_source_on_conn(
     match fs::symlink_metadata(&verified_dir) {
         Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
             return Err(invalid_path_input(format!(
-                "refusing symlink or non-directory verified prd-sources path: {}",
-                verified_dir.display()
+                "refusing symlink or non-directory verified {VERIFIED_PRD_SOURCES_DIRNAME} path"
             )));
         }
         Ok(_) => {}
@@ -2254,15 +2254,16 @@ pub(crate) fn read_verified_prd_source_on_conn(
         }
     }
 
-    // 2. Inspect the editable managed file without modifying it.
-    let editable_bytes: Option<Vec<u8>> = if inspect_regular_file(&editable_path)? {
-        Some(read_bounded_prd_source_file(&editable_path)?)
-    } else {
-        None
-    };
-    let editable_sha256 = editable_bytes.as_deref().map(sha256_hex);
-
+    // 2. If the immutable verified copy succeeded, inspect the editable file best-effort so
+    // local corruption, oversizing, symlinks, or unreadable edits never break verified reads
+    // (T007 independence guarantee).
     if let Some((bytes, markdown)) = verified_copy_bytes {
+        let editable_sha256 = match inspect_regular_file(&editable_path) {
+            Ok(true) => read_bounded_prd_source_file(&editable_path)
+                .ok()
+                .map(|buf| sha256_hex(&buf)),
+            _ => None,
+        };
         let editable_diverged = editable_sha256.as_deref() != Some(prd.content_sha256.as_str());
         return Ok(VerifiedPrdSource {
             prd_id: prd.prd_id,
@@ -2281,6 +2282,13 @@ pub(crate) fn read_verified_prd_source_on_conn(
 
     // 3. Legacy fallback: if no verified copy exists yet, accept the editable managed file
     // ONLY when its exact bytes hash to the recorded `content_sha256`.
+    let editable_bytes: Option<Vec<u8>> = if inspect_regular_file(&editable_path)? {
+        Some(read_bounded_prd_source_file(&editable_path)?)
+    } else {
+        None
+    };
+    let editable_sha256 = editable_bytes.as_deref().map(sha256_hex);
+
     if let Some(bytes) = editable_bytes
         && editable_sha256.as_deref() == Some(prd.content_sha256.as_str())
     {
@@ -2300,17 +2308,14 @@ pub(crate) fn read_verified_prd_source_on_conn(
         });
     }
 
+    let verified_rel = format!("{VERIFIED_PRD_SOURCES_DIRNAME}/{}.md", prd.content_sha256);
+    let editable_rel = format!("{MANAGED_PRDS_DIRNAME}/{}.md", prd_id.as_str());
     let reason = match editable_sha256 {
         None => format!(
-            "no verified copy at {} and editable managed file {} is missing",
-            verified_path.display(),
-            editable_path.display()
+            "no verified copy at {verified_rel} and editable managed file {editable_rel} is missing"
         ),
         Some(local_sha) => format!(
-            "no verified copy at {} and editable managed file {} digest {} does not match recorded {}",
-            verified_path.display(),
-            editable_path.display(),
-            local_sha,
+            "no verified copy at {verified_rel} and editable managed file {editable_rel} digest {local_sha} does not match recorded {}",
             prd.content_sha256
         ),
     };

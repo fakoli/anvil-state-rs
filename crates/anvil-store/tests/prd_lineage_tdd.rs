@@ -3372,4 +3372,94 @@ mod backup {
         assert_eq!(fs::read(store.events_log_path()).unwrap(), events_before);
         assert!(!store.managed_prd_path(&prd_id).exists());
     }
+
+    #[test]
+    fn t007_verified_read_resilient_to_corrupt_oversized_editable_file_and_omits_host_paths() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state_dir = tmp.path().join(".anvil-rs");
+        let t0 = ts("2026-12-14T11:10:00Z");
+
+        let store = Store::init(
+            &state_dir,
+            ProjectId::new("t007-resilience").unwrap(),
+            "T007 Resilience",
+            actor("human:alice"),
+            t0,
+            EvidenceGatePolicy::default(),
+        )
+        .unwrap();
+
+        let prd_id = PrdId::new("PRD-res").unwrap();
+        let md_v1 = sample_prd_markdown("Resilient v1", &[("R001", "Verified source bytes.")]);
+        let meta_v1 = ParsedPrdSyncMetadata::from_parsed_prd(&parse_prd(&md_v1).unwrap());
+        let sha_v1 = sha256_hex(md_v1.as_bytes());
+
+        store
+            .sync_prd_bytes_if_base(
+                prd_id.clone(),
+                md_v1.as_bytes(),
+                meta_v1,
+                &PrdWriteBase::Absent,
+                actor("human:alice"),
+                t0.checked_add_secs(1).unwrap(),
+            )
+            .unwrap();
+        let base_v1 = PrdWriteBase::from_prd(&store.get_prd(&prd_id).unwrap());
+        let editable_path = store.managed_prd_path(&prd_id);
+
+        // 1. Oversized (> MAX_PRD_BYTES) local editable file must NOT break verified reads.
+        let oversized = vec![b'x'; MAX_PRD_BYTES + 64];
+        fs::write(&editable_path, &oversized).unwrap();
+        let res_oversized = store.read_verified_prd_source(&prd_id).unwrap();
+        assert_eq!(res_oversized.origin, VerifiedPrdSourceOrigin::VerifiedCopy);
+        assert_eq!(res_oversized.bytes, md_v1.as_bytes());
+        assert_eq!(res_oversized.source_sha256, sha_v1);
+        assert!(res_oversized.editable_diverged);
+        assert_eq!(res_oversized.editable_sha256, None);
+        assert_eq!(fs::read(&editable_path).unwrap().len(), MAX_PRD_BYTES + 64);
+
+        // 2. Non-UTF-8 / binary corrupt local editable file must NOT break verified reads.
+        let non_utf8 = vec![0xff, 0xfe, 0x00, 0x80, b'b', b'a', b'd'];
+        fs::write(&editable_path, &non_utf8).unwrap();
+        let res_non_utf8 = store.read_verified_prd_source(&prd_id).unwrap();
+        assert_eq!(res_non_utf8.origin, VerifiedPrdSourceOrigin::VerifiedCopy);
+        assert_eq!(res_non_utf8.bytes, md_v1.as_bytes());
+        assert!(res_non_utf8.editable_diverged);
+        assert_eq!(fs::read(&editable_path).unwrap(), non_utf8);
+
+        // 3. Verify `LocalSourceDiverged` and `PrdSourceUnavailable` reason strings omit raw
+        // absolute host paths (R005).
+        let host_prefix = tmp.path().display().to_string();
+        let md_local = sample_prd_markdown("Local Diverged", &[("R001", "Diverged.")]);
+        fs::write(&editable_path, &md_local).unwrap();
+        let md_other = sample_prd_markdown("Other Edit", &[("R001", "Other.")]);
+        let meta_other = ParsedPrdSyncMetadata::from_parsed_prd(&parse_prd(&md_other).unwrap());
+        let err_div = store
+            .sync_prd_bytes_if_base(
+                prd_id.clone(),
+                md_other.as_bytes(),
+                meta_other,
+                &base_v1,
+                actor("human:bob"),
+                t0.checked_add_secs(2).unwrap(),
+            )
+            .unwrap_err();
+        let div_reason = &err_div.prd_conflict().expect("PrdConflict").reason;
+        assert!(
+            !div_reason.contains(&host_prefix),
+            "LocalSourceDiverged reason leaked host path: {div_reason}"
+        );
+
+        fs::remove_dir_all(store.verified_prd_sources_dir()).unwrap();
+        let err_unavail = store.read_verified_prd_source(&prd_id).unwrap_err();
+        match err_unavail {
+            StoreError::PrdSourceUnavailable { reason, .. } => {
+                assert!(
+                    !reason.contains(&host_prefix),
+                    "PrdSourceUnavailable reason leaked host path: {reason}"
+                );
+            }
+            other => panic!("expected PrdSourceUnavailable, got {other:?}"),
+        }
+    }
 }
