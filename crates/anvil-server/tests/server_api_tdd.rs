@@ -8989,4 +8989,48 @@ async fn t101_verified_source_comparison_after_competing_write_and_divergent_loc
     assert_ne!(missing.source_digest, missing.content_digest);
     assert!(!missing.parse_warnings.is_empty());
     assert_eq!(std::fs::read_to_string(&managed).unwrap(), md_local_draft);
+
+    // F001: Revising a non-existent PRD returns HTTP 404 `prd_not_found` (not 409 `stale_state`).
+    let csrf = server.csrf_token().unwrap();
+    let (status, not_found_err): (_, ApiV2ErrorEnvelope) = read_json(
+        server
+            .router()
+            .oneshot(post_json_req(
+                &format!("/api/v2/repositories/{}/prds/no-such-prd/revise", h.repo_id),
+                csrf,
+                &PrdReviseRequestV2 {
+                    expected_revision: 1,
+                    expected_source_digest: Some(sha256_hex(SAMPLE_PRD_MD.as_bytes())),
+                    markdown: SAMPLE_PRD_MD.to_owned(),
+                },
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(not_found_err.error.code, "prd_not_found");
+    assert!(not_found_err.error.message.contains("PRD-no-such-prd"));
+    assert!(!not_found_err.error.message.contains("Reload"));
+
+    // F003: A stale request carrying `[REDACTED]` on an unavailable PRD returns 409 `stale_state`
+    // rather than `content_unavailable`.
+    let (status, stale_redacted_err): (_, ApiV2ErrorEnvelope) = read_json(
+        server
+            .router()
+            .oneshot(post_json_req(
+                &format!("{uri}/revise"),
+                csrf,
+                &PrdReviseRequestV2 {
+                    expected_revision: 1,
+                    expected_source_digest: Some(sha256_hex(SAMPLE_PRD_MD.as_bytes())),
+                    markdown: format!("{SAMPLE_PRD_MD}\n{}\n", anvil_core::REDACTED),
+                },
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(stale_redacted_err.error.code, "stale_state");
 }

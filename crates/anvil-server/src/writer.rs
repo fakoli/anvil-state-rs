@@ -1221,6 +1221,8 @@ fn exec_revise_prd(
     };
     if markdown.contains(anvil_core::REDACTED)
         && let Ok(existing_prd) = store.get_prd(&pid)
+        && existing_prd.revision == expected_revision
+        && existing_prd.content_sha256 == expected_sha
         && let Ok(current_doc) = project_stored_prd(repo, &existing_prd)
         && !current_doc.content_available
     {

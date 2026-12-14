@@ -1508,6 +1508,13 @@ async fn preview_prd_action(
                 let verified = ro
                     .read_verified_prd_source(&canon_prd)
                     .map_err(|e| crate::error::map_store_error(&e, &forbidden))?;
+                let row_rev = u64::try_from(r).unwrap_or(1);
+                if verified.revision != row_rev || verified.source_sha256 != sha {
+                    return Err(ApiError::conflict(
+                        "stale_state",
+                        "PRD revision or content changed since read. Refresh and retry.",
+                    ));
+                }
                 let (open_decisions, _, _) = extract_prd_decisions(&pid_c, &verified.markdown);
                 if !open_decisions.iter().any(|item| item.id == dec_id) {
                     return Err(ApiError::not_found(

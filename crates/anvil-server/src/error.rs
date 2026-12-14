@@ -313,8 +313,14 @@ fn map_prd_conflict(details: &PrdConflictDetails, forbidden_paths: &[&Path]) -> 
         (Some(exp), None) => format!(" (expected revision {exp}, PRD not found)"),
         (None, None) => String::new(),
     };
-    let (code, message) = match details.kind {
+    let (status, code, message) = match details.kind {
+        PrdConflictKind::Missing => (
+            StatusCode::NOT_FOUND,
+            "prd_not_found",
+            format!("PRD {} was not found.", details.prd_id),
+        ),
         PrdConflictKind::AlreadyExists => (
+            StatusCode::CONFLICT,
             "prd_already_exists",
             format!(
                 "PRD {} already exists{rev_context}. Reload the existing PRD to compare before resubmitting.",
@@ -322,16 +328,17 @@ fn map_prd_conflict(details: &PrdConflictDetails, forbidden_paths: &[&Path]) -> 
             ),
         ),
         PrdConflictKind::LocalSourceDiverged => (
+            StatusCode::CONFLICT,
             "stale_state",
             format!(
                 "PRD {} has unsubmitted local edits that diverge from the stored revision{rev_context}. Reload to compare and reconcile before resubmitting.",
                 details.prd_id
             ),
         ),
-        PrdConflictKind::Missing
-        | PrdConflictKind::RevisionMismatch
+        PrdConflictKind::RevisionMismatch
         | PrdConflictKind::DigestMismatch
         | PrdConflictKind::InputChangedSinceRead => (
+            StatusCode::CONFLICT,
             "stale_state",
             format!(
                 "PRD {} changed since read{rev_context}. Reload the latest submitted PRD to compare and resubmit.",
@@ -339,5 +346,5 @@ fn map_prd_conflict(details: &PrdConflictDetails, forbidden_paths: &[&Path]) -> 
             ),
         ),
     };
-    ApiError::with_forbidden_paths(StatusCode::CONFLICT, code, message, forbidden_paths)
+    ApiError::with_forbidden_paths(status, code, message, forbidden_paths)
 }
