@@ -40,8 +40,10 @@ use serde::{Deserialize, Serialize};
 use crate::claims::{
     self, AttestProgressInput, ClaimIdentity, ConflictHolderDiagnostics, RenewalOutcome,
 };
-use crate::error::{EventLogCorruptionKind, PrdConflictDetails, PrdConflictKind, StoreError};
-use crate::prd_store::{VerifiedPrdSource, read_verified_prd_source_on_conn};
+use crate::error::{EventLogCorruptionKind, StoreError};
+use crate::prd_store::{
+    PrdWriteBase, VerifiedPrdSource, check_prd_write_base, read_verified_prd_source_on_conn,
+};
 use crate::projection;
 use crate::schema::{SCHEMA_V2_DDL, SCHEMA_VERSION, open_readonly_connection};
 use crate::snapshot::{
@@ -242,6 +244,12 @@ fn validate_check_completed_data(data: &CheckCompletedData) -> Result<(), StoreE
         });
     }
     Ok(())
+}
+
+enum PrdTransitionGuard<'a> {
+    None,
+    Inspected(&'a PrdView),
+    ExpectedBase(&'a ExpectedPrdRevision),
 }
 
 enum BatchKind<'a> {
@@ -702,7 +710,15 @@ impl Store {
         actor: ActorId,
         now: Timestamp,
     ) -> Result<Event, StoreError> {
-        self.transition_prd_inner(prd_id, None, None, to, note, authority, actor, now)
+        self.transition_prd_inner(
+            prd_id,
+            PrdTransitionGuard::None,
+            to,
+            note,
+            authority,
+            actor,
+            now,
+        )
     }
 
     /// Transition an existing PRD status only when the current persisted revision and source
@@ -722,8 +738,7 @@ impl Store {
     ) -> Result<Event, StoreError> {
         self.transition_prd_inner(
             prd_id,
-            None,
-            Some(expected_base),
+            PrdTransitionGuard::ExpectedBase(expected_base),
             to,
             note,
             authority,
@@ -743,8 +758,7 @@ impl Store {
     ) -> Result<Event, StoreError> {
         self.transition_prd_inner(
             &inspected.prd_id,
-            Some(inspected),
-            None,
+            PrdTransitionGuard::Inspected(inspected),
             PrdStatus::Approved,
             note,
             authority,
@@ -757,8 +771,7 @@ impl Store {
     fn transition_prd_inner(
         &self,
         prd_id: &PrdId,
-        inspected: Option<&PrdView>,
-        expected_base: Option<&ExpectedPrdRevision>,
+        guard: PrdTransitionGuard<'_>,
         to: PrdStatus,
         note: Option<String>,
         authority: Option<&ApprovalAuthority>,
@@ -772,68 +785,23 @@ impl Store {
             prd_id.as_str(),
             now,
             |lock, conn| {
-                let prd = match projection::load_prd(conn, prd_id) {
-                    Ok(prd) => prd,
-                    Err(StoreError::NotFound { kind: "PRD", .. }) => {
-                        if let Some(expected) = expected_base {
-                            return Err(StoreError::PrdConflict(Box::new(PrdConflictDetails {
-                                prd_id: prd_id.to_string(),
-                                kind: PrdConflictKind::Missing,
-                                expected_revision: Some(expected.expected_revision),
-                                expected_source_sha256: Some(
-                                    expected.expected_source_sha256.clone(),
-                                ),
-                                actual_revision: None,
-                                actual_source_sha256: None,
-                                reason: format!(
-                                    "PRD {} does not exist (expected revision {} with digest {})",
-                                    prd_id,
-                                    expected.expected_revision,
-                                    expected.expected_source_sha256
-                                ),
-                            })));
-                        }
-                        return Err(StoreError::NotFound {
-                            kind: "PRD",
-                            id: prd_id.to_string(),
-                        });
-                    }
+                let existing = match projection::load_prd(conn, prd_id) {
+                    Ok(prd) => Some(prd),
+                    Err(StoreError::NotFound { kind: "PRD", .. }) => None,
                     Err(err) => return Err(err),
                 };
-                if let Some(expected) = expected_base {
-                    if prd.revision != expected.expected_revision {
-                        return Err(StoreError::PrdConflict(Box::new(PrdConflictDetails {
-                            prd_id: prd_id.to_string(),
-                            kind: PrdConflictKind::RevisionMismatch,
-                            expected_revision: Some(expected.expected_revision),
-                            expected_source_sha256: Some(expected.expected_source_sha256.clone()),
-                            actual_revision: Some(prd.revision),
-                            actual_source_sha256: Some(prd.content_sha256.clone()),
-                            reason: format!(
-                                "PRD {} changed since inspection (expected revision {}, current revision {})",
-                                prd_id, expected.expected_revision, prd.revision
-                            ),
-                        })));
-                    }
-                    if prd.content_sha256 != expected.expected_source_sha256 {
-                        return Err(StoreError::PrdConflict(Box::new(PrdConflictDetails {
-                            prd_id: prd_id.to_string(),
-                            kind: PrdConflictKind::DigestMismatch,
-                            expected_revision: Some(expected.expected_revision),
-                            expected_source_sha256: Some(expected.expected_source_sha256.clone()),
-                            actual_revision: Some(prd.revision),
-                            actual_source_sha256: Some(prd.content_sha256.clone()),
-                            reason: format!(
-                                "PRD {} source digest changed since inspection at revision {} (expected {}, current {})",
-                                prd_id,
-                                prd.revision,
-                                expected.expected_source_sha256,
-                                prd.content_sha256
-                            ),
-                        })));
-                    }
+                if let PrdTransitionGuard::ExpectedBase(expected) = guard {
+                    check_prd_write_base(
+                        prd_id,
+                        &PrdWriteBase::Revision(expected.clone()),
+                        existing.as_ref(),
+                    )?;
                 }
-                if let Some(inspected) = inspected {
+                let prd = existing.ok_or_else(|| StoreError::NotFound {
+                    kind: "PRD",
+                    id: prd_id.to_string(),
+                })?;
+                if let PrdTransitionGuard::Inspected(inspected) = guard {
                     self.check_inspected_prd(lock, inspected, &prd)?;
                 }
                 validate_prd_transition(prd.status, to, Some(&actor), authority)?;

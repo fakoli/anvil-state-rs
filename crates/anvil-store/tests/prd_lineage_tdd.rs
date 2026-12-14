@@ -2423,6 +2423,10 @@ mod backup {
             fs::copy(src.join(name), dst.join(name)).unwrap();
         }
     }
+}
+
+mod prd_concurrency {
+    use super::*;
 
     #[test]
     fn t001_two_handle_create_race_rejects_second_without_touching_files_or_events() {
@@ -3274,11 +3278,10 @@ mod backup {
 
         let handle = thread::spawn(move || {
             let store_worker = Store::open(&state_dir_worker).unwrap();
-            // Signal right after opening and before blocking on state.lock inside sync_prd_from_file_if_base.
-            // Note: initial read happens before lock; wait on barrier after initial read?
-            // Instead, we mutate right after barrier once lock is held; if the initial read sees v3,
-            // it fails InvalidInput; if initial read sees v2 and waits on lock, under-lock re-read
-            // sees v3 and fails InputChangedSinceRead. Either way, zero events are committed!
+            // Signal before entering `sync_prd_from_file_if_base`, which reads `source_file`
+            // strictly under `state.lock`. While the main thread holds `state.lock` and mutates
+            // `editable_path` to `md_local_v3`, the worker deterministically observes the drift
+            // under lock and returns `PrdConflictKind::InputChangedSinceRead`.
             barrier_worker.wait();
             store_worker.sync_prd_from_file_if_base(
                 prd_id_worker,
@@ -3296,12 +3299,22 @@ mod backup {
         lock_file.unlock().unwrap();
 
         let midflight_err = handle.join().unwrap().unwrap_err();
+        let midflight_conflict = midflight_err
+            .prd_conflict()
+            .expect("mid-flight input change must return typed PrdConflict");
+        assert_eq!(
+            midflight_conflict.kind,
+            PrdConflictKind::InputChangedSinceRead
+        );
+        assert_eq!(midflight_conflict.prd_id, prd_id.as_str());
+        assert_eq!(midflight_conflict.expected_revision, Some(1));
+        assert_eq!(midflight_conflict.actual_revision, Some(1));
         assert!(
-            midflight_err
-                .prd_conflict()
-                .is_some_and(|c| c.kind == PrdConflictKind::InputChangedSinceRead)
-                || matches!(midflight_err, StoreError::Io(_)),
-            "mid-flight input file change must be rejected, got {midflight_err:?}"
+            !midflight_conflict
+                .reason
+                .contains(&tmp.path().display().to_string()),
+            "InputChangedSinceRead reason leaked host path: {}",
+            midflight_conflict.reason
         );
         assert_eq!(fs::read(store.events_log_path()).unwrap(), events_before);
 
@@ -3407,7 +3420,9 @@ mod backup {
         let base_v1 = PrdWriteBase::from_prd(&store.get_prd(&prd_id).unwrap());
         let editable_path = store.managed_prd_path(&prd_id);
 
-        // 1. Oversized (> MAX_PRD_BYTES) local editable file must NOT break verified reads.
+        // 1. Oversized (> MAX_PRD_BYTES) local editable file must NOT break verified reads,
+        // MUST trigger `LocalSourceDiverged` under `RejectIfDiverged`, and MUST allow
+        // `AllowExplicitLocalSubmit` to overwrite it with valid PRD bytes (F2).
         let oversized = vec![b'x'; MAX_PRD_BYTES + 64];
         fs::write(&editable_path, &oversized).unwrap();
         let res_oversized = store.read_verified_prd_source(&prd_id).unwrap();
@@ -3418,6 +3433,32 @@ mod backup {
         assert_eq!(res_oversized.editable_sha256, None);
         assert_eq!(fs::read(&editable_path).unwrap().len(), MAX_PRD_BYTES + 64);
 
+        let host_prefix = tmp.path().display().to_string();
+        let md_other = sample_prd_markdown("Other Edit", &[("R001", "Other.")]);
+        let meta_other = ParsedPrdSyncMetadata::from_parsed_prd(&parse_prd(&md_other).unwrap());
+        let err_oversized_reject = store
+            .sync_prd_bytes_if_base(
+                prd_id.clone(),
+                md_other.as_bytes(),
+                meta_other.clone(),
+                &base_v1,
+                actor("human:bob"),
+                t0.checked_add_secs(2).unwrap(),
+            )
+            .unwrap_err();
+        let oversized_conflict = err_oversized_reject
+            .prd_conflict()
+            .expect("oversized editable file under RejectIfDiverged must return PrdConflict");
+        assert_eq!(
+            oversized_conflict.kind,
+            PrdConflictKind::LocalSourceDiverged
+        );
+        assert!(
+            !oversized_conflict.reason.contains(&host_prefix),
+            "oversized LocalSourceDiverged reason leaked host path: {}",
+            oversized_conflict.reason
+        );
+
         // 2. Non-UTF-8 / binary corrupt local editable file must NOT break verified reads.
         let non_utf8 = vec![0xff, 0xfe, 0x00, 0x80, b'b', b'a', b'd'];
         fs::write(&editable_path, &non_utf8).unwrap();
@@ -3427,21 +3468,18 @@ mod backup {
         assert!(res_non_utf8.editable_diverged);
         assert_eq!(fs::read(&editable_path).unwrap(), non_utf8);
 
-        // 3. Verify `LocalSourceDiverged` and `PrdSourceUnavailable` reason strings omit raw
-        // absolute host paths (R005).
-        let host_prefix = tmp.path().display().to_string();
+        // 3. Verify `LocalSourceDiverged` and `PrdSourceUnavailable` (including oversized legacy
+        // fallback, F6) reason strings omit raw absolute host paths (R005).
         let md_local = sample_prd_markdown("Local Diverged", &[("R001", "Diverged.")]);
         fs::write(&editable_path, &md_local).unwrap();
-        let md_other = sample_prd_markdown("Other Edit", &[("R001", "Other.")]);
-        let meta_other = ParsedPrdSyncMetadata::from_parsed_prd(&parse_prd(&md_other).unwrap());
         let err_div = store
             .sync_prd_bytes_if_base(
                 prd_id.clone(),
                 md_other.as_bytes(),
-                meta_other,
+                meta_other.clone(),
                 &base_v1,
                 actor("human:bob"),
-                t0.checked_add_secs(2).unwrap(),
+                t0.checked_add_secs(3).unwrap(),
             )
             .unwrap_err();
         let div_reason = &err_div.prd_conflict().expect("PrdConflict").reason;
@@ -3450,10 +3488,32 @@ mod backup {
             "LocalSourceDiverged reason leaked host path: {div_reason}"
         );
 
+        // Explicitly overwriting an oversized editable file via AllowExplicitLocalSubmit succeeds.
+        fs::write(&editable_path, &oversized).unwrap();
+        let recovered = store
+            .sync_prd_bytes_if_base_with_policy(
+                prd_id.clone(),
+                md_other.as_bytes(),
+                meta_other,
+                &base_v1,
+                DivergentLocalPolicy::AllowExplicitLocalSubmit,
+                actor("human:alice"),
+                t0.checked_add_secs(4).unwrap(),
+            )
+            .unwrap();
+        assert!(matches!(recovered, PrdSyncOutcome::Revised { ref prd, .. } if prd.revision == 2));
+        assert_eq!(fs::read_to_string(&editable_path).unwrap(), md_other);
+
+        // Legacy fallback with oversized editable file returns PrdSourceUnavailable (F6), not Io(InvalidData).
         fs::remove_dir_all(store.verified_prd_sources_dir()).unwrap();
+        fs::write(&editable_path, &oversized).unwrap();
         let err_unavail = store.read_verified_prd_source(&prd_id).unwrap_err();
         match err_unavail {
-            StoreError::PrdSourceUnavailable { reason, .. } => {
+            StoreError::PrdSourceUnavailable {
+                revision: 2,
+                reason,
+                ..
+            } => {
                 assert!(
                     !reason.contains(&host_prefix),
                     "PrdSourceUnavailable reason leaked host path: {reason}"
