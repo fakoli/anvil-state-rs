@@ -209,8 +209,34 @@ fn validate_project_id(s: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
+fn validate_prd_slug(slug: &str, max_len: usize) -> Result<(), &'static str> {
+    if slug.is_empty() || slug.len() > max_len {
+        return Err("PRD slug length out of bounds");
+    }
+    let bytes = slug.as_bytes();
+    if !bytes[0].is_ascii_alphanumeric() {
+        return Err("PRD slug must start with ASCII alphanumeric");
+    }
+    if bytes[bytes.len() - 1] == b'.' {
+        return Err("PRD slug cannot end with '.'");
+    }
+    if slug.contains("..") {
+        return Err("PRD slug cannot contain adjacent dots '..'");
+    }
+    if !bytes
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return Err("PRD slug may only contain ASCII alphanumeric, '-', '_', or '.'");
+    }
+    Ok(())
+}
+
 fn validate_prd_id(s: &str) -> Result<(), &'static str> {
-    validate_prefixed_slug(s, "PRD-", 60)
+    let Some(rest) = s.strip_prefix("PRD-") else {
+        return Err("missing required 'PRD-' prefix");
+    };
+    validate_prd_slug(rest, 60)
 }
 
 fn validate_bare_task_id(s: &str) -> Result<(), &'static str> {
@@ -240,18 +266,10 @@ fn validate_bare_task_id(s: &str) -> Result<(), &'static str> {
 
 fn validate_task_id(s: &str) -> Result<(), &'static str> {
     if let Some((prefix, bare)) = s.split_once(':') {
-        if prefix.is_empty() || prefix.len() > 64 {
-            return Err("PRD prefix length must be 1..=64");
-        }
-        let mut bytes = prefix.bytes();
-        let Some(first) = bytes.next() else {
-            return Err("PRD prefix cannot be empty");
-        };
-        if !first.is_ascii_alphanumeric() {
-            return Err("PRD prefix must start with ASCII alphanumeric");
-        }
-        if !bytes.all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
-            return Err("PRD prefix may only contain ASCII alphanumeric, '-', or '_'");
+        if let Some(rest) = prefix.strip_prefix("PRD-") {
+            validate_prd_slug(rest, 60)?;
+        } else {
+            validate_prd_slug(prefix, 64)?;
         }
         validate_bare_task_id(bare)
     } else {

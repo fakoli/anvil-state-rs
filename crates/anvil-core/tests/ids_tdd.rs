@@ -348,3 +348,44 @@ fn t104_shared_bidi_and_workspace_label_policy_enforces_unicode_controls_and_sec
         assert!(!msg.contains("12345678"), "{msg}");
     }
 }
+
+#[test]
+fn t103_dotted_prd_ids_and_qualified_task_ids_preserve_dot_vs_dash_and_reject_path_like_inputs() {
+    let dotted = PrdId::new("PRD-v0.5-cutover").unwrap();
+    let dashed = PrdId::new("PRD-v0-5-cutover").unwrap();
+    assert_ne!(dotted, dashed, "dot and dash PRD IDs must stay distinct");
+    assert_eq!(dotted.as_str(), "PRD-v0.5-cutover");
+    assert!(PrdId::new("PRD-v0.5.1-rc.2").is_ok());
+
+    let dotted_task = TaskId::qualify("v0.5-cutover", "T001").unwrap();
+    let dashed_task = TaskId::qualify("v0-5-cutover", "T001").unwrap();
+    assert_ne!(
+        dotted_task, dashed_task,
+        "dot and dash qualified task IDs must stay distinct"
+    );
+    assert_eq!(dotted_task.as_str(), "v0.5-cutover:T001");
+    assert_eq!(dotted_task.prd_prefix(), Some("v0.5-cutover"));
+    assert_eq!(dotted_task.bare_part(), "T001");
+    assert!(TaskId::new("PRD-v0.5-cutover:T001.2").is_ok());
+
+    let rejected_slugs = [
+        "../x", ".x", "x.", "a..b", "a/b", "a\\b", "a\0b", "a\nb", "v0.5.", ".v0.5", "v0..5",
+    ];
+    for bad in rejected_slugs {
+        let prd_candidate = format!("PRD-{bad}");
+        assert!(
+            PrdId::new(&prd_candidate).is_err(),
+            "PrdId must reject malformed/path-like slug {prd_candidate:?}"
+        );
+        let task_candidate = format!("{bad}:T001");
+        assert!(
+            TaskId::new(&task_candidate).is_err(),
+            "TaskId must reject malformed/path-like prefix {task_candidate:?}"
+        );
+        let prefixed_task = format!("PRD-{bad}:T001");
+        assert!(
+            TaskId::new(&prefixed_task).is_err(),
+            "TaskId must reject malformed PRD-prefixed slug {prefixed_task:?}"
+        );
+    }
+}

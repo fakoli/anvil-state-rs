@@ -104,8 +104,8 @@ pub use prd_parser::{
     MAX_RICH_SECTION_BYTES, MAX_TITLE_BYTES, PRD_MATERIAL_TITLE_SENTINEL, ParsedAssumption,
     ParsedFeature, ParsedPrd, ParsedRelease, ParsedRequirement, ParsedTask, PrdDecisionError,
     PrdDecisionItem, PrdDecisionKind, PrdDecisionResolution, PrdDecisionsReport, PrdErrorCode,
-    PrdParseDiagnostic, PrdParseError, PrdRichContext, Predicate, PredicateOp, RichBlock,
-    RichSection, RichSectionKind, TaskClaimKind, TaskClaimSpec, TaskPriority, TaskType,
+    PrdParseDiagnostic, PrdParseError, PrdParseNotice, PrdRichContext, Predicate, PredicateOp,
+    RichBlock, RichSection, RichSectionKind, TaskClaimKind, TaskClaimSpec, TaskPriority, TaskType,
     apply_prd_decision_resolution, compute_material_sha256, extract_prd_decisions,
     extract_prd_decisions_from_parsed, parse_prd,
 };

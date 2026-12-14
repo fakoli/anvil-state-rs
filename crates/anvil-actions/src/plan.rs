@@ -17,6 +17,7 @@ pub struct PrdDisplay {
     pub context: anvil_core::PrdRichContext,
     pub readiness: anvil_core::ReadinessReport,
     pub decisions: anvil_core::PrdDecisionsReport,
+    pub notices: Vec<anvil_core::PrdParseNotice>,
 }
 
 /// Parse and validate already-verified submitted Markdown for display without re-statting
@@ -39,6 +40,7 @@ pub fn inspect_verified_markdown_for_display(
             &parsed,
         ),
         context: parsed.rich_context,
+        notices: parsed.notices,
     })
 }
 

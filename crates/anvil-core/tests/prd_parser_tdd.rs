@@ -2049,3 +2049,262 @@ Reject whitespace in fragment.
         "fragment containing whitespace must be rejected"
     );
 }
+
+#[test]
+fn t001_wrapped_bullets_nested_bullets_and_fenced_blocks_preserve_full_text() {
+    let fixture = include_str!("fixtures/real_shape_wrapped_and_intro.md");
+    let first = parse_prd(fixture).expect("wrapped/intro fixture must parse cleanly");
+    let second = parse_prd(fixture).expect("second parse must succeed");
+    assert_eq!(
+        first, second,
+        "repeated parses of fixture must return identical results"
+    );
+
+    // 3-line wrapped requirement + nested bullets + fenced JSON block
+    let r1 = first
+        .requirements
+        .iter()
+        .find(|r| r.id == "R001")
+        .expect("R001 must be parsed");
+    assert!(
+        r1.text.contains("Keep the full text of wrapped bullets across three lines so nothing is truncated when authors wrap at eighty columns."),
+        "wrapped 3-line requirement prose must be joined cleanly, got: {:?}",
+        r1.text
+    );
+    assert!(
+        r1.text.contains("- Preserve nested bullet details")
+            && r1.text.contains("- Preserve second nested detail"),
+        "nested bullets under requirement must survive, got: {:?}",
+        r1.text
+    );
+    assert!(
+        r1.text.contains("```json") && r1.text.contains(r#"{"wrapped": true, "nested": 2}"#),
+        "fenced block under requirement must survive, got: {:?}",
+        r1.text
+    );
+
+    // 3-line wrapped task acceptance criterion + nested bullets + fenced text block
+    let t1 = first
+        .tasks
+        .iter()
+        .find(|t| t.id.as_str() == "T001")
+        .expect("T001 must be parsed");
+    assert_eq!(t1.acceptance_criteria.len(), 2);
+    let ac1 = &t1.acceptance_criteria[0];
+    assert!(
+        ac1.contains("When a criterion wraps over three lines with additional context on line two and completion details on line three, the parser keeps all lines."),
+        "wrapped 3-line acceptance criterion must be joined cleanly, got: {ac1:?}"
+    );
+    assert!(
+        ac1.contains("- Nested check one") && ac1.contains("- Nested check two"),
+        "nested bullets under task acceptance criterion must survive, got: {ac1:?}"
+    );
+    assert!(
+        ac1.contains("```text") && ac1.contains("expected-output: ok"),
+        "fenced block under task acceptance criterion must survive, got: {ac1:?}"
+    );
+
+    // Rich section same-document heading link and type brackets preserved
+    assert_eq!(first.rich_context.sections.len(), 1);
+    let rich_block = &first.rich_context.sections[0].blocks[0];
+    assert!(rich_block.asset_references.contains(&"#summary".to_owned()));
+    assert!(rich_block.markdown.contains("Result<Draft, Error>"));
+
+    // Verify unused-text notices carry exact original 1-based line numbers
+    let line_of = |needle: &str| {
+        fixture
+            .lines()
+            .enumerate()
+            .find_map(|(idx, line)| line.contains(needle).then_some(idx + 1))
+            .expect("fixture needle must exist")
+    };
+    let expected_notices = [
+        ("goals", line_of("Introductory note in goals")),
+        ("requirements", line_of("Requirements below cover")),
+        ("features", line_of("Features group the parser work")),
+        ("tasks", line_of("Tasks below execute in dependency order.")),
+        ("Appendix", line_of("Supplemental background paragraph")),
+    ];
+    for (section, expected_line) in expected_notices {
+        assert!(
+            first
+                .notices
+                .iter()
+                .any(|n| n.section == section && n.line == expected_line),
+            "expected notice for section={section:?} at line {expected_line}, got: {:?}",
+            first.notices
+        );
+    }
+
+    // Second sanitized fixture (dotted release shape) parses deterministically with zero notices.
+    let dotted_fixture = include_str!("fixtures/real_shape_dotted_release.md");
+    let d1 = parse_prd(dotted_fixture).expect("dotted release fixture must parse");
+    let d2 = parse_prd(dotted_fixture).expect("second dotted parse must succeed");
+    assert_eq!(d1, d2);
+    assert!(
+        d1.notices.is_empty(),
+        "expected zero notices, got {:?}",
+        d1.notices
+    );
+    assert_eq!(d1.requirements.len(), 2);
+    assert!(
+        d1.requirements[0]
+            .text
+            .contains("qualified task IDs while keeping dot and dash distinct.")
+    );
+}
+
+#[test]
+fn t007_malformed_labels_are_rejected_with_line_number_and_expected_format_without_renumbering() {
+    // 1. Malformed requirement label `RX2:`
+    let bad_req = "\
+# Project: Bad Req Label
+
+## Summary
+
+Validate labels.
+
+## Goals
+
+- Reject malformed labels.
+
+## Requirements
+
+- RX2: This must fail with line 13 and expected format.
+";
+    let err = parse_prd(bad_req).unwrap_err();
+    assert!(
+        err.diagnostics.iter().any(|d| {
+            d.code == PrdErrorCode::InvalidId
+                && d.line == 13
+                && d.message.contains("RX2")
+                && d.message.contains("R<digits>")
+        }),
+        "expected InvalidId at line 13 for RX2:, got: {:?}",
+        err.diagnostics
+    );
+
+    // 2. Malformed task heading `### Task 2: ...`
+    let bad_task_heading = "\
+# Project: Bad Task Heading
+
+## Summary
+
+Validate labels.
+
+## Goals
+
+- Reject malformed labels.
+
+## Requirements
+
+- R001: Keep strict IDs.
+
+## Tasks
+
+### Task 2: Must be rejected without renumbering
+";
+    let err = parse_prd(bad_task_heading).unwrap_err();
+    assert!(
+        err.diagnostics.iter().any(|d| {
+            d.code == PrdErrorCode::InvalidId
+                && d.line == 17
+                && d.message.contains("Task 2")
+                && d.message.contains("T<3-9 digits>")
+        }),
+        "expected InvalidId at line 17 for '### Task 2:', got: {:?}",
+        err.diagnostics
+    );
+
+    // 3. Malformed task label in preamble (`Task 2: ...` without `###`)
+    let bad_task_preamble = "\
+# Project: Bad Task Preamble
+
+## Summary
+
+Validate labels.
+
+## Goals
+
+- Reject malformed labels.
+
+## Requirements
+
+- R001: Keep strict IDs.
+
+## Tasks
+
+Task 2: Must also be rejected with exact line number.
+
+### T001: Valid task
+";
+    let err = parse_prd(bad_task_preamble).unwrap_err();
+    assert!(
+        err.diagnostics.iter().any(|d| {
+            d.code == PrdErrorCode::InvalidId
+                && d.line == 17
+                && d.message.contains("Task 2")
+                && d.message.contains("### T<3-9 digits>")
+        }),
+        "expected InvalidId at line 17 for preamble 'Task 2:', got: {:?}",
+        err.diagnostics
+    );
+
+    // 4. Malformed feature label in preamble (`Feature 2: ...`)
+    let bad_feature_preamble = "\
+# Project: Bad Feature Preamble
+
+## Summary
+
+Validate labels.
+
+## Goals
+
+- Reject malformed labels.
+
+## Requirements
+
+- R001: Keep strict IDs.
+
+## Features
+
+Feature 2: Must be rejected with line 17.
+
+### F001: Valid feature
+
+**Requirements:** R001
+";
+    let err = parse_prd(bad_feature_preamble).unwrap_err();
+    assert!(
+        err.diagnostics.iter().any(|d| {
+            d.code == PrdErrorCode::InvalidId
+                && d.line == 17
+                && d.message.contains("Feature 2")
+                && d.message.contains("### F<3+ digits>")
+        }),
+        "expected InvalidId at line 17 for preamble 'Feature 2:', got: {:?}",
+        err.diagnostics
+    );
+
+    // 5. Genuine prose prefixes in Requirements (`Retry: ...`, `Runtime: ...`) remain valid
+    let prose_req = "\
+# Project: Prose Prefix
+
+## Summary
+
+Allow non-ID prose prefixes.
+
+## Goals
+
+- Keep prose requirements working.
+
+## Requirements
+
+- Retry: Back off exponentially on transient errors.
+- Runtime: Bound command execution duration.
+";
+    let parsed = parse_prd(prose_req).expect("prose prefixes without digits must parse cleanly");
+    assert_eq!(parsed.requirements.len(), 2);
+    assert_eq!(parsed.requirements[0].id, "R001");
+    assert_eq!(parsed.requirements[1].id, "R002");
+}

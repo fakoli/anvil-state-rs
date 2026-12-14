@@ -2885,6 +2885,7 @@ pub(crate) fn handle_show_prd(
         "rich_context": display.as_ref().map(|view| &view.context),
         "readiness": display.as_ref().map(|view| &view.readiness),
         "open_decisions": display.as_ref().map(|view| &view.decisions.decisions),
+        "parse_notices": display.as_ref().map(|view| view.notices.as_slice()).unwrap_or(&[]),
         "managed_prd_path": managed.display().to_string(),
         "is_approval_current": approval_current,
         "lineage": lineage,

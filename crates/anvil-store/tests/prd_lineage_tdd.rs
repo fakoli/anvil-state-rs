@@ -3522,4 +3522,147 @@ mod prd_concurrency {
             other => panic!("expected PrdSourceUnavailable, got {other:?}"),
         }
     }
+
+    #[test]
+    fn t103_dotted_and_dashed_prds_coexist_with_distinct_managed_files_and_qualified_tasks() {
+        use anvil_core::VerificationContract;
+        use anvil_store::CreateTaskInput;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let state_dir = tmp.path().join(".anvil-rs");
+        let t0 = ts("2026-12-14T11:00:00Z");
+
+        let store = Store::init(
+            &state_dir,
+            ProjectId::new("dotted-ids-store").unwrap(),
+            "Dotted IDs Store",
+            actor("human:owner"),
+            t0,
+            EvidenceGatePolicy::default(),
+        )
+        .unwrap();
+
+        let dotted_id = PrdId::new("PRD-v0.5-cutover").unwrap();
+        let dashed_id = PrdId::new("PRD-v0-5-cutover").unwrap();
+        assert_ne!(dotted_id, dashed_id);
+
+        let dotted_md = sample_prd_markdown("Dotted v0.5 Cutover", &[("R001", "Dotted slug.")]);
+        let dashed_md = sample_prd_markdown("Dashed v0-5 Cutover", &[("R001", "Dashed slug.")]);
+        let dotted_meta = ParsedPrdSyncMetadata::from_parsed_prd(&parse_prd(&dotted_md).unwrap());
+        let dashed_meta = ParsedPrdSyncMetadata::from_parsed_prd(&parse_prd(&dashed_md).unwrap());
+
+        let out_dotted = store
+            .sync_prd_bytes_if_base(
+                dotted_id.clone(),
+                dotted_md.as_bytes(),
+                dotted_meta,
+                &PrdWriteBase::Absent,
+                actor("human:owner"),
+                t0.checked_add_secs(1).unwrap(),
+            )
+            .unwrap();
+        let out_dashed = store
+            .sync_prd_bytes_if_base(
+                dashed_id.clone(),
+                dashed_md.as_bytes(),
+                dashed_meta,
+                &PrdWriteBase::Absent,
+                actor("human:owner"),
+                t0.checked_add_secs(2).unwrap(),
+            )
+            .unwrap();
+
+        let dotted_path = match out_dotted {
+            PrdSyncOutcome::Created { managed_path, .. } => managed_path,
+            other => panic!("expected Created for dotted PRD, got {other:?}"),
+        };
+        let dashed_path = match out_dashed {
+            PrdSyncOutcome::Created { managed_path, .. } => managed_path,
+            other => panic!("expected Created for dashed PRD, got {other:?}"),
+        };
+
+        assert_ne!(dotted_path, dashed_path);
+        assert_eq!(
+            dotted_path.file_name().and_then(|n| n.to_str()),
+            Some("PRD-v0.5-cutover.md")
+        );
+        assert_eq!(
+            dashed_path.file_name().and_then(|n| n.to_str()),
+            Some("PRD-v0-5-cutover.md")
+        );
+
+        let authority = ApprovalAuthority::human_confirmed(actor("human:owner"));
+        for (idx, pid) in [&dotted_id, &dashed_id].into_iter().enumerate() {
+            let base_ts = t0.checked_add_secs(10 + idx as i64 * 5).unwrap();
+            store
+                .transition_prd(
+                    pid,
+                    PrdStatus::Reviewed,
+                    None,
+                    None,
+                    actor("human:owner"),
+                    base_ts,
+                )
+                .unwrap();
+            store
+                .transition_prd(
+                    pid,
+                    PrdStatus::Approved,
+                    None,
+                    Some(&authority),
+                    actor("human:owner"),
+                    base_ts.checked_add_secs(1).unwrap(),
+                )
+                .unwrap();
+        }
+
+        let dotted_task_id = TaskId::new("v0.5-cutover:T001").unwrap();
+        let dashed_task_id = TaskId::new("v0-5-cutover:T001").unwrap();
+        store
+            .create_task(
+                CreateTaskInput {
+                    task_id: dotted_task_id.clone(),
+                    prd_id: dotted_id.clone(),
+                    title: "Dotted cutover task".to_owned(),
+                    acceptance_criteria: vec!["Accept v0.5-cutover:T001".to_owned()],
+                    conflict_files: Vec::new(),
+                    conflict_groups: Vec::new(),
+                    depends_on: Vec::new(),
+                    verification_contract: VerificationContract::default(),
+                },
+                actor("human:owner"),
+                t0.checked_add_secs(30).unwrap(),
+            )
+            .unwrap();
+        store
+            .create_task(
+                CreateTaskInput {
+                    task_id: dashed_task_id.clone(),
+                    prd_id: dashed_id.clone(),
+                    title: "Dashed cutover task".to_owned(),
+                    acceptance_criteria: vec!["Accept v0-5-cutover:T001".to_owned()],
+                    conflict_files: Vec::new(),
+                    conflict_groups: Vec::new(),
+                    depends_on: Vec::new(),
+                    verification_contract: VerificationContract::default(),
+                },
+                actor("human:owner"),
+                t0.checked_add_secs(31).unwrap(),
+            )
+            .unwrap();
+
+        assert_eq!(store.get_task(&dotted_task_id).unwrap().prd_id, dotted_id);
+        assert_eq!(store.get_task(&dashed_task_id).unwrap().prd_id, dashed_id);
+
+        // Replay equivalence with dotted and dashed PRDs coexisting
+        let (replayed, _report) = Store::replay_from_empty(&state_dir).unwrap();
+        assert_eq!(
+            replayed.get_task(&dotted_task_id).unwrap().prd_id,
+            dotted_id
+        );
+        assert_eq!(
+            replayed.get_task(&dashed_task_id).unwrap().prd_id,
+            dashed_id
+        );
+    }
 }

@@ -833,16 +833,26 @@ pub fn handle_prd(
                 let _ = write_draft_base_sidecar(managed_path, &updated_sidecar);
             }
 
-            let text = format!(
+            let mut text = format!(
                 "PRD {prd_id} {outcome_label} (rev {}, {} reqs, {} tasks) -> {}",
                 prd_view.revision,
                 parsed.requirements.len(),
                 parsed.tasks.len(),
                 managed_path.display()
             );
-            Ok((
-                text,
-                json!({
+            for notice in &parsed.notices {
+                text.push_str(&format!(
+                    "\nNotice [line {}, {}]: {}",
+                    notice.line, notice.section, notice.message
+                ));
+            }
+            let display_text = if contains_disallowed_secret_input(&text) {
+                redact_text(&text)
+            } else {
+                text
+            };
+            let display_json = redact_json_value_preserving_d001_fields(
+                &json!({
                     "outcome": outcome_label,
                     "event_id": event_id,
                     "workspace_key": ws.workspace_key,
@@ -855,8 +865,11 @@ pub fn handle_prd(
                     "managed_prd_path": managed_path.display().to_string(),
                     "requirement_count": parsed.requirements.len(),
                     "task_count": parsed.tasks.len(),
+                    "parse_notices": parsed.notices,
                 }),
-            ))
+                |_| true,
+            );
+            Ok((display_text, display_json))
         }
         PrdCommand::Show {
             id,
@@ -954,11 +967,12 @@ pub fn handle_prd(
             if editable_diverged && source_available {
                 text.push_str("\nUnsubmitted local edits exist in the editable PRD file; submitted revision is unchanged.");
             }
-            let (readiness, open_decisions, context) = if let Some(
+            let (readiness, open_decisions, context, parse_notices) = if let Some(
                 anvil_actions::plan::PrdDisplay {
                     context,
                     readiness,
                     decisions,
+                    notices,
                 },
             ) = source
             {
@@ -966,16 +980,27 @@ pub fn handle_prd(
                 text.push_str(&render_readiness(&prd_id, &readiness));
                 text.push('\n');
                 text.push_str(&render_open_decisions(&prd_id, &decisions));
+                for notice in &notices {
+                    text.push_str(&format!(
+                        "\nNotice [line {}, {}]: {}",
+                        notice.line, notice.section, notice.message
+                    ));
+                }
                 for section in &context.sections {
                     text.push_str(&format!("\n\n## {}\n", section.heading));
                     for block in &section.blocks {
                         text.push_str(&block.markdown);
                     }
                 }
-                (Some(readiness), Some(decisions.decisions), Some(context))
+                (
+                    Some(readiness),
+                    Some(decisions.decisions),
+                    Some(context),
+                    notices,
+                )
             } else {
                 text.push_str("\nReadiness and open decisions unavailable. Rich context unavailable because the verified submitted source is missing, unreadable, out of date or requires redaction.");
-                (None, None, None)
+                (None, None, None, Vec::new())
             };
             let safe_markdown = if context.is_some() {
                 verified_opt.as_ref().and_then(|v| {
@@ -1010,6 +1035,7 @@ pub fn handle_prd(
                 "rich_context": context,
                 "readiness": readiness,
                 "open_decisions": open_decisions,
+                "parse_notices": parse_notices,
                 "managed_prd_path": managed_path.display().to_string(),
                 "is_approval_current": approval_current,
                 "lineage": lineage,
