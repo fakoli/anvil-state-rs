@@ -103,17 +103,21 @@ define_validated_id! {
 }
 
 define_validated_id! {
-    /// Validated PRD identifier (`^PRD-[A-Za-z0-9][A-Za-z0-9_-]{0,59}$`).
+    /// Validated PRD identifier (`^PRD-[A-Za-z0-9][A-Za-z0-9._-]{0,59}$`, no trailing `.`, no `..`).
+    ///
+    /// Supports dotted slugs such as `PRD-v0.5-cutover` while keeping dot and dash distinct
+    /// (`PRD-v0.5-cutover` != `PRD-v0-5-cutover`) and rejecting leading/trailing dots or `..`.
     pub struct PrdId;
     kind = "PrdId";
     validator = validate_prd_id;
 }
 
 define_validated_id! {
-    /// Validated Task identifier (`^([A-Za-z0-9][A-Za-z0-9_-]{0,63}:)?T[0-9]{3,9}(\.[0-9]{1,4}){0,4}$`).
+    /// Validated Task identifier (`^([A-Za-z0-9][A-Za-z0-9._-]{0,63}:)?T[0-9]{3,9}(\.[0-9]{1,4}){0,4}$`,
+    /// with no trailing `.` or `..` in the PRD prefix).
     ///
     /// Supports both bare task IDs (`T001`, `T014.3`) and PRD-qualified task IDs
-    /// (`feature-x:T001`, `default:T001`, `PRD-feature-x:T001`).
+    /// (`v0.5-cutover:T001`, `feature-x:T001`, `default:T001`, `PRD-v0.5-cutover:T001`).
     pub struct TaskId;
     kind = "TaskId";
     validator = validate_task_id;

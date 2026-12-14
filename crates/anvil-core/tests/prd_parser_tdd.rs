@@ -2308,3 +2308,197 @@ Allow non-ID prose prefixes.
     assert_eq!(parsed.requirements[0].id, "R001");
     assert_eq!(parsed.requirements[1].id, "R002");
 }
+
+#[test]
+fn r1_f01_parse_notices_are_capped_with_summary_truncation_notice() {
+    use anvil_core::MAX_PARSE_NOTICES;
+
+    let total_unused = MAX_PARSE_NOTICES + 16;
+    let mut md = String::from(
+        "# Project: Bounded Notices\n\n## Summary\n\nKeep notice count bounded.\n\n## Goals\n\n",
+    );
+    for idx in 1..=total_unused {
+        md.push_str(&format!("Unused goal paragraph number {idx}.\n\n"));
+    }
+    md.push_str("- Keep a valid goal.\n\n## Requirements\n\n- R001: Cap unused-text notices.\n");
+
+    let parsed = parse_prd(&md).expect("PRD with many unused paragraphs must still parse");
+    assert_eq!(
+        parsed.notices.len(),
+        MAX_PARSE_NOTICES + 1,
+        "expected MAX_PARSE_NOTICES + 1 truncation summary notice"
+    );
+    let last = parsed.notices.last().expect("truncation notice must exist");
+    assert_eq!(last.section, "parser");
+    assert_eq!(last.line, 0);
+    assert!(
+        last.message.contains("16 omitted"),
+        "truncation notice must report exact omitted count, got: {:?}",
+        last.message
+    );
+}
+
+#[test]
+fn r1_f02_f03_indented_bullets_and_four_space_nested_fences_parse_cleanly() {
+    let md = "\
+# Project: Indented Bullets and Fences
+
+## Summary
+
+Exercise CommonMark 2/3-space top-level bullets and 4-space/nested fenced blocks.
+
+## Goals
+
+  - Two-space indented goal bullet.
+   - Three-space indented goal bullet.
+
+## Requirements
+
+  - R001: Requirement with a 4-space indented fence and nested bullet fence.
+    - Nested item
+
+      ```json
+      {\"nested\": true}
+      ```
+
+    ```text
+    four-space-fenced-body
+    ```
+   - R002: Three-space indented requirement must not be swallowed.
+
+## Features
+
+### F001: Bullet fences
+
+**Requirements:** R001, R002
+
+## Tasks
+
+### T001: Criterion with 4-space indented fence
+
+**Feature:** F001
+**Priority:** high
+**Acceptance criteria:**
+- Criterion with 4-space indented fence
+    ```text
+    criterion-fence-body
+    ```
+  - Nested check with 6-space fence
+      ```yaml
+      ok: true
+      ```
+- Second criterion must not be swallowed by the 4-space-closed fence.
+
+### T002: Following task must still parse cleanly
+
+**Feature:** F001
+**Priority:** medium
+**Acceptance criteria:**
+- Subsequent task parses cleanly.
+";
+    let parsed = parse_prd(md).expect("indented bullets and 4-space fences must parse cleanly");
+    assert!(
+        parsed.notices.is_empty(),
+        "2/3-space top-level bullets must not become unused notices: {:?}",
+        parsed.notices
+    );
+    assert_eq!(parsed.goals.len(), 2);
+    assert_eq!(parsed.requirements.len(), 2);
+    assert!(parsed.requirements[0].text.contains("{\"nested\": true}"));
+    assert!(
+        parsed.requirements[0]
+            .text
+            .contains("four-space-fenced-body")
+    );
+    assert_eq!(parsed.requirements[1].id, "R002");
+
+    assert_eq!(parsed.tasks.len(), 2);
+    assert_eq!(parsed.tasks[0].acceptance_criteria.len(), 2);
+    assert!(
+        parsed.tasks[0].acceptance_criteria[0].contains("criterion-fence-body")
+            && parsed.tasks[0].acceptance_criteria[0].contains("ok: true")
+    );
+    assert_eq!(
+        parsed.tasks[0].acceptance_criteria[1],
+        "Second criterion must not be swallowed by the 4-space-closed fence."
+    );
+    assert_eq!(parsed.tasks[1].id.as_str(), "T002");
+}
+
+#[test]
+fn r1_f04_f05_f06_prose_digit_prefixes_fenced_intros_and_wrapped_verification_backticks() {
+    let md = "\
+# Project: Prose Prefixes Fenced Intros and Wrapped Verification
+
+## Summary
+
+Validate F04, F05, and F06 fixes.
+
+## Goals
+
+- Allow prose prefixes with digits and fenced intro examples.
+
+## Requirements
+
+Example fenced snippet in requirements intro:
+```text
+r1: not a malformed label
+- not a bullet
+```
+
+- Rust2024: Edition 2024 is used across all workspace crates.
+- React19: Frontend uses React 19 strict mode.
+- RFC9110: HTTP status semantics follow RFC 9110.
+- RS256: JWT signing uses RS256 when enabled.
+- TLS1.3: Transport requires TLS 1.3.
+
+## Features
+
+Example fenced snippet in features intro:
+```text
+f1: not a malformed feature label
+- bullet inside fence
+```
+
+### F001: Valid feature
+
+**Requirements:** R001
+
+## Tasks
+
+Example fenced snippet in tasks intro:
+```text
+t1: not a malformed task label
+- bullet inside fence
+```
+
+### T001: Wrapped verification command
+
+**Feature:** F001
+**Priority:** high
+**Acceptance criteria:**
+- Wrapped verification backticks are stripped after joining.
+**Verification:**
+- `cargo test --locked
+  --workspace`
+";
+    let parsed = parse_prd(md).expect("prose prefixes with digits and fenced intros must parse");
+    assert_eq!(parsed.requirements.len(), 5);
+    assert!(parsed.requirements[0].text.starts_with("Rust2024:"));
+    assert!(parsed.requirements[1].text.starts_with("React19:"));
+    assert!(parsed.requirements[2].text.starts_with("RFC9110:"));
+    assert!(parsed.requirements[3].text.starts_with("RS256:"));
+    assert!(parsed.requirements[4].text.starts_with("TLS1.3:"));
+
+    assert_eq!(parsed.tasks.len(), 1);
+    assert_eq!(
+        parsed.tasks[0].verification_commands,
+        vec!["cargo test --locked --workspace".to_owned()]
+    );
+    assert_eq!(
+        parsed.notices.len(),
+        3,
+        "fenced intro blocks should produce 3 notices without errors: {:?}",
+        parsed.notices
+    );
+}

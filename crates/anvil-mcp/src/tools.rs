@@ -2795,6 +2795,7 @@ pub(crate) fn handle_parse_prd(
         "features_count": parsed.features.len(),
         "tasks_count": parsed.tasks.len(),
         "assumptions_count": parsed.assumptions.len(),
+        "parse_notices": parsed.notices,
     });
     attach_mcp_notices(
         &mut payload,

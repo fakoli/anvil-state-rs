@@ -9200,6 +9200,27 @@ Introductory note before tasks.
         "expected 3 notices in prd show: {show_notices:?}"
     );
 
+    // Human-readable `prd show` output also prints each notice with its 1-based line number (`F11`).
+    let (ok, _, show_human_stdout, show_human_err) = run_cli_with_env(
+        Some(&repo),
+        &env,
+        &[
+            "--state-dir",
+            state.to_str().unwrap(),
+            "prd",
+            "show",
+            "--id",
+            "v0.5-cutover",
+        ],
+    );
+    assert!(ok, "human prd show failed: {show_human_err}");
+    assert!(
+        show_human_stdout.contains("Notice [line 13, requirements]:")
+            && show_human_stdout.contains("Notice [line 19, features]:")
+            && show_human_stdout.contains("Notice [line 27, tasks]:"),
+        "human prd show must print line-numbered notices, got:\n{show_human_stdout}"
+    );
+
     // Approve, plan, and inspect `v0.5-cutover:T001`.
     let (ok, _, stderr, _) = run_cli_with_env(
         Some(&repo),

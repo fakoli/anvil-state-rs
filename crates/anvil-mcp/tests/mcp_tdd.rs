@@ -5213,3 +5213,81 @@ async fn bpc04_f002_f005_f006_read_only_blocks_all_mutations_and_show_prd_uses_v
     );
     ro.shutdown().await;
 }
+
+#[tokio::test]
+async fn r1_f07_mcp_parse_prd_and_show_prd_surface_parse_notices() {
+    let (_tmp, home, repo_dir, env) = make_repo_and_home();
+    let _state_dir = init_workspace(
+        &repo_dir,
+        &home.join(".anvil-rs"),
+        StateLayout::Home,
+        EvidenceGatePolicy::default(),
+    );
+    let cfg = McpServerConfig {
+        project_root: Some(repo_dir.clone()),
+        ..McpServerConfig::default()
+    };
+    let mut client = LiveMcpClient::spawn(cfg, env).await;
+
+    let prd_md = "\
+# Project: MCP Parse Notices
+
+## Summary
+
+Verify MCP parse_prd and show_prd return parse_notices.
+
+## Goals
+
+- Return parse notices from MCP tools.
+
+## Requirements
+
+- R001: Report intro paragraphs with 1-based line numbers.
+
+## Features
+
+### F001: MCP notices
+
+**Requirements:** R001
+
+## Tasks
+
+Introductory note before tasks in MCP test.
+
+### T001: Check MCP notices
+
+**Feature:** F001
+**Priority:** high
+**Acceptance criteria:**
+- MCP parse_prd and show_prd include parse_notices.
+";
+    let draft_path = repo_dir.join("v0.5-mcp.md");
+    fs::write(&draft_path, prd_md).unwrap();
+
+    let parsed = client
+        .call_ok(
+            "parse_prd",
+            json!({
+                "id": "v0.5-mcp",
+                "file": draft_path.to_str().unwrap(),
+                "expect_absent": true
+            }),
+        )
+        .await;
+    let parse_notices = parsed["parse_notices"]
+        .as_array()
+        .expect("MCP parse_prd must return parse_notices array");
+    assert_eq!(parse_notices.len(), 1, "got: {parse_notices:?}");
+    assert_eq!(parse_notices[0]["section"], "tasks");
+    assert_eq!(parse_notices[0]["line"], 23);
+
+    let shown = client
+        .call_ok("show_prd", json!({ "prd": "v0.5-mcp" }))
+        .await;
+    let show_notices = shown["parse_notices"]
+        .as_array()
+        .expect("MCP show_prd must return parse_notices array");
+    assert_eq!(show_notices, parse_notices);
+
+    client.shutdown().await;
+}
