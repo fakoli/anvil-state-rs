@@ -314,8 +314,8 @@ fn cli_end_to_end_strict_lifecycle_verify_apply_and_replay() {
             fs::remove_file(p).unwrap();
         }
     }
-    let (ok, replay_json) = run_json(&state_dir, &["replay"]);
-    assert!(ok, "replay failed: {replay_json}");
+    let (ok, replay_json) = run_json(&state_dir, &["doctor", "--repair", "--yes"]);
+    assert!(ok, "doctor --repair failed: {replay_json}");
     assert_eq!(replay_json["data"]["events_replayed"], expected_count);
 
     let (ok, task_json) = run_json(&state_dir, &["show", "T001"]);
@@ -2446,7 +2446,6 @@ fn cli_anti_gaming_offline_proof_verify_and_disabled_delegated_policy_fail_close
         "submit",
         "verify",
         "apply",
-        "replay",
         "snapshot",
         "keygen",
         "proof",
@@ -3443,8 +3442,15 @@ fn gap_new_17_v03_checkpoint_fixture_recovery_and_strict_schema_rejection() {
         fs::read_to_string(recovered_state.join("events.jsonl")).unwrap(),
         fixture_events
     );
+    let doctor_recovered = run(&recovered_state, &["doctor"]);
+    let replay_finding = doctor_recovered["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["check"] == "replay")
+        .unwrap();
     assert_eq!(
-        run(&recovered_state, &["replay"])["state_sha256"],
+        replay_finding["detail"]["replayed_state_sha256"],
         manifest.state_sha256
     );
     let recovered_source = recovered_state.join("prds/PRD-default.md");
@@ -3624,7 +3630,16 @@ fn exercise_checkpoint_recovery(pinned_reader: Option<&Path>) {
         anvil_core::domain_separated_sha256(anvil_core::DOMAIN_STATE_SNAPSHOT, &expected_document)
             .unwrap();
     assert_eq!(digest(&state), current_digest);
-    assert_eq!(run(&state, &["replay"])["state_sha256"], current_digest);
+    let replay_sha = |state_dir: &Path| -> Value {
+        run(state_dir, &["doctor"])["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["check"] == "replay")
+            .unwrap()["detail"]["replayed_state_sha256"]
+            .clone()
+    };
+    assert_eq!(replay_sha(&state), current_digest);
     assert_eq!(events(&state), lean_events);
     let original = run(&state, &["prd", "show"]);
 
@@ -3633,7 +3648,7 @@ fn exercise_checkpoint_recovery(pinned_reader: Option<&Path>) {
     assert_eq!(run(&state, &parse)["revision"], 2);
     let upgraded_digest = digest(&state);
     assert_ne!(upgraded_digest, current_digest);
-    assert_eq!(run(&state, &["replay"])["state_sha256"], upgraded_digest);
+    assert_eq!(replay_sha(&state), upgraded_digest);
     let expected = parse_prd(&rich).unwrap();
     assert!(!expected.rich_context.is_empty());
     let lineage = Store::open(&state)
@@ -4180,9 +4195,12 @@ fn cli_tdd_batched_plan_ready_1000_tasks_under_1000ms_and_replay_identical() {
     let (ok, replay_json, _, err) = run_cli_with_env(
         None,
         &[("HOME", home)],
-        &["--cwd", repo_s, "--json", "replay"],
+        &["--cwd", repo_s, "--json", "doctor", "--repair", "--yes"],
     );
-    assert!(ok, "1000-task replay failed: {replay_json} / {err}");
+    assert!(
+        ok,
+        "1000-task doctor --repair failed: {replay_json} / {err}"
+    );
     assert_eq!(replay_json["data"]["state_sha256"], live_sha);
     assert_eq!(replay_json["data"]["events_replayed"], event_count);
 }
@@ -4415,9 +4433,12 @@ fn cli_tdd_batched_plan_and_supersede_fail_atomically_with_zero_partial_writes()
     let (ok_replay, replay_json, _, err) = run_cli_with_env(
         None,
         &[("HOME", home)],
-        &["--cwd", repo_s, "--json", "replay"],
+        &["--cwd", repo_s, "--json", "doctor"],
     );
-    assert!(ok_replay, "replay recovery failed: {replay_json} / {err}");
+    assert!(
+        ok_replay,
+        "doctor verification failed: {replay_json} / {err}"
+    );
     assert!(
         store
             .list_tasks_for_prd(&anvil_core::PrdId::new("PRD-wave2").unwrap())
@@ -6821,7 +6842,7 @@ fn gap_history_9_submit_records_claimed_checkout_commit_without_progress() {
     let event: Value = serde_json::from_str(log.lines().last().unwrap()).unwrap();
     assert_eq!(event["payload"]["data"]["commit_sha"], head);
     assert!(!log.contains("claim_progress_recorded"));
-    assert!(run_json(&state, &["replay"]).0);
+    assert!(run_json(&state, &["doctor"]).0);
 }
 
 #[test]
@@ -7509,8 +7530,7 @@ fn gap_surface_5_help_lists_everyday_commands_first_and_keeps_a_bounded_surface(
             "verify",
             "evidence-preflight",
             "keygen",
-            "proof",
-            "replay"
+            "proof"
         ]
     );
     for command in main.iter().chain(&secondary) {

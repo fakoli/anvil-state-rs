@@ -58,7 +58,6 @@ Other commands
   evidence-preflight  Preview evidence requirements
   keygen            Create signing keys
   proof             Inspect and export proofs
-  replay            Replay verified events
 
 Options:
 {options}
@@ -108,6 +107,9 @@ fn replacement(args: impl Iterator<Item = std::ffi::OsString>) -> Option<&'stati
                 "Inspect tasks with `anvil-rs status --full --json`. A successful claim automatically reaps eligible expired leases."
             }
             (None, "describe") => "Use `anvil-rs --help`.",
+            (None, "replay") => {
+                "Use `anvil-rs doctor` to verify replay equivalence or `anvil-rs doctor --repair` to rebuild state.db from verified events.jsonl."
+            }
             (Some("task"), "create") => "Use `anvil-rs add <title> --check <command>`.",
             (Some("task"), "list") => "Use `anvil-rs list`.",
             (Some("task"), "show") | (Some("review"), "task") => "Use `anvil-rs show <task>`.",
@@ -220,7 +222,6 @@ mod tests {
                 "prd",
                 "proof",
                 "release",
-                "replay",
                 "show",
                 "snapshot",
                 "status",

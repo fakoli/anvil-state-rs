@@ -452,6 +452,71 @@ impl Store {
         Ok(repaired)
     }
 
+    /// Perform an operator-approved repair under `state.lock`: reject newer schemas fail-closed,
+    /// create a `0o700`/`0o600` non-symlink backup of all original state files under `state.lock`,
+    /// quarantine any truncated final line in `events.jsonl`, and atomically rebuild `state.db`
+    /// from the verified event log (`T110` / `R012`).
+    pub fn repair_from_verified_log(
+        state_dir: impl AsRef<Path>,
+        now: Timestamp,
+    ) -> Result<RepairReport, StoreError> {
+        let dir = state_dir.as_ref().to_path_buf();
+        crate::prd_store::validate_native_state_path(&dir)?;
+        let events_path = dir.join(EVENTS_LOG_FILENAME);
+        let db_path = dir.join(STATE_DB_FILENAME);
+        if !inspect_regular_file(&events_path)? {
+            return Err(StoreError::NotInitialized(dir.display().to_string()));
+        }
+
+        let lock = acquire_sidecar_lock(&dir)?;
+        // Refuse newer schemas fail-closed BEFORE any backup, tail quarantine, or rebuild.
+        if inspect_sqlite_files(&db_path)?
+            && let Ok(found) = crate::schema::inspect_readonly_schema_version(&db_path)
+            && found > SCHEMA_VERSION
+        {
+            return Err(StoreError::UnsupportedSchemaVersion {
+                found,
+                expected: SCHEMA_VERSION,
+            });
+        }
+
+        // Create a lock-protected, symlink-safe 0700/0600 backup BEFORE any destructive change.
+        let (backup_dir, backed_up_files) = create_repair_backup_locked(&dir, &lock, now)?;
+
+        let scan = scan_and_verify_event_log(
+            &events_path,
+            ScanMode::RecoverTruncatedTail {
+                state_dir: &dir,
+                lock: &lock,
+                now,
+            },
+        )?;
+        let (mut conn, count) =
+            rebuild_projection_from_events_locked(&dir, &db_path, &scan.events, &lock)?;
+        let (last_event_seq, last_event_id) = verify_db_and_log_head(&events_path, &conn)?;
+        let snapshot = projection::build_canonical_snapshot(&mut conn)?;
+
+        record_store_notice_best_effort(
+            &dir,
+            "store_repaired",
+            format!(
+                "Repaired state.db projection from verified events.jsonl ({count} event(s), head seq={last_event_seq})."
+            ),
+            "anvil-rs doctor",
+            now,
+        );
+
+        Ok(RepairReport {
+            backup_dir,
+            backed_up_files,
+            events_replayed: count,
+            last_event_seq,
+            last_event_id: last_event_id.map(|id| id.to_string()),
+            state_sha256: snapshot.state_sha256,
+            quarantined_path: scan.quarantined_path,
+        })
+    }
+
     /// Return the root state directory path.
     #[must_use]
     pub fn state_dir(&self) -> &Path {
@@ -4688,13 +4753,445 @@ fn record_store_notice_best_effort(
     }
 }
 
+/// Strictly read-only diagnostic report across `state.db` and `events.jsonl` (`T109` / `R011`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct StoreHealthInspection {
+    /// Whether `state.db` exists as a regular non-symlink file.
+    pub db_exists: bool,
+    /// `PRAGMA user_version` read from `state.db` strictly read-only, if readable.
+    pub db_schema_version: Option<u32>,
+    /// Head event sequence recorded in `state.db` (`events_index`), if readable.
+    pub db_head_seq: Option<u64>,
+    /// Head event ID recorded in `state.db` (`events_index`), if readable.
+    pub db_head_event_id: Option<String>,
+    /// Whether `events.jsonl` exists as a regular non-symlink file.
+    pub events_exists: bool,
+    /// Number of valid hash-chained events in `events.jsonl`'s verified prefix.
+    pub log_valid_events: u64,
+    /// Last valid sequence number in `events.jsonl` (`0` if empty).
+    pub log_last_valid_seq: u64,
+    /// Last valid `EventId` in `events.jsonl`, if non-empty.
+    pub log_last_valid_event_id: Option<String>,
+    /// Timestamp of the last valid event in `events.jsonl`, if non-empty.
+    pub log_last_valid_timestamp: Option<String>,
+    /// True when `events.jsonl` ends with a crash-truncated/malformed/invalid-UTF-8 final line.
+    pub log_tail_truncated: bool,
+    /// Byte length of the truncated final line when `log_tail_truncated` is true.
+    pub log_tail_truncated_bytes: u64,
+    /// Non-recoverable interior log corruption, hash mismatch, or valid-JSON unknown action error.
+    pub log_interior_error: Option<String>,
+    /// Count of events present in `state.db` but missing from `events.jsonl` (shorter log).
+    pub missing_events_count: Option<u64>,
+    /// Starting sequence number of missing events (`log_last_valid_seq + 1`) when log is shorter.
+    pub missing_events_start_seq: Option<u64>,
+    /// Timestamp of the first missing event recorded in `state.db` (`events_index`), if available.
+    pub missing_events_start_timestamp: Option<String>,
+    /// Count of verified events in `events.jsonl` ahead of a lagging `state.db`.
+    pub lagging_db_events_count: Option<u64>,
+}
+
+/// Summary returned by [`Store::repair_from_verified_log`] (`T110` / `R012`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RepairReport {
+    /// Directory containing the `0o600` pre-repair backup copies created under `state.lock`.
+    pub backup_dir: PathBuf,
+    /// Filenames backed up into `backup_dir` before any destructive repair step.
+    pub backed_up_files: Vec<String>,
+    /// Total verified events replayed into the rebuilt `state.db`.
+    pub events_replayed: u64,
+    /// Final head sequence after repair.
+    pub last_event_seq: u64,
+    /// Final head `EventId` after repair.
+    pub last_event_id: Option<String>,
+    /// Canonical SHA-256 digest of the rebuilt SQLite projection.
+    pub state_sha256: String,
+    /// Path of the `0o600` quarantine file if a truncated tail was quarantined.
+    pub quarantined_path: Option<PathBuf>,
+}
+
+fn create_repair_backup_locked(
+    state_dir: &Path,
+    _lock: &SidecarLockGuard,
+    now: Timestamp,
+) -> Result<(PathBuf, Vec<String>), StoreError> {
+    let backups_root = state_dir.join("backups");
+    match fs::symlink_metadata(&backups_root) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(StoreError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!(
+                        "repair backup failed: {} must be a regular non-symlink directory",
+                        backups_root.display()
+                    ),
+                )));
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            let mut builder = fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            builder.create(&backups_root).map_err(|e| {
+                StoreError::Io(std::io::Error::new(
+                    e.kind(),
+                    format!(
+                        "repair backup failed: could not create {}: {e}",
+                        backups_root.display()
+                    ),
+                ))
+            })?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&backups_root, fs::Permissions::from_mode(0o700)).map_err(
+                    |e| {
+                        StoreError::Io(std::io::Error::new(
+                            e.kind(),
+                            format!(
+                                "repair backup failed: could not enforce 0700 permissions on {}: {e}",
+                                backups_root.display()
+                            ),
+                        ))
+                    },
+                )?;
+            }
+        }
+        Err(err) => {
+            return Err(StoreError::Io(std::io::Error::new(
+                err.kind(),
+                format!(
+                    "repair backup failed: could not inspect {}: {err}",
+                    backups_root.display()
+                ),
+            )));
+        }
+    }
+
+    let ts_tag: String = now
+        .to_string()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    const MAX_ATTEMPTS: u32 = 1024;
+    let mut chosen_dir: Option<PathBuf> = None;
+    for attempt in 0..MAX_ATTEMPTS {
+        let name = if attempt == 0 {
+            format!("repair-{ts_tag}")
+        } else {
+            format!("repair-{ts_tag}-{attempt}")
+        };
+        let candidate = backups_root.join(name);
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        match builder.create(&candidate) {
+            Ok(()) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    fs::set_permissions(&candidate, fs::Permissions::from_mode(0o700)).map_err(
+                        |e| {
+                            StoreError::Io(std::io::Error::new(
+                                e.kind(),
+                                format!(
+                                    "repair backup failed: could not enforce 0700 permissions on {}: {e}",
+                                    candidate.display()
+                                ),
+                            ))
+                        },
+                    )?;
+                }
+                chosen_dir = Some(candidate);
+                break;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => {
+                return Err(StoreError::Io(std::io::Error::new(
+                    err.kind(),
+                    format!(
+                        "repair backup failed: could not create backup directory {}: {err}",
+                        candidate.display()
+                    ),
+                )));
+            }
+        }
+    }
+    let backup_dir = chosen_dir.ok_or_else(|| {
+        StoreError::Io(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            format!(
+                "repair backup failed: exhausted {MAX_ATTEMPTS} backup directory names under {}",
+                backups_root.display()
+            ),
+        ))
+    })?;
+
+    let mut backed_up_files = Vec::new();
+    for filename in [
+        STATE_DB_FILENAME,
+        "state.db-wal",
+        "state.db-shm",
+        EVENTS_LOG_FILENAME,
+    ] {
+        let src = state_dir.join(filename);
+        let meta = match fs::symlink_metadata(&src) {
+            Ok(m) => m,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => {
+                return Err(StoreError::Io(std::io::Error::new(
+                    err.kind(),
+                    format!(
+                        "repair backup failed: could not inspect {}: {err}",
+                        src.display()
+                    ),
+                )));
+            }
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(StoreError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "repair backup failed: refusing to copy non-regular or symlink file {}",
+                    src.display()
+                ),
+            )));
+        }
+        // Open source under `state.lock` with `O_NOFOLLOW | O_NONBLOCK` + post-open fstat
+        // regular-file check (supports backing up even corrupted/unopenable SQLite files safely).
+        let mut src_opts = OpenOptions::new();
+        src_opts.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            src_opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        }
+        let mut src_file = src_opts.open(&src).map_err(|io_err| {
+            StoreError::Io(std::io::Error::new(
+                io_err.kind(),
+                format!(
+                    "repair backup failed: could not read {}: {io_err}",
+                    src.display()
+                ),
+            ))
+        })?;
+        let src_meta = src_file.metadata().map_err(|io_err| {
+            StoreError::Io(std::io::Error::new(
+                io_err.kind(),
+                format!(
+                    "repair backup failed: could not stat {}: {io_err}",
+                    src.display()
+                ),
+            ))
+        })?;
+        if !src_meta.is_file() {
+            return Err(StoreError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "repair backup failed: {} is not a regular file",
+                    src.display()
+                ),
+            )));
+        }
+
+        let dst = backup_dir.join(filename);
+        let mut dst_opts = OpenOptions::new();
+        dst_opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            dst_opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        }
+        let mut dst_file = dst_opts.open(&dst).map_err(|e| {
+            StoreError::Io(std::io::Error::new(
+                e.kind(),
+                format!(
+                    "repair backup failed: could not create {}: {e}",
+                    dst.display()
+                ),
+            ))
+        })?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            dst_file
+                .set_permissions(fs::Permissions::from_mode(0o600))
+                .map_err(|e| {
+                    StoreError::Io(std::io::Error::new(
+                        e.kind(),
+                        format!(
+                            "repair backup failed: could not set 0600 permissions on {}: {e}",
+                            dst.display()
+                        ),
+                    ))
+                })?;
+        }
+        std::io::copy(&mut src_file, &mut dst_file).map_err(|e| {
+            StoreError::Io(std::io::Error::new(
+                e.kind(),
+                format!(
+                    "repair backup failed: could not copy {} to {}: {e}",
+                    src.display(),
+                    dst.display()
+                ),
+            ))
+        })?;
+        dst_file.sync_all().map_err(|e| {
+            StoreError::Io(std::io::Error::new(
+                e.kind(),
+                format!(
+                    "repair backup failed: could not fsync {}: {e}",
+                    dst.display()
+                ),
+            ))
+        })?;
+        backed_up_files.push(filename.to_owned());
+    }
+
+    sync_dir(&backup_dir)?;
+    sync_dir(&backups_root)?;
+    Ok((backup_dir, backed_up_files))
+}
+
+/// Inspect `state.db` and `events.jsonl` strictly read-only without acquiring `state.lock`
+/// or modifying any file (`T109` / `R011`).
+pub fn inspect_store_health_readonly(
+    state_dir: impl AsRef<Path>,
+) -> Result<StoreHealthInspection, StoreError> {
+    let dir = state_dir.as_ref();
+    crate::prd_store::validate_native_state_path(dir)?;
+    let db_path = dir.join(STATE_DB_FILENAME);
+    let events_path = dir.join(EVENTS_LOG_FILENAME);
+
+    let db_exists = inspect_sqlite_files(&db_path)?;
+    let events_exists = inspect_regular_file(&events_path)?;
+
+    let db_schema_version = if db_exists {
+        crate::schema::inspect_readonly_schema_version(&db_path).ok()
+    } else {
+        None
+    };
+
+    let mut ro_conn = None;
+    let (db_head_seq, db_head_event_id) = if db_exists && db_schema_version == Some(SCHEMA_VERSION)
+    {
+        match crate::schema::open_readonly_connection(&db_path) {
+            Ok(conn) => {
+                let head_res: rusqlite::Result<Option<(u64, String)>> = conn
+                    .query_row(
+                        "SELECT seq, event_id FROM events_index ORDER BY seq DESC LIMIT 1",
+                        [],
+                        |row| {
+                            let seq_i64: i64 = row.get(0)?;
+                            let id: String = row.get(1)?;
+                            let seq = u64::try_from(seq_i64).unwrap_or(0);
+                            Ok((seq, id))
+                        },
+                    )
+                    .optional();
+                ro_conn = Some(conn);
+                match head_res {
+                    Ok(Some((seq, id))) => (Some(seq), Some(id)),
+                    Ok(None) => (Some(0), None),
+                    Err(_) => (None, None),
+                }
+            }
+            Err(_) => (None, None),
+        }
+    } else {
+        (None, None)
+    };
+
+    let mut log_valid_events = 0u64;
+    let mut log_last_valid_seq = 0u64;
+    let mut log_last_valid_event_id = None;
+    let mut log_last_valid_timestamp = None;
+    let mut log_tail_truncated = false;
+    let mut log_tail_truncated_bytes = 0u64;
+    let mut log_interior_error = None;
+
+    if events_exists {
+        match scan_and_verify_event_log(&events_path, ScanMode::InspectOnly) {
+            Ok(scan) => {
+                log_valid_events = scan.events.len() as u64;
+                if let Some((_, last)) = scan.events.last() {
+                    log_last_valid_seq = last.seq;
+                    log_last_valid_event_id = Some(last.id.to_string());
+                    log_last_valid_timestamp = Some(last.timestamp.to_string());
+                }
+                if scan.truncated_tail_bytes > 0 {
+                    log_tail_truncated = true;
+                    log_tail_truncated_bytes = scan.truncated_tail_bytes;
+                }
+            }
+            Err(err) => {
+                log_interior_error = Some(err.to_string());
+            }
+        }
+    }
+
+    let mut missing_events_count = None;
+    let mut missing_events_start_seq = None;
+    let mut missing_events_start_timestamp = None;
+    let mut lagging_db_events_count = None;
+
+    if log_interior_error.is_none()
+        && let Some(db_seq) = db_head_seq
+    {
+        if db_seq > log_last_valid_seq {
+            let start_seq = log_last_valid_seq.saturating_add(1);
+            missing_events_count = Some(db_seq - log_last_valid_seq);
+            missing_events_start_seq = Some(start_seq);
+            if let Some(conn) = ro_conn.as_ref()
+                && let Ok(start_i64) = i64::try_from(start_seq)
+            {
+                missing_events_start_timestamp = conn
+                    .query_row(
+                        "SELECT timestamp FROM events_index WHERE seq = ?1",
+                        [start_i64],
+                        |row| row.get::<_, String>(0),
+                    )
+                    .ok();
+            }
+        } else if log_last_valid_seq > db_seq {
+            lagging_db_events_count = Some(log_last_valid_seq - db_seq);
+        }
+    }
+
+    Ok(StoreHealthInspection {
+        db_exists,
+        db_schema_version,
+        db_head_seq,
+        db_head_event_id,
+        events_exists,
+        log_valid_events,
+        log_last_valid_seq,
+        log_last_valid_event_id,
+        log_last_valid_timestamp,
+        log_tail_truncated,
+        log_tail_truncated_bytes,
+        log_interior_error,
+        missing_events_count,
+        missing_events_start_seq,
+        missing_events_start_timestamp,
+        lagging_db_events_count,
+    })
+}
+
 struct VerifiedLogScan {
     events: Vec<(usize, Event)>,
     quarantined_path: Option<PathBuf>,
+    truncated_tail_bytes: u64,
 }
 
 enum ScanMode<'a> {
     Strict,
+    InspectOnly,
     RecoverTruncatedTail {
         state_dir: &'a Path,
         lock: &'a SidecarLockGuard,
@@ -4702,17 +5199,18 @@ enum ScanMode<'a> {
     },
 }
 
-/// Single shared full-log verifier used by both strict replay (`read_and_verify_event_log`) and
-/// under-lock crash recovery (`ensure_store_recovered_locked`).
+/// Single shared full-log verifier used by strict replay (`read_and_verify_event_log`),
+/// read-only health inspection (`inspect_store_health_readonly`), and under-lock crash recovery
+/// (`ensure_store_recovered_locked`).
 fn scan_and_verify_event_log(
     events_path: &Path,
     mode: ScanMode<'_>,
 ) -> Result<VerifiedLogScan, StoreError> {
-    if matches!(mode, ScanMode::RecoverTruncatedTail { .. }) && !inspect_regular_file(events_path)?
-    {
+    if !matches!(mode, ScanMode::Strict) && !inspect_regular_file(events_path)? {
         return Ok(VerifiedLogScan {
             events: Vec::new(),
             quarantined_path: None,
+            truncated_tail_bytes: 0,
         });
     }
     let (file, _) = open_regular_file(events_path, RegularOpenMode::ReadOnly)?;
@@ -4721,6 +5219,7 @@ fn scan_and_verify_event_log(
         return Ok(VerifiedLogScan {
             events: Vec::new(),
             quarantined_path: None,
+            truncated_tail_bytes: 0,
         });
     }
 
@@ -4733,7 +5232,7 @@ fn scan_and_verify_event_log(
     let mut line_no = 0usize;
     let mut raw_buf = Vec::new();
     let mut needs_quarantine = false;
-    let allow_tail_quarantine = matches!(mode, ScanMode::RecoverTruncatedTail { .. });
+    let allow_tail_quarantine = !matches!(mode, ScanMode::Strict);
 
     let read_cap = u64::try_from(MAX_EVENT_LINE_BYTES.saturating_add(2)).unwrap_or(u64::MAX);
     loop {
@@ -4880,6 +5379,24 @@ fn scan_and_verify_event_log(
         return Ok(VerifiedLogScan {
             events,
             quarantined_path: None,
+            truncated_tail_bytes: 0,
+        });
+    }
+
+    if last_valid_end == 0 || prev_id.is_none() {
+        return Err(StoreError::CorruptEventLog {
+            line: line_no,
+            kind: EventLogCorruptionKind::UnterminatedLine,
+            reason: "genesis line in events.jsonl is incomplete; refusing to empty event log"
+                .to_owned(),
+        });
+    }
+
+    if matches!(mode, ScanMode::InspectOnly) {
+        return Ok(VerifiedLogScan {
+            events,
+            quarantined_path: None,
+            truncated_tail_bytes: raw_buf.len() as u64,
         });
     }
 
@@ -4895,15 +5412,6 @@ fn scan_and_verify_event_log(
             reason: "events.jsonl ends with an unterminated line".to_owned(),
         });
     };
-
-    if last_valid_end == 0 || prev_id.is_none() {
-        return Err(StoreError::CorruptEventLog {
-            line: line_no,
-            kind: EventLogCorruptionKind::UnterminatedLine,
-            reason: "genesis line in events.jsonl is incomplete; refusing to empty event log"
-                .to_owned(),
-        });
-    }
 
     // Close the read-only handle before persisting `raw_buf` directly to a timestamped 0600
     // quarantine file using `O_CREAT | O_EXCL | O_NOFOLLOW` and truncating `events.jsonl`.
@@ -4978,6 +5486,7 @@ fn scan_and_verify_event_log(
     Ok(VerifiedLogScan {
         events,
         quarantined_path: Some(quarantine_path),
+        truncated_tail_bytes: raw_buf.len() as u64,
     })
 }
 
