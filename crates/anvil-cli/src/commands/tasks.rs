@@ -8,10 +8,9 @@ use anvil_actions::add::{AddClaim, AddRequest, add};
 use anvil_actions::claims::{self, ClaimRequest, ClaimResult};
 use anvil_core::{
     AcceptanceDecision, ActorId, AttemptClaimSnapshot, AttemptEvidenceSnapshot, AttemptViewInput,
-    ClaimId, ClaimStatus, EvidenceCategory, PacketClaimRef, PacketDependencyRef, PacketError,
-    ProofKind, RequiredProofSpec, TaskId, TaskStatus, TaskType, Timestamp, WorkPacketInput,
+    ClaimId, ClaimStatus, EvidenceCategory, PacketError, TaskId, TaskStatus, Timestamp,
     WorktreeKind, canonical_json_bytes, normalize_conflict_path, redact_json_value, redact_text,
-    render_attempt_view, render_work_packet,
+    render_attempt_view,
 };
 use anvil_git::{ClaimIsolationMode, IsolationAction};
 use anvil_store::{Store, TaskView, normalize_conflict_group_id};
@@ -1155,9 +1154,9 @@ pub fn handle_packet(
     let store = Store::open(&ws.state_dir)?;
     let task_id = resolve_task_id(&store, &args.task_id, global.prd.as_deref())?;
     let task = store.get_task(&task_id)?;
-    let snap = store.canonical_snapshot()?;
 
     if args.attempt {
+        let snap = store.canonical_snapshot()?;
         let prd = if task.unplanned {
             store.inspect_evidence_source(&task, None)?
         } else {
@@ -1255,87 +1254,7 @@ pub fn handle_packet(
     } else {
         anvil_core::PacketVariant::Lightweight
     };
-    let is_sourceless_prd =
-        !task.unplanned && store.get_prd(&task.prd_id)?.material_sha256.is_none();
-    let packet = if is_sourceless_prd {
-        let task_map: BTreeMap<&TaskId, &TaskView> = snap
-            .document
-            .tasks
-            .iter()
-            .map(|t| (&t.task_id, t))
-            .collect();
-        let dependencies: Vec<PacketDependencyRef> = task
-            .depends_on
-            .iter()
-            .map(|dep_id| {
-                let (title, status) = task_map.get(dep_id).map_or_else(
-                    || ("(unknown)".to_owned(), TaskStatus::Drafted),
-                    |t| (t.title.clone(), t.status),
-                );
-                PacketDependencyRef {
-                    id: dep_id.clone(),
-                    title,
-                    status,
-                }
-            })
-            .collect();
-        let active_claim = task.active_claim_id.as_ref().and_then(|cid| {
-            let c = store.get_claim(cid).ok()?;
-            Some(PacketClaimRef {
-                claim_id: c.claim_id,
-                claimed_by: c.holder,
-                generation: u32::try_from(c.generation).unwrap_or(u32::MAX),
-                lease_expires_at: c.lease_expires_at,
-                branch: c.branch,
-                worktree_path: c.git_context.map(|ctx| ctx.worktree_root),
-            })
-        });
-        let required_proofs: Vec<RequiredProofSpec> = task
-            .verification_contract
-            .required_commands
-            .iter()
-            .map(|cmd| RequiredProofSpec {
-                kind: ProofKind::Command,
-                label: format!("`{cmd}` exits 0"),
-                command: Some(cmd.clone()),
-                passing_exit_codes: vec![0],
-            })
-            .collect();
-        let prior_refusals = anvil_actions::claims::collect_task_prior_refusals(
-            &snap.document.evidence_records,
-            &snap.document.check_results,
-            &task.task_id,
-        );
-        let input = WorkPacketInput {
-            variant,
-            unplanned: false,
-            task_id: task.task_id.clone(),
-            prd_id: task.prd_id.clone(),
-            title: task.title.clone(),
-            status: task.status,
-            priority: task.priority,
-            task_type: TaskType::Feature,
-            description: task.description.clone(),
-            feature: None,
-            requirements: Vec::new(),
-            acceptance_criteria: task.acceptance_criteria.clone(),
-            prior_refusals,
-            likely_files: task.conflict_files.clone(),
-            constraints: Vec::new(),
-            dependencies,
-            decisions: Vec::new(),
-            prd_assumptions: Vec::new(),
-            verification: task.verification_contract.clone(),
-            required_proofs,
-            required_evidence: Vec::new(),
-            claims: Vec::new(),
-            artifact_assertions: Vec::new(),
-            active_claim,
-        };
-        render_work_packet(&input)
-    } else {
-        anvil_actions::claims::build_approved_work_packet(&store, &task.task_id, variant)?
-    };
+    let packet = anvil_actions::claims::build_work_packet(&store, &task.task_id, variant)?;
     let written_path = args.write_to_packets_dir.then(|| {
         ws.state_dir
             .join("packets")

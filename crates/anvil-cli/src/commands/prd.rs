@@ -976,8 +976,8 @@ pub fn handle_prd(
                 && has_unapproved_draft
             {
                 text.push_str(&format!(
-                    "\nUnapproved draft at rev {}; approved rev {app_rev} remains active for plan, claim, packet, and checks.",
-                    lineage.current.revision
+                    "\nUnapproved draft at rev {}; approved rev {app_rev} remains active for claim, packet, and checks (approve rev {} before running plan).",
+                    lineage.current.revision, lineage.current.revision
                 ));
             }
             if editable_missing {

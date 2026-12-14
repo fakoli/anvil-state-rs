@@ -1055,6 +1055,18 @@ async fn shared_lifecycle_matches_cli_refusals_and_records_the_submitted_head() 
                     .await;
                 assert_eq!(ok_without_file["task_id"], "T001");
                 fs::write(&path, original).unwrap();
+                // Pre-renewal failure check: an invalid packet request must fail before consuming renewal.
+                let log = state_dir.join("events.jsonl");
+                let before = fs::read(&log).unwrap();
+                let mut invalid_req = renewal("author");
+                invalid_req["task_id"] = json!("T999");
+                let invalid_err = client.call_tool_err("get_packet", invalid_req).await;
+                assert_eq!(invalid_err["code"], "not_found", "{invalid_err}");
+                assert_eq!(
+                    before,
+                    fs::read(&log).unwrap(),
+                    "invalid packet consumed renewal"
+                );
                 let mut request = renewal("author");
                 request["write_to_packets_dir"] = json!(true);
                 let blocked = state_dir.join("packets").join("T001.md");

@@ -9390,6 +9390,14 @@ Keep approved work immutable while reporting divergent or missing editable draft
     assert!(ok_st_a, "{st_a}");
     assert_eq!(st_a["data"]["prds"][0]["editable_diverged"], true);
     assert_eq!(st_a["data"]["prds"][0]["editable_missing"], false);
+    assert!(
+        !st_a["data"]["notices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|n| n["code"] == "prd_unreadable"),
+        "edited editable PRD must not emit prd_unreadable while approved snapshot is intact: {st_a}"
+    );
     let (_, _, st_a_text, _) = run_cli_with_env(
         Some(&repo),
         &[
@@ -9421,6 +9429,14 @@ Keep approved work immutable while reporting divergent or missing editable draft
     let (ok_st_c, st_c) = run_json_in_dir(&repo, &home, &state, &["status"]);
     assert!(ok_st_c, "{st_c}");
     assert_eq!(st_c["data"]["prds"][0]["editable_missing"], true);
+    assert!(
+        !st_c["data"]["notices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|n| n["code"] == "prd_unreadable"),
+        "missing editable PRD must not emit prd_unreadable while approved snapshot is intact: {st_c}"
+    );
     let (_, _, st_c_text, _) = run_cli_with_env(
         Some(&repo),
         &[
@@ -9472,6 +9488,14 @@ Keep approved work immutable while reporting divergent or missing editable draft
     assert!(ok_st_b, "{st_b}");
     assert_eq!(st_b["data"]["prds"][0]["has_unapproved_draft"], true);
     assert_eq!(st_b["data"]["prds"][0]["approved_revision"], 1);
+    assert!(
+        !st_b["data"]["notices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|n| n["code"] == "prd_unreadable"),
+        "reparsed unapproved draft must not emit prd_unreadable while approved snapshot is intact: {st_b}"
+    );
 
     let (ok_sh_b, sh_b) = run_json_in_dir(&repo, &home, &state, &["prd", "show"]);
     assert!(ok_sh_b, "{sh_b}");

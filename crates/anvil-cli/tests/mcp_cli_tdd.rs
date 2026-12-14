@@ -2072,6 +2072,18 @@ Prove CLI and MCP serve byte-identical approved packets with requirements and ea
     // 1. Delete editable file on disk while rev 1 is approved -> both clients return byte-identical
     //    rev 1 packet, and release + claim + submit all succeed with the file missing!
     fs::remove_file(&managed).unwrap();
+    let (mcp_st_del, _) = mcp.call_ok_timed("status", json!({}));
+    assert_eq!(mcp_st_del["prds"][0]["editable_missing"], true);
+    assert_eq!(mcp_st_del["prds"][0]["approved_revision"], 1);
+    assert_eq!(mcp_st_del["prds"][0]["has_unapproved_draft"], false);
+    assert!(
+        !mcp_st_del["notices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|n| n["code"] == "prd_unreadable"),
+        "MCP status must not emit prd_unreadable when approved snapshot is intact: {mcp_st_del}"
+    );
     assert_eq!(
         cli_worker(&["packet", "T001"])["markdown"]
             .as_str()
@@ -2120,6 +2132,17 @@ Prove CLI and MCP serve byte-identical approved packets with requirements and ea
         "UPDATED DRAFT R001 TEXT NOT YET APPROVED.",
     );
     fs::write(&managed, &v2_md).unwrap();
+    let (mcp_st_ed, _) = mcp.call_ok_timed("status", json!({}));
+    assert_eq!(mcp_st_ed["prds"][0]["editable_diverged"], true);
+    assert_eq!(mcp_st_ed["prds"][0]["editable_missing"], false);
+    assert!(
+        !mcp_st_ed["notices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|n| n["code"] == "prd_unreadable"),
+        "MCP status must not emit prd_unreadable on local edit when approved snapshot is intact: {mcp_st_ed}"
+    );
     assert_eq!(
         cli_worker(&["packet", "T001"])["markdown"]
             .as_str()
@@ -2139,6 +2162,17 @@ Prove CLI and MCP serve byte-identical approved packets with requirements and ea
         &rev1_sha,
     ]);
     assert_eq!(p2["revision"], 2);
+    let (mcp_st_draft, _) = mcp.call_ok_timed("status", json!({}));
+    assert_eq!(mcp_st_draft["prds"][0]["has_unapproved_draft"], true);
+    assert_eq!(mcp_st_draft["prds"][0]["approved_revision"], 1);
+    assert!(
+        !mcp_st_draft["notices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|n| n["code"] == "prd_unreadable"),
+        "MCP status must not emit prd_unreadable on unapproved draft when approved snapshot is intact: {mcp_st_draft}"
+    );
     assert_eq!(
         cli_worker(&["packet", "T001"])["markdown"]
             .as_str()

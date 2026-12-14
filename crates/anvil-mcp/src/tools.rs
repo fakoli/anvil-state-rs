@@ -13,11 +13,10 @@ use anvil_actions::claims;
 use anvil_actions::workspace::{ResolvedWorkspace, is_default_prd, resolve_scoped_task};
 use anvil_core::{
     AcceptanceDecision, ActorId, CanonicalLimits, ClaimId, EvidenceCategory, MAX_PRD_BYTES,
-    NoticeInput, NoticeKind, NoticeRecord, PacketClaimRef, PacketDependencyRef, PacketError,
-    ParsedPrd, PrdId, ProofKind, RequiredProofSpec, TaskId, TaskStatus, TaskType, Timestamp,
-    WorkPacketInput, WorktreeKind, canonical_json_bytes_with_limits, clear_lasting_notices_at,
+    NoticeInput, NoticeKind, NoticeRecord, PacketError, ParsedPrd, PrdId, TaskId, TaskStatus,
+    Timestamp, WorktreeKind, canonical_json_bytes_with_limits, clear_lasting_notices_at,
     consume_notices_for_actor, inspect_open_notices, parse_prd, record_notice, redact_json_value,
-    redact_json_value_preserving_d001_fields, redact_text, render_work_packet,
+    redact_json_value_preserving_d001_fields, redact_text,
 };
 use anvil_store::is_initialized_state_dir;
 use anvil_store::{
@@ -1354,8 +1353,9 @@ fn approved_evidence_source(
     if prd.material_sha256.is_none() {
         return Ok(None);
     }
-    if prd.approved_markdown.is_some()
+    if let Some(md) = prd.approved_markdown.as_deref()
         && let Some(digest) = prd.approved_content_sha256.as_deref()
+        && anvil_core::sha256_hex(md.as_bytes()) == digest
         && let Some(cached) = server.cached_approved_prd(digest)
     {
         return Ok(Some(cached));
@@ -1565,14 +1565,16 @@ fn open_ro_store_or_notices(
     }
 }
 
-fn check_mcp_managed_prd_readability_with<F>(
+fn check_mcp_managed_prd_readability_with<F, G>(
     ws: &ResolvedWorkspace,
     prds: &[anvil_store::PrdView],
     get_lineage: F,
+    approved_snapshot_ok: G,
     now: Timestamp,
 ) -> Option<NoticeRecord>
 where
     F: Fn(&PrdId) -> Result<anvil_store::PrdLineageView, StoreError>,
+    G: Fn(&anvil_store::PrdView) -> bool,
 {
     let mut unreadable_prds: Vec<String> = Vec::new();
     for prd in prds {
@@ -1580,6 +1582,15 @@ where
             continue;
         };
         if lineage.current.material_sha256.is_none() {
+            continue;
+        }
+        // R004: Once a PRD has an approved snapshot in the store, execution
+        // reads strictly from that stored copy. Editable-file drift or deletion
+        // is surfaced via divergence flags, not `prd_unreadable`.
+        if prd.approved_markdown.is_some() {
+            if !approved_snapshot_ok(prd) {
+                unreadable_prds.push(prd.prd_id.to_string());
+            }
             continue;
         }
         let managed_path = ws.managed_prd_path(&prd.prd_id);
@@ -1688,20 +1699,59 @@ pub(crate) fn handle_get_project_status(
         .iter()
         .filter(|p| prd_filter.as_ref().is_none_or(|pid| &p.prd_id == pid))
         .map(|p| {
+            let managed_path = ws.managed_prd_path(&p.prd_id);
+            let editable_missing = matches!(
+                fs::symlink_metadata(&managed_path),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound
+            );
+            let editable_diverged = if p.material_sha256.is_none() {
+                false
+            } else {
+                store
+                    .read_verified_prd_source(&p.prd_id)
+                    .map_or(true, |v| v.editable_diverged)
+            };
+            let has_unapproved_draft = p.approved_revision.is_some_and(|app_rev| {
+                app_rev != p.revision || p.status != anvil_core::PrdStatus::Approved
+            });
             json!({
                 "prd_id": p.prd_id,
                 "title": p.title,
                 "status": p.status,
                 "revision": p.revision,
-                "managed_prd_path": ws.managed_prd_path(&p.prd_id).display().to_string(),
+                "approved_revision": p.approved_revision,
+                "has_unapproved_draft": has_unapproved_draft,
+                "editable_diverged": editable_diverged,
+                "editable_missing": editable_missing,
+                "managed_prd_path": managed_path.display().to_string(),
             })
         })
         .collect();
 
     // Only inspect/consume notices after all parameter validation and fallible queries succeed
     // so a failing `status` call never swallows pending one-time notices (`F11`).
-    let fallback_prd_notice =
-        check_mcp_managed_prd_readability_with(&ws, &prds, |id| store.get_prd_lineage(id), now);
+    let fallback_prd_notice = check_mcp_managed_prd_readability_with(
+        &ws,
+        &prds,
+        |id| store.get_prd_lineage(id),
+        |prd| {
+            if let Some(md) = prd.approved_markdown.as_deref()
+                && let Some(digest) = prd.approved_content_sha256.as_deref()
+                && anvil_core::sha256_hex(md.as_bytes()) == digest
+                && server.cached_approved_prd(digest).is_some()
+            {
+                return true;
+            }
+            match store.load_approved_prd(&prd.prd_id) {
+                Ok(approved) => {
+                    server.store_cached_approved_prd(approved.source_sha256, approved.parsed);
+                    true
+                }
+                Err(_) => false,
+            }
+        },
+        now,
+    );
     let mut open_notices =
         inspect_open_notices(&ws.state_dir, Some(actor.as_str()), false).unwrap_or_default();
     if let Some(fallback) = fallback_prd_notice
@@ -2165,7 +2215,6 @@ pub(crate) fn handle_generate_work_packet(
     // A renewal can restore a claim, so build the delivered packet from fresh state.
     let Some(request) = params.renew else {
         return deliver_packet(
-            server,
             &store,
             &ws,
             &task_id,
@@ -2174,15 +2223,7 @@ pub(crate) fn handle_generate_work_packet(
             params.write_to_packets_dir,
         );
     };
-    deliver_packet(
-        server,
-        &store,
-        &ws,
-        &task_id,
-        request_id.clone(),
-        None,
-        false,
-    )?;
+    deliver_packet(&store, &ws, &task_id, request_id.clone(), None, false)?;
     let (claim_id, mut renewal) = renew_packet_claim(server, &store, &task_id, &ws, request)?;
     let result = store
         .get_claim(&claim_id)
@@ -2190,7 +2231,6 @@ pub(crate) fn handle_generate_work_packet(
         .and_then(|claim| {
             renewal["claim"] = json!(mcp_claim(claim));
             deliver_packet(
-                server,
                 &store,
                 &ws,
                 &task_id,
@@ -2206,7 +2246,6 @@ pub(crate) fn handle_generate_work_packet(
 }
 
 fn deliver_packet(
-    _server: &AnvilMcpServer,
     store: &Store,
     ws: &ResolvedWorkspace,
     task_id: &TaskId,
@@ -2215,94 +2254,11 @@ fn deliver_packet(
     write_to_packets_dir: bool,
 ) -> Result<CallToolResult, ToolError> {
     let task = store.get_task(task_id)?;
-    let is_sourceless_prd =
-        !task.unplanned && store.get_prd(&task.prd_id)?.material_sha256.is_none();
-    let packet = if is_sourceless_prd {
-        let snap = store.canonical_snapshot()?;
-        let task_map: BTreeMap<&TaskId, &TaskView> = snap
-            .document
-            .tasks
-            .iter()
-            .map(|t| (&t.task_id, t))
-            .collect();
-        let dependencies: Vec<PacketDependencyRef> = task
-            .depends_on
-            .iter()
-            .map(|dep_id| {
-                let (title, status) = task_map.get(dep_id).map_or_else(
-                    || ("(unknown)".to_owned(), TaskStatus::Drafted),
-                    |t| (t.title.clone(), t.status),
-                );
-                PacketDependencyRef {
-                    id: dep_id.clone(),
-                    title,
-                    status,
-                }
-            })
-            .collect();
-        let active_claim = task
-            .active_claim_id
-            .as_ref()
-            .map(|cid| store.get_claim(cid))
-            .transpose()?
-            .map(|c| PacketClaimRef {
-                claim_id: c.claim_id,
-                claimed_by: c.holder,
-                generation: u32::try_from(c.generation).unwrap_or(u32::MAX),
-                lease_expires_at: c.lease_expires_at,
-                branch: c.branch,
-                worktree_path: c.git_context.map(|ctx| ctx.worktree_root),
-            });
-        let required_proofs: Vec<RequiredProofSpec> = task
-            .verification_contract
-            .required_commands
-            .iter()
-            .map(|cmd| RequiredProofSpec {
-                kind: ProofKind::Command,
-                label: format!("`{cmd}` exits 0"),
-                command: Some(cmd.clone()),
-                passing_exit_codes: vec![0],
-            })
-            .collect();
-        let prior_refusals = anvil_actions::claims::collect_task_prior_refusals(
-            &snap.document.evidence_records,
-            &snap.document.check_results,
-            task_id,
-        );
-        let input = WorkPacketInput {
-            variant: anvil_core::PacketVariant::Lightweight,
-            unplanned: false,
-            task_id: task.task_id.clone(),
-            prd_id: task.prd_id.clone(),
-            title: task.title.clone(),
-            status: task.status,
-            priority: task.priority,
-            task_type: TaskType::Feature,
-            description: task.description.clone(),
-            feature: None,
-            requirements: Vec::new(),
-            acceptance_criteria: task.acceptance_criteria.clone(),
-            prior_refusals,
-            likely_files: task.conflict_files.clone(),
-            constraints: Vec::new(),
-            dependencies,
-            decisions: Vec::new(),
-            prd_assumptions: Vec::new(),
-            verification: task.verification_contract.clone(),
-            required_proofs,
-            required_evidence: Vec::new(),
-            claims: Vec::new(),
-            artifact_assertions: Vec::new(),
-            active_claim,
-        };
-        render_work_packet(&input)
-    } else {
-        anvil_actions::claims::build_approved_work_packet(
-            store,
-            task_id,
-            anvil_core::PacketVariant::Lightweight,
-        )?
-    };
+    let packet = anvil_actions::claims::build_work_packet(
+        store,
+        task_id,
+        anvil_core::PacketVariant::Lightweight,
+    )?;
     let written_path = write_to_packets_dir.then(|| {
         ws.state_dir
             .join("packets")
@@ -2742,6 +2698,7 @@ pub(crate) fn handle_parse_prd(
             &ws,
             &prds,
             |id| store.get_prd_lineage(id),
+            |prd| store.load_approved_prd(&prd.prd_id).is_ok(),
             now,
         ));
     }

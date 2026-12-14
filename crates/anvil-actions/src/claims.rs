@@ -1551,7 +1551,7 @@ fn build_work_packet_from_loaded(
         task_type: parsed_task.map_or(TaskType::Feature, |t| t.task_type),
         description: parsed_task
             .map(|t| t.description.clone())
-            .unwrap_or_default(),
+            .unwrap_or_else(|| task.description.clone()),
         feature,
         requirements: Vec::new(),
         acceptance_criteria,
@@ -1591,6 +1591,41 @@ pub fn build_approved_work_packet(
 ) -> Result<WorkPacket, Refusal> {
     let task = store.get_task(task_id)?;
     let approved = if task.unplanned {
+        None
+    } else {
+        Some(store.load_approved_prd(&task.prd_id)?)
+    };
+    let snap = store.canonical_snapshot()?;
+    let active_claim = task
+        .active_claim_id
+        .as_ref()
+        .map(|cid| store.get_claim(cid))
+        .transpose()?;
+    let prior_refusals = collect_task_prior_refusals(
+        &snap.document.evidence_records,
+        &snap.document.check_results,
+        task_id,
+    );
+    build_work_packet_from_loaded(
+        &task,
+        approved.as_ref(),
+        &snap.document.tasks,
+        active_claim.as_ref(),
+        prior_refusals,
+        variant,
+    )
+}
+
+/// Build a work packet for CLI and MCP surfaces, serving planned PRDs strictly from
+/// `prds.approved_markdown` (`R003`, `R004`) while permitting metadata-only (`create_prd`)
+/// PRDs with `material_sha256 == None` and unplanned tasks to render without a PRD file.
+pub fn build_work_packet(
+    store: &Store,
+    task_id: &TaskId,
+    variant: PacketVariant,
+) -> Result<WorkPacket, Refusal> {
+    let task = store.get_task(task_id)?;
+    let approved = if task.unplanned || store.get_prd(&task.prd_id)?.material_sha256.is_none() {
         None
     } else {
         Some(store.load_approved_prd(&task.prd_id)?)

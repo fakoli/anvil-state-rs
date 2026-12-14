@@ -233,8 +233,38 @@ fn failure_01_02_03_hooks_post_bash_removed_pre_edit_conflict_and_antigravity_mi
 fn gap_surface_2_gap_chk_20_failure_04_05_missing_prd_and_config_yaml_error() {
     let (_tmp, home, repo, state_dir) = setup_workspace();
 
-    // Failure 4: missing/unreadable managed PRD surfaced on status and warned by doctor.
+    // Failure 4: missing editable file on an approved PRD reports `editable_missing`
+    // without raising `prd_unreadable` (stored approved snapshot remains intact under R004),
+    // while a missing managed file on an unapproved draft PRD still surfaces `prd_unreadable`.
     fs::remove_file(state_dir.join("prds/PRD-default.md")).unwrap();
+    let (ok, status_approved, _, _) = run_cli(&repo, &home, &["status"], None);
+    assert!(ok);
+    assert_eq!(status_approved["data"]["prds"][0]["editable_missing"], true);
+    assert!(
+        !status_approved["data"]["notices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|n| n["code"] == "prd_unreadable"),
+        "approved PRD with intact stored snapshot must not raise prd_unreadable: {status_approved}"
+    );
+    let draft_file = repo.join("draft.md");
+    fs::write(&draft_file, "# Project: Draft\n## Summary\nDraft summary.\n## Goals\n- Ship.\n## Requirements\n- R001: Keep draft readable.\n## Features\n### F001: Draft\n**Requirements:** R001\n## Tasks\n### T001: Draft task\n**Feature:** F001\n**Priority:** low\n**Acceptance criteria:**\n- Draft parses.\n**Verification:**\n- `printf ok`\n").unwrap();
+    let (ok_draft, _, _, _) = run_cli(
+        &repo,
+        &home,
+        &[
+            "prd",
+            "parse",
+            "--id",
+            "draft",
+            "--file",
+            draft_file.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert!(ok_draft);
+    fs::remove_file(state_dir.join("prds/PRD-draft.md")).unwrap();
     let (ok, status_json, _, _) = run_cli(&repo, &home, &["status"], None);
     assert!(ok);
     assert!(
@@ -243,7 +273,7 @@ fn gap_surface_2_gap_chk_20_failure_04_05_missing_prd_and_config_yaml_error() {
             .unwrap()
             .iter()
             .any(|n| n["code"] == "prd_unreadable"),
-        "status must surface prd_unreadable: {status_json}"
+        "status must surface prd_unreadable for unapproved draft missing managed file: {status_json}"
     );
     let (ok, doc_json, _, _) = run_cli(&repo, &home, &["doctor"], None);
     assert!(ok, "missing PRD is a warning, not a doctor error");

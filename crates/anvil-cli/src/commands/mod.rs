@@ -372,6 +372,15 @@ fn check_managed_prd_readability(
         if lineage.current.material_sha256.is_none() {
             continue;
         }
+        // R004: Once a PRD has an approved snapshot in the store, execution
+        // reads strictly from that stored copy. Editable-file drift or deletion
+        // is surfaced via divergence flags / `PRD note:`, not `prd_unreadable`.
+        if prd.approved_markdown.is_some() {
+            if store.load_approved_prd(&prd.prd_id).is_err() {
+                unreadable_prds.push(prd.prd_id.to_string());
+            }
+            continue;
+        }
         let managed_path = ws.managed_prd_path(&prd.prd_id);
         let parsed_ok = match fs::symlink_metadata(&managed_path) {
             Ok(meta) if meta.is_file() => prd::read_and_parse_prd_file(&managed_path)
@@ -736,10 +745,9 @@ fn handle_status(
             let editable_diverged = if p.material_sha256.is_none() {
                 false
             } else {
-                match store.read_verified_prd_source(&p.prd_id) {
-                    Ok(v) => v.editable_diverged,
-                    Err(_) => editable_missing || true,
-                }
+                store
+                    .read_verified_prd_source(&p.prd_id)
+                    .map_or(true, |v| v.editable_diverged)
             };
             let has_unapproved_draft = p.approved_revision.is_some_and(|app_rev| {
                 app_rev != p.revision || p.status != anvil_core::PrdStatus::Approved
