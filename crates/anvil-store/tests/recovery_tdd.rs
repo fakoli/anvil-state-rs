@@ -463,3 +463,107 @@ fn t003_fifty_repetitions_of_tail_truncation_and_write_failure_recover_cleanly()
         .expect("expected deduplicated event_log_tail_quarantined notice");
     assert_eq!(q_notice.count, 50);
 }
+
+#[test]
+fn gap_state_2_oversize_truncated_tail_fails_closed_and_dangling_symlink_quarantine_advances_safely()
+ {
+    let dir = TempDir::new().unwrap();
+    let (store, _, _, _) = seed_store_with_active_claim(dir.path());
+    let t0 = ts("2026-12-14T00:05:00Z");
+
+    // 1. Oversize truncated final line (> MAX_EVENT_LINE_BYTES, no newline) MUST fail closed
+    //    with LineEncoding without creating a quarantine file or mutating events.jsonl.
+    let valid_log = fs::read(store.events_log_path()).unwrap();
+    {
+        let mut f = fs::OpenOptions::new()
+            .append(true)
+            .open(store.events_log_path())
+            .unwrap();
+        let oversize = vec![b'x'; 4 * 1024 * 1024 + 64];
+        f.write_all(&oversize).unwrap();
+        f.sync_all().unwrap();
+    }
+    let oversize_log = fs::read(store.events_log_path()).unwrap();
+
+    let err = store
+        .recover_if_needed(t0.checked_add_secs(10).unwrap())
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            StoreError::CorruptEventLog {
+                kind: EventLogCorruptionKind::LineEncoding,
+                ..
+            }
+        ),
+        "oversize truncated tail must fail closed with LineEncoding, got: {err:?}"
+    );
+    assert_eq!(
+        fs::read(store.events_log_path()).unwrap(),
+        oversize_log,
+        "oversize tail failure must not mutate events.jsonl"
+    );
+    let q_count_after_oversize = fs::read_dir(dir.path())
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with("events.quarantine.")
+        })
+        .count();
+    assert_eq!(
+        q_count_after_oversize, 0,
+        "oversize tail failure must not create a quarantine file"
+    );
+
+    // Restore clean log for part 2.
+    fs::write(store.events_log_path(), &valid_log).unwrap();
+
+    // 2. Dangling symlink planted at primary quarantine filename is NOT followed;
+    //    recovery cleanly advances to the `-1` suffix with 0600 permissions.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let recover_ts = t0.checked_add_secs(20).unwrap();
+        let ts_tag: String = recover_ts
+            .to_string()
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+            .collect();
+        let primary_q = dir.path().join(format!("events.quarantine.{ts_tag}.jsonl"));
+        let non_existent_target = dir.path().join("outside-target-must-not-be-created.txt");
+        symlink(&non_existent_target, &primary_q).unwrap();
+
+        {
+            let mut f = fs::OpenOptions::new()
+                .append(true)
+                .open(store.events_log_path())
+                .unwrap();
+            f.write_all(b"{\"seq\":9,\"partial\":true").unwrap();
+            f.sync_all().unwrap();
+        }
+
+        let repaired = store.recover_if_needed(recover_ts).unwrap();
+        assert!(repaired, "truncated tail must be quarantined cleanly");
+        assert!(
+            !non_existent_target.exists(),
+            "dangling symlink target must NEVER be created"
+        );
+        let fallback_q = dir
+            .path()
+            .join(format!("events.quarantine.{ts_tag}-1.jsonl"));
+        assert!(
+            fallback_q.is_file(),
+            "expected recovery to advance to {}",
+            fallback_q.display()
+        );
+        let mode = fs::metadata(&fallback_q).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "fallback quarantine file must be 0600");
+        assert_eq!(
+            fs::read(&fallback_q).unwrap(),
+            b"{\"seq\":9,\"partial\":true"
+        );
+        assert_eq!(fs::read(store.events_log_path()).unwrap(), valid_log);
+    }
+}

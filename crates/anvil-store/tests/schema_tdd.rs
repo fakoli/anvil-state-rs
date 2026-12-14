@@ -1192,4 +1192,136 @@ fn gap_state_10_older_schema_rebuilds_from_log_preserving_active_claims_and_newe
         log_bytes_before,
         "refusing newer schema must not modify events.jsonl"
     );
+
+    // Part C: Even when events.jsonl also has a truncated trailing line, a newer-schema DB
+    // MUST fail closed BEFORE running quarantine or recording any notice (zero file mutations).
+    {
+        use std::io::Write as _;
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&log_path)
+            .unwrap();
+        f.write_all(b"{\"seq\":9,\"truncated_tail\":true").unwrap();
+        f.sync_all().unwrap();
+    }
+    let truncated_log_before = std::fs::read(&log_path).unwrap();
+    let notices_before = anvil_core::inspect_open_notices(dir.path(), None, true).unwrap();
+
+    // Open succeeds only if we had a handle before bump; test both Store::open and a fresh
+    // recover_if_needed path on a newly bumped DB.
+    let err_open = Store::open(dir.path()).unwrap_err();
+    assert!(
+        matches!(
+            err_open,
+            StoreError::UnsupportedSchemaVersion {
+                found: 99,
+                expected: SCHEMA_VERSION,
+            }
+        ),
+        "Store::open on newer schema + truncated tail must fail closed with UnsupportedSchemaVersion, got: {err_open:?}"
+    );
+    assert_eq!(
+        std::fs::read(&log_path).unwrap(),
+        truncated_log_before,
+        "newer schema refusal must not quarantine or modify events.jsonl"
+    );
+    assert_eq!(
+        std::fs::read(&db_path).unwrap(),
+        db_bytes_before,
+        "newer schema refusal must not modify state.db"
+    );
+    let quarantine_files: Vec<_> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with("events.quarantine.")
+        })
+        .collect();
+    assert!(
+        quarantine_files.is_empty(),
+        "newer schema refusal must create zero quarantine files; found {quarantine_files:?}"
+    );
+    assert_eq!(
+        anvil_core::inspect_open_notices(dir.path(), None, true)
+            .unwrap()
+            .len(),
+        notices_before.len(),
+        "newer schema refusal must record zero new notices"
+    );
+
+    // Also verify an already-open Store handle calling `recover_if_needed` fails closed
+    // on `user_version > SCHEMA_VERSION` BEFORE running tail quarantine.
+    let dir2 = tempfile::tempdir().unwrap();
+    let live_store = Store::init(
+        dir2.path(),
+        ProjectId::new("schema-recover-refusal").unwrap(),
+        "Schema Recover Refusal",
+        lead.clone(),
+        t0,
+        EvidenceGatePolicy::default(),
+    )
+    .unwrap();
+    live_store
+        .create_prd(
+            prd_id.clone(),
+            "Schema PRD 2",
+            sha256_hex(b"schema-prd-2"),
+            lead.clone(),
+            t0.checked_add_secs(1).unwrap(),
+        )
+        .unwrap();
+    {
+        let raw = Connection::open(live_store.db_path()).unwrap();
+        raw.pragma_update(None, "user_version", 99i64).unwrap();
+    }
+    {
+        use std::io::Write as _;
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(live_store.events_log_path())
+            .unwrap();
+        f.write_all(b"{\"seq\":3,\"truncated\":true").unwrap();
+        f.sync_all().unwrap();
+    }
+    let db2_before = std::fs::read(live_store.db_path()).unwrap();
+    let log2_before = std::fs::read(live_store.events_log_path()).unwrap();
+    let err_recover = live_store
+        .recover_if_needed(t0.checked_add_secs(30).unwrap())
+        .unwrap_err();
+    assert!(
+        matches!(
+            err_recover,
+            StoreError::UnsupportedSchemaVersion {
+                found: 99,
+                expected: SCHEMA_VERSION,
+            }
+        ),
+        "recover_if_needed on newer schema + truncated tail must fail closed, got: {err_recover:?}"
+    );
+    assert_eq!(std::fs::read(live_store.db_path()).unwrap(), db2_before);
+    assert_eq!(
+        std::fs::read(live_store.events_log_path()).unwrap(),
+        log2_before
+    );
+    assert!(
+        anvil_core::inspect_open_notices(dir2.path(), None, true)
+            .unwrap()
+            .is_empty(),
+        "recover_if_needed refusal must emit zero notices"
+    );
+    let q2_count = std::fs::read_dir(dir2.path())
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with("events.quarantine.")
+        })
+        .count();
+    assert_eq!(
+        q2_count, 0,
+        "recover_if_needed refusal must create zero quarantine files"
+    );
 }

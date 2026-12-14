@@ -427,7 +427,7 @@ impl Store {
         let store = Self { state_dir: dir };
         if !db_exists {
             let lock = acquire_sidecar_lock(&store.state_dir)?;
-            let _ = store.ensure_store_recovered_locked(&lock, Timestamp::now())?;
+            let _ = store.ensure_store_recovered_locked(&lock, Timestamp::now(), false)?;
             return Ok(store);
         }
         match open_store_db(&db_path, false) {
@@ -436,7 +436,7 @@ impl Store {
                 if found > 0 && found < expected =>
             {
                 let lock = acquire_sidecar_lock(&store.state_dir)?;
-                let _ = store.ensure_store_recovered_locked(&lock, Timestamp::now())?;
+                let _ = store.ensure_store_recovered_locked(&lock, Timestamp::now(), false)?;
                 Ok(store)
             }
             Err(err) => Err(err),
@@ -448,7 +448,7 @@ impl Store {
     /// from verified ahead `events.jsonl`). Returns `true` if any repair was performed.
     pub fn recover_if_needed(&self, now: Timestamp) -> Result<bool, StoreError> {
         let lock = acquire_sidecar_lock(&self.state_dir)?;
-        let (_conn, repaired) = self.ensure_store_recovered_locked(&lock, now)?;
+        let (_conn, repaired) = self.ensure_store_recovered_locked(&lock, now, true)?;
         Ok(repaired)
     }
 
@@ -3214,7 +3214,7 @@ impl Store {
     {
         let lock = acquire_sidecar_lock(&self.state_dir)?;
         let result = (|| -> Result<T, StoreError> {
-            let (mut conn, _repaired) = self.ensure_store_recovered_locked(&lock, now)?;
+            let (mut conn, _repaired) = self.ensure_store_recovered_locked(&lock, now, false)?;
             f(&lock, &mut conn)
         })();
 
@@ -3244,21 +3244,17 @@ impl Store {
         &self,
         lock: &SidecarLockGuard,
         now: Timestamp,
+        full_log_verify: bool,
     ) -> Result<(Connection, bool), StoreError> {
         let events_path = self.events_log_path();
         let db_path = self.db_path();
-        let mut repaired = false;
 
-        // 1. Quarantine a truncated/incomplete final line of `events.jsonl` only (interior
-        //    corruption fails closed without modifying the log).
-        if quarantine_truncated_tail_locked(&self.state_dir, &events_path, lock, now)?.is_some() {
-            repaired = true;
-        }
-
-        // 2. Open or rebuild `state.db` if missing or on an older schema version (`0 < v < SCHEMA_VERSION`).
-        //    Newer schema versions (`v > SCHEMA_VERSION`) fail closed without touching any file.
+        // 1. Check `state.db` presence and schema version FIRST so a newer-schema database
+        //    (`user_version > SCHEMA_VERSION`) fails closed with zero file mutations before
+        //    any quarantine or notice write can run.
         let db_exists = inspect_sqlite_files(&db_path)?;
         let mut conn = if !db_exists {
+            let _ = quarantine_truncated_tail_locked(&self.state_dir, &events_path, lock, now)?;
             let (rebuilt_conn, count) =
                 rebuild_projection_from_log_locked(&self.state_dir, &db_path, &events_path, lock)?;
             record_store_notice_best_effort(
@@ -3277,6 +3273,8 @@ impl Store {
                 Err(StoreError::UnsupportedSchemaVersion { found, expected })
                     if found > 0 && found < expected =>
                 {
+                    let _ =
+                        quarantine_truncated_tail_locked(&self.state_dir, &events_path, lock, now)?;
                     let (rebuilt_conn, count) = rebuild_projection_from_log_locked(
                         &self.state_dir,
                         &db_path,
@@ -3298,9 +3296,47 @@ impl Store {
             }
         };
 
-        // 3. Verify head parity; if verified `events.jsonl` is strictly ahead of `state.db`,
-        //    catch up `state.db` atomically under lock while keeping active claims intact.
-        match verify_db_and_log_head(&events_path, &conn) {
+        // 2. O(1) healthy fast path for hot-path writes (`!full_log_verify`): verify head parity
+        //    before touching any full-log recovery scan. Explicit `recover_if_needed`
+        //    (`full_log_verify = true`) always scans the log after `user_version` is validated so
+        //    interior log corruption fails closed even if the tail matches `state.db`.
+        let mut repaired = false;
+        let head_res = if !full_log_verify {
+            let head_res = verify_db_and_log_head(&events_path, &conn);
+            if head_res.is_ok() {
+                return Ok((conn, false));
+            }
+            match head_res {
+                Err(
+                    StoreError::CorruptEventLog {
+                        kind:
+                            EventLogCorruptionKind::UnterminatedLine
+                            | EventLogCorruptionKind::MalformedJson,
+                        ..
+                    }
+                    | StoreError::LogDbDivergence { .. },
+                ) => {
+                    if quarantine_truncated_tail_locked(&self.state_dir, &events_path, lock, now)?
+                        .is_some()
+                    {
+                        repaired = true;
+                    }
+                    verify_db_and_log_head(&events_path, &conn)
+                }
+                other => other,
+            }
+        } else {
+            if quarantine_truncated_tail_locked(&self.state_dir, &events_path, lock, now)?.is_some()
+            {
+                repaired = true;
+            }
+            verify_db_and_log_head(&events_path, &conn)
+        };
+
+        // 3. If head parity now holds after tail quarantine, we are recovered.
+        //    If verified `events.jsonl` is strictly ahead of `state.db`, catch up `state.db`
+        //    atomically under lock while keeping active claims intact.
+        match head_res {
             Ok(_) => Ok((conn, repaired)),
             Err(StoreError::LogDbDivergence {
                 log_seq,
@@ -4732,13 +4768,26 @@ fn quarantine_truncated_tail_locked(
     let mut raw_buf = Vec::new();
     let mut needs_quarantine = false;
 
+    let read_cap = u64::try_from(MAX_EVENT_LINE_BYTES.saturating_add(2)).unwrap_or(u64::MAX);
     loop {
         raw_buf.clear();
-        let bytes_read = reader.read_until(b'\n', &mut raw_buf)?;
+        let bytes_read = reader
+            .by_ref()
+            .take(read_cap)
+            .read_until(b'\n', &mut raw_buf)?;
         if bytes_read == 0 {
             break;
         }
         line_no += 1;
+        if raw_buf.len() > MAX_EVENT_LINE_BYTES.saturating_add(1) {
+            return Err(StoreError::CorruptEventLog {
+                line: line_no,
+                kind: EventLogCorruptionKind::LineEncoding,
+                reason: format!(
+                    "events.jsonl line {line_no} exceeds maximum size ({MAX_EVENT_LINE_BYTES} bytes)"
+                ),
+            });
+        }
         let next_offset = offset.saturating_add(bytes_read as u64);
         let is_last_line = next_offset >= file_len;
         let ends_with_newline = raw_buf.ends_with(b"\n");
@@ -4752,16 +4801,6 @@ fn quarantine_truncated_tail_locked(
                 line: line_no,
                 kind: EventLogCorruptionKind::UnterminatedLine,
                 reason: "interior line missing newline".to_owned(),
-            });
-        }
-
-        if raw_buf.len() > MAX_EVENT_LINE_BYTES.saturating_add(1) {
-            return Err(StoreError::CorruptEventLog {
-                line: line_no,
-                kind: EventLogCorruptionKind::LineEncoding,
-                reason: format!(
-                    "events.jsonl line {line_no} exceeds maximum size ({MAX_EVENT_LINE_BYTES} bytes)"
-                ),
             });
         }
 
@@ -4864,27 +4903,48 @@ fn quarantine_truncated_tail_locked(
         });
     }
 
-    // Read the removed trailing bytes and persist them to a timestamped 0600 quarantine file.
+    // Read the removed trailing bytes (strictly bounded) and persist them to a timestamped
+    // 0600 quarantine file using `O_CREAT | O_EXCL | O_NOFOLLOW` without ever following symlinks.
+    let trailing_len = file_len.saturating_sub(last_valid_end);
+    if trailing_len > u64::try_from(MAX_EVENT_LINE_BYTES.saturating_add(1)).unwrap_or(u64::MAX) {
+        return Err(StoreError::CorruptEventLog {
+            line: line_no,
+            kind: EventLogCorruptionKind::LineEncoding,
+            reason: format!(
+                "events.jsonl trailing line ({trailing_len} bytes) exceeds maximum size ({MAX_EVENT_LINE_BYTES} bytes)"
+            ),
+        });
+    }
     let (mut rw_file, _) = open_regular_file(events_path, RegularOpenMode::ReadWriteOrCreate)?;
     rw_file.seek(SeekFrom::Start(last_valid_end))?;
     let mut trailing = Vec::new();
-    rw_file.read_to_end(&mut trailing)?;
+    std::io::Read::by_ref(&mut rw_file)
+        .take(read_cap)
+        .read_to_end(&mut trailing)?;
+    if trailing.len() > MAX_EVENT_LINE_BYTES.saturating_add(1) {
+        return Err(StoreError::CorruptEventLog {
+            line: line_no,
+            kind: EventLogCorruptionKind::LineEncoding,
+            reason: format!(
+                "events.jsonl trailing line exceeds maximum size ({MAX_EVENT_LINE_BYTES} bytes)"
+            ),
+        });
+    }
 
     let ts_tag: String = now
         .to_string()
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
         .collect();
-    let mut quarantine_name = format!("events.quarantine.{ts_tag}.jsonl");
-    let mut quarantine_path = state_dir.join(&quarantine_name);
-    let mut suffix = 1u32;
-    while quarantine_path.exists() {
-        quarantine_name = format!("events.quarantine.{ts_tag}-{suffix}.jsonl");
-        quarantine_path = state_dir.join(&quarantine_name);
-        suffix = suffix.saturating_add(1);
-    }
-
-    {
+    const MAX_QUARANTINE_RETRIES: u32 = 1024;
+    let mut chosen: Option<(String, PathBuf, File)> = None;
+    for attempt in 0..MAX_QUARANTINE_RETRIES {
+        let candidate_name = if attempt == 0 {
+            format!("events.quarantine.{ts_tag}.jsonl")
+        } else {
+            format!("events.quarantine.{ts_tag}-{attempt}.jsonl")
+        };
+        let candidate_path = state_dir.join(&candidate_name);
         let mut q_opts = OpenOptions::new();
         q_opts.write(true).create_new(true);
         #[cfg(unix)]
@@ -4892,7 +4952,25 @@ fn quarantine_truncated_tail_locked(
             use std::os::unix::fs::OpenOptionsExt;
             q_opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
         }
-        let mut q_file = q_opts.open(&quarantine_path)?;
+        match q_opts.open(&candidate_path) {
+            Ok(q_file) => {
+                chosen = Some((candidate_name, candidate_path, q_file));
+                break;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(StoreError::Io(err)),
+        }
+    }
+    let (quarantine_name, quarantine_path, mut q_file) = chosen.ok_or_else(|| {
+        StoreError::Io(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            format!(
+                "exhausted {MAX_QUARANTINE_RETRIES} quarantine filename attempts in {}",
+                state_dir.display()
+            ),
+        ))
+    })?;
+    {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -4901,6 +4979,7 @@ fn quarantine_truncated_tail_locked(
         q_file.write_all(&trailing)?;
         q_file.sync_all()?;
     }
+    drop(q_file);
     sync_dir(state_dir)?;
 
     rw_file.set_len(last_valid_end)?;
