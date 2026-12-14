@@ -48,8 +48,8 @@ use crate::projection;
 use crate::schema::{SCHEMA_V2_DDL, SCHEMA_VERSION, open_readonly_connection};
 use crate::snapshot::{
     CanonicalStateSnapshot, CheckResultView, ClaimView, ConflictLockView, EvidenceAttemptView,
-    PendingCheckView, PrdView, ProjectStatus, ReplayReport, TaskLabelView, TaskLandingView,
-    TaskView,
+    PendingCheckView, PrdEligibility, PrdPrerequisiteGraph, PrdView, ProjectStatus, ReplayReport,
+    TaskLabelView, TaskLandingView, TaskView,
 };
 
 /// Event log filename inside a state directory.
@@ -721,6 +721,7 @@ impl Store {
             to,
             note,
             authority,
+            false,
             actor,
             now,
         )
@@ -747,17 +748,36 @@ impl Store {
             to,
             note,
             authority,
+            false,
             actor,
             now,
         )
     }
 
-    /// Approve exactly the inspected PRD with the normal transition and authority checks.
+    /// Approve exactly the inspected PRD with the normal transition, authority, and
+    /// prerequisite-completion checks under `state.lock`.
     pub fn approve_inspected_prd(
         &self,
         inspected: &PrdView,
         note: Option<String>,
         authority: Option<&ApprovalAuthority>,
+        actor: ActorId,
+        now: Timestamp,
+    ) -> Result<Event, StoreError> {
+        self.approve_inspected_prd_with_options(inspected, note, authority, false, actor, now)
+    }
+
+    /// Approve exactly the inspected PRD under `state.lock`, with an explicit separate
+    /// `force_prerequisites` flag (`R011`, `T109`).
+    ///
+    /// `force_prerequisites` bypasses ONLY the prerequisite-completion check; `check_inspected_prd`
+    /// and `validate_prd_transition` (including `ApprovalAuthority`) are always enforced first.
+    pub fn approve_inspected_prd_with_options(
+        &self,
+        inspected: &PrdView,
+        note: Option<String>,
+        authority: Option<&ApprovalAuthority>,
+        force_prerequisites: bool,
         actor: ActorId,
         now: Timestamp,
     ) -> Result<Event, StoreError> {
@@ -767,6 +787,7 @@ impl Store {
             PrdStatus::Approved,
             note,
             authority,
+            force_prerequisites,
             actor,
             now,
         )
@@ -780,6 +801,7 @@ impl Store {
         to: PrdStatus,
         note: Option<String>,
         authority: Option<&ApprovalAuthority>,
+        force_prerequisites: bool,
         actor: ActorId,
         now: Timestamp,
     ) -> Result<Event, StoreError> {
@@ -810,6 +832,52 @@ impl Store {
                     self.check_inspected_prd(lock, inspected, &prd)?;
                 }
                 validate_prd_transition(prd.status, to, Some(&actor), authority)?;
+
+                if to == PrdStatus::Approved
+                    && !force_prerequisites
+                    && !prd.prerequisites.is_empty()
+                {
+                    let eligibility = projection::compute_prd_eligibility(conn, prd_id)?;
+                    if !eligibility.eligible {
+                        let details: Vec<String> = eligibility
+                            .unmet_prerequisites
+                            .iter()
+                            .map(|prereq| {
+                                if prereq.missing {
+                                    format!("{} (not submitted yet)", prereq.prd_id)
+                                } else if prereq.open_task_count > 0 {
+                                    let unit = if prereq.open_task_count == 1 {
+                                        "task"
+                                    } else {
+                                        "tasks"
+                                    };
+                                    format!(
+                                        "{} ({} open {unit})",
+                                        prereq.prd_id, prereq.open_task_count
+                                    )
+                                } else if prereq.total_task_count == 0 {
+                                    format!("{} (0 open tasks; not yet planned)", prereq.prd_id)
+                                } else {
+                                    match projection::load_prd(conn, &prereq.prd_id) {
+                                        Ok(dep) if dep.status != PrdStatus::Approved => format!(
+                                            "{} (status is {}; not approved)",
+                                            prereq.prd_id, dep.status
+                                        ),
+                                        _ => format!(
+                                            "{} (blocked by unmet prerequisites)",
+                                            prereq.prd_id
+                                        ),
+                                    }
+                                }
+                            })
+                            .collect();
+                        return Err(StoreError::UnmetPrdPrerequisites {
+                            prd_id: prd_id.to_string(),
+                            unmet: eligibility.unmet_prerequisites,
+                            reason: details.join(", "),
+                        });
+                    }
+                }
 
                 let (approved_markdown, approved_revision, approved_source_sha256) =
                     if to == PrdStatus::Approved && prd.material_sha256.is_some() {
@@ -3311,6 +3379,19 @@ impl Store {
     pub fn list_prds(&self) -> Result<Vec<PrdView>, StoreError> {
         let conn = open_store_db(&self.db_path(), false)?;
         projection::list_prds(&conn)
+    }
+
+    /// Compute the deterministic PRD prerequisite DAG, topological execution order, and
+    /// per-PRD eligibility across all submitted PRDs (`R011`).
+    pub fn prd_prerequisite_graph(&self) -> Result<PrdPrerequisiteGraph, StoreError> {
+        let conn = open_store_db(&self.db_path(), false)?;
+        projection::compute_prd_prerequisite_graph(&conn)
+    }
+
+    /// Compute prerequisite eligibility for a single submitted PRD (`R011`).
+    pub fn prd_eligibility(&self, prd_id: &PrdId) -> Result<PrdEligibility, StoreError> {
+        let conn = open_store_db(&self.db_path(), false)?;
+        projection::compute_prd_eligibility(&conn, prd_id)
     }
 
     /// List all tasks ordered by `task_id`.
@@ -5817,6 +5898,17 @@ impl ReadOnlyStore {
     /// List all PRDs ordered by `prd_id`.
     pub fn list_prds(&self) -> Result<Vec<PrdView>, StoreError> {
         projection::list_prds(&self.conn)
+    }
+
+    /// Compute the deterministic PRD prerequisite DAG, topological execution order, and
+    /// per-PRD eligibility across all submitted PRDs (`R011`).
+    pub fn prd_prerequisite_graph(&self) -> Result<PrdPrerequisiteGraph, StoreError> {
+        projection::compute_prd_prerequisite_graph(&self.conn)
+    }
+
+    /// Compute prerequisite eligibility for a single submitted PRD (`R011`).
+    pub fn prd_eligibility(&self, prd_id: &PrdId) -> Result<PrdEligibility, StoreError> {
+        projection::compute_prd_eligibility(&self.conn, prd_id)
     }
 
     /// List all tasks ordered by `task_id`.

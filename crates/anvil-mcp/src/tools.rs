@@ -2719,6 +2719,11 @@ pub(crate) fn handle_parse_prd(
         "assumptions_count": parsed.assumptions.len(),
         "parse_notices": parsed.notices,
     });
+    if !outcome.warnings().is_empty()
+        && let Some(obj) = payload.as_object_mut()
+    {
+        obj.insert("warnings".to_owned(), json!(outcome.warnings()));
+    }
     attach_mcp_notices(
         &mut payload,
         deliver_mcp_notices(&ws.state_dir, actor.as_str(), now),

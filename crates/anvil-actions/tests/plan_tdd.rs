@@ -724,3 +724,226 @@ Plan strictly from stored approved text.
     .unwrap_err();
     assert_eq!(err_stale.kind, RefusalKind::StaleRevision);
 }
+
+#[test]
+fn t109_approve_enforces_prerequisites_and_keeps_force_separate_from_authority() {
+    use anvil_actions::plan::{approve, approve_with_options};
+    use anvil_core::{
+        ApprovalAuthority, EvidenceGatePolicy, PrdId, PrdStatus, ProjectId, TaskId, TaskStatus,
+        Timestamp, VerificationContract, parse_prd,
+    };
+    use anvil_store::{CreateTaskInput, ParsedPrdSyncMetadata, Store};
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let state_dir = tmp.path().join(".anvil-rs");
+    let now = Timestamp::parse_rfc3339_z("2026-06-02T10:00:00Z").unwrap();
+    let store = Store::init(
+        &state_dir,
+        ProjectId::new("t109-approve").unwrap(),
+        "T109 Approval Gate".to_owned(),
+        actor(),
+        now,
+        EvidenceGatePolicy::default(),
+    )
+    .unwrap();
+
+    let prd_a = PrdId::new("PRD-a").unwrap();
+    let prd_b = PrdId::new("PRD-b").unwrap();
+    let prd_c = PrdId::new("PRD-c").unwrap();
+    let authority = ApprovalAuthority::human_confirmed(actor());
+
+    let md_a = "\
+# Project: Foundation A
+
+## Summary
+
+Foundation PRD.
+
+## Goals
+
+- Build foundation.
+
+## Requirements
+
+- R001: Complete A first.
+";
+    let md_b = "\
+# Project: Dependent B
+
+**Depends on PRDs:** PRD-a
+
+## Summary
+
+Depends on PRD-a.
+
+## Goals
+
+- Build B after A.
+
+## Requirements
+
+- R001: Require A.
+";
+    let md_c = "\
+# Project: Dependent C
+
+## Summary
+
+Also depends on PRD-a.
+
+## Prerequisites
+
+- PRD-a
+
+## Goals
+
+- Build C after A.
+
+## Requirements
+
+- R001: Require A.
+";
+
+    for (id, md, offset) in [(&prd_a, md_a, 1), (&prd_b, md_b, 2), (&prd_c, md_c, 3)] {
+        let parsed = parse_prd(md).unwrap();
+        store
+            .sync_prd_bytes(
+                id.clone(),
+                md.as_bytes(),
+                ParsedPrdSyncMetadata::from_parsed_prd(&parsed),
+                actor(),
+                now.checked_add_secs(offset).unwrap(),
+            )
+            .unwrap();
+        store
+            .transition_prd(
+                id,
+                PrdStatus::Reviewed,
+                None,
+                None,
+                actor(),
+                now.checked_add_secs(offset + 10).unwrap(),
+            )
+            .unwrap();
+    }
+
+    // Approve A and create 2 open tasks in A.
+    let inspected_a = store.get_prd(&prd_a).unwrap();
+    approve(
+        &store,
+        &inspected_a,
+        None,
+        Some(&authority),
+        actor(),
+        now.checked_add_secs(20).unwrap(),
+    )
+    .unwrap();
+    for (idx, suffix) in ["T001", "T002"].iter().enumerate() {
+        store
+            .create_task(
+                CreateTaskInput {
+                    task_id: TaskId::new(format!("a:{suffix}")).unwrap(),
+                    prd_id: prd_a.clone(),
+                    title: format!("Task {suffix}"),
+                    acceptance_criteria: vec!["Complete".to_owned()],
+                    conflict_files: Vec::new(),
+                    conflict_groups: Vec::new(),
+                    depends_on: Vec::new(),
+                    verification_contract: VerificationContract::default(),
+                },
+                actor(),
+                now.checked_add_secs(21 + idx as i64).unwrap(),
+            )
+            .unwrap();
+    }
+
+    // Normal approve of B without authority MUST report ApprovalRequired (not UnmetPrdPrerequisites) (`F2`).
+    let inspected_b = store.get_prd(&prd_b).unwrap();
+    let unauth_non_forced = approve(
+        &store,
+        &inspected_b,
+        None,
+        None,
+        actor(),
+        now.checked_add_secs(24).unwrap(),
+    )
+    .unwrap_err();
+    assert_eq!(
+        unauth_non_forced.kind,
+        RefusalKind::ApprovalRequired,
+        "authority check must run before prerequisite check under state.lock"
+    );
+
+    // Normal approve of B with valid authority refuses, naming PRD-a and its 2 open tasks.
+    let refused = approve(
+        &store,
+        &inspected_b,
+        None,
+        Some(&authority),
+        actor(),
+        now.checked_add_secs(25).unwrap(),
+    )
+    .unwrap_err();
+    assert_eq!(refused.kind, RefusalKind::UnmetPrdPrerequisites);
+    let msg = refused.to_string();
+    assert!(msg.contains("PRD-a"), "refusal must name PRD-a: {msg}");
+    assert!(
+        msg.contains("2 open tasks"),
+        "refusal must name open task count: {msg}"
+    );
+
+    // Passing force_prerequisites=true WITHOUT ApprovalAuthority MUST still refuse with ApprovalRequired!
+    let no_auth = approve_with_options(
+        &store,
+        &inspected_b,
+        None,
+        None,
+        true,
+        actor(),
+        now.checked_add_secs(26).unwrap(),
+    )
+    .unwrap_err();
+    assert_eq!(
+        no_auth.kind,
+        RefusalKind::ApprovalRequired,
+        "force_prerequisites must never bypass normal approval authority"
+    );
+
+    // Passing force_prerequisites=true WITH valid ApprovalAuthority approves B.
+    approve_with_options(
+        &store,
+        &inspected_b,
+        Some("Forced prerequisite override".to_owned()),
+        Some(&authority),
+        true,
+        actor(),
+        now.checked_add_secs(27).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(store.get_prd(&prd_b).unwrap().status, PrdStatus::Approved);
+
+    // Once A's tasks finish, C approves normally without force.
+    for (idx, suffix) in ["T001", "T002"].iter().enumerate() {
+        let tid = TaskId::new(format!("a:{suffix}")).unwrap();
+        store
+            .transition_task(
+                &tid,
+                TaskStatus::Closed,
+                Some("Finished".to_owned()),
+                actor(),
+                now.checked_add_secs(30 + idx as i64).unwrap(),
+            )
+            .unwrap();
+    }
+    let inspected_c = store.get_prd(&prd_c).unwrap();
+    approve(
+        &store,
+        &inspected_c,
+        None,
+        Some(&authority),
+        actor(),
+        now.checked_add_secs(35).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(store.get_prd(&prd_c).unwrap().status, PrdStatus::Approved);
+}

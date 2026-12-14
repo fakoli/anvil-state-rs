@@ -1495,7 +1495,7 @@ fn replay_snapshot_zero_skip_lists_covers_all_11_schema_tables_and_columns() {
         ("pending_checks", 13),
         ("prd_requirements", 8),
         ("prd_revisions", 7),
-        ("prds", 14),
+        ("prds", 15),
         ("progress_entries", 7),
         ("task_evidence", 7),
         ("task_labels", 10),

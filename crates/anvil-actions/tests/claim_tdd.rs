@@ -1122,3 +1122,202 @@ Build packets from approved PRD text.
         "persisted add_task_check command must survive in build_approved_work_packet"
     );
 }
+
+#[test]
+fn t109_next_withholds_forced_approved_prd_until_prerequisites_complete() {
+    use anvil_actions::claims::next;
+    use anvil_actions::plan::approve_with_options;
+    use anvil_core::{ApprovalAuthority, EvidenceGatePolicy, PrdStatus, ProjectId, parse_prd};
+    use anvil_store::ParsedPrdSyncMetadata;
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let state_dir = tmp.path().join(".anvil-rs");
+    let now = Timestamp::parse_rfc3339_z("2026-06-02T10:00:00Z").unwrap();
+    let actor = ActorId::new("t109-worker").unwrap();
+    let store = Store::init(
+        &state_dir,
+        ProjectId::new("t109-next").unwrap(),
+        "T109 Next Selection".to_owned(),
+        actor.clone(),
+        now,
+        EvidenceGatePolicy::default(),
+    )
+    .unwrap();
+
+    let prd_a = PrdId::new("PRD-a").unwrap();
+    let prd_b = PrdId::new("PRD-b").unwrap();
+    let authority = ApprovalAuthority::human_confirmed(actor.clone());
+
+    let md_a = "\
+# Project: Foundation A
+
+## Summary
+
+Foundation PRD.
+
+## Goals
+
+- Build A.
+
+## Requirements
+
+- R001: Complete A.
+";
+    let md_b = "\
+# Project: Dependent B
+
+**Depends on PRDs:** PRD-a
+
+## Summary
+
+Depends on PRD-a.
+
+## Goals
+
+- Build B after A.
+
+## Requirements
+
+- R001: Require A.
+";
+
+    for (id, md, offset) in [(&prd_a, md_a, 1), (&prd_b, md_b, 2)] {
+        let parsed = parse_prd(md).unwrap();
+        store
+            .sync_prd_bytes(
+                id.clone(),
+                md.as_bytes(),
+                ParsedPrdSyncMetadata::from_parsed_prd(&parsed),
+                actor.clone(),
+                now.checked_add_secs(offset).unwrap(),
+            )
+            .unwrap();
+        store
+            .transition_prd(
+                id,
+                PrdStatus::Reviewed,
+                None,
+                None,
+                actor.clone(),
+                now.checked_add_secs(offset + 5).unwrap(),
+            )
+            .unwrap();
+    }
+
+    // Approve A normally, force-approve B while A is unfinished.
+    let inspected_a = store.get_prd(&prd_a).unwrap();
+    approve_with_options(
+        &store,
+        &inspected_a,
+        None,
+        Some(&authority),
+        false,
+        actor.clone(),
+        now.checked_add_secs(10).unwrap(),
+    )
+    .unwrap();
+    let inspected_b = store.get_prd(&prd_b).unwrap();
+    approve_with_options(
+        &store,
+        &inspected_b,
+        Some("Force approve B".to_owned()),
+        Some(&authority),
+        true,
+        actor.clone(),
+        now.checked_add_secs(11).unwrap(),
+    )
+    .unwrap();
+
+    // Create ready tasks in both B (earlier created_at so it would otherwise be selected first) and A.
+    let task_a = TaskId::new("a:T001").unwrap();
+    let task_b = TaskId::new("b:T001").unwrap();
+    for (task_id, prd_id, offset) in [(&task_b, &prd_b, 12), (&task_a, &prd_a, 13)] {
+        store
+            .create_task(
+                CreateTaskInput {
+                    task_id: task_id.clone(),
+                    prd_id: prd_id.clone(),
+                    title: format!("Work for {task_id}"),
+                    acceptance_criteria: vec!["Pass".to_owned()],
+                    conflict_files: Vec::new(),
+                    conflict_groups: Vec::new(),
+                    depends_on: Vec::new(),
+                    verification_contract: VerificationContract {
+                        required_commands: vec!["cargo test".to_owned()],
+                        ..VerificationContract::default()
+                    },
+                },
+                actor.clone(),
+                now.checked_add_secs(offset).unwrap(),
+            )
+            .unwrap();
+        store
+            .transition_task(
+                task_id,
+                TaskStatus::Reviewed,
+                None,
+                actor.clone(),
+                now.checked_add_secs(offset + 10).unwrap(),
+            )
+            .unwrap();
+        store
+            .transition_task(
+                task_id,
+                TaskStatus::Ready,
+                None,
+                actor.clone(),
+                now.checked_add_secs(offset + 15).unwrap(),
+            )
+            .unwrap();
+    }
+
+    // While A is unfinished, `next` for B returns None (even though B is force-approved & Ready!).
+    let next_for_b = next(
+        &state_dir,
+        Some(&prd_b),
+        &actor,
+        None,
+        now.checked_add_secs(40).unwrap(),
+        tmp.path(),
+    )
+    .unwrap();
+    assert!(
+        next_for_b.is_none(),
+        "next must withhold tasks from force-approved PRD-b while PRD-a is unfinished: {next_for_b:?}"
+    );
+
+    // Unfiltered `next` picks A's task even though B's task has an earlier `created_at`.
+    let next_any = next(
+        &state_dir,
+        None,
+        &actor,
+        None,
+        now.checked_add_secs(41).unwrap(),
+        tmp.path(),
+    )
+    .unwrap()
+    .expect("PRD-a task should be selectable");
+    assert_eq!(next_any.task_id, task_a);
+
+    // Once A's task finishes, B's ready task immediately becomes selectable!
+    store
+        .transition_task(
+            &task_a,
+            TaskStatus::Closed,
+            Some("Finished PRD-a".to_owned()),
+            actor.clone(),
+            now.checked_add_secs(45).unwrap(),
+        )
+        .unwrap();
+    let next_b_unlocked = next(
+        &state_dir,
+        Some(&prd_b),
+        &actor,
+        None,
+        now.checked_add_secs(46).unwrap(),
+        tmp.path(),
+    )
+    .unwrap()
+    .expect("PRD-b task should unlock once PRD-a finishes");
+    assert_eq!(next_b_unlocked.task_id, task_b);
+}

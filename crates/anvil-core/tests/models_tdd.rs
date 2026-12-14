@@ -216,6 +216,7 @@ fn models_all_event_payload_variants_and_outer_envelope_deny_unknown_fields() {
                     requirement_id: "R001".to_owned(),
                     text: "Deterministic parsing".to_owned(),
                 }],
+                prerequisites: Vec::new(),
             }),
         ),
         (
@@ -232,6 +233,7 @@ fn models_all_event_payload_variants_and_outer_envelope_deny_unknown_fields() {
                     requirement_id: "R001".to_owned(),
                     text: "Deterministic parsing v2".to_owned(),
                 }],
+                prerequisites: Vec::new(),
             }),
         ),
         (

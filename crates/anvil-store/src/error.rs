@@ -384,6 +384,28 @@ pub enum StoreError {
         /// Actionable explanation (e.g. missing or mismatched legacy file).
         reason: String,
     },
+
+    /// Submitting or revising a PRD's prerequisites would introduce a self-dependency or cycle (`R011`).
+    #[error("PRD prerequisite cycle detected for {prd_id}: {cycle}")]
+    PrdPrerequisiteCycle {
+        /// Target PRD identifier whose prerequisites were rejected.
+        prd_id: String,
+        /// Ordered cycle path (for example, `"PRD-a -> PRD-b -> PRD-a"`).
+        cycle: String,
+        /// Ordered PRD IDs forming the cycle (including closing node).
+        cycle_nodes: Vec<anvil_core::PrdId>,
+    },
+
+    /// Approving a PRD was refused because one or more declared prerequisite PRDs are unmet (`R011`, `T109`).
+    #[error("Cannot approve {prd_id}: unmet prerequisite PRDs: {reason}")]
+    UnmetPrdPrerequisites {
+        /// Target PRD identifier whose approval was refused.
+        prd_id: String,
+        /// Structured list of unmet prerequisite PRDs.
+        unmet: Vec<crate::snapshot::UnmetPrdPrerequisite>,
+        /// Human-readable summary naming each unmet prerequisite and its open task count/status.
+        reason: String,
+    },
 }
 
 impl StoreError {

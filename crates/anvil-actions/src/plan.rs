@@ -63,6 +63,9 @@ pub fn inspect_for_display(
 
 /// A confirmation must come from the caller. The store validates its actor and
 /// the inspected revision together before it writes the approval event.
+///
+/// Refuses with [`RefusalKind::UnmetPrdPrerequisites`] when any prerequisite PRD is
+/// missing, unplanned, or still has unfinished tasks.
 pub fn approve(
     store: &Store,
     inspected: &PrdView,
@@ -71,7 +74,31 @@ pub fn approve(
     actor: ActorId,
     now: Timestamp,
 ) -> Result<Event, Refusal> {
-    Ok(store.approve_inspected_prd(inspected, note, authority, actor, now)?)
+    approve_with_options(store, inspected, note, authority, false, actor, now)
+}
+
+/// Approve an inspected PRD with an explicit, separate prerequisite-override flag (`R011`, `T109`).
+///
+/// `force_prerequisites` bypasses ONLY the prerequisite-completion check. Normal approval
+/// authority (`authority`) and inspected-revision checks are always enforced atomically
+/// under `state.lock` before prerequisite eligibility is evaluated.
+pub fn approve_with_options(
+    store: &Store,
+    inspected: &PrdView,
+    note: Option<String>,
+    authority: Option<&ApprovalAuthority>,
+    force_prerequisites: bool,
+    actor: ActorId,
+    now: Timestamp,
+) -> Result<Event, Refusal> {
+    Ok(store.approve_inspected_prd_with_options(
+        inspected,
+        note,
+        authority,
+        force_prerequisites,
+        actor,
+        now,
+    )?)
 }
 
 #[derive(Debug, PartialEq, Eq)]

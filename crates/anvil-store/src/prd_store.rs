@@ -941,6 +941,8 @@ pub struct ParsedPrdSyncMetadata {
     pub material_sha256: String,
     /// Requirement snapshots declared by this PRD revision.
     pub requirements: Vec<PrdRequirementRecord>,
+    /// Optional prerequisite PRD IDs declared by this PRD revision (`R011`).
+    pub prerequisites: Vec<PrdId>,
 }
 
 impl ParsedPrdSyncMetadata {
@@ -961,6 +963,7 @@ impl ParsedPrdSyncMetadata {
             rich_context: parsed.rich_context.clone(),
             material_sha256: parsed.material_sha256.clone(),
             requirements,
+            prerequisites: parsed.prerequisites.clone(),
         }
     }
 }
@@ -1081,6 +1084,8 @@ pub enum PrdSyncOutcome {
         managed_path: PathBuf,
         /// Materialized PRD view after commit.
         prd: PrdView,
+        /// Non-fatal warnings (for example, referenced prerequisites not yet submitted).
+        warnings: Vec<String>,
     },
     /// Existing PRD revised non-destructively (`prd_revised`), demoted to `draft`,
     /// managed file atomically updated, active claims and historical rows preserved.
@@ -1093,6 +1098,8 @@ pub enum PrdSyncOutcome {
         prd: PrdView,
         /// Previous PRD status before draft demotion.
         previous_status: PrdStatus,
+        /// Non-fatal warnings (for example, referenced prerequisites not yet submitted).
+        warnings: Vec<String>,
     },
     /// Source content and metadata matched the current revision; recorded an idempotent
     /// no-op in `audit.jsonl` without demoting approval or writing to `events.jsonl`.
@@ -1101,10 +1108,22 @@ pub enum PrdSyncOutcome {
         managed_path: PathBuf,
         /// Current unchanged PRD view.
         prd: PrdView,
+        /// Non-fatal warnings (for example, referenced prerequisites not yet submitted).
+        warnings: Vec<String>,
     },
 }
 
 impl PrdSyncOutcome {
+    /// Borrow non-fatal warnings produced during PRD sync (such as missing prerequisites).
+    #[must_use]
+    pub fn warnings(&self) -> &[String] {
+        match self {
+            Self::Created { warnings, .. }
+            | Self::Revised { warnings, .. }
+            | Self::Unchanged { warnings, .. } => warnings,
+        }
+    }
+
     /// Borrow the managed PRD source file path.
     #[must_use]
     pub fn managed_path(&self) -> &Path {
@@ -1530,6 +1549,20 @@ impl Store {
                 }
             }
 
+            // 5. Reject prerequisite self-dependencies and cross-PRD cycles BEFORE touching any
+            // managed file, event log, or SQLite row (`R011`, `T108`).
+            let warnings = if metadata.prerequisites.is_empty() {
+                Vec::new()
+            } else {
+                let existing_prds = projection::list_prds(conn)?;
+                validate_no_prd_prerequisite_cycle(
+                    &prd_id,
+                    &metadata.prerequisites,
+                    &existing_prds,
+                )?;
+                missing_prerequisite_warnings(&prd_id, &metadata.prerequisites, &existing_prds)
+            };
+
             ensure_managed_prds_dir(&prds_dir)?;
             ensure_managed_prds_dir(&verified_dir)?;
 
@@ -1544,6 +1577,7 @@ impl Store {
                         source_sha256,
                         material_sha256: metadata.material_sha256,
                         requirements: metadata.requirements,
+                        prerequisites: metadata.prerequisites,
                         rich_context: metadata.rich_context,
                         rich_reference_bindings,
                     });
@@ -1557,6 +1591,7 @@ impl Store {
                         event,
                         managed_path,
                         prd,
+                        warnings,
                     })
                 }
                 Some(current_prd) => {
@@ -1578,6 +1613,7 @@ impl Store {
                         && current_prd.material_sha256.as_deref()
                             == Some(metadata.material_sha256.as_str())
                         && current_prd.title == metadata.title
+                        && current_prd.prerequisites == metadata.prerequisites
                         && active_requirements_equal(&existing_active, &metadata.requirements)
                         // An older parser may have ignored rich headings in these same bytes.
                         && projection::load_prd_rich_context(conn, current_prd.content_event_id.as_ref())?
@@ -1631,6 +1667,7 @@ impl Store {
                         return Ok(PrdSyncOutcome::Unchanged {
                             managed_path,
                             prd: current_prd,
+                            warnings,
                         });
                     }
 
@@ -1668,6 +1705,7 @@ impl Store {
                         source_sha256,
                         material_sha256: metadata.material_sha256,
                         requirements: metadata.requirements,
+                        prerequisites: metadata.prerequisites,
                         rich_context: metadata.rich_context,
                         rich_reference_bindings,
                     });
@@ -1682,6 +1720,7 @@ impl Store {
                         managed_path,
                         prd,
                         previous_status,
+                        warnings,
                     })
                 }
             }
@@ -2073,6 +2112,88 @@ fn validate_prd_source_bytes(raw_bytes: &[u8]) -> Result<&str, StoreError> {
     Ok(text)
 }
 
+fn validate_no_prd_prerequisite_cycle(
+    prd_id: &PrdId,
+    candidate_prereqs: &[PrdId],
+    existing_prds: &[PrdView],
+) -> Result<(), StoreError> {
+    if candidate_prereqs.is_empty() {
+        return Ok(());
+    }
+    if candidate_prereqs.iter().any(|p| p == prd_id) {
+        return Err(StoreError::PrdPrerequisiteCycle {
+            prd_id: prd_id.to_string(),
+            cycle: format!("{prd_id} -> {prd_id}"),
+            cycle_nodes: vec![prd_id.clone(), prd_id.clone()],
+        });
+    }
+    let adj: BTreeMap<&PrdId, &[PrdId]> = existing_prds
+        .iter()
+        .map(|p| (&p.prd_id, p.prerequisites.as_slice()))
+        .collect();
+
+    let mut visited: BTreeSet<&PrdId> = BTreeSet::new();
+    let mut path = vec![prd_id.clone()];
+    for prereq in candidate_prereqs {
+        if find_cycle_path(prereq, prd_id, &adj, &mut visited, &mut path) {
+            let cycle = path
+                .iter()
+                .map(PrdId::as_str)
+                .collect::<Vec<_>>()
+                .join(" -> ");
+            return Err(StoreError::PrdPrerequisiteCycle {
+                prd_id: prd_id.to_string(),
+                cycle,
+                cycle_nodes: path,
+            });
+        }
+    }
+    Ok(())
+}
+
+fn find_cycle_path<'a>(
+    current: &'a PrdId,
+    target: &PrdId,
+    adj: &BTreeMap<&'a PrdId, &'a [PrdId]>,
+    visited: &mut BTreeSet<&'a PrdId>,
+    path: &mut Vec<PrdId>,
+) -> bool {
+    if current == target {
+        path.push(target.clone());
+        return true;
+    }
+    if !visited.insert(current) {
+        return false;
+    }
+    path.push(current.clone());
+    if let Some(neighbors) = adj.get(current) {
+        for next in *neighbors {
+            if find_cycle_path(next, target, adj, visited, path) {
+                return true;
+            }
+        }
+    }
+    path.pop();
+    false
+}
+
+fn missing_prerequisite_warnings(
+    prd_id: &PrdId,
+    candidate_prereqs: &[PrdId],
+    existing_prds: &[PrdView],
+) -> Vec<String> {
+    let submitted: BTreeSet<&PrdId> = existing_prds.iter().map(|p| &p.prd_id).collect();
+    candidate_prereqs
+        .iter()
+        .filter(|prereq| !submitted.contains(prereq))
+        .map(|prereq| {
+            format!(
+                "Prerequisite PRD {prereq} has not been submitted yet; {prd_id} will remain blocked until {prereq} is parsed and completed."
+            )
+        })
+        .collect()
+}
+
 fn validate_sync_metadata(
     meta: &ParsedPrdSyncMetadata,
     source: &str,
@@ -2134,6 +2255,15 @@ fn validate_sync_metadata(
             return Err(StoreError::Io(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 format!("duplicate requirement_id {id:?} in PRD metadata"),
+            )));
+        }
+    }
+    let mut seen_prereqs = BTreeSet::new();
+    for prereq in &meta.prerequisites {
+        if !seen_prereqs.insert(prereq) {
+            return Err(StoreError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("duplicate prerequisite PRD ID {prereq} in PRD metadata"),
             )));
         }
     }
