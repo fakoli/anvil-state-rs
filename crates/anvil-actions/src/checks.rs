@@ -23,7 +23,7 @@ use anvil_core::verify::{CommandSpec, LocalCommandRunner, MAX_OUTPUT_BYTES};
 use anvil_core::{
     ActorId, AnvilConfig, CheckCompletedData, CheckOutcomeKind, CheckQueuedData, CheckReuseInputs,
     ClaimId, PendingCheckStatus, TaskId, TaskStatus, Timestamp, normalize_conflict_path,
-    redact_text, sha256_hex,
+    redact_text, sha256_hex, validate_check_env_key,
 };
 use anvil_store::{CheckResultView, PendingCheckView, Store, StoreError};
 
@@ -385,6 +385,17 @@ pub fn enqueue_check(store: &Store, req: &CheckRequest, fresh: bool) -> Result<S
     Ok(check_id)
 }
 
+/// Validate runner configuration (`working_dir_rel` and `check_env`) fail-closed before
+/// acquiring locks or mutating any `pending_checks` rows (`F001`).
+pub fn validate_runner_config(config: &CheckRunnerConfig) -> Result<(), CheckError> {
+    let _ = normalize_working_dir_rel(&config.working_dir_rel)?;
+    for key in config.check_env.keys() {
+        validate_check_env_key(key)
+            .map_err(|reason| CheckError::InvalidInput(reason.to_owned()))?;
+    }
+    Ok(())
+}
+
 /// Run (or reuse) a single check serialized per project under `<state_dir>/check-runner/runner.lock`.
 pub fn run_check(
     store: &Store,
@@ -392,6 +403,7 @@ pub fn run_check(
     config: &CheckRunnerConfig,
 ) -> Result<CheckRunOutcome, CheckError> {
     validate_request(req)?;
+    validate_runner_config(config)?;
     let paths = RunnerPaths::for_state_dir(store.state_dir());
     let _lock = acquire_runner_lock(&paths)?;
     run_check_locked(store, &paths, req, config, None)
@@ -408,8 +420,8 @@ pub fn drain_queued_checks(
     actor: &ActorId,
     now: Timestamp,
 ) -> Result<Vec<CheckRunOutcome>, CheckError> {
-    // Validate runner configuration before transitioning any queued row to `Running` (`F002`).
-    let _ = normalize_working_dir_rel(&config.working_dir_rel)?;
+    // Validate runner configuration before acquiring locks or transitioning any row to `Running`.
+    validate_runner_config(config)?;
     let paths = RunnerPaths::for_state_dir(store.state_dir());
     let _lock = acquire_runner_lock(&paths)?;
 
@@ -498,7 +510,7 @@ pub fn recover_interrupted_checks_with_liveness<F>(
 where
     F: Fn(u32) -> bool,
 {
-    let _ = normalize_working_dir_rel(&config.working_dir_rel)?;
+    validate_runner_config(config)?;
     let paths = RunnerPaths::for_state_dir(store.state_dir());
     let _lock = acquire_runner_lock(&paths)?;
 
@@ -715,7 +727,7 @@ fn run_pending_row_or_record_could_not_run(
                     Some("anvil-rs submit --wait".to_owned()),
                 ) {
                     Ok(fallback) => return Ok(Some(fallback)),
-                    Err(_) => {
+                    Err(CheckError::InvalidInput(_)) => {
                         // Malformed pending row cannot produce valid R004 reuse inputs: cancel it
                         // so it is never stranded in `Running` or blocking other tasks (`F002`).
                         let cancel_data = CheckQueuedData {
@@ -733,6 +745,7 @@ fn run_pending_row_or_record_could_not_run(
                         store.record_check_queued(cancel_data, actor.clone(), now)?;
                         return Ok(None);
                     }
+                    Err(other) => return Err(other),
                 }
             }
         }

@@ -927,3 +927,100 @@ fn r2_f001_f002_f003_f005_f006_regressions() {
         "probe_program_version must never return shell error text: {missing_ver}"
     );
 }
+
+#[test]
+fn r3_f001_invalid_check_env_fails_fast_without_cancelling_pending_rows() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    let state = tmp.path().join("state");
+    init_git_repo(&repo);
+    let (store, tasks, actor, ts) = setup_store_with_tasks(&state, 2);
+    let t1_id = tasks[0].clone();
+    let t2_id = tasks[1].clone();
+
+    fs::write(repo.join("ok.txt"), "pass\n").unwrap();
+    let (c1, t1) = commit_all(&repo, "initial");
+
+    // Seed one valid Queued row (T1) and one dead Running row (T2).
+    store
+        .record_check_queued(
+            CheckQueuedData {
+                check_id: "chk-valid-queued".to_owned(),
+                task_id: t1_id.clone(),
+                claim_id: None,
+                commands: vec!["grep -q '^pass$' ok.txt".to_owned()],
+                commit_sha: c1.clone(),
+                tree_sha: t1.clone(),
+                status: PendingCheckStatus::Queued,
+                worker_attempts: 0,
+                worker_pid: None,
+                fresh: false,
+            },
+            actor.clone(),
+            ts,
+        )
+        .unwrap();
+    store
+        .record_check_queued(
+            CheckQueuedData {
+                check_id: "chk-valid-running".to_owned(),
+                task_id: t2_id.clone(),
+                claim_id: None,
+                commands: vec!["grep -q '^pass$' ok.txt".to_owned()],
+                commit_sha: c1,
+                tree_sha: t1,
+                status: PendingCheckStatus::Running,
+                worker_attempts: 1,
+                worker_pid: Some(999_994),
+                fresh: false,
+            },
+            actor.clone(),
+            ts,
+        )
+        .unwrap();
+
+    for forbidden in ["CARGO_TARGET_DIR", "LD_PRELOAD"] {
+        let bad_cfg = CheckRunnerConfig {
+            check_env: BTreeMap::from([(forbidden.to_owned(), "/tmp/bad".to_owned())]),
+            program_version_override: Some("sh-test-1.0".to_owned()),
+            ..Default::default()
+        };
+
+        let drain_err = drain_queued_checks(&store, &repo, &bad_cfg, &actor, ts)
+            .expect_err("drain_queued_checks must fail fast on blocked/reserved check_env");
+        assert!(
+            matches!(
+                drain_err,
+                anvil_actions::checks::CheckError::InvalidInput(_)
+            ),
+            "expected InvalidInput, got {drain_err:?}"
+        );
+
+        let rec_err =
+            recover_interrupted_checks_with_liveness(&store, &repo, &bad_cfg, &actor, ts, |_| {
+                false
+            })
+            .expect_err("recover_interrupted_checks must fail fast on blocked/reserved check_env");
+        assert!(
+            matches!(rec_err, anvil_actions::checks::CheckError::InvalidInput(_)),
+            "expected InvalidInput, got {rec_err:?}"
+        );
+    }
+
+    // Both pending rows must remain completely untouched (NOT cancelled or mutated).
+    let q_row = store
+        .list_pending_checks(Some(&t1_id))
+        .unwrap()
+        .into_iter()
+        .find(|r| r.check_id == "chk-valid-queued")
+        .unwrap();
+    assert_eq!(q_row.status, PendingCheckStatus::Queued);
+
+    let r_row = store
+        .list_pending_checks(Some(&t2_id))
+        .unwrap()
+        .into_iter()
+        .find(|r| r.check_id == "chk-valid-running")
+        .unwrap();
+    assert_eq!(r_row.status, PendingCheckStatus::Running);
+}

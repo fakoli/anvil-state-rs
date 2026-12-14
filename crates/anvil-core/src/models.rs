@@ -1670,6 +1670,27 @@ pub struct CheckReuseInputs {
     pub check_env: std::collections::BTreeMap<String, String>,
 }
 
+/// Validate a single `check_env` variable name (`R004`, `F009`).
+///
+/// Rejects empty/malformed names, variables blocked by verification env scrubbing
+/// (`LD_PRELOAD`, `PYTEST_ADDOPTS`, `GIT_DIR`, etc.), and reserved isolation variables
+/// (`CARGO_TARGET_DIR`, `ANVIL_MAIN_REPO_DIR`).
+pub fn validate_check_env_key(key: &str) -> Result<(), &'static str> {
+    let trimmed = key.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') || trimmed.contains('=') {
+        return Err("check_env contains an invalid variable name");
+    }
+    if crate::verify::is_scrubbed_verification_env_key(std::ffi::OsStr::new(trimmed)) {
+        return Err("check_env contains a blocked verification environment variable");
+    }
+    if trimmed.eq_ignore_ascii_case("CARGO_TARGET_DIR")
+        || trimmed.eq_ignore_ascii_case("ANVIL_MAIN_REPO_DIR")
+    {
+        return Err("check_env cannot override reserved isolation variables");
+    }
+    Ok(())
+}
+
 impl CheckReuseInputs {
     /// Validate that the checked Git tree and all required `R004` reuse inputs are present.
     pub fn validate(&self) -> Result<(), &'static str> {
@@ -1691,18 +1712,7 @@ impl CheckReuseInputs {
             return Err("program_version must be non-empty");
         }
         for key in self.check_env.keys() {
-            let trimmed = key.trim();
-            if trimmed.is_empty() || trimmed.contains('\0') || trimmed.contains('=') {
-                return Err("check_env contains an invalid variable name");
-            }
-            if crate::verify::is_scrubbed_verification_env_key(std::ffi::OsStr::new(trimmed)) {
-                return Err("check_env contains a blocked verification environment variable");
-            }
-            if trimmed.eq_ignore_ascii_case("CARGO_TARGET_DIR")
-                || trimmed.eq_ignore_ascii_case("ANVIL_MAIN_REPO_DIR")
-            {
-                return Err("check_env cannot override reserved isolation variables");
-            }
+            validate_check_env_key(key)?;
         }
         Ok(())
     }

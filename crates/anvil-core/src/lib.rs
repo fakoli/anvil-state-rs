@@ -83,6 +83,7 @@ pub use models::{
     TaskClaimedData, TaskCompletedData, TaskCreatedData, TaskOrigin, TaskReviewedData,
     TaskRevisedData, TaskStatus, TaskStatusChangedData, VerificationContract,
     VerificationRecordedData, VerifiedCommandResult, VerifiedProof, WorktreeKind,
+    validate_check_env_key,
 };
 pub use notices::{
     MAX_NOTICE_AUDIENCE_BYTES, MAX_NOTICE_CODE_BYTES, MAX_NOTICE_FILE_BYTES, MAX_NOTICE_LOSS_BYTES,
