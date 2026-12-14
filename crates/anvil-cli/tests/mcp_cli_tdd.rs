@@ -1586,3 +1586,380 @@ fn t009_cli_writer_wins_over_mcp_parse_prd_and_reconciled_resubmit_succeeds() {
     );
     assert_eq!(ro_server.shutdown_cleanly(), (String::new(), String::new()));
 }
+
+#[test]
+fn t011_two_author_cli_and_mcp_rev5_to_rev7_both_directions_detached_recovery_and_replay() {
+    use anvil_core::{ActorId, PrdId, PrdStatus, Timestamp, sha256_hex};
+    use anvil_store::{ExpectedPrdRevision, Store};
+
+    let _serial = STDIO_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+    fn run_direction(cli_wins_first: bool) {
+        let (_tmp, home, repo) = make_temp_workspace();
+        let cwd = repo.to_str().unwrap();
+        let cli_ok = |args: &[&str]| {
+            run_cli_ok(&[&["--cwd", cwd, "--json"][..], args].concat(), &home)["data"].clone()
+        };
+        let cli_err = |args: &[&str]| -> Value {
+            let out = run_cli(&[&["--cwd", cwd, "--json"][..], args].concat(), &home);
+            assert!(
+                !out.status.success(),
+                "expected CLI error for {args:?}, got stdout={}",
+                String::from_utf8_lossy(&out.stdout)
+            );
+            serde_json::from_slice::<Value>(&out.stdout)
+                .unwrap_or_else(|e| panic!("invalid error json for {args:?}: {e}"))
+        };
+
+        let init = cli_ok(&["init", "--name", "Two Author CLI MCP"]);
+        let state_dir = PathBuf::from(init["state_dir"].as_str().unwrap());
+        let events_path = state_dir.join("events.jsonl");
+
+        // Advance PRD-collab to revision 5 and approve revision 5.
+        let seed_file = repo.join("seed.md");
+        let base_md = |rev: u64| {
+            format!(
+                "# Project: Two-Author Collab\n\n\
+                 ## Summary\n\n\
+                 Revision {rev} baseline summary.\n\n\
+                 ## Goals\n\n\
+                 - Keep concurrent PRD edits safe.\n\n\
+                 ## Non-Goals\n\n\
+                 - Silent last-write-wins.\n\n\
+                 ## Requirements\n\n\
+                 - R001: Preserve both authors' edits through explicit reconciliation.\n\n\
+                 ## Acceptance Criteria\n\n\
+                 - Competing edits from rev 5 produce one rev 6 and one recoverable conflict.\n\n\
+                 ## Risks\n\n\
+                 - Stale submissions could drop collaborator edits if unchecked.\n"
+            )
+        };
+        let mut prev_sha = String::new();
+        for rev in 1..=5 {
+            let md = base_md(rev);
+            fs::write(&seed_file, &md).unwrap();
+            let parsed = if rev == 1 {
+                cli_ok(&[
+                    "prd",
+                    "parse",
+                    "--id",
+                    "collab",
+                    "--file",
+                    seed_file.to_str().unwrap(),
+                    "--expect-absent",
+                ])
+            } else {
+                let prev_rev = (rev - 1).to_string();
+                cli_ok(&[
+                    "prd",
+                    "parse",
+                    "--id",
+                    "collab",
+                    "--file",
+                    seed_file.to_str().unwrap(),
+                    "--base-revision",
+                    &prev_rev,
+                    "--base-digest",
+                    &prev_sha,
+                ])
+            };
+            assert_eq!(parsed["revision"], rev);
+            prev_sha = parsed["source_sha256"].as_str().unwrap().to_owned();
+        }
+        let rev5_md = base_md(5);
+        let rev5_sha = sha256_hex(rev5_md.as_bytes());
+        assert_eq!(prev_sha, rev5_sha);
+
+        let approved = cli_ok(&[
+            "prd",
+            "approve",
+            "--id",
+            "collab",
+            "--note",
+            "Approve rev 5",
+        ]);
+        assert_eq!(approved["status"], "approved");
+
+        // Export CLI draft from rev 5 and confirm read-only operations leave events.jsonl unchanged.
+        let events_at_rev5 = fs::read(&events_path).unwrap();
+        let cli_draft = repo.join("cli-draft.md");
+        let exported = cli_ok(&[
+            "prd",
+            "show",
+            "--id",
+            "collab",
+            "--out",
+            cli_draft.to_str().unwrap(),
+        ]);
+        assert_eq!(exported["revision"], 5);
+        assert_eq!(fs::read(&events_path).unwrap(), events_at_rev5);
+
+        let mut mcp = StdioMcpProcess::spawn(
+            &["--cwd", cwd, "mcp"],
+            &[("HOME", home.to_str().unwrap())],
+            false,
+        );
+        let (mcp_rev5, _) = mcp.call_ok_timed("show_prd", json!({ "prd": "collab" }));
+        assert_eq!(mcp_rev5["revision"], 5);
+        assert_eq!(mcp_rev5["markdown"], rev5_md);
+        assert_eq!(fs::read(&events_path).unwrap(), events_at_rev5);
+
+        let cli_edit = format!("{rev5_md}\n- CLI Author Change: require explicit compare.\n");
+        let mcp_edit = format!("{rev5_md}\n- MCP Author Change: preserve verified copy.\n");
+        let reconciled_v7 = format!(
+            "{rev5_md}\n- CLI Author Change: require explicit compare.\n- MCP Author Change: preserve verified copy.\n"
+        );
+        let mcp_draft = repo.join("mcp-draft.md");
+        fs::write(&cli_draft, &cli_edit).unwrap();
+        fs::write(&mcp_draft, &mcp_edit).unwrap();
+
+        // Compare on local draft leaves submitted state and event log unchanged.
+        let cmp_before = cli_ok(&[
+            "prd",
+            "parse",
+            "--id",
+            "collab",
+            "--file",
+            cli_draft.to_str().unwrap(),
+            "--compare",
+        ]);
+        assert_eq!(cmp_before["base_matches_current"], true);
+        assert_eq!(fs::read(&events_path).unwrap(), events_at_rev5);
+
+        if cli_wins_first {
+            // CLI wins rev 6.
+            let v6 = cli_ok(&[
+                "prd",
+                "parse",
+                "--id",
+                "collab",
+                "--file",
+                cli_draft.to_str().unwrap(),
+            ]);
+            assert_eq!(v6["revision"], 6);
+            assert_eq!(v6["status"], "draft");
+
+            // MCP submits stale rev 5 base -> recoverable stale_state conflict; draft intact.
+            let (conflict, _) = mcp.call_raw_timed(
+                "parse_prd",
+                json!({
+                    "id": "collab",
+                    "file": mcp_draft.to_str().unwrap(),
+                    "expected_revision": mcp_rev5["base"]["expected_revision"],
+                    "expected_digest": mcp_rev5["base"]["expected_digest"],
+                    "expected_workspace_key": mcp_rev5["base"]["workspace_key"],
+                }),
+            );
+            assert_eq!(conflict["result"]["isError"], true);
+            let err = &conflict["result"]["structuredContent"]["error"];
+            assert_eq!(err["code"], "stale_state");
+            assert_eq!(err["expected_revision"], 5);
+            assert_eq!(err["current_revision"], 6);
+            assert_eq!(fs::read_to_string(&mcp_draft).unwrap(), mcp_edit);
+
+            // MCP compares verified rev 6, merges both changes, and submits rev 7.
+            let (mcp_rev6, _) = mcp.call_ok_timed("show_prd", json!({ "prd": "collab" }));
+            assert_eq!(mcp_rev6["revision"], 6);
+            assert_eq!(mcp_rev6["markdown"], cli_edit);
+            fs::write(&mcp_draft, &reconciled_v7).unwrap();
+            let (v7, _) = mcp.call_ok_timed(
+                "parse_prd",
+                json!({
+                    "id": "collab",
+                    "file": mcp_draft.to_str().unwrap(),
+                    "expected_revision": mcp_rev6["base"]["expected_revision"],
+                    "expected_digest": mcp_rev6["base"]["expected_digest"],
+                    "expected_workspace_key": mcp_rev6["base"]["workspace_key"],
+                }),
+            );
+            assert_eq!(v7["revision"], 7);
+            assert_eq!(v7["status"], "draft");
+        } else {
+            // MCP wins rev 6.
+            let (v6, _) = mcp.call_ok_timed(
+                "parse_prd",
+                json!({
+                    "id": "collab",
+                    "file": mcp_draft.to_str().unwrap(),
+                    "expected_revision": mcp_rev5["base"]["expected_revision"],
+                    "expected_digest": mcp_rev5["base"]["expected_digest"],
+                    "expected_workspace_key": mcp_rev5["base"]["workspace_key"],
+                }),
+            );
+            assert_eq!(v6["revision"], 6);
+            assert_eq!(v6["status"], "draft");
+
+            // CLI submits stale rev 5 sidecar -> recoverable stale_state conflict; draft intact.
+            let conflict = cli_err(&[
+                "prd",
+                "parse",
+                "--id",
+                "collab",
+                "--file",
+                cli_draft.to_str().unwrap(),
+            ]);
+            assert_eq!(conflict["error"]["code"], "stale_state");
+            assert_eq!(conflict["error"]["expected_revision"], 5);
+            assert_eq!(conflict["error"]["current_revision"], 6);
+            assert_eq!(fs::read_to_string(&cli_draft).unwrap(), cli_edit);
+
+            // CLI compares, merges both changes, explicitly reconciles without submitting, then submits rev 7.
+            let events_at_rev6 = fs::read(&events_path).unwrap();
+            let cmp = cli_ok(&[
+                "prd",
+                "parse",
+                "--id",
+                "collab",
+                "--file",
+                cli_draft.to_str().unwrap(),
+                "--compare",
+            ]);
+            assert_eq!(cmp["base_matches_current"], false);
+            assert_eq!(cmp["current_revision"], 6);
+            fs::write(&cli_draft, &reconciled_v7).unwrap();
+            let rec = cli_ok(&[
+                "prd",
+                "parse",
+                "--id",
+                "collab",
+                "--file",
+                cli_draft.to_str().unwrap(),
+                "--reconcile",
+            ]);
+            assert_eq!(rec["submitted"], false);
+            assert_eq!(rec["reconciled_base_revision"], 6);
+            assert_eq!(fs::read(&events_path).unwrap(), events_at_rev6);
+
+            let v7 = cli_ok(&[
+                "prd",
+                "parse",
+                "--id",
+                "collab",
+                "--file",
+                cli_draft.to_str().unwrap(),
+            ]);
+            assert_eq!(v7["revision"], 7);
+            assert_eq!(v7["status"], "draft");
+        }
+
+        // Verify replay into a fresh DB + reopened Store + CLI show on revision 7.
+        let pid = PrdId::new("PRD-collab").unwrap();
+        let expected_v7_sha = sha256_hex(reconciled_v7.as_bytes());
+        let replay_dir = _tmp.path().join("replay-draft");
+        fs::create_dir_all(&replay_dir).unwrap();
+        let (replayed_snap, _) =
+            Store::replay_into_fresh_db(&events_path, replay_dir.join("state.db")).unwrap();
+        let store = Store::open(&state_dir).unwrap();
+        assert_eq!(
+            store.canonical_snapshot().unwrap().state_sha256,
+            replayed_snap.state_sha256
+        );
+        let lineage = store.get_prd_lineage(&pid).unwrap();
+        assert_eq!(lineage.current.revision, 7);
+        assert_eq!(lineage.status, PrdStatus::Draft);
+        assert_eq!(lineage.current.source_sha256, expected_v7_sha);
+        let approved_rec = lineage
+            .approved
+            .as_ref()
+            .expect("earlier approved rev 5 preserved");
+        assert_eq!(approved_rec.revision, 5);
+        assert_eq!(approved_rec.source_sha256, rev5_sha);
+        let rev5_row = lineage
+            .revisions
+            .iter()
+            .find(|r| r.revision == 5)
+            .expect("rev 5 preserved in lineage");
+        assert_eq!(rev5_row.source_sha256, rev5_sha);
+
+        let verified_v7 = store.read_verified_prd_source(&pid).unwrap();
+        assert_eq!(verified_v7.markdown, reconciled_v7);
+        assert!(verified_v7.markdown.contains("CLI Author Change"));
+        assert!(verified_v7.markdown.contains("MCP Author Change"));
+
+        // Separate review marks ONLY revision 7 `reviewed`, preserving rev 5 approval metadata.
+        let prd_v7 = store.get_prd(&pid).unwrap();
+        store
+            .transition_prd_if_base(
+                &pid,
+                PrdStatus::Reviewed,
+                &ExpectedPrdRevision::from_prd(&prd_v7),
+                Some("Reviewed reconciled rev 7".to_owned()),
+                None,
+                ActorId::new("human:reviewer").unwrap(),
+                Timestamp::now(),
+            )
+            .unwrap();
+        let replay_rev_dir = _tmp.path().join("replay-reviewed");
+        fs::create_dir_all(&replay_rev_dir).unwrap();
+        let (replayed_rev_snap, _) =
+            Store::replay_into_fresh_db(&events_path, replay_rev_dir.join("state.db")).unwrap();
+        assert_eq!(
+            store.canonical_snapshot().unwrap().state_sha256,
+            replayed_rev_snap.state_sha256
+        );
+        let reviewed_lineage = store.get_prd_lineage(&pid).unwrap();
+        assert_eq!(reviewed_lineage.current.revision, 7);
+        assert_eq!(reviewed_lineage.status, PrdStatus::Reviewed);
+        let reviewed_approved = reviewed_lineage
+            .approved
+            .as_ref()
+            .expect("earlier approved rev 5 preserved after rev 7 review");
+        assert_eq!(reviewed_approved.revision, 5);
+        assert_eq!(reviewed_approved.source_sha256, rev5_sha);
+
+        // Unbound/detached draft recovery: missing sidecar fails closed, then compare + reconcile + submit succeeds.
+        let detached = repo.join("detached-draft.md");
+        let detached_md = format!("{reconciled_v7}\n- Detached Recovery Note.\n");
+        fs::write(&detached, &detached_md).unwrap();
+        let events_before_detached = fs::read(&events_path).unwrap();
+        let unbound_err = cli_err(&[
+            "prd",
+            "parse",
+            "--id",
+            "collab",
+            "--file",
+            detached.to_str().unwrap(),
+        ]);
+        assert_eq!(unbound_err["error"]["code"], "prd_already_exists");
+        assert_eq!(fs::read(&events_path).unwrap(), events_before_detached);
+
+        let cmp_det = cli_ok(&[
+            "prd",
+            "parse",
+            "--id",
+            "collab",
+            "--file",
+            detached.to_str().unwrap(),
+            "--compare",
+        ]);
+        assert_eq!(cmp_det["current_revision"], 7);
+        assert_eq!(cmp_det["sidecar_status"], "absent");
+        let rec_det = cli_ok(&[
+            "prd",
+            "parse",
+            "--id",
+            "collab",
+            "--file",
+            detached.to_str().unwrap(),
+            "--reconcile",
+        ]);
+        assert_eq!(rec_det["reconciled_base_revision"], 7);
+        assert_eq!(fs::read(&events_path).unwrap(), events_before_detached);
+
+        let v8 = cli_ok(&[
+            "prd",
+            "parse",
+            "--id",
+            "collab",
+            "--file",
+            detached.to_str().unwrap(),
+        ]);
+        assert_eq!(v8["revision"], 8);
+        assert_eq!(v8["status"], "draft");
+
+        assert_eq!(mcp.shutdown_cleanly(), (String::new(), String::new()));
+    }
+
+    run_direction(true);
+    run_direction(false);
+}
