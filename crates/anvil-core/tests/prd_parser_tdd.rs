@@ -2641,3 +2641,60 @@ Resolving a multiline open question removes all nested content cleanly.
     );
     assert_eq!(after.decisions[0].id, "OQ002");
 }
+
+#[test]
+fn r2_f1_prd_json_encoded_len_matches_canonical_json_and_enforces_ingest_ceiling() {
+    use anvil_core::{
+        MAX_PRD_BYTES, MAX_PRD_ENCODED_JSON_BYTES, canonical_json_bytes, prd_json_encoded_len,
+    };
+
+    // 1. Exact byte-length parity with `canonical_json_bytes` across escapes, control chars, and UTF-8.
+    let samples = [
+        "",
+        "plain ascii",
+        "quotes \" and \\ backslashes",
+        "tabs\tand\r\nnewlines\u{0008}\u{000C}",
+        "controls \u{0001}\u{0002}\u{0007}\u{000B}\u{000E}\u{001F}",
+        "utf8 café 🚀 日本語 — \"quoted\" \\path\\\n",
+    ];
+    for s in samples {
+        let canonical_len = canonical_json_bytes(&s).unwrap().len();
+        assert_eq!(
+            prd_json_encoded_len(s),
+            canonical_len,
+            "mismatch for sample {s:?}"
+        );
+    }
+
+    // 2. Heavy-escape PRD under MAX_PRD_BYTES (4 MiB) that exceeds MAX_PRD_ENCODED_JSON_BYTES
+    //    fails closed in `parse_prd` with `PrdErrorCode::InputTooLarge`.
+    let mut heavy = String::from(
+        "# Project: Heavy Escapes\n\n\
+         ## Summary\n\n\
+         Verify encoded JSON ceiling.\n\n\
+         ## Goals\n\n\
+         - Fail closed on encoded overflow.\n\n\
+         ## Requirements\n\n\
+         - R001: Keep encoded size within event ceiling.\n\n\
+         ## Appendix\n\n",
+    );
+    // Each `"` encodes as `\"` (2 bytes), so ~2.65 MiB raw -> ~5.3 MiB encoded > MAX_PRD_ENCODED_JSON_BYTES.
+    while prd_json_encoded_len(&heavy) <= MAX_PRD_ENCODED_JSON_BYTES {
+        heavy.push_str(&"\"".repeat(4096));
+        heavy.push('\n');
+    }
+    assert!(
+        heavy.len() < MAX_PRD_BYTES,
+        "test fixture must be under MAX_PRD_BYTES raw ({})",
+        heavy.len()
+    );
+    assert!(prd_json_encoded_len(&heavy) > MAX_PRD_ENCODED_JSON_BYTES);
+
+    let err = parse_prd(&heavy).unwrap_err();
+    assert!(
+        err.diagnostics
+            .iter()
+            .any(|d| d.code == PrdErrorCode::InputTooLarge && d.message.contains("JSON-encoded")),
+        "expected InputTooLarge for encoded JSON ceiling, got: {err:?}"
+    );
+}

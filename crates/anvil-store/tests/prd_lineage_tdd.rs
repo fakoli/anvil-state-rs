@@ -4215,5 +4215,119 @@ Persist full approved PRD text in the approval event so downstream reads never d
         assert_eq!(loaded.source_sha256, expected_sha);
         assert_eq!(loaded.markdown.len(), large_md.len());
         assert_eq!(loaded.parsed.tasks.len(), 1);
+
+        // Also verify heavy-escape PRDs:
+        // (a) exceeding MAX_PRD_ENCODED_JSON_BYTES (even when raw < MAX_PRD_BYTES) fails closed at sync_prd_bytes;
+        let mut over_encoded = String::from(
+            "# Project: Over Encoded\n\n\
+             ## Summary\n\n\
+             Heavy escapes.\n\n\
+             ## Goals\n\n\
+             - Reject over-encoded PRD at ingest.\n\n\
+             ## Requirements\n\n\
+             - R001: Stay below encoded ceiling.\n\n\
+             ## Appendix\n\n",
+        );
+        let over_base_len = anvil_core::prd_json_encoded_len(&over_encoded);
+        let over_quotes =
+            (anvil_core::MAX_PRD_ENCODED_JSON_BYTES.saturating_sub(over_base_len)) / 2 + 128;
+        over_encoded.push_str(&"\"".repeat(over_quotes));
+        assert!(over_encoded.len() < anvil_core::MAX_PRD_BYTES);
+        assert!(
+            anvil_core::prd_json_encoded_len(&over_encoded)
+                > anvil_core::MAX_PRD_ENCODED_JSON_BYTES
+        );
+        let over_err = store
+            .sync_prd_bytes(
+                PrdId::new("PRD-over-encoded").unwrap(),
+                over_encoded.as_bytes(),
+                ParsedPrdSyncMetadata::from_parsed_prd(&parsed),
+                actor("human:owner"),
+                t0.checked_add_secs(4).unwrap(),
+            )
+            .unwrap_err();
+        assert!(
+            matches!(
+                over_err,
+                StoreError::Io(ref io_err)
+                    if io_err.kind() == std::io::ErrorKind::InvalidData
+                        && io_err.to_string().contains("JSON-encoded")
+            ),
+            "expected InvalidData naming JSON-encoded ceiling, got {over_err:?}"
+        );
+
+        // (b) heavy-escape PRD right at the MAX_PRD_ENCODED_JSON_BYTES boundary passes parse, sync, approve, and replay.
+        let mut exact_boundary = String::from(
+            "# Project: Exact Encoded Boundary\n\n\
+             ## Summary\n\n\
+             Heavy quotes right at MAX_PRD_ENCODED_JSON_BYTES.\n\n\
+             ## Goals\n\n\
+             - Approve and replay at exact encoded boundary.\n\n\
+             ## Requirements\n\n\
+             - R001: Boundary PRD must approve cleanly.\n\n\
+             ## Appendix\n\n",
+        );
+        let boundary_base_len = anvil_core::prd_json_encoded_len(&exact_boundary);
+        let remaining = anvil_core::MAX_PRD_ENCODED_JSON_BYTES - boundary_base_len;
+        exact_boundary.push_str(&"\"".repeat(remaining / 2));
+        if remaining % 2 == 1 {
+            exact_boundary.push('a');
+        }
+        assert_eq!(
+            anvil_core::prd_json_encoded_len(&exact_boundary),
+            anvil_core::MAX_PRD_ENCODED_JSON_BYTES
+        );
+        let boundary_parsed = parse_prd(&exact_boundary).unwrap();
+        let boundary_state_dir = tmp.path().join("boundary-state");
+        let boundary_store = Store::init(
+            &boundary_state_dir,
+            ProjectId::new("proj-f1-boundary").unwrap(),
+            "Exact Encoded Boundary",
+            actor("human:owner"),
+            t0,
+            EvidenceGatePolicy::default(),
+        )
+        .unwrap();
+        let boundary_id = PrdId::new("PRD-exact-boundary").unwrap();
+        boundary_store
+            .sync_prd_bytes(
+                boundary_id.clone(),
+                exact_boundary.as_bytes(),
+                ParsedPrdSyncMetadata::from_parsed_prd(&boundary_parsed),
+                actor("human:owner"),
+                t0.checked_add_secs(5).unwrap(),
+            )
+            .unwrap();
+        boundary_store
+            .transition_prd(
+                &boundary_id,
+                PrdStatus::Reviewed,
+                None,
+                None,
+                actor("human:owner"),
+                t0.checked_add_secs(6).unwrap(),
+            )
+            .unwrap();
+        boundary_store
+            .transition_prd(
+                &boundary_id,
+                PrdStatus::Approved,
+                Some("Approve exact encoded boundary".to_owned()),
+                Some(&authority),
+                actor("human:owner"),
+                t0.checked_add_secs(7).unwrap(),
+            )
+            .unwrap();
+        let boundary_replay_db = tmp.path().join("replay-exact-boundary.db");
+        let (boundary_snap, _) =
+            Store::replay_into_fresh_db(boundary_store.events_log_path(), &boundary_replay_db)
+                .unwrap();
+        assert_eq!(
+            boundary_store.canonical_snapshot().unwrap().state_sha256,
+            boundary_snap.state_sha256
+        );
+        let loaded_boundary = boundary_store.load_approved_prd(&boundary_id).unwrap();
+        assert_eq!(loaded_boundary.revision, 1);
+        assert_eq!(loaded_boundary.markdown.len(), exact_boundary.len());
     }
 }

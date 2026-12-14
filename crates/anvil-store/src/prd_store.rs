@@ -2054,12 +2054,23 @@ fn validate_prd_source_bytes(raw_bytes: &[u8]) -> Result<&str, StoreError> {
             format!("PRD source exceeds maximum allowed size ({MAX_PRD_BYTES} bytes)"),
         )));
     }
-    std::str::from_utf8(raw_bytes).map_err(|_| {
+    let text = std::str::from_utf8(raw_bytes).map_err(|_| {
         StoreError::Io(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             "PRD source content must be valid UTF-8",
         ))
-    })
+    })?;
+    let encoded_len = anvil_core::prd_json_encoded_len(text);
+    if encoded_len > anvil_core::MAX_PRD_ENCODED_JSON_BYTES {
+        return Err(StoreError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "PRD JSON-encoded size ({encoded_len} bytes) exceeds maximum allowed ceiling ({} bytes)",
+                anvil_core::MAX_PRD_ENCODED_JSON_BYTES
+            ),
+        )));
+    }
+    Ok(text)
 }
 
 fn validate_sync_metadata(

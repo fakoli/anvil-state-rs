@@ -66,10 +66,10 @@ const SMALL_CHECK_HINT: &str = "Use a supported direct check such as cargo test 
 /// Bounded chunk size when scanning the tail of `events.jsonl` in O(1).
 const TAIL_SCAN_CHUNK_BYTES: usize = 8 * 1024;
 /// Maximum allowed byte length for a single event line in `events.jsonl`.
-/// Sized to accommodate up to `MAX_PRD_BYTES` (4 MiB) of JSON-escaped `approved_markdown`
-/// plus the event envelope, while ensuring a boundary-sized `PrdCreated` event stored in
-/// `prds`, `prd_revisions`, and `events_index` (3x) stays strictly below
-/// `CanonicalLimits::default().max_bytes` (16 MiB).
+/// Accommodates up to `MAX_PRD_ENCODED_JSON_BYTES` (`5 MiB - 64 KiB`) of JSON-escaped
+/// `approved_markdown` plus `64 KiB` of envelope headroom, while ensuring a boundary-sized
+/// `PrdCreated` event stored 3x (`prds`, `prd_revisions`, `events_index` <= `15 MiB`) stays
+/// strictly below `CanonicalLimits::default().max_bytes` (`16 MiB`).
 pub(crate) const MAX_EVENT_LINE_BYTES: usize = 5 * 1024 * 1024;
 /// Maximum allowed byte length for a single diagnostic line in `audit.jsonl`.
 const MAX_AUDIT_LINE_BYTES: usize = 64 * 1024;

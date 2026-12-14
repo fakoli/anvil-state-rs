@@ -2845,7 +2845,7 @@ fn store_tdd_batched_writes_fail_atomically_on_mid_batch_domain_oversize_and_pos
     assert!(store.list_tasks().unwrap().is_empty());
     assert_eq!(fs::read(store.events_log_path()).unwrap(), baseline_log);
 
-    // (c) Mid-batch oversized event line (> 4 MiB) rejected BEFORE writing any bytes to events.jsonl.
+    // (c) Mid-batch oversized event line (> MAX_EVENT_LINE_BYTES / 5 MiB) rejected BEFORE writing any bytes to events.jsonl.
     let mut oversize_task = make_task_input(&prd_id, 3);
     oversize_task.title = "x".repeat(5 * 1024 * 1024 + 128);
     let oversize_err = store
