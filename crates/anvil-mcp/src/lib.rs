@@ -46,6 +46,7 @@ const SNAPSHOT_ENV_KEYS: &[&str] = &[
     "ANVIL_PRD",
     anvil_store::ANVIL_RS_HOME_ENV,
     "ANVIL_RS_STATE_DIR",
+    anvil_actions::submit::SUBMIT_WAIT_SECS_ENV,
     "ANVIL_STATE_LAYOUT",
     "ANVIL_SESSION_ID",
     "ANVIL_SESSION_TAG",

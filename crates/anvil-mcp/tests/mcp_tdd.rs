@@ -904,7 +904,7 @@ async fn shared_lifecycle_matches_cli_refusals_and_records_the_submitted_head() 
             }
             SubmitWithoutChecks => (
                 "submit",
-                json!({"task_id":"T001","actor":"author","session_id":"author-session"}),
+                json!({"task_id":"T001","actor":"author","session_id":"author-session","commands":[""]}),
             ),
             Submit => {
                 git(&checkout, &["commit", "--allow-empty", "-m", "work"]);
@@ -4372,5 +4372,259 @@ async fn t103_f1_f3_multi_prd_unreadable_clearing_and_show_prd_notice_delivery()
             .any(|n| n["code"] == "survives_failed_status"),
         "subsequent valid MCP status must deliver the preserved OneTimeEvent: {st_ok}"
     );
+    client.shutdown().await;
+}
+
+#[tokio::test]
+async fn t104_t003_mcp_automatic_submit_background_check_only_add_check_and_unchecked_head() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    let state_dir = tmp.path().join("state");
+    fs::create_dir_all(repo.join("scripts")).unwrap();
+
+    let git = |dir: &Path, args: &[&str]| -> String {
+        let out = std::process::Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "Tester")
+            .env("GIT_AUTHOR_EMAIL", "tester@example.test")
+            .env("GIT_COMMITTER_NAME", "Tester")
+            .env("GIT_COMMITTER_EMAIL", "tester@example.test")
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    };
+
+    git(&repo, &["init", "-q", "-b", "main"]);
+    fs::write(repo.join("marker.txt"), "pass\n").unwrap();
+    let check_script = repo.join("scripts/check");
+    fs::write(
+        &check_script,
+        "#!/bin/sh\nset -e\ngrep -q pass marker.txt\n",
+    )
+    .unwrap();
+    let extra_script = repo.join("scripts/extra");
+    fs::write(
+        &extra_script,
+        "#!/bin/sh\nset -e\ngrep -q extra extra.txt\n",
+    )
+    .unwrap();
+    let slow_script = repo.join("scripts/slow");
+    fs::write(
+        &slow_script,
+        "#!/bin/sh\nset -e\nsleep 1\ngrep -q pass marker.txt\n",
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for p in [&check_script, &extra_script, &slow_script] {
+            let mut perms = fs::metadata(p).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(p, perms).unwrap();
+        }
+    }
+    git(
+        &repo,
+        &[
+            "add",
+            "marker.txt",
+            "scripts/check",
+            "scripts/extra",
+            "scripts/slow",
+        ],
+    );
+    git(&repo, &["commit", "-q", "-m", "init"]);
+
+    Store::init(
+        &state_dir,
+        ProjectId::new("mcp-auto").unwrap(),
+        "MCP Auto".to_owned(),
+        ActorId::new("tester").unwrap(),
+        Timestamp::now(),
+        EvidenceGatePolicy::default(),
+    )
+    .unwrap();
+
+    let mut client = LiveMcpClient::spawn(
+        anvil_mcp::McpServerConfig {
+            project_root: Some(repo.clone()),
+            actor: Some("alice".to_owned()),
+            harness_override: None,
+        },
+        BTreeMap::from([
+            (
+                "ANVIL_RS_STATE_DIR".to_owned(),
+                state_dir.display().to_string(),
+            ),
+            ("ANVIL_RS_SUBMIT_WAIT_SECS".to_owned(), "0".to_owned()),
+        ]),
+    )
+    .await;
+
+    let added = client
+        .call_ok(
+            "add_task",
+            json!({
+                "title": "MCP auto submit",
+                "check": "./scripts/check",
+                "files": ["marker.txt"],
+                "claim": true,
+            }),
+        )
+        .await;
+    let task_id = added["task_id"].as_str().unwrap().to_owned();
+    let wt = PathBuf::from(added["worktree_path"].as_str().unwrap());
+
+    // 1. Uncommitted folder rejected with dirty_paths; check_only reports results with no status change.
+    fs::write(wt.join("untracked.txt"), "wip\n").unwrap();
+    let err_dirty = client
+        .call_tool_err(
+            "submit",
+            json!({ "task_id": &task_id, "cwd": wt.display().to_string() }),
+        )
+        .await;
+    assert_eq!(err_dirty["code"], "uncommitted_changes");
+    assert!(
+        err_dirty["dirty_paths"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p == "untracked.txt"),
+        "MCP uncommitted error must name dirty paths: {err_dirty}"
+    );
+
+    let co = client
+        .call_ok(
+            "submit",
+            json!({
+                "task_id": &task_id,
+                "cwd": wt.display().to_string(),
+                "check_only": true,
+            }),
+        )
+        .await;
+    assert_eq!(co["check_only"], true);
+    assert_eq!(co["passed"], true);
+    assert_eq!(co["status"], "claimed");
+
+    fs::remove_file(wt.join("untracked.txt")).unwrap();
+
+    // 2. add_check persists, get_task displays it as added, and failure blocks completion.
+    let err_added = client
+        .call_tool_err(
+            "submit",
+            json!({
+                "task_id": &task_id,
+                "cwd": wt.display().to_string(),
+                "add_check": ["./scripts/extra"],
+                "wait": true,
+            }),
+        )
+        .await;
+    assert_eq!(err_added["code"], "evidence_gate_failed");
+    assert_eq!(err_added["details"]["status"], "claimed");
+
+    let shown = client
+        .call_ok(
+            "get_task",
+            json!({ "task_id": &task_id, "cwd": wt.display().to_string() }),
+        )
+        .await;
+    assert_eq!(shown["added_checks"], json!(["./scripts/extra"]));
+
+    // 3. Honest commit passes -> single submit returns done with checked commit.
+    fs::write(wt.join("extra.txt"), "extra\n").unwrap();
+    git(&wt, &["add", "extra.txt"]);
+    git(&wt, &["commit", "-q", "-m", "add extra"]);
+    let commit_pass = git(&wt, &["rev-parse", "HEAD"]);
+
+    let done = client
+        .call_ok(
+            "submit",
+            json!({
+                "task_id": &task_id,
+                "cwd": wt.display().to_string(),
+                "wait": true,
+            }),
+        )
+        .await;
+    assert_eq!(done["status"], "done");
+    assert_eq!(done["commit_sha"], commit_pass);
+
+    // 4. Commit after pass -> get_task reports unchecked head; failed resubmission returns claimed with reason.
+    fs::write(wt.join("marker.txt"), "broken\n").unwrap();
+    git(&wt, &["add", "marker.txt"]);
+    git(&wt, &["commit", "-q", "-m", "break marker"]);
+    let commit_broken = git(&wt, &["rev-parse", "HEAD"]);
+
+    let shown_un = client
+        .call_ok(
+            "get_task",
+            json!({ "task_id": &task_id, "cwd": wt.display().to_string() }),
+        )
+        .await;
+    assert_eq!(shown_un["checked_commit"], commit_pass);
+    assert_eq!(shown_un["head_commit"], commit_broken);
+    assert_eq!(shown_un["head_unchecked"], true);
+    assert_eq!(shown_un["head_status"], "unchecked");
+
+    let err_resub = client
+        .call_tool_err(
+            "submit",
+            json!({
+                "task_id": &task_id,
+                "cwd": wt.display().to_string(),
+                "wait": true,
+            }),
+        )
+        .await;
+    assert_eq!(err_resub["details"]["status"], "claimed");
+    assert_eq!(err_resub["details"]["returned_to_claimed"], true);
+
+    // 5. Background handoff without wait returns "still checking" and completes on its own.
+    let slow_task = client
+        .call_ok(
+            "add_task",
+            json!({
+                "title": "MCP slow check",
+                "check": "./scripts/slow",
+                "files": ["other.txt"],
+                "claim": true,
+            }),
+        )
+        .await;
+    let slow_id = slow_task["task_id"].as_str().unwrap().to_owned();
+    let slow_wt = PathBuf::from(slow_task["worktree_path"].as_str().unwrap());
+
+    let bg = client
+        .call_ok(
+            "submit",
+            json!({
+                "task_id": &slow_id,
+                "cwd": slow_wt.display().to_string(),
+            }),
+        )
+        .await;
+    assert_eq!(bg["still_checking"], true);
+    assert_eq!(bg["message"], "still checking");
+
+    let mut slow_done = false;
+    for _ in 0..80 {
+        let info = client
+            .call_ok(
+                "get_task",
+                json!({ "task_id": &slow_id, "cwd": slow_wt.display().to_string() }),
+            )
+            .await;
+        if info["task"]["status"] == "done" {
+            slow_done = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(slow_done, "MCP background worker must complete slow task");
+
     client.shutdown().await;
 }

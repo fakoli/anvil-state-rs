@@ -4,7 +4,7 @@
 
 Use the project's current tracker. Only the owner switches trackers manually (D005). **No Python state migration** is available. Keep existing state intact. Installation does not authorize a switch.
 
-For Rust projects, follow [skills/anvil/SKILL.md](skills/anvil/SKILL.md). Check `anvil-rs status` in the exact checkout. Use `anvil-rs claim` to take eligible work. Read the packet in the returned checkout, preserve unrelated changes and commit only the task's files. Use `anvil-rs submit T001 --cmd "cargo test"` with the actual task ID and checks. Resolve refusals and verify every acceptance criterion. Keep independent work moving and ask the owner only for decisions that need their authority.
+For Rust projects, follow [skills/anvil/SKILL.md](skills/anvil/SKILL.md). Check `anvil-rs status` in the exact checkout. Use `anvil-rs claim` to take eligible work. Read the packet in the returned checkout, preserve unrelated changes and commit only the task's files. Use `anvil-rs submit T001` (or `--check-only` before committing, `--wait` past 60s, `--fresh`, `--add-check`) so Anvil runs checks automatically and finishes the task on pass. Resolve refusals and verify every acceptance criterion. Keep independent work moving and ask the owner only for decisions that need their authority.
 
 Require independent verification and review. For authorized delivery, open a pull request, resolve actionable feedback and wait for required CI, approvals and branch protections. When behind, merge the latest main into the task branch. Refresh evidence and reviews on changed heads. Recheck the head before merging and confirm the merge on the default branch.
 

@@ -396,6 +396,230 @@ pub fn validate_runner_config(config: &CheckRunnerConfig) -> Result<(), CheckErr
     Ok(())
 }
 
+/// Executed (or reused) check result prepared in memory before atomic persistence (`T103`).
+#[derive(Debug, Clone)]
+pub struct PreparedCheckResult {
+    pub completed: CheckCompletedData,
+    pub reused: bool,
+    pub judgment: Option<CheckJudgment>,
+}
+
+/// Run (or reuse) a single check against an exact committed `(commit_sha, tree_sha)` under
+/// `runner.lock` WITHOUT writing to the store yet, so `submit` can commit all passing proofs and
+/// `done` in one atomic transaction (`T103`).
+pub fn execute_check_for_commit_no_record(
+    store: &Store,
+    req: &CheckRequest,
+    config: &CheckRunnerConfig,
+    pending_check_id: Option<String>,
+    wipe_clean_copy: bool,
+) -> Result<PreparedCheckResult, CheckError> {
+    validate_request(req)?;
+    validate_runner_config(config)?;
+    let paths = RunnerPaths::for_state_dir(store.state_dir());
+    let _lock = acquire_runner_lock(&paths)?;
+    execute_check_locked_no_record(
+        store,
+        &paths,
+        req,
+        config,
+        pending_check_id,
+        wipe_clean_copy,
+    )
+}
+
+/// Run (or reuse) a single check against an arbitrary Git `tree_sha` (such as an uncommitted
+/// working-folder snapshot for `--check-only`) in the isolated clean copy WITHOUT mutating any
+/// Git refs/index or recording any task state transition (`T103`, `R005`).
+#[allow(clippy::too_many_arguments)]
+pub fn execute_check_for_tree_no_record(
+    store: &Store,
+    task_id: &TaskId,
+    claim_id: Option<ClaimId>,
+    command: &str,
+    tree_sha: &str,
+    head_commit: Option<&str>,
+    source_repo_dir: &Path,
+    config: &CheckRunnerConfig,
+    actor: ActorId,
+    now: Timestamp,
+    wipe_clean_copy: bool,
+) -> Result<PreparedCheckResult, CheckError> {
+    if command.trim().is_empty() {
+        return Err(CheckError::InvalidInput(
+            "command must be non-empty".to_owned(),
+        ));
+    }
+    if !is_valid_git_oid(tree_sha) {
+        return Err(CheckError::InvalidInput(
+            "tree_sha must be a valid 40- or 64-hex Git OID".to_owned(),
+        ));
+    }
+    validate_runner_config(config)?;
+
+    // Create an ephemeral dangling commit pointing to `tree_sha` without touching HEAD,
+    // branches, or `.git/index`, so `prepare_clean_copy` can fetch the exact tree cleanly.
+    let commit_env = [
+        ("GIT_AUTHOR_NAME", "Anvil Check"),
+        ("GIT_AUTHOR_EMAIL", "anvil@example.test"),
+        ("GIT_COMMITTER_NAME", "Anvil Check"),
+        ("GIT_COMMITTER_EMAIL", "anvil@example.test"),
+    ];
+    let ephemeral_commit = run_git(
+        source_repo_dir,
+        &[
+            "commit-tree",
+            tree_sha.trim(),
+            "-m",
+            "anvil check-only snapshot",
+        ],
+        &commit_env,
+    )?
+    .trim()
+    .to_owned();
+
+    let req = CheckRequest {
+        task_id: task_id.clone(),
+        claim_id,
+        command: command.trim().to_owned(),
+        commit_sha: ephemeral_commit,
+        tree_sha: tree_sha.trim().to_owned(),
+        source_repo_dir: source_repo_dir.to_path_buf(),
+        actor,
+        now,
+    };
+    let paths = RunnerPaths::for_state_dir(store.state_dir());
+    let _lock = acquire_runner_lock(&paths)?;
+    let mut prepared =
+        execute_check_locked_no_record(store, &paths, &req, config, None, wipe_clean_copy)?;
+    // Preserve the actual HEAD commit (if any) rather than the ephemeral dangling commit OID.
+    prepared.completed.commit_sha = head_commit.map(ToOwned::to_owned);
+    Ok(prepared)
+}
+
+fn execute_check_locked_no_record(
+    store: &Store,
+    paths: &RunnerPaths,
+    req: &CheckRequest,
+    config: &CheckRunnerConfig,
+    pending_check_id: Option<String>,
+    wipe_clean_copy: bool,
+) -> Result<PreparedCheckResult, CheckError> {
+    validate_request(req)?;
+    let (reuse_inputs, reuse_key) = build_reuse_inputs(&req.tree_sha, &req.command, config)?;
+
+    if !config.fresh
+        && let Some(existing) = store.find_reusable_pass(&reuse_key)?
+    {
+        let result_id = next_id("chkres", &req.task_id, &req.commit_sha);
+        let completed = CheckCompletedData {
+            result_id,
+            check_id: pending_check_id,
+            task_id: req.task_id.clone(),
+            claim_id: req.claim_id.clone(),
+            commit_sha: Some(req.commit_sha.trim().to_owned()),
+            reuse_inputs,
+            reuse_key,
+            outcome: existing.outcome,
+            exit_code: existing.exit_code,
+            attempt_count: existing.attempt_count,
+            test_count: existing.test_count,
+            output_extract: existing.output_extract,
+            next_step: existing.next_step,
+            reused_from_result_id: Some(existing.result_id),
+            duration_ms: 0,
+        };
+        return Ok(PreparedCheckResult {
+            completed,
+            reused: true,
+            judgment: None,
+        });
+    }
+
+    let _ = enforce_build_dir_limit(&paths.build_dir, config.max_build_dir_bytes)?;
+    ensure_not_symlink(&paths.build_dir)
+        .map_err(|err| CheckError::Io(format!("build_dir {}: {err}", paths.build_dir.display())))?;
+    if !paths.build_dir.exists() {
+        create_private_dir(&paths.build_dir).map_err(|err| {
+            CheckError::Io(format!("create {}: {err}", paths.build_dir.display()))
+        })?;
+    }
+
+    let _ = prepare_clean_copy(paths, req, config, wipe_clean_copy)?;
+
+    let exec_dir = if reuse_inputs.working_dir_rel == "." {
+        paths.clean_copy_dir.clone()
+    } else {
+        paths.clean_copy_dir.join(&reuse_inputs.working_dir_rel)
+    };
+    if !exec_dir.is_dir() {
+        return Err(CheckError::InvalidInput(format!(
+            "working directory `{}` does not exist in committed tree",
+            reuse_inputs.working_dir_rel
+        )));
+    }
+    let canonical_clean_copy = fs::canonicalize(&paths.clean_copy_dir).map_err(|err| {
+        CheckError::Io(format!(
+            "canonicalize clean copy {}: {err}",
+            paths.clean_copy_dir.display()
+        ))
+    })?;
+    let canonical_exec_dir = fs::canonicalize(&exec_dir).map_err(|err| {
+        CheckError::Io(format!(
+            "canonicalize working directory {}: {err}",
+            exec_dir.display()
+        ))
+    })?;
+    if !canonical_exec_dir.starts_with(&canonical_clean_copy) {
+        return Err(CheckError::InvalidInput(format!(
+            "working directory `{}` escapes the isolated clean copy",
+            reuse_inputs.working_dir_rel
+        )));
+    }
+
+    let runner = LocalCommandRunner;
+    let spec = CommandSpec {
+        command: req.command.trim().to_owned(),
+        cwd: canonical_exec_dir,
+        timeout: Duration::from_secs(config.timeout_secs.max(1)),
+        max_output_bytes: config.max_output_bytes,
+    };
+    let overrides = build_env_overrides(&paths.build_dir, &req.source_repo_dir, &config.check_env);
+    let remove_keys = ["CARGO_TARGET_DIR"];
+
+    let start = std::time::Instant::now();
+    let judgment = judge_with_retry(&spec.command, || {
+        runner.run_with_env_overrides(&spec, &overrides, &remove_keys)
+    });
+    let duration_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+
+    let _ = enforce_build_dir_limit(&paths.build_dir, config.max_build_dir_bytes)?;
+
+    let result_id = next_id("chkres", &req.task_id, &req.commit_sha);
+    let completed = CheckCompletedData {
+        result_id,
+        check_id: pending_check_id,
+        task_id: req.task_id.clone(),
+        claim_id: req.claim_id.clone(),
+        commit_sha: Some(req.commit_sha.trim().to_owned()),
+        reuse_inputs,
+        reuse_key,
+        outcome: judgment.outcome,
+        exit_code: judgment.exit_code,
+        attempt_count: judgment.attempt_count,
+        test_count: judgment.test_count,
+        output_extract: judgment.extract.clone(),
+        next_step: judgment.next_step.clone(),
+        reused_from_result_id: None,
+        duration_ms,
+    };
+    Ok(PreparedCheckResult {
+        completed,
+        reused: false,
+        judgment: Some(judgment),
+    })
+}
+
 /// Run (or reuse) a single check serialized per project under `<state_dir>/check-runner/runner.lock`.
 pub fn run_check(
     store: &Store,
@@ -1332,7 +1556,7 @@ fn normalize_working_dir_rel(raw: &str) -> Result<String, CheckError> {
     })
 }
 
-fn next_id(prefix: &str, task_id: &TaskId, commit_sha: &str) -> String {
+pub(crate) fn next_id(prefix: &str, task_id: &TaskId, commit_sha: &str) -> String {
     let seq = ID_COUNTER.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();
     let nanos = SystemTime::now()

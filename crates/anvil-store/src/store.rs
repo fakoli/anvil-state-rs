@@ -24,11 +24,11 @@ use anvil_core::{
     ClaimRenewedData, ClaimStatus, ClosureResolution, CommandProof, Event, EventId, EventPayload,
     EvidenceBundle, EvidenceGatePolicy, EvidenceSubmittedData, MAX_COMMAND_BYTES, MAX_TITLE_BYTES,
     MAX_VERIFICATION_COMMANDS, PrdApprovalLineage, PrdCreatedData, PrdId, PrdStatus,
-    PrdStatusChangedData, ProgressAttestedData, ProjectId, ProjectInitializedData, TaskClaimedData,
-    TaskClosure, TaskCompletedData, TaskCompletionInput, TaskCreatedData, TaskId, TaskPriority,
-    TaskReviewInput, TaskReviewedData, TaskRevisedData, TaskStatus, TaskStatusChangedData,
-    TaskTransitionContext, Timestamp, TransitionError, TrustList, VerificationContract,
-    VerificationRecordedData, VerifiedProof, canonical_json_bytes,
+    PrdStatusChangedData, ProgressAttestedData, ProjectId, ProjectInitializedData,
+    TaskCheckAddedData, TaskClaimedData, TaskClosure, TaskCompletedData, TaskCompletionInput,
+    TaskCreatedData, TaskId, TaskPriority, TaskReviewInput, TaskReviewedData, TaskRevisedData,
+    TaskStatus, TaskStatusChangedData, TaskTransitionContext, Timestamp, TransitionError,
+    TrustList, VerificationContract, VerificationRecordedData, VerifiedProof, canonical_json_bytes,
     contains_disallowed_secret_input, redact_text, validate_evidence_submission,
     validate_prd_transition, validate_task_claim, validate_task_closure, validate_task_completion,
     validate_task_progress, validate_task_review, validate_task_status_transition,
@@ -209,6 +209,37 @@ impl ExpectedPrdRevision {
             expected_source_sha256: prd.content_sha256.clone(),
         }
     }
+}
+
+/// Parameters for reopening a `done` task as `claimed` for the submitting agent when a newer
+/// submitted commit fails checks (`T103`, `T104`, `R013`).
+#[derive(Debug, Clone)]
+pub struct ReopenClaimInput {
+    pub lease_ttl_secs: i64,
+    pub max_age_secs: i64,
+    pub session_id: Option<String>,
+    pub branch: Option<String>,
+    pub git_context: Option<ClaimGitContext>,
+}
+
+fn validate_check_completed_data(data: &CheckCompletedData) -> Result<(), StoreError> {
+    if data.result_id.trim().is_empty() {
+        return Err(StoreError::InvalidCheckResult {
+            reason: "result_id must be non-empty".to_owned(),
+        });
+    }
+    data.reuse_inputs
+        .validate()
+        .map_err(|reason| StoreError::InvalidCheckResult {
+            reason: reason.to_owned(),
+        })?;
+    let expected_key = data.reuse_inputs.reuse_key()?;
+    if data.reuse_key != expected_key {
+        return Err(StoreError::InvalidCheckResult {
+            reason: "reuse_key does not match canonical R004 reuse_inputs digest".to_owned(),
+        });
+    }
+    Ok(())
 }
 
 enum BatchKind<'a> {
@@ -3273,6 +3304,281 @@ impl Store {
         projection::find_reusable_pass(&conn, reuse_key)
     }
 
+    /// Add a required verification check command to an existing task (`T104`, `--add-check`).
+    pub fn add_task_check(
+        &self,
+        task_id: &TaskId,
+        command: &str,
+        actor: ActorId,
+        now: Timestamp,
+    ) -> Result<Event, StoreError> {
+        let trimmed = command.trim();
+        if trimmed.is_empty() {
+            return Err(StoreError::InvalidCheckResult {
+                reason: "added check command must be non-empty".to_owned(),
+            });
+        }
+        if trimmed.len() > MAX_COMMAND_BYTES {
+            return Err(StoreError::InvalidCheckResult {
+                reason: format!("added check command exceeds {MAX_COMMAND_BYTES} bytes"),
+            });
+        }
+        if contains_disallowed_secret_input(trimmed) {
+            return Err(StoreError::InvalidCheckResult {
+                reason: "added check command cannot contain secret literals".to_owned(),
+            });
+        }
+        let target_id = task_id.to_string();
+        self.run_locked_mutation(&actor, "task_check_added", &target_id, now, |lock, conn| {
+            let task = projection::load_task(conn, task_id)?;
+            if task.status == TaskStatus::Closed {
+                return Err(StoreError::Transition(
+                    TransitionError::InvalidTaskTransition {
+                        from: task.status.to_string(),
+                        to: task.status.to_string(),
+                    },
+                ));
+            }
+            if task.verification_contract.required_commands.len() >= MAX_VERIFICATION_COMMANDS
+                && !task
+                    .verification_contract
+                    .required_commands
+                    .iter()
+                    .any(|c| c == trimmed)
+            {
+                return Err(StoreError::InvalidCheckResult {
+                    reason: format!(
+                        "task already has the maximum {MAX_VERIFICATION_COMMANDS} checks"
+                    ),
+                });
+            }
+            self.append_and_project_locked(
+                lock,
+                conn,
+                actor.clone(),
+                now,
+                EventPayload::TaskCheckAdded(TaskCheckAddedData {
+                    task_id: task_id.clone(),
+                    command: trimmed.to_owned(),
+                }),
+            )
+        })
+    }
+
+    /// List check commands added to `task_id` via `submit --add-check` (`T104`).
+    pub fn list_added_checks(&self, task_id: &TaskId) -> Result<Vec<String>, StoreError> {
+        let conn = open_store_db(&self.db_path(), false)?;
+        projection::list_added_checks(&conn, task_id)
+    }
+
+    /// Atomically commit passing automatic check proofs AND transition `task_id` to `done`
+    /// in one `state.lock`, one `events.jsonl` write+fsync, and one SQLite transaction (`T103`).
+    ///
+    /// If the task is already `done` (resubmission on a newer commit), records the new passing
+    /// proofs atomically while keeping the task `done`. A write failure publishes neither.
+    pub fn commit_automatic_submit_pass(
+        &self,
+        task_id: &TaskId,
+        claim_id: Option<&ClaimId>,
+        results: Vec<CheckCompletedData>,
+        actor: ActorId,
+        now: Timestamp,
+    ) -> Result<Vec<Event>, StoreError> {
+        if results.is_empty() {
+            return Err(StoreError::InvalidCheckResult {
+                reason: "cannot complete task without at least one passing check result".to_owned(),
+            });
+        }
+        for data in &results {
+            validate_check_completed_data(data)?;
+            if !data.outcome.is_reusable_pass() {
+                return Err(StoreError::InvalidCheckResult {
+                    reason: format!(
+                        "cannot complete task with non-passing check outcome `{}`",
+                        data.outcome.as_str()
+                    ),
+                });
+            }
+        }
+        let target_id = task_id.to_string();
+        self.run_locked_mutation(
+            &actor,
+            "automatic_submit_pass",
+            &target_id,
+            now,
+            |lock, conn| {
+                let task = projection::load_task(conn, task_id)?;
+                let mut payloads = Vec::with_capacity(results.len() + 1);
+                match task.status {
+                    TaskStatus::Claimed | TaskStatus::InProgress => {
+                        if let Some(expected_cid) = claim_id
+                            && task.active_claim_id.as_ref() != Some(expected_cid)
+                        {
+                            return Err(StoreError::ClaimPreparationChanged);
+                        }
+                        for data in results {
+                            payloads.push(EventPayload::CheckCompleted(data));
+                        }
+                        payloads.push(EventPayload::TaskStatusChanged(TaskStatusChangedData {
+                            task_id: task_id.clone(),
+                            from: task.status,
+                            to: TaskStatus::Done,
+                            reason: None,
+                            closure_resolution: None,
+                        }));
+                    }
+                    TaskStatus::Done => {
+                        for data in results {
+                            payloads.push(EventPayload::CheckCompleted(data));
+                        }
+                    }
+                    other => {
+                        return Err(StoreError::Transition(
+                            TransitionError::InvalidTaskTransition {
+                                from: other.to_string(),
+                                to: TaskStatus::Done.to_string(),
+                            },
+                        ));
+                    }
+                }
+                self.append_and_project_batch_locked(lock, conn, actor.clone(), now, payloads)
+            },
+        )
+    }
+
+    /// Atomically record failed automatic check result(s) while keeping a claimed task `claimed`.
+    pub fn commit_automatic_submit_failure(
+        &self,
+        task_id: &TaskId,
+        results: Vec<CheckCompletedData>,
+        pending_update: Option<CheckQueuedData>,
+        actor: ActorId,
+        now: Timestamp,
+    ) -> Result<Vec<Event>, StoreError> {
+        for data in &results {
+            validate_check_completed_data(data)?;
+        }
+        let target_id = task_id.to_string();
+        self.run_locked_mutation(
+            &actor,
+            "automatic_submit_failure",
+            &target_id,
+            now,
+            |lock, conn| {
+                let _ = projection::load_task(conn, task_id)?;
+                let mut payloads = Vec::with_capacity(results.len() + 1);
+                for data in results {
+                    payloads.push(EventPayload::CheckCompleted(data));
+                }
+                if let Some(pending) = pending_update {
+                    payloads.push(EventPayload::CheckQueued(pending));
+                }
+                self.append_and_project_batch_locked(lock, conn, actor.clone(), now, payloads)
+            },
+        )
+    }
+
+    /// Atomically record failed resubmission checks on a previously `done` task AND return the
+    /// task to the submitting `actor` as `claimed` with a fresh lease (`T103`, `T104`, `R013`).
+    ///
+    /// Earlier `check_results` rows remain intact and continue to identify only their checked commit.
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_automatic_submit_reopen_on_failure(
+        &self,
+        task_id: &TaskId,
+        results: Vec<CheckCompletedData>,
+        pending_update: Option<CheckQueuedData>,
+        reopen: ReopenClaimInput,
+        reason: String,
+        actor: ActorId,
+        now: Timestamp,
+    ) -> Result<(ClaimId, Vec<Event>), StoreError> {
+        for data in &results {
+            validate_check_completed_data(data)?;
+        }
+        let target_id = task_id.to_string();
+        self.run_locked_mutation(
+            &actor,
+            "automatic_submit_reopen",
+            &target_id,
+            now,
+            |lock, conn| {
+                let task = projection::load_task(conn, task_id)?;
+                if task.status != TaskStatus::Done {
+                    return Err(StoreError::Transition(
+                        TransitionError::InvalidTaskTransition {
+                            from: task.status.to_string(),
+                            to: TaskStatus::Claimed.to_string(),
+                        },
+                    ));
+                }
+                let prev_claim = projection::latest_claim_for_task(conn, task_id, false)?;
+                let next_generation = prev_claim
+                    .as_ref()
+                    .map_or(1, |c| c.generation.saturating_add(1));
+                let seed = format!(
+                    "reopen:{task_id}:{actor}:{next_generation}:{}",
+                    now.to_rfc3339_z()
+                );
+                let digest = anvil_core::sha256_hex(seed.as_bytes());
+                let suffix = digest.get(..12).unwrap_or("000000000000");
+                let new_claim_id = ClaimId::new(format!("CLM-{suffix}"))?;
+                let lease_ttl = reopen.lease_ttl_secs.max(60);
+                let max_age = reopen.max_age_secs.max(lease_ttl);
+                let lease_expires_at = now.checked_add_secs(lease_ttl).ok_or_else(|| {
+                    StoreError::InvalidLease("lease_expires_at overflow".to_owned())
+                })?;
+                let max_expires_at = now.checked_add_secs(max_age).ok_or_else(|| {
+                    StoreError::InvalidLease("max_expires_at overflow".to_owned())
+                })?;
+                let branch = reopen
+                    .branch
+                    .or_else(|| prev_claim.as_ref().and_then(|c| c.branch.clone()));
+                let git_context = reopen
+                    .git_context
+                    .or_else(|| prev_claim.as_ref().and_then(|c| c.git_context.clone()));
+                let session_id = reopen
+                    .session_id
+                    .or_else(|| prev_claim.as_ref().and_then(|c| c.session_id.clone()));
+
+                let mut payloads = Vec::with_capacity(results.len() + 3);
+                for data in results {
+                    payloads.push(EventPayload::CheckCompleted(data));
+                }
+                if let Some(pending) = pending_update {
+                    payloads.push(EventPayload::CheckQueued(pending));
+                }
+                payloads.push(EventPayload::TaskStatusChanged(TaskStatusChangedData {
+                    task_id: task_id.clone(),
+                    from: TaskStatus::Done,
+                    to: TaskStatus::Ready,
+                    reason: Some(reason),
+                    closure_resolution: None,
+                }));
+                payloads.push(EventPayload::TaskClaimed(TaskClaimedData {
+                    claim_id: new_claim_id.clone(),
+                    task_id: task_id.clone(),
+                    prd_id: task.prd_id.clone(),
+                    holder: actor.clone(),
+                    generation: next_generation,
+                    harness_name: prev_claim.as_ref().and_then(|c| c.harness_name.clone()),
+                    session_id,
+                    session_tag: prev_claim.as_ref().and_then(|c| c.session_tag.clone()),
+                    worktree_kind: prev_claim.as_ref().and_then(|c| c.worktree_kind),
+                    branch,
+                    lease_expires_at,
+                    max_expires_at,
+                    conflict_files: task.conflict_files.clone(),
+                    conflict_groups: task.conflict_groups.clone(),
+                    git_context,
+                }));
+                let events =
+                    self.append_and_project_batch_locked(lock, conn, actor.clone(), now, payloads)?;
+                Ok((new_claim_id, events))
+            },
+        )
+    }
+
     /// Fetch a single task by ID.
     pub fn get_task(&self, task_id: &TaskId) -> Result<TaskView, StoreError> {
         let conn = open_store_db(&self.db_path(), false)?;
@@ -4044,6 +4350,7 @@ fn payload_target_id(payload: &EventPayload) -> String {
         EventPayload::TaskCompleted(d) => d.task_id.to_string(),
         EventPayload::CheckQueued(d) => d.task_id.to_string(),
         EventPayload::CheckCompleted(d) => d.task_id.to_string(),
+        EventPayload::TaskCheckAdded(d) => d.task_id.to_string(),
     }
 }
 
@@ -4694,6 +5001,11 @@ impl ReadOnlyStore {
         reuse_key: &str,
     ) -> Result<Option<CheckResultView>, StoreError> {
         projection::find_reusable_pass(&self.conn, reuse_key)
+    }
+
+    /// List check commands added to `task_id` via `submit --add-check` strictly read-only (`T104`).
+    pub fn list_added_checks(&self, task_id: &TaskId) -> Result<Vec<String>, StoreError> {
+        projection::list_added_checks(&self.conn, task_id)
     }
 
     /// Build a point-in-time read-only canonical snapshot of the live SQLite projection.

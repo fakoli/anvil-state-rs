@@ -1198,7 +1198,7 @@ fn handoff_survives_an_intervening_holder_and_a_session_change() {
                 let rejected = lease_command(
                     repo,
                     "worker-a",
-                    &[&["submit", "T001"][..], identity].concat(),
+                    &[&["submit", "T001", "--cmd", ""][..], identity].concat(),
                     false,
                 );
                 assert_eq!(
@@ -6858,6 +6858,8 @@ fn gap_chk_18_missing_evidence_keeps_the_claim() {
             "author",
             "submit",
             "T001",
+            "--cmd",
+            "",
         ],
     );
     assert!(!ok);
@@ -7011,7 +7013,7 @@ fn shared_lifecycle_returns_the_expected_code_and_runnable_remedy() {
                 "author",
                 &["claim", "T001", "--acknowledge-release", "CLM-A"],
             ),
-            SubmitWithoutChecks => ("author", &["submit", "T001"]),
+            SubmitWithoutChecks => ("author", &["submit", "T001", "--cmd", ""]),
             Submit => {
                 let original = fs::read(managed).unwrap();
                 fs::write(managed, "malformed source").unwrap();
@@ -8508,4 +8510,348 @@ fn f001_status_home_layout_recovers_interrupted_check_from_repo_root() {
         pending[0]["status"], "completed",
         "refreshed status must reflect post-recovery completed row: {j_st}"
     );
+}
+
+#[test]
+fn t104_t003_cli_automatic_submit_check_only_add_check_and_unchecked_resubmission() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(repo.join("scripts")).unwrap();
+    let home_s = home.to_str().unwrap();
+
+    let git = |dir: &Path, args: &[&str]| -> String {
+        let out = Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "Tester")
+            .env("GIT_AUTHOR_EMAIL", "tester@example.test")
+            .env("GIT_COMMITTER_NAME", "Tester")
+            .env("GIT_COMMITTER_EMAIL", "tester@example.test")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    };
+
+    git(&repo, &["init", "-q", "-b", "main"]);
+    fs::write(repo.join("marker.txt"), "pass\n").unwrap();
+    let check_script = repo.join("scripts/check");
+    fs::write(
+        &check_script,
+        "#!/bin/sh\nset -e\ngrep -q pass marker.txt\n",
+    )
+    .unwrap();
+    let extra_script = repo.join("scripts/extra");
+    fs::write(
+        &extra_script,
+        "#!/bin/sh\nset -e\ngrep -q extra extra.txt\n",
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for p in [&check_script, &extra_script] {
+            let mut perms = fs::metadata(p).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(p, perms).unwrap();
+        }
+    }
+    git(
+        &repo,
+        &["add", "marker.txt", "scripts/check", "scripts/extra"],
+    );
+    git(&repo, &["commit", "-q", "-m", "init"]);
+
+    let (ok_init, j_init, _, err_init) = run_cli_with_env(
+        Some(&repo),
+        &[("HOME", home_s), ("ANVIL_ACTOR", "alice")],
+        &["--json", "init", "--name", "auto-cli"],
+    );
+    assert!(ok_init, "init failed: {j_init} / {err_init}");
+
+    let (ok_add, j_add, _, err_add) = run_cli_with_env(
+        Some(&repo),
+        &[("HOME", home_s), ("ANVIL_ACTOR", "alice")],
+        &[
+            "--json",
+            "add",
+            "Automatic submit task",
+            "--check",
+            "./scripts/check",
+            "--file",
+            "marker.txt",
+            "--claim",
+        ],
+    );
+    assert!(ok_add, "add failed: {j_add} / {err_add}");
+    let task_id = j_add["data"]["task_id"].as_str().unwrap().to_owned();
+    let wt = std::path::PathBuf::from(j_add["data"]["worktree_path"].as_str().unwrap());
+
+    // 1. Uncommitted folder rejected naming dirty paths; `--check-only` reports results with NO status change.
+    fs::write(wt.join("dirty_note.txt"), "wip\n").unwrap();
+    let (ok_dirty, j_dirty, _, _) = run_cli_with_env(
+        Some(&wt),
+        &[("HOME", home_s), ("ANVIL_ACTOR", "alice")],
+        &["--json", "submit", &task_id],
+    );
+    assert!(!ok_dirty, "dirty submit must fail: {j_dirty}");
+    assert_eq!(j_dirty["error"]["code"], "uncommitted_changes");
+    let dirty_paths = j_dirty["error"]["dirty_paths"].as_array().unwrap();
+    assert!(
+        dirty_paths.iter().any(|p| p == "dirty_note.txt"),
+        "dirty_paths must name uncommitted file: {j_dirty}"
+    );
+
+    let (ok_co, j_co, _, err_co) = run_cli_with_env(
+        Some(&wt),
+        &[("HOME", home_s), ("ANVIL_ACTOR", "alice")],
+        &["--json", "submit", &task_id, "--check-only"],
+    );
+    assert!(ok_co, "check-only failed: {j_co} / {err_co}");
+    assert_eq!(j_co["data"]["check_only"], true);
+    assert_eq!(j_co["data"]["passed"], true);
+    assert_eq!(j_co["data"]["has_uncommitted_changes"], true);
+    assert_eq!(j_co["data"]["status"], "claimed");
+
+    fs::remove_file(wt.join("dirty_note.txt")).unwrap();
+
+    // 2. `--add-check` persists, `show` displays it as added, and failure blocks completion.
+    let (ok_add_fail, j_add_fail, _, _) = run_cli_with_env(
+        Some(&wt),
+        &[("HOME", home_s), ("ANVIL_ACTOR", "alice")],
+        &[
+            "--json",
+            "submit",
+            &task_id,
+            "--add-check",
+            "./scripts/extra",
+            "--wait",
+        ],
+    );
+    assert!(
+        !ok_add_fail,
+        "failing added check must block completion: {j_add_fail}"
+    );
+    assert_eq!(j_add_fail["error"]["details"]["status"], "claimed");
+
+    let (ok_show_added, j_show_added, _, err_sa) = run_cli_with_env(
+        Some(&wt),
+        &[("HOME", home_s), ("ANVIL_ACTOR", "alice")],
+        &["--json", "show", &task_id],
+    );
+    assert!(ok_show_added, "show failed: {j_show_added} / {err_sa}");
+    assert_eq!(
+        j_show_added["data"]["added_checks"],
+        serde_json::json!(["./scripts/extra"])
+    );
+    // Text output also marks it `[added]`.
+    let (ok_show_txt, _, txt_show, _) = run_cli_with_env(
+        Some(&wt),
+        &[("HOME", home_s), ("ANVIL_ACTOR", "alice")],
+        &["show", &task_id],
+    );
+    assert!(ok_show_txt);
+    assert!(
+        txt_show.contains("./scripts/extra [added]"),
+        "show text must display added check: {txt_show}"
+    );
+
+    // 3. Fix added check and submit once -> `done` with proof identifying checked commit (`T003`).
+    fs::write(wt.join("extra.txt"), "extra\n").unwrap();
+    git(&wt, &["add", "extra.txt"]);
+    git(&wt, &["commit", "-q", "-m", "add extra.txt"]);
+    let commit_pass = git(&wt, &["rev-parse", "HEAD"]);
+
+    let (ok_done, j_done, _, err_done) = run_cli_with_env(
+        Some(&wt),
+        &[("HOME", home_s), ("ANVIL_ACTOR", "alice")],
+        &["--json", "submit", &task_id],
+    );
+    assert!(
+        ok_done,
+        "honest submit must finish task: {j_done} / {err_done}"
+    );
+    assert_eq!(j_done["data"]["status"], "done");
+    assert_eq!(j_done["data"]["commit_sha"], commit_pass);
+
+    // 4. Add a commit after pass -> `show` reports it as unchecked; failed resubmission returns task as `claimed` with reason.
+    fs::write(wt.join("marker.txt"), "broken\n").unwrap();
+    git(&wt, &["add", "marker.txt"]);
+    git(&wt, &["commit", "-q", "-m", "break after pass"]);
+    let commit_broken = git(&wt, &["rev-parse", "HEAD"]);
+
+    let (ok_show_un, j_show_un, _, err_su) = run_cli_with_env(
+        Some(&wt),
+        &[("HOME", home_s), ("ANVIL_ACTOR", "alice")],
+        &["--json", "show", &task_id],
+    );
+    assert!(ok_show_un, "show failed: {j_show_un} / {err_su}");
+    assert_eq!(j_show_un["data"]["checked_commit"], commit_pass);
+    assert_eq!(j_show_un["data"]["head_commit"], commit_broken);
+    assert_eq!(j_show_un["data"]["head_unchecked"], true);
+    assert_eq!(j_show_un["data"]["head_status"], "unchecked");
+
+    let (ok_resub, j_resub, _, _) = run_cli_with_env(
+        Some(&wt),
+        &[("HOME", home_s), ("ANVIL_ACTOR", "alice")],
+        &["--json", "submit", &task_id, "--wait"],
+    );
+    assert!(!ok_resub, "broken resubmission must fail: {j_resub}");
+    assert_eq!(j_resub["error"]["details"]["status"], "claimed");
+    assert_eq!(j_resub["error"]["details"]["returned_to_claimed"], true);
+    assert!(
+        !j_resub["error"]["details"]["reason"]
+            .as_str()
+            .unwrap_or("")
+            .is_empty()
+    );
+
+    let (ok_show_after, j_show_after, _, _) = run_cli_with_env(
+        Some(&wt),
+        &[("HOME", home_s), ("ANVIL_ACTOR", "alice")],
+        &["--json", "show", &task_id],
+    );
+    assert!(ok_show_after);
+    assert_eq!(j_show_after["data"]["status"], "claimed");
+    assert_eq!(j_show_after["data"]["holder"], "alice");
+    assert_eq!(j_show_after["data"]["checked_commit"], commit_pass);
+}
+
+#[test]
+fn t104_cli_detached_worker_survives_exit_and_wait_returns_final_result() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(repo.join("scripts")).unwrap();
+    let home_s = home.to_str().unwrap();
+
+    let git = |dir: &Path, args: &[&str]| -> String {
+        let out = Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "Tester")
+            .env("GIT_AUTHOR_EMAIL", "tester@example.test")
+            .env("GIT_COMMITTER_NAME", "Tester")
+            .env("GIT_COMMITTER_EMAIL", "tester@example.test")
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    };
+
+    git(&repo, &["init", "-q", "-b", "main"]);
+    fs::write(repo.join("marker.txt"), "pass\n").unwrap();
+    let slow_script = repo.join("scripts/slow_check");
+    fs::write(
+        &slow_script,
+        "#!/bin/sh\nset -e\nsleep 2\ngrep -q pass marker.txt\n",
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = fs::metadata(&slow_script).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&slow_script, perms).unwrap();
+    }
+    git(&repo, &["add", "marker.txt", "scripts/slow_check"]);
+    git(&repo, &["commit", "-q", "-m", "init slow check"]);
+
+    let (ok_init, _, _, _) = run_cli_with_env(
+        Some(&repo),
+        &[("HOME", home_s), ("ANVIL_ACTOR", "alice")],
+        &["--json", "init", "--name", "bg-cli"],
+    );
+    assert!(ok_init);
+
+    // Task 1: without `--wait` and wait budget = 0s, returns `"still checking"` and detached worker
+    // finishes after CLI process exits without another call.
+    let (ok_add1, j_add1, _, _) = run_cli_with_env(
+        Some(&repo),
+        &[("HOME", home_s), ("ANVIL_ACTOR", "alice")],
+        &[
+            "--json",
+            "add",
+            "Slow background task",
+            "--check",
+            "./scripts/slow_check",
+            "--file",
+            "marker.txt",
+            "--claim",
+        ],
+    );
+    assert!(ok_add1);
+    let task1 = j_add1["data"]["task_id"].as_str().unwrap().to_owned();
+    let wt1 = std::path::PathBuf::from(j_add1["data"]["worktree_path"].as_str().unwrap());
+
+    let (ok_bg, j_bg, _, err_bg) = run_cli_with_env(
+        Some(&wt1),
+        &[
+            ("HOME", home_s),
+            ("ANVIL_ACTOR", "alice"),
+            ("ANVIL_RS_SUBMIT_WAIT_SECS", "0"),
+        ],
+        &["--json", "submit", &task1],
+    );
+    assert!(ok_bg, "background handoff failed: {j_bg} / {err_bg}");
+    assert_eq!(j_bg["data"]["still_checking"], true);
+    assert_eq!(j_bg["data"]["message"], "still checking");
+
+    // Wait for the detached child process to complete on its own without calling submit again.
+    let mut became_done = false;
+    for _ in 0..80 {
+        let (ok_s, j_s, _, _) = run_cli_with_env(
+            Some(&wt1),
+            &[("HOME", home_s), ("ANVIL_ACTOR", "alice")],
+            &["--json", "show", &task1],
+        );
+        if ok_s && j_s["data"]["status"] == "done" {
+            became_done = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert!(
+        became_done,
+        "detached worker must finish task1 after CLI process exits"
+    );
+
+    // Task 2: with `--wait` (and `--fresh` to bypass R004 reuse), CLI waits past budget and returns `done`.
+    let (ok_add2, j_add2, _, _) = run_cli_with_env(
+        Some(&repo),
+        &[("HOME", home_s), ("ANVIL_ACTOR", "alice")],
+        &[
+            "--json",
+            "add",
+            "Slow wait task",
+            "--check",
+            "./scripts/slow_check",
+            "--file",
+            "other.txt",
+            "--claim",
+        ],
+    );
+    assert!(ok_add2);
+    let task2 = j_add2["data"]["task_id"].as_str().unwrap().to_owned();
+    let wt2 = std::path::PathBuf::from(j_add2["data"]["worktree_path"].as_str().unwrap());
+
+    let (ok_wait, j_wait, _, err_wait) = run_cli_with_env(
+        Some(&wt2),
+        &[
+            ("HOME", home_s),
+            ("ANVIL_ACTOR", "alice"),
+            ("ANVIL_RS_SUBMIT_WAIT_SECS", "0"),
+        ],
+        &["--json", "submit", &task2, "--wait", "--fresh"],
+    );
+    assert!(ok_wait, "--wait submit failed: {j_wait} / {err_wait}");
+    assert_eq!(j_wait["data"]["status"], "done");
 }
