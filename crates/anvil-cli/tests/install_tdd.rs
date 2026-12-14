@@ -392,7 +392,12 @@ fn install_gives_each_agent_the_same_guide_and_repeating_changes_nothing() {
         let env = [("PATH", stubs.to_str().unwrap())];
         let args = ["install", target, "--write"];
         let first = run_json_ok(&home, &project, &args, &env);
-        assert_eq!(first["changes"], 2, "{target}");
+        let expected_changes = if matches!(target, "claude-code" | "antigravity") {
+            3
+        } else {
+            2
+        };
+        assert_eq!(first["changes"], expected_changes, "{target}");
         let page = project.join(instructions);
         assert_eq!(first["instruction"]["action"], "wrote");
         assert_eq!(
@@ -1945,7 +1950,10 @@ fn rollback_keeps_identical_preexisting_mcp_entry_byte_for_byte() {
     let original = fs::read(&config).unwrap();
     run_json_ok(&home, &project, &rollback, &[]);
     fs::write(&config, &original).unwrap();
-    assert_eq!(run_json_ok(&home, &project, &install, &[])["changes"], 0);
+    let second = run_json_ok(&home, &project, &install, &[]);
+    assert_eq!(second["mcp"]["action"], "unchanged");
+    assert_eq!(second["hooks"]["action"], "wrote");
+    assert_eq!(second["changes"], 1);
     run_json_ok(&home, &project, &rollback, &[]);
     assert_eq!(fs::read(config).unwrap(), original);
     assert!(!project.join(".mcp.json.anvil-rs-bak").exists());
@@ -2263,4 +2271,155 @@ fn unconfirmed_publication_cannot_remove_another_homes_identical_files() {
     run_json_ok(&winner, &project, &rollback, &[]);
     assert!(!project.join(".mcp.json").exists());
     assert!(!project.join("CLAUDE.md").exists());
+}
+
+#[test]
+fn gap_plan_9_install_wires_supported_hooks_preserves_siblings_avoids_duplicates_and_rolls_back_byte_identically()
+ {
+    // 1. Claude Code: preserves non-Anvil settings/hooks, zero duplicates on repeat, byte-identical rollback.
+    {
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path().join("home");
+        let project = tmp.path().join("project");
+        fs::create_dir_all(project.join(".claude")).unwrap();
+        fs::create_dir_all(&home).unwrap();
+        let settings_path = project.join(".claude/settings.json");
+        let original_bytes = r#"{
+  "theme": "dark",
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "custom-linter --check"
+          }
+        ]
+      }
+    ]
+  }
+}
+"#;
+        fs::write(&settings_path, original_bytes).unwrap();
+
+        let first = run_json_ok(&home, &project, &["install", "claude-code", "--write"], &[]);
+        assert_eq!(first["hooks"]["status"], "supported");
+        assert_eq!(first["hooks"]["action"], "merged");
+        let lines = first["hooks"]["installed_lines"].as_array().unwrap();
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].as_str().unwrap().ends_with(" hook pre-edit"));
+        assert!(lines[1].as_str().unwrap().ends_with(" hook post-edit"));
+
+        let live: Value =
+            serde_json::from_str(&fs::read_to_string(&settings_path).unwrap()).unwrap();
+        assert_eq!(live["theme"], "dark");
+        let pre = live["hooks"]["PreToolUse"].as_array().unwrap();
+        assert_eq!(
+            pre.len(),
+            2,
+            "must preserve existing PreToolUse hook + add Anvil: {live}"
+        );
+        assert_eq!(pre[0]["hooks"][0]["command"], "custom-linter --check");
+        assert_eq!(live["hooks"]["PostToolUse"].as_array().unwrap().len(), 1);
+
+        // Second run: 0 duplicates, 0 changes!
+        let second = run_json_ok(&home, &project, &["install", "claude-code", "--write"], &[]);
+        assert_eq!(second["changes"], 0);
+        assert_eq!(second["hooks"]["action"], "unchanged");
+        let live2: Value =
+            serde_json::from_str(&fs::read_to_string(&settings_path).unwrap()).unwrap();
+        assert_eq!(live2["hooks"]["PreToolUse"].as_array().unwrap().len(), 2);
+        assert_eq!(live2["hooks"]["PostToolUse"].as_array().unwrap().len(), 1);
+
+        // Rollback restores original bytes identically!
+        run_json_ok(
+            &home,
+            &project,
+            &["install", "claude-code", "--rollback"],
+            &[],
+        );
+        assert_eq!(
+            fs::read_to_string(&settings_path).unwrap(),
+            original_bytes,
+            "Claude settings.json must restore byte-identically on rollback"
+        );
+    }
+
+    // 2. Antigravity: preserves non-Anvil hooks, zero duplicates on repeat, byte-identical rollback.
+    {
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path().join("home");
+        let project = tmp.path().join("project");
+        fs::create_dir_all(home.join(".gemini/config")).unwrap();
+        fs::create_dir_all(&project).unwrap();
+        let hooks_path = home.join(".gemini/config/hooks.json");
+        let original_bytes = r#"{
+  "hooks": {
+    "pre_write_code": [
+      {
+        "command": "user-guard --strict"
+      }
+    ]
+  }
+}
+"#;
+        fs::write(&hooks_path, original_bytes).unwrap();
+
+        let first = run_json_ok(&home, &project, &["install", "antigravity", "--write"], &[]);
+        assert_eq!(first["hooks"]["status"], "supported");
+        assert_eq!(first["hooks"]["action"], "merged");
+        assert_eq!(
+            first["hooks"]["installed_lines"].as_array().unwrap().len(),
+            2
+        );
+
+        let live: Value = serde_json::from_str(&fs::read_to_string(&hooks_path).unwrap()).unwrap();
+        let pre = live["hooks"]["pre_write_code"].as_array().unwrap();
+        assert_eq!(pre.len(), 2);
+        assert_eq!(pre[0]["command"], "user-guard --strict");
+        assert_eq!(
+            live["hooks"]["post_write_code"].as_array().unwrap().len(),
+            1
+        );
+
+        // Second run: 0 duplicates, 0 changes!
+        let second = run_json_ok(&home, &project, &["install", "antigravity", "--write"], &[]);
+        assert_eq!(second["changes"], 0);
+        assert_eq!(second["hooks"]["action"], "unchanged");
+
+        // Rollback restores original bytes identically!
+        run_json_ok(
+            &home,
+            &project,
+            &["install", "antigravity", "--rollback"],
+            &[],
+        );
+        assert_eq!(
+            fs::read_to_string(&hooks_path).unwrap(),
+            original_bytes,
+            "Antigravity hooks.json must restore byte-identically on rollback"
+        );
+    }
+
+    // 3. Codex & Pi: exit 0 cleanly, report explicit hook limitations, write zero hook files.
+    for target in ["codex", "pi"] {
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path().join("home");
+        let project = tmp.path().join("project");
+        let stubs = tmp.path().join("bin");
+        for dir in [&home, &project, &stubs] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        write_stub(&stubs, "codex", "#!/bin/sh\nexit 0\n");
+        let env = [("PATH", stubs.to_str().unwrap())];
+        let res = run_json_ok(&home, &project, &["install", target, "--write"], &env);
+        assert_eq!(res["hooks"]["status"], "unsupported", "{target}: {res}");
+        assert!(
+            !res["hooks"]["limitations"].as_array().unwrap().is_empty(),
+            "{target} must report explicit hook limitations: {res}"
+        );
+        assert!(!project.join(".claude/settings.json").exists());
+        assert!(!home.join(".gemini/config/hooks.json").exists());
+    }
 }

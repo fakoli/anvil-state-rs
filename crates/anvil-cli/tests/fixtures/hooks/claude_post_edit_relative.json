@@ -1,0 +1,9 @@
+{
+  "hook_event_name": "PostToolUse",
+  "session_id": "claude-sess-demo-01",
+  "cwd": "/workspace/demo-repo",
+  "tool_name": "Edit",
+  "tool_input": {
+    "file_path": "src/auth.rs"
+  }
+}

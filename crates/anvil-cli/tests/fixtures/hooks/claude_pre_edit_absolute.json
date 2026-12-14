@@ -1,0 +1,9 @@
+{
+  "hook_event_name": "PreToolUse",
+  "session_id": "claude-sess-demo-01",
+  "cwd": "/workspace/demo-repo",
+  "tool_name": "Write",
+  "tool_input": {
+    "file_path": "/workspace/demo-repo/src/auth.rs"
+  }
+}

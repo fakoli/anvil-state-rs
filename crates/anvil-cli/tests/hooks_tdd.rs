@@ -183,15 +183,6 @@ fn hooks_uninitialized_directory_exits_zero_with_zero_bytes_stdout_and_stderr() 
         "tool_input": { "file_path": untracked_file.to_str().unwrap() }
     })
     .to_string();
-    let claude_bash = json!({
-        "cwd": untracked_s,
-        "session_id": "sess-uninit",
-        "tool_name": "Bash",
-        "tool_input": { "command": "cargo test -p foo" },
-        "tool_response": { "exit_code": 0, "stdout": "ok", "stderr": "" }
-    })
-    .to_string();
-
     // Antigravity camelCase payloads targeting the uninitialized dir.
     let agy_session = json!({
         "conversationId": "conv-uninit",
@@ -207,25 +198,15 @@ fn hooks_uninitialized_directory_exits_zero_with_zero_bytes_stdout_and_stderr() 
         }
     })
     .to_string();
-    let agy_bash = json!({
-        "conversationId": "conv-uninit",
-        "workspacePaths": [untracked_s],
-        "toolCall": {
-            "name": "run_command",
-            "args": { "CommandLine": "pytest -q", "Cwd": untracked_s }
-        }
-    })
-    .to_string();
 
     for (sub, payload) in [
         ("session-start", claude_session.as_str()),
         ("post-edit", claude_edit.as_str()),
-        ("post-bash", claude_bash.as_str()),
         ("pre-edit", claude_edit.as_str()),
         ("heartbeat", claude_session.as_str()),
         ("session-start", agy_session.as_str()),
         ("post-edit", agy_edit.as_str()),
-        ("post-bash", agy_bash.as_str()),
+        ("pre-edit", agy_edit.as_str()),
     ] {
         let (code, _, stdout, stderr) = run_cli_with_env_and_stdin(
             Some(&untracked),
@@ -274,7 +255,6 @@ fn hooks_report_retired_global_settings_only_for_initialized_targets() {
         "session-start",
         "pre-edit",
         "post-edit",
-        "post-bash",
         "heartbeat",
         "stop-gate",
     ] {
@@ -577,162 +557,316 @@ fn hooks_post_edit_coalesces_file_change_and_heartbeat_scoped_to_target_path() {
 }
 
 #[test]
-fn hooks_post_bash_shares_verification_matcher_rejects_gaming_and_redacts_secrets() {
+fn t002_no_hook_based_test_result_capture_remains() {
+    let hooks_src =
+        fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/hooks.rs")).unwrap();
+    for retired in [
+        "PostBash",
+        "post-bash",
+        "run_coalesced_post_bash",
+        "record_live_evidence_attempts",
+        "RecordEvidenceAttemptInput",
+        "extract_bash_command",
+    ] {
+        assert!(
+            !hooks_src.contains(retired),
+            "retired hook-based test-result symbol `{retired}` must not remain in hooks.rs"
+        );
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let (code, _, _, _) =
+        run_cli_with_env_and_stdin(Some(temp.path()), &[], &["hook", "post-bash"], None);
+    assert_ne!(
+        code,
+        Some(0),
+        "retired `hook post-bash` subcommand must be rejected by CLI"
+    );
+}
+
+#[test]
+fn t106_hook_fixture_inventory_and_private_payload_guard() {
+    let fixtures_dir = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/hooks"));
+    let manifest_raw = fs::read_to_string(fixtures_dir.join("manifest.json")).unwrap();
+    let manifest: Value = serde_json::from_str(&manifest_raw).unwrap();
+    let agents = manifest["agents"].as_object().unwrap();
+
+    for required_agent in ["claude-code", "antigravity", "codex", "pi"] {
+        let entry = agents
+            .get(required_agent)
+            .unwrap_or_else(|| panic!("manifest missing agent `{required_agent}`"));
+        assert!(
+            !entry["source"].as_str().unwrap_or("").is_empty(),
+            "{required_agent} must cite source"
+        );
+        assert!(
+            !entry["agent_version"].as_str().unwrap_or("").is_empty(),
+            "{required_agent} must cite agent_version"
+        );
+        assert!(
+            !entry["unsupported_hooks"].as_object().unwrap().is_empty(),
+            "{required_agent} must document unsupported hooks"
+        );
+    }
+
+    let mut checked_files = Vec::new();
+    for (_agent, entry) in agents {
+        for (_kind, list) in entry["supported_hooks"].as_object().unwrap() {
+            for item in list.as_array().unwrap() {
+                checked_files.push(item.as_str().unwrap().to_owned());
+            }
+        }
+    }
+    for item in manifest["malformed_fixtures"].as_array().unwrap() {
+        checked_files.push(item.as_str().unwrap().to_owned());
+    }
+    assert!(
+        checked_files.len() >= 12,
+        "expected comprehensive fixture inventory, got {}",
+        checked_files.len()
+    );
+
+    let mut saw_relative = false;
+    let mut saw_absolute = false;
+    for filename in &checked_files {
+        let raw = fs::read_to_string(fixtures_dir.join(filename))
+            .unwrap_or_else(|e| panic!("missing fixture {filename}: {e}"));
+        let parsed: Value = serde_json::from_str(&raw)
+            .unwrap_or_else(|e| panic!("invalid JSON fixture {filename}: {e}"));
+        assert!(parsed.is_object(), "{filename} must be a JSON object");
+
+        // Private-payload guard: zero personal home paths, tailnet addresses, or secret literals.
+        for forbidden in [
+            "/home/",
+            "/Users/",
+            "/data/workspaces",
+            "100.64.",
+            ".ts.net",
+        ] {
+            assert!(
+                !raw.contains(forbidden),
+                "fixture {filename} leaked private path/host `{forbidden}`"
+            );
+        }
+        assert!(
+            !anvil_core::contains_disallowed_secret_input(&raw),
+            "fixture {filename} contains disallowed secret literal"
+        );
+        if filename.contains("relative") {
+            saw_relative = true;
+        }
+        if filename.contains("absolute") {
+            saw_absolute = true;
+        }
+    }
+    assert!(saw_relative && saw_absolute);
+}
+
+#[test]
+fn gap_trust_6_pre_edit_warns_on_active_claim_conflicts_for_relative_absolute_and_worktree_paths_without_blocking()
+ {
     let temp = tempfile::tempdir().unwrap();
     let fake_home = temp.path().join("home");
-    let repo = temp.path().join("repo-bash");
+    let repo = temp.path().join("repo-pre-edit");
     fs::create_dir_all(&fake_home).unwrap();
-    fs::create_dir_all(&repo).unwrap();
-    let home = fake_home.to_str().unwrap();
-    let state_dir = init_project_with_ready_task(home, &repo, "Bash Capture");
+    fs::create_dir_all(repo.join("src")).unwrap();
+    let target_file = repo.join("src").join("core.rs");
+    fs::write(&target_file, "pub fn ok() {}\n").unwrap();
+    let other_file = repo.join("src").join("other.rs");
+    fs::write(&other_file, "pub fn other() {}\n").unwrap();
 
-    let (code, _, _, _) = run_cli_with_env_and_stdin(
+    let home = fake_home.to_str().unwrap();
+    let repo_s = repo.to_str().unwrap();
+    let _state = init_project_with_ready_task(home, &repo, "PreEdit Conflict");
+
+    // Claim T001 (which owns `src/core.rs`) as `worker-owner`.
+    let (code, _, out, err) = run_cli_with_env_and_stdin(
         None,
         &[("HOME", home)],
         &[
             "--cwd",
-            repo.to_str().unwrap(),
+            repo_s,
             "--json",
             "--actor",
-            "worker-1",
+            "worker-owner",
             "claim",
             "T001",
             "--claim-id",
-            "CLM-BASH1",
+            "CLM-OWN1",
         ],
         None,
     );
-    assert_eq!(code, Some(0));
+    assert_eq!(code, Some(0), "claim failed: {out} / {err}");
 
-    let repo_s = repo.to_str().unwrap();
-    let env_common = [
-        ("HOME", home),
-        ("ANVIL_ACTOR", "worker-1"),
-        ("ANVIL_CLAIM_ID", "CLM-BASH1"),
-    ];
-
-    // 1. Non-verification commands & collect-only gaming & float exit_code MUST NOT be captured!
-    for payload in [
-        json!({
-            "cwd": repo_s,
-            "tool_name": "Bash",
-            "tool_input": { "command": "ls -la && echo pytest_notes" },
-            "tool_response": { "exit_code": 0, "stdout": "files", "stderr": "" }
-        }),
-        json!({
-            "cwd": repo_s,
-            "tool_name": "Bash",
-            "tool_input": { "command": "pytest --collect-only tests/" },
-            "tool_response": { "exit_code": 0, "stdout": "collected 5 items", "stderr": "" }
-        }),
-        json!({
-            "cwd": repo_s,
-            "tool_name": "Bash",
-            "tool_input": { "command": "pytest --co -q" },
-            "tool_response": { "exit_code": 0, "stdout": "collected 5 items", "stderr": "" }
-        }),
-        json!({
-            "cwd": repo_s,
-            "tool_name": "Bash",
-            "tool_input": { "command": "cargo test -p anvil-cli" },
-            "tool_response": { "exit_code": 0.5, "stdout": "bad float", "stderr": "" }
-        }),
-    ] {
-        let (code, _, stdout, stderr) = run_cli_with_env_and_stdin(
-            Some(&repo),
-            &env_common,
-            &["hook", "post-bash"],
-            Some(&payload.to_string()),
-        );
-        assert_eq!(code, Some(0));
-        assert!(stdout.is_empty());
-        assert!(stderr.is_empty());
-    }
-
-    let (code, show_0, _, _) = run_cli_with_env_and_stdin(
-        None,
-        &[("HOME", home)],
-        &["--cwd", repo_s, "--json", "--full", "show", "T001"],
-        None,
-    );
-    assert_eq!(code, Some(0));
-    assert_eq!(
-        show_0["data"]["evidence_attempts"]
-            .as_array()
-            .map_or(0, Vec::len),
-        0,
-        "non-verification, collect-only, and float exit_code commands must not be captured: {show_0}"
-    );
-
-    // 2. Legitimate verification command with secret token -> captured AND secret redacted!
-    let secret = "ghp_0123456789abcdef0123456789abcdef0123";
-    let secret_cmd = format!("TOKEN={secret} cargo test -p anvil-cli");
-    let legit_payload = json!({
+    // 1. Claude Code relative path -> emits PreToolUse additionalContext conflict warning, exit 0!
+    let claude_rel = json!({
+        "hook_event_name": "PreToolUse",
         "cwd": repo_s,
-        "tool_name": "Bash",
-        "tool_input": { "command": secret_cmd },
-        "tool_response": { "exit_code": 0, "stdout": "13 passed", "stderr": "", "duration_ms": 42 }
+        "tool_name": "Edit",
+        "tool_input": { "file_path": "src/core.rs" }
+    })
+    .to_string();
+    let (code, parsed, _, stderr) = run_cli_with_env_and_stdin(
+        Some(&repo),
+        &[("HOME", home), ("ANVIL_ACTOR", "worker-other")],
+        &["hook", "pre-edit"],
+        Some(&claude_rel),
+    );
+    assert_eq!(code, Some(0), "pre-edit must never block edits: {stderr}");
+    assert!(stderr.is_empty());
+    let ctx = parsed["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap_or("");
+    assert_eq!(parsed["hookSpecificOutput"]["hookEventName"], "PreToolUse");
+    assert!(
+        ctx.contains("src/core.rs") && ctx.contains("worker-owner") && ctx.contains("T001"),
+        "expected conflict details in Claude PreToolUse additionalContext: {parsed}"
+    );
+
+    // 2. Antigravity absolute path -> emits decision="allow" + injectSteps conflict warning, exit 0!
+    let agy_abs = json!({
+        "conversationId": "agy-conv-1",
+        "workspacePaths": [repo_s],
+        "toolCall": {
+            "name": "write_to_file",
+            "args": { "AbsolutePath": target_file.to_str().unwrap() }
+        }
+    })
+    .to_string();
+    let (code, parsed, _, stderr) = run_cli_with_env_and_stdin(
+        Some(&repo),
+        &[("HOME", home), ("ANVIL_ACTOR", "worker-other")],
+        &["hook", "pre-edit"],
+        Some(&agy_abs),
+    );
+    assert_eq!(code, Some(0));
+    assert!(stderr.is_empty());
+    assert_eq!(parsed["decision"], "allow");
+    let msg = parsed["injectSteps"][0]["systemMessage"]["systemMessage"]
+        .as_str()
+        .unwrap_or("");
+    assert!(
+        msg.contains("src/core.rs") && msg.contains("worker-owner") && msg.contains("CLM-OWN1"),
+        "expected conflict details in Antigravity injectSteps: {parsed}"
+    );
+
+    // 3. Same holder editing their own claimed file -> NO conflict warning!
+    let (code, _, stdout, stderr) = run_cli_with_env_and_stdin(
+        Some(&repo),
+        &[("HOME", home), ("ANVIL_ACTOR", "worker-owner")],
+        &["hook", "pre-edit"],
+        Some(&claude_rel),
+    );
+    assert_eq!(code, Some(0));
+    assert!(
+        stdout.is_empty(),
+        "owner must not get self-conflict: {stdout}"
+    );
+    assert!(stderr.is_empty());
+
+    // 4. Editing an unconflicting file (`src/other.rs`) -> NO conflict warning!
+    let claude_other = json!({
+        "hook_event_name": "PreToolUse",
+        "cwd": repo_s,
+        "tool_name": "Edit",
+        "tool_input": { "file_path": other_file.to_str().unwrap() }
     })
     .to_string();
     let (code, _, stdout, stderr) = run_cli_with_env_and_stdin(
         Some(&repo),
-        &env_common,
-        &["hook", "post-bash"],
-        Some(&legit_payload),
+        &[("HOME", home), ("ANVIL_ACTOR", "worker-other")],
+        &["hook", "pre-edit"],
+        Some(&claude_other),
+    );
+    assert_eq!(code, Some(0));
+    assert!(stdout.is_empty());
+    assert!(stderr.is_empty());
+}
+
+#[test]
+fn t002_malformed_and_missing_payloads_record_notice_and_fallback_to_stderr_while_exiting_zero() {
+    let temp = tempfile::tempdir().unwrap();
+    let fake_home = temp.path().join("home");
+    let repo = temp.path().join("repo-malformed");
+    fs::create_dir_all(&fake_home).unwrap();
+    fs::create_dir_all(&repo).unwrap();
+    let home = fake_home.to_str().unwrap();
+    let repo_s = repo.to_str().unwrap();
+    let state_dir =
+        std::path::PathBuf::from(init_project_with_ready_task(home, &repo, "Hook Notices"));
+
+    // 1. Unknown payload shape on post-edit -> records notice naming agent & source, exits 0!
+    let unknown_shape = json!({
+        "cwd": repo_s,
+        "event": "unknown_future_hook_v9"
+    })
+    .to_string();
+    let (code, _, stdout, stderr) = run_cli_with_env_and_stdin(
+        Some(&repo),
+        &[("HOME", home), ("ANVIL_ACTOR", "agent-a")],
+        &["hook", "post-edit"],
+        Some(&unknown_shape),
     );
     assert_eq!(code, Some(0));
     assert!(stdout.is_empty());
     assert!(stderr.is_empty());
 
-    // 3. Antigravity `run_command` failing verification payload (`exit status 101`)!
-    let agy_fail_payload = json!({
-        "conversationId": "conv-bash-1",
-        "workspacePaths": [repo_s],
-        "toolCall": {
-            "name": "run_command",
-            "args": { "CommandLine": "bun test", "Cwd": repo_s }
-        },
-        "error": "command failed with exit status 101"
-    })
-    .to_string();
-    let (code, parsed, _, stderr) = run_cli_with_env_and_stdin(
+    // 2. Invalid JSON on pre-edit -> records notice, exits 0!
+    let (code, _, stdout, stderr) = run_cli_with_env_and_stdin(
         Some(&repo),
-        &env_common,
-        &["hook", "post-bash"],
-        Some(&agy_fail_payload),
+        &[("HOME", home), ("ANVIL_ACTOR", "agent-a")],
+        &["hook", "pre-edit"],
+        Some("{not-json"),
     );
     assert_eq!(code, Some(0));
-    assert_eq!(parsed, json!({}));
+    assert!(stdout.is_empty());
     assert!(stderr.is_empty());
 
-    // Verify both attempts were recorded losslessly and secret never touched events.jsonl!
-    let events_raw = fs::read_to_string(Path::new(&state_dir).join("events.jsonl")).unwrap();
+    let notices = anvil_core::inspect_open_notices(&state_dir, Some("agent-a"), false).unwrap();
+    assert_eq!(
+        notices.len(),
+        2,
+        "expected 2 recorded hook notices: {notices:?}"
+    );
     assert!(
-        !events_raw.contains(secret),
-        "raw secret leaked into events.jsonl via post-bash!"
+        notices
+            .iter()
+            .any(|n| n.code == "hook_missing_file_path" && n.source.starts_with("hook:post-edit:")),
+        "{notices:?}"
+    );
+    assert!(
+        notices
+            .iter()
+            .any(|n| n.code == "hook_malformed_payload" && n.source.starts_with("hook:pre-edit:")),
+        "{notices:?}"
     );
 
-    let (code, show_2, _, _) = run_cli_with_env_and_stdin(
-        None,
-        &[("HOME", home)],
-        &["--cwd", repo_s, "--json", "--full", "show", "T001"],
-        None,
-    );
-    assert_eq!(code, Some(0));
-    let attempts = show_2["data"]["evidence_attempts"].as_array().unwrap();
-    assert_eq!(attempts.len(), 2, "expected 2 captured attempts: {show_2}");
-    assert_eq!(attempts[0]["exit_code"], 0);
-    assert_eq!(attempts[0]["passed"], true);
-    assert_eq!(attempts[0]["duration_ms"], 42);
-    assert!(
-        attempts[0]["command"]
-            .as_str()
-            .unwrap()
-            .contains("[REDACTED]")
-    );
-    assert_eq!(attempts[1]["exit_code"], 101);
-    assert_eq!(attempts[1]["passed"], false);
-    assert_eq!(attempts[1]["command"], "bun test");
+    // 3. When state_dir is read-only (cannot write notices.jsonl), hook falls back to stderr warning
+    //    and STILL exits 0 so the agent can continue!
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let orig = fs::metadata(&state_dir).unwrap().permissions();
+        fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o500)).unwrap();
+        if tempfile::tempfile_in(&state_dir).is_err() {
+            let (code, _, _, stderr) = run_cli_with_env_and_stdin(
+                Some(&repo),
+                &[("HOME", home), ("ANVIL_ACTOR", "agent-a")],
+                &["hook", "post-edit"],
+                Some("{not-json"),
+            );
+            assert_eq!(
+                code,
+                Some(0),
+                "hook must still exit 0 on notice write failure"
+            );
+            assert!(
+                stderr.contains("hook:post-edit:") && stderr.contains("hook_malformed_payload"),
+                "expected stderr fallback warning, got: {stderr:?}"
+            );
+        }
+        fs::set_permissions(&state_dir, orig).unwrap();
+    }
 }
 
 #[test]
@@ -1122,7 +1256,7 @@ fn invoke_lease_hook(
 
 #[test]
 fn hooks_recover_an_explicit_reaped_lease_only_for_its_original_session() {
-    for hook in ["heartbeat", "post-bash", "post-edit"] {
+    for hook in ["heartbeat", "post-edit"] {
         let (temp, store, claim) = expired_hook_lease(900, hook != "post-edit");
         store
             .reap_stale_claims(ActorId::new("other").unwrap(), Timestamp::now())
@@ -1139,32 +1273,25 @@ fn hooks_recover_an_explicit_reaped_lease_only_for_its_original_session() {
 }
 
 #[test]
-fn hooks_heartbeat_and_post_bash_resume_only_with_pending_progress() {
-    for hook in ["heartbeat", "post-bash"] {
-        let (temp, store, claim) = expired_hook_lease(900, true);
-        invoke_lease_hook(&temp, hook, "worker", "worker-session", "CLM-HOOK");
-        let resumed = store.get_claim(&claim.claim_id).unwrap();
-        assert!(resumed.lease_expires_at > Timestamp::now(), "{hook}");
-        assert_eq!(resumed.generation, claim.generation);
-        assert_eq!(resumed.renewed_count, 1);
-        assert_eq!(resumed.last_renewed_progress_seq, claim.last_progress_seq);
-        assert_eq!(
-            store.list_all_evidence_attempts().unwrap().len(),
-            usize::from(hook == "post-bash")
-        );
-        invoke_lease_hook(&temp, "heartbeat", "worker", "worker-session", "CLM-HOOK");
-        assert_eq!(store.get_claim(&claim.claim_id).unwrap(), resumed);
-    }
+fn hooks_heartbeat_resumes_only_with_pending_progress() {
+    let (temp, store, claim) = expired_hook_lease(900, true);
+    invoke_lease_hook(&temp, "heartbeat", "worker", "worker-session", "CLM-HOOK");
+    let resumed = store.get_claim(&claim.claim_id).unwrap();
+    assert!(resumed.lease_expires_at > Timestamp::now());
+    assert_eq!(resumed.generation, claim.generation);
+    assert_eq!(resumed.renewed_count, 1);
+    assert_eq!(resumed.last_renewed_progress_seq, claim.last_progress_seq);
+    assert!(store.list_all_evidence_attempts().unwrap().is_empty());
+    invoke_lease_hook(&temp, "heartbeat", "worker", "worker-session", "CLM-HOOK");
+    assert_eq!(store.get_claim(&claim.claim_id).unwrap(), resumed);
 }
 
 #[test]
 fn hooks_post_edit_resumes_before_recording_live_file_progress() {
     let (temp, store, claim) = expired_hook_lease(900, false);
-    for hook in ["heartbeat", "post-bash"] {
-        invoke_lease_hook(&temp, hook, "worker", "worker-session", "CLM-HOOK");
-        assert_eq!(store.get_claim(&claim.claim_id).unwrap(), claim);
-        assert!(store.list_all_evidence_attempts().unwrap().is_empty());
-    }
+    invoke_lease_hook(&temp, "heartbeat", "worker", "worker-session", "CLM-HOOK");
+    assert_eq!(store.get_claim(&claim.claim_id).unwrap(), claim);
+    assert!(store.list_all_evidence_attempts().unwrap().is_empty());
     invoke_lease_hook(&temp, "post-edit", "worker", "worker-session", "CLM-HOOK");
     let resumed = store.get_claim(&claim.claim_id).unwrap();
     assert!(resumed.lease_expires_at > Timestamp::now());
@@ -1177,7 +1304,7 @@ fn hooks_post_edit_resumes_before_recording_live_file_progress() {
 fn hooks_refuse_stale_identity_and_hard_expiry_silently() {
     for age_secs in [900, 2500] {
         let (temp, store, claim) = expired_hook_lease(age_secs, true);
-        for hook in ["heartbeat", "post-edit", "post-bash"] {
+        for hook in ["heartbeat", "post-edit"] {
             if age_secs == 900 {
                 invoke_lease_hook(&temp, hook, "other", "worker-session", "CLM-HOOK");
                 invoke_lease_hook(&temp, hook, "worker", "other-session", "CLM-HOOK");
@@ -1242,7 +1369,7 @@ fn hooks_ignore_a_displaced_session_on_an_implicit_sessionless_replacement() {
         .unwrap();
     seed_file_progress(&store, &replacement, Timestamp::now());
     let before = store.canonical_snapshot().unwrap();
-    for hook in ["heartbeat", "post-bash", "post-edit"] {
+    for hook in ["heartbeat", "post-edit"] {
         invoke_lease_hook(&temp, hook, "worker", "original", "");
         assert_eq!(store.canonical_snapshot().unwrap(), before, "{hook}");
     }
@@ -1251,7 +1378,7 @@ fn hooks_ignore_a_displaced_session_on_an_implicit_sessionless_replacement() {
 }
 
 #[test]
-fn hooks_sessionless_claim_accepts_harness_session_and_post_bash_coalesces_heartbeat() {
+fn hooks_sessionless_claim_accepts_harness_session_and_post_edit_renews_lease() {
     let temp = tempfile::tempdir().unwrap();
     let fake_home = temp.path().join("home");
     let repo = temp.path().join("repo-sessless");
@@ -1262,7 +1389,7 @@ fn hooks_sessionless_claim_accepts_harness_session_and_post_bash_coalesces_heart
 
     let home = fake_home.to_str().unwrap();
     let repo_s = repo.to_str().unwrap();
-    let state = init_project_with_ready_task(home, &repo, "Sessionless Claim");
+    let _state = init_project_with_ready_task(home, &repo, "Sessionless Claim");
 
     // Claim WITHOUT ANVIL_SESSION_ID (`claim.session_id == None`).
     let (code, _, out, err) = run_cli_with_env_and_stdin(
@@ -1310,48 +1437,6 @@ fn hooks_sessionless_claim_accepts_harness_session_and_post_bash_coalesces_heart
     assert_eq!(code, Some(0));
     assert_eq!(show_1["data"]["status"], "in_progress");
     assert_eq!(show_1["data"]["active_claim"]["renewed_count"], 1);
-
-    // Record fresh file progress (unconsumed), then invoke `hook post-bash` -> MUST capture
-    // evidence attempt AND coalesce lease renewal (`renewed_count == 2`) in ONE call!
-    let store = Store::open(state).unwrap();
-    let claim = store.get_claim(&ClaimId::new("CLM-SL1").unwrap()).unwrap();
-    seed_file_progress(&store, &claim, Timestamp::now());
-
-    let bash_payload = json!({
-        "cwd": repo_s,
-        "session_id": "claude-live-77",
-        "tool_name": "Bash",
-        "tool_input": { "command": "cargo clippy --all-targets -- -D warnings" },
-        "tool_response": { "exit_code": 0, "stdout": "", "stderr": "", "duration_ms": 15 }
-    })
-    .to_string();
-    let (code, _, stdout, stderr) = run_cli_with_env_and_stdin(
-        Some(&repo),
-        &[("HOME", home), ("ANVIL_ACTOR", "builder-s")],
-        &["hook", "post-bash"],
-        Some(&bash_payload),
-    );
-    assert_eq!(code, Some(0));
-    assert!(stdout.is_empty());
-    assert!(stderr.is_empty());
-
-    let (code, show_2, _, _) = run_cli_with_env_and_stdin(
-        None,
-        &[("HOME", home)],
-        &["--cwd", repo_s, "--json", "--full", "show", "T001"],
-        None,
-    );
-    assert_eq!(code, Some(0));
-    assert_eq!(
-        show_2["data"]["active_claim"]["renewed_count"], 2,
-        "post-bash must coalesce heartbeat when unconsumed progress exists: {show_2}"
-    );
-    assert_eq!(
-        show_2["data"]["evidence_attempts"]
-            .as_array()
-            .map_or(0, Vec::len),
-        1
-    );
 }
 
 #[test]

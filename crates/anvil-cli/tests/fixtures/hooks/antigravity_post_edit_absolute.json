@@ -1,0 +1,12 @@
+{
+  "conversationId": "agy-conv-demo-01",
+  "workspacePaths": [
+    "/workspace/demo-repo"
+  ],
+  "toolCall": {
+    "name": "write_to_file",
+    "args": {
+      "AbsolutePath": "/workspace/demo-repo/src/auth.rs"
+    }
+  }
+}

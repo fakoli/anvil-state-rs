@@ -7806,7 +7806,6 @@ fn gap_surface_9_removed_settings_fail_closed_with_key_and_line() {
         &["hook", "stop-gate"],
         &["hook", "pre-edit"],
         &["hook", "post-edit"],
-        &["hook", "post-bash"],
     ] {
         let result = lease_command(repo, "lead", args, false);
         let message = result["error"]["message"].as_str().unwrap();

@@ -1,0 +1,74 @@
+{
+  "schema_version": 1,
+  "description": "Redacted hook message fixtures and support matrix for anvil-rs hooks (T106, T002, T005).",
+  "agents": {
+    "claude-code": {
+      "display_name": "Claude Code",
+      "source": "Claude Code hooks reference (https://docs.anthropic.com/en/docs/claude-code/hooks)",
+      "agent_version": "2.x",
+      "supported_hooks": {
+        "pre_edit": [
+          "claude_pre_edit_relative.json",
+          "claude_pre_edit_absolute.json"
+        ],
+        "post_edit": [
+          "claude_post_edit_relative.json",
+          "claude_post_edit_absolute.json"
+        ],
+        "session_start": [
+          "claude_session_start.json"
+        ]
+      },
+      "unsupported_hooks": {
+        "post_bash": "Removed in v0.5 (T002): test-result capture via hooks is retired; use `anvil-rs submit`."
+      }
+    },
+    "antigravity": {
+      "display_name": "Antigravity",
+      "source": "Antigravity hooks configuration (~/.gemini/config/hooks.json)",
+      "agent_version": "2.x",
+      "supported_hooks": {
+        "pre_edit": [
+          "antigravity_pre_edit_relative.json",
+          "antigravity_pre_edit_absolute.json"
+        ],
+        "post_edit": [
+          "antigravity_post_edit_relative.json",
+          "antigravity_post_edit_absolute.json"
+        ],
+        "session_start": [
+          "antigravity_session_start.json"
+        ]
+      },
+      "unsupported_hooks": {
+        "post_bash": "Removed in v0.5 (T002): test-result capture via hooks is retired; use `anvil-rs submit`."
+      }
+    },
+    "codex": {
+      "display_name": "Codex",
+      "source": "OpenAI Codex CLI configuration (~/.codex/config.toml)",
+      "agent_version": "0.x",
+      "supported_hooks": {},
+      "unsupported_hooks": {
+        "pre_edit": "Codex CLI does not support pre-edit conflict-warning tool hooks in config.toml.",
+        "post_edit": "Codex CLI does not support post-edit lease-renewal tool hooks in config.toml.",
+        "session_start": "Codex CLI does not support SessionStart hook scripts in config.toml."
+      }
+    },
+    "pi": {
+      "display_name": "Pi",
+      "source": "Pi coding agent MCP configuration (.pi/mcp.json)",
+      "agent_version": "0.x",
+      "supported_hooks": {},
+      "unsupported_hooks": {
+        "pre_edit": "Pi does not support pre-edit conflict-warning JSON settings hooks.",
+        "post_edit": "Pi does not support post-edit lease-renewal JSON settings hooks.",
+        "session_start": "Pi does not support SessionStart JSON settings hooks."
+      }
+    }
+  },
+  "malformed_fixtures": [
+    "malformed_unknown_shape.json",
+    "malformed_missing_file_path.json"
+  ]
+}

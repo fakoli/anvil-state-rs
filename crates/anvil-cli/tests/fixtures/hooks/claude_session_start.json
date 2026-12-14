@@ -1,0 +1,5 @@
+{
+  "hook_event_name": "SessionStart",
+  "session_id": "claude-sess-demo-01",
+  "cwd": "/workspace/demo-repo"
+}
