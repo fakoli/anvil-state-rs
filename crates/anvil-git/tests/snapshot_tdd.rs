@@ -206,3 +206,59 @@ fn t001_refuses_dirty_submodule_assume_unchanged_and_skip_worktree_with_typed_er
         }
     }
 }
+
+#[test]
+fn f005_unborn_head_maps_to_unborn_head_and_uninitialized_submodule_is_skipped() {
+    let tmp = TempDir::new().unwrap();
+    let unborn = tmp.path().join("unborn");
+    fs::create_dir_all(&unborn).unwrap();
+    init_repo(&unborn);
+    match snapshot_clean_checkout(&unborn).expect_err("unborn HEAD must return UnbornHead") {
+        GitError::UnbornHead { .. } => {}
+        other => panic!("expected UnbornHead, got {other:?}"),
+    }
+
+    // Create a repo with a submodule, clone it without initializing the submodule, and verify
+    // snapshot_clean_checkout skips the uninitialized submodule cleanly.
+    let sub_origin = tmp.path().join("sub_origin");
+    fs::create_dir_all(&sub_origin).unwrap();
+    init_repo(&sub_origin);
+    fs::write(sub_origin.join("lib.txt"), "sub-v1\n").unwrap();
+    git(&sub_origin, &["add", "lib.txt"]);
+    git(&sub_origin, &["commit", "-m", "sub init"]);
+
+    let main_origin = tmp.path().join("main_origin");
+    fs::create_dir_all(&main_origin).unwrap();
+    init_repo(&main_origin);
+    fs::write(main_origin.join("a.txt"), "main-v1\n").unwrap();
+    git(&main_origin, &["add", "a.txt"]);
+    git(&main_origin, &["commit", "-m", "main init"]);
+    git(
+        &main_origin,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            sub_origin.to_str().unwrap(),
+            "deps/sub",
+        ],
+    );
+    git(&main_origin, &["commit", "-m", "add sub"]);
+
+    let uninit_clone = tmp.path().join("uninit_clone");
+    git(
+        tmp.path(),
+        &[
+            "clone",
+            main_origin.to_str().unwrap(),
+            uninit_clone.to_str().unwrap(),
+        ],
+    );
+    assert!(uninit_clone.join("deps/sub").is_dir());
+    assert!(!uninit_clone.join("deps/sub/.git").exists());
+    assert!(
+        snapshot_clean_checkout(&uninit_clone).is_ok(),
+        "uninitialized submodule must not fail snapshot_clean_checkout"
+    );
+}

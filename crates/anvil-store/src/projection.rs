@@ -1444,7 +1444,7 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
                 tx.execute(
                     "UPDATE pending_checks
                      SET status = 'completed', updated_at = ?1, last_event_seq = ?2
-                     WHERE check_id = ?3",
+                     WHERE check_id = ?3 AND status != 'cancelled'",
                     params![&ts_str, seq_i64, cid],
                 )?;
             }

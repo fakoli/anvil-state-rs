@@ -252,3 +252,69 @@ fn t009_missing_executable_and_disk_full_return_could_not_run_unjudged() {
         "{disk_full:?}"
     );
 }
+
+#[test]
+fn f002_f006_f007_f011_judge_regression_cases() {
+    // F002: Exit 0 stdout mentioning "enospc" / "command not found" must still pass.
+    let pass_mentions = judge_single_attempt(
+        "cargo test",
+        &exec_ok(
+            "test handles_enospc_and_command_not_found ... ok\ntest result: ok. 1 passed; 0 failed\n",
+            "",
+        ),
+    );
+    assert_eq!(pass_mentions.outcome, CheckOutcomeKind::Passed);
+    assert_eq!(pass_mentions.test_count, Some(1));
+
+    // F002: Non-zero assertion failure mentioning "command not found" in stdout (empty stderr)
+    // must be CheckFailed (allowing R008 retry), not CouldNotRun.
+    let mut attempts = 0u32;
+    let retried = judge_with_retry("cargo test", || {
+        attempts += 1;
+        if attempts == 1 {
+            exec_fail(101, "assertion failed: expected 'command not found'\n", "")
+        } else {
+            exec_ok("test result: ok. 1 passed; 0 failed\n", "")
+        }
+    });
+    assert_eq!(attempts, 2);
+    assert_eq!(retried.outcome, CheckOutcomeKind::PassedFlaky);
+
+    // F006: Vitest output with `tests/foo.spec.ts` path line before summary line.
+    let vitest = judge_single_attempt(
+        "npx vitest --run",
+        &exec_ok(
+            " ✓ tests/foo.spec.ts (3 tests) 5ms\n Test Files  1 passed (1)\n      Tests  3 passed (3)\n",
+            "",
+        ),
+    );
+    assert_eq!(vitest.outcome, CheckOutcomeKind::Passed);
+    assert_eq!(vitest.test_count, Some(3));
+
+    // F007: `go test -run Missing ./...` `[no tests to run]` -> NoTestsRan, while multi-package
+    // with one passing package and one `[no tests to run]` -> Passed.
+    let go_none = judge_single_attempt(
+        "go test -run Missing ./...",
+        &exec_ok("ok  \texample.test/pkg\t0.001s [no tests to run]\n", ""),
+    );
+    assert_eq!(go_none.outcome, CheckOutcomeKind::NoTestsRan);
+
+    let go_mixed = judge_single_attempt(
+        "go test ./...",
+        &exec_ok(
+            "ok  \texample.test/pkg_a\t0.010s\nok  \texample.test/pkg_b\t0.001s [no tests to run]\n",
+            "",
+        ),
+    );
+    assert_eq!(go_mixed.outcome, CheckOutcomeKind::Passed);
+    assert_eq!(go_mixed.test_count, Some(1));
+
+    // F011: Truncated cargo test output after `running 4 tests` (no `test result:` line, exit 0)
+    // must fall back to Passed (`test_count: None`), never NoTestsRan.
+    let cargo_truncated = judge_single_attempt(
+        "cargo test",
+        &exec_ok("running 4 tests\ntest a ... ok\n", ""),
+    );
+    assert_eq!(cargo_truncated.outcome, CheckOutcomeKind::Passed);
+    assert_eq!(cargo_truncated.test_count, None);
+}

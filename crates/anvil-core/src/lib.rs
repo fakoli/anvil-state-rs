@@ -11,6 +11,7 @@ pub mod config;
 pub mod dependencies;
 pub mod drift;
 pub mod error;
+pub mod fs_safe;
 pub mod gates;
 pub mod ids;
 pub mod models;

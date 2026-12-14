@@ -494,7 +494,7 @@ pub struct CanonicalStateDocument {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CanonicalStateSnapshot {
-    /// Structured projection state covering all 11 v2 tables.
+    /// Structured projection state covering all v2 tables.
     pub document: CanonicalStateDocument,
     /// Canonical compact UTF-8 JSON representation of `document`.
     pub canonical_json: String,

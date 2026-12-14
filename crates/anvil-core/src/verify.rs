@@ -379,6 +379,17 @@ impl LocalCommandRunner {
             });
         };
 
+        for (key, _) in overrides {
+            if is_scrubbed_verification_env_key(key) {
+                return Err(VerifyError::InvalidCommand {
+                    reason: format!(
+                        "env override key `{}` is blocked by verification env scrubbing",
+                        key.to_string_lossy()
+                    ),
+                });
+            }
+        }
+
         let sanitized_env = sanitize_verification_env(std::env::vars_os());
         let mut cmd = build_shell_command(&spec.command);
         cmd.env_clear().envs(sanitized_env);

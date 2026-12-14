@@ -8407,3 +8407,105 @@ fn t102_cli_notice_delivery_readonly_fallback_unreadable_plan_and_clean_zero_not
         "prd_unreadable must clear once managed PRD is restored: {j_st_fixed}"
     );
 }
+
+#[test]
+fn f001_status_home_layout_recovers_interrupted_check_from_repo_root() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&repo).unwrap();
+    let home_s = home.to_str().unwrap();
+
+    // Initialize a real Git repo with one committed file.
+    for args in [
+        &["init", "-b", "main"][..],
+        &["config", "user.name", "Anvil Test"][..],
+        &["config", "user.email", "test@example.test"][..],
+    ] {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(&repo)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?} failed");
+    }
+    fs::write(repo.join("check.txt"), "home-layout-ok\n").unwrap();
+    for args in [&["add", "-A"][..], &["commit", "-m", "initial commit"][..]] {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(&repo)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?} failed");
+    }
+    let snap = anvil_git::snapshot_clean_checkout(&repo).unwrap();
+
+    // Initialize Anvil in Home layout (`state_dir` lives under `$HOME/.anvil-rs/workspaces/...`,
+    // distinct from `repo_root`).
+    let (ok_init, j_init, _, err_init) = run_cli_with_env(
+        Some(&repo),
+        &[("HOME", home_s), ("ANVIL_ACTOR", "alice")],
+        &["--json", "init"],
+    );
+    assert!(ok_init, "init failed: {j_init} / {err_init}");
+    let state_dir = std::path::PathBuf::from(j_init["data"]["state_dir"].as_str().unwrap());
+    assert!(
+        !state_dir.starts_with(&repo),
+        "Home layout state_dir must be outside repo_root: {}",
+        state_dir.display()
+    );
+
+    // Add a small task and inject a dead `Running` pending check (`worker_attempts = 1`).
+    let store = anvil_store::Store::open(&state_dir).unwrap();
+    let ts = anvil_core::Timestamp::parse_rfc3339_z("2026-12-14T00:00:00Z").unwrap();
+    let actor = anvil_core::ActorId::new("alice").unwrap();
+    let task_id = store
+        .add_small_task("Home layout check", "cargo test", &[], actor.clone(), ts)
+        .unwrap();
+    store
+        .record_check_queued(
+            anvil_core::CheckQueuedData {
+                check_id: "chk-home-dead-1".to_owned(),
+                task_id: task_id.clone(),
+                claim_id: None,
+                commit_sha: snap.commit,
+                tree_sha: snap.tree,
+                commands: vec!["grep -q '^home-layout-ok$' check.txt".to_owned()],
+                status: anvil_core::PendingCheckStatus::Running,
+                worker_attempts: 1,
+                worker_pid: Some(999_999),
+                fresh: false,
+            },
+            actor,
+            ts,
+        )
+        .unwrap();
+    drop(store);
+
+    // Running `status --json` must recover the interrupted check against `ws.repo_root`,
+    // report zero recovery errors, and display refreshed post-recovery state.
+    let (ok_st, j_st, _, err_st) = run_cli_with_env(
+        Some(&repo),
+        &[("HOME", home_s), ("ANVIL_ACTOR", "alice")],
+        &["--json", "status"],
+    );
+    assert!(ok_st, "status failed: {j_st} / {err_st}");
+    assert_eq!(
+        j_st["data"]["check_recovery_errors"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0,
+        "Home layout recovery must have zero errors: {j_st}"
+    );
+    let recovered = j_st["data"]["recovered_checks"].as_array().unwrap();
+    assert_eq!(recovered.len(), 1, "expected 1 recovered check: {j_st}");
+    assert_eq!(recovered[0]["action"], "restarted");
+    assert_eq!(recovered[0]["outcome"], "passed");
+    let pending = j_st["data"]["pending_checks"].as_array().unwrap();
+    assert_eq!(
+        pending[0]["status"], "completed",
+        "refreshed status must reflect post-recovery completed row: {j_st}"
+    );
+}

@@ -611,3 +611,140 @@ fn gap_chk_26_queue_coalesces_per_task_and_r014_interrupted_worker_restarts_once
     let task = store.get_task(&t1_id.clone()).unwrap();
     assert_eq!(task.status, TaskStatus::Claimed);
 }
+
+#[test]
+fn f003_f004_f008_f009_security_hardening_regressions() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    let state = tmp.path().join("state");
+    init_git_repo(&repo);
+    let (store, tasks, actor, ts) = setup_store_with_tasks(&state, 1);
+    let t1_id = tasks[0].clone();
+
+    // Commit 1 (non-tip historical commit) + Commit 2 (tip) so we verify non-tip fetch (F004).
+    fs::write(repo.join("v.txt"), "commit-one\n").unwrap();
+    let (c1, t1) = commit_all(&repo, "commit one");
+    fs::write(repo.join("v.txt"), "commit-two\n").unwrap();
+    let (c2, t2) = commit_all(&repo, "commit two");
+
+    // F003: `./scripts/check` must NOT be executed during `build_reuse_inputs` and gets "unknown".
+    let probe_marker = tmp.path().join("must_not_run.marker");
+    let script_path = repo.join("local_probe.sh");
+    fs::write(
+        &script_path,
+        format!("#!/bin/sh\necho bad > \"{}\"\n", probe_marker.display()),
+    )
+    .unwrap();
+    let cfg_default = CheckRunnerConfig::default();
+    let (inputs, _key) =
+        anvil_actions::checks::build_reuse_inputs(&t1, "./local_probe.sh", &cfg_default)
+            .expect("build_reuse_inputs for project script");
+    assert_eq!(inputs.program_version, "unknown");
+    assert!(
+        !probe_marker.exists(),
+        "project script must never be probed"
+    );
+
+    // F004: Fetching non-tip commit `c1` succeeds under default Git config.
+    let cfg = CheckRunnerConfig {
+        program_version_override: Some("sh-test-1.0".to_owned()),
+        ..Default::default()
+    };
+    let non_tip_req = CheckRequest {
+        task_id: t1_id.clone(),
+        claim_id: None,
+        command: "grep -q '^commit-one$' v.txt".to_owned(),
+        commit_sha: c1,
+        tree_sha: t1,
+        source_repo_dir: repo.clone(),
+        actor: actor.clone(),
+        now: ts,
+    };
+    let non_tip_out = run_check(&store, &non_tip_req, &cfg).expect("non-tip commit fetch");
+    assert_eq!(non_tip_out.result.outcome, CheckOutcomeKind::Passed);
+
+    // F009 / @rev-security: Blocked env vars and reserved isolation vars in `check_env` fail closed.
+    for forbidden in [
+        "CARGO_TARGET_DIR",
+        "ANVIL_MAIN_REPO_DIR",
+        "LD_PRELOAD",
+        "PYTEST_ADDOPTS",
+    ] {
+        let mut bad_cfg = cfg.clone();
+        bad_cfg.check_env = BTreeMap::from([(forbidden.to_owned(), "/tmp/evil".to_owned())]);
+        let bad_req = CheckRequest {
+            task_id: t1_id.clone(),
+            claim_id: None,
+            command: "grep -q '^commit-two$' v.txt".to_owned(),
+            commit_sha: c2.clone(),
+            tree_sha: t2.clone(),
+            source_repo_dir: repo.clone(),
+            actor: actor.clone(),
+            now: ts,
+        };
+        assert!(
+            run_check(&store, &bad_req, &bad_cfg).is_err(),
+            "check_env with `{forbidden}` must fail closed"
+        );
+    }
+
+    // @rev-security #2: Tracked symlink escaping `clean_copy_dir` in `working_dir_rel` is refused.
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("/tmp", repo.join("escape_link")).unwrap();
+        let (c_sym, t_sym) = commit_all(&repo, "add escaping symlink");
+        let sym_cfg = CheckRunnerConfig {
+            working_dir_rel: "escape_link".to_owned(),
+            program_version_override: Some("sh-test-1.0".to_owned()),
+            ..Default::default()
+        };
+        let sym_req = CheckRequest {
+            task_id: t1_id.clone(),
+            claim_id: None,
+            command: "pwd".to_owned(),
+            commit_sha: c_sym,
+            tree_sha: t_sym,
+            source_repo_dir: repo.clone(),
+            actor: actor.clone(),
+            now: ts,
+        };
+        assert!(
+            run_check(&store, &sym_req, &sym_cfg).is_err(),
+            "working_dir_rel symlink escaping clean copy must be refused"
+        );
+    }
+
+    // F008: R014 exhaustion preserves `pending_checks.status == Cancelled` after recording CouldNotRun.
+    store
+        .record_check_queued(
+            CheckQueuedData {
+                check_id: "chk-cancel-preserved".to_owned(),
+                task_id: t1_id.clone(),
+                claim_id: None,
+                commands: vec!["grep -q '^commit-two$' v.txt".to_owned()],
+                commit_sha: c2,
+                tree_sha: t2,
+                status: PendingCheckStatus::Running,
+                worker_attempts: 2,
+                worker_pid: Some(999_993),
+                fresh: false,
+            },
+            actor.clone(),
+            ts,
+        )
+        .expect("record exhausted running check");
+    let rec = recover_interrupted_checks_with_liveness(&store, &repo, &cfg, &actor, ts, |_| false)
+        .expect("recover exhausted");
+    assert_eq!(rec.len(), 1);
+    let row = store
+        .list_pending_checks(Some(&t1_id))
+        .unwrap()
+        .into_iter()
+        .find(|r| r.check_id == "chk-cancel-preserved")
+        .expect("pending row");
+    assert_eq!(
+        row.status,
+        PendingCheckStatus::Cancelled,
+        "R014 exhaustion must preserve Cancelled status in pending_checks"
+    );
+}

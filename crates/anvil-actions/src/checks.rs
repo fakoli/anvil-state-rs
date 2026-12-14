@@ -7,16 +7,20 @@
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fmt;
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+use anvil_core::fs_safe::{
+    create_private_dir, ensure_not_symlink, open_private_nofollow_lock, write_private_nofollow_file,
+};
 use anvil_core::verify::{CommandSpec, LocalCommandRunner, MAX_OUTPUT_BYTES};
 use anvil_core::{
     ActorId, AnvilConfig, CheckCompletedData, CheckOutcomeKind, CheckQueuedData, CheckReuseInputs,
-    ClaimId, PendingCheckStatus, TaskId, TaskStatus, Timestamp, sha256_hex,
+    ClaimId, PendingCheckStatus, TaskId, TaskStatus, Timestamp, normalize_conflict_path,
+    redact_text, sha256_hex,
 };
 use anvil_store::{CheckResultView, PendingCheckView, Store, StoreError};
 
@@ -40,6 +44,14 @@ pub const LOCKFILE_NAMES: &[&str] = &[
     "uv.lock",
     "poetry.lock",
     "go.sum",
+];
+
+/// Explicit allowlist of bare toolchain executables safe to version-probe for `R004` (`F003`).
+/// Arbitrary project scripts (`./scripts/check`) and path-qualified executables are never executed
+/// outside the isolated clean copy; they return `"unknown"`.
+const PROBED_TOOLCHAIN_ALLOWLIST: &[&str] = &[
+    "cargo", "rustc", "pytest", "python", "python3", "node", "npm", "pnpm", "yarn", "npx",
+    "vitest", "go", "uv", "poetry",
 ];
 
 static ID_COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -213,6 +225,40 @@ impl RunnerPaths {
     }
 }
 
+struct RunnerLockGuard {
+    _file: File,
+}
+
+fn acquire_runner_lock(paths: &RunnerPaths) -> Result<RunnerLockGuard, CheckError> {
+    ensure_not_symlink(&paths.root_dir)
+        .map_err(|err| CheckError::Io(format!("root_dir {}: {err}", paths.root_dir.display())))?;
+    if !paths.root_dir.exists() {
+        create_private_dir(&paths.root_dir)
+            .map_err(|err| CheckError::Io(format!("create {}: {err}", paths.root_dir.display())))?;
+    }
+    ensure_not_symlink(&paths.clean_copy_dir).map_err(|err| {
+        CheckError::Io(format!(
+            "clean_copy_dir {}: {err}",
+            paths.clean_copy_dir.display()
+        ))
+    })?;
+    ensure_not_symlink(&paths.build_dir)
+        .map_err(|err| CheckError::Io(format!("build_dir {}: {err}", paths.build_dir.display())))?;
+    ensure_not_symlink(&paths.setup_hash_path).map_err(|err| {
+        CheckError::Io(format!(
+            "setup_hash_path {}: {err}",
+            paths.setup_hash_path.display()
+        ))
+    })?;
+
+    let lock_file = open_private_nofollow_lock(&paths.lock_path)
+        .map_err(|err| CheckError::Io(format!("open {}: {err}", paths.lock_path.display())))?;
+    lock_file
+        .lock()
+        .map_err(|err| CheckError::Io(format!("lock {}: {err}", paths.lock_path.display())))?;
+    Ok(RunnerLockGuard { _file: lock_file })
+}
+
 /// Build canonical `R004` reuse inputs for a check request and runner configuration.
 pub fn build_reuse_inputs(
     tree_sha: &str,
@@ -242,29 +288,45 @@ pub fn build_reuse_inputs(
     Ok((inputs, key))
 }
 
-/// Probe the version string of the leading executable in `command`, falling back to `"unknown"`.
+/// Probe the version string of an allowlisted bare toolchain executable (`F003`).
+///
+/// Project scripts (`./scripts/check`), path-qualified commands, and unrecognized executables
+/// are never spawned outside the isolated clean copy and always return `"unknown"`.
+/// Probing uses scrubbed environment, null stdin, bounded output, and a 5-second hard timeout.
 #[must_use]
 pub fn probe_program_version(command: &str) -> String {
     let Some(program) = command.split_whitespace().next() else {
         return "unknown".to_owned();
     };
     let trimmed = program.trim();
-    if trimmed.is_empty() {
+    if trimmed.is_empty()
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || !PROBED_TOOLCHAIN_ALLOWLIST.contains(&trimmed)
+    {
         return "unknown".to_owned();
     }
-    let version_arg =
-        if trimmed == "go" || trimmed.ends_with("/go") || trimmed.ends_with("\\go.exe") {
-            "version"
-        } else {
-            "--version"
-        };
-    let Ok(output) = Command::new(trimmed).arg(version_arg).output() else {
+    let version_cmd = if trimmed == "go" {
+        "go version".to_owned()
+    } else {
+        format!("{trimmed} --version")
+    };
+    let spec = CommandSpec {
+        command: version_cmd,
+        cwd: std::env::temp_dir(),
+        timeout: Duration::from_secs(5),
+        max_output_bytes: 4096,
+    };
+    let Ok(exec) = LocalCommandRunner.run_with_env_overrides(&spec, &[], &[]) else {
         return "unknown".to_owned();
     };
-    let combined = if !output.stdout.is_empty() {
-        String::from_utf8_lossy(&output.stdout).into_owned()
+    if exec.timed_out {
+        return "unknown".to_owned();
+    }
+    let combined = if !exec.stdout.is_empty() {
+        String::from_utf8_lossy(&exec.stdout).into_owned()
     } else {
-        String::from_utf8_lossy(&output.stderr).into_owned()
+        String::from_utf8_lossy(&exec.stderr).into_owned()
     };
     let first_line = combined
         .lines()
@@ -308,10 +370,16 @@ pub fn run_check(
     req: &CheckRequest,
     config: &CheckRunnerConfig,
 ) -> Result<CheckRunOutcome, CheckError> {
-    run_check_internal(store, req, config, None)
+    validate_request(req)?;
+    let paths = RunnerPaths::for_state_dir(store.state_dir());
+    let _lock = acquire_runner_lock(&paths)?;
+    run_check_locked(store, &paths, req, config, None)
 }
 
 /// Drain all currently `Queued` pending checks in FIFO order, one at a time per project.
+///
+/// Acquires `runner.lock` before reading/transitioning rows so concurrent callers cannot double-run
+/// or strand a pending check in `Running` (`F008`).
 pub fn drain_queued_checks(
     store: &Store,
     source_repo_dir: &Path,
@@ -319,6 +387,9 @@ pub fn drain_queued_checks(
     actor: &ActorId,
     now: Timestamp,
 ) -> Result<Vec<CheckRunOutcome>, CheckError> {
+    let paths = RunnerPaths::for_state_dir(store.state_dir());
+    let _lock = acquire_runner_lock(&paths)?;
+
     let pending = store.list_pending_checks(None)?;
     let mut queued: Vec<PendingCheckView> = pending
         .into_iter()
@@ -332,17 +403,14 @@ pub fn drain_queued_checks(
 
     let mut outcomes = Vec::new();
     for row in queued {
-        // Re-verify still queued (in case another writer superseded it).
+        // Re-verify still queued under lock.
         let fresh_rows = store.list_pending_checks(Some(&row.task_id))?;
         let Some(current) = fresh_rows.into_iter().find(|r| r.check_id == row.check_id) else {
             continue;
         };
-        if current.status != PendingCheckStatus::Queued {
+        if current.status != PendingCheckStatus::Queued || current.commands.is_empty() {
             continue;
         }
-        let Some(command) = current.commands.first().cloned() else {
-            continue;
-        };
 
         // Transition to Running with current PID and incremented attempt count.
         let running_data = CheckQueuedData {
@@ -359,21 +427,15 @@ pub fn drain_queued_checks(
         };
         store.record_check_queued(running_data, actor.clone(), now)?;
 
-        let mut row_cfg = config.clone();
-        if current.fresh {
-            row_cfg.fresh = true;
-        }
-        let req = CheckRequest {
-            task_id: current.task_id,
-            claim_id: current.claim_id,
-            command,
-            commit_sha: current.commit_sha,
-            tree_sha: current.tree_sha,
-            source_repo_dir: source_repo_dir.to_path_buf(),
-            actor: actor.clone(),
+        let outcome = run_pending_row_or_record_could_not_run(
+            store,
+            &paths,
+            &current,
+            source_repo_dir,
+            config,
+            actor,
             now,
-        };
-        let outcome = run_check_internal(store, &req, &row_cfg, Some(current.check_id))?;
+        )?;
         outcomes.push(outcome);
     }
 
@@ -410,6 +472,9 @@ pub fn recover_interrupted_checks_with_liveness<F>(
 where
     F: Fn(u32) -> bool,
 {
+    let paths = RunnerPaths::for_state_dir(store.state_dir());
+    let _lock = acquire_runner_lock(&paths)?;
+
     let pending = store.list_pending_checks(None)?;
     let mut running: Vec<PendingCheckView> = pending
         .into_iter()
@@ -423,13 +488,21 @@ where
 
     let mut recoveries = Vec::new();
     for row in running {
+        // Re-verify row state under lock.
+        let latest = store
+            .list_pending_checks(Some(&row.task_id))?
+            .into_iter()
+            .find(|r| r.check_id == row.check_id);
+        let Some(row) = latest else {
+            continue;
+        };
+        if row.status != PendingCheckStatus::Running || row.commands.is_empty() {
+            continue;
+        }
         let alive = row.worker_pid.is_some_and(&is_pid_alive);
         if alive {
             continue;
         }
-        let Some(command) = row.commands.first().cloned() else {
-            continue;
-        };
 
         if row.worker_attempts < MAX_WORKER_ATTEMPTS {
             // First interruption: restart once on the same commit.
@@ -448,21 +521,15 @@ where
             };
             store.record_check_queued(restart_data, actor.clone(), now)?;
 
-            let mut row_cfg = config.clone();
-            if row.fresh {
-                row_cfg.fresh = true;
-            }
-            let req = CheckRequest {
-                task_id: row.task_id.clone(),
-                claim_id: row.claim_id.clone(),
-                command,
-                commit_sha: row.commit_sha.clone(),
-                tree_sha: row.tree_sha.clone(),
-                source_repo_dir: source_repo_dir.to_path_buf(),
-                actor: actor.clone(),
+            let outcome = run_pending_row_or_record_could_not_run(
+                store,
+                &paths,
+                &row,
+                source_repo_dir,
+                config,
+                actor,
                 now,
-            };
-            let outcome = run_check_internal(store, &req, &row_cfg, Some(row.check_id.clone()))?;
+            )?;
             recoveries.push(PendingCheckRecovery {
                 check_id: row.check_id,
                 task_id: row.task_id,
@@ -470,7 +537,8 @@ where
                 action: RecoveryAction::Restarted(Box::new(outcome)),
             });
         } else {
-            // Second interruption on the same commit: stop retrying, report could_not_run + submit --wait.
+            // Second interruption on the same commit: mark Cancelled (preserved by projection)
+            // and record CouldNotRun + submit --wait while keeping the task claimed.
             let cancel_data = CheckQueuedData {
                 check_id: row.check_id.clone(),
                 task_id: row.task_id.clone(),
@@ -485,7 +553,9 @@ where
             };
             store.record_check_queued(cancel_data, actor.clone(), now)?;
 
-            let (reuse_inputs, reuse_key) = build_reuse_inputs(&row.tree_sha, &command, config)?;
+            let primary_command = row.commands.first().map(String::as_str).unwrap_or("check");
+            let (reuse_inputs, reuse_key) =
+                build_reuse_inputs(&row.tree_sha, primary_command, config)?;
             let result_id = next_id("chkres", &row.task_id, &row.commit_sha);
             let next_step = "anvil-rs submit --wait".to_owned();
             let completed = CheckCompletedData {
@@ -530,7 +600,148 @@ where
     Ok(recoveries)
 }
 
-/// Check whether an OS process with `pid` is currently alive.
+/// Execute all commands in a pending check row in order under `runner.lock`.
+/// Pre-execution errors are recorded as `CouldNotRun` so the row is never stranded in `Running`.
+fn run_pending_row_or_record_could_not_run(
+    store: &Store,
+    paths: &RunnerPaths,
+    row: &PendingCheckView,
+    source_repo_dir: &Path,
+    config: &CheckRunnerConfig,
+    actor: &ActorId,
+    now: Timestamp,
+) -> Result<CheckRunOutcome, CheckError> {
+    let mut row_cfg = config.clone();
+    if row.fresh {
+        row_cfg.fresh = true;
+    }
+    let total = row.commands.len();
+    let mut last_outcome: Option<CheckRunOutcome> = None;
+
+    for (idx, command) in row.commands.iter().enumerate() {
+        let is_last = idx + 1 == total;
+        let req = CheckRequest {
+            task_id: row.task_id.clone(),
+            claim_id: row.claim_id.clone(),
+            command: command.clone(),
+            commit_sha: row.commit_sha.clone(),
+            tree_sha: row.tree_sha.clone(),
+            source_repo_dir: source_repo_dir.to_path_buf(),
+            actor: actor.clone(),
+            now,
+        };
+        let link_id = if is_last {
+            Some(row.check_id.clone())
+        } else {
+            None
+        };
+        match run_check_locked(store, paths, &req, &row_cfg, link_id) {
+            Ok(outcome) => {
+                let passed = outcome.result.outcome.is_reusable_pass();
+                if !passed && !is_last {
+                    // Mark the pending check Completed on early non-passing command.
+                    let _ = record_pending_terminal_result(
+                        store,
+                        paths,
+                        row,
+                        command,
+                        &row_cfg,
+                        actor,
+                        now,
+                        outcome.result.outcome,
+                        outcome.result.output_extract.clone(),
+                        outcome.result.next_step.clone(),
+                    );
+                }
+                last_outcome = Some(outcome);
+                if !passed {
+                    break;
+                }
+                // Only wipe clean copy on the first command of a `--fresh` multi-command row.
+                row_cfg.fresh = false;
+            }
+            Err(err) => {
+                let extract = redact_text(&format!(
+                    "Check could not run before command execution: {err}"
+                ));
+                let fallback = record_pending_terminal_result(
+                    store,
+                    paths,
+                    row,
+                    command,
+                    &row_cfg,
+                    actor,
+                    now,
+                    CheckOutcomeKind::CouldNotRun,
+                    extract,
+                    Some("anvil-rs submit --wait".to_owned()),
+                )?;
+                return Ok(fallback);
+            }
+        }
+    }
+
+    last_outcome.ok_or_else(|| {
+        CheckError::InvalidInput(format!("pending check `{}` had no commands", row.check_id))
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_pending_terminal_result(
+    store: &Store,
+    paths: &RunnerPaths,
+    row: &PendingCheckView,
+    command: &str,
+    config: &CheckRunnerConfig,
+    actor: &ActorId,
+    now: Timestamp,
+    outcome: CheckOutcomeKind,
+    output_extract: String,
+    next_step: Option<String>,
+) -> Result<CheckRunOutcome, CheckError> {
+    let (reuse_inputs, reuse_key) = build_reuse_inputs(&row.tree_sha, command, config)?;
+    let result_id = next_id("chkres", &row.task_id, &row.commit_sha);
+    let completed = CheckCompletedData {
+        result_id: result_id.clone(),
+        check_id: Some(row.check_id.clone()),
+        task_id: row.task_id.clone(),
+        claim_id: row.claim_id.clone(),
+        commit_sha: Some(row.commit_sha.clone()),
+        reuse_inputs,
+        reuse_key,
+        outcome,
+        exit_code: None,
+        attempt_count: 1,
+        test_count: None,
+        output_extract,
+        next_step,
+        reused_from_result_id: None,
+        duration_ms: 0,
+    };
+    store.record_check_completed(completed, actor.clone(), now)?;
+    let stored = store
+        .list_check_results(Some(&row.task_id))?
+        .into_iter()
+        .find(|r| r.result_id == result_id)
+        .ok_or_else(|| {
+            CheckError::Io(format!(
+                "recorded check result `{result_id}` missing from projection"
+            ))
+        })?;
+    Ok(CheckRunOutcome {
+        result: stored,
+        reused: false,
+        judgment: None,
+        setup_ran: false,
+        build_dir_cleared: false,
+        clean_copy_dir: paths.clean_copy_dir.clone(),
+        build_dir: paths.build_dir.clone(),
+    })
+}
+
+/// Check whether an OS process with `pid` is currently alive (`F010`).
+///
+/// On Linux, inspects `/proc/{pid}/stat` and treats zombie processes (`'Z'`) as dead.
 #[must_use]
 pub fn default_is_pid_alive(pid: u32) -> bool {
     if pid == 0 {
@@ -538,16 +749,43 @@ pub fn default_is_pid_alive(pid: u32) -> bool {
     }
     #[cfg(target_os = "linux")]
     {
-        Path::new(&format!("/proc/{pid}")).exists()
+        let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
+            return false;
+        };
+        // Format: `<pid> (<comm>) <state> ...`; parse state after the LAST `')'`.
+        let Some(rparen) = stat.rfind(')') else {
+            return false;
+        };
+        let state = stat[rparen + 1..].trim_start().chars().next();
+        !matches!(state, None | Some('Z' | 'X' | 'x'))
     }
     #[cfg(all(unix, not(target_os = "linux")))]
     {
         Command::new("kill")
             .args(["-0", &pid.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
             .status()
             .is_ok_and(|s| s.success())
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        let filter = format!("PID eq {pid}");
+        Command::new("tasklist")
+            .args(["/FO", "CSV", "/NH", "/FI", &filter])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .ok()
+            .filter(|out| out.status.success())
+            .is_some_and(|out| {
+                let text = String::from_utf8_lossy(&out.stdout);
+                let needle = format!("\"{pid}\"");
+                text.lines().any(|line| line.contains(&needle))
+            })
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = pid;
         false
@@ -581,29 +819,14 @@ pub fn directory_size_bytes(dir: &Path) -> Result<u64, CheckError> {
     Ok(total)
 }
 
-fn run_check_internal(
+fn run_check_locked(
     store: &Store,
+    paths: &RunnerPaths,
     req: &CheckRequest,
     config: &CheckRunnerConfig,
     pending_check_id: Option<String>,
 ) -> Result<CheckRunOutcome, CheckError> {
     validate_request(req)?;
-    let paths = RunnerPaths::for_state_dir(store.state_dir());
-    fs::create_dir_all(&paths.root_dir)
-        .map_err(|err| CheckError::Io(format!("create {}: {err}", paths.root_dir.display())))?;
-
-    // Serialize all checks per project via dedicated OS file lock.
-    let lock_file = OpenOptions::new()
-        .create(true)
-        .read(true)
-        .write(true)
-        .truncate(false)
-        .open(&paths.lock_path)
-        .map_err(|err| CheckError::Io(format!("open {}: {err}", paths.lock_path.display())))?;
-    lock_file
-        .lock()
-        .map_err(|err| CheckError::Io(format!("lock {}: {err}", paths.lock_path.display())))?;
-
     let (reuse_inputs, reuse_key) = build_reuse_inputs(&req.tree_sha, &req.command, config)?;
 
     // R004 reuse fast path (skipped when --fresh is requested).
@@ -611,7 +834,6 @@ fn run_check_internal(
         && let Some(existing) = store.find_reusable_pass(&reuse_key)?
     {
         if let Some(ref pid) = pending_check_id {
-            // Link the pending check to the reused passing result so the queue marks it Completed.
             let result_id = next_id("chkres", &req.task_id, &req.commit_sha);
             let completed = CheckCompletedData {
                 result_id,
@@ -638,21 +860,26 @@ fn run_check_internal(
             judgment: None,
             setup_ran: false,
             build_dir_cleared: false,
-            clean_copy_dir: paths.clean_copy_dir,
-            build_dir: paths.build_dir,
+            clean_copy_dir: paths.clean_copy_dir.clone(),
+            build_dir: paths.build_dir.clone(),
         });
     }
 
-    // Enforce build-dir size limit before running.
+    // Enforce build-dir size limit before running (rejecting symlinks).
     let mut build_dir_cleared =
         enforce_build_dir_limit(&paths.build_dir, config.max_build_dir_bytes)?;
-    fs::create_dir_all(&paths.build_dir)
-        .map_err(|err| CheckError::Io(format!("create {}: {err}", paths.build_dir.display())))?;
+    ensure_not_symlink(&paths.build_dir)
+        .map_err(|err| CheckError::Io(format!("build_dir {}: {err}", paths.build_dir.display())))?;
+    if !paths.build_dir.exists() {
+        create_private_dir(&paths.build_dir).map_err(|err| {
+            CheckError::Io(format!("create {}: {err}", paths.build_dir.display()))
+        })?;
+    }
 
     // Materialize exact committed tree into the single isolated clean copy.
-    let setup_ran = prepare_clean_copy(&paths, req, config)?;
+    let setup_ran = prepare_clean_copy(paths, req, config)?;
 
-    // Execute check command inside clean_copy/<working_dir_rel> with scrubbed env + isolated build dir.
+    // Resolve and canonically contain `working_dir_rel` inside `clean_copy_dir` (blocks tracked symlinks).
     let exec_dir = if reuse_inputs.working_dir_rel == "." {
         paths.clean_copy_dir.clone()
     } else {
@@ -664,11 +891,29 @@ fn run_check_internal(
             reuse_inputs.working_dir_rel
         )));
     }
+    let canonical_clean_copy = fs::canonicalize(&paths.clean_copy_dir).map_err(|err| {
+        CheckError::Io(format!(
+            "canonicalize clean copy {}: {err}",
+            paths.clean_copy_dir.display()
+        ))
+    })?;
+    let canonical_exec_dir = fs::canonicalize(&exec_dir).map_err(|err| {
+        CheckError::Io(format!(
+            "canonicalize working directory {}: {err}",
+            exec_dir.display()
+        ))
+    })?;
+    if !canonical_exec_dir.starts_with(&canonical_clean_copy) {
+        return Err(CheckError::InvalidInput(format!(
+            "working directory `{}` escapes the isolated clean copy",
+            reuse_inputs.working_dir_rel
+        )));
+    }
 
     let runner = LocalCommandRunner;
     let spec = CommandSpec {
         command: req.command.trim().to_owned(),
-        cwd: exec_dir,
+        cwd: canonical_exec_dir,
         timeout: Duration::from_secs(config.timeout_secs.max(1)),
         max_output_bytes: config.max_output_bytes,
     };
@@ -716,15 +961,14 @@ fn run_check_internal(
             ))
         })?;
 
-    drop(lock_file);
     Ok(CheckRunOutcome {
         result: stored,
         reused: false,
         judgment: Some(judgment),
         setup_ran,
         build_dir_cleared,
-        clean_copy_dir: paths.clean_copy_dir,
-        build_dir: paths.build_dir,
+        clean_copy_dir: paths.clean_copy_dir.clone(),
+        build_dir: paths.build_dir.clone(),
     })
 }
 
@@ -733,6 +977,19 @@ fn prepare_clean_copy(
     req: &CheckRequest,
     config: &CheckRunnerConfig,
 ) -> Result<bool, CheckError> {
+    ensure_not_symlink(&paths.clean_copy_dir).map_err(|err| {
+        CheckError::Io(format!(
+            "clean_copy_dir {}: {err}",
+            paths.clean_copy_dir.display()
+        ))
+    })?;
+    ensure_not_symlink(&paths.setup_hash_path).map_err(|err| {
+        CheckError::Io(format!(
+            "setup_hash_path {}: {err}",
+            paths.setup_hash_path.display()
+        ))
+    })?;
+
     if config.fresh && paths.clean_copy_dir.exists() {
         fs::remove_dir_all(&paths.clean_copy_dir).map_err(|err| {
             CheckError::Io(format!(
@@ -745,36 +1002,47 @@ fn prepare_clean_copy(
 
     let created_fresh = !paths.clean_copy_dir.join(".git").exists();
     if created_fresh {
-        fs::create_dir_all(&paths.clean_copy_dir).map_err(|err| {
-            CheckError::Io(format!(
-                "create clean copy {}: {err}",
-                paths.clean_copy_dir.display()
-            ))
-        })?;
-        run_git(&paths.clean_copy_dir, &["init", "-q"])?;
+        if !paths.clean_copy_dir.exists() {
+            create_private_dir(&paths.clean_copy_dir).map_err(|err| {
+                CheckError::Io(format!(
+                    "create clean copy {}: {err}",
+                    paths.clean_copy_dir.display()
+                ))
+            })?;
+        }
+        run_git(&paths.clean_copy_dir, &["init", "-q"], &[])?;
     }
 
-    // Fetch exact commit from source_repo_dir and detach clean copy to it.
+    // Fetch exact commit from source_repo_dir (allowing non-tip SHA fetches under default Git config)
+    // using `--` before `<source_str>` to prevent option injection (F004).
     let source_str = req.source_repo_dir.to_string_lossy().into_owned();
+    let fetch_env = [
+        ("GIT_CONFIG_COUNT", "1"),
+        ("GIT_CONFIG_KEY_0", "uploadpack.allowAnySHA1InWant"),
+        ("GIT_CONFIG_VALUE_0", "true"),
+    ];
     run_git(
         &paths.clean_copy_dir,
         &[
             "fetch",
             "--no-tags",
             "--force",
+            "--",
             &source_str,
             req.commit_sha.trim(),
         ],
+        &fetch_env,
     )?;
     run_git(
         &paths.clean_copy_dir,
         &["checkout", "--force", "--detach", "FETCH_HEAD"],
+        &[],
     )?;
     // Remove untracked non-ignored files while preserving ignored setup products (e.g. node_modules).
-    run_git(&paths.clean_copy_dir, &["clean", "-fd"])?;
+    run_git(&paths.clean_copy_dir, &["clean", "-fd"], &[])?;
 
     // Verify materialized tree matches requested tree_sha.
-    let actual_tree = run_git(&paths.clean_copy_dir, &["rev-parse", "HEAD^{tree}"])?;
+    let actual_tree = run_git(&paths.clean_copy_dir, &["rev-parse", "HEAD^{tree}"], &[])?;
     if actual_tree.trim() != req.tree_sha.trim() {
         return Err(CheckError::Git(format!(
             "clean copy tree `{}` did not match expected `{}`",
@@ -817,7 +1085,7 @@ fn prepare_clean_copy(
         }
     }
 
-    fs::write(&paths.setup_hash_path, &fingerprint).map_err(|err| {
+    write_private_nofollow_file(&paths.setup_hash_path, fingerprint.as_bytes()).map_err(|err| {
         CheckError::Io(format!(
             "write setup hash {}: {err}",
             paths.setup_hash_path.display()
@@ -853,6 +1121,8 @@ fn compute_setup_fingerprint(
 }
 
 fn enforce_build_dir_limit(build_dir: &Path, max_bytes: u64) -> Result<bool, CheckError> {
+    ensure_not_symlink(build_dir)
+        .map_err(|err| CheckError::Io(format!("build_dir {}: {err}", build_dir.display())))?;
     if !build_dir.exists() {
         return Ok(false);
     }
@@ -866,7 +1136,7 @@ fn enforce_build_dir_limit(build_dir: &Path, max_bytes: u64) -> Result<bool, Che
             build_dir.display()
         ))
     })?;
-    fs::create_dir_all(build_dir).map_err(|err| {
+    create_private_dir(build_dir).map_err(|err| {
         CheckError::Io(format!("recreate build dir {}: {err}", build_dir.display()))
     })?;
     Ok(true)
@@ -877,7 +1147,11 @@ fn build_env_overrides(
     source_repo_dir: &Path,
     check_env: &BTreeMap<String, String>,
 ) -> Vec<(OsString, OsString)> {
+    // Apply user check_env FIRST, then enforce reserved isolation variables last (F009).
     let mut overrides = Vec::with_capacity(check_env.len() + 2);
+    for (k, v) in check_env {
+        overrides.push((OsString::from(k), OsString::from(v)));
+    }
     overrides.push((
         OsString::from("CARGO_TARGET_DIR"),
         build_dir.as_os_str().to_os_string(),
@@ -886,20 +1160,25 @@ fn build_env_overrides(
         OsString::from("ANVIL_MAIN_REPO_DIR"),
         source_repo_dir.as_os_str().to_os_string(),
     ));
-    for (k, v) in check_env {
-        overrides.push((OsString::from(k), OsString::from(v)));
-    }
     overrides
 }
 
-fn run_git(dir: &Path, args: &[&str]) -> Result<String, CheckError> {
-    let output = Command::new("git")
-        .args(args)
+fn run_git(dir: &Path, args: &[&str], extra_env: &[(&str, &str)]) -> Result<String, CheckError> {
+    let mut cmd = Command::new("git");
+    cmd.args(args)
         .current_dir(dir)
+        .stdin(Stdio::null())
+        .env("GIT_TERMINAL_PROMPT", "0")
         .env_remove("GIT_DIR")
         .env_remove("GIT_WORK_TREE")
         .env_remove("GIT_INDEX_FILE")
         .env_remove("GIT_COMMON_DIR")
+        .env_remove("GIT_OBJECT_DIRECTORY")
+        .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES");
+    for (k, v) in extra_env {
+        cmd.env(k, v);
+    }
+    let output = cmd
         .output()
         .map_err(|err| CheckError::Git(format!("spawn git {:?}: {err}", args)))?;
     if !output.status.success() {
@@ -914,20 +1193,25 @@ fn run_git(dir: &Path, args: &[&str]) -> Result<String, CheckError> {
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
+fn is_valid_git_oid(raw: &str) -> bool {
+    let s = raw.trim();
+    (s.len() == 40 || s.len() == 64) && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 fn validate_request(req: &CheckRequest) -> Result<(), CheckError> {
     if req.command.trim().is_empty() {
         return Err(CheckError::InvalidInput(
             "command must be non-empty".to_owned(),
         ));
     }
-    if req.commit_sha.trim().is_empty() {
+    if !is_valid_git_oid(&req.commit_sha) {
         return Err(CheckError::InvalidInput(
-            "commit_sha must be non-empty".to_owned(),
+            "commit_sha must be a valid 40- or 64-hex Git OID".to_owned(),
         ));
     }
-    if req.tree_sha.trim().is_empty() {
+    if !is_valid_git_oid(&req.tree_sha) {
         return Err(CheckError::InvalidInput(
-            "tree_sha must be non-empty".to_owned(),
+            "tree_sha must be a valid 40- or 64-hex Git OID".to_owned(),
         ));
     }
     if !req.source_repo_dir.is_dir() {
@@ -944,12 +1228,11 @@ fn normalize_working_dir_rel(raw: &str) -> Result<String, CheckError> {
     if trimmed.is_empty() || trimmed == "." {
         return Ok(".".to_owned());
     }
-    if trimmed.starts_with('/') || trimmed.starts_with('\\') || trimmed.contains("..") {
-        return Err(CheckError::InvalidInput(format!(
-            "working_dir_rel `{trimmed}` must be a safe repository-relative path"
-        )));
-    }
-    Ok(trimmed.to_owned())
+    normalize_conflict_path(trimmed).map_err(|err| {
+        CheckError::InvalidInput(format!(
+            "working_dir_rel `{trimmed}` must be a safe repository-relative path: {err}"
+        ))
+    })
 }
 
 fn next_id(prefix: &str, task_id: &TaskId, commit_sha: &str) -> String {

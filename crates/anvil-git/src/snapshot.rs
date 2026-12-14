@@ -10,12 +10,14 @@
 //!   and `git stash create` is never used.
 
 use std::collections::BTreeSet;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use anvil_core::fs_safe::{create_private_dir, create_private_nofollow_file};
 use anvil_core::redact_text;
 use serde::{Deserialize, Serialize};
 
@@ -66,12 +68,13 @@ pub fn snapshot_clean_checkout(repo_dir: &Path) -> Result<CommitTreeSnapshot, Gi
         });
     }
 
-    let commit = parse_hex_oid(&run_git_stdout(
-        root,
-        &["rev-parse", "--verify", "HEAD"],
-        None,
-    )?)
-    .ok_or_else(|| GitError::UnbornHead {
+    let head_raw =
+        run_git_stdout(root, &["rev-parse", "--verify", "HEAD"], None).map_err(|_| {
+            GitError::UnbornHead {
+                repo_root: root.to_path_buf(),
+            }
+        })?;
+    let commit = parse_hex_oid(&head_raw).ok_or_else(|| GitError::UnbornHead {
         repo_root: root.to_path_buf(),
     })?;
     let tree = parse_hex_oid(&run_git_stdout(
@@ -168,13 +171,20 @@ fn reject_unrepresentable_states(repo_root: &Path) -> Result<(), GitError> {
         }
         let sub_rel = String::from_utf8_lossy(&entry[tab_pos + 1..]).into_owned();
         let sub_path = repo_root.join(&sub_rel);
-        if !sub_path.is_dir() {
+        // Uninitialized submodules have no `.git` file/directory; skip them cleanly.
+        if !sub_path.is_dir() || !sub_path.join(".git").exists() {
             continue;
         }
-        // Inspect the submodule's own working tree and index.
+        // Inspect the initialized submodule's own working tree and index.
         let sub_status = run_git_stdout_bytes(
             &sub_path,
-            &["status", "--porcelain=v1", "-z", "--untracked-files=all"],
+            &[
+                "status",
+                "--porcelain=v1",
+                "-z",
+                "--untracked-files=all",
+                "--ignore-submodules=none",
+            ],
             None,
         )?;
         if !sub_status.is_empty() {
@@ -295,7 +305,7 @@ impl TempIndexGuard {
             "anvil-git-snapshot-{}-{seq}-{nanos}",
             std::process::id()
         ));
-        fs::create_dir_all(&dir).map_err(|err| GitError::GitCommandFailed {
+        create_private_dir(&dir).map_err(|err| GitError::GitCommandFailed {
             args: vec!["temp-index".to_owned()],
             exit_code: -1,
             stderr: redact_text(&err.to_string()),
@@ -303,7 +313,12 @@ impl TempIndexGuard {
         let index_path = dir.join("index");
 
         if source_index.is_file() {
-            let meta = fs::metadata(source_index).map_err(|err| GitError::GitCommandFailed {
+            let mut src = File::open(source_index).map_err(|err| GitError::GitCommandFailed {
+                args: vec!["temp-index-open-src".to_owned()],
+                exit_code: -1,
+                stderr: redact_text(&err.to_string()),
+            })?;
+            let meta = src.metadata().map_err(|err| GitError::GitCommandFailed {
                 args: vec!["temp-index-stat".to_owned()],
                 exit_code: -1,
                 stderr: redact_text(&err.to_string()),
@@ -313,26 +328,25 @@ impl TempIndexGuard {
                 exit_code: -1,
                 stderr: redact_text(&err.to_string()),
             })?;
-            fs::copy(source_index, &index_path).map_err(|err| GitError::GitCommandFailed {
+            let mut dst = create_private_nofollow_file(&index_path).map_err(|err| {
+                GitError::GitCommandFailed {
+                    args: vec!["temp-index-create".to_owned()],
+                    exit_code: -1,
+                    stderr: redact_text(&err.to_string()),
+                }
+            })?;
+            io::copy(&mut src, &mut dst).map_err(|err| GitError::GitCommandFailed {
                 args: vec!["temp-index-copy".to_owned()],
                 exit_code: -1,
                 stderr: redact_text(&err.to_string()),
             })?;
-            let file = OpenOptions::new()
-                .write(true)
-                .open(&index_path)
-                .map_err(|err| GitError::GitCommandFailed {
-                    args: vec!["temp-index-open".to_owned()],
-                    exit_code: -1,
-                    stderr: redact_text(&err.to_string()),
-                })?;
-            file.set_modified(orig_mtime)
+            dst.set_modified(orig_mtime)
                 .map_err(|err| GitError::GitCommandFailed {
                     args: vec!["temp-index-set-mtime".to_owned()],
                     exit_code: -1,
                     stderr: redact_text(&err.to_string()),
                 })?;
-            drop(file);
+            drop(dst);
         } else {
             // Unborn/empty index: create an empty file only after git add populates it (do not
             // pre-create 0-byte index file, as git treats an existing 0-byte index as corrupt).

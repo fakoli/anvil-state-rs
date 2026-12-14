@@ -1690,6 +1690,20 @@ impl CheckReuseInputs {
         if self.program_version.trim().is_empty() {
             return Err("program_version must be non-empty");
         }
+        for key in self.check_env.keys() {
+            let trimmed = key.trim();
+            if trimmed.is_empty() || trimmed.contains('\0') || trimmed.contains('=') {
+                return Err("check_env contains an invalid variable name");
+            }
+            if crate::verify::is_scrubbed_verification_env_key(std::ffi::OsStr::new(trimmed)) {
+                return Err("check_env contains a blocked verification environment variable");
+            }
+            if trimmed.eq_ignore_ascii_case("CARGO_TARGET_DIR")
+                || trimmed.eq_ignore_ascii_case("ANVIL_MAIN_REPO_DIR")
+            {
+                return Err("check_env cannot override reserved isolation variables");
+            }
+        }
         Ok(())
     }
 

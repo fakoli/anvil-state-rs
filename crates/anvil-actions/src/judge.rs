@@ -189,50 +189,7 @@ fn judge_execution(command: &str, exec: &CommandExecution) -> CheckJudgment {
         };
     }
 
-    // Check for infrastructure errors reported via shell exit code / stderr.
-    if is_disk_full_output(&lower) {
-        return CheckJudgment {
-            outcome: CheckOutcomeKind::CouldNotRun,
-            command: command.to_owned(),
-            display_label: CheckOutcomeKind::CouldNotRun.display_label().to_owned(),
-            exit_code: Some(exec.exit_code),
-            attempt_count: 1,
-            test_count: None,
-            extract: bound_extract(&format!(
-                "Work was not judged (disk full): {extract}"
-            )),
-            next_step: Some(
-                "Work was not judged due to insufficient disk space; free space and re-run `anvil-rs submit --wait`."
-                    .to_owned(),
-            ),
-            not_judged: true,
-        };
-    }
-
-    if exec.exit_code == 127 || is_missing_executable_output(&lower) {
-        return CheckJudgment {
-            outcome: CheckOutcomeKind::CouldNotRun,
-            command: command.to_owned(),
-            display_label: CheckOutcomeKind::CouldNotRun.display_label().to_owned(),
-            exit_code: Some(exec.exit_code),
-            attempt_count: 1,
-            test_count: None,
-            extract: bound_extract(&format!(
-                "Work was not judged (missing executable): {extract}"
-            )),
-            next_step: Some(format!(
-                "Work was not judged because the executable for `{command}` was not found; install it or use `submit --replace-check`."
-            )),
-            not_judged: true,
-        };
-    }
-
     let runner = detect_test_runner(command);
-
-    // Pytest uses exit code 5 specifically for "no tests collected".
-    if runner == Some(TestRunnerKind::Pytest) && exec.exit_code == 5 {
-        return no_tests_ran_judgment(command, exec.exit_code, extract);
-    }
 
     if exec.exit_code == 0 {
         if let Some(kind) = runner {
@@ -265,6 +222,48 @@ fn judge_execution(command: &str, exec: &CommandExecution) -> CheckJudgment {
             next_step: None,
             not_judged: false,
         };
+    }
+
+    // Check for infrastructure errors only on non-zero exit codes (F002).
+    if is_disk_full_output(&lower) {
+        return CheckJudgment {
+            outcome: CheckOutcomeKind::CouldNotRun,
+            command: command.to_owned(),
+            display_label: CheckOutcomeKind::CouldNotRun.display_label().to_owned(),
+            exit_code: Some(exec.exit_code),
+            attempt_count: 1,
+            test_count: None,
+            extract: bound_extract(&format!("Work was not judged (disk full): {extract}")),
+            next_step: Some(
+                "Work was not judged due to insufficient disk space; free space and re-run `anvil-rs submit --wait`."
+                    .to_owned(),
+            ),
+            not_judged: true,
+        };
+    }
+
+    let stderr_lower = String::from_utf8_lossy(&exec.stderr).to_ascii_lowercase();
+    if matches!(exec.exit_code, 126 | 127 | 9009) || is_missing_executable_output(&stderr_lower) {
+        return CheckJudgment {
+            outcome: CheckOutcomeKind::CouldNotRun,
+            command: command.to_owned(),
+            display_label: CheckOutcomeKind::CouldNotRun.display_label().to_owned(),
+            exit_code: Some(exec.exit_code),
+            attempt_count: 1,
+            test_count: None,
+            extract: bound_extract(&format!(
+                "Work was not judged (missing executable): {extract}"
+            )),
+            next_step: Some(format!(
+                "Work was not judged because the executable for `{command}` was not found; install it or use `submit --replace-check`."
+            )),
+            not_judged: true,
+        };
+    }
+
+    // Pytest uses exit code 5 specifically for "no tests collected".
+    if runner == Some(TestRunnerKind::Pytest) && exec.exit_code == 5 {
+        return no_tests_ran_judgment(command, exec.exit_code, extract);
     }
 
     // Check for vitest / pytest / cargo reporting zero tests even with non-zero exit code.
@@ -358,11 +357,11 @@ fn parse_cargo_test_count(output: &str) -> Option<u64> {
                 .split_whitespace()
                 .next()
                 .and_then(|s| s.parse::<u64>().ok())
+            && n == 0
         {
+            // Only treat `running 0 tests` as an explicit zero-test marker (F011).
+            // Truncated output after `running N tests` (N > 0) falls back to `None`.
             saw_marker = true;
-            if n == 0 {
-                // Keep saw_marker = true; total remains 0 unless another binary ran tests.
-            }
         }
     }
 
@@ -405,24 +404,31 @@ fn parse_pytest_count(output: &str) -> Option<u64> {
 fn parse_vitest_count(output: &str) -> Option<u64> {
     let lower = output.to_ascii_lowercase();
     if lower.contains("no test files found")
-        || lower.contains("0 passed") && !lower.contains("tests")
+        || lower.contains("0 passed") && !lower.contains("tests ")
     {
         return Some(0);
     }
+    let mut last_count: Option<u64> = None;
     for line in lower.lines() {
         let trimmed = line.trim();
-        if trimmed.starts_with("tests") {
-            let passed = extract_number_before_word(trimmed, "passed").unwrap_or(0);
-            let failed = extract_number_before_word(trimmed, "failed").unwrap_or(0);
-            return Some(passed.saturating_add(failed));
+        if trimmed.starts_with("tests ") || trimmed.starts_with("tests\t") {
+            let passed = extract_number_before_word(trimmed, "passed");
+            let failed = extract_number_before_word(trimmed, "failed");
+            let skipped = extract_number_before_word(trimmed, "skipped");
+            let todo = extract_number_before_word(trimmed, "todo");
+            if passed.is_some() || failed.is_some() || skipped.is_some() || todo.is_some() {
+                let ran = passed.unwrap_or(0).saturating_add(failed.unwrap_or(0));
+                last_count = Some(ran);
+            }
         }
     }
-    None
+    last_count
 }
 
 fn parse_go_test_count(output: &str) -> Option<u64> {
     let mut saw_no_tests_files = false;
     let mut saw_no_tests_warning = false;
+    let mut current_pkg_warned_no_tests = false;
     let mut explicit_tests: u64 = 0;
     let mut ok_packages: u64 = 0;
 
@@ -430,26 +436,36 @@ fn parse_go_test_count(output: &str) -> Option<u64> {
         let trimmed = line.trim();
         if trimmed.contains("[no test files]") {
             saw_no_tests_files = true;
+            current_pkg_warned_no_tests = false;
         }
         if trimmed.contains("testing: warning: no tests to run") {
             saw_no_tests_warning = true;
+            current_pkg_warned_no_tests = true;
+        }
+        if trimmed.contains("[no tests to run]") {
+            saw_no_tests_warning = true;
+            current_pkg_warned_no_tests = false;
+            continue;
         }
         if trimmed.starts_with("--- PASS:") || trimmed.starts_with("--- FAIL:") {
             explicit_tests = explicit_tests.saturating_add(1);
+            current_pkg_warned_no_tests = false;
         } else if (trimmed.starts_with("ok ") || trimmed.starts_with("ok\t"))
             && !trimmed.contains("[no test files]")
         {
-            ok_packages = ok_packages.saturating_add(1);
+            if current_pkg_warned_no_tests {
+                current_pkg_warned_no_tests = false;
+            } else {
+                ok_packages = ok_packages.saturating_add(1);
+            }
         }
     }
 
     if explicit_tests > 0 {
         Some(explicit_tests)
-    } else if saw_no_tests_warning {
-        Some(0)
     } else if ok_packages > 0 {
         Some(ok_packages)
-    } else if saw_no_tests_files {
+    } else if saw_no_tests_warning || saw_no_tests_files {
         Some(0)
     } else {
         None

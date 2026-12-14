@@ -549,7 +549,6 @@ fn init_or_verify_connection(
             if has_user_schema_objects(conn)? {
                 let recheck: u32 = conn.query_row("PRAGMA user_version;", [], |row| row.get(0))?;
                 if recheck == SCHEMA_VERSION {
-                    verify_required_tables(conn)?;
                     ensure_v2_additive_tables(conn)?;
                     verify_required_tables(conn)?;
                     ensure_wal_mode(conn)?;
@@ -756,6 +755,10 @@ fn ensure_v2_additive_tables(conn: &mut Connection) -> Result<(), StoreError> {
 
 pub(crate) fn verify_required_tables(conn: &Connection) -> Result<(), StoreError> {
     verify_required_tables_with_options(conn, false)
+}
+
+pub(crate) fn verify_required_tables_readonly(conn: &Connection) -> Result<(), StoreError> {
+    verify_required_tables_with_options(conn, true)
 }
 
 fn verify_required_tables_with_options(
