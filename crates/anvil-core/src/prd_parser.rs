@@ -2081,7 +2081,7 @@ fn strip_html_comments_preserving_lines(input: &str) -> String {
 }
 
 fn is_none_prerequisite_token(token: &str) -> bool {
-    let trimmed = token.trim().trim_end_matches('.');
+    let trimmed = unwrap_backticks(token.trim().trim_end_matches('.')).trim_end_matches('.');
     trimmed.eq_ignore_ascii_case("none") || trimmed.eq_ignore_ascii_case("n/a") || trimmed == "-"
 }
 
@@ -2188,7 +2188,7 @@ fn parse_prerequisites_section(
             format!("Unused text in '## prerequisites': \"{preview}\""),
         );
     }
-    if bullets.len() == 1 && is_none_prerequisite_token(unwrap_backticks(bullets[0].text.trim())) {
+    if bullets.len() == 1 && is_none_prerequisite_token(&bullets[0].text) {
         return;
     }
     for bullet in bullets {

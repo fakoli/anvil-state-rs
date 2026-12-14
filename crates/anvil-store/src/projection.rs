@@ -2123,27 +2123,46 @@ pub(crate) fn compute_prd_prerequisite_graph(
     conn: &Connection,
 ) -> Result<PrdPrerequisiteGraph, StoreError> {
     let prds = list_prds(conn)?;
-    let tasks = list_tasks(conn)?;
 
+    // Lightweight aggregate over planned tasks (excluding the built-in unplanned small list)
+    // avoids a full `list_tasks` JSON deserialization scan (`F7`).
     let mut total_by_prd: BTreeMap<PrdId, usize> = BTreeMap::new();
     let mut open_by_prd: BTreeMap<PrdId, usize> = BTreeMap::new();
-    for task in &tasks {
-        if task.unplanned {
-            continue;
-        }
-        *total_by_prd.entry(task.prd_id.clone()).or_insert(0) += 1;
-        if !matches!(task.status, TaskStatus::Done | TaskStatus::Closed) {
-            *open_by_prd.entry(task.prd_id.clone()).or_insert(0) += 1;
+    {
+        let sql = format!(
+            "SELECT prd_id,
+                    COUNT(*) AS total_tasks,
+                    SUM(CASE WHEN status NOT IN ('done', 'closed') THEN 1 ELSE 0 END) AS open_tasks
+             FROM tasks
+             WHERE prd_id NOT IN ({SMALL_OWNER_QUERY})
+             GROUP BY prd_id"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, i64>(2)?,
+            ))
+        })?;
+        for row in rows {
+            let (raw_prd_id, total_i64, open_i64) = row?;
+            let prd_id = PrdId::new(raw_prd_id)?;
+            let total = usize::try_from(total_i64).unwrap_or(0);
+            let open = usize::try_from(open_i64).unwrap_or(0);
+            total_by_prd.insert(prd_id.clone(), total);
+            open_by_prd.insert(prd_id, open);
         }
     }
 
-    let submitted: BTreeSet<PrdId> = prds.iter().map(|p| p.prd_id.clone()).collect();
+    let prd_by_id: BTreeMap<PrdId, PrdView> =
+        prds.iter().map(|p| (p.prd_id.clone(), p.clone())).collect();
     let mut in_degree: BTreeMap<PrdId, usize> = BTreeMap::new();
     let mut dependents: BTreeMap<PrdId, Vec<PrdId>> = BTreeMap::new();
     for prd in &prds {
         in_degree.entry(prd.prd_id.clone()).or_insert(0);
         for prereq in &prd.prerequisites {
-            if submitted.contains(prereq) {
+            if prd_by_id.contains_key(prereq) {
                 *in_degree.entry(prd.prd_id.clone()).or_insert(0) += 1;
                 dependents
                     .entry(prereq.clone())
@@ -2183,11 +2202,17 @@ pub(crate) fn compute_prd_prerequisite_graph(
         }
     }
 
+    // Evaluate eligibility strictly in topological order so transitive ineligibility
+    // (for example, `PRD-c -> PRD-b -> PRD-a` when `PRD-b`'s tasks are closed while `PRD-a`
+    // is still open) and non-approved/revised-to-draft prerequisite PRDs propagate cleanly (`F3`).
     let mut prd_eligibility_map: BTreeMap<PrdId, PrdEligibility> = BTreeMap::new();
-    for prd in prds {
+    for prd_id in &topological_order {
+        let Some(prd) = prd_by_id.get(prd_id) else {
+            continue;
+        };
         let mut unmet = Vec::new();
         for prereq in &prd.prerequisites {
-            if !submitted.contains(prereq) {
+            let Some(dep) = prd_by_id.get(prereq) else {
                 unmet.push(UnmetPrdPrerequisite {
                     prd_id: prereq.clone(),
                     missing: true,
@@ -2195,10 +2220,14 @@ pub(crate) fn compute_prd_prerequisite_graph(
                     total_task_count: 0,
                 });
                 continue;
-            }
+            };
             let total_task_count = total_by_prd.get(prereq).copied().unwrap_or(0);
             let open_task_count = open_by_prd.get(prereq).copied().unwrap_or(0);
-            if total_task_count == 0 || open_task_count > 0 {
+            let dep_eligible = prd_eligibility_map
+                .get(prereq)
+                .is_some_and(|entry| entry.eligible);
+            let dep_approved = dep.status == PrdStatus::Approved;
+            if !dep_approved || total_task_count == 0 || open_task_count > 0 || !dep_eligible {
                 unmet.push(UnmetPrdPrerequisite {
                     prd_id: prereq.clone(),
                     missing: false,
@@ -2211,8 +2240,8 @@ pub(crate) fn compute_prd_prerequisite_graph(
         prd_eligibility_map.insert(
             prd.prd_id.clone(),
             PrdEligibility {
-                prd_id: prd.prd_id,
-                prerequisites: prd.prerequisites,
+                prd_id: prd.prd_id.clone(),
+                prerequisites: prd.prerequisites.clone(),
                 unmet_prerequisites: unmet,
                 eligible,
             },

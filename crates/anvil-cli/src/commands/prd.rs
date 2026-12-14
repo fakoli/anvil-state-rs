@@ -837,29 +837,35 @@ pub fn handle_prd(
                     notice.line, notice.section, notice.message
                 ));
             }
+            for warning in outcome.warnings() {
+                text.push_str(&format!("\nWarning: {warning}"));
+            }
             let display_text = if contains_disallowed_secret_input(&text) {
                 redact_text(&text)
             } else {
                 text
             };
-            let display_json = redact_json_value_preserving_d001_fields(
-                &json!({
-                    "outcome": outcome_label,
-                    "event_id": event_id,
-                    "workspace_key": ws.workspace_key,
-                    "prd_id": prd_id,
-                    "title": prd_view.title,
-                    "status": prd_view.status,
-                    "revision": prd_view.revision,
-                    "source_sha256": prd_view.content_sha256,
-                    "material_sha256": prd_view.material_sha256,
-                    "managed_prd_path": managed_path.display().to_string(),
-                    "requirement_count": parsed.requirements.len(),
-                    "task_count": parsed.tasks.len(),
-                    "parse_notices": parsed.notices,
-                }),
-                |_| true,
-            );
+            let mut raw_json = json!({
+                "outcome": outcome_label,
+                "event_id": event_id,
+                "workspace_key": ws.workspace_key,
+                "prd_id": prd_id,
+                "title": prd_view.title,
+                "status": prd_view.status,
+                "revision": prd_view.revision,
+                "source_sha256": prd_view.content_sha256,
+                "material_sha256": prd_view.material_sha256,
+                "managed_prd_path": managed_path.display().to_string(),
+                "requirement_count": parsed.requirements.len(),
+                "task_count": parsed.tasks.len(),
+                "parse_notices": parsed.notices,
+            });
+            if !outcome.warnings().is_empty()
+                && let Some(obj) = raw_json.as_object_mut()
+            {
+                obj.insert("warnings".to_owned(), json!(outcome.warnings()));
+            }
+            let display_json = redact_json_value_preserving_d001_fields(&raw_json, |_| true);
             Ok((display_text, display_json))
         }
         PrdCommand::Show {

@@ -395,6 +395,17 @@ pub enum StoreError {
         /// Ordered PRD IDs forming the cycle (including closing node).
         cycle_nodes: Vec<anvil_core::PrdId>,
     },
+
+    /// Approving a PRD was refused because one or more declared prerequisite PRDs are unmet (`R011`, `T109`).
+    #[error("Cannot approve {prd_id}: unmet prerequisite PRDs: {reason}")]
+    UnmetPrdPrerequisites {
+        /// Target PRD identifier whose approval was refused.
+        prd_id: String,
+        /// Structured list of unmet prerequisite PRDs.
+        unmet: Vec<crate::snapshot::UnmetPrdPrerequisite>,
+        /// Human-readable summary naming each unmet prerequisite and its open task count/status.
+        reason: String,
+    },
 }
 
 impl StoreError {

@@ -857,8 +857,24 @@ Also depends on PRD-a.
             .unwrap();
     }
 
-    // Normal approve of B refuses, naming PRD-a and its 2 open tasks.
+    // Normal approve of B without authority MUST report ApprovalRequired (not UnmetPrdPrerequisites) (`F2`).
     let inspected_b = store.get_prd(&prd_b).unwrap();
+    let unauth_non_forced = approve(
+        &store,
+        &inspected_b,
+        None,
+        None,
+        actor(),
+        now.checked_add_secs(24).unwrap(),
+    )
+    .unwrap_err();
+    assert_eq!(
+        unauth_non_forced.kind,
+        RefusalKind::ApprovalRequired,
+        "authority check must run before prerequisite check under state.lock"
+    );
+
+    // Normal approve of B with valid authority refuses, naming PRD-a and its 2 open tasks.
     let refused = approve(
         &store,
         &inspected_b,

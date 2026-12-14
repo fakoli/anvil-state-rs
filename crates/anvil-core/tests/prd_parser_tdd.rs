@@ -2804,6 +2804,14 @@ Standalone PRD with no prerequisites.
 ";
     let parsed_none = parse_prd(none_md).unwrap();
     assert!(parsed_none.prerequisites.is_empty());
+    let backtick_none_md =
+        none_md.replace("**Depends on PRDs:** None", "**Depends on PRDs:** `None`");
+    let parsed_backtick_none = parse_prd(&backtick_none_md).unwrap();
+    assert!(
+        parsed_backtick_none.prerequisites.is_empty(),
+        "backticked `None` must not parse as PRD-None: {:?}",
+        parsed_backtick_none.prerequisites
+    );
     let serialized = serde_json::to_string(&parsed_none).unwrap();
     assert!(
         !serialized.contains("\"prerequisites\""),

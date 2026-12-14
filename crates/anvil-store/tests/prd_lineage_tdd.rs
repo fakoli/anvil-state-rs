@@ -4635,5 +4635,94 @@ Creates cycle PRD-a -> PRD-c -> PRD-b -> PRD-a.
         let elig_b_done = store.prd_eligibility(&prd_b).unwrap();
         assert!(elig_b_done.eligible);
         assert!(elig_b_done.unmet_prerequisites.is_empty());
+
+        // F3a: Transitive ineligibility — if PRD-b is approved & its tasks closed while PRD-a
+        // is revised back to Draft (so PRD-b becomes ineligible), PRD-c MUST ALSO be ineligible!
+        store
+            .transition_prd(
+                &prd_b,
+                PrdStatus::Reviewed,
+                None,
+                None,
+                actor("human:owner"),
+                t0.checked_add_secs(10).unwrap(),
+            )
+            .unwrap();
+        store
+            .transition_prd(
+                &prd_b,
+                PrdStatus::Approved,
+                None,
+                Some(&authority),
+                actor("human:owner"),
+                t0.checked_add_secs(11).unwrap(),
+            )
+            .unwrap();
+        let task_b = TaskId::new("b:T001").unwrap();
+        store
+            .create_task(
+                CreateTaskInput {
+                    task_id: task_b.clone(),
+                    prd_id: prd_b.clone(),
+                    title: "PRD-b task".to_owned(),
+                    acceptance_criteria: vec!["Done".to_owned()],
+                    conflict_files: Vec::new(),
+                    conflict_groups: Vec::new(),
+                    depends_on: Vec::new(),
+                    verification_contract: VerificationContract::default(),
+                },
+                actor("human:owner"),
+                t0.checked_add_secs(12).unwrap(),
+            )
+            .unwrap();
+        store
+            .transition_task(
+                &task_b,
+                TaskStatus::Closed,
+                Some("Completed PRD-b".to_owned()),
+                actor("human:owner"),
+                t0.checked_add_secs(13).unwrap(),
+            )
+            .unwrap();
+        assert!(
+            store.prd_eligibility(&prd_c).unwrap().eligible,
+            "PRD-c should be eligible once both PRD-a and PRD-b are approved and completed"
+        );
+
+        // F3b: Revising PRD-a demotes PRD-a to Draft; even though PRD-a's old task is Closed,
+        // PRD-b (direct) and PRD-c (transitive) must both become ineligible!
+        let md_a_v2 = "\
+# Project: PRD A
+
+## Summary
+
+Revised foundation PRD now back in draft.
+
+## Goals
+
+- Land revised foundation.
+
+## Requirements
+
+- R001: Provide revised foundation.
+";
+        store
+            .sync_prd_bytes(
+                prd_a.clone(),
+                md_a_v2.as_bytes(),
+                ParsedPrdSyncMetadata::from_parsed_prd(&parse_prd(md_a_v2).unwrap()),
+                actor("human:owner"),
+                t0.checked_add_secs(14).unwrap(),
+            )
+            .unwrap();
+        assert_eq!(store.get_prd(&prd_a).unwrap().status, PrdStatus::Draft);
+        assert!(
+            !store.prd_eligibility(&prd_b).unwrap().eligible,
+            "revised-to-Draft prerequisite PRD-a must make PRD-b ineligible"
+        );
+        assert!(
+            !store.prd_eligibility(&prd_c).unwrap().eligible,
+            "transitive ineligibility must propagate from PRD-a -> PRD-b -> PRD-c"
+        );
     }
 }

@@ -1127,11 +1127,8 @@ Build packets from approved PRD text.
 fn t109_next_withholds_forced_approved_prd_until_prerequisites_complete() {
     use anvil_actions::claims::next;
     use anvil_actions::plan::approve_with_options;
-    use anvil_core::{
-        ActorId, ApprovalAuthority, EvidenceGatePolicy, PrdId, PrdStatus, ProjectId, TaskId,
-        TaskStatus, Timestamp, VerificationContract, parse_prd,
-    };
-    use anvil_store::{CreateTaskInput, ParsedPrdSyncMetadata, Store};
+    use anvil_core::{ApprovalAuthority, EvidenceGatePolicy, PrdStatus, ProjectId, parse_prd};
+    use anvil_store::ParsedPrdSyncMetadata;
 
     let tmp = tempfile::TempDir::new().unwrap();
     let state_dir = tmp.path().join(".anvil-rs");
@@ -1289,7 +1286,7 @@ Depends on PRD-a.
         "next must withhold tasks from force-approved PRD-b while PRD-a is unfinished: {next_for_b:?}"
     );
 
-    // Unfiltered `next` picks A's task even though B's task has Critical priority.
+    // Unfiltered `next` picks A's task even though B's task has an earlier `created_at`.
     let next_any = next(
         &state_dir,
         None,

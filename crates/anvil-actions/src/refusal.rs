@@ -93,7 +93,7 @@ impl RefusalKind {
             ),
             Self::UnmetPrdPrerequisites => (
                 "unmet_prd_prerequisites",
-                "Complete prerequisite PRDs before approving this PRD, or pass --force to override.",
+                "Complete prerequisite PRDs before approving this PRD.",
             ),
             Self::StaleRevision => ("stale_revision", "The PRD changed after it was inspected."),
             Self::ApprovalRequired => (
@@ -316,6 +316,7 @@ impl From<&StoreError> for RefusalKind {
             StoreError::AlreadyInitialized(_) => Kind::AlreadyInitialized,
             StoreError::AlreadyExists { .. } => Kind::AlreadyExists,
             StoreError::PrdPrerequisiteCycle { .. } => Kind::InvalidInput,
+            StoreError::UnmetPrdPrerequisites { .. } => Kind::UnmetPrdPrerequisites,
             StoreError::Transition(TransitionError::InvalidTaskTransition { .. }) => {
                 Kind::InvalidInput
             }

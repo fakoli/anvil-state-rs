@@ -80,7 +80,8 @@ pub fn approve(
 /// Approve an inspected PRD with an explicit, separate prerequisite-override flag (`R011`, `T109`).
 ///
 /// `force_prerequisites` bypasses ONLY the prerequisite-completion check. Normal approval
-/// authority (`authority`) and inspected-revision checks are always enforced unchanged.
+/// authority (`authority`) and inspected-revision checks are always enforced atomically
+/// under `state.lock` before prerequisite eligibility is evaluated.
 pub fn approve_with_options(
     store: &Store,
     inspected: &PrdView,
@@ -90,37 +91,14 @@ pub fn approve_with_options(
     actor: ActorId,
     now: Timestamp,
 ) -> Result<Event, Refusal> {
-    if !force_prerequisites {
-        let eligibility = store.prd_eligibility(&inspected.prd_id)?;
-        if !eligibility.eligible {
-            let unmet: Vec<String> = eligibility
-                .unmet_prerequisites
-                .iter()
-                .map(|prereq| {
-                    if prereq.missing {
-                        format!("{} (not submitted yet)", prereq.prd_id)
-                    } else if prereq.total_task_count == 0 {
-                        format!("{} (0 open tasks; not yet planned)", prereq.prd_id)
-                    } else {
-                        let unit = if prereq.open_task_count == 1 {
-                            "task"
-                        } else {
-                            "tasks"
-                        };
-                        format!("{} ({} open {unit})", prereq.prd_id, prereq.open_task_count)
-                    }
-                })
-                .collect();
-            return Err(
-                Refusal::new(RefusalKind::UnmetPrdPrerequisites).with_detail(format!(
-                    "Cannot approve {}: unmet prerequisite PRDs: {}",
-                    inspected.prd_id,
-                    unmet.join(", ")
-                )),
-            );
-        }
-    }
-    Ok(store.approve_inspected_prd(inspected, note, authority, actor, now)?)
+    Ok(store.approve_inspected_prd_with_options(
+        inspected,
+        note,
+        authority,
+        force_prerequisites,
+        actor,
+        now,
+    )?)
 }
 
 #[derive(Debug, PartialEq, Eq)]

@@ -1551,10 +1551,17 @@ impl Store {
 
             // 5. Reject prerequisite self-dependencies and cross-PRD cycles BEFORE touching any
             // managed file, event log, or SQLite row (`R011`, `T108`).
-            let existing_prds = projection::list_prds(conn)?;
-            validate_no_prd_prerequisite_cycle(&prd_id, &metadata.prerequisites, &existing_prds)?;
-            let warnings =
-                missing_prerequisite_warnings(&prd_id, &metadata.prerequisites, &existing_prds);
+            let warnings = if metadata.prerequisites.is_empty() {
+                Vec::new()
+            } else {
+                let existing_prds = projection::list_prds(conn)?;
+                validate_no_prd_prerequisite_cycle(
+                    &prd_id,
+                    &metadata.prerequisites,
+                    &existing_prds,
+                )?;
+                missing_prerequisite_warnings(&prd_id, &metadata.prerequisites, &existing_prds)
+            };
 
             ensure_managed_prds_dir(&prds_dir)?;
             ensure_managed_prds_dir(&verified_dir)?;
@@ -2120,13 +2127,12 @@ fn validate_no_prd_prerequisite_cycle(
             cycle_nodes: vec![prd_id.clone(), prd_id.clone()],
         });
     }
-    let mut adj: BTreeMap<PrdId, Vec<PrdId>> = existing_prds
+    let adj: BTreeMap<&PrdId, &[PrdId]> = existing_prds
         .iter()
-        .map(|p| (p.prd_id.clone(), p.prerequisites.clone()))
+        .map(|p| (&p.prd_id, p.prerequisites.as_slice()))
         .collect();
-    adj.insert(prd_id.clone(), candidate_prereqs.to_vec());
 
-    let mut visited = BTreeSet::new();
+    let mut visited: BTreeSet<&PrdId> = BTreeSet::new();
     let mut path = vec![prd_id.clone()];
     for prereq in candidate_prereqs {
         if find_cycle_path(prereq, prd_id, &adj, &mut visited, &mut path) {
@@ -2145,23 +2151,23 @@ fn validate_no_prd_prerequisite_cycle(
     Ok(())
 }
 
-fn find_cycle_path(
-    current: &PrdId,
+fn find_cycle_path<'a>(
+    current: &'a PrdId,
     target: &PrdId,
-    adj: &BTreeMap<PrdId, Vec<PrdId>>,
-    visited: &mut BTreeSet<PrdId>,
+    adj: &BTreeMap<&'a PrdId, &'a [PrdId]>,
+    visited: &mut BTreeSet<&'a PrdId>,
     path: &mut Vec<PrdId>,
 ) -> bool {
     if current == target {
         path.push(target.clone());
         return true;
     }
-    if !visited.insert(current.clone()) {
+    if !visited.insert(current) {
         return false;
     }
     path.push(current.clone());
     if let Some(neighbors) = adj.get(current) {
-        for next in neighbors {
+        for next in *neighbors {
             if find_cycle_path(next, target, adj, visited, path) {
                 return true;
             }
