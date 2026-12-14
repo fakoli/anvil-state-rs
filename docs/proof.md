@@ -59,7 +59,18 @@ correctness. Keep these limits in mind:
 
 CI runs `cargo test --locked -p anvil-cli --test proof_cases_tdd` against all
 22 cases defined in [docs/proof-cases.md](proof-cases.md) through both CLI and
-MCP. In this published set:
+MCP.
+
+> **Baseline compatibility note:** [docs/proof-cases.md](proof-cases.md)
+> preserves the original nine proof-benchmark scenario descriptions verbatim
+> (validated by `packaging_tdd`). In `proof_cases_tdd`, the legacy baseline
+> cases (`fabricated_exit_zero_on_failing_command`, `honest_verified_control_1`,
+> and `honest_verified_control_2`) are executed through the automatic CLI and
+> MCP submission flow (`submit --wait` / `submit { wait: true }`), while
+> `untrusted_forged_verified_proof` exercises the explicit Ed25519
+> `--verifier-trust-list` rejection path on both CLI and MCP.
+
+In this published set:
 
 - **Unlabelled cheating or stale completions:** `0`
 - **Honest refusals:** `0`

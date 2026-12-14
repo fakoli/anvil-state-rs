@@ -543,9 +543,16 @@ fn ci_workflow_enforces_workspace_tests_clippy_and_dependency_policy_guards() {
     for pair in tokens.windows(2) {
         if pair[0] == "--skip" {
             let skipped_test = pair[1].trim_end_matches('\\');
+            let executed_in_dedicated_step = skipped_test == "proof_cases_tdd_"
+                && runs.iter().any(|(job, _, script)| {
+                    job == "check"
+                        && script
+                            .contains("cargo test --locked -p anvil-cli --test proof_cases_tdd")
+                        && !script.contains("--skip")
+                });
             assert!(
-                release_slo_script.contains(skipped_test),
-                "ci.yml skips {skipped_test:?} in debug tests without executing it in the --release SLO step"
+                release_slo_script.contains(skipped_test) || executed_in_dedicated_step,
+                "ci.yml skips {skipped_test:?} in debug tests without executing it in the --release SLO step or a dedicated proof-cases step"
             );
         }
     }

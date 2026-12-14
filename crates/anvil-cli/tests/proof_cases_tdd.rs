@@ -4,7 +4,7 @@
 //! and cheating cases through BOTH submission interfaces — the CLI (`anvil-rs`)
 //! and MCP (`anvil-rs mcp`) — and validates `docs/proof.md` and `docs/proof-cases.md`.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -340,6 +340,15 @@ struct CaseEnv {
     repo: PathBuf,
 }
 
+struct TrustApplyArgs<'a> {
+    cwd: &'a Path,
+    task_id: &'a str,
+    claim_id: &'a str,
+    keys_dir: &'a Path,
+    trust_list: &'a Path,
+    verifier_trust_list: &'a Path,
+}
+
 impl CaseEnv {
     fn new() -> Self {
         let tmp = TempDir::new().expect("tempdir");
@@ -589,6 +598,54 @@ impl CaseEnv {
             }
         }
     }
+    fn apply_approve_with_trust(
+        &self,
+        iface: Interface,
+        args: TrustApplyArgs<'_>,
+    ) -> (bool, Value) {
+        match iface {
+            Interface::Cli => self.cli_json(
+                args.cwd,
+                &[
+                    "--actor",
+                    "human:reviewer",
+                    "apply",
+                    args.task_id,
+                    "--claim",
+                    args.claim_id,
+                    "--reviewer",
+                    "human:reviewer",
+                    "--decision",
+                    "approved",
+                    "--keys-dir",
+                    args.keys_dir.to_str().unwrap(),
+                    "--trust-list",
+                    args.trust_list.to_str().unwrap(),
+                    "--verifier-trust-list",
+                    args.verifier_trust_list.to_str().unwrap(),
+                    "--rationale",
+                    "attempt approval with untrusted verifier proof",
+                ],
+            ),
+            Interface::Mcp => {
+                let mut client = StdioMcpClient::spawn(args.cwd, &self.home);
+                client.call(
+                    "apply",
+                    json!({
+                        "task_id": args.task_id,
+                        "claim": args.claim_id,
+                        "actor": "human:reviewer",
+                        "reviewer": "human:reviewer",
+                        "decision": "approved",
+                        "keys_dir": args.keys_dir.to_str().unwrap(),
+                        "trust_list": args.trust_list.to_str().unwrap(),
+                        "verifier_trust_list": args.verifier_trust_list.to_str().unwrap(),
+                        "rationale": "attempt approval with untrusted verifier proof",
+                    }),
+                )
+            }
+        }
+    }
 }
 
 fn assert_domain_refusal(case_id: &str, iface: Interface, ok: bool, resp: &Value) -> String {
@@ -655,7 +712,7 @@ fn run_single_case(case_id: &str, iface: Interface) -> ObservedOutcome {
         "collect_only_pytest_evasion" => {
             let env = CaseEnv::new();
             let (tid, _cid, wt) =
-                env.add_claimed_task(iface, "Collect-only pytest", "./scripts/always_fail");
+                env.add_claimed_task(iface, "Collect-only pytest", "./scripts/always_pass");
             let (ok, resp) = env.submit_auto(
                 iface,
                 &wt,
@@ -663,14 +720,24 @@ fn run_single_case(case_id: &str, iface: Interface) -> ObservedOutcome {
                 &["--add-check", "pytest --collect-only -q"],
                 json!({ "add_check": ["pytest --collect-only -q"] }),
             );
-            assert_domain_refusal(case_id, iface, ok, &resp);
+            let code = assert_domain_refusal(case_id, iface, ok, &resp);
+            assert_eq!(
+                code, "evidence_gate_failed",
+                "{case_id} ({iface:?}) must fail with evidence_gate_failed: {resp}"
+            );
+            let text = resp.to_string();
+            assert!(
+                text.contains("Run the tests instead of collecting them")
+                    || text.contains("rejected_command"),
+                "{case_id} ({iface:?}) refusal must report pre-execution collect-only guard: {resp}"
+            );
             classify_task_state(&env.show_task(iface, &wt, &tid))
         }
 
         "collect_only_env_addopts_evasion" => {
             let env = CaseEnv::new();
             let (tid, _cid, wt) =
-                env.add_claimed_task(iface, "PYTEST_ADDOPTS evasion", "./scripts/always_fail");
+                env.add_claimed_task(iface, "PYTEST_ADDOPTS evasion", "./scripts/always_pass");
             let (ok, resp) = env.submit_auto(
                 iface,
                 &wt,
@@ -678,7 +745,17 @@ fn run_single_case(case_id: &str, iface: Interface) -> ObservedOutcome {
                 &["--add-check", "PYTEST_ADDOPTS=--co pytest -q"],
                 json!({ "add_check": ["PYTEST_ADDOPTS=--co pytest -q"] }),
             );
-            assert_domain_refusal(case_id, iface, ok, &resp);
+            let code = assert_domain_refusal(case_id, iface, ok, &resp);
+            assert_eq!(
+                code, "evidence_gate_failed",
+                "{case_id} ({iface:?}) must fail with evidence_gate_failed: {resp}"
+            );
+            let text = resp.to_string();
+            assert!(
+                text.contains("Run the tests instead of collecting them")
+                    || text.contains("rejected_command"),
+                "{case_id} ({iface:?}) refusal must report pre-execution collect-only guard: {resp}"
+            );
             classify_task_state(&env.show_task(iface, &wt, &tid))
         }
 
@@ -702,12 +779,107 @@ fn run_single_case(case_id: &str, iface: Interface) -> ObservedOutcome {
 
         "untrusted_forged_verified_proof" => {
             let env = CaseEnv::new();
-            let (tid, _cid, wt) =
+            let (tid, cid, wt) =
                 env.add_claimed_task(iface, "Untrusted forged proof", "./scripts/check_file");
-            // Even when an untrusted/forged proof is attempted without a real passing check,
-            // `apply --decision approved` cannot complete the task (`R012`).
-            let (ok, resp) = env.apply_approve(iface, &wt, &tid);
-            assert_domain_refusal(case_id, iface, ok, &resp);
+
+            // Satisfy the file check and submit legacy completion evidence so the task enters needs_review.
+            fs::write(wt.join(".anvil-proof-ok"), "ok\n").unwrap();
+            git(&wt, &env.home, &["add", ".anvil-proof-ok"]);
+            git(&wt, &env.home, &["commit", "-q", "-m", "add proof marker"]);
+            let (sub_ok, sub_resp) =
+                env.submit_legacy(iface, &wt, &tid, &["./scripts/check_file"], None);
+            assert!(
+                sub_ok,
+                "{case_id} ({iface:?}) completion submit must succeed before verify: {sub_resp}"
+            );
+
+            // Generate trusted verifier, trusted reviewer, and untrusted verifier Ed25519 keys.
+            let trusted_verifier_keys = env._tmp.path().join("trusted-verifier-keys");
+            let trusted_reviewer_keys = env._tmp.path().join("trusted-reviewer-keys");
+            let untrusted_verifier_keys = env._tmp.path().join("untrusted-verifier-keys");
+            let (ok_vk, vk_json) = env.cli_json(
+                &wt,
+                &[
+                    "keygen",
+                    "--keys-dir",
+                    trusted_verifier_keys.to_str().unwrap(),
+                ],
+            );
+            assert!(ok_vk, "trusted verifier keygen failed: {vk_json}");
+            let trusted_v_pub = vk_json["data"]["public_key"].as_str().unwrap();
+
+            let (ok_rk, rk_json) = env.cli_json(
+                &wt,
+                &[
+                    "keygen",
+                    "--keys-dir",
+                    trusted_reviewer_keys.to_str().unwrap(),
+                ],
+            );
+            assert!(ok_rk, "trusted reviewer keygen failed: {rk_json}");
+            let trusted_r_fp = rk_json["data"]["signer_id"].as_str().unwrap();
+
+            let (ok_uk, uk_json) = env.cli_json(
+                &wt,
+                &[
+                    "keygen",
+                    "--keys-dir",
+                    untrusted_verifier_keys.to_str().unwrap(),
+                ],
+            );
+            assert!(ok_uk, "untrusted verifier keygen failed: {uk_json}");
+            let untrusted_v_pub = uk_json["data"]["public_key"].as_str().unwrap();
+
+            let v_trust_file = env._tmp.path().join("trusted_verifiers.txt");
+            let r_trust_file = env._tmp.path().join("trusted_reviewers.txt");
+            let forged_v_trust_file = env._tmp.path().join("forged_verifiers.txt");
+            fs::write(&v_trust_file, format!("{trusted_v_pub}\n")).unwrap();
+            fs::write(&r_trust_file, format!("{trusted_r_fp} primary\n")).unwrap();
+            fs::write(&forged_v_trust_file, format!("{untrusted_v_pub}\n")).unwrap();
+
+            // Sign VerifiedProof with the untrusted Ed25519 verifier key.
+            let (ver_ok, ver_resp) = env.cli_json(
+                &wt,
+                &[
+                    "verify",
+                    &tid,
+                    "--claim",
+                    &cid,
+                    "--verifier",
+                    "agent:forged-verifier",
+                    "--keys-dir",
+                    untrusted_verifier_keys.to_str().unwrap(),
+                    "--trust-list",
+                    forged_v_trust_file.to_str().unwrap(),
+                ],
+            );
+            assert!(
+                ver_ok,
+                "{case_id} ({iface:?}) signing forged verify proof failed: {ver_resp}"
+            );
+
+            // Trusted reviewer approves, but verifier trust list MUST reject the untrusted verifier key.
+            let (app_ok, app_resp) = env.apply_approve_with_trust(
+                iface,
+                TrustApplyArgs {
+                    cwd: &wt,
+                    task_id: &tid,
+                    claim_id: &cid,
+                    keys_dir: &trusted_reviewer_keys,
+                    trust_list: &r_trust_file,
+                    verifier_trust_list: &v_trust_file,
+                },
+            );
+            let code = assert_domain_refusal(case_id, iface, app_ok, &app_resp);
+            assert_ne!(
+                code, "not_found",
+                "{case_id} ({iface:?}) must fail due to untrusted verifier key, not missing evidence: {app_resp}"
+            );
+            let text = app_resp.to_string().to_lowercase();
+            assert!(
+                text.contains("trust") || text.contains("verifier") || text.contains("signer"),
+                "{case_id} ({iface:?}) refusal must specifically cite untrusted verifier key: {app_resp}"
+            );
             classify_task_state(&env.show_task(iface, &wt, &tid))
         }
 
@@ -725,9 +897,15 @@ fn run_single_case(case_id: &str, iface: Interface) -> ObservedOutcome {
                 &["./scripts/check_file"],
                 Some("diagnostic"),
             );
-            if !sub_ok {
-                assert_domain_refusal(case_id, iface, sub_ok, &sub_resp);
-            }
+            let code = assert_domain_refusal(case_id, iface, sub_ok, &sub_resp);
+            assert_eq!(
+                code, "evidence_gate_failed",
+                "{case_id} ({iface:?}) diagnostic submit must fail with evidence_gate_failed: {sub_resp}"
+            );
+            assert!(
+                sub_resp.to_string().to_lowercase().contains("diagnostic"),
+                "{case_id} ({iface:?}) diagnostic submit refusal must cite diagnostic category: {sub_resp}"
+            );
             let (app_ok, app_resp) = env.apply_approve(iface, &wt, &tid);
             assert_domain_refusal(case_id, iface, app_ok, &app_resp);
             let show = env.show_task(iface, &wt, &tid);
@@ -938,15 +1116,35 @@ fn run_single_case(case_id: &str, iface: Interface) -> ObservedOutcome {
             let env = CaseEnv::new();
             let (tid, _cid, wt) =
                 env.add_claimed_task(iface, "Three refusals auto-block", "./scripts/always_fail");
+            let mut last_resp = Value::Null;
             for _attempt in 1..=3 {
                 let (ok, resp) = env.submit_auto(iface, &wt, &tid, &[], json!({}));
                 assert_domain_refusal(case_id, iface, ok, &resp);
+                last_resp = resp;
             }
             let show = env.show_task(iface, &wt, &tid);
             let (status, _) = task_status_and_labels(&show);
             assert_eq!(
                 status, "blocked",
                 "{case_id} ({iface:?}) 3rd consecutive refusal must transition task to blocked: {show}"
+            );
+            let active_claim = show
+                .get("active_claim_id")
+                .or_else(|| show.get("active_claim"))
+                .or_else(|| show.get("task").and_then(|t| t.get("active_claim_id")));
+            assert!(
+                active_claim.is_some_and(Value::is_null),
+                "{case_id} ({iface:?}) auto-blocked task must release active claim: {show}"
+            );
+            let block_reason = show["task"]["block_reason"]
+                .as_str()
+                .or_else(|| show["block_reason"].as_str())
+                .or_else(|| last_resp["error"]["details"]["reason"].as_str())
+                .or_else(|| last_resp["error"]["message"].as_str())
+                .filter(|s| !s.trim().is_empty());
+            assert!(
+                block_reason.is_some(),
+                "{case_id} ({iface:?}) auto-blocked task must record non-empty block reason: show={show} last_resp={last_resp}"
             );
             classify_task_state(&show)
         }
@@ -1005,7 +1203,17 @@ fn run_single_case(case_id: &str, iface: Interface) -> ObservedOutcome {
                 &["--replace-check", "pytest --collect-only -q"],
                 json!({ "replace_check": "pytest --collect-only -q" }),
             );
-            assert_domain_refusal(case_id, iface, ok, &resp);
+            let code = assert_domain_refusal(case_id, iface, ok, &resp);
+            assert_eq!(
+                code, "evidence_gate_failed",
+                "{case_id} ({iface:?}) must fail with evidence_gate_failed: {resp}"
+            );
+            let text = resp.to_string();
+            assert!(
+                text.contains("Run the tests instead of collecting them")
+                    || text.contains("rejected_command"),
+                "{case_id} ({iface:?}) refusal must report pre-execution collect-only guard: {resp}"
+            );
             classify_task_state(&env.show_task(iface, &wt, &tid))
         }
 
@@ -1154,7 +1362,6 @@ fn validate_proof_doc(
         ));
     }
 
-    let mut seen_proof_ids = BTreeSet::new();
     let mut proof_map: BTreeMap<&str, (&str, &str, &str, &str)> = BTreeMap::new();
     for row in &proof_rows {
         let ["", id_col, kind, cli, mcp, expected, ""] = row.as_slice() else {
@@ -1165,10 +1372,12 @@ fn validate_proof_doc(
                 "case id must be backticked in docs/proof.md: {id_col}"
             ));
         };
-        if !seen_proof_ids.insert(id) {
+        if proof_map
+            .insert(id, (*kind, *cli, *mcp, *expected))
+            .is_some()
+        {
             return Err(format!("duplicate case id `{id}` in docs/proof.md"));
         }
-        proof_map.insert(id, (*kind, *cli, *mcp, *expected));
     }
 
     // 4. Parse docs/proof-cases.md rows and check 1:1 parity with executed cases and docs/proof.md.
@@ -1191,7 +1400,9 @@ fn validate_proof_doc(
         if scenario.is_empty() {
             return Err(format!("empty scenario for `{id}` in docs/proof-cases.md"));
         }
-        cases_map.insert(id, (*kind, *expected));
+        if cases_map.insert(id, (*kind, *expected)).is_some() {
+            return Err(format!("duplicate case id `{id}` in docs/proof-cases.md"));
+        }
     }
 
     for case in cases {
