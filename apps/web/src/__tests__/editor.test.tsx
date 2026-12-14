@@ -1,5 +1,6 @@
 import { PrdEditor } from "../components/PrdEditor";
-import type { PrdDocumentResponseV2 } from "../api/schema.generated";
+import { TaskEditor } from "../components/TaskEditor";
+import type { PrdDocumentResponseV2, TaskInspectionResponseV2 } from "../api/schema.generated";
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "../App";
@@ -82,10 +83,8 @@ describe("Task & PRD inline word processor, localStorage drafts, and CAS 409 rec
     fireEvent.click(screen.getByRole("button", { name: "Save New Version (v2)" }));
     const expectedMarkdown = "# New\r\nSummary\r\n" + fragment + "End";
     expect(onSavePrd.mock.calls[0]?.[0].markdown).toBe(expectedMarkdown);
-    const { getRetryRequest } = onRegisterCasHandlers.mock.calls.at(-1)?.[0];
-    expect(getRetryRequest({ ...prd, revision: 2 }).request.markdown).toBe(expectedMarkdown);
 
-    const latest = { ...prd, revision: 2, markdown: "A\nB\rC\nD" };
+    const latest = { ...prd, revision: 2, markdown: "A\nB\rC\nD", source_digest: "b".repeat(64) };
     const handlers = onRegisterCasHandlers.mock.calls.at(-1)?.[0];
     act(() => handlers.adoptServer(latest));
     for (const [edit, expected] of [
@@ -93,10 +92,11 @@ describe("Task & PRD inline word processor, localStorage drafts, and CAS 409 rec
       ["A\nB\nC\nD", "A\nB\rC\nD"],
       ["A\nB\n\nD", "A\nB\r\r\nD"],
     ] as const) {
+      onSavePrd.mockClear();
       fireEvent.change(textarea, { target: { value: edit } });
       expect(textarea.value).toBe(edit);
-      expect(onRegisterCasHandlers.mock.calls.at(-1)?.[0].getRetryRequest(latest).request.markdown)
-        .toBe(expected);
+      fireEvent.click(screen.getByRole("button", { name: "Save New Version (v2)" }));
+      expect(onSavePrd.mock.calls[0]?.[0].markdown).toBe(expected);
     }
   });
 
@@ -702,7 +702,11 @@ describe("Task & PRD inline word processor, localStorage drafts, and CAS 409 rec
           workflow: { enabled: true, versions: {}, actions: {} },
         });
       }
-      if (url.endsWith(`/api/v2/repositories/${REPO_ID}/prds/default`) && method === "GET") {
+      if (
+        (url.endsWith(`/api/v2/repositories/${REPO_ID}/prds/default`) ||
+          url.endsWith(`/api/v2/repositories/${REPO_ID}/prds/PRD-default`)) &&
+        method === "GET"
+      ) {
         return jsonResponse({
           api_version: "2.0",
           repository_id: REPO_ID,
@@ -785,7 +789,9 @@ describe("Task & PRD inline word processor, localStorage drafts, and CAS 409 rec
       screen.getByRole("button", { name: "Refresh workbench" }), "PRD markdown document", "v2",
     );
     expect(firstRender).toEqual({ value: markdown, dirty: true, shortcutPrevented: true });
-    expect(reviseBodies).toEqual([{ markdown, expected_revision: 1 }]);
+    expect(reviseBodies).toEqual([
+      { markdown, expected_revision: 1, expected_source_digest: "sha256:rev-1" },
+    ]);
     expect(await screen.findByRole("dialog", { name: /Version Conflict/i })).toBeTruthy();
     expect(textarea.value).toBe(markdown);
   });
@@ -820,5 +826,290 @@ describe("Task & PRD inline word processor, localStorage drafts, and CAS 409 rec
       expected_source_digest: "sha256:rev-2",
       markdown: draft,
     });
+  });
+
+  it("T102: retains original base identity across restart, blocks unbound legacy drafts, and discards only selected draft", () => {
+    const onSavePrd = vi.fn();
+    const shaV1 = "1".repeat(64);
+    const shaV2 = "2".repeat(64);
+    const prdV1: PrdDocumentResponseV2 = {
+      repository_id: REPO_ID,
+      prd_id: "PRD-default",
+      title: "Spec",
+      status: "draft",
+      revision: 1,
+      content_available: true,
+      is_default: true,
+      counts_by_kind: {},
+      decisions: [],
+      markdown: "# Spec\nBase v1.\n",
+      source_digest: shaV1,
+      content_digest: shaV1,
+    };
+    const prdV2: PrdDocumentResponseV2 = {
+      ...prdV1,
+      revision: 2,
+      markdown: "# Spec\nCompeting v2.\n",
+      source_digest: shaV2,
+      content_digest: shaV2,
+    };
+
+    // Seed an unrelated draft for another PRD to ensure discard removes only the selected draft.
+    const otherKey = `anvil:draft:prd:${REPO_ID}:PRD-other`;
+    window.localStorage.setItem(
+      otherKey,
+      JSON.stringify({ baseRevision: 1, baseDigest: shaV1, updatedAt: "", value: "# Other\n" }),
+    );
+
+    const { unmount } = render(
+      <PrdEditor
+        repositoryId={REPO_ID}
+        prd={prdV1}
+        workflowEnabled
+        saving={false}
+        onSavePrd={onSavePrd}
+        onRequestPrdAction={vi.fn()}
+        onRegisterCasHandlers={vi.fn()}
+      />,
+    );
+    const localDraft = "# Spec\nMy unsaved draft.\n";
+    fireEvent.change(screen.getByLabelText("PRD markdown document"), {
+      target: { value: localDraft },
+    });
+    unmount();
+
+    // Restart editor against competing server v2: original draft + base v1 are retained, zero auto-submits.
+    const restarted = render(
+      <PrdEditor
+        repositoryId={REPO_ID}
+        prd={prdV2}
+        workflowEnabled
+        saving={false}
+        onSavePrd={onSavePrd}
+        onRequestPrdAction={vi.fn()}
+        onRegisterCasHandlers={vi.fn()}
+      />,
+    );
+    expect((screen.getByLabelText("PRD markdown document") as HTMLTextAreaElement).value).toBe(
+      localDraft,
+    );
+    const compareRegion = screen.getByRole("region", {
+      name: "PRD draft comparison and reconciliation",
+    });
+    expect(compareRegion.textContent).toContain("My unsaved draft.");
+    expect(compareRegion.textContent).toContain("Competing v2.");
+    expect(onSavePrd).not.toHaveBeenCalled();
+    restarted.unmount();
+
+    // Legacy/base-less draft: remains editable for comparison, Save New Version is disabled,
+    // and discarding removes only this PRD's record.
+    window.localStorage.setItem(
+      `anvil:draft:prd:${REPO_ID}:PRD-default`,
+      JSON.stringify({ updatedAt: "", value: "# Legacy\nUnbound draft.\n" }),
+    );
+    render(
+      <PrdEditor
+        repositoryId={REPO_ID}
+        prd={prdV2}
+        workflowEnabled
+        saving={false}
+        onSavePrd={onSavePrd}
+        onRequestPrdAction={vi.fn()}
+        onRegisterCasHandlers={vi.fn()}
+      />,
+    );
+    expect((screen.getByLabelText("PRD markdown document") as HTMLTextAreaElement).value).toBe(
+      "# Legacy\nUnbound draft.\n",
+    );
+    expect(
+      (screen.getByRole("button", { name: "Save New Version (v3)" }) as HTMLButtonElement).disabled,
+    ).toBe(true);
+    fireEvent.keyDown(window, { key: "s", metaKey: true });
+    expect(onSavePrd).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole("button", { name: "Discard Draft" }));
+    expect(window.localStorage.getItem(`anvil:draft:prd:${REPO_ID}:PRD-default`)).toBeNull();
+    expect(window.localStorage.getItem(otherKey)).not.toBeNull();
+  });
+
+  it("T103 & T010: requires explicit reconciliation, blocks rebinding without verified copy, and preserves text on intervening 409", async () => {
+    const { textarea, updateServer, reviseBodies } = await openPrdEditor();
+    const localEdit = "# Spec\nLocal edit before conflict.\n";
+    fireEvent.change(textarea, { target: { value: localEdit } });
+
+    // Competing writer commits v2.
+    updateServer("# Spec\nWinner v2.\n");
+    fireEvent.click(screen.getByRole("button", { name: "Refresh workbench" }));
+
+    // Editor displays both versions, retains draft, and sends zero automatic submissions.
+    expect(
+      await screen.findByRole("region", { name: "PRD draft comparison and reconciliation" }),
+    ).toBeTruthy();
+    expect(textarea.value).toBe(localEdit);
+    expect(screen.getByText(/Winner v2\./)).toBeTruthy();
+    expect(reviseBodies).toHaveLength(0);
+
+    // Explicit Reconcile binds to v2 without auto-submitting.
+    fireEvent.click(screen.getByRole("button", { name: "Reconcile to v2" }));
+    expect(reviseBodies).toHaveLength(0);
+    expect(screen.queryByRole("region", { name: "PRD draft comparison and reconciliation" })).toBeNull();
+
+    // User merges text, then a SECOND writer commits v3 before Save New Version.
+    const reconciled = "# Spec\nMerged v2 + local edit.\n";
+    fireEvent.change(textarea, { target: { value: reconciled } });
+    updateServer("# Spec\nIntervening v3.\n");
+
+    fireEvent.click(screen.getByRole("button", { name: "Save New Version (v3)" }));
+    expect(await screen.findByRole("dialog", { name: /Version Conflict/i })).toBeTruthy();
+    expect(reviseBodies).toEqual([
+      {
+        expected_revision: 2,
+        expected_source_digest: "sha256:rev-2",
+        markdown: reconciled,
+      },
+    ]);
+    // Reconciled text is preserved!
+    expect(textarea.value).toBe(reconciled);
+
+    // Modal Reload -> Reconcile to v3 binds without auto-saving; Save New Version is a separate action.
+    fireEvent.click(screen.getByRole("button", { name: "Reload Latest Server Version" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Reconcile to v3" }));
+    expect(reviseBodies).toHaveLength(1);
+    fireEvent.click(screen.getByRole("button", { name: "Save New Version (v4)" }));
+    await waitFor(() => {
+      expect(reviseBodies).toHaveLength(2);
+      expect(screen.getByText("v4")).toBeTruthy();
+    });
+    expect(reviseBodies[1]).toEqual({
+      expected_revision: 3,
+      expected_source_digest: "sha256:rev-3",
+      markdown: reconciled,
+    });
+  });
+
+  it("T103 & T010: missing verified copy prevents rebinding and hides unverified rich context", () => {
+    const onSavePrd = vi.fn();
+    const shaV1 = "1".repeat(64);
+    const shaV2 = "2".repeat(64);
+    window.localStorage.setItem(
+      `anvil:draft:prd:${REPO_ID}:PRD-default`,
+      JSON.stringify({
+        baseRevision: 1,
+        baseDigest: shaV1,
+        updatedAt: "",
+        value: "# Spec\nLocal draft.\n",
+      }),
+    );
+
+    const unavailablePrd: PrdDocumentResponseV2 = {
+      repository_id: REPO_ID,
+      prd_id: "PRD-default",
+      title: "Spec",
+      status: "draft",
+      revision: 2,
+      content_available: false,
+      is_default: true,
+      counts_by_kind: {},
+      decisions: [],
+      markdown: null,
+      source_digest: shaV1,
+      content_digest: shaV2,
+      parse_warnings: [
+        "Verified PRD source is unavailable and the local editable file differs from the stored revision.",
+      ],
+    };
+
+    render(
+      <PrdEditor
+        repositoryId={REPO_ID}
+        prd={unavailablePrd}
+        workflowEnabled
+        saving={false}
+        onSavePrd={onSavePrd}
+        onRequestPrdAction={vi.fn()}
+        onRegisterCasHandlers={vi.fn()}
+      />,
+    );
+
+    expect(
+      screen.getByText(/Verified submitted Markdown is unavailable for v2/),
+    ).toBeTruthy();
+    expect(
+      (screen.getByRole("button", { name: "Reconcile to v2" }) as HTMLButtonElement).disabled,
+    ).toBe(true);
+    expect(screen.queryByLabelText("Saved PRD details")).toBeNull();
+  });
+
+  it("F1: TaskEditor rejects missing-base drafts fail-closed instead of adopting server revision", () => {
+    window.localStorage.setItem(
+      `anvil:draft:task:${REPO_ID}:PRD-default:T001`,
+      JSON.stringify({
+        baseRevision: null,
+        updatedAt: "",
+        value: {
+          title: "Unbound rogue task title",
+          priority: "high",
+          description: "Should never be restored",
+          acceptanceCriteriaText: "",
+          verificationCommandsText: "",
+          likelyFilesText: "",
+          revisionNote: "",
+        },
+      }),
+    );
+
+    const inspection = {
+      api_version: "2.0",
+      repository_id: REPO_ID,
+      prd_id: "PRD-default",
+      task_id: "T001",
+      stored_task_id: "T001",
+      revision: 4,
+      editable: true,
+      actions: [],
+      attempt_view: { current: null, history: null },
+      evidence_preflight: { ok: true, missing: [], warnings: [] },
+      execution: {
+        supported: false,
+        available_harnesses: [],
+        active_runs: [],
+        recent_runs: [],
+      },
+      git_diff: null,
+      task: {
+        title: "Canonical server title",
+        priority: "medium",
+        status: "ready",
+        description: "Server description",
+        acceptance_criteria: [],
+        verification: { commands: [] },
+        likely_files: [],
+        unplanned: false,
+      },
+    } as unknown as TaskInspectionResponseV2;
+
+    const onSaveRevision = vi.fn();
+    render(
+      <TaskEditor
+        repositoryId={REPO_ID}
+        inspection={inspection}
+        workflowEnabled
+        saving={false}
+        executionBusy={false}
+        executionStatus={null}
+        onSaveRevision={onSaveRevision}
+        onRequestAction={vi.fn()}
+        onPreviewRun={vi.fn()}
+        onPreviewContinue={vi.fn()}
+        onPreviewCapabilities={vi.fn()}
+        onRegisterCasHandlers={vi.fn()}
+      />,
+    );
+
+    const titleInput = screen.getByLabelText<HTMLInputElement>("Title");
+    expect(titleInput.value).toBe("Canonical server title");
+    expect(screen.queryByText("Unsaved draft")).toBeNull();
+    fireEvent.keyDown(window, { key: "s", metaKey: true });
+    expect(onSaveRevision).not.toHaveBeenCalled();
   });
 });
