@@ -31,6 +31,8 @@ fn strip_ambient_git_anvil_and_harness_env(cmd: &mut Command) {
     }
 }
 
+const GIT_CONFIG_NULL_DEVICE: &str = if cfg!(windows) { "NUL" } else { "/dev/null" };
+
 fn isolated_git_cmd(dir: &Path, home: &Path, args: &[&str]) -> String {
     let mut cmd = Command::new("git");
     strip_ambient_git_anvil_and_harness_env(&mut cmd);
@@ -42,7 +44,7 @@ fn isolated_git_cmd(dir: &Path, home: &Path, args: &[&str]) -> String {
         .env("GIT_COMMITTER_NAME", "Anvil Test")
         .env("GIT_COMMITTER_EMAIL", "anvil@example.test")
         .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_GLOBAL", GIT_CONFIG_NULL_DEVICE)
         .args(args)
         .output()
         .expect("spawn git");
@@ -76,7 +78,7 @@ fn run_json_in_dir(cwd: &Path, home: &Path, state_dir: &Path, args: &[&str]) -> 
         .env("ANVIL_RS_HOME", home.join(".anvil-rs"))
         .env("XDG_CONFIG_HOME", home.join(".config"))
         .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_GLOBAL", GIT_CONFIG_NULL_DEVICE)
         .arg("--state-dir")
         .arg(state_dir)
         .arg("--json")
@@ -214,7 +216,7 @@ fn cli_end_to_end_strict_lifecycle_verify_apply_and_replay() {
         .env("ANVIL_RS_HOME", home_dir.join(".anvil-rs"))
         .env("XDG_CONFIG_HOME", home_dir.join(".config"))
         .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_GLOBAL", GIT_CONFIG_NULL_DEVICE)
         .arg("--state-dir")
         .arg(&state_dir)
         .arg("status")
@@ -265,10 +267,13 @@ fn cli_end_to_end_strict_lifecycle_verify_apply_and_replay() {
             .expect("claim must return isolated worktree_path"),
     )
     .to_path_buf();
+    let canonical_root = fs::canonicalize(root.path()).unwrap();
+    let canonical_claim_wt = fs::canonicalize(&claim_wt).unwrap();
     assert!(
-        claim_wt.starts_with(root.path()),
-        "claim worktree must stay inside disposable tempdir: {}",
-        claim_wt.display()
+        canonical_claim_wt.starts_with(&canonical_root),
+        "claim worktree must stay inside disposable tempdir: {} (root {})",
+        canonical_claim_wt.display(),
+        canonical_root.display()
     );
 
     let (ok, submit_json) = run_json_in_dir(
@@ -598,7 +603,7 @@ fn run_cli_command_with_env(
     // Isolate from any ambient GIT_* / ANVIL_* / harness env vars in the host test runner.
     strip_ambient_git_anvil_and_harness_env(&mut cmd);
     cmd.env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null");
+        .env("GIT_CONFIG_GLOBAL", GIT_CONFIG_NULL_DEVICE);
     for &(k, v) in envs {
         cmd.env(k, v);
     }
