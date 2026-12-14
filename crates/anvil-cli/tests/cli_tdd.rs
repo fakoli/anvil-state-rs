@@ -2063,8 +2063,27 @@ fn cli_rich_prd_show_never_substitutes_the_checkout_default_for_a_named_prd() {
         assert_eq!(shown.get("readiness"), Some(&Value::Null));
         assert_eq!(shown.get("open_decisions"), Some(&Value::Null));
     }
-    let (fallback, _) = run_rich_prd(&temp, &assess);
-    assert_eq!(fallback, initial);
+    let (mut fallback, _) = run_rich_prd(&temp, &assess);
+    assert_eq!(
+        fallback["build_order"],
+        serde_json::json!(["PRD-default", "PRD-v4"])
+    );
+    assert_eq!(
+        fallback["eligible_prds"],
+        serde_json::json!(["PRD-default", "PRD-v4"])
+    );
+    let mut expected_initial = initial;
+    fallback.as_object_mut().unwrap().remove("build_order");
+    fallback.as_object_mut().unwrap().remove("eligible_prds");
+    expected_initial
+        .as_object_mut()
+        .unwrap()
+        .remove("build_order");
+    expected_initial
+        .as_object_mut()
+        .unwrap()
+        .remove("eligible_prds");
+    assert_eq!(fallback, expected_initial);
 }
 
 #[test]

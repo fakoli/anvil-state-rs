@@ -2841,10 +2841,6 @@ pub(crate) fn handle_show_prd(
         ),
     };
     let prereq_graph = store.prd_prerequisite_graph()?;
-    let any_prerequisites = prereq_graph
-        .prds
-        .values()
-        .any(|entry| !entry.prerequisites.is_empty());
     let eligibility = prereq_graph.prds.get(&prd_id);
     let prerequisites = eligibility
         .map(|e| e.prerequisites.clone())
@@ -2882,12 +2878,10 @@ pub(crate) fn handle_show_prd(
         "prerequisites": prerequisites,
         "unmet_prerequisites": unmet_prerequisites,
         "eligible": eligible,
+        "build_order": prereq_graph.topological_order,
+        "eligible_prds": prereq_graph.eligible_prds,
         "lineage": lineage,
     });
-    if any_prerequisites {
-        payload["build_order"] = json!(prereq_graph.topological_order);
-        payload["eligible_prds"] = json!(prereq_graph.eligible_prds);
-    }
     attach_mcp_notices(
         &mut payload,
         deliver_mcp_notices(&ws.state_dir, actor.as_str(), now),

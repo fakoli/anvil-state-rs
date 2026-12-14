@@ -1,11 +1,12 @@
 import { useEffect, useMemo, useState } from "react";
 import type { ClaimTelemetryV2 } from "../api/schema.generated";
-import type {
-  ParsedSnapshot,
-  PrdEntry,
-  TaskEntry,
-  UnmetPrdPrerequisite,
-  WorkflowActionEntry,
+import {
+  statusToColumn,
+  type ParsedSnapshot,
+  type PrdEntry,
+  type TaskEntry,
+  type UnmetPrdPrerequisite,
+  type WorkflowActionEntry,
 } from "../api/snapshotTypes";
 import { ColumnsView } from "./ColumnsView";
 import { DependencyGraph } from "./DependencyGraph";
@@ -51,7 +52,11 @@ function formatUnmetPrerequisite(unmet: UnmetPrdPrerequisite): string {
   return `${unmet.prd_id} (unmet)`;
 }
 
-function formatPrdOptionLabel(prd: PrdEntry, showPrerequisiteBadges: boolean): string {
+function formatPrdOptionLabel(
+  prd: PrdEntry,
+  showPrerequisiteBadges: boolean,
+  isComplete: boolean,
+): string {
   const base = prd.unplanned ? prd.title : `${prd.title} (${prd.prd_id})`;
   if (!showPrerequisiteBadges || prd.unplanned) {
     return base;
@@ -59,6 +64,9 @@ function formatPrdOptionLabel(prd: PrdEntry, showPrerequisiteBadges: boolean): s
   const unmet = prd.unmet_prerequisites ?? [];
   if (unmet.length > 0) {
     return `${base} — waiting on ${unmet.map(formatUnmetPrerequisite).join(", ")}`;
+  }
+  if (isComplete) {
+    return `${base} — complete`;
   }
   if (prd.eligible !== false) {
     return `${base} — next eligible`;
@@ -100,7 +108,29 @@ export function LeftPane({
       !item.unplanned &&
       ((item.prerequisites?.length ?? 0) > 0 || (item.unmet_prerequisites?.length ?? 0) > 0),
   );
+  const completedPrdIds = useMemo(() => {
+    const counts = new Map<string, { total: number; closed: number }>();
+    for (const task of parsedSnapshot?.tasks ?? []) {
+      if (task.unplanned) {
+        continue;
+      }
+      const entry = counts.get(task.prd_id) ?? { total: 0, closed: 0 };
+      entry.total += 1;
+      if (statusToColumn(task.status) === "closed") {
+        entry.closed += 1;
+      }
+      counts.set(task.prd_id, entry);
+    }
+    const done = new Set<string>();
+    for (const [prdId, { total, closed }] of counts) {
+      if (total > 0 && closed === total) {
+        done.add(prdId);
+      }
+    }
+    return done;
+  }, [parsedSnapshot]);
   const activeUnmet = activePrd?.unmet_prerequisites ?? [];
+  const activePrdComplete = activePrd ? completedPrdIds.has(activePrd.prd_id) : false;
 
   const visibleTasks = useMemo(() => {
     const allTasks = parsedSnapshot?.tasks ?? [];
@@ -139,7 +169,11 @@ export function LeftPane({
               ) : (
                 prds.map((prd) => (
                   <option key={prd.prd_id} value={prd.prd_id}>
-                    {formatPrdOptionLabel(prd, showPrerequisiteBadges)}
+                    {formatPrdOptionLabel(
+                      prd,
+                      showPrerequisiteBadges,
+                      completedPrdIds.has(prd.prd_id),
+                    )}
                   </option>
                 ))
               )}
@@ -157,6 +191,16 @@ export function LeftPane({
               activePrd &&
               !activePrd.unplanned &&
               activeUnmet.length === 0 &&
+              activePrdComplete && (
+                <span className="prd-status-pill" data-testid="prd-complete-badge">
+                  complete
+                </span>
+              )}
+            {showPrerequisiteBadges &&
+              activePrd &&
+              !activePrd.unplanned &&
+              activeUnmet.length === 0 &&
+              !activePrdComplete &&
               activePrd.eligible !== false && (
                 <span className="prd-status-pill" data-testid="prd-eligible-badge">
                   next eligible

@@ -74,8 +74,6 @@ export interface WorkflowActionEntry {
 
 export interface ParsedSnapshot {
   prds: PrdEntry[];
-  buildOrder: string[];
-  eligiblePrds: string[];
   features: FeatureEntry[];
   tasks: TaskEntry[];
   workflowEnabled: boolean;
@@ -191,13 +189,6 @@ export function parseSnapshotData(
       eligible,
     });
   }
-
-  const buildOrder = Array.isArray(payloadObj.build_order)
-    ? payloadObj.build_order.filter((id): id is string => typeof id === "string")
-    : prds.map((p) => p.prd_id);
-  const eligiblePrds = Array.isArray(payloadObj.eligible_prds)
-    ? payloadObj.eligible_prds.filter((id): id is string => typeof id === "string")
-    : prds.filter((p) => p.eligible !== false).map((p) => p.prd_id);
 
   const rawFeatures = Array.isArray(payloadObj.features) ? payloadObj.features : [];
   const features: FeatureEntry[] = [];
@@ -332,8 +323,6 @@ export function parseSnapshotData(
 
   return {
     prds,
-    buildOrder,
-    eligiblePrds,
     features,
     tasks,
     workflowEnabled,

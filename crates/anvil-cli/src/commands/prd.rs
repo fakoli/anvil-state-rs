@@ -1123,12 +1123,10 @@ pub fn handle_prd(
                 "prerequisites": prerequisites,
                 "unmet_prerequisites": unmet_prerequisites,
                 "eligible": eligible,
+                "build_order": prereq_graph.topological_order,
+                "eligible_prds": prereq_graph.eligible_prds,
                 "lineage": lineage,
             });
-            if any_prerequisites {
-                raw_json["build_order"] = json!(prereq_graph.topological_order);
-                raw_json["eligible_prds"] = json!(prereq_graph.eligible_prds);
-            }
             if let Some(ref draft_str) = exported_draft_path {
                 raw_json["exported_draft_path"] = json!(draft_str);
             }

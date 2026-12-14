@@ -385,4 +385,125 @@ describe("LeftPane, PRD selector, and StagesView", () => {
       "waiting on PRD-mid (unplanned)",
     );
   });
+
+  it("gap_new_18_f3: labels completed upstream PRD as complete rather than next eligible", async () => {
+    const fetchMock = vi.fn<typeof fetch>().mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.endsWith("/api/v2/catalog")) {
+        return jsonResponse({
+          api_version: "2.0",
+          machine: { id: "local", kind: "local", label: "dev" },
+          repositories: [
+            {
+              id: REPO_ID,
+              label: "anvil",
+              project_id: "anvil-ui-v2",
+              expected_schema_version: 28,
+              native_writer: true,
+              writable: true,
+            },
+          ],
+          workflow: { enabled: true, actor: "operator", reason: null },
+          csrf_token: "csrf-1",
+        });
+      }
+      if (url.endsWith("/api/v2/inbox")) {
+        return jsonResponse({
+          api_version: "2.0",
+          observed_at: "2026-12-07T15:00:00Z",
+          summary: {
+            repositories_total: 1,
+            repositories_ok: 1,
+            repositories_failed: 0,
+            needs_review_count: 0,
+            decision_count: 0,
+          },
+          tasks: [],
+          decisions: [],
+          repository_errors: [],
+        });
+      }
+      if (url.includes(`/api/v2/repositories/${REPO_ID}/snapshot`)) {
+        return jsonResponse({
+          api_version: "2.0",
+          observed_at: "2026-12-07T15:00:00Z",
+          machine: { id: "local", kind: "local", label: "dev" },
+          repository: {
+            id: REPO_ID,
+            label: "anvil",
+            project_id: "anvil-ui-v2",
+            expected_schema_version: 28,
+            native_writer: true,
+            writable: true,
+          },
+          snapshot: {
+            payload: {
+              build_order: ["PRD-zeta", "PRD-mid"],
+              eligible_prds: ["PRD-zeta", "PRD-mid"],
+              prds: [
+                {
+                  id: "PRD-zeta",
+                  ref: { prd_id: "zeta" },
+                  title: "Zeta Base",
+                  status: "approved",
+                  prerequisites: [],
+                  unmet_prerequisites: [],
+                  eligible: true,
+                },
+                {
+                  id: "PRD-mid",
+                  ref: { prd_id: "mid" },
+                  title: "Mid Layer",
+                  status: "approved",
+                  prerequisites: ["PRD-zeta"],
+                  unmet_prerequisites: [],
+                  eligible: true,
+                },
+              ],
+              features: [],
+              tasks: [
+                {
+                  id: "zeta:T001",
+                  ref: { prd_id: "zeta", task_id: "T001" },
+                  prd_ref: { prd_id: "zeta" },
+                  unplanned: false,
+                  local_id: "T001",
+                  title: "Finish zeta",
+                  status: "done",
+                },
+                {
+                  id: "mid:T001",
+                  ref: { prd_id: "mid", task_id: "T001" },
+                  prd_ref: { prd_id: "mid" },
+                  unplanned: false,
+                  local_id: "T001",
+                  title: "Build mid",
+                  status: "ready",
+                },
+              ],
+            },
+          },
+          task_revisions: {},
+          task_editability: {},
+          workflow: { enabled: true, actions: {}, versions: {}, closures: {}, review_blockers: {} },
+        });
+      }
+      return jsonResponse({});
+    });
+
+    const client = new AnvilApiClient({ fetchImpl: fetchMock });
+    render(<App client={client} createEventSource={passiveSource} />);
+
+    const selector = (await screen.findByLabelText("Active PRD")) as HTMLSelectElement;
+    await waitFor(() => {
+      expect(selector.options.length).toBe(2);
+    });
+    expect(selector.options[0]?.textContent).toContain("complete");
+    expect(selector.options[0]?.textContent).not.toContain("next eligible");
+    expect(selector.options[1]?.textContent).toContain("next eligible");
+    expect(screen.getByTestId("prd-complete-badge").textContent).toContain("complete");
+
+    fireEvent.change(selector, { target: { value: "mid" } });
+    expect(screen.getByTestId("prd-eligible-badge").textContent).toContain("next eligible");
+  });
 });

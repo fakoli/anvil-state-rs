@@ -2882,31 +2882,30 @@ pub async fn build_repository_snapshot_json_bytes_with_source(
         closures_buf.push(b'}');
         review_blockers_buf.push(b'}');
 
-        let prereq_graph = anvil_store::ReadOnlyStore::open(&repo_clone.state_dir)
-            .and_then(|ro| ro.prd_prerequisite_graph())
-            .ok();
-        if let Some(ref graph) = prereq_graph {
-            let topo_pos: HashMap<&str, usize> = graph
-                .topological_order
-                .iter()
-                .enumerate()
-                .map(|(idx, id)| (id.as_str(), idx))
-                .collect();
-            prds.sort_by_key(|p| {
-                (
-                    topo_pos.get(p.prd_id.as_str()).copied().unwrap_or(usize::MAX),
-                    p.prd_id.clone(),
-                )
-            });
-        }
+        let prereq_graph = anvil_store::prd_prerequisite_graph_on_conn(conn)
+            .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden))?;
+        let topo_pos: HashMap<&str, usize> = prereq_graph
+            .topological_order
+            .iter()
+            .enumerate()
+            .map(|(idx, id)| (id.as_str(), idx))
+            .collect();
+        prds.sort_by_key(|p| {
+            (
+                topo_pos.get(p.prd_id.as_str()).copied().unwrap_or(usize::MAX),
+                p.prd_id.clone(),
+            )
+        });
+        let eligibility_by_id: HashMap<&str, &anvil_store::PrdEligibility> = prereq_graph
+            .prds
+            .iter()
+            .map(|(id, e)| (id.as_str(), e))
+            .collect();
         let fast_prds: Vec<FastPrd<'_>> = prds
             .iter()
             .map(|p| {
                 let slug = prd_slug(&p.prd_id);
-                let eligibility = prereq_graph
-                    .as_ref()
-                    .and_then(|g| g.prds.iter().find(|(id, _)| id.as_str() == p.prd_id))
-                    .map(|(_, e)| e);
+                let eligibility = eligibility_by_id.get(p.prd_id.as_str()).copied();
                 let prerequisites = eligibility
                     .map(|e| {
                         e.prerequisites
@@ -2938,23 +2937,15 @@ pub async fn build_repository_snapshot_json_bytes_with_source(
             })
             .collect();
         let build_order: Vec<&str> = prereq_graph
-            .as_ref()
-            .map(|g| {
-                g.topological_order
-                    .iter()
-                    .map(anvil_core::PrdId::as_str)
-                    .collect()
-            })
-            .unwrap_or_else(|| prds.iter().map(|p| p.prd_id.as_str()).collect());
+            .topological_order
+            .iter()
+            .map(anvil_core::PrdId::as_str)
+            .collect();
         let eligible_prds: Vec<&str> = prereq_graph
-            .as_ref()
-            .map(|g| {
-                g.eligible_prds
-                    .iter()
-                    .map(anvil_core::PrdId::as_str)
-                    .collect()
-            })
-            .unwrap_or_else(|| prds.iter().map(|p| p.prd_id.as_str()).collect());
+            .eligible_prds
+            .iter()
+            .map(anvil_core::PrdId::as_str)
+            .collect();
 
         let fast_features: Vec<FastFeature<'_>> = parsed_features
             .iter()
