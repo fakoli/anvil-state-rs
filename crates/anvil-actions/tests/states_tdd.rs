@@ -667,4 +667,57 @@ fn f07_f08_f09_atomic_block_streak_reset_on_reopen_display_next_and_session_cust
         TaskStatus::Claimed,
         "1st failure after reopen must NOT immediately re-block"
     );
+
+    // R2-05: sessionless claim (`cid_b`) accepts caller `session_id: Some(...)` on block & replace_check.
+    // R2-09: `pytest -n auto` is allowed on `replace_task_check`, while `PYTEST_ADDOPTS=--collect-only pytest` is rejected!
+    assert!(
+        store
+            .replace_task_check(
+                tid,
+                Some(&cid_b),
+                Some("ambient-session"),
+                None,
+                "PYTEST_ADDOPTS=--collect-only pytest",
+                actor.clone(),
+                ts,
+            )
+            .is_err(),
+        "PYTEST_ADDOPTS=--collect-only bypass must be rejected"
+    );
+    store
+        .replace_task_check(
+            tid,
+            Some(&cid_b),
+            Some("ambient-session"),
+            None,
+            "pytest -n auto",
+            actor.clone(),
+            ts,
+        )
+        .expect("pytest -n auto must be allowed on sessionless claim with ambient session");
+    release_blocked(
+        &store,
+        tid,
+        Some(&cid_b),
+        "blocked with ambient session",
+        false,
+        Some("ambient-session"),
+        &actor,
+        ts,
+    )
+    .expect("sessionless claim must allow ambient session on release --blocked");
+
+    // R2-08: reopen_blocked_task rejects secrets & bidi chars.
+    assert!(
+        store
+            .reopen_blocked_task(tid, "token ghp_1234567890abcdefghij", actor.clone(), ts)
+            .is_err(),
+        "reopen_blocked_task must reject embedded secret literals"
+    );
+    assert!(
+        store
+            .reopen_blocked_task(tid, "bad \u{202E}bidi", actor.clone(), ts)
+            .is_err(),
+        "reopen_blocked_task must reject bidi control chars"
+    );
 }

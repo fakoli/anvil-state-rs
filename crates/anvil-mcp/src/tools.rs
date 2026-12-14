@@ -1955,9 +1955,12 @@ pub(crate) fn handle_claim_task(
         ..ScopeArgs::default()
     };
     let ws = resolve_workspace(server, &scope)?;
-    let store = Store::open(&ws.state_dir)?;
     let prd_opt = effective_prd(scope.prd, server.env_lookup());
-    let task_id = resolve_task_id(&store, &params.task_id, prd_opt.as_deref())?;
+    let task_id = {
+        let reader = ReadOnlyStore::open_consistent_read(&ws.state_dir)?;
+        resolve_task_id(&reader, &params.task_id, prd_opt.as_deref())?
+    };
+    let store = Store::open(&ws.state_dir)?;
     let holder = resolve_actor(server, scope.actor, "agent")?;
     let worktree_kind = params.worktree_kind.map(WorktreeKind::from);
     let identity = build_claim_identity(
@@ -2142,9 +2145,12 @@ pub(crate) fn handle_generate_work_packet(
         ..ScopeArgs::default()
     };
     let ws = resolve_workspace(server, &scope)?;
-    let store = Store::open(&ws.state_dir)?;
     let prd_opt = effective_prd(scope.prd, server.env_lookup());
-    let task_id = resolve_task_id(&store, &params.task_id, prd_opt.as_deref())?;
+    let task_id = {
+        let reader = ReadOnlyStore::open_consistent_read(&ws.state_dir)?;
+        resolve_task_id(&reader, &params.task_id, prd_opt.as_deref())?
+    };
+    let store = Store::open(&ws.state_dir)?;
 
     // Check the source, render and bound the frame before consuming progress.
     // A renewal can restore a claim, so build the delivered packet from fresh state.
@@ -2410,10 +2416,14 @@ pub(crate) fn handle_submit_completion_evidence(
     };
     let ws = resolve_workspace(server, &scope)?;
 
-    let store = Store::open(&ws.state_dir)?;
     let prd_opt = effective_prd(scope.prd, server.env_lookup());
-    let task_id = resolve_task_id(&store, &params.task_id, prd_opt.as_deref())?;
-    let task = store.get_task(&task_id)?;
+    let (task_id, task) = {
+        let reader = ReadOnlyStore::open_consistent_read(&ws.state_dir)?;
+        let tid = resolve_task_id(&reader, &params.task_id, prd_opt.as_deref())?;
+        let t = reader.get_task(&tid)?;
+        (tid, t)
+    };
+    let store = Store::open(&ws.state_dir)?;
     let session = params
         .session_id
         .or_else(|| detect_session_id_from_env(server.env_lookup()));
@@ -2427,11 +2437,14 @@ pub(crate) fn handle_submit_completion_evidence(
     let has_legacy_params = !params.commands.is_empty()
         || !params.files_changed.is_empty()
         || params.category != EvidenceCategoryParam::Completion;
-    let has_auto_params =
-        params.check_only || params.wait || params.fresh || !params.add_check.is_empty();
+    let has_auto_params = params.check_only
+        || params.wait
+        || params.fresh
+        || !params.add_check.is_empty()
+        || params.replace_check.is_some();
     if has_legacy_params && has_auto_params {
         return Err(ToolError::InvalidInput(
-            "Cannot combine legacy `commands`/`files_changed`/`category` with `wait`, `fresh`, `check_only`, or `add_check`."
+            "Cannot combine legacy `commands`/`files_changed`/`category` with `wait`, `fresh`, `check_only`, `add_check`, or `replace_check`."
                 .to_owned(),
         ));
     }

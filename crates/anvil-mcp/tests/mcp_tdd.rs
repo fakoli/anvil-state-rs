@@ -4917,5 +4917,24 @@ async fn gap_trust_4_mcp_release_blocked_apply_reject_reopen_landed_and_refuse_f
         "refused replace_check must not record task_labels: {show_after}"
     );
 
+    // R2-06: mixing legacy `commands` with `replace_check` must be refused.
+    let mix_err = client
+        .call_tool_err(
+            "submit",
+            json!({
+                "task_id": tid.as_str(),
+                "commands": [":"],
+                "replace_check": "cargo test"
+            }),
+        )
+        .await;
+    assert!(
+        mix_err["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("replace_check"),
+        "expected replace_check in mixed-mode error: {mix_err}"
+    );
+
     client.shutdown().await;
 }

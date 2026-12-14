@@ -102,7 +102,7 @@ fn gap_trust_13_rewritten_deleted_skipped_tests_labelled_and_added_only_unlabell
             base_commit: &base,
             head_commit: &rewrite_head,
             source_repo_dir: &repo,
-            check_command: "sh tests/check_test.sh",
+            check_commands: &["sh tests/check_test.sh".to_owned()],
             check_replaced: false,
             config: &cfg,
             review_timeout_secs: None,
@@ -156,7 +156,7 @@ fn gap_trust_13_rewritten_deleted_skipped_tests_labelled_and_added_only_unlabell
             base_commit: &base,
             head_commit: &add_head,
             source_repo_dir: &repo,
-            check_command: "sh tests/check_test.sh",
+            check_commands: &["sh tests/check_test.sh".to_owned()],
             check_replaced: false,
             config: &cfg,
             review_timeout_secs: None,
@@ -273,7 +273,7 @@ fn t004_review_command_exit_zero_nonzero_missing_timeout_and_tracked_config_reje
             base_commit: &base,
             head_commit: &head,
             source_repo_dir: &repo,
-            check_command: "sh tests/check_test.sh",
+            check_commands: &["sh tests/check_test.sh".to_owned()],
             check_replaced: false,
             config: &cfg_ok,
             review_timeout_secs: Some(10),
@@ -308,7 +308,7 @@ fn t004_review_command_exit_zero_nonzero_missing_timeout_and_tracked_config_reje
             base_commit: &base,
             head_commit: &head,
             source_repo_dir: &repo,
-            check_command: "sh tests/check_test.sh",
+            check_commands: &["sh tests/check_test.sh".to_owned()],
             check_replaced: false,
             config: &cfg_rej,
             review_timeout_secs: Some(10),
@@ -341,7 +341,7 @@ fn t004_review_command_exit_zero_nonzero_missing_timeout_and_tracked_config_reje
             base_commit: &base,
             head_commit: &head,
             source_repo_dir: &repo,
-            check_command: "sh tests/check_test.sh",
+            check_commands: &["sh tests/check_test.sh".to_owned()],
             check_replaced: false,
             config: &cfg_miss,
             review_timeout_secs: Some(5),
@@ -376,7 +376,7 @@ fn t004_review_command_exit_zero_nonzero_missing_timeout_and_tracked_config_reje
             base_commit: &base,
             head_commit: &head,
             source_repo_dir: &repo,
-            check_command: "sh tests/check_test.sh",
+            check_commands: &["sh tests/check_test.sh".to_owned()],
             check_replaced: false,
             config: &cfg_to,
             review_timeout_secs: Some(1),
@@ -442,7 +442,7 @@ fn f04_f05_f11_inline_cfg_test_no_prod_revert_exit1_stderr_rejected_and_wired_su
             base_commit: &base,
             head_commit: &head,
             source_repo_dir: &repo,
-            check_command: "sh run_check.sh",
+            check_commands: &["sh run_check.sh".to_owned()],
             check_replaced: false,
             config: &AnvilConfig::default(),
             review_timeout_secs: None,
@@ -467,7 +467,7 @@ fn f04_f05_f11_inline_cfg_test_no_prod_revert_exit1_stderr_rejected_and_wired_su
             base_commit: &base,
             head_commit: &head,
             source_repo_dir: &repo,
-            check_command: "sh run_check.sh",
+            check_commands: &["sh run_check.sh".to_owned()],
             check_replaced: false,
             config: &cfg_f11,
             review_timeout_secs: None,
@@ -557,4 +557,95 @@ fn f04_f05_f11_inline_cfg_test_no_prod_revert_exit1_stderr_rejected_and_wired_su
         anvil_core::TaskStatus::Claimed,
         "rejected review_command must NOT mark task Done"
     );
+
+    // R2-03: end-to-end `submit_automatic` (worker path, `worker_binary = None` detached thread)
+    // with a rejecting `review_command` surfaces the exact reviewer error and does NOT mark Done.
+    let worker_outcome = anvil_actions::submit::submit_automatic(
+        &store_f04,
+        anvil_actions::submit::AutoSubmitRequest {
+            task_id: &tid_f04,
+            claim: Some(cid_f04.as_str()),
+            actor: actor.clone(),
+            session_id: None,
+            add_checks: vec![],
+            replace_check: None,
+            check_only: false,
+            wait: true,
+            fresh: true,
+            timeout_secs: 30,
+            wait_budget: std::time::Duration::from_secs(30),
+            working_dir: &repo,
+            config: &cfg_reject,
+            program_version_override: None,
+        },
+        None,
+        ts,
+    )
+    .unwrap();
+    match worker_outcome {
+        anvil_actions::submit::AutoSubmitOutcome::Failed { reason, status, .. } => {
+            assert_eq!(status, anvil_core::TaskStatus::Claimed);
+            assert!(
+                reason.contains("reviewer rejected"),
+                "worker submit_automatic must surface exact reviewer rejection, got: {reason}"
+            );
+        }
+        other => {
+            panic!("expected Failed on worker submit_automatic review rejection, got {other:?}")
+        }
+    }
+}
+
+#[test]
+fn r2_02_r2_10_multi_command_replay_and_oversized_detail_sanitization() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(repo.join("tests")).unwrap();
+    git(&repo, &["init", "-b", "main"]);
+    git(&repo, &["config", "user.email", "test@example.test"]);
+    git(&repo, &["config", "user.name", "Anvil Test"]);
+
+    fs::write(repo.join("value.txt"), "expected\n").unwrap();
+    fs::write(
+        repo.join("tests/check_test.sh"),
+        "#!/bin/sh\ngrep -q '^expected$' value.txt\n",
+    )
+    .unwrap();
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-m", "base"]);
+    let base = git(&repo, &["rev-parse", "HEAD"]);
+
+    // Break value.txt AND weaken tests/check_test.sh so only the 2nd command fails on base tests.
+    fs::write(repo.join("value.txt"), "broken\n").unwrap();
+    fs::write(
+        repo.join("tests/check_test.sh"),
+        "#!/bin/sh\ngrep -q '^broken$' value.txt\n",
+    )
+    .unwrap();
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-m", "weaken test"]);
+    let head = git(&repo, &["rev-parse", "HEAD"]);
+
+    let (store, tid, actor, ts) = init_store_and_task(tmp.path().join("state").as_path());
+    // Command 1 is a passing linter (`true`), Command 2 is the real test (`sh tests/check_test.sh`).
+    // R2-02: replaying ALL commands must catch the failure in command 2 and label "tests changed".
+    let cmds = vec!["true".to_owned(), "sh tests/check_test.sh".to_owned()];
+    let eval = evaluate_changed_tests_and_review(
+        &store,
+        &ChangedTestEvalRequest {
+            task_id: &tid,
+            base_commit: &base,
+            head_commit: &head,
+            source_repo_dir: &repo,
+            check_commands: &cmds,
+            check_replaced: false,
+            config: &AnvilConfig::default(),
+            review_timeout_secs: None,
+            actor: &actor,
+            now: ts,
+        },
+    )
+    .unwrap();
+    assert_eq!(eval.original_tests_passed, Some(false));
+    assert_eq!(eval.label.as_deref(), Some(TESTS_CHANGED_LABEL));
 }

@@ -1747,7 +1747,11 @@ impl Store {
                     return Err(StoreError::ClaimPreparationChanged);
                 }
                 let claim = projection::load_claim(conn, claim_id)?;
-                claims::verify_claim_discriminator(&claim, None, session_id)?;
+                claims::verify_claim_discriminator(
+                    &claim,
+                    None,
+                    session_id.filter(|_| claim.session_id.is_some()),
+                )?;
                 let now = now.max(Timestamp::now());
                 if now >= claim.lease_expires_at || now >= claim.max_expires_at {
                     return Err(StoreError::ClaimExpired {
@@ -3450,7 +3454,11 @@ impl Store {
                             },
                         ));
                     }
-                    claims::verify_claim_discriminator(&claim, None, session_id)?;
+                    claims::verify_claim_discriminator(
+                        &claim,
+                        None,
+                        session_id.filter(|_| claim.session_id.is_some()),
+                    )?;
                 }
                 let mut payloads = Vec::new();
                 for row in projection::list_pending_checks(conn, Some(task_id))? {
@@ -3504,6 +3512,7 @@ impl Store {
                 target: TaskStatus::Ready.to_string(),
             }));
         }
+        validate_safe_text_field("reopen reason", trimmed, 1, 2048)?;
         let target_id = task_id.to_string();
         self.run_locked_mutation(
             &actor,
@@ -3551,6 +3560,7 @@ impl Store {
                 target: TaskStatus::Ready.to_string(),
             }));
         }
+        validate_safe_text_field("reject reason", trimmed, 1, 2048)?;
         let target_id = task_id.to_string();
         self.run_locked_mutation(&actor, "reject_done_task", &target_id, now, |lock, conn| {
             let task = projection::load_task(conn, task_id)?;
@@ -3643,7 +3653,11 @@ impl Store {
                         },
                     ));
                 }
-                claims::verify_claim_discriminator(&claim, None, session_id)?;
+                claims::verify_claim_discriminator(
+                    &claim,
+                    None,
+                    session_id.filter(|_| claim.session_id.is_some()),
+                )?;
                 let old_resolved =
                     if let Some(explicit) = old_command.map(str::trim).filter(|s| !s.is_empty()) {
                         validate_safe_text_field(
@@ -3775,10 +3789,43 @@ impl Store {
         actor: ActorId,
         now: Timestamp,
     ) -> Result<Vec<Event>, StoreError> {
+        self.commit_automatic_submit_pass_with_labels(
+            task_id,
+            claim_id,
+            results,
+            Vec::new(),
+            actor,
+            now,
+        )
+    }
+
+    /// Atomically commit passing automatic check proofs, optional post-check `TaskLabelRecorded`
+    /// labels (e.g. `"tests changed"`, `"tests changed, not reviewed"`), AND transition `task_id`
+    /// to `done` in one `state.lock` transaction after verifying `active_claim_id` custody (`R2-07`).
+    pub fn commit_automatic_submit_pass_with_labels(
+        &self,
+        task_id: &TaskId,
+        claim_id: Option<&ClaimId>,
+        results: Vec<CheckCompletedData>,
+        extra_labels: Vec<TaskLabelRecordedData>,
+        actor: ActorId,
+        now: Timestamp,
+    ) -> Result<Vec<Event>, StoreError> {
         if results.is_empty() {
             return Err(StoreError::InvalidCheckResult {
                 reason: "cannot complete task without at least one passing check result".to_owned(),
             });
+        }
+        for label in &extra_labels {
+            validate_task_label_data(label)?;
+            if label.task_id != *task_id {
+                return Err(StoreError::InvalidCheckResult {
+                    reason: format!(
+                        "task label task_id `{}` does not match target task `{task_id}`",
+                        label.task_id
+                    ),
+                });
+            }
         }
         let expected_tree = results[0].reuse_inputs.tree.as_str();
         for data in &results {
@@ -3826,7 +3873,7 @@ impl Store {
                         });
                     }
                 }
-                let mut payloads = Vec::with_capacity(results.len() + 1);
+                let mut payloads = Vec::with_capacity(results.len() + extra_labels.len() + 1);
                 match task.status {
                     TaskStatus::Claimed | TaskStatus::InProgress => {
                         // Require explicit matching active claim custody (`F02`).
@@ -3838,6 +3885,9 @@ impl Store {
                         }
                         for data in results {
                             payloads.push(EventPayload::CheckCompleted(data));
+                        }
+                        for label in extra_labels {
+                            payloads.push(EventPayload::TaskLabelRecorded(label));
                         }
                         payloads.push(EventPayload::TaskStatusChanged(TaskStatusChangedData {
                             task_id: task_id.clone(),
@@ -3854,6 +3904,9 @@ impl Store {
                         }
                         for data in results {
                             payloads.push(EventPayload::CheckCompleted(data));
+                        }
+                        for label in extra_labels {
+                            payloads.push(EventPayload::TaskLabelRecorded(label));
                         }
                     }
                     other => {
@@ -3945,14 +3998,20 @@ impl Store {
                     }
                 }
 
+                let mut completed_check_ids: std::collections::BTreeSet<String> = results
+                    .iter()
+                    .filter_map(|r| r.check_id.clone())
+                    .collect();
+                if let Some(ref pending) = pending_update {
+                    completed_check_ids.insert(pending.check_id.clone());
+                }
                 let mut payloads = Vec::with_capacity(results.len() + 4);
                 for data in results {
                     payloads.push(EventPayload::CheckCompleted(data));
                 }
                 if let (Some(expected_cid), Some(reason)) = (claim_id, auto_block_reason) {
-                    let completed_check_id = pending_update.as_ref().map(|p| p.check_id.as_str());
                     for row in projection::list_pending_checks(conn, Some(task_id))? {
-                        if completed_check_id == Some(row.check_id.as_str()) {
+                        if completed_check_ids.contains(row.check_id.as_str()) {
                             continue;
                         }
                         if matches!(
@@ -6580,12 +6639,37 @@ fn validate_safe_oid(field: &str, raw: &str) -> Result<(), StoreError> {
     Ok(())
 }
 
+fn validate_task_label_data(data: &TaskLabelRecordedData) -> Result<(), StoreError> {
+    validate_safe_text_field("task label", &data.label, 1, 128)?;
+    if let Some(ref commit) = data.commit_sha {
+        validate_safe_oid("commit_sha", commit)?;
+    }
+    if let Some(ref detail) = data.detail {
+        validate_safe_text_field("task label detail", detail, 0, 2048)?;
+    }
+    if let Some(ref old_cmd) = data.replaced_check_old {
+        validate_safe_text_field("replaced_check_old", old_cmd, 0, MAX_COMMAND_BYTES)?;
+    }
+    if let Some(ref new_cmd) = data.replaced_check_new {
+        validate_safe_text_field("replaced_check_new", new_cmd, 1, MAX_COMMAND_BYTES)?;
+    }
+    if let Some(ref rev_cmd) = data.review_command {
+        validate_safe_text_field("review_command", rev_cmd, 0, 1024)?;
+    }
+    Ok(())
+}
+
 fn is_collect_only_command_text(cmd: &str) -> bool {
-    let lower = cmd.to_ascii_lowercase();
-    for token in lower.split_whitespace() {
+    if anvil_core::is_collect_only_test_command(cmd) {
+        return true;
+    }
+    // Check unambiguous dry-run/list flags with basic shell-quote stripping; never reject `-n`
+    // so `pytest -n auto` (pytest-xdist) remains valid (`R2-09`).
+    for raw_token in cmd.split(|c: char| c.is_whitespace() || matches!(c, ';' | '|' | '&')) {
+        let token = raw_token.trim_matches(|c| matches!(c, '\'' | '"'));
         if matches!(
-            token,
-            "--collect-only" | "--co" | "--no-run" | "--list" | "--list-tests" | "--dry-run" | "-n"
+            token.to_ascii_lowercase().as_str(),
+            "--no-run" | "--list" | "--list-tests" | "--dry-run"
         ) {
             return true;
         }

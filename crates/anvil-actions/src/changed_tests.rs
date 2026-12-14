@@ -111,8 +111,8 @@ pub struct ChangedTestEvalRequest<'a> {
     pub base_commit: &'a str,
     pub head_commit: &'a str,
     pub source_repo_dir: &'a Path,
-    /// Check command used to replay original tests when existing tests were modified.
-    pub check_command: &'a str,
+    /// Full list of required check commands replayed against original base tests (`R2-02`).
+    pub check_commands: &'a [String],
     /// Whether `submit --replace-check` was used (also counts as a labelled task for `review_command`).
     pub check_replaced: bool,
     pub config: &'a AnvilConfig,
@@ -120,6 +120,13 @@ pub struct ChangedTestEvalRequest<'a> {
     pub review_timeout_secs: Option<u64>,
     pub actor: &'a ActorId,
     pub now: Timestamp,
+}
+
+/// Deferred evaluation output for atomic commit inside `Store::commit_automatic_submit_pass_with_labels` (`R2-07`).
+pub(crate) struct DeferredChangedTestEvaluation {
+    pub evaluation: ChangedTestEvaluation,
+    pub pending_labels: Vec<TaskLabelRecordedData>,
+    pub pending_notices: Vec<NoticeInput>,
 }
 
 /// Inspect `git diff base_commit..head_commit` to classify modified, deleted, skipped, and
@@ -234,15 +241,24 @@ pub fn evaluate_changed_tests_and_review(
     store: &Store,
     req: &ChangedTestEvalRequest<'_>,
 ) -> Result<ChangedTestEvaluation, Refusal> {
-    evaluate_changed_tests_and_review_with_lock_state(store, req, false)
+    let deferred = evaluate_changed_tests_and_review_deferred(store.state_dir(), req, false)?;
+    for label in deferred.pending_labels {
+        store.record_task_label(label, req.actor.clone(), req.now)?;
+    }
+    for notice in deferred.pending_notices {
+        let _ = record_notice(store.state_dir(), notice, req.now);
+    }
+    Ok(deferred.evaluation)
 }
 
-/// Internal variant for callers (such as `run_queued_check_worker`) that already hold `runner.lock`.
-pub(crate) fn evaluate_changed_tests_and_review_with_lock_state(
-    store: &Store,
+/// Evaluate changed tests and `review_command` without mutating the store or emitting notices;
+/// callers commit `pending_labels` atomically under `state.lock` and emit `pending_notices`
+/// only after the commit succeeds (`R2-07`).
+pub(crate) fn evaluate_changed_tests_and_review_deferred(
+    state_dir: &Path,
     req: &ChangedTestEvalRequest<'_>,
     holds_runner_lock: bool,
-) -> Result<ChangedTestEvaluation, Refusal> {
+) -> Result<DeferredChangedTestEvaluation, Refusal> {
     let report = detect_changed_tests(req.source_repo_dir, req.base_commit, req.head_commit)?;
     let mut original_tests_ran = false;
     let mut original_tests_passed: Option<bool> = None;
@@ -266,14 +282,14 @@ pub(crate) fn evaluate_changed_tests_and_review_with_lock_state(
             labelled_tests_changed = true;
         }
         if !dedicated_restore.is_empty() {
-            // Replay original base dedicated test files against the submitted code in an isolated scratch copy.
+            // Replay ALL required check commands against original base dedicated test files (`R2-02`).
             let orig_passed = replay_original_tests_in_isolated_copy(
-                store.state_dir(),
+                state_dir,
                 req.source_repo_dir,
                 req.base_commit,
                 req.head_commit,
                 &dedicated_restore,
-                req.check_command,
+                req.check_commands,
                 req.config.max_command_timeout_secs,
                 holds_runner_lock,
             )?;
@@ -293,6 +309,8 @@ pub(crate) fn evaluate_changed_tests_and_review_with_lock_state(
 
     let mut final_label: Option<String> =
         labelled_tests_changed.then(|| TESTS_CHANGED_LABEL.to_owned());
+    let mut pending_labels: Vec<TaskLabelRecordedData> = Vec::new();
+    let mut pending_notices: Vec<NoticeInput> = Vec::new();
 
     let review = if should_run_review {
         let Some(ref review_cmd) = req.config.review_command else {
@@ -304,7 +322,7 @@ pub(crate) fn evaluate_changed_tests_and_review_with_lock_state(
             .unwrap_or(req.config.max_command_timeout_secs)
             .max(1);
         let outcome = run_review_command_in_clean_copy(
-            store.state_dir(),
+            state_dir,
             req.source_repo_dir,
             req.head_commit,
             review_cmd,
@@ -314,83 +332,74 @@ pub(crate) fn evaluate_changed_tests_and_review_with_lock_state(
         match &outcome {
             ReviewCommandOutcome::Accepted { command } => {
                 let label_text = final_label.clone().unwrap_or_else(|| "reviewed".to_owned());
-                store.record_task_label(
-                    TaskLabelRecordedData {
-                        task_id: req.task_id.clone(),
-                        label: label_text,
-                        commit_sha: Some(req.head_commit.trim().to_owned()),
-                        detail: Some(format!("review_command passed: `{command}`")),
-                        replaced_check_old: None,
-                        replaced_check_new: None,
-                        review_command: Some(command.clone()),
-                    },
-                    req.actor.clone(),
-                    req.now,
-                )?;
+                pending_labels.push(TaskLabelRecordedData {
+                    task_id: req.task_id.clone(),
+                    label: label_text,
+                    commit_sha: Some(req.head_commit.trim().to_owned()),
+                    detail: Some(sanitize_label_detail(&format!(
+                        "review_command passed: `{command}`"
+                    ))),
+                    replaced_check_old: None,
+                    replaced_check_new: None,
+                    review_command: Some(command.clone()),
+                });
             }
             ReviewCommandOutcome::UnavailableCompletedWithLabel {
                 command,
                 label,
                 reason,
             } => {
+                let safe_reason = sanitize_label_detail(reason);
                 final_label = Some(label.clone());
-                store.record_task_label(
-                    TaskLabelRecordedData {
-                        task_id: req.task_id.clone(),
-                        label: label.clone(),
-                        commit_sha: Some(req.head_commit.trim().to_owned()),
-                        detail: Some(reason.clone()),
-                        replaced_check_old: None,
-                        replaced_check_new: None,
-                        review_command: Some(command.clone()),
-                    },
-                    req.actor.clone(),
-                    req.now,
-                )?;
-                let _ = record_notice(
-                    store.state_dir(),
-                    NoticeInput {
-                        kind: NoticeKind::OneTimeEvent,
-                        code: REVIEW_COMMAND_UNAVAILABLE_NOTICE_CODE.to_owned(),
-                        source: format!("review_command:{}", req.task_id),
-                        loss: format!(
-                            "review_command `{command}` could not complete ({reason}); task {} finished with label \"{label}\".",
-                            req.task_id
-                        ),
-                        next_command: format!("anvil-rs show {}", req.task_id),
-                        audience: None,
-                    },
-                    req.now,
-                );
+                pending_labels.push(TaskLabelRecordedData {
+                    task_id: req.task_id.clone(),
+                    label: label.clone(),
+                    commit_sha: Some(req.head_commit.trim().to_owned()),
+                    detail: Some(safe_reason.clone()),
+                    replaced_check_old: None,
+                    replaced_check_new: None,
+                    review_command: Some(command.clone()),
+                });
+                pending_notices.push(NoticeInput {
+                    kind: NoticeKind::OneTimeEvent,
+                    code: REVIEW_COMMAND_UNAVAILABLE_NOTICE_CODE.to_owned(),
+                    source: format!("review_command:{}", req.task_id),
+                    loss: format!(
+                        "review_command `{command}` could not complete ({safe_reason}); task {} finished with label \"{label}\".",
+                        req.task_id
+                    ),
+                    next_command: format!("anvil-rs show {}", req.task_id),
+                    audience: None,
+                });
             }
             ReviewCommandOutcome::Rejected { .. } | ReviewCommandOutcome::NotConfigured => {}
         }
         outcome
     } else {
         if labelled_tests_changed {
-            store.record_task_label(
-                TaskLabelRecordedData {
-                    task_id: req.task_id.clone(),
-                    label: TESTS_CHANGED_LABEL.to_owned(),
-                    commit_sha: Some(req.head_commit.trim().to_owned()),
-                    detail: Some(format_changed_tests_detail(&report)),
-                    replaced_check_old: None,
-                    replaced_check_new: None,
-                    review_command: None,
-                },
-                req.actor.clone(),
-                req.now,
-            )?;
+            pending_labels.push(TaskLabelRecordedData {
+                task_id: req.task_id.clone(),
+                label: TESTS_CHANGED_LABEL.to_owned(),
+                commit_sha: Some(req.head_commit.trim().to_owned()),
+                detail: Some(sanitize_label_detail(&format_changed_tests_detail(&report))),
+                replaced_check_old: None,
+                replaced_check_new: None,
+                review_command: None,
+            });
         }
         ReviewCommandOutcome::NotConfigured
     };
 
-    Ok(ChangedTestEvaluation {
-        report,
-        original_tests_ran,
-        original_tests_passed,
-        label: final_label,
-        review,
+    Ok(DeferredChangedTestEvaluation {
+        evaluation: ChangedTestEvaluation {
+            report,
+            original_tests_ran,
+            original_tests_passed,
+            label: final_label,
+            review,
+        },
+        pending_labels,
+        pending_notices,
     })
 }
 
@@ -401,10 +410,19 @@ fn replay_original_tests_in_isolated_copy(
     base_commit: &str,
     head_commit: &str,
     files_to_restore: &[String],
-    check_command: &str,
+    check_commands: &[String],
     timeout_secs: u64,
     holds_runner_lock: bool,
 ) -> Result<bool, Refusal> {
+    let non_empty_cmds: Vec<&str> = check_commands
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if non_empty_cmds.is_empty() {
+        return Ok(false);
+    }
+
     let scratch_dir =
         prepare_isolated_scratch_checkout(state_dir, source_repo_dir, head_commit, "orig-tests")?;
     let _guard = RemoveDirOnDrop(scratch_dir.clone());
@@ -456,17 +474,21 @@ fn replay_original_tests_in_isolated_copy(
             source_repo_dir.as_os_str().to_os_string(),
         ),
     ];
-    let spec = CommandSpec {
-        command: check_command.trim().to_owned(),
-        cwd: scratch_dir,
-        timeout: Duration::from_secs(timeout_secs.max(1)),
-        max_output_bytes: MAX_OUTPUT_BYTES,
-    };
-    let res = LocalCommandRunner.run_with_env_overrides(&spec, &overrides, &["CARGO_TARGET_DIR"]);
-    match res {
-        Ok(exec) => Ok(!exec.timed_out && exec.exit_code == 0),
-        Err(_) => Ok(false),
+    for check_command in non_empty_cmds {
+        let spec = CommandSpec {
+            command: check_command.to_owned(),
+            cwd: scratch_dir.clone(),
+            timeout: Duration::from_secs(timeout_secs.max(1)),
+            max_output_bytes: MAX_OUTPUT_BYTES,
+        };
+        let res =
+            LocalCommandRunner.run_with_env_overrides(&spec, &overrides, &["CARGO_TARGET_DIR"]);
+        match res {
+            Ok(exec) if !exec.timed_out && exec.exit_code == 0 => {}
+            _ => return Ok(false),
+        }
     }
+    Ok(true)
 }
 
 fn run_review_command_in_clean_copy(
@@ -811,6 +833,37 @@ fn contains_skip_marker(added_line: &str) -> bool {
         || lower.contains("describe.skip(")
         || lower.contains("t.skip(")
         || lower.contains("t.skipnow(")
+}
+
+fn sanitize_label_detail(raw: &str) -> String {
+    const MAX_LABEL_DETAIL_BYTES: usize = 2048;
+    let redacted = redact_text(raw);
+    let mut cleaned = String::with_capacity(redacted.len().min(MAX_LABEL_DETAIL_BYTES));
+    let mut prev_space = false;
+    for ch in redacted.chars() {
+        let mapped = if matches!(ch, '\n' | '\r' | '\t') {
+            Some(' ')
+        } else if ch.is_control() || anvil_core::is_bidi_control(ch) {
+            None
+        } else {
+            Some(ch)
+        };
+        if let Some(c) = mapped {
+            if c == ' ' {
+                if prev_space {
+                    continue;
+                }
+                prev_space = true;
+            } else {
+                prev_space = false;
+            }
+            if cleaned.len() + c.len_utf8() > MAX_LABEL_DETAIL_BYTES {
+                break;
+            }
+            cleaned.push(c);
+        }
+    }
+    cleaned.trim().to_owned()
 }
 
 fn format_changed_tests_detail(report: &ChangedTestsReport) -> String {

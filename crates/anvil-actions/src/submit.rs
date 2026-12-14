@@ -176,7 +176,10 @@ pub fn submit(
         checkout_root,
         parsed_prd,
     } = request;
-    let task = store.get_task(task_id)?;
+    let task = {
+        let reader = anvil_store::ReadOnlyStore::open_consistent_read(store.state_dir())?;
+        reader.get_task(task_id)?
+    };
     let inspected = store.inspect_evidence_source(&task, parsed_prd)?;
     let claim =
         crate::claims::resolve_holder(store, &task, &actor, explicit_claim, None, session_id)?;
@@ -200,7 +203,10 @@ pub fn submit(
     let claim_id = claim.claim_id.clone();
     // Renewal can restore a claim. Check the updated task before running
     // arbitrary verification commands, even on a duplicate submission.
-    let task = store.get_task(task_id)?;
+    let task = {
+        let reader = anvil_store::ReadOnlyStore::open_consistent_read(store.state_dir())?;
+        reader.get_task(task_id)?
+    };
     if task.active_claim_id.as_ref() != Some(&claim_id) {
         return Err(
             crate::claims::handoff_refusal(store, task_id, &actor, Some(&claim_id))?
@@ -219,8 +225,10 @@ pub fn submit(
         // Never start another command under a released or expired lease.
         // A running command may outlive its authorization. Do not auto-resume
         // halfway through a batch or silently switch to a newer claim.
-        let current = store.get_claim(&claim_id)?;
-        let current_task = store.get_task(task_id)?;
+        let (current, current_task) = {
+            let reader = anvil_store::ReadOnlyStore::open_consistent_read(store.state_dir())?;
+            (reader.get_claim(&claim_id)?, reader.get_task(task_id)?)
+        };
         if current.status != anvil_core::ClaimStatus::Active
             || current_task.active_claim_id.as_ref() != Some(&claim_id)
             || !matches!(
@@ -1451,22 +1459,19 @@ fn finalize_prepared_results(
             || (config.review_command.is_some()
                 && (check_replaced || config.review_scope == "all"));
 
+        let mut pending_labels: Vec<anvil_core::TaskLabelRecordedData> = Vec::new();
+        let mut pending_notices: Vec<anvil_core::NoticeInput> = Vec::new();
+
         if should_evaluate_changed_or_review {
             let eval_base = base_commit.as_deref().unwrap_or(commit_sha);
-            let primary_check_cmd = task
-                .verification_contract
-                .required_commands
-                .first()
-                .map(String::as_str)
-                .unwrap_or("");
-            let eval = crate::changed_tests::evaluate_changed_tests_and_review_with_lock_state(
-                store,
+            let deferred = crate::changed_tests::evaluate_changed_tests_and_review_deferred(
+                store.state_dir(),
                 &crate::changed_tests::ChangedTestEvalRequest {
                     task_id: &task.task_id,
                     base_commit: eval_base,
                     head_commit: commit_sha,
                     source_repo_dir,
-                    check_command: primary_check_cmd,
+                    check_commands: &task.verification_contract.required_commands,
                     check_replaced,
                     config,
                     review_timeout_secs: None,
@@ -1479,7 +1484,7 @@ fn finalize_prepared_results(
                 command,
                 exit_code,
                 output,
-            } = eval.review
+            } = deferred.evaluation.review
             {
                 let reject_reason = if output.trim().is_empty() {
                     format!("review_command `{command}` rejected submission (exit {exit_code})")
@@ -1489,7 +1494,42 @@ fn finalize_prepared_results(
                     )
                 };
                 if let Some(pending) = worker_pending_complete.or(pending_update) {
-                    let _ = store.record_check_queued(pending, actor.clone(), now);
+                    // Persist the passing check results + worker completion atomically under
+                    // `state.lock`, and record the redacted rejection detail so
+                    // `collect_completed_worker_outcome` surfaces the exact reviewer error (`R2-03`).
+                    let safe_detail = anvil_core::redact_text(&reject_reason)
+                        .chars()
+                        .map(|c| {
+                            if matches!(c, '\n' | '\r' | '\t') {
+                                ' '
+                            } else {
+                                c
+                            }
+                        })
+                        .filter(|&c| !c.is_control() && !anvil_core::is_bidi_control(c))
+                        .take(1800)
+                        .collect::<String>();
+                    let _ = store.record_task_label(
+                        anvil_core::TaskLabelRecordedData {
+                            task_id: task.task_id.clone(),
+                            label: "review rejected".to_owned(),
+                            commit_sha: Some(commit_sha.trim().to_owned()),
+                            detail: Some(safe_detail),
+                            replaced_check_old: None,
+                            replaced_check_new: None,
+                            review_command: Some(command),
+                        },
+                        actor.clone(),
+                        now,
+                    );
+                    let _ = store.commit_automatic_submit_failure(
+                        &task.task_id,
+                        active_claim.map(|c| &c.claim_id),
+                        completed_payloads,
+                        Some(pending),
+                        actor.clone(),
+                        now,
+                    );
                 }
                 return Ok(AutoSubmitOutcome::Failed {
                     task_id: task.task_id.clone(),
@@ -1502,15 +1542,21 @@ fn finalize_prepared_results(
                     checks: summaries,
                 });
             }
+            pending_labels = deferred.pending_labels;
+            pending_notices = deferred.pending_notices;
         }
 
-        store.commit_automatic_submit_pass(
+        store.commit_automatic_submit_pass_with_labels(
             &task.task_id,
             active_claim.map(|c| &c.claim_id),
             completed_payloads,
+            pending_labels,
             actor.clone(),
             now,
         )?;
+        for notice in pending_notices {
+            let _ = anvil_core::record_notice(store.state_dir(), notice, now);
+        }
         let added_checks = store.list_added_checks(&task.task_id)?;
         return Ok(AutoSubmitOutcome::Done {
             task_id: task.task_id.clone(),
@@ -1673,8 +1719,22 @@ fn collect_completed_worker_outcome(
                 "check superseded by a newer submission".to_owned()
             }
             _ => {
-                if summaries.iter().all(|s| s.outcome.is_reusable_pass()) {
-                    "review_command rejected submission".to_owned()
+                if !summaries.is_empty() && summaries.iter().all(|s| s.outcome.is_reusable_pass()) {
+                    let exact_detail =
+                        store
+                            .list_task_labels(Some(&task.task_id))
+                            .ok()
+                            .and_then(|labels| {
+                                labels
+                                    .into_iter()
+                                    .rev()
+                                    .find(|l| {
+                                        l.label == "review rejected"
+                                            && l.commit_sha.as_deref() == Some(commit_sha)
+                                    })
+                                    .and_then(|l| l.detail)
+                            });
+                    exact_detail.unwrap_or_else(|| "review_command rejected submission".to_owned())
                 } else {
                     format_failure_reason(&summaries)
                 }

@@ -647,3 +647,68 @@ fn f10_wired_next_with_checkout_withholds_multi_unlanded_prereqs() {
         "next_with_checkout must withhold {dep} while 2+ prerequisites are unlanded"
     );
 }
+
+#[test]
+fn r2_01_r2_04_claims_claim_branches_at_unlanded_prereq_and_next_handles_stacked_squash() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    let base = init_repo(&repo);
+    let state_dir = tmp.path().join("state");
+    let (store, prd_id, actor, ts) = setup_store_with_prd(&state_dir);
+
+    let p1 = add_ready_task(&store, &prd_id, "T001", vec![], &actor, ts);
+    let dep = add_ready_task(&store, &prd_id, "T002", vec![p1.clone()], &actor, ts);
+
+    // Finish P1 on an unlanded feature branch.
+    let wt1 = tmp.path().join("wt-p1");
+    create_dependent_worktree_branch(&repo, &wt1, "feat/r2-p1", "main").unwrap();
+    fs::write(wt1.join("p1_only.txt"), "from p1\n").unwrap();
+    git(&wt1, &["add", "-A"]);
+    git(&wt1, &["commit", "-m", "p1 work"]);
+    let s1 = snapshot_clean_checkout(&wt1).unwrap();
+    mark_done_on_commit(
+        &store,
+        &p1,
+        "CLM-r2-p1",
+        &s1.commit,
+        &s1.tree,
+        Some("feat/r2-p1"),
+        Some(&wt1),
+        &base,
+        &actor,
+        ts,
+    );
+
+    // R2-01: real `claims::claim` on `dep` must succeed (not fail `--base-ref` check!) and
+    // create an AnvilManaged worktree starting at P1's checked commit (`s1.commit`).
+    let cfg = anvil_core::AnvilConfig::default();
+    let claimed = anvil_actions::claims::claim(
+        &store,
+        anvil_actions::claims::ClaimRequest {
+            task_id: dep.clone(),
+            claim_id: None,
+            holder: actor.clone(),
+            ttl_secs: Some(3600),
+            max_age_secs: Some(7200),
+            identity: ClaimIdentity::default(),
+            mode: anvil_git::ClaimIsolationMode::Worktree,
+            worktree_path: None,
+            base_ref: None,
+            worktree_kind: None,
+            acknowledge_release: None,
+            working_dir: &repo,
+            config: &cfg,
+            now: ts,
+        },
+    )
+    .expect("claims::claim with one unlanded prerequisite must succeed");
+    let wt = claimed.worktree.expect("managed worktree created");
+    assert_eq!(
+        wt.start_sha, s1.commit,
+        "dependent worktree must start at single unlanded prerequisite's checked commit"
+    );
+    assert!(
+        wt.worktree_root.join("p1_only.txt").exists(),
+        "dependent worktree must contain prerequisite's committed file"
+    );
+}

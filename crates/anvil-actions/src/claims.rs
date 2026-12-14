@@ -260,6 +260,7 @@ fn prepare_claim_git_isolation(
     args: &ClaimRequest<'_>,
     mode: ClaimIsolationMode,
     previous: Option<PriorClaimWorktree>,
+    unlanded_prereq: Option<&(TaskId, String)>,
     git_config: &GitCommandConfig,
 ) -> Result<Option<(GitRepo, PreparedClaimWorktree)>, Refusal> {
     let repo = match GitRepo::discover(args.working_dir.canonicalize()?) {
@@ -299,9 +300,24 @@ fn prepare_claim_git_isolation(
         custom_worktree_path: args.worktree_path.clone(),
     });
     request.base_ref = args.base_ref.clone();
+    if target_kind == WorktreeKind::AnvilManaged
+        && let Some((_, checked_commit)) = unlanded_prereq
+    {
+        request.start_commit = Some(checked_commit.clone());
+    }
     request.previous = previous;
     request.git_config = git_config.clone();
     let prepared = prepare_claim_worktree(&repo, &request)?;
+    if prepared.worktree_kind == WorktreeKind::LinkedHarness
+        && let Some((prereq_task_id, checked_commit)) = unlanded_prereq
+    {
+        verify_branch_contains_prerequisite(
+            repo.worktree_root(),
+            &prepared.start_sha,
+            prereq_task_id,
+            checked_commit,
+        )?;
+    }
     Ok(Some((repo, prepared)))
 }
 
@@ -426,18 +442,19 @@ pub fn claim_with_precondition(
     };
     let has_done_tasks = !skip_git && reader.has_done_tasks().unwrap_or(false);
     drop(reader);
-    let mut effective_args = args;
-    let mut derived_base_ref: Option<String> = None;
+    let mut unlanded_prereq: Option<(TaskId, String)> = None;
     if !skip_git
         && !task.depends_on.is_empty()
-        && effective_args.base_ref.is_none()
-        && let Ok(repo) = GitRepo::discover(effective_args.working_dir)
+        && let Ok(repo) = GitRepo::discover(args.working_dir)
         && let Some(main_ref) = detect_local_main_ref(repo.worktree_root())
     {
         match resolve_dependency_start_plan(store, repo.worktree_root(), main_ref, &task.task_id)? {
             DependencyStartPlan::FromMain => {}
-            DependencyStartPlan::FromUnlandedPrerequisite { checked_commit, .. } => {
-                derived_base_ref = Some(checked_commit);
+            DependencyStartPlan::FromUnlandedPrerequisite {
+                prereq_task_id,
+                checked_commit,
+            } => {
+                unlanded_prereq = Some((prereq_task_id, checked_commit));
             }
             DependencyStartPlan::WithheldMultipleUnlanded {
                 unlanded_prerequisites,
@@ -455,13 +472,17 @@ pub fn claim_with_precondition(
             }
         }
     }
-    if derived_base_ref.is_some() {
-        effective_args.base_ref = derived_base_ref;
-    }
     let git = if skip_git {
         None
     } else {
-        prepare_claim_git_isolation(&task, &effective_args, mode, previous, &git_config)?
+        prepare_claim_git_isolation(
+            &task,
+            &args,
+            mode,
+            previous,
+            unlanded_prereq.as_ref(),
+            &git_config,
+        )?
     };
     let prepared = git.as_ref().map(|(_, prepared)| prepared);
     if let Some(worktree) = prepared {
@@ -1106,9 +1127,29 @@ pub fn cleanup_landed_worktrees(
                 && branch != "master"
                 && !active_branches.contains(branch)
             {
-                let _ = clean_git_command(repo_dir)
-                    .args(["branch", "-D", "--", branch.trim()])
-                    .output();
+                // Verify `refs/heads/<branch>` still points to `wt_head` (or is itself landed)
+                // before deleting the local branch (`R2-12`).
+                let branch_ref = format!("refs/heads/{}", branch.trim());
+                let safe_to_delete =
+                    resolve_local_ref_oid(repo_dir, &branch_ref).is_some_and(|branch_oid| {
+                        branch_oid == wt_head
+                            || anvil_git::detect_task_landing(
+                                repo_dir,
+                                &anvil_git::LandingCheckRequest {
+                                    main_ref,
+                                    checked_commit: &branch_oid,
+                                    claim_start_commit: Some(git_ctx.start_sha.as_str()),
+                                    branch_head_commit: None,
+                                    max_main_commits: anvil_git::DEFAULT_MAX_LANDING_SCAN_COMMITS,
+                                },
+                            )
+                            .is_ok_and(|s| s.is_landed())
+                    });
+                if safe_to_delete {
+                    let _ = clean_git_command(repo_dir)
+                        .args(["branch", "-D", "--", branch.trim()])
+                        .output();
+                }
             }
             report.deleted.push(CleanedWorktree {
                 task_id: task.task_id,
@@ -1162,6 +1203,25 @@ fn detect_local_main_ref(repo_dir: &Path) -> Option<&'static str> {
         }
     }
     None
+}
+
+fn resolve_local_ref_oid(repo_dir: &Path, ref_name: &str) -> Option<String> {
+    let trimmed = ref_name.trim();
+    if trimmed.is_empty() || trimmed.starts_with('-') {
+        return None;
+    }
+    let out = clean_git_command(repo_dir)
+        .args(["rev-parse", "--verify", "--end-of-options", trimmed])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let s = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    ((s.len() == 40 || s.len() == 64)
+        && s.bytes().all(|b| b.is_ascii_hexdigit())
+        && s.bytes().any(|b| b != b'0'))
+    .then_some(s)
 }
 
 fn resolve_worktree_head_oid(wt_path: &Path) -> Option<String> {
@@ -1234,13 +1294,23 @@ fn resolve_dependency_start_plan_readonly(
             unlanded.push((dep_id.clone(), None));
             continue;
         };
+        // Pass `claim_start_commit` and `branch_head_commit` matching `inspect_task_landing` (`R2-04`).
+        let latest_claim = reader.latest_git_claim_for_task(dep_id)?;
+        let claim_start = latest_claim
+            .as_ref()
+            .and_then(|c| c.git_context.as_ref())
+            .map(|g| g.start_sha.as_str());
+        let branch_head = latest_claim
+            .as_ref()
+            .and_then(|c| c.branch.as_deref())
+            .and_then(|branch| resolve_local_ref_oid(repo_dir, branch));
         let landed = anvil_git::detect_task_landing(
             repo_dir,
             &anvil_git::LandingCheckRequest {
                 main_ref,
                 checked_commit: commit_sha,
-                claim_start_commit: None,
-                branch_head_commit: None,
+                claim_start_commit: claim_start,
+                branch_head_commit: branch_head.as_deref(),
                 max_main_commits: anvil_git::DEFAULT_MAX_LANDING_SCAN_COMMITS,
             },
         )

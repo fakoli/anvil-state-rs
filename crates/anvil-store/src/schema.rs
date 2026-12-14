@@ -649,8 +649,8 @@ fn init_or_verify_connection(
         v if v == SCHEMA_VERSION => {
             ensure_wal_mode(conn)?;
             conn.pragma_update(None, "synchronous", "NORMAL")?;
-            ensure_v2_additive_tables(conn)?;
-            verify_required_tables(conn)?;
+            let found = ensure_v2_additive_tables(conn)?;
+            verify_required_tables_from_set(conn, &found, false)?;
             ensure_v2_additive_columns(conn)?;
         }
         other => {
@@ -791,7 +791,7 @@ fn ensure_empty_user_schema(conn: &Connection) -> Result<(), StoreError> {
     Ok(())
 }
 
-fn ensure_v2_additive_tables(conn: &mut Connection) -> Result<(), StoreError> {
+fn ensure_v2_additive_tables(conn: &mut Connection) -> Result<BTreeSet<String>, StoreError> {
     let mut stmt = conn.prepare(
         "SELECT name FROM sqlite_master
          WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
@@ -806,14 +806,18 @@ fn ensure_v2_additive_tables(conn: &mut Connection) -> Result<(), StoreError> {
         .iter()
         .all(|table| found.contains(*table))
     {
-        return Ok(());
+        return Ok(found);
     }
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     tx.execute_batch(ADDITIVE_V2_TABLES_DDL)?;
     tx.commit()?;
-    Ok(())
+    for table in ADDITIVE_V2_TABLES {
+        found.insert((*table).to_owned());
+    }
+    Ok(found)
 }
 
+#[allow(dead_code)]
 pub(crate) fn verify_required_tables(conn: &Connection) -> Result<(), StoreError> {
     verify_required_tables_with_options(conn, false)
 }
@@ -835,6 +839,14 @@ fn verify_required_tables_with_options(
     for row in rows {
         found.insert(row?);
     }
+    verify_required_tables_from_set(conn, &found, allow_additive_missing)
+}
+
+fn verify_required_tables_from_set(
+    conn: &Connection,
+    found: &BTreeSet<String>,
+    allow_additive_missing: bool,
+) -> Result<(), StoreError> {
     let missing: Vec<&str> = REQUIRED_TABLES
         .iter()
         .copied()

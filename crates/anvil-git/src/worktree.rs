@@ -226,6 +226,9 @@ pub struct ClaimWorktreeRequest {
     pub isolation: ClaimIsolationInput,
     /// Optional assertion that a caller-selected revision matches the resolved default.
     pub base_ref: Option<String>,
+    /// Optional internal start-commit OID override for `CreateAnvilWorktree` (used when a
+    /// dependent task starts from a single unlanded prerequisite's checked commit, `R020`).
+    pub start_commit: Option<String>,
     /// Set only for a previous managed claim of this task.
     pub previous: Option<PriorClaimWorktree>,
     /// Timeout and binary settings for mutating `git` subprocess calls.
@@ -239,6 +242,7 @@ impl ClaimWorktreeRequest {
         Self {
             isolation,
             base_ref: None,
+            start_commit: None,
             previous: None,
             git_config: GitCommandConfig::default(),
         }
@@ -1448,6 +1452,15 @@ pub fn prepare_claim_worktree(
         GitError::InvalidInput("missing branch name for worktree creation".to_owned())
     })?;
     let base = requested_claim_base(repo, request)?;
+    let resolved_start_sha = match request
+        .start_commit
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(spec) => repo.rev_parse_commit(spec)?,
+        None => base.base_sha.clone(),
+    };
     // A fetch may take seconds. Recheck the destination before creating parents.
     let target = fresh_claim_target(repo, &plan.target_path)?;
     let path = claim_path(&target)?;
@@ -1460,7 +1473,7 @@ pub fn prepare_claim_worktree(
         branch.clone(),
         "--".to_owned(),
         path.to_owned(),
-        base.base_sha.clone(),
+        resolved_start_sha.clone(),
     ];
     run_git_with_timeout(repo.canonical_repo_root(), &args, &request.git_config)?;
 
@@ -1469,7 +1482,7 @@ pub fn prepare_claim_worktree(
     let created = GitRepo::discover(&target)?;
     verify_linked_checkout(repo, &created, &target)?;
     let start_sha = verified_branch_tip(&created, &branch)?;
-    if start_sha != base.base_sha {
+    if start_sha != resolved_start_sha {
         return Err(GitError::InvalidInput(
             "the new branch moved during setup. Inspect the checkout before retrying".to_owned(),
         ));
