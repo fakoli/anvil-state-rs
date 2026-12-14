@@ -749,12 +749,29 @@ async fn show_prd_withholds_sensitive_or_outdated_context_across_revisions() {
             .contains("Visible narrative.")
     );
     let managed = Path::new(parsed["managed_prd_path"].as_str().unwrap());
+    let state_dir_root = managed.parent().unwrap().parent().unwrap();
+    let verified_copy = state_dir_root
+        .join("prd-sources")
+        .join(format!("{}.md", parsed["source_sha256"].as_str().unwrap()));
     fs::write(managed, "Outdated source").unwrap();
+    // R012: verified copy stays available and flags divergence when editable file changes.
+    let diverged = client.call_ok("show_prd", json!({})).await;
+    assert_eq!(diverged["editable_diverged"], true);
+    assert!(
+        diverged["rich_context"]
+            .to_string()
+            .contains("Visible narrative.")
+    );
+    // When no verified copy is available and the editable file diverges, rich_context is withheld.
+    fs::remove_file(&verified_copy).unwrap();
     let stale = client.call_ok("show_prd", json!({})).await;
+    assert_eq!(stale["source_available"], false);
     assert_eq!(stale.get("rich_context"), Some(&Value::Null));
     assert!(!stale.to_string().contains("Visible narrative."));
     fs::write(managed, &safe).unwrap();
 
+    let mut cur_rev = parsed["revision"].as_u64().unwrap();
+    let mut cur_sha = parsed["source_sha256"].as_str().unwrap().to_owned();
     for markdown in [
         "token=synthetic_test_value",
         "[view](https://example.test/map?tok&#101;n=synthetic_test_value)",
@@ -762,7 +779,18 @@ async fn show_prd_withholds_sensitive_or_outdated_context_across_revisions() {
     ] {
         let draft = format!("{safe}\n## Target Users & Journeys\n\n{markdown}\n");
         fs::write(&source, &draft).unwrap();
-        client.call_ok("parse_prd", json!({"file":source})).await;
+        let next = client
+            .call_ok(
+                "parse_prd",
+                json!({
+                    "file": source,
+                    "expected_revision": cur_rev,
+                    "expected_digest": cur_sha,
+                }),
+            )
+            .await;
+        cur_rev = next["revision"].as_u64().unwrap();
+        cur_sha = next["source_sha256"].as_str().unwrap().to_owned();
         let data = client.call_ok("show_prd", json!({})).await;
         assert_eq!(
             data["source_sha256"],
@@ -2485,7 +2513,15 @@ async fn security_regressions_managed_prd_fail_closed_harness_override() {
         .unwrap();
     let (_, second) = remainder.split_once("### T002:").unwrap();
     fs::write(&prd_file, format!("{prefix}### T002:{second}")).unwrap();
-    let revised = client.call_ok("parse_prd", json!({})).await;
+    let revised = client
+        .call_ok(
+            "parse_prd",
+            json!({
+                "expected_revision": parsed["revision"],
+                "expected_digest": parsed["source_sha256"],
+            }),
+        )
+        .await;
     assert_eq!(revised["revision"], 2);
     let before = fs::read(&log).unwrap();
     let refusal = client.call_tool_err("apply", decision("approved")).await;
@@ -2602,7 +2638,16 @@ async fn mcp_tdd_parse_prd_auto_enroll_non_temp_preserves_config_and_skips_opt_o
     };
     save_serve_catalog(&catalog_path, &pinned_catalog).expect("save pinned config catalog");
 
-    let reparse_data = client.call_ok("parse_prd", json!({})).await;
+    let show_ac1 = client.call_ok("show_prd", json!({})).await;
+    let reparse_data = client
+        .call_ok(
+            "parse_prd",
+            json!({
+                "expected_revision": show_ac1["revision"],
+                "expected_digest": show_ac1["source_sha256"],
+            }),
+        )
+        .await;
     assert_eq!(reparse_data["action"], "unchanged");
 
     let after_reparse = load_serve_catalog(&catalog_path).expect("reload catalog");
@@ -3243,7 +3288,17 @@ async fn mcp_packet_context_is_complete_scoped_and_fails_closed_before_writing()
         "🌍".repeat(3_000)
     );
     fs::write(&source, rich).unwrap();
-    client.call_ok("parse_prd", parse_args.clone()).await;
+    let mut latest = client
+        .call_ok(
+            "parse_prd",
+            json!({
+                "prd": "feature-x",
+                "file": source,
+                "expected_revision": parsed["revision"],
+                "expected_digest": parsed["source_sha256"],
+            }),
+        )
+        .await;
     let limit = 2048;
     for task_id in ["feature-x:T001", "feature-x:T002"] {
         let response = client
@@ -3330,7 +3385,17 @@ async fn mcp_packet_context_is_complete_scoped_and_fails_closed_before_writing()
         lean.replace("Verification runs offline.", "Use password=unsafe_fixture"),
     ] {
         fs::write(&source, invalid).unwrap();
-        client.call_ok("parse_prd", parse_args.clone()).await;
+        latest = client
+            .call_ok(
+                "parse_prd",
+                json!({
+                    "prd": "feature-x",
+                    "file": source,
+                    "expected_revision": latest["revision"],
+                    "expected_digest": latest["source_sha256"],
+                }),
+            )
+            .await;
         assert_refused(client.call_raw(tool, packet_args.clone()).await);
     }
 
@@ -3338,7 +3403,17 @@ async fn mcp_packet_context_is_complete_scoped_and_fails_closed_before_writing()
     // Adding the actual JSON-RPC ID pushes the full line over the stdio bound.
     let large = format!("{lean}\n## Non-Goals\n- {}\n", "\"".repeat(1_350_000));
     fs::write(&source, large).unwrap();
-    client.call_ok("parse_prd", parse_args).await;
+    let _ = client
+        .call_ok(
+            "parse_prd",
+            json!({
+                "prd": "feature-x",
+                "file": source,
+                "expected_revision": latest["revision"],
+                "expected_digest": latest["source_sha256"],
+            }),
+        )
+        .await;
     client
         .send_line(&json!({
             "jsonrpc": "2.0", "id": "a".repeat(640_000), "method": "tools/call",
@@ -3626,7 +3701,7 @@ async fn add_task_does_not_grant_approval_to_a_managed_prd_named_small() {
     .await;
     fs::write(&source, SAMPLE_PRD_SIMPLE).unwrap();
     let parse = json!({"id":"small","file":source});
-    client.call_ok("parse_prd", parse.clone()).await;
+    let parsed_small = client.call_ok("parse_prd", parse.clone()).await;
     prepare_tasks(&state, false);
     let missing = client
         .call_tool_err("get_task", json!({"task_id":"small:T001"}))
@@ -3643,7 +3718,17 @@ async fn add_task_does_not_grant_approval_to_a_managed_prd_named_small() {
         SAMPLE_PRD_SIMPLE.replace("Failing and passing evidence", "New contract"),
     )
     .unwrap();
-    client.call_ok("parse_prd", parse).await;
+    client
+        .call_ok(
+            "parse_prd",
+            json!({
+                "id": "small",
+                "file": source,
+                "expected_revision": parsed_small["revision"],
+                "expected_digest": parsed_small["source_sha256"],
+            }),
+        )
+        .await;
     let refused = client
         .call_tool_err("claim", json!({"task_id":"T001","prd":"small"}))
         .await;
@@ -4170,7 +4255,12 @@ async fn t103_f1_f3_multi_prd_unreadable_clearing_and_show_prd_notice_delivery()
     client
         .call_ok(
             "parse_prd",
-            json!({ "id": "alpha", "file": prd_a_file.display().to_string() }),
+            json!({
+                "id": "alpha",
+                "file": prd_a_file.display().to_string(),
+                "expected_revision": pa["revision"],
+                "expected_digest": pa["source_sha256"],
+            }),
         )
         .await;
     let st2 = client.call_ok("status", json!({})).await;
@@ -4188,7 +4278,12 @@ async fn t103_f1_f3_multi_prd_unreadable_clearing_and_show_prd_notice_delivery()
     client
         .call_ok(
             "parse_prd",
-            json!({ "id": "beta", "file": prd_b_file.display().to_string() }),
+            json!({
+                "id": "beta",
+                "file": prd_b_file.display().to_string(),
+                "expected_revision": pb["revision"],
+                "expected_digest": pb["source_sha256"],
+            }),
         )
         .await;
     let st3 = client.call_ok("status", json!({})).await;
@@ -4331,6 +4426,7 @@ async fn t104_t003_mcp_automatic_submit_background_check_only_add_check_and_unch
             project_root: Some(repo.clone()),
             actor: Some("alice".to_owned()),
             harness_override: None,
+            ..anvil_mcp::McpServerConfig::default()
         },
         BTreeMap::from([
             (
@@ -4816,4 +4912,188 @@ async fn gap_trust_4_mcp_release_blocked_apply_reject_reopen_landed_and_refuse_f
     );
 
     client.shutdown().await;
+}
+
+#[tokio::test]
+async fn t009_mcp_show_prd_and_parse_prd_carry_base_reject_conflicts_and_enforce_read_only() {
+    let (_tmp, home, repo, env) = make_repo_and_home();
+    let state_dir = init_fixture(&repo, &home);
+    let mut client = LiveMcpClient::spawn(
+        McpServerConfig {
+            project_root: Some(repo.clone()),
+            actor: Some("agent:mcp-author".to_owned()),
+            ..McpServerConfig::default()
+        },
+        env.clone(),
+    )
+    .await;
+
+    // 1. First create with expect_absent=true creates rev 1.
+    let draft = repo.join("mcp_draft.md");
+    fs::write(&draft, SAMPLE_PRD_V1).unwrap();
+    let created = client
+        .call_ok(
+            "parse_prd",
+            json!({
+                "id": "concurrency",
+                "file": draft,
+                "expect_absent": true,
+            }),
+        )
+        .await;
+    assert_eq!(created["revision"], 1);
+    let rev1_sha = created["source_sha256"].as_str().unwrap().to_owned();
+    let ws_key = created["workspace_key"].as_str().unwrap().to_owned();
+
+    // 2. `show_prd` returns exact verified Markdown + original base identity + guidance.
+    let shown = client
+        .call_ok("show_prd", json!({ "prd": "concurrency" }))
+        .await;
+    assert_eq!(shown["source_available"], true);
+    assert_eq!(shown["editable_diverged"], false);
+    assert_eq!(shown["markdown"], SAMPLE_PRD_V1);
+    assert_eq!(shown["base"]["workspace_key"], ws_key);
+    assert_eq!(shown["base"]["prd_id"], "PRD-concurrency");
+    assert_eq!(shown["base"]["expected_revision"], 1);
+    assert_eq!(shown["base"]["expected_digest"], rev1_sha);
+    assert!(
+        shown["workflow_guidance"]
+            .as_str()
+            .unwrap()
+            .contains("parse_prd")
+    );
+
+    // 3. Editing local copy records zero changes until `parse_prd` is called.
+    let events_before = fs::read(state_dir.join("events.jsonl")).unwrap();
+    let edited_v2 = format!("{SAMPLE_PRD_V1}\n## Problem Statement\n\nMCP edited copy v2.\n");
+    fs::write(&draft, &edited_v2).unwrap();
+    assert_eq!(
+        fs::read(state_dir.join("events.jsonl")).unwrap(),
+        events_before
+    );
+
+    // 4. Valid submission carrying original base advances to rev 2.
+    let v2 = client
+        .call_ok(
+            "parse_prd",
+            json!({
+                "id": "concurrency",
+                "file": draft,
+                "expected_revision": 1,
+                "expected_digest": rev1_sha,
+                "expected_workspace_key": ws_key,
+            }),
+        )
+        .await;
+    assert_eq!(v2["revision"], 2);
+    let rev2_sha = v2["source_sha256"].as_str().unwrap().to_owned();
+
+    // 5. Competing writer commits rev 3 via independent store handle.
+    let competing_v3 = format!("{SAMPLE_PRD_V1}\n## Problem Statement\n\nCompeting writer v3.\n");
+    let store2 = Store::open(&state_dir).unwrap();
+    let parsed_v3 = anvil_core::parse_prd(&competing_v3).unwrap();
+    store2
+        .sync_prd_bytes_if_base(
+            anvil_core::PrdId::new("PRD-concurrency").unwrap(),
+            competing_v3.as_bytes(),
+            anvil_store::ParsedPrdSyncMetadata::from_parsed_prd(&parsed_v3),
+            &anvil_store::PrdWriteBase::revision(2, &rev2_sha),
+            anvil_core::ActorId::new("cli:competitor").unwrap(),
+            Timestamp::now(),
+        )
+        .unwrap();
+
+    // 6. MCP submits with stale rev 2 base -> structured conflict with both revisions, no paths/source leaked, losing file intact.
+    let losing_draft = format!("{edited_v2}\nLosing Secret Draft Line\n");
+    fs::write(&draft, &losing_draft).unwrap();
+    let conflict = client
+        .call_tool_err(
+            "parse_prd",
+            json!({
+                "id": "concurrency",
+                "file": draft,
+                "expected_revision": 2,
+                "expected_digest": rev2_sha,
+                "expected_workspace_key": ws_key,
+            }),
+        )
+        .await;
+    assert_eq!(conflict["code"], "stale_state");
+    assert_eq!(conflict["prd_id"], "PRD-concurrency");
+    assert_eq!(conflict["expected_revision"], 2);
+    assert_eq!(conflict["current_revision"], 3);
+    assert!(!conflict.to_string().contains(repo.to_str().unwrap()));
+    assert!(!conflict.to_string().contains("Losing Secret Draft Line"));
+    assert_eq!(fs::read_to_string(&draft).unwrap(), losing_draft);
+
+    // 7. Missing base and cross-project / cross-PRD bases fail safely without disclosing paths/source.
+    let missing_base = client
+        .call_tool_err("parse_prd", json!({ "id": "concurrency", "file": draft }))
+        .await;
+    assert_eq!(missing_base["code"], "prd_already_exists");
+    assert!(!missing_base.to_string().contains(repo.to_str().unwrap()));
+
+    let cross_ws = client
+        .call_tool_err(
+            "parse_prd",
+            json!({
+                "id": "concurrency",
+                "file": draft,
+                "expected_revision": 3,
+                "expected_digest": anvil_core::sha256_hex(competing_v3.as_bytes()),
+                "expected_workspace_key": "other-workspace-key",
+            }),
+        )
+        .await;
+    assert_eq!(cross_ws["code"], "stale_state");
+    assert!(!cross_ws.to_string().contains(repo.to_str().unwrap()));
+
+    // 8. Fresh `show_prd` + reconciled resubmission succeeds once (rev 4).
+    let fresh = client
+        .call_ok("show_prd", json!({ "prd": "concurrency" }))
+        .await;
+    assert_eq!(fresh["revision"], 3);
+    let v4 = client
+        .call_ok(
+            "parse_prd",
+            json!({
+                "id": "concurrency",
+                "file": draft,
+                "expected_revision": fresh["base"]["expected_revision"],
+                "expected_digest": fresh["base"]["expected_digest"],
+                "expected_workspace_key": fresh["base"]["workspace_key"],
+            }),
+        )
+        .await;
+    assert_eq!(v4["revision"], 4);
+    client.shutdown().await;
+
+    // 9. Read-only MCP client can call `show_prd` but CANNOT submit via `parse_prd`.
+    let mut ro_client = LiveMcpClient::spawn(
+        McpServerConfig {
+            project_root: Some(repo.clone()),
+            actor: Some("agent:ro".to_owned()),
+            read_only: true,
+            ..McpServerConfig::default()
+        },
+        env,
+    )
+    .await;
+    let ro_show = ro_client
+        .call_ok("show_prd", json!({ "prd": "concurrency" }))
+        .await;
+    assert_eq!(ro_show["revision"], 4);
+    let ro_err = ro_client
+        .call_tool_err(
+            "parse_prd",
+            json!({
+                "id": "concurrency",
+                "file": draft,
+                "expected_revision": ro_show["base"]["expected_revision"],
+                "expected_digest": ro_show["base"]["expected_digest"],
+            }),
+        )
+        .await;
+    assert_eq!(ro_err["code"], "read_only_client");
+    ro_client.shutdown().await;
 }

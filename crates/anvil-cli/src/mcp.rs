@@ -136,6 +136,7 @@ pub fn handle_mcp(args: McpArgs, global: &GlobalOpts) -> CommandOutput {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned),
+        ..McpServerConfig::default()
     };
 
     let server = AnvilMcpServer::new_with_os_env(config, |key| match key {

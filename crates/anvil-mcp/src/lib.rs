@@ -51,6 +51,7 @@ const SNAPSHOT_ENV_KEYS: &[&str] = &[
     "ANVIL_SESSION_ID",
     "ANVIL_SESSION_TAG",
     "ANVIL_WEB_AUTO_ENROLL",
+    "ANVIL_MCP_READ_ONLY",
     "CLAUDE_CODE",
     "CLAUDECODE",
     "CLAUDE_CODE_SESSION_ID",
@@ -152,6 +153,8 @@ pub struct McpServerConfig {
     pub project_root: Option<PathBuf>,
     /// Optional default actor override.
     pub actor: Option<String>,
+    /// When true, mutating operations such as `parse_prd` are refused (`T009`).
+    pub read_only: bool,
 }
 
 /// Capture only workspace and identity inputs. Preserve native path bytes
@@ -278,6 +281,12 @@ impl AnvilMcpServer {
     #[must_use]
     pub fn config(&self) -> &McpServerConfig {
         &self.config
+    }
+
+    /// True when this MCP client is restricted to read-only operations.
+    #[must_use]
+    pub fn is_read_only(&self) -> bool {
+        self.config.read_only || env_truthy(&|key| self.env.get(key), "ANVIL_MCP_READ_ONLY")
     }
 
     pub(crate) fn env_lookup(&self) -> &EnvLookup {
@@ -525,7 +534,7 @@ impl AnvilMcpServer {
 
     #[tool(
         name = "parse_prd",
-        description = "Parse a Markdown PRD document offline and atomically sync it into managed state.",
+        description = "Parse a Markdown PRD offline and atomically sync it into managed state. Pass expected_revision and expected_digest (from show_prd) when updating an existing PRD, or expect_absent=true for creation. On conflict, call show_prd to compare, reconcile locally, then resubmit.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
@@ -541,7 +550,7 @@ impl AnvilMcpServer {
 
     #[tool(
         name = "show_prd",
-        description = "Show the selected managed PRD.",
+        description = "Show the selected managed PRD with its verified submitted Markdown and original base identity (workspace_key, prd_id, revision, source_sha256) for safe editing, comparison, and resubmission via parse_prd.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn show_prd(&self, Parameters(params): Parameters<ProjectScopeParams>) -> CallToolResult {

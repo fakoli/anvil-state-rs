@@ -1,7 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
@@ -1951,6 +1951,7 @@ fn run_rich_prd(temp: &tempfile::TempDir, args: &[&str]) -> (Value, String) {
 fn cli_rich_prd_show_withholds_markdown_when_resolved_destinations_need_redaction() {
     let temp = rich_prd_checkout();
     let destination = "https://example.test/map?tok&#101;n=synthetic_test_value";
+    let mut cur_base: Option<(String, String)> = None;
     for link in [
         format!("[view]({destination})"),
         format!("[view][design]\n\n### References\n\n[design]: {destination}"),
@@ -1961,7 +1962,28 @@ fn cli_rich_prd_show_withholds_markdown_when_resolved_destinations_need_redactio
             sample_prd_markdown("Draft review")
         );
         fs::write(temp.path().join("repo/prd.md"), source).unwrap();
-        run_rich_prd(&temp, &["prd", "parse", "--file", "prd.md"]);
+        let (parsed, _) = if let Some((ref rev, ref sha)) = cur_base {
+            run_rich_prd(
+                &temp,
+                &[
+                    "prd",
+                    "parse",
+                    "--file",
+                    "prd.md",
+                    "--base-revision",
+                    rev,
+                    "--base-digest",
+                    sha,
+                    "--json",
+                ],
+            )
+        } else {
+            run_rich_prd(&temp, &["prd", "parse", "--file", "prd.md", "--json"])
+        };
+        cur_base = Some((
+            parsed["revision"].as_u64().unwrap().to_string(),
+            parsed["source_sha256"].as_str().unwrap().to_owned(),
+        ));
         let (data, json) = run_rich_prd(&temp, &["prd", "show", "--json"]);
         let (_, human) = run_rich_prd(&temp, &["prd", "show"]);
         assert!(
@@ -2041,7 +2063,35 @@ fn cli_rich_prd_profiles_and_show_follow_only_the_current_managed_revision() {
         "Demo Service",
     ]);
     fs::write(repo.join("draft.md"), &draft).unwrap();
-    let parse = || data(&["prd", "parse", "--file", "draft.md"]);
+    let parse = || {
+        let existing = run_cli_with_env(
+            Some(&temp.path().join("repo")),
+            &[
+                ("HOME", temp.path().join("home").to_str().unwrap()),
+                ("ANVIL_WEB_AUTO_ENROLL", "0"),
+            ],
+            &["--json", "--prd", "v0-4", "prd", "show"],
+        );
+        if existing.0 {
+            let rev = existing.1["data"]["revision"].as_u64().unwrap().to_string();
+            let sha = existing.1["data"]["source_sha256"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            data(&[
+                "prd",
+                "parse",
+                "--file",
+                "draft.md",
+                "--base-revision",
+                &rev,
+                "--base-digest",
+                &sha,
+            ])
+        } else {
+            data(&["prd", "parse", "--file", "draft.md"])
+        }
+    };
     let first = parse();
     let show = || data(&["prd", "show"]);
     let shown = show();
@@ -2146,7 +2196,20 @@ Pilot with editors and disable saves if latency grows.
         fs::remove_file(directory).unwrap();
         fs::rename(&external, directory).unwrap();
     }
+    let verified_copy = managed
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("prd-sources")
+        .join(format!("{}.md", current["source_sha256"].as_str().unwrap()));
     fs::write(managed, draft).unwrap();
+    // R012: verified submitted copy stays readable when editable file changes, reporting editable_diverged.
+    let diverged = show();
+    assert_eq!(diverged["editable_diverged"], true);
+    assert!(!diverged["rich_context"].is_null());
+    // Without a verified copy, stale editable file withholds rich_context.
+    fs::remove_file(&verified_copy).unwrap();
     let stale = show();
     assert!(stale["rich_context"].is_null());
     let history = stale["lineage"]["revisions"].as_array().unwrap();
@@ -2988,9 +3051,21 @@ fn gap_new_17_v03_checkpoint_fixture_recovery_and_strict_schema_rejection() {
         "{fixture_markdown}\n## Architecture & Technical Constraints\nKeep writes atomic.\n"
     );
     fs::write(&upgraded_source, &rich_markdown).unwrap();
+    let restored_show = run(&upgraded_state, &["prd", "show"]);
+    let restored_rev = restored_show["revision"].as_u64().unwrap().to_string();
+    let restored_sha = restored_show["source_sha256"].as_str().unwrap().to_owned();
     let parsed_rich = run(
         &upgraded_state,
-        &["prd", "parse", "--file", upgraded_source.to_str().unwrap()],
+        &[
+            "prd",
+            "parse",
+            "--file",
+            upgraded_source.to_str().unwrap(),
+            "--base-revision",
+            &restored_rev,
+            "--base-digest",
+            &restored_sha,
+        ],
     );
     assert_eq!(parsed_rich["revision"], 2);
     let upgraded_events = fs::read_to_string(upgraded_state.join("events.jsonl")).unwrap();
@@ -3215,9 +3290,21 @@ fn exercise_checkpoint_recovery(pinned_reader: Option<&Path>) {
     assert_eq!(replay_sha(&state), current_digest);
     assert_eq!(events(&state), lean_events);
     let original = run(&state, &["prd", "show"]);
+    let orig_rev = original["revision"].as_u64().unwrap().to_string();
+    let orig_sha = original["source_sha256"].as_str().unwrap().to_owned();
 
     let rich = format!("{lean}\n## Architecture & Technical Constraints\nKeep writes atomic.\n");
     fs::write(&source, &rich).unwrap();
+    let parse = [
+        "prd",
+        "parse",
+        "--file",
+        source.to_str().unwrap(),
+        "--base-revision",
+        &orig_rev,
+        "--base-digest",
+        &orig_sha,
+    ];
     assert_eq!(run(&state, &parse)["revision"], 2);
     let upgraded_digest = digest(&state);
     assert_ne!(upgraded_digest, current_digest);
@@ -3544,13 +3631,26 @@ fn cli_prd_show_tracks_decisions_by_revision_and_prd() {
     );
     let run = |args: &[&str]| lease_command(repo, "lead", args, true)["data"].clone();
     fs::write(repo.join("other.md"), draft).unwrap();
-    run(&["--prd", "other", "prd", "parse", "--file", "other.md"]);
+    let first_other = run(&["--prd", "other", "prd", "parse", "--file", "other.md"]);
     let show = || run(&["--prd", "other", "prd", "show"]);
     assert_eq!(show()["open_decisions"][0]["id"], "OQ001");
     let default = run(&["--prd", "default", "prd", "show"]);
     assert_eq!(default["open_decisions"], serde_json::json!([]));
     fs::write(repo.join("other.md"), sample_prd_markdown("Revision")).unwrap();
-    run(&["--prd", "other", "prd", "parse", "--file", "other.md"]);
+    let other_rev = first_other["revision"].as_u64().unwrap().to_string();
+    let other_sha = first_other["source_sha256"].as_str().unwrap();
+    run(&[
+        "--prd",
+        "other",
+        "prd",
+        "parse",
+        "--file",
+        "other.md",
+        "--base-revision",
+        &other_rev,
+        "--base-digest",
+        other_sha,
+    ]);
     assert_eq!(show()["revision"], 2);
     assert_eq!(show()["open_decisions"], serde_json::json!([]));
     assert_eq!(run(&["--prd", "default", "prd", "show"]), default);
@@ -3819,10 +3919,25 @@ fn cli_tdd_batched_plan_and_supersede_fail_atomically_with_zero_partial_writes()
     );
     assert!(ok, "plan ok failed: {plan_ok_json} / {err}");
     fs::write(&ok_file, sample_prd_markdown("Revised PRD")).unwrap();
+    let base_rev = parse_ok_json["data"]["revision"]
+        .as_u64()
+        .unwrap()
+        .to_string();
+    let base_sha = parse_ok_json["data"]["source_sha256"].as_str().unwrap();
     let (ok, revision, _, err) = run_cli_with_env(
         Some(&repo),
         &[("HOME", home)],
-        &["--json", "prd", "parse", "--file", "ok.md"],
+        &[
+            "--json",
+            "prd",
+            "parse",
+            "--file",
+            "ok.md",
+            "--base-revision",
+            &base_rev,
+            "--base-digest",
+            base_sha,
+        ],
     );
     assert!(ok, "revision failed: {revision} / {err}");
     assert_eq!(revision["data"]["status"], "draft");
@@ -5167,7 +5282,30 @@ fn cli_packet_context_preserves_controls_and_refuses_unverified_source_or_unsafe
     success(&["init", "--name", "Packet context"]);
     let parse = |source: &str| {
         fs::write(repo.join("source.md"), source).unwrap();
-        let parsed = success(&["prd", "parse", "--file", "source.md"]);
+        let existing = run_cli_with_env(
+            Some(&repo),
+            &[("HOME", home.to_str().unwrap())],
+            &["--json", "prd", "show"],
+        );
+        let parsed = if existing.0 {
+            let rev = existing.1["data"]["revision"].as_u64().unwrap().to_string();
+            let sha = existing.1["data"]["source_sha256"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            success(&[
+                "prd",
+                "parse",
+                "--file",
+                "source.md",
+                "--base-revision",
+                &rev,
+                "--base-digest",
+                &sha,
+            ])
+        } else {
+            success(&["prd", "parse", "--file", "source.md"])
+        };
         std::path::PathBuf::from(parsed["managed_prd_path"].as_str().unwrap())
     };
 
@@ -5822,7 +5960,7 @@ fn unplanned_work_and_a_prd_named_small_keep_their_own_approval_rules() {
     assert_eq!(run(&["next"])["task"]["unplanned"], true);
     fs::write(repo.join("prd.md"), sample_prd_markdown("Planned work")).unwrap();
     let parse = ["prd", "parse", "--id", "PRD-small", "--file", "prd.md"];
-    run(&parse);
+    let first_small = run(&parse);
     run(&["prd", "approve", "--id", "PRD-small"]);
     run(&["plan", "--prd", "small"]);
     // Before the second unplanned task exists, never retarget its public ID.
@@ -5861,7 +5999,20 @@ fn unplanned_work_and_a_prd_named_small_keep_their_own_approval_rules() {
         sample_prd_markdown("Revised work").replace("Build core module", "Revise core module"),
     )
     .unwrap();
-    run(&parse);
+    let small_rev = first_small["revision"].as_u64().unwrap().to_string();
+    let small_sha = first_small["source_sha256"].as_str().unwrap();
+    run(&[
+        "prd",
+        "parse",
+        "--id",
+        "PRD-small",
+        "--file",
+        "prd.md",
+        "--base-revision",
+        &small_rev,
+        "--base-digest",
+        small_sha,
+    ]);
     let denied = lease_command(repo, "lead", &["claim", "T001", "--prd", "small"], false);
     assert_eq!(denied["error"]["code"], "prd_not_approved", "{denied}");
     assert_eq!(run(&["claim", "small:T001"])["unplanned"], true);
@@ -6060,6 +6211,14 @@ fn lookup_prd_show_reports_managed_readiness_and_open_decisions() {
     ] {
         assert!(human.contains(expected), "{expected}: {human}");
     }
+    let managed_path = Path::new(managed);
+    let verified_copy = managed_path
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("prd-sources")
+        .join(format!("{}.md", parsed["source_sha256"].as_str().unwrap()));
     fs::write(
         managed,
         format!(
@@ -6068,6 +6227,12 @@ fn lookup_prd_show_reports_managed_readiness_and_open_decisions() {
         ),
     )
     .unwrap();
+    // R012: verified submitted copy stays readable and reports editable_diverged=true.
+    let (diverged, _) = run(&["--json", "prd", "show"]);
+    assert_eq!(diverged["editable_diverged"], true);
+    assert_eq!(diverged["open_decisions"][0]["id"], "OQ001");
+    // When no verified copy is available and the editable file diverges, withhold readiness & decisions.
+    fs::remove_file(&verified_copy).unwrap();
     let (stale, json) = run(&["--json", "prd", "show"]);
     for key in ["readiness", "open_decisions"] {
         assert_eq!(stale.get(key), Some(&Value::Null));
@@ -6312,7 +6477,7 @@ fn gap_chk_11_next_and_implicit_claim_agree_on_priority_age_contention_and_draft
     // A higher priority task in a previously approved PRD is no longer eligible after editing.
     let source = sample_prd_markdown("Draft");
     fs::write(repo.join("prd.md"), &source).unwrap();
-    run(&["prd", "parse", "--file", "prd.md"]);
+    let first_draft = run(&["prd", "parse", "--file", "prd.md"]);
     run(&["prd", "approve"]);
     run(&["plan"]);
     fs::write(
@@ -6320,7 +6485,18 @@ fn gap_chk_11_next_and_implicit_claim_agree_on_priority_age_contention_and_draft
         source.replace("Build core module", "Rebuild module"),
     )
     .unwrap();
-    run(&["prd", "parse", "--file", "prd.md"]);
+    let draft_rev = first_draft["revision"].as_u64().unwrap().to_string();
+    let draft_sha = first_draft["source_sha256"].as_str().unwrap();
+    run(&[
+        "prd",
+        "parse",
+        "--file",
+        "prd.md",
+        "--base-revision",
+        &draft_rev,
+        "--base-digest",
+        draft_sha,
+    ]);
     assert_eq!(run(&["prd", "show"])["lineage"]["status"], "draft");
 
     // The first eligible task by age sorts last lexically.
@@ -6961,6 +7137,19 @@ fn t102_cli_notice_delivery_readonly_fallback_unreadable_plan_and_clean_zero_not
 
     // Re-parsing restores the managed PRD and clears `prd_unreadable` immediately before any
     // intervening `status`, without printing a stale `prd_unreadable` notice on stderr (`F10`).
+    let (_, j_show_before, _, _) = run_cli_with_env(
+        Some(&repo),
+        &[("HOME", home_s), ("ANVIL_ACTOR", "bob")],
+        &["--json", "prd", "show"],
+    );
+    let rep_rev = j_show_before["data"]["revision"]
+        .as_u64()
+        .unwrap()
+        .to_string();
+    let rep_sha = j_show_before["data"]["source_sha256"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     let (ok_reparse, j_reparse, _, err_reparse) = run_cli_with_env(
         Some(&repo),
         &[("HOME", home_s), ("ANVIL_ACTOR", "bob")],
@@ -6970,6 +7159,10 @@ fn t102_cli_notice_delivery_readonly_fallback_unreadable_plan_and_clean_zero_not
             "parse",
             "--file",
             prd_file.to_str().unwrap(),
+            "--base-revision",
+            &rep_rev,
+            "--base-digest",
+            &rep_sha,
         ],
     );
     assert!(
@@ -7888,5 +8081,648 @@ fn t110_cli_show_projects_full_r015_proof_details_text_and_json() {
             .as_str()
             .unwrap()
             .contains("local machine")
+    );
+}
+
+#[test]
+fn t008_cli_prd_draft_export_base_pairing_conflicts_compare_and_reconcile() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let repo = tmp.path().join("repo");
+    let state = tmp.path().join("state");
+    init_disposable_git_repo(&repo, &home);
+
+    let (ok_init, init_json) = run_json_in_dir(
+        &repo,
+        &home,
+        &state,
+        &[
+            "init",
+            "--name",
+            "T008 CLI Drafts",
+            "--project-id",
+            "t008-cli",
+        ],
+    );
+    assert!(ok_init, "init failed: {init_json}");
+
+    let initial_md = sample_prd_markdown("Draft Concurrency");
+    let seed_file = tmp.path().join("seed.md");
+    fs::write(&seed_file, &initial_md).unwrap();
+
+    // 1. First submission for an absent ID exits 0 and creates draft rev 1.
+    let (ok_create, created) = run_json_in_dir(
+        &repo,
+        &home,
+        &state,
+        &[
+            "prd",
+            "parse",
+            "--id",
+            "alpha",
+            "--file",
+            seed_file.to_str().unwrap(),
+            "--expect-absent",
+        ],
+    );
+    assert!(ok_create, "first create must succeed: {created}");
+    assert_eq!(created["data"]["outcome"], "created");
+    assert_eq!(created["data"]["revision"], 1);
+    assert_eq!(created["data"]["status"], "draft");
+
+    // 2. Racing duplicate create for the same ID cannot become an update (`prd_already_exists`).
+    let dup_file = tmp.path().join("dup.md");
+    let dup_md = sample_prd_markdown("Duplicate Create Secret Prose");
+    fs::write(&dup_file, &dup_md).unwrap();
+    let (ok_dup, dup_err) = run_json_in_dir(
+        &repo,
+        &home,
+        &state,
+        &[
+            "prd",
+            "parse",
+            "--id",
+            "alpha",
+            "--file",
+            dup_file.to_str().unwrap(),
+            "--expect-absent",
+        ],
+    );
+    assert!(!ok_dup, "duplicate create must fail: {dup_err}");
+    assert_eq!(dup_err["error"]["code"], "prd_already_exists");
+    assert_eq!(dup_err["error"]["prd_id"], "PRD-alpha");
+    assert_eq!(dup_err["error"]["current_revision"], 1);
+    let dup_err_str = dup_err.to_string();
+    assert!(!dup_err_str.contains(tmp.path().to_str().unwrap()));
+    assert!(!dup_err_str.contains("Duplicate Create Secret Prose"));
+    assert_eq!(fs::read_to_string(&dup_file).unwrap(), dup_md);
+
+    // 3. Export two independent drafts through `prd show --out`.
+    let draft_a = tmp.path().join("draft_a.md");
+    let draft_b = tmp.path().join("draft_b.md");
+    for draft in [&draft_a, &draft_b] {
+        let (ok_exp, exp) = run_json_in_dir(
+            &repo,
+            &home,
+            &state,
+            &[
+                "prd",
+                "show",
+                "--id",
+                "alpha",
+                "--out",
+                draft.to_str().unwrap(),
+            ],
+        );
+        assert!(ok_exp, "export failed: {exp}");
+        assert_eq!(fs::read_to_string(draft).unwrap(), initial_md);
+        let sidecar = PathBuf::from(format!("{}.anvil-base.json", draft.display()));
+        assert!(
+            sidecar.is_file(),
+            "paired sidecar must exist outside Markdown"
+        );
+    }
+
+    // 4. Edit draft A locally and check readiness / compare -> 0 changes to submitted PRD or events.
+    let events_before = fs::read(state.join("events.jsonl")).unwrap();
+    let edited_a = initial_md.replace("Build core module", "Build core module v2");
+    fs::write(&draft_a, &edited_a).unwrap();
+    let (ok_cmp, cmp_json) = run_json_in_dir(
+        &repo,
+        &home,
+        &state,
+        &[
+            "prd",
+            "parse",
+            "--id",
+            "alpha",
+            "--file",
+            draft_a.to_str().unwrap(),
+            "--compare",
+        ],
+    );
+    assert!(ok_cmp, "compare failed: {cmp_json}");
+    assert_eq!(cmp_json["data"]["submitted"], false);
+    assert_eq!(cmp_json["data"]["base_matches_current"], true);
+    assert_eq!(cmp_json["data"]["readiness"]["advisory_only"], true);
+    assert_eq!(fs::read(state.join("events.jsonl")).unwrap(), events_before);
+
+    // 5. Submit draft A -> rev 2, updates draft A's sidecar, leaves draft B's sidecar at rev 1.
+    let (ok_sub_a, sub_a) = run_json_in_dir(
+        &repo,
+        &home,
+        &state,
+        &[
+            "prd",
+            "parse",
+            "--id",
+            "alpha",
+            "--file",
+            draft_a.to_str().unwrap(),
+        ],
+    );
+    assert!(ok_sub_a, "submit draft A failed: {sub_a}");
+    assert_eq!(sub_a["data"]["outcome"], "revised");
+    assert_eq!(sub_a["data"]["revision"], 2);
+    let sidecar_b_raw =
+        fs::read_to_string(format!("{}.anvil-base.json", draft_b.display())).unwrap();
+    let sidecar_b: Value = serde_json::from_str(&sidecar_b_raw).unwrap();
+    assert_eq!(sidecar_b["base_revision"], 1);
+
+    // Unchanged resubmit on current base -> unchanged, 0 extra events.
+    let events_after_rev2 = fs::read(state.join("events.jsonl")).unwrap();
+    let (ok_unch, unch) = run_json_in_dir(
+        &repo,
+        &home,
+        &state,
+        &[
+            "prd",
+            "parse",
+            "--id",
+            "alpha",
+            "--file",
+            draft_a.to_str().unwrap(),
+        ],
+    );
+    assert!(ok_unch, "unchanged submit failed: {unch}");
+    assert_eq!(unch["data"]["outcome"], "unchanged");
+    assert_eq!(unch["data"]["revision"], 2);
+    assert_eq!(
+        fs::read(state.join("events.jsonl")).unwrap(),
+        events_after_rev2
+    );
+
+    // 6. Submitting stale draft B, an unbound file, or a wrongly scoped draft exits nonzero and preserves inputs.
+    let edited_b = initial_md.replace("Write tests", "Write thorough tests B");
+    fs::write(&draft_b, &edited_b).unwrap();
+    let (ok_stale_b, stale_b) = run_json_in_dir(
+        &repo,
+        &home,
+        &state,
+        &[
+            "prd",
+            "parse",
+            "--id",
+            "alpha",
+            "--file",
+            draft_b.to_str().unwrap(),
+        ],
+    );
+    assert!(!ok_stale_b, "stale draft B must conflict: {stale_b}");
+    assert_eq!(stale_b["error"]["code"], "stale_state");
+    assert_eq!(stale_b["error"]["prd_id"], "PRD-alpha");
+    assert_eq!(stale_b["error"]["expected_revision"], 1);
+    assert_eq!(stale_b["error"]["current_revision"], 2);
+    assert!(!stale_b.to_string().contains(tmp.path().to_str().unwrap()));
+    assert!(!stale_b.to_string().contains("Write thorough tests B"));
+    assert_eq!(fs::read_to_string(&draft_b).unwrap(), edited_b);
+
+    // Unbound file fails closed.
+    let unbound = tmp.path().join("unbound.md");
+    fs::write(&unbound, &edited_b).unwrap();
+    let (ok_unbound, unbound_err) = run_json_in_dir(
+        &repo,
+        &home,
+        &state,
+        &[
+            "prd",
+            "parse",
+            "--id",
+            "alpha",
+            "--file",
+            unbound.to_str().unwrap(),
+        ],
+    );
+    assert!(!ok_unbound, "unbound file must fail: {unbound_err}");
+    assert_eq!(unbound_err["error"]["code"], "prd_already_exists");
+
+    // Wrongly scoped draft (exported for alpha, submitted to beta) fails closed.
+    let (ok_beta, _) = run_json_in_dir(
+        &repo,
+        &home,
+        &state,
+        &[
+            "prd",
+            "parse",
+            "--id",
+            "beta",
+            "--file",
+            seed_file.to_str().unwrap(),
+            "--expect-absent",
+        ],
+    );
+    assert!(ok_beta);
+    let (ok_wrong_scope, wrong_scope) = run_json_in_dir(
+        &repo,
+        &home,
+        &state,
+        &[
+            "prd",
+            "parse",
+            "--id",
+            "beta",
+            "--file",
+            draft_a.to_str().unwrap(),
+        ],
+    );
+    assert!(
+        !ok_wrong_scope,
+        "wrongly scoped draft must fail: {wrong_scope}"
+    );
+    assert_eq!(wrong_scope["error"]["code"], "stale_state");
+    assert_eq!(wrong_scope["error"]["prd_id"], "PRD-beta");
+
+    // 7. Reconcile draft B explicitly -> records ZERO PRD revisions; an intervening change causes a fresh conflict.
+    let events_before_reconcile = fs::read(state.join("events.jsonl")).unwrap();
+    let (ok_rec, rec_json) = run_json_in_dir(
+        &repo,
+        &home,
+        &state,
+        &[
+            "prd",
+            "parse",
+            "--id",
+            "alpha",
+            "--file",
+            draft_b.to_str().unwrap(),
+            "--reconcile",
+        ],
+    );
+    assert!(ok_rec, "reconcile failed: {rec_json}");
+    assert_eq!(rec_json["data"]["outcome"], "reconciled");
+    assert_eq!(rec_json["data"]["submitted"], false);
+    assert_eq!(rec_json["data"]["reconciled_base_revision"], 2);
+    assert_eq!(
+        fs::read(state.join("events.jsonl")).unwrap(),
+        events_before_reconcile
+    );
+
+    // Intervening prose-only edit from draft A advances alpha to rev 3.
+    let prose_a = format!("{edited_a}\n## Problem Statement\n\nClarified summary prose.\n");
+    fs::write(&draft_a, &prose_a).unwrap();
+    let (ok_intervene, intervene) = run_json_in_dir(
+        &repo,
+        &home,
+        &state,
+        &[
+            "prd",
+            "parse",
+            "--id",
+            "alpha",
+            "--file",
+            draft_a.to_str().unwrap(),
+        ],
+    );
+    assert!(ok_intervene, "intervening submit failed: {intervene}");
+    assert_eq!(intervene["data"]["revision"], 3);
+
+    // Now draft B (reconciled to rev 2) MUST conflict again!
+    let (ok_fresh_conflict, fresh_conflict) = run_json_in_dir(
+        &repo,
+        &home,
+        &state,
+        &[
+            "prd",
+            "parse",
+            "--id",
+            "alpha",
+            "--file",
+            draft_b.to_str().unwrap(),
+        ],
+    );
+    assert!(
+        !ok_fresh_conflict,
+        "intervening change must cause fresh conflict: {fresh_conflict}"
+    );
+    assert_eq!(fresh_conflict["error"]["code"], "stale_state");
+    assert_eq!(fresh_conflict["error"]["expected_revision"], 2);
+    assert_eq!(fresh_conflict["error"]["current_revision"], 3);
+
+    // Reconcile draft B again against rev 3, then submit -> rev 4!
+    let (ok_rec2, _) = run_json_in_dir(
+        &repo,
+        &home,
+        &state,
+        &[
+            "prd",
+            "parse",
+            "--id",
+            "alpha",
+            "--file",
+            draft_b.to_str().unwrap(),
+            "--reconcile",
+        ],
+    );
+    assert!(ok_rec2);
+    let (ok_final, final_json) = run_json_in_dir(
+        &repo,
+        &home,
+        &state,
+        &[
+            "prd",
+            "parse",
+            "--id",
+            "alpha",
+            "--file",
+            draft_b.to_str().unwrap(),
+        ],
+    );
+    assert!(ok_final, "reconciled submit failed: {final_json}");
+    assert_eq!(final_json["data"]["revision"], 4);
+
+    // Reopen & replay parity check.
+    let snap_before = anvil_store::Store::open(&state)
+        .unwrap()
+        .canonical_snapshot()
+        .unwrap();
+    let (replayed, _) = anvil_store::Store::replay_from_empty(&state).unwrap();
+    assert_eq!(
+        replayed.canonical_snapshot().unwrap().state_sha256,
+        snap_before.state_sha256
+    );
+}
+
+#[test]
+fn t006_cli_decision_edits_protected_in_managed_and_explicit_file_modes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let repo = tmp.path().join("repo");
+    let state = tmp.path().join("state");
+    init_disposable_git_repo(&repo, &home);
+
+    let (ok_init, _) = run_json_in_dir(
+        &repo,
+        &home,
+        &state,
+        &[
+            "init",
+            "--name",
+            "T006 Decisions",
+            "--project-id",
+            "t006-dec",
+        ],
+    );
+    assert!(ok_init);
+
+    let with_oq = format!(
+        "{}\n## Open Questions\n\n- Which storage format should we use?\n",
+        sample_prd_markdown("Decision Edit")
+    );
+    let seed = tmp.path().join("seed.md");
+    fs::write(&seed, &with_oq).unwrap();
+    let (ok_create, created) = run_json_in_dir(
+        &repo,
+        &home,
+        &state,
+        &[
+            "prd",
+            "parse",
+            "--id",
+            "dec",
+            "--file",
+            seed.to_str().unwrap(),
+        ],
+    );
+    assert!(ok_create, "{created}");
+    let managed_path = PathBuf::from(created["data"]["managed_prd_path"].as_str().unwrap());
+
+    // --- Mode 1: Explicit `--file` decision edit race ---
+    let operator_draft = tmp.path().join("operator_decision.md");
+    let competing_draft = tmp.path().join("competing.md");
+    assert!(
+        run_json_in_dir(
+            &repo,
+            &home,
+            &state,
+            &[
+                "prd",
+                "show",
+                "--id",
+                "dec",
+                "--out",
+                operator_draft.to_str().unwrap()
+            ],
+        )
+        .0
+    );
+    assert!(
+        run_json_in_dir(
+            &repo,
+            &home,
+            &state,
+            &[
+                "prd",
+                "show",
+                "--id",
+                "dec",
+                "--out",
+                competing_draft.to_str().unwrap()
+            ],
+        )
+        .0
+    );
+
+    // Competing writer commits rev 2 while keeping OQ001 open.
+    let competing_md = with_oq.replace("Build core module", "Build core module (competing)");
+    fs::write(&competing_draft, &competing_md).unwrap();
+    let (ok_comp, comp_json) = run_json_in_dir(
+        &repo,
+        &home,
+        &state,
+        &[
+            "prd",
+            "parse",
+            "--id",
+            "dec",
+            "--file",
+            competing_draft.to_str().unwrap(),
+        ],
+    );
+    assert!(ok_comp, "{comp_json}");
+    assert_eq!(comp_json["data"]["revision"], 2);
+
+    // Operator resolves OQ001 in their stale draft and attempts to submit -> structured stale error.
+    let operator_resolved = sample_prd_markdown("Decision Edit");
+    fs::write(&operator_draft, &operator_resolved).unwrap();
+    let (ok_stale, stale_err) = run_json_in_dir(
+        &repo,
+        &home,
+        &state,
+        &[
+            "prd",
+            "parse",
+            "--id",
+            "dec",
+            "--file",
+            operator_draft.to_str().unwrap(),
+        ],
+    );
+    assert!(!ok_stale, "stale decision submit must fail: {stale_err}");
+    assert_eq!(stale_err["error"]["code"], "stale_state");
+    assert_eq!(stale_err["error"]["expected_revision"], 1);
+    assert_eq!(stale_err["error"]["current_revision"], 2);
+    assert_eq!(
+        fs::read_to_string(&operator_draft).unwrap(),
+        operator_resolved
+    );
+    // Winning rev 2 still has OQ001 open.
+    let (_, show_v2) = run_json_in_dir(&repo, &home, &state, &["prd", "show", "--id", "dec"]);
+    assert_eq!(show_v2["data"]["revision"], 2);
+    assert_eq!(
+        show_v2["data"]["open_decisions"].as_array().unwrap().len(),
+        1
+    );
+
+    // Operator reads new rev 2, reconciles, applies resolution, and retries -> rev 3 with 0 open decisions.
+    let (ok_rec, _) = run_json_in_dir(
+        &repo,
+        &home,
+        &state,
+        &[
+            "prd",
+            "parse",
+            "--id",
+            "dec",
+            "--file",
+            operator_draft.to_str().unwrap(),
+            "--reconcile",
+        ],
+    );
+    assert!(ok_rec);
+    let resolved_on_v2 = competing_md.replace(
+        "\n## Open Questions\n\n- Which storage format should we use?\n",
+        "\n## Decisions\n\n- D001: Use SQLite WAL.\n",
+    );
+    fs::write(&operator_draft, &resolved_on_v2).unwrap();
+    let (ok_v3, v3_json) = run_json_in_dir(
+        &repo,
+        &home,
+        &state,
+        &[
+            "prd",
+            "parse",
+            "--id",
+            "dec",
+            "--file",
+            operator_draft.to_str().unwrap(),
+        ],
+    );
+    assert!(
+        ok_v3,
+        "reconciled explicit-file decision edit failed: {v3_json}"
+    );
+    assert_eq!(v3_json["data"]["revision"], 3);
+    let (_, show_v3) = run_json_in_dir(&repo, &home, &state, &["prd", "show", "--id", "dec"]);
+    assert_eq!(
+        show_v3["data"]["open_decisions"].as_array().unwrap().len(),
+        0
+    );
+
+    // --- Mode 2: Default managed file decision edit race + invalid-input guard ---
+    // Re-add an open question on rev 4 via managed file.
+    let v3_sha = show_v3["data"]["source_sha256"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let with_oq2 = format!("{resolved_on_v2}\n## Open Questions\n\n- Should retries be bounded?\n");
+    fs::write(&managed_path, &with_oq2).unwrap();
+    let (ok_v4, v4_json) = run_json_in_dir(
+        &repo,
+        &home,
+        &state,
+        &[
+            "prd",
+            "parse",
+            "--id",
+            "dec",
+            "--base-revision",
+            "3",
+            "--base-digest",
+            &v3_sha,
+        ],
+    );
+    assert!(ok_v4, "managed file rev 4 failed: {v4_json}");
+    assert_eq!(v4_json["data"]["revision"], 4);
+
+    // Invalid base digest input is rejected cleanly without mutating state.
+    let (ok_bad, bad_err) = run_json_in_dir(
+        &repo,
+        &home,
+        &state,
+        &[
+            "prd",
+            "parse",
+            "--id",
+            "dec",
+            "--base-revision",
+            "4",
+            "--base-digest",
+            "not-a-sha256",
+        ],
+    );
+    assert!(!ok_bad, "invalid base digest must fail: {bad_err}");
+    assert_eq!(bad_err["error"]["code"], "invalid_input");
+
+    // Competing external writer advances to rev 5 while managed file still holds rev 4's sidecar.
+    let v4_sha = v4_json["data"]["source_sha256"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let comp_v5 = with_oq2.replace("Build core module (competing)", "Build core module (v5)");
+    fs::write(&competing_draft, &comp_v5).unwrap();
+    let (ok_v5, v5_json) = run_json_in_dir(
+        &repo,
+        &home,
+        &state,
+        &[
+            "prd",
+            "parse",
+            "--id",
+            "dec",
+            "--file",
+            competing_draft.to_str().unwrap(),
+            "--base-revision",
+            "4",
+            "--base-digest",
+            &v4_sha,
+        ],
+    );
+    assert!(ok_v5, "competing v5 failed: {v5_json}");
+    assert_eq!(v5_json["data"]["revision"], 5);
+
+    // Managed file submit using stale rev 4 sidecar fails closed with stale_state.
+    let managed_resolved = comp_v5.replace(
+        "\n## Open Questions\n\n- Should retries be bounded?\n",
+        "\n- D002: Cap retries at 3.\n",
+    );
+    fs::write(&managed_path, &managed_resolved).unwrap();
+    let (ok_stale_m, stale_m) =
+        run_json_in_dir(&repo, &home, &state, &["prd", "parse", "--id", "dec"]);
+    assert!(
+        !ok_stale_m,
+        "stale managed file submit must fail: {stale_m}"
+    );
+    assert_eq!(stale_m["error"]["code"], "stale_state");
+    assert_eq!(stale_m["error"]["expected_revision"], 4);
+    assert_eq!(stale_m["error"]["current_revision"], 5);
+    assert_eq!(fs::read_to_string(&managed_path).unwrap(), managed_resolved);
+
+    // Reconcile managed file against rev 5, then submit -> rev 6 with 0 open decisions.
+    assert!(
+        run_json_in_dir(
+            &repo,
+            &home,
+            &state,
+            &["prd", "parse", "--id", "dec", "--reconcile"],
+        )
+        .0
+    );
+    let (ok_v6, v6_json) = run_json_in_dir(&repo, &home, &state, &["prd", "parse", "--id", "dec"]);
+    assert!(ok_v6, "reconciled managed file submit failed: {v6_json}");
+    assert_eq!(v6_json["data"]["revision"], 6);
+    let (_, show_v6) = run_json_in_dir(&repo, &home, &state, &["prd", "show", "--id", "dec"]);
+    assert_eq!(
+        show_v6["data"]["open_decisions"].as_array().unwrap().len(),
+        0
     );
 }

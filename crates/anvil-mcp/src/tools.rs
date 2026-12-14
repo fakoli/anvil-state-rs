@@ -110,6 +110,9 @@ pub enum ToolError {
 
     #[error("{message}")]
     CheckFailed { message: String, details: Value },
+
+    #[error("{0}")]
+    ReadOnlyClient(String),
 }
 
 impl ToolError {
@@ -127,13 +130,24 @@ impl ToolError {
             Self::PrdParseFailed { .. } => "prd_parse_failed",
             Self::BatchPartialFailure { .. } => "batch_partial_failure",
             Self::CheckFailed { .. } => "evidence_gate_failed",
+            Self::ReadOnlyClient(_) => "read_only_client",
             Self::Core(_) => "core_error",
             Self::Canonical(_) => "canonical_json_error",
             Self::Packet(_) => "packet_error",
+            Self::Store(StoreError::PrdConflict(details)) => match details.kind {
+                anvil_store::PrdConflictKind::AlreadyExists => "prd_already_exists",
+                _ => "stale_state",
+            },
+            Self::Store(StoreError::PrdSourceUnavailable { .. }) => "prd_source_unavailable",
             Self::Store(error) => anvil_actions::RefusalKind::from(error).code(),
-            Self::StoreWithNotices { source, .. } => {
-                anvil_actions::RefusalKind::from(source.as_ref()).code()
-            }
+            Self::StoreWithNotices { source, .. } => match source.as_ref() {
+                StoreError::PrdConflict(details) => match details.kind {
+                    anvil_store::PrdConflictKind::AlreadyExists => "prd_already_exists",
+                    _ => "stale_state",
+                },
+                StoreError::PrdSourceUnavailable { .. } => "prd_source_unavailable",
+                other => anvil_actions::RefusalKind::from(other).code(),
+            },
             Self::Json(_) => "json_error",
             Self::Io(_) => "io_error",
         }
@@ -255,6 +269,35 @@ impl ToolError {
                     "conflicts".to_owned(),
                     conflicts_to_json(std::slice::from_ref(holder)),
                 );
+            }
+            if let StoreError::PrdConflict(details) = error {
+                obj.insert("prd_id".to_owned(), json!(details.prd_id));
+                obj.insert("conflict_kind".to_owned(), json!(details.kind.to_string()));
+                if let Some(rev) = details.expected_revision {
+                    obj.insert("expected_revision".to_owned(), json!(rev));
+                }
+                if let Some(sha) = &details.expected_source_sha256 {
+                    obj.insert("expected_source_sha256".to_owned(), json!(sha));
+                }
+                if let Some(rev) = details.actual_revision {
+                    obj.insert("current_revision".to_owned(), json!(rev));
+                }
+                if let Some(sha) = &details.actual_source_sha256 {
+                    obj.insert("current_source_sha256".to_owned(), json!(sha));
+                }
+                obj.insert(
+                    "next_command".to_owned(),
+                    json!(
+                        "Call show_prd to inspect the current revision and digest, compare and reconcile your draft locally, then resubmit with parse_prd using the updated expected_revision and expected_digest."
+                    ),
+                );
+            }
+            if let StoreError::PrdSourceUnavailable {
+                prd_id, revision, ..
+            } = error
+            {
+                obj.insert("prd_id".to_owned(), json!(prd_id));
+                obj.insert("current_revision".to_owned(), json!(revision));
             }
         }
         redact_json_value(&Value::Object(obj))
@@ -692,6 +735,21 @@ pub struct PrdFileParams {
     /// Path to Markdown PRD source file (CLI: `--file`).
     #[serde(default)]
     pub file: Option<String>,
+    /// Expected current PRD revision from `show_prd` (requires `expected_digest`).
+    #[serde(default, alias = "base_revision")]
+    pub expected_revision: Option<u64>,
+    /// Expected current PRD source SHA-256 from `show_prd` (requires `expected_revision`).
+    #[serde(default, alias = "base_digest", alias = "expected_source_sha256")]
+    pub expected_digest: Option<String>,
+    /// Require the PRD to be absent before creating revision 1 (create-only).
+    #[serde(default)]
+    pub expect_absent: bool,
+    /// Optional workspace key from `show_prd` to prevent cross-project submissions.
+    #[serde(default, alias = "workspace_key")]
+    pub expected_workspace_key: Option<String>,
+    /// Optional PRD ID from `show_prd` to prevent cross-PRD submissions.
+    #[serde(default)]
+    pub expected_prd_id: Option<String>,
     /// Working directory or repository root (CLI: `--cwd` / `--root`).
     #[serde(default, alias = "root")]
     pub cwd: Option<String>,
@@ -2558,11 +2616,34 @@ pub(crate) fn handle_submit_completion_evidence(
     }
 }
 
+fn is_valid_sha256_hex(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 pub(crate) fn handle_parse_prd(
     server: &AnvilMcpServer,
     params: PrdFileParams,
     now: Timestamp,
 ) -> Result<Value, ToolError> {
+    if server.is_read_only() {
+        return Err(ToolError::ReadOnlyClient(
+            "parse_prd is disabled for read-only MCP clients; use show_prd to inspect.".to_owned(),
+        ));
+    }
+    if params.expect_absent
+        && (params.expected_revision.is_some() || params.expected_digest.is_some())
+    {
+        return Err(ToolError::InvalidInput(
+            "Cannot combine `expect_absent` with `expected_revision` or `expected_digest`."
+                .to_owned(),
+        ));
+    }
+    if params.expected_revision.is_some() != params.expected_digest.is_some() {
+        return Err(ToolError::InvalidInput(
+            "`expected_revision` and `expected_digest` must be provided together.".to_owned(),
+        ));
+    }
+
     let scope = ScopeArgs {
         cwd: params.cwd.as_deref(),
         state_dir: params.state_dir.as_deref(),
@@ -2578,13 +2659,77 @@ pub(crate) fn handle_parse_prd(
         Some(raw) => normalize_prd_input(raw)?,
         None => PrdId::new("PRD-default")?,
     };
+
+    if let Some(ref expected_ws) = params.expected_workspace_key
+        && expected_ws.trim() != ws.workspace_key
+    {
+        let current = store.get_prd(&prd_id).ok();
+        return Err(ToolError::Store(StoreError::PrdConflict(Box::new(
+            anvil_store::PrdConflictDetails {
+                prd_id: prd_id.to_string(),
+                kind: anvil_store::PrdConflictKind::DigestMismatch,
+                expected_revision: params.expected_revision,
+                expected_source_sha256: params.expected_digest.clone(),
+                actual_revision: current.as_ref().map(|p| p.revision),
+                actual_source_sha256: current.map(|p| p.content_sha256),
+                reason: format!(
+                    "base workspace_key does not match target workspace for {prd_id}; call show_prd in the target workspace before resubmitting"
+                ),
+            },
+        ))));
+    }
+    if let Some(ref raw_expected_prd) = params.expected_prd_id {
+        let normalized_expected = normalize_prd_input(raw_expected_prd)?;
+        if normalized_expected != prd_id {
+            let current = store.get_prd(&prd_id).ok();
+            return Err(ToolError::Store(StoreError::PrdConflict(Box::new(
+                anvil_store::PrdConflictDetails {
+                    prd_id: prd_id.to_string(),
+                    kind: anvil_store::PrdConflictKind::DigestMismatch,
+                    expected_revision: params.expected_revision,
+                    expected_source_sha256: params.expected_digest.clone(),
+                    actual_revision: current.as_ref().map(|p| p.revision),
+                    actual_source_sha256: current.map(|p| p.content_sha256),
+                    reason: format!(
+                        "base prd_id `{normalized_expected}` does not match target `{prd_id}`; call show_prd for `{prd_id}` before resubmitting"
+                    ),
+                },
+            ))));
+        }
+    }
+
+    let expected_base = if params.expect_absent {
+        anvil_store::PrdWriteBase::Absent
+    } else if let (Some(rev), Some(raw_digest)) =
+        (params.expected_revision, params.expected_digest.as_deref())
+    {
+        let digest = raw_digest.trim().to_ascii_lowercase();
+        if rev == 0 || !is_valid_sha256_hex(&digest) {
+            return Err(ToolError::InvalidInput(
+                "`expected_revision` must be >= 1 and `expected_digest` must be a 64-character hex SHA-256."
+                    .to_owned(),
+            ));
+        }
+        anvil_store::PrdWriteBase::revision(rev, digest)
+    } else {
+        anvil_store::PrdWriteBase::Absent
+    };
+
     let source_path = resolve_prd_source_file(&ws, &prd_id, params.file.as_deref())?;
-    let (raw_markdown, parsed) = read_and_parse_prd_file(&source_path)?;
+    let (_raw_markdown, parsed) = read_and_parse_prd_file(&source_path)?;
     let metadata = ParsedPrdSyncMetadata::from_parsed_prd(&parsed);
-    let outcome = store.sync_prd_bytes(
+    let is_managed_source = source_path == ws.managed_prd_path(&prd_id);
+    let divergent_policy = if is_managed_source {
+        anvil_store::DivergentLocalPolicy::AllowExplicitLocalSubmit
+    } else {
+        anvil_store::DivergentLocalPolicy::RejectIfDiverged
+    };
+    let outcome = store.sync_prd_from_file_if_base(
         prd_id.clone(),
-        raw_markdown.as_bytes(),
+        &source_path,
         metadata,
+        &expected_base,
+        divergent_policy,
         actor.clone(),
         now,
     )?;
@@ -2626,10 +2771,12 @@ pub(crate) fn handle_parse_prd(
     }
     let mut payload = json!({
         "action": action,
+        "workspace_key": ws.workspace_key,
         "prd_id": prd_view.prd_id,
         "title": prd_view.title,
         "status": prd_view.status,
         "revision": prd_view.revision,
+        "source_sha256": prd_view.content_sha256,
         "material_sha256": parsed.material_sha256,
         "managed_prd_path": managed_path.display().to_string(),
         "prd_path": managed_path.display().to_string(),
@@ -2667,21 +2814,54 @@ pub(crate) fn handle_show_prd(
     let mut lineage = store.get_prd_lineage(&prd_id)?;
     let managed = ws.managed_prd_path(&prd_id);
     let approval_current = lineage.is_approval_current();
-    let display = anvil_actions::plan::inspect_for_display(
-        &lineage,
-        &managed,
-        anvil_core::ReadinessProfile::Standard,
-        |path| read_bounded_utf8_with_limit(path, MAX_PRD_BYTES).ok(),
-    );
+    let verified_res = store.read_verified_prd_source(&prd_id);
+    let (verified_opt, source_available, editable_diverged) = match verified_res {
+        Ok(verified) => {
+            let diverged = verified.editable_diverged;
+            (Some(verified), true, diverged)
+        }
+        Err(StoreError::PrdSourceUnavailable { .. }) => (None, false, true),
+        Err(err) => return Err(ToolError::Store(err)),
+    };
+    let display = verified_opt.as_ref().and_then(|verified| {
+        anvil_actions::plan::inspect_for_display(
+            &lineage,
+            &managed,
+            anvil_core::ReadinessProfile::Standard,
+            |_| Some(verified.markdown.clone()),
+        )
+    });
+    let safe_markdown = if display.is_some() {
+        verified_opt.as_ref().and_then(|v| {
+            if anvil_core::contains_disallowed_secret_input(&v.markdown) {
+                None
+            } else {
+                Some(v.markdown.as_str())
+            }
+        })
+    } else {
+        None
+    };
     for row in &mut lineage.revisions {
         row.rich_context = Default::default();
     }
     let mut payload = json!({
+        "workspace_key": ws.workspace_key,
         "prd_id": prd_id,
         "title": lineage.title,
         "status": lineage.status,
         "revision": lineage.current.revision,
         "source_sha256": lineage.current.source_sha256,
+        "source_available": source_available,
+        "editable_diverged": editable_diverged,
+        "markdown": safe_markdown,
+        "base": {
+            "workspace_key": ws.workspace_key,
+            "prd_id": prd_id,
+            "expected_revision": lineage.current.revision,
+            "expected_digest": lineage.current.source_sha256,
+        },
+        "workflow_guidance": "Edit a local copy without mutating state, then call parse_prd with expected_revision, expected_digest, and expected_workspace_key from `base`. On conflict, call show_prd again to compare and reconcile locally before resubmitting.",
         "rich_context": display.as_ref().map(|view| &view.context),
         "readiness": display.as_ref().map(|view| &view.readiness),
         "open_decisions": display.as_ref().map(|view| &view.decisions.decisions),
