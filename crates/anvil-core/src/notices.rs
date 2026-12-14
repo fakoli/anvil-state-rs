@@ -238,6 +238,9 @@ pub fn consume_notices_for_actor(
     now: Timestamp,
 ) -> Result<Vec<NoticeRecord>, NoticeError> {
     let actor_norm = sanitize_actor_arg(actor)?;
+    if !ensure_dir_not_symlink_if_exists(state_dir)? {
+        return Ok(Vec::new());
+    }
     let notices_path = notices_file_path(state_dir);
     if !path_exists_no_follow(&notices_path)? {
         return Ok(Vec::new());
@@ -292,12 +295,14 @@ pub fn inspect_open_notices(
     state_dir: &Path,
     actor_filter: Option<&str>,
     include_all_audiences: bool,
-    _now: Timestamp,
 ) -> Result<Vec<NoticeRecord>, NoticeError> {
     let actor_norm = match actor_filter {
         Some(raw) => Some(sanitize_actor_arg(raw)?),
         None => None,
     };
+    if !ensure_dir_not_symlink_if_exists(state_dir)? {
+        return Ok(Vec::new());
+    }
     let records = read_notices_lossy(&notices_file_path(state_dir))?;
     let mut out = Vec::new();
     for record in records {
@@ -325,6 +330,9 @@ pub fn inspect_doctor_notices(
     state_dir: &Path,
     now: Timestamp,
 ) -> Result<Vec<NoticeRecord>, NoticeError> {
+    if !ensure_dir_not_symlink_if_exists(state_dir)? {
+        return Ok(Vec::new());
+    }
     let records = read_notices_lossy(&notices_file_path(state_dir))?;
     let mut out = Vec::new();
     for record in records {
@@ -364,6 +372,9 @@ pub fn clear_lasting_notices_at(
         Some(raw) => Some(sanitize_actor_arg(raw)?),
         None => None,
     };
+    if !ensure_dir_not_symlink_if_exists(state_dir)? {
+        return Ok(0);
+    }
     let notices_path = notices_file_path(state_dir);
     if !path_exists_no_follow(&notices_path)? {
         return Ok(0);
@@ -609,6 +620,31 @@ fn serialized_size(records: &[NoticeRecord]) -> Result<usize, NoticeError> {
 // Filesystem locking, symlink refusal, and atomic 0600 I/O
 // ---------------------------------------------------------------------------
 
+fn ensure_dir_not_symlink_if_exists(dir: &Path) -> Result<bool, NoticeError> {
+    match fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(NoticeError::UnsafePath {
+                    name: "state_dir".to_owned(),
+                    reason: "state directory must not be a symlink",
+                });
+            }
+            if !meta.is_dir() {
+                return Err(NoticeError::UnsafePath {
+                    name: "state_dir".to_owned(),
+                    reason: "state path must be a directory",
+                });
+            }
+            Ok(true)
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(NoticeError::Io {
+            operation: "stat state_dir",
+            detail: redact_text(&err.to_string()),
+        }),
+    }
+}
+
 fn ensure_dir_not_symlink(dir: &Path) -> Result<(), NoticeError> {
     let meta = fs::symlink_metadata(dir).map_err(|err| NoticeError::Io {
         operation: "stat state_dir",
@@ -681,14 +717,23 @@ fn acquire_notices_lock(state_dir: &Path) -> Result<NoticesLockGuard, NoticeErro
         operation: "open notices.lock",
         detail: redact_text(&err.to_string()),
     })?;
+    let meta = file.metadata().map_err(|err| NoticeError::Io {
+        operation: "fstat notices.lock",
+        detail: redact_text(&err.to_string()),
+    })?;
+    if !meta.is_file() {
+        return Err(NoticeError::UnsafePath {
+            name: NOTICES_LOCK_FILENAME.to_owned(),
+            reason: "notices lockfile must be a regular file",
+        });
+    }
     #[cfg(unix)]
     {
-        fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o600)).map_err(|err| {
-            NoticeError::Io {
+        file.set_permissions(fs::Permissions::from_mode(0o600))
+            .map_err(|err| NoticeError::Io {
                 operation: "chmod notices.lock",
                 detail: redact_text(&err.to_string()),
-            }
-        })?;
+            })?;
     }
     file.lock().map_err(|err| NoticeError::Io {
         operation: "lock notices.lock",
@@ -792,12 +837,12 @@ fn write_notices_atomic(state_dir: &Path, records: &[NoticeRecord]) -> Result<()
     let write_res = (|| -> Result<(), NoticeError> {
         #[cfg(unix)]
         {
-            fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600)).map_err(|err| {
-                NoticeError::Io {
+            tmp_file
+                .set_permissions(fs::Permissions::from_mode(0o600))
+                .map_err(|err| NoticeError::Io {
                     operation: "chmod temp notices file",
                     detail: redact_text(&err.to_string()),
-                }
-            })?;
+                })?;
         }
         tmp_file
             .write_all(payload.as_bytes())

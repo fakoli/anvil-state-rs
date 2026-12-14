@@ -51,7 +51,7 @@ fn t101_hundred_identical_causes_deduplicate_to_one_line_with_count_100() {
     let lines: Vec<&str> = raw.lines().collect();
     assert_eq!(lines.len(), 1, "100 identical causes must occupy 1 line");
 
-    let open = inspect_open_notices(dir.path(), Some("agent-a"), false, t0).unwrap();
+    let open = inspect_open_notices(dir.path(), Some("agent-a"), false).unwrap();
     assert_eq!(open.len(), 1);
     let rec = &open[0];
     assert_eq!(rec.count, 100);
@@ -78,7 +78,7 @@ fn t101_targeted_notice_never_delivered_or_consumed_by_different_agent() {
 
     // agent-b reads and consumes first -> gets 0 copies and does not consume agent-a's notice.
     assert!(
-        inspect_open_notices(dir.path(), Some("agent-b"), false, t0)
+        inspect_open_notices(dir.path(), Some("agent-b"), false)
             .unwrap()
             .is_empty()
     );
@@ -90,15 +90,13 @@ fn t101_targeted_notice_never_delivered_or_consumed_by_different_agent() {
 
     // Unscoped non-owner inspection also excludes targeted agent-a notice.
     assert!(
-        inspect_open_notices(dir.path(), None, false, t0)
+        inspect_open_notices(dir.path(), None, false)
             .unwrap()
             .is_empty()
     );
     // Owner / include_all_audiences sees it.
     assert_eq!(
-        inspect_open_notices(dir.path(), None, true, t0)
-            .unwrap()
-            .len(),
+        inspect_open_notices(dir.path(), None, true).unwrap().len(),
         1
     );
 
@@ -152,7 +150,7 @@ fn t101_lasting_fault_vs_one_time_event_lifecycle_and_seven_day_retention() {
     assert_eq!(delivered_b[0].code, "wal_unsafe_mount");
 
     // Open notices still contain the lasting fault, but NOT the delivered one-time event.
-    let open = inspect_open_notices(dir.path(), Some("agent-a"), false, t0).unwrap();
+    let open = inspect_open_notices(dir.path(), Some("agent-a"), false).unwrap();
     assert_eq!(open.len(), 1);
     assert_eq!(open[0].code, "wal_unsafe_mount");
 
@@ -175,7 +173,7 @@ fn t101_lasting_fault_vs_one_time_event_lifecycle_and_seven_day_retention() {
     let cleared = clear_lasting_notices_at(dir.path(), "wal_unsafe_mount", None, after_7d).unwrap();
     assert_eq!(cleared, 1);
     assert!(
-        inspect_open_notices(dir.path(), None, true, after_7d)
+        inspect_open_notices(dir.path(), None, true)
             .unwrap()
             .is_empty()
     );
@@ -223,7 +221,7 @@ fn t101_works_with_corrupt_store_readonly_dir_corrupt_lines_and_enforces_0600_an
         use std::os::unix::fs::PermissionsExt;
         let orig = fs::metadata(dir.path()).unwrap().permissions();
         fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o500)).unwrap();
-        let open = inspect_open_notices(dir.path(), None, true, t0).unwrap();
+        let open = inspect_open_notices(dir.path(), None, true).unwrap();
         assert_eq!(open.len(), 1);
         assert_eq!(open[0].code, "store_corrupt");
         let doc = inspect_doctor_notices(dir.path(), t0).unwrap();
@@ -231,7 +229,7 @@ fn t101_works_with_corrupt_store_readonly_dir_corrupt_lines_and_enforces_0600_an
         fs::set_permissions(dir.path(), orig).unwrap();
     }
 
-    // Symlinked notices.jsonl must be refused fail-closed on both read and write.
+    // Symlinked notices.jsonl and symlinked state_dir must be refused fail-closed on all paths.
     #[cfg(unix)]
     {
         use std::os::unix::fs::symlink;
@@ -240,7 +238,7 @@ fn t101_works_with_corrupt_store_readonly_dir_corrupt_lines_and_enforces_0600_an
         fs::write(&target, "untouched").unwrap();
         symlink(&target, notices_file_path(sym_dir.path())).unwrap();
 
-        let err_r = inspect_open_notices(sym_dir.path(), None, true, t0).unwrap_err();
+        let err_r = inspect_open_notices(sym_dir.path(), None, true).unwrap_err();
         assert!(matches!(err_r, NoticeError::UnsafePath { .. }), "{err_r}");
         let err_w = record_notice(
             sym_dir.path(),
@@ -250,6 +248,46 @@ fn t101_works_with_corrupt_store_readonly_dir_corrupt_lines_and_enforces_0600_an
         .unwrap_err();
         assert!(matches!(err_w, NoticeError::UnsafePath { .. }), "{err_w}");
         assert_eq!(fs::read_to_string(&target).unwrap(), "untouched");
+
+        // Symlinked state_dir must fail closed on inspect, doctor, consume, and clear even when
+        // notices.jsonl does or does not exist inside the symlink target.
+        let real_state = tempfile::tempdir().unwrap();
+        let link_parent = tempfile::tempdir().unwrap();
+        let sym_state_dir = link_parent.path().join("linked-state");
+        symlink(real_state.path(), &sym_state_dir).unwrap();
+
+        assert!(matches!(
+            inspect_open_notices(&sym_state_dir, None, true),
+            Err(NoticeError::UnsafePath { .. })
+        ));
+        assert!(matches!(
+            inspect_doctor_notices(&sym_state_dir, t0),
+            Err(NoticeError::UnsafePath { .. })
+        ));
+        assert!(matches!(
+            consume_notices_for_actor(&sym_state_dir, "agent-a", t0),
+            Err(NoticeError::UnsafePath { .. })
+        ));
+        assert!(matches!(
+            clear_lasting_notices_at(&sym_state_dir, "store_corrupt", None, t0),
+            Err(NoticeError::UnsafePath { .. })
+        ));
+
+        // Even with a real notices.jsonl inside the target, symlinked state_dir still fails closed.
+        record_notice(
+            real_state.path(),
+            sample_input(NoticeKind::LastingFault, "store_corrupt", None),
+            t0,
+        )
+        .unwrap();
+        assert!(matches!(
+            inspect_open_notices(&sym_state_dir, None, true),
+            Err(NoticeError::UnsafePath { .. })
+        ));
+        assert!(matches!(
+            inspect_doctor_notices(&sym_state_dir, t0),
+            Err(NoticeError::UnsafePath { .. })
+        ));
     }
 }
 
