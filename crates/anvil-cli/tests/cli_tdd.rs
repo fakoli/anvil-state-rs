@@ -2036,10 +2036,30 @@ fn cli_rich_prd_show_never_substitutes_the_checkout_default_for_a_named_prd() {
             "--json",
         ],
     );
-    fs::remove_file(parsed["managed_prd_path"].as_str().unwrap()).unwrap();
+    let managed_v4 = Path::new(parsed["managed_prd_path"].as_str().unwrap());
+    let verified_v4 = managed_v4
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("prd-sources")
+        .join(format!("{}.md", parsed["source_sha256"].as_str().unwrap()));
+    fs::remove_file(managed_v4).unwrap();
+    // F005/F006 (R012): deleting the editable managed copy still serves the verified copy.
     for option in ["--id", "--prd"] {
         let (shown, _) = run_rich_prd(&temp, &["prd", "show", option, "v4", "--json"]);
         assert_eq!(shown["source_sha256"], parsed["source_sha256"]);
+        assert_eq!(shown["source_available"], true);
+        assert_eq!(shown["editable_diverged"], true);
+        assert!(shown["readiness"].is_object());
+        assert!(shown["open_decisions"].is_array());
+    }
+    // Once the verified copy is also removed, readiness/open_decisions are withheld without falling back to default.
+    fs::remove_file(&verified_v4).unwrap();
+    for option in ["--id", "--prd"] {
+        let (shown, _) = run_rich_prd(&temp, &["prd", "show", option, "v4", "--json"]);
+        assert_eq!(shown["source_sha256"], parsed["source_sha256"]);
+        assert_eq!(shown["source_available"], false);
         assert_eq!(shown.get("readiness"), Some(&Value::Null));
         assert_eq!(shown.get("open_decisions"), Some(&Value::Null));
     }
@@ -2186,16 +2206,6 @@ Pilot with editors and disable saves if latency grows.
     assert!(run(&["prd", "show"]).1.contains("Pilot with editors"));
     assert!(!current["lineage"]["revisions"].to_string().contains("TODO"));
     let managed = Path::new(current["managed_prd_path"].as_str().unwrap());
-    #[cfg(unix)]
-    {
-        let directory = managed.parent().unwrap();
-        let external = temp.path().join("external");
-        fs::rename(directory, &external).unwrap();
-        std::os::unix::fs::symlink(&external, directory).unwrap();
-        assert!(show()["rich_context"].is_null());
-        fs::remove_file(directory).unwrap();
-        fs::rename(&external, directory).unwrap();
-    }
     let verified_copy = managed
         .parent()
         .unwrap()
@@ -2203,6 +2213,24 @@ Pilot with editors and disable saves if latency grows.
         .unwrap()
         .join("prd-sources")
         .join(format!("{}.md", current["source_sha256"].as_str().unwrap()));
+    #[cfg(unix)]
+    {
+        let directory = managed.parent().unwrap();
+        let external = temp.path().join("external");
+        fs::rename(directory, &external).unwrap();
+        std::os::unix::fs::symlink(&external, directory).unwrap();
+        // F005/F006 (R012): verified copy in prd-sources remains readable even if prds/ is symlinked.
+        let with_verified = show();
+        assert_eq!(with_verified["source_available"], true);
+        assert!(!with_verified["rich_context"].is_null());
+        // Removing the verified copy forces fallback to managed_path, which refuses the symlink.
+        let backup_verified = fs::read(&verified_copy).unwrap();
+        fs::remove_file(&verified_copy).unwrap();
+        assert!(show()["rich_context"].is_null());
+        fs::write(&verified_copy, backup_verified).unwrap();
+        fs::remove_file(directory).unwrap();
+        fs::rename(&external, directory).unwrap();
+    }
     fs::write(managed, draft).unwrap();
     // R012: verified submitted copy stays readable when editable file changes, reporting editable_diverged.
     let diverged = show();
@@ -8725,4 +8753,287 @@ fn t006_cli_decision_edits_protected_in_managed_and_explicit_file_modes() {
         show_v6["data"]["open_decisions"].as_array().unwrap().len(),
         0
     );
+}
+
+#[test]
+fn bpc04_review_regressions_export_compare_sidecar_flags_and_verified_show() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("home");
+    let repo = temp.path().join("repo");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&repo).unwrap();
+    let state = repo.join(".anvil-rs");
+
+    assert!(run_json_in_dir(&repo, &home, &state, &["init", "--name", "Regressions"]).0);
+
+    let seed = repo.join("seed.md");
+    let v1_md = sample_prd_markdown("Review Regressions");
+    fs::write(&seed, &v1_md).unwrap();
+    let (ok_v1, v1_json) = run_json_in_dir(
+        &repo,
+        &home,
+        &state,
+        &[
+            "prd",
+            "parse",
+            "--id",
+            "reg",
+            "--file",
+            seed.to_str().unwrap(),
+            "--expect-absent",
+        ],
+    );
+    assert!(ok_v1, "{v1_json}");
+    let v1_sha = v1_json["data"]["source_sha256"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // F001: Bare filename and relative path for `--out` resolve under working_dir and
+    // preflight BOTH `<out>` and `<out>.anvil-base.json` before writing either file.
+    let (ok_bare, bare_json) = run_json_in_dir(
+        &repo,
+        &home,
+        &state,
+        &["prd", "show", "--id", "reg", "--out", "bare-draft.md"],
+    );
+    assert!(ok_bare, "bare --out failed: {bare_json}");
+    assert!(repo.join("bare-draft.md").is_file());
+    assert!(repo.join("bare-draft.md.anvil-base.json").is_file());
+
+    let (ok_rel, rel_json) = run_json_in_dir(
+        &repo,
+        &home,
+        &state,
+        &["prd", "show", "--id", "reg", "--out", "sub/rel-draft.md"],
+    );
+    assert!(ok_rel, "relative --out failed: {rel_json}");
+    assert!(repo.join("sub/rel-draft.md").is_file());
+    assert!(repo.join("sub/rel-draft.md.anvil-base.json").is_file());
+
+    // Pre-existing sidecar without `--force` refuses BEFORE creating the draft file.
+    let guarded_draft = repo.join("guarded.md");
+    let guarded_sidecar = repo.join("guarded.md.anvil-base.json");
+    fs::write(&guarded_sidecar, "{\"sentinel\":true}\n").unwrap();
+    let (ok_guarded, guarded_err) = run_json_in_dir(
+        &repo,
+        &home,
+        &state,
+        &["prd", "show", "--id", "reg", "--out", "guarded.md"],
+    );
+    assert!(
+        !ok_guarded,
+        "pre-existing sidecar without --force must fail: {guarded_err}"
+    );
+    assert!(
+        !guarded_draft.exists(),
+        "draft file must not be created when sidecar preflight fails"
+    );
+    assert_eq!(
+        fs::read_to_string(&guarded_sidecar).unwrap(),
+        "{\"sentinel\":true}\n"
+    );
+
+    // F003: `--compare` on a draft containing a secret withholds draft readiness/open_decisions
+    // and never leaks the secret in JSON or stdout.
+    let secret_val = "sk_live_synthetic_compare_secret_1234567890";
+    let secret_draft = repo.join("secret-draft.md");
+    let secret_md =
+        format!("{v1_md}\n## Open Questions\n\n- Should we embed api_key={secret_val} here?\n");
+    fs::write(&secret_draft, &secret_md).unwrap();
+    let (ok_cmp_secret, cmp_secret_json, cmp_stdout, _) = run_cli_with_env(
+        Some(&repo),
+        &[
+            ("HOME", home.to_str().unwrap()),
+            ("ANVIL_WEB_AUTO_ENROLL", "0"),
+        ],
+        &[
+            "--state-dir",
+            state.to_str().unwrap(),
+            "--json",
+            "prd",
+            "parse",
+            "--id",
+            "reg",
+            "--file",
+            secret_draft.to_str().unwrap(),
+            "--compare",
+        ],
+    );
+    assert!(ok_cmp_secret, "secret --compare failed: {cmp_secret_json}");
+    assert_eq!(cmp_secret_json["data"]["draft"]["readiness"], Value::Null);
+    assert_eq!(
+        cmp_secret_json["data"]["draft"]["open_decisions"],
+        Value::Null
+    );
+    assert!(!cmp_stdout.contains(secret_val));
+    assert!(!cmp_secret_json.to_string().contains(secret_val));
+
+    // F004: Malformed `.anvil-base.json` is tolerated by `--compare` (reports `sidecar_status: "malformed"`),
+    // recovered by `--reconcile`, and ignored when explicit `--base-revision`/`--base-digest` is provided.
+    let malformed_draft = repo.join("malformed.md");
+    let malformed_sidecar = repo.join("malformed.md.anvil-base.json");
+    let v2_md = format!("{v1_md}\n## Problem Statement\n\nUpdated with explicit base.\n");
+    fs::write(&malformed_draft, &v2_md).unwrap();
+    fs::write(&malformed_sidecar, "{ not valid json").unwrap();
+
+    let (ok_cmp_bad, cmp_bad) = run_json_in_dir(
+        &repo,
+        &home,
+        &state,
+        &[
+            "prd",
+            "parse",
+            "--id",
+            "reg",
+            "--file",
+            malformed_draft.to_str().unwrap(),
+            "--compare",
+        ],
+    );
+    assert!(
+        ok_cmp_bad,
+        "compare with malformed sidecar failed: {cmp_bad}"
+    );
+    assert_eq!(cmp_bad["data"]["sidecar_status"], "malformed");
+
+    // Explicit `--base-revision` + `--base-digest` succeeds despite malformed sidecar and overwrites it cleanly.
+    let (ok_explicit, exp_json) = run_json_in_dir(
+        &repo,
+        &home,
+        &state,
+        &[
+            "prd",
+            "parse",
+            "--id",
+            "reg",
+            "--file",
+            malformed_draft.to_str().unwrap(),
+            "--base-revision",
+            "1",
+            "--base-digest",
+            &v1_sha,
+        ],
+    );
+    assert!(
+        ok_explicit,
+        "explicit base must ignore malformed sidecar: {exp_json}"
+    );
+    assert_eq!(exp_json["data"]["revision"], 2);
+
+    // Corrupt sidecar again, then recover with `--reconcile`.
+    fs::write(&malformed_sidecar, "{ still broken").unwrap();
+    let notices_path = state.join("notices.json");
+    let notices_before = fs::read(&notices_path).ok();
+    let (ok_rec_bad, rec_bad) = run_json_in_dir(
+        &repo,
+        &home,
+        &state,
+        &[
+            "prd",
+            "parse",
+            "--id",
+            "reg",
+            "--file",
+            malformed_draft.to_str().unwrap(),
+            "--reconcile",
+        ],
+    );
+    assert!(
+        ok_rec_bad,
+        "reconcile must recover malformed sidecar: {rec_bad}"
+    );
+    assert_eq!(rec_bad["data"]["reconciled_base_revision"], 2);
+    // F007: `--compare` and `--reconcile` must never create or mutate notices.json.
+    assert_eq!(fs::read(&notices_path).ok(), notices_before);
+
+    // F008: Uppercase `base_source_sha256` in sidecar is normalized and accepted.
+    let sidecar_text = fs::read_to_string(&malformed_sidecar).unwrap();
+    let v2_sha = exp_json["data"]["source_sha256"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    fs::write(
+        &malformed_sidecar,
+        sidecar_text.replace(&v2_sha, &v2_sha.to_uppercase()),
+    )
+    .unwrap();
+    let v3_md = format!("{v2_md}\n- Extra line for uppercase digest test.\n");
+    fs::write(&malformed_draft, &v3_md).unwrap();
+    let (ok_v3, v3_json) = run_json_in_dir(
+        &repo,
+        &home,
+        &state,
+        &[
+            "prd",
+            "parse",
+            "--id",
+            "reg",
+            "--file",
+            malformed_draft.to_str().unwrap(),
+        ],
+    );
+    assert!(
+        ok_v3,
+        "uppercase sidecar digest should be normalized: {v3_json}"
+    );
+    assert_eq!(v3_json["data"]["revision"], 3);
+
+    // F004 symlink guard: symlinked `.anvil-base.json` still fails closed even with `--reconcile`.
+    #[cfg(unix)]
+    {
+        let target = temp.path().join("outside-sidecar.json");
+        fs::write(&target, "{}").unwrap();
+        let sym_draft = repo.join("sym-draft.md");
+        let sym_sidecar = repo.join("sym-draft.md.anvil-base.json");
+        fs::write(&sym_draft, &v3_md).unwrap();
+        std::os::unix::fs::symlink(&target, &sym_sidecar).unwrap();
+        let (ok_sym, sym_err) = run_json_in_dir(
+            &repo,
+            &home,
+            &state,
+            &[
+                "prd",
+                "parse",
+                "--id",
+                "reg",
+                "--file",
+                sym_draft.to_str().unwrap(),
+                "--reconcile",
+            ],
+        );
+        assert!(!ok_sym, "symlinked sidecar must fail closed: {sym_err}");
+    }
+
+    // F007: Mutually exclusive flags (`--compare --reconcile`, `--compare --base-revision`) rejected by clap.
+    for bad_args in [
+        &["prd", "parse", "--id", "reg", "--compare", "--reconcile"][..],
+        &[
+            "prd",
+            "parse",
+            "--id",
+            "reg",
+            "--compare",
+            "--base-revision",
+            "3",
+        ][..],
+        &[
+            "prd",
+            "parse",
+            "--id",
+            "reg",
+            "--reconcile",
+            "--expect-absent",
+        ][..],
+    ] {
+        let (ok, _, _, _) = run_cli_with_env(
+            Some(&repo),
+            &[
+                ("HOME", home.to_str().unwrap()),
+                ("ANVIL_WEB_AUTO_ENROLL", "0"),
+            ],
+            &[&["--state-dir", state.to_str().unwrap()][..], bad_args].concat(),
+        );
+        assert!(!ok, "mutually exclusive flags {bad_args:?} must fail");
+    }
 }

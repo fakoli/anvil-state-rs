@@ -134,20 +134,8 @@ impl ToolError {
             Self::Core(_) => "core_error",
             Self::Canonical(_) => "canonical_json_error",
             Self::Packet(_) => "packet_error",
-            Self::Store(StoreError::PrdConflict(details)) => match details.kind {
-                anvil_store::PrdConflictKind::AlreadyExists => "prd_already_exists",
-                _ => "stale_state",
-            },
-            Self::Store(StoreError::PrdSourceUnavailable { .. }) => "prd_source_unavailable",
-            Self::Store(error) => anvil_actions::RefusalKind::from(error).code(),
-            Self::StoreWithNotices { source, .. } => match source.as_ref() {
-                StoreError::PrdConflict(details) => match details.kind {
-                    anvil_store::PrdConflictKind::AlreadyExists => "prd_already_exists",
-                    _ => "stale_state",
-                },
-                StoreError::PrdSourceUnavailable { .. } => "prd_source_unavailable",
-                other => anvil_actions::RefusalKind::from(other).code(),
-            },
+            Self::Store(error) => store_error_code(error),
+            Self::StoreWithNotices { source, .. } => store_error_code(source.as_ref()),
             Self::Json(_) => "json_error",
             Self::Io(_) => "io_error",
         }
@@ -301,6 +289,17 @@ impl ToolError {
             }
         }
         redact_json_value(&Value::Object(obj))
+    }
+}
+
+fn store_error_code(error: &StoreError) -> &'static str {
+    match error {
+        StoreError::PrdConflict(details) => match details.kind {
+            anvil_store::PrdConflictKind::AlreadyExists => "prd_already_exists",
+            _ => "stale_state",
+        },
+        StoreError::PrdSourceUnavailable { .. } => "prd_source_unavailable",
+        other => anvil_actions::RefusalKind::from(other).code(),
     }
 }
 
@@ -2620,6 +2619,20 @@ fn is_valid_sha256_hex(value: &str) -> bool {
     value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+fn paths_refer_to_same_file(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    let norm = |p: &Path| -> Option<PathBuf> {
+        fs::canonicalize(p).ok().or_else(|| {
+            let parent = p.parent().filter(|d| !d.as_os_str().is_empty())?;
+            let name = p.file_name()?;
+            Some(fs::canonicalize(parent).ok()?.join(name))
+        })
+    };
+    matches!((norm(a), norm(b)), (Some(ca), Some(cb)) if ca == cb)
+}
+
 pub(crate) fn handle_parse_prd(
     server: &AnvilMcpServer,
     params: PrdFileParams,
@@ -2644,6 +2657,21 @@ pub(crate) fn handle_parse_prd(
         ));
     }
 
+    let expected_base = if let (Some(rev), Some(raw_digest)) =
+        (params.expected_revision, params.expected_digest.as_deref())
+    {
+        let digest = raw_digest.trim().to_ascii_lowercase();
+        if rev == 0 || !is_valid_sha256_hex(&digest) {
+            return Err(ToolError::InvalidInput(
+                "`expected_revision` must be >= 1 and `expected_digest` must be a 64-character hex SHA-256."
+                    .to_owned(),
+            ));
+        }
+        anvil_store::PrdWriteBase::revision(rev, digest)
+    } else {
+        anvil_store::PrdWriteBase::Absent
+    };
+
     let scope = ScopeArgs {
         cwd: params.cwd.as_deref(),
         state_dir: params.state_dir.as_deref(),
@@ -2660,65 +2688,48 @@ pub(crate) fn handle_parse_prd(
         None => PrdId::new("PRD-default")?,
     };
 
-    if let Some(ref expected_ws) = params.expected_workspace_key
-        && expected_ws.trim() != ws.workspace_key
-    {
+    let scope_conflict = |reason: String| -> ToolError {
         let current = store.get_prd(&prd_id).ok();
-        return Err(ToolError::Store(StoreError::PrdConflict(Box::new(
+        let (expected_revision, expected_source_sha256) = match &expected_base {
+            anvil_store::PrdWriteBase::Absent => (None, None),
+            anvil_store::PrdWriteBase::Revision(exp) => (
+                Some(exp.expected_revision),
+                Some(exp.expected_source_sha256.clone()),
+            ),
+        };
+        ToolError::Store(StoreError::PrdConflict(Box::new(
             anvil_store::PrdConflictDetails {
                 prd_id: prd_id.to_string(),
                 kind: anvil_store::PrdConflictKind::DigestMismatch,
-                expected_revision: params.expected_revision,
-                expected_source_sha256: params.expected_digest.clone(),
+                expected_revision,
+                expected_source_sha256,
                 actual_revision: current.as_ref().map(|p| p.revision),
                 actual_source_sha256: current.map(|p| p.content_sha256),
-                reason: format!(
-                    "base workspace_key does not match target workspace for {prd_id}; call show_prd in the target workspace before resubmitting"
-                ),
+                reason,
             },
-        ))));
+        )))
+    };
+
+    if let Some(ref expected_ws) = params.expected_workspace_key
+        && expected_ws.trim() != ws.workspace_key
+    {
+        return Err(scope_conflict(format!(
+            "base workspace_key does not match target workspace for {prd_id}; call show_prd in the target workspace before resubmitting"
+        )));
     }
     if let Some(ref raw_expected_prd) = params.expected_prd_id {
         let normalized_expected = normalize_prd_input(raw_expected_prd)?;
         if normalized_expected != prd_id {
-            let current = store.get_prd(&prd_id).ok();
-            return Err(ToolError::Store(StoreError::PrdConflict(Box::new(
-                anvil_store::PrdConflictDetails {
-                    prd_id: prd_id.to_string(),
-                    kind: anvil_store::PrdConflictKind::DigestMismatch,
-                    expected_revision: params.expected_revision,
-                    expected_source_sha256: params.expected_digest.clone(),
-                    actual_revision: current.as_ref().map(|p| p.revision),
-                    actual_source_sha256: current.map(|p| p.content_sha256),
-                    reason: format!(
-                        "base prd_id `{normalized_expected}` does not match target `{prd_id}`; call show_prd for `{prd_id}` before resubmitting"
-                    ),
-                },
-            ))));
+            return Err(scope_conflict(format!(
+                "base prd_id `{normalized_expected}` does not match target `{prd_id}`; call show_prd for `{prd_id}` before resubmitting"
+            )));
         }
     }
-
-    let expected_base = if params.expect_absent {
-        anvil_store::PrdWriteBase::Absent
-    } else if let (Some(rev), Some(raw_digest)) =
-        (params.expected_revision, params.expected_digest.as_deref())
-    {
-        let digest = raw_digest.trim().to_ascii_lowercase();
-        if rev == 0 || !is_valid_sha256_hex(&digest) {
-            return Err(ToolError::InvalidInput(
-                "`expected_revision` must be >= 1 and `expected_digest` must be a 64-character hex SHA-256."
-                    .to_owned(),
-            ));
-        }
-        anvil_store::PrdWriteBase::revision(rev, digest)
-    } else {
-        anvil_store::PrdWriteBase::Absent
-    };
 
     let source_path = resolve_prd_source_file(&ws, &prd_id, params.file.as_deref())?;
     let (_raw_markdown, parsed) = read_and_parse_prd_file(&source_path)?;
     let metadata = ParsedPrdSyncMetadata::from_parsed_prd(&parsed);
-    let is_managed_source = source_path == ws.managed_prd_path(&prd_id);
+    let is_managed_source = paths_refer_to_same_file(&source_path, &ws.managed_prd_path(&prd_id));
     let divergent_policy = if is_managed_source {
         anvil_store::DivergentLocalPolicy::AllowExplicitLocalSubmit
     } else {
@@ -2817,18 +2828,27 @@ pub(crate) fn handle_show_prd(
     let verified_res = store.read_verified_prd_source(&prd_id);
     let (verified_opt, source_available, editable_diverged) = match verified_res {
         Ok(verified) => {
-            let diverged = verified.editable_diverged;
-            (Some(verified), true, diverged)
+            let legacy_parent_safe = verified.origin
+                != anvil_store::VerifiedPrdSourceOrigin::LegacyManagedFile
+                || managed
+                    .parent()
+                    .and_then(|parent| std::fs::symlink_metadata(parent).ok())
+                    .is_some_and(|meta| meta.is_dir() && !meta.file_type().is_symlink());
+            if legacy_parent_safe {
+                let diverged = verified.editable_diverged;
+                (Some(verified), true, diverged)
+            } else {
+                (None, false, true)
+            }
         }
         Err(StoreError::PrdSourceUnavailable { .. }) => (None, false, true),
         Err(err) => return Err(ToolError::Store(err)),
     };
     let display = verified_opt.as_ref().and_then(|verified| {
-        anvil_actions::plan::inspect_for_display(
+        anvil_actions::plan::inspect_verified_markdown_for_display(
             &lineage,
-            &managed,
+            &verified.markdown,
             anvil_core::ReadinessProfile::Standard,
-            |_| Some(verified.markdown.clone()),
         )
     });
     let safe_markdown = if display.is_some() {

@@ -88,19 +88,19 @@ pub enum PrdCommand {
         #[arg(long)]
         file: Option<PathBuf>,
         /// Explicit expected current PRD revision for automation (requires `--base-digest`).
-        #[arg(long, requires = "base_digest", conflicts_with = "expect_absent")]
+        #[arg(long, requires = "base_digest", conflicts_with_all = ["expect_absent", "compare", "reconcile"])]
         base_revision: Option<u64>,
         /// Explicit expected current PRD source SHA-256 for automation (requires `--base-revision`).
-        #[arg(long, requires = "base_revision", conflicts_with = "expect_absent")]
+        #[arg(long, requires = "base_revision", conflicts_with_all = ["expect_absent", "compare", "reconcile"])]
         base_digest: Option<String>,
         /// Require the PRD to be absent before creating revision 1 (create-only).
         #[arg(long, conflicts_with_all = ["base_revision", "base_digest", "compare", "reconcile"])]
         expect_absent: bool,
         /// Compare the draft file against the current verified submission without mutating state.
-        #[arg(long)]
+        #[arg(long, conflicts_with_all = ["reconcile", "base_revision", "base_digest", "expect_absent"])]
         compare: bool,
         /// Explicitly bind the draft's sidecar base to the current verified submission without submitting.
-        #[arg(long)]
+        #[arg(long, conflicts_with_all = ["compare", "base_revision", "base_digest", "expect_absent"])]
         reconcile: bool,
     },
     /// Show the managed source path, revision lineage, advisory readiness and open decisions.
@@ -447,7 +447,21 @@ fn is_valid_sha256_hex(value: &str) -> bool {
     value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-fn read_draft_base_sidecar(draft_path: &Path) -> Result<Option<PrdDraftBaseSidecar>, CliError> {
+fn paths_refer_to_same_file(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    let norm = |p: &Path| -> Option<PathBuf> {
+        fs::canonicalize(p).ok().or_else(|| {
+            let parent = p.parent().filter(|d| !d.as_os_str().is_empty())?;
+            let name = p.file_name()?;
+            Some(fs::canonicalize(parent).ok()?.join(name))
+        })
+    };
+    matches!((norm(a), norm(b)), (Some(ca), Some(cb)) if ca == cb)
+}
+
+fn ensure_sidecar_is_regular_or_absent(draft_path: &Path) -> Result<bool, CliError> {
     let sidecar_path = draft_base_sidecar_path(draft_path);
     match fs::symlink_metadata(&sidecar_path) {
         Ok(meta) => {
@@ -456,17 +470,26 @@ fn read_draft_base_sidecar(draft_path: &Path) -> Result<Option<PrdDraftBaseSidec
                     "Refusing non-regular or symlink PRD draft base sidecar.".to_owned(),
                 ));
             }
+            Ok(true)
         }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(err) => return Err(CliError::Io(err)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(CliError::Io(err)),
     }
+}
+
+fn read_draft_base_sidecar(draft_path: &Path) -> Result<Option<PrdDraftBaseSidecar>, CliError> {
+    if !ensure_sidecar_is_regular_or_absent(draft_path)? {
+        return Ok(None);
+    }
+    let sidecar_path = draft_base_sidecar_path(draft_path);
     let raw = read_bounded_utf8_with_limit(&sidecar_path, MAX_DRAFT_BASE_SIDECAR_BYTES)?;
-    let parsed: PrdDraftBaseSidecar = serde_json::from_str(&raw).map_err(|_| {
+    let mut parsed: PrdDraftBaseSidecar = serde_json::from_str(&raw).map_err(|_| {
         CliError::InvalidInput(
             "PRD draft base sidecar is malformed; compare with current submission and reconcile."
                 .to_owned(),
         )
     })?;
+    parsed.base_source_sha256 = parsed.base_source_sha256.trim().to_ascii_lowercase();
     if parsed.schema_version != DRAFT_BASE_SIDECAR_SCHEMA_VERSION
         || parsed.base_revision == 0
         || parsed.workspace_key.trim().is_empty()
@@ -492,37 +515,55 @@ fn write_draft_base_sidecar(
     Ok(sidecar_path)
 }
 
-fn write_exported_draft_file(
-    out_path: &Path,
-    working_dir: &Path,
-    markdown: &str,
-    force: bool,
-) -> Result<(), CliError> {
-    if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        validate_symlink_safe_out_dir(parent, working_dir)?;
-    }
-    match fs::symlink_metadata(out_path) {
+fn check_export_target(path: &Path, force: bool, label: &str) -> Result<(), CliError> {
+    match fs::symlink_metadata(path) {
         Ok(meta) => {
             if meta.file_type().is_symlink() {
-                return Err(CliError::InvalidInput(
-                    "Refusing to write exported PRD draft through a symlink.".to_owned(),
-                ));
+                return Err(CliError::InvalidInput(format!(
+                    "Refusing to write {label} through a symlink."
+                )));
             }
             if !meta.file_type().is_file() {
-                return Err(CliError::InvalidInput(
-                    "Refusing to overwrite non-regular path for exported PRD draft.".to_owned(),
-                ));
+                return Err(CliError::InvalidInput(format!(
+                    "Refusing to overwrite non-regular path for {label}."
+                )));
             }
             if !force {
-                return Err(CliError::InvalidInput(
-                    "Export target already exists; pass --force to replace it.".to_owned(),
-                ));
+                return Err(CliError::InvalidInput(format!(
+                    "{label} already exists; pass --force to replace it."
+                )));
             }
         }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
         Err(err) => return Err(CliError::Io(err)),
     }
-    write_symlink_safe_file(out_path, markdown)
+    Ok(())
+}
+
+fn write_exported_draft_with_sidecar(
+    raw_out_path: &Path,
+    working_dir: &Path,
+    markdown: &str,
+    sidecar: &PrdDraftBaseSidecar,
+    force: bool,
+) -> Result<(PathBuf, PathBuf), CliError> {
+    let resolved_out = if raw_out_path.is_absolute() {
+        raw_out_path.to_path_buf()
+    } else {
+        working_dir.join(raw_out_path)
+    };
+    let parent = resolved_out
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(working_dir);
+    validate_symlink_safe_out_dir(parent, working_dir)?;
+    let sidecar_path = draft_base_sidecar_path(&resolved_out);
+    // Validate BOTH target files before writing either (`F001`).
+    check_export_target(&resolved_out, force, "Exported PRD draft")?;
+    check_export_target(&sidecar_path, force, "PRD draft base sidecar")?;
+    write_symlink_safe_file(&resolved_out, markdown)?;
+    let written_sidecar = write_draft_base_sidecar(&resolved_out, sidecar)?;
+    Ok((resolved_out, written_sidecar))
 }
 
 fn summarize_markdown_diff(current: &str, draft: &str) -> Value {
@@ -575,20 +616,36 @@ pub fn handle_prd(
             let source_path = resolve_prd_source_file(ws, &prd_id, file.as_deref())?;
             let (raw_text, parsed) = read_and_parse_prd_file(&source_path)?;
             let draft_sha256 = sha256_hex(raw_text.as_bytes());
-            let sidecar = read_draft_base_sidecar(&source_path)?;
+            let sidecar_exists = ensure_sidecar_is_regular_or_absent(&source_path)?;
 
-            if compare && !reconcile {
+            if compare {
                 let lookup = super::open_lookup(ws)?;
                 let verified = lookup.read_verified_prd_source(&prd_id)?;
-                let readiness = anvil_core::assess_behavioral_readiness_with_profile(
-                    &parsed,
-                    ReadinessProfile::Standard,
-                );
-                let decisions = anvil_core::extract_prd_decisions_from_parsed(
-                    prd_id.as_str(),
-                    &raw_text,
-                    &parsed,
-                );
+                let (sidecar, sidecar_status) = if !sidecar_exists {
+                    (None, "absent")
+                } else {
+                    match read_draft_base_sidecar(&source_path) {
+                        Ok(sc) => (sc, "valid"),
+                        Err(_) => (None, "malformed"),
+                    }
+                };
+                // Apply D001 secret redaction before emitting draft-derived readiness/decisions (`F003`).
+                let draft_has_secret = contains_disallowed_secret_input(&raw_text)
+                    || parsed.rich_context.for_display().is_none();
+                let (readiness, open_decisions) = if draft_has_secret {
+                    (None, None)
+                } else {
+                    let readiness = anvil_core::assess_behavioral_readiness_with_profile(
+                        &parsed,
+                        ReadinessProfile::Standard,
+                    );
+                    let decisions = anvil_core::extract_prd_decisions_from_parsed(
+                        prd_id.as_str(),
+                        &raw_text,
+                        &parsed,
+                    );
+                    (Some(readiness), Some(decisions.decisions))
+                };
                 let base_matches_current = sidecar.as_ref().is_some_and(|s| {
                     s.workspace_key == ws.workspace_key
                         && s.prd_id == prd_id.as_str()
@@ -599,16 +656,20 @@ pub fn handle_prd(
                 let next_command = format!(
                     "anvil-rs prd parse --id {prd_id} --file <draft.md> --reconcile (then re-run prd parse to submit)"
                 );
-                let text = format!(
-                    "Compare PRD {prd_id} against current rev {} ({}): identical={}, base_matches_current={}\nNext: {next_command}",
+                let raw_text_out = format!(
+                    "Compare PRD {prd_id} against current rev {} ({}): identical={}, base_matches_current={}, sidecar={sidecar_status}\nNext: {next_command}",
                     verified.revision,
                     &verified.source_sha256[..12],
                     verified.markdown == raw_text,
                     base_matches_current,
                 );
-                return Ok((
-                    text,
-                    json!({
+                let display_text = if contains_disallowed_secret_input(&raw_text_out) {
+                    redact_text(&raw_text_out)
+                } else {
+                    raw_text_out
+                };
+                let display_json = redact_json_value_preserving_d001_fields(
+                    &json!({
                         "outcome": "compared",
                         "submitted": false,
                         "workspace_key": ws.workspace_key,
@@ -618,13 +679,16 @@ pub fn handle_prd(
                         "editable_diverged": verified.editable_diverged,
                         "draft_sha256": draft_sha256,
                         "sidecar_base": sidecar,
+                        "sidecar_status": sidecar_status,
                         "base_matches_current": base_matches_current,
                         "diff": diff,
                         "readiness": readiness,
-                        "open_decisions": decisions.decisions,
+                        "open_decisions": open_decisions,
                         "next_command": next_command,
                     }),
-                ));
+                    |_| true,
+                );
+                return Ok((display_text, display_json));
             }
 
             if reconcile {
@@ -664,6 +728,7 @@ pub fn handle_prd(
             let store = Store::open(&ws.state_dir)?;
             let actor = resolve_actor(global.actor.as_deref(), "cli:prd")?;
 
+            let mut used_sidecar = false;
             let expected_base = if expect_absent {
                 PrdWriteBase::Absent
             } else if let (Some(rev), Some(raw_digest)) = (base_revision, base_digest.as_deref()) {
@@ -675,7 +740,8 @@ pub fn handle_prd(
                     ));
                 }
                 PrdWriteBase::revision(rev, digest)
-            } else if let Some(ref sc) = sidecar {
+            } else if let Some(sc) = read_draft_base_sidecar(&source_path)? {
+                used_sidecar = true;
                 if sc.workspace_key != ws.workspace_key || sc.prd_id != prd_id.as_str() {
                     let current = store.get_prd(&prd_id).ok();
                     return Err(CliError::Store(StoreError::PrdConflict(Box::new(
@@ -693,13 +759,13 @@ pub fn handle_prd(
                         },
                     ))));
                 }
-                PrdWriteBase::revision(sc.base_revision, sc.base_source_sha256.clone())
+                PrdWriteBase::revision(sc.base_revision, sc.base_source_sha256)
             } else {
                 PrdWriteBase::Absent
             };
 
             let managed_target = ws.managed_prd_path(&prd_id);
-            let is_managed_source = source_path == managed_target;
+            let is_managed_source = paths_refer_to_same_file(&source_path, &managed_target);
             let divergent_policy = if is_managed_source {
                 DivergentLocalPolicy::AllowExplicitLocalSubmit
             } else {
@@ -758,7 +824,7 @@ pub fn handle_prd(
                 base_revision: prd_view.revision,
                 base_source_sha256: prd_view.content_sha256.clone(),
             };
-            if sidecar.is_some() || is_managed_source {
+            if used_sidecar || sidecar_exists || is_managed_source {
                 let _ = write_draft_base_sidecar(&source_path, &updated_sidecar);
             }
             if !is_managed_source && matches!(outcome, PrdSyncOutcome::Created { .. }) {
@@ -816,8 +882,18 @@ pub fn handle_prd(
 
             let (verified_opt, source_available, editable_diverged) = match verified_res {
                 Ok(verified) => {
-                    let diverged = verified.editable_diverged;
-                    (Some(verified), true, diverged)
+                    let legacy_parent_safe = verified.origin
+                        != anvil_store::VerifiedPrdSourceOrigin::LegacyManagedFile
+                        || managed_path
+                            .parent()
+                            .and_then(|parent| fs::symlink_metadata(parent).ok())
+                            .is_some_and(|meta| meta.is_dir() && !meta.file_type().is_symlink());
+                    if legacy_parent_safe {
+                        let diverged = verified.editable_diverged;
+                        (Some(verified), true, diverged)
+                    } else {
+                        (None, false, true)
+                    }
                 }
                 Err(StoreError::PrdSourceUnavailable { .. }) => (None, false, true),
                 Err(err) => return Err(CliError::Store(err)),
@@ -834,7 +910,6 @@ pub fn handle_prd(
                         reason: "verified submitted Markdown is unavailable for export".to_owned(),
                     })
                 })?;
-                write_exported_draft_file(&out_path, &ws.working_dir, &verified.markdown, force)?;
                 let sc = PrdDraftBaseSidecar {
                     schema_version: DRAFT_BASE_SIDECAR_SCHEMA_VERSION,
                     workspace_key: ws.workspace_key.clone(),
@@ -842,15 +917,23 @@ pub fn handle_prd(
                     base_revision: verified.revision,
                     base_source_sha256: verified.source_sha256.clone(),
                 };
-                let sc_path = write_draft_base_sidecar(&out_path, &sc)?;
-                exported_draft_path = Some(out_path.display().to_string());
-                base_sidecar_path = Some(sc_path.display().to_string());
+                let (written_out, written_sc) = write_exported_draft_with_sidecar(
+                    &out_path,
+                    &ws.working_dir,
+                    &verified.markdown,
+                    &sc,
+                    force,
+                )?;
+                exported_draft_path = Some(written_out.display().to_string());
+                base_sidecar_path = Some(written_sc.display().to_string());
             }
 
             let source = verified_opt.as_ref().and_then(|verified| {
-                anvil_actions::plan::inspect_for_display(&lineage, &managed_path, profile, |_| {
-                    Some(verified.markdown.clone())
-                })
+                anvil_actions::plan::inspect_verified_markdown_for_display(
+                    &lineage,
+                    &verified.markdown,
+                    profile,
+                )
             });
             // The revision history retains its original metadata. Expose rich content only
             // once, from the verified current revision, even if an older file reappears.

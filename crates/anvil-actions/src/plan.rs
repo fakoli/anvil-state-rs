@@ -19,6 +19,29 @@ pub struct PrdDisplay {
     pub decisions: anvil_core::PrdDecisionsReport,
 }
 
+/// Parse and validate already-verified submitted Markdown for display without re-statting
+/// the editable managed file on disk (`F005`/`F006`, `R012`).
+pub fn inspect_verified_markdown_for_display(
+    lineage: &anvil_store::PrdLineageView,
+    markdown: &str,
+    profile: anvil_core::ReadinessProfile,
+) -> Option<PrdDisplay> {
+    let parsed = parse_prd(markdown).ok()?;
+    if !lineage.matches_managed_source(Some(&parsed)) {
+        return None;
+    }
+    parsed.rich_context.for_display()?;
+    Some(PrdDisplay {
+        readiness: anvil_core::assess_behavioral_readiness_with_profile(&parsed, profile),
+        decisions: anvil_core::extract_prd_decisions_from_parsed(
+            lineage.prd_id.as_str(),
+            markdown,
+            &parsed,
+        ),
+        context: parsed.rich_context,
+    })
+}
+
 /// Read the managed file once through the client's bounded reader. Missing,
 /// stale or sensitive sources withhold all derived fields together.
 pub fn inspect_for_display(
@@ -33,20 +56,7 @@ pub fn inspect_for_display(
         return None;
     }
     let markdown = read(managed)?;
-    let parsed = parse_prd(&markdown).ok()?;
-    if !lineage.matches_managed_source(Some(&parsed)) {
-        return None;
-    }
-    parsed.rich_context.for_display()?;
-    Some(PrdDisplay {
-        readiness: anvil_core::assess_behavioral_readiness_with_profile(&parsed, profile),
-        decisions: anvil_core::extract_prd_decisions_from_parsed(
-            lineage.prd_id.as_str(),
-            &markdown,
-            &parsed,
-        ),
-        context: parsed.rich_context,
-    })
+    inspect_verified_markdown_for_display(lineage, &markdown, profile)
 }
 
 /// A confirmation must come from the caller. The store validates its actor and

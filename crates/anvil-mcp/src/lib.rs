@@ -389,6 +389,21 @@ impl AnvilMcpServer {
                 ))
             })?
     }
+
+    async fn run_mutating<F>(&self, tool_name: &'static str, f: F) -> CallToolResult
+    where
+        F: FnOnce(Self, Timestamp) -> Result<Value, ToolError> + Send + 'static,
+    {
+        if self.is_read_only() {
+            return err_result(
+                tool_name,
+                ToolError::ReadOnlyClient(format!(
+                    "{tool_name} is disabled for read-only MCP clients."
+                )),
+            );
+        }
+        self.run_blocking(tool_name, f).await
+    }
 }
 
 #[tool_router(router = build_tool_router)]
@@ -439,7 +454,7 @@ impl AnvilMcpServer {
         )
     )]
     async fn add_task(&self, Parameters(params): Parameters<AddTaskParams>) -> CallToolResult {
-        self.run_blocking("add_task", move |server, now| {
+        self.run_mutating("add_task", move |server, now| {
             tools::handle_add_task(&server, params, now)
         })
         .await
@@ -455,7 +470,7 @@ impl AnvilMcpServer {
         )
     )]
     async fn claim(&self, Parameters(params): Parameters<ClaimTaskParams>) -> CallToolResult {
-        self.run_blocking("claim", move |server, now| {
+        self.run_mutating("claim", move |server, now| {
             tools::handle_claim_task(&server, params, now)
         })
         .await
@@ -471,6 +486,15 @@ impl AnvilMcpServer {
         Parameters(params): Parameters<GenerateWorkPacketParams>,
         context: RequestContext<RoleServer>,
     ) -> CallToolResult {
+        if self.is_read_only() && (params.renew.is_some() || params.write_to_packets_dir) {
+            return err_result(
+                "get_packet",
+                ToolError::ReadOnlyClient(
+                    "get_packet with `renew` or `write_to_packets_dir` is disabled for read-only MCP clients."
+                        .to_owned(),
+                ),
+            );
+        }
         self.run_handler(move |server, _| {
             tools::handle_generate_work_packet(&server, params, context.id)
         })
@@ -491,7 +515,7 @@ impl AnvilMcpServer {
         &self,
         Parameters(params): Parameters<SubmitCompletionEvidenceParams>,
     ) -> CallToolResult {
-        self.run_blocking("submit", move |server, now| {
+        self.run_mutating("submit", move |server, now| {
             tools::handle_submit_completion_evidence(&server, params, now)
         })
         .await
@@ -510,7 +534,7 @@ impl AnvilMcpServer {
         &self,
         Parameters(params): Parameters<ApplyReviewDecisionParams>,
     ) -> CallToolResult {
-        self.run_blocking("apply", move |server, now| {
+        self.run_mutating("apply", move |server, now| {
             tools::handle_apply_review_decision(&server, params, now)
         })
         .await
@@ -526,7 +550,7 @@ impl AnvilMcpServer {
         )
     )]
     async fn release(&self, Parameters(params): Parameters<ReleaseTaskParams>) -> CallToolResult {
-        self.run_blocking("release", move |server, now| {
+        self.run_mutating("release", move |server, now| {
             tools::handle_release_task(&server, params, now)
         })
         .await
@@ -542,7 +566,7 @@ impl AnvilMcpServer {
         )
     )]
     async fn parse_prd(&self, Parameters(params): Parameters<PrdFileParams>) -> CallToolResult {
-        self.run_blocking("parse_prd", move |server, now| {
+        self.run_mutating("parse_prd", move |server, now| {
             tools::handle_parse_prd(&server, params, now)
         })
         .await

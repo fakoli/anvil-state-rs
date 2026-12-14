@@ -5097,3 +5097,119 @@ async fn t009_mcp_show_prd_and_parse_prd_carry_base_reject_conflicts_and_enforce
     assert_eq!(ro_err["code"], "read_only_client");
     ro_client.shutdown().await;
 }
+
+#[tokio::test]
+async fn bpc04_f002_f005_f006_read_only_blocks_all_mutations_and_show_prd_uses_verified_copy() {
+    let (_tmp, home, repo, env) = make_repo_and_home();
+    let state_dir = init_fixture(&repo, &home);
+
+    // Seed a PRD and ready task with a normal read-write client first.
+    let mut rw = LiveMcpClient::spawn(
+        McpServerConfig {
+            project_root: Some(repo.clone()),
+            actor: Some("agent:rw".to_owned()),
+            ..McpServerConfig::default()
+        },
+        env.clone(),
+    )
+    .await;
+    let draft = repo.join("ro_prd.md");
+    fs::write(&draft, SAMPLE_PRD_V1).unwrap();
+    let created = rw
+        .call_ok(
+            "parse_prd",
+            json!({
+                "id": "rotest",
+                "file": draft,
+                "expect_absent": true,
+            }),
+        )
+        .await;
+    let managed_path = PathBuf::from(created["managed_prd_path"].as_str().unwrap());
+    let added = rw
+        .call_ok(
+            "add_task",
+            json!({
+                "title": "Read-only check task",
+                "check": "cargo test",
+                "files": ["src/ro.rs"],
+            }),
+        )
+        .await;
+    let task_id = added["task_id"].as_str().unwrap().to_owned();
+    rw.shutdown().await;
+
+    // F005/F006: Delete the editable managed file while `prd-sources/<sha>.md` remains intact.
+    fs::remove_file(&managed_path).unwrap();
+
+    // F002: Test `ANVIL_MCP_READ_ONLY=1` env var activates read-only mode and blocks ALL mutating tools.
+    let mut ro_env = env;
+    ro_env.insert("ANVIL_MCP_READ_ONLY".to_owned(), "1".to_owned());
+    let mut ro = LiveMcpClient::spawn(
+        McpServerConfig {
+            project_root: Some(repo.clone()),
+            actor: Some("agent:ro-env".to_owned()),
+            ..McpServerConfig::default()
+        },
+        ro_env,
+    )
+    .await;
+
+    // Read-only tools succeed, and `show_prd` serves full verified context despite deleted managed file.
+    let _ = ro.call_ok("status", json!({})).await;
+    let _ = ro.call_ok("list_tasks", json!({})).await;
+    let _ = ro.call_ok("get_task", json!({ "task_id": task_id })).await;
+    let _ = ro
+        .call_ok("get_packet", json!({ "task_id": task_id }))
+        .await;
+    let shown = ro.call_ok("show_prd", json!({ "prd": "rotest" })).await;
+    assert_eq!(shown["source_available"], true);
+    assert_eq!(shown["editable_diverged"], true);
+    assert_eq!(shown["markdown"], SAMPLE_PRD_V1);
+    assert!(shown["readiness"].is_object());
+    assert!(shown["open_decisions"].is_array());
+    assert!(shown["rich_context"].is_object());
+
+    // Every mutating tool and mutating `get_packet` option fails with `read_only_client`.
+    let events_before = fs::read(state_dir.join("events.jsonl")).unwrap();
+    for (tool, args) in [
+        (
+            "add_task",
+            json!({ "title": "Blocked", "check": "cargo test", "files": ["src/no.rs"] }),
+        ),
+        ("claim", json!({ "task_id": task_id })),
+        ("release", json!({ "claim_id": "CLM-test" })),
+        (
+            "submit",
+            json!({ "task_id": task_id, "commands": ["echo ok"] }),
+        ),
+        (
+            "apply",
+            json!({ "task_id": task_id, "decision": "approved", "rationale": "nope" }),
+        ),
+        (
+            "parse_prd",
+            json!({ "id": "rotest", "file": draft, "expect_absent": true }),
+        ),
+        (
+            "get_packet",
+            json!({ "task_id": task_id, "renew": { "claim_id": "CLM-test" } }),
+        ),
+        (
+            "get_packet",
+            json!({ "task_id": task_id, "write_to_packets_dir": true }),
+        ),
+    ] {
+        let err = ro.call_tool_err(tool, args).await;
+        assert_eq!(
+            err["code"], "read_only_client",
+            "expected read_only_client for {tool}, got: {err}"
+        );
+    }
+    assert_eq!(
+        fs::read(state_dir.join("events.jsonl")).unwrap(),
+        events_before,
+        "read-only refusals must not append any events"
+    );
+    ro.shutdown().await;
+}
