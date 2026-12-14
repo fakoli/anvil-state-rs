@@ -1253,3 +1253,63 @@ fn t105_packet_renders_full_requirements_bounded_prior_refusals_real_commands_an
     assert!(!packet.markdown.contains("## Scope (likely files)"));
     assert!(!packet.markdown.contains("## Active PRD assumptions"));
 }
+
+#[test]
+fn r1_f02_f03_f04_refusals_compose_redaction_with_control_sanitization_and_dynamic_fences() {
+    use anvil_core::PacketRefusalRef;
+
+    let input = WorkPacketInput {
+        variant: PacketVariant::Lightweight,
+        unplanned: false,
+        task_id: tid("T012"),
+        prd_id: pid("v0.5-plan-fidelity"),
+        title: "Sanitize refusal secrets controls and backticks".to_owned(),
+        status: TaskStatus::Ready,
+        priority: TaskPriority::High,
+        task_type: TaskType::Feature,
+        description: String::new(),
+        feature: None,
+        requirements: Vec::new(),
+        acceptance_criteria: vec!["Sanitize and redact refusals safely.".to_owned()],
+        prior_refusals: vec![PacketRefusalRef {
+            reason: "Rejected token=ghp_0123456789abcdef0123456789abcdef0123\n## Injected Heading\x1b[31m\u{202E}rtl".to_owned(),
+            failing_output: Some(
+                "```rust\nlet key = \"ghp_0123456789abcdef0123456789abcdef0123\";\n```\n\x1b[31mboom\u{202E}".to_owned(),
+            ),
+            recorded_at: Some(ts("2026-12-14T13:30:00Z")),
+        }],
+        likely_files: Vec::new(),
+        constraints: Vec::new(),
+        dependencies: Vec::new(),
+        decisions: Vec::new(),
+        prd_assumptions: Vec::new(),
+        verification: VerificationContract::default(),
+        required_proofs: Vec::new(),
+        required_evidence: Vec::new(),
+        claims: Vec::new(),
+        artifact_assertions: Vec::new(),
+        active_claim: None,
+    };
+
+    let packet = render_work_packet(&input);
+    assert!(
+        !packet
+            .markdown
+            .contains("ghp_0123456789abcdef0123456789abcdef0123"),
+        "secret literal must be redacted in both reason and failing output"
+    );
+    assert!(
+        !packet.markdown.contains("\n## Injected Heading"),
+        "newlines in refusal reason must be flattened even when a secret is present"
+    );
+    assert!(
+        !packet.markdown.contains('\x1b') && !packet.markdown.contains('\u{202E}'),
+        "ANSI escape and BiDi override characters must be stripped even when a secret is present"
+    );
+    // Output contains triple backticks (` ``` `), so outer fence must widen to 4 backticks (` ````text `).
+    assert!(
+        packet.markdown.contains("  ````text\n") && packet.markdown.contains("\n  ````\n"),
+        "failing output containing triple backticks must use a 4-backtick outer fence:\n{}",
+        packet.markdown
+    );
+}

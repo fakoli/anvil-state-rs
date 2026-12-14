@@ -1541,16 +1541,19 @@ fn resolve_approved_commands_for_task(
     task: &TaskView,
     approved: &ApprovedPrdRevision,
 ) -> Vec<String> {
-    if let Some(parsed_task) = approved
+    // Prefer non-empty persisted `verification_contract.required_commands` (which preserves
+    // `add_task_check`, `replace_task_check`, and `revise_task` mutations) while falling back
+    // to the approved PRD's parsed task commands when the contract list is empty (`F005`).
+    if !task.verification_contract.required_commands.is_empty() {
+        return task.verification_contract.required_commands.clone();
+    }
+    approved
         .parsed
         .tasks
         .iter()
         .find(|t| t.id.as_str() == task.task_id.bare_part())
-    {
-        parsed_task.verification_commands.clone()
-    } else {
-        task.verification_contract.required_commands.clone()
-    }
+        .map(|t| t.verification_commands.clone())
+        .unwrap_or_default()
 }
 
 /// Resolve verification commands for `task_id` strictly from the stored approved PRD
@@ -1598,23 +1601,34 @@ pub fn run_approved_checks_for_task(
             req.task_id
         )));
     }
-    let mut outcomes = Vec::with_capacity(commands.len());
-    for (idx, command) in commands.into_iter().enumerate() {
-        let mut cmd_cfg = config.clone();
-        cmd_cfg.fresh = config.fresh && idx == 0;
-        let outcome = run_check(
+    let mut check_reqs = Vec::with_capacity(commands.len());
+    for command in commands {
+        let check_req = CheckRequest {
+            task_id: req.task_id.clone(),
+            claim_id: req.claim_id.clone(),
+            command,
+            commit_sha: req.commit_sha.clone(),
+            tree_sha: req.tree_sha.clone(),
+            source_repo_dir: req.source_repo_dir.clone(),
+            actor: req.actor.clone(),
+            now: req.now,
+        };
+        validate_request(&check_req)?;
+        let _ = build_reuse_inputs(&check_req.tree_sha, &check_req.command, config)?;
+        check_reqs.push(check_req);
+    }
+
+    let paths = RunnerPaths::for_state_dir(store.state_dir());
+    let _lock = acquire_runner_lock(&paths)?;
+    let mut outcomes = Vec::with_capacity(check_reqs.len());
+    for (idx, check_req) in check_reqs.iter().enumerate() {
+        let outcome = run_check_locked(
             store,
-            &CheckRequest {
-                task_id: req.task_id.clone(),
-                claim_id: req.claim_id.clone(),
-                command,
-                commit_sha: req.commit_sha.clone(),
-                tree_sha: req.tree_sha.clone(),
-                source_repo_dir: req.source_repo_dir.clone(),
-                actor: req.actor.clone(),
-                now: req.now,
-            },
-            &cmd_cfg,
+            &paths,
+            check_req,
+            config,
+            None,
+            config.fresh && idx == 0,
         )?;
         outcomes.push(outcome);
     }

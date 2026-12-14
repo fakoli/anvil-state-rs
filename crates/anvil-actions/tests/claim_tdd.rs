@@ -894,6 +894,103 @@ Build packets from approved PRD text.
     )
     .unwrap();
 
+    // F008: Reopen and record a second rejection whose failing check has empty `output_extract`
+    // so `format_check_output` is verified to still emit `$ <cmd> (exit <N>) [<outcome>]`.
+    let silent_ts = ts.checked_add_secs(6).unwrap();
+    let rejected_task = store.get_task(&task_id).unwrap();
+    store
+        .reopen_rejected_task(
+            &rejected_task,
+            "reopen for silent check test",
+            actor.clone(),
+            silent_ts,
+        )
+        .unwrap();
+    let silent_claim_id = ClaimId::new("CLM-t105-silent").unwrap();
+    let _ev = store
+        .claim_task(ClaimTaskInput {
+            task_id: task_id.clone(),
+            claim_id: silent_claim_id.clone(),
+            holder: actor.clone(),
+            lease_ttl_secs: 3600,
+            max_claim_age_secs: 7200,
+            identity: ClaimIdentity::default(),
+            now: silent_ts.checked_add_secs(1).unwrap(),
+        })
+        .unwrap();
+    let silent_reuse = CheckReuseInputs {
+        tree: "9".repeat(40),
+        command: "false".to_owned(),
+        working_dir_rel: ".".to_owned(),
+        os: "linux".to_owned(),
+        setup_commands: Vec::new(),
+        program_version: "test-1.0".to_owned(),
+        check_env: std::collections::BTreeMap::new(),
+    };
+    let silent_key = silent_reuse.reuse_key().unwrap();
+    store
+        .record_check_completed(
+            CheckCompletedData {
+                result_id: "CHK-silent-1".to_owned(),
+                check_id: None,
+                task_id: task_id.clone(),
+                claim_id: Some(silent_claim_id.clone()),
+                commit_sha: Some("8".repeat(40)),
+                reuse_key: silent_key,
+                reuse_inputs: silent_reuse,
+                outcome: CheckOutcomeKind::CheckFailed,
+                exit_code: Some(1),
+                attempt_count: 1,
+                test_count: None,
+                output_extract: String::new(),
+                next_step: None,
+                reused_from_result_id: None,
+                duration_ms: 4,
+            },
+            actor.clone(),
+            silent_ts.checked_add_secs(2).unwrap(),
+        )
+        .unwrap();
+    let silent_bundle = EvidenceBundle {
+        command_proofs: vec![CommandProof {
+            id: ProofId::new("PRF-cmd-2").unwrap(),
+            command: "echo packet-check".to_owned(),
+            exit_code: 0,
+            stdout_sha256: "a".repeat(64),
+            stderr_sha256: "b".repeat(64),
+            duration_ms: 5,
+            working_dir_rel: None,
+            recorded_at: silent_ts.checked_add_secs(3).unwrap(),
+        }],
+        diff_proofs: Vec::new(),
+        assertion_proofs: Vec::new(),
+    };
+    store
+        .submit_evidence(
+            &task_id,
+            &silent_claim_id,
+            silent_bundle,
+            actor.clone(),
+            silent_ts.checked_add_secs(4).unwrap(),
+        )
+        .unwrap();
+    apply(
+        &store,
+        Review {
+            task_id: task_id.clone(),
+            claim_id: silent_claim_id,
+            reviewer: &reviewer,
+            decision: AcceptanceDecision::Rejected,
+            rationale: Some("Silent failing check rejected".to_owned()),
+            no_complete: true,
+            checkout_root: tmp.path(),
+            parsed_prd: None,
+        },
+        silent_ts.checked_add_secs(5).unwrap(),
+        |_, _| Ok(()),
+    )
+    .unwrap();
+
     // Sync an unapproved draft rev 2 AND delete the editable file on disk.
     let parsed_v2 = parse_prd(&v2_draft_md).unwrap();
     store
@@ -902,7 +999,7 @@ Build packets from approved PRD text.
             v2_draft_md.as_bytes(),
             ParsedPrdSyncMetadata::from_parsed_prd(&parsed_v2),
             actor.clone(),
-            ts.checked_add_secs(6).unwrap(),
+            silent_ts.checked_add_secs(6).unwrap(),
         )
         .unwrap();
     let managed = store.managed_prd_path(&prd_id);
@@ -927,7 +1024,7 @@ Build packets from approved PRD text.
             .contains("UNAPPROVED DRAFT REQUIREMENT TEXT"),
         "packet must never load unapproved draft text"
     );
-    assert_eq!(packet.json.prior_refusals.len(), 1);
+    assert_eq!(packet.json.prior_refusals.len(), 2);
     assert!(
         packet
             .markdown
@@ -937,6 +1034,14 @@ Build packets from approved PRD text.
         packet
             .markdown
             .contains("assertion failed: expected 2, got 1")
+    );
+    assert_eq!(
+        packet.json.prior_refusals[1].reason,
+        "Silent failing check rejected"
+    );
+    assert_eq!(
+        packet.json.prior_refusals[1].failing_output.as_deref(),
+        Some("$ false (exit 1) [check_failed]")
     );
     assert!(!packet.markdown.contains("None declared."));
 
@@ -994,5 +1099,26 @@ Build packets from approved PRD text.
     assert!(
         build_approved_work_packet(&store, &missing_task, PacketVariant::Lightweight).is_err(),
         "missing approved_markdown must fail without emitting an incomplete packet"
+    );
+
+    // F006: Persisted `add_task_check` mutations are preserved in `build_approved_work_packet`.
+    let added_cmd = "echo added-check".to_owned();
+    store
+        .add_task_check(
+            &task_id,
+            &added_cmd,
+            ActorId::new("packet-tester").unwrap(),
+            ts.checked_add_secs(14).unwrap(),
+        )
+        .unwrap();
+    let updated_packet =
+        build_approved_work_packet(&store, &task_id, PacketVariant::Lightweight).unwrap();
+    assert!(
+        updated_packet
+            .json
+            .verification
+            .required_commands
+            .contains(&added_cmd),
+        "persisted add_task_check command must survive in build_approved_work_packet"
     );
 }

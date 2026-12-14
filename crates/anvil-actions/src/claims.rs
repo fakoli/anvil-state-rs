@@ -6,9 +6,9 @@ use std::path::{Path, PathBuf};
 use anvil_core::packets::render_work_packet_with_prd;
 use anvil_core::{
     ActorId, AnvilConfig, ClaimGitContext, ClaimId, ClaimStatus, Event, PacketClaimRef,
-    PacketDependencyRef, PacketRefusalRef, PacketRequirementRef, PacketVariant, PrdId, ProofKind,
-    RequiredProofSpec, TaskId, TaskStatus, TaskType, Timestamp, WorkPacket, WorkPacketInput,
-    WorktreeKind, render_work_packet, sha256_hex,
+    PacketDependencyRef, PacketRefusalRef, PacketVariant, PrdId, ProofKind, RequiredProofSpec,
+    TaskId, TaskStatus, TaskType, Timestamp, WorkPacket, WorkPacketInput, WorktreeKind,
+    render_work_packet, sha256_hex,
 };
 use anvil_git::{
     ClaimIsolationInput, ClaimIsolationMode, ClaimWorktreeRequest, GitCommandConfig, GitError,
@@ -1366,18 +1366,20 @@ pub fn collect_task_prior_refusals(
         let mut parts = Vec::new();
         for check in checks {
             let trimmed = check.output_extract.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
             let exit_label = check
                 .exit_code
                 .map(|c| format!(" (exit {c})"))
                 .unwrap_or_default();
-            parts.push(format!(
-                "$ {}{exit_label} [{}]\n{trimmed}",
+            let header = format!(
+                "$ {}{exit_label} [{}]",
                 check.command,
                 check.outcome.as_str()
-            ));
+            );
+            if trimmed.is_empty() {
+                parts.push(header);
+            } else {
+                parts.push(format!("{header}\n{trimmed}"));
+            }
         }
         (!parts.is_empty()).then(|| parts.join("\n\n"))
     };
@@ -1479,20 +1481,6 @@ fn build_work_packet_from_loaded(
         let fid = parsed_task.map(|t| t.feature_id.as_str())?;
         p.features.iter().find(|f| f.id == fid).cloned()
     });
-    let requirements: Vec<PacketRequirementRef> = match (parsed_prd, feature.as_ref()) {
-        (Some(prd), Some(feat)) => {
-            let needed: BTreeSet<&str> = feat.requirements.iter().map(String::as_str).collect();
-            prd.requirements
-                .iter()
-                .filter(|r| needed.contains(r.id.as_str()))
-                .map(|r| PacketRequirementRef {
-                    id: r.id.clone(),
-                    text: r.text.clone(),
-                })
-                .collect()
-        }
-        _ => Vec::new(),
-    };
 
     let task_map: BTreeMap<&TaskId, &TaskView> =
         all_tasks.iter().map(|t| (&t.task_id, t)).collect();
@@ -1521,9 +1509,16 @@ fn build_work_packet_from_loaded(
         worktree_path: c.git_context.as_ref().map(|ctx| ctx.worktree_root.clone()),
     });
 
-    let required_commands = parsed_task
-        .map(|t| t.verification_commands.clone())
-        .unwrap_or_else(|| task.verification_contract.required_commands.clone());
+    // Prefer non-empty persisted `verification_contract.required_commands` and
+    // `acceptance_criteria` so `add_task_check`, `replace_task_check`, and `revise_task`
+    // mutations are never silently overwritten (`F006`).
+    let required_commands = if !task.verification_contract.required_commands.is_empty() {
+        task.verification_contract.required_commands.clone()
+    } else {
+        parsed_task
+            .map(|t| t.verification_commands.clone())
+            .unwrap_or_default()
+    };
     let mut verification = task.verification_contract.clone();
     verification.required_commands = required_commands.clone();
 
@@ -1536,6 +1531,14 @@ fn build_work_packet_from_loaded(
             passing_exit_codes: vec![0],
         })
         .collect();
+
+    let acceptance_criteria = if !task.acceptance_criteria.is_empty() {
+        task.acceptance_criteria.clone()
+    } else {
+        parsed_task
+            .map(|t| t.acceptance_criteria.clone())
+            .unwrap_or_default()
+    };
 
     let input = WorkPacketInput {
         variant,
@@ -1550,11 +1553,8 @@ fn build_work_packet_from_loaded(
             .map(|t| t.description.clone())
             .unwrap_or_default(),
         feature,
-        requirements,
-        acceptance_criteria: parsed_task
-            .map(|t| t.acceptance_criteria.clone())
-            .filter(|ac| !ac.is_empty())
-            .unwrap_or_else(|| task.acceptance_criteria.clone()),
+        requirements: Vec::new(),
+        acceptance_criteria,
         prior_refusals,
         likely_files: task.conflict_files.clone(),
         constraints: Vec::new(),

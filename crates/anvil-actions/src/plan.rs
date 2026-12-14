@@ -134,7 +134,15 @@ pub fn plan_approved_with_extras(
 ) -> Result<ExtendedPlanOutcome, Refusal> {
     let inspected = store.get_prd(prd_id)?;
     let expected = ExpectedPrdRevision::from_prd(&inspected);
-    plan_approved_with_expected_revision(store, &expected, prd_id, qualify, extra_tasks, actor, now)
+    plan_approved_inspected(
+        store,
+        &inspected,
+        &expected,
+        qualify,
+        extra_tasks,
+        actor,
+        now,
+    )
 }
 
 /// Plan strictly from the stored approved PRD snapshot while enforcing the caller's
@@ -150,17 +158,42 @@ pub fn plan_approved_with_expected_revision(
     now: Timestamp,
 ) -> Result<ExtendedPlanOutcome, Refusal> {
     let inspected = store.get_prd(prd_id)?;
-    require_approved(&inspected)?;
-    let approved = store.load_approved_prd(prd_id)?;
+    plan_approved_inspected(
+        store,
+        &inspected,
+        expected,
+        qualify,
+        extra_tasks,
+        actor,
+        now,
+    )
+}
+
+fn plan_approved_inspected(
+    store: &Store,
+    inspected: &PrdView,
+    expected: &ExpectedPrdRevision,
+    qualify: bool,
+    extra_tasks: Vec<ExtraTask>,
+    actor: ActorId,
+    now: Timestamp,
+) -> Result<ExtendedPlanOutcome, Refusal> {
+    if inspected.revision != expected.expected_revision
+        || inspected.content_sha256 != expected.expected_source_sha256
+    {
+        return Err(Refusal::new(RefusalKind::StaleRevision));
+    }
+    require_approved(inspected)?;
+    let approved = store.load_approved_prd(&inspected.prd_id)?;
     if approved.revision != inspected.revision || approved.source_sha256 != inspected.content_sha256
     {
         return Err(Refusal::new(RefusalKind::StaleRevision));
     }
-    plan_with_expected_revision_inner(
+    plan_parsed_with_expected_revision(
         store,
-        &inspected,
+        inspected,
         expected,
-        &approved.markdown,
+        approved.parsed,
         qualify,
         extra_tasks,
         actor,
@@ -222,11 +255,18 @@ pub fn plan_with_expected_revision(
     actor: ActorId,
     now: Timestamp,
 ) -> Result<ExtendedPlanOutcome, Refusal> {
-    plan_with_expected_revision_inner(
+    if inspected.revision != expected.expected_revision
+        || inspected.content_sha256 != expected.expected_source_sha256
+    {
+        return Err(Refusal::new(RefusalKind::StaleRevision));
+    }
+    require_approved(inspected)?;
+    let parsed = parse_inspected_source(inspected, markdown)?;
+    plan_parsed_with_expected_revision(
         store,
         inspected,
         expected,
-        markdown,
+        parsed,
         qualify,
         extra_tasks,
         actor,
@@ -236,24 +276,17 @@ pub fn plan_with_expected_revision(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn plan_with_expected_revision_inner(
+fn plan_parsed_with_expected_revision(
     store: &Store,
     inspected: &PrdView,
     expected: &ExpectedPrdRevision,
-    markdown: &str,
+    parsed: ParsedPrd,
     qualify: bool,
     extra_tasks: Vec<ExtraTask>,
     actor: ActorId,
     now: Timestamp,
     from_approved_snapshot: bool,
 ) -> Result<ExtendedPlanOutcome, Refusal> {
-    if inspected.revision != expected.expected_revision
-        || inspected.content_sha256 != expected.expected_source_sha256
-    {
-        return Err(Refusal::new(RefusalKind::StaleRevision));
-    }
-    require_approved(inspected)?;
-    let parsed = parse_inspected_source(inspected, markdown)?;
     let feature_count = parsed.features.len();
     let prd_id = &inspected.prd_id;
     let mut known: BTreeSet<TaskId> = store

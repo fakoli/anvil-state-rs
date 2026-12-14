@@ -697,13 +697,30 @@ Plan strictly from stored approved text.
         now.checked_add_secs(15).unwrap(),
     )
     .unwrap_err();
+    assert_eq!(err_missing.kind, RefusalKind::StoreError);
     assert!(
-        err_missing.to_string().contains("approved")
-            || err_missing.kind != RefusalKind::PrdNotApproved,
+        err_missing
+            .to_string()
+            .contains("approved Markdown is missing"),
         "unexpected error for unreadable approved snapshot: {err_missing:?}"
     );
     assert!(
         store.list_tasks_for_prd(&missing_id).unwrap().is_empty(),
         "missing approved_markdown must create zero tasks from decoy file"
     );
+
+    // F007: `plan_approved_with_expected_revision` checks expected base BEFORE `require_approved`,
+    // returning `StaleRevision` when a caller passes a stale rev-1 base against draft rev-2.
+    let stale_v1_expected = anvil_actions::plan::ExpectedPrdRevision::from_prd(&inspected_v1);
+    let err_stale = anvil_actions::plan::plan_approved_with_expected_revision(
+        &store,
+        &stale_v1_expected,
+        &prd_id,
+        false,
+        Vec::new(),
+        actor(),
+        now.checked_add_secs(16).unwrap(),
+    )
+    .unwrap_err();
+    assert_eq!(err_stale.kind, RefusalKind::StaleRevision);
 }

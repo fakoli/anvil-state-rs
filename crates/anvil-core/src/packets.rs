@@ -681,11 +681,7 @@ fn bound_refusal_output(raw: &str) -> Option<String> {
     if trimmed.is_empty() {
         return None;
     }
-    let sanitized = if contains_secret_literal(trimmed) {
-        redact_text(trimmed)
-    } else {
-        sanitize_multiline(trimmed)
-    };
+    let sanitized = sanitize_multiline(&redact_text(trimmed));
     if sanitized.len() <= MAX_REFUSAL_OUTPUT_BYTES {
         return Some(sanitized);
     }
@@ -695,6 +691,22 @@ fn bound_refusal_output(raw: &str) -> Option<String> {
         end -= 1;
     }
     Some(format!("{}{suffix}", &sanitized[..end]))
+}
+
+fn fence_for_text(text: &str) -> String {
+    let mut max_run = 0usize;
+    let mut current = 0usize;
+    for b in text.bytes() {
+        if b == b'`' {
+            current += 1;
+            if current > max_run {
+                max_run = current;
+            }
+        } else {
+            current = 0;
+        }
+    }
+    "`".repeat(max_run.max(2) + 1)
 }
 
 /// Count partially included blocks as omitted. Reserve marker space only if
@@ -860,11 +872,7 @@ fn render_packet(input: &WorkPacketInput, context: Option<PacketContext>) -> Wor
         .prior_refusals
         .iter()
         .map(|refusal| {
-            let reason = if contains_secret_literal(&refusal.reason) {
-                redact_text(&refusal.reason)
-            } else {
-                sanitize_single_line(&refusal.reason)
-            };
+            let reason = sanitize_single_line(&redact_text(&refusal.reason));
             let failing_output = refusal
                 .failing_output
                 .as_deref()
@@ -887,11 +895,12 @@ fn render_packet(input: &WorkPacketInput, context: Option<PacketContext>) -> Wor
                 lines.push(format!("- {}", refusal.reason));
             }
             if let Some(ref output) = refusal.failing_output {
-                lines.push("  ```text".to_owned());
+                let fence = fence_for_text(output);
+                lines.push(format!("  {fence}text"));
                 for out_line in output.lines() {
                     lines.push(format!("  {out_line}"));
                 }
-                lines.push("  ```".to_owned());
+                lines.push(format!("  {fence}"));
             }
         }
         lines.push(String::new());

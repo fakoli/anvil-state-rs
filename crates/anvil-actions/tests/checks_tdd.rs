@@ -1310,14 +1310,77 @@ Run only approved verification commands.
             &ApprovedChecksRequest {
                 task_id: missing_task,
                 claim_id: None,
-                commit_sha,
-                tree_sha,
-                source_repo_dir: repo,
-                actor,
+                commit_sha: commit_sha.clone(),
+                tree_sha: tree_sha.clone(),
+                source_repo_dir: repo.clone(),
+                actor: actor.clone(),
                 now: ts.checked_add_secs(16).unwrap(),
             },
             &cfg,
         )
         .is_err()
+    );
+
+    // F001 & F005: Persisted `add_task_check` mutations are preserved in `resolve_approved_check_commands`,
+    // and multi-command `--fresh` execution re-runs command 2 instead of reusing a cached pass.
+    let cmd2_counter = tmp.path().join("cmd2_fresh_count.txt");
+    let cmd2 = format!("echo run >> {}", cmd2_counter.display());
+    store
+        .add_task_check(
+            &task_id,
+            &cmd2,
+            actor.clone(),
+            ts.checked_add_secs(17).unwrap(),
+        )
+        .unwrap();
+    let with_added = resolve_approved_check_commands(&store, &task_id).unwrap();
+    assert_eq!(with_added, vec![approved_cmd.clone(), cmd2.clone()]);
+
+    // Seed pass for both commands (command 2 executes once).
+    let first_batch = run_approved_checks_for_task(
+        &store,
+        &ApprovedChecksRequest {
+            task_id: task_id.clone(),
+            claim_id: None,
+            commit_sha: commit_sha.clone(),
+            tree_sha: tree_sha.clone(),
+            source_repo_dir: repo.clone(),
+            actor: actor.clone(),
+            now: ts.checked_add_secs(18).unwrap(),
+        },
+        &cfg,
+    )
+    .unwrap();
+    assert_eq!(first_batch.len(), 2);
+    assert_eq!(
+        fs::read_to_string(&cmd2_counter).unwrap().lines().count(),
+        1
+    );
+
+    // Re-run with `--fresh`: command 2 MUST bypass reuse and execute a second time.
+    let fresh_cfg = CheckRunnerConfig { fresh: true, ..cfg };
+    let fresh_batch = run_approved_checks_for_task(
+        &store,
+        &ApprovedChecksRequest {
+            task_id,
+            claim_id: None,
+            commit_sha,
+            tree_sha,
+            source_repo_dir: repo,
+            actor,
+            now: ts.checked_add_secs(19).unwrap(),
+        },
+        &fresh_cfg,
+    )
+    .unwrap();
+    assert_eq!(fresh_batch.len(), 2);
+    assert!(
+        !fresh_batch[1].reused,
+        "command 2 under --fresh must NOT reuse cached pass"
+    );
+    assert_eq!(
+        fs::read_to_string(&cmd2_counter).unwrap().lines().count(),
+        2,
+        "command 2 must execute again under --fresh"
     );
 }
