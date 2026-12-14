@@ -152,6 +152,11 @@ impl CliError {
             Self::PrdParseFailed { .. } => "prd_parse_failed",
             Self::GateRejected { .. } => anvil_actions::RefusalKind::GateRejected.code(),
             Self::BatchPartialFailure { .. } => "batch_partial_failure",
+            Self::Store(StoreError::PrdConflict(details)) => match details.kind {
+                anvil_store::PrdConflictKind::AlreadyExists => "prd_already_exists",
+                _ => "stale_state",
+            },
+            Self::Store(StoreError::PrdSourceUnavailable { .. }) => "prd_source_unavailable",
             Self::Store(error) => anvil_actions::RefusalKind::from(error).code(),
             Self::Git(error) => anvil_actions::RefusalKind::from(error).code(),
             Self::Server(ServerError::NonLoopbackBind(_) | ServerError::NonLoopbackHost(_)) => {
@@ -252,6 +257,42 @@ fn store_details(error: &StoreError) -> Value {
         StoreError::ClaimConflict { holder } => json!({
             "task_id": holder.task_id,
             "conflicts": serialize_conflicts(std::slice::from_ref(holder.as_ref())),
+        }),
+        StoreError::PrdConflict(details) => {
+            let next_cmd = match details.kind {
+                anvil_store::PrdConflictKind::AlreadyExists => format!(
+                    "anvil-rs prd show --id {} --out <draft.md> (or compare with --compare before resubmitting)",
+                    details.prd_id
+                ),
+                _ => format!(
+                    "anvil-rs prd parse --id {} --file <draft.md> --compare (then --reconcile and re-run prd parse)",
+                    details.prd_id
+                ),
+            };
+            let mut obj = json!({
+                "prd_id": details.prd_id,
+                "conflict_kind": details.kind.to_string(),
+                "next_command": next_cmd,
+            });
+            if let Some(rev) = details.expected_revision {
+                obj["expected_revision"] = json!(rev);
+            }
+            if let Some(sha) = &details.expected_source_sha256 {
+                obj["expected_source_sha256"] = json!(sha);
+            }
+            if let Some(rev) = details.actual_revision {
+                obj["current_revision"] = json!(rev);
+            }
+            if let Some(sha) = &details.actual_source_sha256 {
+                obj["current_source_sha256"] = json!(sha);
+            }
+            obj
+        }
+        StoreError::PrdSourceUnavailable {
+            prd_id, revision, ..
+        } => json!({
+            "prd_id": prd_id,
+            "current_revision": revision,
         }),
         _ => json!({}),
     }

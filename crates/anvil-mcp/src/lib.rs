@@ -51,6 +51,7 @@ const SNAPSHOT_ENV_KEYS: &[&str] = &[
     "ANVIL_SESSION_ID",
     "ANVIL_SESSION_TAG",
     "ANVIL_WEB_AUTO_ENROLL",
+    "ANVIL_MCP_READ_ONLY",
     "CLAUDE_CODE",
     "CLAUDECODE",
     "CLAUDE_CODE_SESSION_ID",
@@ -152,6 +153,8 @@ pub struct McpServerConfig {
     pub project_root: Option<PathBuf>,
     /// Optional default actor override.
     pub actor: Option<String>,
+    /// When true, mutating operations such as `parse_prd` are refused (`T009`).
+    pub read_only: bool,
 }
 
 /// Capture only workspace and identity inputs. Preserve native path bytes
@@ -280,6 +283,12 @@ impl AnvilMcpServer {
         &self.config
     }
 
+    /// True when this MCP client is restricted to read-only operations.
+    #[must_use]
+    pub fn is_read_only(&self) -> bool {
+        self.config.read_only || env_truthy(&|key| self.env.get(key), "ANVIL_MCP_READ_ONLY")
+    }
+
     pub(crate) fn env_lookup(&self) -> &EnvLookup {
         &self.env
     }
@@ -380,6 +389,21 @@ impl AnvilMcpServer {
                 ))
             })?
     }
+
+    async fn run_mutating<F>(&self, tool_name: &'static str, f: F) -> CallToolResult
+    where
+        F: FnOnce(Self, Timestamp) -> Result<Value, ToolError> + Send + 'static,
+    {
+        if self.is_read_only() {
+            return err_result(
+                tool_name,
+                ToolError::ReadOnlyClient(format!(
+                    "{tool_name} is disabled for read-only MCP clients."
+                )),
+            );
+        }
+        self.run_blocking(tool_name, f).await
+    }
 }
 
 #[tool_router(router = build_tool_router)]
@@ -430,7 +454,7 @@ impl AnvilMcpServer {
         )
     )]
     async fn add_task(&self, Parameters(params): Parameters<AddTaskParams>) -> CallToolResult {
-        self.run_blocking("add_task", move |server, now| {
+        self.run_mutating("add_task", move |server, now| {
             tools::handle_add_task(&server, params, now)
         })
         .await
@@ -446,7 +470,7 @@ impl AnvilMcpServer {
         )
     )]
     async fn claim(&self, Parameters(params): Parameters<ClaimTaskParams>) -> CallToolResult {
-        self.run_blocking("claim", move |server, now| {
+        self.run_mutating("claim", move |server, now| {
             tools::handle_claim_task(&server, params, now)
         })
         .await
@@ -462,6 +486,15 @@ impl AnvilMcpServer {
         Parameters(params): Parameters<GenerateWorkPacketParams>,
         context: RequestContext<RoleServer>,
     ) -> CallToolResult {
+        if self.is_read_only() && (params.renew.is_some() || params.write_to_packets_dir) {
+            return err_result(
+                "get_packet",
+                ToolError::ReadOnlyClient(
+                    "get_packet with `renew` or `write_to_packets_dir` is disabled for read-only MCP clients."
+                        .to_owned(),
+                ),
+            );
+        }
         self.run_handler(move |server, _| {
             tools::handle_generate_work_packet(&server, params, context.id)
         })
@@ -482,7 +515,7 @@ impl AnvilMcpServer {
         &self,
         Parameters(params): Parameters<SubmitCompletionEvidenceParams>,
     ) -> CallToolResult {
-        self.run_blocking("submit", move |server, now| {
+        self.run_mutating("submit", move |server, now| {
             tools::handle_submit_completion_evidence(&server, params, now)
         })
         .await
@@ -501,7 +534,7 @@ impl AnvilMcpServer {
         &self,
         Parameters(params): Parameters<ApplyReviewDecisionParams>,
     ) -> CallToolResult {
-        self.run_blocking("apply", move |server, now| {
+        self.run_mutating("apply", move |server, now| {
             tools::handle_apply_review_decision(&server, params, now)
         })
         .await
@@ -517,7 +550,7 @@ impl AnvilMcpServer {
         )
     )]
     async fn release(&self, Parameters(params): Parameters<ReleaseTaskParams>) -> CallToolResult {
-        self.run_blocking("release", move |server, now| {
+        self.run_mutating("release", move |server, now| {
             tools::handle_release_task(&server, params, now)
         })
         .await
@@ -525,7 +558,7 @@ impl AnvilMcpServer {
 
     #[tool(
         name = "parse_prd",
-        description = "Parse a Markdown PRD document offline and atomically sync it into managed state.",
+        description = "Parse a Markdown PRD offline and atomically sync it into managed state. Pass expected_revision and expected_digest (from show_prd) when updating an existing PRD, or expect_absent=true for creation. On conflict, call show_prd to compare, reconcile locally, then resubmit.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
@@ -533,7 +566,7 @@ impl AnvilMcpServer {
         )
     )]
     async fn parse_prd(&self, Parameters(params): Parameters<PrdFileParams>) -> CallToolResult {
-        self.run_blocking("parse_prd", move |server, now| {
+        self.run_mutating("parse_prd", move |server, now| {
             tools::handle_parse_prd(&server, params, now)
         })
         .await
@@ -541,7 +574,7 @@ impl AnvilMcpServer {
 
     #[tool(
         name = "show_prd",
-        description = "Show the selected managed PRD.",
+        description = "Show the selected managed PRD with its verified submitted Markdown and original base identity (workspace_key, prd_id, revision, source_sha256) for safe editing, comparison, and resubmission via parse_prd.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn show_prd(&self, Parameters(params): Parameters<ProjectScopeParams>) -> CallToolResult {

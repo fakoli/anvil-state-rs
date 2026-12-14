@@ -408,8 +408,17 @@ fn mcp_stdio_shows_only_verified_prd_context_like_the_cli() {
         );
         assert_eq!(shown["rich_context"], context);
     };
-    check_display(json!(anvil_core::parse_prd(rich).unwrap().rich_context));
+    let expected_rich = json!(anvil_core::parse_prd(rich).unwrap().rich_context);
+    check_display(expected_rich.clone());
+    // R012: editing the editable file preserves the verified submitted copy and reports divergence.
     fs::write(managed, "stale").unwrap();
+    check_display(expected_rich);
+    assert_eq!(fs::read_to_string(managed).unwrap(), "stale");
+    // When no verified copy is available and the editable file diverges or is missing, withhold rich_context.
+    let verified_copy = state
+        .join("prd-sources")
+        .join(format!("{}.md", anvil_core::sha256_hex(rich.as_bytes())));
+    fs::remove_file(&verified_copy).unwrap();
     check_display(Value::Null);
     fs::remove_file(managed).unwrap();
     check_display(Value::Null);
@@ -1457,4 +1466,123 @@ fn mcp_resumes_unplanned_work_and_lists_dirty_paths_preserved_since_release() {
     assert_eq!(resumed["dirty_paths"], json!(["draft.txt"]));
     assert_eq!(fs::read_to_string(draft).unwrap(), "unfinished");
     assert_eq!(mcp.shutdown_cleanly(), (String::new(), String::new()));
+}
+
+#[test]
+fn t009_cli_writer_wins_over_mcp_parse_prd_and_reconciled_resubmit_succeeds() {
+    let _serial = STDIO_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (_tmp, home, repo) = make_temp_workspace();
+    let cwd = repo.to_str().unwrap();
+    let cli = |args: &[&str]| {
+        run_cli_ok(&[&["--cwd", cwd, "--json"][..], args].concat(), &home)["data"].clone()
+    };
+    cli(&["init"]);
+
+    let v1_md = "# Project: CLI vs MCP\n\n## Summary\n\nInitial draft.\n\n## Goals\n\n- Keep writes safe.\n\n## Requirements\n\n- R001: Guard concurrent edits.\n";
+    let cli_file = repo.join("cli_prd.md");
+    let mcp_file = repo.join("mcp_prd.md");
+    fs::write(&cli_file, v1_md).unwrap();
+    let created = cli(&[
+        "prd",
+        "parse",
+        "--id",
+        "race",
+        "--file",
+        cli_file.to_str().unwrap(),
+        "--expect-absent",
+    ]);
+    assert_eq!(created["revision"], 1);
+
+    let mut server = StdioMcpProcess::spawn(
+        &["--cwd", cwd, "mcp"],
+        &[("HOME", home.to_str().unwrap())],
+        false,
+    );
+
+    // MCP reads rev 1 via `show_prd`.
+    let (shown_v1, _) = server.call_ok_timed("show_prd", json!({ "prd": "race" }));
+    assert_eq!(shown_v1["revision"], 1);
+    assert_eq!(shown_v1["markdown"], v1_md);
+
+    // CLI writer wins rev 2 using rev 1 base.
+    let v2_md = v1_md.replace("Initial draft.", "CLI winning edit rev 2.");
+    fs::write(&cli_file, &v2_md).unwrap();
+    let rev1_sha = created["source_sha256"].as_str().unwrap();
+    let cli_v2 = cli(&[
+        "prd",
+        "parse",
+        "--id",
+        "race",
+        "--file",
+        cli_file.to_str().unwrap(),
+        "--base-revision",
+        "1",
+        "--base-digest",
+        rev1_sha,
+    ]);
+    assert_eq!(cli_v2["revision"], 2);
+
+    // MCP tries to submit its rev-1-based edit -> structured `stale_state` conflict with both revisions.
+    let mcp_draft_md = v1_md.replace("Initial draft.", "MCP losing draft secret text.");
+    fs::write(&mcp_file, &mcp_draft_md).unwrap();
+    let (conflict_resp, _) = server.call_raw_timed(
+        "parse_prd",
+        json!({
+            "id": "race",
+            "file": mcp_file.to_str().unwrap(),
+            "expected_revision": shown_v1["base"]["expected_revision"],
+            "expected_digest": shown_v1["base"]["expected_digest"],
+            "expected_workspace_key": shown_v1["base"]["workspace_key"],
+        }),
+    );
+    assert_eq!(conflict_resp["result"]["isError"], true);
+    let err = &conflict_resp["result"]["structuredContent"]["error"];
+    assert_eq!(err["code"], "stale_state");
+    assert_eq!(err["prd_id"], "PRD-race");
+    assert_eq!(err["expected_revision"], 1);
+    assert_eq!(err["current_revision"], 2);
+    assert!(!err.to_string().contains(cwd));
+    assert!(!err.to_string().contains("MCP losing draft secret text."));
+    assert_eq!(fs::read_to_string(&mcp_file).unwrap(), mcp_draft_md);
+
+    // MCP re-reads fresh rev 2 via `show_prd` and resubmits cleanly -> rev 3.
+    let (shown_v2, _) = server.call_ok_timed("show_prd", json!({ "prd": "race" }));
+    assert_eq!(shown_v2["revision"], 2);
+    let (v3, _) = server.call_ok_timed(
+        "parse_prd",
+        json!({
+            "id": "race",
+            "file": mcp_file.to_str().unwrap(),
+            "expected_revision": shown_v2["base"]["expected_revision"],
+            "expected_digest": shown_v2["base"]["expected_digest"],
+            "expected_workspace_key": shown_v2["base"]["workspace_key"],
+        }),
+    );
+    assert_eq!(v3["revision"], 3);
+    assert_eq!(server.shutdown_cleanly(), (String::new(), String::new()));
+
+    // Read-only stdio MCP client (`ANVIL_MCP_READ_ONLY=1`) cannot submit via `parse_prd`.
+    let mut ro_server = StdioMcpProcess::spawn(
+        &["--cwd", cwd, "mcp"],
+        &[
+            ("HOME", home.to_str().unwrap()),
+            ("ANVIL_MCP_READ_ONLY", "1"),
+        ],
+        false,
+    );
+    let (ro_resp, _) = ro_server.call_raw_timed(
+        "parse_prd",
+        json!({
+            "id": "race",
+            "file": mcp_file.to_str().unwrap(),
+            "expected_revision": 3,
+            "expected_digest": v3["source_sha256"],
+        }),
+    );
+    assert_eq!(ro_resp["result"]["isError"], true);
+    assert_eq!(
+        ro_resp["result"]["structuredContent"]["error"]["code"],
+        "read_only_client"
+    );
+    assert_eq!(ro_server.shutdown_cleanly(), (String::new(), String::new()));
 }
