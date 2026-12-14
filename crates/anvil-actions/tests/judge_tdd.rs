@@ -349,3 +349,28 @@ fn f004_truncated_multi_binary_cargo_test_and_truncated_zero_fallback_to_passed(
     assert_eq!(multi_bin_truncated.outcome, CheckOutcomeKind::Passed);
     assert_eq!(multi_bin_truncated.test_count, None);
 }
+
+#[test]
+fn r4_f002_pytest_collection_error_and_mixed_output_classification() {
+    // Exit 2 with `collected 0 items / 1 error` is a collection error (`CheckFailed`), never `NoTestsRan`.
+    let collection_err = judge_single_attempt(
+        "pytest",
+        &exec_fail(
+            2,
+            "collected 0 items / 1 error\nERROR collecting tests/test_broken.py\nInterrupted: 1 error during collection\n",
+            "",
+        ),
+    );
+    assert_eq!(collection_err.outcome, CheckOutcomeKind::CheckFailed);
+
+    // Exit 0 with `"collected 0 items"` printed inside a test plus `"1 passed"` is `Passed` (`Some(1)`).
+    let mixed_pass = judge_single_attempt(
+        "pytest",
+        &exec_ok(
+            "tests/test_runner.py: asserted 'collected 0 items'\n1 passed in 0.05s\n",
+            "",
+        ),
+    );
+    assert_eq!(mixed_pass.outcome, CheckOutcomeKind::Passed);
+    assert_eq!(mixed_pass.test_count, Some(1));
+}

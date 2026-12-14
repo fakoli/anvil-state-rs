@@ -295,7 +295,7 @@ pub fn build_reuse_inputs(
         tree: tree_sha.trim().to_owned(),
         command: command.trim().to_owned(),
         working_dir_rel,
-        os: std::env::consts::OS.to_owned(),
+        os: format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH),
         program_version,
         setup_commands: config.setup_commands.clone(),
         check_env: config.check_env.clone(),
@@ -406,7 +406,7 @@ pub fn run_check(
     validate_runner_config(config)?;
     let paths = RunnerPaths::for_state_dir(store.state_dir());
     let _lock = acquire_runner_lock(&paths)?;
-    run_check_locked(store, &paths, req, config, None)
+    run_check_locked(store, &paths, req, config, None, config.fresh)
 }
 
 /// Drain all currently `Queued` pending checks in FIFO order, one at a time per project.
@@ -683,7 +683,8 @@ fn run_pending_row_or_record_could_not_run(
         } else {
             None
         };
-        match run_check_locked(store, paths, &req, &row_cfg, link_id) {
+        let wipe_clean_copy = row_cfg.fresh && idx == 0;
+        match run_check_locked(store, paths, &req, &row_cfg, link_id, wipe_clean_copy) {
             Ok(outcome) => {
                 let passed = outcome.result.outcome.is_reusable_pass();
                 if !passed && !is_last {
@@ -707,8 +708,6 @@ fn run_pending_row_or_record_could_not_run(
                 if !passed {
                     break;
                 }
-                // Only wipe clean copy on the first command of a `--fresh` multi-command row.
-                row_cfg.fresh = false;
             }
             Err(err) => {
                 let extract = redact_text(&format!(
@@ -893,6 +892,7 @@ fn run_check_locked(
     req: &CheckRequest,
     config: &CheckRunnerConfig,
     pending_check_id: Option<String>,
+    wipe_clean_copy: bool,
 ) -> Result<CheckRunOutcome, CheckError> {
     validate_request(req)?;
     let (reuse_inputs, reuse_key) = build_reuse_inputs(&req.tree_sha, &req.command, config)?;
@@ -945,7 +945,7 @@ fn run_check_locked(
     }
 
     // Materialize exact committed tree into the single isolated clean copy.
-    let setup_ran = prepare_clean_copy(paths, req, config)?;
+    let setup_ran = prepare_clean_copy(paths, req, config, wipe_clean_copy)?;
 
     // Resolve and canonically contain `working_dir_rel` inside `clean_copy_dir` (blocks tracked symlinks).
     let exec_dir = if reuse_inputs.working_dir_rel == "." {
@@ -1044,6 +1044,7 @@ fn prepare_clean_copy(
     paths: &RunnerPaths,
     req: &CheckRequest,
     config: &CheckRunnerConfig,
+    wipe_clean_copy: bool,
 ) -> Result<bool, CheckError> {
     ensure_not_symlink(&paths.clean_copy_dir).map_err(|err| {
         CheckError::Io(format!(
@@ -1058,7 +1059,7 @@ fn prepare_clean_copy(
         ))
     })?;
 
-    if config.fresh && paths.clean_copy_dir.exists() {
+    if wipe_clean_copy && paths.clean_copy_dir.exists() {
         fs::remove_dir_all(&paths.clean_copy_dir).map_err(|err| {
             CheckError::Io(format!(
                 "remove clean copy {} for --fresh: {err}",

@@ -1024,3 +1024,81 @@ fn r3_f001_invalid_check_env_fails_fast_without_cancelling_pending_rows() {
         .unwrap();
     assert_eq!(r_row.status, PendingCheckStatus::Running);
 }
+
+#[test]
+fn r4_f001_f003_fresh_multicommand_bypasses_reuse_for_cmd2_and_os_includes_arch() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    let state = tmp.path().join("state");
+    let cmd2_counter = tmp.path().join("cmd2_runs.log");
+    init_git_repo(&repo);
+    let (store, tasks, actor, ts) = setup_store_with_tasks(&state, 1);
+    let t1_id = tasks[0].clone();
+
+    fs::write(repo.join("ok.txt"), "pass\n").unwrap();
+    let (c1, t1) = commit_all(&repo, "initial");
+
+    let cfg = CheckRunnerConfig {
+        program_version_override: Some("sh-test-1.0".to_owned()),
+        ..Default::default()
+    };
+
+    // F003: `build_reuse_inputs` records `os` as `<os>-<arch>` (e.g. `linux-x86_64`).
+    let (inputs, _) = anvil_actions::checks::build_reuse_inputs(&t1, "cargo test", &cfg).unwrap();
+    assert_eq!(
+        inputs.os,
+        format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH)
+    );
+
+    // F001: Pre-seed a cached passing result for command 2.
+    let cmd2 = format!("echo ran >> \"{}\"", cmd2_counter.display());
+    let seed_req = CheckRequest {
+        task_id: t1_id.clone(),
+        claim_id: None,
+        command: cmd2.clone(),
+        commit_sha: c1.clone(),
+        tree_sha: t1.clone(),
+        source_repo_dir: repo.clone(),
+        actor: actor.clone(),
+        now: ts,
+    };
+    let seeded = run_check(&store, &seed_req, &cfg).expect("seed cmd2 pass");
+    assert_eq!(seeded.result.outcome, CheckOutcomeKind::Passed);
+    assert_eq!(
+        fs::read_to_string(&cmd2_counter).unwrap().lines().count(),
+        1
+    );
+
+    // Enqueue a 2-command `--fresh` pending check where command 2 matches the cached pass.
+    store
+        .record_check_queued(
+            CheckQueuedData {
+                check_id: "chk-fresh-multi".to_owned(),
+                task_id: t1_id,
+                claim_id: None,
+                commands: vec!["grep -q '^pass$' ok.txt".to_owned(), cmd2],
+                commit_sha: c1,
+                tree_sha: t1,
+                status: PendingCheckStatus::Queued,
+                worker_attempts: 0,
+                worker_pid: None,
+                fresh: true,
+            },
+            actor.clone(),
+            ts,
+        )
+        .unwrap();
+
+    let drained = drain_queued_checks(&store, &repo, &cfg, &actor, ts).expect("drain fresh multi");
+    assert_eq!(drained.len(), 1);
+    assert_eq!(drained[0].result.outcome, CheckOutcomeKind::Passed);
+    assert!(
+        !drained[0].reused,
+        "command 2 of a --fresh multi-command check must NOT reuse cached pass"
+    );
+    assert_eq!(
+        fs::read_to_string(&cmd2_counter).unwrap().lines().count(),
+        2,
+        "command 2 must actually execute under --fresh"
+    );
+}

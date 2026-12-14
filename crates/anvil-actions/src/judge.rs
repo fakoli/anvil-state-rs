@@ -269,9 +269,11 @@ fn judge_execution(command: &str, exec: &CommandExecution) -> CheckJudgment {
         return no_tests_ran_judgment(command, exec.exit_code, extract);
     }
 
-    // Check for vitest / pytest / cargo reporting zero tests even with non-zero exit code.
+    // Check for vitest / pytest reporting zero tests even with non-zero exit code.
+    // Never map pytest exit code 2 (collection/usage/interrupted error) to NoTestsRan (`F002`).
     if let Some(kind) = runner
         && matches!(kind, TestRunnerKind::Vitest | TestRunnerKind::Pytest)
+        && !(kind == TestRunnerKind::Pytest && exec.exit_code == 2)
         && parse_runner_test_count(kind, &combined) == Some(0)
     {
         return no_tests_ran_judgment(command, exec.exit_code, extract);
@@ -397,9 +399,6 @@ fn parse_cargo_nextest_count(output: &str) -> Option<u64> {
 
 fn parse_pytest_count(output: &str) -> Option<u64> {
     let lower = output.to_ascii_lowercase();
-    if lower.contains("no tests ran") || lower.contains("collected 0 items") {
-        return Some(0);
-    }
     let mut total: u64 = 0;
     let mut saw = false;
     for line in lower.lines() {
@@ -409,6 +408,15 @@ fn parse_pytest_count(output: &str) -> Option<u64> {
                 saw = true;
             }
         }
+    }
+    if total > 0 {
+        return Some(total);
+    }
+    if lower.contains("error during collection") || lower.contains("interrupted:") {
+        return None;
+    }
+    if lower.contains("no tests ran") || lower.contains("collected 0 items") {
+        return Some(0);
     }
     saw.then_some(total)
 }
