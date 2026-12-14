@@ -348,11 +348,10 @@ fn validate_workspace_path(path: &Path, field: &str) -> Result<(), ApiError> {
 fn check_workspace_label(raw: &str) -> Result<String, ApiError> {
     validate_workspace_label(raw).map_err(|e| {
         let code = match e {
-            anvil_core::CoreError::InvalidWorkspaceLabel { reason }
-                if reason.contains("secret") =>
-            {
-                "secret_literal_forbidden"
-            }
+            anvil_core::CoreError::InvalidWorkspaceLabel {
+                kind: anvil_core::WorkspaceLabelViolation::SecretLiteral,
+                ..
+            } => "secret_literal_forbidden",
             _ => "invalid_request",
         };
         ApiError::bad_request(code, e.to_string())
@@ -367,6 +366,8 @@ pub struct QuarantinedCatalogEntry {
     pub kind: &'static str,
     /// Safe identifier for the entry (validated ID, or fallback `"entry#<index>"`).
     pub entry_id: String,
+    /// Stable API error code that caused this entry to be quarantined.
+    pub error_code: String,
     /// Redacted human-readable reason why the entry was quarantined.
     pub reason: String,
 }
@@ -388,16 +389,13 @@ fn safe_quarantine_entry_id(raw_id: &str, index: usize) -> String {
     }
 }
 
-fn sanitize_quarantine_reason(raw: &str, catalog_path: Option<&Path>) -> String {
+fn sanitize_quarantine_reason(raw: &str, catalog_path: &Path) -> String {
     let stripped: String = raw
         .chars()
         .filter(|c| !c.is_control() && !is_bidi_control(*c))
         .collect();
     let redacted = redact_text(&stripped);
-    match catalog_path {
-        Some(p) => sanitize_message(&redacted, &[p]),
-        None => redacted,
-    }
+    sanitize_message(&redacted, &[catalog_path])
 }
 
 fn validate_catalog_repo_entry(
@@ -451,8 +449,7 @@ fn validate_remote_host_url(raw: &str) -> Result<(), ApiError> {
     Ok(())
 }
 
-/// Validate all schema, count, identifier, path, origin, and remote-host invariants on a [`ServeCatalogFile`].
-pub fn validate_serve_catalog(catalog: &ServeCatalogFile) -> Result<(), ApiError> {
+fn validate_catalog_envelope(catalog: &ServeCatalogFile) -> Result<(), ApiError> {
     if catalog.schema_version != SERVE_CATALOG_SCHEMA_V1
         && catalog.schema_version != SERVE_CATALOG_SCHEMA_V2
     {
@@ -470,10 +467,6 @@ pub fn validate_serve_catalog(catalog: &ServeCatalogFile) -> Result<(), ApiError
             format!("Serve catalog exceeds maximum of {MAX_MERGED_WORKSPACES} workspaces."),
         ));
     }
-    let mut seen_repo_ids = BTreeSet::new();
-    for entry in &catalog.repositories {
-        validate_catalog_repo_entry(entry, &mut seen_repo_ids)?;
-    }
     if catalog.allowed_https_origins.len() > MAX_ALLOWED_HTTPS_ORIGINS {
         return Err(ApiError::bad_request(
             "invalid_catalog",
@@ -489,6 +482,16 @@ pub fn validate_serve_catalog(catalog: &ServeCatalogFile) -> Result<(), ApiError
             "invalid_catalog",
             format!("remote_hosts cannot exceed {MAX_REMOTE_HOSTS} entries."),
         ));
+    }
+    Ok(())
+}
+
+/// Validate all schema, count, identifier, path, origin, and remote-host invariants on a [`ServeCatalogFile`].
+pub fn validate_serve_catalog(catalog: &ServeCatalogFile) -> Result<(), ApiError> {
+    validate_catalog_envelope(catalog)?;
+    let mut seen_repo_ids = BTreeSet::new();
+    for entry in &catalog.repositories {
+        validate_catalog_repo_entry(entry, &mut seen_repo_ids)?;
     }
     let mut seen_host_ids = BTreeSet::new();
     for host in &catalog.remote_hosts {
@@ -733,39 +736,7 @@ pub fn load_serve_catalog_with_quarantine(
     catalog_path: &Path,
 ) -> Result<LoadedServeCatalog, ApiError> {
     let parsed = read_raw_serve_catalog(catalog_path)?;
-    if parsed.schema_version != SERVE_CATALOG_SCHEMA_V1
-        && parsed.schema_version != SERVE_CATALOG_SCHEMA_V2
-    {
-        return Err(ApiError::bad_request(
-            "invalid_catalog_schema",
-            format!(
-                "Unsupported serve-catalog schema_version {} (expected 1 or 2).",
-                parsed.schema_version
-            ),
-        ));
-    }
-    if parsed.repositories.len() > MAX_MERGED_WORKSPACES {
-        return Err(ApiError::conflict(
-            "workspace_limit_reached",
-            format!("Serve catalog exceeds maximum of {MAX_MERGED_WORKSPACES} workspaces."),
-        ));
-    }
-    if parsed.allowed_https_origins.len() > MAX_ALLOWED_HTTPS_ORIGINS {
-        return Err(ApiError::bad_request(
-            "invalid_catalog",
-            format!("allowed_https_origins cannot exceed {MAX_ALLOWED_HTTPS_ORIGINS} entries."),
-        ));
-    }
-    for origin in &parsed.allowed_https_origins {
-        validate_https_origin(origin)
-            .map_err(|e| ApiError::bad_request("invalid_catalog", e.to_string()))?;
-    }
-    if parsed.remote_hosts.len() > MAX_REMOTE_HOSTS {
-        return Err(ApiError::bad_request(
-            "invalid_catalog",
-            format!("remote_hosts cannot exceed {MAX_REMOTE_HOSTS} entries."),
-        ));
-    }
+    validate_catalog_envelope(&parsed)?;
 
     let mut quarantined = Vec::new();
     let mut valid_repos = Vec::with_capacity(parsed.repositories.len());
@@ -776,7 +747,8 @@ pub fn load_serve_catalog_with_quarantine(
             Err(err) => quarantined.push(QuarantinedCatalogEntry {
                 kind: "repository",
                 entry_id: safe_quarantine_entry_id(&entry.id, idx),
-                reason: sanitize_quarantine_reason(&err.message, Some(catalog_path)),
+                error_code: err.code,
+                reason: sanitize_quarantine_reason(&err.message, catalog_path),
             }),
         }
     }
@@ -789,7 +761,8 @@ pub fn load_serve_catalog_with_quarantine(
             Err(err) => quarantined.push(QuarantinedCatalogEntry {
                 kind: "remote_host",
                 entry_id: safe_quarantine_entry_id(&host.id, idx),
-                reason: sanitize_quarantine_reason(&err.message, Some(catalog_path)),
+                error_code: err.code,
+                reason: sanitize_quarantine_reason(&err.message, catalog_path),
             }),
         }
     }
@@ -1164,6 +1137,36 @@ impl WorkspaceRegistry {
         )
     }
 
+    fn record_reload_failure(&self, err: &ApiError, path: &Path, live_sig: Option<FileStatSig>) {
+        let safe_err = sanitize_quarantine_reason(&err.message, path);
+        let should_report = {
+            let mut guard = self
+                .inner
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let should_report = guard.last_reload_error.as_deref() != Some(safe_err.as_str());
+            guard.last_reload_error = Some(safe_err.clone());
+            guard.last_catalog_sig = live_sig;
+            should_report
+        };
+        if should_report && let Some(ref host_logs) = self.host_logs {
+            let forbidden = [path];
+            let msg =
+                format!("Serve catalog reload failed; keeping prior workspace list: {safe_err}");
+            host_logs.record_with_forbidden_paths(
+                HostLogSourceV2::Controller,
+                HostLogLevelV2::Warn,
+                "catalog.reload_error",
+                None,
+                None,
+                None,
+                None,
+                &msg,
+                &forbidden,
+            );
+        }
+    }
+
     /// Refresh in-memory merged workspaces if `serve-catalog.json` changed on disk (for example
     /// via external `anvil-rs prd parse` auto-enrollment). Returns `true` if the active list changed.
     ///
@@ -1188,31 +1191,7 @@ impl WorkspaceRegistry {
         let loaded = match load_serve_catalog_with_quarantine(path) {
             Ok(loaded) => loaded,
             Err(err) => {
-                let safe_err = sanitize_quarantine_reason(&err.message, Some(path));
-                let mut guard = self
-                    .inner
-                    .write()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let should_report = guard.last_reload_error.as_deref() != Some(safe_err.as_str());
-                guard.last_reload_error = Some(safe_err.clone());
-                guard.last_catalog_sig = live_sig;
-                drop(guard);
-                if should_report && let Some(ref host_logs) = self.host_logs {
-                    let msg = format!(
-                        "Serve catalog reload failed; keeping prior workspace list: {safe_err}"
-                    );
-                    host_logs.record_with_forbidden_paths(
-                        HostLogSourceV2::Controller,
-                        HostLogLevelV2::Warn,
-                        "catalog.reload_error",
-                        None,
-                        None,
-                        None,
-                        None,
-                        &msg,
-                        &forbidden,
-                    );
-                }
+                self.record_reload_failure(&err, path, live_sig);
                 return false;
             }
         };
@@ -1220,32 +1199,7 @@ impl WorkspaceRegistry {
             match merge_static_and_catalog(&self.static_repos, &loaded.catalog.repositories) {
                 Ok(m) => m,
                 Err(err) => {
-                    let safe_err = sanitize_quarantine_reason(&err.message, Some(path));
-                    let mut guard = self
-                        .inner
-                        .write()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    let should_report =
-                        guard.last_reload_error.as_deref() != Some(safe_err.as_str());
-                    guard.last_reload_error = Some(safe_err.clone());
-                    guard.last_catalog_sig = live_sig;
-                    drop(guard);
-                    if should_report && let Some(ref host_logs) = self.host_logs {
-                        let msg = format!(
-                            "Serve catalog reload failed; keeping prior workspace list: {safe_err}"
-                        );
-                        host_logs.record_with_forbidden_paths(
-                            HostLogSourceV2::Controller,
-                            HostLogLevelV2::Warn,
-                            "catalog.reload_error",
-                            None,
-                            None,
-                            None,
-                            None,
-                            &msg,
-                            &forbidden,
-                        );
-                    }
+                    self.record_reload_failure(&err, path, live_sig);
                     return false;
                 }
             };

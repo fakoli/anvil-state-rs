@@ -5410,4 +5410,42 @@ fn gap_new_15_cli_doctor_reports_quarantined_catalog_entry_and_serve_add_rejects
             .unwrap()
             .contains("222222222222222222222222")
     );
+
+    // 3. Live `anvil-rs web` startup against the same mixed catalog succeeds, serves only the
+    // 2 healthy repos via `/api/v2/catalog`, and prints the structured quarantine warning to stderr.
+    let (mut guard, ready, _reader) = ServerGuard::spawn_with_env(
+        tmp.path(),
+        tmp.path(),
+        &[("ANVIL_RS_HOME", rust_home.to_str().unwrap())],
+        &["--json", "web", "--port", "0", "--no-fs-watcher"],
+    );
+    assert_eq!(ready["ok"], true, "{ready}");
+    let port = u16::try_from(ready["data"]["port"].as_u64().unwrap()).unwrap();
+    let cat_resp = http_get(port, "/api/v2/catalog");
+    assert_eq!(cat_resp.status, 200, "catalog resp: {:?}", cat_resp.body);
+    let cat_json: Value = serde_json::from_slice(&cat_resp.body).unwrap();
+    let repo_ids: Vec<&str> = cat_json["repositories"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        repo_ids,
+        vec!["111111111111111111111111", "333333333333333333333333"]
+    );
+    let mut stderr_pipe = guard.child.stderr.take().expect("piped stderr");
+    #[cfg(unix)]
+    let _ = guard.terminate_gracefully();
+    let mut stderr_text = String::new();
+    let _ = std::io::Read::read_to_string(&mut stderr_pipe, &mut stderr_text);
+    assert!(
+        stderr_text.contains("quarantined malformed serve-catalog")
+            && stderr_text.contains("222222222222222222222222"),
+        "expected quarantine warning on stderr, got: {stderr_text:?}"
+    );
+    assert!(
+        !stderr_text.contains('\u{061C}'),
+        "stderr warning must not echo raw U+061C control char: {stderr_text:?}"
+    );
 }

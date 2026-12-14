@@ -2,6 +2,19 @@
 
 use thiserror::Error;
 
+/// Typed category for [`CoreError::InvalidWorkspaceLabel`] failures.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkspaceLabelViolation {
+    /// Label contained C0/C1 control characters.
+    ControlChars,
+    /// Label contained Unicode bidirectional control/override characters (including `U+061C`).
+    BidiControl,
+    /// Label contained a disallowed secret literal (including AWS key-ID shapes).
+    SecretLiteral,
+    /// Trimmed label was empty or exceeded [`crate::MAX_WORKSPACE_LABEL_BYTES`].
+    InvalidLength,
+}
+
 /// Top-level error type for domain operations in `anvil-core`.
 #[derive(Debug, Error)]
 pub enum CoreError {
@@ -37,6 +50,8 @@ pub enum CoreError {
     /// A workspace or remote-host display label failed validation (never echoes raw input).
     #[error("invalid workspace label: {reason}")]
     InvalidWorkspaceLabel {
+        /// Typed violation category for callers mapping to protocol error codes.
+        kind: WorkspaceLabelViolation,
         /// Human-readable validation failure reason.
         reason: &'static str,
     },

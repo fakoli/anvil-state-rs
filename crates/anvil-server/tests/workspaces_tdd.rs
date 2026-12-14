@@ -2319,8 +2319,8 @@ async fn gap_new_15_quarantines_malformed_catalog_entries_preserves_reload_and_m
     use anvil_core::validate_workspace_label;
     use anvil_protocol::v2::HostDiagnosticsResponseV2;
     use anvil_server::workspaces::{
-        CatalogWorkspaceEntry, SERVE_CATALOG_SCHEMA_V2, ServeCatalogFile, WorkspaceRegistry,
-        validate_serve_catalog,
+        CatalogRemoteHostEntry, CatalogWorkspaceEntry, SERVE_CATALOG_SCHEMA_V2, ServeCatalogFile,
+        WorkspaceRegistry, validate_serve_catalog,
     };
     use anvil_server::{AnvilServer, ServerConfig};
     use axum::body::Body;
@@ -2385,13 +2385,23 @@ async fn gap_new_15_quarantines_malformed_catalog_entries_preserves_reload_and_m
         assert_eq!(web_ok, core_ok, "web validation diverged for {label:?}");
     }
 
-    // 2. Write a 3-repo catalog on disk where 1 of 3 has an invalid AWS key-ID label.
+    // 2. Write a 3-repo + 2-remote-host catalog on disk where 1 repo and 1 remote host have invalid labels.
+    let healthy_host = CatalogRemoteHostEntry {
+        id: "remote-alpha".to_owned(),
+        label: "Remote Alpha".to_owned(),
+        url: "https://reviews.example.test".to_owned(),
+    };
+    let malformed_host = CatalogRemoteHostEntry {
+        id: "remote-bad".to_owned(),
+        label: "bad\u{061C}host".to_owned(),
+        url: "https://bad.example.test".to_owned(),
+    };
     let mixed_catalog = ServeCatalogFile {
         schema_version: SERVE_CATALOG_SCHEMA_V2,
         port: None,
         allowed_https_origins: Vec::new(),
         repositories: vec![healthy_a.clone(), malformed, healthy_b.clone()],
-        remote_hosts: Vec::new(),
+        remote_hosts: vec![healthy_host.clone(), malformed_host],
     };
     fs::write(
         &catalog_path,
@@ -2405,11 +2415,13 @@ async fn gap_new_15_quarantines_malformed_catalog_entries_preserves_reload_and_m
     cfg.enable_fs_watcher = false;
     let server = AnvilServer::new(cfg).expect("server boots despite 1 malformed catalog entry");
 
-    // 2 healthy repos are available; 1 malformed entry is quarantined with ID & reason (no secret echo).
+    // 2 healthy repos + 1 healthy remote host are available; 2 malformed entries are quarantined with ID & reason (no secret echo).
     let quarantined = server.quarantined_catalog_entries();
-    assert_eq!(quarantined.len(), 1);
+    assert_eq!(quarantined.len(), 2);
     assert_eq!(quarantined[0].entry_id, "cccccccccccccccccccccccc");
     assert!(!quarantined[0].reason.contains(poisoned_aws));
+    assert_eq!(quarantined[1].entry_id, "remote-bad");
+    assert!(!quarantined[1].reason.contains('\u{061C}'));
 
     let router = server.router();
     let repos_resp = router
@@ -2439,6 +2451,34 @@ async fn gap_new_15_quarantines_malformed_catalog_entries_preserves_reload_and_m
         vec!["aaaaaaaaaaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbbbbbbbbbb"]
     );
 
+    // `/api/v2/hosts` returns HTTP 200 preserving the healthy remote host despite quarantined entries.
+    let hosts_resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v2/hosts")
+                .header("host", "127.0.0.1:8780")
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("hosts resp");
+    assert_eq!(hosts_resp.status(), StatusCode::OK);
+    let hosts_bytes = axum::body::to_bytes(hosts_resp.into_body(), 1024 * 1024)
+        .await
+        .expect("bytes");
+    let hosts_json: serde_json::Value = serde_json::from_slice(&hosts_bytes).expect("json");
+    let host_ids: Vec<&str> = hosts_json["remote_hosts"]
+        .as_array()
+        .expect("remote_hosts array")
+        .iter()
+        .map(|h| h["id"].as_str().expect("id"))
+        .collect();
+    assert!(
+        host_ids.contains(&"remote-alpha") && !host_ids.contains(&"remote-bad"),
+        "expected healthy remote-alpha and excluded remote-bad in /api/v2/hosts: {hosts_json}"
+    );
+
     // `/api/v2/host` surfaces the quarantined entry warning naming ID + reason without echoing secret.
     let host_resp = router
         .clone()
@@ -2462,13 +2502,21 @@ async fn gap_new_15_quarantines_malformed_catalog_entries_preserves_reload_and_m
         .iter()
         .filter(|l| l.action == "catalog.quarantine")
         .collect();
-    assert_eq!(quarantine_logs.len(), 1, "expected 1 quarantine warning");
+    assert_eq!(quarantine_logs.len(), 2, "expected 2 quarantine warnings");
     assert!(
-        quarantine_logs[0]
-            .message
-            .contains("cccccccccccccccccccccccc")
+        quarantine_logs
+            .iter()
+            .any(|l| l.message.contains("cccccccccccccccccccccccc"))
     );
-    assert!(!quarantine_logs[0].message.contains(poisoned_aws));
+    assert!(
+        quarantine_logs
+            .iter()
+            .any(|l| l.message.contains("remote-bad"))
+    );
+    for log in &quarantine_logs {
+        assert!(!log.message.contains(poisoned_aws));
+        assert!(!log.message.contains('\u{061C}'));
+    }
 
     // 3. Corrupt the entire catalog on disk -> reload preserves prior 2 healthy repos and logs error ONCE.
     let reg = WorkspaceRegistry::new(Vec::new(), Some(catalog_path.clone()), Some(home))

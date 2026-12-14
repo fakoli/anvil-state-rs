@@ -53,7 +53,7 @@ pub use drift::{
 };
 pub use error::{
     CanonicalJsonError, ConfigError, CoreError, SigningError, TransitionError, VerifyError,
-    YamlReferenceKind,
+    WorkspaceLabelViolation, YamlReferenceKind,
 };
 pub use gates::{
     ClaimBoundProofRequirement, ClaimVerdict, ClaimVerdictStatus, DelegatedReviewGateInput,

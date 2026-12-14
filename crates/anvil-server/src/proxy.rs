@@ -43,7 +43,10 @@ use tokio_stream::wrappers::ReceiverStream;
 use crate::error::{ApiError, apply_security_headers};
 use crate::routes::AppState;
 use crate::settings::reject_secret_or_control;
-use crate::workspaces::{CatalogRemoteHostEntry, MAX_REMOTE_HOSTS, load_serve_catalog};
+use crate::workspaces::{
+    CatalogRemoteHostEntry, MAX_REMOTE_HOSTS, QuarantinedCatalogEntry,
+    load_serve_catalog_with_quarantine,
+};
 
 /// Maximum buffered upstream JSON response body (`18 MiB`, sufficient for 1,000-task snapshots).
 pub const MAX_PROXY_RESPONSE_BYTES: usize = 18 * 1024 * 1024;
@@ -811,19 +814,22 @@ pub async fn list_merged_remote_host_summaries(
 
 async fn load_live_catalog_remote_hosts(
     state: &AppState,
-) -> Result<Vec<CatalogRemoteHostEntry>, ApiError> {
+) -> Result<(Vec<CatalogRemoteHostEntry>, Vec<QuarantinedCatalogEntry>), ApiError> {
     let Some(catalog_path) = state.workspaces.catalog_path().map(ToOwned::to_owned) else {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), Vec::new()));
     };
-    tokio::task::spawn_blocking(move || load_serve_catalog(&catalog_path).map(|c| c.remote_hosts))
-        .await
-        .map_err(|e| ApiError::bad_gateway("catalog_read_failed", e.to_string(), &[]))?
+    tokio::task::spawn_blocking(move || {
+        load_serve_catalog_with_quarantine(&catalog_path)
+            .map(|loaded| (loaded.catalog.remote_hosts, loaded.quarantined))
+    })
+    .await
+    .map_err(|e| ApiError::bad_gateway("catalog_read_failed", e.to_string(), &[]))?
 }
 
-async fn merged_proxy_host_entries(
+async fn merged_proxy_host_entries_with_quarantine(
     state: &AppState,
-) -> Result<Vec<CatalogRemoteHostEntry>, ApiError> {
-    let disk_hosts = load_live_catalog_remote_hosts(state).await?;
+) -> Result<(Vec<CatalogRemoteHostEntry>, Vec<QuarantinedCatalogEntry>), ApiError> {
+    let (disk_hosts, quarantined) = load_live_catalog_remote_hosts(state).await?;
     let mut seen: HashSet<String> = HashSet::new();
     let mut merged = Vec::new();
     for entry in state.proxy_hosts.iter().cloned().chain(disk_hosts) {
@@ -834,17 +840,32 @@ async fn merged_proxy_host_entries(
             merged.push(entry);
         }
     }
-    Ok(merged)
+    Ok((merged, quarantined))
+}
+
+async fn merged_proxy_host_entries(
+    state: &AppState,
+) -> Result<Vec<CatalogRemoteHostEntry>, ApiError> {
+    Ok(merged_proxy_host_entries_with_quarantine(state).await?.0)
 }
 
 async fn resolve_remote_host(
     state: &AppState,
     host_id: &str,
 ) -> Result<(CatalogRemoteHostEntry, ParsedUpstreamOrigin), ApiError> {
-    let merged = merged_proxy_host_entries(state).await?;
+    let (merged, quarantined) = merged_proxy_host_entries_with_quarantine(state).await?;
     if let Some(entry) = merged.into_iter().find(|h| h.id == host_id) {
         let parsed = ParsedUpstreamOrigin::parse(&entry.url)?;
         return Ok((entry, parsed));
+    }
+    if let Some(quarantined_host) = quarantined
+        .into_iter()
+        .find(|q| q.kind == "remote_host" && q.entry_id == host_id)
+    {
+        return Err(ApiError::bad_request(
+            quarantined_host.error_code,
+            quarantined_host.reason,
+        ));
     }
 
     Err(ApiError::not_found(

@@ -336,22 +336,26 @@ pub const fn is_bidi_control(c: char) -> bool {
 pub fn validate_workspace_label(raw: &str) -> Result<String, CoreError> {
     if raw.chars().any(char::is_control) {
         return Err(CoreError::InvalidWorkspaceLabel {
+            kind: crate::error::WorkspaceLabelViolation::ControlChars,
             reason: "cannot contain control characters",
         });
     }
     if raw.chars().any(is_bidi_control) {
         return Err(CoreError::InvalidWorkspaceLabel {
+            kind: crate::error::WorkspaceLabelViolation::BidiControl,
             reason: "cannot contain bidirectional control characters",
         });
     }
     if crate::redact::contains_disallowed_secret_input(raw) {
         return Err(CoreError::InvalidWorkspaceLabel {
+            kind: crate::error::WorkspaceLabelViolation::SecretLiteral,
             reason: "cannot contain secret literals",
         });
     }
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.len() > MAX_WORKSPACE_LABEL_BYTES {
         return Err(CoreError::InvalidWorkspaceLabel {
+            kind: crate::error::WorkspaceLabelViolation::InvalidLength,
             reason: "length must be 1..=256 bytes",
         });
     }
