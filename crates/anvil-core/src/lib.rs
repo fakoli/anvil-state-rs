@@ -14,6 +14,7 @@ pub mod error;
 pub mod gates;
 pub mod ids;
 pub mod models;
+pub mod notices;
 pub mod packets;
 pub mod prd_parser;
 pub mod readiness;
@@ -80,6 +81,14 @@ pub use models::{
     ProofKind, TaskClaimedData, TaskCompletedData, TaskCreatedData, TaskOrigin, TaskReviewedData,
     TaskRevisedData, TaskStatus, TaskStatusChangedData, VerificationContract,
     VerificationRecordedData, VerifiedCommandResult, VerifiedProof, WorktreeKind,
+};
+pub use notices::{
+    MAX_NOTICE_AUDIENCE_BYTES, MAX_NOTICE_CODE_BYTES, MAX_NOTICE_FILE_BYTES, MAX_NOTICE_LOSS_BYTES,
+    MAX_NOTICE_NEXT_COMMAND_BYTES, MAX_NOTICE_SOURCE_BYTES, MAX_PRINTED_ACTORS_PER_NOTICE,
+    NOTICE_HISTORY_RETENTION_SECS, NOTICES_FILENAME, NOTICES_LOCK_FILENAME, NoticeError,
+    NoticeInput, NoticeKind, NoticeRecord, clear_lasting_notices, clear_lasting_notices_at,
+    consume_notices_for_actor, inspect_doctor_notices, inspect_open_notices, notices_file_path,
+    record_notice,
 };
 pub use packets::{
     ATTEMPT_VIEW_SCHEMA_ID, AttemptClaimSnapshot, AttemptEvidenceSnapshot, AttemptView,
