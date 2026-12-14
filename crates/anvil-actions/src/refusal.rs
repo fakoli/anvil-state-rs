@@ -280,7 +280,7 @@ impl fmt::Display for Refusal {
         if let Some(detail) = self.detail() {
             write!(f, " {detail}")?;
         }
-        if let Some(command) = self.next_command() {
+        if let Some(command) = self.next() {
             write!(f, " Run `{command}`.")?;
         }
         Ok(())

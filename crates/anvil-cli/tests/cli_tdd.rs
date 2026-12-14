@@ -9082,4 +9082,63 @@ fn gap_trust_4_cli_release_blocked_apply_reject_reopen_landed_and_refuse_failed_
     assert!(ok_rej, "apply --reject failed: {j_rej} / {err_rej}");
     assert_eq!(j_rej["data"]["status"], "ready");
     assert_eq!(j_rej["data"]["reason"], "regression in prod");
+
+    // F08: CLI JSON error envelope must surface custom `Refusal::with_next` in `next_command`.
+    let (ok_ill, j_ill, _, _) = run_cli_with_env(
+        Some(&repo),
+        &[("HOME", home_s), ("ANVIL_ACTOR", "bob")],
+        &[
+            "--json",
+            "apply",
+            tid.as_str(),
+            "--reject",
+            "--rationale",
+            "cannot reject ready",
+        ],
+    );
+    assert!(!ok_ill);
+    assert_eq!(
+        j_ill["error"]["next_command"],
+        format!("anvil-rs claim {tid}")
+    );
+
+    // F03 & @rev-security #1: `--replace-check` rejects collect-only and keeps `--check-only` read-only.
+    let (ok_col, _, _, _) = run_cli_with_env(
+        Some(&repo),
+        &[("HOME", home_s), ("ANVIL_ACTOR", "alice")],
+        &[
+            "--json",
+            "submit",
+            tid.as_str(),
+            "--replace-check",
+            "pytest --collect-only",
+        ],
+    );
+    assert!(!ok_col, "collect-only --replace-check must be refused");
+
+    let (ok_co, _, _, _) = run_cli_with_env(
+        Some(&repo),
+        &[("HOME", home_s), ("ANVIL_ACTOR", "alice")],
+        &[
+            "--json",
+            "submit",
+            tid.as_str(),
+            "--check-only",
+            "--replace-check",
+            "./scripts/check",
+        ],
+    );
+    let _ = ok_co;
+    let (ok_show, j_show, _, _) = run_cli_with_env(
+        Some(&repo),
+        &[("HOME", home_s), ("ANVIL_ACTOR", "alice")],
+        &["--json", "show", tid.as_str()],
+    );
+    assert!(ok_show);
+    assert!(
+        j_show["data"]["labels"]
+            .as_array()
+            .is_none_or(|arr| arr.is_empty()),
+        "--check-only --replace-check must not mutate task_labels: {j_show}"
+    );
 }

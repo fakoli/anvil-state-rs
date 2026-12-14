@@ -87,7 +87,17 @@ fn t112_walk_every_legal_and_illegal_row_in_shared_state_table() {
 
     // Row 1: Ready — illegal: release --blocked, apply --reopen, apply --reject, apply --landed.
     for err in [
-        release_blocked(&store, tid, None, "cannot block ready", false, &actor, ts).unwrap_err(),
+        release_blocked(
+            &store,
+            tid,
+            None,
+            "cannot block ready",
+            false,
+            None,
+            &actor,
+            ts,
+        )
+        .unwrap_err(),
         apply_reopen(&store, tid, "cannot reopen ready", &actor, ts).unwrap_err(),
         apply_reject(&store, tid, "cannot reject ready", &actor, ts).unwrap_err(),
     ] {
@@ -117,6 +127,7 @@ fn t112_walk_every_legal_and_illegal_row_in_shared_state_table() {
         Some(&cid1),
         "spec needs input",
         false,
+        None,
         &actor,
         ts,
     )
@@ -129,7 +140,17 @@ fn t112_walk_every_legal_and_illegal_row_in_shared_state_table() {
 
     // Row 3: Blocked — illegal: release --blocked, apply --reject.
     for err in [
-        release_blocked(&store, tid, None, "already blocked", false, &actor, ts).unwrap_err(),
+        release_blocked(
+            &store,
+            tid,
+            None,
+            "already blocked",
+            false,
+            None,
+            &actor,
+            ts,
+        )
+        .unwrap_err(),
         apply_reject(&store, tid, "cannot reject blocked", &actor, ts).unwrap_err(),
     ] {
         assert!(err.next().is_some());
@@ -187,7 +208,17 @@ fn t112_walk_every_legal_and_illegal_row_in_shared_state_table() {
 
     // Row 4: Done — illegal: release --blocked, apply --reopen.
     for err in [
-        release_blocked(&store, tid, None, "cannot block done", false, &actor, ts).unwrap_err(),
+        release_blocked(
+            &store,
+            tid,
+            None,
+            "cannot block done",
+            false,
+            None,
+            &actor,
+            ts,
+        )
+        .unwrap_err(),
         apply_reopen(&store, tid, "cannot reopen done", &actor, ts).unwrap_err(),
     ] {
         assert!(err.next().is_some());
@@ -299,7 +330,10 @@ fn gap_chk_25_three_refusal_rule_blocks_task_releases_lease_and_ignores_could_no
         .unwrap();
         assert!(maybe.is_none(), "could_not_run must never count or block");
     }
-    assert_eq!(consecutive_refusal_count(&store, t1, fail_cmd).unwrap(), 2);
+    assert_eq!(
+        consecutive_refusal_count(&store, t1, Some(&cid), fail_cmd).unwrap(),
+        2
+    );
     assert_eq!(store.get_task(t1).unwrap().status, TaskStatus::Claimed);
 
     // 3rd real check refusal blocks T1, releases lease, and `next` offers T2.
@@ -372,7 +406,7 @@ fn gap_trust_4_refuse_accept_failed_checks_and_apply_landed_manual_fallback() {
 
     let cid = claim_one(&store, tid, "CLM-land-1", &actor, ts);
     let reuse_inputs = CheckReuseInputs {
-        tree: snap.tree,
+        tree: snap.tree.clone(),
         command: "cargo test".to_owned(),
         working_dir_rel: ".".to_owned(),
         os: "linux-x86_64".to_owned(),
@@ -426,5 +460,211 @@ fn gap_trust_4_refuse_accept_failed_checks_and_apply_landed_manual_fallback() {
     assert_eq!(
         after.reason.as_deref(),
         Some("cherry-picked with conflict resolution")
+    );
+
+    // F01: rejecting a landed Done task deletes its `task_landings` row and clears landing state.
+    apply_reject(&store, tid, "regression found post-landing", &actor, ts).unwrap();
+    assert!(store.list_task_landings(Some(tid)).unwrap().is_empty());
+    let post_reject = inspect_task_landing(&store, &repo, "main", tid).unwrap();
+    assert!(
+        !post_reject.landed,
+        "stale pre-rejection landing must not persist after apply --reject"
+    );
+
+    // F13: explicit invalid commit OID in apply --landed is rejected.
+    let cid2 = claim_one(&store, tid, "CLM-land-2", &actor, ts);
+    let reuse_inputs2 = CheckReuseInputs {
+        tree: snap.tree.clone(),
+        command: "cargo test".to_owned(),
+        working_dir_rel: ".".to_owned(),
+        os: "linux-x86_64".to_owned(),
+        program_version: "cargo 1.98".to_owned(),
+        setup_commands: Vec::new(),
+        check_env: Default::default(),
+    };
+    let reuse_key2 = reuse_inputs2.reuse_key().unwrap();
+    store
+        .commit_automatic_submit_pass(
+            tid,
+            Some(&cid2),
+            vec![CheckCompletedData {
+                result_id: "chkres-land-2".to_owned(),
+                check_id: None,
+                task_id: tid.clone(),
+                claim_id: Some(cid2.clone()),
+                commit_sha: Some(snap.commit.clone()),
+                reuse_inputs: reuse_inputs2,
+                reuse_key: reuse_key2,
+                outcome: CheckOutcomeKind::Passed,
+                exit_code: Some(0),
+                attempt_count: 1,
+                test_count: Some(1),
+                output_extract: "1 passed".to_owned(),
+                next_step: None,
+                reused_from_result_id: None,
+                duration_ms: 5,
+            }],
+            actor.clone(),
+            ts,
+        )
+        .unwrap();
+    assert!(apply_landed(&store, tid, Some("not-a-valid-oid"), None, &actor, ts).is_err());
+}
+
+#[test]
+fn f07_f08_f09_atomic_block_streak_reset_on_reopen_display_next_and_session_custody() {
+    let tmp = TempDir::new().unwrap();
+    let (store, ids, actor, ts) = setup(tmp.path().join("state").as_path(), 1);
+    let tid = &ids[0];
+
+    // F08: Refusal::with_next must render in Display::fmt.
+    let err = release_blocked(
+        &store,
+        tid,
+        None,
+        "cannot block ready",
+        false,
+        None,
+        &actor,
+        ts,
+    )
+    .unwrap_err();
+    let rendered = err.to_string();
+    assert!(
+        rendered.contains(&format!("anvil-rs claim {tid}")),
+        "Display for Refusal must render custom next command, got: {rendered}"
+    );
+
+    // F09: release --blocked enforces session_id custody when !forced.
+    let cid_sess = ClaimId::new("CLM-sess-01").unwrap();
+    store
+        .claim_task(ClaimTaskInput {
+            task_id: tid.clone(),
+            claim_id: cid_sess.clone(),
+            holder: actor.clone(),
+            lease_ttl_secs: 3600,
+            max_claim_age_secs: 7200,
+            identity: ClaimIdentity {
+                session_id: Some("sess-alpha".to_owned()),
+                ..ClaimIdentity::default()
+            },
+            now: ts,
+        })
+        .unwrap();
+    assert!(
+        release_blocked(
+            &store,
+            tid,
+            Some(&cid_sess),
+            "wrong session",
+            false,
+            Some("sess-beta"),
+            &actor,
+            ts,
+        )
+        .is_err(),
+        "mismatched session_id must be rejected on non-forced release --blocked"
+    );
+    release_blocked(
+        &store,
+        tid,
+        Some(&cid_sess),
+        "right session",
+        false,
+        Some("sess-alpha"),
+        &actor,
+        ts,
+    )
+    .expect("matching session_id must succeed");
+    apply_reopen(&store, tid, "reopen for F07 test", &actor, ts).unwrap();
+
+    // F07: 3rd real check failure atomically blocks inside `commit_automatic_submit_failure`,
+    // and reopening resets the streak under the new claim (fresh 3-attempt budget!).
+    let cid_a = claim_one(&store, tid, "CLM-f07-a", &actor, ts);
+    let make_fail = |res_id: &str, cid: &ClaimId| -> CheckCompletedData {
+        let ri = CheckReuseInputs {
+            tree: "a".repeat(40),
+            command: "cargo test".to_owned(),
+            working_dir_rel: ".".to_owned(),
+            os: "linux-x86_64".to_owned(),
+            program_version: "cargo 1.98".to_owned(),
+            setup_commands: Vec::new(),
+            check_env: Default::default(),
+        };
+        let rk = ri.reuse_key().unwrap();
+        CheckCompletedData {
+            result_id: res_id.to_owned(),
+            check_id: None,
+            task_id: tid.clone(),
+            claim_id: Some(cid.clone()),
+            commit_sha: Some("b".repeat(40)),
+            reuse_inputs: ri,
+            reuse_key: rk,
+            outcome: CheckOutcomeKind::CheckFailed,
+            exit_code: Some(1),
+            attempt_count: 1,
+            test_count: Some(1),
+            output_extract: "failed".to_owned(),
+            next_step: None,
+            reused_from_result_id: None,
+            duration_ms: 10,
+        }
+    };
+    store
+        .commit_automatic_submit_failure(
+            tid,
+            Some(&cid_a),
+            vec![make_fail("r1", &cid_a)],
+            None,
+            actor.clone(),
+            ts,
+        )
+        .unwrap();
+    store
+        .commit_automatic_submit_failure(
+            tid,
+            Some(&cid_a),
+            vec![make_fail("r2", &cid_a)],
+            None,
+            actor.clone(),
+            ts,
+        )
+        .unwrap();
+    assert_eq!(store.get_task(tid).unwrap().status, TaskStatus::Claimed);
+    // 3rd failure atomically transitions to Blocked inside commit_automatic_submit_failure!
+    store
+        .commit_automatic_submit_failure(
+            tid,
+            Some(&cid_a),
+            vec![make_fail("r3", &cid_a)],
+            None,
+            actor.clone(),
+            ts,
+        )
+        .unwrap();
+    assert_eq!(store.get_task(tid).unwrap().status, TaskStatus::Blocked);
+    assert!(store.get_task(tid).unwrap().active_claim_id.is_none());
+
+    // Reopen and claim fresh -> streak MUST reset to 0, so 1st failure under cid_b does NOT block!
+    apply_reopen(&store, tid, "fixed root cause", &actor, ts).unwrap();
+    let cid_b = claim_one(&store, tid, "CLM-f07-b", &actor, ts);
+    assert_eq!(
+        consecutive_refusal_count(&store, tid, Some(&cid_b), "cargo test").unwrap(),
+        0
+    );
+    store
+        .commit_automatic_submit_failure(
+            tid,
+            Some(&cid_b),
+            vec![make_fail("r4", &cid_b)],
+            None,
+            actor.clone(),
+            ts,
+        )
+        .unwrap();
+    assert_eq!(
+        store.get_task(tid).unwrap().status,
+        TaskStatus::Claimed,
+        "1st failure after reopen must NOT immediately re-block"
     );
 }

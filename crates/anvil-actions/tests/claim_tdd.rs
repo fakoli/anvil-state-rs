@@ -163,7 +163,10 @@ fn mark_done_on_commit(
                 holder: actor.clone(),
                 lease_ttl_secs: 3600,
                 max_claim_age_secs: 7200,
-                identity: ClaimIdentity::default(),
+                identity: ClaimIdentity {
+                    worktree_kind: worktree_root.map(|_| anvil_core::WorktreeKind::AnvilManaged),
+                    ..ClaimIdentity::default()
+                },
                 now: ts,
             },
             branch.map(str::to_owned),
@@ -448,4 +451,199 @@ fn t012_landed_worktree_cleanup_deletes_clean_and_retains_dirty() {
     assert_eq!(report.retained_dirty[0].task_id, t_dirty);
     assert!(wt_dirty.exists(), "dirty landed worktree must be retained");
     assert!(wt_dirty.join("uncommitted.tmp").exists());
+}
+
+#[test]
+fn f02_cleanup_skips_non_managed_and_unmerged_head_worktrees() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    let base = init_repo(&repo);
+    let (store, prd_id, actor, ts) = setup_store_with_prd(tmp.path().join("state").as_path());
+
+    // 1. Landed task with an External (non-AnvilManaged) worktree must NEVER be deleted.
+    let t_ext = add_ready_task(&store, &prd_id, "T010", vec![], &actor, ts);
+    let wt_ext = tmp.path().join("wt-external");
+    create_dependent_worktree_branch(&repo, &wt_ext, "feat/ext-land", "main").unwrap();
+    fs::write(wt_ext.join("ext.txt"), "ext\n").unwrap();
+    git(&wt_ext, &["add", "-A"]);
+    git(&wt_ext, &["commit", "-m", "ext work"]);
+    let s_ext = snapshot_clean_checkout(&wt_ext).unwrap();
+    git(&repo, &["merge", "--squash", "feat/ext-land"]);
+    git(&repo, &["commit", "-m", "land ext"]);
+
+    let cid_ext = ClaimId::new("CLM-ext-01").unwrap();
+    let prep = store.prepare_live_claim(&t_ext).unwrap();
+    store
+        .claim_prepared_task(
+            ClaimTaskInput {
+                task_id: t_ext.clone(),
+                claim_id: cid_ext.clone(),
+                holder: actor.clone(),
+                lease_ttl_secs: 3600,
+                max_claim_age_secs: 7200,
+                identity: ClaimIdentity {
+                    worktree_kind: Some(anvil_core::WorktreeKind::LinkedHarness),
+                    ..ClaimIdentity::default()
+                },
+                now: ts,
+            },
+            Some("feat/ext-land".to_owned()),
+            Some(ClaimGitContext {
+                repository_id: "b".repeat(64),
+                worktree_root: wt_ext.to_string_lossy().into_owned(),
+                start_sha: base.clone(),
+                base_sha: base.clone(),
+            }),
+            1,
+            &prep,
+        )
+        .unwrap();
+    let reuse_inputs = CheckReuseInputs {
+        tree: s_ext.tree.clone(),
+        command: "cargo test".to_owned(),
+        working_dir_rel: ".".to_owned(),
+        os: "linux-x86_64".to_owned(),
+        program_version: "cargo 1.98".to_owned(),
+        setup_commands: Vec::new(),
+        check_env: Default::default(),
+    };
+    let reuse_key = reuse_inputs.reuse_key().unwrap();
+    store
+        .commit_automatic_submit_pass(
+            &t_ext,
+            Some(&cid_ext),
+            vec![CheckCompletedData {
+                result_id: "chkres-ext-01".to_owned(),
+                check_id: None,
+                task_id: t_ext.clone(),
+                claim_id: Some(cid_ext.clone()),
+                commit_sha: Some(s_ext.commit),
+                reuse_inputs,
+                reuse_key,
+                outcome: CheckOutcomeKind::Passed,
+                exit_code: Some(0),
+                attempt_count: 1,
+                test_count: Some(1),
+                output_extract: "ok".to_owned(),
+                next_step: None,
+                reused_from_result_id: None,
+                duration_ms: 5,
+            }],
+            actor.clone(),
+            ts,
+        )
+        .unwrap();
+
+    // 2. Landed AnvilManaged worktree that has a newer unmerged commit on HEAD must NOT be deleted.
+    let t_ahead = add_ready_task(&store, &prd_id, "T011", vec![], &actor, ts);
+    let wt_ahead = tmp.path().join("wt-ahead");
+    create_dependent_worktree_branch(&repo, &wt_ahead, "feat/ahead-land", "main").unwrap();
+    fs::write(wt_ahead.join("ahead.txt"), "checked\n").unwrap();
+    git(&wt_ahead, &["add", "-A"]);
+    git(&wt_ahead, &["commit", "-m", "checked work"]);
+    let s_ahead = snapshot_clean_checkout(&wt_ahead).unwrap();
+    git(&repo, &["merge", "--squash", "feat/ahead-land"]);
+    git(&repo, &["commit", "-m", "land ahead checked"]);
+    mark_done_on_commit(
+        &store,
+        &t_ahead,
+        "CLM-ahead-01",
+        &s_ahead.commit,
+        &s_ahead.tree,
+        Some("feat/ahead-land"),
+        Some(&wt_ahead),
+        &base,
+        &actor,
+        ts,
+    );
+    // Add an extra unmerged commit on wt_ahead after landing.
+    fs::write(wt_ahead.join("extra_unmerged.txt"), "do not delete\n").unwrap();
+    git(&wt_ahead, &["add", "-A"]);
+    git(&wt_ahead, &["commit", "-m", "newer unmerged commit"]);
+
+    let report = cleanup_landed_worktrees(&store, &repo, "main").unwrap();
+    assert!(
+        report.deleted.is_empty(),
+        "neither external nor unmerged-HEAD worktrees may be deleted: {report:?}"
+    );
+    assert!(wt_ext.exists(), "external worktree must remain untouched");
+    assert!(
+        wt_ahead.exists(),
+        "worktree with newer unmerged HEAD commit must remain untouched"
+    );
+}
+
+#[test]
+fn f10_wired_next_with_checkout_withholds_multi_unlanded_prereqs() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    let base = init_repo(&repo);
+    let state_dir = tmp.path().join("state");
+    let (store, prd_id, actor, ts) = setup_store_with_prd(&state_dir);
+
+    let p1 = add_ready_task(&store, &prd_id, "T001", vec![], &actor, ts);
+    let p2 = add_ready_task(&store, &prd_id, "T002", vec![], &actor, ts);
+    let dep = add_ready_task(
+        &store,
+        &prd_id,
+        "T003",
+        vec![p1.clone(), p2.clone()],
+        &actor,
+        ts,
+    );
+
+    // Finish P1 and P2 on unlanded branches.
+    let wt1 = tmp.path().join("wt-p1");
+    create_dependent_worktree_branch(&repo, &wt1, "feat/p1", "main").unwrap();
+    fs::write(wt1.join("p1.txt"), "p1\n").unwrap();
+    git(&wt1, &["add", "-A"]);
+    git(&wt1, &["commit", "-m", "p1"]);
+    let s1 = snapshot_clean_checkout(&wt1).unwrap();
+    mark_done_on_commit(
+        &store,
+        &p1,
+        "CLM-p1",
+        &s1.commit,
+        &s1.tree,
+        Some("feat/p1"),
+        Some(&wt1),
+        &base,
+        &actor,
+        ts,
+    );
+
+    let wt2 = tmp.path().join("wt-p2");
+    create_dependent_worktree_branch(&repo, &wt2, "feat/p2", "main").unwrap();
+    fs::write(wt2.join("p2.txt"), "p2\n").unwrap();
+    git(&wt2, &["add", "-A"]);
+    git(&wt2, &["commit", "-m", "p2"]);
+    let s2 = snapshot_clean_checkout(&wt2).unwrap();
+    mark_done_on_commit(
+        &store,
+        &p2,
+        "CLM-p2",
+        &s2.commit,
+        &s2.tree,
+        Some("feat/p2"),
+        Some(&wt2),
+        &base,
+        &actor,
+        ts,
+    );
+
+    // Wired `next_with_checkout` must withhold T003 while both P1 and P2 are unlanded.
+    let next = anvil_actions::claims::next_with_checkout(
+        &state_dir,
+        Some(&prd_id),
+        &actor,
+        None,
+        ts,
+        &repo,
+        anvil_actions::claims::CheckoutOptions::default(),
+    )
+    .unwrap();
+    assert!(
+        next.is_none(),
+        "next_with_checkout must withhold {dep} while 2+ prerequisites are unlanded"
+    );
 }

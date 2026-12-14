@@ -24,12 +24,14 @@ pub struct StateTransitionResult {
 }
 
 /// Voluntarily release an active claim and mark the task `blocked` with `reason` (`R009`, `T112`, `T010`).
+#[allow(clippy::too_many_arguments)]
 pub fn release_blocked(
     store: &Store,
     task_id: &TaskId,
     explicit_claim: Option<&ClaimId>,
     reason: &str,
     forced: bool,
+    session_id: Option<&str>,
     actor: &ActorId,
     now: Timestamp,
 ) -> Result<StateTransitionResult, Refusal> {
@@ -79,7 +81,15 @@ pub fn release_blocked(
             )));
     }
 
-    store.block_claimed_task(task_id, &claim_id, trimmed, forced, actor.clone(), now)?;
+    store.block_claimed_task(
+        task_id,
+        &claim_id,
+        trimmed,
+        forced,
+        session_id,
+        actor.clone(),
+        now,
+    )?;
     Ok(StateTransitionResult {
         task_id: task_id.clone(),
         from: task.status,
@@ -89,19 +99,32 @@ pub fn release_blocked(
     })
 }
 
-/// Count consecutive real check refusals on `command` from the most recent recorded results (`R009`).
+/// Count consecutive real check refusals on `command` within `claim_id` (or the task's active
+/// claim when `None`) from the most recent recorded results (`R009`, `F07`).
 ///
 /// Infrastructure failures (`CheckOutcomeKind::CouldNotRun`) are skipped and NEVER count toward
-/// the 3-refusal threshold. Any passing result (`Passed` / `PassedFlaky`) resets the streak.
+/// the 3-refusal threshold. Any passing result (`Passed` / `PassedFlaky`) or prior claim boundary
+/// resets the streak so a reopened task always starts with a fresh 3-attempt budget.
 pub fn consecutive_refusal_count(
     store: &Store,
     task_id: &TaskId,
+    claim_id: Option<&ClaimId>,
     command: &str,
 ) -> Result<usize, Refusal> {
     let trimmed = command.trim();
+    let scoped_claim = match claim_id {
+        Some(cid) => Some(cid.clone()),
+        None => store.get_task(task_id)?.active_claim_id,
+    };
+    let Some(target_claim) = scoped_claim else {
+        return Ok(0);
+    };
     let results = store.list_check_results(Some(task_id))?;
     let mut streak = 0usize;
     for row in results.iter().rev() {
+        if row.claim_id.as_ref() != Some(&target_claim) {
+            continue;
+        }
         if row.command.trim() != trimmed {
             continue;
         }
@@ -126,8 +149,9 @@ pub fn consecutive_refusal_count(
 
 /// Apply the `R009` three-refusal rule after a failed check result has been recorded.
 ///
-/// If `outcome == CouldNotRun`, never blocks. Otherwise, if the task has reached 3 consecutive
-/// real refusals for `command`, releases the active claim and transitions the task to `Blocked`.
+/// If `outcome == CouldNotRun`, never blocks. Otherwise, if the active claim has reached 3
+/// consecutive real refusals for `command`, releases the active claim and transitions the task
+/// to `Blocked`.
 pub fn maybe_block_after_check_refusal(
     store: &Store,
     task_id: &TaskId,
@@ -140,7 +164,7 @@ pub fn maybe_block_after_check_refusal(
     if outcome == CheckOutcomeKind::CouldNotRun || outcome.is_reusable_pass() {
         return Ok(None);
     }
-    let streak = consecutive_refusal_count(store, task_id, command)?;
+    let streak = consecutive_refusal_count(store, task_id, Some(claim_id), command)?;
     if streak < CONSECUTIVE_REFUSAL_BLOCK_THRESHOLD {
         return Ok(None);
     }
@@ -155,7 +179,7 @@ pub fn maybe_block_after_check_refusal(
         command.trim(),
         outcome.as_str()
     );
-    store.block_claimed_task(task_id, claim_id, &reason, true, actor.clone(), now)?;
+    store.block_claimed_task(task_id, claim_id, &reason, true, None, actor.clone(), now)?;
     Ok(Some(StateTransitionResult {
         task_id: task_id.clone(),
         from: task.status,

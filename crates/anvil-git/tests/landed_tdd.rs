@@ -223,3 +223,49 @@ fn t008_newer_unchecked_commit_merged_reports_merged_with_unchecked_commits() {
         other => panic!("expected LandedWithUncheckedCommits, got {other:?}"),
     }
 }
+
+#[test]
+fn f06_large_diff_history_and_binary_squash_merge_never_deadlock() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    let start = init_repo(&repo);
+
+    // Create a feature branch with a binary file + large text payload (>128 KB) so that
+    // `git log -p | git patch-id --stable` exceeds the 64 KB Linux pipe buffer.
+    git(&repo, &["checkout", "-b", "feat/large-bin"]);
+    let large_text = "x".repeat(90_000) + "\n";
+    fs::write(repo.join("large_payload.txt"), &large_text).unwrap();
+    fs::write(repo.join("asset.bin"), [0u8, 1, 2, 255, 254, 0, 42, 99]).unwrap();
+    git(&repo, &["add", "large_payload.txt", "asset.bin"]);
+    git(&repo, &["commit", "-m", "add large text and binary asset"]);
+    let checked = git(&repo, &["rev-parse", "HEAD"]);
+
+    // Add several large commits on main so `git log --first-parent -p` produces >256 KB of diff.
+    git(&repo, &["checkout", "main"]);
+    for i in 0..4 {
+        let blob = format!("{i}: {}\n", "y".repeat(70_000));
+        fs::write(repo.join(format!("main_bulk_{i}.txt")), blob).unwrap();
+        git(&repo, &["add", &format!("main_bulk_{i}.txt")]);
+        git(&repo, &["commit", "-m", &format!("bulk main commit {i}")]);
+    }
+
+    // Squash-merge the binary + large text branch onto main.
+    git(&repo, &["merge", "--squash", "feat/large-bin"]);
+    git(&repo, &["commit", "-m", "squash large binary feature"]);
+
+    let status = detect_task_landing(
+        &repo,
+        &LandingCheckRequest {
+            main_ref: "main",
+            checked_commit: &checked,
+            claim_start_commit: Some(&start),
+            branch_head_commit: None,
+            max_main_commits: DEFAULT_MAX_LANDING_SCAN_COMMITS,
+        },
+    )
+    .expect("streaming patch-id must not deadlock on >256KB diff");
+    assert!(
+        status.is_landed(),
+        "binary + large text squash-merge must match with --binary parity: {status:?}"
+    );
+}

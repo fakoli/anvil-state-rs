@@ -4,7 +4,7 @@
 //! network fetches) and checks both the claim start commit and the latest merge-base with `main`.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::Write;
+use std::io::Read;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
@@ -12,6 +12,11 @@ use anvil_core::redact_text;
 use serde::{Deserialize, Serialize};
 
 use crate::{GitError, GitRepo};
+
+/// Maximum bytes read from `git patch-id --stable` stdout (bounded to prevent unbounded memory).
+const MAX_PATCH_ID_STDOUT_BYTES: u64 = 4 * 1024 * 1024;
+/// Maximum bytes read from git stderr diagnostics.
+const MAX_GIT_STDERR_BYTES: u64 = 64 * 1024;
 
 /// Default upper bound on first-parent commits scanned on `main`.
 pub const DEFAULT_MAX_LANDING_SCAN_COMMITS: usize = 500;
@@ -192,15 +197,17 @@ fn candidate_patch_ids(
         if base == target_commit {
             continue;
         }
-        let diff_bytes = run_git_stdout_bytes(
+        let patch_id_out = run_git_piped_to_patch_id(
             root,
             &["diff", "--no-ext-diff", "--binary", &base, target_commit],
         )?;
-        if diff_bytes.is_empty() {
-            continue;
-        }
-        if let Some(pid) = compute_single_patch_id(root, &diff_bytes)? {
-            ids.insert(pid);
+        for line in patch_id_out.lines() {
+            if let Some(pid) = line.split_whitespace().next()
+                && is_nonzero_oid(pid)
+            {
+                ids.insert(pid.to_owned());
+                break;
+            }
         }
     }
     Ok(ids)
@@ -212,22 +219,19 @@ fn scan_main_patch_ids(
     limit: usize,
 ) -> Result<BTreeMap<String, String>, GitError> {
     let limit_arg = format!("-n{limit}");
-    let log_bytes = run_git_stdout_bytes(
+    let patch_id_out = run_git_piped_to_patch_id(
         root,
         &[
             "log",
             "--first-parent",
             "--no-ext-diff",
+            "--binary",
             "-p",
             "--format=commit %H",
             &limit_arg,
             main_oid,
         ],
     )?;
-    if log_bytes.is_empty() {
-        return Ok(BTreeMap::new());
-    }
-    let patch_id_out = run_git_patch_id(root, &log_bytes)?;
     let mut map = BTreeMap::new();
     for line in patch_id_out.lines() {
         let mut parts = line.split_whitespace();
@@ -242,70 +246,137 @@ fn scan_main_patch_ids(
     Ok(map)
 }
 
-fn compute_single_patch_id(root: &Path, diff_bytes: &[u8]) -> Result<Option<String>, GitError> {
-    let out = run_git_patch_id(root, diff_bytes)?;
-    for line in out.lines() {
-        if let Some(pid) = line.split_whitespace().next()
-            && is_nonzero_oid(pid)
-        {
-            return Ok(Some(pid.to_owned()));
-        }
-    }
-    Ok(None)
-}
-
-fn run_git_patch_id(root: &Path, input: &[u8]) -> Result<String, GitError> {
-    let mut child = Command::new("git")
-        .args(["patch-id", "--stable"])
-        .current_dir(root)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_INDEX_FILE")
-        .stdin(Stdio::piped())
+/// Stream `git <producer_args>` stdout directly into `git patch-id --stable` stdin via an OS pipe.
+///
+/// Avoids both pipe deadlocks (no synchronous parent `write_all` while child stdout blocks) and
+/// unbounded RAM buffering of large `git log -p` diffs. Both child processes are always reaped.
+fn run_git_piped_to_patch_id(root: &Path, producer_args: &[&str]) -> Result<String, GitError> {
+    let mut producer = git_command(root)
+        .args(producer_args)
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|err| GitError::GitCommandFailed {
-            args: vec!["patch-id".to_owned(), "--stable".to_owned()],
+            args: producer_args.iter().map(|s| (*s).to_owned()).collect(),
             exit_code: -1,
             stderr: redact_text(&err.to_string()),
         })?;
 
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin
-            .write_all(input)
-            .map_err(|err| GitError::GitCommandFailed {
+    let Some(producer_stdout) = producer.stdout.take() else {
+        let _ = producer.kill();
+        let _ = producer.wait();
+        return Err(GitError::GitCommandFailed {
+            args: producer_args.iter().map(|s| (*s).to_owned()).collect(),
+            exit_code: -1,
+            stderr: "failed to capture git producer stdout pipe".to_owned(),
+        });
+    };
+    let producer_stderr = producer.stderr.take();
+
+    let mut consumer = match git_command(root)
+        .args(["patch-id", "--stable"])
+        .stdin(Stdio::from(producer_stdout))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(err) => {
+            let _ = producer.kill();
+            let _ = producer.wait();
+            return Err(GitError::GitCommandFailed {
                 args: vec!["patch-id".to_owned(), "--stable".to_owned()],
                 exit_code: -1,
                 stderr: redact_text(&err.to_string()),
-            })?;
-    }
-    let output = child
-        .wait_with_output()
-        .map_err(|err| GitError::GitCommandFailed {
-            args: vec!["patch-id".to_owned(), "--stable".to_owned()],
-            exit_code: -1,
-            stderr: redact_text(&err.to_string()),
-        })?;
-    if !output.status.success() {
+            });
+        }
+    };
+
+    let consumer_stdout = consumer.stdout.take();
+    let consumer_stderr = consumer.stderr.take();
+
+    // Drain producer stderr and consumer stderr on scoped threads while reading consumer stdout
+    // so neither child can block on a full stderr pipe.
+    let (stdout_res, consumer_err_bytes, producer_err_bytes) = std::thread::scope(|s| {
+        let p_err_handle = s.spawn(move || read_bounded(producer_stderr, MAX_GIT_STDERR_BYTES));
+        let c_err_handle = s.spawn(move || read_bounded(consumer_stderr, MAX_GIT_STDERR_BYTES));
+        let out = read_bounded(consumer_stdout, MAX_PATCH_ID_STDOUT_BYTES);
+        let c_err = c_err_handle.join().unwrap_or_default();
+        let p_err = p_err_handle.join().unwrap_or_default();
+        (out, c_err, p_err)
+    });
+
+    let consumer_status = consumer.wait();
+    let producer_status = producer.wait();
+
+    let consumer_status = match consumer_status {
+        Ok(status) => status,
+        Err(err) => {
+            return Err(GitError::GitCommandFailed {
+                args: vec!["patch-id".to_owned(), "--stable".to_owned()],
+                exit_code: -1,
+                stderr: redact_text(&err.to_string()),
+            });
+        }
+    };
+    let producer_status = match producer_status {
+        Ok(status) => status,
+        Err(err) => {
+            return Err(GitError::GitCommandFailed {
+                args: producer_args.iter().map(|s| (*s).to_owned()).collect(),
+                exit_code: -1,
+                stderr: redact_text(&err.to_string()),
+            });
+        }
+    };
+
+    if !producer_status.success() {
         return Err(GitError::GitCommandFailed {
-            args: vec!["patch-id".to_owned(), "--stable".to_owned()],
-            exit_code: output.status.code().unwrap_or(-1),
-            stderr: redact_text(&String::from_utf8_lossy(&output.stderr)),
+            args: producer_args.iter().map(|s| (*s).to_owned()).collect(),
+            exit_code: producer_status.code().unwrap_or(-1),
+            stderr: redact_text(&String::from_utf8_lossy(&producer_err_bytes)),
         });
     }
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    if !consumer_status.success() {
+        return Err(GitError::GitCommandFailed {
+            args: vec!["patch-id".to_owned(), "--stable".to_owned()],
+            exit_code: consumer_status.code().unwrap_or(-1),
+            stderr: redact_text(&String::from_utf8_lossy(&consumer_err_bytes)),
+        });
+    }
+
+    Ok(String::from_utf8_lossy(&stdout_res).into_owned())
 }
 
-fn is_ancestor(root: &Path, ancestor: &str, descendant: &str) -> Result<bool, GitError> {
-    let output = Command::new("git")
-        .args(["merge-base", "--is-ancestor", ancestor, descendant])
-        .current_dir(root)
+fn read_bounded<R: Read>(reader: Option<R>, cap: u64) -> Vec<u8> {
+    let Some(mut r) = reader else {
+        return Vec::new();
+    };
+    let mut buf = Vec::new();
+    let _ = r.by_ref().take(cap).read_to_end(&mut buf);
+    let _ = std::io::copy(&mut r, &mut std::io::sink());
+    buf
+}
+
+fn git_command(root: &Path) -> Command {
+    let mut cmd = Command::new("git");
+    cmd.current_dir(root)
         .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env_remove("GIT_DIR")
         .env_remove("GIT_WORK_TREE")
         .env_remove("GIT_INDEX_FILE")
+        .env_remove("GIT_COMMON_DIR")
+        .env_remove("GIT_OBJECT_DIRECTORY")
+        .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES");
+    cmd
+}
+
+fn is_ancestor(root: &Path, ancestor: &str, descendant: &str) -> Result<bool, GitError> {
+    let output = git_command(root)
+        .args(["merge-base", "--is-ancestor", ancestor, descendant])
         .stdin(Stdio::null())
         .output()
         .map_err(|err| GitError::GitCommandFailed {
@@ -325,18 +396,8 @@ fn is_ancestor(root: &Path, ancestor: &str, descendant: &str) -> Result<bool, Gi
 }
 
 fn run_git_stdout(root: &Path, args: &[&str]) -> Result<String, GitError> {
-    let bytes = run_git_stdout_bytes(root, args)?;
-    Ok(String::from_utf8_lossy(&bytes).into_owned())
-}
-
-fn run_git_stdout_bytes(root: &Path, args: &[&str]) -> Result<Vec<u8>, GitError> {
-    let output = Command::new("git")
+    let output = git_command(root)
         .args(args)
-        .current_dir(root)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_INDEX_FILE")
         .stdin(Stdio::null())
         .output()
         .map_err(|err| GitError::GitCommandFailed {
@@ -351,7 +412,7 @@ fn run_git_stdout_bytes(root: &Path, args: &[&str]) -> Result<Vec<u8>, GitError>
             stderr: redact_text(&String::from_utf8_lossy(&output.stderr)),
         });
     }
-    Ok(output.stdout)
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
 fn validate_oid(raw: &str, label: &str) -> Result<String, GitError> {

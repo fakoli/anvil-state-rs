@@ -156,7 +156,7 @@ impl ToolError {
         );
         match self {
             Self::Action(error) => {
-                if let Some(command) = error.next_command() {
+                if let Some(command) = error.next() {
                     obj.insert("next_command".into(), json!(command));
                 }
                 if let Some(task_id) = error.created_task_id() {
@@ -672,6 +672,9 @@ pub struct SubmitCompletionEvidenceParams {
     /// Add required check command(s) to this task before running checks (CLI: `--add-check`).
     #[serde(default, alias = "add_checks")]
     pub add_check: Vec<String>,
+    /// Replace the planned check command for this task and record `"check replaced"` (CLI: `--replace-check`).
+    #[serde(default)]
+    pub replace_check: Option<String>,
     /// Working directory or repository root (CLI: `--cwd` / `--root`).
     #[serde(default, alias = "root")]
     pub cwd: Option<String>,
@@ -2022,19 +2025,24 @@ pub(crate) fn handle_release_task(
     let actor = resolve_actor(server, scope.actor, "agent")?;
 
     if let Some(blocked_reason) = params.blocked {
+        let prd_opt = effective_prd(None, server.env_lookup());
         let (task_id, explicit_claim) = if let Ok(cid) = ClaimId::new(&params.claim_id) {
             let claim = store.get_claim(&cid)?;
             (claim.task_id, Some(cid))
         } else {
-            let tid = resolve_task_id(&store, &params.claim_id, None)?;
+            let tid = resolve_task_id(&store, &params.claim_id, prd_opt.as_deref())?;
             (tid, None)
         };
+        let session = params
+            .session_id
+            .or_else(|| detect_session_id_from_env(server.env_lookup()));
         let res = anvil_actions::release::release_blocked(
             &store,
             &task_id,
             explicit_claim.as_ref(),
             &blocked_reason,
             params.force,
+            session.as_deref(),
             &actor,
             now,
         )?;
@@ -2042,7 +2050,7 @@ pub(crate) fn handle_release_task(
             "task_id": res.task_id,
             "status": res.to,
             "from": res.from,
-            "reason": res.reason,
+            "reason": redact_text(&res.reason),
             "released_claim_id": res.released_claim_id,
         }));
     }
@@ -2474,6 +2482,7 @@ pub(crate) fn handle_submit_completion_evidence(
             actor: actor.clone(),
             session_id: session.as_deref(),
             add_checks: params.add_check,
+            replace_check: params.replace_check,
             check_only: params.check_only,
             wait: params.wait,
             fresh: params.fresh,
@@ -2725,6 +2734,22 @@ pub(crate) fn handle_apply_review_decision(
         ));
     }
 
+    let mode_count = usize::from(params.supersede)
+        + usize::from(params.reopen)
+        + usize::from(params.reject)
+        + usize::from(params.landed)
+        + usize::from(params.decision.is_some());
+    if mode_count > 1 {
+        return Err(ToolError::InvalidInput(
+            "Pass only one of `supersede`, `reopen`, `reject`, `landed`, or `decision`.".to_owned(),
+        ));
+    }
+    if params.commit.is_some() && !params.landed {
+        return Err(ToolError::InvalidInput(
+            "`commit` may only be supplied with `landed: true`.".to_owned(),
+        ));
+    }
+
     let scope = ScopeArgs {
         cwd: params.cwd.as_deref(),
         state_dir: params.state_dir.as_deref(),
@@ -2854,7 +2879,7 @@ pub(crate) fn handle_apply_review_decision(
             "landed": report.landed,
             "manual": report.manual,
             "matched_commit": report.matched_commit,
-            "reason": report.reason,
+            "reason": report.reason.as_deref().map(redact_text),
         }));
     }
 

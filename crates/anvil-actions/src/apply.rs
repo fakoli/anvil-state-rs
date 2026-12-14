@@ -468,21 +468,33 @@ pub fn apply_landed(
             .with_next(format!("anvil-rs show {task_id}")));
     }
 
-    let resolved_commit = commit_sha
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .or_else(|| {
-            store
-                .list_check_results(Some(task_id))
-                .ok()
-                .and_then(|rows| {
-                    rows.into_iter()
-                        .rev()
-                        .find(|r| r.outcome.is_reusable_pass())
-                        .and_then(|r| r.commit_sha)
-                })
-        });
+    let explicit_commit = match commit_sha.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => {
+            let valid = (raw.len() == 40 || raw.len() == 64)
+                && raw.bytes().all(|b| b.is_ascii_hexdigit())
+                && raw.bytes().any(|b| b != b'0');
+            if !valid {
+                return Err(Refusal::new(RefusalKind::InvalidInput)
+                    .with_detail(
+                        "Invalid commit OID for `apply --landed`: expected a non-zero 40- or 64-character hex Git commit SHA.",
+                    )
+                    .with_next(format!("anvil-rs apply {task_id} --landed")));
+            }
+            Some(raw.to_owned())
+        }
+        None => None,
+    };
+    let resolved_commit = explicit_commit.or_else(|| {
+        store
+            .list_check_results(Some(task_id))
+            .ok()
+            .and_then(|rows| {
+                rows.into_iter()
+                    .rev()
+                    .find(|r| r.outcome.is_reusable_pass())
+                    .and_then(|r| r.commit_sha)
+            })
+    });
     let reason_owned = reason
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -532,6 +544,18 @@ pub fn inspect_task_landing(
     main_ref: &str,
     task_id: &TaskId,
 ) -> Result<TaskLandingReport, Refusal> {
+    let task = store.get_task(task_id)?;
+    if task.status != TaskStatus::Done {
+        return Ok(TaskLandingReport {
+            task_id: task_id.clone(),
+            landed: false,
+            manual: false,
+            matched_commit: None,
+            label: None,
+            reason: None,
+        });
+    }
+
     if let Some(recorded) = store.list_task_landings(Some(task_id))?.into_iter().next() {
         return Ok(TaskLandingReport {
             task_id: task_id.clone(),
@@ -542,18 +566,6 @@ pub fn inspect_task_landing(
                 .unchecked_commits
                 .then(|| anvil_git::MERGED_WITH_UNCHECKED_COMMITS_LABEL.to_owned()),
             reason: recorded.reason,
-        });
-    }
-
-    let task = store.get_task(task_id)?;
-    if task.status != TaskStatus::Done {
-        return Ok(TaskLandingReport {
-            task_id: task_id.clone(),
-            landed: false,
-            manual: false,
-            matched_commit: None,
-            label: None,
-            reason: None,
         });
     }
 
@@ -637,9 +649,14 @@ fn resolve_local_branch_oid(repo_dir: &Path, branch: &str) -> Option<String> {
         .args(["rev-parse", "--verify", "--end-of-options", trimmed])
         .current_dir(repo_dir)
         .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env_remove("GIT_DIR")
         .env_remove("GIT_WORK_TREE")
         .env_remove("GIT_INDEX_FILE")
+        .env_remove("GIT_COMMON_DIR")
+        .env_remove("GIT_OBJECT_DIRECTORY")
+        .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
         .stdin(std::process::Stdio::null())
         .output()
         .ok()?;

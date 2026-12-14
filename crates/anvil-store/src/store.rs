@@ -3314,10 +3314,21 @@ impl Store {
         actor: ActorId,
         now: Timestamp,
     ) -> Result<Event, StoreError> {
-        if data.label.trim().is_empty() {
-            return Err(StoreError::InvalidCheckResult {
-                reason: "task label must be non-empty".to_owned(),
-            });
+        validate_safe_text_field("task label", &data.label, 1, 128)?;
+        if let Some(ref commit) = data.commit_sha {
+            validate_safe_oid("commit_sha", commit)?;
+        }
+        if let Some(ref detail) = data.detail {
+            validate_safe_text_field("task label detail", detail, 0, 2048)?;
+        }
+        if let Some(ref old_cmd) = data.replaced_check_old {
+            validate_safe_text_field("replaced_check_old", old_cmd, 0, MAX_COMMAND_BYTES)?;
+        }
+        if let Some(ref new_cmd) = data.replaced_check_new {
+            validate_safe_text_field("replaced_check_new", new_cmd, 1, MAX_COMMAND_BYTES)?;
+        }
+        if let Some(ref rev_cmd) = data.review_command {
+            validate_safe_text_field("review_command", rev_cmd, 0, 1024)?;
         }
         let target_id = data.task_id.to_string();
         self.run_locked_mutation(
@@ -3345,6 +3356,12 @@ impl Store {
         actor: ActorId,
         now: Timestamp,
     ) -> Result<Event, StoreError> {
+        if let Some(ref commit) = data.commit_sha {
+            validate_safe_oid("commit_sha", commit)?;
+        }
+        if let Some(ref reason) = data.reason {
+            validate_safe_text_field("landing reason", reason, 0, 2048)?;
+        }
         let target_id = data.task_id.to_string();
         self.run_locked_mutation(
             &actor,
@@ -3384,12 +3401,14 @@ impl Store {
 
     /// Atomically release an active claim, cancel any pending checks for that task, and mark
     /// the task `blocked` with `reason` (`T112`, `T010`, `R009`).
+    #[allow(clippy::too_many_arguments)]
     pub fn block_claimed_task(
         &self,
         task_id: &TaskId,
         claim_id: &ClaimId,
         reason: &str,
         forced: bool,
+        session_id: Option<&str>,
         actor: ActorId,
         now: Timestamp,
     ) -> Result<Vec<Event>, StoreError> {
@@ -3399,6 +3418,7 @@ impl Store {
                 target: TaskStatus::Blocked.to_string(),
             }));
         }
+        validate_safe_text_field("block reason", trimmed, 1, 2048)?;
         let target_id = task_id.to_string();
         self.run_locked_mutation(
             &actor,
@@ -3417,6 +3437,20 @@ impl Store {
                 }
                 if task.active_claim_id.as_ref() != Some(claim_id) {
                     return Err(StoreError::ClaimPreparationChanged);
+                }
+                let claim = projection::load_claim(conn, claim_id)?;
+                if !forced {
+                    if claim.holder != actor {
+                        return Err(StoreError::Transition(
+                            TransitionError::ClaimInvariantFailed {
+                                reason: format!(
+                                    "actor {actor} cannot block claim {} held by {}",
+                                    claim.claim_id, claim.holder
+                                ),
+                            },
+                        ));
+                    }
+                    claims::verify_claim_discriminator(&claim, None, session_id)?;
                 }
                 let mut payloads = Vec::new();
                 for row in projection::list_pending_checks(conn, Some(task_id))? {
@@ -3546,18 +3580,31 @@ impl Store {
 
     /// Replace a planned check command on `task_id` (`submit --replace-check`, `T004`, `R003`)
     /// and record the `"check replaced"` label naming both old and new commands.
+    ///
+    /// Enforces the full check-command validation set (length, control/bidi, secrets, non-collect-only)
+    /// and active claim custody (`Claimed | InProgress`, matching `claim_id`, holder, and `session_id`)
+    /// under `state.lock`.
+    #[allow(clippy::too_many_arguments)]
     pub fn replace_task_check(
         &self,
         task_id: &TaskId,
+        claim_id: Option<&ClaimId>,
+        session_id: Option<&str>,
         old_command: Option<&str>,
         new_command: &str,
         actor: ActorId,
         now: Timestamp,
     ) -> Result<(String, Event), StoreError> {
         let new_trimmed = new_command.trim();
-        if new_trimmed.is_empty() {
+        validate_safe_text_field(
+            "replacement check command",
+            new_trimmed,
+            1,
+            MAX_COMMAND_BYTES,
+        )?;
+        if is_collect_only_command_text(new_trimmed) {
             return Err(StoreError::InvalidCheckResult {
-                reason: "replacement check command must be non-empty".to_owned(),
+                reason: "replacement check command must execute tests (collect-only/no-run flags are not allowed)".to_owned(),
             });
         }
         let target_id = task_id.to_string();
@@ -3568,8 +3615,43 @@ impl Store {
             now,
             |lock, conn| {
                 let task = projection::load_task(conn, task_id)?;
+                if !matches!(task.status, TaskStatus::Claimed | TaskStatus::InProgress) {
+                    return Err(StoreError::Transition(
+                        TransitionError::InvalidTaskTransition {
+                            from: task.status.to_string(),
+                            to: task.status.to_string(),
+                        },
+                    ));
+                }
+                let active_cid = task
+                    .active_claim_id
+                    .as_ref()
+                    .ok_or(StoreError::ClaimPreparationChanged)?;
+                if let Some(expected_cid) = claim_id
+                    && active_cid != expected_cid
+                {
+                    return Err(StoreError::ClaimPreparationChanged);
+                }
+                let claim = projection::load_claim(conn, active_cid)?;
+                if claim.holder != actor {
+                    return Err(StoreError::Transition(
+                        TransitionError::ClaimInvariantFailed {
+                            reason: format!(
+                                "actor {actor} cannot replace check on claim {} held by {}",
+                                claim.claim_id, claim.holder
+                            ),
+                        },
+                    ));
+                }
+                claims::verify_claim_discriminator(&claim, None, session_id)?;
                 let old_resolved =
                     if let Some(explicit) = old_command.map(str::trim).filter(|s| !s.is_empty()) {
+                        validate_safe_text_field(
+                            "replaced check command",
+                            explicit,
+                            1,
+                            MAX_COMMAND_BYTES,
+                        )?;
                         explicit.to_owned()
                     } else {
                         task.verification_contract
@@ -3788,7 +3870,9 @@ impl Store {
         )
     }
 
-    /// Atomically record failed automatic check result(s) while keeping a claimed task `claimed`.
+    /// Atomically record failed automatic check result(s) while keeping a claimed task `claimed`,
+    /// or atomically auto-blocking it when a command reaches 3 consecutive real check failures
+    /// within the active claim (`R009`, `F07`).
     ///
     /// When `claim_id` is `Some(expected_cid)`, verifies under `state.lock` that the task is still
     /// `Claimed | InProgress` with `active_claim_id == Some(expected_cid)` (`R2-F02`).
@@ -3818,9 +3902,90 @@ impl Store {
                 {
                     return Err(StoreError::ClaimPreparationChanged);
                 }
-                let mut payloads = Vec::with_capacity(results.len() + 1);
+
+                // Atomically evaluate the R009 3-consecutive-refusal rule strictly scoped to the
+                // active claim BEFORE transitioning `pending_checks` to `Completed` (`F07`).
+                let mut auto_block_reason: Option<String> = None;
+                if let Some(expected_cid) = claim_id {
+                    let prior = projection::list_check_results(conn, Some(task_id))?;
+                    for res in &results {
+                        if res.outcome.is_reusable_pass()
+                            || res.outcome == anvil_core::CheckOutcomeKind::CouldNotRun
+                        {
+                            continue;
+                        }
+                        let cmd = res.reuse_inputs.command.trim();
+                        let mut streak = 1usize;
+                        for row in prior.iter().rev() {
+                            if row.claim_id.as_ref() != Some(expected_cid) {
+                                continue;
+                            }
+                            if row.command.trim() != cmd {
+                                continue;
+                            }
+                            match row.outcome {
+                                anvil_core::CheckOutcomeKind::CouldNotRun => continue,
+                                anvil_core::CheckOutcomeKind::Passed
+                                | anvil_core::CheckOutcomeKind::PassedFlaky => break,
+                                anvil_core::CheckOutcomeKind::CheckFailed
+                                | anvil_core::CheckOutcomeKind::NoTestsRan
+                                | anvil_core::CheckOutcomeKind::TimedOut
+                                | anvil_core::CheckOutcomeKind::UncommittedChanges => {
+                                    streak = streak.saturating_add(1);
+                                }
+                            }
+                        }
+                        if streak >= 3 {
+                            auto_block_reason = Some(format!(
+                                "Blocked after {streak} consecutive check refusals for `{cmd}` ({}).",
+                                res.outcome.as_str()
+                            ));
+                            break;
+                        }
+                    }
+                }
+
+                let mut payloads = Vec::with_capacity(results.len() + 4);
                 for data in results {
                     payloads.push(EventPayload::CheckCompleted(data));
+                }
+                if let (Some(expected_cid), Some(reason)) = (claim_id, auto_block_reason) {
+                    let completed_check_id = pending_update.as_ref().map(|p| p.check_id.as_str());
+                    for row in projection::list_pending_checks(conn, Some(task_id))? {
+                        if completed_check_id == Some(row.check_id.as_str()) {
+                            continue;
+                        }
+                        if matches!(
+                            row.status,
+                            PendingCheckStatus::Queued | PendingCheckStatus::Running
+                        ) {
+                            payloads.push(EventPayload::CheckQueued(CheckQueuedData {
+                                check_id: row.check_id,
+                                task_id: row.task_id,
+                                claim_id: row.claim_id,
+                                commit_sha: row.commit_sha,
+                                tree_sha: row.tree_sha,
+                                commands: row.commands,
+                                status: PendingCheckStatus::Cancelled,
+                                worker_attempts: row.worker_attempts,
+                                worker_pid: row.worker_pid,
+                                fresh: row.fresh,
+                            }));
+                        }
+                    }
+                    payloads.push(EventPayload::ClaimReleased(ClaimReleasedData {
+                        claim_id: expected_cid.clone(),
+                        task_id: task_id.clone(),
+                        reason: reason.clone(),
+                        forced: false,
+                    }));
+                    payloads.push(EventPayload::TaskStatusChanged(TaskStatusChangedData {
+                        task_id: task_id.clone(),
+                        from: TaskStatus::Ready,
+                        to: TaskStatus::Blocked,
+                        reason: Some(reason),
+                        closure_resolution: None,
+                    }));
                 }
                 if let Some(pending) = pending_update {
                     payloads.push(EventPayload::CheckQueued(pending));
@@ -5408,6 +5573,16 @@ impl ReadOnlyStore {
         projection::list_task_landings(&self.conn, task_id)
     }
 
+    /// Fast O(1) read-only check for whether any task is currently `done`.
+    pub fn has_done_tasks(&self) -> Result<bool, StoreError> {
+        let exists: i64 = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM tasks WHERE status = 'done')",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok(exists != 0)
+    }
+
     /// Build a point-in-time read-only canonical snapshot of the live SQLite projection.
     pub fn canonical_snapshot(&mut self) -> Result<CanonicalStateSnapshot, StoreError> {
         projection::build_canonical_snapshot(&mut self.conn)
@@ -6357,6 +6532,65 @@ where
         return Err(StoreError::Io(io_err));
     }
     Ok(())
+}
+
+fn validate_safe_text_field(
+    field: &str,
+    value: &str,
+    min_trimmed_len: usize,
+    max_bytes: usize,
+) -> Result<(), StoreError> {
+    let trimmed = value.trim();
+    if trimmed.len() < min_trimmed_len {
+        return Err(StoreError::InvalidCheckResult {
+            reason: format!("{field} must be non-empty"),
+        });
+    }
+    if value.len() > max_bytes {
+        return Err(StoreError::InvalidCheckResult {
+            reason: format!("{field} exceeds {max_bytes} bytes"),
+        });
+    }
+    if value
+        .chars()
+        .any(|c| c.is_control() || anvil_core::is_bidi_control(c))
+    {
+        return Err(StoreError::InvalidCheckResult {
+            reason: format!("{field} cannot contain control or bidirectional characters"),
+        });
+    }
+    if contains_disallowed_secret_input(value) {
+        return Err(StoreError::InvalidCheckResult {
+            reason: format!("{field} cannot contain secret literals"),
+        });
+    }
+    Ok(())
+}
+
+fn validate_safe_oid(field: &str, raw: &str) -> Result<(), StoreError> {
+    let trimmed = raw.trim();
+    let valid = (trimmed.len() == 40 || trimmed.len() == 64)
+        && trimmed.bytes().all(|b| b.is_ascii_hexdigit())
+        && trimmed.bytes().any(|b| b != b'0');
+    if !valid {
+        return Err(StoreError::InvalidCheckResult {
+            reason: format!("{field} must be a valid non-zero 40- or 64-character hex Git OID"),
+        });
+    }
+    Ok(())
+}
+
+fn is_collect_only_command_text(cmd: &str) -> bool {
+    let lower = cmd.to_ascii_lowercase();
+    for token in lower.split_whitespace() {
+        if matches!(
+            token,
+            "--collect-only" | "--co" | "--no-run" | "--list" | "--list-tests" | "--dry-run" | "-n"
+        ) {
+            return true;
+        }
+    }
+    false
 }
 
 #[cfg(test)]

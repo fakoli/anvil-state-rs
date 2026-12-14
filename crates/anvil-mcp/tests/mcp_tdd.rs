@@ -4854,5 +4854,68 @@ async fn gap_trust_4_mcp_release_blocked_apply_reject_reopen_landed_and_refuse_f
     assert_eq!(rejected["status"], "ready");
     assert_eq!(rejected["reason"], "regression in prod");
 
+    // F08: MCP JSON error envelope must surface custom `Refusal::with_next` in `next_command`.
+    let ill_err = client
+        .call_tool_err(
+            "apply",
+            json!({
+                "task_id": tid.as_str(),
+                "reject": true,
+                "rationale": "cannot reject ready",
+                "reviewer": "bob"
+            }),
+        )
+        .await;
+    assert_eq!(
+        ill_err["next_command"],
+        format!("anvil-rs claim {tid}"),
+        "MCP error JSON must include custom Refusal::with_next: {ill_err}"
+    );
+
+    // F13: MCP `apply` rejects conflicting mode parameters and `commit` without `landed: true`.
+    let _ = client
+        .call_tool_err(
+            "apply",
+            json!({
+                "task_id": tid.as_str(),
+                "reject": true,
+                "landed": true,
+                "rationale": "conflict",
+                "reviewer": "bob"
+            }),
+        )
+        .await;
+    let _ = client
+        .call_tool_err(
+            "apply",
+            json!({
+                "task_id": tid.as_str(),
+                "decision": "approved",
+                "commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "reviewer": "bob"
+            }),
+        )
+        .await;
+
+    // F03: MCP `submit` rejects collect-only `replace_check` and refuses non-holder without mutating.
+    let _ = client
+        .call_tool_err(
+            "submit",
+            json!({
+                "task_id": tid.as_str(),
+                "replace_check": "pytest --collect-only"
+            }),
+        )
+        .await;
+    let show_after = client
+        .call_ok("get_task", json!({ "task_id": tid.as_str() }))
+        .await;
+    assert!(
+        show_after["labels"]
+            .as_array()
+            .is_none_or(|arr| arr.is_empty()),
+        "refused replace_check must not record task_labels: {show_after}"
+    );
+
     client.shutdown().await;
 }

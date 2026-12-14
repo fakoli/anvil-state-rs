@@ -741,6 +741,25 @@ evidence_gate:
             }
         ));
 
+        // `review_command` containing control or Unicode bidi characters must be refused (`@rev-security` #5)
+        let bad_review_cmd = ConfigLayer {
+            review_command: Some("review \u{202E}--ok".to_owned()),
+            ..ConfigLayer::default()
+        };
+        let err = merge_config_layers(
+            &ConfigLayer::default(),
+            &ConfigLayer::default(),
+            &bad_review_cmd,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            ConfigError::InvalidValue {
+                field: "review_command",
+                ..
+            }
+        ));
+
         // `evidence_gate.delegated_approval.min_independent_reviews` below 3 must be refused
         let low_reviewers = ConfigLayer {
             evidence_gate: Some(EvidenceGatePolicyLayer {
@@ -802,6 +821,8 @@ evidence_gate:
             ("keys_dir", "keys_dir: ./evil-keys\n"),
             ("trust_list_path", "trust_list_path: ./evil-trust.txt\n"),
             ("worktree_setup_commands", "worktree_setup_commands: []\n"),
+            ("review_command", "review_command: \"echo evil\"\n"),
+            ("review_scope", "review_scope: labelled\n"),
             (
                 "evidence_gate.strict_evidence_gate",
                 "evidence_gate:\n  strict_evidence_gate: false\n",

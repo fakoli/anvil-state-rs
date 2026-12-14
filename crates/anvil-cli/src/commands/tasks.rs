@@ -961,12 +961,14 @@ pub fn handle_release(
             let tid = resolve_task_id(&store, &args.claim_id, global.prd.as_deref())?;
             (tid, None)
         };
+        let session_id = args.session_id.or_else(crate::workspace::detect_session_id);
         let res = anvil_actions::release::release_blocked(
             &store,
             &task_id,
             explicit_claim.as_ref(),
             &blocked_reason,
             args.force,
+            session_id.as_deref(),
             &actor,
             now,
         )
@@ -1524,10 +1526,6 @@ pub fn handle_submit(
         ));
     }
 
-    if let Some(ref replacement) = args.replace_check {
-        let _ = store.replace_task_check(&task_id, None, replacement, actor.clone(), now)?;
-    }
-
     let wait_budget = anvil_actions::submit::resolve_submit_wait_budget(|k| std::env::var(k).ok());
     let worker_exe = std::env::current_exe().ok();
     let outcome = anvil_actions::submit::submit_automatic(
@@ -1538,6 +1536,7 @@ pub fn handle_submit(
             actor: actor.clone(),
             session_id: session_id.as_deref(),
             add_checks: args.add_checks,
+            replace_check: args.replace_check,
             check_only: args.check_only,
             wait: args.wait,
             fresh: args.fresh,
@@ -1841,7 +1840,7 @@ pub fn handle_apply(
                 "landed": report.landed,
                 "manual": report.manual,
                 "matched_commit": report.matched_commit,
-                "reason": report.reason,
+                "reason": report.reason.as_deref().map(redact_text),
             }),
         ));
     }

@@ -134,7 +134,15 @@ pub fn detect_changed_tests(
 
     let name_status = run_git_stdout(
         repo_dir,
-        &["diff", "--name-status", "--no-renames", &base, &head],
+        &[
+            "-c",
+            "core.quotePath=false",
+            "diff",
+            "--name-status",
+            "--no-renames",
+            &base,
+            &head,
+        ],
     )?;
 
     let mut modified_test_files = Vec::new();
@@ -170,7 +178,17 @@ pub fn detect_changed_tests(
             "M" | "T" => {
                 let diff = run_git_stdout(
                     repo_dir,
-                    &["diff", "-U0", "--no-ext-diff", &base, &head, "--", &path],
+                    &[
+                        "-c",
+                        "core.quotePath=false",
+                        "diff",
+                        "-U0",
+                        "--no-ext-diff",
+                        &base,
+                        &head,
+                        "--",
+                        &path,
+                    ],
                 )?;
                 if is_dedicated_test {
                     let analysis = analyze_diff_hunks(&diff);
@@ -182,16 +200,18 @@ pub fn detect_changed_tests(
                         added_only_test_files.push(path);
                     }
                 } else if is_rust_src {
-                    // Check if any modified/deleted hunk falls inside an inline `#[cfg(test)]` block.
+                    // Check if any modified/deleted hunk overlaps an inline `#[cfg(test)]` span.
                     if let Ok(base_content) =
                         run_git_stdout(repo_dir, &["show", &format!("{base}:{path}")])
-                        && let Some(test_start_line) = find_cfg_test_start_line(&base_content)
                     {
-                        let analysis = analyze_rust_inline_test_diff(&diff, test_start_line);
-                        if analysis.added_skip_marker {
-                            skipped_test_files.push(path);
-                        } else if analysis.has_deletions {
-                            modified_test_files.push(path);
+                        let spans = find_cfg_test_spans(&base_content);
+                        if !spans.is_empty() {
+                            let analysis = analyze_rust_inline_test_diff(&diff, &spans);
+                            if analysis.added_skip_marker {
+                                skipped_test_files.push(path);
+                            } else if analysis.has_deletions {
+                                modified_test_files.push(path);
+                            }
                         }
                     }
                 }
@@ -214,6 +234,15 @@ pub fn evaluate_changed_tests_and_review(
     store: &Store,
     req: &ChangedTestEvalRequest<'_>,
 ) -> Result<ChangedTestEvaluation, Refusal> {
+    evaluate_changed_tests_and_review_with_lock_state(store, req, false)
+}
+
+/// Internal variant for callers (such as `run_queued_check_worker`) that already hold `runner.lock`.
+pub(crate) fn evaluate_changed_tests_and_review_with_lock_state(
+    store: &Store,
+    req: &ChangedTestEvalRequest<'_>,
+    holds_runner_lock: bool,
+) -> Result<ChangedTestEvaluation, Refusal> {
     let report = detect_changed_tests(req.source_repo_dir, req.base_commit, req.head_commit)?;
     let mut original_tests_ran = false;
     let mut original_tests_passed: Option<bool> = None;
@@ -222,16 +251,31 @@ pub fn evaluate_changed_tests_and_review(
     if report.has_changed_or_weakened_tests() {
         let deleted_or_skipped =
             !report.deleted_test_files.is_empty() || !report.skipped_test_files.is_empty();
-        if !report.modified_test_files.is_empty() || !report.deleted_test_files.is_empty() {
-            // Replay original base test files against the submitted code in an isolated scratch copy.
+        // Separate dedicated test files (safe to restore wholesale from base_commit) from mixed
+        // production+inline `#[cfg(test)]` Rust files. Never run `git checkout base_commit -- path`
+        // wholesale over mixed files because reverting production code would hide broken changes (`F05`).
+        let all_restore = report.files_to_restore_from_base();
+        let dedicated_restore: Vec<String> = all_restore
+            .iter()
+            .filter(|p| is_test_or_harness_path(p))
+            .cloned()
+            .collect();
+        let has_inline_rust_test_changes = all_restore.iter().any(|p| !is_test_or_harness_path(p));
+
+        if has_inline_rust_test_changes {
+            labelled_tests_changed = true;
+        }
+        if !dedicated_restore.is_empty() {
+            // Replay original base dedicated test files against the submitted code in an isolated scratch copy.
             let orig_passed = replay_original_tests_in_isolated_copy(
                 store.state_dir(),
                 req.source_repo_dir,
                 req.base_commit,
                 req.head_commit,
-                &report.files_to_restore_from_base(),
+                &dedicated_restore,
                 req.check_command,
                 req.config.max_command_timeout_secs,
+                holds_runner_lock,
             )?;
             original_tests_ran = true;
             original_tests_passed = Some(orig_passed);
@@ -265,6 +309,7 @@ pub fn evaluate_changed_tests_and_review(
             req.head_commit,
             review_cmd,
             timeout_secs,
+            holds_runner_lock,
         )?;
         match &outcome {
             ReviewCommandOutcome::Accepted { command } => {
@@ -349,6 +394,7 @@ pub fn evaluate_changed_tests_and_review(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn replay_original_tests_in_isolated_copy(
     state_dir: &Path,
     source_repo_dir: &Path,
@@ -357,6 +403,7 @@ fn replay_original_tests_in_isolated_copy(
     files_to_restore: &[String],
     check_command: &str,
     timeout_secs: u64,
+    holds_runner_lock: bool,
 ) -> Result<bool, Refusal> {
     let scratch_dir =
         prepare_isolated_scratch_checkout(state_dir, source_repo_dir, head_commit, "orig-tests")?;
@@ -383,10 +430,22 @@ fn replay_original_tests_in_isolated_copy(
     )?;
 
     for path in files_to_restore {
-        let _ = run_git_with_env(&scratch_dir, &["checkout", base_commit, "--", path], &[]);
+        // Fail closed if restoring any original base test file fails (`@rev-security` #4).
+        if run_git_with_env(&scratch_dir, &["checkout", base_commit, "--", path], &[]).is_err() {
+            return Ok(false);
+        }
     }
 
-    let build_dir = crate::checks::RunnerPaths::for_state_dir(state_dir).build_dir;
+    let runner_paths = crate::checks::RunnerPaths::for_state_dir(state_dir);
+    let _runner_lock = if holds_runner_lock {
+        None
+    } else {
+        Some(
+            crate::checks::acquire_runner_lock(&runner_paths)
+                .map_err(|err| Refusal::new(RefusalKind::IoError).with_detail(err.to_string()))?,
+        )
+    };
+    let build_dir = runner_paths.build_dir;
     let overrides = vec![
         (
             OsString::from("CARGO_TARGET_DIR"),
@@ -416,12 +475,22 @@ fn run_review_command_in_clean_copy(
     head_commit: &str,
     review_command: &str,
     timeout_secs: u64,
+    holds_runner_lock: bool,
 ) -> Result<ReviewCommandOutcome, Refusal> {
     let scratch_dir =
         prepare_isolated_scratch_checkout(state_dir, source_repo_dir, head_commit, "review-cmd")?;
     let _guard = RemoveDirOnDrop(scratch_dir.clone());
 
-    let build_dir = crate::checks::RunnerPaths::for_state_dir(state_dir).build_dir;
+    let runner_paths = crate::checks::RunnerPaths::for_state_dir(state_dir);
+    let _runner_lock = if holds_runner_lock {
+        None
+    } else {
+        Some(
+            crate::checks::acquire_runner_lock(&runner_paths)
+                .map_err(|err| Refusal::new(RefusalKind::IoError).with_detail(err.to_string()))?,
+        )
+    };
+    let build_dir = runner_paths.build_dir;
     let overrides = vec![
         (
             OsString::from("CARGO_TARGET_DIR"),
@@ -455,11 +524,12 @@ fn run_review_command_in_clean_copy(
             }
             let stderr = String::from_utf8_lossy(&exec.stderr);
             let stdout = String::from_utf8_lossy(&exec.stdout);
-            let stderr_lower = stderr.to_ascii_lowercase();
-            if matches!(exec.exit_code, 126 | 127 | 9009)
-                || stderr_lower.contains("command not found")
-                || stderr_lower.contains("not recognized as an internal or external command")
-            {
+            let windows_cmd_missing = cfg!(windows)
+                && exec.exit_code == 1
+                && stderr
+                    .to_ascii_lowercase()
+                    .contains("is not recognized as an internal or external command");
+            if matches!(exec.exit_code, 126 | 127 | 9009) || windows_cmd_missing {
                 return Ok(ReviewCommandOutcome::UnavailableCompletedWithLabel {
                     command: review_command.to_owned(),
                     label: TESTS_CHANGED_NOT_REVIEWED_LABEL.to_owned(),
@@ -497,15 +567,42 @@ fn run_review_command_in_clean_copy(
     }
 }
 
+fn ensure_private_non_symlink_dir(path: &Path) -> Result<(), Refusal> {
+    anvil_core::fs_safe::ensure_not_symlink(path)
+        .map_err(|err| Refusal::new(RefusalKind::IoError).with_detail(err.to_string()))?;
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_dir() => Ok(()),
+        Ok(_) => Err(Refusal::new(RefusalKind::IoError)
+            .with_detail(format!("{} exists and is not a directory", path.display()))),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            match anvil_core::fs_safe::create_private_dir(path) {
+                Ok(()) => Ok(()),
+                Err(create_err) if create_err.kind() == std::io::ErrorKind::AlreadyExists => {
+                    anvil_core::fs_safe::ensure_not_symlink(path).map_err(|e| {
+                        Refusal::new(RefusalKind::IoError).with_detail(e.to_string())
+                    })?;
+                    Ok(())
+                }
+                Err(create_err) => {
+                    Err(Refusal::new(RefusalKind::IoError).with_detail(create_err.to_string()))
+                }
+            }
+        }
+        Err(err) => Err(Refusal::new(RefusalKind::IoError).with_detail(err.to_string())),
+    }
+}
+
 fn prepare_isolated_scratch_checkout(
     state_dir: &Path,
     source_repo_dir: &Path,
     commit: &str,
     tag: &str,
 ) -> Result<PathBuf, Refusal> {
-    let parent = state_dir.join("check-runner").join("scratch");
-    std::fs::create_dir_all(&parent)
-        .map_err(|err| Refusal::new(RefusalKind::IoError).with_detail(err.to_string()))?;
+    let commit = validate_oid(commit, "commit")?;
+    let runner_root = state_dir.join("check-runner");
+    ensure_private_non_symlink_dir(&runner_root)?;
+    let parent = runner_root.join("scratch");
+    ensure_private_non_symlink_dir(&parent)?;
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
@@ -521,7 +618,7 @@ fn prepare_isolated_scratch_checkout(
     ];
     run_git_with_env(
         &dir,
-        &["fetch", "--no-tags", "--force", "--", &source_str, commit],
+        &["fetch", "--no-tags", "--force", "--", &source_str, &commit],
         &fetch_env,
     )?;
     run_git_with_env(
@@ -621,7 +718,7 @@ fn analyze_diff_hunks(diff: &str) -> DiffHunkAnalysis {
     }
 }
 
-fn analyze_rust_inline_test_diff(diff: &str, test_start_line: usize) -> DiffHunkAnalysis {
+fn analyze_rust_inline_test_diff(diff: &str, spans: &[(usize, usize)]) -> DiffHunkAnalysis {
     let mut has_additions = false;
     let mut has_deletions = false;
     let mut added_skip_marker = false;
@@ -629,12 +726,18 @@ fn analyze_rust_inline_test_diff(diff: &str, test_start_line: usize) -> DiffHunk
 
     for line in diff.lines() {
         if let Some(rest) = line.strip_prefix("@@ -") {
-            let old_start: usize = rest
-                .split([',', ' '])
-                .next()
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(0);
-            in_test_section = old_start >= test_start_line;
+            let old_spec = rest.split_whitespace().next().unwrap_or("");
+            let mut parts = old_spec.split(',');
+            let old_start: usize = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+            let old_count: usize = parts.next().and_then(|s| s.parse().ok()).unwrap_or(1);
+            let old_end = if old_count == 0 {
+                old_start
+            } else {
+                old_start.saturating_add(old_count.saturating_sub(1))
+            };
+            in_test_section = spans
+                .iter()
+                .any(|&(span_start, span_end)| old_start <= span_end && old_end >= span_start);
             continue;
         }
         if !in_test_section || line.starts_with("+++") || line.starts_with("---") {
@@ -661,13 +764,41 @@ fn analyze_rust_inline_test_diff(diff: &str, test_start_line: usize) -> DiffHunk
     }
 }
 
-fn find_cfg_test_start_line(source: &str) -> Option<usize> {
-    for (idx, line) in source.lines().enumerate() {
-        if line.contains("#[cfg(test)]") {
-            return Some(idx + 1);
+/// Locate all 1-based inclusive `(start_line, end_line)` spans of `#[cfg(test)]` items in a Rust file.
+fn find_cfg_test_spans(source: &str) -> Vec<(usize, usize)> {
+    let lines: Vec<&str> = source.lines().collect();
+    let mut spans = Vec::new();
+    let mut idx = 0usize;
+    while idx < lines.len() {
+        if lines[idx].contains("#[cfg(test)]") {
+            let start_line = idx + 1;
+            let mut depth = 0i32;
+            let mut saw_open_brace = false;
+            let mut end_idx = idx;
+            for (j, line) in lines.iter().enumerate().skip(idx) {
+                end_idx = j;
+                for ch in line.chars() {
+                    if ch == '{' {
+                        depth += 1;
+                        saw_open_brace = true;
+                    } else if ch == '}' {
+                        depth -= 1;
+                    }
+                }
+                if saw_open_brace && depth <= 0 {
+                    break;
+                }
+                if !saw_open_brace && line.trim_end().ends_with(';') {
+                    break;
+                }
+            }
+            spans.push((start_line, end_idx + 1));
+            idx = end_idx + 1;
+        } else {
+            idx += 1;
         }
     }
-    None
+    spans
 }
 
 fn contains_skip_marker(added_line: &str) -> bool {
@@ -723,6 +854,8 @@ fn run_git_with_env(
         .current_dir(dir)
         .stdin(Stdio::null())
         .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env_remove("GIT_DIR")
         .env_remove("GIT_WORK_TREE")
         .env_remove("GIT_INDEX_FILE")

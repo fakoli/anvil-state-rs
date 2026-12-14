@@ -321,6 +321,9 @@ impl ConfigLayer {
         if self.review_command.is_some() {
             keys.push("review_command".to_owned());
         }
+        if self.review_scope.is_some() {
+            keys.push("review_scope".to_owned());
+        }
         if let Some(gate) = self.evidence_gate {
             if gate.strict_evidence_gate == Some(false) {
                 keys.push("evidence_gate.strict_evidence_gate".to_owned());
@@ -512,10 +515,19 @@ impl AnvilConfig {
             }
         }
         if let Some(ref cmd) = self.review_command {
-            if cmd.trim().is_empty() || cmd.contains('\0') || cmd.len() > 1024 {
+            if cmd.trim().is_empty() || cmd.len() > 1024 {
                 return Err(ConfigError::InvalidValue {
                     field: "review_command",
-                    reason: "must be 1..=1024 bytes without NUL bytes".to_owned(),
+                    reason: "must be 1..=1024 bytes".to_owned(),
+                });
+            }
+            if cmd
+                .chars()
+                .any(|c| c.is_control() || crate::ids::is_bidi_control(c))
+            {
+                return Err(ConfigError::InvalidValue {
+                    field: "review_command",
+                    reason: "must not contain control or Unicode bidi characters".to_owned(),
                 });
             }
             if contains_secret_literal(cmd) {

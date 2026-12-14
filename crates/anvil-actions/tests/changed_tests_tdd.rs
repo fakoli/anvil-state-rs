@@ -177,8 +177,21 @@ fn t004_replace_check_records_check_replaced_label_and_both_commands() {
     let tmp = TempDir::new().unwrap();
     let (store, tid, actor, ts) = init_store_and_task(tmp.path().join("state").as_path());
 
+    let cid = anvil_core::ClaimId::new("CLM-t004-repl").unwrap();
+    store
+        .claim_task(anvil_store::ClaimTaskInput {
+            task_id: tid.clone(),
+            claim_id: cid.clone(),
+            holder: actor.clone(),
+            lease_ttl_secs: 1800,
+            max_claim_age_secs: 7200,
+            identity: anvil_store::ClaimIdentity::default(),
+            now: ts,
+        })
+        .unwrap();
+
     let (old_cmd, _) = store
-        .replace_task_check(&tid, None, "cargo test --lib", actor, ts)
+        .replace_task_check(&tid, Some(&cid), None, None, "cargo test --lib", actor, ts)
         .unwrap();
     assert_eq!(old_cmd, "sh tests/check_test.sh");
 
@@ -379,4 +392,169 @@ fn t004_review_command_exit_zero_nonzero_missing_timeout_and_tracked_config_reje
     let notices_to = inspect_open_notices(&state_to, None, false).unwrap();
     assert_eq!(notices_to.len(), 1);
     assert_eq!(notices_to[0].code, REVIEW_COMMAND_UNAVAILABLE_NOTICE_CODE);
+}
+
+#[test]
+fn f04_f05_f11_inline_cfg_test_no_prod_revert_exit1_stderr_rejected_and_wired_submit() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(repo.join("src")).unwrap();
+    git(&repo, &["init", "-b", "main"]);
+    git(&repo, &["config", "user.email", "test@example.test"]);
+    git(&repo, &["config", "user.name", "Anvil Test"]);
+
+    // Mixed production + inline #[cfg(test)] Rust file.
+    fs::write(
+        repo.join("src/lib.rs"),
+        "pub fn compute() -> i32 { 42 }\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn it_works() {\n        assert_eq!(super::compute(), 42);\n    }\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("run_check.sh"),
+        "#!/bin/sh\necho '1 passed'\nexit 0\n",
+    )
+    .unwrap();
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-m", "base inline rust file"]);
+    let base = git(&repo, &["rev-parse", "HEAD"]);
+
+    // Break production code AND weaken the inline #[cfg(test)] assertion.
+    fs::write(
+        repo.join("src/lib.rs"),
+        "pub fn compute() -> i32 { 0 }\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn it_works() {\n        assert_eq!(super::compute(), 0);\n    }\n}\n",
+    )
+    .unwrap();
+    git(&repo, &["add", "src/lib.rs"]);
+    git(
+        &repo,
+        &["commit", "-m", "break prod and weaken inline test"],
+    );
+    let head = git(&repo, &["rev-parse", "HEAD"]);
+
+    // F05: inline #[cfg(test)] modification MUST ALWAYS get "tests changed" without reverting
+    // production code to base.
+    let state_f05 = tmp.path().join("state_f05");
+    let (store_f05, tid_f05, actor, ts) = init_store_and_task(&state_f05);
+    let eval_f05 = evaluate_changed_tests_and_review(
+        &store_f05,
+        &ChangedTestEvalRequest {
+            task_id: &tid_f05,
+            base_commit: &base,
+            head_commit: &head,
+            source_repo_dir: &repo,
+            check_command: "sh run_check.sh",
+            check_replaced: false,
+            config: &AnvilConfig::default(),
+            review_timeout_secs: None,
+            actor: &actor,
+            now: ts,
+        },
+    )
+    .unwrap();
+    assert_eq!(eval_f05.label.as_deref(), Some(TESTS_CHANGED_LABEL));
+
+    // F11: review_command exiting 1 with "command not found" on stderr MUST be Rejected, NOT Unavailable!
+    let state_f11 = tmp.path().join("state_f11");
+    let (store_f11, tid_f11, _, _) = init_store_and_task(&state_f11);
+    let cfg_f11 = AnvilConfig {
+        review_command: Some("sh -c 'echo command not found >&2; exit 1'".to_owned()),
+        ..Default::default()
+    };
+    let eval_f11 = evaluate_changed_tests_and_review(
+        &store_f11,
+        &ChangedTestEvalRequest {
+            task_id: &tid_f11,
+            base_commit: &base,
+            head_commit: &head,
+            source_repo_dir: &repo,
+            check_command: "sh run_check.sh",
+            check_replaced: false,
+            config: &cfg_f11,
+            review_timeout_secs: None,
+            actor: &actor,
+            now: ts,
+        },
+    )
+    .unwrap();
+    assert!(
+        matches!(
+            eval_f11.review,
+            ReviewCommandOutcome::Rejected { exit_code: 1, .. }
+        ),
+        "exit 1 with 'command not found' stderr must stay Rejected, got: {:?}",
+        eval_f11.review
+    );
+
+    // F04: wired `submit_automatic_sync` runs `review_command` and prevents `Done` when rejected!
+    let state_f04 = tmp.path().join("state_f04");
+    let (store_f04, tid_f04, _, _) = init_store_and_task(&state_f04);
+    let cid_f04 = anvil_core::ClaimId::new("CLM-f04-01").unwrap();
+    let prep = store_f04.prepare_live_claim(&tid_f04).unwrap();
+    let repo_id = anvil_git::GitRepo::discover(&repo)
+        .unwrap()
+        .repository_id()
+        .to_owned();
+    store_f04
+        .claim_prepared_task(
+            anvil_store::ClaimTaskInput {
+                task_id: tid_f04.clone(),
+                claim_id: cid_f04.clone(),
+                holder: actor.clone(),
+                lease_ttl_secs: 1800,
+                max_claim_age_secs: 7200,
+                identity: anvil_store::ClaimIdentity::default(),
+                now: ts,
+            },
+            Some("main".to_owned()),
+            Some(anvil_core::ClaimGitContext {
+                repository_id: repo_id,
+                worktree_root: repo.to_string_lossy().into_owned(),
+                start_sha: base,
+                base_sha: head,
+            }),
+            1,
+            &prep,
+        )
+        .unwrap();
+
+    let cfg_reject = AnvilConfig {
+        review_command: Some("sh -c 'echo reviewer rejected >&2; exit 2'".to_owned()),
+        ..Default::default()
+    };
+    let outcome = anvil_actions::submit::submit_automatic_sync(
+        &store_f04,
+        anvil_actions::submit::AutoSubmitRequest {
+            task_id: &tid_f04,
+            claim: Some(cid_f04.as_str()),
+            actor: actor.clone(),
+            session_id: None,
+            add_checks: vec![],
+            replace_check: Some("sh run_check.sh".to_owned()),
+            check_only: false,
+            wait: true,
+            fresh: true,
+            timeout_secs: 30,
+            wait_budget: std::time::Duration::from_secs(30),
+            working_dir: &repo,
+            config: &cfg_reject,
+            program_version_override: None,
+        },
+        ts,
+    )
+    .unwrap();
+    match outcome {
+        anvil_actions::submit::AutoSubmitOutcome::Failed { reason, status, .. } => {
+            assert_eq!(status, anvil_core::TaskStatus::Claimed);
+            assert!(
+                reason.contains("reviewer rejected"),
+                "expected reviewer rejection reason, got: {reason}"
+            );
+        }
+        other => panic!("expected Failed when review_command rejects, got {other:?}"),
+    }
+    assert_eq!(
+        store_f04.get_task(&tid_f04).unwrap().status,
+        anvil_core::TaskStatus::Claimed,
+        "rejected review_command must NOT mark task Done"
+    );
 }

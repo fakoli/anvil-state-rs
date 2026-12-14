@@ -837,6 +837,15 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
                 )?;
                 expect_one_row(rows, event.seq, "task_status_changed")?;
             }
+            if data.from == TaskStatus::Done
+                && data.to != TaskStatus::Done
+                && table_exists(tx, "task_landings")?
+            {
+                tx.execute(
+                    "DELETE FROM task_landings WHERE task_id = ?1",
+                    params![data.task_id.as_str()],
+                )?;
+            }
         }
         EventPayload::TaskClaimed(data) => {
             if data.generation == 0 {
