@@ -649,3 +649,270 @@ fn r2_02_r2_10_multi_command_replay_and_oversized_detail_sanitization() {
     assert_eq!(eval.original_tests_passed, Some(false));
     assert_eq!(eval.label.as_deref(), Some(TESTS_CHANGED_LABEL));
 }
+
+#[test]
+fn r3_01_r3_02_r3_03_review_rejection_reopens_done_guards_custody_and_truncates_utf8_bytes() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(repo.join("tests")).unwrap();
+    git(&repo, &["init", "-b", "main"]);
+    git(&repo, &["config", "user.email", "test@example.test"]);
+    git(&repo, &["config", "user.name", "Anvil Test"]);
+
+    fs::write(repo.join("value.txt"), "ok\n").unwrap();
+    fs::write(
+        repo.join("tests/check_test.sh"),
+        "#!/bin/sh\necho '1 passed'\nexit 0\n",
+    )
+    .unwrap();
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-m", "base commit"]);
+    let base = git(&repo, &["rev-parse", "HEAD"]);
+
+    let state_dir = tmp.path().join("state");
+    let (store, tid, actor, ts) = init_store_and_task(&state_dir);
+    let cid1 = anvil_core::ClaimId::new("CLM-r3-01").unwrap();
+    let prep = store.prepare_live_claim(&tid).unwrap();
+    let repo_id = anvil_git::GitRepo::discover(&repo)
+        .unwrap()
+        .repository_id()
+        .to_owned();
+    store
+        .claim_prepared_task(
+            anvil_store::ClaimTaskInput {
+                task_id: tid.clone(),
+                claim_id: cid1.clone(),
+                holder: actor.clone(),
+                lease_ttl_secs: 1800,
+                max_claim_age_secs: 7200,
+                identity: anvil_store::ClaimIdentity::default(),
+                now: ts,
+            },
+            Some("main".to_owned()),
+            Some(anvil_core::ClaimGitContext {
+                repository_id: repo_id.clone(),
+                worktree_root: repo.to_string_lossy().into_owned(),
+                start_sha: base.clone(),
+                base_sha: base.clone(),
+            }),
+            1,
+            &prep,
+        )
+        .unwrap();
+
+    // First, pass on a clean commit so the task transitions to `Done` with `checked_commit == c1`.
+    fs::write(repo.join("value.txt"), "v1\n").unwrap();
+    git(&repo, &["add", "value.txt"]);
+    git(&repo, &["commit", "-m", "v1"]);
+    let c1 = git(&repo, &["rev-parse", "HEAD"]);
+    let done_outcome = anvil_actions::submit::submit_automatic(
+        &store,
+        anvil_actions::submit::AutoSubmitRequest {
+            task_id: &tid,
+            claim: Some(cid1.as_str()),
+            actor: actor.clone(),
+            session_id: None,
+            add_checks: vec![],
+            replace_check: None,
+            check_only: false,
+            wait: true,
+            fresh: true,
+            timeout_secs: 30,
+            wait_budget: std::time::Duration::from_secs(30),
+            working_dir: &repo,
+            config: &AnvilConfig::default(),
+            program_version_override: None,
+        },
+        None,
+        ts,
+    )
+    .unwrap();
+    assert!(matches!(
+        done_outcome,
+        anvil_actions::submit::AutoSubmitOutcome::Done { .. }
+    ));
+    assert_eq!(
+        store.get_task(&tid).unwrap().status,
+        anvil_core::TaskStatus::Done
+    );
+
+    // R3-01 + R3-03: Commit `c2` (on the Done task) and resubmit through `submit_automatic` with
+    // a rejecting `review_command` printing 700x `"→"` (2100 UTF-8 bytes in 700 chars > 2048B).
+    fs::write(repo.join("value.txt"), "v2\n").unwrap();
+    git(&repo, &["add", "value.txt"]);
+    git(&repo, &["commit", "-m", "v2 rejected by review"]);
+    let c2 = git(&repo, &["rev-parse", "HEAD"]);
+
+    let arrows = "→".repeat(700);
+    let reject_script = tmp.path().join("reject_utf8.sh");
+    fs::write(
+        &reject_script,
+        format!("#!/bin/sh\necho 'utf8-reject-{arrows}' >&2\nexit 2\n"),
+    )
+    .unwrap();
+    let cfg_utf8 = AnvilConfig {
+        review_command: Some(format!("sh {}", reject_script.display())),
+        review_scope: "all".to_owned(),
+        ..Default::default()
+    };
+    let rej_done = anvil_actions::submit::submit_automatic(
+        &store,
+        anvil_actions::submit::AutoSubmitRequest {
+            task_id: &tid,
+            claim: None,
+            actor: actor.clone(),
+            session_id: None,
+            add_checks: vec![],
+            replace_check: None,
+            check_only: false,
+            wait: true,
+            fresh: true,
+            timeout_secs: 30,
+            wait_budget: std::time::Duration::from_secs(30),
+            working_dir: &repo,
+            config: &cfg_utf8,
+            program_version_override: None,
+        },
+        None,
+        ts,
+    )
+    .unwrap();
+    match rej_done {
+        anvil_actions::submit::AutoSubmitOutcome::Failed {
+            status,
+            reason,
+            returned_to_claimed,
+            ..
+        } => {
+            assert_ne!(
+                status,
+                anvil_core::TaskStatus::Done,
+                "Done task must reopen"
+            );
+            assert!(returned_to_claimed);
+            assert!(
+                reason.contains("utf8-reject-→"),
+                "exact UTF-8 truncated reviewer output must be surfaced: {reason}"
+            );
+            assert!(
+                reason.len() <= 2048,
+                "truncated reviewer detail must be <= 2048 UTF-8 bytes (got {})",
+                reason.len()
+            );
+        }
+        other => panic!("expected Failed on Done-task review rejection, got {other:?}"),
+    }
+    // `checked_commit` must remain `c1` (NOT `c2`!).
+    let task_now = store.get_task(&tid).unwrap();
+    let check_results = store.list_check_results(Some(&tid)).unwrap();
+    let pending_checks = store.list_pending_checks(Some(&tid)).unwrap();
+    let added_checks = store.list_added_checks(&tid).unwrap();
+    let status_view = anvil_actions::submit::inspect_task_check_status(
+        &task_now,
+        store.latest_git_claim_for_task(&tid).unwrap().as_ref(),
+        added_checks,
+        &check_results,
+        &pending_checks,
+        &repo,
+    );
+    assert_eq!(
+        status_view.checked_commit.as_deref(),
+        Some(c1.as_str()),
+        "review-rejected commit {c2} must NOT become checked_commit"
+    );
+    assert_ne!(status_view.checked_commit.as_deref(), Some(c2.as_str()));
+
+    // R3-02: Non-raced `Claimed` rejection leaves `checked_commit != Some(c3)` AND displaced
+    // claim during worker rejection fails custody (`ClaimPreparationChanged`), cancels pending
+    // check, and writes zero `"review rejected"` labels for `c3`.
+    let active_cid = task_now.active_claim_id.expect("reopened claim");
+    fs::write(repo.join("value.txt"), "v3\n").unwrap();
+    git(&repo, &["add", "value.txt"]);
+    git(&repo, &["commit", "-m", "v3"]);
+    let c3 = git(&repo, &["rev-parse", "HEAD"]);
+    let snap3 = anvil_git::snapshot::snapshot_clean_checkout(&repo).unwrap();
+
+    // Enqueue a pending check for `active_cid`, then displace `active_cid` BEFORE the worker runs
+    // `commit_automatic_submit_failure_with_labels` (simulating a mid-review displacement race).
+    let check_id = "chk-r3-displaced".to_owned();
+    store
+        .record_check_queued(
+            anvil_core::CheckQueuedData {
+                check_id: check_id.clone(),
+                task_id: tid.clone(),
+                claim_id: Some(active_cid.clone()),
+                commands: vec!["sh tests/check_test.sh".to_owned()],
+                commit_sha: c3.clone(),
+                tree_sha: snap3.tree.clone(),
+                status: anvil_core::PendingCheckStatus::Queued,
+                worker_attempts: 0,
+                worker_pid: None,
+                fresh: true,
+            },
+            actor.clone(),
+            ts,
+        )
+        .unwrap();
+    // Displace the active claim before the worker executes.
+    store
+        .force_release_claim(&active_cid, "displaced during review", actor.clone(), ts)
+        .unwrap();
+    let runner_cfg = anvil_actions::checks::CheckRunnerConfig::from_anvil_config(&cfg_utf8);
+    anvil_actions::submit::run_queued_check_worker(
+        &store,
+        &repo,
+        Some(&check_id),
+        &runner_cfg,
+        &cfg_utf8,
+        &actor,
+        None,
+        ts,
+    )
+    .unwrap();
+    let pending_after = store
+        .list_pending_checks(Some(&tid))
+        .unwrap()
+        .into_iter()
+        .find(|p| p.check_id == check_id)
+        .expect("pending row");
+    assert_eq!(
+        pending_after.status,
+        anvil_core::PendingCheckStatus::Cancelled,
+        "displaced worker row must transition to Cancelled, never stay Running"
+    );
+    let labels_for_c3: Vec<_> = store
+        .list_task_labels(Some(&tid))
+        .unwrap()
+        .into_iter()
+        .filter(|l| l.commit_sha.as_deref() == Some(c3.as_str()))
+        .collect();
+    assert!(
+        labels_for_c3.is_empty(),
+        "displaced worker must write zero labels for c3: {labels_for_c3:?}"
+    );
+
+    // Also verify direct custody rejection on `commit_automatic_submit_failure_with_labels`.
+    let err = store
+        .commit_automatic_submit_failure_with_labels(
+            &tid,
+            Some(&active_cid),
+            Vec::new(),
+            vec![anvil_core::TaskLabelRecordedData {
+                task_id: tid.clone(),
+                label: "review rejected".to_owned(),
+                commit_sha: Some(c3),
+                detail: Some("should not persist".to_owned()),
+                replaced_check_old: None,
+                replaced_check_new: None,
+                review_command: Some("sh reject.sh".to_owned()),
+            }],
+            None,
+            actor,
+            ts,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(err, anvil_store::StoreError::ClaimPreparationChanged),
+        "displaced claim must fail with ClaimPreparationChanged, got: {err:?}"
+    );
+}

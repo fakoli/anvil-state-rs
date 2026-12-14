@@ -835,7 +835,7 @@ fn contains_skip_marker(added_line: &str) -> bool {
         || lower.contains("t.skipnow(")
 }
 
-fn sanitize_label_detail(raw: &str) -> String {
+pub(crate) fn sanitize_label_detail(raw: &str) -> String {
     const MAX_LABEL_DETAIL_BYTES: usize = 2048;
     let redacted = redact_text(raw);
     let mut cleaned = String::with_capacity(redacted.len().min(MAX_LABEL_DETAIL_BYTES));

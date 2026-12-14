@@ -3938,8 +3938,43 @@ impl Store {
         actor: ActorId,
         now: Timestamp,
     ) -> Result<Vec<Event>, StoreError> {
+        self.commit_automatic_submit_failure_with_labels(
+            task_id,
+            claim_id,
+            results,
+            Vec::new(),
+            pending_update,
+            actor,
+            now,
+        )
+    }
+
+    /// Atomically record failed automatic check result(s) and optional `TaskLabelRecorded` labels
+    /// while verifying active claim custody under `state.lock` (`R3-01`, `R3-02`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_automatic_submit_failure_with_labels(
+        &self,
+        task_id: &TaskId,
+        claim_id: Option<&ClaimId>,
+        results: Vec<CheckCompletedData>,
+        labels: Vec<TaskLabelRecordedData>,
+        pending_update: Option<CheckQueuedData>,
+        actor: ActorId,
+        now: Timestamp,
+    ) -> Result<Vec<Event>, StoreError> {
         for data in &results {
             validate_check_completed_data(data)?;
+        }
+        for label in &labels {
+            validate_task_label_data(label)?;
+            if label.task_id != *task_id {
+                return Err(StoreError::InvalidCheckResult {
+                    reason: format!(
+                        "task label task_id `{}` does not match target task `{task_id}`",
+                        label.task_id
+                    ),
+                });
+            }
         }
         let target_id = task_id.to_string();
         self.run_locked_mutation(
@@ -4005,9 +4040,12 @@ impl Store {
                 if let Some(ref pending) = pending_update {
                     completed_check_ids.insert(pending.check_id.clone());
                 }
-                let mut payloads = Vec::with_capacity(results.len() + 4);
+                let mut payloads = Vec::with_capacity(results.len() + labels.len() + 4);
                 for data in results {
                     payloads.push(EventPayload::CheckCompleted(data));
+                }
+                for label in labels {
+                    payloads.push(EventPayload::TaskLabelRecorded(label));
                 }
                 if let (Some(expected_cid), Some(reason)) = (claim_id, auto_block_reason) {
                     for row in projection::list_pending_checks(conn, Some(task_id))? {
@@ -4069,8 +4107,45 @@ impl Store {
         actor: ActorId,
         now: Timestamp,
     ) -> Result<(Option<ClaimId>, Vec<Event>), StoreError> {
+        self.commit_automatic_submit_reopen_on_failure_with_labels(
+            task_id,
+            results,
+            Vec::new(),
+            pending_update,
+            reopen,
+            reason,
+            actor,
+            now,
+        )
+    }
+
+    /// Atomically record failed resubmission checks + optional `TaskLabelRecorded` labels on a
+    /// previously `done` task AND return the task to the submitting `actor` (`R3-01`, `R3-02`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_automatic_submit_reopen_on_failure_with_labels(
+        &self,
+        task_id: &TaskId,
+        results: Vec<CheckCompletedData>,
+        labels: Vec<TaskLabelRecordedData>,
+        pending_update: Option<CheckQueuedData>,
+        reopen: ReopenClaimInput,
+        reason: String,
+        actor: ActorId,
+        now: Timestamp,
+    ) -> Result<(Option<ClaimId>, Vec<Event>), StoreError> {
         for data in &results {
             validate_check_completed_data(data)?;
+        }
+        for label in &labels {
+            validate_task_label_data(label)?;
+            if label.task_id != *task_id {
+                return Err(StoreError::InvalidCheckResult {
+                    reason: format!(
+                        "task label task_id `{}` does not match target task `{task_id}`",
+                        label.task_id
+                    ),
+                });
+            }
         }
         let target_id = task_id.to_string();
         self.run_locked_mutation(
@@ -4142,9 +4217,12 @@ impl Store {
                         projection::check_checkout_available(conn, git, branch.as_deref()).is_ok()
                     });
 
-                let mut payloads = Vec::with_capacity(results.len() + 3);
+                let mut payloads = Vec::with_capacity(results.len() + labels.len() + 3);
                 for data in results {
                     payloads.push(EventPayload::CheckCompleted(data));
+                }
+                for label in labels {
+                    payloads.push(EventPayload::TaskLabelRecorded(label));
                 }
                 if let Some(pending) = pending_update {
                     payloads.push(EventPayload::CheckQueued(pending));

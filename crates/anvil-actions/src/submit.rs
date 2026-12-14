@@ -1493,43 +1493,72 @@ fn finalize_prepared_results(
                         "review_command `{command}` rejected submission (exit {exit_code}): {output}"
                     )
                 };
-                if let Some(pending) = worker_pending_complete.or(pending_update) {
-                    // Persist the passing check results + worker completion atomically under
-                    // `state.lock`, and record the redacted rejection detail so
-                    // `collect_completed_worker_outcome` surfaces the exact reviewer error (`R2-03`).
-                    let safe_detail = anvil_core::redact_text(&reject_reason)
-                        .chars()
-                        .map(|c| {
-                            if matches!(c, '\n' | '\r' | '\t') {
-                                ' '
-                            } else {
-                                c
-                            }
-                        })
-                        .filter(|&c| !c.is_control() && !anvil_core::is_bidi_control(c))
-                        .take(1800)
-                        .collect::<String>();
-                    let _ = store.record_task_label(
-                        anvil_core::TaskLabelRecordedData {
-                            task_id: task.task_id.clone(),
-                            label: "review rejected".to_owned(),
-                            commit_sha: Some(commit_sha.trim().to_owned()),
-                            detail: Some(safe_detail),
-                            replaced_check_old: None,
-                            replaced_check_new: None,
-                            review_command: Some(command),
-                        },
-                        actor.clone(),
-                        now,
-                    );
-                    let _ = store.commit_automatic_submit_failure(
-                        &task.task_id,
-                        active_claim.map(|c| &c.claim_id),
-                        completed_payloads,
-                        Some(pending),
-                        actor.clone(),
-                        now,
-                    );
+                let safe_detail = crate::changed_tests::sanitize_label_detail(&reject_reason);
+                let mut reject_labels = deferred.pending_labels;
+                reject_labels.push(anvil_core::TaskLabelRecordedData {
+                    task_id: task.task_id.clone(),
+                    label: "review rejected".to_owned(),
+                    commit_sha: Some(commit_sha.trim().to_owned()),
+                    detail: Some(safe_detail.clone()),
+                    replaced_check_old: None,
+                    replaced_check_new: None,
+                    review_command: Some(command),
+                });
+                let pending_for_commit = worker_pending_complete.or(pending_update);
+
+                // Do NOT persist passing `completed_payloads` as verified `CheckCompleted` proof
+                // for a review-rejected commit, and propagate custody/store errors with `?` (`R3-01`, `R3-02`).
+                if task.status == TaskStatus::Done {
+                    let lease_ttl = i64::try_from(config.default_lease_secs).unwrap_or(1800);
+                    let max_age = DEFAULT_MAX_CLAIM_AGE_SECS.max(lease_ttl);
+                    let (new_claim_id, _) = store
+                        .commit_automatic_submit_reopen_on_failure_with_labels(
+                            &task.task_id,
+                            Vec::new(),
+                            reject_labels,
+                            pending_for_commit,
+                            ReopenClaimInput {
+                                lease_ttl_secs: lease_ttl,
+                                max_age_secs: max_age,
+                                session_id: session_id.map(ToOwned::to_owned),
+                                branch: None,
+                                git_context: None,
+                            },
+                            safe_detail,
+                            actor.clone(),
+                            now,
+                        )?;
+                    for notice in deferred.pending_notices {
+                        let _ = anvil_core::record_notice(store.state_dir(), notice, now);
+                    }
+                    let (status, returned_to_claimed) = if new_claim_id.is_some() {
+                        (TaskStatus::Claimed, true)
+                    } else {
+                        (TaskStatus::Ready, false)
+                    };
+                    return Ok(AutoSubmitOutcome::Failed {
+                        task_id: task.task_id.clone(),
+                        claim_id: new_claim_id,
+                        commit_sha: commit_sha.to_owned(),
+                        tree_sha: tree_sha.to_owned(),
+                        status,
+                        returned_to_claimed,
+                        reason: reject_reason,
+                        checks: summaries,
+                    });
+                }
+
+                store.commit_automatic_submit_failure_with_labels(
+                    &task.task_id,
+                    active_claim.map(|c| &c.claim_id),
+                    Vec::new(),
+                    reject_labels,
+                    pending_for_commit,
+                    actor.clone(),
+                    now,
+                )?;
+                for notice in deferred.pending_notices {
+                    let _ = anvil_core::record_notice(store.state_dir(), notice, now);
                 }
                 return Ok(AutoSubmitOutcome::Failed {
                     task_id: task.task_id.clone(),
@@ -1719,7 +1748,9 @@ fn collect_completed_worker_outcome(
                 "check superseded by a newer submission".to_owned()
             }
             _ => {
-                if !summaries.is_empty() && summaries.iter().all(|s| s.outcome.is_reusable_pass()) {
+                if summaries.iter().any(|s| !s.outcome.is_reusable_pass()) {
+                    format_failure_reason(&summaries)
+                } else {
                     let exact_detail =
                         store
                             .list_task_labels(Some(&task.task_id))
@@ -1732,11 +1763,13 @@ fn collect_completed_worker_outcome(
                                         l.label == "review rejected"
                                             && l.commit_sha.as_deref() == Some(commit_sha)
                                     })
-                                    .and_then(|l| l.detail)
+                                    .map(|l| {
+                                        l.detail.unwrap_or_else(|| {
+                                            "review_command rejected submission".to_owned()
+                                        })
+                                    })
                             });
-                    exact_detail.unwrap_or_else(|| "review_command rejected submission".to_owned())
-                } else {
-                    format_failure_reason(&summaries)
+                    exact_detail.unwrap_or_else(|| format_failure_reason(&summaries))
                 }
             }
         }
