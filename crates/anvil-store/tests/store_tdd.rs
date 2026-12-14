@@ -33,9 +33,13 @@ fn record_passing_checks_for_task(
     store: &Store,
     task_id: &TaskId,
     claim_id: &ClaimId,
+    commit_sha: Option<&str>,
     now: Timestamp,
 ) {
     let task = store.get_task(task_id).unwrap();
+    let commit = commit_sha
+        .unwrap_or("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+        .to_owned();
     for (idx, cmd) in task
         .verification_contract
         .required_commands
@@ -59,7 +63,7 @@ fn record_passing_checks_for_task(
                     check_id: None,
                     task_id: task_id.clone(),
                     claim_id: Some(claim_id.clone()),
-                    commit_sha: Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned()),
+                    commit_sha: Some(commit.clone()),
                     reuse_inputs,
                     reuse_key,
                     outcome: CheckOutcomeKind::Passed,
@@ -567,7 +571,13 @@ fn day1_multi_prd_lifecycle_guards_and_replay_from_empty_equivalence() {
     ));
 
     // Record passing local check_results for every required command
-    record_passing_checks_for_task(&store, &t1, &clm1, ev_time.checked_add_secs(21).unwrap());
+    record_passing_checks_for_task(
+        &store,
+        &t1,
+        &clm1,
+        Some("abcdef1"),
+        ev_time.checked_add_secs(21).unwrap(),
+    );
 
     // Mismatched evidence_digest in AcceptanceProof MUST fail even after local checks pass!
     let mut bad_digest_acc = acceptance.clone();
@@ -1239,6 +1249,7 @@ fn regression_evidence_digest_order_duplicate_proofs_expiry_self_verify_and_acce
         &store,
         &task_id,
         &claim_id,
+        None,
         claim_t.checked_add_secs(26).unwrap(),
     );
 
@@ -4029,7 +4040,13 @@ fn task_revised_rejects_stale_cas_non_editable_statuses_and_invalid_inputs() {
     assert_not_editable(&t_cas, 23);
 
     // Accepted & Done
-    record_passing_checks_for_task(&store, &t_cas, &claim_id, t0.checked_add_secs(24).unwrap());
+    record_passing_checks_for_task(
+        &store,
+        &t_cas,
+        &claim_id,
+        None,
+        t0.checked_add_secs(24).unwrap(),
+    );
     let proof = AcceptanceProof {
         id: ProofId::new("PRF-ACC-1").unwrap(),
         project_id: ProjectId::new("anvil-v03-guards").unwrap(),
@@ -5483,5 +5500,375 @@ fn t110_r2_accept_failed_task_guards_status_zero_failures_cancels_pending_and_ca
         1,
         "duplicates must be deduplicated"
     );
+    assert_eq!(store.get_task(&task_id).unwrap().status, TaskStatus::Done);
+}
+
+#[test]
+fn t108_stale_prior_claim_or_prior_commit_check_results_cannot_authorize_unchecked_commit() {
+    let dir = tempfile::tempdir().unwrap();
+    let project_id = ProjectId::new("t108-gate").unwrap();
+    let prd_id = PrdId::new("PRD-default").unwrap();
+    let task_id = TaskId::new("T001").unwrap();
+    let lead = actor("human:lead");
+    let reviewer = actor("human:reviewer");
+    let worker1 = actor("agent:worker-1");
+    let worker2 = actor("agent:worker-2");
+    let checker = actor("agent:checker");
+    let t0 = ts("2026-12-14T10:00:00Z");
+
+    let store = Store::init(
+        dir.path(),
+        project_id.clone(),
+        "T108 Gate".to_owned(),
+        lead.clone(),
+        t0,
+        EvidenceGatePolicy::default(),
+    )
+    .unwrap();
+    store
+        .create_prd(
+            prd_id.clone(),
+            "Default".to_owned(),
+            sha256_hex(b"prd"),
+            lead.clone(),
+            t0.checked_add_secs(1).unwrap(),
+        )
+        .unwrap();
+    let lead_auth = ApprovalAuthority::human_confirmed(lead.clone());
+    store
+        .transition_prd(
+            &prd_id,
+            PrdStatus::Approved,
+            None,
+            Some(&lead_auth),
+            lead.clone(),
+            t0.checked_add_secs(2).unwrap(),
+        )
+        .unwrap();
+    let cmd = "cargo test --locked".to_owned();
+    store
+        .create_task(
+            CreateTaskInput {
+                task_id: task_id.clone(),
+                prd_id: prd_id.clone(),
+                title: "T108 check scoping".to_owned(),
+                acceptance_criteria: vec![
+                    "local checks must match active claim and commit".to_owned(),
+                ],
+                verification_contract: VerificationContract {
+                    required_commands: vec![cmd.clone()],
+                    require_diff_proof: false,
+                    require_independent_verification: false,
+                    ..VerificationContract::default()
+                },
+                depends_on: Vec::new(),
+                conflict_files: vec!["src/lib.rs".to_owned()],
+                conflict_groups: Vec::new(),
+            },
+            lead.clone(),
+            t0.checked_add_secs(3).unwrap(),
+        )
+        .unwrap();
+    store
+        .transition_task(
+            &task_id,
+            TaskStatus::Reviewed,
+            None,
+            lead.clone(),
+            t0.checked_add_secs(4).unwrap(),
+        )
+        .unwrap();
+    store
+        .transition_task(
+            &task_id,
+            TaskStatus::Ready,
+            None,
+            lead.clone(),
+            t0.checked_add_secs(5).unwrap(),
+        )
+        .unwrap();
+
+    let commit_a = "1111111111111111111111111111111111111111";
+    let commit_b = "2222222222222222222222222222222222222222";
+    let record_check = |result_id: &str,
+                        claim_id: &ClaimId,
+                        commit_sha: &str,
+                        outcome: CheckOutcomeKind,
+                        when: Timestamp| {
+        let reuse = CheckReuseInputs {
+            tree: commit_sha.to_owned(),
+            command: cmd.clone(),
+            working_dir_rel: ".".to_owned(),
+            os: "linux-x86_64".to_owned(),
+            program_version: "unknown".to_owned(),
+            setup_commands: Vec::new(),
+            check_env: std::collections::BTreeMap::new(),
+        };
+        let reuse_key = reuse.reuse_key().unwrap();
+        store
+            .record_check_completed(
+                CheckCompletedData {
+                    result_id: result_id.to_owned(),
+                    check_id: None,
+                    task_id: task_id.clone(),
+                    claim_id: Some(claim_id.clone()),
+                    commit_sha: Some(commit_sha.to_owned()),
+                    reuse_inputs: reuse,
+                    reuse_key,
+                    outcome,
+                    exit_code: Some(if outcome.is_reusable_pass() { 0 } else { 1 }),
+                    attempt_count: 1,
+                    test_count: None,
+                    output_extract: "out".to_owned(),
+                    next_step: None,
+                    reused_from_result_id: None,
+                    duration_ms: 5,
+                },
+                checker.clone(),
+                when,
+            )
+            .unwrap();
+    };
+    let make_bundle = |proof_id: &str, head_commit: Option<&str>, when: Timestamp| EvidenceBundle {
+        command_proofs: vec![CommandProof {
+            id: ProofId::new(proof_id).unwrap(),
+            command: cmd.clone(),
+            exit_code: 0,
+            stdout_sha256: sha256_hex(b"ok"),
+            stderr_sha256: sha256_hex(b""),
+            duration_ms: 5,
+            recorded_at: when,
+            working_dir_rel: None,
+        }],
+        diff_proofs: head_commit
+            .map(|sha| {
+                vec![DiffProof {
+                    id: ProofId::new(format!("{proof_id}-D")).unwrap(),
+                    base_commit: Some("0000000000000000000000000000000000000000".to_owned()),
+                    head_commit: Some(sha.to_owned()),
+                    files_changed: vec!["src/lib.rs".to_owned()],
+                    diff_sha256: sha256_hex(sha.as_bytes()),
+                    recorded_at: when,
+                }]
+            })
+            .unwrap_or_default(),
+        assertion_proofs: Vec::new(),
+    };
+    let reviewer_auth = ApprovalAuthority::human_confirmed(reviewer.clone());
+
+    // Claim 1: commit A passes locally, then commit B is submitted unchecked -> MUST be refused.
+    let clm1 = ClaimId::new("CLM-108-1").unwrap();
+    store
+        .claim_task(ClaimTaskInput {
+            task_id: task_id.clone(),
+            claim_id: clm1.clone(),
+            holder: worker1.clone(),
+            identity: ClaimIdentity::default(),
+            lease_ttl_secs: 600,
+            max_claim_age_secs: 2400,
+            now: t0.checked_add_secs(10).unwrap(),
+        })
+        .unwrap();
+    record_check(
+        "CHK-C1-A",
+        &clm1,
+        commit_a,
+        CheckOutcomeKind::Passed,
+        t0.checked_add_secs(11).unwrap(),
+    );
+    // Submit evidence for newer unchecked commit B on the SAME claim.
+    let ev_b = make_bundle("PRF-C1-B", Some(commit_b), t0.checked_add_secs(12).unwrap());
+    store
+        .submit_evidence(
+            &task_id,
+            &clm1,
+            ev_b.clone(),
+            worker1.clone(),
+            t0.checked_add_secs(12).unwrap(),
+        )
+        .unwrap();
+    let acc_b = AcceptanceProof {
+        id: ProofId::new("PRF-ACC-B").unwrap(),
+        project_id: project_id.clone(),
+        prd_id: prd_id.clone(),
+        task_id: task_id.clone(),
+        claim_id: clm1.clone(),
+        decision: AcceptanceDecision::Approved,
+        reviewer_id: reviewer.clone(),
+        accepted_at: t0.checked_add_secs(13).unwrap(),
+        evidence_digest: ev_b.digest().unwrap(),
+        verified_proof_id: None,
+        rationale: Some("attempt approve unchecked commit B".to_owned()),
+        algorithm: String::new(),
+        public_key: String::new(),
+        signer_id: String::new(),
+        signature: String::new(),
+    };
+    assert!(
+        matches!(
+            store.apply_review(
+                acc_b.clone(),
+                Some(&reviewer_auth),
+                reviewer.clone(),
+                t0.checked_add_secs(13).unwrap(),
+            ),
+            Err(StoreError::Transition(
+                TransitionError::EvidenceGateFailed { .. }
+            ))
+        ),
+        "passing check for commit A must NOT authorize unchecked commit B on the same claim"
+    );
+
+    // Even if commit B fails locally, commit A's earlier pass MUST NOT authorize commit B.
+    record_check(
+        "CHK-C1-B-FAIL",
+        &clm1,
+        commit_b,
+        CheckOutcomeKind::CheckFailed,
+        t0.checked_add_secs(14).unwrap(),
+    );
+    assert!(
+        matches!(
+            store.apply_review(
+                acc_b,
+                Some(&reviewer_auth),
+                reviewer.clone(),
+                t0.checked_add_secs(15).unwrap(),
+            ),
+            Err(StoreError::Transition(
+                TransitionError::EvidenceGateFailed { .. }
+            ))
+        ),
+        "passing check for commit A must NOT authorize failing commit B on the same claim"
+    );
+
+    // Reject & reopen so Claim 2 starts fresh; Claim 1's passing check on commit A MUST NOT
+    // authorize Claim 2 even when Claim 2 submits commit A (or no diff_proof commit)!
+    let rej_c1 = AcceptanceProof {
+        id: ProofId::new("PRF-REJ-C1").unwrap(),
+        project_id: project_id.clone(),
+        prd_id: prd_id.clone(),
+        task_id: task_id.clone(),
+        claim_id: clm1.clone(),
+        decision: AcceptanceDecision::Rejected,
+        reviewer_id: reviewer.clone(),
+        accepted_at: t0.checked_add_secs(16).unwrap(),
+        evidence_digest: ev_b.digest().unwrap(),
+        verified_proof_id: None,
+        rationale: Some("commit B failed".to_owned()),
+        algorithm: String::new(),
+        public_key: String::new(),
+        signer_id: String::new(),
+        signature: String::new(),
+    };
+    store
+        .apply_review(
+            rej_c1,
+            None,
+            reviewer.clone(),
+            t0.checked_add_secs(16).unwrap(),
+        )
+        .unwrap();
+    store
+        .transition_task(
+            &task_id,
+            TaskStatus::Drafted,
+            None,
+            lead.clone(),
+            t0.checked_add_secs(17).unwrap(),
+        )
+        .unwrap();
+    store
+        .transition_task(
+            &task_id,
+            TaskStatus::Reviewed,
+            None,
+            lead.clone(),
+            t0.checked_add_secs(18).unwrap(),
+        )
+        .unwrap();
+    store
+        .transition_task(
+            &task_id,
+            TaskStatus::Ready,
+            None,
+            lead.clone(),
+            t0.checked_add_secs(19).unwrap(),
+        )
+        .unwrap();
+
+    let clm2 = ClaimId::new("CLM-108-2").unwrap();
+    store
+        .claim_task(ClaimTaskInput {
+            task_id: task_id.clone(),
+            claim_id: clm2.clone(),
+            holder: worker2.clone(),
+            identity: ClaimIdentity::default(),
+            lease_ttl_secs: 600,
+            max_claim_age_secs: 2400,
+            now: t0.checked_add_secs(20).unwrap(),
+        })
+        .unwrap();
+    let ev_c2 = make_bundle("PRF-C2-A", Some(commit_a), t0.checked_add_secs(21).unwrap());
+    store
+        .submit_evidence(
+            &task_id,
+            &clm2,
+            ev_c2.clone(),
+            worker2,
+            t0.checked_add_secs(21).unwrap(),
+        )
+        .unwrap();
+    let acc_c2 = AcceptanceProof {
+        id: ProofId::new("PRF-ACC-C2").unwrap(),
+        project_id,
+        prd_id,
+        task_id: task_id.clone(),
+        claim_id: clm2.clone(),
+        decision: AcceptanceDecision::Approved,
+        reviewer_id: reviewer.clone(),
+        accepted_at: t0.checked_add_secs(22).unwrap(),
+        evidence_digest: ev_c2.digest().unwrap(),
+        verified_proof_id: None,
+        rationale: Some("attempt reuse claim 1 check on claim 2".to_owned()),
+        algorithm: String::new(),
+        public_key: String::new(),
+        signer_id: String::new(),
+        signature: String::new(),
+    };
+    assert!(
+        matches!(
+            store.apply_review(
+                acc_c2.clone(),
+                Some(&reviewer_auth),
+                reviewer.clone(),
+                t0.checked_add_secs(22).unwrap(),
+            ),
+            Err(StoreError::Transition(
+                TransitionError::EvidenceGateFailed { .. }
+            ))
+        ),
+        "passing check from claim 1 must NOT authorize claim 2"
+    );
+
+    // Once claim 2 records its own passing local check for commit A, approval + completion succeed!
+    record_check(
+        "CHK-C2-A-PASS",
+        &clm2,
+        commit_a,
+        CheckOutcomeKind::Passed,
+        t0.checked_add_secs(23).unwrap(),
+    );
+    store
+        .apply_review(
+            acc_c2,
+            Some(&reviewer_auth),
+            reviewer.clone(),
+            t0.checked_add_secs(24).unwrap(),
+        )
+        .unwrap();
+    store
+        .complete_task(&task_id, &clm2, reviewer, t0.checked_add_secs(25).unwrap())
+        .unwrap();
     assert_eq!(store.get_task(&task_id).unwrap().status, TaskStatus::Done);
 }

@@ -69,8 +69,10 @@ fn record_passing_local_checks_in_store(
     };
     let store = anvil_store::Store::open(state_dir).expect("open store for check recording");
     let tid = TaskId::new(task_id).expect("valid task id");
-    let cid = claim_id.map(|c| ClaimId::new(c).expect("valid claim id"));
     let task = store.get_task(&tid).expect("load task");
+    let cid = claim_id
+        .map(|c| ClaimId::new(c).expect("valid claim id"))
+        .or_else(|| task.active_claim_id.clone());
     let checker_id = ActorId::new("agent:checker").expect("valid checker actor");
     let now = Timestamp::now();
     let commit = commit_sha
