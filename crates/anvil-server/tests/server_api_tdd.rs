@@ -7511,7 +7511,7 @@ async fn t110_server_proof_projection_inbox_restrictions_and_owner_decisions() {
 
     let pass_inputs = CheckReuseInputs {
         tree: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_owned(),
-        command: "cargo test --locked".to_owned(),
+        command: "cargo test -p anvil-server".to_owned(),
         working_dir_rel: ".".to_owned(),
         os: "linux-x86_64".to_owned(),
         program_version: "1.98.1".to_owned(),
@@ -7548,7 +7548,9 @@ async fn t110_server_proof_projection_inbox_restrictions_and_owner_decisions() {
                 task_id: t1.clone(),
                 label: "tests changed".to_owned(),
                 commit_sha: Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned()),
-                detail: Some("tests/proof_tdd.rs".to_owned()),
+                detail: Some(
+                    "modified: tests/a.rs; deleted: tests/b.rs; skipped: tests/c.rs".to_owned(),
+                ),
                 replaced_check_old: None,
                 replaced_check_new: None,
                 review_command: None,
@@ -7612,7 +7614,11 @@ async fn t110_server_proof_projection_inbox_restrictions_and_owner_decisions() {
     assert_eq!(proof_t1.checks[0].retries, 1);
     assert_eq!(
         proof_t1.changed_tests,
-        vec!["tests/proof_tdd.rs".to_owned()]
+        vec![
+            "tests/a.rs".to_owned(),
+            "tests/b.rs".to_owned(),
+            "tests/c.rs".to_owned(),
+        ]
     );
     assert!(proof_t1.local_machine_statement.contains("local machine"));
     assert_eq!(proof_t1.labels.len(), 1);
@@ -7752,5 +7758,280 @@ async fn t110_server_proof_projection_inbox_restrictions_and_owner_decisions() {
     assert!(
         inbox_empty.tasks.is_empty(),
         "unlabelled done tasks must produce no inbox rows: {inbox_empty:?}"
+    );
+}
+
+#[tokio::test]
+async fn t110_r2_checked_commit_ignores_failures_uses_claim_branch_and_rejects_dismiss_on_landed() {
+    use anvil_core::{
+        CheckCompletedData, CheckOutcomeKind, CheckReuseInputs, ClaimId, TaskLabelRecordedData,
+        TaskLandedRecordedData,
+    };
+    use anvil_store::{ClaimIdentity, ClaimTaskInput};
+
+    let h = TestHarness::new();
+    let git = |args: &[&str]| -> String {
+        let out = std::process::Command::new("git")
+            .current_dir(&h.repo_root)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    };
+    git(&["init", "-b", "main"]);
+    git(&["config", "user.email", "test@example.test"]);
+    git(&["config", "user.name", "Test"]);
+    std::fs::write(h.repo_root.join("a.txt"), "base\n").unwrap();
+    git(&["add", "a.txt"]);
+    git(&["commit", "-m", "base"]);
+
+    // Create task branch `anvil/t001` with commit A (checked).
+    git(&["checkout", "-b", "anvil/t001"]);
+    std::fs::write(h.repo_root.join("a.txt"), "commit-a\n").unwrap();
+    git(&["add", "a.txt"]);
+    git(&["commit", "-m", "commit A"]);
+    let commit_a = git(&["rev-parse", "HEAD"]);
+    git(&["checkout", "main"]);
+
+    let store = Store::open(&h.state_dir).unwrap();
+    let now = Timestamp::now();
+    let actor = ActorId::new("owner-alice").unwrap();
+    let t1 = TaskId::new("T001").unwrap();
+    let claim_id = ClaimId::new("CLM-BRANCH-1").unwrap();
+    for st in [TaskStatus::Reviewed, TaskStatus::Ready] {
+        store
+            .transition_task(&t1, st, None, actor.clone(), now)
+            .unwrap();
+    }
+    store
+        .claim_task_with_branch(
+            ClaimTaskInput {
+                claim_id: claim_id.clone(),
+                task_id: t1.clone(),
+                holder: actor.clone(),
+                lease_ttl_secs: 3600,
+                max_claim_age_secs: 14400,
+                identity: ClaimIdentity::default(),
+                now,
+            },
+            Some("anvil/t001".to_owned()),
+        )
+        .unwrap();
+
+    // Passing check on commit A -> checked_commit == commit_a, head_commit == commit_a, head_unchecked == false!
+    let pass_inputs = CheckReuseInputs {
+        tree: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
+        command: "cargo test -p anvil-server".to_owned(),
+        working_dir_rel: ".".to_owned(),
+        os: "linux-x86_64".to_owned(),
+        program_version: "1.98.1".to_owned(),
+        setup_commands: Vec::new(),
+        check_env: std::collections::BTreeMap::new(),
+    };
+    let pass_key = pass_inputs.reuse_key().unwrap();
+    store
+        .record_check_completed(
+            CheckCompletedData {
+                result_id: "CHKRES-A-PASS".to_owned(),
+                check_id: None,
+                task_id: t1.clone(),
+                claim_id: Some(claim_id.clone()),
+                commit_sha: Some(commit_a.clone()),
+                reuse_inputs: pass_inputs,
+                reuse_key: pass_key,
+                outcome: CheckOutcomeKind::Passed,
+                exit_code: Some(0),
+                attempt_count: 1,
+                test_count: Some(10),
+                output_extract: String::new(),
+                next_step: None,
+                reused_from_result_id: None,
+                duration_ms: 100,
+            },
+            actor.clone(),
+            now,
+        )
+        .unwrap();
+
+    let server = h.build_server(true);
+    let csrf = server.csrf_token().expect("csrf").to_owned();
+    let app = server.router();
+
+    let (_, insp_a): (_, TaskInspectionResponseV2) = read_json(
+        app.clone()
+            .oneshot(get_req(&format!(
+                "/api/v2/repositories/{}/tasks/default/T001/inspection",
+                h.repo_id
+            )))
+            .await
+            .unwrap(),
+    )
+    .await;
+    let proof_a = insp_a.proof.expect("proof on commit A");
+    assert_eq!(proof_a.checked_commit.as_deref(), Some(commit_a.as_str()));
+    assert_eq!(proof_a.head_commit.as_deref(), Some(commit_a.as_str()));
+    assert!(
+        !proof_a.head_unchecked,
+        "clean claim branch HEAD matching checked_commit must not be flagged unchecked even when main differs"
+    );
+
+    // Advance `anvil/t001` to commit B and record a FAILING check on B -> checked_commit MUST remain A and head_unchecked MUST be true!
+    git(&["checkout", "anvil/t001"]);
+    std::fs::write(h.repo_root.join("a.txt"), "commit-b\n").unwrap();
+    git(&["add", "a.txt"]);
+    git(&["commit", "-m", "commit B"]);
+    let commit_b = git(&["rev-parse", "HEAD"]);
+    git(&["checkout", "main"]);
+
+    let fail_inputs = CheckReuseInputs {
+        tree: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_owned(),
+        command: "cargo test -p anvil-server".to_owned(),
+        working_dir_rel: ".".to_owned(),
+        os: "linux-x86_64".to_owned(),
+        program_version: "1.98.1".to_owned(),
+        setup_commands: Vec::new(),
+        check_env: std::collections::BTreeMap::new(),
+    };
+    let fail_key = fail_inputs.reuse_key().unwrap();
+    store
+        .record_check_completed(
+            CheckCompletedData {
+                result_id: "CHKRES-B-FAIL".to_owned(),
+                check_id: None,
+                task_id: t1.clone(),
+                claim_id: Some(claim_id.clone()),
+                commit_sha: Some(commit_b.clone()),
+                reuse_inputs: fail_inputs,
+                reuse_key: fail_key,
+                outcome: CheckOutcomeKind::CheckFailed,
+                exit_code: Some(1),
+                attempt_count: 1,
+                test_count: Some(10),
+                output_extract: "failed on B".to_owned(),
+                next_step: None,
+                reused_from_result_id: None,
+                duration_ms: 100,
+            },
+            actor.clone(),
+            now,
+        )
+        .unwrap();
+
+    let (_, insp_b): (_, TaskInspectionResponseV2) = read_json(
+        app.clone()
+            .oneshot(get_req(&format!(
+                "/api/v2/repositories/{}/tasks/default/T001/inspection",
+                h.repo_id
+            )))
+            .await
+            .unwrap(),
+    )
+    .await;
+    let proof_b = insp_b.proof.expect("proof after fail on B");
+    assert_eq!(
+        proof_b.checked_commit.as_deref(),
+        Some(commit_a.as_str()),
+        "failing check on commit B must NEVER overwrite checked_commit"
+    );
+    assert_eq!(proof_b.head_commit.as_deref(), Some(commit_b.as_str()));
+    assert!(proof_b.head_unchecked);
+
+    // Record a label, land T001, and delete `anvil/t001` -> head_unchecked must be false AND DismissLabel must be rejected (409)!
+    store
+        .record_task_label(
+            TaskLabelRecordedData {
+                task_id: t1.clone(),
+                label: "tests changed".to_owned(),
+                commit_sha: Some(commit_a.clone()),
+                detail: Some("tests/x.rs".to_owned()),
+                replaced_check_old: None,
+                replaced_check_new: None,
+                review_command: None,
+            },
+            actor.clone(),
+            now,
+        )
+        .unwrap();
+    store
+        .record_task_landed(
+            TaskLandedRecordedData {
+                task_id: t1.clone(),
+                commit_sha: Some(commit_a.clone()),
+                manual: false,
+                unchecked_commits: false,
+                reason: None,
+            },
+            actor,
+            now,
+        )
+        .unwrap();
+    git(&["branch", "-D", "anvil/t001"]);
+
+    let (_, insp_landed): (_, TaskInspectionResponseV2) = read_json(
+        app.clone()
+            .oneshot(get_req(&format!(
+                "/api/v2/repositories/{}/tasks/default/T001/inspection",
+                h.repo_id
+            )))
+            .await
+            .unwrap(),
+    )
+    .await;
+    let proof_landed = insp_landed.proof.expect("proof after landing");
+    assert!(proof_landed.landed);
+    assert!(!proof_landed.head_unchecked);
+    assert!(!proof_landed.labels[0].active);
+
+    let (_, snap): (_, RepositorySnapshotResponseV2) = read_json(
+        app.clone()
+            .oneshot(get_req(&format!(
+                "/api/v2/repositories/{}/snapshot",
+                h.repo_id
+            )))
+            .await
+            .unwrap(),
+    )
+    .await;
+    let t1_ver = snap.workflow["versions"]["default:T001"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let (_, prev): (_, PreviewResponseV2) = read_json(
+        app.clone()
+            .oneshot(post_json_req(
+                &format!(
+                    "/api/v2/repositories/{}/tasks/default/T001/preview",
+                    h.repo_id
+                ),
+                &csrf,
+                &serde_json::json!({"action": "dismiss_label", "task_version": t1_ver}),
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    let (st_dismiss, _): (_, serde_json::Value) = read_json(
+        app.clone()
+            .oneshot(post_json_req(
+                &format!(
+                    "/api/v2/repositories/{}/tasks/default/T001/confirm",
+                    h.repo_id
+                ),
+                &csrf,
+                &serde_json::json!({"preview_id": prev.preview_id, "confirmed": true}),
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(
+        st_dismiss,
+        StatusCode::CONFLICT,
+        "dismissing label on an already-landed task must be rejected"
     );
 }

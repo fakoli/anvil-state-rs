@@ -5341,3 +5341,212 @@ fn t101_replay_pending_checks_and_proof_results_and_reject_missing_reuse_inputs(
     let reused = replayed.find_reusable_pass(&reuse_key).unwrap().unwrap();
     assert_eq!(reused.result_id, "CHKRES-0002");
 }
+
+#[test]
+fn t110_r2_accept_failed_task_guards_status_zero_failures_cancels_pending_and_caps_bytes() {
+    use anvil_core::{
+        CheckCompletedData, CheckOutcomeKind, CheckQueuedData, CheckReuseInputs, PendingCheckStatus,
+    };
+    use std::collections::BTreeMap;
+    use tempfile::tempdir;
+
+    let tmp = tempdir().unwrap();
+    let t0 = ts("2026-12-14T00:00:00Z");
+    let lead = actor("owner-alice");
+    let prd_id = PrdId::new("PRD-default").unwrap();
+    let task_id = TaskId::new("T001").unwrap();
+
+    let store = Store::init(
+        tmp.path(),
+        ProjectId::new("accept-fail-guards").unwrap(),
+        "Accept Failure Guards",
+        lead.clone(),
+        t0,
+        EvidenceGatePolicy::default(),
+    )
+    .unwrap();
+    store
+        .create_prd(
+            prd_id.clone(),
+            "Main",
+            sha256_hex(b"main"),
+            lead.clone(),
+            t0.checked_add_secs(1).unwrap(),
+        )
+        .unwrap();
+    store
+        .transition_prd(
+            &prd_id,
+            PrdStatus::Reviewed,
+            None,
+            None,
+            lead.clone(),
+            t0.checked_add_secs(2).unwrap(),
+        )
+        .unwrap();
+    store
+        .transition_prd(
+            &prd_id,
+            PrdStatus::Approved,
+            None,
+            Some(&ApprovalAuthority::human_confirmed(lead.clone())),
+            lead.clone(),
+            t0.checked_add_secs(3).unwrap(),
+        )
+        .unwrap();
+    store
+        .create_task(
+            CreateTaskInput {
+                task_id: task_id.clone(),
+                prd_id: prd_id.clone(),
+                title: "Guard accept_failed_task".to_owned(),
+                acceptance_criteria: vec!["ok".to_owned()],
+                conflict_files: Vec::new(),
+                conflict_groups: Vec::new(),
+                depends_on: Vec::new(),
+                verification_contract: VerificationContract {
+                    required_commands: vec!["cargo test --features a,b".to_owned()],
+                    ..Default::default()
+                },
+            },
+            lead.clone(),
+            t0.checked_add_secs(4).unwrap(),
+        )
+        .unwrap();
+    for st in [TaskStatus::Reviewed, TaskStatus::Ready] {
+        store
+            .transition_task(
+                &task_id,
+                st,
+                None,
+                lead.clone(),
+                t0.checked_add_secs(5).unwrap(),
+            )
+            .unwrap();
+    }
+
+    // 1. Rejects Ready status (even before checking results).
+    let err_ready = store
+        .accept_failed_task(
+            &task_id,
+            "should fail",
+            lead.clone(),
+            t0.checked_add_secs(6).unwrap(),
+        )
+        .unwrap_err();
+    assert!(matches!(err_ready, StoreError::Transition(_)));
+
+    // 2. Rejects Blocked task with ZERO non-passing check results.
+    store
+        .transition_task(
+            &task_id,
+            TaskStatus::Blocked,
+            Some("Blocked without failed check".to_owned()),
+            lead.clone(),
+            t0.checked_add_secs(7).unwrap(),
+        )
+        .unwrap();
+    let err_zero = store
+        .accept_failed_task(
+            &task_id,
+            "no failures",
+            lead.clone(),
+            t0.checked_add_secs(8).unwrap(),
+        )
+        .unwrap_err();
+    assert!(matches!(err_zero, StoreError::InvalidCheckResult { .. }));
+
+    // 3. Queue a pending check and record many failed checks totaling > 2048 bytes (with commas + duplicates).
+    store
+        .record_check_queued(
+            CheckQueuedData {
+                check_id: "CHK-Q1".to_owned(),
+                task_id: task_id.clone(),
+                claim_id: None,
+                commit_sha: "1111111111111111111111111111111111111111".to_owned(),
+                tree_sha: "2222222222222222222222222222222222222222".to_owned(),
+                commands: vec!["cargo test --features a,b".to_owned()],
+                status: PendingCheckStatus::Running,
+                worker_attempts: 1,
+                worker_pid: None,
+                fresh: false,
+            },
+            lead.clone(),
+            t0.checked_add_secs(9).unwrap(),
+        )
+        .unwrap();
+
+    for i in 0..35 {
+        let cmd = if i % 2 == 0 {
+            format!("cargo test --features a,b --test suite_{i:02}_very_long_name_for_cap_check")
+        } else {
+            "cargo test --features a,b".to_owned() // duplicate
+        };
+        let inputs = CheckReuseInputs {
+            tree: "2222222222222222222222222222222222222222".to_owned(),
+            command: cmd,
+            working_dir_rel: ".".to_owned(),
+            os: "linux-x86_64".to_owned(),
+            program_version: "1.98.1".to_owned(),
+            setup_commands: Vec::new(),
+            check_env: BTreeMap::new(),
+        };
+        let rk = inputs.reuse_key().unwrap();
+        store
+            .record_check_completed(
+                CheckCompletedData {
+                    result_id: format!("CHKRES-{i:03}"),
+                    check_id: None,
+                    task_id: task_id.clone(),
+                    claim_id: None,
+                    commit_sha: Some("1111111111111111111111111111111111111111".to_owned()),
+                    reuse_inputs: inputs,
+                    reuse_key: rk,
+                    outcome: CheckOutcomeKind::CheckFailed,
+                    exit_code: Some(1),
+                    attempt_count: 1,
+                    test_count: Some(1),
+                    output_extract: "boom".to_owned(),
+                    next_step: None,
+                    reused_from_result_id: None,
+                    duration_ms: 10,
+                },
+                lead.clone(),
+                t0.checked_add_secs(10 + i).unwrap(),
+            )
+            .unwrap();
+    }
+
+    // 4. Succeeds cleanly: cancels Running pending check, deduplicates & caps <= 2048 bytes, and transitions to Done.
+    let events = store
+        .accept_failed_task(
+            &task_id,
+            "Accepting known flake",
+            lead.clone(),
+            t0.checked_add_secs(60).unwrap(),
+        )
+        .unwrap();
+    assert_eq!(
+        events.len(),
+        3,
+        "cancel pending + owner label + status done"
+    );
+    let pending = store.list_pending_checks(Some(&task_id)).unwrap();
+    assert_eq!(pending[0].status, PendingCheckStatus::Cancelled);
+    let labels = store.list_task_labels(Some(&task_id)).unwrap();
+    let owner_lbl = labels
+        .iter()
+        .find(|l| l.label == "owner:accept_failure")
+        .expect("owner:accept_failure label");
+    let stored_failed = owner_lbl.replaced_check_old.as_deref().unwrap();
+    assert!(stored_failed.len() <= 2048);
+    assert!(stored_failed.contains("cargo test --features a,b (check_failed)"));
+    assert_eq!(
+        stored_failed
+            .matches("cargo test --features a,b (check_failed)")
+            .count(),
+        1,
+        "duplicates must be deduplicated"
+    );
+    assert_eq!(store.get_task(&task_id).unwrap().status, TaskStatus::Done);
+}

@@ -626,8 +626,9 @@ pub fn handle_show(
             let failed_checks: Vec<String> = if decision_kind == "accept_failure" {
                 lbl.replaced_check_old
                     .as_deref()
-                    .map(|csv| {
-                        csv.split(',')
+                    .map(|joined| {
+                        joined
+                            .split(';')
                             .map(str::trim)
                             .filter(|s| !s.is_empty())
                             .map(str::to_owned)
@@ -666,8 +667,15 @@ pub fn handle_show(
         if lbl.label == "tests changed"
             && let Some(ref d) = lbl.detail
         {
-            for part in d.split([',', '\n']) {
-                let norm = part.trim().trim_start_matches("./").replace('\\', "/");
+            for part in d.split([';', ',', '\n']) {
+                let mut trimmed = part.trim();
+                for prefix in ["modified:", "deleted:", "skipped:"] {
+                    if let Some(rest) = trimmed.strip_prefix(prefix) {
+                        trimmed = rest.trim();
+                        break;
+                    }
+                }
+                let norm = trimmed.trim_start_matches("./").replace('\\', "/");
                 if !norm.is_empty() {
                     changed_tests.insert(norm);
                 }

@@ -9221,7 +9221,9 @@ fn t110_cli_show_projects_full_r015_proof_details_text_and_json() {
                 task_id: task_id.clone(),
                 label: "tests changed".to_owned(),
                 commit_sha: Some("1234567890abcdef1234567890abcdef12345678".to_owned()),
-                detail: Some("tests/show_test.rs".to_owned()),
+                detail: Some(
+                    "modified: tests/a.rs; deleted: tests/b.rs; skipped: tests/c.rs".to_owned(),
+                ),
                 replaced_check_old: None,
                 replaced_check_new: None,
                 review_command: None,
@@ -9234,10 +9236,13 @@ fn t110_cli_show_projects_full_r015_proof_details_text_and_json() {
         .record_task_label(
             TaskLabelRecordedData {
                 task_id: task_id.clone(),
-                label: "owner:dismiss_label".to_owned(),
+                label: "owner:accept_failure".to_owned(),
                 commit_sha: None,
-                detail: Some("Reviewed test diff".to_owned()),
-                replaced_check_old: Some("tests changed".to_owned()),
+                detail: Some("Accepted known flake".to_owned()),
+                replaced_check_old: Some(
+                    "cargo test --features a,b (check_failed); pytest -k x,y (timed_out)"
+                        .to_owned(),
+                ),
                 replaced_check_new: None,
                 review_command: None,
             },
@@ -9255,11 +9260,11 @@ fn t110_cli_show_projects_full_r015_proof_details_text_and_json() {
     assert!(stdout.contains("flaky"), "{stdout}");
     assert!(stdout.contains("1 retries"), "{stdout}");
     assert!(
-        stdout.contains("Changed tests: tests/show_test.rs"),
+        stdout.contains("Changed tests: tests/a.rs, tests/b.rs, tests/c.rs"),
         "{stdout}"
     );
     assert!(
-        stdout.contains("Owner decision: dismiss_label by owner-bob"),
+        stdout.contains("Owner decision: accept_failure by owner-bob"),
         "{stdout}"
     );
     assert!(
@@ -9277,9 +9282,19 @@ fn t110_cli_show_projects_full_r015_proof_details_text_and_json() {
     assert_eq!(d["reused_count"], 1);
     assert_eq!(d["flaky_count"], 1);
     assert_eq!(d["total_retries"], 1);
-    assert_eq!(d["changed_tests"][0], "tests/show_test.rs");
-    assert_eq!(d["owner_decisions"][0]["decision"], "dismiss_label");
+    assert_eq!(
+        d["changed_tests"],
+        serde_json::json!(["tests/a.rs", "tests/b.rs", "tests/c.rs"])
+    );
+    assert_eq!(d["owner_decisions"][0]["decision"], "accept_failure");
     assert_eq!(d["owner_decisions"][0]["actor"], "owner-bob");
+    assert_eq!(
+        d["owner_decisions"][0]["failed_checks"],
+        serde_json::json!([
+            "cargo test --features a,b (check_failed)",
+            "pytest -k x,y (timed_out)"
+        ])
+    );
     assert!(
         d["local_machine_statement"]
             .as_str()

@@ -837,6 +837,15 @@ fn exec_confirm_task_action(
             }))
         }
         TaskActionKind::DismissLabel => {
+            let landings = store
+                .list_task_landings(Some(&tid))
+                .map_err(|e| map_store_error(&e, &forbidden))?;
+            if !landings.is_empty() {
+                return Err(ApiError::conflict(
+                    "state_conflict",
+                    "Task is already landed; its labels are already inactive.",
+                ));
+            }
             let labels = store
                 .list_task_labels(Some(&tid))
                 .map_err(|e| map_store_error(&e, &forbidden))?;
@@ -890,22 +899,8 @@ fn exec_confirm_task_action(
                     "Accepting a failed check requires a non-empty owner rationale.",
                 ));
             };
-            let results = store
-                .list_check_results(Some(&tid))
-                .map_err(|e| map_store_error(&e, &forbidden))?;
-            let failed_checks: Vec<String> = results
-                .iter()
-                .filter(|r| !r.outcome.is_reusable_pass())
-                .map(|r| format!("{} ({})", r.command, r.outcome.display_label()))
-                .collect();
-            if failed_checks.is_empty() {
-                return Err(ApiError::conflict(
-                    "state_conflict",
-                    "Task has no recorded failed checks to accept.",
-                ));
-            }
             store
-                .accept_failed_task(&tid, &accept_reason, &failed_checks, actor, now)
+                .accept_failed_task(&tid, &accept_reason, actor, now)
                 .map_err(|e| map_store_error(&e, &forbidden))?;
             Ok(ConfirmTaskActionOutcomeV2::Action(ActionOutcomeV2 {
                 ok: true,

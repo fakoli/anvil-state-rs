@@ -598,9 +598,20 @@ fn load_last_failing_output(
     }))
 }
 
+fn strip_changed_test_category_prefix(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    for prefix in ["modified:", "deleted:", "skipped:"] {
+        if let Some(rest) = trimmed.strip_prefix(prefix) {
+            return rest.trim();
+        }
+    }
+    trimmed
+}
+
 fn load_task_proof_summary(
     conn: &Connection,
     stored_task_id: &str,
+    required_commands: &[String],
     forbidden: &[&Path],
 ) -> Result<Option<TaskProofSummaryV2>, ApiError> {
     let has_checks = table_exists(conn, "check_results");
@@ -621,7 +632,8 @@ fn load_task_proof_summary(
     };
 
     let mut checks = Vec::new();
-    let mut checked_commit: Option<String> = None;
+    let mut latest_by_commit_cmd: BTreeMap<(String, String), String> = BTreeMap::new();
+    let mut commit_order: Vec<String> = Vec::new();
     let mut reused_count: u64 = 0;
     let mut flaky_count: u64 = 0;
     let mut total_retries: u64 = 0;
@@ -665,8 +677,14 @@ fn load_task_proof_summary(
                 recorded_at,
             ) =
                 r.map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), forbidden))?;
-            if let Some(sha) = commit_sha.filter(|s| !s.trim().is_empty()) {
-                checked_commit = Some(sha);
+            if let Some(sha) = commit_sha
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                latest_by_commit_cmd
+                    .insert((sha.to_owned(), command.trim().to_owned()), outcome.clone());
+                commit_order.push(sha.to_owned());
             }
             let reused = reused_from.is_some();
             if reused {
@@ -698,6 +716,28 @@ fn load_task_proof_summary(
             });
         }
     }
+
+    let required_cmds: Vec<&str> = required_commands
+        .iter()
+        .map(|c| c.trim())
+        .filter(|c| !c.is_empty())
+        .collect();
+    let mut seen_commits = BTreeSet::new();
+    let checked_commit = if required_cmds.is_empty() {
+        None
+    } else {
+        commit_order.into_iter().rev().find_map(|sha| {
+            if !seen_commits.insert(sha.clone()) {
+                return None;
+            }
+            let all_required_passed = required_cmds.iter().all(|cmd| {
+                latest_by_commit_cmd
+                    .get(&(sha.clone(), (*cmd).to_owned()))
+                    .is_some_and(|out| out == "passed" || out == "passed_flaky")
+            });
+            all_required_passed.then_some(sha)
+        })
+    };
 
     let mut labels = Vec::new();
     let mut owner_decisions = Vec::new();
@@ -765,8 +805,9 @@ fn load_task_proof_summary(
                 let failed_checks = if decision_kind == "accept_failure" {
                     replaced_check_old
                         .as_deref()
-                        .map(|csv| {
-                            csv.split(',')
+                        .map(|joined| {
+                            joined
+                                .split(';')
                                 .map(str::trim)
                                 .filter(|s| !s.is_empty())
                                 .map(|s| sanitize_message(s, forbidden))
@@ -789,8 +830,8 @@ fn load_task_proof_summary(
                 if label == "tests changed"
                     && let Some(ref d) = detail
                 {
-                    for part in d.split([',', '\n']) {
-                        let p = normalize_repo_rel_path(part);
+                    for part in d.split([';', ',', '\n']) {
+                        let p = normalize_repo_rel_path(strip_changed_test_category_prefix(part));
                         if !p.is_empty() {
                             changed_tests_set.insert(sanitize_message(&p, forbidden));
                         }
@@ -4576,7 +4617,12 @@ pub async fn build_task_inspection(
                     || !raw_evidence_rows.is_empty(),
             };
 
-            let proof = load_task_proof_summary(conn, &stored_task_id, &forbidden)?;
+            let proof = load_task_proof_summary(
+                conn,
+                &stored_task_id,
+                &vc.required_commands,
+                &forbidden,
+            )?;
             let mut actions = actions;
             if writable {
                 if proof
@@ -4646,10 +4692,17 @@ pub async fn build_task_inspection(
     // Compute bounded read-only Git diff AFTER releasing the SQLite ReadOnlyPool connection.
     let (git_diff, current_head_sha) = tokio::task::spawn_blocking(move || {
         let diff = build_bounded_git_diff(&diff_repo_root, &diff_state_dir, &diff_hint);
-        let head = GitRepo::discover(&diff_repo_root)
-            .ok()
-            .and_then(|r| r.head_info().ok())
-            .and_then(|h| h.commit_sha);
+        let head = GitRepo::discover(&diff_repo_root).ok().and_then(|repo| {
+            if let Some(ref branch) = diff_hint.claim_branch {
+                if is_safe_git_ref(branch) {
+                    repo.rev_parse(&format!("refs/heads/{branch}")).ok()
+                } else {
+                    None
+                }
+            } else {
+                repo.head_info().ok().and_then(|h| h.commit_sha)
+            }
+        });
         (diff, head)
     })
     .await
@@ -4662,7 +4715,9 @@ pub async fn build_task_inspection(
     if let Some(ref mut proof) = response.proof {
         if let Some(ref head) = current_head_sha {
             proof.head_commit = Some(head.clone());
-            if let Some(ref checked) = proof.checked_commit {
+            if !proof.landed
+                && let Some(ref checked) = proof.checked_commit
+            {
                 proof.head_unchecked = head != checked;
             }
         }
