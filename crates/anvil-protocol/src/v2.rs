@@ -29,7 +29,7 @@ pub const API_V2_ACCEPTANCE_NOT_GRANTED: &str = "not_granted";
 pub const API_V2_REPOSITORY_CLOSED_ACTION: &str = "closed";
 
 /// Frozen count of API v2 DTO structs in `contracts/api-v2.openapi.json`.
-pub const API_V2_DTO_COUNT: usize = 71;
+pub const API_V2_DTO_COUNT: usize = 72;
 
 /// Frozen count of API v2 HTTP/SSE endpoint paths in `contracts/api-v2.openapi.json`.
 pub const API_V2_ENDPOINT_COUNT: usize = 31;
@@ -73,6 +73,7 @@ pub const API_V2_DTO_NAMES: [&str; API_V2_DTO_COUNT] = [
     "HostLogEntryV2",
     "HostWritePolicyV2",
     "InboxDecisionItemV2",
+    "InboxNoticeItemV2",
     "InboxRepoErrorV2",
     "InboxResponseV2",
     "InboxSummaryV2",
@@ -466,7 +467,30 @@ pub struct InboxTaskItemV2 {
     pub revision: u64,
     pub has_evidence: bool,
     pub unplanned: bool,
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default)]
+    pub blocked_reason: Option<String>,
+    #[serde(default)]
+    pub next_command: Option<String>,
     pub actions: Vec<Map<String, Value>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InboxNoticeItemV2 {
+    pub repository_id: String,
+    pub repository_label: String,
+    pub kind: String,
+    pub code: String,
+    pub loss: String,
+    pub next_command: String,
+    pub source: String,
+    #[serde(default)]
+    pub audience: Option<String>,
+    pub count: u64,
+    pub first_seen_at: String,
+    pub last_seen_at: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -502,6 +526,10 @@ pub struct InboxSummaryV2 {
     pub repositories_failed: u64,
     pub needs_review_count: u64,
     pub decision_count: u64,
+    #[serde(default)]
+    pub blocked_count: u64,
+    #[serde(default)]
+    pub notice_count: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -515,6 +543,8 @@ pub struct InboxResponseV2 {
     pub observed_at: String,
     pub tasks: Vec<InboxTaskItemV2>,
     pub decisions: Vec<InboxDecisionItemV2>,
+    #[serde(default)]
+    pub notices: Vec<InboxNoticeItemV2>,
     pub repository_errors: Vec<InboxRepoErrorV2>,
     pub summary: InboxSummaryV2,
 }

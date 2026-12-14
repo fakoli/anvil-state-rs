@@ -4101,3 +4101,276 @@ fn t105_mcp_serve_catalog_shares_core_label_policy_and_rejects_partial_writes() 
         1
     );
 }
+
+#[tokio::test]
+async fn t103_mcp_notices_enforce_caller_authorization_clear_stale_and_survive_corrupted_store() {
+    let (_tmp, home, repo, env) = make_repo_and_home();
+    let state_dir = init_workspace(
+        &repo,
+        &home.join(".anvil-rs"),
+        StateLayout::Home,
+        EvidenceGatePolicy::default(),
+    );
+
+    let now = Timestamp::now();
+    anvil_core::record_notice(
+        &state_dir,
+        anvil_core::NoticeInput {
+            kind: anvil_core::NoticeKind::OneTimeEvent,
+            code: "hook_post_edit_skipped".to_owned(),
+            loss: "edit progress heartbeat skipped while store busy".to_owned(),
+            next_command: "anvil-rs status".to_owned(),
+            source: "hook:post-edit".to_owned(),
+            audience: Some("alice".to_owned()),
+        },
+        now,
+    )
+    .unwrap();
+    anvil_core::record_notice(
+        &state_dir,
+        anvil_core::NoticeInput {
+            kind: anvil_core::NoticeKind::LastingFault,
+            code: "store_degraded".to_owned(),
+            loss: "state.db requires recovery".to_owned(),
+            next_command: "anvil-rs replay".to_owned(),
+            source: "store".to_owned(),
+            audience: None,
+        },
+        now,
+    )
+    .unwrap();
+
+    // 1. Bob runs first: receives project-wide notice, NEVER alice's targeted notice.
+    let mut bob_client = LiveMcpClient::spawn(
+        McpServerConfig {
+            project_root: Some(repo.clone()),
+            actor: Some("bob".to_owned()),
+            ..McpServerConfig::default()
+        },
+        env.clone(),
+    )
+    .await;
+    let bob_list = bob_client.call_ok("list_tasks", json!({})).await;
+    let bob_notices = bob_list["notices"].as_array().unwrap();
+    assert!(
+        bob_notices.iter().any(|n| n["code"] == "store_degraded"),
+        "bob should receive project-wide notice: {bob_list}"
+    );
+    assert!(
+        !bob_notices
+            .iter()
+            .any(|n| n["code"] == "hook_post_edit_skipped"),
+        "bob must NEVER receive alice's targeted notice: {bob_list}"
+    );
+    bob_client.shutdown().await;
+
+    // 2. Alice runs next: targeted notice is still intact and delivered ONCE to alice.
+    let mut alice_client = LiveMcpClient::spawn(
+        McpServerConfig {
+            project_root: Some(repo.clone()),
+            actor: Some("alice".to_owned()),
+            ..McpServerConfig::default()
+        },
+        env.clone(),
+    )
+    .await;
+    let alice_list = alice_client.call_ok("list_tasks", json!({})).await;
+    let alice_notices = alice_list["notices"].as_array().unwrap();
+    assert!(
+        alice_notices
+            .iter()
+            .any(|n| n["code"] == "hook_post_edit_skipped"),
+        "alice must receive her targeted notice once: {alice_list}"
+    );
+
+    // Subsequent status for alice does not repeat the delivered one-time notice, while keeping
+    // the open lasting fault until cleared.
+    let alice_status_1 = alice_client.call_ok("status", json!({})).await;
+    let status_notices_1 = alice_status_1["notices"].as_array().unwrap();
+    assert_eq!(status_notices_1.len(), 1);
+    assert_eq!(status_notices_1[0]["code"], "store_degraded");
+
+    // 3. Clearing the lasting fault removes it cleanly from open `status`.
+    anvil_core::clear_lasting_notices(&state_dir, "store_degraded", None).unwrap();
+    let alice_status_2 = alice_client.call_ok("status", json!({})).await;
+    assert_eq!(alice_status_2["open_notice_count"], 0);
+    assert_eq!(alice_status_2["notices"].as_array().unwrap().len(), 0);
+
+    // 4. Corrupted/offline store: MCP still reads notices.jsonl and surfaces ONLY the caller's
+    // saved notice + next recovery command, never leaking another actor's targeted notice!
+    anvil_core::record_notice(
+        &state_dir,
+        anvil_core::NoticeInput {
+            kind: anvil_core::NoticeKind::LastingFault,
+            code: "db_corrupt".to_owned(),
+            loss: "state.db is unreadable".to_owned(),
+            next_command: "anvil-rs doctor".to_owned(),
+            source: "store".to_owned(),
+            audience: None,
+        },
+        now,
+    )
+    .unwrap();
+    anvil_core::record_notice(
+        &state_dir,
+        anvil_core::NoticeInput {
+            kind: anvil_core::NoticeKind::OneTimeEvent,
+            code: "bob_private_alert".to_owned(),
+            loss: "bob private event".to_owned(),
+            next_command: "anvil-rs status".to_owned(),
+            source: "hook".to_owned(),
+            audience: Some("bob".to_owned()),
+        },
+        now,
+    )
+    .unwrap();
+    fs::write(state_dir.join("state.db"), b"not-a-valid-sqlite-header").unwrap();
+
+    let err_payload = alice_client.call_tool_err("status", json!({})).await;
+    let err_notices = err_payload["notices"].as_array().unwrap();
+    assert!(
+        err_notices.iter().any(|n| n["code"] == "db_corrupt"),
+        "offline/corrupt store MCP error must surface saved notices: {err_payload}"
+    );
+    assert!(
+        !err_notices.iter().any(|n| n["code"] == "bob_private_alert"),
+        "offline/corrupt store MCP error must never leak bob's targeted notice: {err_payload}"
+    );
+    assert_eq!(err_payload["next_command"], "anvil-rs doctor");
+    alice_client.shutdown().await;
+}
+
+#[tokio::test]
+async fn t103_f1_f3_multi_prd_unreadable_clearing_and_show_prd_notice_delivery() {
+    let (_tmp, home, repo, env) = make_repo_and_home();
+    let state_dir = init_workspace(
+        &repo,
+        &home.join(".anvil-rs"),
+        StateLayout::Home,
+        EvidenceGatePolicy::default(),
+    );
+
+    let prd_a_file = repo.join("prd-a.md");
+    let prd_b_file = repo.join("prd-b.md");
+    fs::write(&prd_a_file, SAMPLE_PRD_V1).unwrap();
+    fs::write(&prd_b_file, SAMPLE_PRD_V1).unwrap();
+
+    let mut client = LiveMcpClient::spawn(
+        McpServerConfig {
+            project_root: Some(repo.clone()),
+            actor: Some("alice".to_owned()),
+            ..McpServerConfig::default()
+        },
+        env,
+    )
+    .await;
+
+    let pa = client
+        .call_ok(
+            "parse_prd",
+            json!({ "id": "alpha", "file": prd_a_file.display().to_string() }),
+        )
+        .await;
+    let pb = client
+        .call_ok(
+            "parse_prd",
+            json!({ "id": "beta", "file": prd_b_file.display().to_string() }),
+        )
+        .await;
+    let managed_a = PathBuf::from(pa["managed_prd_path"].as_str().unwrap());
+    let managed_b = PathBuf::from(pb["managed_prd_path"].as_str().unwrap());
+
+    // Remove both managed PRD files -> status records `prd_unreadable` naming both.
+    fs::remove_file(&managed_a).unwrap();
+    fs::remove_file(&managed_b).unwrap();
+    let st1 = client.call_ok("status", json!({})).await;
+    assert_eq!(st1["open_notice_count"], 1);
+    assert_eq!(st1["notices"][0]["code"], "prd_unreadable");
+
+    // Re-parsing ONLY alpha must keep `prd_unreadable` open naming `PRD-beta` (`F1`).
+    client
+        .call_ok(
+            "parse_prd",
+            json!({ "id": "alpha", "file": prd_a_file.display().to_string() }),
+        )
+        .await;
+    let st2 = client.call_ok("status", json!({})).await;
+    assert_eq!(st2["open_notice_count"], 1);
+    assert_eq!(st2["notices"][0]["code"], "prd_unreadable");
+    assert!(
+        st2["notices"][0]["loss"]
+            .as_str()
+            .unwrap()
+            .contains("PRD-beta"),
+        "remaining unreadable PRD-beta must still be reported: {st2}"
+    );
+
+    // Re-parsing beta clears `prd_unreadable` completely.
+    client
+        .call_ok(
+            "parse_prd",
+            json!({ "id": "beta", "file": prd_b_file.display().to_string() }),
+        )
+        .await;
+    let st3 = client.call_ok("status", json!({})).await;
+    assert_eq!(st3["open_notice_count"], 0);
+
+    // `show_prd` delivers pending caller notices on success (`F3`).
+    anvil_core::record_notice(
+        &state_dir,
+        anvil_core::NoticeInput {
+            kind: anvil_core::NoticeKind::OneTimeEvent,
+            code: "show_prd_delivery_check".to_owned(),
+            loss: "one-time event pending for alice".to_owned(),
+            next_command: "anvil-rs status".to_owned(),
+            source: "hook:post-edit".to_owned(),
+            audience: Some("alice".to_owned()),
+        },
+        Timestamp::now(),
+    )
+    .unwrap();
+    let shown = client.call_ok("show_prd", json!({ "prd": "alpha" })).await;
+    assert!(
+        shown["notices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|n| n["code"] == "show_prd_delivery_check"),
+        "show_prd must deliver pending caller notices on success: {shown}"
+    );
+
+    // Failed MCP `status` call (invalid `prd` parameter) must NOT consume pending OneTimeEvent (`F11`).
+    anvil_core::record_notice(
+        &state_dir,
+        anvil_core::NoticeInput {
+            kind: anvil_core::NoticeKind::OneTimeEvent,
+            code: "survives_failed_status".to_owned(),
+            loss: "must remain open if status fails validation".to_owned(),
+            next_command: "anvil-rs status".to_owned(),
+            source: "hook:post-edit".to_owned(),
+            audience: Some("alice".to_owned()),
+        },
+        Timestamp::now(),
+    )
+    .unwrap();
+    let _err = client
+        .call_tool_err("status", json!({ "prd": "../invalid prd!" }))
+        .await;
+    let still_open = anvil_core::inspect_open_notices(&state_dir, Some("alice"), false).unwrap();
+    assert!(
+        still_open
+            .iter()
+            .any(|n| n.code == "survives_failed_status"),
+        "failed MCP status must leave pending OneTimeEvent unconsumed"
+    );
+    let st_ok = client.call_ok("status", json!({})).await;
+    assert!(
+        st_ok["notices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|n| n["code"] == "survives_failed_status"),
+        "subsequent valid MCP status must deliver the preserved OneTimeEvent: {st_ok}"
+    );
+    client.shutdown().await;
+}

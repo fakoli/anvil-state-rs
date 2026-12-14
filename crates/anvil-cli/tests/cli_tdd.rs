@@ -8150,3 +8150,240 @@ Token limit: 4096; password: hashed before storage; clone ssh://git@example.test
         "rejected CLI task writes must append zero events"
     );
 }
+
+#[test]
+fn t102_cli_notice_delivery_readonly_fallback_unreadable_plan_and_clean_zero_notices() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let home = temp.path().join("home");
+    let repo = temp.path().join("repo");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&repo).unwrap();
+    let home_s = home.to_str().unwrap();
+
+    // 1. Ordinary clean task run emits ZERO notices and does not create notices.jsonl.
+    let (ok_init, j_init, _, err_init) = run_cli_with_env(
+        Some(&repo),
+        &[("HOME", home_s), ("ANVIL_ACTOR", "alice")],
+        &["--json", "init", "--name", "Notice Demo"],
+    );
+    assert!(ok_init, "init failed: {j_init} / {err_init}");
+    let state_dir = std::path::PathBuf::from(j_init["data"]["state_dir"].as_str().unwrap());
+
+    let (ok_add, j_add, _, err_add) = run_cli_with_env(
+        Some(&repo),
+        &[("HOME", home_s), ("ANVIL_ACTOR", "alice")],
+        &["--json", "add", "Clean task", "--check", "cargo test"],
+    );
+    assert!(ok_add, "add failed: {j_add} / {err_add}");
+    assert!(
+        err_add.trim().is_empty(),
+        "clean add must emit zero notices: {err_add}"
+    );
+
+    let (ok_st, j_st, _, err_st) = run_cli_with_env(
+        Some(&repo),
+        &[("HOME", home_s), ("ANVIL_ACTOR", "alice")],
+        &["--json", "status"],
+    );
+    assert!(ok_st, "clean status failed: {j_st} / {err_st}");
+    assert_eq!(j_st["data"]["open_notice_count"], 0);
+    assert_eq!(j_st["data"]["notices"].as_array().unwrap().len(), 0);
+    assert!(
+        err_st.trim().is_empty(),
+        "clean status must emit zero notices: {err_st}"
+    );
+    assert!(!anvil_core::notices_file_path(&state_dir).exists());
+
+    // 2. Targeted one-time notice: bob sees nothing, alice sees it once on stderr without
+    // breaking `--json` stdout, and subsequent `status` does not repeat it.
+    let now = anvil_core::Timestamp::now();
+    anvil_core::record_notice(
+        &state_dir,
+        anvil_core::NoticeInput {
+            kind: anvil_core::NoticeKind::OneTimeEvent,
+            code: "hook_post_edit_skipped".to_owned(),
+            loss: "edit progress heartbeat was skipped while busy".to_owned(),
+            next_command: "anvil-rs status".to_owned(),
+            source: "hook:post-edit".to_owned(),
+            audience: Some("alice".to_owned()),
+        },
+        now,
+    )
+    .unwrap();
+
+    // Doctor is strictly read-only: inspecting notices must not mutate notices.jsonl.
+    let notices_before_doctor = fs::read(anvil_core::notices_file_path(&state_dir)).unwrap();
+    let (ok_doc, j_doc, _, err_doc) = run_cli_with_env(
+        Some(&repo),
+        &[("HOME", home_s), ("ANVIL_ACTOR", "alice")],
+        &["--json", "doctor"],
+    );
+    assert!(ok_doc, "doctor failed: {j_doc} / {err_doc}");
+    assert_eq!(
+        fs::read(anvil_core::notices_file_path(&state_dir)).unwrap(),
+        notices_before_doctor,
+        "doctor must remain strictly read-only and never consume notices"
+    );
+    assert!(
+        j_doc["data"]["notices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|n| n["code"] == "hook_post_edit_skipped"),
+        "doctor must surface open notices: {j_doc}"
+    );
+
+    // Bob does not see alice's targeted notice.
+    let (ok_bob, j_bob, _, err_bob) = run_cli_with_env(
+        Some(&repo),
+        &[("HOME", home_s), ("ANVIL_ACTOR", "bob")],
+        &["--json", "list"],
+    );
+    assert!(ok_bob, "bob list failed: {j_bob} / {err_bob}");
+    assert!(
+        !err_bob.contains("hook_post_edit_skipped"),
+        "bob must never receive alice's targeted notice: {err_bob}"
+    );
+
+    // Alice's next ordinary command (`list --json`) delivers the notice on stderr without
+    // breaking JSON stdout, and the following `status` does not repeat it.
+    let (ok_alice_1, j_alice_1, _, err_alice_1) = run_cli_with_env(
+        Some(&repo),
+        &[("HOME", home_s), ("ANVIL_ACTOR", "alice")],
+        &["--json", "list"],
+    );
+    assert!(ok_alice_1, "alice list failed: {j_alice_1} / {err_alice_1}");
+    assert_eq!(j_alice_1["ok"], true);
+    assert!(
+        err_alice_1.contains("hook_post_edit_skipped") && err_alice_1.contains("anvil-rs status"),
+        "alice list must deliver targeted notice on stderr: {err_alice_1}"
+    );
+
+    let (ok_alice_2, j_alice_2, _, err_alice_2) = run_cli_with_env(
+        Some(&repo),
+        &[("HOME", home_s), ("ANVIL_ACTOR", "alice")],
+        &["--json", "status"],
+    );
+    assert!(
+        ok_alice_2,
+        "alice status failed: {j_alice_2} / {err_alice_2}"
+    );
+    assert_eq!(j_alice_2["data"]["open_notice_count"], 0);
+    assert!(
+        !err_alice_2.contains("hook_post_edit_skipped"),
+        "delivered one-time notice must not repeat on subsequent status: {err_alice_2}"
+    );
+
+    // 3. Unreadable/missing managed plan text (`prd.md`) surfaces cause, loss, and recovery
+    // step in `status` without waiting for `packet` and clears once re-parsed.
+    let prd_file = repo.join("prd.md");
+    let prd_md = "# Notice Plan\n\n## Summary\n\nVerify unreadable plan detection.\n\n## Goals\n\n- Keep managed plan files readable.\n\n## Requirements\n\n- **R001:** Managed PRD stays readable.\n\n## Features\n\n### F001: Notice feature\n**Requirements:** R001\n\n## Tasks\n\n### T001: Exercise plan notice\n\n**Feature:** F001\n**Priority:** high\n**Type:** feature\n\n**Acceptance criteria:**\n\n- Passes cleanly.\n\n**Verification:**\n\n- `cargo test`\n";
+    fs::write(&prd_file, prd_md).unwrap();
+    let (ok_parse, j_parse, _, err_parse) = run_cli_with_env(
+        Some(&repo),
+        &[("HOME", home_s), ("ANVIL_ACTOR", "alice")],
+        &[
+            "--json",
+            "prd",
+            "parse",
+            "--file",
+            prd_file.to_str().unwrap(),
+        ],
+    );
+    assert!(ok_parse, "prd parse failed: {j_parse} / {err_parse}");
+    let managed_prd =
+        std::path::PathBuf::from(j_parse["data"]["managed_prd_path"].as_str().unwrap());
+    fs::remove_file(&managed_prd).unwrap();
+
+    let (ok_st_bad, j_st_bad, _, err_st_bad) = run_cli_with_env(
+        Some(&repo),
+        &[("HOME", home_s), ("ANVIL_ACTOR", "alice")],
+        &["--json", "status"],
+    );
+    assert!(
+        ok_st_bad,
+        "status with unreadable plan failed: {j_st_bad} / {err_st_bad}"
+    );
+    assert_eq!(j_st_bad["data"]["open_notice_count"], 1);
+    let prd_notice = &j_st_bad["data"]["notices"][0];
+    assert_eq!(prd_notice["code"], "prd_unreadable");
+    assert!(
+        prd_notice["next_command"]
+            .as_str()
+            .unwrap()
+            .contains("anvil-rs prd parse"),
+        "missing recovery command: {prd_notice}"
+    );
+    assert!(
+        !j_st_bad["data"]["notices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|n| n["code"] == "hook_post_edit_skipped"),
+        "already-delivered one-time notice must not reappear alongside prd_unreadable"
+    );
+
+    // 4. Read-only `<state_dir>` fallback: still displays open notice on stderr and completes.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let orig_mode = fs::metadata(&state_dir).unwrap().permissions().mode();
+        fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o555)).unwrap();
+
+        let (ok_ro, j_ro, _, err_ro) = run_cli_with_env(
+            Some(&repo),
+            &[("HOME", home_s), ("ANVIL_ACTOR", "charlie")],
+            &["--json", "status"],
+        );
+        // Restore permissions immediately so TempDir cleanup always succeeds.
+        fs::set_permissions(&state_dir, fs::Permissions::from_mode(orig_mode)).unwrap();
+
+        assert!(
+            ok_ro,
+            "read-only status must still succeed: {j_ro} / {err_ro}"
+        );
+        assert_eq!(j_ro["ok"], true);
+        assert!(
+            err_ro.contains("prd_unreadable") && err_ro.contains("anvil-rs prd parse"),
+            "read-only fallback must still emit open notice on stderr: {err_ro}"
+        );
+    }
+
+    // Re-parsing restores the managed PRD and clears `prd_unreadable` immediately before any
+    // intervening `status`, without printing a stale `prd_unreadable` notice on stderr (`F10`).
+    let (ok_reparse, j_reparse, _, err_reparse) = run_cli_with_env(
+        Some(&repo),
+        &[("HOME", home_s), ("ANVIL_ACTOR", "bob")],
+        &[
+            "--json",
+            "prd",
+            "parse",
+            "--file",
+            prd_file.to_str().unwrap(),
+        ],
+    );
+    assert!(
+        ok_reparse,
+        "prd re-parse failed: {j_reparse} / {err_reparse}"
+    );
+    assert!(
+        !err_reparse.contains("prd_unreadable"),
+        "fixing prd parse must not print stale prd_unreadable on stderr: {err_reparse}"
+    );
+    assert!(
+        anvil_core::inspect_open_notices(&state_dir, Some("alice"), false)
+            .unwrap()
+            .is_empty(),
+        "prd_unreadable must clear immediately after prd parse without waiting for status"
+    );
+    let (ok_st_fixed, j_st_fixed, _, _) = run_cli_with_env(
+        Some(&repo),
+        &[("HOME", home_s), ("ANVIL_ACTOR", "alice")],
+        &["--json", "status"],
+    );
+    assert!(ok_st_fixed, "status after re-parse failed: {j_st_fixed}");
+    assert_eq!(
+        j_st_fixed["data"]["open_notice_count"], 0,
+        "prd_unreadable must clear once managed PRD is restored: {j_st_fixed}"
+    );
+}

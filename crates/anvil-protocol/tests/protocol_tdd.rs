@@ -19,9 +19,9 @@ use anvil_protocol::{
     FrontierRepoStateV2, GitDiffFileStatV2, GitDiffSummaryV2, GlobalSettingsResponseV2,
     HarnessBillingModeV2, HarnessCapabilityV2, HarnessIdV2, HarnessesResponseV2,
     HostDiagnosticsResponseV2, HostDirectoryResponseV2, HostLogEntryV2, HostLogLevelV2,
-    HostLogSourceV2, HostWriteModeV2, HostWritePolicyV2, InboxDecisionItemV2, InboxRepoErrorV2,
-    InboxResponseV2, InboxSummaryV2, InboxTaskItemV2, LlmProviderNameV2, LlmReasoningEffortV2,
-    MachineIdentityV2, MergeCheckResponseV2, MergeCheckSharedSurfaceHitV2,
+    HostLogSourceV2, HostWriteModeV2, HostWritePolicyV2, InboxDecisionItemV2, InboxNoticeItemV2,
+    InboxRepoErrorV2, InboxResponseV2, InboxSummaryV2, InboxTaskItemV2, LlmProviderNameV2,
+    LlmReasoningEffortV2, MachineIdentityV2, MergeCheckResponseV2, MergeCheckSharedSurfaceHitV2,
     MergeCheckSiblingConflictV2, MergeCheckSiblingHolderV2, MergeCheckSiblingSkippedV2,
     MergeCheckSiblingSurfaceV2, MergeCheckSiblingsV2, MergeCheckSurfaceSkippedV2,
     MetadataPreviewRequest, PlanConfirmRequestV2, PlanOutcomeV2, PlanPreviewRequestV2,
@@ -489,6 +489,9 @@ fn all_api_v2_dtos_roundtrip_golden_fixtures_deny_unknown_fields_and_match_opena
         "revision": 3,
         "has_evidence": true,
         "unplanned": false,
+        "status": "needs_review",
+        "blocked_reason": null,
+        "next_command": null,
         "actions": [{ "kind": "approve" }]
     });
     let inbox_decision = json!({
@@ -514,7 +517,9 @@ fn all_api_v2_dtos_roundtrip_golden_fixtures_deny_unknown_fields_and_match_opena
         "repositories_ok": 1,
         "repositories_failed": 1,
         "needs_review_count": 1,
-        "decision_count": 1
+        "decision_count": 1,
+        "blocked_count": 0,
+        "notice_count": 1
     });
 
     // All frozen API v2 DTOs in alphabetical order matching API_V2_DTO_NAMES:
@@ -804,9 +809,28 @@ fn all_api_v2_dtos_roundtrip_golden_fixtures_deny_unknown_fields_and_match_opena
         schemas,
         &mut seen,
     );
+    let inbox_notice = json!({
+        "repository_id": REPO_ID,
+        "repository_label": "anvil",
+        "kind": "lasting_fault",
+        "code": "prd_unreadable",
+        "loss": "managed plan text is missing or unreadable",
+        "next_command": "anvil-rs prd parse",
+        "source": "cli:status",
+        "audience": null,
+        "count": 2,
+        "first_seen_at": "2026-12-07T14:55:00Z",
+        "last_seen_at": "2026-12-07T15:00:00Z"
+    });
     assert_dto_contract::<InboxDecisionItemV2>(
         "InboxDecisionItemV2",
         inbox_decision.clone(),
+        schemas,
+        &mut seen,
+    );
+    assert_dto_contract::<InboxNoticeItemV2>(
+        "InboxNoticeItemV2",
+        inbox_notice.clone(),
         schemas,
         &mut seen,
     );
@@ -823,6 +847,7 @@ fn all_api_v2_dtos_roundtrip_golden_fixtures_deny_unknown_fields_and_match_opena
             "observed_at": "2026-12-07T15:00:00Z",
             "tasks": [inbox_task],
             "decisions": [inbox_decision],
+            "notices": [inbox_notice],
             "repository_errors": [inbox_repo_error],
             "summary": inbox_summary
         }),
@@ -1946,4 +1971,69 @@ fn preview_without_resolutions_omits_the_optional_array() {
         serde_json::from_value::<PreviewResponseV2>(wire).unwrap(),
         preview
     );
+}
+
+#[test]
+fn t104_inbox_notices_and_blocked_reasons_are_backward_compatible_and_fail_closed() {
+    // Legacy inbox payload omitting `notices`, `blocked_count`, `notice_count`, `status`,
+    // `blocked_reason`, and `next_command` must still deserialize cleanly.
+    let legacy = json!({
+        "api_version": "2.0",
+        "observed_at": "2026-12-13T12:00:00Z",
+        "tasks": [{
+            "repository_id": REPO_ID,
+            "repository_label": "anvil",
+            "project_id": "proj",
+            "prd_id": "PRD-default",
+            "task_id": "T001",
+            "stored_task_id": "T001",
+            "title": "Legacy review item",
+            "priority": "high",
+            "updated_at": "2026-12-13T12:00:00Z",
+            "revision": 1,
+            "has_evidence": true,
+            "unplanned": false,
+            "actions": []
+        }],
+        "decisions": [],
+        "repository_errors": [],
+        "summary": {
+            "repositories_total": 1,
+            "repositories_ok": 1,
+            "repositories_failed": 0,
+            "needs_review_count": 1,
+            "decision_count": 0
+        }
+    });
+    let parsed: InboxResponseV2 = serde_json::from_value(legacy).unwrap();
+    assert!(parsed.notices.is_empty());
+    assert_eq!(parsed.summary.blocked_count, 0);
+    assert_eq!(parsed.summary.notice_count, 0);
+    assert!(parsed.tasks[0].blocked_reason.is_none());
+    assert!(parsed.tasks[0].next_command.is_none());
+    assert!(parsed.tasks[0].status.is_none());
+
+    // Malformed notice missing required fields or carrying unknown fields fails closed.
+    let missing_required = json!({
+        "repository_id": REPO_ID,
+        "repository_label": "anvil",
+        "kind": "lasting_fault",
+        "code": "prd_unreadable"
+    });
+    assert!(serde_json::from_value::<InboxNoticeItemV2>(missing_required).is_err());
+
+    let extra_unknown = json!({
+        "repository_id": REPO_ID,
+        "repository_label": "anvil",
+        "kind": "lasting_fault",
+        "code": "prd_unreadable",
+        "loss": "missing plan",
+        "next_command": "anvil-rs prd parse",
+        "source": "cli:status",
+        "count": 1,
+        "first_seen_at": "2026-12-13T12:00:00Z",
+        "last_seen_at": "2026-12-13T12:00:00Z",
+        "raw_stdout": "must be rejected"
+    });
+    assert!(serde_json::from_value::<InboxNoticeItemV2>(extra_unknown).is_err());
 }

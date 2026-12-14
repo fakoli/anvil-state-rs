@@ -18,10 +18,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use anvil_core::{
-    ClosureResolution, MAX_PRD_BYTES, ParsedPrd, PrdDecisionError, PrdId, ReadinessProfile, TaskId,
-    TaskPriority, TaskStatus, Timestamp, VerificationContract,
+    ClosureResolution, MAX_PRD_BYTES, NoticeKind, ParsedPrd, PrdDecisionError, PrdId,
+    ReadinessProfile, TaskId, TaskPriority, TaskStatus, Timestamp, VerificationContract,
     assess_behavioral_readiness_with_profile, contains_disallowed_secret_input,
-    extract_prd_decisions_from_parsed, parse_prd, redact_text, sha256_hex,
+    extract_prd_decisions_from_parsed, inspect_open_notices, is_bidi_control, parse_prd,
+    redact_text, sha256_hex,
 };
 use anvil_git::{
     GitMountDiagnostic, GitRepo, classify_git_stderr_diagnostic, inspect_git_mount_health,
@@ -30,12 +31,13 @@ use anvil_protocol::v2::{
     API_V2_VERSION, ActiveClaimSummaryV2, ClaimTelemetryV2, ConflictGroupItemV2,
     ConflictsResponseV2, FrontierEventV2, FrontierRepoStateV2, GitDiffFileStatV2, GitDiffSummaryV2,
     HostDiagnosticsResponseV2, HostLogEntryV2, HostLogLevelV2, HostLogSourceV2, HostWriteModeV2,
-    HostWritePolicyV2, InboxDecisionItemV2, InboxRepoErrorV2, InboxResponseV2, InboxSummaryV2,
-    InboxTaskItemV2, MachineIdentityV2, MergeCheckResponseV2, MergeCheckSharedSurfaceHitV2,
-    MergeCheckSiblingConflictV2, MergeCheckSiblingHolderV2, MergeCheckSiblingSkippedV2,
-    MergeCheckSiblingSurfaceV2, MergeCheckSiblingsV2, MergeCheckSurfaceSkippedV2,
-    PrdDecisionItemV2, PrdDocumentResponseV2, PrdReadinessV2, RepositorySnapshotResponseV2,
-    RepositorySourceV2, RepositorySummaryV2, TaskEditabilityV2, TaskInspectionResponseV2,
+    HostWritePolicyV2, InboxDecisionItemV2, InboxNoticeItemV2, InboxRepoErrorV2, InboxResponseV2,
+    InboxSummaryV2, InboxTaskItemV2, MachineIdentityV2, MergeCheckResponseV2,
+    MergeCheckSharedSurfaceHitV2, MergeCheckSiblingConflictV2, MergeCheckSiblingHolderV2,
+    MergeCheckSiblingSkippedV2, MergeCheckSiblingSurfaceV2, MergeCheckSiblingsV2,
+    MergeCheckSurfaceSkippedV2, PrdDecisionItemV2, PrdDocumentResponseV2, PrdReadinessV2,
+    RepositorySnapshotResponseV2, RepositorySourceV2, RepositorySummaryV2, TaskEditabilityV2,
+    TaskInspectionResponseV2,
 };
 use anvil_store::{
     EVENTS_LOG_FILENAME, MANAGED_PRDS_DIRNAME, STATE_DB_FILENAME, STATE_LOCK_FILENAME,
@@ -2941,6 +2943,31 @@ impl std::io::Write for PrdResponseBudget {
     }
 }
 
+fn sanitize_blocked_reason_summary(raw: Option<&str>, forbidden: &[&Path]) -> String {
+    let Some(text) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return "Task is blocked; inspect details to unblock.".to_owned();
+    };
+    // Take only the first non-empty line, scrub secrets/paths, strip control chars, and cap length
+    // so raw command output or secrets are never exposed in Workbench inbox cards.
+    let first_line = text
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or(text);
+    let scrubbed = scrub_untruncated(first_line, forbidden);
+    let cleaned: String = scrubbed
+        .chars()
+        .filter(|&c| !c.is_control() && !is_bidi_control(c))
+        .take(240)
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        "Task is blocked; inspect details to unblock.".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
 /// Build [`InboxResponseV2`] across all enrolled repositories, isolating any per-repository errors.
 pub async fn build_inbox(
     pool: &ReadOnlyPool,
@@ -2950,10 +2977,38 @@ pub async fn build_inbox(
 ) -> InboxResponseV2 {
     let mut tasks = Vec::new();
     let mut decisions = Vec::new();
+    let mut notices = Vec::new();
     let mut repo_errors = Vec::new();
     let mut repos_ok: u64 = 0;
 
     for repo in repositories {
+        // Read open notices strictly read-only and independently of SQLite so notices remain
+        // visible even if `state.db` is degraded or unavailable, and never mutate `notices.jsonl`.
+        // Authorization is fail-closed: only project-wide (`audience == None`) and the
+        // server-authorized `actor`'s targeted notices are returned.
+        if let Ok(open_notices) = inspect_open_notices(&repo.state_dir, actor.as_deref(), false) {
+            let forbidden = [repo.repo_root.as_path(), repo.state_dir.as_path()];
+            for notice in open_notices {
+                let kind = match notice.kind {
+                    NoticeKind::LastingFault => "lasting_fault",
+                    NoticeKind::OneTimeEvent => "one_time_event",
+                };
+                notices.push(InboxNoticeItemV2 {
+                    repository_id: repo.id.clone(),
+                    repository_label: repo.label.clone(),
+                    kind: kind.to_owned(),
+                    code: notice.code,
+                    loss: scrub_untruncated(&notice.loss, &forbidden),
+                    next_command: scrub_untruncated(&notice.next_command, &forbidden),
+                    source: notice.source,
+                    audience: notice.audience,
+                    count: notice.count,
+                    first_seen_at: notice.first_seen_at.to_rfc3339_z(),
+                    last_seen_at: notice.last_seen_at.to_rfc3339_z(),
+                });
+            }
+        }
+
         let writable = allow_writes && repo.native_writer;
         let repo_clone = repo.clone();
         let actor_clone = actor.clone();
@@ -2999,21 +3054,41 @@ pub async fn build_inbox(
 
                 let mut repo_tasks = Vec::new();
                 let inbox_has_v03 = table_has_column(conn, "tasks", "revision");
+                let inbox_has_block_reason = table_has_column(conn, "tasks", "block_reason");
                 {
-                    let sql = if inbox_has_v03 {
-                        "SELECT t.task_id, t.prd_id, t.title, t.updated_at,
-                                EXISTS(SELECT 1 FROM task_evidence e WHERE e.task_id = t.task_id),
-                                t.priority, t.revision
-                         FROM tasks t
-                         WHERE t.status = 'needs_review'
-                         ORDER BY t.updated_at ASC, t.prd_id ASC, t.task_id ASC"
-                    } else {
-                        "SELECT t.task_id, t.prd_id, t.title, t.updated_at,
-                                EXISTS(SELECT 1 FROM task_evidence e WHERE e.task_id = t.task_id),
-                                'medium', 1
-                         FROM tasks t
-                         WHERE t.status = 'needs_review'
-                         ORDER BY t.updated_at ASC, t.prd_id ASC, t.task_id ASC"
+                    let sql = match (inbox_has_v03, inbox_has_block_reason) {
+                        (true, true) => {
+                            "SELECT t.task_id, t.prd_id, t.title, t.updated_at,
+                                    EXISTS(SELECT 1 FROM task_evidence e WHERE e.task_id = t.task_id),
+                                    t.priority, t.revision, t.status, t.block_reason
+                             FROM tasks t
+                             WHERE t.status IN ('needs_review', 'blocked')
+                             ORDER BY t.updated_at ASC, t.prd_id ASC, t.task_id ASC"
+                        }
+                        (true, false) => {
+                            "SELECT t.task_id, t.prd_id, t.title, t.updated_at,
+                                    EXISTS(SELECT 1 FROM task_evidence e WHERE e.task_id = t.task_id),
+                                    t.priority, t.revision, t.status, NULL
+                             FROM tasks t
+                             WHERE t.status IN ('needs_review', 'blocked')
+                             ORDER BY t.updated_at ASC, t.prd_id ASC, t.task_id ASC"
+                        }
+                        (false, true) => {
+                            "SELECT t.task_id, t.prd_id, t.title, t.updated_at,
+                                    EXISTS(SELECT 1 FROM task_evidence e WHERE e.task_id = t.task_id),
+                                    'medium', 1, t.status, t.block_reason
+                             FROM tasks t
+                             WHERE t.status IN ('needs_review', 'blocked')
+                             ORDER BY t.updated_at ASC, t.prd_id ASC, t.task_id ASC"
+                        }
+                        (false, false) => {
+                            "SELECT t.task_id, t.prd_id, t.title, t.updated_at,
+                                    EXISTS(SELECT 1 FROM task_evidence e WHERE e.task_id = t.task_id),
+                                    'medium', 1, t.status, NULL
+                             FROM tasks t
+                             WHERE t.status IN ('needs_review', 'blocked')
+                             ORDER BY t.updated_at ASC, t.prd_id ASC, t.task_id ASC"
+                        }
                     };
                     let mut stmt = conn.prepare_cached(sql).map_err(|e| {
                         ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden)
@@ -3029,31 +3104,54 @@ pub async fn build_inbox(
                                 r.get::<_, bool>(4)?,
                                 r.get::<_, String>(5)?,
                                 u64::try_from(rev).unwrap_or(1),
+                                r.get::<_, String>(7)?,
+                                r.get::<_, Option<String>>(8)?,
                             ))
                         })
                         .map_err(|e| {
                             ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden)
                         })?;
                     for r in rows {
-                        let (stored_id, prd_id, title, updated_at, has_ev, priority, revision) = r
-                            .map_err(|e| {
-                                ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden)
-                            })?;
+                        let (
+                            stored_id,
+                            prd_id,
+                            title,
+                            updated_at,
+                            has_ev,
+                            priority,
+                            revision,
+                            status,
+                            raw_block_reason,
+                        ) = r.map_err(|e| {
+                            ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden)
+                        })?;
                         let approved = prd_approved.get(&prd_id).copied().unwrap_or(false);
                         let actions = compute_task_actions(
-                            "needs_review",
+                            &status,
                             approved,
                             false,
                             None,
                             actor_clone.as_deref(),
                             writable,
                         );
+                        let local_id = local_task_id(&stored_id, &prd_id).to_owned();
+                        let (blocked_reason, next_command) = if status == "blocked" {
+                            (
+                                Some(sanitize_blocked_reason_summary(
+                                    raw_block_reason.as_deref(),
+                                    &forbidden,
+                                )),
+                                Some(format!("anvil-rs show {stored_id}")),
+                            )
+                        } else {
+                            (None, None)
+                        };
                         repo_tasks.push(InboxTaskItemV2 {
                             repository_id: repo_clone.id.clone(),
                             repository_label: repo_clone.label.clone(),
                             project_id: repo_clone.project_id.clone(),
                             prd_id: prd_id.clone(),
-                            task_id: local_task_id(&stored_id, &prd_id).to_owned(),
+                            task_id: local_id,
                             stored_task_id: stored_id,
                             title,
                             priority,
@@ -3061,6 +3159,9 @@ pub async fn build_inbox(
                             revision,
                             has_evidence: has_ev,
                             unplanned: small_owner.as_ref() == Some(&prd_id),
+                            status: Some(status),
+                            blocked_reason,
+                            next_command,
                             actions,
                         });
                     }
@@ -3123,13 +3224,27 @@ pub async fn build_inbox(
             .then_with(|| a.prd_id.cmp(&b.prd_id))
             .then_with(|| a.decision_id.cmp(&b.decision_id))
     });
+    notices.sort_by(|a, b| {
+        a.repository_id
+            .cmp(&b.repository_id)
+            .then_with(|| a.code.cmp(&b.code))
+            .then_with(|| a.first_seen_at.cmp(&b.first_seen_at))
+    });
+
+    let blocked_count = tasks
+        .iter()
+        .filter(|t| t.status.as_deref() == Some("blocked"))
+        .count();
+    let needs_review_count = tasks.len().saturating_sub(blocked_count);
 
     let summary = InboxSummaryV2 {
         repositories_total: u64::try_from(repositories.len()).unwrap_or(u64::MAX),
         repositories_ok: repos_ok,
         repositories_failed: u64::try_from(repo_errors.len()).unwrap_or(u64::MAX),
-        needs_review_count: u64::try_from(tasks.len()).unwrap_or(u64::MAX),
+        needs_review_count: u64::try_from(needs_review_count).unwrap_or(u64::MAX),
         decision_count: u64::try_from(decisions.len()).unwrap_or(u64::MAX),
+        blocked_count: u64::try_from(blocked_count).unwrap_or(u64::MAX),
+        notice_count: u64::try_from(notices.len()).unwrap_or(u64::MAX),
     };
 
     InboxResponseV2 {
@@ -3137,6 +3252,7 @@ pub async fn build_inbox(
         observed_at: Timestamp::now().to_rfc3339_z(),
         tasks,
         decisions,
+        notices,
         repository_errors: repo_errors,
         summary,
     }

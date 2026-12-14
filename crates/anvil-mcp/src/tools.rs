@@ -14,10 +14,12 @@ use anvil_actions::workspace::{ResolvedWorkspace, is_default_prd, resolve_scoped
 use anvil_core::packets::render_work_packet_with_prd;
 use anvil_core::{
     AcceptanceDecision, ActorId, CanonicalLimits, ClaimId, EvidenceCategory, MAX_PRD_BYTES,
-    PacketClaimRef, PacketDependencyRef, PacketError, ParsedPrd, PrdId, ProofKind,
-    RequiredProofSpec, ReviewerReceipt, TaskId, TaskStatus, TaskType, Timestamp, TrustList,
-    WorkPacketInput, WorktreeKind, canonical_json_bytes_with_limits, parse_prd, redact_json_value,
-    redact_json_value_preserving_d001_fields, redact_text, render_work_packet,
+    NoticeInput, NoticeKind, NoticeRecord, PacketClaimRef, PacketDependencyRef, PacketError,
+    ParsedPrd, PrdId, ProofKind, RequiredProofSpec, ReviewerReceipt, TaskId, TaskStatus, TaskType,
+    Timestamp, TrustList, WorkPacketInput, WorktreeKind, canonical_json_bytes_with_limits,
+    clear_lasting_notices_at, consume_notices_for_actor, inspect_open_notices, parse_prd,
+    record_notice, redact_json_value, redact_json_value_preserving_d001_fields, redact_text,
+    render_work_packet,
 };
 use anvil_store::is_initialized_state_dir;
 use anvil_store::{
@@ -63,6 +65,13 @@ pub enum ToolError {
 
     #[error(transparent)]
     Store(#[from] StoreError),
+
+    #[error("{source}")]
+    StoreWithNotices {
+        #[source]
+        source: Box<StoreError>,
+        notices: Vec<NoticeRecord>,
+    },
 
     #[error("JSON serialization error: {0}")]
     Json(#[from] serde_json::Error),
@@ -124,6 +133,9 @@ impl ToolError {
             Self::Canonical(_) => "canonical_json_error",
             Self::Packet(_) => "packet_error",
             Self::Store(error) => anvil_actions::RefusalKind::from(error).code(),
+            Self::StoreWithNotices { source, .. } => {
+                anvil_actions::RefusalKind::from(source.as_ref()).code()
+            }
             Self::Json(_) => "json_error",
             Self::Io(_) => "io_error",
         }
@@ -197,10 +209,19 @@ impl ToolError {
             Self::BatchPartialFailure { details, .. } => {
                 obj.insert("details".to_owned(), redact_json_value(details));
             }
+            Self::StoreWithNotices { notices, .. } if !notices.is_empty() => {
+                obj.insert("notices".to_owned(), json!(notices));
+                if !obj.contains_key("next_command")
+                    && let Some(first) = notices.first()
+                {
+                    obj.insert("next_command".to_owned(), json!(first.next_command));
+                }
+            }
             _ => {}
         }
         let store_error = match self {
             Self::Store(error) => Some(error),
+            Self::StoreWithNotices { source, .. } => Some(source.as_ref()),
             Self::Action(error) => {
                 std::error::Error::source(error).and_then(|e| e.downcast_ref::<StoreError>())
             }
@@ -1453,10 +1474,125 @@ fn safe_task_filename(task_id: &TaskId) -> String {
 // Execution surface tool handlers
 // ---------------------------------------------------------------------------
 
+fn deliver_mcp_notices(state_dir: &Path, actor: &str, now: Timestamp) -> Vec<NoticeRecord> {
+    match consume_notices_for_actor(state_dir, actor, now) {
+        Ok(delivered) => delivered,
+        Err(_) => inspect_open_notices(state_dir, Some(actor), false).unwrap_or_default(),
+    }
+}
+
+fn attach_mcp_notices(payload: &mut Value, notices: Vec<NoticeRecord>) {
+    if !notices.is_empty()
+        && let Some(obj) = payload.as_object_mut()
+    {
+        obj.insert("notices".to_owned(), json!(notices));
+    }
+}
+
+fn open_ro_store_or_notices(
+    state_dir: &Path,
+    actor: &str,
+    now: Timestamp,
+) -> Result<ReadOnlyStore, ToolError> {
+    match ReadOnlyStore::open_consistent_read(state_dir) {
+        Ok(store) => Ok(store),
+        Err(source) => {
+            let notices = deliver_mcp_notices(state_dir, actor, now);
+            if notices.is_empty() {
+                Err(ToolError::Store(source))
+            } else {
+                Err(ToolError::StoreWithNotices {
+                    source: Box::new(source),
+                    notices,
+                })
+            }
+        }
+    }
+}
+
+fn check_mcp_managed_prd_readability_with<F>(
+    ws: &ResolvedWorkspace,
+    prds: &[anvil_store::PrdView],
+    get_lineage: F,
+    now: Timestamp,
+) -> Option<NoticeRecord>
+where
+    F: Fn(&PrdId) -> Result<anvil_store::PrdLineageView, StoreError>,
+{
+    let mut unreadable_prds: Vec<String> = Vec::new();
+    for prd in prds {
+        let Ok(lineage) = get_lineage(&prd.prd_id) else {
+            continue;
+        };
+        if lineage.current.material_sha256.is_none() {
+            continue;
+        }
+        let managed_path = ws.managed_prd_path(&prd.prd_id);
+        let parsed_ok = match fs::symlink_metadata(&managed_path) {
+            Ok(meta) if meta.is_file() => {
+                read_bounded_utf8_with_limit(&managed_path, MAX_PRD_BYTES)
+                    .ok()
+                    .and_then(|raw| parse_prd(&raw).ok())
+                    .is_some_and(|parsed| lineage.matches_managed_source(Some(&parsed)))
+            }
+            _ => false,
+        };
+        if !parsed_ok {
+            unreadable_prds.push(prd.prd_id.to_string());
+        }
+    }
+
+    if unreadable_prds.is_empty() {
+        drop(clear_lasting_notices_at(
+            &ws.state_dir,
+            "prd_unreadable",
+            None,
+            now,
+        ));
+        return None;
+    }
+
+    let first_prd = unreadable_prds
+        .first()
+        .cloned()
+        .unwrap_or_else(|| "PRD-default".to_owned());
+    let loss = format!(
+        "managed plan text for {} is missing, unreadable, or stale; packet context and evidence contracts are incomplete",
+        unreadable_prds.join(", ")
+    );
+    let next_command = format!("anvil-rs prd parse --prd {first_prd} --file <path>");
+    let input = NoticeInput {
+        kind: NoticeKind::LastingFault,
+        code: "prd_unreadable".to_owned(),
+        loss: loss.clone(),
+        next_command: next_command.clone(),
+        source: "mcp:status".to_owned(),
+        audience: None,
+    };
+    match record_notice(&ws.state_dir, input, now) {
+        Ok(_) => None,
+        Err(_) => Some(NoticeRecord {
+            kind: NoticeKind::LastingFault,
+            code: "prd_unreadable".to_owned(),
+            loss,
+            next_command,
+            source: "mcp:status".to_owned(),
+            audience: None,
+            count: 1,
+            first_seen_at: now,
+            last_seen_at: now,
+            delivered_at: None,
+            cleared_at: None,
+            printed_for_actors: Vec::new(),
+        }),
+    }
+}
+
 pub(crate) fn handle_get_project_status(
     server: &AnvilMcpServer,
     params: ProjectScopeParams,
 ) -> Result<Value, ToolError> {
+    let now = Timestamp::now();
     let scope = ScopeArgs {
         cwd: params.cwd.as_deref(),
         state_dir: params.state_dir.as_deref(),
@@ -1465,13 +1601,20 @@ pub(crate) fn handle_get_project_status(
         ..ScopeArgs::default()
     };
     let ws = resolve_workspace(server, &scope)?;
-    let store = ReadOnlyStore::open(&ws.state_dir)?;
-    let status = store.status()?;
-    let prds = store.list_prds()?;
+    let actor = resolve_actor(server, scope.actor, "agent")?;
+    drop(clear_lasting_notices_at(
+        &ws.state_dir,
+        "config_error",
+        None,
+        now,
+    ));
     let prd_filter = match effective_prd(scope.prd, server.env_lookup()) {
         Some(raw) => Some(normalize_prd_input(&raw)?),
         None => None,
     };
+    let store = open_ro_store_or_notices(&ws.state_dir, actor.as_str(), now)?;
+    let status = store.status()?;
+    let prds = store.list_prds()?;
     let all_tasks = store.list_tasks()?;
     let tasks: Vec<TaskView> = match prd_filter {
         Some(ref pid) => all_tasks.into_iter().filter(|t| &t.prd_id == pid).collect(),
@@ -1499,6 +1642,31 @@ pub(crate) fn handle_get_project_status(
             })
         })
         .collect();
+
+    // Only inspect/consume notices after all parameter validation and fallible queries succeed
+    // so a failing `status` call never swallows pending one-time notices (`F11`).
+    let fallback_prd_notice =
+        check_mcp_managed_prd_readability_with(&ws, &prds, |id| store.get_prd_lineage(id), now);
+    let mut open_notices =
+        inspect_open_notices(&ws.state_dir, Some(actor.as_str()), false).unwrap_or_default();
+    if let Some(fallback) = fallback_prd_notice
+        && !open_notices
+            .iter()
+            .any(|n| n.kind == NoticeKind::LastingFault && n.code == fallback.code)
+    {
+        open_notices.push(fallback);
+    }
+    if let Ok(delivered) = consume_notices_for_actor(&ws.state_dir, actor.as_str(), now) {
+        for notice in delivered {
+            if notice.kind == NoticeKind::OneTimeEvent
+                && !open_notices.iter().any(|n| {
+                    n.kind == notice.kind && n.code == notice.code && n.audience == notice.audience
+                })
+            {
+                open_notices.push(notice);
+            }
+        }
+    }
 
     Ok(json!({
         "project_id": status.project_id,
@@ -1531,6 +1699,8 @@ pub(crate) fn handle_get_project_status(
             "lease_expires_at": c.lease_expires_at,
         })).collect::<Vec<_>>()) },
         "prds": managed_prds,
+        "notices": open_notices,
+        "open_notice_count": open_notices.len(),
     }))
 }
 
@@ -1538,6 +1708,7 @@ pub(crate) fn handle_list_tasks(
     server: &AnvilMcpServer,
     params: ListTasksParams,
 ) -> Result<Value, ToolError> {
+    let now = Timestamp::now();
     let scope = ScopeArgs {
         cwd: params.cwd.as_deref(),
         state_dir: params.state_dir.as_deref(),
@@ -1546,7 +1717,8 @@ pub(crate) fn handle_list_tasks(
         ..ScopeArgs::default()
     };
     let ws = resolve_workspace(server, &scope)?;
-    let store = ReadOnlyStore::open(&ws.state_dir)?;
+    let actor = resolve_actor(server, scope.actor, "agent")?;
+    let store = open_ro_store_or_notices(&ws.state_dir, actor.as_str(), now)?;
     let mut tasks = match effective_prd(scope.prd, server.env_lookup()) {
         Some(raw) => {
             let pid = normalize_prd_input(&raw)?;
@@ -1594,18 +1766,24 @@ pub(crate) fn handle_list_tasks(
             .collect()
     };
 
-    Ok(json!({
+    let mut payload = json!({
         "total": total_matching,
         "returned": rendered.len(),
         "truncated": truncated,
         "tasks": rendered,
-    }))
+    });
+    attach_mcp_notices(
+        &mut payload,
+        deliver_mcp_notices(&ws.state_dir, actor.as_str(), now),
+    );
+    Ok(payload)
 }
 
 pub(crate) fn handle_get_task(
     server: &AnvilMcpServer,
     params: GetTaskParams,
 ) -> Result<Value, ToolError> {
+    let now = Timestamp::now();
     let scope = ScopeArgs {
         cwd: params.cwd.as_deref(),
         state_dir: params.state_dir.as_deref(),
@@ -1614,7 +1792,8 @@ pub(crate) fn handle_get_task(
         ..ScopeArgs::default()
     };
     let ws = resolve_workspace(server, &scope)?;
-    let store = ReadOnlyStore::open(&ws.state_dir)?;
+    let actor = resolve_actor(server, scope.actor, "agent")?;
+    let store = open_ro_store_or_notices(&ws.state_dir, actor.as_str(), now)?;
     let prd_opt = effective_prd(scope.prd, server.env_lookup());
     let task_id = resolve_task_id(&store, &params.task_id, prd_opt.as_deref())?;
     let task = store.get_task(&task_id)?;
@@ -1625,12 +1804,17 @@ pub(crate) fn handle_get_task(
         .transpose()?;
     let attempts = store.list_evidence_attempts(&task_id, None)?;
 
-    Ok(json!({
+    let mut payload = json!({
         "task": task,
         "active_claim": active_claim.map(mcp_claim),
         "evidence_attempt_count": attempts.len(),
         "evidence_attempts": if scope.full { json!(attempts) } else { json!(attempts.iter().rev().take(5).collect::<Vec<_>>()) },
-    }))
+    });
+    attach_mcp_notices(
+        &mut payload,
+        deliver_mcp_notices(&ws.state_dir, actor.as_str(), now),
+    );
+    Ok(payload)
 }
 
 pub(crate) fn handle_add_task(
@@ -2162,7 +2346,7 @@ pub(crate) fn handle_parse_prd(
         prd_id.clone(),
         raw_markdown.as_bytes(),
         metadata,
-        actor,
+        actor.clone(),
         now,
     )?;
 
@@ -2193,7 +2377,15 @@ pub(crate) fn handle_parse_prd(
         } => ("unchanged", prd, managed_path),
     };
 
-    Ok(json!({
+    if let Ok(prds) = store.list_prds() {
+        drop(check_mcp_managed_prd_readability_with(
+            &ws,
+            &prds,
+            |id| store.get_prd_lineage(id),
+            now,
+        ));
+    }
+    let mut payload = json!({
         "action": action,
         "prd_id": prd_view.prd_id,
         "title": prd_view.title,
@@ -2206,13 +2398,19 @@ pub(crate) fn handle_parse_prd(
         "features_count": parsed.features.len(),
         "tasks_count": parsed.tasks.len(),
         "assumptions_count": parsed.assumptions.len(),
-    }))
+    });
+    attach_mcp_notices(
+        &mut payload,
+        deliver_mcp_notices(&ws.state_dir, actor.as_str(), now),
+    );
+    Ok(payload)
 }
 
 pub(crate) fn handle_show_prd(
     server: &AnvilMcpServer,
     params: ProjectScopeParams,
 ) -> Result<Value, ToolError> {
+    let now = Timestamp::now();
     let ws = resolve_workspace(
         server,
         &ScopeArgs {
@@ -2221,7 +2419,8 @@ pub(crate) fn handle_show_prd(
             ..Default::default()
         },
     )?;
-    let store = ReadOnlyStore::open_consistent_read(&ws.state_dir)?;
+    let actor = resolve_actor(server, None, "agent")?;
+    let store = open_ro_store_or_notices(&ws.state_dir, actor.as_str(), now)?;
     let prd_id = resolve_target_prd(
         &store,
         effective_prd(params.prd.as_deref(), server.env_lookup()).as_deref(),
@@ -2238,7 +2437,7 @@ pub(crate) fn handle_show_prd(
     for row in &mut lineage.revisions {
         row.rich_context = Default::default();
     }
-    Ok(json!({
+    let mut payload = json!({
         "prd_id": prd_id,
         "title": lineage.title,
         "status": lineage.status,
@@ -2250,7 +2449,12 @@ pub(crate) fn handle_show_prd(
         "managed_prd_path": managed.display().to_string(),
         "is_approval_current": approval_current,
         "lineage": lineage,
-    }))
+    });
+    attach_mcp_notices(
+        &mut payload,
+        deliver_mcp_notices(&ws.state_dir, actor.as_str(), now),
+    );
+    Ok(payload)
 }
 
 pub(crate) fn handle_apply_review_decision(

@@ -1,5 +1,5 @@
 import { normalizePrdTargetKey } from "../api/snapshotTypes";
-import type { InboxResponseV2 } from "../api/schema.generated";
+import type { InboxNoticeItemV2, InboxResponseV2 } from "../api/schema.generated";
 
 export interface ReviewInboxProps {
   inbox: InboxResponseV2 | null;
@@ -7,6 +7,25 @@ export interface ReviewInboxProps {
   onRefresh: () => void;
   onOpenTask: (repositoryId: string, prdId: string, taskId: string) => void;
   onOpenDecision: (repositoryId: string, prdId: string) => void;
+}
+
+function deduplicateNotices(notices: InboxNoticeItemV2[]): InboxNoticeItemV2[] {
+  const byCause = new Map<string, InboxNoticeItemV2>();
+  for (const notice of notices) {
+    const key = `${notice.repository_id}:${notice.kind}:${notice.code}:${notice.audience ?? ""}`;
+    const existing = byCause.get(key);
+    if (!existing) {
+      byCause.set(key, { ...notice });
+    } else {
+      existing.count += notice.count;
+      if (notice.last_seen_at > existing.last_seen_at) {
+        existing.last_seen_at = notice.last_seen_at;
+        existing.loss = notice.loss;
+        existing.next_command = notice.next_command;
+      }
+    }
+  }
+  return Array.from(byCause.values());
 }
 
 export function ReviewInbox({
@@ -37,6 +56,12 @@ export function ReviewInbox({
     );
   }
 
+  const reviewTasks = inbox.tasks.filter((task) => task.status !== "blocked");
+  const blockedTasks = inbox.tasks.filter((task) => task.status === "blocked");
+  const openNotices = deduplicateNotices(inbox.notices ?? []);
+  const blockedCount = inbox.summary.blocked_count ?? blockedTasks.length;
+  const noticeCount = inbox.notices !== undefined ? openNotices.length : (inbox.summary.notice_count ?? 0);
+
   return (
     <div className="inbox-lens" role="region" aria-label="Cross-repository Review Inbox">
       <div className="lens-header">
@@ -44,6 +69,7 @@ export function ReviewInbox({
           <h2 className="pane-heading">Review Inbox</h2>
           <p className="pane-muted">
             {inbox.summary.needs_review_count} task(s) awaiting review &middot;{" "}
+            {blockedCount} blocked &middot; {noticeCount} open notice(s) &middot;{" "}
             {inbox.summary.decision_count} open decision(s) across{" "}
             {inbox.summary.repositories_ok}/{inbox.summary.repositories_total} repositories
           </p>
@@ -64,13 +90,75 @@ export function ReviewInbox({
         </div>
       )}
 
+      <div className="inbox-section" aria-label="Open Notices">
+        <h3 className="inbox-section-title">Open Notices ({openNotices.length})</h3>
+        {openNotices.length === 0 ? (
+          <p className="pane-muted">Zero open notices.</p>
+        ) : (
+          <div className="inbox-cards">
+            {openNotices.map((notice) => (
+              <div
+                key={`${notice.repository_id}:${notice.kind}:${notice.code}:${notice.audience ?? ""}`}
+                className="inbox-error-card"
+                role="status"
+              >
+                <div className="inbox-item-top">
+                  <span className="task-id-pill">
+                    {notice.repository_label} / {notice.code}
+                  </span>
+                  <span className="prd-status-pill">x{notice.count}</span>
+                </div>
+                <div className="inbox-item-title">{notice.loss}</div>
+                <div className="inbox-item-meta">
+                  <span>Next: <code>{notice.next_command}</code></span>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+
+      {blockedTasks.length > 0 && (
+        <div className="inbox-section" aria-label="Blocked Tasks">
+          <h3 className="inbox-section-title">Blocked Tasks ({blockedTasks.length})</h3>
+          <div className="inbox-cards">
+            {blockedTasks.map((task) => (
+              <button
+                key={`${task.repository_id}:${task.prd_id}:${task.task_id}`}
+                type="button"
+                className="inbox-item-card"
+                onClick={() => onOpenTask(task.repository_id, normalizePrdTargetKey(task.prd_id), task.task_id)}
+              >
+                <span className="inbox-item-top">
+                  <span className="task-id-pill">
+                    {task.repository_label} / {task.stored_task_id}
+                  </span>
+                  <span className={`priority-pill is-${task.priority}`}>{task.priority}</span>
+                </span>
+                <span className="inbox-item-title">{task.title}</span>
+                {task.blocked_reason && (
+                  <span className="inbox-item-meta">
+                    <span>Blocked: {task.blocked_reason}</span>
+                  </span>
+                )}
+                {task.next_command && (
+                  <span className="inbox-item-meta">
+                    <span>Next: <code>{task.next_command}</code></span>
+                  </span>
+                )}
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+
       <div className="inbox-section">
-        <h3 className="inbox-section-title">Needs Review ({inbox.tasks.length})</h3>
-        {inbox.tasks.length === 0 ? (
+        <h3 className="inbox-section-title">Needs Review ({reviewTasks.length})</h3>
+        {reviewTasks.length === 0 ? (
           <p className="pane-muted">Zero tasks pending review.</p>
         ) : (
           <div className="inbox-cards">
-            {inbox.tasks.map((task) => (
+            {reviewTasks.map((task) => (
               <button
                 key={`${task.repository_id}:${task.prd_id}:${task.task_id}`}
                 type="button"

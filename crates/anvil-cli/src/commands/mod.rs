@@ -10,8 +10,10 @@ use std::path::{Path, PathBuf};
 
 use anvil_core::{
     AcceptanceProof, DelegatedApprovalPolicy, EventPayload, EvidenceGatePolicy,
-    MIN_DELEGATED_REVIEW_RECEIPTS, ProjectId, StateLayout, TaskId, Timestamp, TrustList,
-    VerifiedProof, load_or_create_signer, verify_acceptance, verify_verified_proof,
+    MIN_DELEGATED_REVIEW_RECEIPTS, NoticeInput, NoticeKind, NoticeRecord, ProjectId, StateLayout,
+    TaskId, Timestamp, TrustList, VerifiedProof, clear_lasting_notices_at,
+    consume_notices_for_actor, inspect_open_notices, load_or_create_signer, record_notice,
+    redact_text, verify_acceptance, verify_verified_proof,
 };
 use anvil_store::{ReadOnlyStore, Store, restore_from_snapshot_backup};
 use clap::{Args, Subcommand, ValueEnum};
@@ -31,10 +33,10 @@ use crate::mcp::{McpArgs, handle_mcp};
 use crate::serve::{ServeArgs, handle_serve};
 use crate::workspace::{
     CliError, GlobalOpts, PROOFS_DIRNAME, ResolvedWorkspace, count_tasks_by_status,
-    encode_canonical_proof_json, normalize_prd_input, proof_export_filename,
-    read_bounded_json_file, resolve_actor, resolve_task_id, resolve_task_id_from_views,
-    resolve_workspace, validate_proofs_dir_under, validate_symlink_safe_out_dir,
-    write_symlink_safe_file_under,
+    encode_canonical_proof_json, is_initialized_state_dir, normalize_prd_input,
+    proof_export_filename, read_bounded_json_file, resolve_actor, resolve_task_id,
+    resolve_task_id_from_views, resolve_workspace, resolve_workspace_lenient_config,
+    validate_proofs_dir_under, validate_symlink_safe_out_dir, write_symlink_safe_file_under,
 };
 
 /// Uniform rendered output & exit code produced by every CLI command handler.
@@ -331,6 +333,180 @@ fn list_output(text: String, data: Value, global: &GlobalOpts) -> CommandOutput 
     }
 }
 
+fn format_notice_line(notice: &NoticeRecord) -> String {
+    format!(
+        "notice [{}] (x{}): {} — next: {}",
+        notice.code, notice.count, notice.loss, notice.next_command
+    )
+}
+
+fn format_notices_stderr(notices: &[NoticeRecord]) -> Option<String> {
+    if notices.is_empty() {
+        return None;
+    }
+    let lines: Vec<String> = notices.iter().map(format_notice_line).collect();
+    Some(lines.join("\n"))
+}
+
+fn append_stderr(output: &mut CommandOutput, extra: Option<String>) {
+    let Some(extra) = extra.filter(|s| !s.is_empty()) else {
+        return;
+    };
+    match output.raw_stderr.as_mut() {
+        Some(existing) if !existing.is_empty() => {
+            existing.push('\n');
+            existing.push_str(&extra);
+        }
+        _ => {
+            output.raw_stderr = Some(extra);
+        }
+    }
+}
+
+fn cli_notice_actor(global: &GlobalOpts) -> String {
+    resolve_actor(global.actor.as_deref(), "agent")
+        .map(|a| a.to_string())
+        .unwrap_or_else(|_| "agent".to_owned())
+}
+
+fn deliver_cli_notices(state_dir: &Path, actor: &str, now: Timestamp) -> Option<String> {
+    match consume_notices_for_actor(state_dir, actor, now) {
+        Ok(delivered) => format_notices_stderr(&delivered),
+        Err(_) => {
+            // Explicit read-only fallback: if `<state_dir>` is read-only or notices cannot be
+            // mutated, inspect open notices read-only and print them to stderr without failing
+            // the underlying command.
+            match inspect_open_notices(state_dir, Some(actor), false) {
+                Ok(open) => format_notices_stderr(&open),
+                Err(_) => None,
+            }
+        }
+    }
+}
+
+fn resolve_workspace_recording_config_notice(
+    global: &GlobalOpts,
+    now: Timestamp,
+) -> Result<ResolvedWorkspace, CliError> {
+    match resolve_workspace(global, None) {
+        Ok(ws) => {
+            if is_initialized_state_dir(&ws.state_dir) {
+                drop(clear_lasting_notices_at(
+                    &ws.state_dir,
+                    "config_error",
+                    None,
+                    now,
+                ));
+            }
+            Ok(ws)
+        }
+        Err(err) => {
+            if let CliError::Action(ref refusal) = err
+                && refusal.kind == anvil_actions::RefusalKind::ConfigError
+                && let Ok((ws, Some(cfg_err))) = resolve_workspace_lenient_config(global)
+                && is_initialized_state_dir(&ws.state_dir)
+            {
+                let err_raw = cfg_err.to_string();
+                let first_line = err_raw
+                    .lines()
+                    .map(str::trim)
+                    .find(|l| !l.is_empty())
+                    .unwrap_or("invalid configuration");
+                let safe_detail: String = redact_text(first_line)
+                    .chars()
+                    .filter(|&c| !c.is_control() && !anvil_core::is_bidi_control(c))
+                    .take(200)
+                    .collect();
+                let loss = format!("workspace config.yaml failed to load: {safe_detail}");
+                let input = NoticeInput {
+                    kind: NoticeKind::LastingFault,
+                    code: "config_error".to_owned(),
+                    loss: loss.clone(),
+                    next_command: "anvil-rs doctor".to_owned(),
+                    source: "cli".to_owned(),
+                    audience: None,
+                };
+                if record_notice(&ws.state_dir, input, now).is_err() {
+                    eprintln!("notice [config_error] (x1): {loss} — next: anvil-rs doctor");
+                }
+            }
+            Err(err)
+        }
+    }
+}
+
+fn check_managed_prd_readability(
+    store: &ReadOnlyStore,
+    ws: &ResolvedWorkspace,
+    prds: &[anvil_store::PrdView],
+    now: Timestamp,
+) -> Option<NoticeRecord> {
+    let mut unreadable_prds: Vec<String> = Vec::new();
+    for prd in prds {
+        let Ok(lineage) = store.get_prd_lineage(&prd.prd_id) else {
+            continue;
+        };
+        if lineage.current.material_sha256.is_none() {
+            continue;
+        }
+        let managed_path = ws.managed_prd_path(&prd.prd_id);
+        let parsed_ok = match fs::symlink_metadata(&managed_path) {
+            Ok(meta) if meta.is_file() => prd::read_and_parse_prd_file(&managed_path)
+                .ok()
+                .is_some_and(|(_, parsed)| lineage.matches_managed_source(Some(&parsed))),
+            _ => false,
+        };
+        if !parsed_ok {
+            unreadable_prds.push(prd.prd_id.to_string());
+        }
+    }
+
+    if unreadable_prds.is_empty() {
+        drop(clear_lasting_notices_at(
+            &ws.state_dir,
+            "prd_unreadable",
+            None,
+            now,
+        ));
+        return None;
+    }
+
+    let first_prd = unreadable_prds
+        .first()
+        .cloned()
+        .unwrap_or_else(|| "PRD-default".to_owned());
+    let loss = format!(
+        "managed plan text for {} is missing, unreadable, or stale; packet context and evidence contracts are incomplete",
+        unreadable_prds.join(", ")
+    );
+    let next_command = format!("anvil-rs prd parse --prd {first_prd} --file <path>");
+    let input = NoticeInput {
+        kind: NoticeKind::LastingFault,
+        code: "prd_unreadable".to_owned(),
+        loss: loss.clone(),
+        next_command: next_command.clone(),
+        source: "cli:status".to_owned(),
+        audience: None,
+    };
+    match record_notice(&ws.state_dir, input, now) {
+        Ok(_) => None,
+        Err(_) => Some(NoticeRecord {
+            kind: NoticeKind::LastingFault,
+            code: "prd_unreadable".to_owned(),
+            loss,
+            next_command,
+            source: "cli:status".to_owned(),
+            audience: None,
+            count: 1,
+            first_seen_at: now,
+            last_seen_at: now,
+            delivered_at: None,
+            cleared_at: None,
+            printed_for_actors: Vec::new(),
+        }),
+    }
+}
+
 pub fn dispatch(command: Commands, global: &GlobalOpts) -> Result<CommandOutput, CliError> {
     let now = Timestamp::now();
 
@@ -387,13 +563,24 @@ pub fn dispatch(command: Commands, global: &GlobalOpts) -> Result<CommandOutput,
                     prd::handle_template(profile, &title, output.as_deref(), force)?
                 }
                 PrdAction::Managed(action) => {
-                    let ws = resolve_workspace(global, None)?;
+                    let ws = resolve_workspace_recording_config_notice(global, now)?;
                     let list = matches!(action, prd::PrdCommand::List);
+                    let is_parse = matches!(action, prd::PrdCommand::Parse { .. });
                     let (text, data) = handle_prd(action, global, &ws, now)?;
-                    if list {
-                        return Ok(list_output(text, data, global));
+                    if is_parse
+                        && let Ok(store) = open_lookup(&ws)
+                        && let Ok(prds) = store.list_prds()
+                    {
+                        drop(check_managed_prd_readability(&store, &ws, &prds, now));
                     }
-                    (text, data)
+                    let actor = cli_notice_actor(global);
+                    let mut out = if list {
+                        list_output(text, data, global)
+                    } else {
+                        CommandOutput::ok(text, data)
+                    };
+                    append_stderr(&mut out, deliver_cli_notices(&ws.state_dir, &actor, now));
+                    return Ok(out);
                 }
             };
             Ok(CommandOutput::ok(text, data))
@@ -446,10 +633,10 @@ pub fn dispatch(command: Commands, global: &GlobalOpts) -> Result<CommandOutput,
             Ok(CommandOutput::ok(text, data))
         }
         other => {
-            let ws = resolve_workspace(global, None)?;
+            let ws = resolve_workspace_recording_config_notice(global, now)?;
             let list = matches!(&other, Commands::List(_));
             let (text, data) = match other {
-                Commands::Status => handle_status(global, &ws)?,
+                Commands::Status => handle_status(global, &ws, now)?,
                 Commands::Plan(args) => handle_plan(args, global, &ws, now)?,
                 Commands::Next => handle_next(global, &ws, now)?,
                 Commands::Show(args) => handle_show(args, global, &ws)?,
@@ -480,10 +667,14 @@ pub fn dispatch(command: Commands, global: &GlobalOpts) -> Result<CommandOutput,
                     ));
                 }
             };
-            if list {
-                return Ok(list_output(text, data, global));
-            }
-            Ok(CommandOutput::ok(text, data))
+            let actor = cli_notice_actor(global);
+            let mut out = if list {
+                list_output(text, data, global)
+            } else {
+                CommandOutput::ok(text, data)
+            };
+            append_stderr(&mut out, deliver_cli_notices(&ws.state_dir, &actor, now));
+            Ok(out)
         }
     }
 }
@@ -547,8 +738,12 @@ fn handle_init(
     ))
 }
 
-fn handle_status(global: &GlobalOpts, ws: &ResolvedWorkspace) -> Result<(String, Value), CliError> {
-    let store = Store::open(&ws.state_dir)?;
+fn handle_status(
+    global: &GlobalOpts,
+    ws: &ResolvedWorkspace,
+    now: Timestamp,
+) -> Result<(String, Value), CliError> {
+    let store = open_lookup(ws)?;
     let status = store.status()?;
     let prds = store.list_prds()?;
     let tasks = if let Some(ref raw_prd) = global.prd {
@@ -557,6 +752,18 @@ fn handle_status(global: &GlobalOpts, ws: &ResolvedWorkspace) -> Result<(String,
     } else {
         store.list_tasks()?
     };
+
+    let fallback_prd_notice = check_managed_prd_readability(&store, ws, &prds, now);
+    let actor = cli_notice_actor(global);
+    let mut open_notices =
+        inspect_open_notices(&ws.state_dir, Some(&actor), false).unwrap_or_default();
+    if let Some(fallback) = fallback_prd_notice
+        && !open_notices
+            .iter()
+            .any(|n| n.kind == NoticeKind::LastingFault && n.code == fallback.code)
+    {
+        open_notices.push(fallback);
+    }
 
     let unplanned = tasks.iter().filter(|task| task.unplanned).count();
     let status_counts = count_tasks_by_status(&tasks);
@@ -574,7 +781,7 @@ fn handle_status(global: &GlobalOpts, ws: &ResolvedWorkspace) -> Result<(String,
         .collect();
 
     let default_prd_path = ws.default_prd_path();
-    let text = format!(
+    let mut text = format!(
         "{} ({}) | schema v{} | events={} | prds={} | tasks={} | unplanned={unplanned} | active_claims={} | locks={}\nState folder {} ({})",
         status.name,
         status.project_id,
@@ -587,6 +794,15 @@ fn handle_status(global: &GlobalOpts, ws: &ResolvedWorkspace) -> Result<(String,
         ws.state_dir.display(),
         ws.state_reason,
     );
+    if !open_notices.is_empty() {
+        text.push_str(&format!("\nOpen notices ({}):", open_notices.len()));
+        for notice in &open_notices {
+            text.push_str(&format!(
+                "\n  - [{}] (x{}): {} | next: {}",
+                notice.code, notice.count, notice.loss, notice.next_command
+            ));
+        }
+    }
 
     let mut payload = json!({
         "project_id": status.project_id,
@@ -608,6 +824,8 @@ fn handle_status(global: &GlobalOpts, ws: &ResolvedWorkspace) -> Result<(String,
         "prd_path": default_prd_path.display().to_string(),
         "task_counts_by_status": status_counts,
         "prds": prd_entries,
+        "notices": open_notices,
+        "open_notice_count": open_notices.len(),
         "compact": !global.full,
     });
 
