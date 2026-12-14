@@ -306,7 +306,7 @@ start from revision 5 at the same time:
    - **MCP:** call `show_prd` with `{"prd": "collab"}` to receive the verified
      `markdown` along with `base.expected_revision` (`5`), `base.expected_digest`,
      and `base.workspace_key`.
-   - **Workbench:** open `PRD-collab` at `http://127.0.0.1:4173` (or your
+   - **Workbench:** open `PRD-collab` at `http://127.0.0.1:8780` (or your
      configured loopback port). Local edits are saved per `(repository, prd)` in
      browser storage alongside `{ baseRevision: 5, baseDigest }`.
 
