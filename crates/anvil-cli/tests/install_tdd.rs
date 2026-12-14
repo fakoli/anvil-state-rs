@@ -2294,6 +2294,10 @@ fn gap_plan_9_install_wires_supported_hooks_preserves_siblings_avoids_duplicates
           {
             "type": "command",
             "command": "custom-linter --check"
+          },
+          {
+            "type": "command",
+            "command": "/usr/local/bin/other-tool hook pre-edit"
           }
         ]
       }
@@ -2318,9 +2322,13 @@ fn gap_plan_9_install_wires_supported_hooks_preserves_siblings_avoids_duplicates
         assert_eq!(
             pre.len(),
             2,
-            "must preserve existing PreToolUse hook + add Anvil: {live}"
+            "must preserve existing PreToolUse hooks (incl. other-tool hook pre-edit) + add Anvil: {live}"
         );
         assert_eq!(pre[0]["hooks"][0]["command"], "custom-linter --check");
+        assert_eq!(
+            pre[0]["hooks"][1]["command"],
+            "/usr/local/bin/other-tool hook pre-edit"
+        );
         assert_eq!(live["hooks"]["PostToolUse"].as_array().unwrap().len(), 1);
 
         // Second run: 0 duplicates, 0 changes!
@@ -2343,6 +2351,52 @@ fn gap_plan_9_install_wires_supported_hooks_preserves_siblings_avoids_duplicates
             fs::read_to_string(&settings_path).unwrap(),
             original_bytes,
             "Claude settings.json must restore byte-identically on rollback"
+        );
+
+        // Sibling non-Anvil hook added inside Anvil's own Claude matcher survives both
+        // repeated `--write` and `--rollback`!
+        run_json_ok(&home, &project, &["install", "claude-code", "--write"], &[]);
+        let mut edited: Value =
+            serde_json::from_str(&fs::read_to_string(&settings_path).unwrap()).unwrap();
+        edited["hooks"]["PreToolUse"][1]["hooks"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({
+                "type": "command",
+                "command": "user-sibling-check --fast"
+            }));
+        fs::write(
+            &settings_path,
+            format!("{}\n", serde_json::to_string_pretty(&edited).unwrap()),
+        )
+        .unwrap();
+        run_json_ok(&home, &project, &["install", "claude-code", "--write"], &[]);
+        let after_reinstall: Value =
+            serde_json::from_str(&fs::read_to_string(&settings_path).unwrap()).unwrap();
+        assert!(
+            after_reinstall
+                .to_string()
+                .contains("user-sibling-check --fast"),
+            "sibling hook in Anvil's matcher must survive repeated --write: {after_reinstall}"
+        );
+        run_json_ok(
+            &home,
+            &project,
+            &["install", "claude-code", "--rollback"],
+            &[],
+        );
+        let after_rollback: Value =
+            serde_json::from_str(&fs::read_to_string(&settings_path).unwrap()).unwrap();
+        let after_str = after_rollback.to_string();
+        assert!(
+            after_str.contains("user-sibling-check --fast")
+                && after_str.contains("/usr/local/bin/other-tool hook pre-edit"),
+            "sibling hook and unrelated other-tool hook must survive --rollback: {after_str}"
+        );
+        assert!(
+            !after_str.contains("anvil-rs hook pre-edit")
+                && !after_str.contains("anvil-rs hook post-edit"),
+            "Anvil hooks must be removed on --rollback: {after_str}"
         );
     }
 

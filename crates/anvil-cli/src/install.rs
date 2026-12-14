@@ -945,7 +945,23 @@ fn plan_hooks_write(
 
 fn is_anvil_hook_command(cmd: &str, subcommand: &str) -> bool {
     let trimmed = cmd.trim();
-    trimmed.ends_with(&format!(" hook {subcommand}"))
+    let suffix = format!(" hook {subcommand}");
+    let Some(raw_exe) = trimmed.strip_suffix(&suffix) else {
+        return false;
+    };
+    let raw_exe = raw_exe.trim();
+    if raw_exe.is_empty() {
+        return false;
+    }
+    let unquoted = if raw_exe.starts_with('\'') && raw_exe.ends_with('\'') && raw_exe.len() >= 2 {
+        raw_exe[1..raw_exe.len() - 1].replace("'\\''", "'")
+    } else if raw_exe.starts_with('"') && raw_exe.ends_with('"') && raw_exe.len() >= 2 {
+        raw_exe[1..raw_exe.len() - 1].to_owned()
+    } else {
+        raw_exe.to_owned()
+    };
+    let basename = unquoted.rsplit(['/', '\\']).next().unwrap_or("");
+    matches!(basename, "anvil-rs" | "anvil-rs.exe")
 }
 
 fn upsert_claude_hook_event(
@@ -955,14 +971,9 @@ fn upsert_claude_hook_event(
     command: &str,
     path: &Path,
 ) -> Result<(), CliError> {
-    let entry_val = json!({
-        "matcher": CLAUDE_HOOK_EDIT_MATCHER,
-        "hooks": [
-            {
-                "type": "command",
-                "command": command,
-            }
-        ]
+    let inner_hook = json!({
+        "type": "command",
+        "command": command,
     });
     let list = hooks_obj
         .entry(event_name.to_owned())
@@ -973,24 +984,22 @@ fn upsert_claude_hook_event(
             path.display()
         ))
     })?;
-    let mut found_idx = None;
-    for (idx, item) in arr.iter().enumerate() {
-        if let Some(inner) = item.get("hooks").and_then(Value::as_array)
-            && inner.iter().any(|h| {
+    for item in arr.iter_mut() {
+        if let Some(inner) = item.get_mut("hooks").and_then(Value::as_array_mut)
+            && let Some(existing) = inner.iter_mut().find(|h| {
                 h.get("command")
                     .and_then(Value::as_str)
                     .is_some_and(|c| c == command || is_anvil_hook_command(c, subcommand))
             })
         {
-            found_idx = Some(idx);
-            break;
+            *existing = inner_hook;
+            return Ok(());
         }
     }
-    if let Some(idx) = found_idx {
-        arr[idx] = entry_val;
-    } else {
-        arr.push(entry_val);
-    }
+    arr.push(json!({
+        "matcher": CLAUDE_HOOK_EDIT_MATCHER,
+        "hooks": [inner_hook],
+    }));
     Ok(())
 }
 
@@ -1122,15 +1131,17 @@ fn strip_anvil_hooks_from_doc(
                 ("PostToolUse", "post-edit", post_exact),
             ] {
                 if let Some(arr) = hooks_obj.get_mut(event_name).and_then(Value::as_array_mut) {
-                    arr.retain(|item| {
-                        let Some(inner) = item.get("hooks").and_then(Value::as_array) else {
+                    arr.retain_mut(|item| {
+                        let Some(inner) = item.get_mut("hooks").and_then(Value::as_array_mut)
+                        else {
                             return true;
                         };
-                        !inner.iter().any(|h| {
-                            h.get("command").and_then(Value::as_str).is_some_and(|c| {
+                        inner.retain(|h| {
+                            !h.get("command").and_then(Value::as_str).is_some_and(|c| {
                                 exact.is_some_and(|e| c == e) || is_anvil_hook_command(c, subcmd)
                             })
-                        })
+                        });
+                        !inner.is_empty()
                     });
                     if arr.is_empty() {
                         hooks_obj.remove(event_name);
