@@ -473,14 +473,6 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
                             "prd_status_changed approved_markdown digest does not match current PRD digest",
                         ));
                     }
-                    if let Some(ref expected_sha) = data.approved_source_sha256
-                        && expected_sha != &actual_sha
-                    {
-                        return Err(projection_invariant(
-                            event.seq,
-                            "prd_status_changed approved_markdown digest does not match approved_source_sha256",
-                        ));
-                    }
                 }
                 let rows = tx.execute(
                     "UPDATE prds

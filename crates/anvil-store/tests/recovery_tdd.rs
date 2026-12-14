@@ -479,7 +479,7 @@ fn gap_state_2_oversize_truncated_tail_fails_closed_and_dangling_symlink_quarant
             .append(true)
             .open(store.events_log_path())
             .unwrap();
-        let oversize = vec![b'x'; 4 * 1024 * 1024 + 64];
+        let oversize = vec![b'x'; 5 * 1024 * 1024 + 64];
         f.write_all(&oversize).unwrap();
         f.sync_all().unwrap();
     }

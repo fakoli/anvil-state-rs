@@ -4118,4 +4118,102 @@ Persist full approved PRD text in the approval event so downstream reads never d
             "expected parse-failure error naming cause, got {parse_err:?}"
         );
     }
+
+    #[test]
+    fn r1_f1_near_max_prd_bytes_with_json_escapes_approves_and_replays_cleanly() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state_dir = tmp.path().join("state");
+        let t0 = ts("2026-12-14T12:30:00Z");
+        let store = Store::init(
+            &state_dir,
+            ProjectId::new("proj-f1-big").unwrap(),
+            "Near-4MiB PRD Approval",
+            actor("human:owner"),
+            t0,
+            EvidenceGatePolicy::default(),
+        )
+        .unwrap();
+        let prd_id = PrdId::new("PRD-large").unwrap();
+        let authority = ApprovalAuthority::human_confirmed(actor("human:owner"));
+
+        // Build a ~3.9 MiB PRD heavy with newlines, quotes, and backslashes so its JSON-encoded
+        // `PrdStatusChanged` event line exceeds 4 MiB while raw Markdown stays under MAX_PRD_BYTES.
+        let mut large_md = String::with_capacity(4 * 1024 * 1024);
+        large_md.push_str(
+            "# Project: Large Escaped PRD\n\n\
+             ## Summary\n\n\
+             Verify near-4MiB approved Markdown survives JSON escaping in events.jsonl and replay.\n\n\
+             ## Goals\n\n\
+             - Approve and replay large Markdown PRDs without hitting the event line ceiling.\n\n\
+             ## Requirements\n\n\
+             - R001: Persist full verified approved Markdown up to MAX_PRD_BYTES.\n\n\
+             ## Features\n\n\
+             ### F001: Large Plan\n\
+             **Requirements:** R001\n\n\
+             ## Tasks\n\n\
+             ### T001: Verify large approval\n\
+             **Feature:** F001\n\
+             **Priority:** high\n\
+             **Acceptance criteria:**\n\
+             - Replays cleanly.\n\
+             **Verification:**\n\
+             - `cargo test --locked -p anvil-store --test prd_lineage_tdd`\n\n\
+             ## Appendix\n\n",
+        );
+        let chunk = "line with \"quotes\" and \\backslash\\ and newline\n";
+        while large_md.len() + chunk.len() < 3_950_000 {
+            large_md.push_str(chunk);
+        }
+        assert!(large_md.len() > 3_900_000 && large_md.len() < anvil_core::MAX_PRD_BYTES);
+
+        let parsed = parse_prd(&large_md).unwrap();
+        let expected_sha = sha256_hex(large_md.as_bytes());
+        store
+            .sync_prd_bytes(
+                prd_id.clone(),
+                large_md.as_bytes(),
+                ParsedPrdSyncMetadata::from_parsed_prd(&parsed),
+                actor("human:owner"),
+                t0.checked_add_secs(1).unwrap(),
+            )
+            .unwrap();
+        store
+            .transition_prd(
+                &prd_id,
+                PrdStatus::Reviewed,
+                None,
+                None,
+                actor("human:owner"),
+                t0.checked_add_secs(2).unwrap(),
+            )
+            .unwrap();
+        let ev = store
+            .transition_prd(
+                &prd_id,
+                PrdStatus::Approved,
+                Some("Approve near-4MiB PRD".to_owned()),
+                Some(&authority),
+                actor("human:owner"),
+                t0.checked_add_secs(3).unwrap(),
+            )
+            .unwrap();
+        let encoded_len = serde_json::to_string(&ev).unwrap().len();
+        assert!(
+            encoded_len > 4 * 1024 * 1024,
+            "expected JSON-escaped approval event to exceed 4 MiB, got {encoded_len} bytes"
+        );
+
+        let replay_db = tmp.path().join("replay-large.db");
+        let (replayed_snap, _) =
+            Store::replay_into_fresh_db(store.events_log_path(), &replay_db).unwrap();
+        assert_eq!(
+            store.canonical_snapshot().unwrap().state_sha256,
+            replayed_snap.state_sha256
+        );
+        let loaded = store.load_approved_prd(&prd_id).unwrap();
+        assert_eq!(loaded.revision, 1);
+        assert_eq!(loaded.source_sha256, expected_sha);
+        assert_eq!(loaded.markdown.len(), large_md.len());
+        assert_eq!(loaded.parsed.tasks.len(), 1);
+    }
 }

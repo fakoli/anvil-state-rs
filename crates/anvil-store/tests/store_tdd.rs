@@ -2847,7 +2847,7 @@ fn store_tdd_batched_writes_fail_atomically_on_mid_batch_domain_oversize_and_pos
 
     // (c) Mid-batch oversized event line (> 4 MiB) rejected BEFORE writing any bytes to events.jsonl.
     let mut oversize_task = make_task_input(&prd_id, 3);
-    oversize_task.title = "x".repeat(4 * 1024 * 1024 + 128);
+    oversize_task.title = "x".repeat(5 * 1024 * 1024 + 128);
     let oversize_err = store
         .create_tasks_batch(
             vec![
