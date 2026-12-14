@@ -740,8 +740,87 @@ fn handle_status(
     now: Timestamp,
 ) -> Result<(String, Value), CliError> {
     let store = open_lookup(ws)?;
+    let initial_pending = store.list_pending_checks(None).unwrap_or_default();
+    let actor = cli_notice_actor(global);
+    let mut recovered_checks: Vec<Value> = Vec::new();
+    let mut check_recovery_errors: Vec<String> = Vec::new();
+    let mut recovery_attempted = false;
+
+    let has_dead_running = initial_pending.iter().any(|row| {
+        row.status == anvil_core::PendingCheckStatus::Running
+            && !row
+                .worker_pid
+                .is_some_and(anvil_actions::checks::default_is_pid_alive)
+    });
+    if has_dead_running {
+        recovery_attempted = true;
+        match Store::open(&ws.state_dir) {
+            Ok(writable_store) => {
+                if let Ok(actor_id) = anvil_core::ActorId::new(actor.clone())
+                    .or_else(|_| anvil_core::ActorId::new("cli:status"))
+                {
+                    let runner_cfg =
+                        anvil_actions::checks::CheckRunnerConfig::from_anvil_config(&ws.config);
+                    match anvil_actions::checks::recover_interrupted_checks(
+                        &writable_store,
+                        &ws.repo_root,
+                        &runner_cfg,
+                        &actor_id,
+                        now,
+                    ) {
+                        Ok(recoveries) => {
+                            for rec in recoveries {
+                                let entry = match rec.action {
+                                    anvil_actions::checks::RecoveryAction::Restarted(outcome) => {
+                                        json!({
+                                            "check_id": rec.check_id,
+                                            "task_id": rec.task_id,
+                                            "commit_sha": rec.commit_sha,
+                                            "action": "restarted",
+                                            "outcome": outcome.result.outcome,
+                                            "result_id": outcome.result.result_id,
+                                            "next_step": outcome.result.next_step,
+                                        })
+                                    }
+                                    anvil_actions::checks::RecoveryAction::ExhaustedCouldNotRun {
+                                        result_id,
+                                        next_step,
+                                        task_still_claimed,
+                                    } => json!({
+                                        "check_id": rec.check_id,
+                                        "task_id": rec.task_id,
+                                        "commit_sha": rec.commit_sha,
+                                        "action": "could_not_run",
+                                        "outcome": anvil_core::CheckOutcomeKind::CouldNotRun,
+                                        "result_id": result_id,
+                                        "task_still_claimed": task_still_claimed,
+                                        "next_step": next_step,
+                                    }),
+                                };
+                                recovered_checks.push(entry);
+                            }
+                        }
+                        Err(err) => {
+                            check_recovery_errors.push(anvil_core::redact_text(&err.to_string()));
+                        }
+                    }
+                }
+            }
+            Err(err) => {
+                check_recovery_errors.push(anvil_core::redact_text(&err.to_string()));
+            }
+        }
+    }
+
+    let store = if recovery_attempted {
+        open_lookup(ws)?
+    } else {
+        store
+    };
     let status = store.status()?;
     let prds = store.list_prds()?;
+    let pending_checks = store.list_pending_checks(None).unwrap_or_default();
+    let check_results = store.list_check_results(None).unwrap_or_default();
     let tasks = if let Some(ref raw_prd) = global.prd {
         let pid = normalize_prd_input(raw_prd)?;
         store.list_tasks_for_prd(&pid)?
@@ -750,7 +829,6 @@ fn handle_status(
     };
 
     let fallback_prd_notice = check_managed_prd_readability(&store, ws, &prds, now);
-    let actor = cli_notice_actor(global);
     let mut open_notices =
         inspect_open_notices(&ws.state_dir, Some(&actor), false).unwrap_or_default();
     if let Some(fallback) = fallback_prd_notice
@@ -800,6 +878,30 @@ fn handle_status(
         }
     }
 
+    if !recovered_checks.is_empty() {
+        text.push_str(&format!("\nRecovered checks ({}):", recovered_checks.len()));
+        for rec in &recovered_checks {
+            let task_id = rec.get("task_id").and_then(Value::as_str).unwrap_or("?");
+            let outcome = rec.get("outcome").and_then(Value::as_str).unwrap_or("?");
+            let next_step = rec.get("next_step").and_then(Value::as_str).unwrap_or("");
+            if next_step.is_empty() {
+                text.push_str(&format!("\n  - {task_id}: {outcome}"));
+            } else {
+                text.push_str(&format!("\n  - {task_id}: {outcome} | next: {next_step}"));
+            }
+        }
+    }
+
+    if !check_recovery_errors.is_empty() {
+        text.push_str(&format!(
+            "\nCheck recovery errors ({}):",
+            check_recovery_errors.len()
+        ));
+        for err in &check_recovery_errors {
+            text.push_str(&format!("\n  - {err}"));
+        }
+    }
+
     let mut payload = json!({
         "project_id": status.project_id,
         "name": status.name,
@@ -822,6 +924,10 @@ fn handle_status(
         "prds": prd_entries,
         "notices": open_notices,
         "open_notice_count": open_notices.len(),
+        "pending_checks": pending_checks,
+        "check_results": check_results,
+        "recovered_checks": recovered_checks,
+        "check_recovery_errors": check_recovery_errors,
         "compact": !global.full,
     });
 

@@ -51,11 +51,13 @@ const CLAIMS_ADDITIVE_COLUMNS: &[(&str, &str)] = &[
 
 /// Authoritative sorted list of all tables required in a valid v2 projection database.
 pub const REQUIRED_TABLES: &[&str] = &[
+    "check_results",
     "claims",
     "conflict_locks",
     "events_index",
     "evidence_attempts",
     "meta",
+    "pending_checks",
     "prd_requirements",
     "prd_revisions",
     "prds",
@@ -63,6 +65,62 @@ pub const REQUIRED_TABLES: &[&str] = &[
     "task_evidence",
     "tasks",
 ];
+
+/// Additive v2 tables introduced after initial v2 rollout; auto-created on writable open and
+/// tolerated as absent when inspecting older v2 databases strictly read-only.
+const ADDITIVE_V2_TABLES: &[&str] = &["check_results", "pending_checks"];
+
+const ADDITIVE_V2_TABLES_DDL: &str = r#"
+CREATE TABLE IF NOT EXISTS pending_checks (
+    check_id        TEXT PRIMARY KEY,
+    task_id         TEXT NOT NULL REFERENCES tasks(task_id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+    claim_id        TEXT REFERENCES claims(claim_id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+    commit_sha      TEXT NOT NULL,
+    tree_sha        TEXT NOT NULL,
+    commands_json   TEXT NOT NULL,
+    status          TEXT NOT NULL CHECK (status IN ('queued', 'running', 'completed', 'superseded', 'cancelled')),
+    worker_attempts INTEGER NOT NULL DEFAULT 0 CHECK (worker_attempts >= 0),
+    worker_pid      INTEGER,
+    fresh           INTEGER NOT NULL DEFAULT 0 CHECK (fresh IN (0, 1)),
+    queued_at       TEXT NOT NULL,
+    updated_at      TEXT NOT NULL,
+    last_event_seq  INTEGER NOT NULL CHECK (last_event_seq >= 1)
+);
+
+CREATE INDEX IF NOT EXISTS idx_pending_checks_task_status
+    ON pending_checks(task_id, status, last_event_seq);
+
+CREATE TABLE IF NOT EXISTS check_results (
+    result_id              TEXT PRIMARY KEY,
+    check_id               TEXT,
+    task_id                TEXT NOT NULL REFERENCES tasks(task_id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+    claim_id               TEXT REFERENCES claims(claim_id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+    commit_sha             TEXT,
+    tree_sha               TEXT NOT NULL,
+    command                TEXT NOT NULL,
+    reuse_key              TEXT NOT NULL,
+    reuse_inputs_json      TEXT NOT NULL,
+    outcome                TEXT NOT NULL CHECK (outcome IN (
+                               'passed', 'passed_flaky', 'check_failed', 'no_tests_ran',
+                               'could_not_run', 'timed_out', 'uncommitted_changes'
+                           )),
+    exit_code              INTEGER,
+    attempt_count          INTEGER NOT NULL CHECK (attempt_count >= 1),
+    test_count             INTEGER,
+    output_extract         TEXT NOT NULL,
+    next_step              TEXT,
+    reused_from_result_id  TEXT,
+    duration_ms            INTEGER NOT NULL CHECK (duration_ms >= 0),
+    recorded_at            TEXT NOT NULL,
+    event_seq              INTEGER NOT NULL CHECK (event_seq >= 1)
+);
+
+CREATE INDEX IF NOT EXISTS idx_check_results_reuse_key
+    ON check_results(reuse_key, outcome, event_seq);
+
+CREATE INDEX IF NOT EXISTS idx_check_results_task
+    ON check_results(task_id, event_seq);
+"#;
 
 /// Observed SQLite connection PRAGMA configuration verified at open/init time.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -305,6 +363,56 @@ CREATE TABLE IF NOT EXISTS events_index (
 );
 
 CREATE INDEX IF NOT EXISTS idx_events_action ON events_index(action);
+
+CREATE TABLE IF NOT EXISTS pending_checks (
+    check_id        TEXT PRIMARY KEY,
+    task_id         TEXT NOT NULL REFERENCES tasks(task_id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+    claim_id        TEXT REFERENCES claims(claim_id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+    commit_sha      TEXT NOT NULL,
+    tree_sha        TEXT NOT NULL,
+    commands_json   TEXT NOT NULL,
+    status          TEXT NOT NULL CHECK (status IN ('queued', 'running', 'completed', 'superseded', 'cancelled')),
+    worker_attempts INTEGER NOT NULL DEFAULT 0 CHECK (worker_attempts >= 0),
+    worker_pid      INTEGER,
+    fresh           INTEGER NOT NULL DEFAULT 0 CHECK (fresh IN (0, 1)),
+    queued_at       TEXT NOT NULL,
+    updated_at      TEXT NOT NULL,
+    last_event_seq  INTEGER NOT NULL CHECK (last_event_seq >= 1)
+);
+
+CREATE INDEX IF NOT EXISTS idx_pending_checks_task_status
+    ON pending_checks(task_id, status, last_event_seq);
+
+CREATE TABLE IF NOT EXISTS check_results (
+    result_id              TEXT PRIMARY KEY,
+    check_id               TEXT,
+    task_id                TEXT NOT NULL REFERENCES tasks(task_id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+    claim_id               TEXT REFERENCES claims(claim_id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+    commit_sha             TEXT,
+    tree_sha               TEXT NOT NULL,
+    command                TEXT NOT NULL,
+    reuse_key              TEXT NOT NULL,
+    reuse_inputs_json      TEXT NOT NULL,
+    outcome                TEXT NOT NULL CHECK (outcome IN (
+                               'passed', 'passed_flaky', 'check_failed', 'no_tests_ran',
+                               'could_not_run', 'timed_out', 'uncommitted_changes'
+                           )),
+    exit_code              INTEGER,
+    attempt_count          INTEGER NOT NULL CHECK (attempt_count >= 1),
+    test_count             INTEGER,
+    output_extract         TEXT NOT NULL,
+    next_step              TEXT,
+    reused_from_result_id  TEXT,
+    duration_ms            INTEGER NOT NULL CHECK (duration_ms >= 0),
+    recorded_at            TEXT NOT NULL,
+    event_seq              INTEGER NOT NULL CHECK (event_seq >= 1)
+);
+
+CREATE INDEX IF NOT EXISTS idx_check_results_reuse_key
+    ON check_results(reuse_key, outcome, event_seq);
+
+CREATE INDEX IF NOT EXISTS idx_check_results_task
+    ON check_results(task_id, event_seq);
 "#;
 
 /// Open and validate a clean v2 SQLite WAL projection connection.
@@ -402,7 +510,7 @@ pub fn open_readonly_connection(db_path: &Path) -> Result<Connection, StoreError
                 expected: SCHEMA_VERSION,
             });
         }
-        verify_required_tables(&conn)?;
+        verify_required_tables_with_options(&conn, true)?;
         Ok(())
     })?;
 
@@ -441,6 +549,7 @@ fn init_or_verify_connection(
             if has_user_schema_objects(conn)? {
                 let recheck: u32 = conn.query_row("PRAGMA user_version;", [], |row| row.get(0))?;
                 if recheck == SCHEMA_VERSION {
+                    ensure_v2_additive_tables(conn)?;
                     verify_required_tables(conn)?;
                     ensure_wal_mode(conn)?;
                     conn.pragma_update(None, "synchronous", "NORMAL")?;
@@ -477,9 +586,10 @@ fn init_or_verify_connection(
             verify_foreign_keys(conn)?;
         }
         v if v == SCHEMA_VERSION => {
-            verify_required_tables(conn)?;
             ensure_wal_mode(conn)?;
             conn.pragma_update(None, "synchronous", "NORMAL")?;
+            ensure_v2_additive_tables(conn)?;
+            verify_required_tables(conn)?;
             ensure_v2_additive_columns(conn)?;
         }
         other => {
@@ -620,7 +730,41 @@ fn ensure_empty_user_schema(conn: &Connection) -> Result<(), StoreError> {
     Ok(())
 }
 
+fn ensure_v2_additive_tables(conn: &mut Connection) -> Result<(), StoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT name FROM sqlite_master
+         WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
+    )?;
+    let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+    let mut found = BTreeSet::new();
+    for row in rows {
+        found.insert(row?);
+    }
+    drop(stmt);
+    if ADDITIVE_V2_TABLES
+        .iter()
+        .all(|table| found.contains(*table))
+    {
+        return Ok(());
+    }
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    tx.execute_batch(ADDITIVE_V2_TABLES_DDL)?;
+    tx.commit()?;
+    Ok(())
+}
+
 pub(crate) fn verify_required_tables(conn: &Connection) -> Result<(), StoreError> {
+    verify_required_tables_with_options(conn, false)
+}
+
+pub(crate) fn verify_required_tables_readonly(conn: &Connection) -> Result<(), StoreError> {
+    verify_required_tables_with_options(conn, true)
+}
+
+fn verify_required_tables_with_options(
+    conn: &Connection,
+    allow_additive_missing: bool,
+) -> Result<(), StoreError> {
     let mut stmt = conn.prepare(
         "SELECT name FROM sqlite_master
          WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
@@ -633,7 +777,10 @@ pub(crate) fn verify_required_tables(conn: &Connection) -> Result<(), StoreError
     let missing: Vec<&str> = REQUIRED_TABLES
         .iter()
         .copied()
-        .filter(|table| !found.contains(*table))
+        .filter(|table| {
+            !found.contains(*table)
+                && !(allow_additive_missing && ADDITIVE_V2_TABLES.contains(table))
+        })
         .collect();
     if !missing.is_empty() {
         return Err(StoreError::InvalidSchema(format!(

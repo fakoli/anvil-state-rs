@@ -30,7 +30,9 @@ use sha2::{Digest, Sha256};
 
 use crate::error::{EventLogCorruptionKind, StoreError};
 use crate::projection;
-use crate::schema::{BUSY_TIMEOUT_MS, SCHEMA_VERSION, verify_foreign_keys, verify_required_tables};
+use crate::schema::{
+    BUSY_TIMEOUT_MS, SCHEMA_VERSION, verify_foreign_keys, verify_required_tables_readonly,
+};
 use crate::store::{
     EVENTS_LOG_FILENAME, MAX_EVENT_LINE_BYTES, RegularOpenMode, STATE_DB_FILENAME, Store,
     acquire_sidecar_lock, cleanup_sqlite_files, ensure_real_directory, inspect_regular_file,
@@ -615,7 +617,7 @@ fn open_backup_db_readonly(db_path: &Path) -> Result<Connection, StoreError> {
         });
     }
 
-    verify_required_tables(&conn)?;
+    verify_required_tables_readonly(&conn)?;
     verify_sqlite_integrity(&conn)?;
     verify_foreign_keys(&conn)?;
     Ok(conn)

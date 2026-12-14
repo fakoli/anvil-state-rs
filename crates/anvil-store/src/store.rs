@@ -19,10 +19,10 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 use anvil_core::{
-    AcceptanceProof, ActorId, ApprovalAuthority, ClaimGitContext, ClaimId,
-    ClaimProgressRecordedData, ClaimReapedData, ClaimReleasedData, ClaimRenewedData, ClaimStatus,
-    ClosureResolution, CommandProof, Event, EventId, EventPayload, EvidenceBundle,
-    EvidenceGatePolicy, EvidenceSubmittedData, MAX_COMMAND_BYTES, MAX_TITLE_BYTES,
+    AcceptanceProof, ActorId, ApprovalAuthority, CheckCompletedData, CheckQueuedData,
+    ClaimGitContext, ClaimId, ClaimProgressRecordedData, ClaimReapedData, ClaimReleasedData,
+    ClaimRenewedData, ClaimStatus, ClosureResolution, CommandProof, Event, EventId, EventPayload,
+    EvidenceBundle, EvidenceGatePolicy, EvidenceSubmittedData, MAX_COMMAND_BYTES, MAX_TITLE_BYTES,
     MAX_VERIFICATION_COMMANDS, PrdApprovalLineage, PrdCreatedData, PrdId, PrdStatus,
     PrdStatusChangedData, ProgressAttestedData, ProjectId, ProjectInitializedData, TaskClaimedData,
     TaskClosure, TaskCompletedData, TaskCompletionInput, TaskCreatedData, TaskId, TaskPriority,
@@ -44,8 +44,8 @@ use crate::error::{EventLogCorruptionKind, StoreError};
 use crate::projection;
 use crate::schema::{SCHEMA_V2_DDL, SCHEMA_VERSION, open_readonly_connection};
 use crate::snapshot::{
-    CanonicalStateSnapshot, ClaimView, ConflictLockView, EvidenceAttemptView, PrdView,
-    ProjectStatus, ReplayReport, TaskView,
+    CanonicalStateSnapshot, CheckResultView, ClaimView, ConflictLockView, EvidenceAttemptView,
+    PendingCheckView, PrdView, ProjectStatus, ReplayReport, TaskView,
 };
 
 /// Event log filename inside a state directory.
@@ -3182,6 +3182,97 @@ impl Store {
         projection::list_tasks(&conn)
     }
 
+    /// Record a queued/running/superseded/cancelled automatic check (`T101`, `T002`, `R014`).
+    pub fn record_check_queued(
+        &self,
+        data: CheckQueuedData,
+        actor: ActorId,
+        now: Timestamp,
+    ) -> Result<Event, StoreError> {
+        if data.check_id.trim().is_empty() {
+            return Err(StoreError::InvalidCheckResult {
+                reason: "check_id must be non-empty".to_owned(),
+            });
+        }
+        let target_id = data.task_id.to_string();
+        self.run_locked_mutation(&actor, "check_queued", &target_id, now, |lock, conn| {
+            let _ = projection::load_task(conn, &data.task_id)?;
+            self.append_and_project_locked(
+                lock,
+                conn,
+                actor.clone(),
+                now,
+                EventPayload::CheckQueued(data),
+            )
+        })
+    }
+
+    /// Record a completed automatic proof check (`T101`, `R004`, `R007`, `R008`).
+    ///
+    /// Fails closed without appending an event or publishing a reusable pass if the checked
+    /// Git tree or any required `R004` reuse input is missing or inconsistent with `reuse_key`.
+    pub fn record_check_completed(
+        &self,
+        data: CheckCompletedData,
+        actor: ActorId,
+        now: Timestamp,
+    ) -> Result<Event, StoreError> {
+        if data.result_id.trim().is_empty() {
+            return Err(StoreError::InvalidCheckResult {
+                reason: "result_id must be non-empty".to_owned(),
+            });
+        }
+        data.reuse_inputs
+            .validate()
+            .map_err(|reason| StoreError::InvalidCheckResult {
+                reason: reason.to_owned(),
+            })?;
+        let expected_key = data.reuse_inputs.reuse_key()?;
+        if data.reuse_key != expected_key {
+            return Err(StoreError::InvalidCheckResult {
+                reason: "reuse_key does not match canonical R004 reuse_inputs digest".to_owned(),
+            });
+        }
+        let target_id = data.task_id.to_string();
+        self.run_locked_mutation(&actor, "check_completed", &target_id, now, |lock, conn| {
+            let _ = projection::load_task(conn, &data.task_id)?;
+            self.append_and_project_locked(
+                lock,
+                conn,
+                actor.clone(),
+                now,
+                EventPayload::CheckCompleted(data),
+            )
+        })
+    }
+
+    /// List pending/historical check queue rows (optionally filtered to `task_id`).
+    pub fn list_pending_checks(
+        &self,
+        task_id: Option<&TaskId>,
+    ) -> Result<Vec<PendingCheckView>, StoreError> {
+        let conn = open_store_db(&self.db_path(), false)?;
+        projection::list_pending_checks(&conn, task_id)
+    }
+
+    /// List completed automatic check results (optionally filtered to `task_id`).
+    pub fn list_check_results(
+        &self,
+        task_id: Option<&TaskId>,
+    ) -> Result<Vec<CheckResultView>, StoreError> {
+        let conn = open_store_db(&self.db_path(), false)?;
+        projection::list_check_results(&conn, task_id)
+    }
+
+    /// Look up the most recent reusable passing check result matching `reuse_key` (`R004`).
+    pub fn find_reusable_pass(
+        &self,
+        reuse_key: &str,
+    ) -> Result<Option<CheckResultView>, StoreError> {
+        let conn = open_store_db(&self.db_path(), false)?;
+        projection::find_reusable_pass(&conn, reuse_key)
+    }
+
     /// Fetch a single task by ID.
     pub fn get_task(&self, task_id: &TaskId) -> Result<TaskView, StoreError> {
         let conn = open_store_db(&self.db_path(), false)?;
@@ -3951,6 +4042,8 @@ fn payload_target_id(payload: &EventPayload) -> String {
         EventPayload::VerificationRecorded(d) => d.task_id.to_string(),
         EventPayload::TaskReviewed(d) => d.task_id.to_string(),
         EventPayload::TaskCompleted(d) => d.task_id.to_string(),
+        EventPayload::CheckQueued(d) => d.task_id.to_string(),
+        EventPayload::CheckCompleted(d) => d.task_id.to_string(),
     }
 }
 
@@ -4577,6 +4670,30 @@ impl ReadOnlyStore {
         claim_id: Option<&ClaimId>,
     ) -> Result<Vec<EvidenceAttemptView>, StoreError> {
         projection::list_evidence_attempts(&self.conn, Some(task_id), claim_id)
+    }
+
+    /// List pending/historical automatic check queue rows strictly read-only.
+    pub fn list_pending_checks(
+        &self,
+        task_id: Option<&TaskId>,
+    ) -> Result<Vec<PendingCheckView>, StoreError> {
+        projection::list_pending_checks(&self.conn, task_id)
+    }
+
+    /// List completed automatic check results strictly read-only.
+    pub fn list_check_results(
+        &self,
+        task_id: Option<&TaskId>,
+    ) -> Result<Vec<CheckResultView>, StoreError> {
+        projection::list_check_results(&self.conn, task_id)
+    }
+
+    /// Look up the latest reusable passing check result matching `reuse_key` strictly read-only.
+    pub fn find_reusable_pass(
+        &self,
+        reuse_key: &str,
+    ) -> Result<Option<CheckResultView>, StoreError> {
+        projection::find_reusable_pass(&self.conn, reuse_key)
     }
 
     /// Build a point-in-time read-only canonical snapshot of the live SQLite projection.

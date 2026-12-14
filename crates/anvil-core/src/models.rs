@@ -1200,6 +1200,10 @@ pub enum EventPayload {
     TaskReviewed(TaskReviewedData),
     /// Accepted task finalized (`accepted -> done`).
     TaskCompleted(TaskCompletedData),
+    /// Automatic proof check queued, running, superseded, or cancelled (`T101`, `R002`, `R014`).
+    CheckQueued(CheckQueuedData),
+    /// Automatic proof check completed with exact tree and `R004` reuse inputs (`T101`, `R004`).
+    CheckCompleted(CheckCompletedData),
 }
 
 impl EventPayload {
@@ -1226,6 +1230,8 @@ impl EventPayload {
             Self::VerificationRecorded(_) => "verification_recorded",
             Self::TaskReviewed(_) => "task_reviewed",
             Self::TaskCompleted(_) => "task_completed",
+            Self::CheckQueued(_) => "check_queued",
+            Self::CheckCompleted(_) => "check_completed",
         }
     }
 }
@@ -1637,6 +1643,271 @@ pub struct TaskCompletedData {
     pub claim_id: ClaimId,
     /// Linked `AcceptanceProof` ID that authorized completion.
     pub acceptance_proof_id: ProofId,
+}
+
+/// Domain separation prefix for deterministic `R004` check reuse keys.
+pub const DOMAIN_CHECK_REUSE_KEY: &str = "anvil.v5.check_reuse\0";
+
+/// Exact `R004` reuse inputs governing whether a stored check pass can be reused.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CheckReuseInputs {
+    /// Exact 40-hex (SHA-1) or 64-hex (SHA-256) Git tree OID checked.
+    pub tree: String,
+    /// Exact check command executed.
+    pub command: String,
+    /// Relative working folder inside the checkout (`"."` for repository root).
+    pub working_dir_rel: String,
+    /// Operating system and architecture identifier (for example, `"linux-x86_64"`).
+    pub os: String,
+    /// Version string reported by the check's program (or `"unknown"` if unsupported).
+    pub program_version: String,
+    /// Setup commands (`worktree_setup_commands`) applied to the clean checkout.
+    #[serde(default)]
+    pub setup_commands: Vec<String>,
+    /// Variables named in `check_env` with their observed values at run time.
+    #[serde(default)]
+    pub check_env: std::collections::BTreeMap<String, String>,
+}
+
+/// Validate a single `check_env` variable name (`R004`, `F009`).
+///
+/// Rejects empty/malformed names, variables blocked by verification env scrubbing
+/// (`LD_PRELOAD`, `PYTEST_ADDOPTS`, `GIT_DIR`, etc.), and reserved isolation variables
+/// (`CARGO_TARGET_DIR`, `ANVIL_MAIN_REPO_DIR`).
+pub fn validate_check_env_key(key: &str) -> Result<(), &'static str> {
+    let trimmed = key.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') || trimmed.contains('=') {
+        return Err("check_env contains an invalid variable name");
+    }
+    if crate::verify::is_scrubbed_verification_env_key(std::ffi::OsStr::new(trimmed)) {
+        return Err("check_env contains a blocked verification environment variable");
+    }
+    if trimmed.eq_ignore_ascii_case("CARGO_TARGET_DIR")
+        || trimmed.eq_ignore_ascii_case("ANVIL_MAIN_REPO_DIR")
+    {
+        return Err("check_env cannot override reserved isolation variables");
+    }
+    Ok(())
+}
+
+impl CheckReuseInputs {
+    /// Validate that the checked Git tree and all required `R004` reuse inputs are present.
+    pub fn validate(&self) -> Result<(), &'static str> {
+        let tree = self.tree.trim();
+        if !((tree.len() == 40 || tree.len() == 64) && tree.bytes().all(|b| b.is_ascii_hexdigit()))
+        {
+            return Err("checked tree must be a valid 40- or 64-hex Git OID");
+        }
+        if self.command.trim().is_empty() {
+            return Err("check command must be non-empty");
+        }
+        if self.working_dir_rel.trim().is_empty() {
+            return Err("working_dir_rel must be non-empty");
+        }
+        if self.os.trim().is_empty() {
+            return Err("operating system identifier must be non-empty");
+        }
+        if self.program_version.trim().is_empty() {
+            return Err("program_version must be non-empty");
+        }
+        for key in self.check_env.keys() {
+            validate_check_env_key(key)?;
+        }
+        Ok(())
+    }
+
+    /// Compute the deterministic domain-separated SHA-256 reuse key across all `R004` inputs.
+    pub fn reuse_key(&self) -> Result<String, CanonicalJsonError> {
+        domain_separated_sha256(DOMAIN_CHECK_REUSE_KEY, self)
+    }
+}
+
+/// Fixed check classification outcomes (`R007`, `R008`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckOutcomeKind {
+    /// Command exited 0 and (for known test runners) executed at least one test.
+    Passed,
+    /// Command failed on the first attempt and passed on the immediate `R008` retry.
+    PassedFlaky,
+    /// Command exited non-zero on both attempts (actual check failure).
+    CheckFailed,
+    /// Known test runner exited 0 but executed zero tests (`R007`).
+    NoTestsRan,
+    /// Infrastructure error (missing executable, disk full, spawn failure, or worker crash).
+    CouldNotRun,
+    /// Command exceeded its configured hard deadline.
+    TimedOut,
+    /// Checkout contained uncommitted changes when a clean commit was required (`R001`).
+    UncommittedChanges,
+}
+
+impl CheckOutcomeKind {
+    /// Stable lowercase snake_case code string.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Passed => "passed",
+            Self::PassedFlaky => "passed_flaky",
+            Self::CheckFailed => "check_failed",
+            Self::NoTestsRan => "no_tests_ran",
+            Self::CouldNotRun => "could_not_run",
+            Self::TimedOut => "timed_out",
+            Self::UncommittedChanges => "uncommitted_changes",
+        }
+    }
+
+    /// Parse from the stable snake_case code string.
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "passed" => Some(Self::Passed),
+            "passed_flaky" => Some(Self::PassedFlaky),
+            "check_failed" => Some(Self::CheckFailed),
+            "no_tests_ran" => Some(Self::NoTestsRan),
+            "could_not_run" => Some(Self::CouldNotRun),
+            "timed_out" => Some(Self::TimedOut),
+            "uncommitted_changes" => Some(Self::UncommittedChanges),
+            _ => None,
+        }
+    }
+
+    /// Whether this outcome counts as a passing result eligible for `R004` reuse.
+    #[must_use]
+    pub const fn is_reusable_pass(self) -> bool {
+        matches!(self, Self::Passed | Self::PassedFlaky)
+    }
+
+    /// Human-readable display label (`"passed, flaky"` per `R008`).
+    #[must_use]
+    pub const fn display_label(self) -> &'static str {
+        match self {
+            Self::Passed => "passed",
+            Self::PassedFlaky => "passed, flaky",
+            Self::CheckFailed => "check_failed",
+            Self::NoTestsRan => "no_tests_ran",
+            Self::CouldNotRun => "could_not_run",
+            Self::TimedOut => "timed_out",
+            Self::UncommittedChanges => "uncommitted_changes",
+        }
+    }
+}
+
+/// Lifecycle state of a queued/running automatic check (`T101`, `T002`, `R014`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PendingCheckStatus {
+    /// Waiting in the per-project serialized queue.
+    Queued,
+    /// Currently executing in the project's clean checkout.
+    Running,
+    /// Finished with a recorded [`CheckCompletedData`] result.
+    Completed,
+    /// Replaced by a newer commit queued for the same task.
+    Superseded,
+    /// Cancelled (for example, when the task claim was released).
+    Cancelled,
+}
+
+impl PendingCheckStatus {
+    /// Stable lowercase snake_case string.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Queued => "queued",
+            Self::Running => "running",
+            Self::Completed => "completed",
+            Self::Superseded => "superseded",
+            Self::Cancelled => "cancelled",
+        }
+    }
+
+    /// Parse from the stable snake_case string.
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "queued" => Some(Self::Queued),
+            "running" => Some(Self::Running),
+            "completed" => Some(Self::Completed),
+            "superseded" => Some(Self::Superseded),
+            "cancelled" => Some(Self::Cancelled),
+            _ => None,
+        }
+    }
+}
+
+/// Payload for `check_queued` (`T101`, `T002`, `R014`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CheckQueuedData {
+    /// Stable pending-check identifier (for example, `CHK-<hex>`).
+    pub check_id: String,
+    /// Task identifier.
+    pub task_id: TaskId,
+    /// Active claim identifier if submitted under a claim.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claim_id: Option<ClaimId>,
+    /// Exact commit OID being checked.
+    pub commit_sha: String,
+    /// Exact Git tree OID being checked.
+    pub tree_sha: String,
+    /// Ordered list of check commands queued for this run.
+    pub commands: Vec<String>,
+    /// Current worker/queue state for this check.
+    pub status: PendingCheckStatus,
+    /// Number of worker attempts started for this commit (used for `R014` restart-once rule).
+    #[serde(default)]
+    pub worker_attempts: u32,
+    /// Optional OS process ID of the active worker when `status == Running`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_pid: Option<u32>,
+    /// Whether `--fresh` was requested to bypass stored pass reuse and reset the clean copy.
+    #[serde(default)]
+    pub fresh: bool,
+}
+
+/// Payload for `check_completed` (`T101`, `R004`, `R007`, `R008`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CheckCompletedData {
+    /// Stable check-result identifier (for example, `CHKRES-<hex>`).
+    pub result_id: String,
+    /// Optional linked queued `check_id`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check_id: Option<String>,
+    /// Task identifier.
+    pub task_id: TaskId,
+    /// Active claim identifier if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claim_id: Option<ClaimId>,
+    /// Exact commit OID checked (`None` for `--check-only` uncommitted folder runs).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit_sha: Option<String>,
+    /// Exact `R004` reuse inputs (including checked `tree`).
+    pub reuse_inputs: CheckReuseInputs,
+    /// Deterministic SHA-256 reuse key over `reuse_inputs`.
+    pub reuse_key: String,
+    /// Fixed outcome classification (`R007` / `R008`).
+    pub outcome: CheckOutcomeKind,
+    /// Exit code if the command ran to completion.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    /// Number of attempts executed (`1` normal, `2` retried once per `R008`).
+    pub attempt_count: u32,
+    /// Parsed test count reported by a known runner, if available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub test_count: Option<u64>,
+    /// Bounded redacted output extract (never raw unbounded stdout or secrets).
+    pub output_extract: String,
+    /// Exact next command or remediation guidance.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_step: Option<String>,
+    /// Source `result_id` when this entry reused a previously stored pass.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reused_from_result_id: Option<String>,
+    /// Elapsed execution duration in milliseconds.
+    pub duration_ms: u64,
 }
 
 #[cfg(test)]

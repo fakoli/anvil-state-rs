@@ -11,6 +11,7 @@ pub mod config;
 pub mod dependencies;
 pub mod drift;
 pub mod error;
+pub mod fs_safe;
 pub mod gates;
 pub mod ids;
 pub mod models;
@@ -72,15 +73,17 @@ pub use ids::{
     validate_workspace_label,
 };
 pub use models::{
-    AcceptanceDecision, AcceptanceProof, AssertionProof, ClaimGitContext,
-    ClaimProgressRecordedData, ClaimReapedData, ClaimReleasedData, ClaimRenewedData, ClaimStatus,
-    CommandProof, DelegatedApprovalPolicy, DiffProof, Event, EventPayload,
-    EvidenceAttemptRecordedData, EvidenceBundle, EvidenceGatePolicy, EvidenceSubmittedData,
-    MIN_DELEGATED_REVIEW_RECEIPTS, PrdCreatedData, PrdParsedData, PrdRequirementRecord,
-    PrdRevisedData, PrdStatus, PrdStatusChangedData, ProgressAttestedData, ProjectInitializedData,
-    ProofKind, TaskClaimedData, TaskCompletedData, TaskCreatedData, TaskOrigin, TaskReviewedData,
+    AcceptanceDecision, AcceptanceProof, AssertionProof, CheckCompletedData, CheckOutcomeKind,
+    CheckQueuedData, CheckReuseInputs, ClaimGitContext, ClaimProgressRecordedData, ClaimReapedData,
+    ClaimReleasedData, ClaimRenewedData, ClaimStatus, CommandProof, DOMAIN_CHECK_REUSE_KEY,
+    DelegatedApprovalPolicy, DiffProof, Event, EventPayload, EvidenceAttemptRecordedData,
+    EvidenceBundle, EvidenceGatePolicy, EvidenceSubmittedData, MIN_DELEGATED_REVIEW_RECEIPTS,
+    PendingCheckStatus, PrdCreatedData, PrdParsedData, PrdRequirementRecord, PrdRevisedData,
+    PrdStatus, PrdStatusChangedData, ProgressAttestedData, ProjectInitializedData, ProofKind,
+    TaskClaimedData, TaskCompletedData, TaskCreatedData, TaskOrigin, TaskReviewedData,
     TaskRevisedData, TaskStatus, TaskStatusChangedData, VerificationContract,
     VerificationRecordedData, VerifiedCommandResult, VerifiedProof, WorktreeKind,
+    validate_check_env_key,
 };
 pub use notices::{
     MAX_NOTICE_AUDIENCE_BYTES, MAX_NOTICE_CODE_BYTES, MAX_NOTICE_FILE_BYTES, MAX_NOTICE_LOSS_BYTES,

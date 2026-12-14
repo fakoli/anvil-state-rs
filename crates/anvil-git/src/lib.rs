@@ -32,7 +32,12 @@ use gix::status::{Item as StatusItem, UntrackedFiles};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+pub mod snapshot;
 pub mod worktree;
+
+pub use snapshot::{
+    CommitTreeSnapshot, FolderTreeSnapshot, snapshot_clean_checkout, snapshot_working_folder,
+};
 
 pub use worktree::{
     ClaimBase, ClaimBaseFallback, ClaimIsolationInput, ClaimIsolationMode, ClaimIsolationPlan,
@@ -122,6 +127,36 @@ pub enum GitError {
     StatusFailed {
         /// Redacted failure reason.
         reason: String,
+    },
+
+    /// Clean-checkout snapshot refused because uncommitted changes exist (`R001`, `T001`).
+    #[error("uncommitted_changes at {repo_root}: {dirty_paths:?}")]
+    UncommittedChanges {
+        /// Canonical working-tree root path.
+        repo_root: PathBuf,
+        /// Sorted repo-relative dirty/untracked paths.
+        dirty_paths: Vec<String>,
+    },
+
+    /// Snapshot refused because a registered submodule has uncommitted changes (`T001`).
+    #[error("submodule '{path}' has uncommitted changes that a Git tree cannot represent")]
+    DirtySubmodule {
+        /// Repo-relative submodule path.
+        path: String,
+    },
+
+    /// Snapshot refused because a tracked file is marked `assume-unchanged` (`T001`).
+    #[error("file '{path}' is marked assume-unchanged and cannot be faithfully snapshotted")]
+    AssumeUnchanged {
+        /// Repo-relative file path.
+        path: String,
+    },
+
+    /// Snapshot refused because a tracked file is marked `skip-worktree` (`T001`).
+    #[error("file '{path}' is marked skip-worktree and cannot be faithfully snapshotted")]
+    SkipWorktree {
+        /// Repo-relative file path.
+        path: String,
     },
 
     /// The tool worktree chosen for a claim is dirty.

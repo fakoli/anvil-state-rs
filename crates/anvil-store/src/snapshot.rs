@@ -4,9 +4,9 @@ use std::collections::BTreeMap;
 
 use anvil_core::prd_parser::PrdRichContext;
 use anvil_core::{
-    ActorId, ClaimId, ClaimStatus, ClosureResolution, EventId, EvidenceGatePolicy, PrdId,
-    PrdStatus, ProjectId, ProofId, TaskId, TaskPriority, TaskStatus, Timestamp,
-    VerificationContract, WorktreeKind,
+    ActorId, CheckOutcomeKind, CheckReuseInputs, ClaimId, ClaimStatus, ClosureResolution, EventId,
+    EvidenceGatePolicy, PendingCheckStatus, PrdId, PrdStatus, ProjectId, ProofId, TaskId,
+    TaskPriority, TaskStatus, Timestamp, VerificationContract, WorktreeKind,
 };
 use serde::{Deserialize, Serialize};
 
@@ -368,7 +368,92 @@ pub struct ProjectStatus {
     pub conflict_lock_count: usize,
 }
 
-/// Full zero-skip-list deterministic projection payload covering all 11 v2 SQLite tables
+/// Materialized pending-check row covering every column of `pending_checks` (`T101`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PendingCheckView {
+    /// Stable pending-check identifier.
+    pub check_id: String,
+    /// Owning task ID.
+    pub task_id: TaskId,
+    /// Associated claim ID, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claim_id: Option<ClaimId>,
+    /// Exact commit OID queued.
+    pub commit_sha: String,
+    /// Exact Git tree OID queued.
+    pub tree_sha: String,
+    /// Ordered check commands.
+    pub commands: Vec<String>,
+    /// Current queue/worker status.
+    pub status: PendingCheckStatus,
+    /// Worker restart count for this commit.
+    pub worker_attempts: u32,
+    /// Active worker OS PID when running, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_pid: Option<u32>,
+    /// Whether `--fresh` was requested.
+    pub fresh: bool,
+    /// Initial queue timestamp.
+    pub queued_at: Timestamp,
+    /// Most recent update timestamp.
+    pub updated_at: Timestamp,
+    /// Sequence number of the last event updating this row.
+    pub last_event_seq: u64,
+}
+
+/// Materialized completed-check row covering every column of `check_results` (`T101`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CheckResultView {
+    /// Stable result identifier.
+    pub result_id: String,
+    /// Linked queued `check_id`, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check_id: Option<String>,
+    /// Owning task ID.
+    pub task_id: TaskId,
+    /// Associated claim ID, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claim_id: Option<ClaimId>,
+    /// Checked commit OID, if committed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit_sha: Option<String>,
+    /// Checked Git tree OID.
+    pub tree_sha: String,
+    /// Check command executed.
+    pub command: String,
+    /// Deterministic SHA-256 reuse key across all `R004` inputs.
+    pub reuse_key: String,
+    /// Full `R004` reuse inputs.
+    pub reuse_inputs: CheckReuseInputs,
+    /// Fixed outcome classification (`R007`, `R008`).
+    pub outcome: CheckOutcomeKind,
+    /// Exit code if command exited.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    /// Number of attempts executed (`1` or `2`).
+    pub attempt_count: u32,
+    /// Parsed test count if available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub test_count: Option<u64>,
+    /// Bounded redacted output extract.
+    pub output_extract: String,
+    /// Exact next command or remediation guidance.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_step: Option<String>,
+    /// Source `result_id` when reused from a prior pass.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reused_from_result_id: Option<String>,
+    /// Elapsed duration in milliseconds.
+    pub duration_ms: u64,
+    /// Timestamp recorded.
+    pub recorded_at: Timestamp,
+    /// Event sequence number.
+    pub event_seq: u64,
+}
+
+/// Full zero-skip-list deterministic projection payload covering all v2 SQLite tables
 /// for `replay_from_empty()` equivalence checks.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -395,6 +480,12 @@ pub struct CanonicalStateDocument {
     pub evidence_records: Vec<EvidenceRecordView>,
     /// All lossless passing and failing evidence capture attempts sorted by `seq`.
     pub evidence_attempts: Vec<EvidenceAttemptView>,
+    /// All pending automatic checks sorted by `(last_event_seq, check_id)`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_checks: Vec<PendingCheckView>,
+    /// All completed automatic check results sorted by `(event_seq, result_id)`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub check_results: Vec<CheckResultView>,
     /// All projected events sorted by `seq`.
     pub events_index: Vec<EventIndexView>,
 }
@@ -403,7 +494,7 @@ pub struct CanonicalStateDocument {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CanonicalStateSnapshot {
-    /// Structured projection state covering all 11 v2 tables.
+    /// Structured projection state covering all v2 tables.
     pub document: CanonicalStateDocument,
     /// Canonical compact UTF-8 JSON representation of `document`.
     pub canonical_json: String,

@@ -358,8 +358,16 @@ pub trait CommandRunner {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct LocalCommandRunner;
 
-impl CommandRunner for LocalCommandRunner {
-    fn run(&self, spec: &CommandSpec) -> Result<CommandExecution, VerifyError> {
+impl LocalCommandRunner {
+    /// Execute `spec` using `verify.rs`'s full environment scrubbing, bounded output, hard
+    /// deadline, and process-group (`PGID`) cleanup, with explicit env removals (for example,
+    /// inherited `CARGO_TARGET_DIR`) and overrides (for example, the isolated build directory).
+    pub fn run_with_env_overrides(
+        &self,
+        spec: &CommandSpec,
+        overrides: &[(OsString, OsString)],
+        remove_keys: &[&str],
+    ) -> Result<CommandExecution, VerifyError> {
         validate_command_string(&spec.command)?;
         validate_timeout(spec.timeout)?;
         validate_existing_cwd(&spec.cwd)?;
@@ -371,11 +379,27 @@ impl CommandRunner for LocalCommandRunner {
             });
         };
 
+        for (key, _) in overrides {
+            if is_scrubbed_verification_env_key(key) {
+                return Err(VerifyError::InvalidCommand {
+                    reason: format!(
+                        "env override key `{}` is blocked by verification env scrubbing",
+                        key.to_string_lossy()
+                    ),
+                });
+            }
+        }
+
         let sanitized_env = sanitize_verification_env(std::env::vars_os());
         let mut cmd = build_shell_command(&spec.command);
-        cmd.env_clear()
-            .envs(sanitized_env)
-            .current_dir(&spec.cwd)
+        cmd.env_clear().envs(sanitized_env);
+        for key in remove_keys {
+            cmd.env_remove(key);
+        }
+        for (key, value) in overrides {
+            cmd.env(key, value);
+        }
+        cmd.current_dir(&spec.cwd)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -503,6 +527,12 @@ impl CommandRunner for LocalCommandRunner {
             timed_out,
             truncated: stdout_truncated || stderr_truncated,
         })
+    }
+}
+
+impl CommandRunner for LocalCommandRunner {
+    fn run(&self, spec: &CommandSpec) -> Result<CommandExecution, VerifyError> {
+        self.run_with_env_overrides(spec, &[], &[])
     }
 }
 

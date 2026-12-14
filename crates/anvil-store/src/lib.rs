@@ -44,10 +44,10 @@ pub use schema::{
     verify_foreign_keys,
 };
 pub use snapshot::{
-    CanonicalStateDocument, CanonicalStateSnapshot, ClaimView, ConflictLockView, EventIndexView,
-    EvidenceAttemptView, EvidenceRecordView, PrdRequirementStatus, PrdRequirementView,
-    PrdRevisionView, PrdView, ProgressView, ProjectStatus, ReplayReport, SNAPSHOT_COVERED_TABLES,
-    TaskView, UNCHECKED_OVERLAP_WARNING,
+    CanonicalStateDocument, CanonicalStateSnapshot, CheckResultView, ClaimView, ConflictLockView,
+    EventIndexView, EvidenceAttemptView, EvidenceRecordView, PendingCheckView,
+    PrdRequirementStatus, PrdRequirementView, PrdRevisionView, PrdView, ProgressView,
+    ProjectStatus, ReplayReport, SNAPSHOT_COVERED_TABLES, TaskView, UNCHECKED_OVERLAP_WARNING,
 };
 pub use store::{
     AUDIT_LOG_FILENAME, AuditKind, AuditRecord, BatchMutation, ClaimPreparation, ClaimTaskInput,
