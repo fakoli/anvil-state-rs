@@ -3634,13 +3634,7 @@ pub async fn build_inbox(
                         } else {
                             None
                         };
-                        if writable
-                            && matches!(
-                                status.as_str(),
-                                "blocked" | "needs_review" | "in_progress" | "claimed"
-                            )
-                            && last_failing_output.is_some()
-                        {
+                        if writable && last_failing_output.is_some() {
                             actions.push(build_action_descriptor(
                                 "accept_failure",
                                 "Accept failure",

@@ -59,22 +59,24 @@ export function ReviewInbox({
   const blockedTasks = inbox.tasks.filter(
     (task) => task.inbox_kind === "blocked" || task.status === "blocked",
   );
-  const labelledTasks = inbox.tasks.filter(
-    (task) =>
-      task.status !== "blocked" &&
-      task.inbox_kind !== "blocked" &&
-      (task.inbox_kind === "labelled" || (task.labels && task.labels.length > 0)),
-  );
   const reviewTasks = inbox.tasks.filter(
     (task) =>
       task.status !== "blocked" &&
       task.inbox_kind !== "blocked" &&
-      task.inbox_kind !== "labelled" &&
-      !(task.labels && task.labels.length > 0),
+      (task.status === "needs_review" ||
+        (task.inbox_kind !== "labelled" && !(task.labels && task.labels.length > 0))),
+  );
+  const labelledTasks = inbox.tasks.filter(
+    (task) =>
+      task.status !== "blocked" &&
+      task.inbox_kind !== "blocked" &&
+      task.status !== "needs_review" &&
+      (task.inbox_kind === "labelled" || (task.labels && task.labels.length > 0)),
   );
   const openNotices = deduplicateNotices(inbox.notices ?? []);
   const blockedCount = inbox.summary.blocked_count ?? blockedTasks.length;
-  const labelledCount = inbox.summary.labelled_count ?? labelledTasks.length;
+  const labelledCount =
+    inbox.tasks.length > 0 ? labelledTasks.length : (inbox.summary.labelled_count ?? 0);
   const noticeCount = inbox.notices !== undefined ? openNotices.length : (inbox.summary.notice_count ?? 0);
 
   return (
@@ -191,6 +193,11 @@ export function ReviewInbox({
                   <span className={`priority-pill is-${task.priority}`}>{task.priority}</span>
                 </span>
                 <span className="inbox-item-title">{task.title}</span>
+                {task.last_failing_output && (
+                  <span className="inbox-item-meta">
+                    <span>Last failure: <code>{task.last_failing_output}</code></span>
+                  </span>
+                )}
                 <span className="inbox-item-meta">
                   {(task.labels ?? []).map((lbl) => (
                     <span key={lbl} className="verdict-pill is-warn">
@@ -226,7 +233,17 @@ export function ReviewInbox({
                   <span className={`priority-pill is-${task.priority}`}>{task.priority}</span>
                 </span>
                 <span className="inbox-item-title">{task.title}</span>
+                {task.last_failing_output && (
+                  <span className="inbox-item-meta">
+                    <span>Last failure: <code>{task.last_failing_output}</code></span>
+                  </span>
+                )}
                 <span className="inbox-item-meta">
+                  {(task.labels ?? []).map((lbl) => (
+                    <span key={lbl} className="verdict-pill is-warn">
+                      {lbl}
+                    </span>
+                  ))}
                   {task.unplanned && <span>Unplanned</span>}
                   <span>v{task.revision}</span>
                   <span>{task.has_evidence ? "checks recorded" : "no checks recorded"}</span>

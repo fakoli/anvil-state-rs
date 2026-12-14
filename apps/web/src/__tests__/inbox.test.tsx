@@ -517,4 +517,63 @@ describe("ReviewInbox cross-repo navigation", () => {
     expect(screen.getByText("tests changed")).toBeTruthy();
     expect(screen.queryByText(/evidence ready/i)).toBeNull();
   });
+
+  it("f001_renders_labelled_needs_review_task_consistently_with_last_failing_output", () => {
+    render(
+      <ReviewInbox
+        inbox={{
+          api_version: "2.0",
+          observed_at: "2026-12-14T06:15:00Z",
+          summary: {
+            repositories_total: 1,
+            repositories_ok: 1,
+            repositories_failed: 0,
+            needs_review_count: 1,
+            blocked_count: 0,
+            labelled_count: 1,
+            notice_count: 0,
+            decision_count: 0,
+          },
+          notices: [],
+          tasks: [
+            {
+              repository_id: REPO_A,
+              repository_label: "repo-a",
+              project_id: "proj-a",
+              prd_id: "PRD-default",
+              task_id: "T003",
+              stored_task_id: "T003",
+              title: "Labelled needs-review task",
+              priority: "high",
+              updated_at: "2026-12-14T06:15:00Z",
+              revision: 2,
+              has_evidence: true,
+              unplanned: false,
+              status: "needs_review",
+              inbox_kind: "labelled",
+              blocked_reason: null,
+              last_failing_output: "cargo test (check failed): test_review_gate failed",
+              next_command: null,
+              labels: ["tests changed"],
+              actions: [
+                { id: "dismiss_label", label: "Dismiss label", column: "active", requires_reason: false },
+                { id: "accept_failure", label: "Accept failure", column: "closed", requires_reason: true },
+              ],
+            },
+          ],
+          decisions: [],
+          repository_errors: [],
+        }}
+        onRefresh={vi.fn()}
+        onOpenTask={vi.fn()}
+        onOpenDecision={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByText("Needs Review (1)")).toBeTruthy();
+    expect(screen.queryByText("Zero tasks pending review.")).toBeNull();
+    expect(screen.getByText("Labelled needs-review task")).toBeTruthy();
+    expect(screen.getByText("tests changed")).toBeTruthy();
+    expect(screen.getByText(/test_review_gate failed/)).toBeTruthy();
+  });
 });
