@@ -1,0 +1,6 @@
+{
+  "event": "unknown_future_hook_v9",
+  "opaque": {
+    "nested": 42
+  }
+}

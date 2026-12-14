@@ -1,0 +1,12 @@
+{
+  "conversationId": "agy-conv-demo-01",
+  "workspacePaths": [
+    "/workspace/demo-repo"
+  ],
+  "toolCall": {
+    "name": "replace_file_content",
+    "args": {
+      "TargetFile": "src/auth.rs"
+    }
+  }
+}

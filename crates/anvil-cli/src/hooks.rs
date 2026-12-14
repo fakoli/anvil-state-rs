@@ -1,15 +1,17 @@
-//! Coalesced silent `<10 ms` native hooks (`session-start`, `pre-edit`, `post-edit`,
-//! `post-bash`, `heartbeat`, `smoke`, `dispatch`) and opt-in strictly read-only
-//! `stop-gate` (`R017`, `A004`, `T013`).
+//! Honest `<10 ms` native hooks (`session-start`, `pre-edit`, `post-edit`,
+//! `heartbeat`, `smoke`) and opt-in strictly read-only `stop-gate` (`R004`, `T002`).
 //!
 //! Contract invariants:
-//! - Auto-wired hooks (`session-start`, `pre-edit`, `post-edit`, `post-bash`, `heartbeat`)
-//!   ignore internal failures but report invalid settings in initialized workspaces.
+//! - Hook-based test-result capture is retired; use `anvil-rs submit`.
+//! - `pre-edit` checks active claims across relative, absolute, and worktree paths and emits
+//!   non-blocking conflict warnings in the agent's documented display format.
+//! - `post-edit` renews eligible claims cleanly and always exits `0` permitting the agent to continue.
+//! - Unknown payload shapes, missing required fields, or store errors in initialized workspaces
+//!   record a targeted notice via `anvil_core::record_notice` (falling back to stderr if the notice
+//!   file cannot be written) instead of returning silent `Ok(())`.
 //! - Outside an initialized workspace, hooks emit **zero bytes** on stdout and stderr.
-//! - Hooks scope workspace resolution and language detection to the active tool target path
-//!   rather than a hardcoded root or stale `ANVIL_ROOT`, and never emit `install-skew` warnings.
-//! - `hook stop-gate` open SQLite strictly read-only (`SQLITE_OPEN_READ_ONLY` +
-//!   `PRAGMA query_only = ON`) and share `anvil_core::gates` verification matchers with `post-bash`.
+//! - `hook stop-gate` opens SQLite strictly read-only (`SQLITE_OPEN_READ_ONLY` +
+//!   `PRAGMA query_only = ON`).
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -18,14 +20,15 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use anvil_actions::claims;
+use anvil_actions::submit::build_task_evidence_contract;
 use anvil_core::{
-    ActorId, ClaimId, EvidenceCategory, EvidenceGateSubmission, PrdId, ProofId, Timestamp,
-    WorktreeKind, is_verification_command, normalize_conflict_path, preview_evidence_gate,
-    redact_json_value, redact_text, sha256_hex,
+    ActorId, ClaimId, EvidenceCategory, EvidenceGateSubmission, NoticeInput, NoticeKind, PrdId,
+    Timestamp, WorktreeKind, claim_paths_overlap, normalize_conflict_path, preview_evidence_gate,
+    record_notice, redact_json_value, redact_text,
 };
 use anvil_store::{
-    ClaimView, ReadOnlyStore, RecordEvidenceAttemptInput, RecordProgressInput, RenewClaimInput,
-    STATE_DB_FILENAME, Store,
+    ClaimView, ReadOnlyStore, RecordProgressInput, RenewClaimInput, STATE_DB_FILENAME, Store,
+    StoreError,
 };
 use clap::{Args, ValueEnum};
 use serde_json::{Map, Value, json};
@@ -37,7 +40,6 @@ use crate::workspace::{
     detect_worktree_kind, is_initialized_state_dir, normalize_prd_input, resolve_actor,
     resolve_hook_workspace, resolve_workspace,
 };
-use anvil_actions::submit::build_task_evidence_contract;
 
 const MAX_HOOK_STDIN_BYTES: usize = 1024 * 1024;
 const MAX_SUMMARY_CHARS: usize = 200;
@@ -52,18 +54,36 @@ pub struct HookArgs {
 pub enum HookCommand {
     /// Read-only session initialization hook; silent on uninitialized dirs.
     SessionStart,
-    /// Non-blocking pre-edit conflict inspection; silent on uninitialized dirs.
+    /// Non-blocking pre-edit conflict check across active claims; silent on uninitialized dirs.
     PreEdit,
-    /// Coalesced single-invocation post-edit hook (file-change progress + lease heartbeat).
+    /// Coalesced single-invocation post-edit hook (file-change progress + lease renewal).
     PostEdit,
-    /// Coalesced single-invocation post-bash hook (shared-matcher evidence capture + lease heartbeat).
-    PostBash,
     /// Strictly opt-in read-only stop hook (exits 0 continue / 2 block).
     StopGate,
     /// Standalone silent progress-gated lease heartbeat.
     Heartbeat,
     /// Fast low-latency hook smoke probe.
     Smoke,
+}
+
+enum HookStdin {
+    Empty,
+    Valid(Map<String, Value>),
+    InvalidJson,
+    Oversize,
+}
+
+impl HookStdin {
+    fn payload_map(&self) -> Option<&Map<String, Value>> {
+        match self {
+            Self::Valid(map) => Some(map),
+            Self::Empty | Self::InvalidJson | Self::Oversize => None,
+        }
+    }
+
+    fn is_malformed(&self) -> bool {
+        matches!(self, Self::InvalidJson | Self::Oversize)
+    }
 }
 
 /// Dispatch hooks before workspace resolution so uninitialized directories remain silent.
@@ -75,22 +95,21 @@ pub fn handle_hook(
     if matches!(args.action, HookCommand::Smoke) {
         return handle_smoke(global);
     }
-    let payload = read_bounded_stdin_json();
+    let stdin_state = read_bounded_stdin_json();
+    let empty_map = Map::new();
+    let payload = stdin_state.payload_map().unwrap_or(&empty_map);
     if matches!(args.action, HookCommand::StopGate)
         && payload.get("stop_hook_active").and_then(Value::as_bool) == Some(true)
     {
         // Never re-block a continuation triggered by the gate itself.
         return Ok(CommandOutput::silent(0));
     }
-    let target_file = extract_file_path(&payload);
+    let target_file = extract_file_path(payload);
     let target = match args.action {
         HookCommand::PreEdit | HookCommand::PostEdit => {
-            hook_file_directory(global, &payload, target_file.as_deref())
+            hook_file_directory(global, payload, target_file.as_deref())
         }
-        HookCommand::PostBash => {
-            extract_tool_cwd(&payload).or_else(|| extract_payload_cwd(&payload))
-        }
-        _ => extract_payload_cwd(&payload),
+        _ => extract_payload_cwd(payload),
     };
     let Ok((ws, config_error)) = resolve_hook_workspace(global, target.as_deref()) else {
         return Ok(CommandOutput::silent(0));
@@ -101,39 +120,107 @@ pub fn handle_hook(
     if let Some(error) = config_error {
         return Err(error.into());
     }
-    let antigravity = is_antigravity_payload(&payload);
+    let antigravity = is_antigravity_payload(payload);
     match args.action {
         HookCommand::Smoke => handle_smoke(global),
-        HookCommand::SessionStart => Ok(handle_session_start(&ws, antigravity)),
-        HookCommand::PreEdit => Ok(handle_pre_edit(&ws, antigravity)),
-        HookCommand::PostEdit => {
-            let _ = run_coalesced_post_edit(
-                &ws,
-                global,
-                &payload,
-                target_file.as_deref(),
-                antigravity,
-                now,
-            );
-            Ok(hook_ack(antigravity))
-        }
-        HookCommand::PostBash => {
-            let _ = run_coalesced_post_bash(&ws, global, &payload, antigravity, now);
-            Ok(hook_ack(antigravity))
-        }
+        HookCommand::SessionStart => Ok(handle_session_start(&ws, payload, antigravity)),
+        HookCommand::PreEdit => Ok(handle_pre_edit(
+            &ws,
+            global,
+            &stdin_state,
+            payload,
+            target_file.as_deref(),
+            antigravity,
+            now,
+        )),
+        HookCommand::PostEdit => Ok(handle_post_edit(
+            &ws,
+            global,
+            &stdin_state,
+            payload,
+            target_file.as_deref(),
+            antigravity,
+            now,
+        )),
         HookCommand::Heartbeat => {
-            handle_heartbeat(&ws, global, &payload, now);
-            Ok(hook_ack(antigravity))
+            handle_heartbeat(&ws, global, payload, now);
+            Ok(hook_ack(antigravity, None))
         }
-        HookCommand::StopGate => Ok(handle_stop_gate(&ws, global, &payload)),
+        HookCommand::StopGate => Ok(handle_stop_gate(&ws, global, payload)),
     }
 }
 
-fn hook_ack(antigravity: bool) -> CommandOutput {
+fn hook_ack(antigravity: bool, stderr_warning: Option<String>) -> CommandOutput {
     if antigravity {
-        CommandOutput::raw("{}".to_owned(), 0)
+        CommandOutput {
+            text: "{}".to_owned(),
+            data: json!({}),
+            exit_code: 0,
+            silent: false,
+            raw_stdout: true,
+            raw_stderr: stderr_warning,
+        }
+    } else if let Some(warn) = stderr_warning {
+        CommandOutput {
+            text: String::new(),
+            data: Value::Null,
+            exit_code: 0,
+            silent: true,
+            raw_stdout: false,
+            raw_stderr: Some(warn),
+        }
     } else {
         CommandOutput::silent(0)
+    }
+}
+
+fn pre_edit_allow(antigravity: bool, stderr_warning: Option<String>) -> CommandOutput {
+    if antigravity {
+        CommandOutput {
+            text: r#"{"decision":"allow"}"#.to_owned(),
+            data: json!({"decision": "allow"}),
+            exit_code: 0,
+            silent: false,
+            raw_stdout: true,
+            raw_stderr: stderr_warning,
+        }
+    } else if let Some(warn) = stderr_warning {
+        CommandOutput {
+            text: String::new(),
+            data: Value::Null,
+            exit_code: 0,
+            silent: true,
+            raw_stdout: false,
+            raw_stderr: Some(warn),
+        }
+    } else {
+        CommandOutput::silent(0)
+    }
+}
+
+fn record_hook_notice(
+    ws: &ResolvedWorkspace,
+    hook_name: &str,
+    agent: &str,
+    audience: Option<&ActorId>,
+    code: &str,
+    loss: String,
+    now: Timestamp,
+) -> Option<String> {
+    let source = format!("hook:{hook_name}:{agent}");
+    let input = NoticeInput {
+        kind: NoticeKind::OneTimeEvent,
+        code: code.to_owned(),
+        loss: loss.clone(),
+        next_command: "anvil-rs doctor".to_owned(),
+        source: source.clone(),
+        audience: audience.map(ToString::to_string),
+    };
+    match record_notice(&ws.state_dir, input, now) {
+        Ok(_saved) => None,
+        Err(err) => Some(redact_text(&format!(
+            "[anvil-rs] {source} warning ({code}): {loss} (notice write failed: {err})"
+        ))),
     }
 }
 
@@ -154,7 +241,11 @@ fn handle_smoke(global: &GlobalOpts) -> Result<CommandOutput, CliError> {
     ))
 }
 
-fn handle_session_start(ws: &ResolvedWorkspace, antigravity: bool) -> CommandOutput {
+fn handle_session_start(
+    ws: &ResolvedWorkspace,
+    payload: &Map<String, Value>,
+    antigravity: bool,
+) -> CommandOutput {
     let Ok(ro) = ReadOnlyStore::open(&ws.state_dir) else {
         return CommandOutput::silent(0);
     };
@@ -164,7 +255,7 @@ fn handle_session_start(ws: &ResolvedWorkspace, antigravity: bool) -> CommandOut
 
     let language = detect_project_language(&ws.checkout_root);
     let worktree_kind = detect_worktree_kind(&ws.checkout_root);
-    let harness = detect_hook_harness(antigravity);
+    let harness = detect_hook_harness(payload, antigravity);
 
     let context_line = format!(
         "[anvil-rs] {} ({}) | schema v{} | lang={} | harness={} | worktree={} | prds={} | tasks={} | active_claims={}",
@@ -196,58 +287,262 @@ fn handle_session_start(ws: &ResolvedWorkspace, antigravity: bool) -> CommandOut
 
     match serde_json::to_string(&envelope) {
         Ok(line) => CommandOutput::raw(line, 0),
-        Err(_) => CommandOutput::silent(0),
+        Err(_err) => CommandOutput::silent(0),
     }
 }
 
-fn handle_pre_edit(ws: &ResolvedWorkspace, antigravity: bool) -> CommandOutput {
-    // Strictly non-blocking read-only check; never blocks edits (`A004`).
-    let _ = ReadOnlyStore::open(&ws.state_dir);
-    if antigravity {
-        CommandOutput::raw(r#"{"decision":"allow"}"#.to_owned(), 0)
-    } else {
-        CommandOutput::silent(0)
+fn handle_pre_edit(
+    ws: &ResolvedWorkspace,
+    global: &GlobalOpts,
+    stdin_state: &HookStdin,
+    payload: &Map<String, Value>,
+    target_file: Option<&str>,
+    antigravity: bool,
+    now: Timestamp,
+) -> CommandOutput {
+    let agent = detect_hook_harness(payload, antigravity);
+    let actor = resolve_hook_actor(global, payload);
+
+    if stdin_state.is_malformed() {
+        let warn = record_hook_notice(
+            ws,
+            "pre-edit",
+            &agent,
+            actor.as_ref(),
+            "hook_malformed_payload",
+            format!(
+                "Skipped pre-edit conflict check for {agent}: malformed or oversize stdin JSON payload."
+            ),
+            now,
+        );
+        return pre_edit_allow(antigravity, warn);
     }
+
+    let Some(raw_file) = target_file.map(str::trim).filter(|s| !s.is_empty()) else {
+        let warn = record_hook_notice(
+            ws,
+            "pre-edit",
+            &agent,
+            actor.as_ref(),
+            "hook_missing_file_path",
+            format!(
+                "Skipped pre-edit conflict check for {agent}: hook payload missing file_path/TargetFile."
+            ),
+            now,
+        );
+        return pre_edit_allow(antigravity, warn);
+    };
+
+    let base_dir =
+        extract_tool_or_payload_cwd(global, payload).unwrap_or_else(|| ws.working_dir.clone());
+    let Some(rel_path) =
+        normalize_file_within_workspace(raw_file, &base_dir, &ws.checkout_root, &ws.repo_root)
+    else {
+        // File outside this repository is not a claim conflict.
+        return pre_edit_allow(antigravity, None);
+    };
+
+    let ro = match ReadOnlyStore::open(&ws.state_dir) {
+        Ok(store) => store,
+        Err(err) => {
+            let warn = record_hook_notice(
+                ws,
+                "pre-edit",
+                &agent,
+                actor.as_ref(),
+                "hook_store_unavailable",
+                format!(
+                    "Skipped pre-edit conflict check for {agent}: state store unreadable ({err})."
+                ),
+                now,
+            );
+            return pre_edit_allow(antigravity, warn);
+        }
+    };
+
+    let active_claims = match ro.list_active_claims() {
+        Ok(claims) => claims,
+        Err(err) => {
+            let warn = record_hook_notice(
+                ws,
+                "pre-edit",
+                &agent,
+                actor.as_ref(),
+                "hook_store_unavailable",
+                format!(
+                    "Skipped pre-edit conflict check for {agent}: failed to read active claims ({err})."
+                ),
+                now,
+            );
+            return pre_edit_allow(antigravity, warn);
+        }
+    };
+
+    let conflicts: Vec<&ClaimView> = active_claims
+        .iter()
+        .filter(|claim| {
+            let is_other_holder = actor
+                .as_ref()
+                .is_none_or(|current| claim.holder != *current);
+            is_other_holder
+                && claim
+                    .conflict_files
+                    .iter()
+                    .any(|claimed_path| claim_paths_overlap(&rel_path, claimed_path))
+        })
+        .collect();
+
+    if conflicts.is_empty() {
+        return pre_edit_allow(antigravity, None);
+    }
+
+    let summary_parts: Vec<String> = conflicts
+        .iter()
+        .take(3)
+        .map(|c| format!("{} ({} by {})", c.task_id, c.claim_id, c.holder))
+        .collect();
+    let extra = if conflicts.len() > 3 {
+        format!(" (+{} more)", conflicts.len() - 3)
+    } else {
+        String::new()
+    };
+    let warning = redact_text(&format!(
+        "[anvil-rs] Conflict warning: `{rel_path}` overlaps active claim {}{extra}. Coordinate or run `anvil-rs status` before editing.",
+        summary_parts.join(", ")
+    ));
+
+    let envelope = if antigravity {
+        json!({
+            "decision": "allow",
+            "injectSteps": [
+                { "systemMessage": { "systemMessage": warning } }
+            ]
+        })
+    } else {
+        json!({
+            "hookSpecificOutput": {
+                "hookEventName": "PreToolUse",
+                "additionalContext": warning,
+            }
+        })
+    };
+
+    match serde_json::to_string(&envelope) {
+        Ok(line) => CommandOutput::raw(line, 0),
+        Err(_err) => pre_edit_allow(antigravity, Some(warning)),
+    }
+}
+
+fn handle_post_edit(
+    ws: &ResolvedWorkspace,
+    global: &GlobalOpts,
+    stdin_state: &HookStdin,
+    payload: &Map<String, Value>,
+    target_file: Option<&str>,
+    antigravity: bool,
+    now: Timestamp,
+) -> CommandOutput {
+    let agent = detect_hook_harness(payload, antigravity);
+    let actor = resolve_hook_actor(global, payload);
+
+    if stdin_state.is_malformed() {
+        let warn = record_hook_notice(
+            ws,
+            "post-edit",
+            &agent,
+            actor.as_ref(),
+            "hook_malformed_payload",
+            format!(
+                "Skipped post-edit lease renewal for {agent}: malformed or oversize stdin JSON payload."
+            ),
+            now,
+        );
+        return hook_ack(antigravity, warn);
+    }
+
+    let Some(raw_file) = target_file.map(str::trim).filter(|s| !s.is_empty()) else {
+        let warn = record_hook_notice(
+            ws,
+            "post-edit",
+            &agent,
+            actor.as_ref(),
+            "hook_missing_file_path",
+            format!(
+                "Skipped post-edit lease renewal for {agent}: hook payload missing file_path/TargetFile."
+            ),
+            now,
+        );
+        return hook_ack(antigravity, warn);
+    };
+
+    let warn = match actor.as_ref() {
+        None => None,
+        Some(resolved_actor) => match run_coalesced_post_edit(
+            ws,
+            global,
+            payload,
+            raw_file,
+            &agent,
+            resolved_actor,
+            now,
+        ) {
+            Ok(()) | Err(PostEditOutcome::NoMatchingClaim) => None,
+            Err(PostEditOutcome::StoreFailure(detail)) => record_hook_notice(
+                ws,
+                "post-edit",
+                &agent,
+                Some(resolved_actor),
+                "hook_lease_renew_failed",
+                format!("Post-edit lease renewal failed for {agent}: {detail}"),
+                now,
+            ),
+        },
+    };
+    hook_ack(antigravity, warn)
+}
+
+enum PostEditOutcome {
+    NoMatchingClaim,
+    StoreFailure(String),
 }
 
 fn run_coalesced_post_edit(
     ws: &ResolvedWorkspace,
     global: &GlobalOpts,
     payload: &Map<String, Value>,
-    target_file: Option<&str>,
-    antigravity: bool,
+    raw_file: &str,
+    harness: &str,
+    actor: &ActorId,
     now: Timestamp,
-) -> Result<(), ()> {
-    let raw_file = target_file
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or(())?;
+) -> Result<(), PostEditOutcome> {
     let base_dir =
         extract_tool_or_payload_cwd(global, payload).unwrap_or_else(|| ws.working_dir.clone());
-    let rel_path =
-        normalize_file_within_checkout(raw_file, &base_dir, &ws.checkout_root).ok_or(())?;
+    let Some(rel_path) =
+        normalize_file_within_workspace(raw_file, &base_dir, &ws.checkout_root, &ws.repo_root)
+    else {
+        return Err(PostEditOutcome::NoMatchingClaim);
+    };
 
-    let actor = resolve_hook_actor(global, payload).ok_or(())?;
     let session_id = extract_effective_session_id(payload);
-    let ro = ReadOnlyStore::open(&ws.state_dir).map_err(|_| ())?;
+    let ro = ReadOnlyStore::open(&ws.state_dir)
+        .map_err(|err| PostEditOutcome::StoreFailure(err.to_string()))?;
     let claim = select_target_claim(
         &ro,
-        &actor,
+        actor,
         global.prd.as_deref(),
         session_id.as_deref(),
-        Some(&rel_path),
-        None,
+        &rel_path,
     )?;
 
     let tool = extract_tool_name(payload);
     let lang = detect_project_language(&ws.checkout_root);
     let wt_kind = worktree_kind_label(detect_worktree_kind(&ws.checkout_root));
-    let harness = detect_hook_harness(antigravity);
     let raw_summary = format!("hook:post-edit {tool} ({lang}, {harness}, {wt_kind})");
     let summary = truncate_summary(&redact_text(&raw_summary));
 
-    let store = Store::open(&ws.state_dir).map_err(|_| ())?;
-    let renew = || renew_hook_claim(&store, ws, &claim, &actor, session_id.as_deref(), now);
+    let store =
+        Store::open(&ws.state_dir).map_err(|err| PostEditOutcome::StoreFailure(err.to_string()))?;
+    let renew = || renew_hook_claim(&store, ws, &claim, actor, session_id.as_deref(), now);
     // A validated edit is fresh file progress. Restore an elapsed lease before
     // recording it, and never issue two renewals for the same edit.
     let resuming = now.max(Timestamp::now()) >= claim.lease_expires_at;
@@ -266,11 +561,18 @@ fn run_coalesced_post_edit(
             session_id: claims::effective_session(&claim, session_id.clone()),
             now,
         })
-        .map_err(|_| ())?;
+        .map_err(classify_store_err)?;
     if !resuming {
         renew()?;
     }
     Ok(())
+}
+
+fn classify_store_err(err: StoreError) -> PostEditOutcome {
+    match err {
+        StoreError::Io(_) | StoreError::Sqlite(_) => PostEditOutcome::StoreFailure(err.to_string()),
+        _ => PostEditOutcome::NoMatchingClaim,
+    }
 }
 
 fn renew_hook_claim(
@@ -280,100 +582,31 @@ fn renew_hook_claim(
     actor: &ActorId,
     session_id: Option<&str>,
     now: Timestamp,
-) -> Result<(), ()> {
+) -> Result<(), PostEditOutcome> {
+    let lease_ttl_secs = i64::try_from(ws.config.default_lease_secs)
+        .map_err(|err| PostEditOutcome::StoreFailure(err.to_string()))?;
     claims::try_renew_from_hook(
         store,
         RenewClaimInput {
             claim_id: claim.claim_id.clone(),
             actor: actor.clone(),
-            lease_ttl_secs: i64::try_from(ws.config.default_lease_secs).map_err(|_| ())?,
+            lease_ttl_secs,
             expected_generation: Some(claim.generation),
             session_id: session_id.map(str::to_owned),
             now,
         },
     )
-    .map_err(|_| ())?;
-    Ok(())
-}
-
-fn run_coalesced_post_bash(
-    ws: &ResolvedWorkspace,
-    global: &GlobalOpts,
-    payload: &Map<String, Value>,
-    antigravity: bool,
-    now: Timestamp,
-) -> Result<(), ()> {
-    let actor = resolve_hook_actor(global, payload).ok_or(())?;
-    let session_id = extract_effective_session_id(payload);
-    let command = extract_bash_command(payload);
-    let ro = ReadOnlyStore::open(&ws.state_dir).map_err(|_| ())?;
-    let claim = select_target_claim(
-        &ro,
-        &actor,
-        global.prd.as_deref(),
-        session_id.as_deref(),
-        None,
-        command.as_deref(),
-    )?;
-
-    let capture_cmd = if ws.config.capture_evidence
-        && let Some(raw_cmd) = command.as_deref().map(str::trim).filter(|s| !s.is_empty())
-        && let Some(exit_code) = extract_bash_exit_code(payload, antigravity)
-        && let Ok(task) = ro.get_task(&claim.task_id)
-        && is_verification_command(raw_cmd, &task.verification_contract.required_commands)
-    {
-        Some((raw_cmd.to_owned(), exit_code))
-    } else {
-        None
-    };
-
-    let should_renew = claim.last_progress_seq > claim.last_renewed_progress_seq;
-    if capture_cmd.is_none() && !should_renew {
-        return Ok(());
-    }
-
-    // Open read-write store lazily only when capture or progress-gated renewal is actually needed.
-    let store = Store::open(&ws.state_dir).map_err(|_| ())?;
-
-    // Only pre-existing progress qualifies. Capture attempts require a live lease.
-    if should_renew {
-        let _ = renew_hook_claim(&store, ws, &claim, &actor, session_id.as_deref(), now);
-    }
-    if let Some((raw_cmd, exit_code)) = capture_cmd {
-        let redacted_cmd = redact_text(&raw_cmd);
-        let (stdout, stderr, duration_ms) = extract_bash_io(payload, antigravity);
-        let stdout_sha256 = sha256_hex(stdout.as_bytes());
-        let stderr_sha256 = sha256_hex(stderr.as_bytes());
-        let seed = format!(
-            "{}:{}:{}:{}:{}:{}",
-            claim.task_id,
-            claim.claim_id,
-            redacted_cmd,
-            exit_code,
-            duration_ms,
-            now.to_rfc3339_z()
-        );
-        let digest = sha256_hex(seed.as_bytes());
-        let suffix = digest.get(..12).unwrap_or("000000000000");
-        if let Ok(attempt_id) = ProofId::new(format!("PRF-att-{suffix}")) {
-            let working_dir_rel = extract_tool_or_payload_cwd(global, payload)
-                .and_then(|d| relative_subdir_within_checkout(&d, &ws.checkout_root));
-            let _ = store.record_live_evidence_attempts(vec![RecordEvidenceAttemptInput {
-                attempt_id,
-                task_id: claim.task_id.clone(),
-                claim_id: claim.claim_id.clone(),
-                actor: actor.clone(),
-                command: redacted_cmd,
-                exit_code,
-                passed: exit_code == 0,
-                duration_ms,
-                stdout_sha256,
-                stderr_sha256,
-                working_dir_rel,
-                now,
-            }]);
+    .map_err(|refusal| match refusal.kind {
+        anvil_actions::RefusalKind::IoError | anvil_actions::RefusalKind::StoreError => {
+            PostEditOutcome::StoreFailure(
+                refusal
+                    .detail()
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| "store error".to_owned()),
+            )
         }
-    }
+        _ => PostEditOutcome::NoMatchingClaim,
+    })?;
     Ok(())
 }
 
@@ -391,8 +624,10 @@ fn handle_heartbeat(
         && let Ok(store) = Store::open(&ws.state_dir)
     {
         for claim in claims {
-            if claim.last_progress_seq > claim.last_renewed_progress_seq {
-                let _ = renew_hook_claim(&store, ws, &claim, &actor, session_id.as_deref(), now);
+            if claim.last_progress_seq > claim.last_renewed_progress_seq
+                && let Err(_outcome) =
+                    renew_hook_claim(&store, ws, &claim, &actor, session_id.as_deref(), now)
+            {
             }
         }
     }
@@ -415,7 +650,7 @@ fn handle_stop_gate(
     {
         Some(raw) => match normalize_prd_input(raw) {
             Ok(pid) => Some(pid),
-            Err(_) => return CommandOutput::silent(0),
+            Err(_err) => return CommandOutput::silent(0),
         },
         None => None,
     };
@@ -430,7 +665,7 @@ fn handle_stop_gate(
         "decision": "block",
         "reason": reason,
     }));
-    let text = serde_json::to_string(&stdout_json).unwrap_or_else(|_| {
+    let text = serde_json::to_string(&stdout_json).unwrap_or_else(|_err| {
         r#"{"decision":"block","reason":"Submit verification evidence before finishing."}"#
             .to_owned()
     });
@@ -552,7 +787,7 @@ fn matching_hook_claims(
     actor: &ActorId,
     explicit_prd: Option<&str>,
     session_id: Option<&str>,
-) -> Result<Vec<ClaimView>, ()> {
+) -> Result<Vec<ClaimView>, PostEditOutcome> {
     // Never guess which historical lease to restore. An explicit claim ID
     // binds the hook to one generation, revalidated under the writer lock.
     let explicit = std::env::var("ANVIL_CLAIM_ID")
@@ -560,10 +795,10 @@ fn matching_hook_claims(
         .filter(|raw| !raw.trim().is_empty())
         .map(|raw| ClaimId::new(raw.trim()))
         .transpose()
-        .map_err(|_| ())?;
+        .map_err(|_err| PostEditOutcome::NoMatchingClaim)?;
     let mut candidates: Vec<ClaimView> = ro
         .list_claims()
-        .map_err(|_| ())?
+        .map_err(|err| PostEditOutcome::StoreFailure(err.to_string()))?
         .into_iter()
         .filter(|claim| match &explicit {
             Some(id) => {
@@ -587,7 +822,8 @@ fn matching_hook_claims(
         .collect();
 
     if let Some(raw_prd) = explicit_prd.map(str::trim).filter(|s| !s.is_empty()) {
-        let target_prd = normalize_prd_input(raw_prd).map_err(|_| ())?;
+        let target_prd =
+            normalize_prd_input(raw_prd).map_err(|_err| PostEditOutcome::NoMatchingClaim)?;
         candidates.retain(|c| c.prd_id == target_prd);
     }
 
@@ -599,55 +835,42 @@ fn select_target_claim(
     actor: &ActorId,
     explicit_prd: Option<&str>,
     session_id: Option<&str>,
-    rel_file: Option<&str>,
-    bash_cmd: Option<&str>,
-) -> Result<ClaimView, ()> {
+    rel_file: &str,
+) -> Result<ClaimView, PostEditOutcome> {
     let candidates = matching_hook_claims(ro, actor, explicit_prd, session_id)?;
     if candidates.len() == 1 {
-        return candidates.into_iter().next().ok_or(());
+        return candidates
+            .into_iter()
+            .next()
+            .ok_or(PostEditOutcome::NoMatchingClaim);
     }
     if candidates.is_empty() {
-        return Err(());
+        return Err(PostEditOutcome::NoMatchingClaim);
     }
 
-    if let Some(rel) = rel_file {
-        let matching: Vec<ClaimView> = candidates
-            .iter()
-            .filter(|c| c.conflict_files.iter().any(|f| f == rel))
-            .cloned()
-            .collect();
-        if matching.len() == 1 {
-            return matching.into_iter().next().ok_or(());
-        }
+    let matching: Vec<ClaimView> = candidates
+        .iter()
+        .filter(|c| {
+            c.conflict_files
+                .iter()
+                .any(|f| claim_paths_overlap(rel_file, f))
+        })
+        .cloned()
+        .collect();
+    if matching.len() == 1 {
+        return matching
+            .into_iter()
+            .next()
+            .ok_or(PostEditOutcome::NoMatchingClaim);
     }
 
-    if let Some(cmd) = bash_cmd.map(str::trim).filter(|s| !s.is_empty()) {
-        let matching: Vec<ClaimView> = candidates
-            .iter()
-            .filter(|c| {
-                ro.get_task(&c.task_id)
-                    .map(|t| {
-                        t.verification_contract
-                            .required_commands
-                            .iter()
-                            .any(|req| req.trim() == cmd)
-                    })
-                    .unwrap_or(false)
-            })
-            .cloned()
-            .collect();
-        if matching.len() == 1 {
-            return matching.into_iter().next().ok_or(());
-        }
-    }
-
-    Err(())
+    Err(PostEditOutcome::NoMatchingClaim)
 }
 
-fn read_bounded_stdin_json() -> Map<String, Value> {
+fn read_bounded_stdin_json() -> HookStdin {
     let stdin = std::io::stdin();
     if stdin.is_terminal() {
-        return Map::new();
+        return HookStdin::Empty;
     }
     let mut buf = Vec::new();
     let limit = u64::try_from(MAX_HOOK_STDIN_BYTES).unwrap_or(u64::MAX);
@@ -656,14 +879,17 @@ fn read_bounded_stdin_json() -> Map<String, Value> {
         .read_to_end(&mut buf)
         .is_err()
     {
-        return Map::new();
+        return HookStdin::InvalidJson;
     }
-    if buf.is_empty() || buf.len() > MAX_HOOK_STDIN_BYTES {
-        return Map::new();
+    if buf.is_empty() || buf.iter().all(|b| b.is_ascii_whitespace()) {
+        return HookStdin::Empty;
+    }
+    if buf.len() > MAX_HOOK_STDIN_BYTES {
+        return HookStdin::Oversize;
     }
     match serde_json::from_slice::<Value>(&buf) {
-        Ok(Value::Object(map)) => map,
-        _ => Map::new(),
+        Ok(Value::Object(map)) => HookStdin::Valid(map),
+        _ => HookStdin::InvalidJson,
     }
 }
 
@@ -716,21 +942,6 @@ fn extract_file_path(payload: &Map<String, Value>) -> Option<String> {
         "AbsolutePath",
         "notebook_path",
     ] {
-        if let Some(s) = input
-            .get(key)
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            return Some(s.to_owned());
-        }
-    }
-    None
-}
-
-fn extract_bash_command(payload: &Map<String, Value>) -> Option<String> {
-    let input = payload_tool_input(payload)?;
-    for key in ["command", "CommandLine"] {
         if let Some(s) = input
             .get(key)
             .and_then(Value::as_str)
@@ -805,72 +1016,6 @@ fn extract_effective_session_id(payload: &Map<String, Value>) -> Option<String> 
     extract_payload_session_id(payload).or_else(detect_session_id)
 }
 
-fn extract_bash_exit_code(payload: &Map<String, Value>, antigravity: bool) -> Option<i32> {
-    if let Some(v) = payload
-        .get("tool_response")
-        .and_then(|r| r.get("exit_code"))
-        .or_else(|| payload.get("toolResponse").and_then(|r| r.get("exitCode")))
-    {
-        // Strict integer check: reject JSON floats such as `0.5`!
-        return v.as_i64().and_then(|n| i32::try_from(n).ok());
-    }
-    if antigravity {
-        match payload.get("error") {
-            None | Some(Value::Null) => return Some(0),
-            Some(Value::String(s)) if s.trim().is_empty() => return Some(0),
-            Some(Value::String(s)) => {
-                return Some(parse_exit_status_from_text(s).unwrap_or(1));
-            }
-            Some(_) => return Some(1),
-        }
-    }
-    None
-}
-
-fn parse_exit_status_from_text(text: &str) -> Option<i32> {
-    let lower = text.to_ascii_lowercase();
-    let needle = "exit status ";
-    let idx = lower.find(needle)?;
-    let rest = &lower[idx + needle.len()..];
-    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-    if digits.is_empty() {
-        return None;
-    }
-    digits.parse::<i32>().ok()
-}
-
-fn extract_bash_io(payload: &Map<String, Value>, antigravity: bool) -> (String, String, u64) {
-    let resp = payload
-        .get("tool_response")
-        .or_else(|| payload.get("toolResponse"))
-        .and_then(Value::as_object);
-    let stdout = resp
-        .and_then(|r| r.get("stdout"))
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_owned();
-    let stderr = resp
-        .and_then(|r| r.get("stderr"))
-        .and_then(Value::as_str)
-        .map(ToOwned::to_owned)
-        .unwrap_or_else(|| {
-            if antigravity {
-                payload
-                    .get("error")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_owned()
-            } else {
-                String::new()
-            }
-        });
-    let duration_ms = resp
-        .and_then(|r| r.get("duration_ms"))
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    (stdout, stderr, duration_ms)
-}
-
 fn hook_file_directory(
     global: &GlobalOpts,
     payload: &Map<String, Value>,
@@ -904,6 +1049,21 @@ fn resolve_hook_actor(global: &GlobalOpts, payload: &Map<String, Value>) -> Opti
     resolve_actor(None, "agent").ok()
 }
 
+fn normalize_file_within_workspace(
+    raw_file: &str,
+    base_dir: &Path,
+    checkout_root: &Path,
+    repo_root: &Path,
+) -> Option<String> {
+    normalize_file_within_checkout(raw_file, base_dir, checkout_root).or_else(|| {
+        if checkout_root == repo_root {
+            None
+        } else {
+            normalize_file_within_checkout(raw_file, base_dir, repo_root)
+        }
+    })
+}
+
 fn normalize_file_within_checkout(
     raw_file: &str,
     base_dir: &Path,
@@ -916,7 +1076,7 @@ fn normalize_file_within_checkout(
         base_dir.join(raw_path)
     };
     let canonical_checkout =
-        fs::canonicalize(checkout_root).unwrap_or_else(|_| checkout_root.to_path_buf());
+        fs::canonicalize(checkout_root).unwrap_or_else(|_err| checkout_root.to_path_buf());
     if let Ok(meta) = fs::symlink_metadata(&abs_path)
         && meta.file_type().is_symlink()
         && !abs_path.exists()
@@ -945,18 +1105,6 @@ fn normalize_file_within_checkout(
     normalize_conflict_path(rel_str).ok()
 }
 
-fn relative_subdir_within_checkout(dir: &Path, checkout_root: &Path) -> Option<String> {
-    let canonical_dir = fs::canonicalize(dir).ok()?;
-    let canonical_root =
-        fs::canonicalize(checkout_root).unwrap_or_else(|_| checkout_root.to_path_buf());
-    let rel = canonical_dir.strip_prefix(&canonical_root).ok()?;
-    let rel_str = rel.to_str()?;
-    if rel_str.is_empty() {
-        return None;
-    }
-    normalize_conflict_path(rel_str).ok()
-}
-
 /// Detect the primary language of a target repository checkout root (`R017`).
 #[must_use]
 pub fn detect_project_language(root: &Path) -> &'static str {
@@ -975,11 +1123,17 @@ pub fn detect_project_language(root: &Path) -> &'static str {
     "unknown"
 }
 
-fn detect_hook_harness(antigravity: bool) -> String {
+fn detect_hook_harness(payload: &Map<String, Value>, antigravity: bool) -> String {
     if antigravity {
         return "antigravity".to_owned();
     }
-    detect_harness_name().unwrap_or_else(|| "unknown".to_owned())
+    if let Some(name) = detect_harness_name() {
+        return name;
+    }
+    if payload.contains_key("hook_event_name") || payload.contains_key("tool_input") {
+        return "claude-code".to_owned();
+    }
+    "unknown".to_owned()
 }
 
 const fn worktree_kind_label(kind: WorktreeKind) -> &'static str {

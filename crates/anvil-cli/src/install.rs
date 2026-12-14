@@ -409,18 +409,22 @@ pub fn handle_install(
     let spec = build_mcp_server_spec(target, binary_path, pinned_root)?;
     let native_plan = build_native_plan(target, &args, &spec, &project_root)?;
 
-    let (mcp_write, instr_write, native_results) = if args.write {
+    let (mcp_write, instr_write, hooks_plan, native_results) = if args.write {
         // Serialize planning, backups, manifest persistence, and atomic writes under
         // `~/.anvil-rs/install-log.lock` so concurrent `--write` runs sharing a file never
         // overwrite each other with stale pre-lock snapshots.
         let lock = acquire_install_lock(&rust_home)?;
         let mcp_write = plan_mcp_write(target, &spec, &native_plan, &project_root, &home_dir)?;
         let instr_write = plan_instruction_write(target, &args, &project_root)?;
+        let hooks_plan = plan_hooks_write(target, &spec, &project_root, &home_dir)?;
         let mut planned_writes = Vec::new();
         if let Some(ref w) = mcp_write {
             planned_writes.push(w);
         }
         if let Some(ref w) = instr_write {
+            planned_writes.push(w);
+        }
+        if let Some(ref w) = hooks_plan.write {
             planned_writes.push(w);
         }
         let native_results = apply_install_writes_locked(
@@ -432,10 +436,11 @@ pub fn handle_install(
             &native_plan,
             now,
         )?;
-        (mcp_write, instr_write, native_results)
+        (mcp_write, instr_write, hooks_plan, native_results)
     } else {
         let mcp_write = plan_mcp_write(target, &spec, &native_plan, &project_root, &home_dir)?;
         let instr_write = plan_instruction_write(target, &args, &project_root)?;
+        let hooks_plan = plan_hooks_write(target, &spec, &project_root, &home_dir)?;
         let native_results = native_plan
             .command()
             .into_iter()
@@ -447,10 +452,10 @@ pub fn handle_install(
                 detail: String::new(),
             })
             .collect();
-        (mcp_write, instr_write, native_results)
+        (mcp_write, instr_write, hooks_plan, native_results)
     };
 
-    let changes = [&mcp_write, &instr_write]
+    let changes = [&mcp_write, &instr_write, &hooks_plan.write]
         .into_iter()
         .flatten()
         .filter(|write| write.action != "unchanged")
@@ -480,6 +485,22 @@ pub fn handle_install(
         None => json!({
             "path": project_root.join(target.instruction_filename()).display().to_string(),
             "action": "skipped",
+        }),
+    };
+    let hooks_summary = match &hooks_plan.write {
+        Some(w) => json!({
+            "status": "supported",
+            "path": w.full_path.display().to_string(),
+            "action": display_action(w.action, args.write),
+            "installed_lines": hooks_plan.installed_lines,
+            "limitations": hooks_plan.limitations,
+        }),
+        None => json!({
+            "status": "unsupported",
+            "path": Value::Null,
+            "action": "unsupported",
+            "installed_lines": hooks_plan.installed_lines,
+            "limitations": hooks_plan.limitations,
         }),
     };
 
@@ -513,6 +534,20 @@ pub fn handle_install(
         ));
     } else {
         lines.push("  instructions: skipped".to_owned());
+    }
+    if let Some(ref w) = hooks_plan.write {
+        lines.push(format!(
+            "  hooks: {} -> {}",
+            display_action(w.action, args.write),
+            w.full_path.display()
+        ));
+        for hook_line in &hooks_plan.installed_lines {
+            lines.push(format!("    hook-line: {hook_line}"));
+        }
+    } else {
+        for limitation in &hooks_plan.limitations {
+            lines.push(format!("  hooks: unsupported ({limitation})"));
+        }
     }
     for outcome in &native_results {
         let status = match (outcome.ran, outcome.ok) {
@@ -552,6 +587,7 @@ pub fn handle_install(
         "server_spec": spec.to_json_entry(),
         "mcp": mcp_summary,
         "instruction": instr_summary,
+        "hooks": hooks_summary,
         "native": native_results,
     }));
 
@@ -802,6 +838,447 @@ fn plan_instruction_write(
         entry: None,
         private_mode: false,
     }))
+}
+
+struct HooksPlan {
+    write: Option<PlannedFileWrite>,
+    installed_lines: Vec<String>,
+    limitations: Vec<String>,
+}
+
+const CLAUDE_HOOK_EDIT_MATCHER: &str = "Edit|Write|MultiEdit";
+
+fn shell_quote_binary(path: &Path) -> String {
+    let raw = path.display().to_string();
+    if !raw.is_empty()
+        && raw.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(b, b'/' | b'.' | b'_' | b'-' | b':')
+                || (cfg!(windows) && b == b'\\')
+        })
+    {
+        raw
+    } else {
+        format!("'{}'", raw.replace('\'', "'\\''"))
+    }
+}
+
+fn plan_hooks_write(
+    target: InstallTarget,
+    spec: &McpServerSpec,
+    project_root: &Path,
+    home_dir: &Path,
+) -> Result<HooksPlan, CliError> {
+    let bin = shell_quote_binary(&spec.binary_path);
+    let pre_cmd = format!("{bin} hook pre-edit");
+    let post_cmd = format!("{bin} hook post-edit");
+
+    let (scope, scope_root, rel_subdirs, filename, private_mode): (
+        TargetScope,
+        PathBuf,
+        Vec<String>,
+        String,
+        bool,
+    ) = match target {
+        InstallTarget::ClaudeCode => (
+            TargetScope::Project,
+            project_root.to_path_buf(),
+            vec![".claude".to_owned()],
+            "settings.json".to_owned(),
+            false,
+        ),
+        InstallTarget::Antigravity => (
+            TargetScope::Home,
+            home_dir.to_path_buf(),
+            vec![".gemini".to_owned(), "config".to_owned()],
+            "hooks.json".to_owned(),
+            true,
+        ),
+        InstallTarget::Codex => {
+            return Ok(HooksPlan {
+                write: None,
+                installed_lines: Vec::new(),
+                limitations: vec![
+                    "Codex CLI does not support pre-edit conflict-warning or post-edit lease-renewal tool hooks in ~/.codex/config.toml; MCP and instructions were configured normally.".to_owned(),
+                ],
+            });
+        }
+        InstallTarget::Pi => {
+            return Ok(HooksPlan {
+                write: None,
+                installed_lines: Vec::new(),
+                limitations: vec![
+                    "Pi does not support pre-edit conflict-warning or post-edit lease-renewal JSON settings hooks; MCP and instructions were configured normally.".to_owned(),
+                ],
+            });
+        }
+    };
+
+    let full_path = validate_scoped_target_path(&scope_root, &rel_subdirs, &filename, scope)?;
+    let existing = read_optional_regular_utf8(&full_path)?;
+    let merged =
+        merge_json_hooks_config(&full_path, existing.as_deref(), target, &pre_cmd, &post_cmd)?;
+    check_install_size(&full_path, merged.len())?;
+
+    let installed_lines = vec![pre_cmd.clone(), post_cmd.clone()];
+    let entry = json!({
+        "pre_edit": pre_cmd,
+        "post_edit": post_cmd,
+    });
+
+    Ok(HooksPlan {
+        write: Some(PlannedFileWrite {
+            scope,
+            scope_root,
+            rel_subdirs,
+            filename,
+            full_path,
+            kind: "hooks",
+            action: planned_action(existing.as_deref(), &merged),
+            original: existing,
+            content: merged,
+            target_client: Some(target.as_str().to_owned()),
+            entry: Some(entry),
+            private_mode,
+        }),
+        installed_lines,
+        limitations: Vec::new(),
+    })
+}
+
+fn is_anvil_hook_command(cmd: &str, subcommand: &str) -> bool {
+    let trimmed = cmd.trim();
+    let suffix = format!(" hook {subcommand}");
+    let Some(raw_exe) = trimmed.strip_suffix(&suffix) else {
+        return false;
+    };
+    let raw_exe = raw_exe.trim();
+    if raw_exe.is_empty() {
+        return false;
+    }
+    let unquoted = if raw_exe.starts_with('\'') && raw_exe.ends_with('\'') && raw_exe.len() >= 2 {
+        raw_exe[1..raw_exe.len() - 1].replace("'\\''", "'")
+    } else if raw_exe.starts_with('"') && raw_exe.ends_with('"') && raw_exe.len() >= 2 {
+        raw_exe[1..raw_exe.len() - 1].to_owned()
+    } else {
+        raw_exe.to_owned()
+    };
+    let basename = unquoted.rsplit(['/', '\\']).next().unwrap_or("");
+    matches!(basename, "anvil-rs" | "anvil-rs.exe")
+}
+
+fn upsert_claude_hook_event(
+    hooks_obj: &mut Map<String, Value>,
+    event_name: &str,
+    subcommand: &str,
+    command: &str,
+    path: &Path,
+) -> Result<(), CliError> {
+    let inner_hook = json!({
+        "type": "command",
+        "command": command,
+    });
+    let list = hooks_obj
+        .entry(event_name.to_owned())
+        .or_insert_with(|| Value::Array(Vec::new()));
+    let arr = list.as_array_mut().ok_or_else(|| {
+        CliError::InvalidInput(format!(
+            "cannot merge hooks into {}: key hooks.{event_name} is not a JSON array",
+            path.display()
+        ))
+    })?;
+    for item in arr.iter_mut() {
+        if let Some(inner) = item.get_mut("hooks").and_then(Value::as_array_mut)
+            && let Some(existing) = inner.iter_mut().find(|h| {
+                h.get("command")
+                    .and_then(Value::as_str)
+                    .is_some_and(|c| c == command || is_anvil_hook_command(c, subcommand))
+            })
+        {
+            *existing = inner_hook;
+            return Ok(());
+        }
+    }
+    arr.push(json!({
+        "matcher": CLAUDE_HOOK_EDIT_MATCHER,
+        "hooks": [inner_hook],
+    }));
+    Ok(())
+}
+
+fn upsert_antigravity_hook_event(
+    hooks_obj: &mut Map<String, Value>,
+    event_name: &str,
+    subcommand: &str,
+    command: &str,
+    path: &Path,
+) -> Result<(), CliError> {
+    let entry_val = json!({ "command": command });
+    let list = hooks_obj
+        .entry(event_name.to_owned())
+        .or_insert_with(|| Value::Array(Vec::new()));
+    let arr = list.as_array_mut().ok_or_else(|| {
+        CliError::InvalidInput(format!(
+            "cannot merge hooks into {}: key hooks.{event_name} is not a JSON array",
+            path.display()
+        ))
+    })?;
+    let mut found_idx = None;
+    for (idx, item) in arr.iter().enumerate() {
+        if item
+            .get("command")
+            .and_then(Value::as_str)
+            .is_some_and(|c| c == command || is_anvil_hook_command(c, subcommand))
+        {
+            found_idx = Some(idx);
+            break;
+        }
+    }
+    if let Some(idx) = found_idx {
+        arr[idx] = entry_val;
+    } else {
+        arr.push(entry_val);
+    }
+    Ok(())
+}
+
+fn merge_json_hooks_config(
+    path: &Path,
+    existing: Option<&str>,
+    target: InstallTarget,
+    pre_cmd: &str,
+    post_cmd: &str,
+) -> Result<String, CliError> {
+    let mut root = match existing {
+        None => Map::new(),
+        Some(raw) => parse_strict_json_object(raw, path, target)?,
+    };
+
+    let hooks_val = root
+        .entry("hooks".to_owned())
+        .or_insert_with(|| Value::Object(Map::new()));
+    let hooks_obj = hooks_val.as_object_mut().ok_or_else(|| {
+        CliError::InvalidInput(format!(
+            "cannot merge hooks into {}: key \"hooks\" is not a JSON object",
+            path.display()
+        ))
+    })?;
+
+    match target {
+        InstallTarget::ClaudeCode => {
+            upsert_claude_hook_event(hooks_obj, "PreToolUse", "pre-edit", pre_cmd, path)?;
+            upsert_claude_hook_event(hooks_obj, "PostToolUse", "post-edit", post_cmd, path)?;
+        }
+        InstallTarget::Antigravity => {
+            upsert_antigravity_hook_event(hooks_obj, "pre_write_code", "pre-edit", pre_cmd, path)?;
+            upsert_antigravity_hook_event(
+                hooks_obj,
+                "post_write_code",
+                "post-edit",
+                post_cmd,
+                path,
+            )?;
+        }
+        InstallTarget::Codex | InstallTarget::Pi => {}
+    }
+
+    let mut out = serde_json::to_string_pretty(&Value::Object(root))?;
+    out.push('\n');
+    Ok(out)
+}
+
+fn strip_anvil_hooks_from_doc(
+    text: &str,
+    target: InstallTarget,
+    installed_entry: Option<&Value>,
+) -> Option<(Map<String, Value>, bool)> {
+    if text.trim().is_empty() {
+        return Some((Map::new(), true));
+    }
+    let parsed: StrictUniqueJson = serde_json::from_str(text).ok()?;
+    let Value::Object(mut root) = parsed.0 else {
+        return None;
+    };
+    let pre_exact = installed_entry
+        .and_then(|e| e.get("pre_edit"))
+        .and_then(Value::as_str);
+    let post_exact = installed_entry
+        .and_then(|e| e.get("post_edit"))
+        .and_then(Value::as_str);
+
+    let Some(hooks_val) = root.get_mut("hooks") else {
+        return Some((root, true));
+    };
+    let Some(hooks_obj) = hooks_val.as_object_mut() else {
+        return Some((root, false));
+    };
+    let mut removed_any_from_hooks = false;
+
+    match target {
+        InstallTarget::ClaudeCode => {
+            for (event_name, subcmd, exact) in [
+                ("PreToolUse", "pre-edit", pre_exact),
+                ("PostToolUse", "post-edit", post_exact),
+            ] {
+                if let Some(arr) = hooks_obj.get_mut(event_name).and_then(Value::as_array_mut) {
+                    let mut removed_in_event = false;
+                    arr.retain_mut(|item| {
+                        let Some(inner) = item.get_mut("hooks").and_then(Value::as_array_mut)
+                        else {
+                            return true;
+                        };
+                        let before = inner.len();
+                        inner.retain(|h| {
+                            !h.get("command").and_then(Value::as_str).is_some_and(|c| {
+                                exact.is_some_and(|e| c == e) || is_anvil_hook_command(c, subcmd)
+                            })
+                        });
+                        let removed_here = inner.len() < before;
+                        if removed_here {
+                            removed_in_event = true;
+                        }
+                        !(removed_here && inner.is_empty())
+                    });
+                    if removed_in_event {
+                        removed_any_from_hooks = true;
+                        if arr.is_empty() {
+                            hooks_obj.remove(event_name);
+                        }
+                    }
+                }
+            }
+        }
+        InstallTarget::Antigravity => {
+            for (event_name, subcmd, exact) in [
+                ("pre_write_code", "pre-edit", pre_exact),
+                ("post_write_code", "post-edit", post_exact),
+            ] {
+                if let Some(arr) = hooks_obj.get_mut(event_name).and_then(Value::as_array_mut) {
+                    let before = arr.len();
+                    arr.retain(|item| {
+                        !item
+                            .get("command")
+                            .and_then(Value::as_str)
+                            .is_some_and(|c| {
+                                exact.is_some_and(|e| c == e) || is_anvil_hook_command(c, subcmd)
+                            })
+                    });
+                    if arr.len() < before {
+                        removed_any_from_hooks = true;
+                        if arr.is_empty() {
+                            hooks_obj.remove(event_name);
+                        }
+                    }
+                }
+            }
+        }
+        InstallTarget::Codex | InstallTarget::Pi => {}
+    }
+
+    if removed_any_from_hooks && hooks_obj.is_empty() {
+        root.remove("hooks");
+    }
+    Some((root, true))
+}
+
+fn normalize_empty_managed_hooks_for_compare(
+    doc: &Map<String, Value>,
+    target: InstallTarget,
+) -> Map<String, Value> {
+    let mut normalized = doc.clone();
+    let managed_events: &[&str] = match target {
+        InstallTarget::ClaudeCode => &["PreToolUse", "PostToolUse"],
+        InstallTarget::Antigravity => &["pre_write_code", "post_write_code"],
+        InstallTarget::Codex | InstallTarget::Pi => &[],
+    };
+    if let Some(hooks_obj) = normalized.get_mut("hooks").and_then(Value::as_object_mut) {
+        for event_name in managed_events {
+            if hooks_obj
+                .get(*event_name)
+                .and_then(Value::as_array)
+                .is_some_and(Vec::is_empty)
+            {
+                hooks_obj.remove(*event_name);
+            }
+        }
+        if hooks_obj.is_empty() {
+            normalized.remove("hooks");
+        }
+    }
+    normalized
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rollback_hooks_config_file(
+    scope_root: &Path,
+    rel_subdirs: &[String],
+    filename: &str,
+    path: &Path,
+    original: Option<&str>,
+    record: &PathRecord,
+    client: InstallTarget,
+    private_mode: bool,
+) -> Result<Value, CliError> {
+    let Some(live_text) = read_optional_regular_utf8(path)? else {
+        return Ok(json!({"path": path.display().to_string(), "action": "absent"}));
+    };
+
+    let Some((doc_without_anvil, live_mergeable)) =
+        strip_anvil_hooks_from_doc(&live_text, client, record.entry.as_ref())
+    else {
+        return Ok(json!({
+            "path": path.display().to_string(),
+            "action": "skipped",
+            "note": "hooks file is no longer valid JSON; left untouched",
+        }));
+    };
+    if !live_mergeable {
+        return Ok(json!({
+            "path": path.display().to_string(),
+            "action": "skipped",
+            "note": "key \"hooks\" is no longer a JSON object; left untouched",
+        }));
+    }
+
+    // If Anvil created this file and nothing else remains -> delete cleanly.
+    if record.created && original.is_none() && doc_without_anvil.is_empty() {
+        verify_live_file(path, Some(&live_text))?;
+        remove_regular_file_if_present(path)?;
+        return Ok(json!({"path": path.display().to_string(), "action": "deleted"}));
+    }
+
+    // If pre-existing backup exists and non-Anvil contents are unchanged -> restore byte-identically.
+    // Normalize empty managed event arrays and empty `"hooks"` symmetrically on both sides so
+    // pre-existing `{"hooks": {}}` or `{"hooks": {"PreToolUse": []}}` take the byte-identical
+    // restore path without altering the surgical `"stripped"` rewrite when user edits exist.
+    if let Some(raw_bak) = original
+        && let Some((bak_doc, true)) =
+            strip_anvil_hooks_from_doc(raw_bak, client, record.entry.as_ref())
+        && normalize_empty_managed_hooks_for_compare(&doc_without_anvil, client)
+            == normalize_empty_managed_hooks_for_compare(&bak_doc, client)
+    {
+        write_atomic_file_under(
+            scope_root,
+            rel_subdirs,
+            filename,
+            raw_bak.as_bytes(),
+            private_mode,
+            FilePrecondition::AgentFile(Some(&live_text)),
+        )?;
+        return Ok(json!({"path": path.display().to_string(), "action": "restored"}));
+    }
+
+    let mut rewritten = serde_json::to_string_pretty(&Value::Object(doc_without_anvil))?;
+    rewritten.push('\n');
+    write_atomic_file_under(
+        scope_root,
+        rel_subdirs,
+        filename,
+        rewritten.as_bytes(),
+        private_mode,
+        FilePrecondition::AgentFile(Some(&live_text)),
+    )?;
+    Ok(json!({"path": path.display().to_string(), "action": "stripped"}))
 }
 
 fn apply_install_writes_locked(
@@ -1215,7 +1692,7 @@ fn handle_install_rollback(
             continue;
         };
         let scope = parse_target_scope(&rec.scope)?;
-        if !matches!(rec.kind.as_str(), "config" | "instruction") {
+        if !matches!(rec.kind.as_str(), "config" | "instruction" | "hooks") {
             return Err(CliError::InvalidInput(format!(
                 "invalid recorded path kind {:?} in install manifest",
                 redact_text(&rec.kind)
@@ -1316,6 +1793,23 @@ fn handle_install_rollback(
         }
         let outcome = if rec.kind == "instruction" {
             rollback_instruction_file(scope_root, &rel_subdirs, &filename, &target_path, original)?
+        } else if rec.kind == "hooks" {
+            let client = rec
+                .target_client
+                .as_deref()
+                .map(InstallTarget::parse)
+                .transpose()?
+                .unwrap_or(target);
+            rollback_hooks_config_file(
+                scope_root,
+                &rel_subdirs,
+                &filename,
+                &target_path,
+                original.as_deref(),
+                rec,
+                client,
+                scope == TargetScope::Home,
+            )?
         } else {
             let client = rec
                 .target_client
@@ -1335,7 +1829,7 @@ fn handle_install_rollback(
             )?
         };
 
-        if rec.kind == "config" && outcome["action"] == "skipped" {
+        if matches!(rec.kind.as_str(), "config" | "hooks") && outcome["action"] == "skipped" {
             pending_paths.push(path_str.clone());
         } else if let Some(backup) = bak_path {
             rec.cleanup_pending = true;
@@ -2582,6 +3076,13 @@ fn is_allowed_anvil_install_target(
             )
             | (TargetScope::Project, "instruction", [], "AGENTS.md")
             | (TargetScope::Project, "instruction", [], "CLAUDE.md")
+            | (TargetScope::Project, "hooks", [".claude"], "settings.json")
+            | (
+                TargetScope::Home,
+                "hooks",
+                [".gemini", "config"],
+                "hooks.json"
+            )
     )
 }
 
