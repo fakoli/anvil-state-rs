@@ -15,8 +15,9 @@ pub use anvil_actions::plan::ExtraTask as LlmProposedPlanTask;
 use anvil_actions::{Refusal, RefusalKind, apply, claims, plan};
 use anvil_core::{
     AcceptanceDecision, ActorId, ApprovalAuthority, ClaimId, ClosureResolution, ConfigError,
-    ConfigLayer, EventPayload, PrdId, PrdStatus, TaskId, TaskStatus, Timestamp, TrustList,
-    YamlLimits, load_or_create_signer, normalize_conflict_path, parse_prd,
+    ConfigLayer, EventPayload, NoticeRecord, PrdId, PrdStatus, TaskId, TaskStatus, Timestamp,
+    TrustList, YamlLimits, consume_notices_for_actor, load_or_create_signer,
+    normalize_conflict_path, parse_prd,
 };
 use anvil_protocol::v2::{
     ActionOutcomeV2, ClaimRenewOutcomeV2, CloseResolution, ConfirmTaskActionOutcomeV2,
@@ -141,6 +142,13 @@ pub enum WriteCommand {
         stored_task_id: String,
         expected_task_version: String,
         reply: oneshot::Sender<Result<PreparedExecutionContext, ApiError>>,
+    },
+    /// Acknowledge deliverable notices for the authorized `actor` without consuming any other
+    /// actor's targeted notices.
+    AcknowledgeNotices {
+        repo: EnrolledRepository,
+        actor: ActorId,
+        reply: oneshot::Sender<Result<Vec<NoticeRecord>, ApiError>>,
     },
 }
 
@@ -484,6 +492,19 @@ fn handle_command(
         } => {
             let res =
                 exec_prepare_execution_context(&repo, &stored_task_id, &expected_task_version);
+            let _ = reply.send(res);
+        }
+        WriteCommand::AcknowledgeNotices { repo, actor, reply } => {
+            let forbidden = [repo.repo_root.as_path(), repo.state_dir.as_path()];
+            let res = consume_notices_for_actor(&repo.state_dir, actor.as_str(), Timestamp::now())
+                .map_err(|err| {
+                    ApiError::bad_gateway("notice_ack_failed", err.to_string(), &forbidden)
+                });
+            if let Ok(ref delivered) = res
+                && !delivered.is_empty()
+            {
+                emit_frontier(frontier_tx, Some(&repo.id), "notices_acknowledged");
+            }
             let _ = reply.send(res);
         }
     }

@@ -7078,3 +7078,218 @@ async fn t107_server_rejects_u061c_and_forbidden_controls_using_shared_core_poli
     assert!(reject_secret_or_control("Clean Label", "test_field").is_ok());
     assert!(validate_https_origin("https://reviews.example.test").is_ok());
 }
+
+#[tokio::test]
+async fn t105_inbox_populates_notices_and_blocked_reasons_readonly_with_strict_authorization_and_writer_ack()
+ {
+    use anvil_core::{
+        NoticeInput, NoticeKind, inspect_open_notices, notices_file_path, record_notice,
+    };
+    use anvil_protocol::v2::InboxResponseV2;
+    use anvil_server::writer::{WriteActorHandle, WriteCommand};
+
+    let h = TestHarness::new();
+    let now = Timestamp::now();
+    {
+        let store = Store::open(&h.state_dir).unwrap();
+        let blocked_id = TaskId::new("T002").unwrap();
+        for status in [TaskStatus::Reviewed, TaskStatus::Ready] {
+            store
+                .transition_task(&blocked_id, status, None, h.actor.clone(), now)
+                .unwrap();
+        }
+        store
+            .transition_task(
+                &blocked_id,
+                TaskStatus::Blocked,
+                Some("Waiting on upstream fixture\nraw stack line 2".to_owned()),
+                h.actor.clone(),
+                now,
+            )
+            .unwrap();
+    }
+
+    let make_router = |allow_writes: bool, actor: Option<&str>| {
+        let mut cfg = ServerConfig::loopback(h.settings_path.clone());
+        cfg.bind_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 8780));
+        cfg.allow_writes = allow_writes;
+        cfg.actor = actor.map(|a| ActorId::new(a).unwrap());
+        cfg.repositories = vec![EnrolledRepository::new(
+            "demo-repo",
+            h.repo_root.clone(),
+            h.state_dir.clone(),
+            "demo-proj",
+        )];
+        AnvilServer::new(cfg).unwrap().router()
+    };
+
+    // Record 1 project-wide lasting fault, 1 targeted notice for `alice`, and 1 for `bob`.
+    record_notice(
+        &h.state_dir,
+        NoticeInput {
+            kind: NoticeKind::LastingFault,
+            code: "prd_unreadable".to_owned(),
+            loss: "managed plan text is unreadable".to_owned(),
+            next_command: "anvil-rs prd parse".to_owned(),
+            source: "cli:status".to_owned(),
+            audience: None,
+        },
+        now,
+    )
+    .unwrap();
+    record_notice(
+        &h.state_dir,
+        NoticeInput {
+            kind: NoticeKind::OneTimeEvent,
+            code: "alice_private_notice".to_owned(),
+            loss: "alice edit hook skipped".to_owned(),
+            next_command: "anvil-rs status".to_owned(),
+            source: "hook:post-edit".to_owned(),
+            audience: Some("alice".to_owned()),
+        },
+        now,
+    )
+    .unwrap();
+    record_notice(
+        &h.state_dir,
+        NoticeInput {
+            kind: NoticeKind::OneTimeEvent,
+            code: "bob_private_notice".to_owned(),
+            loss: "bob edit hook skipped".to_owned(),
+            next_command: "anvil-rs status".to_owned(),
+            source: "hook:post-edit".to_owned(),
+            audience: Some("bob".to_owned()),
+        },
+        now,
+    )
+    .unwrap();
+
+    let notices_before = std::fs::read(notices_file_path(&h.state_dir)).unwrap();
+
+    // 1. Read-only / anonymous server (`actor = None`): receives 0 private notices, sees
+    // project-wide notice + blocked task with redacted single-line reason + next_command,
+    // and NEVER mutates `notices.jsonl`.
+    let ro_router = make_router(false, None);
+    let (st_ro, ro_inbox): (_, InboxResponseV2) = read_json(
+        ro_router
+            .clone()
+            .oneshot(get_req("/api/v2/inbox"))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st_ro, StatusCode::OK);
+    assert_eq!(
+        std::fs::read(notices_file_path(&h.state_dir)).unwrap(),
+        notices_before,
+        "read-only GET /api/v2/inbox must never mutate notices.jsonl"
+    );
+    assert_eq!(ro_inbox.notices.len(), 1);
+    assert_eq!(ro_inbox.notices[0].code, "prd_unreadable");
+    assert_eq!(ro_inbox.summary.notice_count, 1);
+    assert_eq!(ro_inbox.summary.blocked_count, 1);
+    let blocked_item = ro_inbox
+        .tasks
+        .iter()
+        .find(|t| t.task_id == "T002")
+        .expect("blocked task T002 in inbox");
+    assert_eq!(blocked_item.status.as_deref(), Some("blocked"));
+    let reason = blocked_item.blocked_reason.as_deref().unwrap();
+    assert!(
+        reason.contains("Waiting on upstream fixture")
+            && !reason.contains("raw stack line 2")
+            && !reason.contains('\n'),
+        "blocked_reason must be single-line without raw stack lines: {reason:?}"
+    );
+    assert_eq!(
+        blocked_item.next_command.as_deref(),
+        Some("anvil-rs show T002")
+    );
+
+    // Query parameter spoofing (`?actor=bob`) must fail closed with 400.
+    let spoof_resp = ro_router
+        .oneshot(get_req("/api/v2/inbox?actor=bob"))
+        .await
+        .unwrap();
+    assert_eq!(spoof_resp.status(), StatusCode::BAD_REQUEST);
+
+    // 2. Authorized `alice` server sees project-wide + alice's notice, NEVER bob's notice,
+    // and still does NOT mutate notices.jsonl on GET.
+    let alice_router = make_router(false, Some("alice"));
+    let (st_a, alice_inbox): (_, InboxResponseV2) = read_json(
+        alice_router
+            .oneshot(get_req("/api/v2/inbox"))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st_a, StatusCode::OK);
+    assert!(
+        alice_inbox
+            .notices
+            .iter()
+            .any(|n| n.code == "prd_unreadable")
+    );
+    assert!(
+        alice_inbox
+            .notices
+            .iter()
+            .any(|n| n.code == "alice_private_notice")
+    );
+    assert!(
+        !alice_inbox
+            .notices
+            .iter()
+            .any(|n| n.code == "bob_private_notice"),
+        "alice must NEVER receive bob's targeted notice"
+    );
+    assert_eq!(
+        std::fs::read(notices_file_path(&h.state_dir)).unwrap(),
+        notices_before,
+        "GET /api/v2/inbox must remain strictly non-mutating"
+    );
+
+    // 3. Writer acknowledgment consumes ONLY alice's deliverable notices, leaving bob's intact.
+    let (frontier_tx, _frontier_rx) = tokio::sync::broadcast::channel(16);
+    let host_logs = std::sync::Arc::new(anvil_server::security::HostLogRing::new());
+    let writer = WriteActorHandle::spawn(frontier_tx, host_logs).unwrap();
+    let enrolled = EnrolledRepository::new(
+        "demo-repo",
+        h.repo_root.clone(),
+        h.state_dir.clone(),
+        "demo-proj",
+    );
+    let acked = writer
+        .execute(|reply| WriteCommand::AcknowledgeNotices {
+            repo: enrolled,
+            actor: ActorId::new("alice").unwrap(),
+            reply,
+        })
+        .await
+        .unwrap();
+    assert!(acked.iter().any(|n| n.code == "alice_private_notice"));
+    assert!(!acked.iter().any(|n| n.code == "bob_private_notice"));
+    let bob_open = inspect_open_notices(&h.state_dir, Some("bob"), false).unwrap();
+    assert!(
+        bob_open.iter().any(|n| n.code == "bob_private_notice"),
+        "acknowledging alice's notices must leave bob's notice intact"
+    );
+
+    // 4. Corrupted/unavailable store: GET /api/v2/inbox STILL surfaces open notices from
+    // notices.jsonl alongside repository_errors!
+    std::fs::write(h.state_dir.join("state.db"), b"corrupted-sqlite-header").unwrap();
+    let degraded_router = make_router(false, None);
+    let (st_deg, deg_inbox): (_, InboxResponseV2) = read_json(
+        degraded_router
+            .oneshot(get_req("/api/v2/inbox"))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st_deg, StatusCode::OK);
+    assert_eq!(deg_inbox.repository_errors.len(), 1);
+    assert!(
+        deg_inbox.notices.iter().any(|n| n.code == "prd_unreadable"),
+        "degraded store inbox must still expose open notices: {deg_inbox:?}"
+    );
+}

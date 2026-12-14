@@ -4101,3 +4101,141 @@ fn t105_mcp_serve_catalog_shares_core_label_policy_and_rejects_partial_writes() 
         1
     );
 }
+
+#[tokio::test]
+async fn t103_mcp_notices_enforce_caller_authorization_clear_stale_and_survive_corrupted_store() {
+    let (_tmp, home, repo, env) = make_repo_and_home();
+    let state_dir = init_workspace(
+        &repo,
+        &home.join(".anvil-rs"),
+        StateLayout::Home,
+        EvidenceGatePolicy::default(),
+    );
+
+    let now = Timestamp::now();
+    anvil_core::record_notice(
+        &state_dir,
+        anvil_core::NoticeInput {
+            kind: anvil_core::NoticeKind::OneTimeEvent,
+            code: "hook_post_edit_skipped".to_owned(),
+            loss: "edit progress heartbeat skipped while store busy".to_owned(),
+            next_command: "anvil-rs status".to_owned(),
+            source: "hook:post-edit".to_owned(),
+            audience: Some("alice".to_owned()),
+        },
+        now,
+    )
+    .unwrap();
+    anvil_core::record_notice(
+        &state_dir,
+        anvil_core::NoticeInput {
+            kind: anvil_core::NoticeKind::LastingFault,
+            code: "store_degraded".to_owned(),
+            loss: "state.db requires recovery".to_owned(),
+            next_command: "anvil-rs replay".to_owned(),
+            source: "store".to_owned(),
+            audience: None,
+        },
+        now,
+    )
+    .unwrap();
+
+    // 1. Bob runs first: receives project-wide notice, NEVER alice's targeted notice.
+    let mut bob_client = LiveMcpClient::spawn(
+        McpServerConfig {
+            project_root: Some(repo.clone()),
+            actor: Some("bob".to_owned()),
+            ..McpServerConfig::default()
+        },
+        env.clone(),
+    )
+    .await;
+    let bob_list = bob_client.call_ok("list_tasks", json!({})).await;
+    let bob_notices = bob_list["notices"].as_array().unwrap();
+    assert!(
+        bob_notices.iter().any(|n| n["code"] == "store_degraded"),
+        "bob should receive project-wide notice: {bob_list}"
+    );
+    assert!(
+        !bob_notices
+            .iter()
+            .any(|n| n["code"] == "hook_post_edit_skipped"),
+        "bob must NEVER receive alice's targeted notice: {bob_list}"
+    );
+    bob_client.shutdown().await;
+
+    // 2. Alice runs next: targeted notice is still intact and delivered ONCE to alice.
+    let mut alice_client = LiveMcpClient::spawn(
+        McpServerConfig {
+            project_root: Some(repo.clone()),
+            actor: Some("alice".to_owned()),
+            ..McpServerConfig::default()
+        },
+        env.clone(),
+    )
+    .await;
+    let alice_list = alice_client.call_ok("list_tasks", json!({})).await;
+    let alice_notices = alice_list["notices"].as_array().unwrap();
+    assert!(
+        alice_notices
+            .iter()
+            .any(|n| n["code"] == "hook_post_edit_skipped"),
+        "alice must receive her targeted notice once: {alice_list}"
+    );
+
+    // Subsequent status for alice does not repeat the delivered one-time notice, while keeping
+    // the open lasting fault until cleared.
+    let alice_status_1 = alice_client.call_ok("status", json!({})).await;
+    let status_notices_1 = alice_status_1["notices"].as_array().unwrap();
+    assert_eq!(status_notices_1.len(), 1);
+    assert_eq!(status_notices_1[0]["code"], "store_degraded");
+
+    // 3. Clearing the lasting fault removes it cleanly from open `status`.
+    anvil_core::clear_lasting_notices(&state_dir, "store_degraded", None).unwrap();
+    let alice_status_2 = alice_client.call_ok("status", json!({})).await;
+    assert_eq!(alice_status_2["open_notice_count"], 0);
+    assert_eq!(alice_status_2["notices"].as_array().unwrap().len(), 0);
+
+    // 4. Corrupted/offline store: MCP still reads notices.jsonl and surfaces ONLY the caller's
+    // saved notice + next recovery command, never leaking another actor's targeted notice!
+    anvil_core::record_notice(
+        &state_dir,
+        anvil_core::NoticeInput {
+            kind: anvil_core::NoticeKind::LastingFault,
+            code: "db_corrupt".to_owned(),
+            loss: "state.db is unreadable".to_owned(),
+            next_command: "anvil-rs doctor".to_owned(),
+            source: "store".to_owned(),
+            audience: None,
+        },
+        now,
+    )
+    .unwrap();
+    anvil_core::record_notice(
+        &state_dir,
+        anvil_core::NoticeInput {
+            kind: anvil_core::NoticeKind::OneTimeEvent,
+            code: "bob_private_alert".to_owned(),
+            loss: "bob private event".to_owned(),
+            next_command: "anvil-rs status".to_owned(),
+            source: "hook".to_owned(),
+            audience: Some("bob".to_owned()),
+        },
+        now,
+    )
+    .unwrap();
+    fs::write(state_dir.join("state.db"), b"not-a-valid-sqlite-header").unwrap();
+
+    let err_payload = alice_client.call_tool_err("status", json!({})).await;
+    let err_notices = err_payload["notices"].as_array().unwrap();
+    assert!(
+        err_notices.iter().any(|n| n["code"] == "db_corrupt"),
+        "offline/corrupt store MCP error must surface saved notices: {err_payload}"
+    );
+    assert!(
+        !err_notices.iter().any(|n| n["code"] == "bob_private_alert"),
+        "offline/corrupt store MCP error must never leak bob's targeted notice: {err_payload}"
+    );
+    assert_eq!(err_payload["next_command"], "anvil-rs doctor");
+    alice_client.shutdown().await;
+}

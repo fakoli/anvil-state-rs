@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from "vitest";
 import { App } from "../App";
 import { AnvilApiClient } from "../api/client";
 import type { FrontierEventSourceLike } from "../api/useFrontierEvents";
+import { ReviewInbox } from "../components/ReviewInbox";
 
 const REPO_A = "111111111111111111111111";
 const REPO_B = "222222222222222222222222";
@@ -254,5 +255,187 @@ describe("ReviewInbox cross-repo navigation", () => {
     await waitFor(() => {
       expect(screen.getByText(/# Mobile PRD/)).toBeTruthy();
     });
+  });
+
+  it("gap_chk_21_workbench_shows_open_notices_once_blocked_reasons_with_next_step_and_zero_notices_on_clean_task", () => {
+    const onOpenTask = vi.fn();
+    const { rerender } = render(
+      <ReviewInbox
+        inbox={{
+          api_version: "2.0",
+          observed_at: "2026-12-13T12:00:00Z",
+          summary: {
+            repositories_total: 1,
+            repositories_ok: 1,
+            repositories_failed: 0,
+            needs_review_count: 1,
+            blocked_count: 1,
+            notice_count: 1,
+            decision_count: 0,
+          },
+          notices: [
+            {
+              repository_id: REPO_A,
+              repository_label: "repo-a",
+              kind: "lasting_fault",
+              code: "prd_unreadable",
+              loss: "managed plan text is missing or unreadable",
+              next_command: "anvil-rs prd parse --prd PRD-default --file prd.md",
+              source: "cli:status",
+              audience: null,
+              count: 2,
+              first_seen_at: "2026-12-13T11:50:00Z",
+              last_seen_at: "2026-12-13T11:55:00Z",
+            },
+            {
+              repository_id: REPO_A,
+              repository_label: "repo-a",
+              kind: "lasting_fault",
+              code: "prd_unreadable",
+              loss: "managed plan text is missing or unreadable",
+              next_command: "anvil-rs prd parse --prd PRD-default --file prd.md",
+              source: "cli:status",
+              audience: null,
+              count: 1,
+              first_seen_at: "2026-12-13T11:56:00Z",
+              last_seen_at: "2026-12-13T12:00:00Z",
+            },
+          ],
+          tasks: [
+            {
+              repository_id: REPO_A,
+              repository_label: "repo-a",
+              project_id: "proj-a",
+              prd_id: "PRD-default",
+              task_id: "T001",
+              stored_task_id: "T001",
+              title: "Clean review task",
+              priority: "medium",
+              revision: 2,
+              updated_at: "2026-12-13T12:00:00Z",
+              unplanned: false,
+              has_evidence: true,
+              status: "needs_review",
+              blocked_reason: null,
+              next_command: null,
+              actions: [],
+            },
+            {
+              repository_id: REPO_A,
+              repository_label: "repo-a",
+              project_id: "proj-a",
+              prd_id: "PRD-default",
+              task_id: "T002",
+              stored_task_id: "T002",
+              title: "Blocked database migration",
+              priority: "high",
+              revision: 1,
+              updated_at: "2026-12-13T12:00:00Z",
+              unplanned: false,
+              has_evidence: false,
+              status: "blocked",
+              blocked_reason: "Waiting on schema approval",
+              next_command: "anvil-rs show T002",
+              actions: [],
+            },
+          ],
+          decisions: [],
+          repository_errors: [],
+        }}
+        onRefresh={vi.fn()}
+        onOpenTask={onOpenTask}
+        onOpenDecision={vi.fn()}
+      />,
+    );
+
+    // Deduplicated open notice cause appears once with combined occurrence count and next step.
+    expect(screen.getAllByText(/repo-a \/ prd_unreadable/)).toHaveLength(1);
+    expect(screen.getByText("x3")).toBeTruthy();
+    expect(screen.getByText("managed plan text is missing or unreadable")).toBeTruthy();
+    expect(screen.getByText("anvil-rs prd parse --prd PRD-default --file prd.md")).toBeTruthy();
+
+    // Blocked task shows recorded reason and next step alongside the task.
+    expect(screen.getByText("Blocked Tasks (1)")).toBeTruthy();
+    expect(screen.getByText("Blocked database migration")).toBeTruthy();
+    expect(screen.getByText("Blocked: Waiting on schema approval")).toBeTruthy();
+    expect(screen.getByText("anvil-rs show T002")).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: /Blocked database migration/ }));
+    expect(onOpenTask).toHaveBeenCalledWith(REPO_A, "default", "T002");
+
+    // Ordinary clean inbox reports zero open notices and zero blocked tasks.
+    rerender(
+      <ReviewInbox
+        inbox={{
+          api_version: "2.0",
+          observed_at: "2026-12-13T12:05:00Z",
+          summary: {
+            repositories_total: 1,
+            repositories_ok: 1,
+            repositories_failed: 0,
+            needs_review_count: 1,
+            blocked_count: 0,
+            notice_count: 0,
+            decision_count: 0,
+          },
+          notices: [],
+          tasks: [
+            {
+              repository_id: REPO_A,
+              repository_label: "repo-a",
+              project_id: "proj-a",
+              prd_id: "PRD-default",
+              task_id: "T001",
+              stored_task_id: "T001",
+              title: "Clean review task",
+              priority: "medium",
+              revision: 2,
+              updated_at: "2026-12-13T12:05:00Z",
+              unplanned: false,
+              has_evidence: true,
+              status: "needs_review",
+              blocked_reason: null,
+              next_command: null,
+              actions: [],
+            },
+          ],
+          decisions: [],
+          repository_errors: [],
+        }}
+        onRefresh={vi.fn()}
+        onOpenTask={vi.fn()}
+        onOpenDecision={vi.fn()}
+      />,
+    );
+    expect(screen.getByText("Zero open notices.")).toBeTruthy();
+    expect(screen.queryByText(/Blocked Tasks/)).toBeNull();
+  });
+
+  it("rejects malformed inbox notices fail-closed at runtime", async () => {
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(
+      jsonResponse({
+        api_version: "2.0",
+        observed_at: "2026-12-13T12:00:00Z",
+        summary: {
+          repositories_total: 1,
+          repositories_ok: 1,
+          repositories_failed: 0,
+          needs_review_count: 0,
+          decision_count: 0,
+        },
+        notices: [
+          {
+            repository_id: REPO_A,
+            code: "prd_unreadable",
+            // missing required fields: repository_label, kind, loss, next_command, source, count, timestamps
+          },
+        ],
+        tasks: [],
+        decisions: [],
+        repository_errors: [],
+      }),
+    );
+    const client = new AnvilApiClient({ fetchImpl: fetchMock });
+    await expect(client.getInbox()).rejects.toThrow();
   });
 });

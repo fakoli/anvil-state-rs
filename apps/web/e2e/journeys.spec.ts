@@ -714,6 +714,7 @@ test.describe.serial("Anvil Workbench v2 Live Rust E2E Journeys (J01–J14)", ()
 
     // Default PRD still has OQ001 open (mobile-companion OQ001 was resolved in J04).
     await expect(inbox.getByText(/OQ001|sliding windows/i).first()).toBeVisible();
+    await expect(inbox.getByText("Zero open notices.")).toBeVisible();
 
     guards.assertClean();
   });

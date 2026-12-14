@@ -11,7 +11,8 @@ use std::path::{Component, Path, PathBuf};
 
 use anvil_core::{
     ConfigError, DriftClaimRef, DriftInputs, DriftKind, DriftTaskRef, PrdId, TaskId, Timestamp,
-    assess_behavioral_readiness, diagnose_local_drift, redact_json_value, redact_text,
+    assess_behavioral_readiness, diagnose_local_drift, inspect_doctor_notices, redact_json_value,
+    redact_text,
 };
 use anvil_store::{
     EVENTS_LOG_FILENAME, ReadOnlyStore, SCHEMA_VERSION, STATE_DB_FILENAME, StoreError,
@@ -613,6 +614,42 @@ pub fn handle_doctor(
     // 1c. Global serve-catalog.json quarantine & readability probe (strictly read-only).
     probe_serve_catalog(&mut findings);
 
+    // 1d. Store-independent notices probe (strictly read-only, never consumes or mutates notices.jsonl).
+    let doctor_notices = match inspect_doctor_notices(&ws.state_dir, now) {
+        Ok(notices) => {
+            let open_count = notices.iter().filter(|n| n.is_open()).count();
+            let retained_count = notices.len().saturating_sub(open_count);
+            let severity = if open_count > 0 {
+                Severity::Warning
+            } else {
+                Severity::Ok
+            };
+            findings.push(DoctorFinding::new(
+                "notices",
+                severity,
+                format!(
+                    "{open_count} open notice(s), {retained_count} retained delivered notice(s)"
+                ),
+                json!({
+                    "open_count": open_count,
+                    "retained_count": retained_count,
+                    "notices": notices,
+                }),
+            ));
+            notices
+        }
+        Err(err) => {
+            let msg = redact_text(&err.to_string());
+            findings.push(DoctorFinding::new(
+                "notices",
+                Severity::Error,
+                format!("notices.jsonl could not be inspected: {msg}"),
+                json!({ "error": msg }),
+            ));
+            Vec::new()
+        }
+    };
+
     // 2. State DB reachability + schema version strictly read-only (`SQLITE_OPEN_READ_ONLY`).
     let mut ro_opt: Option<ReadOnlyStore> = None;
     match ReadOnlyStore::open(&ws.state_dir) {
@@ -749,6 +786,7 @@ pub fn handle_doctor(
         "checkout_root": ws.checkout_root.display().to_string(),
         "schema_version": SCHEMA_VERSION,
         "findings": findings,
+        "notices": doctor_notices,
     });
     if args.preflight
         && let Some(obj) = data.as_object_mut()

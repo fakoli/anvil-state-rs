@@ -1790,6 +1790,93 @@
         "title": "InboxDecisionItemV2",
         "type": "object"
       },
+      "InboxNoticeItemV2": {
+        "additionalProperties": false,
+        "properties": {
+          "audience": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Audience"
+          },
+          "code": {
+            "maxLength": 96,
+            "minLength": 1,
+            "title": "Code",
+            "type": "string"
+          },
+          "count": {
+            "minimum": 1,
+            "title": "Count",
+            "type": "integer"
+          },
+          "first_seen_at": {
+            "title": "First Seen At",
+            "type": "string"
+          },
+          "kind": {
+            "enum": [
+              "lasting_fault",
+              "one_time_event"
+            ],
+            "title": "Kind",
+            "type": "string"
+          },
+          "last_seen_at": {
+            "title": "Last Seen At",
+            "type": "string"
+          },
+          "loss": {
+            "maxLength": 256,
+            "minLength": 1,
+            "title": "Loss",
+            "type": "string"
+          },
+          "next_command": {
+            "maxLength": 256,
+            "minLength": 1,
+            "title": "Next Command",
+            "type": "string"
+          },
+          "repository_id": {
+            "pattern": "^[0-9a-f]{24}$",
+            "title": "Repository Id",
+            "type": "string"
+          },
+          "repository_label": {
+            "maxLength": 256,
+            "minLength": 1,
+            "title": "Repository Label",
+            "type": "string"
+          },
+          "source": {
+            "maxLength": 96,
+            "minLength": 1,
+            "title": "Source",
+            "type": "string"
+          }
+        },
+        "required": [
+          "repository_id",
+          "repository_label",
+          "kind",
+          "code",
+          "loss",
+          "next_command",
+          "source",
+          "count",
+          "first_seen_at",
+          "last_seen_at"
+        ],
+        "title": "InboxNoticeItemV2",
+        "type": "object"
+      },
       "InboxRepoErrorV2": {
         "additionalProperties": false,
         "properties": {
@@ -1840,6 +1927,14 @@
             "title": "Decisions",
             "type": "array"
           },
+          "notices": {
+            "default": [],
+            "items": {
+              "$ref": "#/components/schemas/InboxNoticeItemV2"
+            },
+            "title": "Notices",
+            "type": "array"
+          },
           "observed_at": {
             "title": "Observed At",
             "type": "string"
@@ -1875,6 +1970,12 @@
       "InboxSummaryV2": {
         "additionalProperties": false,
         "properties": {
+          "blocked_count": {
+            "default": 0,
+            "minimum": 0,
+            "title": "Blocked Count",
+            "type": "integer"
+          },
           "decision_count": {
             "minimum": 0,
             "title": "Decision Count",
@@ -1883,6 +1984,12 @@
           "needs_review_count": {
             "minimum": 0,
             "title": "Needs Review Count",
+            "type": "integer"
+          },
+          "notice_count": {
+            "default": 0,
+            "minimum": 0,
+            "title": "Notice Count",
             "type": "integer"
           },
           "repositories_failed": {
@@ -1922,9 +2029,33 @@
             "title": "Actions",
             "type": "array"
           },
+          "blocked_reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Blocked Reason"
+          },
           "has_evidence": {
             "title": "Has Evidence",
             "type": "boolean"
+          },
+          "next_command": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Next Command"
           },
           "prd_id": {
             "maxLength": 128,
@@ -1957,6 +2088,18 @@
             "minimum": 1,
             "title": "Revision",
             "type": "integer"
+          },
+          "status": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Status"
           },
           "stored_task_id": {
             "maxLength": 256,
