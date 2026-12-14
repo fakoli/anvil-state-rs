@@ -2795,6 +2795,7 @@ pub(crate) fn handle_parse_prd(
         "features_count": parsed.features.len(),
         "tasks_count": parsed.tasks.len(),
         "assumptions_count": parsed.assumptions.len(),
+        "parse_notices": parsed.notices,
     });
     attach_mcp_notices(
         &mut payload,
@@ -2885,6 +2886,7 @@ pub(crate) fn handle_show_prd(
         "rich_context": display.as_ref().map(|view| &view.context),
         "readiness": display.as_ref().map(|view| &view.readiness),
         "open_decisions": display.as_ref().map(|view| &view.decisions.decisions),
+        "parse_notices": display.as_ref().map(|view| view.notices.as_slice()).unwrap_or(&[]),
         "managed_prd_path": managed.display().to_string(),
         "is_approval_current": approval_current,
         "lineage": lineage,

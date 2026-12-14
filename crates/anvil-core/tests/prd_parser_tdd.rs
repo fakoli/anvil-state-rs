@@ -2049,3 +2049,595 @@ Reject whitespace in fragment.
         "fragment containing whitespace must be rejected"
     );
 }
+
+#[test]
+fn t001_wrapped_bullets_nested_bullets_and_fenced_blocks_preserve_full_text() {
+    let fixture = include_str!("fixtures/real_shape_wrapped_and_intro.md");
+    let first = parse_prd(fixture).expect("wrapped/intro fixture must parse cleanly");
+    let second = parse_prd(fixture).expect("second parse must succeed");
+    assert_eq!(
+        first, second,
+        "repeated parses of fixture must return identical results"
+    );
+
+    // 3-line wrapped requirement + nested bullets + fenced JSON block
+    let r1 = first
+        .requirements
+        .iter()
+        .find(|r| r.id == "R001")
+        .expect("R001 must be parsed");
+    assert!(
+        r1.text.contains("Keep the full text of wrapped bullets across three lines so nothing is truncated when authors wrap at eighty columns."),
+        "wrapped 3-line requirement prose must be joined cleanly, got: {:?}",
+        r1.text
+    );
+    assert!(
+        r1.text.contains("- Preserve nested bullet details")
+            && r1.text.contains("- Preserve second nested detail"),
+        "nested bullets under requirement must survive, got: {:?}",
+        r1.text
+    );
+    assert!(
+        r1.text.contains("```json") && r1.text.contains(r#"{"wrapped": true, "nested": 2}"#),
+        "fenced block under requirement must survive, got: {:?}",
+        r1.text
+    );
+
+    // 3-line wrapped task acceptance criterion + nested bullets + fenced text block
+    let t1 = first
+        .tasks
+        .iter()
+        .find(|t| t.id.as_str() == "T001")
+        .expect("T001 must be parsed");
+    assert_eq!(t1.acceptance_criteria.len(), 2);
+    let ac1 = &t1.acceptance_criteria[0];
+    assert!(
+        ac1.contains("When a criterion wraps over three lines with additional context on line two and completion details on line three, the parser keeps all lines."),
+        "wrapped 3-line acceptance criterion must be joined cleanly, got: {ac1:?}"
+    );
+    assert!(
+        ac1.contains("- Nested check one") && ac1.contains("- Nested check two"),
+        "nested bullets under task acceptance criterion must survive, got: {ac1:?}"
+    );
+    assert!(
+        ac1.contains("```text") && ac1.contains("expected-output: ok"),
+        "fenced block under task acceptance criterion must survive, got: {ac1:?}"
+    );
+
+    // Rich section same-document heading link and type brackets preserved
+    assert_eq!(first.rich_context.sections.len(), 1);
+    let rich_block = &first.rich_context.sections[0].blocks[0];
+    assert!(rich_block.asset_references.contains(&"#summary".to_owned()));
+    assert!(rich_block.markdown.contains("Result<Draft, Error>"));
+
+    // Verify unused-text notices carry exact original 1-based line numbers
+    let line_of = |needle: &str| {
+        fixture
+            .lines()
+            .enumerate()
+            .find_map(|(idx, line)| line.contains(needle).then_some(idx + 1))
+            .expect("fixture needle must exist")
+    };
+    let expected_notices = [
+        ("goals", line_of("Introductory note in goals")),
+        ("requirements", line_of("Requirements below cover")),
+        ("features", line_of("Features group the parser work")),
+        ("tasks", line_of("Tasks below execute in dependency order.")),
+        ("Appendix", line_of("Supplemental background paragraph")),
+    ];
+    for (section, expected_line) in expected_notices {
+        assert!(
+            first
+                .notices
+                .iter()
+                .any(|n| n.section == section && n.line == expected_line),
+            "expected notice for section={section:?} at line {expected_line}, got: {:?}",
+            first.notices
+        );
+    }
+
+    // Second sanitized fixture (dotted release shape) parses deterministically with zero notices.
+    let dotted_fixture = include_str!("fixtures/real_shape_dotted_release.md");
+    let d1 = parse_prd(dotted_fixture).expect("dotted release fixture must parse");
+    let d2 = parse_prd(dotted_fixture).expect("second dotted parse must succeed");
+    assert_eq!(d1, d2);
+    assert!(
+        d1.notices.is_empty(),
+        "expected zero notices, got {:?}",
+        d1.notices
+    );
+    assert_eq!(d1.requirements.len(), 2);
+    assert!(
+        d1.requirements[0]
+            .text
+            .contains("qualified task IDs while keeping dot and dash distinct.")
+    );
+}
+
+#[test]
+fn t007_malformed_labels_are_rejected_with_line_number_and_expected_format_without_renumbering() {
+    // 1. Malformed requirement label `RX2:`
+    let bad_req = "\
+# Project: Bad Req Label
+
+## Summary
+
+Validate labels.
+
+## Goals
+
+- Reject malformed labels.
+
+## Requirements
+
+- RX2: This must fail with line 13 and expected format.
+";
+    let err = parse_prd(bad_req).unwrap_err();
+    assert!(
+        err.diagnostics.iter().any(|d| {
+            d.code == PrdErrorCode::InvalidId
+                && d.line == 13
+                && d.message.contains("RX2")
+                && d.message.contains("R<digits>")
+        }),
+        "expected InvalidId at line 13 for RX2:, got: {:?}",
+        err.diagnostics
+    );
+
+    // 2. Malformed task heading `### Task 2: ...`
+    let bad_task_heading = "\
+# Project: Bad Task Heading
+
+## Summary
+
+Validate labels.
+
+## Goals
+
+- Reject malformed labels.
+
+## Requirements
+
+- R001: Keep strict IDs.
+
+## Tasks
+
+### Task 2: Must be rejected without renumbering
+";
+    let err = parse_prd(bad_task_heading).unwrap_err();
+    assert!(
+        err.diagnostics.iter().any(|d| {
+            d.code == PrdErrorCode::InvalidId
+                && d.line == 17
+                && d.message.contains("Task 2")
+                && d.message.contains("T<3-9 digits>")
+        }),
+        "expected InvalidId at line 17 for '### Task 2:', got: {:?}",
+        err.diagnostics
+    );
+
+    // 3. Malformed task label in preamble (`Task 2: ...` without `###`)
+    let bad_task_preamble = "\
+# Project: Bad Task Preamble
+
+## Summary
+
+Validate labels.
+
+## Goals
+
+- Reject malformed labels.
+
+## Requirements
+
+- R001: Keep strict IDs.
+
+## Tasks
+
+Task 2: Must also be rejected with exact line number.
+
+### T001: Valid task
+";
+    let err = parse_prd(bad_task_preamble).unwrap_err();
+    assert!(
+        err.diagnostics.iter().any(|d| {
+            d.code == PrdErrorCode::InvalidId
+                && d.line == 17
+                && d.message.contains("Task 2")
+                && d.message.contains("### T<3-9 digits>")
+        }),
+        "expected InvalidId at line 17 for preamble 'Task 2:', got: {:?}",
+        err.diagnostics
+    );
+
+    // 4. Malformed feature label in preamble (`Feature 2: ...`)
+    let bad_feature_preamble = "\
+# Project: Bad Feature Preamble
+
+## Summary
+
+Validate labels.
+
+## Goals
+
+- Reject malformed labels.
+
+## Requirements
+
+- R001: Keep strict IDs.
+
+## Features
+
+Feature 2: Must be rejected with line 17.
+
+### F001: Valid feature
+
+**Requirements:** R001
+";
+    let err = parse_prd(bad_feature_preamble).unwrap_err();
+    assert!(
+        err.diagnostics.iter().any(|d| {
+            d.code == PrdErrorCode::InvalidId
+                && d.line == 17
+                && d.message.contains("Feature 2")
+                && d.message.contains("### F<3+ digits>")
+        }),
+        "expected InvalidId at line 17 for preamble 'Feature 2:', got: {:?}",
+        err.diagnostics
+    );
+
+    // 5. Genuine prose prefixes in Requirements (`Retry: ...`, `Runtime: ...`) remain valid
+    let prose_req = "\
+# Project: Prose Prefix
+
+## Summary
+
+Allow non-ID prose prefixes.
+
+## Goals
+
+- Keep prose requirements working.
+
+## Requirements
+
+- Retry: Back off exponentially on transient errors.
+- Runtime: Bound command execution duration.
+";
+    let parsed = parse_prd(prose_req).expect("prose prefixes without digits must parse cleanly");
+    assert_eq!(parsed.requirements.len(), 2);
+    assert_eq!(parsed.requirements[0].id, "R001");
+    assert_eq!(parsed.requirements[1].id, "R002");
+}
+
+#[test]
+fn r1_f01_parse_notices_are_capped_with_summary_truncation_notice() {
+    use anvil_core::MAX_PARSE_NOTICES;
+
+    let total_unused = MAX_PARSE_NOTICES + 16;
+    let mut md = String::from(
+        "# Project: Bounded Notices\n\n## Summary\n\nKeep notice count bounded.\n\n## Goals\n\n",
+    );
+    for idx in 1..=total_unused {
+        md.push_str(&format!("Unused goal paragraph number {idx}.\n\n"));
+    }
+    md.push_str("- Keep a valid goal.\n\n## Requirements\n\n- R001: Cap unused-text notices.\n");
+
+    let parsed = parse_prd(&md).expect("PRD with many unused paragraphs must still parse");
+    assert_eq!(
+        parsed.notices.len(),
+        MAX_PARSE_NOTICES + 1,
+        "expected MAX_PARSE_NOTICES + 1 truncation summary notice"
+    );
+    let last = parsed.notices.last().expect("truncation notice must exist");
+    assert_eq!(last.section, "parser");
+    assert_eq!(last.line, 0);
+    assert!(
+        last.message.contains("16 omitted"),
+        "truncation notice must report exact omitted count, got: {:?}",
+        last.message
+    );
+}
+
+#[test]
+fn r1_f02_f03_indented_bullets_and_four_space_nested_fences_parse_cleanly() {
+    let md = "\
+# Project: Indented Bullets and Fences
+
+## Summary
+
+Exercise CommonMark 2/3-space top-level bullets and 4-space/nested fenced blocks.
+
+## Goals
+
+  - Two-space indented goal bullet.
+   - Three-space indented goal bullet.
+
+## Requirements
+
+  - R001: Requirement with a 4-space indented fence and nested bullet fence.
+    - Nested item
+
+      ```json
+      {\"nested\": true}
+      ```
+
+    ```text
+    four-space-fenced-body
+    ```
+   - R002: Three-space indented requirement must not be swallowed.
+
+## Features
+
+### F001: Bullet fences
+
+**Requirements:** R001, R002
+
+## Tasks
+
+### T001: Criterion with 4-space indented fence
+
+**Feature:** F001
+**Priority:** high
+**Acceptance criteria:**
+- Criterion with 4-space indented fence
+    ```text
+    criterion-fence-body
+    ```
+  - Nested check with 6-space fence
+      ```yaml
+      ok: true
+      ```
+- Second criterion must not be swallowed by the 4-space-closed fence.
+
+### T002: Following task must still parse cleanly
+
+**Feature:** F001
+**Priority:** medium
+**Acceptance criteria:**
+- Subsequent task parses cleanly.
+";
+    let parsed = parse_prd(md).expect("indented bullets and 4-space fences must parse cleanly");
+    assert!(
+        parsed.notices.is_empty(),
+        "2/3-space top-level bullets must not become unused notices: {:?}",
+        parsed.notices
+    );
+    assert_eq!(parsed.goals.len(), 2);
+    assert_eq!(parsed.requirements.len(), 2);
+    assert!(parsed.requirements[0].text.contains("{\"nested\": true}"));
+    assert!(
+        parsed.requirements[0]
+            .text
+            .contains("four-space-fenced-body")
+    );
+    assert_eq!(parsed.requirements[1].id, "R002");
+
+    assert_eq!(parsed.tasks.len(), 2);
+    assert_eq!(parsed.tasks[0].acceptance_criteria.len(), 2);
+    assert!(
+        parsed.tasks[0].acceptance_criteria[0].contains("criterion-fence-body")
+            && parsed.tasks[0].acceptance_criteria[0].contains("ok: true")
+    );
+    assert_eq!(
+        parsed.tasks[0].acceptance_criteria[1],
+        "Second criterion must not be swallowed by the 4-space-closed fence."
+    );
+    assert_eq!(parsed.tasks[1].id.as_str(), "T002");
+}
+
+#[test]
+fn r1_f04_f05_f06_prose_digit_prefixes_fenced_intros_and_wrapped_verification_backticks() {
+    let md = "\
+# Project: Prose Prefixes Fenced Intros and Wrapped Verification
+
+## Summary
+
+Validate F04, F05, and F06 fixes.
+
+## Goals
+
+- Allow prose prefixes with digits and fenced intro examples.
+
+## Requirements
+
+Example fenced snippet in requirements intro:
+```text
+r1: not a malformed label
+- not a bullet
+```
+
+- Rust2024: Edition 2024 is used across all workspace crates.
+- React19: Frontend uses React 19 strict mode.
+- RFC9110: HTTP status semantics follow RFC 9110.
+- RS256: JWT signing uses RS256 when enabled.
+- TLS1.3: Transport requires TLS 1.3.
+
+## Features
+
+Example fenced snippet in features intro:
+```text
+f1: not a malformed feature label
+- bullet inside fence
+```
+
+### F001: Valid feature
+
+**Requirements:** R001
+
+## Tasks
+
+Example fenced snippet in tasks intro:
+```text
+t1: not a malformed task label
+- bullet inside fence
+```
+
+### T001: Wrapped verification command
+
+**Feature:** F001
+**Priority:** high
+**Acceptance criteria:**
+- Wrapped verification backticks are stripped after joining.
+**Verification:**
+- `cargo test --locked
+  --workspace`
+";
+    let parsed = parse_prd(md).expect("prose prefixes with digits and fenced intros must parse");
+    assert_eq!(parsed.requirements.len(), 5);
+    assert!(parsed.requirements[0].text.starts_with("Rust2024:"));
+    assert!(parsed.requirements[1].text.starts_with("React19:"));
+    assert!(parsed.requirements[2].text.starts_with("RFC9110:"));
+    assert!(parsed.requirements[3].text.starts_with("RS256:"));
+    assert!(parsed.requirements[4].text.starts_with("TLS1.3:"));
+
+    assert_eq!(parsed.tasks.len(), 1);
+    assert_eq!(
+        parsed.tasks[0].verification_commands,
+        vec!["cargo test --locked --workspace".to_owned()]
+    );
+    assert_eq!(
+        parsed.notices.len(),
+        3,
+        "fenced intro blocks should produce 3 notices without errors: {:?}",
+        parsed.notices
+    );
+}
+
+#[test]
+fn r2_f02_top_level_fenced_intro_ignores_four_space_indented_backticks() {
+    let md = "\
+# Project: Top-Level Fenced Intro
+
+## Summary
+
+Verify 4-space indented backticks inside top-level fenced intros do not prematurely close fences.
+
+## Goals
+
+- Keep CommonMark 0..=3 space rule for top-level fences.
+
+## Requirements
+
+```markdown
+Example snippet:
+    ```
+r1: still inside outer fence
+- still inside outer fence
+```
+
+- R001: Real requirement after fenced intro.
+
+## Features
+
+```markdown
+Example feature snippet:
+    ```
+f1: still inside outer fence
+- bullet still inside outer fence
+```
+
+### F001: Real feature
+
+**Requirements:** R001
+
+## Tasks
+
+```markdown
+Example task snippet:
+    ```
+t1: still inside outer fence
+- bullet still inside outer fence
+```
+
+### T001: Real task
+
+**Feature:** F001
+**Priority:** high
+**Acceptance criteria:**
+- Top-level fenced intro stays closed only at 0..=3 spaces.
+";
+    let parsed = parse_prd(md).expect("4-space indented backticks must not close top-level fence");
+    assert_eq!(parsed.requirements.len(), 1);
+    assert_eq!(parsed.requirements[0].id, "R001");
+    assert_eq!(parsed.features.len(), 1);
+    assert_eq!(parsed.tasks.len(), 1);
+    assert_eq!(
+        parsed.notices.len(),
+        3,
+        "expected 3 intro notices, got: {:?}",
+        parsed.notices
+    );
+}
+
+#[test]
+fn r2_f03_resolving_multiline_open_question_drains_nested_bullets_paragraphs_and_fences() {
+    use anvil_core::{apply_prd_decision_resolution, extract_prd_decisions};
+
+    let md = "\
+# Project: Multiline Open Question Resolution
+
+## Summary
+
+Resolving a multiline open question removes all nested content cleanly.
+
+## Goals
+
+- Leave zero orphaned sub-bullets or phantom open questions.
+
+## Requirements
+
+- R001: Drain full multiline open question span on resolution.
+
+## Open Questions
+
+- OQ001: Which serialization layout should we standardize on?
+  - Option A: compact canonical JSON
+  - Option B: indented canonical JSON
+
+  Additional indented continuation paragraph explaining trade-offs.
+
+  ```json
+  {\"option\": \"A\"}
+  ```
+- OQ002: Should we retain legacy aliases?
+
+## Decisions
+
+- None yet.
+";
+    let before = extract_prd_decisions("PRD-oq-span", md);
+    assert_eq!(before.decisions.len(), 2);
+    assert_eq!(before.decisions[0].id, "OQ001");
+    assert_eq!(before.decisions[1].id, "OQ002");
+
+    let resolved =
+        apply_prd_decision_resolution("PRD-oq-span", md, "OQ001", "Use compact canonical JSON.")
+            .expect("resolving multiline OQ001 must succeed");
+
+    assert!(
+        !resolved.updated_markdown.contains("Option A"),
+        "nested sub-bullet must be drained:\n{}",
+        resolved.updated_markdown
+    );
+    assert!(
+        !resolved
+            .updated_markdown
+            .contains("Additional indented continuation paragraph"),
+        "blank-line-separated continuation paragraph must be drained:\n{}",
+        resolved.updated_markdown
+    );
+    assert!(
+        !resolved.updated_markdown.contains(r#"{"option": "A"}"#),
+        "fenced block under resolved open question must be drained:\n{}",
+        resolved.updated_markdown
+    );
+
+    let after = extract_prd_decisions("PRD-oq-span", &resolved.updated_markdown);
+    assert_eq!(
+        after.decisions.len(),
+        1,
+        "zero phantom open questions should remain, got: {:?}",
+        after.decisions
+    );
+    assert_eq!(after.decisions[0].id, "OQ002");
+}

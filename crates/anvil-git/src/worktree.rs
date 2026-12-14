@@ -926,19 +926,33 @@ pub fn format_worktree_dir_name(task_id: &TaskId) -> String {
     format!("wt-{}", task_segment(task_id))
 }
 
+fn ends_with_u_hex(s: &str) -> bool {
+    let Some((_, suffix)) = s.rsplit_once(".u") else {
+        return false;
+    };
+    !suffix.is_empty()
+        && suffix
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
 fn task_segment(task_id: &TaskId) -> String {
     let Some((prefix, bare)) = task_id.as_str().split_once(':') else {
         return task_id.as_str().to_ascii_lowercase();
     };
-    // A validated PRD prefix has up to 64 ASCII letters, digits, '-' or '_'.
+    // A validated PRD prefix has up to 64 ASCII letters, digits, '-', '_', or '.'.
     // Preserve the original capitalization even on case-insensitive filesystems
-    // without changing existing lowercase names. '.' cannot occur in a prefix.
+    // without changing ordinary lowercase names (`v0.5-cutover:T001` -> `v0.5-cutover-t001`).
+    // Because dotted slugs may end with `.u<hex>`, escape lowercase collisions with `.u0`
+    // so `Foo:T001` (`foo.u4-t001`) and `foo.u4:T001` (`foo.u4.u0-t001`) remain strictly injective.
     let uppercase = prefix.bytes().fold(0u64, |bits, byte| {
         (bits << 1) | u64::from(byte.is_ascii_uppercase())
     });
     let mut segment = prefix.to_ascii_lowercase();
     if uppercase != 0 {
         segment.push_str(&format!(".u{uppercase:x}"));
+    } else if ends_with_u_hex(&segment) {
+        segment.push_str(".u0");
     }
     format!("{segment}-{}", bare.to_ascii_lowercase())
 }

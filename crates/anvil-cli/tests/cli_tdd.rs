@@ -9037,3 +9037,238 @@ fn bpc04_review_regressions_export_compare_sidecar_flags_and_verified_show() {
         assert!(!ok, "mutually exclusive flags {bad_args:?} must fail");
     }
 }
+
+#[test]
+fn t007_dotted_prd_id_end_to_end_and_unused_text_notices_in_parse_and_show() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    let home = tmp.path().join("home");
+    let state = tmp.path().join("state");
+    fs::create_dir_all(&repo).unwrap();
+    fs::create_dir_all(&home).unwrap();
+    let env = [
+        ("HOME", home.to_str().unwrap()),
+        ("ANVIL_WEB_AUTO_ENROLL", "0"),
+    ];
+
+    let (ok, _, stderr, _) = run_cli_with_env(
+        Some(&repo),
+        &env,
+        &[
+            "--state-dir",
+            state.to_str().unwrap(),
+            "init",
+            "--project-id",
+            "dotted-cli",
+            "--name",
+            "Dotted CLI",
+        ],
+    );
+    assert!(ok, "init failed: {stderr}");
+
+    let prd_md = "\
+# Project: Dotted v0.5 Cutover
+
+## Summary
+
+Exercise dotted PRD identifiers and introductory paragraph notices across CLI commands.
+
+## Goals
+
+- Support dotted PRD names end to end.
+
+## Requirements
+
+Introductory note before requirements.
+
+- R001: Accept dotted PRD identifiers across commands and managed files.
+
+## Features
+
+Introductory note before features.
+
+### F001: Dotted CLI
+
+**Requirements:** R001
+
+## Tasks
+
+Introductory note before tasks.
+
+### T001: Verify dotted task ID
+
+**Feature:** F001
+**Priority:** high
+**Acceptance criteria:**
+- When `v0.5-cutover` is parsed, commands accept `v0.5-cutover:T001`.
+**Verification:**
+- `cargo test --locked -p anvil-core --test ids_tdd`
+";
+    let prd_file = tmp.path().join("v0.5-cutover.md");
+    fs::write(&prd_file, prd_md).unwrap();
+
+    // Reject path-like / malformed dotted IDs before writing anything.
+    for bad_id in ["../x", ".x", "x.", "a..b"] {
+        let (ok_bad, _, _, _) = run_cli_with_env(
+            Some(&repo),
+            &env,
+            &[
+                "--state-dir",
+                state.to_str().unwrap(),
+                "prd",
+                "parse",
+                "--id",
+                bad_id,
+                "--file",
+                prd_file.to_str().unwrap(),
+                "--json",
+            ],
+        );
+        assert!(!ok_bad, "malformed PRD id {bad_id:?} must be rejected");
+    }
+
+    // Parse dotted PRD ID and check managed filename + notices with exact 1-based line numbers.
+    let (ok, parse_json, stderr, _) = run_cli_with_env(
+        Some(&repo),
+        &env,
+        &[
+            "--state-dir",
+            state.to_str().unwrap(),
+            "prd",
+            "parse",
+            "--id",
+            "v0.5-cutover",
+            "--file",
+            prd_file.to_str().unwrap(),
+            "--json",
+        ],
+    );
+    assert!(ok, "prd parse --id v0.5-cutover failed: {stderr}");
+    let parse_data = &parse_json["data"];
+    assert_eq!(parse_data["prd_id"].as_str(), Some("PRD-v0.5-cutover"));
+    assert!(
+        parse_data["managed_prd_path"]
+            .as_str()
+            .is_some_and(|p| p.ends_with("PRD-v0.5-cutover.md")),
+        "managed path must end with PRD-v0.5-cutover.md: {parse_data}"
+    );
+    let parse_notices = parse_data["parse_notices"]
+        .as_array()
+        .expect("prd parse --json must include parse_notices array");
+    assert_eq!(
+        parse_notices.len(),
+        3,
+        "expected 3 intro notices: {parse_notices:?}"
+    );
+    assert!(
+        parse_notices
+            .iter()
+            .any(|n| n["section"] == "requirements" && n["line"] == 13)
+    );
+    assert!(
+        parse_notices
+            .iter()
+            .any(|n| n["section"] == "features" && n["line"] == 19)
+    );
+    assert!(
+        parse_notices
+            .iter()
+            .any(|n| n["section"] == "tasks" && n["line"] == 27)
+    );
+
+    // `prd show` also surfaces the parse notices in both JSON and human output.
+    let (ok, show_json, stderr, _) = run_cli_with_env(
+        Some(&repo),
+        &env,
+        &[
+            "--state-dir",
+            state.to_str().unwrap(),
+            "prd",
+            "show",
+            "--id",
+            "v0.5-cutover",
+            "--json",
+        ],
+    );
+    assert!(ok, "prd show failed: {stderr}");
+    let show_notices = show_json["data"]["parse_notices"]
+        .as_array()
+        .expect("prd show --json must include parse_notices array");
+    assert_eq!(
+        show_notices.len(),
+        3,
+        "expected 3 notices in prd show: {show_notices:?}"
+    );
+
+    // Human-readable `prd show` output also prints each notice with its 1-based line number (`F11`).
+    let (ok, _, show_human_stdout, show_human_err) = run_cli_with_env(
+        Some(&repo),
+        &env,
+        &[
+            "--state-dir",
+            state.to_str().unwrap(),
+            "prd",
+            "show",
+            "--id",
+            "v0.5-cutover",
+        ],
+    );
+    assert!(ok, "human prd show failed: {show_human_err}");
+    assert!(
+        show_human_stdout.contains("Notice [line 13, requirements]:")
+            && show_human_stdout.contains("Notice [line 19, features]:")
+            && show_human_stdout.contains("Notice [line 27, tasks]:"),
+        "human prd show must print line-numbered notices, got:\n{show_human_stdout}"
+    );
+
+    // Approve, plan, and inspect `v0.5-cutover:T001`.
+    let (ok, _, stderr, _) = run_cli_with_env(
+        Some(&repo),
+        &env,
+        &[
+            "--state-dir",
+            state.to_str().unwrap(),
+            "prd",
+            "approve",
+            "--id",
+            "v0.5-cutover",
+        ],
+    );
+    assert!(ok, "prd approve failed: {stderr}");
+
+    let (ok, _, stderr, _) = run_cli_with_env(
+        Some(&repo),
+        &env,
+        &[
+            "--state-dir",
+            state.to_str().unwrap(),
+            "--prd",
+            "v0.5-cutover",
+            "plan",
+        ],
+    );
+    assert!(ok, "plan failed: {stderr}");
+
+    let (ok, task_json, stderr, _) = run_cli_with_env(
+        Some(&repo),
+        &env,
+        &[
+            "--state-dir",
+            state.to_str().unwrap(),
+            "show",
+            "v0.5-cutover:T001",
+            "--json",
+        ],
+    );
+    assert!(ok, "show v0.5-cutover:T001 failed: {stderr}");
+    assert_eq!(
+        task_json["data"]["task_id"].as_str(),
+        Some("v0.5-cutover:T001"),
+        "unexpected show payload: {task_json}"
+    );
+    assert_eq!(
+        task_json["data"]["prd_id"].as_str(),
+        Some("PRD-v0.5-cutover"),
+        "unexpected show payload: {task_json}"
+    );
+}

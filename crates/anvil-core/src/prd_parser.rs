@@ -637,6 +637,21 @@ impl PrdRichContext {
     }
 }
 
+/// Maximum number of non-fatal unused-text parse notices retained per PRD (`F01`).
+pub const MAX_PARSE_NOTICES: usize = 64;
+
+/// Non-fatal notice for non-empty PRD text that no section or field claimed (`R002`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PrdParseNotice {
+    /// Section name (e.g., `"preamble"`, `"goals"`, `"requirements"`, `"features"`, `"tasks"`, or an unknown H2 heading).
+    pub section: String,
+    /// Original 1-based line number of the first line of the unused block.
+    pub line: usize,
+    /// Human-readable description of the unused text.
+    pub message: String,
+}
+
 /// Complete deterministic parse output of a CommonMark PRD document.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -675,10 +690,121 @@ pub struct ParsedPrd {
     /// Preserves the distinction between a shortcut link and a bracketed prompt.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub rich_reference_labels: BTreeSet<String>,
+    /// Non-fatal notices for non-empty text that no section or field claimed (`R002`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notices: Vec<PrdParseNotice>,
     /// Exact SHA-256 of raw UTF-8 source markdown.
     pub source_sha256: String,
     /// Title-invariant SHA-256 replacing only the first root-level ATX H1 title with a fixed sentinel.
     pub material_sha256: String,
+}
+
+#[derive(Default)]
+struct NoticeCollector {
+    notices: Vec<PrdParseNotice>,
+    omitted: usize,
+}
+
+impl NoticeCollector {
+    fn push(&mut self, section: impl Into<String>, line: usize, message: impl Into<String>) {
+        if self.notices.len() < MAX_PARSE_NOTICES {
+            let safe_section = sanitize_diagnostic_text(&section.into(), 128);
+            let safe_message =
+                sanitize_diagnostic_text(&message.into(), MAX_DIAGNOSTIC_MESSAGE_CHARS);
+            self.notices.push(PrdParseNotice {
+                section: safe_section,
+                line,
+                message: safe_message,
+            });
+        } else {
+            self.omitted += 1;
+        }
+    }
+
+    fn into_sorted_vec(mut self) -> Vec<PrdParseNotice> {
+        self.notices.sort_by(|a, b| {
+            a.line
+                .cmp(&b.line)
+                .then_with(|| a.section.cmp(&b.section))
+                .then_with(|| a.message.cmp(&b.message))
+        });
+        if self.omitted > 0 {
+            self.notices.push(PrdParseNotice {
+                section: "parser".to_owned(),
+                line: 0,
+                message: format!(
+                    "Additional unused-text notices omitted ({} omitted; limit is {MAX_PARSE_NOTICES}).",
+                    self.omitted
+                ),
+            });
+        }
+        self.notices
+    }
+}
+
+fn is_known_structured_section(norm_name: &str) -> bool {
+    matches!(
+        norm_name,
+        "summary"
+            | "release"
+            | "goals"
+            | "non-goals"
+            | "requirements"
+            | "acceptance criteria"
+            | "risks"
+            | "open questions"
+            | "decisions"
+            | "assumptions"
+            | "features"
+            | "tasks"
+    )
+}
+
+/// Group non-empty, non-comment lines in `body` into blank-line-separated blocks,
+/// returning `(0-based relative line index, block text)` for each block.
+fn collect_non_empty_blocks(body: &str) -> Vec<(usize, String)> {
+    let mut blocks = Vec::new();
+    let mut current_start: Option<usize> = None;
+    let mut current_lines: Vec<&str> = Vec::new();
+    let mut fence: Option<(char, usize)> = None;
+
+    for (idx, line) in body.lines().enumerate() {
+        if let Some((ch, min_len)) = fence {
+            current_lines.push(line.trim_end());
+            if is_fence_close(line, ch, min_len) {
+                fence = None;
+            }
+            continue;
+        }
+        if line.trim().is_empty() {
+            if let Some(start) = current_start.take() {
+                blocks.push((start, current_lines.join("\n")));
+                current_lines.clear();
+            }
+            continue;
+        }
+        if let Some((ch, len, _info)) = parse_fence_open(line) {
+            fence = Some((ch, len));
+        }
+        if current_start.is_none() {
+            current_start = Some(idx);
+        }
+        current_lines.push(line.trim_end());
+    }
+    if let Some(start) = current_start {
+        blocks.push((start, current_lines.join("\n")));
+    }
+    blocks
+}
+
+fn notice_preview(block: &str) -> String {
+    let first_line = block.lines().next().unwrap_or("").trim();
+    let truncated: String = first_line.chars().take(80).collect();
+    if first_line.chars().count() > 80 {
+        format!("{truncated}...")
+    } else {
+        truncated
+    }
 }
 
 #[derive(Default)]
@@ -787,6 +913,37 @@ pub fn parse_prd(markdown: &str) -> Result<ParsedPrd, PrdParseError> {
     };
 
     // 2. Partition document into root-level H2 sections
+    let mut notices = NoticeCollector::default();
+    let first_h2_start = headings
+        .iter()
+        .find(|h| h.level == 2)
+        .map_or(markdown.len(), |h| h.start);
+    if let Some(h1) = h1_opt {
+        if h1.start > 0 {
+            let before_h1 = strip_html_comments_preserving_lines(&markdown[..h1.start]);
+            for (rel_idx, block) in collect_non_empty_blocks(&before_h1) {
+                let preview = notice_preview(&block);
+                notices.push(
+                    "preamble",
+                    1 + rel_idx,
+                    format!("Unused text before '# Project:' heading: \"{preview}\""),
+                );
+            }
+        }
+        if h1.end < first_h2_start {
+            let start_line = byte_offset_to_line(&line_starts, h1.end);
+            let after_h1 = strip_html_comments_preserving_lines(&markdown[h1.end..first_h2_start]);
+            for (rel_idx, block) in collect_non_empty_blocks(&after_h1) {
+                let preview = notice_preview(&block);
+                notices.push(
+                    "preamble",
+                    start_line + rel_idx,
+                    format!("Unused text before first '##' section: \"{preview}\""),
+                );
+            }
+        }
+    }
+
     let mut sections: BTreeMap<String, (usize, usize, usize)> = BTreeMap::new();
     let mut rich_headings = Vec::new();
     for (group, body_end) in h2_section_ranges(&headings, markdown.len()) {
@@ -824,6 +981,32 @@ pub fn parse_prd(markdown: &str) -> Result<ParsedPrd, PrdParseError> {
                 continue;
             }
             rich_headings.push((kind, group, body_end));
+        } else if !is_known_structured_section(&norm_name) {
+            let body = strip_html_comments_preserving_lines(&markdown[body_start..body_end]);
+            let body_start_line = byte_offset_to_line(&line_starts, body_start);
+            let blocks = collect_non_empty_blocks(&body);
+            if blocks.is_empty() {
+                notices.push(
+                    &h2.text,
+                    h2.line,
+                    format!(
+                        "Unrecognized section '## {}' is not used by the parser.",
+                        h2.text
+                    ),
+                );
+            } else {
+                for (rel_idx, block) in blocks {
+                    let preview = notice_preview(&block);
+                    notices.push(
+                        &h2.text,
+                        body_start_line + rel_idx,
+                        format!(
+                            "Unused text in unrecognized section '## {}': \"{preview}\"",
+                            h2.text
+                        ),
+                    );
+                }
+            }
         }
         sections.insert(norm_name, (h2.line, body_start, body_end));
     }
@@ -861,19 +1044,34 @@ pub fn parse_prd(markdown: &str) -> Result<ParsedPrd, PrdParseError> {
     }
 
     // 5. Parse bullet sections
-    let goals = parse_optional_bullet_section(markdown, &sections, "goals");
-    let non_goals = parse_optional_bullet_section(markdown, &sections, "non-goals");
-    let acceptance_criteria =
-        parse_optional_bullet_section(markdown, &sections, "acceptance criteria");
-    let risks = parse_optional_bullet_section(markdown, &sections, "risks");
-    let open_questions = parse_optional_bullet_section(markdown, &sections, "open questions");
-    let decisions = parse_optional_bullet_section(markdown, &sections, "decisions");
+    let goals =
+        parse_optional_bullet_section(markdown, &sections, &line_starts, "goals", &mut notices);
+    let non_goals =
+        parse_optional_bullet_section(markdown, &sections, &line_starts, "non-goals", &mut notices);
+    let acceptance_criteria = parse_optional_bullet_section(
+        markdown,
+        &sections,
+        &line_starts,
+        "acceptance criteria",
+        &mut notices,
+    );
+    let risks =
+        parse_optional_bullet_section(markdown, &sections, &line_starts, "risks", &mut notices);
+    let open_questions = parse_optional_bullet_section(
+        markdown,
+        &sections,
+        &line_starts,
+        "open questions",
+        &mut notices,
+    );
+    let decisions =
+        parse_optional_bullet_section(markdown, &sections, &line_starts, "decisions", &mut notices);
 
     // 6. Parse Requirements (strict RNNN, no suffixes, no duplicates)
     let requirements = if let Some(&(_line, start, end)) = sections.get("requirements") {
         let start_line = byte_offset_to_line(&line_starts, start);
         let body = strip_html_comments_preserving_lines(&markdown[start..end]);
-        parse_requirements_section(&body, start_line, &mut diags)
+        parse_requirements_section(&body, start_line, &mut diags, &mut notices)
     } else {
         Vec::new()
     };
@@ -915,12 +1113,12 @@ pub fn parse_prd(markdown: &str) -> Result<ParsedPrd, PrdParseError> {
             .collect();
         parse_features_section(
             markdown,
-            start,
-            end,
+            start..end,
             &section_h3s,
             &line_starts,
             &known_req_ids,
             &mut diags,
+            &mut notices,
         )
     } else {
         Vec::new()
@@ -935,12 +1133,12 @@ pub fn parse_prd(markdown: &str) -> Result<ParsedPrd, PrdParseError> {
             .collect();
         parse_tasks_section(
             markdown,
-            start,
-            end,
+            start..end,
             &section_h3s,
             &line_starts,
             &known_feature_ids,
             &mut diags,
+            &mut notices,
         )
     } else {
         Vec::new()
@@ -949,6 +1147,8 @@ pub fn parse_prd(markdown: &str) -> Result<ParsedPrd, PrdParseError> {
     if !diags.is_empty() {
         return Err(diags.into_error());
     }
+
+    let notices = notices.into_sorted_vec();
 
     // Definitions may be outside the rich sections. Keep only labels actually
     // used in those sections, never unrelated definitions or their targets.
@@ -989,6 +1189,7 @@ pub fn parse_prd(markdown: &str) -> Result<ParsedPrd, PrdParseError> {
         tasks,
         rich_context,
         rich_reference_labels,
+        notices,
         source_sha256,
         material_sha256,
     })
@@ -1927,7 +2128,9 @@ fn parse_release_section(
 fn parse_optional_bullet_section(
     markdown: &str,
     sections: &BTreeMap<String, (usize, usize, usize)>,
+    line_starts: &[usize],
     key: &str,
+    notices: &mut NoticeCollector,
 ) -> Vec<String> {
     let Some(&(_line, start, end)) = sections.get(key) else {
         return Vec::new();
@@ -1935,11 +2138,18 @@ fn parse_optional_bullet_section(
     if matches!(key, "decisions" | "non-goals") {
         return packet_controls(&markdown[start..end]);
     }
+    let start_line = byte_offset_to_line(line_starts, start);
     let body = strip_html_comments_preserving_lines(&markdown[start..end]);
-    extract_bullets(&body)
-        .into_iter()
-        .map(|(_, text)| text)
-        .collect()
+    let ExtractedBullets { bullets, unclaimed } = extract_bullets_with_unclaimed(&body);
+    for (rel_idx, block) in unclaimed {
+        let preview = notice_preview(&block);
+        notices.push(
+            key,
+            start_line + rel_idx,
+            format!("Unused text in '## {key}': \"{preview}\""),
+        );
+    }
+    bullets.into_iter().map(|b| b.text).collect()
 }
 
 // Strip only comments recognized by CommonMark. A literal `<!--` in inline
@@ -2010,48 +2220,308 @@ fn list_item_content(item: &str) -> &str {
         .map_or("", |(_, content)| content)
 }
 
-fn extract_bullets(body: &str) -> Vec<(usize, String)> {
-    let mut out = Vec::new();
-    let mut fence: Option<(char, usize)> = None;
-    for (idx, line) in body.lines().enumerate() {
-        if let Some((ch, min_len)) = fence {
-            if is_fence_close(line, ch, min_len) {
-                fence = None;
-            }
-            continue;
-        }
-        if let Some((ch, len, _info)) = parse_fence_open(line) {
-            fence = Some((ch, len));
-            continue;
-        }
-        let trimmed = line.trim();
-        if let Some(rest) = trimmed
-            .strip_prefix("- ")
-            .or_else(|| trimmed.strip_prefix("* "))
-        {
-            let text = rest.trim();
-            if !text.is_empty() {
-                out.push((idx, text.to_owned()));
-            }
+fn leading_indent(line: &str) -> usize {
+    let mut cols = 0usize;
+    for b in line.bytes() {
+        match b {
+            b' ' => cols += 1,
+            b'\t' => cols += 4,
+            _ => break,
         }
     }
-    out
+    cols
+}
+
+fn is_ordered_list_marker(trimmed: &str) -> bool {
+    let bytes = trimmed.as_bytes();
+    let mut idx = 0usize;
+    while idx < bytes.len() && bytes[idx].is_ascii_digit() {
+        idx += 1;
+    }
+    idx > 0 && idx + 1 < bytes.len() && matches!(bytes[idx], b'.' | b')') && bytes[idx + 1] == b' '
+}
+
+fn strip_bullet_prefix(trimmed: &str) -> Option<&str> {
+    trimmed
+        .strip_prefix("- ")
+        .or_else(|| trimmed.strip_prefix("* "))
+}
+
+struct ExtractedBullet {
+    start_idx: usize,
+    end_idx: usize,
+    text: String,
+}
+
+struct ExtractedBullets {
+    bullets: Vec<ExtractedBullet>,
+    unclaimed: Vec<(usize, String)>,
+}
+
+struct ActiveBullet {
+    start_idx: usize,
+    last_idx: usize,
+    base_indent: usize,
+    text: String,
+    blanks: usize,
+    fence: Option<(char, usize)>,
+}
+
+struct ActiveUnclaimed {
+    start_idx: usize,
+    lines: Vec<String>,
+    fence: Option<(char, usize)>,
+}
+
+/// Extract top-level bullet items while preserving wrapped continuation lines,
+/// nested bullets, and fenced code blocks under each bullet (`R001`), and return
+/// any unclaimed non-empty blocks with their 0-based relative start lines (`R002`).
+fn extract_bullets_with_unclaimed(body: &str) -> ExtractedBullets {
+    let mut bullets: Vec<ExtractedBullet> = Vec::new();
+    let mut unclaimed: Vec<(usize, String)> = Vec::new();
+
+    let mut cur_bullet: Option<ActiveBullet> = None;
+    let mut cur_unclaimed: Option<ActiveUnclaimed> = None;
+
+    let flush_bullet = |slot: &mut Option<ActiveBullet>, out: &mut Vec<ExtractedBullet>| {
+        if let Some(active) = slot.take() {
+            let trimmed = active.text.trim();
+            if !trimmed.is_empty() {
+                out.push(ExtractedBullet {
+                    start_idx: active.start_idx,
+                    end_idx: active.last_idx.saturating_add(1),
+                    text: trimmed.to_owned(),
+                });
+            }
+        }
+    };
+
+    let flush_unclaimed = |slot: &mut Option<ActiveUnclaimed>, out: &mut Vec<(usize, String)>| {
+        if let Some(active) = slot.take() {
+            let joined = active.lines.join("\n");
+            if !joined.trim().is_empty() {
+                out.push((active.start_idx, joined));
+            }
+        }
+    };
+
+    for (idx, line) in body.lines().enumerate() {
+        let trimmed = line.trim();
+        let indent = leading_indent(line);
+
+        // 1. Inside an active bullet's fenced code block
+        if let Some(ref mut active) = cur_bullet
+            && let Some((ch, min_len)) = active.fence
+        {
+            active.text.push('\n');
+            active.text.push_str(line.trim_end());
+            active.last_idx = idx;
+            active.blanks = 0;
+            if is_fence_close(line.trim_start(), ch, min_len) {
+                active.fence = None;
+            }
+            continue;
+        }
+
+        // 2. Inside an unclaimed top-level fenced code block (CommonMark 0..=3 spaces)
+        if let Some(ref mut active) = cur_unclaimed
+            && let Some((ch, min_len)) = active.fence
+        {
+            active.lines.push(line.trim_end().to_owned());
+            if is_fence_close(line, ch, min_len) {
+                active.fence = None;
+            }
+            continue;
+        }
+
+        // 3. Blank line
+        if trimmed.is_empty() {
+            if let Some(ref mut active) = cur_bullet {
+                active.blanks += 1;
+            } else {
+                flush_unclaimed(&mut cur_unclaimed, &mut unclaimed);
+            }
+            continue;
+        }
+
+        // 4. Non-blank line while inside an active bullet
+        if let Some(ref mut active) = cur_bullet {
+            let is_indented = indent >= active.base_indent + 2;
+
+            // Fence opener belonging to the active bullet (strip bullet/nested indent before CommonMark check)
+            if let Some((ch, len, _info)) = parse_fence_open(line.trim_start())
+                && (active.blanks == 0 || is_indented)
+            {
+                if active.blanks > 0 {
+                    active.text.push_str("\n\n");
+                } else {
+                    active.text.push('\n');
+                }
+                active.text.push_str(line.trim_end());
+                active.last_idx = idx;
+                active.blanks = 0;
+                active.fence = Some((ch, len));
+                continue;
+            }
+
+            // Nested bullet (indented `- `, `* `, or ordered list `1. `)
+            if is_indented
+                && (strip_bullet_prefix(trimmed).is_some() || is_ordered_list_marker(trimmed))
+            {
+                if active.blanks > 0 {
+                    active.text.push_str("\n\n");
+                } else {
+                    active.text.push('\n');
+                }
+                active.text.push_str(line.trim_end());
+                active.last_idx = idx;
+                active.blanks = 0;
+                continue;
+            }
+
+            // New top-level bullet
+            if !is_indented && let Some(rest) = strip_bullet_prefix(trimmed) {
+                flush_bullet(&mut cur_bullet, &mut bullets);
+                let first = rest.trim();
+                if !first.is_empty() {
+                    cur_bullet = Some(ActiveBullet {
+                        start_idx: idx,
+                        last_idx: idx,
+                        base_indent: indent,
+                        text: first.to_owned(),
+                        blanks: 0,
+                        fence: None,
+                    });
+                }
+                continue;
+            }
+
+            // Soft-wrapped continuation line (no blank line before it)
+            if active.blanks == 0 {
+                active.text.push(' ');
+                active.text.push_str(trimmed);
+                active.last_idx = idx;
+                continue;
+            }
+
+            // Indented continuation paragraph after a blank line
+            if is_indented {
+                active.text.push_str("\n\n");
+                active.text.push_str(trimmed);
+                active.last_idx = idx;
+                active.blanks = 0;
+                continue;
+            }
+
+            // Unindented non-bullet line after a blank line ends the bullet and starts unclaimed text
+            flush_bullet(&mut cur_bullet, &mut bullets);
+        }
+
+        // 5. Outside any active bullet (CommonMark allows 0..=3 spaces before a top-level list marker)
+        if indent <= 3
+            && let Some(rest) = strip_bullet_prefix(trimmed)
+        {
+            flush_unclaimed(&mut cur_unclaimed, &mut unclaimed);
+            let first = rest.trim();
+            if !first.is_empty() {
+                cur_bullet = Some(ActiveBullet {
+                    start_idx: idx,
+                    last_idx: idx,
+                    base_indent: indent,
+                    text: first.to_owned(),
+                    blanks: 0,
+                    fence: None,
+                });
+            }
+            continue;
+        }
+
+        let opened_fence = parse_fence_open(line).map(|(ch, len, _)| (ch, len));
+        if let Some(ref mut active) = cur_unclaimed {
+            active.lines.push(line.trim_end().to_owned());
+            if let Some(f) = opened_fence {
+                active.fence = Some(f);
+            }
+        } else {
+            cur_unclaimed = Some(ActiveUnclaimed {
+                start_idx: idx,
+                lines: vec![line.trim_end().to_owned()],
+                fence: opened_fence,
+            });
+        }
+    }
+
+    flush_bullet(&mut cur_bullet, &mut bullets);
+    flush_unclaimed(&mut cur_unclaimed, &mut unclaimed);
+
+    ExtractedBullets { bullets, unclaimed }
+}
+
+fn extract_bullets_with_spans(body: &str) -> Vec<ExtractedBullet> {
+    extract_bullets_with_unclaimed(body).bullets
 }
 
 fn parse_requirements_section(
     body: &str,
     section_start_line: usize,
     diags: &mut DiagCollector,
+    notices: &mut NoticeCollector,
 ) -> Vec<ParsedRequirement> {
     let mut reqs = Vec::new();
     let mut seen = BTreeSet::new();
     let mut auto_num = 1usize;
 
-    for (rel_idx, item) in extract_bullets(body) {
+    let ExtractedBullets { bullets, unclaimed } = extract_bullets_with_unclaimed(body);
+    for (rel_idx, block) in unclaimed {
+        let mut had_malformed_label = false;
+        let mut fence: Option<(char, usize)> = None;
+        for (offset, line) in block.lines().enumerate() {
+            let trimmed = line.trim();
+            if let Some((ch, min_len)) = fence {
+                if is_fence_close(line, ch, min_len) {
+                    fence = None;
+                }
+                continue;
+            }
+            if let Some((ch, len, _info)) = parse_fence_open(line) {
+                fence = Some((ch, len));
+                continue;
+            }
+            if let Some((prefix, _rest)) = trimmed.split_once(':') {
+                let trimmed_prefix = prefix.trim();
+                if is_attempted_req_id(trimmed_prefix) {
+                    had_malformed_label = true;
+                    diags.push(
+                        "requirements",
+                        section_start_line + rel_idx + offset,
+                        PrdErrorCode::InvalidId,
+                        format!(
+                            "Invalid requirement label '{trimmed_prefix}'; expected bullet '- R<digits>: <text>' (for example '- R001: ...')."
+                        ),
+                    );
+                }
+            }
+        }
+        if !had_malformed_label {
+            let preview = notice_preview(&block);
+            notices.push(
+                "requirements",
+                section_start_line + rel_idx,
+                format!("Unused text in '## Requirements': \"{preview}\""),
+            );
+        }
+    }
+
+    for ExtractedBullet {
+        start_idx: rel_idx,
+        text: item,
+        ..
+    } in bullets
+    {
         let line_no = section_start_line + rel_idx;
         if let Some((prefix, rest)) = item.split_once(':') {
             let trimmed_prefix = prefix.trim();
-            // Treat explicit ID-like prefixes (R + digits/punctuation, e.g. R001, R003a, r001, R-001)
+            // Treat explicit ID-like prefixes (R + digits/punctuation, e.g. R001, RX2, R003a, r001, R-001, Req 2)
             // as requirement IDs while allowing prose prefixes like `Retry: ...` or `Runtime: ...`.
             if is_attempted_req_id(trimmed_prefix) {
                 if !is_strict_req_id(trimmed_prefix) {
@@ -2060,7 +2530,7 @@ fn parse_requirements_section(
                         line_no,
                         PrdErrorCode::InvalidId,
                         format!(
-                            "Invalid requirement ID '{trimmed_prefix}'; expected strict 'R<digits>' (no suffixes)."
+                            "Invalid requirement ID '{trimmed_prefix}'; expected strict 'R<digits>' (no suffixes, for example 'R001')."
                         ),
                     );
                     continue;
@@ -2111,19 +2581,99 @@ fn parse_requirements_section(
     reqs
 }
 
+/// Shared zero-allocation detector for attempted section ID labels (`F04`).
+///
+/// Rejects malformed IDs (`RX2`, `R-2`, `R_2`, `R003a`, `REQ2`, `Req 2`, `Task 2`, `TX2`, `FX2`,
+/// or a bare single letter) while allowing legitimate prose prefixes containing digits
+/// (`Rust2024`, `React19`, `RFC9110`, `RS256`, `TLS1.3`).
+fn is_attempted_id_token(s: &str, single_letter: char, words: &[&str]) -> bool {
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if !trimmed.contains(char::is_whitespace) {
+        let bytes = trimmed.as_bytes();
+        let letter_byte = single_letter as u8;
+        if !bytes[0].eq_ignore_ascii_case(&letter_byte) {
+            return false;
+        }
+        if bytes.len() == 1 {
+            return true;
+        }
+        // `R001`, `R003a`, `r001`, `T2`, `F2`
+        if bytes[1].is_ascii_digit() {
+            return true;
+        }
+        // `R-2`, `R_2`, `T-001`, `F_01`
+        if matches!(bytes[1], b'-' | b'_') && bytes[2..].iter().any(u8::is_ascii_digit) {
+            return true;
+        }
+        // `RX2`, `TX2`, `FX2`, `RX001` (explicit typo marker `X` + digits)
+        if matches!(bytes[1], b'X' | b'x')
+            && bytes.len() >= 3
+            && bytes[2..].iter().any(u8::is_ascii_digit)
+        {
+            return true;
+        }
+        // Explicit section words with numeric suffix (`REQ2`, `REQ-01`, `TASK2`, `FEAT-1`)
+        for &word in words {
+            if trimmed.len() > word.len()
+                && trimmed
+                    .get(..word.len())
+                    .is_some_and(|head| head.eq_ignore_ascii_case(word))
+            {
+                let tail = &trimmed.as_bytes()[word.len()..];
+                if tail[0].is_ascii_digit()
+                    || (matches!(tail[0], b'-' | b'_') && tail[1..].iter().any(u8::is_ascii_digit))
+                {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    let mut parts = trimmed.split_whitespace();
+    let Some(first) = parts.next() else {
+        return false;
+    };
+    let Some(second) = parts.next() else {
+        return false;
+    };
+    let third = parts.next();
+    if parts.next().is_some() {
+        return false;
+    }
+    let matches_word = (first.len() == 1
+        && first
+            .as_bytes()
+            .first()
+            .is_some_and(|b| b.eq_ignore_ascii_case(&(single_letter as u8))))
+        || words.iter().any(|w| first.eq_ignore_ascii_case(w));
+    if !matches_word {
+        return false;
+    }
+    second.bytes().any(|b| b.is_ascii_digit())
+        || third.is_some_and(|t| t.bytes().any(|b| b.is_ascii_digit()))
+}
+
 fn is_attempted_req_id(s: &str) -> bool {
-    let bytes = s.as_bytes();
-    if bytes.is_empty() || s.contains(char::is_whitespace) {
-        return false;
+    is_attempted_id_token(s, 'R', &["req", "requirement"])
+}
+
+fn attempted_section_label<'a>(
+    line: &'a str,
+    single_letter: char,
+    words: &[&str],
+) -> Option<&'a str> {
+    let mut s = line.trim();
+    if let Some(rest) = strip_bullet_prefix(s) {
+        s = rest.trim_start();
     }
-    if !matches!(bytes[0], b'R' | b'r') {
-        return false;
-    }
-    if bytes.len() == 1 {
-        return true;
-    }
-    bytes[1].is_ascii_digit()
-        || (matches!(bytes[1], b'-' | b'_') && bytes.get(2).is_some_and(u8::is_ascii_digit))
+    s = s.trim_start_matches('#').trim_start();
+    let (prefix, _rest) = s.split_once(':')?;
+    let trimmed = prefix.trim();
+    is_attempted_id_token(trimmed, single_letter, words).then_some(trimmed)
 }
 
 fn is_strict_req_id(s: &str) -> bool {
@@ -2318,25 +2868,123 @@ fn parse_assumptions_section(
     out
 }
 
+struct H3PreambleSpec<'a> {
+    section: &'static str,
+    section_title: &'static str,
+    item_kind: &'static str,
+    single_letter: char,
+    words: &'a [&'a str],
+    expected_heading: &'static str,
+    unlabelled_error: &'static str,
+}
+
+fn inspect_h3_section_preamble(
+    spec: &H3PreambleSpec<'_>,
+    markdown: &str,
+    preamble_range: std::ops::Range<usize>,
+    has_h3s: bool,
+    line_starts: &[usize],
+    diags: &mut DiagCollector,
+    notices: &mut NoticeCollector,
+) {
+    let preamble_start_line = byte_offset_to_line(line_starts, preamble_range.start);
+    let preamble = strip_html_comments_preserving_lines(&markdown[preamble_range]);
+    for (rel_idx, block) in collect_non_empty_blocks(&preamble) {
+        let mut had_error = false;
+        let mut has_bullet = false;
+        let mut fence: Option<(char, usize)> = None;
+        for (offset, line) in block.lines().enumerate() {
+            let trimmed = line.trim();
+            if let Some((ch, min_len)) = fence {
+                if is_fence_close(line, ch, min_len) {
+                    fence = None;
+                }
+                continue;
+            }
+            if let Some((ch, len, _info)) = parse_fence_open(line) {
+                fence = Some((ch, len));
+                continue;
+            }
+            if strip_bullet_prefix(trimmed).is_some() {
+                has_bullet = true;
+            }
+            if let Some(label) = attempted_section_label(line, spec.single_letter, spec.words) {
+                had_error = true;
+                diags.push(
+                    spec.section,
+                    preamble_start_line + rel_idx + offset,
+                    PrdErrorCode::InvalidId,
+                    format!(
+                        "Invalid {} label '{label}'; expected heading '{}'.",
+                        spec.item_kind, spec.expected_heading
+                    ),
+                );
+            }
+        }
+        if !had_error {
+            if !has_h3s && has_bullet {
+                diags.push(
+                    spec.section,
+                    preamble_start_line + rel_idx,
+                    PrdErrorCode::MalformedField,
+                    spec.unlabelled_error,
+                );
+            } else {
+                let preview = notice_preview(&block);
+                notices.push(
+                    spec.section,
+                    preamble_start_line + rel_idx,
+                    format!(
+                        "Unused introductory text in '{}': \"{preview}\"",
+                        spec.section_title
+                    ),
+                );
+            }
+        }
+    }
+}
+
+fn append_criterion_line(criteria: &mut [String], blanks: &mut usize, line: &str) {
+    if let Some(last) = criteria.last_mut() {
+        if *blanks > 0 {
+            last.push_str("\n\n");
+        } else {
+            last.push('\n');
+        }
+        last.push_str(line);
+    }
+    *blanks = 0;
+}
+
 fn parse_features_section(
     markdown: &str,
-    section_start: usize,
-    section_end: usize,
+    section_range: std::ops::Range<usize>,
     h3s: &[&RootHeading],
     line_starts: &[usize],
     known_req_ids: &BTreeSet<String>,
     diags: &mut DiagCollector,
+    notices: &mut NoticeCollector,
 ) -> Vec<ParsedFeature> {
+    let section_start = section_range.start;
+    let section_end = section_range.end;
     let preamble_end = h3s.first().map_or(section_end, |h| h.start);
-    let preamble = strip_html_comments_preserving_lines(&markdown[section_start..preamble_end]);
-    if !preamble.trim().is_empty() {
-        diags.push(
-            "features",
-            byte_offset_to_line(line_starts, section_start),
-            PrdErrorCode::MalformedField,
-            "Unexpected unlabelled content in ## Features outside '### F###:' headings.",
-        );
-    }
+    inspect_h3_section_preamble(
+        &H3PreambleSpec {
+            section: "features",
+            section_title: "## Features",
+            item_kind: "feature",
+            single_letter: 'F',
+            words: &["feature", "feat"],
+            expected_heading: "### F<3+ digits>: <Title>",
+            unlabelled_error: "Unexpected unlabelled content in ## Features outside '### F###:' headings.",
+        },
+        markdown,
+        section_start..preamble_end,
+        !h3s.is_empty(),
+        line_starts,
+        diags,
+        notices,
+    );
 
     let mut out = Vec::new();
     let mut seen_ids = BTreeSet::new();
@@ -2436,23 +3084,33 @@ fn parse_features_section(
 
 fn parse_tasks_section(
     markdown: &str,
-    section_start: usize,
-    section_end: usize,
+    section_range: std::ops::Range<usize>,
     h3s: &[&RootHeading],
     line_starts: &[usize],
     known_feature_ids: &BTreeSet<String>,
     diags: &mut DiagCollector,
+    notices: &mut NoticeCollector,
 ) -> Vec<ParsedTask> {
+    let section_start = section_range.start;
+    let section_end = section_range.end;
     let preamble_end = h3s.first().map_or(section_end, |h| h.start);
-    let preamble = strip_html_comments_preserving_lines(&markdown[section_start..preamble_end]);
-    if !preamble.trim().is_empty() {
-        diags.push(
-            "tasks",
-            byte_offset_to_line(line_starts, section_start),
-            PrdErrorCode::MalformedField,
-            "Unexpected unlabelled content in ## Tasks outside '### T###:' headings.",
-        );
-    }
+    inspect_h3_section_preamble(
+        &H3PreambleSpec {
+            section: "tasks",
+            section_title: "## Tasks",
+            item_kind: "task",
+            single_letter: 'T',
+            words: &["task"],
+            expected_heading: "### T<3-9 digits>(.<1-4 digits>)*: <Title>",
+            unlabelled_error: "Unexpected unlabelled content in ## Tasks outside '### T###:' headings.",
+        },
+        markdown,
+        section_start..preamble_end,
+        !h3s.is_empty(),
+        line_starts,
+        diags,
+        notices,
+    );
 
     let mut tasks = Vec::new();
     let mut seen_task_ids: BTreeSet<TaskId> = BTreeSet::new();
@@ -2512,8 +3170,8 @@ fn parse_tasks_section(
         let mut task_type = TaskType::default();
         let mut likely_files = Vec::new();
         let mut dependencies = Vec::new();
-        let mut acceptance_criteria = Vec::new();
-        let mut verification_commands = Vec::new();
+        let mut acceptance_criteria: Vec<String> = Vec::new();
+        let mut verification_commands: Vec<String> = Vec::new();
         let mut claims = Vec::new();
         let mut seen_claim_ids: BTreeSet<String> = BTreeSet::new();
         let mut artifact_assertions = Vec::new();
@@ -2526,13 +3184,30 @@ fn parse_tasks_section(
             Verification,
         }
         let mut list_mode = ListMode::None;
+        let mut list_base_indent = 0usize;
+        let mut list_blank_lines = 0usize;
+        let mut list_fence: Option<(char, usize)> = None;
         let mut desc_fence: Option<(char, usize)> = None;
 
         let mut i = 0usize;
         while i < lines.len() {
             let line = lines[i];
             let trimmed = line.trim();
+            let indent = leading_indent(line);
             let line_no = block_start_line + i;
+
+            if let Some((ch, min_len)) = list_fence {
+                if let Some(last) = acceptance_criteria.last_mut() {
+                    last.push('\n');
+                    last.push_str(line.trim_end());
+                }
+                if is_fence_close(line.trim_start(), ch, min_len) {
+                    list_fence = None;
+                }
+                list_blank_lines = 0;
+                i += 1;
+                continue;
+            }
 
             if let Some((ch, min_len)) = desc_fence {
                 if is_fence_close(line, ch, min_len) {
@@ -2542,8 +3217,23 @@ fn parse_tasks_section(
                 i += 1;
                 continue;
             }
+            if list_mode == ListMode::AcceptanceCriteria
+                && !acceptance_criteria.is_empty()
+                && (list_blank_lines == 0 || indent >= list_base_indent + 2)
+                && let Some((ch, len, _info)) = parse_fence_open(line.trim_start())
+            {
+                append_criterion_line(
+                    &mut acceptance_criteria,
+                    &mut list_blank_lines,
+                    line.trim_end(),
+                );
+                list_fence = Some((ch, len));
+                i += 1;
+                continue;
+            }
             if let Some((ch, len, _info)) = parse_fence_open(line) {
                 list_mode = ListMode::None;
+                list_blank_lines = 0;
                 desc_fence = Some((ch, len));
                 desc_lines.push(line);
                 i += 1;
@@ -2685,16 +3375,21 @@ fn parse_tasks_section(
             }
             if strip_bold_field(trimmed, "Acceptance criteria").is_some() {
                 list_mode = ListMode::AcceptanceCriteria;
+                list_base_indent = 0;
+                list_blank_lines = 0;
                 i += 1;
                 continue;
             }
             if strip_bold_field(trimmed, "Verification").is_some() {
                 list_mode = ListMode::Verification;
+                list_base_indent = 0;
+                list_blank_lines = 0;
                 i += 1;
                 continue;
             }
             if strip_bold_field(trimmed, "Artifact assertions").is_some() {
                 list_mode = ListMode::None;
+                list_blank_lines = 0;
                 let consumed = parse_artifact_assertions_block(
                     &lines,
                     i + 1,
@@ -2708,28 +3403,38 @@ fn parse_tasks_section(
             }
 
             if trimmed.is_empty() {
-                if list_mode == ListMode::None && !desc_lines.is_empty() {
-                    desc_lines.push("");
+                if list_mode == ListMode::None {
+                    if !desc_lines.is_empty() {
+                        desc_lines.push("");
+                    }
+                } else {
+                    list_blank_lines += 1;
                 }
                 i += 1;
                 continue;
             }
 
-            if let Some(bullet) = trimmed
-                .strip_prefix("- ")
-                .or_else(|| trimmed.strip_prefix("* "))
-            {
+            if let Some(bullet) = strip_bullet_prefix(trimmed) {
                 let item = bullet.trim();
                 match list_mode {
                     ListMode::AcceptanceCriteria => {
-                        if !item.is_empty() {
+                        if !acceptance_criteria.is_empty() && indent >= list_base_indent + 2 {
+                            append_criterion_line(
+                                &mut acceptance_criteria,
+                                &mut list_blank_lines,
+                                line.trim_end(),
+                            );
+                        } else if !item.is_empty() {
                             acceptance_criteria.push(item.to_owned());
+                            list_base_indent = indent;
+                            list_blank_lines = 0;
                         }
                     }
                     ListMode::Verification => {
-                        let cmd = unwrap_backticks(item);
-                        if !cmd.is_empty() {
-                            verification_commands.push(cmd.to_owned());
+                        if !item.is_empty() {
+                            verification_commands.push(item.to_owned());
+                            list_base_indent = indent;
+                            list_blank_lines = 0;
                         }
                     }
                     ListMode::None => desc_lines.push(line),
@@ -2738,10 +3443,59 @@ fn parse_tasks_section(
                 continue;
             }
 
+            if list_mode == ListMode::AcceptanceCriteria && !acceptance_criteria.is_empty() {
+                let is_indented = indent >= list_base_indent + 2;
+                if is_indented && is_ordered_list_marker(trimmed) {
+                    append_criterion_line(
+                        &mut acceptance_criteria,
+                        &mut list_blank_lines,
+                        line.trim_end(),
+                    );
+                    i += 1;
+                    continue;
+                }
+                if list_blank_lines == 0 {
+                    if let Some(last) = acceptance_criteria.last_mut() {
+                        last.push(' ');
+                        last.push_str(trimmed);
+                    }
+                    i += 1;
+                    continue;
+                }
+                if is_indented {
+                    if let Some(last) = acceptance_criteria.last_mut() {
+                        last.push_str("\n\n");
+                        last.push_str(trimmed);
+                    }
+                    list_blank_lines = 0;
+                    i += 1;
+                    continue;
+                }
+            } else if list_mode == ListMode::Verification
+                && !verification_commands.is_empty()
+                && list_blank_lines == 0
+            {
+                if let Some(last) = verification_commands.last_mut() {
+                    last.push(' ');
+                    last.push_str(trimmed);
+                }
+                i += 1;
+                continue;
+            }
+
             list_mode = ListMode::None;
+            list_blank_lines = 0;
             desc_lines.push(line);
             i += 1;
         }
+
+        let verification_commands: Vec<String> = verification_commands
+            .into_iter()
+            .filter_map(|raw| {
+                let cmd = unwrap_backticks(raw.trim()).trim();
+                (!cmd.is_empty()).then(|| cmd.to_owned())
+            })
+            .collect();
 
         // Cross-validate bound claim references on artifact assertions after all
         // task fields have been parsed (field order within a task block is flexible).
@@ -3751,6 +4505,7 @@ struct AnchoredNeedsDecision {
 struct AnchoredOpenQuestion {
     item: PrdDecisionItem,
     line_idx: usize,
+    end_line_idx: usize,
 }
 
 // Packets group nested decisions with their parent. Parse the original list
@@ -4155,21 +4910,26 @@ fn extract_open_questions_anchored(
     };
     let start_line = byte_offset_to_line(&line_starts, body_start);
     let body = strip_html_comments_preserving_lines(&markdown[body_start..body_end]);
-    let raw_bullets: Vec<(usize, String)> = extract_bullets(&body)
+    let raw_bullets: Vec<ExtractedBullet> = extract_bullets_with_spans(&body)
         .into_iter()
-        .filter(|(_, text)| !is_none_placeholder(text))
+        .filter(|b| !is_none_placeholder(&b.text))
         .collect();
 
     let mut reserved_ids = resolved_ids.clone();
-    for (_, question) in &raw_bullets {
-        if let Some(explicit) = extract_leading_decision_id(question) {
+    for bullet in &raw_bullets {
+        if let Some(explicit) = extract_leading_decision_id(&bullet.text) {
             reserved_ids.insert(explicit);
         }
     }
 
     let mut out = Vec::new();
     let mut next_auto: usize = 1;
-    for (rel_idx, question) in raw_bullets {
+    for ExtractedBullet {
+        start_idx: rel_idx,
+        end_idx: rel_end_idx,
+        text: question,
+    } in raw_bullets
+    {
         let id = if let Some(explicit) = extract_leading_decision_id(&question) {
             if resolved_ids.contains(&explicit) {
                 continue;
@@ -4185,7 +4945,9 @@ fn extract_open_questions_anchored(
                 }
             }
         };
-        let line_idx = start_line.saturating_sub(1).saturating_add(rel_idx);
+        let base_line_idx = start_line.saturating_sub(1);
+        let line_idx = base_line_idx.saturating_add(rel_idx);
+        let end_line_idx = base_line_idx.saturating_add(rel_end_idx);
         let line_no = line_idx + 1;
         out.push(AnchoredOpenQuestion {
             item: PrdDecisionItem {
@@ -4199,6 +4961,7 @@ fn extract_open_questions_anchored(
                 line: Some(line_no),
             },
             line_idx,
+            end_line_idx,
         });
     }
 
@@ -4262,11 +5025,6 @@ pub fn extract_prd_decisions(prd_id: &str, markdown: &str) -> PrdDecisionsReport
             }
         }
     }
-}
-
-fn is_bullet_start(line: &str) -> bool {
-    let trimmed = line.trim_start();
-    trimmed.starts_with("- ") || trimmed.starts_with("* ") || trimmed.starts_with("+ ")
 }
 
 fn locate_root_h2_line_ranges(lines: &[String]) -> Vec<(String, usize, usize)> {
@@ -4431,20 +5189,11 @@ pub fn apply_prd_decision_resolution(
                 decision_id: dec_id.to_owned(),
             });
         }
-        let mut rm_end = rm_start + 1;
-        while rm_end < *oq_end {
-            let next_l = &lines[rm_end];
-            if next_l.trim().is_empty()
-                || is_bullet_start(next_l)
-                || parse_fence_open(next_l).is_some()
-                || parse_atx_heading_slice(next_l, 0, next_l.len(), 2).is_some()
-                || parse_atx_heading_slice(next_l, 0, next_l.len(), 3).is_some()
-                || next_l.trim_start().starts_with("<!--")
-            {
-                break;
-            }
-            rm_end += 1;
-        }
+        let rm_end = matched_oq
+            .end_line_idx
+            .max(rm_start.saturating_add(1))
+            .min(*oq_end)
+            .min(lines.len());
         let before = lines[rm_start..rm_end].join("\n");
         lines.drain(rm_start..rm_end);
         if rm_start > 0

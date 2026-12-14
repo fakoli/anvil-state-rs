@@ -707,6 +707,70 @@ fn claim_fix_case_distinct_ids_and_long_branches_remain_unique() {
 }
 
 #[test]
+fn r2_f01_dotted_prd_prefixes_remain_strictly_injective_in_worktree_and_branch_names() {
+    use anvil_git::matches_task_branch;
+
+    let ids = [
+        tid("Foo:T001"),
+        tid("foo.u4:T001"),
+        tid("foo.u0:T001"),
+        tid("Foo.u4:T001"),
+        tid("v0.5-cutover:T001"),
+        tid("v0-5-cutover:T001"),
+    ];
+    let title = "Verify dotted injectivity";
+
+    // Ordinary dotted lowercase slug keeps its clean name without escaping.
+    assert_eq!(
+        format_worktree_dir_name(&tid("v0.5-cutover:T001")),
+        "wt-v0.5-cutover-t001"
+    );
+    assert_eq!(format_worktree_dir_name(&tid("Foo:T001")), "wt-foo.u4-t001");
+    assert_eq!(
+        format_worktree_dir_name(&tid("foo.u4:T001")),
+        "wt-foo.u4.u0-t001"
+    );
+    assert_eq!(
+        format_worktree_dir_name(&tid("foo.u0:T001")),
+        "wt-foo.u0.u0-t001"
+    );
+    assert_eq!(
+        format_worktree_dir_name(&tid("Foo.u4:T001")),
+        "wt-foo.u4.u20-t001"
+    );
+
+    let mut seen_dirs = std::collections::BTreeSet::new();
+    let mut seen_branches = std::collections::BTreeSet::new();
+    let branches: Vec<(TaskId, String)> = ids
+        .iter()
+        .map(|id| {
+            let dir = format_worktree_dir_name(id).to_ascii_lowercase();
+            assert!(
+                seen_dirs.insert(dir.clone()),
+                "duplicate case-insensitive worktree dir '{dir}' for {id}"
+            );
+            let branch = format_agent_branch_name(id, title);
+            assert!(
+                seen_branches.insert(branch.to_ascii_lowercase()),
+                "duplicate case-insensitive branch '{branch}' for {id}"
+            );
+            (id.clone(), branch)
+        })
+        .collect();
+
+    for (i, (id, _)) in branches.iter().enumerate() {
+        for (j, (other_id, other_branch)) in branches.iter().enumerate() {
+            assert_eq!(
+                matches_task_branch(id, other_branch),
+                i == j,
+                "matches_task_branch({id}, {other_branch}) should be {} (other={other_id})",
+                i == j
+            );
+        }
+    }
+}
+
+#[test]
 fn resume_recognizes_earlier_lowercase_names_for_mixed_case_tasks() {
     let root = tempfile::tempdir().unwrap();
     let checkout = root.path().join("repo");

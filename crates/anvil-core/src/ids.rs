@@ -103,17 +103,21 @@ define_validated_id! {
 }
 
 define_validated_id! {
-    /// Validated PRD identifier (`^PRD-[A-Za-z0-9][A-Za-z0-9_-]{0,59}$`).
+    /// Validated PRD identifier (`^PRD-[A-Za-z0-9][A-Za-z0-9._-]{0,59}$`, no trailing `.`, no `..`).
+    ///
+    /// Supports dotted slugs such as `PRD-v0.5-cutover` while keeping dot and dash distinct
+    /// (`PRD-v0.5-cutover` != `PRD-v0-5-cutover`) and rejecting leading/trailing dots or `..`.
     pub struct PrdId;
     kind = "PrdId";
     validator = validate_prd_id;
 }
 
 define_validated_id! {
-    /// Validated Task identifier (`^([A-Za-z0-9][A-Za-z0-9_-]{0,63}:)?T[0-9]{3,9}(\.[0-9]{1,4}){0,4}$`).
+    /// Validated Task identifier (`^([A-Za-z0-9][A-Za-z0-9._-]{0,63}:)?T[0-9]{3,9}(\.[0-9]{1,4}){0,4}$`,
+    /// with no trailing `.` or `..` in the PRD prefix).
     ///
     /// Supports both bare task IDs (`T001`, `T014.3`) and PRD-qualified task IDs
-    /// (`feature-x:T001`, `default:T001`, `PRD-feature-x:T001`).
+    /// (`v0.5-cutover:T001`, `feature-x:T001`, `default:T001`, `PRD-v0.5-cutover:T001`).
     pub struct TaskId;
     kind = "TaskId";
     validator = validate_task_id;
@@ -209,8 +213,34 @@ fn validate_project_id(s: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
+fn validate_prd_slug(slug: &str, max_len: usize) -> Result<(), &'static str> {
+    if slug.is_empty() || slug.len() > max_len {
+        return Err("PRD slug length out of bounds");
+    }
+    let bytes = slug.as_bytes();
+    if !bytes[0].is_ascii_alphanumeric() {
+        return Err("PRD slug must start with ASCII alphanumeric");
+    }
+    if bytes[bytes.len() - 1] == b'.' {
+        return Err("PRD slug cannot end with '.'");
+    }
+    if slug.contains("..") {
+        return Err("PRD slug cannot contain adjacent dots '..'");
+    }
+    if !bytes
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return Err("PRD slug may only contain ASCII alphanumeric, '-', '_', or '.'");
+    }
+    Ok(())
+}
+
 fn validate_prd_id(s: &str) -> Result<(), &'static str> {
-    validate_prefixed_slug(s, "PRD-", 60)
+    let Some(rest) = s.strip_prefix("PRD-") else {
+        return Err("missing required 'PRD-' prefix");
+    };
+    validate_prd_slug(rest, 60)
 }
 
 fn validate_bare_task_id(s: &str) -> Result<(), &'static str> {
@@ -240,18 +270,10 @@ fn validate_bare_task_id(s: &str) -> Result<(), &'static str> {
 
 fn validate_task_id(s: &str) -> Result<(), &'static str> {
     if let Some((prefix, bare)) = s.split_once(':') {
-        if prefix.is_empty() || prefix.len() > 64 {
-            return Err("PRD prefix length must be 1..=64");
-        }
-        let mut bytes = prefix.bytes();
-        let Some(first) = bytes.next() else {
-            return Err("PRD prefix cannot be empty");
-        };
-        if !first.is_ascii_alphanumeric() {
-            return Err("PRD prefix must start with ASCII alphanumeric");
-        }
-        if !bytes.all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
-            return Err("PRD prefix may only contain ASCII alphanumeric, '-', or '_'");
+        if let Some(rest) = prefix.strip_prefix("PRD-") {
+            validate_prd_slug(rest, 60)?;
+        } else {
+            validate_prd_slug(prefix, 64)?;
         }
         validate_bare_task_id(bare)
     } else {
