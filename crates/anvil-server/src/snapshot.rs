@@ -37,7 +37,8 @@ use anvil_protocol::v2::{
     MergeCheckSiblingSkippedV2, MergeCheckSiblingSurfaceV2, MergeCheckSiblingsV2,
     MergeCheckSurfaceSkippedV2, PrdDecisionItemV2, PrdDocumentResponseV2, PrdReadinessV2,
     RepositorySnapshotResponseV2, RepositorySourceV2, RepositorySummaryV2, TaskEditabilityV2,
-    TaskInspectionResponseV2,
+    TaskInspectionResponseV2, TaskOwnerDecisionV2, TaskProofCheckItemV2, TaskProofLabelV2,
+    TaskProofSummaryV2,
 };
 use anvil_store::{
     EVENTS_LOG_FILENAME, MANAGED_PRDS_DIRNAME, STATE_DB_FILENAME, STATE_LOCK_FILENAME,
@@ -58,6 +59,9 @@ const MAX_GIT_DIFF_PATCH_BYTES: usize = 65_536;
 const GIT_DIFF_REDACT_LOOKAHEAD_BYTES: usize = 4_096;
 const MAX_GIT_DIFF_NUMSTAT_BYTES: usize = 262_144;
 const MAX_GIT_DIFF_FILES: usize = 200;
+const LOCAL_MACHINE_STATEMENT: &str =
+    "Checks ran on this local machine, not in an external CI environment.";
+const MAX_FAILING_OUTPUT_CHARS: usize = 1_200;
 const MAX_GIT_STDERR_BYTES: usize = 8_192;
 const GIT_SUBPROCESS_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_MERGE_TREE_BYTES: usize = 262_144;
@@ -434,6 +438,454 @@ fn table_has_column(conn: &Connection, table: &str, column: &str) -> bool {
         return false;
     };
     rows.flatten().any(|name| name == column)
+}
+
+fn table_exists(conn: &Connection, table: &str) -> bool {
+    conn.query_row(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1 LIMIT 1",
+        params![table],
+        |_| Ok(true),
+    )
+    .optional()
+    .ok()
+    .flatten()
+    .unwrap_or(false)
+}
+
+fn is_visible_proof_label(label: &str) -> bool {
+    !label.starts_with("owner:") && label != "review rejected" && label != "reviewed"
+}
+
+fn check_outcome_display_label(outcome: &str) -> &'static str {
+    match outcome {
+        "passed" => "passed",
+        "passed_flaky" => "passed (flaky)",
+        "check_failed" => "check failed",
+        "no_tests_ran" => "no tests ran",
+        "could_not_run" => "could not run",
+        "timed_out" => "timed out",
+        "uncommitted_changes" => "uncommitted changes",
+        _ => "unknown",
+    }
+}
+
+fn build_action_descriptor(
+    id: &str,
+    label: &str,
+    column: &str,
+    requires_reason: bool,
+) -> Map<String, Value> {
+    let mut m = Map::new();
+    m.insert("id".to_owned(), Value::String(id.to_owned()));
+    m.insert("label".to_owned(), Value::String(label.to_owned()));
+    m.insert("column".to_owned(), Value::String(column.to_owned()));
+    m.insert("requires_reason".to_owned(), Value::Bool(requires_reason));
+    m
+}
+
+fn normalize_repo_rel_path(raw: &str) -> String {
+    raw.trim().trim_start_matches("./").replace('\\', "/")
+}
+
+fn compute_undeclared_changed_files(
+    declared_files: &[String],
+    changed_files: &[String],
+) -> Vec<String> {
+    let declared_set: HashSet<String> = declared_files
+        .iter()
+        .map(|p| normalize_repo_rel_path(p))
+        .filter(|p| !p.is_empty())
+        .collect();
+    let mut undeclared = BTreeSet::new();
+    for path in changed_files {
+        let norm = normalize_repo_rel_path(path);
+        if !norm.is_empty() && !declared_set.contains(&norm) {
+            undeclared.insert(norm);
+        }
+    }
+    undeclared.into_iter().collect()
+}
+
+fn load_active_visible_labels(
+    conn: &Connection,
+    stored_task_id: &str,
+    has_labels_table: bool,
+    has_landings_table: bool,
+    forbidden: &[&Path],
+) -> Result<(Vec<String>, bool), ApiError> {
+    let landed = if has_landings_table {
+        conn.query_row(
+            "SELECT 1 FROM task_landings WHERE task_id = ?1 LIMIT 1",
+            params![stored_task_id],
+            |_| Ok(true),
+        )
+        .optional()
+        .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), forbidden))?
+        .unwrap_or(false)
+    } else {
+        false
+    };
+    if !has_labels_table || landed {
+        return Ok((Vec::new(), landed));
+    }
+    let mut stmt = conn
+        .prepare_cached("SELECT seq, label FROM task_labels WHERE task_id = ?1 ORDER BY seq ASC")
+        .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), forbidden))?;
+    let rows = stmt
+        .query_map(params![stored_task_id], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+        })
+        .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), forbidden))?;
+    let mut entries = Vec::new();
+    let mut dismiss_seq: Option<i64> = None;
+    for r in rows {
+        let (seq, label) =
+            r.map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), forbidden))?;
+        if label == "owner:dismiss_label" {
+            dismiss_seq = Some(seq);
+        }
+        entries.push((seq, label));
+    }
+    let mut active = Vec::new();
+    let mut seen = HashSet::new();
+    for (seq, label) in entries {
+        if is_visible_proof_label(&label)
+            && dismiss_seq.is_none_or(|ds| seq > ds)
+            && seen.insert(label.clone())
+        {
+            active.push(sanitize_message(&label, forbidden));
+        }
+    }
+    Ok((active, landed))
+}
+
+fn load_last_failing_output(
+    conn: &Connection,
+    stored_task_id: &str,
+    has_check_results_table: bool,
+    forbidden: &[&Path],
+) -> Result<Option<String>, ApiError> {
+    if !has_check_results_table {
+        return Ok(None);
+    }
+    let row: Option<(String, String, String)> = conn
+        .query_row(
+            "SELECT command, outcome, output_extract
+             FROM check_results
+             WHERE task_id = ?1 AND outcome NOT IN ('passed', 'passed_flaky')
+             ORDER BY event_seq DESC
+             LIMIT 1",
+            params![stored_task_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()
+        .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), forbidden))?;
+    Ok(row.map(|(cmd, outcome, extract)| {
+        let safe_cmd = sanitize_message(&cmd, forbidden);
+        let safe_extract = sanitize_message(&extract, forbidden);
+        let label = check_outcome_display_label(&outcome);
+        let combined = if safe_extract.trim().is_empty() {
+            format!("{safe_cmd}: {label}")
+        } else {
+            format!("{safe_cmd} ({label}): {}", safe_extract.trim())
+        };
+        if combined.chars().count() > MAX_FAILING_OUTPUT_CHARS {
+            let truncated: String = combined.chars().take(MAX_FAILING_OUTPUT_CHARS).collect();
+            format!("{truncated}...")
+        } else {
+            combined
+        }
+    }))
+}
+
+fn strip_changed_test_category_prefix(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    for prefix in ["modified:", "deleted:", "skipped:"] {
+        if let Some(rest) = trimmed.strip_prefix(prefix) {
+            return rest.trim();
+        }
+    }
+    trimmed
+}
+
+fn load_task_proof_summary(
+    conn: &Connection,
+    stored_task_id: &str,
+    required_commands: &[String],
+    forbidden: &[&Path],
+) -> Result<Option<TaskProofSummaryV2>, ApiError> {
+    let has_checks = table_exists(conn, "check_results");
+    let has_labels = table_exists(conn, "task_labels");
+    let has_landings = table_exists(conn, "task_landings");
+
+    let landed = if has_landings {
+        conn.query_row(
+            "SELECT 1 FROM task_landings WHERE task_id = ?1 LIMIT 1",
+            params![stored_task_id],
+            |_| Ok(true),
+        )
+        .optional()
+        .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), forbidden))?
+        .unwrap_or(false)
+    } else {
+        false
+    };
+
+    let mut checks = Vec::new();
+    let mut latest_by_commit_cmd: BTreeMap<(String, String), String> = BTreeMap::new();
+    let mut commit_order: Vec<String> = Vec::new();
+    let mut reused_count: u64 = 0;
+    let mut flaky_count: u64 = 0;
+    let mut total_retries: u64 = 0;
+    if has_checks {
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT commit_sha, command, outcome, exit_code, attempt_count, test_count,
+                        output_extract, reused_from_result_id, duration_ms, recorded_at
+                 FROM check_results
+                 WHERE task_id = ?1
+                 ORDER BY event_seq ASC",
+            )
+            .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), forbidden))?;
+        let rows = stmt
+            .query_map(params![stored_task_id], |r| {
+                Ok((
+                    r.get::<_, Option<String>>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, Option<i32>>(3)?,
+                    r.get::<_, i64>(4)?,
+                    r.get::<_, Option<i64>>(5)?,
+                    r.get::<_, String>(6)?,
+                    r.get::<_, Option<String>>(7)?,
+                    r.get::<_, i64>(8)?,
+                    r.get::<_, String>(9)?,
+                ))
+            })
+            .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), forbidden))?;
+        for r in rows {
+            let (
+                commit_sha,
+                command,
+                outcome,
+                exit_code,
+                attempt_count_raw,
+                test_count_raw,
+                output_extract,
+                reused_from,
+                duration_ms_raw,
+                recorded_at,
+            ) =
+                r.map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), forbidden))?;
+            if let Some(sha) = commit_sha
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                latest_by_commit_cmd
+                    .insert((sha.to_owned(), command.trim().to_owned()), outcome.clone());
+                commit_order.push(sha.to_owned());
+            }
+            let reused = reused_from.is_some();
+            if reused {
+                reused_count = reused_count.saturating_add(1);
+            }
+            let flaky = outcome == "passed_flaky";
+            if flaky {
+                flaky_count = flaky_count.saturating_add(1);
+            }
+            let attempt_count = u64::try_from(attempt_count_raw.max(1)).unwrap_or(1);
+            let retries = attempt_count.saturating_sub(1);
+            total_retries = total_retries.saturating_add(retries);
+            let test_count = test_count_raw.and_then(|v| u64::try_from(v).ok());
+            let duration_ms = u64::try_from(duration_ms_raw.max(0)).unwrap_or(0);
+            let display_label = check_outcome_display_label(&outcome).to_owned();
+            checks.push(TaskProofCheckItemV2 {
+                command: sanitize_message(&command, forbidden),
+                outcome,
+                display_label,
+                reused,
+                flaky,
+                attempt_count,
+                retries,
+                test_count,
+                exit_code,
+                duration_ms,
+                output_extract: sanitize_message(&output_extract, forbidden),
+                recorded_at,
+            });
+        }
+    }
+
+    let required_cmds: Vec<&str> = required_commands
+        .iter()
+        .map(|c| c.trim())
+        .filter(|c| !c.is_empty())
+        .collect();
+    let mut seen_commits = BTreeSet::new();
+    let checked_commit = if required_cmds.is_empty() {
+        None
+    } else {
+        commit_order.into_iter().rev().find_map(|sha| {
+            if !seen_commits.insert(sha.clone()) {
+                return None;
+            }
+            let all_required_passed = required_cmds.iter().all(|cmd| {
+                latest_by_commit_cmd
+                    .get(&(sha.clone(), (*cmd).to_owned()))
+                    .is_some_and(|out| out == "passed" || out == "passed_flaky")
+            });
+            all_required_passed.then_some(sha)
+        })
+    };
+
+    let mut labels = Vec::new();
+    let mut owner_decisions = Vec::new();
+    let mut changed_tests_set = BTreeSet::new();
+    if has_labels {
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT seq, label, commit_sha, detail, replaced_check_old, replaced_check_new,
+                        review_command, recorded_by, recorded_at
+                 FROM task_labels
+                 WHERE task_id = ?1
+                 ORDER BY seq ASC",
+            )
+            .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), forbidden))?;
+        let rows = stmt
+            .query_map(params![stored_task_id], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                    r.get::<_, Option<String>>(4)?,
+                    r.get::<_, Option<String>>(5)?,
+                    r.get::<_, Option<String>>(6)?,
+                    r.get::<_, String>(7)?,
+                    r.get::<_, String>(8)?,
+                ))
+            })
+            .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), forbidden))?;
+        let mut raw_rows = Vec::new();
+        let mut dismiss_seq: Option<i64> = None;
+        for r in rows {
+            let row =
+                r.map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), forbidden))?;
+            if row.1 == "owner:dismiss_label" {
+                dismiss_seq = Some(row.0);
+            }
+            raw_rows.push(row);
+        }
+        for (
+            seq,
+            label,
+            commit_sha,
+            detail,
+            replaced_check_old,
+            replaced_check_new,
+            review_command,
+            recorded_by,
+            recorded_at,
+        ) in raw_rows
+        {
+            if let Some(decision_kind) = label.strip_prefix("owner:") {
+                let reason = detail
+                    .as_deref()
+                    .map(|s| sanitize_message(s, forbidden))
+                    .filter(|s| !s.is_empty());
+                let dismissed_label = if decision_kind == "dismiss_label" {
+                    replaced_check_old
+                        .as_deref()
+                        .map(|s| sanitize_message(s, forbidden))
+                        .filter(|s| !s.is_empty())
+                } else {
+                    None
+                };
+                let failed_checks = if decision_kind == "accept_failure" {
+                    replaced_check_old
+                        .as_deref()
+                        .map(|raw| {
+                            if let Ok(parsed) = serde_json::from_str::<Vec<String>>(raw) {
+                                parsed
+                                    .into_iter()
+                                    .map(|s| sanitize_message(s.trim(), forbidden))
+                                    .filter(|s| !s.is_empty())
+                                    .collect()
+                            } else {
+                                raw.split(';')
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .map(|s| sanitize_message(s, forbidden))
+                                    .collect()
+                            }
+                        })
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                owner_decisions.push(TaskOwnerDecisionV2 {
+                    decision: decision_kind.to_owned(),
+                    actor: sanitize_message(&recorded_by, forbidden),
+                    recorded_at,
+                    reason,
+                    label: dismissed_label,
+                    failed_checks,
+                });
+            } else if is_visible_proof_label(&label) {
+                let dismissed = dismiss_seq.is_some_and(|ds| seq <= ds);
+                let active = !landed && !dismissed;
+                if label == "tests changed"
+                    && let Some(ref d) = detail
+                {
+                    for part in d.split([';', ',', '\n']) {
+                        let p = normalize_repo_rel_path(strip_changed_test_category_prefix(part));
+                        if !p.is_empty() {
+                            changed_tests_set.insert(sanitize_message(&p, forbidden));
+                        }
+                    }
+                }
+                labels.push(TaskProofLabelV2 {
+                    label: sanitize_message(&label, forbidden),
+                    active,
+                    dismissed,
+                    commit_sha,
+                    detail: detail.as_deref().map(|s| sanitize_message(s, forbidden)),
+                    replaced_check_old: replaced_check_old
+                        .as_deref()
+                        .map(|s| sanitize_message(s, forbidden)),
+                    replaced_check_new: replaced_check_new
+                        .as_deref()
+                        .map(|s| sanitize_message(s, forbidden)),
+                    review_command: review_command
+                        .as_deref()
+                        .map(|s| sanitize_message(s, forbidden)),
+                    recorded_by: sanitize_message(&recorded_by, forbidden),
+                    recorded_at,
+                });
+            }
+        }
+    }
+
+    if checks.is_empty() && labels.is_empty() && owner_decisions.is_empty() && !landed {
+        return Ok(None);
+    }
+
+    Ok(Some(TaskProofSummaryV2 {
+        checked_commit,
+        head_commit: None,
+        head_unchecked: false,
+        checks,
+        reused_count,
+        flaky_count,
+        total_retries,
+        changed_tests: changed_tests_set.into_iter().collect(),
+        labels,
+        undeclared_changed_files: Vec::new(),
+        local_machine_statement: LOCAL_MACHINE_STATEMENT.to_owned(),
+        owner_decisions,
+        landed,
+    }))
 }
 
 fn scrub_untruncated(raw: &str, forbidden_paths: &[&Path]) -> String {
@@ -3055,42 +3507,56 @@ pub async fn build_inbox(
                 let mut repo_tasks = Vec::new();
                 let inbox_has_v03 = table_has_column(conn, "tasks", "revision");
                 let inbox_has_block_reason = table_has_column(conn, "tasks", "block_reason");
+                let inbox_has_labels = table_exists(conn, "task_labels");
+                let inbox_has_landings = table_exists(conn, "task_landings");
+                let inbox_has_checks = table_exists(conn, "check_results");
                 {
+                    let where_clause = if inbox_has_labels {
+                        "WHERE t.status IN ('needs_review', 'blocked')
+                            OR EXISTS (
+                                SELECT 1 FROM task_labels l
+                                WHERE l.task_id = t.task_id
+                                  AND l.label NOT LIKE 'owner:%'
+                                  AND l.label NOT IN ('review rejected', 'reviewed')
+                            )"
+                    } else {
+                        "WHERE t.status IN ('needs_review', 'blocked')"
+                    };
                     let sql = match (inbox_has_v03, inbox_has_block_reason) {
-                        (true, true) => {
+                        (true, true) => format!(
                             "SELECT t.task_id, t.prd_id, t.title, t.updated_at,
                                     EXISTS(SELECT 1 FROM task_evidence e WHERE e.task_id = t.task_id),
                                     t.priority, t.revision, t.status, t.block_reason
                              FROM tasks t
-                             WHERE t.status IN ('needs_review', 'blocked')
+                             {where_clause}
                              ORDER BY t.updated_at ASC, t.prd_id ASC, t.task_id ASC"
-                        }
-                        (true, false) => {
+                        ),
+                        (true, false) => format!(
                             "SELECT t.task_id, t.prd_id, t.title, t.updated_at,
                                     EXISTS(SELECT 1 FROM task_evidence e WHERE e.task_id = t.task_id),
                                     t.priority, t.revision, t.status, NULL
                              FROM tasks t
-                             WHERE t.status IN ('needs_review', 'blocked')
+                             {where_clause}
                              ORDER BY t.updated_at ASC, t.prd_id ASC, t.task_id ASC"
-                        }
-                        (false, true) => {
+                        ),
+                        (false, true) => format!(
                             "SELECT t.task_id, t.prd_id, t.title, t.updated_at,
                                     EXISTS(SELECT 1 FROM task_evidence e WHERE e.task_id = t.task_id),
                                     'medium', 1, t.status, t.block_reason
                              FROM tasks t
-                             WHERE t.status IN ('needs_review', 'blocked')
+                             {where_clause}
                              ORDER BY t.updated_at ASC, t.prd_id ASC, t.task_id ASC"
-                        }
-                        (false, false) => {
+                        ),
+                        (false, false) => format!(
                             "SELECT t.task_id, t.prd_id, t.title, t.updated_at,
                                     EXISTS(SELECT 1 FROM task_evidence e WHERE e.task_id = t.task_id),
                                     'medium', 1, t.status, NULL
                              FROM tasks t
-                             WHERE t.status IN ('needs_review', 'blocked')
+                             {where_clause}
                              ORDER BY t.updated_at ASC, t.prd_id ASC, t.task_id ASC"
-                        }
+                        ),
                     };
-                    let mut stmt = conn.prepare_cached(sql).map_err(|e| {
+                    let mut stmt = conn.prepare_cached(&sql).map_err(|e| {
                         ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden)
                     })?;
                     let rows = stmt
@@ -3125,8 +3591,26 @@ pub async fn build_inbox(
                         ) = r.map_err(|e| {
                             ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden)
                         })?;
-                        let approved = prd_approved.get(&prd_id).copied().unwrap_or(false);
-                        let actions = compute_task_actions(
+                        let (active_labels, _landed) = load_active_visible_labels(
+                            conn,
+                            &stored_id,
+                            inbox_has_labels,
+                            inbox_has_landings,
+                            &forbidden,
+                        )?;
+                        let inbox_kind = if status == "blocked" {
+                            "blocked"
+                        } else if !active_labels.is_empty() {
+                            "labelled"
+                        } else if status == "needs_review" {
+                            "needs_review"
+                        } else {
+                            continue;
+                        };
+                        let unplanned = small_owner.as_ref() == Some(&prd_id);
+                        let approved =
+                            unplanned || prd_approved.get(&prd_id).copied().unwrap_or(false);
+                        let mut actions = compute_task_actions(
                             &status,
                             approved,
                             false,
@@ -3134,6 +3618,30 @@ pub async fn build_inbox(
                             actor_clone.as_deref(),
                             writable,
                         );
+                        if writable && !active_labels.is_empty() {
+                            actions.push(build_action_descriptor(
+                                "dismiss_label",
+                                "Dismiss label",
+                                "active",
+                                false,
+                            ));
+                        }
+                        let last_failing_output = if matches!(
+                            status.as_str(),
+                            "blocked" | "needs_review" | "in_progress" | "claimed"
+                        ) {
+                            load_last_failing_output(conn, &stored_id, inbox_has_checks, &forbidden)?
+                        } else {
+                            None
+                        };
+                        if writable && last_failing_output.is_some() {
+                            actions.push(build_action_descriptor(
+                                "accept_failure",
+                                "Accept failure",
+                                "closed",
+                                true,
+                            ));
+                        }
                         let local_id = local_task_id(&stored_id, &prd_id).to_owned();
                         let (blocked_reason, next_command) = if status == "blocked" {
                             (
@@ -3158,10 +3666,13 @@ pub async fn build_inbox(
                             updated_at,
                             revision,
                             has_evidence: has_ev,
-                            unplanned: small_owner.as_ref() == Some(&prd_id),
+                            unplanned,
                             status: Some(status),
                             blocked_reason,
                             next_command,
+                            inbox_kind: Some(inbox_kind.to_owned()),
+                            labels: active_labels,
+                            last_failing_output,
                             actions,
                         });
                     }
@@ -3233,9 +3744,16 @@ pub async fn build_inbox(
 
     let blocked_count = tasks
         .iter()
-        .filter(|t| t.status.as_deref() == Some("blocked"))
+        .filter(|t| t.inbox_kind.as_deref() == Some("blocked"))
         .count();
-    let needs_review_count = tasks.len().saturating_sub(blocked_count);
+    let labelled_count = tasks
+        .iter()
+        .filter(|t| t.inbox_kind.as_deref() == Some("labelled"))
+        .count();
+    let needs_review_count = tasks
+        .iter()
+        .filter(|t| t.status.as_deref() == Some("needs_review"))
+        .count();
 
     let summary = InboxSummaryV2 {
         repositories_total: u64::try_from(repositories.len()).unwrap_or(u64::MAX),
@@ -3244,6 +3762,7 @@ pub async fn build_inbox(
         needs_review_count: u64::try_from(needs_review_count).unwrap_or(u64::MAX),
         decision_count: u64::try_from(decisions.len()).unwrap_or(u64::MAX),
         blocked_count: u64::try_from(blocked_count).unwrap_or(u64::MAX),
+        labelled_count: u64::try_from(labelled_count).unwrap_or(u64::MAX),
         notice_count: u64::try_from(notices.len()).unwrap_or(u64::MAX),
     };
 
@@ -3276,7 +3795,7 @@ pub async fn build_task_inspection(
     let diff_repo_root: PathBuf = repo.repo_root.clone();
     let diff_state_dir: PathBuf = repo.state_dir.clone();
 
-    let (mut response, diff_hint) = pool
+    let (mut response, diff_hint, declared_conflict_files, evidence_changed_files) = pool
         .with_read_tx(&repo.id, &repo.repo_root, &repo.state_dir, move |conn| {
             let forbidden = [repo_clone.repo_root.as_path(), repo_clone.state_dir.as_path()];
             let small_owner = unplanned_owner(conn)?;
@@ -4105,6 +4624,45 @@ pub async fn build_task_inspection(
                     || !raw_evidence_rows.is_empty(),
             };
 
+            let proof = load_task_proof_summary(
+                conn,
+                &stored_task_id,
+                &vc.required_commands,
+                &forbidden,
+            )?;
+            let mut actions = actions;
+            if writable {
+                if proof
+                    .as_ref()
+                    .is_some_and(|p| p.labels.iter().any(|l| l.active))
+                {
+                    actions.push(build_action_descriptor(
+                        "dismiss_label",
+                        "Dismiss label",
+                        "active",
+                        false,
+                    ));
+                }
+                if matches!(
+                    task_row.status.as_str(),
+                    "blocked" | "needs_review" | "in_progress" | "claimed"
+                ) && proof.as_ref().is_some_and(|p| {
+                    p.checks
+                        .iter()
+                        .any(|c| c.outcome != "passed" && c.outcome != "passed_flaky")
+                }) {
+                    actions.push(build_action_descriptor(
+                        "accept_failure",
+                        "Accept failure",
+                        "closed",
+                        true,
+                    ));
+                }
+            }
+            let declared_conflict_files: Vec<String> =
+                serde_json::from_str(&task_row.conflict_files_json).unwrap_or_default();
+            let evidence_changed_files = files_changed.clone();
+
             let resp = TaskInspectionResponseV2 {
                 api_version: API_V2_VERSION.to_owned(),
                 repository_id: repo_clone.id,
@@ -4132,17 +4690,52 @@ pub async fn build_task_inspection(
                     reason: None,
                 },
                 claim_telemetry,
+                proof,
             };
-            Ok((resp, diff_hint))
+            Ok((resp, diff_hint, declared_conflict_files, evidence_changed_files))
         })
         .await?;
 
     // Compute bounded read-only Git diff AFTER releasing the SQLite ReadOnlyPool connection.
-    let git_diff = tokio::task::spawn_blocking(move || {
-        build_bounded_git_diff(&diff_repo_root, &diff_state_dir, &diff_hint)
+    let (git_diff, current_head_sha) = tokio::task::spawn_blocking(move || {
+        let diff = build_bounded_git_diff(&diff_repo_root, &diff_state_dir, &diff_hint);
+        let head = GitRepo::discover(&diff_repo_root).ok().and_then(|repo| {
+            if let Some(ref branch) = diff_hint.claim_branch {
+                if is_safe_git_ref(branch) {
+                    repo.rev_parse(&format!("refs/heads/{branch}")).ok()
+                } else {
+                    None
+                }
+            } else {
+                repo.head_info().ok().and_then(|h| h.commit_sha)
+            }
+        });
+        (diff, head)
     })
     .await
-    .unwrap_or_else(|_| unavailable_git_diff(None, None, "Git diff task failed."));
+    .unwrap_or_else(|_| {
+        (
+            unavailable_git_diff(None, None, "Git diff task failed."),
+            None,
+        )
+    });
+    if let Some(ref mut proof) = response.proof {
+        if let Some(ref head) = current_head_sha {
+            proof.head_commit = Some(head.clone());
+            if !proof.landed
+                && let Some(ref checked) = proof.checked_commit
+            {
+                proof.head_unchecked = head != checked;
+            }
+        }
+        let changed_paths: Vec<String> = if git_diff.available && !git_diff.files.is_empty() {
+            git_diff.files.iter().map(|f| f.path.clone()).collect()
+        } else {
+            evidence_changed_files
+        };
+        proof.undeclared_changed_files =
+            compute_undeclared_changed_files(&declared_conflict_files, &changed_paths);
+    }
     response.git_diff = git_diff;
     Ok(response)
 }

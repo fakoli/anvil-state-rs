@@ -822,11 +822,99 @@ fn exec_confirm_task_action(
                 store
                     .resume_claimed_task(&tid, &claim_id, actor, None, now)
                     .map_err(|error| claim_error(error.into(), &forbidden))?;
+            } else if task.status == TaskStatus::Blocked {
+                let resume_reason = trimmed_reason.as_deref().unwrap_or("Resumed via web inbox");
+                store
+                    .reopen_blocked_task(&tid, resume_reason, actor, now)
+                    .map_err(|e| map_store_error(&e, &forbidden))?;
             } else {
                 store
                     .transition_task(&tid, TaskStatus::Ready, None, actor, now)
                     .map_err(|e| map_store_error(&e, &forbidden))?;
             }
+            Ok(ConfirmTaskActionOutcomeV2::Action(ActionOutcomeV2 {
+                ok: true,
+            }))
+        }
+        TaskActionKind::DismissLabel => {
+            let landings = store
+                .list_task_landings(Some(&tid))
+                .map_err(|e| map_store_error(&e, &forbidden))?;
+            if !landings.is_empty() {
+                return Err(ApiError::conflict(
+                    "state_conflict",
+                    "Task is already landed; its labels are already inactive.",
+                ));
+            }
+            let labels = store
+                .list_task_labels(Some(&tid))
+                .map_err(|e| map_store_error(&e, &forbidden))?;
+            let last_dismiss_seq = labels
+                .iter()
+                .filter(|l| l.label == "owner:dismiss_label")
+                .map(|l| l.seq)
+                .max();
+            let mut seen_labels = std::collections::HashSet::new();
+            let active_visible: Vec<String> = labels
+                .iter()
+                .filter(|l| {
+                    !l.label.starts_with("owner:")
+                        && l.label != "review rejected"
+                        && l.label != "reviewed"
+                        && last_dismiss_seq.is_none_or(|d| l.seq > d)
+                        && seen_labels.insert(l.label.clone())
+                })
+                .map(|l| l.label.clone())
+                .collect();
+            if active_visible.is_empty() {
+                return Err(ApiError::conflict(
+                    "state_conflict",
+                    "Task has no active labels to dismiss.",
+                ));
+            }
+            let cap_utf8 = |raw: &str, max_bytes: usize| -> String {
+                let mut end = raw.len().min(max_bytes);
+                while end > 0 && !raw.is_char_boundary(end) {
+                    end -= 1;
+                }
+                raw[..end].trim_end().to_owned()
+            };
+            let dismissed_summary = cap_utf8(&active_visible.join(", "), 2048);
+            let detail = trimmed_reason.or_else(|| {
+                Some(cap_utf8(
+                    &format!("Dismissed label(s): {dismissed_summary}"),
+                    2048,
+                ))
+            });
+            store
+                .record_task_label(
+                    anvil_core::TaskLabelRecordedData {
+                        task_id: tid,
+                        label: "owner:dismiss_label".to_owned(),
+                        commit_sha: None,
+                        detail,
+                        replaced_check_old: Some(dismissed_summary),
+                        replaced_check_new: None,
+                        review_command: None,
+                    },
+                    actor,
+                    now,
+                )
+                .map_err(|e| map_store_error(&e, &forbidden))?;
+            Ok(ConfirmTaskActionOutcomeV2::Action(ActionOutcomeV2 {
+                ok: true,
+            }))
+        }
+        TaskActionKind::AcceptFailure => {
+            let Some(accept_reason) = trimmed_reason else {
+                return Err(ApiError::bad_request(
+                    "reason_required",
+                    "Accepting a failed check requires a non-empty owner rationale.",
+                ));
+            };
+            store
+                .accept_failed_task(&tid, &accept_reason, actor, now)
+                .map_err(|e| map_store_error(&e, &forbidden))?;
             Ok(ConfirmTaskActionOutcomeV2::Action(ActionOutcomeV2 {
                 ok: true,
             }))

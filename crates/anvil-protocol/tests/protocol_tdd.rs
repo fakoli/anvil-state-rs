@@ -32,8 +32,9 @@ use anvil_protocol::{
     RepositoryOpenRequestV2, RepositoryOpenResponseV2, RepositorySnapshotResponseV2,
     RepositorySourceV2, RepositorySummaryV2, TaskActionKind, TaskActionPreviewRequestV2,
     TaskEditabilityV2, TaskInspectionResponseV2, TaskLockActionKind, TaskLockOutcomeV2,
-    TaskPriority, TaskReviseRequestV2, TaskStatus, TaskType, canonical_json_bytes,
-    canonical_json_value_bytes, domain_separated_sha256, sha256_hex,
+    TaskOwnerDecisionV2, TaskPriority, TaskProofCheckItemV2, TaskProofLabelV2, TaskProofSummaryV2,
+    TaskReviseRequestV2, TaskStatus, TaskType, canonical_json_bytes, canonical_json_value_bytes,
+    domain_separated_sha256, sha256_hex,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -492,6 +493,9 @@ fn all_api_v2_dtos_roundtrip_golden_fixtures_deny_unknown_fields_and_match_opena
         "status": "needs_review",
         "blocked_reason": null,
         "next_command": null,
+        "inbox_kind": "needs_review",
+        "labels": [],
+        "last_failing_output": null,
         "actions": [{ "kind": "approve" }]
     });
     let inbox_decision = json!({
@@ -519,6 +523,7 @@ fn all_api_v2_dtos_roundtrip_golden_fixtures_deny_unknown_fields_and_match_opena
         "needs_review_count": 1,
         "decision_count": 1,
         "blocked_count": 0,
+        "labelled_count": 0,
         "notice_count": 1
     });
 
@@ -1156,6 +1161,74 @@ fn all_api_v2_dtos_roundtrip_golden_fixtures_deny_unknown_fields_and_match_opena
         schemas,
         &mut seen,
     );
+    let proof_check = json!({
+        "command": "cargo test -p anvil-protocol",
+        "outcome": "passed",
+        "display_label": "passed",
+        "reused": false,
+        "flaky": false,
+        "attempt_count": 1,
+        "retries": 0,
+        "test_count": 14,
+        "exit_code": 0,
+        "duration_ms": 420,
+        "output_extract": "14 passed; 0 failed",
+        "recorded_at": "2026-12-07T15:00:00Z"
+    });
+    let proof_label = json!({
+        "label": "tests changed",
+        "active": true,
+        "dismissed": false,
+        "commit_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "detail": "modified: tests/foo_test.rs",
+        "replaced_check_old": null,
+        "replaced_check_new": null,
+        "review_command": null,
+        "recorded_by": "human:lead",
+        "recorded_at": "2026-12-07T15:00:00Z"
+    });
+    let owner_decision = json!({
+        "decision": "dismiss_label",
+        "actor": "human:owner",
+        "recorded_at": "2026-12-07T15:05:00Z",
+        "reason": "verified test update",
+        "label": "tests changed",
+        "failed_checks": []
+    });
+    let proof_summary = json!({
+        "checked_commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "head_commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "head_unchecked": false,
+        "checks": [proof_check.clone()],
+        "reused_count": 0,
+        "flaky_count": 0,
+        "total_retries": 0,
+        "changed_tests": ["tests changed: modified: tests/foo_test.rs"],
+        "labels": [proof_label.clone()],
+        "undeclared_changed_files": ["docs/notes.md"],
+        "local_machine_statement": "Checks ran on this local machine, not in an external CI environment.",
+        "owner_decisions": [owner_decision.clone()],
+        "landed": false
+    });
+    assert_dto_contract::<TaskOwnerDecisionV2>(
+        "TaskOwnerDecisionV2",
+        owner_decision,
+        schemas,
+        &mut seen,
+    );
+    assert_dto_contract::<TaskProofCheckItemV2>(
+        "TaskProofCheckItemV2",
+        proof_check,
+        schemas,
+        &mut seen,
+    );
+    assert_dto_contract::<TaskProofLabelV2>("TaskProofLabelV2", proof_label, schemas, &mut seen);
+    assert_dto_contract::<TaskProofSummaryV2>(
+        "TaskProofSummaryV2",
+        proof_summary.clone(),
+        schemas,
+        &mut seen,
+    );
     assert_dto_contract::<TaskInspectionResponseV2>(
         "TaskInspectionResponseV2",
         json!({
@@ -1175,7 +1248,8 @@ fn all_api_v2_dtos_roundtrip_golden_fixtures_deny_unknown_fields_and_match_opena
             "evidence_preflight": { "ready": true },
             "reviews": [{ "verdict": "pass" }],
             "git_diff": git_diff,
-            "claim_telemetry": claim_telemetry
+            "claim_telemetry": claim_telemetry,
+            "proof": proof_summary
         }),
         schemas,
         &mut seen,
@@ -2036,4 +2110,48 @@ fn t104_inbox_notices_and_blocked_reasons_are_backward_compatible_and_fail_close
         "raw_stdout": "must be rejected"
     });
     assert!(serde_json::from_value::<InboxNoticeItemV2>(extra_unknown).is_err());
+}
+
+#[test]
+fn t109_additive_proof_and_inbox_fields_preserve_backward_compat_and_never_invent_pass() {
+    let legacy_inspection = json!({
+        "api_version": "2.0",
+        "repository_id": REPO_ID,
+        "prd_id": "default",
+        "task_id": "T001",
+        "stored_task_id": "T001",
+        "revision": 1,
+        "editable": true,
+        "editability_reason": null,
+        "task": {"id": "T001", "status": "ready"},
+        "actions": [],
+        "execution": {"run": true},
+        "evidence": null,
+        "attempt_view": {},
+        "evidence_preflight": {},
+        "reviews": [],
+        "git_diff": {
+            "available": false,
+            "base_ref": null,
+            "head_ref": null,
+            "files_changed_count": 0,
+            "files": [],
+            "patch": "",
+            "truncated": false,
+            "reason": "no diff"
+        }
+    });
+    let parsed: TaskInspectionResponseV2 =
+        serde_json::from_value(legacy_inspection).expect("legacy inspection without proof");
+    assert!(
+        parsed.proof.is_none(),
+        "missing proof must remain None and never invent a passing result"
+    );
+
+    // Malformed proof check missing required fields fails closed.
+    let bad_check = json!({
+        "command": "cargo test",
+        "outcome": "passed"
+    });
+    assert!(serde_json::from_value::<TaskProofCheckItemV2>(bad_check).is_err());
 }

@@ -3588,6 +3588,140 @@ impl Store {
         })
     }
 
+    /// Explicitly accept a task with failing local checks via the owner-only web inbox (`T110`, `R015`),
+    /// atomically verifying status and non-passing check presence under `state.lock`, cancelling any
+    /// `Queued | Running` pending checks, recording the owner decision (decision maker, reason,
+    /// deduplicated/bounded failed checks), and transitioning the task to `done`.
+    pub fn accept_failed_task(
+        &self,
+        task_id: &TaskId,
+        reason: &str,
+        actor: ActorId,
+        now: Timestamp,
+    ) -> Result<Vec<Event>, StoreError> {
+        let trimmed = reason.trim();
+        validate_safe_text_field("accept failure reason", trimmed, 1, 2048)?;
+        let target_id = task_id.to_string();
+        self.run_locked_mutation(
+            &actor,
+            "accept_failed_task",
+            &target_id,
+            now,
+            |lock, conn| {
+                let task = projection::load_task(conn, task_id)?;
+                if !matches!(
+                    task.status,
+                    TaskStatus::Blocked
+                        | TaskStatus::Claimed
+                        | TaskStatus::InProgress
+                        | TaskStatus::NeedsReview
+                ) {
+                    return Err(StoreError::Transition(
+                        TransitionError::InvalidTaskTransition {
+                            from: task.status.to_string(),
+                            to: TaskStatus::Done.to_string(),
+                        },
+                    ));
+                }
+                let results = projection::list_check_results(conn, Some(task_id))?;
+                let mut seen = std::collections::HashSet::new();
+                let mut unique_failed = Vec::new();
+                for r in &results {
+                    if !r.outcome.is_reusable_pass() {
+                        let entry = format!("{} ({})", r.command.trim(), r.outcome.display_label());
+                        if seen.insert(entry.clone()) {
+                            unique_failed.push(entry);
+                        }
+                    }
+                }
+                if unique_failed.is_empty() {
+                    return Err(StoreError::InvalidCheckResult {
+                        reason: "task has no recorded failed checks to accept".to_owned(),
+                    });
+                }
+                let mut bounded_failed: Vec<String> = Vec::new();
+                for entry in unique_failed {
+                    let mut candidate = bounded_failed.clone();
+                    candidate.push(entry.clone());
+                    let serialized = serde_json::to_string(&candidate).map_err(|e| {
+                        StoreError::InvalidCheckResult {
+                            reason: format!("failed to serialize failed_checks: {e}"),
+                        }
+                    })?;
+                    if serialized.len() <= MAX_COMMAND_BYTES {
+                        bounded_failed = candidate;
+                    } else if bounded_failed.is_empty() {
+                        // Single entry exceeds cap; UTF-8-safely shrink until JSON array fits.
+                        let mut end = entry.len().min(MAX_COMMAND_BYTES);
+                        loop {
+                            while end > 0 && !entry.is_char_boundary(end) {
+                                end -= 1;
+                            }
+                            let single = vec![entry[..end].trim_end().to_owned()];
+                            if let Ok(s) = serde_json::to_string(&single)
+                                && s.len() <= MAX_COMMAND_BYTES
+                            {
+                                bounded_failed = single;
+                                break;
+                            }
+                            if end == 0 {
+                                break;
+                            }
+                            end = end.saturating_sub(1);
+                        }
+                        break;
+                    } else {
+                        break;
+                    }
+                }
+                let failed_summary = serde_json::to_string(&bounded_failed).map_err(|e| {
+                    StoreError::InvalidCheckResult {
+                        reason: format!("failed to serialize failed_checks: {e}"),
+                    }
+                })?;
+                validate_safe_text_field("failed_checks", &failed_summary, 1, MAX_COMMAND_BYTES)?;
+
+                let mut payloads = Vec::new();
+                for row in projection::list_pending_checks(conn, Some(task_id))? {
+                    if matches!(
+                        row.status,
+                        PendingCheckStatus::Queued | PendingCheckStatus::Running
+                    ) {
+                        payloads.push(EventPayload::CheckQueued(CheckQueuedData {
+                            check_id: row.check_id,
+                            task_id: row.task_id,
+                            claim_id: row.claim_id,
+                            commit_sha: row.commit_sha,
+                            tree_sha: row.tree_sha,
+                            commands: row.commands,
+                            status: PendingCheckStatus::Cancelled,
+                            worker_attempts: row.worker_attempts,
+                            worker_pid: row.worker_pid,
+                            fresh: row.fresh,
+                        }));
+                    }
+                }
+                payloads.push(EventPayload::TaskLabelRecorded(TaskLabelRecordedData {
+                    task_id: task_id.clone(),
+                    label: "owner:accept_failure".to_owned(),
+                    commit_sha: None,
+                    detail: Some(trimmed.to_owned()),
+                    replaced_check_old: Some(failed_summary),
+                    replaced_check_new: None,
+                    review_command: None,
+                }));
+                payloads.push(EventPayload::TaskStatusChanged(TaskStatusChangedData {
+                    task_id: task_id.clone(),
+                    from: task.status,
+                    to: TaskStatus::Done,
+                    reason: Some(trimmed.to_owned()),
+                    closure_resolution: None,
+                }));
+                self.append_and_project_batch_locked(lock, conn, actor.clone(), now, payloads)
+            },
+        )
+    }
+
     /// Replace a planned check command on `task_id` (`submit --replace-check`, `T004`, `R003`)
     /// and record the `"check replaced"` label naming both old and new commands.
     ///
