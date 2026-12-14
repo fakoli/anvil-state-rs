@@ -267,6 +267,11 @@ fn is_stored_d001_prose_field(key: &str) -> bool {
             | "label"
             | "block_reason"
             | "text"
+            | "subject"
+            | "value"
+            | "context_paragraph"
+            | "required_evidence"
+            | "location"
     )
 }
 

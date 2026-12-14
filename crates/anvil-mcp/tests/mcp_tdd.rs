@@ -3843,6 +3843,10 @@ Auth policy: reject unauthenticated requests and enforce Token limit: 4096.
 - Pass `--token-env ANVIL_SERVER_TOKEN` in CLI verification.
 - Enforce `password: hashed before storage` across all auth handlers.
 
+## Open Questions
+
+- Should max_tokens=4096 remain the default when --token-env ANVIL_SERVER_TOKEN is set?
+
 ## Features
 
 ### F001: Auth Contract
@@ -3857,12 +3861,24 @@ Auth policy: reject unauthenticated requests and enforce Token limit: 4096.
 **Priority:** high
 **Type:** feature
 **Likely files:** src/auth.rs
+**Claims:** auth_policy (behavioral_validation: password: hashed before storage)
 
 Token limit: 4096; password: hashed before storage.
 
 **Acceptance criteria:**
 
 - When max_tokens=4096, return structured response.
+
+**Artifact assertions:**
+
+```yaml
+- artifact: artifacts/auth.json
+  claim: auth_policy
+  assertions:
+    - path: flag
+      op: equals
+      value: \"--token-env ANVIL_SERVER_TOKEN\"
+```
 
 **Verification:**
 
@@ -3887,7 +3903,15 @@ Token limit: 4096; password: hashed before storage.
     );
     assert!(
         packet_json_str.contains("password: hashed before storage"),
-        "get_packet.packet must preserve prose colon in constraints: {packet_json_str}"
+        "get_packet.packet must preserve prose colon in constraints and claims.subject: {packet_json_str}"
+    );
+    assert_eq!(
+        packet["packet"]["claims"][0]["subject"],
+        "password: hashed before storage"
+    );
+    assert_eq!(
+        packet["packet"]["artifact_assertions"][0]["assertions"][0]["value"]["value"],
+        "--token-env ANVIL_SERVER_TOKEN"
     );
     assert!(
         !packet_json_str.contains("[REDACTED]"),
@@ -3910,6 +3934,13 @@ Token limit: 4096; password: hashed before storage.
     assert!(
         shown_prd_str.contains("password: hashed before storage"),
         "show_prd must preserve prose colon: {shown_prd_str}"
+    );
+    assert!(
+        shown_prd["open_decisions"][0]["context_paragraph"]
+            .as_str()
+            .unwrap_or("")
+            .contains("max_tokens=4096"),
+        "show_prd open_decisions.context_paragraph must preserve allowed D001 text: {shown_prd_str}"
     );
     assert!(
         !shown_prd_str.contains("[REDACTED]"),
