@@ -29,7 +29,7 @@ pub const API_V2_ACCEPTANCE_NOT_GRANTED: &str = "not_granted";
 pub const API_V2_REPOSITORY_CLOSED_ACTION: &str = "closed";
 
 /// Frozen count of API v2 DTO structs in `contracts/api-v2.openapi.json`.
-pub const API_V2_DTO_COUNT: usize = 72;
+pub const API_V2_DTO_COUNT: usize = 76;
 
 /// Frozen count of API v2 HTTP/SSE endpoint paths in `contracts/api-v2.openapi.json`.
 pub const API_V2_ENDPOINT_COUNT: usize = 31;
@@ -110,6 +110,10 @@ pub const API_V2_DTO_NAMES: [&str; API_V2_DTO_COUNT] = [
     "TaskEditabilityV2",
     "TaskInspectionResponseV2",
     "TaskLockOutcomeV2",
+    "TaskOwnerDecisionV2",
+    "TaskProofCheckItemV2",
+    "TaskProofLabelV2",
+    "TaskProofSummaryV2",
     "TaskReviseRequestV2",
 ];
 
@@ -473,6 +477,15 @@ pub struct InboxTaskItemV2 {
     pub blocked_reason: Option<String>,
     #[serde(default)]
     pub next_command: Option<String>,
+    /// R015 inbox category (`"blocked"` | `"labelled"` | `"needs_review"`).
+    #[serde(default)]
+    pub inbox_kind: Option<String>,
+    /// Active visible labels on this task (`"tests changed"`, `"check replaced"`, etc.).
+    #[serde(default)]
+    pub labels: Vec<String>,
+    /// Last redacted failing check output excerpt for blocked tasks (`R015`).
+    #[serde(default)]
+    pub last_failing_output: Option<String>,
     pub actions: Vec<Map<String, Value>>,
 }
 
@@ -528,6 +541,8 @@ pub struct InboxSummaryV2 {
     pub decision_count: u64,
     #[serde(default)]
     pub blocked_count: u64,
+    #[serde(default)]
+    pub labelled_count: u64,
     #[serde(default)]
     pub notice_count: u64,
 }
@@ -619,6 +634,102 @@ pub struct GitDiffSummaryV2 {
     pub reason: Option<String>,
 }
 
+/// Single recorded local check result projected for R015 task proof views (`T109`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskProofCheckItemV2 {
+    pub command: String,
+    pub outcome: String,
+    pub display_label: String,
+    #[serde(default)]
+    pub reused: bool,
+    #[serde(default)]
+    pub flaky: bool,
+    #[serde(default)]
+    pub attempt_count: u64,
+    #[serde(default)]
+    pub retries: u64,
+    #[serde(default)]
+    pub test_count: Option<u64>,
+    #[serde(default)]
+    pub exit_code: Option<i32>,
+    #[serde(default)]
+    pub duration_ms: u64,
+    #[serde(default)]
+    pub output_extract: String,
+    pub recorded_at: String,
+}
+
+/// Recorded task proof label (e.g. `"tests changed"`, `"check replaced"`) (`T109`, `R015`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskProofLabelV2 {
+    pub label: String,
+    #[serde(default)]
+    pub active: bool,
+    #[serde(default)]
+    pub commit_sha: Option<String>,
+    #[serde(default)]
+    pub detail: Option<String>,
+    #[serde(default)]
+    pub replaced_check_old: Option<String>,
+    #[serde(default)]
+    pub replaced_check_new: Option<String>,
+    #[serde(default)]
+    pub review_command: Option<String>,
+    pub recorded_by: String,
+    pub recorded_at: String,
+}
+
+/// Recorded owner decision on a task's labels, failures, or blocked state (`T109`, `R015`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskOwnerDecisionV2 {
+    pub decision: String,
+    pub actor: String,
+    pub recorded_at: String,
+    #[serde(default)]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub label: Option<String>,
+    #[serde(default)]
+    pub failed_checks: Vec<String>,
+}
+
+/// Additive R015 automatic-proof summary attached to [`TaskInspectionResponseV2`] (`T109`).
+///
+/// Missing proof is represented as `None` on `TaskInspectionResponseV2::proof` and must never
+/// invent a passing result.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskProofSummaryV2 {
+    #[serde(default)]
+    pub checked_commit: Option<String>,
+    #[serde(default)]
+    pub head_commit: Option<String>,
+    #[serde(default)]
+    pub head_unchecked: bool,
+    #[serde(default)]
+    pub checks: Vec<TaskProofCheckItemV2>,
+    #[serde(default)]
+    pub reused_count: u64,
+    #[serde(default)]
+    pub flaky_count: u64,
+    #[serde(default)]
+    pub total_retries: u64,
+    #[serde(default)]
+    pub changed_tests: Vec<String>,
+    #[serde(default)]
+    pub labels: Vec<TaskProofLabelV2>,
+    #[serde(default)]
+    pub undeclared_changed_files: Vec<String>,
+    pub local_machine_statement: String,
+    #[serde(default)]
+    pub owner_decisions: Vec<TaskOwnerDecisionV2>,
+    #[serde(default)]
+    pub landed: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TaskInspectionResponseV2 {
@@ -644,6 +755,8 @@ pub struct TaskInspectionResponseV2 {
     pub git_diff: GitDiffSummaryV2,
     #[serde(default)]
     pub claim_telemetry: Option<ClaimTelemetryV2>,
+    #[serde(default)]
+    pub proof: Option<TaskProofSummaryV2>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -769,6 +882,8 @@ pub enum TaskActionKind {
     Close,
     Claim,
     Release,
+    DismissLabel,
+    AcceptFailure,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

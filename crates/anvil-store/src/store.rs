@@ -3588,6 +3588,68 @@ impl Store {
         })
     }
 
+    /// Explicitly accept a task with failing local checks via the owner-only web inbox (`T110`, `R015`),
+    /// atomically recording the owner decision (decision maker, reason, failed checks) and
+    /// transitioning the task to `done`.
+    pub fn accept_failed_task(
+        &self,
+        task_id: &TaskId,
+        reason: &str,
+        failed_checks: &[String],
+        actor: ActorId,
+        now: Timestamp,
+    ) -> Result<Vec<Event>, StoreError> {
+        let trimmed = reason.trim();
+        validate_safe_text_field("accept failure reason", trimmed, 1, 2048)?;
+        let failed_csv = failed_checks
+            .iter()
+            .map(|c| c.trim())
+            .filter(|c| !c.is_empty())
+            .collect::<Vec<_>>()
+            .join("; ");
+        let failed_opt = (!failed_csv.is_empty()).then_some(failed_csv);
+        if let Some(ref f) = failed_opt {
+            validate_safe_text_field("failed_checks", f, 1, MAX_COMMAND_BYTES)?;
+        }
+        let target_id = task_id.to_string();
+        self.run_locked_mutation(
+            &actor,
+            "accept_failed_task",
+            &target_id,
+            now,
+            |lock, conn| {
+                let task = projection::load_task(conn, task_id)?;
+                if matches!(task.status, TaskStatus::Done | TaskStatus::Closed) {
+                    return Err(StoreError::Transition(
+                        TransitionError::InvalidTaskTransition {
+                            from: task.status.to_string(),
+                            to: TaskStatus::Done.to_string(),
+                        },
+                    ));
+                }
+                let payloads = vec![
+                    EventPayload::TaskLabelRecorded(TaskLabelRecordedData {
+                        task_id: task_id.clone(),
+                        label: "owner:accept_failure".to_owned(),
+                        commit_sha: None,
+                        detail: Some(trimmed.to_owned()),
+                        replaced_check_old: failed_opt.clone(),
+                        replaced_check_new: None,
+                        review_command: None,
+                    }),
+                    EventPayload::TaskStatusChanged(TaskStatusChangedData {
+                        task_id: task_id.clone(),
+                        from: task.status,
+                        to: TaskStatus::Done,
+                        reason: Some(trimmed.to_owned()),
+                        closure_resolution: None,
+                    }),
+                ];
+                self.append_and_project_batch_locked(lock, conn, actor.clone(), now, payloads)
+            },
+        )
+    }
+
     /// Replace a planned check command on `task_id` (`submit --replace-check`, `T004`, `R003`)
     /// and record the `"check replaced"` label naming both old and new commands.
     ///

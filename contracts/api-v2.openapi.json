@@ -2006,6 +2006,12 @@
             "minimum": 0,
             "title": "Repositories Total",
             "type": "integer"
+          },
+          "labelled_count": {
+            "default": 0,
+            "minimum": 0,
+            "title": "Labelled Count",
+            "type": "integer"
           }
         },
         "required": [
@@ -2124,6 +2130,38 @@
           "updated_at": {
             "title": "Updated At",
             "type": "string"
+          },
+          "inbox_kind": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Inbox Kind"
+          },
+          "labels": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "title": "Labels",
+            "type": "array"
+          },
+          "last_failing_output": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Last Failing Output"
           }
         },
         "required": [
@@ -3781,7 +3819,9 @@
               "reject",
               "close",
               "claim",
-              "release"
+              "release",
+              "dismiss_label",
+              "accept_failure"
             ],
             "title": "Action",
             "type": "string"
@@ -3962,6 +4002,18 @@
             "minLength": 1,
             "title": "Task Id",
             "type": "string"
+          },
+          "proof": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TaskProofSummaryV2"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Proof"
           }
         },
         "required": [
@@ -4011,6 +4063,344 @@
           "claim_id"
         ],
         "title": "TaskLockOutcomeV2",
+        "type": "object"
+      },
+      "TaskOwnerDecisionV2": {
+        "additionalProperties": false,
+        "properties": {
+          "actor": {
+            "title": "Actor",
+            "type": "string"
+          },
+          "decision": {
+            "title": "Decision",
+            "type": "string"
+          },
+          "failed_checks": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "title": "Failed Checks",
+            "type": "array"
+          },
+          "label": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Label"
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Reason"
+          },
+          "recorded_at": {
+            "title": "Recorded At",
+            "type": "string"
+          }
+        },
+        "required": [
+          "decision",
+          "actor",
+          "recorded_at"
+        ],
+        "title": "TaskOwnerDecisionV2",
+        "type": "object"
+      },
+      "TaskProofCheckItemV2": {
+        "additionalProperties": false,
+        "properties": {
+          "attempt_count": {
+            "default": 0,
+            "minimum": 0,
+            "title": "Attempt Count",
+            "type": "integer"
+          },
+          "command": {
+            "title": "Command",
+            "type": "string"
+          },
+          "display_label": {
+            "title": "Display Label",
+            "type": "string"
+          },
+          "duration_ms": {
+            "default": 0,
+            "minimum": 0,
+            "title": "Duration Ms",
+            "type": "integer"
+          },
+          "exit_code": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Exit Code"
+          },
+          "flaky": {
+            "default": false,
+            "title": "Flaky",
+            "type": "boolean"
+          },
+          "outcome": {
+            "title": "Outcome",
+            "type": "string"
+          },
+          "output_extract": {
+            "default": "",
+            "title": "Output Extract",
+            "type": "string"
+          },
+          "recorded_at": {
+            "title": "Recorded At",
+            "type": "string"
+          },
+          "retries": {
+            "default": 0,
+            "minimum": 0,
+            "title": "Retries",
+            "type": "integer"
+          },
+          "reused": {
+            "default": false,
+            "title": "Reused",
+            "type": "boolean"
+          },
+          "test_count": {
+            "anyOf": [
+              {
+                "minimum": 0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Test Count"
+          }
+        },
+        "required": [
+          "command",
+          "outcome",
+          "display_label",
+          "recorded_at"
+        ],
+        "title": "TaskProofCheckItemV2",
+        "type": "object"
+      },
+      "TaskProofLabelV2": {
+        "additionalProperties": false,
+        "properties": {
+          "active": {
+            "default": false,
+            "title": "Active",
+            "type": "boolean"
+          },
+          "commit_sha": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Commit Sha"
+          },
+          "detail": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Detail"
+          },
+          "label": {
+            "title": "Label",
+            "type": "string"
+          },
+          "recorded_at": {
+            "title": "Recorded At",
+            "type": "string"
+          },
+          "recorded_by": {
+            "title": "Recorded By",
+            "type": "string"
+          },
+          "replaced_check_new": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Replaced Check New"
+          },
+          "replaced_check_old": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Replaced Check Old"
+          },
+          "review_command": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Review Command"
+          }
+        },
+        "required": [
+          "label",
+          "recorded_by",
+          "recorded_at"
+        ],
+        "title": "TaskProofLabelV2",
+        "type": "object"
+      },
+      "TaskProofSummaryV2": {
+        "additionalProperties": false,
+        "properties": {
+          "changed_tests": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "title": "Changed Tests",
+            "type": "array"
+          },
+          "checked_commit": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Checked Commit"
+          },
+          "checks": {
+            "default": [],
+            "items": {
+              "$ref": "#/components/schemas/TaskProofCheckItemV2"
+            },
+            "title": "Checks",
+            "type": "array"
+          },
+          "flaky_count": {
+            "default": 0,
+            "minimum": 0,
+            "title": "Flaky Count",
+            "type": "integer"
+          },
+          "head_commit": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Head Commit"
+          },
+          "head_unchecked": {
+            "default": false,
+            "title": "Head Unchecked",
+            "type": "boolean"
+          },
+          "labels": {
+            "default": [],
+            "items": {
+              "$ref": "#/components/schemas/TaskProofLabelV2"
+            },
+            "title": "Labels",
+            "type": "array"
+          },
+          "landed": {
+            "default": false,
+            "title": "Landed",
+            "type": "boolean"
+          },
+          "local_machine_statement": {
+            "title": "Local Machine Statement",
+            "type": "string"
+          },
+          "owner_decisions": {
+            "default": [],
+            "items": {
+              "$ref": "#/components/schemas/TaskOwnerDecisionV2"
+            },
+            "title": "Owner Decisions",
+            "type": "array"
+          },
+          "reused_count": {
+            "default": 0,
+            "minimum": 0,
+            "title": "Reused Count",
+            "type": "integer"
+          },
+          "total_retries": {
+            "default": 0,
+            "minimum": 0,
+            "title": "Total Retries",
+            "type": "integer"
+          },
+          "undeclared_changed_files": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "title": "Undeclared Changed Files",
+            "type": "array"
+          }
+        },
+        "required": [
+          "local_machine_statement"
+        ],
+        "title": "TaskProofSummaryV2",
         "type": "object"
       },
       "TaskReviseRequestV2": {

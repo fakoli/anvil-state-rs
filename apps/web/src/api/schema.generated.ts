@@ -332,6 +332,7 @@ export interface InboxResponseV2 {
 export interface InboxSummaryV2 {
   blocked_count?: number;
   decision_count: number;
+  labelled_count?: number;
   needs_review_count: number;
   notice_count?: number;
   repositories_failed: number;
@@ -343,6 +344,9 @@ export interface InboxTaskItemV2 {
   actions: Record<string, unknown>[];
   blocked_reason?: string | null;
   has_evidence: boolean;
+  inbox_kind?: string | null;
+  labels?: string[];
+  last_failing_output?: string | null;
   next_command?: string | null;
   prd_id: string;
   priority: string;
@@ -640,7 +644,7 @@ export interface RepositorySummaryV2 {
 }
 
 export interface TaskActionPreviewRequestV2 {
-  action: "ready" | "backlog" | "start" | "block" | "resume" | "approve" | "reject" | "close" | "claim" | "release";
+  action: "ready" | "backlog" | "start" | "block" | "resume" | "approve" | "reject" | "close" | "claim" | "release" | "dismiss_label" | "accept_failure";
   snapshot_digest?: string | null;
   task_version: string;
 }
@@ -662,6 +666,7 @@ export interface TaskInspectionResponseV2 {
   execution: Record<string, unknown>;
   git_diff: GitDiffSummaryV2;
   prd_id: string;
+  proof?: TaskProofSummaryV2 | null;
   repository_id: string;
   reviews: Record<string, unknown>[];
   revision: number;
@@ -677,6 +682,58 @@ export interface TaskLockOutcomeV2 {
   action: "claim" | "release";
   claim_id: string;
   ok?: true;
+}
+
+export interface TaskOwnerDecisionV2 {
+  actor: string;
+  decision: string;
+  failed_checks?: string[];
+  label?: string | null;
+  reason?: string | null;
+  recorded_at: string;
+}
+
+export interface TaskProofCheckItemV2 {
+  attempt_count?: number;
+  command: string;
+  display_label: string;
+  duration_ms?: number;
+  exit_code?: number | null;
+  flaky?: boolean;
+  outcome: string;
+  output_extract?: string;
+  recorded_at: string;
+  retries?: number;
+  reused?: boolean;
+  test_count?: number | null;
+}
+
+export interface TaskProofLabelV2 {
+  active?: boolean;
+  commit_sha?: string | null;
+  detail?: string | null;
+  label: string;
+  recorded_at: string;
+  recorded_by: string;
+  replaced_check_new?: string | null;
+  replaced_check_old?: string | null;
+  review_command?: string | null;
+}
+
+export interface TaskProofSummaryV2 {
+  changed_tests?: string[];
+  checked_commit?: string | null;
+  checks?: TaskProofCheckItemV2[];
+  flaky_count?: number;
+  head_commit?: string | null;
+  head_unchecked?: boolean;
+  labels?: TaskProofLabelV2[];
+  landed?: boolean;
+  local_machine_statement: string;
+  owner_decisions?: TaskOwnerDecisionV2[];
+  reused_count?: number;
+  total_retries?: number;
+  undeclared_changed_files?: string[];
 }
 
 export interface TaskReviseRequestV2 {
@@ -731,7 +788,7 @@ export const REQUIRED_RESPONSE_FIELDS = {
   HarnessesResponseV2: {"active_provider":"string","api_version?":"string","harnesses":[{"available":"boolean","billing_mode":"string","configured":"boolean","id":"string","label":"string","recommended":"boolean","status_detail":"string","supports_reasoning_effort":"boolean","supports_tiers":"boolean"}],"llm_allow_api":"boolean"},
   HostDiagnosticsResponseV2: {"anvil_version":"string","api_version?":"string","enrolled_repositories":"integer","host_label":"string","logs?":[{"action":"string","actor?":{"$nullable":"string"},"level?":"string","message":"string","repository_id?":{"$nullable":"string"},"repository_label?":{"$nullable":"string"},"source":"string","target?":{"$nullable":"string"},"timestamp":"string"}],"logs_truncated?":"boolean","machine":{"id":"string","kind?":"string","label":"string"},"observed_at":"string","schema_version":"integer","write_policy":{"actor?":{"$nullable":"string"},"allow_writes":"boolean","allowed_origins_count":"integer","mode":"string","read_only_repositories":"integer","writable_repositories":"integer"}},
   HostDirectoryResponseV2: {"api_version?":"string","local":{"id":"string","kind?":"string","label":"string"},"remote_hosts?":[{"id":"string","label":"string","proxy_path":"string"}],"schema_id?":"string"},
-  InboxResponseV2: {"api_version?":"string","decisions":[{"decision_id":"string","kind":"string","location":"string","prd_id":"string","prd_ref?":"string","project_id":"string","repository_id":"string","repository_label":"string","suggested_resolution_field":"string","text":"string"}],"notices?":[{"audience?":{"$nullable":"string"},"code":"string","count":"integer","first_seen_at":"string","kind":"string","last_seen_at":"string","loss":"string","next_command":"string","repository_id":"string","repository_label":"string","source":"string"}],"observed_at":"string","repository_errors":[{"code":"string","message":"string","repository_id":"string","repository_label":"string"}],"summary":{"blocked_count?":"integer","decision_count":"integer","needs_review_count":"integer","notice_count?":"integer","repositories_failed":"integer","repositories_ok":"integer","repositories_total":"integer"},"tasks":[{"actions":[{}],"blocked_reason?":{"$nullable":"string"},"has_evidence":"boolean","next_command?":{"$nullable":"string"},"prd_id":"string","priority":"string","project_id":"string","repository_id":"string","repository_label":"string","revision":"integer","status?":{"$nullable":"string"},"stored_task_id":"string","task_id":"string","title":"string","unplanned":"boolean","updated_at":"string"}]},
+  InboxResponseV2: {"api_version?":"string","decisions":[{"decision_id":"string","kind":"string","location":"string","prd_id":"string","prd_ref?":"string","project_id":"string","repository_id":"string","repository_label":"string","suggested_resolution_field":"string","text":"string"}],"notices?":[{"audience?":{"$nullable":"string"},"code":"string","count":"integer","first_seen_at":"string","kind":"string","last_seen_at":"string","loss":"string","next_command":"string","repository_id":"string","repository_label":"string","source":"string"}],"observed_at":"string","repository_errors":[{"code":"string","message":"string","repository_id":"string","repository_label":"string"}],"summary":{"blocked_count?":"integer","decision_count":"integer","needs_review_count":"integer","notice_count?":"integer","repositories_failed":"integer","repositories_ok":"integer","repositories_total":"integer","labelled_count?":"integer"},"tasks":[{"actions":[{}],"blocked_reason?":{"$nullable":"string"},"has_evidence":"boolean","next_command?":{"$nullable":"string"},"prd_id":"string","priority":"string","project_id":"string","repository_id":"string","repository_label":"string","revision":"integer","status?":{"$nullable":"string"},"stored_task_id":"string","task_id":"string","title":"string","unplanned":"boolean","updated_at":"string","inbox_kind?":{"$nullable":"string"},"labels?":["string"],"last_failing_output?":{"$nullable":"string"}}]},
   MergeCheckResponseV2: {"api_version?":"string","available":"boolean","base_reason?":{"$nullable":"string"},"base_ref?":{"$nullable":"string"},"behind_count?":{"$nullable":"integer"},"branch?":{"$nullable":"string"},"conflict_probe?":{"$nullable":"string"},"has_conflicts?":{"$nullable":"boolean"},"ok":"boolean","prd_id":"string","reason?":{"$nullable":"string"},"remote_checked?":"boolean","repository_id":"string","siblings?":{"conflicts?":[{"branch":"string","files":["string"],"tasks":[{"claim_id":"string","claimed_by":"string","task_id":"string"}]}],"probed?":"integer","shared_surfaces?":[{"branch":"string","surfaces":[{"files":["string"],"sibling_files":["string"],"surface":"string"}],"tasks":[{"claim_id":"string","claimed_by":"string","task_id":"string"}]}],"skipped?":[{"branch?":{"$nullable":"string"},"reason":"string","tasks":[{"claim_id":"string","claimed_by":"string","task_id":"string"}]}],"surface_skipped?":[{"branch":"string","reason":"string"}],"truncated?":"boolean"},"stored_task_id":"string","task_id":"string"},
   PlanOutcomeV2: {"conflict_groups":"integer","features":"integer","llm_generated?":"integer","llm_provider_used?":{"$nullable":"string"},"ok?":"boolean","prd_id":"string","created_tasks?":["string"],"pruned_feature_ids?":["string"],"pruned_task_ids?":["string"],"tasks":"integer","warning_count?":"integer","warnings?":["string"]},
   PrdDocumentResponseV2: {"api_version?":"string","content_available":"boolean","content_digest?":{"$nullable":"string"},"counts_by_kind":{"$values":"integer"},"decisions":[{"context_paragraph":"string","id":"string","kind":"string","location":"string","prd_ref?":"string","suggested_resolution_field":"string","text":"string"}],"is_default":"boolean","markdown?":{"$nullable":"string"},"parse_warnings?":["string"],"prd_id":"string","readiness?":{"lean":[{"category":"string","challenge_question":"string","id":"string","line?":"integer","location":"string","message":"string","severity":"string"}],"rich":[{"category":"string","challenge_question":"string","id":"string","line?":"integer","location":"string","message":"string","severity":"string"}],"standard":[{"category":"string","challenge_question":"string","id":"string","line?":"integer","location":"string","message":"string","severity":"string"}]},"repository_id":"string","revision":"integer","rich_context?":{"sections":[{"blocks":[{"asset_references":["string"],"markdown":"string","required":"boolean","requirement_ids":["string"]}],"heading":"string","kind":"string"}]},"source_digest?":{"$nullable":"string"},"source_size_bytes?":{"$nullable":"integer"},"status":"string","title":"string"},
@@ -739,8 +796,8 @@ export const REQUIRED_RESPONSE_FIELDS = {
   RepositoryCloseResponseV2: {"action?":"string","api_version?":"string","repository_id":"string"},
   RepositoryOpenResponseV2: {"action":"string","api_version?":"string","repository":{"expected_schema_version":"integer","id":"string","label":"string","native_writer":"boolean","project_id":"string","removable?":"boolean","source?":"string","writable":"boolean"}},
   RepositorySnapshotResponseV2: {"api_version?":"string","claim_telemetry?":{"$values":{"claim_id":"string","claimed_by":"string","created_at":"string","last_heartbeat_at":"string","last_renewed_at?":{"$nullable":"string"},"latest_progress_phase?":{"$nullable":"string"},"lease_expires_at":"string","renewal_count":"integer","session_id?":{"$nullable":"string"}}},"machine":{"id":"string","kind?":"string","label":"string"},"observed_at":"string","repository":{"expected_schema_version":"integer","id":"string","label":"string","native_writer":"boolean","project_id":"string","removable?":"boolean","source?":"string","writable":"boolean"},"snapshot":{"payload":{"tasks":[{"unplanned":"boolean"}]}},"task_editability":{"$values":{"editable":"boolean","reason?":{"$nullable":"string"}}},"task_revisions":{"$values":"integer"},"workflow":{"enabled":"boolean"}},
-  TaskInspectionResponseV2: {"actions":[{}],"api_version?":"string","attempt_view":{},"claim_telemetry?":{"$nullable":{"claim_id":"string","claimed_by":"string","created_at":"string","last_heartbeat_at":"string","last_renewed_at?":{"$nullable":"string"},"latest_progress_phase?":{"$nullable":"string"},"lease_expires_at":"string","renewal_count":"integer","session_id?":{"$nullable":"string"}}},"editability_reason?":{"$nullable":"string"},"editable":"boolean","evidence?":{"$nullable":{}},"evidence_preflight":{},"execution":{},"git_diff":{"available":"boolean","base_ref?":{"$nullable":"string"},"files?":[{"additions?":{"$nullable":"integer"},"binary?":"boolean","deletions?":{"$nullable":"integer"},"path":"string"}],"files_changed_count?":"integer","head_ref?":{"$nullable":"string"},"patch?":"string","reason?":{"$nullable":"string"},"truncated?":"boolean"},"prd_id":"string","repository_id":"string","reviews":[{}],"revision":"integer","stored_task_id":"string","task":{"unplanned":"boolean"},"task_id":"string"},
+  TaskInspectionResponseV2: {"actions":[{}],"api_version?":"string","attempt_view":{},"claim_telemetry?":{"$nullable":{"claim_id":"string","claimed_by":"string","created_at":"string","last_heartbeat_at":"string","last_renewed_at?":{"$nullable":"string"},"latest_progress_phase?":{"$nullable":"string"},"lease_expires_at":"string","renewal_count":"integer","session_id?":{"$nullable":"string"}}},"editability_reason?":{"$nullable":"string"},"editable":"boolean","evidence?":{"$nullable":{}},"evidence_preflight":{},"execution":{},"git_diff":{"available":"boolean","base_ref?":{"$nullable":"string"},"files?":[{"additions?":{"$nullable":"integer"},"binary?":"boolean","deletions?":{"$nullable":"integer"},"path":"string"}],"files_changed_count?":"integer","head_ref?":{"$nullable":"string"},"patch?":"string","reason?":{"$nullable":"string"},"truncated?":"boolean"},"prd_id":"string","repository_id":"string","reviews":[{}],"revision":"integer","stored_task_id":"string","task":{"unplanned":"boolean"},"task_id":"string","proof?":{"$nullable":{"changed_tests?":["string"],"checked_commit?":{"$nullable":"string"},"checks?":[{"attempt_count?":"integer","command":"string","display_label":"string","duration_ms?":"integer","exit_code?":{"$nullable":"integer"},"flaky?":"boolean","outcome":"string","output_extract?":"string","recorded_at":"string","retries?":"integer","reused?":"boolean","test_count?":{"$nullable":"integer"}}],"flaky_count?":"integer","head_commit?":{"$nullable":"string"},"head_unchecked?":"boolean","labels?":[{"active?":"boolean","commit_sha?":{"$nullable":"string"},"detail?":{"$nullable":"string"},"label":"string","recorded_at":"string","recorded_by":"string","replaced_check_new?":{"$nullable":"string"},"replaced_check_old?":{"$nullable":"string"},"review_command?":{"$nullable":"string"}}],"landed?":"boolean","local_machine_statement":"string","owner_decisions?":[{"actor":"string","decision":"string","failed_checks?":["string"],"label?":{"$nullable":"string"},"reason?":{"$nullable":"string"},"recorded_at":"string"}],"reused_count?":"integer","total_retries?":"integer","undeclared_changed_files?":["string"]}}},
   TaskLockOutcomeV2: {"action":"string","claim_id":"string","ok?":"boolean"},
 } as const;
 
-export const TASK_ACTIONS = ["ready","backlog","start","block","resume","approve","reject","close","claim","release"] as const;
+export const TASK_ACTIONS = ["ready","backlog","start","block","resume","approve","reject","close","claim","release","dismiss_label","accept_failure"] as const;

@@ -9142,3 +9142,148 @@ fn gap_trust_4_cli_release_blocked_apply_reject_reopen_landed_and_refuse_failed_
         "--check-only --replace-check must not mutate task_labels: {j_show}"
     );
 }
+
+#[test]
+fn t110_cli_show_projects_full_r015_proof_details_text_and_json() {
+    use anvil_core::{
+        ActorId, CheckCompletedData, CheckOutcomeKind, CheckReuseInputs, TaskId,
+        TaskLabelRecordedData, Timestamp,
+    };
+    use anvil_store::Store;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&repo).unwrap();
+    let home_s = home.to_str().unwrap();
+
+    let (ok_init, init_json, _, _) =
+        run_cli_with_env(Some(&repo), &[("HOME", home_s)], &["--json", "init"]);
+    assert!(ok_init, "{init_json}");
+    let state_dir = std::path::PathBuf::from(init_json["data"]["state_dir"].as_str().unwrap());
+    let (ok_add, add_json, _, add_err) = run_cli_with_env(
+        Some(&repo),
+        &[("HOME", home_s)],
+        &[
+            "--json",
+            "add",
+            "Verify show proof projection",
+            "--check",
+            "cargo test --locked",
+            "--file",
+            "src/lib.rs",
+        ],
+    );
+    assert!(ok_add, "{add_json} / {add_err}");
+    let tid = add_json["data"]["task_id"].as_str().unwrap().to_owned();
+    let store = Store::open(&state_dir).unwrap();
+    let task_id = TaskId::new(&tid).unwrap();
+    let actor = ActorId::new("owner-bob").unwrap();
+    let now = Timestamp::now();
+
+    let reuse_inputs = CheckReuseInputs {
+        tree: "abcdef1234567890abcdef1234567890abcdef12".to_owned(),
+        command: "cargo test --locked".to_owned(),
+        working_dir_rel: ".".to_owned(),
+        os: "linux-x86_64".to_owned(),
+        program_version: "1.98.1".to_owned(),
+        setup_commands: Vec::new(),
+        check_env: std::collections::BTreeMap::new(),
+    };
+    let reuse_key = reuse_inputs.reuse_key().unwrap();
+    store
+        .record_check_completed(
+            CheckCompletedData {
+                result_id: "CHKRES-CLI-SHOW".to_owned(),
+                check_id: None,
+                task_id: task_id.clone(),
+                claim_id: None,
+                commit_sha: Some("1234567890abcdef1234567890abcdef12345678".to_owned()),
+                reuse_inputs,
+                reuse_key,
+                outcome: CheckOutcomeKind::PassedFlaky,
+                exit_code: Some(0),
+                attempt_count: 2,
+                test_count: Some(25),
+                output_extract: String::new(),
+                next_step: None,
+                reused_from_result_id: Some("CHKRES-001".to_owned()),
+                duration_ms: 333,
+            },
+            actor.clone(),
+            now,
+        )
+        .unwrap();
+    store
+        .record_task_label(
+            TaskLabelRecordedData {
+                task_id: task_id.clone(),
+                label: "tests changed".to_owned(),
+                commit_sha: Some("1234567890abcdef1234567890abcdef12345678".to_owned()),
+                detail: Some("tests/show_test.rs".to_owned()),
+                replaced_check_old: None,
+                replaced_check_new: None,
+                review_command: None,
+            },
+            actor.clone(),
+            now,
+        )
+        .unwrap();
+    store
+        .record_task_label(
+            TaskLabelRecordedData {
+                task_id: task_id.clone(),
+                label: "owner:dismiss_label".to_owned(),
+                commit_sha: None,
+                detail: Some("Reviewed test diff".to_owned()),
+                replaced_check_old: Some("tests changed".to_owned()),
+                replaced_check_new: None,
+                review_command: None,
+            },
+            actor,
+            now,
+        )
+        .unwrap();
+
+    let (ok_txt, _, stdout, _) =
+        run_cli_with_env(Some(&repo), &[("HOME", home_s)], &["show", tid.as_str()]);
+    assert!(ok_txt, "{stdout}");
+    assert!(stdout.contains("Check results:"), "{stdout}");
+    assert!(stdout.contains("25 tests"), "{stdout}");
+    assert!(stdout.contains("reused"), "{stdout}");
+    assert!(stdout.contains("flaky"), "{stdout}");
+    assert!(stdout.contains("1 retries"), "{stdout}");
+    assert!(
+        stdout.contains("Changed tests: tests/show_test.rs"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("Owner decision: dismiss_label by owner-bob"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("local machine, not in an external CI environment"),
+        "{stdout}"
+    );
+
+    let (ok_json, j, _, _) = run_cli_with_env(
+        Some(&repo),
+        &[("HOME", home_s)],
+        &["--json", "show", tid.as_str()],
+    );
+    assert!(ok_json, "{j}");
+    let d = &j["data"];
+    assert_eq!(d["reused_count"], 1);
+    assert_eq!(d["flaky_count"], 1);
+    assert_eq!(d["total_retries"], 1);
+    assert_eq!(d["changed_tests"][0], "tests/show_test.rs");
+    assert_eq!(d["owner_decisions"][0]["decision"], "dismiss_label");
+    assert_eq!(d["owner_decisions"][0]["actor"], "owner-bob");
+    assert!(
+        d["local_machine_statement"]
+            .as_str()
+            .unwrap()
+            .contains("local machine")
+    );
+}

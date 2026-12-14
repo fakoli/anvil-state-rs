@@ -540,6 +540,7 @@ export function TaskEditor({
             mergeCheck={mergeCheck}
             mergeCheckLoading={mergeCheckLoading}
             mergeCheckError={mergeCheckError}
+            proof={inspection.proof ?? null}
             evidence={inspection.evidence}
             evidencePreflight={inspection.evidence_preflight}
             gitDiff={inspection.git_diff}

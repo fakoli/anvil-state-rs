@@ -3,6 +3,8 @@ import type {
   GitDiffFileStatV2,
   GitDiffSummaryV2,
   MergeCheckResponseV2,
+  TaskProofCheckItemV2,
+  TaskProofSummaryV2,
 } from "../api/schema.generated";
 import { ClaimTelemetryStrip } from "./ClaimTelemetryStrip";
 import { MergeCheckPanel } from "./MergeCheckPanel";
@@ -14,6 +16,7 @@ export interface ReviewCockpitProps {
   mergeCheck?: MergeCheckResponseV2 | null;
   mergeCheckLoading?: boolean;
   mergeCheckError?: string | null;
+  proof?: TaskProofSummaryV2 | null;
   evidence: Record<string, unknown> | null | undefined;
   evidencePreflight: Record<string, unknown>;
   gitDiff: GitDiffSummaryV2;
@@ -76,6 +79,21 @@ function classifyDiffLine(line: string): string {
   return "diff-line-ctx";
 }
 
+function checkBadgeClass(check: TaskProofCheckItemV2): string {
+  if (check.outcome === "passed") {
+    return "is-pass";
+  }
+  if (check.outcome === "passed_flaky") {
+    return "is-warn";
+  }
+  return "is-danger";
+}
+
+function shortCommit(sha: string | null | undefined): string {
+  if (!sha) return "none";
+  return sha.length > 12 ? sha.slice(0, 12) : sha;
+}
+
 export function ReviewCockpit({
   reviews,
   attemptView,
@@ -83,6 +101,7 @@ export function ReviewCockpit({
   mergeCheck = null,
   mergeCheckLoading = false,
   mergeCheckError = null,
+  proof = null,
   evidence,
   evidencePreflight,
   gitDiff,
@@ -111,12 +130,16 @@ export function ReviewCockpit({
       !invalidatedAcceptedIds.has(asString(item.event_id)),
   );
 
-  const passCount = currentReviews.filter((item) => isPassVerdict(extractVerdict(item))).length;
-
-  const reviewActions = workflowEnabled
+  const cockpitActions = workflowEnabled
     ? actions.filter((a) => {
         const id = asString(a.id);
-        return id === "approve" || id === "reject";
+        return (
+          id === "dismiss_label" ||
+          id === "accept_failure" ||
+          id === "resume" ||
+          id === "approve" ||
+          id === "reject"
+        );
       })
     : [];
 
@@ -126,6 +149,12 @@ export function ReviewCockpit({
         .filter((item): item is Record<string, unknown> => item !== null)
     : [];
   const problems = asStringList(evidencePreflight.problems);
+
+  const proofChecks = proof?.checks ?? [];
+  const proofLabels = proof?.labels ?? [];
+  const changedTests = proof?.changed_tests ?? [];
+  const undeclaredFiles = proof?.undeclared_changed_files ?? [];
+  const ownerDecisions = proof?.owner_decisions ?? [];
 
   const evidenceCommands = evidence ? asStringList(evidence.commands_run) : [];
   const evidenceFiles = evidence ? asStringList(evidence.files_changed) : [];
@@ -158,21 +187,23 @@ export function ReviewCockpit({
         </section>
       )}
 
-      <section className="cockpit-section" aria-label="3-Reviewer Adversarial Gate">
+      <section className="cockpit-section" aria-label="Local Check Proof">
         <div className="cockpit-section-header">
           <h3 className="inbox-section-title">
-            Adversarial Review Gate ({passCount}/3 PASS)
+            Local Check Proof ({proofChecks.length})
           </h3>
-          {reviewActions.length > 0 && (
+          {cockpitActions.length > 0 && (
             <div className="cockpit-action-row">
-              {reviewActions.map((action) => {
+              {cockpitActions.map((action) => {
                 const id = asString(action.id);
                 const label = asString(action.label, id);
                 return (
                   <button
                     key={id}
                     type="button"
-                    className={id === "approve" ? "btn-primary" : "btn-secondary"}
+                    className={
+                      id === "approve" || id === "resume" ? "btn-primary" : "btn-secondary"
+                    }
                     onClick={() => onRequestAction(id)}
                   >
                     {label}
@@ -183,11 +214,161 @@ export function ReviewCockpit({
           )}
         </div>
 
-        {currentReviews.length === 0 ? (
+        {!proof ? (
           <p className="pane-muted">
-            No adversarial review verdicts recorded for this attempt yet.
+            No local check results recorded yet. Missing proof does not indicate a passing task.
           </p>
         ) : (
+          <div className="cockpit-list">
+            <div className="cockpit-card">
+              <div className="cockpit-card-top">
+                <span>
+                  <strong>Checked commit:</strong>{" "}
+                  <code>{shortCommit(proof.checked_commit)}</code>
+                  {proof.landed && (
+                    <>
+                      {" "}
+                      <span className="prd-status-pill">landed</span>
+                    </>
+                  )}
+                </span>
+                {proof.head_commit && (
+                  <span className="rev-pill">HEAD: {shortCommit(proof.head_commit)}</span>
+                )}
+              </div>
+              {proof.head_unchecked && (
+                <div className="inbox-error-card" role="status">
+                  Newer unchecked commits exist on branch HEAD (
+                  <code>{shortCommit(proof.head_commit)}</code>) after checked commit{" "}
+                  <code>{shortCommit(proof.checked_commit)}</code>.
+                </div>
+              )}
+              <p className="pane-muted">{proof.local_machine_statement}</p>
+              {((proof.reused_count ?? 0) > 0 ||
+                (proof.flaky_count ?? 0) > 0 ||
+                (proof.total_retries ?? 0) > 0) && (
+                <div className="inbox-item-meta">
+                  {(proof.reused_count ?? 0) > 0 && (
+                    <span>Reused: {proof.reused_count}</span>
+                  )}
+                  {(proof.flaky_count ?? 0) > 0 && <span>Flaky: {proof.flaky_count}</span>}
+                  {(proof.total_retries ?? 0) > 0 && (
+                    <span>Retries: {proof.total_retries}</span>
+                  )}
+                </div>
+              )}
+            </div>
+
+            {proofChecks.length > 0 ? (
+              <ul className="proof-list" aria-label="Recorded local check results">
+                {proofChecks.map((check, index) => (
+                  <li key={`${check.command}:${index}`} className="cockpit-card">
+                    <div className="proof-row">
+                      <code className="proof-cmd">{check.command}</code>
+                      <span className={`verdict-pill ${checkBadgeClass(check)}`}>
+                        {check.display_label}
+                      </span>
+                    </div>
+                    <div className="inbox-item-meta">
+                      {check.test_count != null && <span>{check.test_count} tests</span>}
+                      {check.reused && <span className="prd-status-pill">reused</span>}
+                      {check.flaky && <span className="verdict-pill is-warn">flaky</span>}
+                      {(check.retries ?? 0) > 0 && <span>{check.retries} retries</span>}
+                      {check.duration_ms != null && <span>{check.duration_ms} ms</span>}
+                    </div>
+                    {check.outcome !== "passed" && check.output_extract && (
+                      <pre className="diff-viewer" aria-label="Check failure output">
+                        {check.output_extract}
+                      </pre>
+                    )}
+                  </li>
+                ))}
+              </ul>
+            ) : (
+              <p className="pane-muted">No local check runs recorded yet.</p>
+            )}
+
+            {proofLabels.length > 0 && (
+              <div className="cockpit-card">
+                <div className="cas-compare-label">Task Labels</div>
+                <ul className="proof-list">
+                  {proofLabels.map((lbl, idx) => (
+                    <li key={`${lbl.label}:${idx}`} className="proof-row">
+                      <span>
+                        <strong>{lbl.label}</strong>
+                        {lbl.replaced_check_old && lbl.replaced_check_new && (
+                          <>
+                            {" "}
+                            (<code>{lbl.replaced_check_old}</code> &rarr;{" "}
+                            <code>{lbl.replaced_check_new}</code>)
+                          </>
+                        )}
+                        {lbl.detail && <> &middot; {lbl.detail}</>}
+                      </span>
+                      <span
+                        className={`verdict-pill ${lbl.active ? "is-warn" : "is-pass"}`}
+                      >
+                        {lbl.active ? "active" : "dismissed"}
+                      </span>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
+
+            {changedTests.length > 0 && (
+              <div className="cockpit-card">
+                <div className="cas-compare-label">
+                  Changed Tests ({changedTests.length})
+                </div>
+                <ul className="proof-list">
+                  {changedTests.map((file) => (
+                    <li key={file}>
+                      <code>{file}</code>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
+
+            {undeclaredFiles.length > 0 && (
+              <div className="inbox-error-card" role="status">
+                <strong>Undeclared changed files ({undeclaredFiles.length}):</strong>{" "}
+                {undeclaredFiles.map((file, idx) => (
+                  <span key={file}>
+                    {idx > 0 ? ", " : ""}
+                    <code>{file}</code>
+                  </span>
+                ))}
+              </div>
+            )}
+
+            {ownerDecisions.length > 0 && (
+              <div className="cockpit-card" aria-label="Owner Decision History">
+                <div className="cas-compare-label">Owner Decision History</div>
+                <ul className="proof-list">
+                  {ownerDecisions.map((dec, idx) => (
+                    <li key={`${dec.decision}:${dec.recorded_at}:${idx}`}>
+                      <strong>{dec.decision}</strong> by <strong>{dec.actor}</strong>
+                      {dec.label && <> (label: {dec.label})</>}
+                      {dec.failed_checks && dec.failed_checks.length > 0 && (
+                        <> [failed checks: {dec.failed_checks.join(", ")}]</>
+                      )}
+                      {dec.reason && <> &mdash; {dec.reason}</>}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
+          </div>
+        )}
+      </section>
+
+      {currentReviews.length > 0 && (
+        <section className="cockpit-section" aria-label="Recorded Reviews">
+          <h3 className="inbox-section-title">
+            Recorded Reviews ({currentReviews.length})
+          </h3>
           <div className="cockpit-list">
             {currentReviews.map((review, index) => {
               const reviewer = asString(
@@ -219,8 +400,8 @@ export function ReviewCockpit({
               );
             })}
           </div>
-        )}
-      </section>
+        </section>
+      )}
 
       <section className="cockpit-section" aria-label="Verification Proofs">
         <h3 className="inbox-section-title">Verification &amp; Evidence Preflight</h3>

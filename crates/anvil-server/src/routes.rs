@@ -942,7 +942,10 @@ async fn preview_task_action(
 
     let requires_reason = matches!(
         req.action,
-        TaskActionKind::Block | TaskActionKind::Reject | TaskActionKind::Close
+        TaskActionKind::Block
+            | TaskActionKind::Reject
+            | TaskActionKind::Close
+            | TaskActionKind::AcceptFailure
     );
     let resolutions = if req.action == TaskActionKind::Close {
         Some(vec![

@@ -234,7 +234,8 @@ describe("Review & Evidence cockpit and preview-first Agentic Strip", () => {
     fireEvent.click(await screen.findByRole("button", { name: /T001/ }));
     fireEvent.click(await screen.findByRole("tab", { name: "Review & Evidence" }));
 
-    expect(screen.getByText("Adversarial Review Gate (3/3 PASS)")).toBeTruthy();
+    expect(screen.getByText("Recorded Reviews (3)")).toBeTruthy();
+    expect(screen.queryByText(/\/3 PASS/)).toBeNull();
     expect(screen.getByText("critic")).toBeTruthy();
     expect(screen.queryByText("stale-reviewer")).toBeNull();
     expect(screen.getByText("SATISFIED")).toBeTruthy();
@@ -387,7 +388,8 @@ describe("Review & Evidence cockpit and preview-first Agentic Strip", () => {
     fireEvent.click(await screen.findByRole("button", { name: /T002/ }));
     fireEvent.click(await screen.findByRole("tab", { name: "Review & Evidence" }));
 
-    expect(screen.getByText("Adversarial Review Gate (0/3 PASS)")).toBeTruthy();
+    expect(screen.getByText(/No local check results recorded yet/i)).toBeTruthy();
+    expect(screen.queryByText(/\/3 PASS/)).toBeNull();
     expect(screen.queryByText("stale-accepter")).toBeNull();
     expect(screen.queryByText("reopener")).toBeNull();
   });
@@ -717,5 +719,119 @@ describe("Review & Evidence cockpit and preview-first Agentic Strip", () => {
     await waitFor(() => {
       expect(screen.queryByRole("dialog")).toBeNull();
     });
+  });
+
+  it("t111_t006_renders_local_check_proof_unchecked_head_undeclared_files_local_note_and_owner_decisions", async () => {
+    const { ReviewCockpit } = await import("../components/ReviewCockpit");
+    const onRequestAction = vi.fn();
+
+    render(
+      <ReviewCockpit
+        reviews={[]}
+        proof={{
+          checked_commit: "1111111111111111111111111111111111111111",
+          head_commit: "2222222222222222222222222222222222222222",
+          head_unchecked: true,
+          checks: [
+            {
+              command: "cargo test --locked",
+              outcome: "passed_flaky",
+              display_label: "passed (flaky)",
+              reused: true,
+              flaky: true,
+              attempt_count: 2,
+              retries: 1,
+              test_count: 42,
+              exit_code: 0,
+              duration_ms: 810,
+              output_extract: "",
+              recorded_at: "2026-12-14T00:00:00Z",
+            },
+            {
+              command: "npm test",
+              outcome: "check_failed",
+              display_label: "check failed",
+              reused: false,
+              flaky: false,
+              attempt_count: 1,
+              retries: 0,
+              test_count: 12,
+              exit_code: 1,
+              duration_ms: 420,
+              output_extract: "AssertionError: expected 200",
+              recorded_at: "2026-12-14T00:01:00Z",
+            },
+          ],
+          reused_count: 1,
+          flaky_count: 1,
+          total_retries: 1,
+          changed_tests: ["tests/proof.rs"],
+          labels: [
+            {
+              label: "tests changed",
+              active: true,
+              commit_sha: "1111111111111111111111111111111111111111",
+              detail: "tests/proof.rs",
+              recorded_by: "agent-1",
+              recorded_at: "2026-12-14T00:00:00Z",
+            },
+            {
+              label: "check replaced",
+              active: false,
+              commit_sha: "1111111111111111111111111111111111111111",
+              replaced_check_old: "pytest -q",
+              replaced_check_new: "cargo test --locked",
+              recorded_by: "agent-1",
+              recorded_at: "2026-12-14T00:00:01Z",
+            },
+          ],
+          undeclared_changed_files: ["docs/extra.md"],
+          local_machine_statement:
+            "Checks ran on this local machine, not in an external CI environment.",
+          owner_decisions: [
+            {
+              decision: "accept_failure",
+              actor: "owner-alice",
+              recorded_at: "2026-12-14T00:02:00Z",
+              reason: "Known transient flake on Windows runner",
+              failed_checks: ["npm test"],
+            },
+          ],
+          landed: false,
+        }}
+        evidence={null}
+        evidencePreflight={{}}
+        gitDiff={{ available: false, files_changed_count: 0 }}
+        workflowEnabled={true}
+        actions={[
+          { id: "dismiss_label", label: "Dismiss label", column: "active", requires_reason: false },
+          { id: "accept_failure", label: "Accept failure", column: "closed", requires_reason: true },
+          { id: "resume", label: "Resume to ready", column: "ready", requires_reason: false },
+        ]}
+        onRequestAction={onRequestAction}
+      />,
+    );
+
+    expect(screen.getByText("Local Check Proof (2)")).toBeTruthy();
+    expect(screen.queryByText(/\/3 PASS/)).toBeNull();
+    expect(screen.queryByText(/evidence ready/i)).toBeNull();
+    expect(screen.getByText(/Newer unchecked commits exist/)).toBeTruthy();
+    expect(screen.getByText("42 tests")).toBeTruthy();
+    expect(screen.getByText("passed (flaky)")).toBeTruthy();
+    expect(screen.getByText("check failed")).toBeTruthy();
+    expect(screen.getByText(/AssertionError: expected 200/)).toBeTruthy();
+    expect(screen.getByText("docs/extra.md")).toBeTruthy();
+    expect(
+      screen.getByText("Checks ran on this local machine, not in an external CI environment."),
+    ).toBeTruthy();
+    expect(screen.getByText("owner-alice")).toBeTruthy();
+    expect(screen.getByText(/Known transient flake on Windows runner/)).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "Dismiss label" }));
+    fireEvent.click(screen.getByRole("button", { name: "Accept failure" }));
+    fireEvent.click(screen.getByRole("button", { name: "Resume to ready" }));
+    expect(onRequestAction).toHaveBeenCalledWith("dismiss_label");
+    expect(onRequestAction).toHaveBeenCalledWith("accept_failure");
+    expect(onRequestAction).toHaveBeenCalledWith("resume");
   });
 });

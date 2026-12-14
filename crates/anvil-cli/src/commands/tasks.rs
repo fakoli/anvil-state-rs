@@ -538,18 +538,193 @@ pub fn handle_show(
             pending.commit_sha
         );
     }
+    let local_machine_statement =
+        "Checks ran on this local machine, not in an external CI environment.";
+    let mut reused_count: u64 = 0;
+    let mut flaky_count: u64 = 0;
+    let mut total_retries: u64 = 0;
+    let mut check_result_items: Vec<Value> = Vec::with_capacity(check_results.len());
+    if !check_results.is_empty() {
+        text.push_str("\nCheck results:");
+        for cr in &check_results {
+            let outcome_str = cr.outcome.as_str();
+            let display_label = match outcome_str {
+                "passed" => "passed",
+                "passed_flaky" => "passed (flaky)",
+                "check_failed" => "check failed",
+                "no_tests_ran" => "no tests ran",
+                "could_not_run" => "could not run",
+                "timed_out" => "timed out",
+                "uncommitted_changes" => "uncommitted changes",
+                _ => outcome_str,
+            };
+            let reused = cr.reused_from_result_id.is_some();
+            if reused {
+                reused_count = reused_count.saturating_add(1);
+            }
+            let flaky = outcome_str == "passed_flaky";
+            if flaky {
+                flaky_count = flaky_count.saturating_add(1);
+            }
+            let attempt_count = u64::from(cr.attempt_count.max(1));
+            let retries = attempt_count.saturating_sub(1);
+            total_retries = total_retries.saturating_add(retries);
+            let mut tags = Vec::new();
+            if let Some(tc) = cr.test_count {
+                tags.push(format!("{tc} tests"));
+            }
+            if reused {
+                tags.push("reused".to_owned());
+            }
+            if flaky {
+                tags.push("flaky".to_owned());
+            }
+            if retries > 0 {
+                tags.push(format!("{retries} retries"));
+            }
+            let suffix = if tags.is_empty() {
+                String::new()
+            } else {
+                format!(" [{}]", tags.join(", "))
+            };
+            let _ = write!(
+                text,
+                "\n  - {}: {display_label}{suffix}",
+                anvil_core::packets::display_verification_command(&cr.command),
+            );
+            check_result_items.push(json!({
+                "command": cr.command,
+                "outcome": outcome_str,
+                "display_label": display_label,
+                "reused": reused,
+                "flaky": flaky,
+                "attempt_count": attempt_count,
+                "retries": retries,
+                "test_count": cr.test_count,
+                "exit_code": cr.exit_code,
+                "duration_ms": cr.duration_ms,
+                "recorded_at": cr.recorded_at,
+            }));
+        }
+        let _ = write!(text, "\nNote: {local_machine_statement}");
+    }
     let labels = store.list_task_labels(Some(&task_id)).unwrap_or_default();
     let landing = store
         .list_task_landings(Some(&task_id))
         .unwrap_or_default()
         .into_iter()
         .next();
+    let last_dismiss_seq = labels
+        .iter()
+        .filter(|l| l.label == "owner:dismiss_label")
+        .map(|l| l.seq)
+        .max();
+    let mut changed_tests = std::collections::BTreeSet::new();
+    let mut owner_decisions: Vec<Value> = Vec::new();
     for lbl in &labels {
-        if let (Some(old), Some(new)) = (&lbl.replaced_check_old, &lbl.replaced_check_new) {
-            let _ = write!(text, "\nLabel: {} ({old} -> {new})", lbl.label);
-        } else {
-            let _ = write!(text, "\nLabel: {}", lbl.label);
+        if let Some(decision_kind) = lbl.label.strip_prefix("owner:") {
+            let failed_checks: Vec<String> = if decision_kind == "accept_failure" {
+                lbl.replaced_check_old
+                    .as_deref()
+                    .map(|csv| {
+                        csv.split(',')
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned)
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            let dismissed_label = if decision_kind == "dismiss_label" {
+                lbl.replaced_check_old.clone()
+            } else {
+                None
+            };
+            let _ = write!(
+                text,
+                "\nOwner decision: {decision_kind} by {}",
+                lbl.recorded_by
+            );
+            if let Some(ref reason) = lbl.detail {
+                let _ = write!(text, " ({reason})");
+            }
+            if !failed_checks.is_empty() {
+                let _ = write!(text, " [failed: {}]", failed_checks.join(", "));
+            }
+            owner_decisions.push(json!({
+                "decision": decision_kind,
+                "actor": lbl.recorded_by,
+                "recorded_at": lbl.recorded_at,
+                "reason": lbl.detail,
+                "label": dismissed_label,
+                "failed_checks": failed_checks,
+            }));
+            continue;
         }
+        if lbl.label == "tests changed"
+            && let Some(ref d) = lbl.detail
+        {
+            for part in d.split([',', '\n']) {
+                let norm = part.trim().trim_start_matches("./").replace('\\', "/");
+                if !norm.is_empty() {
+                    changed_tests.insert(norm);
+                }
+            }
+        }
+        let dismissed = landing.is_none()
+            && !lbl.label.starts_with("owner:")
+            && lbl.label != "review rejected"
+            && lbl.label != "reviewed"
+            && last_dismiss_seq.is_some_and(|ds| lbl.seq <= ds);
+        let dismissed_suffix = if dismissed { " [dismissed]" } else { "" };
+        if let (Some(old), Some(new)) = (&lbl.replaced_check_old, &lbl.replaced_check_new) {
+            let _ = write!(
+                text,
+                "\nLabel: {} ({old} -> {new}){dismissed_suffix}",
+                lbl.label
+            );
+        } else {
+            let _ = write!(text, "\nLabel: {}{dismissed_suffix}", lbl.label);
+        }
+    }
+    let changed_tests_vec: Vec<String> = changed_tests.into_iter().collect();
+    if !changed_tests_vec.is_empty() {
+        let _ = write!(text, "\nChanged tests: {}", changed_tests_vec.join(", "));
+    }
+    let declared_set: std::collections::HashSet<String> = task
+        .conflict_files
+        .iter()
+        .map(|p| p.trim().trim_start_matches("./").replace('\\', "/"))
+        .filter(|p| !p.is_empty())
+        .collect();
+    let mut undeclared_set = std::collections::BTreeSet::new();
+    for dirty in &check_status.dirty_paths {
+        let norm = dirty.trim().trim_start_matches("./").replace('\\', "/");
+        if !norm.is_empty() && !declared_set.contains(&norm) {
+            undeclared_set.insert(norm);
+        }
+    }
+    if let Some(ref claim) = claim_for_status
+        && let Ok(Some(bundle)) = store.get_evidence_bundle(&task_id, &claim.claim_id)
+    {
+        for diff in bundle.diff_proofs {
+            for p in diff.files_changed {
+                let norm = p.trim().trim_start_matches("./").replace('\\', "/");
+                if !norm.is_empty() && !declared_set.contains(&norm) {
+                    undeclared_set.insert(norm);
+                }
+            }
+        }
+    }
+    let undeclared_changed_files: Vec<String> = undeclared_set.into_iter().collect();
+    if !undeclared_changed_files.is_empty() {
+        let _ = write!(
+            text,
+            "\nUndeclared changed files: {}",
+            undeclared_changed_files.join(", ")
+        );
     }
     if let Some(ref land) = landing {
         if land.unchecked_commits {
@@ -600,6 +775,14 @@ pub fn handle_show(
     payload["labels"] = serde_json::to_value(&labels)?;
     payload["landing"] = serde_json::to_value(&landing)?;
     payload["landed"] = json!(landing.is_some());
+    payload["check_results"] = Value::Array(check_result_items);
+    payload["reused_count"] = json!(reused_count);
+    payload["flaky_count"] = json!(flaky_count);
+    payload["total_retries"] = json!(total_retries);
+    payload["changed_tests"] = json!(changed_tests_vec);
+    payload["owner_decisions"] = Value::Array(owner_decisions);
+    payload["undeclared_changed_files"] = json!(undeclared_changed_files);
+    payload["local_machine_statement"] = json!(local_machine_statement);
     Ok((text, payload))
 }
 

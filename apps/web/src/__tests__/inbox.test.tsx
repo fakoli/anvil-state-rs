@@ -438,4 +438,83 @@ describe("ReviewInbox cross-repo navigation", () => {
     const client = new AnvilApiClient({ fetchImpl: fetchMock });
     await expect(client.getInbox()).rejects.toThrow();
   });
+
+  it("t111_t006_inbox_renders_blocked_last_failing_output_and_active_labelled_work_without_evidence_ready", () => {
+    const onOpenTask = vi.fn();
+    render(
+      <ReviewInbox
+        inbox={{
+          api_version: "2.0",
+          observed_at: "2026-12-14T00:00:00Z",
+          summary: {
+            repositories_total: 1,
+            repositories_ok: 1,
+            repositories_failed: 0,
+            needs_review_count: 0,
+            blocked_count: 1,
+            labelled_count: 1,
+            notice_count: 0,
+            decision_count: 0,
+          },
+          notices: [],
+          tasks: [
+            {
+              repository_id: REPO_A,
+              repository_label: "repo-a",
+              project_id: "proj-a",
+              prd_id: "PRD-default",
+              task_id: "T001",
+              stored_task_id: "T001",
+              title: "Blocked failing task",
+              priority: "high",
+              updated_at: "2026-12-14T00:00:00Z",
+              revision: 1,
+              has_evidence: false,
+              unplanned: false,
+              status: "blocked",
+              inbox_kind: "blocked",
+              blocked_reason: "Three consecutive check failures",
+              last_failing_output: "cargo test (check failed): test_auth panicked",
+              next_command: "anvil-rs show T001",
+              labels: [],
+              actions: [{ id: "resume", label: "Resume to ready", column: "ready", requires_reason: false }],
+            },
+            {
+              repository_id: REPO_A,
+              repository_label: "repo-a",
+              project_id: "proj-a",
+              prd_id: "PRD-default",
+              task_id: "T002",
+              stored_task_id: "T002",
+              title: "Labelled completed task",
+              priority: "medium",
+              updated_at: "2026-12-14T00:00:01Z",
+              revision: 1,
+              has_evidence: true,
+              unplanned: false,
+              status: "done",
+              inbox_kind: "labelled",
+              blocked_reason: null,
+              last_failing_output: null,
+              next_command: null,
+              labels: ["tests changed"],
+              actions: [{ id: "dismiss_label", label: "Dismiss label", column: "active", requires_reason: false }],
+            },
+          ],
+          decisions: [],
+          repository_errors: [],
+        }}
+        onRefresh={vi.fn()}
+        onOpenTask={onOpenTask}
+        onOpenDecision={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByText("Blocked Tasks (1)")).toBeTruthy();
+    expect(screen.getByText(/Three consecutive check failures/)).toBeTruthy();
+    expect(screen.getByText(/test_auth panicked/)).toBeTruthy();
+    expect(screen.getByText("Active Labelled Work (1)")).toBeTruthy();
+    expect(screen.getByText("tests changed")).toBeTruthy();
+    expect(screen.queryByText(/evidence ready/i)).toBeNull();
+  });
 });
