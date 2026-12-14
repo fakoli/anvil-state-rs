@@ -8861,10 +8861,10 @@ fn bpc04_review_regressions_export_compare_sidecar_flags_and_verified_show() {
         ],
     );
     assert!(ok_cmp_secret, "secret --compare failed: {cmp_secret_json}");
-    assert_eq!(cmp_secret_json["data"]["draft"]["readiness"], Value::Null);
+    assert_eq!(cmp_secret_json["data"].get("readiness"), Some(&Value::Null));
     assert_eq!(
-        cmp_secret_json["data"]["draft"]["open_decisions"],
-        Value::Null
+        cmp_secret_json["data"].get("open_decisions"),
+        Some(&Value::Null)
     );
     assert!(!cmp_stdout.contains(secret_val));
     assert!(!cmp_secret_json.to_string().contains(secret_val));
