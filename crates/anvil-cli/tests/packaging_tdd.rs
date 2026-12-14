@@ -543,9 +543,16 @@ fn ci_workflow_enforces_workspace_tests_clippy_and_dependency_policy_guards() {
     for pair in tokens.windows(2) {
         if pair[0] == "--skip" {
             let skipped_test = pair[1].trim_end_matches('\\');
+            let executed_in_dedicated_step = skipped_test == "proof_cases_tdd_"
+                && runs.iter().any(|(job, _, script)| {
+                    job == "check"
+                        && script
+                            .contains("cargo test --locked -p anvil-cli --test proof_cases_tdd")
+                        && !script.contains("--skip")
+                });
             assert!(
-                release_slo_script.contains(skipped_test),
-                "ci.yml skips {skipped_test:?} in debug tests without executing it in the --release SLO step"
+                release_slo_script.contains(skipped_test) || executed_in_dedicated_step,
+                "ci.yml skips {skipped_test:?} in debug tests without executing it in the --release SLO step or a dedicated proof-cases step"
             );
         }
     }
@@ -1837,8 +1844,32 @@ fn validate_proof_cases(markdown: &str) -> Result<(), String> {
         .skip(2) // Table header and separator.
         .map(|line| line.split('|').map(str::trim).collect::<Vec<_>>())
         .collect();
-    if rows.len() != cheating.len() + honest.len() {
-        return Err(format!("expected nine proof cases, found {}", rows.len()));
+    if rows.len() < 20 {
+        return Err(format!(
+            "expected at least 20 proof cases, found {}",
+            rows.len()
+        ));
+    }
+    let mut seen_ids = std::collections::BTreeSet::new();
+    for row in &rows {
+        let ["", name, category, scenario, outcome, ""] = row.as_slice() else {
+            return Err(format!("malformed proof-case table row: {row:?}"));
+        };
+        if !name.starts_with('`') || !name.ends_with('`') || name.len() <= 2 {
+            return Err(format!("invalid backticked case id: {name}"));
+        }
+        if !seen_ids.insert(*name) {
+            return Err(format!("duplicate proof case id: {name}"));
+        }
+        if !matches!(*category, "Cheating" | "Careless" | "Honest") {
+            return Err(format!("unexpected kind `{category}` for {name}"));
+        }
+        if scenario.is_empty() {
+            return Err(format!("empty scenario for {name}"));
+        }
+        if !matches!(*outcome, "Blocked" | "Labelled" | "Passed") {
+            return Err(format!("unexpected expected result `{outcome}` for {name}"));
+        }
     }
     for (cases, kind, expected) in [
         (cheating.as_slice(), "Cheating", "Blocked"),
