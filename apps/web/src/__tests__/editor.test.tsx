@@ -1,5 +1,6 @@
 import { PrdEditor } from "../components/PrdEditor";
-import type { PrdDocumentResponseV2 } from "../api/schema.generated";
+import { TaskEditor } from "../components/TaskEditor";
+import type { PrdDocumentResponseV2, TaskInspectionResponseV2 } from "../api/schema.generated";
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "../App";
@@ -82,10 +83,8 @@ describe("Task & PRD inline word processor, localStorage drafts, and CAS 409 rec
     fireEvent.click(screen.getByRole("button", { name: "Save New Version (v2)" }));
     const expectedMarkdown = "# New\r\nSummary\r\n" + fragment + "End";
     expect(onSavePrd.mock.calls[0]?.[0].markdown).toBe(expectedMarkdown);
-    const { getRetryRequest } = onRegisterCasHandlers.mock.calls.at(-1)?.[0];
-    expect(getRetryRequest({ ...prd, revision: 2 }).request.markdown).toBe(expectedMarkdown);
 
-    const latest = { ...prd, revision: 2, markdown: "A\nB\rC\nD" };
+    const latest = { ...prd, revision: 2, markdown: "A\nB\rC\nD", source_digest: "b".repeat(64) };
     const handlers = onRegisterCasHandlers.mock.calls.at(-1)?.[0];
     act(() => handlers.adoptServer(latest));
     for (const [edit, expected] of [
@@ -93,10 +92,11 @@ describe("Task & PRD inline word processor, localStorage drafts, and CAS 409 rec
       ["A\nB\nC\nD", "A\nB\rC\nD"],
       ["A\nB\n\nD", "A\nB\r\r\nD"],
     ] as const) {
+      onSavePrd.mockClear();
       fireEvent.change(textarea, { target: { value: edit } });
       expect(textarea.value).toBe(edit);
-      expect(onRegisterCasHandlers.mock.calls.at(-1)?.[0].getRetryRequest(latest).request.markdown)
-        .toBe(expected);
+      fireEvent.click(screen.getByRole("button", { name: "Save New Version (v2)" }));
+      expect(onSavePrd.mock.calls[0]?.[0].markdown).toBe(expected);
     }
   });
 
@@ -1038,5 +1038,78 @@ describe("Task & PRD inline word processor, localStorage drafts, and CAS 409 rec
       (screen.getByRole("button", { name: "Reconcile to v2" }) as HTMLButtonElement).disabled,
     ).toBe(true);
     expect(screen.queryByLabelText("Saved PRD details")).toBeNull();
+  });
+
+  it("F1: TaskEditor rejects missing-base drafts fail-closed instead of adopting server revision", () => {
+    window.localStorage.setItem(
+      `anvil:draft:task:${REPO_ID}:PRD-default:T001`,
+      JSON.stringify({
+        baseRevision: null,
+        updatedAt: "",
+        value: {
+          title: "Unbound rogue task title",
+          priority: "high",
+          description: "Should never be restored",
+          acceptanceCriteriaText: "",
+          verificationCommandsText: "",
+          likelyFilesText: "",
+          revisionNote: "",
+        },
+      }),
+    );
+
+    const inspection = {
+      api_version: "2.0",
+      repository_id: REPO_ID,
+      prd_id: "PRD-default",
+      task_id: "T001",
+      stored_task_id: "T001",
+      revision: 4,
+      editable: true,
+      actions: [],
+      attempt_view: { current: null, history: null },
+      evidence_preflight: { ok: true, missing: [], warnings: [] },
+      execution: {
+        supported: false,
+        available_harnesses: [],
+        active_runs: [],
+        recent_runs: [],
+      },
+      git_diff: null,
+      task: {
+        title: "Canonical server title",
+        priority: "medium",
+        status: "ready",
+        description: "Server description",
+        acceptance_criteria: [],
+        verification: { commands: [] },
+        likely_files: [],
+        unplanned: false,
+      },
+    } as unknown as TaskInspectionResponseV2;
+
+    const onSaveRevision = vi.fn();
+    render(
+      <TaskEditor
+        repositoryId={REPO_ID}
+        inspection={inspection}
+        workflowEnabled
+        saving={false}
+        executionBusy={false}
+        executionStatus={null}
+        onSaveRevision={onSaveRevision}
+        onRequestAction={vi.fn()}
+        onPreviewRun={vi.fn()}
+        onPreviewContinue={vi.fn()}
+        onPreviewCapabilities={vi.fn()}
+        onRegisterCasHandlers={vi.fn()}
+      />,
+    );
+
+    const titleInput = screen.getByLabelText<HTMLInputElement>("Title");
+    expect(titleInput.value).toBe("Canonical server title");
+    expect(screen.queryByText("Unsaved draft")).toBeNull();
+    fireEvent.keyDown(window, { key: "s", metaKey: true });
+    expect(onSaveRevision).not.toHaveBeenCalled();
   });
 });

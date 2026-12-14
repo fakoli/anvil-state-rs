@@ -19,7 +19,10 @@ function normalizeDigest(value: unknown): string | null {
   return typeof value === "string" && value.trim().length > 0 ? value.trim() : null;
 }
 
-function readStoredDraft<T>(key: string): StoredDraftEnvelope<T> | null {
+function readStoredDraft<T>(
+  key: string,
+  allowMissingBase: boolean,
+): StoredDraftEnvelope<T> | null {
   if (typeof window === "undefined") {
     return null;
   }
@@ -34,6 +37,9 @@ function readStoredDraft<T>(key: string): StoredDraftEnvelope<T> | null {
         typeof parsed.baseRevision === "number" && Number.isFinite(parsed.baseRevision)
           ? parsed.baseRevision
           : null;
+      if (baseRevision === null && !allowMissingBase) {
+        return null;
+      }
       return {
         baseRevision,
         baseDigest: normalizeDigest(parsed.baseDigest),
@@ -74,6 +80,7 @@ export interface UseLocalDraftOptions<T> {
   serverRevision: number;
   serverDigest?: string | null;
   serverValue: T;
+  allowMissingBase?: boolean;
   isEqual?: (a: T, b: T) => boolean;
 }
 
@@ -101,11 +108,15 @@ export function useLocalDraft<T>({
   serverRevision,
   serverDigest,
   serverValue,
+  allowMissingBase = false,
   isEqual = defaultEqual,
 }: UseLocalDraftOptions<T>): UseLocalDraftResult<T> {
   const trackDigest = serverDigest !== undefined;
   const normalizedServerDigest = normalizeDigest(serverDigest);
-  const initialStored = useMemo(() => readStoredDraft<T>(storageKey), [storageKey]);
+  const initialStored = useMemo(
+    () => readStoredDraft<T>(storageKey, allowMissingBase),
+    [storageKey, allowMissingBase],
+  );
 
   const [value, setLocalValue] = useState<T>(() =>
     initialStored ? initialStored.value : serverValue,
@@ -132,7 +143,7 @@ export function useLocalDraft<T>({
 
   // Synchronize clean fields before the new server revision becomes interactive.
   useLayoutEffect(() => {
-    const stored = readStoredDraft<T>(storageKey);
+    const stored = readStoredDraft<T>(storageKey, allowMissingBase);
     if (prevKeyRef.current !== storageKey) {
       prevKeyRef.current = storageKey;
       prevServerRevisionRef.current = serverRevision;
@@ -174,7 +185,7 @@ export function useLocalDraft<T>({
         setDraftBaseDigest(normalizedServerDigest);
       }
     }
-  }, [storageKey, serverRevision, normalizedServerDigest, serverValue]);
+  }, [storageKey, serverRevision, normalizedServerDigest, serverValue, allowMissingBase]);
 
   const setValue = useCallback(
     (next: T | ((prev: T) => T)) => {

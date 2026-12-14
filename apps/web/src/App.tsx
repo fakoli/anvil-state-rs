@@ -40,7 +40,7 @@ import { LeftPane } from "./components/LeftPane";
 import { NavigationRail } from "./components/NavigationRail";
 import type { WorkbenchLens } from "./components/NavigationRail";
 import { OpenRepositoryModal } from "./components/OpenRepositoryModal";
-import { PrdEditor } from "./components/PrdEditor";
+import { getVerifiedPrdDigest, PrdEditor } from "./components/PrdEditor";
 import { ReviewInbox } from "./components/ReviewInbox";
 import { SettingsModal } from "./components/SettingsModal";
 import { SplitPane } from "./components/SplitPane";
@@ -259,12 +259,7 @@ export function App({ client: providedClient, createEventSource }: AppProps) {
     adoptServer: (latest: TaskInspectionResponseV2) => void;
   } | null>(null);
   const prdCasHandlersRef = useRef<{
-    getRetryRequest: (latest: PrdDocumentResponseV2) => {
-      request: PrdReviseRequestV2;
-      localSummary: string;
-      applySaved: (updated: PrdDocumentResponseV2) => void;
-    };
-    rebindToLatest?: (latest: PrdDocumentResponseV2) => void;
+    rebindToLatest: (latest: PrdDocumentResponseV2) => void;
     adoptServer: (latest: PrdDocumentResponseV2) => void;
   } | null>(null);
 
@@ -1810,11 +1805,7 @@ export function App({ client: providedClient, createEventSource }: AppProps) {
           return;
         }
         casLatestPrdRef.current = latest;
-        const verifiedAvailable =
-          latest.content_available &&
-          latest.markdown != null &&
-          Boolean(latest.source_digest) &&
-          (!latest.content_digest || latest.source_digest === latest.content_digest);
+        const verifiedAvailable = getVerifiedPrdDigest(latest) !== null;
         setCasConflict((prev) =>
           prev
             ? {
@@ -1877,10 +1868,10 @@ export function App({ client: providedClient, createEventSource }: AppProps) {
       // Explicit reconciliation for PRDs: bind the draft base to the compared verified revision
       // and close the conflict modal without auto-submitting; Save New Version is a separate action.
       setPrdDocument(latest);
-      prdCasHandlersRef.current.rebindToLatest?.(latest);
+      prdCasHandlersRef.current.rebindToLatest(latest);
       setCasConflict(null);
     }
-  }, [casConflict, handleSaveTaskRevision, handleSavePrdRevision]);
+  }, [casConflict, handleSaveTaskRevision]);
 
   const handleTaskActionForTarget = useCallback(
     (prdId: string, taskId: string, actionId: string) => {
@@ -2268,12 +2259,7 @@ export function App({ client: providedClient, createEventSource }: AppProps) {
 
   const handleRegisterPrdCasHandlers = useCallback(
     (handlers: {
-      getRetryRequest: (latest: PrdDocumentResponseV2) => {
-        request: PrdReviseRequestV2;
-        localSummary: string;
-        applySaved: (updated: PrdDocumentResponseV2) => void;
-      };
-      rebindToLatest?: (latest: PrdDocumentResponseV2) => void;
+      rebindToLatest: (latest: PrdDocumentResponseV2) => void;
       adoptServer: (latest: PrdDocumentResponseV2) => void;
     } | null) => {
       prdCasHandlersRef.current = handlers;

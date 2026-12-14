@@ -7,6 +7,18 @@ import type {
 import { buildPrdDraftKey, useLocalDraft } from "../hooks/useLocalDraft";
 import { MarkdownPreview } from "./MarkdownPreview";
 
+export function getVerifiedPrdDigest(prd: PrdDocumentResponseV2): string | null {
+  if (
+    !prd.content_available ||
+    prd.markdown == null ||
+    !prd.source_digest ||
+    (prd.content_digest && prd.source_digest !== prd.content_digest)
+  ) {
+    return null;
+  }
+  return prd.source_digest;
+}
+
 export interface PrdEditorProps {
   repositoryId: string;
   prd: PrdDocumentResponseV2;
@@ -20,12 +32,7 @@ export interface PrdEditorProps {
   ) => void;
   onRequestPrdAction: (request: PrdActionPreviewRequestV2) => void;
   onRegisterCasHandlers: (handlers: {
-    getRetryRequest: (latest: PrdDocumentResponseV2) => {
-      request: PrdReviseRequestV2;
-      localSummary: string;
-      applySaved: (updated: PrdDocumentResponseV2) => void;
-    };
-    rebindToLatest?: (latest: PrdDocumentResponseV2) => void;
+    rebindToLatest: (latest: PrdDocumentResponseV2) => void;
     adoptServer: (latest: PrdDocumentResponseV2) => void;
   } | null) => void;
 }
@@ -176,13 +183,7 @@ export function PrdEditor({
 
   const storageKey = buildPrdDraftKey(repositoryId, prd.prd_id);
   const serverMarkdown = prd.markdown ?? "";
-  const verifiedServerDigest =
-    prd.content_available &&
-    prd.markdown != null &&
-    prd.source_digest &&
-    (!prd.content_digest || prd.source_digest === prd.content_digest)
-      ? prd.source_digest
-      : null;
+  const verifiedServerDigest = getVerifiedPrdDigest(prd);
 
   const {
     value: markdown,
@@ -201,16 +202,13 @@ export function PrdEditor({
     serverRevision: prd.revision,
     serverDigest: verifiedServerDigest,
     serverValue: serverMarkdown,
+    allowMissingBase: true,
   });
 
   const canEdit = workflowEnabled && prd.content_available;
   const canEditDraft = canEdit || (workflowEnabled && dirty);
   const needsReconciliation = dirty && (isBaseMissing || isBaseMismatched);
-  const canReconcile =
-    needsReconciliation &&
-    verifiedServerDigest !== null &&
-    prd.content_available &&
-    prd.markdown != null;
+  const canReconcile = needsReconciliation && verifiedServerDigest !== null;
   const canSave = canEdit && dirty && !saving && Boolean(markdown.trim()) && !isBaseMissing;
 
   const triggerSave = useCallback(() => {
@@ -233,25 +231,8 @@ export function PrdEditor({
 
   useEffect(() => {
     onRegisterCasHandlers({
-      getRetryRequest: (latest) => ({
-        request: {
-          expected_revision: latest.revision,
-          ...(latest.source_digest ? { expected_source_digest: latest.source_digest } : {}),
-          markdown,
-        },
-        localSummary: markdown,
-        applySaved: (updated) => {
-          markSavedRevision(updated.revision, updated.markdown ?? "", updated.source_digest ?? null);
-        },
-      }),
       rebindToLatest: (latest) => {
-        const latestVerifiedDigest =
-          latest.content_available &&
-          latest.markdown != null &&
-          latest.source_digest &&
-          (!latest.content_digest || latest.source_digest === latest.content_digest)
-            ? latest.source_digest
-            : null;
+        const latestVerifiedDigest = getVerifiedPrdDigest(latest);
         if (latestVerifiedDigest) {
           rebindDraftBase(latest.revision, latestVerifiedDigest);
         }
@@ -261,7 +242,7 @@ export function PrdEditor({
       },
     });
     return () => onRegisterCasHandlers(null);
-  }, [markdown, markSavedRevision, rebindDraftBase, onRegisterCasHandlers]);
+  }, [markSavedRevision, rebindDraftBase, onRegisterCasHandlers]);
 
   useLayoutEffect(() => {
     if (shortcutDisabled) {
