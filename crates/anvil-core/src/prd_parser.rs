@@ -2149,7 +2149,7 @@ fn parse_optional_bullet_section(
             format!("Unused text in '## {key}': \"{preview}\""),
         );
     }
-    bullets.into_iter().map(|(_, text)| text).collect()
+    bullets.into_iter().map(|b| b.text).collect()
 }
 
 // Strip only comments recognized by CommonMark. A literal `<!--` in inline
@@ -2247,13 +2247,20 @@ fn strip_bullet_prefix(trimmed: &str) -> Option<&str> {
         .or_else(|| trimmed.strip_prefix("* "))
 }
 
+struct ExtractedBullet {
+    start_idx: usize,
+    end_idx: usize,
+    text: String,
+}
+
 struct ExtractedBullets {
-    bullets: Vec<(usize, String)>,
+    bullets: Vec<ExtractedBullet>,
     unclaimed: Vec<(usize, String)>,
 }
 
 struct ActiveBullet {
     start_idx: usize,
+    last_idx: usize,
     base_indent: usize,
     text: String,
     blanks: usize,
@@ -2270,17 +2277,21 @@ struct ActiveUnclaimed {
 /// nested bullets, and fenced code blocks under each bullet (`R001`), and return
 /// any unclaimed non-empty blocks with their 0-based relative start lines (`R002`).
 fn extract_bullets_with_unclaimed(body: &str) -> ExtractedBullets {
-    let mut bullets: Vec<(usize, String)> = Vec::new();
+    let mut bullets: Vec<ExtractedBullet> = Vec::new();
     let mut unclaimed: Vec<(usize, String)> = Vec::new();
 
     let mut cur_bullet: Option<ActiveBullet> = None;
     let mut cur_unclaimed: Option<ActiveUnclaimed> = None;
 
-    let flush_bullet = |slot: &mut Option<ActiveBullet>, out: &mut Vec<(usize, String)>| {
+    let flush_bullet = |slot: &mut Option<ActiveBullet>, out: &mut Vec<ExtractedBullet>| {
         if let Some(active) = slot.take() {
             let trimmed = active.text.trim();
             if !trimmed.is_empty() {
-                out.push((active.start_idx, trimmed.to_owned()));
+                out.push(ExtractedBullet {
+                    start_idx: active.start_idx,
+                    end_idx: active.last_idx.saturating_add(1),
+                    text: trimmed.to_owned(),
+                });
             }
         }
     };
@@ -2304,6 +2315,7 @@ fn extract_bullets_with_unclaimed(body: &str) -> ExtractedBullets {
         {
             active.text.push('\n');
             active.text.push_str(line.trim_end());
+            active.last_idx = idx;
             active.blanks = 0;
             if is_fence_close(line.trim_start(), ch, min_len) {
                 active.fence = None;
@@ -2311,12 +2323,12 @@ fn extract_bullets_with_unclaimed(body: &str) -> ExtractedBullets {
             continue;
         }
 
-        // 2. Inside an unclaimed fenced code block
+        // 2. Inside an unclaimed top-level fenced code block (CommonMark 0..=3 spaces)
         if let Some(ref mut active) = cur_unclaimed
             && let Some((ch, min_len)) = active.fence
         {
             active.lines.push(line.trim_end().to_owned());
-            if is_fence_close(line.trim_start(), ch, min_len) {
+            if is_fence_close(line, ch, min_len) {
                 active.fence = None;
             }
             continue;
@@ -2346,6 +2358,7 @@ fn extract_bullets_with_unclaimed(body: &str) -> ExtractedBullets {
                     active.text.push('\n');
                 }
                 active.text.push_str(line.trim_end());
+                active.last_idx = idx;
                 active.blanks = 0;
                 active.fence = Some((ch, len));
                 continue;
@@ -2361,6 +2374,7 @@ fn extract_bullets_with_unclaimed(body: &str) -> ExtractedBullets {
                     active.text.push('\n');
                 }
                 active.text.push_str(line.trim_end());
+                active.last_idx = idx;
                 active.blanks = 0;
                 continue;
             }
@@ -2372,6 +2386,7 @@ fn extract_bullets_with_unclaimed(body: &str) -> ExtractedBullets {
                 if !first.is_empty() {
                     cur_bullet = Some(ActiveBullet {
                         start_idx: idx,
+                        last_idx: idx,
                         base_indent: indent,
                         text: first.to_owned(),
                         blanks: 0,
@@ -2385,6 +2400,7 @@ fn extract_bullets_with_unclaimed(body: &str) -> ExtractedBullets {
             if active.blanks == 0 {
                 active.text.push(' ');
                 active.text.push_str(trimmed);
+                active.last_idx = idx;
                 continue;
             }
 
@@ -2392,6 +2408,7 @@ fn extract_bullets_with_unclaimed(body: &str) -> ExtractedBullets {
             if is_indented {
                 active.text.push_str("\n\n");
                 active.text.push_str(trimmed);
+                active.last_idx = idx;
                 active.blanks = 0;
                 continue;
             }
@@ -2409,6 +2426,7 @@ fn extract_bullets_with_unclaimed(body: &str) -> ExtractedBullets {
             if !first.is_empty() {
                 cur_bullet = Some(ActiveBullet {
                     start_idx: idx,
+                    last_idx: idx,
                     base_indent: indent,
                     text: first.to_owned(),
                     blanks: 0,
@@ -2439,7 +2457,7 @@ fn extract_bullets_with_unclaimed(body: &str) -> ExtractedBullets {
     ExtractedBullets { bullets, unclaimed }
 }
 
-fn extract_bullets(body: &str) -> Vec<(usize, String)> {
+fn extract_bullets_with_spans(body: &str) -> Vec<ExtractedBullet> {
     extract_bullets_with_unclaimed(body).bullets
 }
 
@@ -2460,12 +2478,12 @@ fn parse_requirements_section(
         for (offset, line) in block.lines().enumerate() {
             let trimmed = line.trim();
             if let Some((ch, min_len)) = fence {
-                if is_fence_close(trimmed, ch, min_len) {
+                if is_fence_close(line, ch, min_len) {
                     fence = None;
                 }
                 continue;
             }
-            if let Some((ch, len, _info)) = parse_fence_open(trimmed) {
+            if let Some((ch, len, _info)) = parse_fence_open(line) {
                 fence = Some((ch, len));
                 continue;
             }
@@ -2494,7 +2512,12 @@ fn parse_requirements_section(
         }
     }
 
-    for (rel_idx, item) in bullets {
+    for ExtractedBullet {
+        start_idx: rel_idx,
+        text: item,
+        ..
+    } in bullets
+    {
         let line_no = section_start_line + rel_idx;
         if let Some((prefix, rest)) = item.split_once(':') {
             let trimmed_prefix = prefix.trim();
@@ -2873,12 +2896,12 @@ fn inspect_h3_section_preamble(
         for (offset, line) in block.lines().enumerate() {
             let trimmed = line.trim();
             if let Some((ch, min_len)) = fence {
-                if is_fence_close(trimmed, ch, min_len) {
+                if is_fence_close(line, ch, min_len) {
                     fence = None;
                 }
                 continue;
             }
-            if let Some((ch, len, _info)) = parse_fence_open(trimmed) {
+            if let Some((ch, len, _info)) = parse_fence_open(line) {
                 fence = Some((ch, len));
                 continue;
             }
@@ -4482,6 +4505,7 @@ struct AnchoredNeedsDecision {
 struct AnchoredOpenQuestion {
     item: PrdDecisionItem,
     line_idx: usize,
+    end_line_idx: usize,
 }
 
 // Packets group nested decisions with their parent. Parse the original list
@@ -4886,21 +4910,26 @@ fn extract_open_questions_anchored(
     };
     let start_line = byte_offset_to_line(&line_starts, body_start);
     let body = strip_html_comments_preserving_lines(&markdown[body_start..body_end]);
-    let raw_bullets: Vec<(usize, String)> = extract_bullets(&body)
+    let raw_bullets: Vec<ExtractedBullet> = extract_bullets_with_spans(&body)
         .into_iter()
-        .filter(|(_, text)| !is_none_placeholder(text))
+        .filter(|b| !is_none_placeholder(&b.text))
         .collect();
 
     let mut reserved_ids = resolved_ids.clone();
-    for (_, question) in &raw_bullets {
-        if let Some(explicit) = extract_leading_decision_id(question) {
+    for bullet in &raw_bullets {
+        if let Some(explicit) = extract_leading_decision_id(&bullet.text) {
             reserved_ids.insert(explicit);
         }
     }
 
     let mut out = Vec::new();
     let mut next_auto: usize = 1;
-    for (rel_idx, question) in raw_bullets {
+    for ExtractedBullet {
+        start_idx: rel_idx,
+        end_idx: rel_end_idx,
+        text: question,
+    } in raw_bullets
+    {
         let id = if let Some(explicit) = extract_leading_decision_id(&question) {
             if resolved_ids.contains(&explicit) {
                 continue;
@@ -4916,7 +4945,9 @@ fn extract_open_questions_anchored(
                 }
             }
         };
-        let line_idx = start_line.saturating_sub(1).saturating_add(rel_idx);
+        let base_line_idx = start_line.saturating_sub(1);
+        let line_idx = base_line_idx.saturating_add(rel_idx);
+        let end_line_idx = base_line_idx.saturating_add(rel_end_idx);
         let line_no = line_idx + 1;
         out.push(AnchoredOpenQuestion {
             item: PrdDecisionItem {
@@ -4930,6 +4961,7 @@ fn extract_open_questions_anchored(
                 line: Some(line_no),
             },
             line_idx,
+            end_line_idx,
         });
     }
 
@@ -4993,11 +5025,6 @@ pub fn extract_prd_decisions(prd_id: &str, markdown: &str) -> PrdDecisionsReport
             }
         }
     }
-}
-
-fn is_bullet_start(line: &str) -> bool {
-    let trimmed = line.trim_start();
-    trimmed.starts_with("- ") || trimmed.starts_with("* ") || trimmed.starts_with("+ ")
 }
 
 fn locate_root_h2_line_ranges(lines: &[String]) -> Vec<(String, usize, usize)> {
@@ -5162,20 +5189,11 @@ pub fn apply_prd_decision_resolution(
                 decision_id: dec_id.to_owned(),
             });
         }
-        let mut rm_end = rm_start + 1;
-        while rm_end < *oq_end {
-            let next_l = &lines[rm_end];
-            if next_l.trim().is_empty()
-                || is_bullet_start(next_l)
-                || parse_fence_open(next_l).is_some()
-                || parse_atx_heading_slice(next_l, 0, next_l.len(), 2).is_some()
-                || parse_atx_heading_slice(next_l, 0, next_l.len(), 3).is_some()
-                || next_l.trim_start().starts_with("<!--")
-            {
-                break;
-            }
-            rm_end += 1;
-        }
+        let rm_end = matched_oq
+            .end_line_idx
+            .max(rm_start.saturating_add(1))
+            .min(*oq_end)
+            .min(lines.len());
         let before = lines[rm_start..rm_end].join("\n");
         lines.drain(rm_start..rm_end);
         if rm_start > 0

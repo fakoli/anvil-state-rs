@@ -2502,3 +2502,142 @@ t1: not a malformed task label
         parsed.notices
     );
 }
+
+#[test]
+fn r2_f02_top_level_fenced_intro_ignores_four_space_indented_backticks() {
+    let md = "\
+# Project: Top-Level Fenced Intro
+
+## Summary
+
+Verify 4-space indented backticks inside top-level fenced intros do not prematurely close fences.
+
+## Goals
+
+- Keep CommonMark 0..=3 space rule for top-level fences.
+
+## Requirements
+
+```markdown
+Example snippet:
+    ```
+r1: still inside outer fence
+- still inside outer fence
+```
+
+- R001: Real requirement after fenced intro.
+
+## Features
+
+```markdown
+Example feature snippet:
+    ```
+f1: still inside outer fence
+- bullet still inside outer fence
+```
+
+### F001: Real feature
+
+**Requirements:** R001
+
+## Tasks
+
+```markdown
+Example task snippet:
+    ```
+t1: still inside outer fence
+- bullet still inside outer fence
+```
+
+### T001: Real task
+
+**Feature:** F001
+**Priority:** high
+**Acceptance criteria:**
+- Top-level fenced intro stays closed only at 0..=3 spaces.
+";
+    let parsed = parse_prd(md).expect("4-space indented backticks must not close top-level fence");
+    assert_eq!(parsed.requirements.len(), 1);
+    assert_eq!(parsed.requirements[0].id, "R001");
+    assert_eq!(parsed.features.len(), 1);
+    assert_eq!(parsed.tasks.len(), 1);
+    assert_eq!(
+        parsed.notices.len(),
+        3,
+        "expected 3 intro notices, got: {:?}",
+        parsed.notices
+    );
+}
+
+#[test]
+fn r2_f03_resolving_multiline_open_question_drains_nested_bullets_paragraphs_and_fences() {
+    use anvil_core::{apply_prd_decision_resolution, extract_prd_decisions};
+
+    let md = "\
+# Project: Multiline Open Question Resolution
+
+## Summary
+
+Resolving a multiline open question removes all nested content cleanly.
+
+## Goals
+
+- Leave zero orphaned sub-bullets or phantom open questions.
+
+## Requirements
+
+- R001: Drain full multiline open question span on resolution.
+
+## Open Questions
+
+- OQ001: Which serialization layout should we standardize on?
+  - Option A: compact canonical JSON
+  - Option B: indented canonical JSON
+
+  Additional indented continuation paragraph explaining trade-offs.
+
+  ```json
+  {\"option\": \"A\"}
+  ```
+- OQ002: Should we retain legacy aliases?
+
+## Decisions
+
+- None yet.
+";
+    let before = extract_prd_decisions("PRD-oq-span", md);
+    assert_eq!(before.decisions.len(), 2);
+    assert_eq!(before.decisions[0].id, "OQ001");
+    assert_eq!(before.decisions[1].id, "OQ002");
+
+    let resolved =
+        apply_prd_decision_resolution("PRD-oq-span", md, "OQ001", "Use compact canonical JSON.")
+            .expect("resolving multiline OQ001 must succeed");
+
+    assert!(
+        !resolved.updated_markdown.contains("Option A"),
+        "nested sub-bullet must be drained:\n{}",
+        resolved.updated_markdown
+    );
+    assert!(
+        !resolved
+            .updated_markdown
+            .contains("Additional indented continuation paragraph"),
+        "blank-line-separated continuation paragraph must be drained:\n{}",
+        resolved.updated_markdown
+    );
+    assert!(
+        !resolved.updated_markdown.contains(r#"{"option": "A"}"#),
+        "fenced block under resolved open question must be drained:\n{}",
+        resolved.updated_markdown
+    );
+
+    let after = extract_prd_decisions("PRD-oq-span", &resolved.updated_markdown);
+    assert_eq!(
+        after.decisions.len(),
+        1,
+        "zero phantom open questions should remain, got: {:?}",
+        after.decisions
+    );
+    assert_eq!(after.decisions[0].id, "OQ002");
+}
