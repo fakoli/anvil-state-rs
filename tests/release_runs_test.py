@@ -24,10 +24,30 @@ LINUX_CONTAINER_ARCH_BY_SYSTEM = {
     "aarch64-unknown-linux-gnu": "linux/arm64",
 }
 
-COMMIT_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
-SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
-IMAGE_DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
-ISO_UTC_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$")
+COMMIT_SHA_RE = re.compile(r"[0-9a-f]{40}")
+SHA256_HEX_RE = re.compile(r"[0-9a-f]{64}")
+IMAGE_DIGEST_RE = re.compile(r"sha256:[0-9a-f]{64}")
+ISO_UTC_RE = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z")
+
+GIT_ENV_STRIP_KEYS = frozenset(
+    {
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_COMMON_DIR",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    }
+)
+
+
+def _clean_git_env(extra: dict[str, str] | None = None) -> dict[str, str]:
+    env = {k: v for k, v in os.environ.items() if k not in GIT_ENV_STRIP_KEYS}
+    env["GIT_CONFIG_NOSYSTEM"] = "1"
+    env["GIT_CONFIG_GLOBAL"] = os.devnull
+    if extra:
+        env.update(extra)
+    return env
 
 
 def _is_strict_int(value: Any) -> bool:
@@ -45,6 +65,7 @@ def _is_strict_finite_number(value: Any) -> bool:
 def _is_git_ancestor(repo_root: Path, commit: str) -> bool:
     proc = subprocess.run(
         ["git", "-C", str(repo_root), "merge-base", "--is-ancestor", commit, "HEAD"],
+        env=_clean_git_env(),
         capture_output=True,
         text=True,
         timeout=15,
@@ -54,7 +75,7 @@ def _is_git_ancestor(repo_root: Path, commit: str) -> bool:
 
 
 def _is_valid_iso_utc(value: Any) -> bool:
-    if not isinstance(value, str) or not ISO_UTC_RE.match(value):
+    if not isinstance(value, str) or not ISO_UTC_RE.fullmatch(value):
         return False
     try:
         datetime.datetime.fromisoformat(value.replace("Z", "+00:00"))
@@ -102,21 +123,21 @@ def validate_release_runs(
             errors.append(f"{prefix}.status must be 'passed', got {entry.get('status')!r}")
 
         run_id = entry.get("run_id")
-        if not (_is_strict_int(run_id) and run_id > 0):
+        valid_run_id = _is_strict_int(run_id) and run_id > 0
+        if not valid_run_id:
             errors.append(f"{prefix}.run_id must be a positive int, got {run_id!r}")
 
         run_number = entry.get("run_number")
         if not (_is_strict_int(run_number) and run_number > 0):
             errors.append(f"{prefix}.run_number must be a positive int, got {run_number!r}")
 
-        expected_url = (
-            f"https://github.com/{EXPECTED_REPOSITORY}/actions/runs/{run_id}"
-            if _is_strict_int(run_id) and run_id > 0
-            else None
-        )
         run_url = entry.get("run_url")
-        if expected_url is None or run_url != expected_url:
-            errors.append(f"{prefix}.run_url must be {expected_url!r}, got {run_url!r}")
+        if valid_run_id:
+            expected_url = f"https://github.com/{EXPECTED_REPOSITORY}/actions/runs/{run_id}"
+            if run_url != expected_url:
+                errors.append(f"{prefix}.run_url must be {expected_url!r}, got {run_url!r}")
+        elif not (isinstance(run_url, str) and run_url.startswith("https://")):
+            errors.append(f"{prefix}.run_url must start with https://, got {run_url!r}")
 
         if not _is_valid_iso_utc(entry.get("recorded_at")):
             errors.append(
@@ -124,7 +145,7 @@ def validate_release_runs(
             )
 
         commit = entry.get("commit")
-        if not (isinstance(commit, str) and COMMIT_SHA_RE.match(commit)):
+        if not (isinstance(commit, str) and COMMIT_SHA_RE.fullmatch(commit)):
             errors.append(f"{prefix}.commit must be a 40-char lowercase hex SHA, got {commit!r}")
         elif not _is_git_ancestor(repo_root, commit):
             errors.append(f"{prefix}.commit {commit} is not an ancestor of HEAD in {repo_root}")
@@ -161,7 +182,7 @@ def validate_release_runs(
                     errors.append(f"{sp}.binary_archive must end with .tar.gz or .zip, got {archive!r}")
 
                 sha = sys_entry.get("sha256")
-                if not (isinstance(sha, str) and SHA256_HEX_RE.match(sha)):
+                if not (isinstance(sha, str) and SHA256_HEX_RE.fullmatch(sha)):
                     errors.append(f"{sp}.sha256 must be 64-char lowercase hex, got {sha!r}")
 
                 wheel = sys_entry.get("wheel_file")
@@ -169,7 +190,7 @@ def validate_release_runs(
                     errors.append(f"{sp}.wheel_file must end with .whl, got {wheel!r}")
 
                 wsha = sys_entry.get("wheel_sha256")
-                if not (isinstance(wsha, str) and SHA256_HEX_RE.match(wsha)):
+                if not (isinstance(wsha, str) and SHA256_HEX_RE.fullmatch(wsha)):
                     errors.append(f"{sp}.wheel_sha256 must be 64-char lowercase hex, got {wsha!r}")
 
                 smoke = sys_entry.get("smoke")
@@ -199,7 +220,7 @@ def validate_release_runs(
                                 f"{sp}.container.arch must be {expected_arch!r}, got {container.get('arch')!r}"
                             )
                         digest = container.get("image_digest")
-                        if not (isinstance(digest, str) and IMAGE_DIGEST_RE.match(digest)):
+                        if not (isinstance(digest, str) and IMAGE_DIGEST_RE.fullmatch(digest)):
                             errors.append(
                                 f"{sp}.container.image_digest must match sha256:<64-hex>, got {digest!r}"
                             )
@@ -238,7 +259,7 @@ def validate_release_runs(
                     f"{prefix}.provenance.release_bundle_artifact_id must be positive int, got {art_id!r}"
                 )
             bundle_sha = provenance.get("release_bundle_sha256")
-            if not (isinstance(bundle_sha, str) and SHA256_HEX_RE.match(bundle_sha)):
+            if not (isinstance(bundle_sha, str) and SHA256_HEX_RE.fullmatch(bundle_sha)):
                 errors.append(
                     f"{prefix}.provenance.release_bundle_sha256 must be 64-char lowercase hex, got {bundle_sha!r}"
                 )
@@ -253,13 +274,14 @@ def validate_release_runs(
 
 def _make_git_repo(root: Path) -> tuple[str, str]:
     """Create a disposable git repo and return `(ancestor_commit, orphan_commit)`."""
-    env = {
-        **os.environ,
-        "GIT_AUTHOR_NAME": "Release Test",
-        "GIT_AUTHOR_EMAIL": "release-test@example.test",
-        "GIT_COMMITTER_NAME": "Release Test",
-        "GIT_COMMITTER_EMAIL": "release-test@example.test",
-    }
+    env = _clean_git_env(
+        {
+            "GIT_AUTHOR_NAME": "Release Test",
+            "GIT_AUTHOR_EMAIL": "release-test@example.test",
+            "GIT_COMMITTER_NAME": "Release Test",
+            "GIT_COMMITTER_EMAIL": "release-test@example.test",
+        }
+    )
 
     def run_git(*args: str) -> str:
         proc = subprocess.run(
@@ -273,11 +295,11 @@ def _make_git_repo(root: Path) -> tuple[str, str]:
 
     root.mkdir(parents=True, exist_ok=True)
     run_git("init", "-b", "main")
-    run_git("commit", "--allow-empty", "-m", "ancestor")
+    run_git("-c", "commit.gpgsign=false", "commit", "--allow-empty", "-m", "ancestor")
     ancestor_sha = run_git("rev-parse", "HEAD")
-    run_git("commit", "--allow-empty", "-m", "head")
+    run_git("-c", "commit.gpgsign=false", "commit", "--allow-empty", "-m", "head")
     run_git("checkout", "--orphan", "unrelated-orphan")
-    run_git("commit", "--allow-empty", "-m", "orphan")
+    run_git("-c", "commit.gpgsign=false", "commit", "--allow-empty", "-m", "orphan")
     orphan_sha = run_git("rev-parse", "HEAD")
     run_git("checkout", "main")
     return ancestor_sha, orphan_sha
@@ -321,9 +343,43 @@ class ReleaseRunsTest(unittest.TestCase):
         cases = [
             ("missing sha256", lambda p: p["platforms"]["linux"]["systems"][0].pop("sha256")),
             ("short sha256", lambda p: p["platforms"]["linux"]["systems"][0].__setitem__("sha256", "abcd")),
+            (
+                "trailing newline sha256",
+                lambda p: p["platforms"]["linux"]["systems"][0].__setitem__(
+                    "sha256", p["platforms"]["linux"]["systems"][0]["sha256"] + "\n"
+                ),
+            ),
             ("uppercase wheel_sha256", lambda p: p["platforms"]["linux"]["systems"][0].__setitem__("wheel_sha256", "A" * 64)),
+            (
+                "trailing newline wheel_sha256",
+                lambda p: p["platforms"]["linux"]["systems"][0].__setitem__(
+                    "wheel_sha256", p["platforms"]["linux"]["systems"][0]["wheel_sha256"] + "\n"
+                ),
+            ),
             ("bad image_digest", lambda p: p["platforms"]["linux"]["systems"][0]["container"].__setitem__("image_digest", "a" * 64)),
+            (
+                "trailing newline image_digest",
+                lambda p: p["platforms"]["linux"]["systems"][0]["container"].__setitem__(
+                    "image_digest", p["platforms"]["linux"]["systems"][0]["container"]["image_digest"] + "\n"
+                ),
+            ),
             ("empty release_bundle_sha256", lambda p: p["platforms"]["linux"]["provenance"].__setitem__("release_bundle_sha256", "")),
+            (
+                "trailing newline release_bundle_sha256",
+                lambda p: p["platforms"]["linux"]["provenance"].__setitem__(
+                    "release_bundle_sha256", p["platforms"]["linux"]["provenance"]["release_bundle_sha256"] + "\n"
+                ),
+            ),
+            (
+                "trailing newline commit",
+                lambda p: p["platforms"]["linux"].__setitem__("commit", ancestor_sha + "\n"),
+            ),
+            (
+                "trailing newline recorded_at",
+                lambda p: p["platforms"]["linux"].__setitem__(
+                    "recorded_at", p["platforms"]["linux"]["recorded_at"] + "\n"
+                ),
+            ),
         ]
         for label, mutate in cases:
             with self.subTest(label=label):
