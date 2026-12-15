@@ -196,6 +196,12 @@ pub struct TaskView {
     /// Optional audited non-success closure disposition when `status == TaskStatus::Closed`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub closure_resolution: Option<ClosureResolution>,
+    /// Optional approved PRD revision that created or last updated this task (`R006`, `T102`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approved_prd_revision: Option<u64>,
+    /// Optional approved PRD revision requiring a fresh submission from an active claim holder (`R006`, `T004`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resubmission_required_revision: Option<u64>,
     /// Creation timestamp.
     pub created_at: Timestamp,
     /// Last update timestamp.

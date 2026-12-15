@@ -767,7 +767,9 @@ pub fn submit_automatic_sync(
 
     let (task, active_claim, snapshot) = prepare_automatic_submit(store, &task, &request, now)?;
     let source_repo_root = resolve_source_repo_root(request.working_dir)?;
-    let runner_cfg = build_runner_config(&request);
+    let effective_fresh = request.fresh || task.resubmission_required_revision.is_some();
+    let mut runner_cfg = build_runner_config(&request);
+    runner_cfg.fresh = effective_fresh;
     let commands = task.verification_contract.required_commands.clone();
 
     let mut prepared_results: Vec<PreparedCheckResult> = Vec::with_capacity(commands.len());
@@ -829,7 +831,9 @@ pub fn submit_automatic(
     }
 
     let (task, active_claim, snapshot) = prepare_automatic_submit(store, &task, &request, now)?;
-    let runner_cfg = build_runner_config(&request);
+    let effective_fresh = request.fresh || task.resubmission_required_revision.is_some();
+    let mut runner_cfg = build_runner_config(&request);
+    runner_cfg.fresh = effective_fresh;
     let commands = task.verification_contract.required_commands.clone();
 
     // Fast path: if `!fresh` and every required command already has an `R004` reusable pass for
@@ -903,9 +907,14 @@ pub fn submit_automatic(
         status: PendingCheckStatus::Queued,
         worker_attempts: 0,
         worker_pid: None,
-        fresh: request.fresh,
+        fresh: effective_fresh,
     };
-    store.record_check_queued(queued_data.clone(), request.actor.clone(), now)?;
+    store.record_check_queued_checked(
+        queued_data.clone(),
+        Some(task.revision),
+        request.actor.clone(),
+        now,
+    )?;
 
     // Spawn detached worker (external `anvil-rs` process when available, else detached thread
     // for in-process test harnesses like `mcp_tdd`). Best-effort cancel if spawning fails (`R2-F04`).
@@ -1031,7 +1040,8 @@ pub fn run_queued_check_worker(
             (None, TaskStatus::Done) => true,
             _ => false,
         };
-        if !custody_ok {
+        let stale_non_fresh = task.resubmission_required_revision.is_some() && !current.fresh;
+        if !custody_ok || stale_non_fresh {
             let _ = store.record_check_queued(
                 CheckQueuedData {
                     check_id: current.check_id.clone(),
@@ -1052,7 +1062,7 @@ pub fn run_queued_check_worker(
         }
 
         let next_attempts = current.worker_attempts.saturating_add(1);
-        store.record_check_queued(
+        match store.record_check_queued_checked(
             CheckQueuedData {
                 check_id: current.check_id.clone(),
                 task_id: current.task_id.clone(),
@@ -1065,9 +1075,19 @@ pub fn run_queued_check_worker(
                 worker_pid: Some(std::process::id()),
                 fresh: current.fresh,
             },
+            Some(task.revision),
             actor.clone(),
             now,
-        )?;
+        ) {
+            Ok(_) => {}
+            Err(
+                anvil_store::StoreError::Transition(_)
+                | anvil_store::StoreError::TaskRevisionConflict { .. },
+            ) => {
+                continue;
+            }
+            Err(err) => return Err(err.into()),
+        }
 
         // Any failure after transitioning to `Running` must transition the row out of `Running`
         // (`Cancelled`) so rows are never stranded with a dead PID (`F01`).
@@ -1513,6 +1533,7 @@ fn finalize_prepared_results(
                     let (new_claim_id, _) = store
                         .commit_automatic_submit_reopen_on_failure_with_labels(
                             &task.task_id,
+                            Some(task.revision),
                             Vec::new(),
                             reject_labels,
                             pending_for_commit,
@@ -1550,6 +1571,7 @@ fn finalize_prepared_results(
                 store.commit_automatic_submit_failure_with_labels(
                     &task.task_id,
                     active_claim.map(|c| &c.claim_id),
+                    Some(task.revision),
                     Vec::new(),
                     reject_labels,
                     pending_for_commit,
@@ -1577,6 +1599,7 @@ fn finalize_prepared_results(
         store.commit_automatic_submit_pass_with_labels(
             &task.task_id,
             active_claim.map(|c| &c.claim_id),
+            Some(task.revision),
             completed_payloads,
             pending_labels,
             actor.clone(),
@@ -1600,9 +1623,11 @@ fn finalize_prepared_results(
     if task.status == TaskStatus::Done {
         let lease_ttl = i64::try_from(config.default_lease_secs).unwrap_or(1800);
         let max_age = DEFAULT_MAX_CLAIM_AGE_SECS.max(lease_ttl);
-        let (new_claim_id, _) = store.commit_automatic_submit_reopen_on_failure(
+        let (new_claim_id, _) = store.commit_automatic_submit_reopen_on_failure_with_labels(
             &task.task_id,
+            Some(task.revision),
             completed_payloads,
+            Vec::new(),
             pending_update,
             ReopenClaimInput {
                 lease_ttl_secs: lease_ttl,
@@ -1632,10 +1657,12 @@ fn finalize_prepared_results(
         });
     }
 
-    store.commit_automatic_submit_failure(
+    store.commit_automatic_submit_failure_with_labels(
         &task.task_id,
         active_claim.map(|c| &c.claim_id),
+        Some(task.revision),
         completed_payloads,
+        Vec::new(),
         pending_update,
         actor.clone(),
         now,

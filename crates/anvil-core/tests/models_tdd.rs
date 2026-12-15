@@ -262,6 +262,7 @@ fn models_all_event_payload_variants_and_outer_envelope_deny_unknown_fields() {
                 conflict_groups: vec!["CG-T006.2-T007".to_owned()],
                 depends_on: vec![TaskId::new("T001.1").unwrap()],
                 verification_contract: VerificationContract::default(),
+                approved_prd_revision: None,
             }),
         ),
         (
@@ -275,6 +276,9 @@ fn models_all_event_payload_variants_and_outer_envelope_deny_unknown_fields() {
                 acceptance_criteria: Some(vec!["AC1 revised".to_owned()]),
                 verification_commands: Some(vec!["cargo test --locked -p anvil-core".to_owned()]),
                 conflict_files: Some(vec!["crates/anvil-core/src/models.rs".to_owned()]),
+                depends_on: None,
+                approved_prd_revision: None,
+                resubmission_required_revision: None,
                 note: Some("Clarified acceptance contract".to_owned()),
             }),
         ),
@@ -464,7 +468,7 @@ fn models_enums_serialize_snake_case_match_display_and_reject_unknown_variants()
     }
     assert!(serde_json::from_str::<PrdStatus>(r#""unknown""#).is_err());
 
-    assert_eq!(TaskStatus::ALL.len(), 12);
+    assert_eq!(TaskStatus::ALL.len(), 13);
     for status in TaskStatus::ALL {
         let s = serde_json::to_string(&status).unwrap();
         assert_eq!(s, format!("\"{status}\""));
@@ -675,6 +679,9 @@ fn models_task_priority_status_editability_and_task_revised_roundtrip() {
         acceptance_criteria: None,
         verification_commands: None,
         conflict_files: None,
+        depends_on: None,
+        approved_prd_revision: None,
+        resubmission_required_revision: None,
         note: None,
     };
     let val = serde_json::to_value(&minimal).unwrap();

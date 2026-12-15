@@ -120,7 +120,7 @@ export function LeftPane({
       }
       const entry = counts.get(task.prd_id) ?? { total: 0, terminal: 0 };
       entry.total += 1;
-      if (task.status === "done" || task.status === "closed") {
+      if (task.status === "done" || task.status === "closed" || task.status === "withdrawn") {
         entry.terminal += 1;
       }
       counts.set(task.prd_id, entry);

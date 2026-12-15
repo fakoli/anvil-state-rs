@@ -120,6 +120,7 @@ export function statusToColumn(status: string): KanbanColumnId {
     case "closed":
     case "cancelled":
     case "accepted":
+    case "withdrawn":
       return "closed";
     default:
       return "backlog";

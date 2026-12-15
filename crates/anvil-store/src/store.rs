@@ -194,6 +194,8 @@ pub struct ReviseTaskInput {
 pub enum BatchMutation {
     /// Create a new task in `drafted` state under an owning PRD.
     CreateTask(CreateTaskInput),
+    /// Revise an existing task specification atomically as part of an approved PRD revision (`R006`, `T004`).
+    ReviseTask(TaskRevisedData),
     /// Transition a task through the state machine.
     TransitionTask(TransitionTaskInput),
 }
@@ -1138,6 +1140,7 @@ impl Store {
                         required_commands: vec![check],
                         ..VerificationContract::default()
                     },
+                    approved_prd_revision: None,
                 });
                 self.append_and_project_locked(lock, conn, actor, now, payload)?;
                 Ok(task_id)
@@ -1200,6 +1203,7 @@ impl Store {
                 conflict_groups,
                 depends_on: input.depends_on,
                 verification_contract: input.verification_contract,
+                approved_prd_revision: None,
             });
             self.append_and_project_locked(lock, conn, actor, now, payload)
         })
@@ -1471,6 +1475,9 @@ impl Store {
                 acceptance_criteria,
                 verification_commands,
                 conflict_files,
+                depends_on: None,
+                approved_prd_revision: None,
+                resubmission_required_revision: None,
                 note,
             });
             self.append_and_project_locked(lock, conn, actor, now, payload)
@@ -1636,6 +1643,64 @@ impl Store {
         self.run_batch_mutations(mutations, actor, now, kind)
     }
 
+    /// Atomically apply an approved PRD revision to the task table in a single transaction (`R006`, `T004`):
+    /// creates added tasks (and promotes them to `ready`), revises changed pre-claim tasks in place,
+    /// marks changed active tasks as requiring a fresh submission while preserving active claims,
+    /// withdraws removed pre-claim tasks, and records zero events when nothing changed.
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_approved_revision_plan(
+        &self,
+        inspected: &PrdView,
+        expected: &ExpectedPrdRevision,
+        planned: Vec<(CreateTaskInput, TaskPriority)>,
+        revisions: Vec<TaskRevisedData>,
+        withdrawals: Vec<TransitionTaskInput>,
+        extras: Vec<CreateTaskInput>,
+        actor: ActorId,
+        now: Timestamp,
+        from_approved_snapshot: bool,
+    ) -> Result<Vec<Event>, StoreError> {
+        if planned
+            .iter()
+            .map(|(task, _)| task)
+            .chain(&extras)
+            .any(|task| task.prd_id != inspected.prd_id)
+        {
+            return Err(TransitionError::OwningPrdLineageMismatch {
+                prd_id: inspected.prd_id.to_string(),
+                reason: "plan contains tasks for another PRD".to_owned(),
+            }
+            .into());
+        }
+        let mut priorities = Vec::with_capacity(planned.len());
+        let mut mutations = Vec::with_capacity(
+            planned.len() * 3 + revisions.len() + withdrawals.len() + extras.len(),
+        );
+        let mut promotions = Vec::with_capacity(planned.len() * 2);
+        for (task, priority) in planned {
+            priorities.push(priority);
+            for to in [TaskStatus::Reviewed, TaskStatus::Ready] {
+                promotions.push(BatchMutation::TransitionTask(TransitionTaskInput {
+                    task_id: task.task_id.clone(),
+                    to,
+                    reason: None,
+                }));
+            }
+            mutations.push(BatchMutation::CreateTask(task));
+        }
+        mutations.extend(extras.into_iter().map(BatchMutation::CreateTask));
+        mutations.extend(promotions);
+        mutations.extend(revisions.into_iter().map(BatchMutation::ReviseTask));
+        mutations.extend(withdrawals.into_iter().map(BatchMutation::TransitionTask));
+        let kind = BatchKind::Plan {
+            inspected,
+            expected,
+            priorities: &priorities,
+            from_approved_snapshot,
+        };
+        self.run_batch_mutations(mutations, actor, now, kind)
+    }
+
     /// Atomically apply multiple task status transitions in a single lock, fsync, and SQLite
     /// transaction (`R003`).
     ///
@@ -1771,6 +1836,8 @@ impl Store {
                 prd_cache.insert(prd.prd_id.clone(), (prd, lineage));
             }
             let mut task_cache: HashMap<TaskId, SimulatedBatchTask> = HashMap::new();
+            let mut revised_task_ids: std::collections::HashSet<TaskId> =
+                std::collections::HashSet::new();
             let mut policy: Option<EvidenceGatePolicy> = None;
             let mut project_id: Option<ProjectId> = None;
             let mut payloads = Vec::with_capacity(mutations.len());
@@ -1839,7 +1906,276 @@ impl Store {
                             conflict_groups,
                             depends_on: input.depends_on,
                             verification_contract: input.verification_contract,
+                            approved_prd_revision: inspected_prd.map(|p| p.revision),
                         }));
+                    }
+                    BatchMutation::ReviseTask(mut data) => {
+                        if !revised_task_ids.insert(data.task_id.clone()) {
+                            return Err(StoreError::InvalidTaskRevision {
+                                task_id: data.task_id.to_string(),
+                                reason: "duplicate task revision in batch".to_owned(),
+                            });
+                        }
+                        let task = projection::load_task(conn, &data.task_id)?;
+                        if let BatchKind::Plan { inspected, .. } = kind
+                            && task.prd_id != inspected.prd_id
+                        {
+                            return Err(TransitionError::OwningPrdLineageMismatch {
+                                prd_id: inspected.prd_id.to_string(),
+                                reason: format!(
+                                    "plan revision target {} belongs to PRD {}",
+                                    data.task_id, task.prd_id
+                                ),
+                            }
+                            .into());
+                        }
+                        if let Some(ref raw) = data.title {
+                            data.title = Some(validate_single_line_task_text(
+                                &task.task_id,
+                                "title",
+                                raw,
+                                MAX_TITLE_BYTES,
+                            )?);
+                        }
+                        if let Some(ref raw) = data.description {
+                            validate_multiline_task_text(
+                                &task.task_id,
+                                "description",
+                                raw,
+                                MAX_TASK_DESCRIPTION_BYTES,
+                            )?;
+                        }
+                        if let Some(ref items) = data.acceptance_criteria {
+                            if items.len() > MAX_TASK_ACCEPTANCE_CRITERIA {
+                                return Err(StoreError::InvalidTaskRevision {
+                                    task_id: task.task_id.to_string(),
+                                    reason: format!(
+                                        "acceptance_criteria count {} exceeds maximum {}",
+                                        items.len(),
+                                        MAX_TASK_ACCEPTANCE_CRITERIA
+                                    ),
+                                });
+                            }
+                            let mut clean = Vec::with_capacity(items.len());
+                            for item in items {
+                                clean.push(validate_single_line_task_text(
+                                    &task.task_id,
+                                    "acceptance_criteria item",
+                                    item,
+                                    MAX_TASK_CRITERION_BYTES,
+                                )?);
+                            }
+                            data.acceptance_criteria = Some(clean);
+                        }
+                        if let Some(ref cmds) = data.verification_commands {
+                            if cmds.len() > MAX_VERIFICATION_COMMANDS {
+                                return Err(StoreError::InvalidTaskRevision {
+                                    task_id: task.task_id.to_string(),
+                                    reason: format!(
+                                        "verification_commands count {} exceeds maximum {}",
+                                        cmds.len(),
+                                        MAX_VERIFICATION_COMMANDS
+                                    ),
+                                });
+                            }
+                            let mut clean = Vec::with_capacity(cmds.len());
+                            for cmd in cmds {
+                                clean.push(validate_single_line_task_text(
+                                    &task.task_id,
+                                    "verification_commands item",
+                                    cmd,
+                                    MAX_COMMAND_BYTES,
+                                )?);
+                            }
+                            if task.unplanned
+                                && (clean.is_empty()
+                                    || clean
+                                        .iter()
+                                        .any(|cmd| !anvil_core::gates::is_effective_small_check(cmd)))
+                            {
+                                return Err(StoreError::InvalidTaskRevision {
+                                    task_id: task.task_id.to_string(),
+                                    reason: SMALL_CHECK_HINT.into(),
+                                });
+                            }
+                            data.verification_commands = Some(clean);
+                        }
+                        if let Some(ref raw_note) = data.note {
+                            let trimmed = raw_note.trim();
+                            if trimmed.is_empty() {
+                                data.note = None;
+                            } else {
+                                validate_multiline_task_text(
+                                    &task.task_id,
+                                    "note",
+                                    trimmed,
+                                    MAX_TASK_REVISION_NOTE_BYTES,
+                                )?;
+                                data.note = Some(trimmed.to_owned());
+                            }
+                        }
+                        if let Some(ref files) = data.conflict_files {
+                            if files.len() > MAX_TASK_CONFLICT_FILES {
+                                return Err(StoreError::InvalidTaskRevision {
+                                    task_id: task.task_id.to_string(),
+                                    reason: format!(
+                                        "likely_files count {} exceeds maximum {}",
+                                        files.len(),
+                                        MAX_TASK_CONFLICT_FILES
+                                    ),
+                                });
+                            }
+                            let normalized = projection::normalize_unique_paths(files)?;
+                            for path in &normalized {
+                                if contains_disallowed_secret_input(path) {
+                                    return Err(StoreError::InvalidTaskRevision {
+                                        task_id: task.task_id.to_string(),
+                                        reason: "likely_files cannot contain secret literals"
+                                            .to_owned(),
+                                    });
+                                }
+                            }
+                            data.conflict_files = Some(normalized);
+                        }
+                        let effective_criteria = data
+                            .acceptance_criteria
+                            .as_ref()
+                            .unwrap_or(&task.acceptance_criteria);
+                        let effective_commands = data
+                            .verification_commands
+                            .as_ref()
+                            .unwrap_or(&task.verification_contract.required_commands);
+                        if matches!(
+                            task.status,
+                            TaskStatus::Reviewed
+                                | TaskStatus::Ready
+                                | TaskStatus::Claimed
+                                | TaskStatus::InProgress
+                                | TaskStatus::Blocked
+                                | TaskStatus::NeedsReview
+                        ) && (effective_criteria.is_empty() || effective_commands.is_empty())
+                        {
+                            return Err(StoreError::InvalidTaskRevision {
+                                task_id: task.task_id.to_string(),
+                                reason: format!(
+                                    "cannot clear readiness contract in status {}",
+                                    task.status
+                                ),
+                            });
+                        }
+
+                        let plan_inspected_rev = match kind {
+                            BatchKind::Plan { inspected, .. } => Some(inspected.revision),
+                            _ => None,
+                        };
+                        if plan_inspected_rev.is_none() && data.approved_prd_revision.is_some() {
+                            return Err(StoreError::InvalidTaskRevision {
+                                task_id: data.task_id.to_string(),
+                                reason: "approved_prd_revision can only be set during approved PRD planning"
+                                    .to_owned(),
+                            });
+                        }
+                        let is_active_resubmit = plan_inspected_rev.is_some()
+                            && data.approved_prd_revision == plan_inspected_rev
+                            && data.resubmission_required_revision == plan_inspected_rev
+                            && task.active_claim_id.is_some()
+                            && matches!(
+                                task.status,
+                                TaskStatus::Claimed
+                                    | TaskStatus::InProgress
+                                    | TaskStatus::Blocked
+                                    | TaskStatus::NeedsReview
+                            );
+                        if data.resubmission_required_revision.is_some() && !is_active_resubmit {
+                            return Err(StoreError::InvalidTaskRevision {
+                                task_id: data.task_id.to_string(),
+                                reason: "resubmission_required_revision can only be set on active claimed tasks during approved PRD planning"
+                                    .to_owned(),
+                            });
+                        }
+                        let is_unclaimed_blocked_plan_revision = plan_inspected_rev.is_some()
+                            && task.status == TaskStatus::Blocked
+                            && task.active_claim_id.is_none()
+                            && data.approved_prd_revision == plan_inspected_rev
+                            && data.resubmission_required_revision.is_none();
+                        if !is_active_resubmit
+                            && !is_unclaimed_blocked_plan_revision
+                            && (!task.status.is_editable() || task.active_claim_id.is_some())
+                        {
+                            return Err(StoreError::InvalidTaskRevision {
+                                task_id: data.task_id.to_string(),
+                                reason: format!(
+                                    "cannot revise task in status {} (active_claim_id={:?})",
+                                    task.status, task.active_claim_id
+                                ),
+                            });
+                        }
+                        let expected_rev = task.revision.checked_add(1).ok_or_else(|| {
+                            StoreError::InvalidTaskRevision {
+                                task_id: data.task_id.to_string(),
+                                reason: "task revision counter overflow".to_owned(),
+                            }
+                        })?;
+                        if data.revision != expected_rev {
+                            return Err(StoreError::TaskRevisionConflict {
+                                task_id: data.task_id.to_string(),
+                                expected_revision: data.revision.saturating_sub(1),
+                                actual_revision: task.revision,
+                                reason: "task revision changed before batch commit".to_owned(),
+                            });
+                        }
+                        let mut updated_contract = task.verification_contract.clone();
+                        if let Some(ref cmds) = data.verification_commands {
+                            updated_contract.required_commands = cmds.clone();
+                        }
+                        let active_claim_holder = match &task.active_claim_id {
+                            Some(cid) => Some(projection::load_claim(conn, cid)?.holder),
+                            None => None,
+                        };
+                        let next_status =
+                            if is_active_resubmit && task.status == TaskStatus::NeedsReview {
+                                TaskStatus::InProgress
+                            } else {
+                                task.status
+                            };
+                        task_cache.insert(
+                            data.task_id.clone(),
+                            SimulatedBatchTask {
+                                unplanned: task.unplanned,
+                                prd_id: task.prd_id.clone(),
+                                title: data.title.clone().unwrap_or(task.title),
+                                status: next_status,
+                                acceptance_criteria: data
+                                    .acceptance_criteria
+                                    .clone()
+                                    .unwrap_or(task.acceptance_criteria),
+                                verification_contract: updated_contract,
+                                active_claim_id: task.active_claim_id,
+                                active_claim_holder,
+                            },
+                        );
+                        if is_active_resubmit {
+                            for row in projection::list_pending_checks(conn, Some(&data.task_id))? {
+                                if matches!(
+                                    row.status,
+                                    PendingCheckStatus::Queued | PendingCheckStatus::Running
+                                ) {
+                                    payloads.push(EventPayload::CheckQueued(CheckQueuedData {
+                                        check_id: row.check_id,
+                                        task_id: row.task_id,
+                                        claim_id: row.claim_id,
+                                        commit_sha: row.commit_sha,
+                                        tree_sha: row.tree_sha,
+                                        commands: row.commands,
+                                        status: PendingCheckStatus::Cancelled,
+                                        worker_attempts: row.worker_attempts,
+                                        worker_pid: row.worker_pid,
+                                        fresh: row.fresh,
+                                    }));
+                                }
+                            }
+                        }
+                        payloads.push(EventPayload::TaskRevised(data));
                     }
                     BatchMutation::TransitionTask(input) => {
                         if let Some(ref reason) = input.reason
@@ -1906,6 +2242,19 @@ impl Store {
                                     id: input.task_id.to_string(),
                                 })?;
 
+                        if let BatchKind::Plan { inspected, .. } = kind
+                            && sim.prd_id != inspected.prd_id
+                        {
+                            return Err(TransitionError::OwningPrdLineageMismatch {
+                                prd_id: inspected.prd_id.to_string(),
+                                reason: format!(
+                                    "plan transition target {} belongs to PRD {}",
+                                    input.task_id, sim.prd_id
+                                ),
+                            }
+                            .into());
+                        }
+
                         if !prd_cache.contains_key(&sim.prd_id) {
                             let prd = projection::load_task_owner(conn, &sim.prd_id)?;
                             let lineage = prd_approval_lineage_from_view(&prd);
@@ -1960,6 +2309,9 @@ impl Store {
                 }
             }
 
+            if payloads.is_empty() {
+                return Ok(Vec::new());
+            }
             self.append_and_project_batch_locked(lock, conn, actor, now, payloads)
         })
     }
@@ -3200,6 +3552,17 @@ impl Store {
                     &acceptance.claim_id,
                 )?;
                 if acceptance.decision == anvil_core::AcceptanceDecision::Approved {
+                    let task_view = projection::load_task(conn, &acceptance.task_id)?;
+                    if let Some(required_rev) = task_view.resubmission_required_revision {
+                        return Err(StoreError::Transition(
+                            TransitionError::EvidenceGateFailed {
+                                reason: format!(
+                                    "task {} requires fresh submission for approved PRD revision {required_rev} before approval",
+                                    acceptance.task_id
+                                ),
+                            },
+                        ));
+                    }
                     let submitted_commit = projection::load_latest_submitted_commit_sha(
                         conn,
                         &acceptance.task_id,
@@ -3255,6 +3618,16 @@ impl Store {
             |lock, conn| {
                 let policy = projection::load_policy(conn)?;
                 let ctx = projection::load_task_transition_context(conn, task_id)?;
+                let task_view = projection::load_task(conn, task_id)?;
+                if let Some(required_rev) = task_view.resubmission_required_revision {
+                    return Err(StoreError::Transition(
+                        TransitionError::EvidenceGateFailed {
+                            reason: format!(
+                                "task {task_id} requires fresh submission for approved PRD revision {required_rev} before completion"
+                            ),
+                        },
+                    ));
+                }
                 let submitted_evidence = projection::load_evidence_bundle(conn, task_id, claim_id)?;
                 let submitted_commit =
                     projection::load_latest_submitted_commit_sha(conn, task_id, claim_id)?;
@@ -3432,6 +3805,19 @@ impl Store {
         actor: ActorId,
         now: Timestamp,
     ) -> Result<Event, StoreError> {
+        self.record_check_queued_checked(data, None, actor, now)
+    }
+
+    /// Record a queued/running/superseded/cancelled automatic check while enforcing optional
+    /// `expected_task_revision` and terminal `pending_checks` immutability under `state.lock`
+    /// (`R4-F002`).
+    pub fn record_check_queued_checked(
+        &self,
+        data: CheckQueuedData,
+        expected_task_revision: Option<u64>,
+        actor: ActorId,
+        now: Timestamp,
+    ) -> Result<Event, StoreError> {
         if data.check_id.trim().is_empty() {
             return Err(StoreError::InvalidCheckResult {
                 reason: "check_id must be non-empty".to_owned(),
@@ -3439,7 +3825,50 @@ impl Store {
         }
         let target_id = data.task_id.to_string();
         self.run_locked_mutation(&actor, "check_queued", &target_id, now, |lock, conn| {
-            let _ = projection::load_task(conn, &data.task_id)?;
+            let task = projection::load_task(conn, &data.task_id)?;
+            if let Some(expected_rev) = expected_task_revision
+                && task.revision != expected_rev
+            {
+                return Err(StoreError::TaskRevisionConflict {
+                    task_id: data.task_id.to_string(),
+                    expected_revision: expected_rev,
+                    actual_revision: task.revision,
+                    reason: "task revision changed before pending check transition".to_owned(),
+                });
+            }
+            let existing_status: Option<String> = conn
+                .query_row(
+                    "SELECT status FROM pending_checks WHERE check_id = ?1",
+                    params![&data.check_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if let Some(ref current_status) = existing_status {
+                if matches!(
+                    current_status.as_str(),
+                    "cancelled" | "superseded" | "completed"
+                ) {
+                    return Err(StoreError::Transition(
+                        TransitionError::EvidenceGateFailed {
+                            reason: format!(
+                                "pending check `{}` is already terminal (status={current_status}); cannot transition to {}",
+                                data.check_id,
+                                data.status.as_str()
+                            ),
+                        },
+                    ));
+                }
+                if current_status == "running" && data.status == PendingCheckStatus::Queued {
+                    return Err(StoreError::Transition(
+                        TransitionError::EvidenceGateFailed {
+                            reason: format!(
+                                "pending check `{}` cannot transition backwards from running to queued",
+                                data.check_id
+                            ),
+                        },
+                    ));
+                }
+            }
             self.append_and_project_locked(
                 lock,
                 conn,
@@ -4116,6 +4545,16 @@ impl Store {
         projection::list_added_checks(&conn, task_id)
     }
 
+    /// List chronological `--add-check` and `--replace-check` mutations strictly after the task's
+    /// latest `TaskRevised` event that overwrote `verification_commands` (`R3-F002`).
+    pub fn list_task_local_check_mutations(
+        &self,
+        task_id: &TaskId,
+    ) -> Result<Vec<projection::TaskLocalCheckMutation>, StoreError> {
+        let conn = open_store_db(&self.db_path(), false)?;
+        projection::list_task_local_check_mutations(&conn, task_id)
+    }
+
     /// Atomically commit passing automatic check proofs AND transition `task_id` to `done`
     /// in one `state.lock`, one `events.jsonl` write+fsync, and one SQLite transaction (`T103`).
     ///
@@ -4132,6 +4571,7 @@ impl Store {
         self.commit_automatic_submit_pass_with_labels(
             task_id,
             claim_id,
+            None,
             results,
             Vec::new(),
             actor,
@@ -4141,11 +4581,14 @@ impl Store {
 
     /// Atomically commit passing automatic check proofs, optional post-check `TaskLabelRecorded`
     /// labels (e.g. `"tests changed"`, `"tests changed, not reviewed"`), AND transition `task_id`
-    /// to `done` in one `state.lock` transaction after verifying `active_claim_id` custody (`R2-07`).
+    /// to `done` in one `state.lock` transaction after verifying `active_claim_id` custody,
+    /// `expected_task_revision`, and active `pending_checks` status (`R2-07`, `R3-F001`).
+    #[allow(clippy::too_many_arguments)]
     pub fn commit_automatic_submit_pass_with_labels(
         &self,
         task_id: &TaskId,
         claim_id: Option<&ClaimId>,
+        expected_task_revision: Option<u64>,
         results: Vec<CheckCompletedData>,
         extra_labels: Vec<TaskLabelRecordedData>,
         actor: ActorId,
@@ -4200,6 +4643,33 @@ impl Store {
             now,
             |lock, conn| {
                 let task = projection::load_task(conn, task_id)?;
+                if let Some(expected_rev) = expected_task_revision
+                    && task.revision != expected_rev
+                {
+                    return Err(StoreError::TaskRevisionConflict {
+                        task_id: task_id.to_string(),
+                        expected_revision: expected_rev,
+                        actual_revision: task.revision,
+                        reason: "task revision changed while automatic checks were running"
+                            .to_owned(),
+                    });
+                }
+                let referenced_check_ids: std::collections::BTreeSet<&str> = results
+                    .iter()
+                    .filter_map(|r| r.check_id.as_deref())
+                    .collect();
+                verify_pending_checks_not_cancelled(conn, task_id, &referenced_check_ids)?;
+                if let Some(required_rev) = task.resubmission_required_revision
+                    && results.iter().any(|r| r.reused_from_result_id.is_some())
+                {
+                    return Err(StoreError::Transition(
+                        TransitionError::EvidenceGateFailed {
+                            reason: format!(
+                                "task {task_id} requires fresh check execution for approved PRD revision {required_rev}; reused check results are rejected"
+                            ),
+                        },
+                    ));
+                }
                 // Verify every currently required command is satisfied by a passing result in this batch (`F08`).
                 for required_cmd in &task.verification_contract.required_commands {
                     let trimmed = required_cmd.trim();
@@ -4281,6 +4751,7 @@ impl Store {
         self.commit_automatic_submit_failure_with_labels(
             task_id,
             claim_id,
+            None,
             results,
             Vec::new(),
             pending_update,
@@ -4290,12 +4761,14 @@ impl Store {
     }
 
     /// Atomically record failed automatic check result(s) and optional `TaskLabelRecorded` labels
-    /// while verifying active claim custody under `state.lock` (`R3-01`, `R3-02`).
+    /// while verifying active claim custody, `expected_task_revision`, and active `pending_checks`
+    /// status under `state.lock` (`R3-01`, `R3-02`, `R3-F001`).
     #[allow(clippy::too_many_arguments)]
     pub fn commit_automatic_submit_failure_with_labels(
         &self,
         task_id: &TaskId,
         claim_id: Option<&ClaimId>,
+        expected_task_revision: Option<u64>,
         results: Vec<CheckCompletedData>,
         labels: Vec<TaskLabelRecordedData>,
         pending_update: Option<CheckQueuedData>,
@@ -4324,6 +4797,25 @@ impl Store {
             now,
             |lock, conn| {
                 let task = projection::load_task(conn, task_id)?;
+                if let Some(expected_rev) = expected_task_revision
+                    && task.revision != expected_rev
+                {
+                    return Err(StoreError::TaskRevisionConflict {
+                        task_id: task_id.to_string(),
+                        expected_revision: expected_rev,
+                        actual_revision: task.revision,
+                        reason: "task revision changed while automatic checks were running"
+                            .to_owned(),
+                    });
+                }
+                let mut referenced_check_ids: std::collections::BTreeSet<&str> = results
+                    .iter()
+                    .filter_map(|r| r.check_id.as_deref())
+                    .collect();
+                if let Some(ref pending) = pending_update {
+                    referenced_check_ids.insert(pending.check_id.as_str());
+                }
+                verify_pending_checks_not_cancelled(conn, task_id, &referenced_check_ids)?;
                 if let Some(expected_cid) = claim_id
                     && (!matches!(task.status, TaskStatus::Claimed | TaskStatus::InProgress)
                         || task.active_claim_id.as_ref() != Some(expected_cid))
@@ -4449,6 +4941,7 @@ impl Store {
     ) -> Result<(Option<ClaimId>, Vec<Event>), StoreError> {
         self.commit_automatic_submit_reopen_on_failure_with_labels(
             task_id,
+            None,
             results,
             Vec::new(),
             pending_update,
@@ -4460,11 +4953,13 @@ impl Store {
     }
 
     /// Atomically record failed resubmission checks + optional `TaskLabelRecorded` labels on a
-    /// previously `done` task AND return the task to the submitting `actor` (`R3-01`, `R3-02`).
+    /// previously `done` task AND return the task to the submitting `actor` after verifying
+    /// `expected_task_revision` and active `pending_checks` status (`R3-01`, `R3-02`, `R4-SEC-01`).
     #[allow(clippy::too_many_arguments)]
     pub fn commit_automatic_submit_reopen_on_failure_with_labels(
         &self,
         task_id: &TaskId,
+        expected_task_revision: Option<u64>,
         results: Vec<CheckCompletedData>,
         labels: Vec<TaskLabelRecordedData>,
         pending_update: Option<CheckQueuedData>,
@@ -4497,6 +4992,25 @@ impl Store {
                 // Reap expired leases first so stale locks do not block valid reopening (`F05`).
                 let _ = self.reap_stale_claims_locked(lock, conn, &actor, now, false)?;
                 let task = projection::load_task(conn, task_id)?;
+                if let Some(expected_rev) = expected_task_revision
+                    && task.revision != expected_rev
+                {
+                    return Err(StoreError::TaskRevisionConflict {
+                        task_id: task_id.to_string(),
+                        expected_revision: expected_rev,
+                        actual_revision: task.revision,
+                        reason: "task revision changed while automatic checks were running"
+                            .to_owned(),
+                    });
+                }
+                let mut referenced_check_ids: std::collections::BTreeSet<&str> = results
+                    .iter()
+                    .filter_map(|r| r.check_id.as_deref())
+                    .collect();
+                if let Some(ref pending) = pending_update {
+                    referenced_check_ids.insert(pending.check_id.as_str());
+                }
+                verify_pending_checks_not_cancelled(conn, task_id, &referenced_check_ids)?;
                 if task.status != TaskStatus::Done {
                     return Err(StoreError::Transition(
                         TransitionError::InvalidTaskTransition {
@@ -7082,6 +7596,34 @@ fn validate_safe_oid(field: &str, raw: &str) -> Result<(), StoreError> {
         return Err(StoreError::InvalidCheckResult {
             reason: format!("{field} must be a valid non-zero 40- or 64-character hex Git OID"),
         });
+    }
+    Ok(())
+}
+
+fn verify_pending_checks_not_cancelled(
+    conn: &Connection,
+    task_id: &TaskId,
+    check_ids: &std::collections::BTreeSet<&str>,
+) -> Result<(), StoreError> {
+    if check_ids.is_empty() {
+        return Ok(());
+    }
+    for row in projection::list_pending_checks(conn, Some(task_id))? {
+        if check_ids.contains(row.check_id.as_str())
+            && matches!(
+                row.status,
+                PendingCheckStatus::Cancelled | PendingCheckStatus::Superseded
+            )
+        {
+            return Err(StoreError::Transition(
+                TransitionError::EvidenceGateFailed {
+                    reason: format!(
+                        "pending check `{}` for task {task_id} is no longer active (status={:?})",
+                        row.check_id, row.status
+                    ),
+                },
+            ));
+        }
     }
     Ok(())
 }

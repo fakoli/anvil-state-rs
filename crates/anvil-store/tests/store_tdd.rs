@@ -1500,7 +1500,7 @@ fn replay_snapshot_zero_skip_lists_covers_all_11_schema_tables_and_columns() {
         ("task_evidence", 7),
         ("task_labels", 10),
         ("task_landings", 8),
-        ("tasks", 17),
+        ("tasks", 19),
     ];
     for (table, expected_cols) in expected_col_counts {
         let mut col_stmt = conn
@@ -4201,6 +4201,9 @@ fn task_revised_rejects_stale_cas_non_editable_statuses_and_invalid_inputs() {
             acceptance_criteria: None,
             verification_commands: None,
             conflict_files: None,
+            depends_on: None,
+            approved_prd_revision: None,
+            resubmission_required_revision: None,
             note: None,
         }),
     )
@@ -5000,6 +5003,7 @@ fn gap_state_14_stored_byte_event_hashing_decodes_additive_unknown_fields_and_re
                 required_commands: vec!["cargo test".to_owned()],
                 ..VerificationContract::default()
             },
+            approved_prd_revision: None,
         }),
     )
     .unwrap();

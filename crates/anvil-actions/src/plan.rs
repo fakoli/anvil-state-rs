@@ -1,13 +1,14 @@
 //! PRD lookup, approval and deterministic planning shared by clients.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use anvil_core::{
-    ActorId, ApprovalAuthority, DependencyEdit, DependencyGraph, Event, ParsedPrd, PrdId, TaskId,
-    TaskPriority, Timestamp, VerificationContract, apply_dependency_edits, parse_prd,
+    ActorId, ApprovalAuthority, DependencyEdit, DependencyGraph, Event, ParsedPrd, PrdId,
+    PrdRevisionDiff, TaskId, TaskPriority, TaskRevisedData, TaskStatus, Timestamp,
+    VerificationContract, apply_dependency_edits, diff_prd_revisions, parse_prd,
 };
 pub use anvil_store::ExpectedPrdRevision;
-use anvil_store::{CreateTaskInput, PrdView, Store, StoreError};
+use anvil_store::{CreateTaskInput, PrdView, Store, StoreError, TaskView, TransitionTaskInput};
 
 use crate::{Refusal, RefusalKind};
 
@@ -101,10 +102,61 @@ pub fn approve_with_options(
     )?)
 }
 
-#[derive(Debug, PartialEq, Eq)]
+/// Preview the task-level effect of approving `candidate_markdown` against the PRD's
+/// previously stored approved revision (`R005`, `T003`).
+///
+/// Returns `Ok(None)` when the PRD has no prior approved snapshot (first-time approval).
+pub fn preview_prd_revision(
+    store: &Store,
+    prd_id: &PrdId,
+    candidate_markdown: &str,
+) -> Result<Option<PrdRevisionDiff>, Refusal> {
+    let prd = match store.get_prd(prd_id) {
+        Ok(prd) => prd,
+        Err(StoreError::NotFound { .. }) => return Ok(None),
+        Err(err) => return Err(err.into()),
+    };
+    if prd.approved_revision.is_none() || prd.approved_markdown.is_none() {
+        return Ok(None);
+    }
+    let prev = store.load_approved_prd(prd_id)?;
+    let next = parse_prd(candidate_markdown)
+        .map_err(|error| Refusal::new(RefusalKind::InvalidInput).with_detail(error.summary()))?;
+    let statuses: BTreeMap<TaskId, TaskStatus> = store
+        .list_tasks_for_prd(prd_id)?
+        .into_iter()
+        .map(|task| (task.task_id, task.status))
+        .collect();
+    Ok(Some(diff_prd_revisions(&prev.parsed, &next, &statuses)))
+}
+
+/// Preview the task-level effect of approving an already-inspected PRD revision using its
+/// verified submitted source bytes (`R005`, `T003`).
+///
+/// Returns `Ok(None)` when the PRD has no prior approved revision or when its current
+/// verified source is unavailable.
+pub fn preview_prd_revision_for_inspected(
+    store: &Store,
+    inspected: &PrdView,
+) -> Result<Option<PrdRevisionDiff>, Refusal> {
+    if inspected.approved_markdown.is_none() {
+        return Ok(None);
+    }
+    let verified = match store.read_verified_prd_source(&inspected.prd_id) {
+        Ok(src) => src,
+        Err(_) => return Ok(None),
+    };
+    preview_prd_revision(store, &inspected.prd_id, &verified.markdown)
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
 pub struct PlanOutcome {
     pub created_tasks: Vec<TaskId>,
     pub existing_tasks: Vec<TaskId>,
+    pub updated_tasks: Vec<TaskId>,
+    pub notified_claimed_tasks: Vec<TaskId>,
+    pub withdrawn_tasks: Vec<TaskId>,
+    pub completed_earlier_revision: Vec<(TaskId, Option<u64>)>,
 }
 
 /// Callers may use the same refusal before resolving or reading a source file.
@@ -316,22 +368,156 @@ fn plan_parsed_with_expected_revision(
 ) -> Result<ExtendedPlanOutcome, Refusal> {
     let feature_count = parsed.features.len();
     let prd_id = &inspected.prd_id;
-    let mut known: BTreeSet<TaskId> = store
-        .list_tasks_for_prd(prd_id)?
-        .into_iter()
-        .map(|task| task.task_id)
+    let existing_views: Vec<TaskView> = store.list_tasks_for_prd(prd_id)?;
+    let existing_map: BTreeMap<TaskId, &TaskView> = existing_views
+        .iter()
+        .map(|task| (task.task_id.clone(), task))
         .collect();
+    let mut known: BTreeSet<TaskId> = existing_map.keys().cloned().collect();
     let mut planned = Vec::new();
     let mut created_tasks = Vec::new();
     let mut existing_tasks = Vec::new();
+    let mut updated_tasks = Vec::new();
+    let mut notified_claimed_tasks = Vec::new();
+    let mut withdrawn_tasks = Vec::new();
+    let mut completed_earlier_revision = Vec::new();
+    let mut revisions = Vec::new();
+    let mut withdrawals = Vec::new();
+    let mut parsed_ids = BTreeSet::new();
+    let mut claim_notices: Vec<(TaskId, anvil_core::ClaimId)> = Vec::new();
+
+    let is_revision_apply = inspected.revision > 1;
     for (input, priority) in prepare_prioritized_tasks(prd_id, parsed, qualify, &known)? {
-        if known.contains(&input.task_id) {
-            existing_tasks.push(input.task_id);
+        parsed_ids.insert(input.task_id.clone());
+        if let Some(existing) = existing_map.get(&input.task_id).copied() {
+            if !is_revision_apply {
+                existing_tasks.push(input.task_id);
+                continue;
+            }
+            if matches!(
+                existing.status,
+                TaskStatus::Done | TaskStatus::Closed | TaskStatus::Accepted
+            ) {
+                existing_tasks.push(input.task_id.clone());
+                if matches!(existing.status, TaskStatus::Done | TaskStatus::Accepted)
+                    && existing
+                        .approved_prd_revision
+                        .is_some_and(|rev| rev < inspected.revision)
+                {
+                    completed_earlier_revision
+                        .push((input.task_id, existing.approved_prd_revision));
+                }
+                continue;
+            }
+            if existing.status == TaskStatus::Withdrawn {
+                existing_tasks.push(input.task_id);
+                continue;
+            }
+            let effective_commands = merge_task_local_checks(
+                store,
+                existing,
+                &input.verification_contract.required_commands,
+            )?;
+            let title_changed = existing.title != input.title;
+            let priority_changed = existing.priority != priority;
+            let criteria_changed = existing.acceptance_criteria != input.acceptance_criteria;
+            let commands_changed =
+                existing.verification_contract.required_commands != effective_commands;
+            let deps_changed = existing.depends_on != input.depends_on;
+            let files_changed = existing.conflict_files != input.conflict_files;
+            let spec_changed = title_changed
+                || priority_changed
+                || criteria_changed
+                || commands_changed
+                || deps_changed
+                || files_changed;
+
+            if !spec_changed {
+                existing_tasks.push(input.task_id);
+                continue;
+            }
+
+            let next_rev = existing.revision.saturating_add(1);
+            let is_unclaimed_updatable = existing.active_claim_id.is_none()
+                && (existing.status.is_editable() || existing.status == TaskStatus::Blocked);
+            let is_active_claimed = existing.active_claim_id.is_some()
+                && matches!(
+                    existing.status,
+                    TaskStatus::Claimed
+                        | TaskStatus::InProgress
+                        | TaskStatus::Blocked
+                        | TaskStatus::NeedsReview
+                );
+            if is_unclaimed_updatable {
+                updated_tasks.push(input.task_id.clone());
+                revisions.push(TaskRevisedData {
+                    task_id: input.task_id,
+                    revision: next_rev,
+                    title: title_changed.then_some(input.title),
+                    description: None,
+                    priority: priority_changed.then_some(priority),
+                    acceptance_criteria: criteria_changed.then_some(input.acceptance_criteria),
+                    verification_commands: commands_changed.then_some(effective_commands),
+                    conflict_files: files_changed.then_some(input.conflict_files),
+                    depends_on: deps_changed.then_some(input.depends_on),
+                    approved_prd_revision: Some(inspected.revision),
+                    resubmission_required_revision: None,
+                    note: Some(format!(
+                        "Updated from approved PRD {} revision {}",
+                        prd_id, inspected.revision
+                    )),
+                });
+            } else if is_active_claimed {
+                notified_claimed_tasks.push(input.task_id.clone());
+                if let Some(ref cid) = existing.active_claim_id {
+                    claim_notices.push((input.task_id.clone(), cid.clone()));
+                }
+                revisions.push(TaskRevisedData {
+                    task_id: input.task_id,
+                    revision: next_rev,
+                    title: title_changed.then_some(input.title),
+                    description: None,
+                    priority: priority_changed.then_some(priority),
+                    acceptance_criteria: criteria_changed.then_some(input.acceptance_criteria),
+                    verification_commands: commands_changed.then_some(effective_commands),
+                    conflict_files: files_changed.then_some(input.conflict_files),
+                    depends_on: deps_changed.then_some(input.depends_on),
+                    approved_prd_revision: Some(inspected.revision),
+                    resubmission_required_revision: Some(inspected.revision),
+                    note: Some(format!(
+                        "PRD {} revision {} changed claimed task; fresh submission required",
+                        prd_id, inspected.revision
+                    )),
+                });
+            } else {
+                existing_tasks.push(input.task_id);
+            }
         } else {
             created_tasks.push(input.task_id.clone());
             planned.push((input, priority));
         }
     }
+
+    // Withdraw removed pre-claim tasks on revision apply; leave removed active tasks available to their holder.
+    if is_revision_apply {
+        for existing in &existing_views {
+            if existing.unplanned || parsed_ids.contains(&existing.task_id) {
+                continue;
+            }
+            if existing.status.is_editable() && existing.active_claim_id.is_none() {
+                withdrawn_tasks.push(existing.task_id.clone());
+                withdrawals.push(TransitionTaskInput {
+                    task_id: existing.task_id.clone(),
+                    to: TaskStatus::Withdrawn,
+                    reason: Some(format!(
+                        "Withdrawn by PRD {} revision {}",
+                        prd_id, inspected.revision
+                    )),
+                });
+            }
+        }
+    }
+
     known.extend(created_tasks.iter().cloned());
     let mut extras = Vec::new();
     for extra in extra_tasks {
@@ -368,19 +554,60 @@ fn plan_parsed_with_expected_revision(
         });
     }
     let added_extras = extras.len();
-    if from_approved_snapshot {
-        store.create_prioritized_plan_from_approved_revision(
-            inspected, expected, planned, extras, actor, now,
-        )?;
-    } else {
-        store.create_prioritized_plan_for_revision(
-            inspected, expected, planned, extras, actor, now,
-        )?;
+    store.apply_approved_revision_plan(
+        inspected,
+        expected,
+        planned,
+        revisions,
+        withdrawals,
+        extras,
+        actor,
+        now,
+        from_approved_snapshot,
+    )?;
+    let mut notices_by_holder: BTreeMap<String, Vec<TaskId>> = BTreeMap::new();
+    for (task_id, claim_id) in claim_notices {
+        if let Ok(claim) = store.get_claim(&claim_id) {
+            notices_by_holder
+                .entry(claim.holder.as_str().to_owned())
+                .or_default()
+                .push(task_id);
+        }
+    }
+    for (holder, task_ids) in notices_by_holder {
+        let joined = task_ids
+            .iter()
+            .map(TaskId::as_str)
+            .collect::<Vec<_>>()
+            .join(", ");
+        let first_task = task_ids
+            .first()
+            .map(TaskId::as_str)
+            .unwrap_or(prd_id.as_str());
+        let _ = anvil_core::record_notice(
+            store.state_dir(),
+            anvil_core::NoticeInput {
+                kind: anvil_core::NoticeKind::OneTimeEvent,
+                code: "task_revision_resubmit_required".to_owned(),
+                source: format!("plan:revise:{prd_id}"),
+                loss: format!(
+                    "Approved PRD {prd_id} rev {} changed {joined}; review updated criteria and resubmit.",
+                    inspected.revision
+                ),
+                next_command: format!("anvil-rs packet {first_task}"),
+                audience: Some(holder),
+            },
+            now,
+        );
     }
     Ok(ExtendedPlanOutcome {
         outcome: PlanOutcome {
             created_tasks,
             existing_tasks,
+            updated_tasks,
+            notified_claimed_tasks,
+            withdrawn_tasks,
+            completed_earlier_revision,
         },
         feature_count,
         added_extras,
@@ -461,13 +688,18 @@ fn prepare_prioritized_tasks(
             task_id: task_id.clone(),
             depends_on: dependency.clone(),
         }));
-        let conflict_files = task
-            .likely_files
-            .iter()
-            .map(|path| path.trim_end_matches('/'))
-            .filter(|path| !path.is_empty())
-            .map(str::to_owned)
-            .collect();
+        let mut normalized_files = BTreeSet::new();
+        for path in &task.likely_files {
+            let trimmed = path.trim_end_matches('/');
+            if trimmed.is_empty() {
+                continue;
+            }
+            let normalized = anvil_core::normalize_conflict_path(trimmed).map_err(|error| {
+                Refusal::new(RefusalKind::InvalidInput).with_detail(error.to_string())
+            })?;
+            normalized_files.insert(normalized);
+        }
+        let conflict_files: Vec<String> = normalized_files.into_iter().collect();
         inputs.push((
             CreateTaskInput {
                 task_id,
@@ -490,4 +722,37 @@ fn prepare_prioritized_tasks(
     apply_dependency_edits(&graph, &edits)
         .map_err(|error| Refusal::new(RefusalKind::InvalidInput).with_detail(error.to_string()))?;
     Ok(inputs)
+}
+
+fn merge_task_local_checks(
+    store: &Store,
+    existing: &anvil_store::TaskView,
+    prd_commands: &[String],
+) -> Result<Vec<String>, Refusal> {
+    let mut merged = prd_commands.to_vec();
+    for mutation in store.list_task_local_check_mutations(&existing.task_id)? {
+        match mutation {
+            anvil_store::TaskLocalCheckMutation::Added(cmd) => {
+                if !merged.iter().any(|existing_cmd| existing_cmd == &cmd) {
+                    merged.push(cmd);
+                }
+            }
+            anvil_store::TaskLocalCheckMutation::Replaced { old, new } => {
+                if let Some(old_cmd) = old {
+                    if merged.iter().any(|existing_cmd| existing_cmd == &new) {
+                        merged.retain(|existing_cmd| existing_cmd != &old_cmd);
+                    } else {
+                        for slot in &mut merged {
+                            if slot == &old_cmd {
+                                *slot = new.clone();
+                            }
+                        }
+                    }
+                } else if !merged.iter().any(|existing_cmd| existing_cmd == &new) {
+                    merged.push(new);
+                }
+            }
+        }
+    }
+    Ok(merged)
 }

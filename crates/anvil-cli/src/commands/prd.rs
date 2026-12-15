@@ -1248,6 +1248,8 @@ pub fn handle_prd(
             let prd_id = resolve_target_prd(&store, id.as_deref().or(global.prd.as_deref()))?;
             let actor = resolve_actor(global.actor.as_deref(), "cli:prd")?;
             let inspected = store.get_prd(&prd_id)?;
+            let revision_effect =
+                anvil_actions::plan::preview_prd_revision_for_inspected(&store, &inspected)?;
             let authority = ApprovalAuthority::human_confirmed(actor.clone());
             let target = PrdStatus::Approved;
             let ev = anvil_actions::plan::approve_with_options(
@@ -1260,16 +1262,28 @@ pub fn handle_prd(
                 now,
             )?;
             let managed_path = ws.managed_prd_path(&prd_id);
-            Ok((
-                format!("PRD {prd_id} -> {target}"),
-                json!({
-                    "event_id": ev.id,
-                    "prd_id": prd_id,
-                    "status": target,
-                    "forced_prerequisites": force,
-                    "managed_prd_path": managed_path.display().to_string(),
-                }),
-            ))
+            let text = match revision_effect.as_ref() {
+                Some(diff) if !diff.is_empty() => {
+                    format!(
+                        "{}\nPRD {prd_id} -> {target}",
+                        redact_text(&diff.format_summary())
+                    )
+                }
+                _ => format!("PRD {prd_id} -> {target}"),
+            };
+            let mut data = json!({
+                "event_id": ev.id,
+                "prd_id": prd_id,
+                "status": target,
+                "forced_prerequisites": force,
+                "managed_prd_path": managed_path.display().to_string(),
+            });
+            if let Some(diff) = revision_effect {
+                let raw_diff = json!(diff);
+                data["revision_effect"] =
+                    redact_json_value_preserving_d001_fields(&raw_diff, |_| true);
+            }
+            Ok((text, data))
         }
     }
 }
@@ -1286,6 +1300,10 @@ pub fn handle_plan(
     let anvil_actions::plan::PlanOutcome {
         created_tasks: created,
         existing_tasks: existing,
+        updated_tasks: updated,
+        notified_claimed_tasks: notified_claimed,
+        withdrawn_tasks: withdrawn,
+        completed_earlier_revision,
     } = if let Some(explicit_file) = args.file.as_deref() {
         let inspected = store.get_prd(&prd_id)?;
         anvil_actions::plan::require_approved(&inspected)?;
@@ -1297,11 +1315,51 @@ pub fn handle_plan(
     };
 
     let managed_path = ws.managed_prd_path(&prd_id);
-    let text = format!(
+    let mut text = format!(
         "Planned PRD {prd_id}: created {} task(s), {} already existed",
         created.len(),
         existing.len()
     );
+    if !updated.is_empty() {
+        text.push_str(&format!(", {} updated", updated.len()));
+    }
+    if !notified_claimed.is_empty() {
+        text.push_str(&format!(
+            ", {} active notified to resubmit",
+            notified_claimed.len()
+        ));
+    }
+    if !withdrawn.is_empty() {
+        text.push_str(&format!(", {} withdrawn", withdrawn.len()));
+    }
+    for task_id in &updated {
+        if let Ok(task) = store.get_task(task_id) {
+            text.push_str(&format!(
+                "\nUpdated {task_id} ({}): {}",
+                task.status,
+                task.acceptance_criteria.join("; ")
+            ));
+        }
+    }
+    for task_id in &notified_claimed {
+        text.push_str(&format!(
+            "\nNotified holder of {task_id}: resubmit required against revised PRD"
+        ));
+    }
+    for task_id in &withdrawn {
+        text.push_str(&format!("\nWithdrawn {task_id}"));
+    }
+    for (task_id, rev) in &completed_earlier_revision {
+        if let Some(rev) = rev {
+            text.push_str(&format!(
+                "\nCompleted {task_id} against earlier approved rev {rev}"
+            ));
+        }
+    }
+    let completed_earlier_json: Vec<Value> = completed_earlier_revision
+        .iter()
+        .map(|(id, rev)| json!({ "task_id": id, "approved_prd_revision": rev }))
+        .collect();
     Ok((
         text,
         json!({
@@ -1309,8 +1367,15 @@ pub fn handle_plan(
             "managed_prd_path": managed_path.display().to_string(),
             "created_count": created.len(),
             "existing_count": existing.len(),
+            "updated_count": updated.len(),
+            "notified_claimed_count": notified_claimed.len(),
+            "withdrawn_count": withdrawn.len(),
             "created_tasks": created,
             "existing_tasks": existing,
+            "updated_tasks": updated,
+            "notified_claimed_tasks": notified_claimed,
+            "withdrawn_tasks": withdrawn,
+            "completed_earlier_revision": completed_earlier_json,
         }),
     ))
 }

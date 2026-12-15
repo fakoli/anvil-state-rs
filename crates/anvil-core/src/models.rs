@@ -59,7 +59,7 @@ impl fmt::Display for PrdStatus {
 
 /// Lifecycle status of a task.
 ///
-/// Covers all 12 valid statuses (`proposed` through `closed`). The legacy `stale`
+/// Covers all 13 valid statuses (`proposed` through `withdrawn`). The legacy `stale`
 /// task status is permanently absent by design (`R002`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -88,11 +88,13 @@ pub enum TaskStatus {
     Rejected,
     /// Administratively closed terminal state.
     Closed,
+    /// Withdrawn terminal state when a pre-claim task is removed by a revised PRD (`R006`, `T102`).
+    Withdrawn,
 }
 
 impl TaskStatus {
-    /// All 12 valid task lifecycle statuses.
-    pub const ALL: [Self; 12] = [
+    /// All 13 valid task lifecycle statuses.
+    pub const ALL: [Self; 13] = [
         Self::Proposed,
         Self::Drafted,
         Self::Reviewed,
@@ -105,12 +107,13 @@ impl TaskStatus {
         Self::Done,
         Self::Rejected,
         Self::Closed,
+        Self::Withdrawn,
     ];
 
     /// Whether this status is terminal (no further transitions permitted).
     #[must_use]
     pub const fn is_terminal(self) -> bool {
-        matches!(self, Self::Done | Self::Closed)
+        matches!(self, Self::Done | Self::Closed | Self::Withdrawn)
     }
 
     /// Whether this status represents an accepted task that stays immutable absent
@@ -148,6 +151,7 @@ impl fmt::Display for TaskStatus {
             Self::Done => "done",
             Self::Rejected => "rejected",
             Self::Closed => "closed",
+            Self::Withdrawn => "withdrawn",
         };
         f.write_str(label)
     }
@@ -1430,6 +1434,10 @@ pub struct TaskCreatedData {
     pub depends_on: Vec<TaskId>,
     /// Declarative verification contract.
     pub verification_contract: VerificationContract,
+    /// Optional approved PRD revision that created this task (`R006`, `T102`).
+    /// Omitted when `None` to preserve pre-v0.5 canonical `EventId` byte parity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approved_prd_revision: Option<u64>,
 }
 
 /// Payload for `task_revised` (optimistically revisioned inline task metadata edit; `R007`).
@@ -1458,6 +1466,15 @@ pub struct TaskRevisedData {
     /// Updated normalized repository-relative likely/conflict file paths, if changed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub conflict_files: Option<Vec<String>>,
+    /// Updated upstream dependency task IDs, if changed (`R006`, `T004`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub depends_on: Option<Vec<TaskId>>,
+    /// Optional approved PRD revision that this revision reflects (`R006`, `T102`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approved_prd_revision: Option<u64>,
+    /// Optional approved PRD revision requiring a fresh submission from an active claim holder (`R006`, `T004`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resubmission_required_revision: Option<u64>,
     /// Optional concise revision note recorded in the event log for auditability.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
@@ -2038,6 +2055,7 @@ mod log_compat_tests {
                     required_commands: vec!["cargo test".to_owned()],
                     ..VerificationContract::default()
                 },
+                approved_prd_revision: None,
             }),
         )
         .unwrap();

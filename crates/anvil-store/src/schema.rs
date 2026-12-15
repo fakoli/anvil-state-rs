@@ -12,7 +12,7 @@ use std::collections::BTreeSet;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use rusqlite::{Connection, ErrorCode, OpenFlags, TransactionBehavior};
+use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, TransactionBehavior};
 
 use crate::error::StoreError;
 
@@ -38,6 +38,14 @@ const TASKS_ADDITIVE_COLUMNS: &[(&str, &str)] = &[
     (
         "closure_resolution",
         "ALTER TABLE tasks ADD COLUMN closure_resolution TEXT;",
+    ),
+    (
+        "approved_prd_revision",
+        "ALTER TABLE tasks ADD COLUMN approved_prd_revision INTEGER;",
+    ),
+    (
+        "resubmission_required_revision",
+        "ALTER TABLE tasks ADD COLUMN resubmission_required_revision INTEGER;",
     ),
 ];
 
@@ -266,7 +274,7 @@ CREATE TABLE IF NOT EXISTS tasks (
                                CHECK (status IN (
                                    'proposed', 'drafted', 'reviewed', 'ready',
                                    'claimed', 'in_progress', 'blocked', 'needs_review',
-                                   'accepted', 'done', 'rejected', 'closed'
+                                   'accepted', 'done', 'rejected', 'closed', 'withdrawn'
                                )),
     acceptance_criteria_json   TEXT NOT NULL DEFAULT '[]',
     verification_contract_json TEXT NOT NULL,
@@ -277,6 +285,8 @@ CREATE TABLE IF NOT EXISTS tasks (
                                REFERENCES claims(claim_id) ON DELETE RESTRICT ON UPDATE RESTRICT,
     block_reason               TEXT,
     closure_resolution         TEXT,
+    approved_prd_revision      INTEGER,
+    resubmission_required_revision INTEGER,
     created_at                 TEXT NOT NULL,
     updated_at                 TEXT NOT NULL,
     UNIQUE (task_id, prd_id),
@@ -940,6 +950,20 @@ pub(crate) fn table_column_names(
     Ok(cols)
 }
 
+fn tasks_table_needs_withdrawn_check_upgrade(conn: &Connection) -> Result<bool, StoreError> {
+    let tasks_ddl: Option<String> = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'tasks'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?
+        .flatten();
+    Ok(tasks_ddl
+        .as_deref()
+        .is_some_and(|ddl| ddl.contains("CHECK (status IN") && !ddl.contains("'withdrawn'")))
+}
+
 fn ensure_v2_additive_columns(conn: &mut Connection) -> Result<(), StoreError> {
     let task_cols = table_column_names(conn, "tasks")?;
     let claim_cols = table_column_names(conn, "claims")?;
@@ -947,35 +971,124 @@ fn ensure_v2_additive_columns(conn: &mut Connection) -> Result<(), StoreError> {
     let needs_tasks_upgrade = TASKS_ADDITIVE_COLUMNS
         .iter()
         .any(|(col, _)| !task_cols.contains(*col));
+    let needs_tasks_check_upgrade = tasks_table_needs_withdrawn_check_upgrade(conn)?;
     let needs_claims_upgrade = CLAIMS_ADDITIVE_COLUMNS
         .iter()
         .any(|(col, _)| !claim_cols.contains(*col));
     let needs_prds_upgrade = PRDS_ADDITIVE_COLUMNS
         .iter()
         .any(|(col, _)| !prd_cols.contains(*col));
-    if !needs_tasks_upgrade && !needs_claims_upgrade && !needs_prds_upgrade {
+    if !needs_tasks_upgrade
+        && !needs_tasks_check_upgrade
+        && !needs_claims_upgrade
+        && !needs_prds_upgrade
+    {
         return Ok(());
     }
 
-    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let tx_task_cols = table_column_names(&tx, "tasks")?;
-    for (col, ddl) in TASKS_ADDITIVE_COLUMNS {
-        if !tx_task_cols.contains(*col) {
-            tx.execute_batch(ddl)?;
+    if needs_tasks_check_upgrade {
+        conn.execute_batch("PRAGMA foreign_keys = OFF;")?;
+    }
+    let mut rebuilt_tasks = false;
+    let upgrade_result = (|| -> Result<(), StoreError> {
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx_task_cols = table_column_names(&tx, "tasks")?;
+        for (col, ddl) in TASKS_ADDITIVE_COLUMNS {
+            if !tx_task_cols.contains(*col) {
+                tx.execute_batch(ddl)?;
+            }
+        }
+        if needs_tasks_check_upgrade && tasks_table_needs_withdrawn_check_upgrade(&tx)? {
+            tx.execute_batch(
+                "CREATE TABLE tasks_withdrawn_upgrade (
+                    task_id                    TEXT PRIMARY KEY,
+                    prd_id                     TEXT NOT NULL
+                                               REFERENCES prds(prd_id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+                    title                      TEXT NOT NULL,
+                    description                TEXT NOT NULL DEFAULT '',
+                    priority                   TEXT NOT NULL DEFAULT 'medium'
+                                               CHECK (priority IN ('critical', 'high', 'medium', 'low')),
+                    revision                   INTEGER NOT NULL DEFAULT 1 CHECK (revision >= 1),
+                    status                     TEXT NOT NULL
+                                               CHECK (status IN (
+                                                   'proposed', 'drafted', 'reviewed', 'ready',
+                                                   'claimed', 'in_progress', 'blocked', 'needs_review',
+                                                   'accepted', 'done', 'rejected', 'closed', 'withdrawn'
+                                               )),
+                    acceptance_criteria_json   TEXT NOT NULL DEFAULT '[]',
+                    verification_contract_json TEXT NOT NULL,
+                    depends_on_json            TEXT NOT NULL,
+                    conflict_files_json        TEXT NOT NULL,
+                    conflict_groups_json       TEXT NOT NULL DEFAULT '[]',
+                    active_claim_id            TEXT
+                                               REFERENCES claims(claim_id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+                    block_reason               TEXT,
+                    closure_resolution         TEXT,
+                    approved_prd_revision      INTEGER,
+                    resubmission_required_revision INTEGER,
+                    created_at                 TEXT NOT NULL,
+                    updated_at                 TEXT NOT NULL,
+                    UNIQUE (task_id, prd_id),
+                    FOREIGN KEY (active_claim_id, task_id)
+                        REFERENCES claims(claim_id, task_id) ON DELETE RESTRICT ON UPDATE RESTRICT
+                );
+                INSERT INTO tasks_withdrawn_upgrade (
+                    task_id, prd_id, title, description, priority, revision, status,
+                    acceptance_criteria_json, verification_contract_json, depends_on_json,
+                    conflict_files_json, conflict_groups_json, active_claim_id,
+                    block_reason, closure_resolution, approved_prd_revision,
+                    resubmission_required_revision, created_at, updated_at
+                )
+                SELECT
+                    task_id, prd_id, title, description, priority, revision, status,
+                    acceptance_criteria_json, verification_contract_json, depends_on_json,
+                    conflict_files_json, conflict_groups_json, active_claim_id,
+                    block_reason, closure_resolution, approved_prd_revision,
+                    resubmission_required_revision, created_at, updated_at
+                FROM tasks;
+                DROP TABLE tasks;
+                ALTER TABLE tasks_withdrawn_upgrade RENAME TO tasks;
+                CREATE INDEX IF NOT EXISTS idx_tasks_prd_status ON tasks(prd_id, status);",
+            )?;
+            rebuilt_tasks = true;
+        }
+        let tx_claim_cols = table_column_names(&tx, "claims")?;
+        for (col, ddl) in CLAIMS_ADDITIVE_COLUMNS {
+            if !tx_claim_cols.contains(*col) {
+                tx.execute_batch(ddl)?;
+            }
+        }
+        let tx_prd_cols = table_column_names(&tx, "prds")?;
+        for (col, ddl) in PRDS_ADDITIVE_COLUMNS {
+            if !tx_prd_cols.contains(*col) {
+                tx.execute_batch(ddl)?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    })();
+    if needs_tasks_check_upgrade {
+        let fk_reenable = conn
+            .execute_batch("PRAGMA foreign_keys = ON;")
+            .map_err(StoreError::from)
+            .and_then(|()| {
+                let fk_enabled: i64 =
+                    conn.query_row("PRAGMA foreign_keys;", [], |row| row.get(0))?;
+                if fk_enabled != 1 {
+                    return Err(StoreError::InvalidSchema(
+                        "failed to re-enable SQLite foreign_keys after tasks upgrade".to_owned(),
+                    ));
+                }
+                Ok(())
+            });
+        if upgrade_result.is_ok() {
+            fk_reenable?;
+            if rebuilt_tasks {
+                verify_foreign_keys(conn)?;
+            }
+        } else {
+            let _ = fk_reenable;
         }
     }
-    let tx_claim_cols = table_column_names(&tx, "claims")?;
-    for (col, ddl) in CLAIMS_ADDITIVE_COLUMNS {
-        if !tx_claim_cols.contains(*col) {
-            tx.execute_batch(ddl)?;
-        }
-    }
-    let tx_prd_cols = table_column_names(&tx, "prds")?;
-    for (col, ddl) in PRDS_ADDITIVE_COLUMNS {
-        if !tx_prd_cols.contains(*col) {
-            tx.execute_batch(ddl)?;
-        }
-    }
-    tx.commit()?;
-    Ok(())
+    upgrade_result
 }

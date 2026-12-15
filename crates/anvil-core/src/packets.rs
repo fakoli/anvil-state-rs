@@ -481,6 +481,7 @@ const fn task_status_str(status: TaskStatus) -> &'static str {
         TaskStatus::Done => "done",
         TaskStatus::Rejected => "rejected",
         TaskStatus::Closed => "closed",
+        TaskStatus::Withdrawn => "withdrawn",
     }
 }
 

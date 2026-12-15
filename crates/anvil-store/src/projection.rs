@@ -78,11 +78,22 @@ fn task_select_columns(conn: &Connection) -> Result<String, StoreError> {
     } else {
         "NULL"
     };
+    let approved_prd_rev_expr = if cols.contains("approved_prd_revision") {
+        "approved_prd_revision"
+    } else {
+        "NULL"
+    };
+    let resubmit_rev_expr = if cols.contains("resubmission_required_revision") {
+        "resubmission_required_revision"
+    } else {
+        "NULL"
+    };
     Ok(format!(
         "task_id, prd_id, title, {desc_expr}, {prio_expr}, {rev_expr}, status, \
          acceptance_criteria_json, verification_contract_json, depends_on_json, \
          conflict_files_json, conflict_groups_json, active_claim_id, block_reason, \
-         {closure_expr}, created_at, updated_at, prd_id IN ({SMALL_OWNER_QUERY})"
+         {closure_expr}, created_at, updated_at, prd_id IN ({SMALL_OWNER_QUERY}), \
+         {approved_prd_rev_expr}, {resubmit_rev_expr}"
     ))
 }
 
@@ -563,13 +574,26 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
             let conflict_json = canonical_json_string(&data.conflict_files)?;
             let groups_json = canonical_json_string(&data.conflict_groups)?;
             let priority = data.priority.unwrap_or_default().as_str();
+            let approved_prd_rev_i64 = data
+                .approved_prd_revision
+                .map(|r| {
+                    i64::try_from(r).map_err(|_| {
+                        projection_invariant(
+                            event.seq,
+                            format!("task_created approved_prd_revision {r} exceeds i64::MAX"),
+                        )
+                    })
+                })
+                .transpose()?;
             tx.execute(
                 "INSERT INTO tasks (
                     task_id, prd_id, title, description, priority, revision, status,
                     acceptance_criteria_json, verification_contract_json,
                     depends_on_json, conflict_files_json, conflict_groups_json,
-                    active_claim_id, block_reason, closure_resolution, created_at, updated_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6, ?7, ?8, ?9, ?10, ?11, NULL, NULL, NULL, ?12, ?13)",
+                    active_claim_id, block_reason, closure_resolution,
+                    approved_prd_revision, resubmission_required_revision,
+                    created_at, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6, ?7, ?8, ?9, ?10, ?11, NULL, NULL, NULL, ?12, NULL, ?13, ?14)",
                 params![
                     data.task_id.as_str(),
                     data.prd_id.as_str(),
@@ -582,6 +606,7 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
                     &depends_json,
                     &conflict_json,
                     &groups_json,
+                    approved_prd_rev_i64,
                     &ts_str,
                     &ts_str,
                 ],
@@ -614,6 +639,9 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
                 && data.acceptance_criteria.is_none()
                 && data.verification_commands.is_none()
                 && data.conflict_files.is_none()
+                && data.depends_on.is_none()
+                && data.approved_prd_revision.is_none()
+                && data.resubmission_required_revision.is_none()
             {
                 return Err(projection_invariant(
                     event.seq,
@@ -653,13 +681,17 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
                 cur_status_str,
                 cur_criteria_json,
                 cur_contract_json,
+                cur_depends_json,
                 cur_conflict_json,
                 cur_active_claim_id,
+                cur_approved_prd_rev,
+                cur_resubmit_rev,
             ) = tx
                 .query_row(
                     "SELECT title, description, priority, revision, status,
                             acceptance_criteria_json, verification_contract_json,
-                            conflict_files_json, active_claim_id
+                            depends_on_json, conflict_files_json, active_claim_id,
+                            approved_prd_revision, resubmission_required_revision
                      FROM tasks WHERE task_id = ?1",
                     params![data.task_id.as_str()],
                     |r| {
@@ -672,7 +704,10 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
                             r.get::<_, String>(5)?,
                             r.get::<_, String>(6)?,
                             r.get::<_, String>(7)?,
-                            r.get::<_, Option<String>>(8)?,
+                            r.get::<_, String>(8)?,
+                            r.get::<_, Option<String>>(9)?,
+                            r.get::<_, Option<i64>>(10)?,
+                            r.get::<_, Option<i64>>(11)?,
                         ))
                     },
                 )
@@ -685,7 +720,22 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
                 })?;
 
             let cur_status = parse_task_status(&cur_status_str)?;
-            if !cur_status.is_editable() || cur_active_claim_id.is_some() {
+            let is_active_resubmit_revision = data.resubmission_required_revision.is_some()
+                && cur_active_claim_id.is_some()
+                && matches!(
+                    cur_status,
+                    TaskStatus::Claimed
+                        | TaskStatus::InProgress
+                        | TaskStatus::Blocked
+                        | TaskStatus::NeedsReview
+                );
+            let is_unclaimed_blocked_prd_revision = cur_status == TaskStatus::Blocked
+                && cur_active_claim_id.is_none()
+                && data.approved_prd_revision.is_some();
+            if !is_active_resubmit_revision
+                && !is_unclaimed_blocked_prd_revision
+                && (!cur_status.is_editable() || cur_active_claim_id.is_some())
+            {
                 return Err(projection_invariant(
                     event.seq,
                     format!(
@@ -759,9 +809,16 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
                 }
             };
 
-            if matches!(cur_status, TaskStatus::Reviewed | TaskStatus::Ready)
-                && (effective_criteria.is_empty()
-                    || effective_contract.required_commands.is_empty())
+            if matches!(
+                cur_status,
+                TaskStatus::Reviewed
+                    | TaskStatus::Ready
+                    | TaskStatus::Claimed
+                    | TaskStatus::InProgress
+                    | TaskStatus::Blocked
+                    | TaskStatus::NeedsReview
+            ) && (effective_criteria.is_empty()
+                || effective_contract.required_commands.is_empty())
             {
                 return Err(projection_invariant(
                     event.seq,
@@ -772,38 +829,135 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
                 ));
             }
 
+            let new_depends_json = match &data.depends_on {
+                Some(deps) => canonical_json_string(deps)?,
+                None => cur_depends_json,
+            };
             let new_conflict_json = match &data.conflict_files {
                 Some(files) => canonical_json_string(files)?,
                 None => cur_conflict_json,
             };
+            let new_approved_prd_rev = match data.approved_prd_revision {
+                Some(r) => Some(i64::try_from(r).map_err(|_| {
+                    projection_invariant(
+                        event.seq,
+                        format!("task_revised approved_prd_revision {r} exceeds i64::MAX"),
+                    )
+                })?),
+                None => cur_approved_prd_rev,
+            };
+            let new_resubmit_rev = match data.resubmission_required_revision {
+                Some(r) => Some(i64::try_from(r).map_err(|_| {
+                    projection_invariant(
+                        event.seq,
+                        format!("task_revised resubmission_required_revision {r} exceeds i64::MAX"),
+                    )
+                })?),
+                None => cur_resubmit_rev,
+            };
 
-            let rows = tx.execute(
-                "UPDATE tasks
-                 SET title = ?1,
-                     description = ?2,
-                     priority = ?3,
-                     revision = ?4,
-                     acceptance_criteria_json = ?5,
-                     verification_contract_json = ?6,
-                     conflict_files_json = ?7,
-                     updated_at = ?8
-                 WHERE task_id = ?9
-                   AND revision = ?10
-                   AND active_claim_id IS NULL
-                   AND status IN ('proposed', 'drafted', 'reviewed', 'ready', 'rejected')",
-                params![
-                    new_title,
-                    new_description,
-                    new_priority,
-                    rev_i64,
-                    &new_criteria_json,
-                    &new_contract_json,
-                    &new_conflict_json,
-                    &ts_str,
-                    data.task_id.as_str(),
-                    prev_rev_i64,
-                ],
-            )?;
+            let rows = if is_active_resubmit_revision {
+                tx.execute(
+                    "UPDATE tasks
+                     SET title = ?1,
+                         description = ?2,
+                         priority = ?3,
+                         revision = ?4,
+                         status = CASE WHEN status = 'needs_review' THEN 'in_progress' ELSE status END,
+                         acceptance_criteria_json = ?5,
+                         verification_contract_json = ?6,
+                         depends_on_json = ?7,
+                         conflict_files_json = ?8,
+                         approved_prd_revision = ?9,
+                         resubmission_required_revision = ?10,
+                         updated_at = ?11
+                     WHERE task_id = ?12
+                       AND revision = ?13
+                       AND active_claim_id IS NOT NULL
+                       AND status IN ('claimed', 'in_progress', 'blocked', 'needs_review')",
+                    params![
+                        new_title,
+                        new_description,
+                        new_priority,
+                        rev_i64,
+                        &new_criteria_json,
+                        &new_contract_json,
+                        &new_depends_json,
+                        &new_conflict_json,
+                        new_approved_prd_rev,
+                        new_resubmit_rev,
+                        &ts_str,
+                        data.task_id.as_str(),
+                        prev_rev_i64,
+                    ],
+                )?
+            } else if is_unclaimed_blocked_prd_revision {
+                tx.execute(
+                    "UPDATE tasks
+                     SET title = ?1,
+                         description = ?2,
+                         priority = ?3,
+                         revision = ?4,
+                         acceptance_criteria_json = ?5,
+                         verification_contract_json = ?6,
+                         depends_on_json = ?7,
+                         conflict_files_json = ?8,
+                         approved_prd_revision = ?9,
+                         resubmission_required_revision = NULL,
+                         updated_at = ?10
+                     WHERE task_id = ?11
+                       AND revision = ?12
+                       AND active_claim_id IS NULL
+                       AND status = 'blocked'",
+                    params![
+                        new_title,
+                        new_description,
+                        new_priority,
+                        rev_i64,
+                        &new_criteria_json,
+                        &new_contract_json,
+                        &new_depends_json,
+                        &new_conflict_json,
+                        new_approved_prd_rev,
+                        &ts_str,
+                        data.task_id.as_str(),
+                        prev_rev_i64,
+                    ],
+                )?
+            } else {
+                tx.execute(
+                    "UPDATE tasks
+                     SET title = ?1,
+                         description = ?2,
+                         priority = ?3,
+                         revision = ?4,
+                         acceptance_criteria_json = ?5,
+                         verification_contract_json = ?6,
+                         depends_on_json = ?7,
+                         conflict_files_json = ?8,
+                         approved_prd_revision = ?9,
+                         resubmission_required_revision = NULL,
+                         updated_at = ?10
+                     WHERE task_id = ?11
+                       AND revision = ?12
+                       AND active_claim_id IS NULL
+                       AND status IN ('proposed', 'drafted', 'reviewed', 'ready', 'rejected')",
+                    params![
+                        new_title,
+                        new_description,
+                        new_priority,
+                        rev_i64,
+                        &new_criteria_json,
+                        &new_contract_json,
+                        &new_depends_json,
+                        &new_conflict_json,
+                        new_approved_prd_rev,
+                        &ts_str,
+                        data.task_id.as_str(),
+                        prev_rev_i64,
+                    ],
+                )?
+            };
             expect_one_row(rows, event.seq, "task_revised")?;
         }
         EventPayload::TaskStatusChanged(data) => {
@@ -866,7 +1020,7 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
                 let rows = tx.execute(
                     "UPDATE tasks
                      SET status = ?1, block_reason = ?2, closure_resolution = ?3,
-                         active_claim_id = NULL, updated_at = ?4
+                         active_claim_id = NULL, resubmission_required_revision = NULL, updated_at = ?4
                      WHERE task_id = ?5 AND status = ?6",
                     params![
                         data.to.to_string(),
@@ -907,7 +1061,8 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
                 }
                 let rows = tx.execute(
                     "UPDATE tasks
-                     SET status = ?1, block_reason = NULL, active_claim_id = NULL, updated_at = ?2
+                     SET status = ?1, block_reason = NULL, active_claim_id = NULL,
+                         resubmission_required_revision = NULL, updated_at = ?2
                      WHERE task_id = ?3 AND status = ?4",
                     params![
                         data.to.to_string(),
@@ -917,6 +1072,20 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
                     ],
                 )?;
                 expect_one_row(rows, event.seq, "task_status_changed_done")?;
+            } else if data.to == TaskStatus::Ready {
+                let rows = tx.execute(
+                    "UPDATE tasks
+                     SET status = ?1, block_reason = ?2, resubmission_required_revision = NULL, updated_at = ?3
+                     WHERE task_id = ?4 AND status = ?5",
+                    params![
+                        data.to.to_string(),
+                        block_reason,
+                        &ts_str,
+                        data.task_id.as_str(),
+                        data.from.to_string(),
+                    ],
+                )?;
+                expect_one_row(rows, event.seq, "task_status_changed_ready")?;
             } else {
                 let rows = tx.execute(
                     "UPDATE tasks SET status = ?1, block_reason = ?2, updated_at = ?3
@@ -1233,6 +1402,7 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
                 "UPDATE tasks
                  SET active_claim_id = NULL,
                      status = CASE WHEN status IN ('claimed', 'in_progress', 'needs_review') THEN 'ready' ELSE status END,
+                     resubmission_required_revision = NULL,
                      updated_at = ?1
                  WHERE task_id = ?2 AND active_claim_id = ?3",
                 params![&ts_str, data.task_id.as_str(), data.claim_id.as_str()],
@@ -1259,6 +1429,7 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
                 "UPDATE tasks
                  SET active_claim_id = NULL,
                      status = CASE WHEN status IN ('claimed', 'in_progress', 'needs_review') THEN 'ready' ELSE status END,
+                     resubmission_required_revision = NULL,
                      updated_at = ?1
                  WHERE task_id = ?2 AND active_claim_id = ?3",
                 params![&ts_str, data.task_id.as_str(), data.claim_id.as_str()],
@@ -1335,7 +1506,7 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
                 )?;
             }
             let rows = tx.execute(
-                "UPDATE tasks SET status = ?1, updated_at = ?2
+                "UPDATE tasks SET status = ?1, resubmission_required_revision = NULL, updated_at = ?2
                  WHERE task_id = ?3 AND active_claim_id = ?4 AND status IN ('claimed', 'in_progress')",
                 params![
                     TaskStatus::NeedsReview.to_string(),
@@ -1460,7 +1631,7 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
             )?;
             let task_rows = tx.execute(
                 "UPDATE tasks
-                 SET status = ?1, active_claim_id = NULL, updated_at = ?2
+                 SET status = ?1, active_claim_id = NULL, resubmission_required_revision = NULL, updated_at = ?2
                  WHERE task_id = ?3 AND active_claim_id = ?4 AND status = 'accepted'",
                 params![
                     TaskStatus::Done.to_string(),
@@ -1489,14 +1660,28 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
                     params![&ts_str, seq_i64, data.task_id.as_str(), &data.check_id],
                 )?;
             }
-            let existing_queued_at: Option<String> = tx
+            let existing_row: Option<(String, String)> = tx
                 .query_row(
-                    "SELECT queued_at FROM pending_checks WHERE check_id = ?1",
+                    "SELECT queued_at, status FROM pending_checks WHERE check_id = ?1",
                     params![&data.check_id],
-                    |row| row.get(0),
+                    |row| Ok((row.get(0)?, row.get(1)?)),
                 )
                 .optional()?;
-            let queued_at = existing_queued_at.unwrap_or_else(|| ts_str.clone());
+            if let Some((_, ref existing_status)) = existing_row
+                && matches!(
+                    existing_status.as_str(),
+                    "cancelled" | "superseded" | "completed"
+                )
+                && matches!(
+                    data.status,
+                    PendingCheckStatus::Queued | PendingCheckStatus::Running
+                )
+            {
+                return Ok(());
+            }
+            let queued_at = existing_row
+                .map(|(q, _)| q)
+                .unwrap_or_else(|| ts_str.clone());
             let commands_json = serde_json::to_string(&data.commands)?;
             tx.execute(
                 "INSERT OR REPLACE INTO pending_checks (
@@ -2132,7 +2317,7 @@ pub(crate) fn compute_prd_prerequisite_graph(
         let sql = format!(
             "SELECT prd_id,
                     COUNT(*) AS total_tasks,
-                    SUM(CASE WHEN status NOT IN ('done', 'closed') THEN 1 ELSE 0 END) AS open_tasks
+                    SUM(CASE WHEN status NOT IN ('done', 'closed', 'withdrawn') THEN 1 ELSE 0 END) AS open_tasks
              FROM tasks
              WHERE prd_id NOT IN ({SMALL_OWNER_QUERY})
              GROUP BY prd_id"
@@ -2476,6 +2661,8 @@ struct RawTaskRow {
     active_claim_id: Option<String>,
     block_reason: Option<String>,
     closure_resolution: Option<String>,
+    approved_prd_revision: Option<i64>,
+    resubmission_required_revision: Option<i64>,
     created_at: String,
     updated_at: String,
 }
@@ -2498,6 +2685,8 @@ fn read_raw_task_row(r: &Row<'_>) -> rusqlite::Result<RawTaskRow> {
         active_claim_id: r.get(12)?,
         block_reason: r.get(13)?,
         closure_resolution: r.get(14)?,
+        approved_prd_revision: r.get(18)?,
+        resubmission_required_revision: r.get(19)?,
         created_at: r.get(15)?,
         updated_at: r.get(16)?,
     })
@@ -2586,6 +2775,14 @@ fn decode_task_row(row: RawTaskRow) -> Result<TaskView, StoreError> {
         active_claim_id,
         block_reason: row.block_reason,
         closure_resolution,
+        approved_prd_revision: row
+            .approved_prd_revision
+            .map(|v| decode_non_negative_u64(v, "tasks.approved_prd_revision"))
+            .transpose()?,
+        resubmission_required_revision: row
+            .resubmission_required_revision
+            .map(|v| decode_non_negative_u64(v, "tasks.resubmission_required_revision"))
+            .transpose()?,
         created_at: Timestamp::parse_rfc3339_z(&row.created_at)?,
         updated_at: Timestamp::parse_rfc3339_z(&row.updated_at)?,
     })
@@ -3511,6 +3708,125 @@ pub(crate) fn list_added_checks(
     Ok(out)
 }
 
+/// Chronological task-local check mutation (`--add-check` or `--replace-check`) recorded after
+/// the task's latest `TaskRevised` event that overwrote `verification_commands` (`R3-F002`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TaskLocalCheckMutation {
+    Added(String),
+    Replaced { old: Option<String>, new: String },
+}
+
+/// Replay `events_index` in `seq ASC` order for `task_id`, returning only `--add-check` and
+/// `--replace-check` mutations strictly after the latest `TaskRevised` event with
+/// `verification_commands.is_some()` (`R3-F002`).
+pub(crate) fn list_task_local_check_mutations(
+    conn: &Connection,
+    task_id: &TaskId,
+) -> Result<Vec<TaskLocalCheckMutation>, StoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT payload_json
+         FROM events_index
+         WHERE action IN ('task_revised', 'task_check_added', 'task_label_recorded')
+           AND json_extract(payload_json, '$.data.task_id') = ?1
+         ORDER BY seq ASC",
+    )?;
+    let mut rows = stmt.query(params![task_id.as_str()])?;
+    let mut mutations: Vec<TaskLocalCheckMutation> = Vec::new();
+    while let Some(row) = rows.next()? {
+        let raw_json: String = row.get(0)?;
+        let payload: EventPayload = serde_json::from_str(&raw_json)?;
+        match payload {
+            EventPayload::TaskRevised(data) => {
+                if let Some(cmds) = data.verification_commands {
+                    let mut retained = Vec::with_capacity(mutations.len());
+                    for mutation in mutations.drain(..) {
+                        match mutation {
+                            TaskLocalCheckMutation::Added(cmd) => {
+                                if cmds.iter().any(|c| c.trim() == cmd) {
+                                    retained.push(TaskLocalCheckMutation::Added(cmd));
+                                }
+                            }
+                            TaskLocalCheckMutation::Replaced { old, new } => {
+                                if cmds.iter().any(|c| c.trim() == new) {
+                                    if old
+                                        .as_deref()
+                                        .is_some_and(|o| cmds.iter().any(|c| c.trim() == o))
+                                    {
+                                        retained.push(TaskLocalCheckMutation::Added(new));
+                                    } else {
+                                        retained
+                                            .push(TaskLocalCheckMutation::Replaced { old, new });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    mutations = retained;
+                }
+            }
+            EventPayload::TaskCheckAdded(data) => {
+                let trimmed = data.command.trim();
+                if !trimmed.is_empty()
+                    && !mutations.iter().any(|m| match m {
+                        TaskLocalCheckMutation::Added(c) => c == trimmed,
+                        TaskLocalCheckMutation::Replaced { new, .. } => new == trimmed,
+                    })
+                {
+                    mutations.push(TaskLocalCheckMutation::Added(trimmed.to_owned()));
+                }
+            }
+            EventPayload::TaskLabelRecorded(data) => {
+                if let Some(ref new_cmd) = data.replaced_check_new {
+                    let new_trimmed = new_cmd.trim();
+                    if new_trimmed.is_empty() {
+                        continue;
+                    }
+                    let old_trimmed = data
+                        .replaced_check_old
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned);
+                    if let Some(old_cmd) = old_trimmed {
+                        if let Some(pos) = mutations.iter().position(|m| match m {
+                            TaskLocalCheckMutation::Added(c) => c == &old_cmd,
+                            TaskLocalCheckMutation::Replaced { new, .. } => new == &old_cmd,
+                        }) {
+                            match &mut mutations[pos] {
+                                TaskLocalCheckMutation::Added(c) => {
+                                    *c = new_trimmed.to_owned();
+                                }
+                                TaskLocalCheckMutation::Replaced { old: orig_old, new } => {
+                                    if orig_old.as_deref() == Some(new_trimmed) {
+                                        mutations.remove(pos);
+                                    } else {
+                                        *new = new_trimmed.to_owned();
+                                    }
+                                }
+                            }
+                        } else {
+                            mutations.push(TaskLocalCheckMutation::Replaced {
+                                old: Some(old_cmd),
+                                new: new_trimmed.to_owned(),
+                            });
+                        }
+                    } else if !mutations.iter().any(|m| match m {
+                        TaskLocalCheckMutation::Added(c) => c == new_trimmed,
+                        TaskLocalCheckMutation::Replaced { new, .. } => new == new_trimmed,
+                    }) {
+                        mutations.push(TaskLocalCheckMutation::Replaced {
+                            old: None,
+                            new: new_trimmed.to_owned(),
+                        });
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(mutations)
+}
+
 /// List recorded task labels (optionally filtered to `task_id`), ordered by `seq ASC`.
 pub(crate) fn list_task_labels(
     conn: &Connection,
@@ -3693,6 +4009,7 @@ fn parse_task_status(raw: &str) -> Result<TaskStatus, StoreError> {
         "blocked" => Ok(TaskStatus::Blocked),
         "rejected" => Ok(TaskStatus::Rejected),
         "closed" => Ok(TaskStatus::Closed),
+        "withdrawn" => Ok(TaskStatus::Withdrawn),
         other => Err(StoreError::InvalidSchema(format!(
             "unknown Task status in SQLite projection: {other:?}"
         ))),

@@ -4870,4 +4870,231 @@ Store-level approval gate for checks that cannot fail.
             PrdStatus::Approved
         );
     }
+
+    #[test]
+    fn t102_completed_task_preserves_original_proof_and_approved_revision_across_replay() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::init(
+            dir.path(),
+            ProjectId::new("t102-replay").unwrap(),
+            "T102 Replay",
+            actor("human:owner"),
+            ts("2026-12-14T10:00:00Z"),
+            EvidenceGatePolicy::default(),
+        )
+        .unwrap();
+        let prd_id = PrdId::new("PRD-t102").unwrap();
+        let authority = ApprovalAuthority::human_confirmed(actor("human:owner"));
+        let v1_md = "\
+# Project: T102 Revision Preservation
+
+## Summary
+
+Preserve approved PRD revision and proof behind completed tasks.
+
+## Goals
+
+- Keep completed tasks bound to their original approved revision.
+
+## Requirements
+
+- R001: Preserve revision and proof.
+
+## Features
+
+### F001: Replay
+**Requirements:** R001
+
+## Tasks
+
+### T001: Complete on rev 1
+**Feature:** F001
+**Priority:** high
+**Acceptance criteria:**
+- Rev 1 task completes.
+**Verification:**
+- `cargo test`
+
+### T002: Withdraw before claim
+**Feature:** F001
+**Priority:** low
+**Acceptance criteria:**
+- Rev 1 task can be withdrawn.
+**Verification:**
+- `cargo test`
+";
+        let t0 = ts("2026-12-14T10:01:00Z");
+        store
+            .sync_prd_bytes(
+                prd_id.clone(),
+                v1_md.as_bytes(),
+                ParsedPrdSyncMetadata::from_parsed_prd(&parse_prd(v1_md).unwrap()),
+                actor("human:owner"),
+                t0,
+            )
+            .unwrap();
+        store
+            .transition_prd(
+                &prd_id,
+                PrdStatus::Reviewed,
+                None,
+                None,
+                actor("human:owner"),
+                t0.checked_add_secs(1).unwrap(),
+            )
+            .unwrap();
+        store
+            .transition_prd(
+                &prd_id,
+                PrdStatus::Approved,
+                None,
+                Some(&authority),
+                actor("human:owner"),
+                t0.checked_add_secs(2).unwrap(),
+            )
+            .unwrap();
+        let rev1 = store.get_prd(&prd_id).unwrap();
+        let expected_v1 = ExpectedPrdRevision::from_prd(&rev1);
+        let t1 = TaskId::new("t102:T001").unwrap();
+        let t2 = TaskId::new("t102:T002").unwrap();
+        store
+            .create_prioritized_plan_from_approved_revision(
+                &rev1,
+                &expected_v1,
+                vec![
+                    (
+                        CreateTaskInput {
+                            task_id: t1.clone(),
+                            prd_id: prd_id.clone(),
+                            title: "Complete on rev 1".to_owned(),
+                            acceptance_criteria: vec!["Rev 1 task completes.".to_owned()],
+                            conflict_files: Vec::new(),
+                            conflict_groups: Vec::new(),
+                            depends_on: Vec::new(),
+                            verification_contract: VerificationContract {
+                                required_commands: vec!["cargo test".to_owned()],
+                                ..VerificationContract::default()
+                            },
+                        },
+                        anvil_core::TaskPriority::High,
+                    ),
+                    (
+                        CreateTaskInput {
+                            task_id: t2.clone(),
+                            prd_id: prd_id.clone(),
+                            title: "Withdraw before claim".to_owned(),
+                            acceptance_criteria: vec!["Rev 1 task can be withdrawn.".to_owned()],
+                            conflict_files: Vec::new(),
+                            conflict_groups: Vec::new(),
+                            depends_on: Vec::new(),
+                            verification_contract: VerificationContract {
+                                required_commands: vec!["cargo test".to_owned()],
+                                ..VerificationContract::default()
+                            },
+                        },
+                        anvil_core::TaskPriority::Low,
+                    ),
+                ],
+                Vec::new(),
+                actor("human:owner"),
+                t0.checked_add_secs(3).unwrap(),
+            )
+            .unwrap();
+
+        assert_eq!(store.get_task(&t1).unwrap().approved_prd_revision, Some(1));
+        assert_eq!(store.get_task(&t2).unwrap().approved_prd_revision, Some(1));
+
+        // Claim and complete T001 with real passing check result, and withdraw T002 independently.
+        let claim_id = ClaimId::new("CLM-t102-done").unwrap();
+        store
+            .claim_task(ClaimTaskInput {
+                task_id: t1.clone(),
+                claim_id: claim_id.clone(),
+                holder: actor("worker"),
+                identity: ClaimIdentity::default(),
+                lease_ttl_secs: 600,
+                max_claim_age_secs: 2400,
+                now: t0.checked_add_secs(4).unwrap(),
+            })
+            .unwrap();
+        let reuse_inputs = anvil_core::CheckReuseInputs {
+            tree: "a".repeat(40),
+            command: "cargo test".to_owned(),
+            working_dir_rel: ".".to_owned(),
+            os: "linux-x86_64".to_owned(),
+            program_version: "cargo 1.98".to_owned(),
+            setup_commands: Vec::new(),
+            check_env: Default::default(),
+        };
+        let reuse_key = reuse_inputs.reuse_key().unwrap();
+        store
+            .commit_automatic_submit_pass(
+                &t1,
+                Some(&claim_id),
+                vec![anvil_core::CheckCompletedData {
+                    result_id: "chkres-t102-1".to_owned(),
+                    check_id: None,
+                    task_id: t1.clone(),
+                    claim_id: Some(claim_id.clone()),
+                    commit_sha: Some("b".repeat(40)),
+                    reuse_inputs,
+                    reuse_key,
+                    outcome: anvil_core::CheckOutcomeKind::Passed,
+                    exit_code: Some(0),
+                    attempt_count: 1,
+                    test_count: Some(2),
+                    output_extract: "2 passed".to_owned(),
+                    next_step: None,
+                    reused_from_result_id: None,
+                    duration_ms: 4,
+                }],
+                actor("worker"),
+                t0.checked_add_secs(5).unwrap(),
+            )
+            .unwrap();
+        store
+            .transition_task(
+                &t2,
+                TaskStatus::Withdrawn,
+                Some("Withdrawn directly".to_owned()),
+                actor("human:owner"),
+                t0.checked_add_secs(6).unwrap(),
+            )
+            .unwrap();
+
+        // Approve rev 2 of the PRD and replay from empty: T001 still reports Done + rev 1 + original proof,
+        // and T002 replays as Withdrawn!
+        let v2_md = v1_md.replace("Rev 1 task completes.", "Rev 2 updated criterion.");
+        store
+            .sync_prd_bytes(
+                prd_id.clone(),
+                v2_md.as_bytes(),
+                ParsedPrdSyncMetadata::from_parsed_prd(&parse_prd(&v2_md).unwrap()),
+                actor("human:owner"),
+                t0.checked_add_secs(7).unwrap(),
+            )
+            .unwrap();
+        store
+            .transition_prd(
+                &prd_id,
+                PrdStatus::Approved,
+                None,
+                Some(&authority),
+                actor("human:owner"),
+                t0.checked_add_secs(8).unwrap(),
+            )
+            .unwrap();
+
+        let (replayed, _) = Store::replay_from_empty(dir.path()).unwrap();
+        let replayed_t1 = replayed.get_task(&t1).unwrap();
+        assert_eq!(replayed_t1.status, TaskStatus::Done);
+        assert_eq!(replayed_t1.approved_prd_revision, Some(1));
+        let checks = replayed.list_check_results(Some(&t1)).unwrap();
+        assert_eq!(checks.len(), 1);
+        assert_eq!(checks[0].result_id, "chkres-t102-1");
+        assert_eq!(
+            replayed.get_task(&t2).unwrap().status,
+            TaskStatus::Withdrawn
+        );
+    }
 }

@@ -688,7 +688,11 @@ pub fn drain_queued_checks(
             worker_pid: Some(std::process::id()),
             fresh: current.fresh,
         };
-        store.record_check_queued(running_data, actor.clone(), now)?;
+        match store.record_check_queued(running_data, actor.clone(), now) {
+            Ok(_) => {}
+            Err(anvil_store::StoreError::Transition(_)) => continue,
+            Err(err) => return Err(err.into()),
+        }
 
         if let Some(outcome) = run_pending_row_or_record_could_not_run(
             store,
@@ -785,7 +789,11 @@ where
                 worker_pid: Some(std::process::id()),
                 fresh: row.fresh,
             };
-            store.record_check_queued(restart_data, actor.clone(), now)?;
+            match store.record_check_queued(restart_data, actor.clone(), now) {
+                Ok(_) => {}
+                Err(anvil_store::StoreError::Transition(_)) => continue,
+                Err(err) => return Err(err.into()),
+            }
 
             if let Some(outcome) = run_pending_row_or_record_could_not_run(
                 store,

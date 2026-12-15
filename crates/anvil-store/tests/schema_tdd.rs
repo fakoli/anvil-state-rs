@@ -817,7 +817,7 @@ fn schema_checks_task_priority_revision_and_upgrades_pre_v03_v2_db_additively() 
         handle.join().unwrap();
     }
 
-    // Upgraded DB enforces CHECK constraints and has 17 task cols / 22 claim cols
+    // Upgraded DB enforces CHECK constraints and has 19 task cols / 22 claim cols
     let upgraded = open_connection(pre_v03_path.as_ref(), false).unwrap();
     let task_cols: usize = upgraded
         .prepare("PRAGMA table_info(tasks)")
@@ -831,7 +831,7 @@ fn schema_checks_task_priority_revision_and_upgrades_pre_v03_v2_db_additively() 
         .query_map([], |r| r.get::<_, String>(1))
         .unwrap()
         .count();
-    assert_eq!(task_cols, 17);
+    assert_eq!(task_cols, 19);
     assert_eq!(claim_cols, 22);
     assert!(
         upgraded
@@ -1324,4 +1324,65 @@ fn gap_state_10_older_schema_rebuilds_from_log_preserving_active_claims_and_newe
         q2_count, 0,
         "recover_if_needed refusal must create zero quarantine files"
     );
+}
+
+#[test]
+fn f006_concurrent_open_upgrades_pre_v05_check_constraint_with_foreign_keyed_claims() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let db_path = Arc::new(dir.path().join("state.db"));
+
+    // Create a pre-v0.5 v2 DB whose `tasks` table has the old 12-status CHECK constraint
+    // (without `'withdrawn'`) and full foreign-keyed `claims` table.
+    {
+        let raw = Connection::open(db_path.as_ref()).unwrap();
+        let pre_v05_ddl = anvil_store::SCHEMA_V2_DDL
+            .replace(", 'withdrawn'", "")
+            .replace("approved_prd_revision      INTEGER,\n", "")
+            .replace("resubmission_required_revision INTEGER,\n", "");
+        assert!(!pre_v05_ddl.contains("'withdrawn'"));
+        raw.execute_batch(&pre_v05_ddl).unwrap();
+        raw.execute_batch(
+            "INSERT INTO prds (prd_id, title, status, content_sha256, created_at, updated_at)
+             VALUES ('PRD-V04', 'Pre-v0.5 PRD', 'approved', 'deadbeef', '2026-12-08T10:00:00Z', '2026-12-08T10:00:00Z');
+             INSERT INTO tasks (
+                 task_id, prd_id, title, status, acceptance_criteria_json,
+                 verification_contract_json, depends_on_json, conflict_files_json,
+                 active_claim_id, block_reason, created_at, updated_at
+             ) VALUES (
+                 'T001', 'PRD-V04', 'Pre-v0.5 Task', 'ready', '[\"AC1\"]',
+                 '{\"required_commands\":[\"cargo test\"]}', '[]', '[]',
+                 NULL, NULL, '2026-12-08T10:00:00Z', '2026-12-08T10:00:00Z'
+             );
+             PRAGMA user_version = 2;",
+        )
+        .unwrap();
+    }
+
+    let barrier = Arc::new(Barrier::new(4));
+    let mut handles = Vec::new();
+    for _ in 0..4 {
+        let path = Arc::clone(&db_path);
+        let gate = Arc::clone(&barrier);
+        handles.push(thread::spawn(move || {
+            gate.wait();
+            let conn = open_connection(&path, false).unwrap();
+            let fk_on: i64 = conn
+                .query_row("PRAGMA foreign_keys;", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(fk_on, 1);
+            verify_foreign_keys(&conn).unwrap();
+        }));
+    }
+    for handle in handles {
+        handle.join().unwrap();
+    }
+
+    let upgraded = open_connection(db_path.as_ref(), false).unwrap();
+    upgraded
+        .execute(
+            "UPDATE tasks SET status = 'withdrawn' WHERE task_id = 'T001'",
+            [],
+        )
+        .unwrap();
+    verify_foreign_keys(&upgraded).unwrap();
 }
