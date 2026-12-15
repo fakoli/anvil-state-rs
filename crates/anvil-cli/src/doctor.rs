@@ -281,7 +281,7 @@ fn read_macos_mount_entries() -> Result<Vec<MountInfoEntry>, String> {
         ));
     }
     let raw = String::from_utf8(output.stdout)
-        .map_err(|_| "mount inspection output was not valid UTF-8".to_owned())?;
+        .map_err(|err| format!("mount inspection output was not valid UTF-8: {err}"))?;
     parse_macos_mount_output(&raw)
 }
 

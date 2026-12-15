@@ -171,11 +171,16 @@ jobs:
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
         with:
           key: macos-test
+
+      - name: Run Clippy (macOS)
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
       - name: Run published proof cases (CLI and MCP)
         run: cargo test --locked -p anvil-cli --test proof_cases_tdd
