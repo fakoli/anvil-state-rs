@@ -47,7 +47,7 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: Run Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
       - name: Run published proof cases (CLI and MCP)
         run: cargo test --locked -p anvil-cli --test proof_cases_tdd
@@ -62,7 +62,9 @@ jobs:
             --skip mcp_stdio_warm_round_trip_latency_stays_under_20ms_p95 \
             --skip server_tdd_plan_confirm_1000_tasks_batches_atomically_under_1000ms_with_replay_parity \
             --skip store_tdd_batched_writes_preserve_byte_identical_hash_chain_and_replay_equivalence_at_1000_tasks \
-            --skip thousand_task_snapshot_returns_complete_board_state_under_50ms_without_temp_dbs
+            --skip thousand_task_snapshot_returns_complete_board_state_under_50ms_without_temp_dbs \
+            --skip large_log_50k_events_cli_status_next_claim_under_250ms \
+            --skip large_log_50k_events_snapshot_returns_complete_board_state_under_50ms
 
       - name: Check batch replay and latency without competing store tests (debug)
         shell: bash
@@ -83,11 +85,13 @@ jobs:
         run: |
           set -euo pipefail
           cargo test --locked --release -p anvil-cli -p anvil-server -p anvil-store \
-            --test cli_tdd --test mcp_cli_tdd --test serve_cli_tdd \
+            --test cli_tdd --test large_log_tdd --test mcp_cli_tdd --test serve_cli_tdd \
             --test server_tdd --test snapshot_perf_tdd --test store_tdd -- \
             --exact --test-threads=1 --nocapture \
             cli_tdd_retained_commands_cold_start_and_end_to_end \
             cli_tdd_batched_plan_ready_1000_tasks_under_1000ms_and_replay_identical \
+            large_log_50k_events_cli_status_next_claim_under_250ms \
+            large_log_50k_events_snapshot_returns_complete_board_state_under_50ms \
             mcp_stdio_warm_round_trip_latency_stays_under_20ms_p95 \
             serve_cli_tdd_1000_task_snapshot_and_non_server_cli_hook_fast_path \
             server_tdd_plan_confirm_1000_tasks_batches_atomically_under_1000ms_with_replay_parity \
@@ -120,11 +124,14 @@ jobs:
 
           tree_cli="$(cargo tree --locked -p anvil-cli --prefix none --format '{p}')"
           crates_cli="$(printf '%s\n' "$tree_cli" | awk '{print $1}' | sort -u)"
-          if printf '%s\n' "$crates_cli" | grep -Eq '^(reqwest|oauth2)$'; then
-            echo "ERROR: forbidden network/OAuth crate detected in anvil-cli dependency tree:" >&2
-            printf '%s\n' "$crates_cli" | grep -E '^(reqwest|oauth2)$' >&2
+          if printf '%s\n' "$crates_cli" | grep -Eq '^(reqwest|oauth2|anvil-sync|anvil-llm)$'; then
+            echo "ERROR: forbidden network/OAuth/sync/LLM crate detected in anvil-cli dependency tree:" >&2
+            printf '%s\n' "$crates_cli" | grep -E '^(reqwest|oauth2|anvil-sync|anvil-llm)$' >&2
             exit 1
           fi
+
+          # Enforce R014 error-lint allow reason policy and disposable clippy fixtures (single source of truth in packaging_tdd).
+          cargo test --locked -p anvil-cli --test packaging_tdd -- --exact t006_workspace_error_lints_enforced_in_ci_and_reject_disposable_fixtures
 
       - name: Verify packaging metadata and release tag version parity
         shell: bash
@@ -166,9 +173,89 @@ jobs:
           print(f"Preflight version parity passed (version={ws_version}, ref={ref_name})")
           PY
 
+  macos-preflight:
+    name: Preflight macOS Workspace Test Suite
+    if: github.event_name != 'workflow_dispatch' || inputs.platforms == 'macos' || inputs.platforms == 'all'
+    runs-on: macos-14
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: macos-preflight
+
+      - name: Run published proof cases (CLI and MCP)
+        run: cargo test --locked -p anvil-cli --test proof_cases_tdd
+
+      - name: Run workspace tests (debug)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat <<'EOF'
+          === macOS Debug Workspace Test Skips (all deferred tests run in dedicated steps below) ===
+          - proof_cases_tdd_* : already executed in dedicated "Run published proof cases (CLI and MCP)" step above
+          - cli_tdd_batched_plan_ready_1000_tasks_under_1000ms_and_replay_identical : release SLO timing test; executed in "Verify release SLOs (macOS)" step below
+          - mcp_stdio_warm_round_trip_latency_stays_under_20ms_p95 : release SLO timing test; executed in "Verify release SLOs (macOS)" step below
+          - server_tdd_plan_confirm_1000_tasks_batches_atomically_under_1000ms_with_replay_parity : release SLO timing test; executed in "Verify release SLOs (macOS)" step below
+          - store_tdd_batched_writes_preserve_byte_identical_hash_chain_and_replay_equivalence_at_1000_tasks : isolated batch replay test; executed in dedicated debug and release steps below
+          - thousand_task_snapshot_returns_complete_board_state_under_50ms_without_temp_dbs : release SLO timing test; executed in "Verify release SLOs (macOS)" step below
+          - large_log_50k_events_cli_status_next_claim_under_250ms : release SLO timing test; executed in "Verify release SLOs (macOS)" step below
+          - large_log_50k_events_snapshot_returns_complete_board_state_under_50ms : release SLO timing test; executed in "Verify release SLOs (macOS)" step below
+          === Permanently skipped on macOS: NONE (0 tests) ===
+          EOF
+          cargo test --workspace --locked -- \
+            --skip proof_cases_tdd_ \
+            --skip cli_tdd_batched_plan_ready_1000_tasks_under_1000ms_and_replay_identical \
+            --skip mcp_stdio_warm_round_trip_latency_stays_under_20ms_p95 \
+            --skip server_tdd_plan_confirm_1000_tasks_batches_atomically_under_1000ms_with_replay_parity \
+            --skip store_tdd_batched_writes_preserve_byte_identical_hash_chain_and_replay_equivalence_at_1000_tasks \
+            --skip thousand_task_snapshot_returns_complete_board_state_under_50ms_without_temp_dbs \
+            --skip large_log_50k_events_cli_status_next_claim_under_250ms \
+            --skip large_log_50k_events_snapshot_returns_complete_board_state_under_50ms
+
+      - name: Check batch replay and latency without competing store tests (debug)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked -p anvil-store --test store_tdd --color never -- \
+            --exact --test-threads=1 \
+            store_tdd_batched_writes_preserve_byte_identical_hash_chain_and_replay_equivalence_at_1000_tasks \
+            | tee "$RUNNER_TEMP/store-batch-macos.log"
+          # An exact filter that matches no tests also exits successfully.
+          grep -Fq 'test result: ok. 1 passed;' "$RUNNER_TEMP/store-batch-macos.log"
+
+      - name: Verify release SLOs (macOS)
+        shell: bash
+        env:
+          CARGO_PROFILE_RELEASE_LTO: "false"
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+        run: |
+          set -euo pipefail
+          cargo test --locked --release -p anvil-cli -p anvil-server -p anvil-store \
+            --test cli_tdd --test large_log_tdd --test mcp_cli_tdd --test serve_cli_tdd \
+            --test server_tdd --test snapshot_perf_tdd --test store_tdd -- \
+            --exact --test-threads=1 --nocapture \
+            cli_tdd_retained_commands_cold_start_and_end_to_end \
+            cli_tdd_batched_plan_ready_1000_tasks_under_1000ms_and_replay_identical \
+            large_log_50k_events_cli_status_next_claim_under_250ms \
+            large_log_50k_events_snapshot_returns_complete_board_state_under_50ms \
+            mcp_stdio_warm_round_trip_latency_stays_under_20ms_p95 \
+            serve_cli_tdd_1000_task_snapshot_and_non_server_cli_hook_fast_path \
+            server_tdd_plan_confirm_1000_tasks_batches_atomically_under_1000ms_with_replay_parity \
+            store_tdd_batched_writes_preserve_byte_identical_hash_chain_and_replay_equivalence_at_1000_tasks \
+            thousand_task_snapshot_returns_complete_board_state_under_50ms_without_temp_dbs
+
   wheels:
     name: Build py3-none-* Wheel (${{ matrix.target }})
-    needs: [preflight]
+    needs: [preflight, macos-preflight]
+    if: ${{ !failure() && !cancelled() && needs.preflight.result == 'success' && (needs.macos-preflight.result == 'success' || needs.macos-preflight.result == 'skipped') }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -350,7 +437,8 @@ jobs:
 
   binaries:
     name: Build Native Binary (${{ matrix.target }})
-    needs: [preflight]
+    needs: [preflight, macos-preflight]
+    if: ${{ !failure() && !cancelled() && needs.preflight.result == 'success' && (needs.macos-preflight.result == 'success' || needs.macos-preflight.result == 'skipped') }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
