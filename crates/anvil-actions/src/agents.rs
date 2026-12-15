@@ -6,13 +6,23 @@
 //! All callers validate the program name, model identifier, thinking level, and child
 //! environment before any process is spawned.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::fmt;
+use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
-use anvil_core::{contains_secret_literal, redact_text};
+use anvil_core::{
+    ALLOWED_CLOSING_REVIEWER_EFFORTS, ActorId, CLOSING_REVIEWER_EXAMPLE, ClosingReviewRecordedData,
+    ClosingReviewStatus, ClosingReviewerSpec, NoticeInput, NoticeKind, Timestamp,
+    contains_secret_literal, redact_text,
+};
+use anvil_store::{ClosingReviewView, Store};
+
+use crate::refusal::Refusal;
 
 /// Strict base environment variable allowlist inherited by spawned first-party harness CLIs.
 ///
@@ -243,6 +253,13 @@ pub enum AgentHelperError {
     InvalidThinking { reason: String },
     /// Allowlisted program binary could not be found as an executable on `PATH`.
     BinaryNotFound { program: &'static str },
+    /// `closing_reviewer` setting failed structural or field validation (`T102`).
+    InvalidClosingReviewer { reason: String },
+    /// Program is allowlisted but did not pass unattended write-mode qualification (`T102`).
+    UnqualifiedProgram {
+        program: &'static str,
+        qualified: Vec<&'static str>,
+    },
 }
 
 impl fmt::Display for AgentHelperError {
@@ -254,7 +271,9 @@ impl fmt::Display for AgentHelperError {
                     "harness '{requested}' is not allowlisted (supported: claude, codex, agy, pi)"
                 )
             }
-            Self::InvalidModel { reason } | Self::InvalidThinking { reason } => {
+            Self::InvalidModel { reason }
+            | Self::InvalidThinking { reason }
+            | Self::InvalidClosingReviewer { reason } => {
                 write!(f, "{reason}")
             }
             Self::BinaryNotFound { program } => {
@@ -262,6 +281,20 @@ impl fmt::Display for AgentHelperError {
                     f,
                     "allowlisted CLI executable '{program}' was not found on PATH"
                 )
+            }
+            Self::UnqualifiedProgram { program, qualified } => {
+                if qualified.is_empty() {
+                    write!(
+                        f,
+                        "closing_reviewer program '{program}' is not qualified for unattended closing reviews (no qualified programs available)"
+                    )
+                } else {
+                    write!(
+                        f,
+                        "closing_reviewer program '{program}' is not qualified for unattended closing reviews (qualified: {})",
+                        qualified.join(", ")
+                    )
+                }
             }
         }
     }
@@ -434,6 +467,93 @@ impl AllowlistedAgentCli {
             }
         }
         Ok(args)
+    }
+
+    /// Build the verified write-enabled headless argv vector for unattended closing reviews
+    /// (`v0.6-delivery-closing:T102`, `R003`).
+    ///
+    /// Unlike [`Self::build_headless_args`] (read-only plan mode), closing reviews must write
+    /// tests and a findings file inside their isolated copy without interactive prompts.
+    /// Prompt text is always delivered via `stdin`, never argv.
+    pub fn build_closing_review_args(
+        self,
+        model: &str,
+        effort: &str,
+    ) -> Result<Vec<String>, AgentHelperError> {
+        let validated_model = validate_model_arg(model)?;
+        let normalized_effort = validate_closing_effort_arg(effort)?;
+
+        let args = match self {
+            Self::Claude => vec![
+                "-p".to_owned(),
+                "--output-format".to_owned(),
+                "text".to_owned(),
+                "--setting-sources".to_owned(),
+                String::new(),
+                "--no-session-persistence".to_owned(),
+                "--permission-mode".to_owned(),
+                "acceptEdits".to_owned(),
+                "--disable-slash-commands".to_owned(),
+                "--model".to_owned(),
+                validated_model,
+                "--effort".to_owned(),
+                normalized_effort,
+            ],
+            Self::Codex => vec![
+                "exec".to_owned(),
+                "--sandbox".to_owned(),
+                "workspace-write".to_owned(),
+                "--ephemeral".to_owned(),
+                "-m".to_owned(),
+                validated_model,
+                "-c".to_owned(),
+                format!("model_reasoning_effort=\"{normalized_effort}\""),
+                "-".to_owned(),
+            ],
+            Self::Agy => vec![
+                "--print".to_owned(),
+                "--output-format".to_owned(),
+                "text".to_owned(),
+                "--mode".to_owned(),
+                "accept-edits".to_owned(),
+                "--sandbox".to_owned(),
+                "--disable-slash-commands".to_owned(),
+                "--model".to_owned(),
+                validated_model,
+                "--effort".to_owned(),
+                normalized_effort,
+            ],
+            Self::Pi => vec![
+                "--print".to_owned(),
+                "--no-session".to_owned(),
+                "--no-extensions".to_owned(),
+                "--no-mcp".to_owned(),
+                "--no-skills".to_owned(),
+                "--tools".to_owned(),
+                "read,bash,edit,write".to_owned(),
+                "--model".to_owned(),
+                validated_model,
+                "--thinking".to_owned(),
+                normalized_effort,
+            ],
+        };
+        Ok(args)
+    }
+}
+
+/// Validate a closing-review effort level against [`ALLOWED_CLOSING_REVIEWER_EFFORTS`].
+pub fn validate_closing_effort_arg(raw: &str) -> Result<String, AgentHelperError> {
+    let lower = raw.trim().to_ascii_lowercase();
+    if ALLOWED_CLOSING_REVIEWER_EFFORTS.contains(&lower.as_str()) {
+        Ok(lower)
+    } else {
+        Err(AgentHelperError::InvalidThinking {
+            reason: format!(
+                "unsupported closing_reviewer effort '{}': permitted efforts are {}",
+                sanitize_token_for_error(raw),
+                ALLOWED_CLOSING_REVIEWER_EFFORTS.join(", "),
+            ),
+        })
     }
 }
 
@@ -745,4 +865,374 @@ pub fn prepare_bounded_command(
         args,
         env,
     })
+}
+
+/// Environment variable set on every closing-reviewer child process to block Anvil state writes (`R006`, `T109`).
+pub const CLOSING_GUARD_ENV_VAR: &str = "ANVIL_RS_CLOSING";
+/// Notice code emitted once when a closing review is due but `closing_reviewer` is unset (`R003`, `T102`).
+pub const NOTICE_CLOSING_NO_REVIEWER_SET: &str = "closing_no_reviewer_set";
+/// Canonical status reason recorded on a `NotReviewed` closing review when `closing_reviewer` is unset (`R003`).
+pub const NOT_REVIEWED_NO_REVIEWER_REASON: &str = "not reviewed: no reviewer set";
+
+/// Validated closing-reviewer execution plan (`T102`, `R003`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClosingReviewerPlan {
+    /// Qualified allowlisted CLI program.
+    pub cli: AllowlistedAgentCli,
+    /// Validated model identifier.
+    pub model: String,
+    /// Validated effort level (`low`, `medium`, `high`, or `xhigh`).
+    pub effort: String,
+    /// Verified write-enabled headless argv vector.
+    pub args: Vec<String>,
+}
+
+/// Validate a `closing_reviewer` setting against the allowlist, effort list, and qualified
+/// programs (`T102`, `R003`).
+pub fn validate_closing_reviewer_setting(
+    raw: &str,
+    qualified_programs: &[AllowlistedAgentCli],
+) -> Result<ClosingReviewerPlan, AgentHelperError> {
+    let spec = ClosingReviewerSpec::parse(raw).map_err(|err| {
+        AgentHelperError::InvalidClosingReviewer {
+            reason: err.to_string(),
+        }
+    })?;
+    let cli = AllowlistedAgentCli::parse(&spec.program)?;
+    if !qualified_programs.contains(&cli) {
+        return Err(AgentHelperError::UnqualifiedProgram {
+            program: cli.binary_name(),
+            qualified: qualified_programs.iter().map(|c| c.binary_name()).collect(),
+        });
+    }
+    let args = cli.build_closing_review_args(&spec.model, &spec.effort)?;
+    Ok(ClosingReviewerPlan {
+        cli,
+        model: spec.model,
+        effort: spec.effort,
+        args,
+    })
+}
+
+/// Prepare a scrubbed, write-enabled headless closing-review command with `ANVIL_RS_CLOSING=1`
+/// pinned on the child environment (`T102`, `R003`).
+pub fn prepare_closing_review_command(
+    plan: &ClosingReviewerPlan,
+    parent_env: &[(OsString, OsString)],
+    path_override: Option<&OsStr>,
+) -> Result<PreparedAgentCommand, AgentHelperError> {
+    let mut env = build_scrubbed_execution_env(parent_env, &BTreeMap::new(), path_override);
+    let lookup_path = env.iter().rev().find_map(|(k, v)| {
+        #[cfg(windows)]
+        let is_path = k.to_str().is_some_and(|s| s.eq_ignore_ascii_case("PATH"));
+        #[cfg(not(windows))]
+        let is_path = k.to_str() == Some("PATH");
+        is_path.then(|| v.clone())
+    });
+    let binary_path = plan.cli.resolve_binary(lookup_path.as_deref())?;
+    env.push((OsString::from(CLOSING_GUARD_ENV_VAR), OsString::from("1")));
+    Ok(PreparedAgentCommand {
+        cli: plan.cli,
+        binary_path,
+        args: plan.args.clone(),
+        env,
+    })
+}
+
+/// Result of qualifying one agent CLI's write-enabled headless launch in a disposable project (`T102`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClosingQualificationResult {
+    /// Agent program tested.
+    pub cli: AllowlistedAgentCli,
+    /// True iff the binary resolved, exited 0 without prompting, added a test, ran it, and wrote output.
+    pub qualified: bool,
+    /// Whether the binary was found on `PATH`.
+    pub binary_found: bool,
+    /// Whether a new regular non-symlink test file was added under `tests/`.
+    pub added_test: bool,
+    /// Whether `test_run.log` was written as a non-empty regular non-symlink file.
+    pub test_ran: bool,
+    /// Whether `findings.json` was written as a non-empty regular non-symlink file.
+    pub output_file_written: bool,
+    /// Process exit code, if the process terminated normally.
+    pub exit_code: Option<i32>,
+    /// Redacted failure summary when `qualified == false`.
+    pub failure_reason: Option<String>,
+}
+
+/// Verify one write-enabled headless invocation of `cli` inside an isolated disposable `project_dir`
+/// (`T102`).
+///
+/// The disposable project must produce:
+/// 1. At least one newly added regular non-symlink file under `project_dir/tests/`,
+/// 2. A non-empty regular non-symlink `project_dir/test_run.log` proving a test ran,
+/// 3. A non-empty regular non-symlink `project_dir/findings.json` output file.
+///
+/// All three artifacts must be produced with exit status `0` and without interactive prompts.
+pub fn qualify_closing_reviewer_in_dir(
+    cli: AllowlistedAgentCli,
+    model: &str,
+    effort: &str,
+    project_dir: &Path,
+    parent_env: &[(OsString, OsString)],
+    path_override: Option<&OsStr>,
+    timeout_secs: u64,
+) -> ClosingQualificationResult {
+    let args = match cli.build_closing_review_args(model, effort) {
+        Ok(a) => a,
+        Err(err) => {
+            return ClosingQualificationResult {
+                cli,
+                qualified: false,
+                binary_found: false,
+                added_test: false,
+                test_ran: false,
+                output_file_written: false,
+                exit_code: None,
+                failure_reason: Some(err.to_string()),
+            };
+        }
+    };
+    let plan = ClosingReviewerPlan {
+        cli,
+        model: model.trim().to_owned(),
+        effort: effort.trim().to_ascii_lowercase(),
+        args,
+    };
+    let prepared = match prepare_closing_review_command(&plan, parent_env, path_override) {
+        Ok(p) => p,
+        Err(err) => {
+            return ClosingQualificationResult {
+                cli,
+                qualified: false,
+                binary_found: false,
+                added_test: false,
+                test_ran: false,
+                output_file_written: false,
+                exit_code: None,
+                failure_reason: Some(err.to_string()),
+            };
+        }
+    };
+
+    let tests_dir = project_dir.join("tests");
+    let before_tests = list_regular_filenames(&tests_dir);
+
+    let mut cmd = prepared.to_command();
+    cmd.current_dir(project_dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(err) => {
+            return ClosingQualificationResult {
+                cli,
+                qualified: false,
+                binary_found: true,
+                added_test: false,
+                test_ran: false,
+                output_file_written: false,
+                exit_code: None,
+                failure_reason: Some(format!("failed to spawn {}: {err}", cli.binary_name())),
+            };
+        }
+    };
+
+    if let Some(mut stdin) = child.stdin.take() {
+        let prompt = "Closing review qualification probe: add a test under tests/, run it writing test_run.log, and write findings.json.\n";
+        #[allow(
+            clippy::let_underscore_must_use,
+            reason = "best-effort prompt write to qualification subprocess; exit status and artifacts determine outcome"
+        )]
+        let _ = stdin.write_all(prompt.as_bytes());
+    }
+
+    let clamped_timeout = timeout_secs.clamp(1, 300);
+    let deadline = Instant::now()
+        .checked_add(Duration::from_secs(clamped_timeout))
+        .unwrap_or_else(Instant::now);
+    let mut timed_out = false;
+    let mut wait_err: Option<String> = None;
+    let exit_code = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status.code(),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    timed_out = true;
+                    terminate_qualification_child(&mut child);
+                    break None;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(err) => {
+                wait_err = Some(format!("wait failed: {err}"));
+                terminate_qualification_child(&mut child);
+                break None;
+            }
+        }
+    };
+
+    let after_tests = list_regular_filenames(&tests_dir);
+    let added_test = after_tests.difference(&before_tests).next().is_some();
+    let test_ran = is_nonempty_regular_file(&project_dir.join("test_run.log"));
+    let output_file_written = is_nonempty_regular_file(&project_dir.join("findings.json"));
+    let qualified = !timed_out
+        && wait_err.is_none()
+        && exit_code == Some(0)
+        && added_test
+        && test_ran
+        && output_file_written;
+
+    let failure_reason = if qualified {
+        None
+    } else if timed_out {
+        Some(format!(
+            "{} qualification timed out after {clamped_timeout}s",
+            cli.binary_name()
+        ))
+    } else if let Some(err) = wait_err {
+        Some(err)
+    } else if exit_code != Some(0) {
+        Some(format!(
+            "{} exited with status {:?}",
+            cli.binary_name(),
+            exit_code
+        ))
+    } else {
+        let mut missing = Vec::new();
+        if !added_test {
+            missing.push("added test under tests/");
+        }
+        if !test_ran {
+            missing.push("test_run.log");
+        }
+        if !output_file_written {
+            missing.push("findings.json");
+        }
+        Some(format!(
+            "{} qualification missing required artifacts: {}",
+            cli.binary_name(),
+            missing.join(", ")
+        ))
+    };
+
+    ClosingQualificationResult {
+        cli,
+        qualified,
+        binary_found: true,
+        added_test,
+        test_ran,
+        output_file_written,
+        exit_code,
+        failure_reason,
+    }
+}
+
+/// Record `"not reviewed: no reviewer set"` on a due closing review and emit a single project-wide
+/// notice with an example `closing_reviewer` configuration line (`R003`, `T102`).
+///
+/// Returns `Ok(true)` when the review was transitioned and the notice recorded, or `Ok(false)`
+/// when the review was already recorded as `NotReviewed` with the same reason.
+pub fn record_missing_closing_reviewer(
+    store: &Store,
+    review: &ClosingReviewView,
+    actor: ActorId,
+    now: Timestamp,
+) -> Result<bool, Refusal> {
+    let ev = store.record_closing_review(
+        ClosingReviewRecordedData {
+            review_id: review.review_id.clone(),
+            prd_id: review.prd_id.clone(),
+            approved_revision: review.approved_revision,
+            result_key: review.result_key.clone(),
+            task_commits: review.task_commits.clone(),
+            integrated_commit: review.integrated_commit.clone(),
+            status: ClosingReviewStatus::NotReviewed,
+            manual: review.manual,
+            reason: Some(NOT_REVIEWED_NO_REVIEWER_REASON.to_owned()),
+            requirement_results: Vec::new(),
+        },
+        actor,
+        now,
+    )?;
+    if ev.is_none() {
+        return Ok(false);
+    }
+    crate::record_notice_or_warn(
+        store.state_dir(),
+        NoticeInput {
+            kind: NoticeKind::OneTimeEvent,
+            code: NOTICE_CLOSING_NO_REVIEWER_SET.to_owned(),
+            loss: format!(
+                "PRD {} was not reviewed because `closing_reviewer` is not configured in owner settings.",
+                review.prd_id
+            ),
+            next_command: format!(
+                "Add `{CLOSING_REVIEWER_EXAMPLE}` to ~/.config/anvil-rs/config.yaml"
+            ),
+            source: "closing:reviewer".to_owned(),
+            audience: None,
+        },
+        now,
+    );
+    Ok(true)
+}
+
+fn list_regular_filenames(dir: &Path) -> BTreeSet<String> {
+    let mut names = BTreeSet::new();
+    let Ok(entries) = fs::read_dir(dir) else {
+        return names;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if let Ok(meta) = fs::symlink_metadata(&path)
+            && meta.is_file()
+            && !meta.file_type().is_symlink()
+            && let Some(name) = entry.file_name().to_str()
+        {
+            names.insert(name.to_owned());
+        }
+    }
+    names
+}
+
+fn is_nonempty_regular_file(path: &Path) -> bool {
+    fs::symlink_metadata(path)
+        .is_ok_and(|meta| meta.is_file() && !meta.file_type().is_symlink() && meta.len() > 0)
+}
+
+fn terminate_qualification_child(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    {
+        let pid = child.id();
+        if pid > 0 {
+            #[allow(
+                clippy::let_underscore_must_use,
+                reason = "best-effort SIGKILL of isolated qualification process group before direct child kill"
+            )]
+            let _ = Command::new("kill")
+                .args(["-KILL", &format!("-{pid}")])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+    }
+    #[allow(
+        clippy::let_underscore_must_use,
+        reason = "best-effort direct kill of qualification child before reaping"
+    )]
+    let _ = child.kill();
+    #[allow(
+        clippy::let_underscore_must_use,
+        reason = "reap terminated qualification child to avoid zombies"
+    )]
+    let _ = child.wait();
 }

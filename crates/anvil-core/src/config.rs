@@ -180,6 +180,9 @@ pub struct ConfigLayer {
     /// Scope for `review_command`: `"labelled"` (default) or `"all"` (`R011`, `R018`).
     #[serde(default)]
     pub review_scope: Option<String>,
+    /// Owner-only closing reviewer (`"<program> <model> <effort>"`, `R003`, `T102`).
+    #[serde(default)]
+    pub closing_reviewer: Option<String>,
     /// Environment variable names whose values participate in `R004` check reuse keys.
     #[serde(default)]
     pub check_env: Option<Vec<String>>,
@@ -199,6 +202,9 @@ impl ConfigLayer {
         }
         if self.review_scope.is_some() {
             keys.push("review_scope".to_owned());
+        }
+        if self.closing_reviewer.is_some() {
+            keys.push("closing_reviewer".to_owned());
         }
         keys.sort();
         keys
@@ -234,8 +240,148 @@ impl ConfigLayer {
                 .review_scope
                 .clone()
                 .or_else(|| self.review_scope.clone()),
+            closing_reviewer: higher
+                .closing_reviewer
+                .clone()
+                .or_else(|| self.closing_reviewer.clone()),
             check_env: higher.check_env.clone().or_else(|| self.check_env.clone()),
         }
+    }
+}
+
+/// Allowed closing-review CLI programs (`R003`, `T102`).
+pub const ALLOWED_CLOSING_REVIEWER_PROGRAMS: &[&str] = &["claude", "codex", "agy", "pi"];
+/// Allowed closing-review reasoning effort levels (`R003`, `T102`).
+pub const ALLOWED_CLOSING_REVIEWER_EFFORTS: &[&str] = &["low", "medium", "high", "xhigh"];
+/// Example owner-local configuration line shown in missing-reviewer notices (`R003`).
+pub const CLOSING_REVIEWER_EXAMPLE: &str = "closing_reviewer: \"claude claude-fable-5-2 high\"";
+
+const FORBIDDEN_CLOSING_MODEL_PREFIXES: &[&str] = &[
+    "gemini-api:",
+    "blade:",
+    "evergreen:",
+    "beyond-api:",
+    "http:",
+    "https:",
+];
+
+/// Validated `closing_reviewer` triple (`<program> <model> <effort>`, `R003`, `T102`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ClosingReviewerSpec {
+    /// Lowercased allowlisted CLI program name (`claude`, `codex`, `agy`, or `pi`).
+    pub program: String,
+    /// Validated model identifier passed to the CLI.
+    pub model: String,
+    /// Lowercased effort level (`low`, `medium`, `high`, or `xhigh`).
+    pub effort: String,
+}
+
+impl ClosingReviewerSpec {
+    /// Parse and validate a `closing_reviewer` setting value (`"<program> <model> <effort>"`).
+    pub fn parse(raw: &str) -> Result<Self, ConfigError> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.len() > 512 {
+            return Err(ConfigError::InvalidValue {
+                field: "closing_reviewer",
+                reason: format!(
+                    "must be 1..=512 bytes in `<program> <model> <effort>` format (example: {CLOSING_REVIEWER_EXAMPLE})"
+                ),
+            });
+        }
+        if raw
+            .chars()
+            .any(|c| c.is_control() || crate::ids::is_bidi_control(c))
+        {
+            return Err(ConfigError::InvalidValue {
+                field: "closing_reviewer",
+                reason: "must not contain control or Unicode bidi characters".to_owned(),
+            });
+        }
+        if contains_secret_literal(raw) {
+            return Err(ConfigError::InvalidValue {
+                field: "closing_reviewer",
+                reason: "must not contain embedded secret literals".to_owned(),
+            });
+        }
+
+        let parts: Vec<&str> = trimmed.split_ascii_whitespace().collect();
+        if parts.len() != 3 {
+            return Err(ConfigError::InvalidValue {
+                field: "closing_reviewer",
+                reason: format!(
+                    "must specify `<program> <model> <effort>` (permitted programs: {}; permitted efforts: {}; example: {CLOSING_REVIEWER_EXAMPLE})",
+                    ALLOWED_CLOSING_REVIEWER_PROGRAMS.join(", "),
+                    ALLOWED_CLOSING_REVIEWER_EFFORTS.join(", "),
+                ),
+            });
+        }
+
+        let program = parts[0].to_ascii_lowercase();
+        if !ALLOWED_CLOSING_REVIEWER_PROGRAMS.contains(&program.as_str()) {
+            return Err(ConfigError::InvalidValue {
+                field: "closing_reviewer",
+                reason: format!(
+                    "unsupported closing_reviewer program '{}': permitted programs are {}",
+                    redact_text(parts[0]),
+                    ALLOWED_CLOSING_REVIEWER_PROGRAMS.join(", "),
+                ),
+            });
+        }
+
+        let model = parts[1];
+        if model.is_empty() || model.len() > 256 {
+            return Err(ConfigError::InvalidValue {
+                field: "closing_reviewer",
+                reason: "model identifier must be 1..=256 characters".to_owned(),
+            });
+        }
+        if model.starts_with('-') {
+            return Err(ConfigError::InvalidValue {
+                field: "closing_reviewer",
+                reason: "model identifier must not start with '-' (CLI flag injection guard)"
+                    .to_owned(),
+            });
+        }
+        let valid_model_chars = model.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b':' | b'/' | b'@')
+        });
+        if !valid_model_chars {
+            return Err(ConfigError::InvalidValue {
+                field: "closing_reviewer",
+                reason: "model identifier contains disallowed characters".to_owned(),
+            });
+        }
+        let lower_model = model.to_ascii_lowercase();
+        if FORBIDDEN_CLOSING_MODEL_PREFIXES
+            .iter()
+            .any(|prefix| lower_model.starts_with(prefix))
+        {
+            return Err(ConfigError::InvalidValue {
+                field: "closing_reviewer",
+                reason: format!(
+                    "model identifier '{}' uses a forbidden API/gateway prefix",
+                    redact_text(model),
+                ),
+            });
+        }
+
+        let effort = parts[2].to_ascii_lowercase();
+        if !ALLOWED_CLOSING_REVIEWER_EFFORTS.contains(&effort.as_str()) {
+            return Err(ConfigError::InvalidValue {
+                field: "closing_reviewer",
+                reason: format!(
+                    "unsupported closing_reviewer effort '{}': permitted efforts are {}",
+                    redact_text(parts[2]),
+                    ALLOWED_CLOSING_REVIEWER_EFFORTS.join(", "),
+                ),
+            });
+        }
+
+        Ok(Self {
+            program,
+            model: model.to_owned(),
+            effort,
+        })
     }
 }
 
@@ -262,6 +408,8 @@ pub struct AnvilConfig {
     pub review_command: Option<String>,
     /// Scope for `review_command`: `"labelled"` (default) or `"all"` (`R011`, `R018`).
     pub review_scope: String,
+    /// Owner-only closing reviewer (`"<program> <model> <effort>"`, `R003`, `T102`).
+    pub closing_reviewer: Option<String>,
     /// Environment variable names included in `R004` check reuse keys.
     pub check_env: Vec<String>,
 }
@@ -278,6 +426,7 @@ impl Default for AnvilConfig {
             worktree_setup_commands: Vec::new(),
             review_command: None,
             review_scope: "labelled".to_owned(),
+            closing_reviewer: None,
             check_env: Vec::new(),
         }
     }
@@ -362,6 +511,9 @@ impl AnvilConfig {
                 field: "review_scope",
                 reason: "must be \"labelled\" or \"all\"".to_owned(),
             });
+        }
+        if let Some(ref reviewer) = self.closing_reviewer {
+            let _ = ClosingReviewerSpec::parse(reviewer)?;
         }
         for key in &self.check_env {
             crate::models::validate_check_env_key(key).map_err(|reason| {
@@ -865,6 +1017,7 @@ pub fn merge_config_layers(
             .unwrap_or(defaults.worktree_setup_commands),
         review_command: merged.review_command,
         review_scope: merged.review_scope.unwrap_or(defaults.review_scope),
+        closing_reviewer: merged.closing_reviewer,
         check_env: merged.check_env.unwrap_or(defaults.check_env),
     };
 
