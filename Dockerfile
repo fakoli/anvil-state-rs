@@ -67,11 +67,34 @@ LABEL org.opencontainers.image.title="Anvil State RS" \
       org.opencontainers.image.licenses="MIT OR Apache-2.0" \
       org.opencontainers.image.source="https://github.com/fakoli/anvil-state-rs"
 
+# Leaf runtime image: force-purging git's Perl and manpage dependencies keeps the image
+# within the 60 MiB compressed budget (scripts/container_acceptance.py); not intended for
+# downstream apt-get extension.
 RUN set -eux; \
     export DEBIAN_FRONTEND=noninteractive; \
     apt-get update; \
     apt-get install -y --no-install-recommends ca-certificates git; \
-    rm -rf /var/lib/apt/lists/* /tmp/* /var/tmp/*; \
+    purge_pkgs="$(dpkg-query -W -f='${Package}\n' 'perl' 'perl-modules-*' 'libperl*' 'liberror-perl' 'git-man' 'libgdbm*' 2>/dev/null || true)"; \
+    if [ -n "${purge_pkgs}" ]; then \
+        dpkg --purge --force-depends ${purge_pkgs}; \
+    fi; \
+    find /usr/share/doc -depth -type f ! -name copyright -delete 2>/dev/null || true; \
+    rm -rf \
+        /usr/bin/scalar \
+        /usr/lib/git-core/scalar \
+        /usr/lib/git-core/git-daemon \
+        /usr/lib/git-core/git-imap-send \
+        /usr/lib/git-core/git-http-backend \
+        /usr/lib/git-core/git-http-push \
+        /usr/lib/git-core/git-http-fetch \
+        /usr/lib/git-core/git-shell \
+        /usr/lib/git-core/git-sh-i18n--envsubst \
+        /usr/share/man/* \
+        /usr/share/locale/* \
+        /var/lib/apt/lists/* \
+        /tmp/* \
+        /var/tmp/*; \
+    git --version; \
     groupadd --gid 10001 --system anvil; \
     useradd --uid 10001 --gid 10001 --system --home-dir /var/lib/anvil --shell /usr/sbin/nologin anvil; \
     install -d -o 10001 -g 10001 -m 0700 /var/lib/anvil; \
