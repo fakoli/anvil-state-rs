@@ -2,7 +2,6 @@
 //! single-use preview/confirm token store and bounded host log ring.
 
 use std::collections::{HashMap, VecDeque};
-use std::ffi::OsStr;
 use std::fmt;
 use std::fs::OpenOptions;
 use std::io::{ErrorKind, Read};
@@ -16,9 +15,7 @@ use std::time::{Duration, Instant};
 
 use anvil_core::{Timestamp, sha256_hex};
 use anvil_protocol::v2::{
-    API_V2_VERSION, ExecutionOperation, ExecutionOptions, HarnessBillingModeV2,
-    HarnessCapabilityV2, HarnessIdV2, HarnessesResponseV2, HostLogEntryV2, HostLogLevelV2,
-    HostLogSourceV2, LlmProviderNameV2, LlmReasoningEffortV2, PrdActionKind, TaskActionKind,
+    HostLogEntryV2, HostLogLevelV2, HostLogSourceV2, PrdActionKind, TaskActionKind,
 };
 use axum::body::Body;
 use axum::extract::{ConnectInfo, State};
@@ -27,7 +24,6 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 
 use crate::error::{ApiError, ServerError, apply_security_headers, sanitize_message};
-use crate::execution::LocalHarnessCli;
 use crate::settings::ensure_no_symlink_target;
 
 /// Default environment variable consulted when `--auth-mode api-key` is used without `--api-key-file` or `--api-key-env`.
@@ -1154,8 +1150,6 @@ pub enum PreviewKind {
     PrdCreate,
     PrdAction,
     PlanPrd,
-    ExecutionRun,
-    ExecutionMetadata,
 }
 
 /// Typed CAS-bound payload stored behind a single-use `preview_id`.
@@ -1195,27 +1189,6 @@ pub enum PreviewBinding {
         prd_id: String,
         expected_revision: u64,
         expected_source_sha256: String,
-        use_llm: bool,
-        provider: Option<LlmProviderNameV2>,
-        model: Option<String>,
-        reasoning_effort: Option<LlmReasoningEffortV2>,
-        resolved_harness: Option<LocalHarnessCli>,
-    },
-    ExecutionRun {
-        inspection_id: String,
-        operation: ExecutionOperation,
-        prd_id: String,
-        task_id: String,
-        stored_task_id: String,
-        task_version: String,
-        options: Option<ExecutionOptions>,
-        wall_seconds: Option<u64>,
-        resolved_harness: LocalHarnessCli,
-    },
-    ExecutionMetadata {
-        inspection_id: String,
-        provider: Option<String>,
-        model: Option<String>,
     },
 }
 
@@ -1436,105 +1409,4 @@ impl HostLogRing {
     }
 }
 
-/// Availability of supported local subscription CLI executables on `PATH`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct LocalCliProbe {
-    /// Whether `claude` is executable on `PATH`.
-    pub claude: bool,
-    /// Whether `codex` is executable on `PATH`.
-    pub codex: bool,
-    /// Whether `agy` is executable on `PATH`.
-    pub agy: bool,
-    /// Whether `pi` is executable on `PATH`.
-    pub pi: bool,
-}
-
-impl LocalCliProbe {
-    fn available(self, harness: LocalHarnessCli) -> bool {
-        match harness {
-            LocalHarnessCli::Claude => self.claude,
-            LocalHarnessCli::Codex => self.codex,
-            LocalHarnessCli::Agy => self.agy,
-            LocalHarnessCli::Pi => self.pi,
-        }
-    }
-
-    pub(crate) fn automatic_harness(self) -> LocalHarnessCli {
-        LocalHarnessCli::ALL
-            .into_iter()
-            .find(|&harness| self.available(harness))
-            // Preserve the plan preview's missing-CLI diagnostic on an empty PATH.
-            .unwrap_or(LocalHarnessCli::Claude)
-    }
-}
-
 pub use anvil_actions::agents::find_executable_in_path;
-
-/// Probe `claude`, `codex`, `agy`, and `pi` executable availability on `PATH`.
-#[must_use]
-pub fn probe_local_cli_binaries(path_var: Option<&OsStr>) -> LocalCliProbe {
-    LocalCliProbe {
-        claude: find_executable_in_path("claude", path_var).is_some(),
-        codex: find_executable_in_path("codex", path_var).is_some(),
-        agy: find_executable_in_path("agy", path_var).is_some(),
-        pi: find_executable_in_path("pi", path_var).is_some(),
-    }
-}
-
-/// Report the local launchers available on the supplied search path.
-#[must_use]
-pub fn probe_harnesses(path: Option<&OsStr>) -> HarnessesResponseV2 {
-    let cli = probe_local_cli_binaries(path);
-    let active = cli.automatic_harness();
-    let cli_entry =
-        |id: HarnessIdV2, harness: LocalHarnessCli, label: &str, effort: bool, tiers: bool| {
-            let binary = harness.binary_name();
-            let found = cli.available(harness);
-            HarnessCapabilityV2 {
-                id,
-                label: label.to_owned(),
-                billing_mode: HarnessBillingModeV2::Subscription,
-                recommended: true,
-                available: found,
-                configured: found && active == harness,
-                status_detail: if found {
-                    format!("{binary} CLI found on PATH (subscription)")
-                } else {
-                    format!("Install {binary} CLI and sign in to subscription")
-                },
-                supports_reasoning_effort: effort,
-                supports_tiers: tiers,
-            }
-        };
-
-    let harnesses = vec![
-        cli_entry(
-            HarnessIdV2::AgentSdk,
-            LocalHarnessCli::Claude,
-            "Claude Code (Subscription)",
-            false,
-            true,
-        ),
-        cli_entry(
-            HarnessIdV2::Codex,
-            LocalHarnessCli::Codex,
-            "Codex CLI (Subscription)",
-            true,
-            false,
-        ),
-        cli_entry(
-            HarnessIdV2::Agy,
-            LocalHarnessCli::Agy,
-            "Antigravity CLI (Subscription)",
-            true,
-            false,
-        ),
-    ];
-
-    HarnessesResponseV2 {
-        api_version: API_V2_VERSION.to_owned(),
-        active_provider: active.provider_id().to_owned(),
-        llm_allow_api: false,
-        harnesses,
-    }
-}

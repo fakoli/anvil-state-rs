@@ -16,14 +16,11 @@ use anvil_core::{
     VerificationContract, parse_prd, sha256_hex,
 };
 use anvil_protocol::v2::{
-    API_V2_ACCEPTANCE_NOT_GRANTED, API_V2_ENDPOINT_COUNT, ActionConfirmation, ApiV2ErrorEnvelope,
-    CatalogResponseV2, ClaimRenewConfirmRequestV2, ClaimRenewOutcomeV2, ClaimRenewPreviewRequestV2,
-    CloseResolution, ConfirmTaskActionOutcomeV2, ConflictsResponseV2, DispatchState,
-    ExecutionConfirmation, ExecutionOperation, ExecutionPreviewOperation, ExecutionPreviewRequest,
-    ExecutionPreviewResponseV2, ExecutionStatusResponseV2, FrontierEventV2,
-    GlobalSettingsResponseV2, HarnessIdV2, HarnessesResponseV2, HostDiagnosticsResponseV2,
-    HostDirectoryResponseV2, HostLogSourceV2, InboxResponseV2, MergeCheckResponseV2,
-    MetadataPreviewRequest, PlanConfirmRequestV2, PlanOutcomeV2, PlanPreviewRequestV2,
+    API_V2_ENDPOINT_COUNT, ActionConfirmation, ApiV2ErrorEnvelope, CatalogResponseV2,
+    ClaimRenewConfirmRequestV2, ClaimRenewOutcomeV2, ClaimRenewPreviewRequestV2, CloseResolution,
+    ConfirmTaskActionOutcomeV2, ConflictsResponseV2, FrontierEventV2, GlobalSettingsResponseV2,
+    HostDiagnosticsResponseV2, HostDirectoryResponseV2, HostLogSourceV2, InboxResponseV2,
+    MergeCheckResponseV2, PlanConfirmRequestV2, PlanOutcomeV2, PlanPreviewRequestV2,
     PrdActionConfirmRequestV2, PrdActionKind, PrdActionPreviewRequestV2, PrdCreateConfirmRequestV2,
     PrdCreatePreviewRequestV2, PrdDocumentResponseV2, PrdReviseRequestV2, PreviewResponseV2,
     RepositorySnapshotResponseV2, TaskActionKind, TaskActionPreviewRequestV2,
@@ -482,7 +479,7 @@ async fn read_endpoints_match_frozen_protocol_dtos_and_security_headers() {
     assert_eq!(diag.schema_version, 2);
     assert_eq!(diag.enrolled_repositories, 1);
 
-    let (status, harnesses): (_, HarnessesResponseV2) = read_json(
+    let (status, harnesses_err): (_, ApiV2ErrorEnvelope) = read_json(
         router
             .clone()
             .oneshot(get_req("/api/v2/harnesses"))
@@ -490,8 +487,8 @@ async fn read_endpoints_match_frozen_protocol_dtos_and_security_headers() {
             .expect("harnesses"),
     )
     .await;
-    assert_eq!(status, StatusCode::OK);
-    assert!(!harnesses.harnesses.is_empty());
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert!(!harnesses_err.ok);
 
     let (status, settings): (_, GlobalSettingsResponseV2) = read_json(
         router
@@ -1844,102 +1841,30 @@ async fn prd_plan_and_execution_flows_preserve_store_parity() {
         ["cargo test -p anvil-server"]
     );
 
-    // 5. Execution & execution metadata preview -> confirm (200 OK, real local CLI runner, acceptance = not_granted).
-    let (_, meta_prev): (_, ExecutionPreviewResponseV2) = read_json(
-        router
-            .clone()
-            .oneshot(post_json_req(
-                &format!(
-                    "/api/v2/repositories/{}/execution/metadata/preview",
-                    h.repo_id
-                ),
-                &csrf,
-                &MetadataPreviewRequest::default(),
-            ))
-            .await
-            .expect("meta prev"),
-    )
-    .await;
-    assert_eq!(meta_prev.operation, ExecutionOperation::Metadata);
-    let (st, meta_out): (_, ExecutionStatusResponseV2) = read_json(
-        router
-            .clone()
-            .oneshot(post_json_req(
-                &format!(
-                    "/api/v2/repositories/{}/execution/metadata/confirm",
-                    h.repo_id
-                ),
-                &csrf,
-                &ExecutionConfirmation {
-                    preview_id: meta_prev.preview_id,
-                    confirmed: true,
-                },
-            ))
-            .await
-            .expect("meta confirm"),
-    )
-    .await;
-    assert_eq!(st, StatusCode::OK);
-    assert_eq!(meta_out.acceptance, API_V2_ACCEPTANCE_NOT_GRANTED);
-    assert_eq!(meta_out.dispatch_state, DispatchState::Consumed);
-    assert!(meta_out.continuation.reason.contains("claude=available"));
-
-    let (_, snap_now): (_, RepositorySnapshotResponseV2) = read_json(
-        router
-            .clone()
-            .oneshot(get_req(&format!(
-                "/api/v2/repositories/{}/snapshot",
-                h.repo_id
-            )))
-            .await
-            .expect("snap now"),
-    )
-    .await;
-    let t1_ver = snap_now.workflow["versions"]["default:T001"]
-        .as_str()
-        .expect("t1 ver")
-        .to_owned();
-    let (status, wire): (_, Value) = read_json(
-        router
-            .clone()
-            .oneshot(post_json_req(
-                &format!("/api/v2/repositories/{}/execution/preview", h.repo_id),
-                &csrf,
-                &ExecutionPreviewRequest {
-                    operation: ExecutionPreviewOperation::Run,
-                    prd_id: "default".to_owned(),
-                    task_id: "T001".to_owned(),
-                    task_version: t1_ver,
-                    prior_inspection_id: None,
-                    options: None,
-                    wall_seconds: Some(60),
-                },
-            ))
-            .await
-            .expect("exec prev"),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    assert!(wire.get("options").is_none(), "{wire}");
-    let exec_prev: ExecutionPreviewResponseV2 = serde_json::from_value(wire).unwrap();
-    let (st, exec_out): (_, ExecutionStatusResponseV2) = read_json(
-        router
-            .clone()
-            .oneshot(post_json_req(
-                &format!("/api/v2/repositories/{}/execution/confirm", h.repo_id),
-                &csrf,
-                &ExecutionConfirmation {
-                    preview_id: exec_prev.preview_id,
-                    confirmed: true,
-                },
-            ))
-            .await
-            .expect("exec confirm"),
-    )
-    .await;
-    assert_eq!(st, StatusCode::OK);
-    assert_eq!(exec_out.acceptance, API_V2_ACCEPTANCE_NOT_GRANTED);
-    assert!(exec_out.continuation.reason.contains("mock-claude-ok"));
+    // 5. Retired execution & execution metadata routes return 404 Not Found.
+    for path in [
+        format!(
+            "/api/v2/repositories/{}/execution/metadata/preview",
+            h.repo_id
+        ),
+        format!(
+            "/api/v2/repositories/{}/execution/metadata/confirm",
+            h.repo_id
+        ),
+        format!("/api/v2/repositories/{}/execution/preview", h.repo_id),
+        format!("/api/v2/repositories/{}/execution/confirm", h.repo_id),
+    ] {
+        let (st, err): (_, ApiV2ErrorEnvelope) = read_json(
+            router
+                .clone()
+                .oneshot(post_json_req(&path, &csrf, &serde_json::json!({})))
+                .await
+                .expect("retired execution route"),
+        )
+        .await;
+        assert_eq!(st, StatusCode::NOT_FOUND, "path={path}");
+        assert!(!err.ok);
+    }
 
     // 8. Event log head parity and replay equivalence remain 100% intact!
     let store = Store::open(&h.state_dir).expect("reopen store");
@@ -2203,23 +2128,15 @@ async fn pre_v03_task_previews_use_revision_one_until_writer_upgrade() {
         snapshot.snapshot["digest"]
     );
     let version = &snapshot.workflow["versions"]["default:T001"];
-    let claim = post_json_req(
-        &format!("{task_url}/preview"),
-        csrf,
-        &json!({"action":"claim","task_version":version,"snapshot_digest":snapshot.snapshot["digest"]}),
-    );
-    let (status, preview): (_, PreviewResponseV2) =
-        read_json(server.router().oneshot(claim).await.unwrap()).await;
-    assert_eq!(status, StatusCode::OK);
-    let execution = || {
+    let claim_preview = || {
         post_json_req(
-            &format!("{repo_url}/execution/preview"),
+            &format!("{task_url}/preview"),
             csrf,
-            &json!({"operation":"run","prd_id":"default","task_id":"T001","task_version":version}),
+            &json!({"action":"claim","task_version":version,"snapshot_digest":snapshot.snapshot["digest"]}),
         )
     };
-    let (status, _): (_, ExecutionPreviewResponseV2) =
-        read_json(server.router().oneshot(execution()).await.unwrap()).await;
+    let (status, preview): (_, PreviewResponseV2) =
+        read_json(server.router().oneshot(claim_preview()).await.unwrap()).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(
         db.query_row(
@@ -2236,7 +2153,7 @@ async fn pre_v03_task_previews_use_revision_one_until_writer_upgrade() {
     let store = Store::open(&h.state_dir).unwrap();
     let revised_log = revise_previewed_files(&h, &store);
     let (status, error): (_, ApiV2ErrorEnvelope) =
-        read_json(server.router().oneshot(execution()).await.unwrap()).await;
+        read_json(server.router().oneshot(claim_preview()).await.unwrap()).await;
     assert_eq!(status, StatusCode::CONFLICT);
     assert_eq!(error.error.code, "stale_state");
     let confirm = post_json_req(
@@ -6068,174 +5985,6 @@ async fn merge_check_real_merge_tree_conflicts_sibling_overlaps_and_shared_surfa
         std::fs::read_to_string(repo_root.join("dirty.tmp")).expect("dirty sentinel"),
         "untracked-sentinel\n"
     );
-}
-
-#[tokio::test]
-async fn harnesses_match_automatic_assisted_plan_preview() {
-    for (binary, provider, configured) in [
-        ("codex", "codex", Some(HarnessIdV2::Codex)),
-        ("agy", "agy", Some(HarnessIdV2::Agy)),
-        // Pi can run plans but has no HarnessIdV2 entry.
-        ("pi", "pi", None),
-        // The empty path still previews the default CLI as missing.
-        ("claude", "agent-sdk", None),
-    ] {
-        let mut harness = TestHarness::new();
-        let bin_dir = TempDir::new().expect("tempdir");
-        let availability = if provider == "agent-sdk" {
-            harness.mock_bin_path.clear();
-            "missing"
-        } else {
-            let executable = bin_dir.path().join(binary);
-            std::fs::write(&executable, "").expect("write probe fixture");
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755))
-                    .expect("chmod");
-            }
-            harness.mock_bin_path = bin_dir.path().as_os_str().to_owned();
-            "available"
-        };
-        let server = harness.build_server(true);
-        let (status, response): (_, HarnessesResponseV2) = read_json(
-            server
-                .router()
-                .oneshot(get_req("/api/v2/harnesses"))
-                .await
-                .expect("harnesses"),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(response.active_provider, provider);
-        assert_eq!(response.harnesses.len(), 3);
-        for entry in response.harnesses {
-            assert_eq!(entry.available, Some(entry.id) == configured);
-            assert_eq!(entry.configured, Some(entry.id) == configured);
-        }
-        let (status, preview): (_, PreviewResponseV2) = read_json(
-            server
-                .router()
-                .oneshot(post_json_req(
-                    &format!("/api/v2/repositories/{}/plan/preview", harness.repo_id),
-                    server.csrf_token().expect("csrf"),
-                    &PlanPreviewRequestV2 {
-                        use_llm: true,
-                        ..Default::default()
-                    },
-                ))
-                .await
-                .expect("automatic plan preview"),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK);
-        assert!(preview.details.contains(&format!(
-            "Mode: bounded local CLI ({binary}, {availability} on PATH)"
-        )));
-    }
-}
-
-#[tokio::test]
-async fn harnesses_probe_local_executables_only() {
-    use anvil_server::security::{
-        find_executable_in_path, probe_harnesses, probe_local_cli_binaries,
-    };
-
-    let tmp = TempDir::new().expect("tempdir");
-    let bin_dir = tmp.path().join("fake-bin");
-    std::fs::create_dir_all(&bin_dir).expect("mkdir bin");
-
-    #[cfg(unix)]
-    let make_bin = |name: &str, executable: bool| {
-        use std::os::unix::fs::PermissionsExt;
-        let p = bin_dir.join(name);
-        std::fs::write(&p, "#!/bin/sh\nexit 0\n").expect("write bin");
-        let mode = if executable { 0o755 } else { 0o644 };
-        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(mode)).expect("chmod");
-    };
-    #[cfg(windows)]
-    let make_bin = |name: &str, executable: bool| {
-        if executable {
-            std::fs::write(bin_dir.join(format!("{name}.cmd")), "@echo off\r\n")
-                .expect("write cmd");
-        }
-    };
-
-    // 1. Empty PATH + llm_allow_api=false -> every harness unavailable!
-    let empty_probe = probe_local_cli_binaries(Some(std::ffi::OsStr::new("")));
-    assert!(!empty_probe.claude && !empty_probe.codex && !empty_probe.agy && !empty_probe.pi);
-    let empty_resp = probe_harnesses(Some(std::ffi::OsStr::new("")));
-    assert!(
-        empty_resp
-            .harnesses
-            .iter()
-            .all(|h| !h.available && !h.configured),
-        "empty PATH + llm_allow_api=false must report all harnesses unavailable: {:?}",
-        empty_resp.harnesses
-    );
-
-    // 2. Populated PATH (`claude`, `codex`, `pi` executable; `agy` non-executable on Unix;
-    //    and a directory named `fake-dir-bin` must never be treated as an executable!).
-    make_bin("claude", true);
-    make_bin("codex", true);
-    make_bin("pi", true);
-    make_bin("agy", false);
-    std::fs::create_dir_all(bin_dir.join("dir-not-exec")).expect("mkdir dir-not-exec");
-
-    let path_os = bin_dir.as_os_str();
-    assert!(
-        find_executable_in_path("dir-not-exec", Some(path_os)).is_none(),
-        "directory on PATH must never match as executable"
-    );
-    assert!(
-        find_executable_in_path("../claude", Some(path_os)).is_none(),
-        "path-separator binary name must be rejected"
-    );
-    let populated_probe = probe_local_cli_binaries(Some(path_os));
-    assert!(populated_probe.claude);
-    assert!(populated_probe.codex);
-    assert!(populated_probe.pi);
-    assert!(
-        !populated_probe.agy,
-        "non-executable file must not count as available"
-    );
-
-    let env_resp = probe_harnesses(Some(path_os));
-    assert!(!env_resp.llm_allow_api);
-    assert!(
-        env_resp
-            .harnesses
-            .iter()
-            .all(|h| h.billing_mode == anvil_protocol::v2::HarnessBillingModeV2::Subscription)
-    );
-    let by_id = |id: HarnessIdV2| {
-        env_resp
-            .harnesses
-            .iter()
-            .find(|h| h.id == id)
-            .expect("harness id")
-            .clone()
-    };
-    assert!(by_id(HarnessIdV2::AgentSdk).available);
-    assert!(by_id(HarnessIdV2::AgentSdk).configured);
-    assert!(by_id(HarnessIdV2::Codex).available);
-    assert!(!by_id(HarnessIdV2::Codex).configured);
-    assert!(!by_id(HarnessIdV2::Agy).available);
-
-    // The server probes its configured execution path, independent of installed tools.
-    let mut h = TestHarness::new();
-    h.mock_bin_path = path_os.to_owned();
-    let server = h.build_server(false);
-    let (status, live): (_, HarnessesResponseV2) = read_json(
-        server
-            .router()
-            .oneshot(get_req("/api/v2/harnesses"))
-            .await
-            .expect("live harnesses"),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(live, env_resp);
 }
 
 #[tokio::test]

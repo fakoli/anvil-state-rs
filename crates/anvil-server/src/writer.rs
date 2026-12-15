@@ -5,36 +5,30 @@
 //! zero CLI subprocess spawning, live optimistic CAS verification inside the serialized
 //! writer, and immediate SSE frontier broadcast upon every committed mutation.
 
-use std::collections::BTreeSet;
-use std::ffi::OsStr;
-use std::path::{Component, Path};
+use std::path::Path;
 use std::sync::Arc;
 use std::thread;
 
-pub use anvil_actions::plan::ExtraTask as LlmProposedPlanTask;
 use anvil_actions::{Refusal, RefusalKind, apply, claims, plan};
 use anvil_core::{
     AcceptanceDecision, ActorId, ApprovalAuthority, ClaimId, ClosureResolution, ConfigError,
     ConfigLayer, EventPayload, PrdId, PrdStatus, TaskId, TaskStatus, Timestamp, YamlLimits,
-    normalize_conflict_path, parse_prd,
+    parse_prd,
 };
 use anvil_protocol::v2::{
     ActionOutcomeV2, ClaimRenewOutcomeV2, CloseResolution, ConfirmTaskActionOutcomeV2,
-    ExecutionOperation, HostLogLevelV2, HostLogSourceV2, LlmProviderNameV2, LlmReasoningEffortV2,
-    PlanOutcomeV2, PrdActionKind, PrdDocumentResponseV2, TaskActionKind, TaskLockActionKind,
-    TaskLockOutcomeV2, TaskReviseRequestV2,
+    HostLogLevelV2, HostLogSourceV2, PlanOutcomeV2, PrdActionKind, PrdDocumentResponseV2,
+    TaskActionKind, TaskLockActionKind, TaskLockOutcomeV2, TaskReviseRequestV2,
 };
 use anvil_store::{
     ClaimIdentity, ParsedPrdSyncMetadata, PrdView, RecordProgressInput, RenewClaimInput,
     ReviseTaskInput, Store, StoreError, TaskView, open_readonly_connection,
 };
 use axum::http::StatusCode;
-use serde_json::Value;
 use tokio::sync::{broadcast, mpsc, oneshot};
 
 use crate::error::{ApiError, ServerError, map_store_error, sanitize_message};
-use crate::execution::LocalHarnessCli;
-use crate::security::{HostLogRing, probe_local_cli_binaries};
+use crate::security::HostLogRing;
 use crate::settings::{ensure_no_symlink_under, reject_secret_or_control};
 use crate::snapshot::{
     apply_prd_decision_resolution, compute_task_version, normalize_prd_id, project_prd_document,
@@ -44,21 +38,6 @@ use crate::snapshot::{
 use crate::{EnrolledRepository, FrontierNotification};
 
 const WRITER_CHANNEL_CAPACITY: usize = 256;
-const MAX_LLM_PLAN_TASKS: usize = 64;
-const MAX_LLM_PLAN_PRD_EXCERPT_BYTES: usize = 64 * 1024;
-
-/// CAS-verified read-only task snapshot returned by the writer before spawning a local CLI run.
-#[derive(Debug, Clone)]
-pub struct PreparedExecutionContext {
-    pub task_id: String,
-    pub prd_id: String,
-    pub title: String,
-    pub status: String,
-    pub acceptance_criteria: Vec<String>,
-    pub conflict_files: Vec<String>,
-    pub depends_on: Vec<String>,
-    pub required_commands: Vec<String>,
-}
 
 /// Serialized write commands executed strictly in order by the single-writer actor thread.
 #[derive(Debug)]
@@ -129,16 +108,7 @@ pub enum WriteCommand {
         prd_id: String,
         expected_revision: u64,
         expected_source_sha256: String,
-        extra_tasks: Vec<LlmProposedPlanTask>,
-        llm_provider_used: Option<String>,
-        llm_warnings: Vec<String>,
         reply: oneshot::Sender<Result<PlanOutcomeV2, ApiError>>,
-    },
-    ConfirmExecutionRun {
-        repo: EnrolledRepository,
-        stored_task_id: String,
-        expected_task_version: String,
-        reply: oneshot::Sender<Result<PreparedExecutionContext, ApiError>>,
     },
 }
 
@@ -442,9 +412,6 @@ fn handle_command(
             prd_id,
             expected_revision,
             expected_source_sha256,
-            extra_tasks,
-            llm_provider_used,
-            llm_warnings,
             reply,
         } => {
             let res = exec_confirm_plan_prd(
@@ -453,9 +420,6 @@ fn handle_command(
                 &prd_id,
                 expected_revision,
                 &expected_source_sha256,
-                extra_tasks,
-                llm_provider_used,
-                llm_warnings,
             );
             if res.is_ok() {
                 let forbidden = [repo.repo_root.as_path(), repo.state_dir.as_path()];
@@ -472,16 +436,6 @@ fn handle_command(
                 );
                 emit_frontier(frontier_tx, Some(&repo.id), "plan_prd");
             }
-            let _ = reply.send(res);
-        }
-        WriteCommand::ConfirmExecutionRun {
-            repo,
-            stored_task_id,
-            expected_task_version,
-            reply,
-        } => {
-            let res =
-                exec_prepare_execution_context(&repo, &stored_task_id, &expected_task_version);
             let _ = reply.send(res);
         }
     }
@@ -1346,16 +1300,12 @@ fn exec_confirm_prd_action(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn exec_confirm_plan_prd(
     repo: &EnrolledRepository,
     actor: ActorId,
     prd_id: &str,
     expected_revision: u64,
     expected_source_sha256: &str,
-    extra_tasks: Vec<LlmProposedPlanTask>,
-    llm_provider_used: Option<String>,
-    llm_warnings: Vec<String>,
 ) -> Result<PlanOutcomeV2, ApiError> {
     let forbidden = [repo.repo_root.as_path(), repo.state_dir.as_path()];
     let store = Store::open(&repo.state_dir).map_err(|e| map_store_error(&e, &forbidden))?;
@@ -1379,7 +1329,7 @@ fn exec_confirm_plan_prd(
         &expected,
         &markdown,
         false,
-        extra_tasks,
+        Vec::new(),
         actor,
         Timestamp::now(),
     )
@@ -1395,7 +1345,6 @@ fn exec_confirm_plan_prd(
         + existing_tasks.len()
         + updated_tasks.len()
         + notified_claimed_tasks.len();
-    let warning_count = u64::try_from(llm_warnings.len()).unwrap_or(u64::MAX);
     Ok(PlanOutcomeV2 {
         ok: true,
         prd_id: pid.to_string(),
@@ -1405,380 +1354,9 @@ fn exec_confirm_plan_prd(
         conflict_groups: 0,
         pruned_task_ids: Vec::new(),
         pruned_feature_ids: Vec::new(),
-        warnings: llm_warnings,
-        warning_count,
-        llm_generated: u64::try_from(result.added_extras).unwrap_or(u64::MAX),
-        llm_provider_used,
+        warnings: Vec::new(),
+        warning_count: 0,
+        llm_generated: 0,
+        llm_provider_used: None,
     })
-}
-
-fn exec_prepare_execution_context(
-    repo: &EnrolledRepository,
-    stored_task_id: &str,
-    expected_task_version: &str,
-) -> Result<PreparedExecutionContext, ApiError> {
-    let forbidden = [repo.repo_root.as_path(), repo.state_dir.as_path()];
-    let store = Store::open(&repo.state_dir).map_err(|e| map_store_error(&e, &forbidden))?;
-    let tid = TaskId::new(stored_task_id.to_owned())
-        .map_err(|e| ApiError::bad_request("invalid_identifier", e.to_string()))?;
-    let task = store
-        .get_task(&tid)
-        .map_err(|e| map_store_error(&e, &forbidden))?;
-    if live_task_version_from_store(&store, &task) != expected_task_version {
-        return Err(ApiError::conflict(
-            "stale_state",
-            "Task state changed since execution preview. Preview again.",
-        ));
-    }
-    Ok(PreparedExecutionContext {
-        task_id: task.task_id.to_string(),
-        prd_id: task.prd_id.to_string(),
-        title: task.title,
-        status: task.status.to_string(),
-        acceptance_criteria: task.acceptance_criteria,
-        conflict_files: task.conflict_files,
-        depends_on: task.depends_on.into_iter().map(|d| d.to_string()).collect(),
-        required_commands: task.verification_contract.required_commands,
-    })
-}
-
-/// Resolve an API v2 [`LlmProviderNameV2`] (or the first available local CLI)
-/// strictly to an allowlisted [`LocalHarnessCli`] (`claude`, `codex`, `agy`, `pi`).
-///
-/// Rejects direct API providers (`openai`, `anthropic`, `bedrock`, `custom`) fail-closed (`400`)
-/// so `anvil-server` never invokes non-allowlisted backends or depends on `reqwest`/`oauth2`.
-pub(crate) fn resolve_llm_provider_to_cli(
-    explicit: Option<LlmProviderNameV2>,
-    path_var: Option<&OsStr>,
-) -> Result<LocalHarnessCli, ApiError> {
-    let map_provider = |p: LlmProviderNameV2| -> Result<Option<LocalHarnessCli>, ApiError> {
-        match p {
-            LlmProviderNameV2::AgentSdk => Ok(Some(LocalHarnessCli::Claude)),
-            LlmProviderNameV2::Codex => Ok(Some(LocalHarnessCli::Codex)),
-            LlmProviderNameV2::Agy => Ok(Some(LocalHarnessCli::Agy)),
-            LlmProviderNameV2::Harness => Ok(None),
-            LlmProviderNameV2::Openai
-            | LlmProviderNameV2::Anthropic
-            | LlmProviderNameV2::Bedrock
-            | LlmProviderNameV2::Custom => Err(ApiError::bad_request(
-                "disallowed_harness",
-                "Local server execution supports only allowlisted first-party local CLIs (agent-sdk/claude, codex, agy, pi).",
-            )),
-        }
-    };
-
-    if let Some(p) = explicit
-        && let Some(cli) = map_provider(p)?
-    {
-        return Ok(cli);
-    }
-
-    Ok(probe_local_cli_binaries(path_var).automatic_harness())
-}
-
-/// Resolve an optional free-form execution provider string strictly against the closed local CLI allowlist.
-pub(crate) fn resolve_execution_provider_to_cli(
-    explicit: Option<&str>,
-    path_var: Option<&OsStr>,
-) -> Result<LocalHarnessCli, ApiError> {
-    if let Some(raw) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
-        return LocalHarnessCli::parse(raw).map_err(|e| e.to_api_error());
-    }
-    resolve_llm_provider_to_cli(None, path_var)
-}
-
-/// Map API v2 reasoning effort enum to a validated `LocalHarnessCli` thinking token.
-pub(crate) fn map_reasoning_effort_to_thinking(
-    effort: Option<LlmReasoningEffortV2>,
-) -> Option<String> {
-    effort.map(|e| match e {
-        LlmReasoningEffortV2::Low => "low".to_owned(),
-        LlmReasoningEffortV2::Medium => "medium".to_owned(),
-        LlmReasoningEffortV2::High => "high".to_owned(),
-        LlmReasoningEffortV2::Xhigh | LlmReasoningEffortV2::Max => "xhigh".to_owned(),
-    })
-}
-
-/// Build a bounded, read-only execution prompt delivered strictly over `stdin`.
-pub(crate) fn build_execution_task_prompt(
-    operation: ExecutionOperation,
-    ctx: &PreparedExecutionContext,
-) -> String {
-    let op_name = match operation {
-        ExecutionOperation::Run => "run",
-        ExecutionOperation::Continue => "continue",
-        ExecutionOperation::Metadata => "metadata",
-    };
-    let mut prompt = format!(
-        "Anvil bounded read-only execution ({op_name}) for task {} (PRD {}, status {}).\n\
-         Title: {}\n\
-         Do not claim approval or acceptance; return a concise implementation & verification summary.\n",
-        ctx.task_id, ctx.prd_id, ctx.status, ctx.title
-    );
-    if !ctx.acceptance_criteria.is_empty() {
-        prompt.push_str("\nAcceptance Criteria:\n");
-        for ac in ctx.acceptance_criteria.iter().take(16) {
-            prompt.push_str("- ");
-            prompt.push_str(&ac.chars().take(256).collect::<String>());
-            prompt.push('\n');
-        }
-    }
-    if !ctx.conflict_files.is_empty() {
-        prompt.push_str("\nLikely Files:\n");
-        for file in ctx.conflict_files.iter().take(32) {
-            prompt.push_str("- ");
-            prompt.push_str(&file.chars().take(256).collect::<String>());
-            prompt.push('\n');
-        }
-    }
-    if !ctx.depends_on.is_empty() {
-        prompt.push_str("\nDependencies:\n");
-        for dep in ctx.depends_on.iter().take(16) {
-            prompt.push_str("- ");
-            prompt.push_str(&dep.chars().take(128).collect::<String>());
-            prompt.push('\n');
-        }
-    }
-    if !ctx.required_commands.is_empty() {
-        prompt.push_str("\nVerification Commands:\n");
-        for cmd in ctx.required_commands.iter().take(16) {
-            prompt.push_str("- ");
-            prompt.push_str(&cmd.chars().take(256).collect::<String>());
-            prompt.push('\n');
-        }
-    }
-    prompt
-}
-
-/// Build a bounded `stdin` prompt asking a local CLI for optional structured task proposals.
-pub(crate) fn build_plan_llm_prompt(
-    prd_id: &str,
-    markdown: &str,
-    parsed_tasks_summary: &[(String, String)],
-) -> String {
-    let mut cut = markdown.len().min(MAX_LLM_PLAN_PRD_EXCERPT_BYTES);
-    while cut > 0 && !markdown.is_char_boundary(cut) {
-        cut -= 1;
-    }
-    let prd_excerpt = &markdown[..cut];
-    let mut prompt = format!(
-        "Anvil bounded read-only PRD planning pass for PRD {prd_id}.\n\
-         Return a JSON object `{{\"tasks\":[{{\"id\":\"T901\",\"title\":\"...\",\"acceptance_criteria\":[\"...\"],\"likely_files\":[\"...\"],\"depends_on\":[]}}],\"warnings\":[]}}`.\n\
-         Only include strictly missing tasks beyond the parsed tasks below (or return `{{\"tasks\":[],\"warnings\":[]}}`).\n\
-         Do not propose shell verification commands; operators author trusted verification commands separately.\n\n\
-         Already parsed tasks:\n"
-    );
-    for (tid, title) in parsed_tasks_summary.iter().take(128) {
-        prompt.push_str("- ");
-        prompt.push_str(tid);
-        prompt.push_str(": ");
-        prompt.push_str(&title.chars().take(160).collect::<String>());
-        prompt.push('\n');
-    }
-    prompt.push_str("\nPRD Markdown:\n");
-    prompt.push_str(prd_excerpt);
-    prompt
-}
-
-/// Extract a JSON object from raw or markdown-fenced CLI output without backtracking.
-pub(crate) fn extract_json_object_from_output(raw: &str) -> Option<Value> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    if let Ok(val) = serde_json::from_str::<Value>(trimmed)
-        && val.is_object()
-    {
-        return Some(val);
-    }
-    if let Some(fence_start) = trimmed.find("```") {
-        let after_fence = &trimmed[fence_start + 3..];
-        let body_start = after_fence.find('\n').map_or(0, |i| i + 1);
-        let body = &after_fence[body_start..];
-        if let Some(fence_end) = body.find("```") {
-            let candidate = body[..fence_end].trim();
-            if let Ok(val) = serde_json::from_str::<Value>(candidate)
-                && val.is_object()
-            {
-                return Some(val);
-            }
-        }
-    }
-    if let (Some(start), Some(end)) = (trimmed.find('{'), trimmed.rfind('}'))
-        && start < end
-    {
-        let slice = &trimmed[start..=end];
-        if let Ok(val) = serde_json::from_str::<Value>(slice)
-            && val.is_object()
-        {
-            return Some(val);
-        }
-    }
-    None
-}
-
-fn sanitize_proposed_rel_path(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty()
-        || trimmed.len() > 256
-        || reject_secret_or_control(trimmed, "likely_files").is_err()
-    {
-        return None;
-    }
-    let p = Path::new(trimmed);
-    if p.is_absolute()
-        || p.components()
-            .any(|c| matches!(c, Component::ParentDir | Component::Prefix(_)))
-    {
-        return None;
-    }
-    normalize_conflict_path(trimmed).ok()
-}
-
-/// Parse and strictly validate bounded LLM-proposed additional tasks for `POST /plan/confirm`.
-///
-/// Security invariants:
-/// - Rejects cross-PRD task IDs, secret literals, control characters, and Unicode bidi controls in
-///   titles, acceptance criteria, and file paths so a malformed LLM item can never fail the batch
-///   or smuggle hidden control characters.
-/// - Drops ALL LLM-proposed `verification_commands` fail-closed (never persisting untrusted LLM
-///   output as executable `/bin/sh -c` commands) and emits an operator warning instead.
-pub(crate) fn parse_llm_proposed_plan_tasks(
-    raw_stdout: &str,
-    prd_id: &PrdId,
-    existing_ids: &BTreeSet<TaskId>,
-    forbidden: &[&Path],
-) -> (Vec<LlmProposedPlanTask>, Vec<String>) {
-    let mut warnings = Vec::new();
-    let Some(root) = extract_json_object_from_output(raw_stdout) else {
-        if !raw_stdout.trim().is_empty() {
-            warnings.push(sanitize_message(
-                "Local CLI returned non-JSON advisory output; committed deterministic PRD plan.",
-                forbidden,
-            ));
-        }
-        return (Vec::new(), warnings);
-    };
-
-    if let Some(w_arr) = root.get("warnings").and_then(Value::as_array) {
-        for w in w_arr.iter().take(16) {
-            if let Some(s) = w.as_str().map(str::trim).filter(|s| !s.is_empty()) {
-                warnings.push(sanitize_message(s, forbidden));
-            }
-        }
-    }
-
-    let Some(items) = root.get("tasks").and_then(Value::as_array) else {
-        return (Vec::new(), warnings);
-    };
-
-    let slug = anvil_actions::workspace::prd_slug(prd_id);
-    let canonical_id = |raw: &str| {
-        let id = TaskId::new(raw.trim().to_owned()).ok()?;
-        if let Some(prefix) = id.prd_prefix()
-            && (anvil_actions::workspace::is_default_prd(prd_id)
-                || (prefix != slug && !(slug == TaskId::SMALL_LIST && prefix == prd_id.as_str())))
-        {
-            return None;
-        }
-        plan::planned_id(prd_id, &id, false, existing_ids).ok()
-    };
-    let mut seen = existing_ids.clone();
-    let mut proposed = Vec::new();
-
-    for item in items.iter().take(MAX_LLM_PLAN_TASKS) {
-        let Some(canonical_tid) = item
-            .get("id")
-            .and_then(Value::as_str)
-            .and_then(canonical_id)
-        else {
-            continue;
-        };
-        if !seen.insert(canonical_tid.clone()) {
-            continue;
-        }
-        let Some(raw_title) = item.get("title").and_then(Value::as_str).map(str::trim) else {
-            continue;
-        };
-        if raw_title.is_empty() || reject_secret_or_control(raw_title, "title").is_err() {
-            continue;
-        }
-        let title: String = sanitize_message(raw_title, forbidden)
-            .chars()
-            .take(200)
-            .collect();
-        if title.is_empty() || reject_secret_or_control(&title, "title").is_err() {
-            continue;
-        }
-
-        let mut acceptance_criteria: Vec<String> = item
-            .get("acceptance_criteria")
-            .and_then(Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .take(16)
-                    .filter_map(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| {
-                        !s.is_empty() && reject_secret_or_control(s, "acceptance_criteria").is_ok()
-                    })
-                    .map(|s| sanitize_message(s, forbidden))
-                    .collect()
-            })
-            .unwrap_or_default();
-        if acceptance_criteria.is_empty() {
-            acceptance_criteria
-                .push("Verify proposed task behavior against owning PRD requirements.".to_owned());
-        }
-
-        let conflict_files: Vec<String> = item
-            .get("likely_files")
-            .and_then(Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .take(32)
-                    .filter_map(Value::as_str)
-                    .filter_map(sanitize_proposed_rel_path)
-                    .collect()
-            })
-            .unwrap_or_default();
-
-        // Fail closed: NEVER persist untrusted LLM-proposed shell commands into
-        // `VerificationContract::required_commands`. Warn the operator to author them explicitly.
-        let proposed_cmds_non_empty = item
-            .get("verification_commands")
-            .and_then(Value::as_array)
-            .is_some_and(|arr| {
-                arr.iter()
-                    .any(|v| v.as_str().is_some_and(|s| !s.trim().is_empty()))
-            });
-        if proposed_cmds_non_empty && warnings.len() < 32 {
-            warnings.push(format!(
-                "Dropped untrusted LLM-proposed verification_commands for task {}; author trusted verification commands explicitly before promoting to ready.",
-                canonical_tid
-            ));
-        }
-
-        let depends_on: Vec<TaskId> = item
-            .get("depends_on")
-            .and_then(Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .take(16)
-                    .filter_map(Value::as_str)
-                    .filter_map(canonical_id)
-                    .collect()
-            })
-            .unwrap_or_default();
-
-        proposed.push(LlmProposedPlanTask {
-            task_id: canonical_tid,
-            title,
-            acceptance_criteria,
-            conflict_files,
-            depends_on,
-        });
-    }
-
-    (proposed, warnings)
 }

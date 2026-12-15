@@ -8,20 +8,17 @@ use std::time::{Duration, Instant};
 use anvil_actions::{Refusal, RefusalKind, plan};
 use anvil_core::{ActorId, MAX_PRD_BYTES, TaskId, TaskStatus, Timestamp, parse_prd, sha256_hex};
 use anvil_protocol::v2::{
-    API_V2_ACCEPTANCE_NOT_GRANTED, API_V2_HOSTS_SCHEMA_ID, API_V2_VERSION, ActionConfirmation,
-    CatalogResponseV2, CatalogWorkflowV2, ClaimRenewConfirmRequestV2, ClaimRenewOutcomeV2,
-    ClaimRenewPreviewRequestV2, ConfirmTaskActionOutcomeV2, ConflictsResponseV2, ContinuationState,
-    DispatchState, ExecutionConfirmation, ExecutionContinuation, ExecutionOperation,
-    ExecutionPreviewOperation, ExecutionPreviewRequest, ExecutionPreviewResponseV2,
-    ExecutionRunState, ExecutionStatusResponseV2, FilesystemBrowseResponseV2,
-    GlobalSettingsResponseV2, HarnessesResponseV2, HostDiagnosticsResponseV2,
-    HostDirectoryResponseV2, HostLogLevelV2, HostLogSourceV2, InboxResponseV2, MachineIdentityV2,
-    MergeCheckResponseV2, MetadataPreviewRequest, PlanConfirmRequestV2, PlanOutcomeV2,
-    PlanPreviewRequestV2, PrdActionConfirmRequestV2, PrdActionKind, PrdActionPreviewRequestV2,
-    PrdCreateConfirmRequestV2, PrdCreatePreviewRequestV2, PrdDocumentResponseV2,
-    PrdReviseRequestV2, PreviewResolutionV2, PreviewResponseV2, RemoteHostSummaryV2,
-    RepositoryCloseResponseV2, RepositoryOpenActionV2, RepositoryOpenResponseV2, TaskActionKind,
-    TaskActionPreviewRequestV2, TaskInspectionResponseV2, TaskReviseRequestV2,
+    API_V2_HOSTS_SCHEMA_ID, API_V2_VERSION, ActionConfirmation, CatalogResponseV2,
+    CatalogWorkflowV2, ClaimRenewConfirmRequestV2, ClaimRenewOutcomeV2, ClaimRenewPreviewRequestV2,
+    ConfirmTaskActionOutcomeV2, ConflictsResponseV2, FilesystemBrowseResponseV2,
+    GlobalSettingsResponseV2, HostDiagnosticsResponseV2, HostDirectoryResponseV2, HostLogLevelV2,
+    HostLogSourceV2, InboxResponseV2, MachineIdentityV2, MergeCheckResponseV2,
+    PlanConfirmRequestV2, PlanOutcomeV2, PlanPreviewRequestV2, PrdActionConfirmRequestV2,
+    PrdActionKind, PrdActionPreviewRequestV2, PrdCreateConfirmRequestV2, PrdCreatePreviewRequestV2,
+    PrdDocumentResponseV2, PrdReviseRequestV2, PreviewResolutionV2, PreviewResponseV2,
+    RemoteHostSummaryV2, RepositoryCloseResponseV2, RepositoryOpenActionV2,
+    RepositoryOpenResponseV2, TaskActionKind, TaskActionPreviewRequestV2, TaskInspectionResponseV2,
+    TaskReviseRequestV2,
 };
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, FromRequest, Path as AxumPath, Request, State};
@@ -34,18 +31,14 @@ use serde::de::DeserializeOwned;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast, watch};
 
 use crate::assets::serve_embedded_web;
-use crate::error::{ApiError, sanitize_message};
-use crate::execution::{
-    DEFAULT_EXECUTION_TIMEOUT_SECS, ExecutionRequest, LocalExecutionRunner, LocalHarnessCli,
-    MAX_EXECUTION_TIMEOUT_SECS, probe_harness_capabilities,
-};
+use crate::error::ApiError;
+use crate::execution::LocalExecutionRunner;
 use crate::proxy::{
     ProxyClient, list_merged_remote_host_summaries, proxy_api_v2_get, proxy_api_v2_post,
 };
 use crate::read_pool::ReadOnlyPool;
 use crate::security::{
-    HostLogRing, PreviewBinding, PreviewKind, PreviewStore, SecurityPolicy,
-    find_executable_in_path, generate_hex_token, probe_harnesses, security_middleware,
+    HostLogRing, PreviewBinding, PreviewKind, PreviewStore, SecurityPolicy, security_middleware,
 };
 use crate::settings::{
     load_global_settings, reject_secret_or_control, reject_secret_or_control_multiline,
@@ -62,11 +55,7 @@ use crate::sse::{FrontierWatcher, build_sse_response};
 use crate::workspaces::{
     CatalogRemoteHostEntry, HostContainerPathMapping, ManagedRepository, WorkspaceRegistry,
 };
-use crate::writer::{
-    WriteActorHandle, WriteCommand, action_error, build_execution_task_prompt,
-    build_plan_llm_prompt, map_reasoning_effort_to_thinking, parse_llm_proposed_plan_tasks,
-    resolve_execution_provider_to_cli, resolve_llm_provider_to_cli,
-};
+use crate::writer::{WriteActorHandle, WriteCommand, action_error};
 use crate::{EnrolledRepository, FrontierNotification};
 
 /// Shared application state held inside `Arc<AppState>` across all Axum handlers.
@@ -90,18 +79,20 @@ pub struct AppState {
     pub shutdown_tx: watch::Sender<bool>,
     pub sse_permits: Arc<Semaphore>,
     pub host_logs: Arc<HostLogRing>,
+    #[allow(
+        dead_code,
+        reason = "Retained until T138 removes detached web runner from AppState"
+    )]
     pub execution_runner: Arc<LocalExecutionRunner>,
+    #[allow(
+        dead_code,
+        reason = "Retained until T138 removes detached web runner from AppState"
+    )]
     pub execution_path_override: Option<OsString>,
     pub started_at: Instant,
 }
 
 impl AppState {
-    fn effective_execution_path(&self) -> Option<OsString> {
-        self.execution_path_override
-            .clone()
-            .or_else(|| std::env::var_os("PATH"))
-    }
-
     fn lookup_managed_repo(&self, raw_id: &str) -> Result<ManagedRepository, ApiError> {
         self.workspaces.lookup_managed(raw_id)
     }
@@ -288,7 +279,6 @@ pub fn build_api_v2_router(state: Arc<AppState>) -> Router {
         .route("/api/v2/catalog", get(get_catalog))
         .route("/api/v2/events", get(stream_events))
         .route("/api/v2/filesystem/browse", get(browse_filesystem))
-        .route("/api/v2/harnesses", get(list_harnesses))
         .route("/api/v2/healthz", get(get_healthz))
         .route("/api/v2/host", get(get_host_diagnostics))
         .route("/api/v2/hosts", get(list_hosts))
@@ -302,23 +292,6 @@ pub fn build_api_v2_router(state: Arc<AppState>) -> Router {
         .route(
             "/api/v2/repositories/{repository_id}/conflicts",
             get(list_conflicts),
-        )
-        // Execution & metadata
-        .route(
-            "/api/v2/repositories/{repository_id}/execution/preview",
-            post(preview_execution),
-        )
-        .route(
-            "/api/v2/repositories/{repository_id}/execution/confirm",
-            post(confirm_execution),
-        )
-        .route(
-            "/api/v2/repositories/{repository_id}/execution/metadata/preview",
-            post(preview_execution_metadata),
-        )
-        .route(
-            "/api/v2/repositories/{repository_id}/execution/metadata/confirm",
-            post(confirm_execution_metadata),
         )
         // Plan
         .route(
@@ -661,18 +634,6 @@ async fn get_host_diagnostics(
     )
     .await;
     Ok(Json(diag))
-}
-
-async fn list_harnesses(
-    State(state): State<Arc<AppState>>,
-    uri: Uri,
-) -> Result<Json<HarnessesResponseV2>, ApiError> {
-    reject_any_query(&uri)?;
-    let path = state.effective_execution_path();
-    let resp = tokio::task::spawn_blocking(move || probe_harnesses(path.as_deref()))
-        .await
-        .map_err(|e| ApiError::bad_gateway("probe_worker_failed", e.to_string(), &[]))?;
-    Ok(Json(resp))
 }
 
 async fn get_inbox(
@@ -1634,25 +1595,17 @@ async fn confirm_prd_action(
 struct PlanSource {
     revision: u64,
     digest: String,
-    markdown: String,
-    prepared: Vec<anvil_store::CreateTaskInput>,
-    existing: BTreeSet<TaskId>,
+    task_count: usize,
 }
 
 fn read_plan_source(
     conn: &rusqlite::Connection,
     repo: &EnrolledRepository,
     id: &anvil_core::PrdId,
-    expected: Option<(u64, &str)>,
 ) -> Result<PlanSource, ApiError> {
     let forbidden = [repo.repo_root.as_path(), repo.state_dir.as_path()];
     let prd = anvil_store::PrdView::load(conn, id)
         .map_err(|error| crate::error::map_store_error(&error, &forbidden))?;
-    if expected
-        .is_some_and(|(revision, digest)| revision != prd.revision || digest != prd.content_sha256)
-    {
-        return Err(action_error(Refusal::new(RefusalKind::StaleRevision)));
-    }
     plan::require_approved(&prd).map_err(action_error)?;
     let markdown = read_managed_prd_markdown(&repo.state_dir, id.as_str())?.ok_or_else(|| {
         ApiError::conflict(
@@ -1662,8 +1615,7 @@ fn read_plan_source(
     })?;
     let parsed = plan::parse_inspected_source(&prd, &markdown).map_err(action_error)?;
     let mut existing = BTreeSet::new();
-    // Assisted confirmation also deduplicates proposals against this campaign.
-    if expected.is_some() || anvil_actions::workspace::prd_slug(id) == TaskId::SMALL_LIST {
+    if anvil_actions::workspace::prd_slug(id) == TaskId::SMALL_LIST {
         let db_error = |error: rusqlite::Error| {
             ApiError::bad_gateway("db_query_failed", error.to_string(), &forbidden)
         };
@@ -1683,9 +1635,7 @@ fn read_plan_source(
     Ok(PlanSource {
         revision: prd.revision,
         digest: prd.content_sha256,
-        markdown,
-        prepared,
-        existing,
+        task_count: prepared.len(),
     })
 }
 
@@ -1702,46 +1652,23 @@ async fn preview_plan_prd(
     if let Some(ref exp_sha) = req.expected_source_digest {
         validate_sha256_hex(exp_sha, "expected_source_digest")?;
     }
-    if let Some(ref m) = req.model {
-        reject_secret_or_control(m, "model")?;
+    if req.use_llm
+        || req.provider.is_some()
+        || req.model.is_some()
+        || req.reasoning_effort.is_some()
+    {
+        return Err(ApiError::bad_request(
+            "model_planning_retired",
+            "Model-assisted web planning was retired; use deterministic PRD planning without use_llm, provider, model, or reasoning_effort.",
+        ));
     }
-
-    let (resolved_harness, llm_detail) = if req.use_llm {
-        let eff_path = state.effective_execution_path();
-        let req_provider = req.provider;
-        let (harness, available) = tokio::task::spawn_blocking(move || {
-            let h = resolve_llm_provider_to_cli(req_provider, eff_path.as_deref())?;
-            let avail = find_executable_in_path(h.binary_name(), eff_path.as_deref()).is_some();
-            Ok::<_, ApiError>((h, avail))
-        })
-        .await
-        .map_err(|e| ApiError::bad_gateway("probe_worker_failed", e.to_string(), &[]))??;
-        let thinking = map_reasoning_effort_to_thinking(req.reasoning_effort);
-        let _ = harness
-            .build_args(req.model.as_deref(), thinking.as_deref())
-            .map_err(|e| e.to_api_error())?;
-        (
-            Some(harness),
-            Some(format!(
-                "Mode: bounded local CLI ({}, {})",
-                harness.binary_name(),
-                if available {
-                    "available on PATH"
-                } else {
-                    "missing on PATH"
-                }
-            )),
-        )
-    } else {
-        (None, None)
-    };
 
     let preview_repo = repo.clone();
     let (rev, sha, task_count) = state
         .read_pool
         .with_read_tx(&repo.id, &repo.repo_root, &repo.state_dir, move |conn| {
-            let plan = read_plan_source(conn, &preview_repo, &canon_prd, None)?;
-            Ok((plan.revision, plan.digest, plan.prepared.len()))
+            let plan = read_plan_source(conn, &preview_repo, &canon_prd)?;
+            Ok((plan.revision, plan.digest, plan.task_count))
         })
         .await?;
 
@@ -1762,21 +1689,13 @@ async fn preview_plan_prd(
             prd_id: prd_id.clone(),
             expected_revision: rev,
             expected_source_sha256: sha,
-            use_llm: req.use_llm,
-            provider: req.provider,
-            model: req.model,
-            reasoning_effort: req.reasoning_effort,
-            resolved_harness,
         },
     )?;
 
-    let mut details = vec![
+    let details = vec![
         format!("PRD revision: {rev}"),
         format!("Parsed task entries: {task_count}"),
     ];
-    if let Some(mode_line) = llm_detail {
-        details.push(mode_line);
-    }
 
     Ok(Json(PreviewResponseV2 {
         preview_id,
@@ -1810,111 +1729,12 @@ async fn confirm_plan_prd(
         prd_id,
         expected_revision,
         expected_source_sha256,
-        use_llm,
-        provider,
-        model,
-        reasoning_effort,
-        resolved_harness,
     } = binding
     else {
         return Err(ApiError::conflict(
             "preview_kind_mismatch",
             "Preview does not match plan confirmation.",
         ));
-    };
-
-    let (extra_tasks, llm_provider_used, llm_warnings) = if use_llm {
-        let eff_path = state.effective_execution_path();
-        let (harness, available) = tokio::task::spawn_blocking(move || {
-            let h = match resolved_harness {
-                Some(pinned) => pinned,
-                None => resolve_llm_provider_to_cli(provider, eff_path.as_deref())?,
-            };
-            let avail = find_executable_in_path(h.binary_name(), eff_path.as_deref()).is_some();
-            Ok::<_, ApiError>((h, avail))
-        })
-        .await
-        .map_err(|e| ApiError::bad_gateway("probe_worker_failed", e.to_string(), &[]))??;
-        let binary_name = harness.binary_name();
-        let forbidden = [repo.repo_root.as_path(), repo.state_dir.as_path()];
-        if !available {
-            let msg = format!(
-                "Harness CLI '{binary_name}' is not available on PATH for LLM-assisted planning."
-            );
-            state.host_logs.record_with_forbidden_paths(
-                HostLogSourceV2::Controller,
-                HostLogLevelV2::Warn,
-                "plan.unavailable",
-                Some(repo.id.clone()),
-                Some(repo.label.clone()),
-                Some(actor.to_string()),
-                Some(prd_id.clone()),
-                &msg,
-                &forbidden,
-            );
-            return Err(ApiError::new(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "harness_unavailable",
-                msg,
-            ));
-        }
-
-        // Read PRD & verify live CAS BEFORE spawning the local CLI subprocess.
-        let canon_prd = normalize_prd_id(&prd_id)?;
-        let canon_prd_c = canon_prd.clone();
-        let expected_sha_c = expected_source_sha256.clone();
-        let confirmation_repo = repo.clone();
-        let (markdown, existing_ids, parsed_summary) = state
-            .read_pool
-            .with_read_tx(&repo.id, &repo.repo_root, &repo.state_dir, move |conn| {
-                let PlanSource {
-                    markdown: md,
-                    prepared,
-                    mut existing,
-                    ..
-                } = read_plan_source(
-                    conn,
-                    &confirmation_repo,
-                    &canon_prd_c,
-                    Some((expected_revision, &expected_sha_c)),
-                )?;
-                let mut summary = Vec::with_capacity(prepared.len());
-                for task in prepared {
-                    summary.push((task.task_id.to_string(), task.title));
-                    existing.insert(task.task_id);
-                }
-                Ok((md, existing, summary))
-            })
-            .await?;
-
-        let prompt = build_plan_llm_prompt(canon_prd.as_str(), &markdown, &parsed_summary);
-        let mut exec_req = ExecutionRequest::new(harness, prompt);
-        exec_req.model = model;
-        exec_req.thinking = map_reasoning_effort_to_thinking(reasoning_effort);
-        exec_req.cwd = Some(repo.repo_root.clone());
-        exec_req.repository_id = Some(repo.id.clone());
-        exec_req.repository_label = Some(repo.label.clone());
-        exec_req.actor = Some(actor.to_string());
-        exec_req.task_id = Some(canon_prd.to_string());
-        exec_req.timeout = Duration::from_secs(DEFAULT_EXECUTION_TIMEOUT_SECS);
-        exec_req.path_override = state.execution_path_override.clone();
-        exec_req.forbidden_paths = vec![repo.repo_root.clone(), repo.state_dir.clone()];
-
-        let run_res = state
-            .execution_runner
-            .run(exec_req, state.shutdown_tx.subscribe())
-            .await
-            .map_err(|e| e.to_api_error())?;
-
-        let (proposed, warnings) =
-            parse_llm_proposed_plan_tasks(&run_res.stdout, &canon_prd, &existing_ids, &forbidden);
-        (
-            proposed,
-            Some(format!("local-cli:{}", harness.binary_name())),
-            warnings,
-        )
-    } else {
-        (Vec::new(), None, Vec::new())
     };
 
     let repo_owned = repo.clone();
@@ -1926,468 +1746,10 @@ async fn confirm_plan_prd(
             prd_id,
             expected_revision,
             expected_source_sha256,
-            extra_tasks,
-            llm_provider_used,
-            llm_warnings,
             reply,
         })
         .await?;
     Ok(Json(outcome))
-}
-
-// ---------------------------------------------------------------------------
-// Execution Preview/Confirm
-// ---------------------------------------------------------------------------
-
-async fn preview_execution(
-    State(state): State<Arc<AppState>>,
-    AxumPath(repository_id): AxumPath<String>,
-    uri: Uri,
-    StrictJson(req): StrictJson<ExecutionPreviewRequest>,
-) -> Result<Json<ExecutionPreviewResponseV2>, ApiError> {
-    reject_any_query(&uri)?;
-    let (repo, _) = state.lookup_writable_repo(&repository_id)?;
-    validate_entity_id(&req.prd_id, "prd_id")?;
-    validate_task_id_param(&req.task_id, "task_id")?;
-    validate_sha256_hex(&req.task_version, "task_version")?;
-    if let Some(secs) = req.wall_seconds
-        && !(1..=MAX_EXECUTION_TIMEOUT_SECS).contains(&secs)
-    {
-        return Err(ApiError::bad_request(
-            "invalid_execution_request",
-            format!("wall_seconds must be between 1 and {MAX_EXECUTION_TIMEOUT_SECS}."),
-        ));
-    }
-    if let Some(ref opts) = req.options {
-        if let Some(ref p) = opts.provider {
-            reject_secret_or_control(p, "provider")?;
-        }
-        if let Some(ref m) = opts.model {
-            reject_secret_or_control(m, "model")?;
-        }
-        if let Some(ref t) = opts.thinking {
-            reject_secret_or_control(t, "thinking")?;
-        }
-    }
-
-    let eff_path = state.effective_execution_path();
-    let explicit_provider = req.options.as_ref().and_then(|o| o.provider.clone());
-    let model_opt = req.options.as_ref().and_then(|o| o.model.as_deref());
-    let thinking_opt = req.options.as_ref().and_then(|o| o.thinking.as_deref());
-    let (harness, binary_available) = tokio::task::spawn_blocking(move || {
-        let h =
-            resolve_execution_provider_to_cli(explicit_provider.as_deref(), eff_path.as_deref())?;
-        let avail = find_executable_in_path(h.binary_name(), eff_path.as_deref()).is_some();
-        Ok::<_, ApiError>((h, avail))
-    })
-    .await
-    .map_err(|e| ApiError::bad_gateway("probe_worker_failed", e.to_string(), &[]))??;
-    let _ = harness
-        .build_args(model_opt, thinking_opt)
-        .map_err(|e| e.to_api_error())?;
-
-    let prd_c = req.prd_id.clone();
-    let task_c = req.task_id.clone();
-    let repo_root_c = repo.repo_root.clone();
-    let state_dir_c = repo.state_dir.clone();
-    let (stored_task_id, live_version) = state
-        .read_pool
-        .with_read_tx(&repo.id, &repo.repo_root, &repo.state_dir, move |conn| {
-            let forbidden = [repo_root_c.as_path(), state_dir_c.as_path()];
-            let Some(stored) = resolve_stored_task_id_in_conn(conn, &prd_c, &task_c)? else {
-                return Err(ApiError::not_found("task_not_found", "Task does not exist."));
-            };
-            let revision_sql = task_revision_sql(conn);
-            let (stored_prd, title, status, updated_at, active_claim, revision): (
-                String,
-                String,
-                String,
-                String,
-                Option<String>,
-                u64,
-            ) = conn
-                .query_row(
-                    &format!("SELECT prd_id, title, status, updated_at, active_claim_id, {revision_sql} FROM tasks WHERE task_id = ?1"),
-                    params![stored],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, read_task_revision(r, 5)?)),
-                )
-                .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden))?;
-            let ev_seq: Option<u64> = conn
-                .query_row(
-                    "SELECT MAX(seq) FROM task_evidence WHERE task_id = ?1",
-                    params![stored],
-                    |r| r.get::<_, Option<i64>>(0),
-                )
-                .ok()
-                .flatten()
-                .and_then(|v| u64::try_from(v).ok());
-            let ver = compute_task_version(
-                &stored,
-                &stored_prd,
-                &title,
-                &status,
-                &updated_at,
-                active_claim.as_deref(),
-                revision,
-                ev_seq,
-            );
-            Ok((stored, ver))
-        })
-        .await?;
-
-    if live_version != req.task_version {
-        return Err(ApiError::conflict(
-            "stale_state",
-            "Task state changed since snapshot. Preview again.",
-        ));
-    }
-
-    let op = match req.operation {
-        ExecutionPreviewOperation::Run => ExecutionOperation::Run,
-        ExecutionPreviewOperation::Continue => ExecutionOperation::Continue,
-    };
-    let inspection_id = generate_hex_token(16)
-        .map_err(|e| ApiError::bad_gateway("csprng_failed", e.to_string(), &[]))?;
-    let (preview_id, _) = state.previews.insert(
-        PreviewKind::ExecutionRun,
-        Some(repo.id.clone()),
-        PreviewBinding::ExecutionRun {
-            inspection_id: inspection_id.clone(),
-            operation: op,
-            prd_id: req.prd_id,
-            task_id: req.task_id,
-            stored_task_id: stored_task_id.clone(),
-            task_version: live_version,
-            options: req.options.clone(),
-            wall_seconds: req.wall_seconds,
-            resolved_harness: harness,
-        },
-    )?;
-
-    let timeout_secs = req.wall_seconds.unwrap_or(DEFAULT_EXECUTION_TIMEOUT_SECS);
-    Ok(Json(ExecutionPreviewResponseV2 {
-        preview_id,
-        inspection_id,
-        operation: op,
-        title: format!("Preview execution for {stored_task_id}"),
-        details: vec![
-            format!("Target task: {stored_task_id}"),
-            format!(
-                "Local harness CLI: {} ({})",
-                harness.binary_name(),
-                if binary_available {
-                    "available on PATH"
-                } else {
-                    "missing on PATH"
-                }
-            ),
-            format!("Wall-clock timeout: {timeout_secs}s (read-only confined)"),
-        ],
-        options: req.options,
-        requires_confirmation: true,
-    }))
-}
-
-async fn confirm_execution(
-    State(state): State<Arc<AppState>>,
-    AxumPath(repository_id): AxumPath<String>,
-    uri: Uri,
-    StrictJson(req): StrictJson<ExecutionConfirmation>,
-) -> Result<(StatusCode, Json<ExecutionStatusResponseV2>), ApiError> {
-    reject_any_query(&uri)?;
-    let (repo, actor) = state.lookup_writable_repo(&repository_id)?;
-    if *state.shutdown_tx.borrow() {
-        return Err(ApiError::busy(
-            "server_shutdown",
-            "Server is shutting down.",
-        ));
-    }
-    let binding = state.previews.take_single_use(
-        &req.preview_id,
-        PreviewKind::ExecutionRun,
-        Some(&repo.id),
-    )?;
-    let PreviewBinding::ExecutionRun {
-        inspection_id,
-        operation,
-        stored_task_id,
-        task_version,
-        options,
-        wall_seconds,
-        resolved_harness: harness,
-        ..
-    } = binding
-    else {
-        return Err(ApiError::conflict(
-            "preview_kind_mismatch",
-            "Preview does not match execution confirmation.",
-        ));
-    };
-
-    // 1. Serialized live CAS + read-only task snapshot on the single-writer actor (no subprocess).
-    let repo_for_writer = repo.clone();
-    let stored_tid_c = stored_task_id.clone();
-    let ctx = state
-        .writer
-        .execute(|reply| WriteCommand::ConfirmExecutionRun {
-            repo: repo_for_writer,
-            stored_task_id: stored_tid_c,
-            expected_task_version: task_version,
-            reply,
-        })
-        .await?;
-
-    // 2. Dispatch bounded execution outside the writer thread using the preview-bound harness.
-    let prompt = build_execution_task_prompt(operation, &ctx);
-    let mut exec_req = ExecutionRequest::new(harness, prompt);
-    exec_req.model = options.as_ref().and_then(|o| o.model.clone());
-    exec_req.thinking = options.as_ref().and_then(|o| o.thinking.clone());
-    exec_req.cwd = Some(repo.repo_root.clone());
-    exec_req.repository_id = Some(repo.id.clone());
-    exec_req.repository_label = Some(repo.label.clone());
-    exec_req.actor = Some(actor.to_string());
-    exec_req.task_id = Some(stored_task_id.clone());
-    exec_req.timeout = Duration::from_secs(wall_seconds.unwrap_or(DEFAULT_EXECUTION_TIMEOUT_SECS));
-    exec_req.path_override = state.execution_path_override.clone();
-    exec_req.forbidden_paths = vec![repo.repo_root.clone(), repo.state_dir.clone()];
-
-    let run_res = state
-        .execution_runner
-        .run(exec_req, state.shutdown_tx.subscribe())
-        .await
-        .map_err(|e| e.to_api_error())?;
-
-    let forbidden = [repo.repo_root.as_path(), repo.state_dir.as_path()];
-    let output_summary = if run_res.record.stdout_excerpt.trim().is_empty() {
-        format!(
-            "Completed bounded {} execution in {}ms (exit=0).",
-            harness.binary_name(),
-            run_res.record.duration_ms
-        )
-    } else {
-        sanitize_message(
-            &format!(
-                "Completed bounded {} execution in {}ms: {}",
-                harness.binary_name(),
-                run_res.record.duration_ms,
-                run_res.record.stdout_excerpt.trim()
-            ),
-            &forbidden,
-        )
-    };
-
-    let status = ExecutionStatusResponseV2 {
-        inspection_id,
-        operation,
-        state: ExecutionRunState::NeedsReview,
-        dispatch_state: DispatchState::Consumed,
-        run_id: Some(run_res.record.run_id.clone()),
-        task_id: Some(stored_task_id),
-        local_children_stopped: Some(run_res.record.local_children_stopped),
-        acceptance: API_V2_ACCEPTANCE_NOT_GRANTED.to_owned(),
-        continuation: ExecutionContinuation {
-            state: ContinuationState::RequiresPreview,
-            reason: output_summary,
-            prior_run_id: Some(run_res.record.run_id),
-        },
-    };
-    Ok((StatusCode::OK, Json(status)))
-}
-
-async fn preview_execution_metadata(
-    State(state): State<Arc<AppState>>,
-    AxumPath(repository_id): AxumPath<String>,
-    uri: Uri,
-    StrictJson(req): StrictJson<MetadataPreviewRequest>,
-) -> Result<Json<ExecutionPreviewResponseV2>, ApiError> {
-    reject_any_query(&uri)?;
-    let (repo, _) = state.lookup_writable_repo(&repository_id)?;
-    if let Some(ref p) = req.provider {
-        reject_secret_or_control(p, "provider")?;
-        let cli = LocalHarnessCli::parse(p).map_err(|e| e.to_api_error())?;
-        if let Some(ref m) = req.model {
-            reject_secret_or_control(m, "model")?;
-            let _ = cli
-                .build_args(Some(m), None)
-                .map_err(|e| e.to_api_error())?;
-        }
-    } else if let Some(ref m) = req.model {
-        reject_secret_or_control(m, "model")?;
-        let _ = LocalHarnessCli::Claude
-            .build_args(Some(m), None)
-            .map_err(|e| e.to_api_error())?;
-    }
-
-    let eff_path = state.effective_execution_path();
-    let caps = tokio::task::spawn_blocking(move || probe_harness_capabilities(eff_path.as_deref()))
-        .await
-        .unwrap_or_default();
-    let available_names: Vec<&str> = caps
-        .iter()
-        .filter(|c| c.available)
-        .map(|c| c.binary_name.as_str())
-        .collect();
-    let detail_line = if available_names.is_empty() {
-        "PATH probe preview: no allowlisted local harness CLIs currently detected.".to_owned()
-    } else {
-        format!(
-            "PATH probe preview: available CLIs [{}].",
-            available_names.join(", ")
-        )
-    };
-
-    let inspection_id = generate_hex_token(16)
-        .map_err(|e| ApiError::bad_gateway("csprng_failed", e.to_string(), &[]))?;
-    let (preview_id, _) = state.previews.insert(
-        PreviewKind::ExecutionMetadata,
-        Some(repo.id.clone()),
-        PreviewBinding::ExecutionMetadata {
-            inspection_id: inspection_id.clone(),
-            provider: req.provider.clone(),
-            model: req.model.clone(),
-        },
-    )?;
-
-    Ok(Json(ExecutionPreviewResponseV2 {
-        preview_id,
-        inspection_id,
-        operation: ExecutionOperation::Metadata,
-        title: "Refresh execution metadata".to_owned(),
-        details: vec![detail_line],
-        options: Some(anvil_protocol::v2::ExecutionOptions {
-            provider: req.provider,
-            model: req.model,
-            thinking: None,
-        }),
-        requires_confirmation: true,
-    }))
-}
-
-async fn confirm_execution_metadata(
-    State(state): State<Arc<AppState>>,
-    AxumPath(repository_id): AxumPath<String>,
-    uri: Uri,
-    StrictJson(req): StrictJson<ExecutionConfirmation>,
-) -> Result<(StatusCode, Json<ExecutionStatusResponseV2>), ApiError> {
-    reject_any_query(&uri)?;
-    let (repo, actor) = state.lookup_writable_repo(&repository_id)?;
-    if *state.shutdown_tx.borrow() {
-        return Err(ApiError::busy(
-            "server_shutdown",
-            "Server is shutting down.",
-        ));
-    }
-    let binding = state.previews.take_single_use(
-        &req.preview_id,
-        PreviewKind::ExecutionMetadata,
-        Some(&repo.id),
-    )?;
-    let PreviewBinding::ExecutionMetadata {
-        inspection_id,
-        provider,
-        ..
-    } = binding
-    else {
-        return Err(ApiError::conflict(
-            "preview_kind_mismatch",
-            "Preview does not match execution metadata confirmation.",
-        ));
-    };
-
-    let eff_path = state.effective_execution_path();
-    let caps = tokio::task::spawn_blocking(move || probe_harness_capabilities(eff_path.as_deref()))
-        .await
-        .map_err(|e| {
-            ApiError::bad_gateway(
-                "metadata_probe_failed",
-                format!("Capability probe worker aborted: {e}"),
-                &[],
-            )
-        })?;
-    let forbidden = [repo.repo_root.as_path(), repo.state_dir.as_path()];
-
-    if let Some(ref raw_p) = provider {
-        let target = LocalHarnessCli::parse(raw_p).map_err(|e| e.to_api_error())?;
-        let found = caps.iter().any(|c| c.harness == target && c.available);
-        if !found {
-            let msg = format!(
-                "Requested harness CLI '{}' is not available on PATH.",
-                target.binary_name()
-            );
-            state.host_logs.record_with_forbidden_paths(
-                HostLogSourceV2::Controller,
-                HostLogLevelV2::Warn,
-                "execution.metadata.unavailable",
-                Some(repo.id.clone()),
-                Some(repo.label.clone()),
-                Some(actor.to_string()),
-                None,
-                &msg,
-                &forbidden,
-            );
-            return Err(ApiError::new(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "harness_unavailable",
-                msg,
-            ));
-        }
-    }
-
-    let summary_parts: Vec<String> = caps
-        .iter()
-        .map(|c| {
-            format!(
-                "{}={}",
-                c.binary_name,
-                if c.available {
-                    "available"
-                } else {
-                    "unavailable"
-                }
-            )
-        })
-        .collect();
-    let any_available = caps.iter().any(|c| c.available);
-    let reason = format!(
-        "Probed local harness CLI capabilities on PATH: {}.",
-        summary_parts.join(", ")
-    );
-    state.host_logs.record_with_forbidden_paths(
-        HostLogSourceV2::Controller,
-        if any_available {
-            HostLogLevelV2::Info
-        } else {
-            HostLogLevelV2::Warn
-        },
-        "execution.metadata.probed",
-        Some(repo.id.clone()),
-        Some(repo.label.clone()),
-        Some(actor.to_string()),
-        None,
-        &reason,
-        &forbidden,
-    );
-
-    let status = ExecutionStatusResponseV2 {
-        inspection_id,
-        operation: ExecutionOperation::Metadata,
-        state: if any_available {
-            ExecutionRunState::CapabilitiesReady
-        } else {
-            ExecutionRunState::FailedStopped
-        },
-        dispatch_state: DispatchState::Consumed,
-        run_id: None,
-        task_id: None,
-        local_children_stopped: Some(true),
-        acceptance: API_V2_ACCEPTANCE_NOT_GRANTED.to_owned(),
-        continuation: ExecutionContinuation {
-            state: ContinuationState::Unavailable,
-            reason,
-            prior_run_id: None,
-        },
-    };
-    Ok((StatusCode::OK, Json(status)))
 }
 
 // ---------------------------------------------------------------------------
