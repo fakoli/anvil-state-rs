@@ -2943,7 +2943,7 @@ fn validate_release_container_publish_policy(release_raw: &str) -> Result<(), St
         .get("needs")
         .and_then(Value::as_array)
         .ok_or_else(|| "`publish-container` must declare needs array".to_owned())?;
-    for req_need in ["preflight", "container-qualify"] {
+    for req_need in ["preflight", "macos-preflight", "container-qualify"] {
         if !pub_needs.iter().any(|v| v.as_str() == Some(req_need)) {
             return Err(format!("`publish-container` must depend on `{req_need}`"));
         }
@@ -3086,8 +3086,8 @@ fn packaging_tdd_release_container_publish_policy_and_gating_simulation() {
     );
 
     let ungated_publish = release_raw.replacen(
-        "  publish-container:\n    name: Publish Qualified Multi-Arch Container to GHCR\n    needs: [preflight, container-qualify]\n    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')",
-        "  publish-container:\n    name: Publish Qualified Multi-Arch Container to GHCR\n    needs: [preflight, container-qualify]\n    if: always()",
+        "  publish-container:\n    name: Publish Qualified Multi-Arch Container to GHCR\n    needs: [preflight, macos-preflight, container-qualify]\n    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')",
+        "  publish-container:\n    name: Publish Qualified Multi-Arch Container to GHCR\n    needs: [preflight, macos-preflight, container-qualify]\n    if: always()",
         1,
     );
     assert!(

@@ -949,7 +949,7 @@ jobs:
 
   publish-container:
     name: Publish Qualified Multi-Arch Container to GHCR
-    needs: [preflight, container-qualify]
+    needs: [preflight, macos-preflight, container-qualify]
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:

@@ -35,6 +35,9 @@ const PROC_MOUNTINFO_PATH: &str = "/proc/self/mountinfo";
 pub(crate) const MOUNTINFO_PATH_ENV: &str = "ANVIL_RS_MOUNTINFO_PATH";
 const MAX_MOUNTINFO_BYTES: usize = 1024 * 1024;
 const UNSAFE_WAL_MOUNT_REMEDIATION: &str = "Move Anvil state to a local POSIX filesystem or container-owned named volume (for example ANVIL_RS_HOME=/var/lib/anvil on a Docker named volume). To override for a single writable web invocation only without persisting the exemption, pass --allow-unsafe-wal-mount.";
+#[cfg(target_os = "macos")]
+const UNKNOWN_WAL_MOUNT_REMEDIATION: &str = "Ensure macOS /sbin/mount inspection is available and host Anvil state on a local POSIX filesystem (such as APFS), or pass --allow-unsafe-wal-mount for this single writable web invocation only.";
+#[cfg(not(target_os = "macos"))]
 const UNKNOWN_WAL_MOUNT_REMEDIATION: &str = "Ensure Linux /proc/self/mountinfo inspection is available and host Anvil state on a local POSIX filesystem or container-owned named volume, or pass --allow-unsafe-wal-mount for this single writable web invocation only.";
 
 /// Classification of the filesystem mount backing a SQLite WAL state directory.
@@ -113,9 +116,10 @@ struct MountInfoEntry {
 
 /// Inspect the actual resolved filesystem mount hosting `state_dir` strictly read-only.
 ///
-/// Uses Linux `/proc/self/mountinfo` (or a validated regular non-symlink `ANVIL_RS_MOUNTINFO_PATH`
-/// override for deterministic testing). Missing, unreadable, or malformed mount inspection
-/// returns [`WalMountSafety::Unknown`] so writable startup fails closed without an explicit override.
+/// Uses Linux `/proc/self/mountinfo`, macOS `/sbin/mount`, or a validated regular non-symlink
+/// `ANVIL_RS_MOUNTINFO_PATH` override for deterministic testing. Missing, unreadable, or malformed
+/// mount inspection returns [`WalMountSafety::Unknown`] so writable startup fails closed without
+/// an explicit override.
 pub(crate) fn inspect_state_wal_mount(state_dir: &Path) -> WalMountReport {
     let canonical_target = match resolve_canonical_mount_target(state_dir) {
         Ok(path) => path,
@@ -278,27 +282,34 @@ fn read_macos_mount_entries() -> Result<Vec<MountInfoEntry>, String> {
     }
     let raw = String::from_utf8(output.stdout)
         .map_err(|_| "mount inspection output was not valid UTF-8".to_owned())?;
-    Ok(parse_macos_mount_output(&raw))
+    parse_macos_mount_output(&raw)
 }
 
 #[cfg(any(target_os = "macos", test))]
-fn parse_macos_mount_output(raw: &str) -> Vec<MountInfoEntry> {
+fn parse_macos_mount_output(raw: &str) -> Result<Vec<MountInfoEntry>, String> {
     let mut entries = Vec::new();
     for line in raw.lines() {
         let trimmed = line.trim();
-        let Some(without_close) = trimmed.strip_suffix(')') else {
-            continue;
-        };
-        let Some((lhs, opts)) = without_close.rsplit_once(" (") else {
-            continue;
-        };
-        let Some((_, mount_point_str)) = lhs.split_once(" on ") else {
-            continue;
-        };
-        let mount_point = PathBuf::from(mount_point_str);
-        if !mount_point.is_absolute() {
+        if trimmed.is_empty() {
             continue;
         }
+        let Some(without_close) = trimmed.strip_suffix(')') else {
+            return Err("malformed /sbin/mount output line (missing closing paren)".to_owned());
+        };
+        let Some((lhs, opts)) = without_close.rsplit_once(" (") else {
+            return Err("malformed /sbin/mount output line (missing mount options)".to_owned());
+        };
+        // Split from the right on `" on /"` so mount sources containing `" on "`
+        // (e.g., `//user@nas/Work on NAS on /Volumes/Shared`) never fail open to `/`.
+        let Some((source, mount_suffix)) = lhs.rsplit_once(" on /") else {
+            return Err(
+                "malformed /sbin/mount output line (missing absolute mount point)".to_owned(),
+            );
+        };
+        if source.trim().is_empty() {
+            return Err("malformed /sbin/mount output line (empty mount source)".to_owned());
+        }
+        let mount_point = PathBuf::from(format!("/{mount_suffix}"));
         let fs_type = opts
             .split(',')
             .next()
@@ -306,14 +317,14 @@ fn parse_macos_mount_output(raw: &str) -> Vec<MountInfoEntry> {
             .unwrap_or_default()
             .to_owned();
         if fs_type.is_empty() {
-            continue;
+            return Err("malformed /sbin/mount output line (empty filesystem type)".to_owned());
         }
         entries.push(MountInfoEntry {
             mount_point,
             fs_type,
         });
     }
-    entries
+    Ok(entries)
 }
 
 fn validate_mountinfo_override_path(path: &Path) -> Result<(), String> {
@@ -1892,16 +1903,14 @@ malformed line without separator
     }
 
     #[test]
-    fn parse_macos_mount_output_handles_apfs_spaces_and_network_shares() {
+    fn parse_macos_mount_output_handles_apfs_spaces_source_with_on_and_fails_closed() {
         let raw = "\
 /dev/disk3s1s1 on / (apfs, sealed, local, read-only, journaled)
 /dev/disk3s5 on /System/Volumes/Data (apfs, local, journaled, nobrowse)
-//user@host/share on /Volumes/Shared Drive (smbfs, nodev, nosuid)
+//user@host/Work on NAS on /Volumes/Shared Drive (smbfs, nodev, nosuid)
 map auto_home on /System/Volumes/Data/home (autofs, automounted, nobrowse)
-malformed line without parens
-/dev/bad on relative/path (apfs, local)
 ";
-        let entries = parse_macos_mount_output(raw);
+        let entries = parse_macos_mount_output(raw).expect("valid macOS mount table");
         assert_eq!(entries.len(), 4);
 
         let data = find_longest_mount_match(
@@ -1921,5 +1930,10 @@ malformed line without parens
             .expect("match /");
         assert_eq!(root.fs_type, "apfs");
         assert_eq!(classify_wal_fs_type(&root.fs_type), WalMountSafety::Local);
+
+        // Unparseable or relative lines must fail closed instead of silently falling back to `/`.
+        assert!(parse_macos_mount_output("malformed line without parens\n").is_err());
+        assert!(parse_macos_mount_output("/dev/bad on relative/path (apfs, local)\n").is_err());
+        assert!(parse_macos_mount_output("/dev/bad on /mnt/x (, local)\n").is_err());
     }
 }
