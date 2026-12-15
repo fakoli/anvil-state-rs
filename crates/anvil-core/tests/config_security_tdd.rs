@@ -82,6 +82,7 @@ capture_evidence: false
 review_command: "my-reviewer --check"
 review_scope: all
 check_env: ["RUST_LOG"]
+closing_reviewer: "claude claude-fable-5-2 high"
 "#;
         let layer = load_config_layer_from_str(yaml, YamlLimits::default()).unwrap();
         let empty = ConfigLayer::default();
@@ -712,6 +713,42 @@ capture_evidence: false
                 ..
             }
         ));
+
+        // T102: valid closing_reviewer triples pass; unknown program/effort list permitted values.
+        for good in [
+            "claude claude-fable-5-2 high",
+            "codex gpt-6-astra xhigh",
+            "agy gemini-4-neon medium",
+            "pi claude-fable-5-2 low",
+        ] {
+            let spec = anvil_core::ClosingReviewerSpec::parse(good).unwrap();
+            assert!(!spec.program.is_empty() && !spec.model.is_empty() && !spec.effort.is_empty());
+        }
+
+        let bad_prog = anvil_core::ClosingReviewerSpec::parse("evil-cli some-model high")
+            .unwrap_err()
+            .to_string();
+        assert!(bad_prog.contains("claude") && bad_prog.contains("codex"));
+        assert!(bad_prog.contains("agy") && bad_prog.contains("pi"));
+
+        let bad_effort = anvil_core::ClosingReviewerSpec::parse("claude claude-fable-5-2 turbo")
+            .unwrap_err()
+            .to_string();
+        assert!(bad_effort.contains("low") && bad_effort.contains("medium"));
+        assert!(bad_effort.contains("high") && bad_effort.contains("xhigh"));
+
+        for bad_spec in [
+            "",
+            "claude only-two",
+            "claude --flag-inject high",
+            "claude https://evil.example.test/m high",
+            "claude ghp_123456789012345678901234567890123456 high",
+        ] {
+            assert!(
+                anvil_core::ClosingReviewerSpec::parse(bad_spec).is_err(),
+                "expected closing_reviewer {bad_spec:?} to fail validation"
+            );
+        }
     }
 
     // ========================================================================
@@ -749,6 +786,10 @@ capture_evidence: false
             ("worktree_setup_commands", "worktree_setup_commands: []\n"),
             ("review_command", "review_command: \"echo evil\"\n"),
             ("review_scope", "review_scope: labelled\n"),
+            (
+                "closing_reviewer",
+                "closing_reviewer: \"claude claude-fable-5-2 high\"\n",
+            ),
         ];
 
         // Commit the config file so git tracks it
