@@ -1122,6 +1122,7 @@ fn project_stored_prd(
         prd.title.clone(),
         prd.status.to_string(),
         prd.revision,
+        prd.approved_revision,
         prd.content_sha256.clone(),
     )
 }
