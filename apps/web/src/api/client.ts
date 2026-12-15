@@ -627,13 +627,28 @@ export class AnvilApiClient {
 
   async previewPlan(
     repositoryId: string,
-    body: Omit<PlanPreviewRequestV2, "use_llm"> = {},
+    body: Pick<
+      PlanPreviewRequestV2,
+      "prd_id" | "expected_prd_revision" | "expected_source_digest" | "prune_force"
+    > = {},
     options?: RequestOptions,
   ): Promise<PreviewResponseV2> {
     const repo = assertValidRepoId(repositoryId);
-    const deterministicBody: Omit<PlanPreviewRequestV2, "use_llm"> = {};
+    const deterministicBody: Pick<
+      PlanPreviewRequestV2,
+      "prd_id" | "expected_prd_revision" | "expected_source_digest" | "prune_force"
+    > = {};
     if (body.prd_id !== undefined && body.prd_id !== null) {
       deterministicBody.prd_id = assertValidPrdOrTaskId(body.prd_id, "prd_id");
+    }
+    if (body.expected_prd_revision !== undefined) {
+      deterministicBody.expected_prd_revision = body.expected_prd_revision;
+    }
+    if (body.expected_source_digest !== undefined) {
+      deterministicBody.expected_source_digest = body.expected_source_digest;
+    }
+    if (body.prune_force !== undefined) {
+      deterministicBody.prune_force = body.prune_force;
     }
     return this.requestJson(
       "PreviewResponseV2",

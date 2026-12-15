@@ -386,7 +386,22 @@ describe("AnvilApiClient", () => {
     await client.confirmPrdCreate(REPO_ID, { preview_id: "p".repeat(43), confirmed: true });
     await client.previewPlan(
       REPO_ID,
-      { prd_id: "default", use_llm: true } as unknown as { prd_id: string },
+      {
+        prd_id: "default",
+        expected_prd_revision: 3,
+        expected_source_digest: "d".repeat(64),
+        prune_force: true,
+        use_llm: true,
+        no_llm: false,
+        model: "claude-opus",
+        provider: "anthropic",
+        reasoning_effort: "high",
+      } as unknown as {
+        prd_id: string;
+        expected_prd_revision: number;
+        expected_source_digest: string;
+        prune_force: boolean;
+      },
     );
     await client.confirmPlan(REPO_ID, { preview_id: "l".repeat(43), confirmed: true });
     expect(fetchMock).toHaveBeenCalledTimes(4);
@@ -395,6 +410,9 @@ describe("AnvilApiClient", () => {
     );
     expect(JSON.parse(String(fetchMock.mock.calls[2]?.[1]?.body ?? "{}"))).toEqual({
       prd_id: "default",
+      expected_prd_revision: 3,
+      expected_source_digest: "d".repeat(64),
+      prune_force: true,
     });
     expect(fetchMock.mock.calls[3]?.[0]).toBe(
       `http://127.0.0.1:8780/api/v2/repositories/${REPO_ID}/plan/confirm`,
