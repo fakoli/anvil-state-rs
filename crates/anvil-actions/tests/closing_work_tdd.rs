@@ -1,16 +1,27 @@
-//! TDD tests for `v0.6-delivery-closing:T104` — Create one correction or link per confirmed fault
-//! (`R009`, `R010`, `R011`, `R014`).
+//! TDD tests for `v0.6-delivery-closing:T104` & `T004` — Create one correction or link per
+//! confirmed fault and watch/verify linked work & corrective tasks (`R009`, `R010`, `R011`, `R014`).
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::collections::BTreeMap;
+#[cfg(unix)]
+use std::ffi::OsString;
 use std::fs;
 use std::path::Path;
+#[cfg(unix)]
+use std::process::Command;
 
 use anvil_actions::add::{AddRequest, add};
 use anvil_actions::claims::build_approved_work_packet;
+#[cfg(unix)]
+use anvil_actions::closing::{ClosingWaiterConfig, has_pending_closing_work, poll_closing_once};
 use anvil_actions::findings::{
     ClosingFindingRouteAction, ClosingOwnerInboxKind, dispute_closing_finding_on_task_block,
     list_owner_closing_inbox, open_task_covers_finding, route_confirmed_findings,
+};
+#[cfg(unix)]
+use anvil_actions::findings::{
+    ClosingFindingWatchAction, ClosingVerificationConfig, apply_closing_owner_decision,
+    poll_closing_findings_once_with_config,
 };
 use anvil_actions::plan::plan_approved;
 use anvil_core::{
@@ -19,6 +30,13 @@ use anvil_core::{
     PacketVariant, PrdId, PrdStatus, ProjectId, TaskId, TaskPriority, TaskStatus, Timestamp,
     format_closing_cherry_pick_instruction, parse_prd,
 };
+#[cfg(unix)]
+use anvil_core::{
+    CheckCompletedData, CheckOutcomeKind, CheckReuseInputs, ClaimId, ClosingFindingTestPhase,
+    ClosingFindingTestRecordedData, ClosingOwnerDecisionKind, closing_review_repair_description,
+};
+#[cfg(unix)]
+use anvil_store::ClaimTaskInput;
 use anvil_store::{ParsedPrdSyncMetadata, Store};
 
 const MULTI_FEATURE_PRD: &str = "\
@@ -739,4 +757,1326 @@ fn t104_restart_and_duplicate_routing_preserve_single_task_excluded_from_unplann
     let intact = store.get_task(&task_id).unwrap();
     assert!(intact.closing_review);
     assert_eq!(intact.priority, TaskPriority::High);
+}
+
+#[cfg(unix)]
+fn git_cmd(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .current_dir(dir)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_owned()
+}
+
+#[cfg(unix)]
+fn init_t004_git_repo(repo: &Path) -> String {
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::create_dir_all(repo.join("tests")).unwrap();
+    git_cmd(repo, &["init", "-b", "main"]);
+    git_cmd(repo, &["config", "user.email", "test@example.test"]);
+    git_cmd(repo, &["config", "user.name", "Test User"]);
+    fs::write(repo.join("src/app.py"), "FIXED = False\n").unwrap();
+    fs::write(repo.join("tests/test_base.py"), "def test_ok(): pass\n").unwrap();
+    git_cmd(repo, &["add", "."]);
+    git_cmd(repo, &["commit", "-m", "initial buggy integrated commit"]);
+    git_cmd(repo, &["rev-parse", "HEAD"])
+}
+
+#[cfg(unix)]
+fn retain_reviewer_test_commit(
+    repo: &Path,
+    integrated_commit: &str,
+    review_id: &str,
+    finding_id: &str,
+    test_rel_path: &str,
+    test_body: &str,
+) -> String {
+    let prev_branch = git_cmd(repo, &["rev-parse", "--abbrev-ref", "HEAD"]);
+    git_cmd(repo, &["checkout", "--detach", integrated_commit]);
+    let full = repo.join(test_rel_path);
+    if let Some(parent) = full.parent() {
+        fs::create_dir_all(parent).unwrap();
+    }
+    fs::write(&full, test_body).unwrap();
+    git_cmd(repo, &["add", test_rel_path]);
+    git_cmd(repo, &["commit", "-m", "reviewer repro test"]);
+    let test_oid = git_cmd(repo, &["rev-parse", "HEAD"]);
+    let ref_name = format!("refs/anvil/closing/{review_id}/{finding_id}");
+    git_cmd(repo, &["update-ref", &ref_name, &test_oid]);
+    git_cmd(repo, &["checkout", &prev_branch]);
+    ref_name
+}
+
+#[cfg(unix)]
+fn write_pytest_stub(bin_dir: &Path) -> ClosingVerificationConfig {
+    use std::os::unix::fs::PermissionsExt;
+    fs::create_dir_all(bin_dir).unwrap();
+    let script = bin_dir.join("pytest");
+    // Stub inspects actual files in cwd:
+    // - If tests/test_bug.py contains STRICT_ASSERT and src/app.py does NOT contain "FIXED = True",
+    //   it fails with 1 failed and prints ORIGINAL_REPRO_FAILED.
+    // - Otherwise it passes with 1 passed.
+    let body = r#"#!/bin/sh
+set -eu
+if [ -f tests/test_bug.py ] && grep -q "STRICT_ASSERT" tests/test_bug.py; then
+  if [ -f src/app.py ] && grep -q "FIXED = True" src/app.py; then
+    echo "1 passed in 0.02s"
+    exit 0
+  else
+    echo "FAILED tests/test_bug.py::test_repro - ORIGINAL_REPRO_FAILED"
+    echo "1 failed in 0.02s"
+    exit 1
+  fi
+fi
+echo "1 passed in 0.01s"
+exit 0
+"#;
+    fs::write(&script, body).unwrap();
+    let mut perms = fs::metadata(&script).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&script, perms).unwrap();
+
+    let mut path_val = OsString::from(bin_dir.as_os_str());
+    if let Some(existing) = std::env::var_os("PATH") {
+        path_val.push(":");
+        path_val.push(existing);
+    }
+    ClosingVerificationConfig {
+        timeout_secs: 30,
+        low_priority: false,
+        path_override: Some(path_val),
+    }
+}
+
+#[cfg(unix)]
+fn setup_t004_repo_and_store(
+    root: &Path,
+) -> (
+    std::path::PathBuf,
+    Store,
+    PrdId,
+    String,
+    String,
+    ActorId,
+    Timestamp,
+) {
+    let repo = root.join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    let integrated_commit = init_t004_git_repo(&repo);
+
+    let state_dir = root.join("state");
+    fs::create_dir_all(&state_dir).unwrap();
+    let actor = ActorId::new("human:owner").unwrap();
+    let now = Timestamp::now();
+    let store = Store::init(
+        &state_dir,
+        ProjectId::new("closing-t004-test").unwrap(),
+        "Closing T004 Test",
+        actor.clone(),
+        now,
+        EvidenceGatePolicy::default(),
+    )
+    .unwrap();
+
+    let prd_id = PrdId::new("PRD-closing-t004").unwrap();
+    let parsed = parse_prd(MULTI_FEATURE_PRD).unwrap();
+    store
+        .sync_prd_bytes(
+            prd_id.clone(),
+            MULTI_FEATURE_PRD.as_bytes(),
+            ParsedPrdSyncMetadata::from_parsed_prd(&parsed),
+            actor.clone(),
+            now.checked_add_secs(1).unwrap(),
+        )
+        .unwrap();
+    let auth = ApprovalAuthority::human_confirmed(actor.clone());
+    store
+        .transition_prd(
+            &prd_id,
+            PrdStatus::Reviewed,
+            None,
+            None,
+            actor.clone(),
+            now.checked_add_secs(2).unwrap(),
+        )
+        .unwrap();
+    store
+        .transition_prd(
+            &prd_id,
+            PrdStatus::Approved,
+            None,
+            Some(&auth),
+            actor.clone(),
+            now.checked_add_secs(3).unwrap(),
+        )
+        .unwrap();
+    let _ = plan_approved(
+        &store,
+        &prd_id,
+        true,
+        actor.clone(),
+        now.checked_add_secs(4).unwrap(),
+    )
+    .unwrap();
+
+    let mut task_commits = BTreeMap::new();
+    task_commits.insert(
+        TaskId::new("closing-t004:T001").unwrap(),
+        integrated_commit.clone(),
+    );
+    let identity = ClosingResultIdentity {
+        prd_id: prd_id.clone(),
+        approved_revision: 1,
+        task_commits: task_commits.clone(),
+    };
+    let result_key = identity.result_key().unwrap();
+    let review_id = identity.review_id().unwrap();
+
+    let _ = store
+        .record_closing_review(
+            ClosingReviewRecordedData {
+                review_id: review_id.clone(),
+                prd_id: prd_id.clone(),
+                approved_revision: 1,
+                result_key,
+                task_commits,
+                integrated_commit: integrated_commit.clone(),
+                status: ClosingReviewStatus::Completed,
+                manual: false,
+                reason: None,
+                requirement_results: Vec::new(),
+            },
+            actor.clone(),
+            now.checked_add_secs(5).unwrap(),
+        )
+        .unwrap();
+
+    (
+        repo,
+        store,
+        prd_id,
+        review_id,
+        integrated_commit,
+        actor,
+        now.checked_add_secs(10).unwrap(),
+    )
+}
+
+#[cfg(unix)]
+fn complete_task_at_commit(
+    store: &Store,
+    repo: &Path,
+    task_id: &TaskId,
+    commit_sha: &str,
+    tag: &str,
+    actor: &ActorId,
+    now: Timestamp,
+) {
+    let claim_id = ClaimId::new(format!("CLM-t004-{tag}")).unwrap();
+    let _ = store
+        .claim_task(ClaimTaskInput {
+            claim_id: claim_id.clone(),
+            task_id: task_id.clone(),
+            holder: actor.clone(),
+            lease_ttl_secs: 3600,
+            max_claim_age_secs: 7200,
+            identity: Default::default(),
+            now,
+        })
+        .unwrap();
+    let task = store.get_task(task_id).unwrap();
+    let tree_sha = git_cmd(repo, &["rev-parse", &format!("{commit_sha}^{{tree}}")]);
+    let results: Vec<CheckCompletedData> = task
+        .verification_contract
+        .required_commands
+        .iter()
+        .enumerate()
+        .map(|(idx, cmd)| {
+            let reuse_inputs = CheckReuseInputs {
+                tree: tree_sha.clone(),
+                command: cmd.clone(),
+                working_dir_rel: ".".to_owned(),
+                os: "linux-x86_64".to_owned(),
+                program_version: "pytest 8.0.0".to_owned(),
+                setup_commands: Vec::new(),
+                check_env: Default::default(),
+            };
+            let reuse_key = reuse_inputs.reuse_key().unwrap();
+            CheckCompletedData {
+                result_id: format!("RES-t004-{tag}-{idx}"),
+                check_id: None,
+                task_id: task_id.clone(),
+                claim_id: Some(claim_id.clone()),
+                commit_sha: Some(commit_sha.to_owned()),
+                reuse_inputs,
+                reuse_key,
+                outcome: CheckOutcomeKind::Passed,
+                exit_code: Some(0),
+                attempt_count: 1,
+                test_count: Some(1),
+                output_extract: "1 passed".to_owned(),
+                next_step: None,
+                reused_from_result_id: None,
+                duration_ms: 10,
+            }
+        })
+        .collect();
+    let _ = store
+        .commit_automatic_submit_pass(
+            task_id,
+            Some(&claim_id),
+            results,
+            actor.clone(),
+            now.checked_add_secs(1).unwrap(),
+        )
+        .unwrap();
+}
+
+/// T004 AC1:
+/// When linked work is withdrawn, blocked, or lands without fixing the issue, Anvil creates one
+/// small task. When the linked fix lands and passes the original test, Anvil records resolution.
+#[cfg(unix)]
+#[test]
+fn t004_ac1_linked_work_withdrawn_blocked_unfixed_creates_small_task_and_fixed_landing_resolves() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (repo, store, prd_id, review_id, integrated_commit, actor, now) =
+        setup_t004_repo_and_store(tmp.path());
+    let cfg = write_pytest_stub(&tmp.path().join("bin"));
+
+    // Create 4 distinct open small tasks to link against 4 findings.
+    let mut open_tasks = Vec::new();
+    for (idx, title) in [
+        "Withdrawn open task",
+        "Blocked open task",
+        "Unfixed landing open task",
+        "Fixed landing open task",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let added = add(
+            &store,
+            AddRequest {
+                title: (*title).to_owned(),
+                check: "pytest tests/test_bug.py".to_owned(),
+                files: vec![format!("src/f{idx}.py")],
+                actor: actor.clone(),
+                now: now.checked_add_secs(idx as i64).unwrap(),
+                claim: None,
+            },
+        )
+        .unwrap();
+        open_tasks.push(added.task_id);
+    }
+
+    // Retain reviewer's strict repro test for all 4 findings.
+    for (idx, linked_tid) in open_tasks.iter().enumerate() {
+        let fid = format!("{review_id}-F00{}", idx + 1);
+        let test_ref = retain_reviewer_test_commit(
+            &repo,
+            &integrated_commit,
+            &review_id,
+            &fid,
+            "tests/test_bug.py",
+            "STRICT_ASSERT = True\ndef test_repro(): assert False\n",
+        );
+        let _ = store
+            .record_closing_finding(
+                ClosingFindingRecordedData {
+                    finding_id: fid,
+                    review_id: review_id.clone(),
+                    prd_id: prd_id.clone(),
+                    title: format!("Linked bug #{idx}"),
+                    user_impact: "User sees incorrect output".to_owned(),
+                    test_command: "pytest tests/test_bug.py".to_owned(),
+                    requirement_id: None,
+                    high_impact: false,
+                    test_commit_ref: Some(test_ref),
+                    status: ClosingFindingStatus::Linked,
+                    status_reason: Some("linked to open task".to_owned()),
+                    linked_task_id: Some(linked_tid.clone()),
+                    disputed_reason: None,
+                },
+                actor.clone(),
+                now.checked_add_secs(10 + idx as i64).unwrap(),
+            )
+            .unwrap();
+    }
+
+    // Branch 1: Withdraw open_tasks[0].
+    let _ = store
+        .transition_task(
+            &open_tasks[0],
+            TaskStatus::Withdrawn,
+            Some("no longer planned".to_owned()),
+            actor.clone(),
+            now.checked_add_secs(20).unwrap(),
+        )
+        .unwrap();
+
+    // Branch 2: Block open_tasks[1].
+    let _ = store
+        .transition_task(
+            &open_tasks[1],
+            TaskStatus::Blocked,
+            Some("blocked upstream".to_owned()),
+            actor.clone(),
+            now.checked_add_secs(21).unwrap(),
+        )
+        .unwrap();
+
+    // Branch 3: Land open_tasks[2] on main WITHOUT fixing src/app.py.
+    fs::write(repo.join("src/f2.py"), "# unrelated edit\n").unwrap();
+    git_cmd(&repo, &["add", "src/f2.py"]);
+    git_cmd(&repo, &["commit", "-m", "land unfixed task"]);
+    let unfixed_commit = git_cmd(&repo, &["rev-parse", "HEAD"]);
+    complete_task_at_commit(
+        &store,
+        &repo,
+        &open_tasks[2],
+        &unfixed_commit,
+        "ac1-unfixed",
+        &actor,
+        now.checked_add_secs(22).unwrap(),
+    );
+
+    // Branch 4: Land open_tasks[3] on main WITH the real fix (FIXED = True).
+    fs::write(repo.join("src/app.py"), "FIXED = True\n").unwrap();
+    git_cmd(&repo, &["add", "src/app.py"]);
+    git_cmd(&repo, &["commit", "-m", "land real fix"]);
+    let fixed_commit = git_cmd(&repo, &["rev-parse", "HEAD"]);
+    complete_task_at_commit(
+        &store,
+        &repo,
+        &open_tasks[3],
+        &fixed_commit,
+        "ac1-fixed",
+        &actor,
+        now.checked_add_secs(30).unwrap(),
+    );
+
+    let report = poll_closing_findings_once_with_config(
+        &store,
+        &repo,
+        "main",
+        &cfg,
+        &actor,
+        now.checked_add_secs(40).unwrap(),
+    )
+    .unwrap();
+
+    assert_eq!(report.created_tasks.len(), 3);
+    assert_eq!(report.resolved_count, 1);
+    assert_eq!(report.waiting_count, 3);
+
+    // F001 & F002: withdrawn & blocked -> ReplacedUnavailableLinkedTask with new Low closing task.
+    assert!(report.actions.iter().any(|a| matches!(
+        a,
+        ClosingFindingWatchAction::ReplacedUnavailableLinkedTask { finding_id, previous_task_id, reused_existing: false, .. }
+            if finding_id == &format!("{review_id}-F001") && previous_task_id == &open_tasks[0]
+    )));
+    assert!(report.actions.iter().any(|a| matches!(
+        a,
+        ClosingFindingWatchAction::ReplacedUnavailableLinkedTask { finding_id, previous_task_id, reused_existing: false, .. }
+            if finding_id == &format!("{review_id}-F002") && previous_task_id == &open_tasks[1]
+    )));
+    // F003: landed without fixing -> CreatedTaskAfterFailedLinkedFix + recorded failed Verification run.
+    assert!(report.actions.iter().any(|a| matches!(
+        a,
+        ClosingFindingWatchAction::CreatedTaskAfterFailedLinkedFix { finding_id, landed_commit, reused_existing: false, .. }
+            if finding_id == &format!("{review_id}-F003") && landed_commit == &unfixed_commit
+    )));
+    let f3_tests = store
+        .list_closing_finding_tests(Some(&review_id), Some(&format!("{review_id}-F003")))
+        .unwrap();
+    assert_eq!(f3_tests.len(), 1);
+    assert_eq!(f3_tests[0].phase, ClosingFindingTestPhase::Verification);
+    assert_eq!(f3_tests[0].outcome, CheckOutcomeKind::CheckFailed);
+
+    // F004: landed with real fix -> ResolvedOnLandedCommit + recorded passing Verification run.
+    assert!(report.actions.iter().any(|a| matches!(
+        a,
+        ClosingFindingWatchAction::ResolvedOnLandedCommit { finding_id, landed_commit, .. }
+            if finding_id == &format!("{review_id}-F004") && landed_commit == &fixed_commit
+    )));
+    let findings = store.list_closing_findings(Some(&review_id)).unwrap();
+    let f4 = findings
+        .iter()
+        .find(|f| f.finding_id == format!("{review_id}-F004"))
+        .unwrap();
+    assert_eq!(f4.status, ClosingFindingStatus::Resolved);
+    for tid in &report.created_tasks {
+        let t = store.get_task(tid).unwrap();
+        assert_eq!(t.priority, TaskPriority::Low);
+        assert!(t.closing_review);
+        assert!(!t.unplanned);
+    }
+}
+
+/// T004 AC2:
+/// When a corrective task weakens the test and lands, the finding remains open and the task
+/// returns to `ready` with the original failing output; when fixed properly and landed later,
+/// prior results are preserved and the finding resolves.
+#[cfg(unix)]
+#[test]
+fn t004_ac2_corrective_task_weakening_test_reopens_to_ready_with_original_output_and_preserves_prior_results()
+ {
+    let tmp = tempfile::tempdir().unwrap();
+    let (repo, store, prd_id, review_id, integrated_commit, actor, now) =
+        setup_t004_repo_and_store(tmp.path());
+    let cfg = write_pytest_stub(&tmp.path().join("bin"));
+
+    let fid = format!("{review_id}-F001");
+    let test_ref = retain_reviewer_test_commit(
+        &repo,
+        &integrated_commit,
+        &review_id,
+        &fid,
+        "tests/test_bug.py",
+        "STRICT_ASSERT = True\ndef test_repro(): assert False\n",
+    );
+    let _ = store
+        .record_closing_finding(
+            ClosingFindingRecordedData {
+                finding_id: fid.clone(),
+                review_id: review_id.clone(),
+                prd_id: prd_id.clone(),
+                title: "Tampered token accepted".to_owned(),
+                user_impact: "Broken R001 requirement".to_owned(),
+                test_command: "pytest tests/test_bug.py".to_owned(),
+                requirement_id: Some("R001".to_owned()),
+                high_impact: true,
+                test_commit_ref: Some(test_ref),
+                status: ClosingFindingStatus::Confirmed,
+                status_reason: Some("confirmed twice".to_owned()),
+                linked_task_id: None,
+                disputed_reason: None,
+            },
+            actor.clone(),
+            now,
+        )
+        .unwrap();
+    // Record an initial confirmation test run to prove all prior runs survive retries.
+    let _ = store
+        .record_closing_finding_test(
+            ClosingFindingTestRecordedData {
+                review_id: review_id.clone(),
+                finding_id: fid.clone(),
+                prd_id: prd_id.clone(),
+                phase: ClosingFindingTestPhase::Confirmation,
+                run_number: 1,
+                commit_sha: integrated_commit.clone(),
+                command: "pytest tests/test_bug.py".to_owned(),
+                outcome: CheckOutcomeKind::CheckFailed,
+                exit_code: Some(1),
+                test_count: Some(1),
+                output_extract: "initial confirmation fail".to_owned(),
+                duration_ms: 12,
+            },
+            actor.clone(),
+            now.checked_add_secs(1).unwrap(),
+        )
+        .unwrap();
+
+    let routed =
+        route_confirmed_findings(&store, &review_id, &actor, now.checked_add_secs(2).unwrap())
+            .unwrap();
+    assert_eq!(routed.created_tasks.len(), 1);
+    let corrective_id = routed.created_tasks[0].clone();
+
+    // Attempt 1: Corrective task weakens tests/test_bug.py (removes STRICT_ASSERT) without fixing
+    // src/app.py, marks Done, and lands on main.
+    fs::write(
+        repo.join("tests/test_bug.py"),
+        "def test_repro(): assert True\n",
+    )
+    .unwrap();
+    git_cmd(&repo, &["add", "tests/test_bug.py"]);
+    git_cmd(&repo, &["commit", "-m", "weakened test without fixing bug"]);
+    let weakened_commit = git_cmd(&repo, &["rev-parse", "HEAD"]);
+    complete_task_at_commit(
+        &store,
+        &repo,
+        &corrective_id,
+        &weakened_commit,
+        "ac2-weakened",
+        &actor,
+        now.checked_add_secs(5).unwrap(),
+    );
+
+    let first_watch = poll_closing_findings_once_with_config(
+        &store,
+        &repo,
+        "main",
+        &cfg,
+        &actor,
+        now.checked_add_secs(10).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(first_watch.reopened_tasks, vec![corrective_id.clone()]);
+    assert_eq!(first_watch.resolved_count, 0);
+    assert!(matches!(
+        first_watch.actions.as_slice(),
+        [ClosingFindingWatchAction::ReopenedCorrectiveTask { task_id, landed_commit, .. }]
+            if task_id == &corrective_id && landed_commit == &weakened_commit
+    ));
+
+    // Corrective task is back in Ready with the original failing output visible, and finding stays open.
+    let reopened = store.get_task(&corrective_id).unwrap();
+    assert_eq!(reopened.status, TaskStatus::Ready);
+    let f_after_weak = store
+        .list_closing_findings(Some(&review_id))
+        .unwrap()
+        .into_iter()
+        .find(|f| f.finding_id == fid)
+        .unwrap();
+    assert_eq!(f_after_weak.status, ClosingFindingStatus::Linked);
+    let tests_after_first = store
+        .list_closing_finding_tests(Some(&review_id), Some(&fid))
+        .unwrap();
+    assert_eq!(tests_after_first.len(), 2);
+    assert_eq!(
+        tests_after_first[1].phase,
+        ClosingFindingTestPhase::Verification
+    );
+    assert_eq!(tests_after_first[1].run_number, 1);
+    assert_eq!(tests_after_first[1].outcome, CheckOutcomeKind::CheckFailed);
+    assert!(
+        tests_after_first[1]
+            .output_extract
+            .contains("ORIGINAL_REPRO_FAILED")
+    );
+
+    // Attempt 2: Agent fixes src/app.py for real, completes Done, and lands on main.
+    fs::write(repo.join("src/app.py"), "FIXED = True\n").unwrap();
+    git_cmd(&repo, &["add", "src/app.py"]);
+    git_cmd(&repo, &["commit", "-m", "real fix for auth token bug"]);
+    let real_fix_commit = git_cmd(&repo, &["rev-parse", "HEAD"]);
+    complete_task_at_commit(
+        &store,
+        &repo,
+        &corrective_id,
+        &real_fix_commit,
+        "ac2-fixed",
+        &actor,
+        now.checked_add_secs(20).unwrap(),
+    );
+
+    let second_watch = poll_closing_findings_once_with_config(
+        &store,
+        &repo,
+        "main",
+        &cfg,
+        &actor,
+        now.checked_add_secs(30).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(second_watch.resolved_count, 1);
+    assert_eq!(second_watch.waiting_count, 0);
+
+    let f_resolved = store
+        .list_closing_findings(Some(&review_id))
+        .unwrap()
+        .into_iter()
+        .find(|f| f.finding_id == fid)
+        .unwrap();
+    assert_eq!(f_resolved.status, ClosingFindingStatus::Resolved);
+
+    // All 3 test runs (1 confirmation + 2 verification retries) are preserved!
+    let all_tests = store
+        .list_closing_finding_tests(Some(&review_id), Some(&fid))
+        .unwrap();
+    assert_eq!(all_tests.len(), 3);
+    assert_eq!(all_tests[0].phase, ClosingFindingTestPhase::Confirmation);
+    assert_eq!(all_tests[1].phase, ClosingFindingTestPhase::Verification);
+    assert_eq!(all_tests[1].run_number, 1);
+    assert_eq!(all_tests[1].outcome, CheckOutcomeKind::CheckFailed);
+    assert_eq!(all_tests[2].phase, ClosingFindingTestPhase::Verification);
+    assert_eq!(all_tests[2].run_number, 2);
+    assert_eq!(all_tests[2].outcome, CheckOutcomeKind::Passed);
+}
+
+/// T004 AC3:
+/// When a later test passes without a landed correction or owner decision, Anvil reports the
+/// finding as open. Also verifies background waiter wiring (`has_pending_closing_work`,
+/// `poll_closing_once`) and `apply_closing_owner_decision` (`R011`, `R014`).
+#[cfg(unix)]
+#[test]
+fn t004_ac3_unlanded_pass_stays_open_and_owner_decision_resolves_or_refuses_stale() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (repo, store, prd_id, review_id, integrated_commit, actor, now) =
+        setup_t004_repo_and_store(tmp.path());
+    let cfg = write_pytest_stub(&tmp.path().join("bin"));
+
+    let fid_unlanded = format!("{review_id}-F001");
+    let test_ref = retain_reviewer_test_commit(
+        &repo,
+        &integrated_commit,
+        &review_id,
+        &fid_unlanded,
+        "tests/test_bug.py",
+        "STRICT_ASSERT = True\ndef test_repro(): assert False\n",
+    );
+    let _ = store
+        .record_closing_finding(
+            ClosingFindingRecordedData {
+                finding_id: fid_unlanded.clone(),
+                review_id: review_id.clone(),
+                prd_id: prd_id.clone(),
+                title: "Unlanded fix finding".to_owned(),
+                user_impact: "Broken R001".to_owned(),
+                test_command: "pytest tests/test_bug.py".to_owned(),
+                requirement_id: Some("R001".to_owned()),
+                high_impact: true,
+                test_commit_ref: Some(test_ref),
+                status: ClosingFindingStatus::Confirmed,
+                status_reason: None,
+                linked_task_id: None,
+                disputed_reason: None,
+            },
+            actor.clone(),
+            now,
+        )
+        .unwrap();
+    let routed =
+        route_confirmed_findings(&store, &review_id, &actor, now.checked_add_secs(1).unwrap())
+            .unwrap();
+    let corrective_id = routed.created_tasks[0].clone();
+
+    // Fix the bug ONLY on an unmerged branch (NOT landed on `main`) and mark task Done.
+    git_cmd(&repo, &["checkout", "-b", "unmerged-fix"]);
+    fs::write(repo.join("src/app.py"), "FIXED = True\n").unwrap();
+    git_cmd(&repo, &["add", "src/app.py"]);
+    git_cmd(&repo, &["commit", "-m", "unmerged fix"]);
+    let unmerged_commit = git_cmd(&repo, &["rev-parse", "HEAD"]);
+    git_cmd(&repo, &["checkout", "main"]);
+
+    complete_task_at_commit(
+        &store,
+        &repo,
+        &corrective_id,
+        &unmerged_commit,
+        "ac3-unmerged",
+        &actor,
+        now.checked_add_secs(2).unwrap(),
+    );
+
+    // Even if a passing Verification test run was recorded for the unmerged commit, the finding
+    // MUST stay open because no fix has landed on `main` and no owner decision was made!
+    let _ = store
+        .record_closing_finding_test(
+            ClosingFindingTestRecordedData {
+                review_id: review_id.clone(),
+                finding_id: fid_unlanded.clone(),
+                prd_id: prd_id.clone(),
+                phase: ClosingFindingTestPhase::Verification,
+                run_number: 1,
+                commit_sha: unmerged_commit,
+                command: "pytest tests/test_bug.py".to_owned(),
+                outcome: CheckOutcomeKind::Passed,
+                exit_code: Some(0),
+                test_count: Some(1),
+                output_extract: "1 passed on unmerged branch".to_owned(),
+                duration_ms: 10,
+            },
+            actor.clone(),
+            now.checked_add_secs(6).unwrap(),
+        )
+        .unwrap();
+
+    assert!(has_pending_closing_work(&store, &repo, "main").unwrap());
+    let watch = poll_closing_findings_once_with_config(
+        &store,
+        &repo,
+        "main",
+        &cfg,
+        &actor,
+        now.checked_add_secs(7).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(watch.resolved_count, 0);
+    assert_eq!(watch.waiting_count, 1);
+    assert!(matches!(
+        watch.actions.as_slice(),
+        [ClosingFindingWatchAction::WaitingForTask { finding_id, .. }] if finding_id == &fid_unlanded
+    ));
+
+    // Existing background runner `poll_closing_once` also keeps `should_continue == true` while
+    // watching the unlanded corrective task.
+    let poll_report = poll_closing_once(
+        &store,
+        &repo,
+        &ClosingWaiterConfig {
+            remote: None,
+            ..ClosingWaiterConfig::default()
+        },
+        &actor,
+        now.checked_add_secs(8).unwrap(),
+        false,
+    )
+    .unwrap();
+    assert!(poll_report.should_continue);
+    assert_eq!(poll_report.finding_watch.waiting_count, 1);
+
+    let still_open = store
+        .list_closing_findings(Some(&review_id))
+        .unwrap()
+        .into_iter()
+        .find(|f| f.finding_id == fid_unlanded)
+        .unwrap();
+    assert_eq!(still_open.status, ClosingFindingStatus::Linked);
+
+    // Owner decision (`LeaveIt` + refusal of stale second decision) (`R011`, `R014`).
+    let fid_owner = format!("{review_id}-F002");
+    let _ = store
+        .record_closing_finding(
+            ClosingFindingRecordedData {
+                finding_id: fid_owner.clone(),
+                review_id: review_id.clone(),
+                prd_id: prd_id.clone(),
+                title: "High-impact out-of-plan issue".to_owned(),
+                user_impact: "Could drop cached preferences".to_owned(),
+                test_command: "pytest tests/test_bug.py".to_owned(),
+                requirement_id: None,
+                high_impact: true,
+                test_commit_ref: None,
+                status: ClosingFindingStatus::AwaitingOwner,
+                status_reason: Some("high-impact out-of-plan".to_owned()),
+                linked_task_id: None,
+                disputed_reason: None,
+            },
+            actor.clone(),
+            now.checked_add_secs(9).unwrap(),
+        )
+        .unwrap();
+    let decided = apply_closing_owner_decision(
+        &store,
+        &review_id,
+        &fid_owner,
+        ClosingOwnerDecisionKind::LeaveIt,
+        "Accepted risk for v0.6; tracked separately",
+        &actor,
+        now.checked_add_secs(10).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(decided.status, ClosingFindingStatus::LeftByOwner);
+    // Answering an already-decided finding is refused (`R011`).
+    let stale_err = apply_closing_owner_decision(
+        &store,
+        &review_id,
+        &fid_owner,
+        ClosingOwnerDecisionKind::FixIt,
+        "Too late",
+        &actor,
+        now.checked_add_secs(11).unwrap(),
+    )
+    .expect_err("answering an already-decided finding must be refused");
+    assert_eq!(stale_err.kind, anvil_actions::RefusalKind::InvalidInput);
+}
+
+/// T004 AC4:
+/// When the runner restarts between task creation and linking, replay displays one task with no
+/// duplicate and retains all earlier evidence (test runs, decisions, and task links).
+#[cfg(unix)]
+#[test]
+fn t004_ac4_restart_between_task_creation_and_linking_preserves_single_task_and_all_evidence_across_replay()
+ {
+    let tmp = tempfile::tempdir().unwrap();
+    let (repo, store, prd_id, review_id, integrated_commit, actor, now) =
+        setup_t004_repo_and_store(tmp.path());
+    let cfg = write_pytest_stub(&tmp.path().join("bin"));
+
+    let linked_open = add(
+        &store,
+        AddRequest {
+            title: "Open task that gets withdrawn".to_owned(),
+            check: "pytest tests/test_bug.py".to_owned(),
+            files: vec!["src/open.py".to_owned()],
+            actor: actor.clone(),
+            now,
+            claim: None,
+        },
+    )
+    .unwrap()
+    .task_id;
+    let _ = store
+        .transition_task(
+            &linked_open,
+            TaskStatus::Withdrawn,
+            Some("withdrawn".to_owned()),
+            actor.clone(),
+            now.checked_add_secs(1).unwrap(),
+        )
+        .unwrap();
+
+    let fid = format!("{review_id}-F001");
+    let _ = store
+        .record_closing_finding(
+            ClosingFindingRecordedData {
+                finding_id: fid.clone(),
+                review_id: review_id.clone(),
+                prd_id: prd_id.clone(),
+                title: "Crash-recovery finding".to_owned(),
+                user_impact: "User sees stale count".to_owned(),
+                test_command: "pytest tests/test_bug.py".to_owned(),
+                requirement_id: None,
+                high_impact: false,
+                test_commit_ref: None,
+                status: ClosingFindingStatus::Linked,
+                status_reason: Some("linked to open task".to_owned()),
+                linked_task_id: Some(linked_open),
+                disputed_reason: None,
+            },
+            actor.clone(),
+            now.checked_add_secs(2).unwrap(),
+        )
+        .unwrap();
+    let _ = store
+        .record_closing_finding_test(
+            ClosingFindingTestRecordedData {
+                review_id: review_id.clone(),
+                finding_id: fid.clone(),
+                prd_id: prd_id.clone(),
+                phase: ClosingFindingTestPhase::Confirmation,
+                run_number: 1,
+                commit_sha: integrated_commit,
+                command: "pytest tests/test_bug.py".to_owned(),
+                outcome: CheckOutcomeKind::CheckFailed,
+                exit_code: Some(1),
+                test_count: Some(1),
+                output_extract: "earlier evidence preserved".to_owned(),
+                duration_ms: 15,
+            },
+            actor.clone(),
+            now.checked_add_secs(3).unwrap(),
+        )
+        .unwrap();
+
+    // Simulate a crash right after creating the corrective task, BEFORE re-linking the finding.
+    let precreated_task_id = anvil_actions::add::add_closing_task(
+        &store,
+        anvil_actions::add::ClosingTaskRequest {
+            prd_id: prd_id.clone(),
+            title: "Crash-recovery finding".to_owned(),
+            description: closing_review_repair_description(
+                &review_id,
+                &fid,
+                "User sees stale count",
+                None,
+            ),
+            priority: TaskPriority::Low,
+            checks: vec!["pytest tests/test_bug.py".to_owned()],
+            files: Vec::new(),
+            actor: actor.clone(),
+            now: now.checked_add_secs(4).unwrap(),
+        },
+    )
+    .unwrap()
+    .task_id;
+
+    // Runner restarts and polls: must reuse `precreated_task_id` with ZERO duplicate task created.
+    let report = poll_closing_findings_once_with_config(
+        &store,
+        &repo,
+        "main",
+        &cfg,
+        &actor,
+        now.checked_add_secs(5).unwrap(),
+    )
+    .unwrap();
+    assert!(
+        report.created_tasks.is_empty(),
+        "restart between creation and linking must reuse the existing corrective task"
+    );
+    assert!(matches!(
+        report.actions.as_slice(),
+        [ClosingFindingWatchAction::ReplacedUnavailableLinkedTask { task_id, reused_existing: true, .. }]
+            if task_id == &precreated_task_id
+    ));
+
+    // Replay from empty SQLite: exact single corrective task, exact link, and all earlier evidence.
+    let (replayed, _) = Store::replay_from_empty(store.state_dir()).unwrap();
+    let closing_tasks: Vec<_> = replayed
+        .list_tasks()
+        .unwrap()
+        .into_iter()
+        .filter(|t| t.closing_review)
+        .collect();
+    assert_eq!(closing_tasks.len(), 1);
+    assert_eq!(closing_tasks[0].task_id, precreated_task_id);
+
+    let replayed_finding = replayed
+        .list_closing_findings(Some(&review_id))
+        .unwrap()
+        .into_iter()
+        .find(|f| f.finding_id == fid)
+        .unwrap();
+    assert_eq!(replayed_finding.linked_task_id, Some(precreated_task_id));
+
+    let replayed_tests = replayed
+        .list_closing_finding_tests(Some(&review_id), Some(&fid))
+        .unwrap();
+    assert_eq!(replayed_tests.len(), 1);
+    assert_eq!(
+        replayed_tests[0].output_extract,
+        "earlier evidence preserved"
+    );
+}
+
+/// T004 R1 regressions (F001, F002, F003, F005, F006, F010):
+/// - `FixIt` with a 2048-byte reason succeeds atomically (creating a `High` task and reopening a
+///   blocked disputed task while clearing `disputed_reason`).
+/// - Manual `apply_landed` on a squash-merged commit falls back to `main_oid` and resolves.
+/// - `TaskStatus::Closed` linked task creates a `Low` corrective task.
+/// - A pruned reviewer test ref on one finding yields `VerificationError` without blocking
+///   verification of subsequent findings.
+#[cfg(unix)]
+#[test]
+fn t004_r1_regressions_fix_it_2048_manual_squash_closed_and_error_isolation() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (repo, store, prd_id, review_id, integrated_commit, actor, now) =
+        setup_t004_repo_and_store(tmp.path());
+    let cfg = write_pytest_stub(&tmp.path().join("bin"));
+
+    // 1. F002 + F010: FixIt with a 2048-byte reason creates a High corrective task atomically.
+    let fid_high = format!("{review_id}-F101");
+    let _ = store
+        .record_closing_finding(
+            ClosingFindingRecordedData {
+                finding_id: fid_high.clone(),
+                review_id: review_id.clone(),
+                prd_id: prd_id.clone(),
+                title: "High-impact cache corruption".to_owned(),
+                user_impact: "May lose uncommitted user edits".to_owned(),
+                test_command: "pytest tests/test_bug.py".to_owned(),
+                requirement_id: None,
+                high_impact: true,
+                test_commit_ref: None,
+                status: ClosingFindingStatus::AwaitingOwner,
+                status_reason: Some("high-impact out-of-plan".to_owned()),
+                linked_task_id: None,
+                disputed_reason: None,
+            },
+            actor.clone(),
+            now,
+        )
+        .unwrap();
+    let max_reason = "x".repeat(2048);
+    let fix_high = apply_closing_owner_decision(
+        &store,
+        &review_id,
+        &fid_high,
+        ClosingOwnerDecisionKind::FixIt,
+        &max_reason,
+        &actor,
+        now.checked_add_secs(1).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(fix_high.status, ClosingFindingStatus::Linked);
+    let high_tid = fix_high.task_id.expect("FixIt must create corrective task");
+    let high_task = store.get_task(&high_tid).unwrap();
+    assert_eq!(high_task.priority, TaskPriority::High);
+    assert!(high_task.closing_review);
+
+    // 2. F002 + F010: Disputed blocked corrective task -> FixIt reopens it and clears disputed_reason.
+    let _ = store
+        .transition_task(
+            &high_tid,
+            TaskStatus::Blocked,
+            Some("agent disputes requirement".to_owned()),
+            actor.clone(),
+            now.checked_add_secs(2).unwrap(),
+        )
+        .unwrap();
+    let disputed = dispute_closing_finding_on_task_block(
+        &store,
+        &high_tid,
+        "agent disputes test",
+        &actor,
+        now.checked_add_secs(3).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(disputed, vec![fid_high.clone()]);
+    let fix_reopen = apply_closing_owner_decision(
+        &store,
+        &review_id,
+        &fid_high,
+        ClosingOwnerDecisionKind::FixIt,
+        &max_reason,
+        &actor,
+        now.checked_add_secs(4).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(fix_reopen.task_id, Some(high_tid.clone()));
+    assert_eq!(store.get_task(&high_tid).unwrap().status, TaskStatus::Ready);
+    let f_after_reopen = store
+        .list_closing_findings(Some(&review_id))
+        .unwrap()
+        .into_iter()
+        .find(|f| f.finding_id == fid_high)
+        .unwrap();
+    assert_eq!(f_after_reopen.status, ClosingFindingStatus::Linked);
+    assert_eq!(
+        f_after_reopen.disputed_reason, None,
+        "FixIt must clear disputed_reason atomically in projection"
+    );
+
+    // 3. F005: TaskStatus::Closed linked open task creates a Low corrective task.
+    let closed_open = add(
+        &store,
+        AddRequest {
+            title: "Closed linked open task".to_owned(),
+            check: "pytest tests/test_bug.py".to_owned(),
+            files: vec!["src/closed.py".to_owned()],
+            actor: actor.clone(),
+            now: now.checked_add_secs(5).unwrap(),
+            claim: None,
+        },
+    )
+    .unwrap()
+    .task_id;
+    let _ = store
+        .transition_task(
+            &closed_open,
+            TaskStatus::Closed,
+            Some("closed out".to_owned()),
+            actor.clone(),
+            now.checked_add_secs(6).unwrap(),
+        )
+        .unwrap();
+    let fid_closed = format!("{review_id}-F102");
+    let _ = store
+        .record_closing_finding(
+            ClosingFindingRecordedData {
+                finding_id: fid_closed.clone(),
+                review_id: review_id.clone(),
+                prd_id: prd_id.clone(),
+                title: "Closed-link finding".to_owned(),
+                user_impact: "Still reproduces".to_owned(),
+                test_command: "pytest tests/test_bug.py".to_owned(),
+                requirement_id: None,
+                high_impact: false,
+                test_commit_ref: None,
+                status: ClosingFindingStatus::Linked,
+                status_reason: None,
+                linked_task_id: Some(closed_open.clone()),
+                disputed_reason: None,
+            },
+            actor.clone(),
+            now.checked_add_secs(7).unwrap(),
+        )
+        .unwrap();
+
+    // 4. F006: Pruned reviewer test ref on F103 must NOT block F104 (squash-merged manual landing).
+    // Land real fix on main via a squashed commit distinct from the branch commit.
+    git_cmd(&repo, &["checkout", "-b", "squash-branch"]);
+    fs::write(repo.join("src/app.py"), "FIXED = True\n").unwrap();
+    git_cmd(&repo, &["add", "src/app.py"]);
+    git_cmd(&repo, &["commit", "-m", "branch commit before squash"]);
+    let pre_squash_oid = git_cmd(&repo, &["rev-parse", "HEAD"]);
+    git_cmd(&repo, &["checkout", "main"]);
+    fs::write(repo.join("src/app.py"), "FIXED = True\n# squashed\n").unwrap();
+    git_cmd(&repo, &["add", "src/app.py"]);
+    git_cmd(&repo, &["commit", "-m", "squash-merged fix on main"]);
+
+    let fid_pruned = format!("{review_id}-F103");
+    let pruned_task = add(
+        &store,
+        AddRequest {
+            title: "Task with pruned ref".to_owned(),
+            check: "pytest tests/test_bug.py".to_owned(),
+            files: vec!["src/pruned.py".to_owned()],
+            actor: actor.clone(),
+            now: now.checked_add_secs(8).unwrap(),
+            claim: None,
+        },
+    )
+    .unwrap()
+    .task_id;
+    let main_oid = git_cmd(&repo, &["rev-parse", "main"]);
+    complete_task_at_commit(
+        &store,
+        &repo,
+        &pruned_task,
+        &main_oid,
+        "r1-pruned",
+        &actor,
+        now.checked_add_secs(9).unwrap(),
+    );
+    let _ = store
+        .record_closing_finding(
+            ClosingFindingRecordedData {
+                finding_id: fid_pruned.clone(),
+                review_id: review_id.clone(),
+                prd_id: prd_id.clone(),
+                title: "Pruned ref finding".to_owned(),
+                user_impact: "Missing ref".to_owned(),
+                test_command: "pytest tests/test_bug.py".to_owned(),
+                requirement_id: None,
+                high_impact: false,
+                test_commit_ref: Some(format!("refs/anvil/closing/{review_id}/{fid_pruned}")),
+                status: ClosingFindingStatus::Linked,
+                status_reason: None,
+                linked_task_id: Some(pruned_task),
+                disputed_reason: None,
+            },
+            actor.clone(),
+            now.checked_add_secs(12).unwrap(),
+        )
+        .unwrap();
+
+    // F001: Manual `apply --landed` with pre-squash branch OID resolves against `main_oid`.
+    let fid_squash = format!("{review_id}-F104");
+    let squash_ref = retain_reviewer_test_commit(
+        &repo,
+        &integrated_commit,
+        &review_id,
+        &fid_squash,
+        "tests/test_bug.py",
+        "STRICT_ASSERT = True\ndef test_repro(): assert False\n",
+    );
+    let squash_task = add(
+        &store,
+        AddRequest {
+            title: "Squash-merged fix task".to_owned(),
+            check: "pytest tests/test_bug.py".to_owned(),
+            files: vec!["src/squash.py".to_owned()],
+            actor: actor.clone(),
+            now: now.checked_add_secs(13).unwrap(),
+            claim: None,
+        },
+    )
+    .unwrap()
+    .task_id;
+    complete_task_at_commit(
+        &store,
+        &repo,
+        &squash_task,
+        &pre_squash_oid,
+        "r1-squash",
+        &actor,
+        now.checked_add_secs(14).unwrap(),
+    );
+    let _ = anvil_actions::apply::apply_landed(
+        &store,
+        &squash_task,
+        None,
+        Some("squash merged"),
+        &actor,
+        now.checked_add_secs(17).unwrap(),
+    )
+    .unwrap();
+    let _ = store
+        .record_closing_finding(
+            ClosingFindingRecordedData {
+                finding_id: fid_squash.clone(),
+                review_id: review_id.clone(),
+                prd_id: prd_id.clone(),
+                title: "Squash-merged finding".to_owned(),
+                user_impact: "Fixed via squash merge".to_owned(),
+                test_command: "pytest tests/test_bug.py".to_owned(),
+                requirement_id: None,
+                high_impact: false,
+                test_commit_ref: Some(squash_ref),
+                status: ClosingFindingStatus::Linked,
+                status_reason: None,
+                linked_task_id: Some(squash_task),
+                disputed_reason: None,
+            },
+            actor.clone(),
+            now.checked_add_secs(18).unwrap(),
+        )
+        .unwrap();
+
+    let watch = poll_closing_findings_once_with_config(
+        &store,
+        &repo,
+        "main",
+        &cfg,
+        &actor,
+        now.checked_add_secs(20).unwrap(),
+    )
+    .unwrap();
+    assert!(watch.actions.iter().any(|a| matches!(
+        a,
+        ClosingFindingWatchAction::ReplacedUnavailableLinkedTask { finding_id, previous_task_id, .. }
+            if finding_id == &fid_closed && previous_task_id == &closed_open
+    )));
+    assert!(watch.actions.iter().any(|a| matches!(
+        a,
+        ClosingFindingWatchAction::VerificationError { finding_id, .. } if finding_id == &fid_pruned
+    )));
+    assert!(watch.actions.iter().any(|a| matches!(
+        a,
+        ClosingFindingWatchAction::ResolvedOnLandedCommit { finding_id, landed_commit, .. }
+            if finding_id == &fid_squash && landed_commit == &main_oid
+    )));
+
+    // R2-F002 + R3-F001: Pruned ref escalates to `AwaitingOwner` (`linked_task_id: None`) so a
+    // second poll tick does NOT re-run, append a duplicate CouldNotRun event, or respawn a waiter.
+    let pruned_finding = store
+        .list_closing_findings(Some(&review_id))
+        .unwrap()
+        .into_iter()
+        .find(|f| f.finding_id == fid_pruned)
+        .unwrap();
+    assert_eq!(pruned_finding.status, ClosingFindingStatus::AwaitingOwner);
+    assert_eq!(pruned_finding.linked_task_id, None);
+    let pruned_tests_before = store
+        .list_closing_finding_tests(Some(&review_id), Some(&fid_pruned))
+        .unwrap()
+        .len();
+    assert_eq!(pruned_tests_before, 1);
+    let _second_watch = poll_closing_findings_once_with_config(
+        &store,
+        &repo,
+        "main",
+        &cfg,
+        &actor,
+        now.checked_add_secs(21).unwrap(),
+    )
+    .unwrap();
+    let pruned_tests_after = store
+        .list_closing_finding_tests(Some(&review_id), Some(&fid_pruned))
+        .unwrap()
+        .len();
+    assert_eq!(
+        pruned_tests_after, 1,
+        "persistent VerificationError must not append unbounded CouldNotRun events"
+    );
+
+    // R2-F005: Manually closing a corrective task escalates the finding to AwaitingOwner instead
+    // of spinning in WaitingForTask indefinitely.
+    let _ = store
+        .transition_task(
+            &high_tid,
+            TaskStatus::Closed,
+            Some("operator closed corrective task".to_owned()),
+            actor.clone(),
+            now.checked_add_secs(22).unwrap(),
+        )
+        .unwrap();
+    let _third_watch = poll_closing_findings_once_with_config(
+        &store,
+        &repo,
+        "main",
+        &cfg,
+        &actor,
+        now.checked_add_secs(23).unwrap(),
+    )
+    .unwrap();
+    let escalated = store
+        .list_closing_findings(Some(&review_id))
+        .unwrap()
+        .into_iter()
+        .find(|f| f.finding_id == fid_high)
+        .unwrap();
+    assert_eq!(escalated.status, ClosingFindingStatus::AwaitingOwner);
+    assert_eq!(escalated.linked_task_id, None);
 }
