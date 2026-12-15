@@ -165,6 +165,61 @@ class OfflineRunnerTest(unittest.TestCase):
         self.assertIn("Transient container OOM outside agent work.", md)
         self.assertIn("EXCLUDED (infra)", md)
 
+    def test_single_arm_infra_failure_excludes_paired_opposite_condition(self) -> None:
+        fixture = RUNNER.generate_fake_fixture(RUNNER.select_tasks(pilot=True))
+        for run in fixture["runs"]:
+            if (
+                run["task_id"] == "T-SMALL-01"
+                and run["condition"] == "with_anvil"
+                and run["repeat"] == 1
+            ):
+                run["status"] = "infra_failure"
+                run["failure_reason"] = "Host sandbox\npipe | error"
+
+        report = RUNNER.build_report(fixture, pilot=True, mode="recorded_fixture")
+        # Both with_anvil AND paired without_anvil for (T-SMALL-01, repeat=1) are excluded.
+        self.assertEqual(report["excluded_infra_failure_count"], 2)
+        self.assertEqual(report["summaries"]["with_anvil"]["completed_runs"], 3)
+        self.assertEqual(report["summaries"]["without_anvil"]["completed_runs"], 3)
+        self.assertEqual(report["summaries"]["with_anvil"]["excluded_infra_failures"], 1)
+        self.assertEqual(report["summaries"]["without_anvil"]["excluded_infra_failures"], 1)
+
+        md = RUNNER.format_markdown_report(report)
+        self.assertIn(r"Host sandbox pipe \| error", md)
+
+    def test_omitted_task_rev_and_negative_tokens_recorded_as_gaps(self) -> None:
+        fixture = RUNNER.generate_fake_fixture(RUNNER.select_tasks(pilot=True))
+        for run in fixture["runs"]:
+            if (
+                run["task_id"] == "T-SMALL-01"
+                and run["condition"] == "with_anvil"
+                and run["repeat"] == 1
+            ):
+                del run["task_rev"]
+            if (
+                run["task_id"] == "T-SMALL-01"
+                and run["condition"] == "without_anvil"
+                and run["repeat"] == 1
+            ):
+                del run["total_tokens"]
+                run["input_tokens"] = -1
+                run["output_tokens"] = 500
+
+        report = RUNNER.build_report(fixture, pilot=True, mode="recorded_fixture")
+        self.assertTrue(report["has_gaps"])
+        self.assertEqual(report["missing_run_count"], 2)
+        self.assertEqual(report["completed_total_runs"], 6)
+
+    def test_recorded_at_validation_fails_closed_without_crashing(self) -> None:
+        for bad_ts in (None, "2026-12-10T00:00:00+00:00", "2026-02-30T00:00:00Z", "not-a-date"):
+            fixture = RUNNER.generate_fake_fixture(RUNNER.select_tasks(pilot=True))
+            fixture["runs"][0]["recorded_at"] = bad_ts
+            report = RUNNER.build_report(fixture, pilot=True, mode="recorded_fixture")
+            self.assertFalse(
+                report["decision_rule"]["preceded_all_runs"],
+                f"Expected preceded_all_runs=False for recorded_at={bad_ts!r}",
+            )
+
     def test_missing_or_incomplete_result_reported_as_gap_never_pass(self) -> None:
         fixture = RUNNER.generate_fake_fixture(RUNNER.select_tasks(pilot=True))
         # 1. Drop one run completely.

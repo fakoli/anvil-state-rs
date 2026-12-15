@@ -11,6 +11,8 @@ This directory defines the controlled before/after benchmark that measures wheth
 
   > So few runs can show only a large difference. A part of the packet or guide is therefore cut only when it clearly adds time or tokens and the results show no sign that it helps. The report says this plainly.
 
+- **Automated heuristic (`evaluate_r002_decision`):** On complete live runs, the script flags a trim recommendation only when `with_anvil` shows no pass-rate improvement over `without_anvil` (`with_anvil <= without_anvil`) **and** median wall time or median total tokens is at least `1.25x` the `without_anvil` median.
+
 ## Comparison Protocol (`R001` & `D003`)
 
 - **Task set:** 12 real merged tasks from this repository's `main` history spanning **4 small**, **4 medium**, and **4 large** changes across `anvil-core`, `anvil-store`, `anvil-actions`, `anvil-cli`, `anvil-mcp`, and `anvil-server`.

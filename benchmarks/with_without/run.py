@@ -37,11 +37,9 @@ DECISION_RULE_TEXT = (
 CONDITIONS: tuple[str, str] = ("with_anvil", "without_anvil")
 REPEATS_PER_CONDITION = 2
 VALID_SIZES = frozenset({"small", "medium", "large"})
-VALID_RUN_STATUSES = frozenset({"completed", "infra_failure", "missing"})
 
 COMMIT_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
-ISO_UTC_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$")
 
 GIT_ENV_STRIP_KEYS = frozenset(
     {
@@ -71,22 +69,6 @@ class BenchmarkTask:
     acceptance_criteria: tuple[str, ...]
     held_back_tests: tuple[str, ...]
     hidden_test_command: str
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "task_id": self.task_id,
-            "pr_number": self.pr_number,
-            "source_ref": self.source_ref,
-            "title": self.title,
-            "size": self.size,
-            "pilot": self.pilot,
-            "base_sha": self.base_sha,
-            "merged_sha": self.merged_sha,
-            "goal": self.goal,
-            "acceptance_criteria": list(self.acceptance_criteria),
-            "held_back_tests": list(self.held_back_tests),
-            "hidden_test_command": self.hidden_test_command,
-        }
 
 
 @dataclasses.dataclass(frozen=True)
@@ -821,7 +803,7 @@ def _normalize_run_entry(
 
     raw_status = raw.get("status", "missing")
     recorded_at = raw.get("recorded_at") if isinstance(raw.get("recorded_at"), str) else None
-    raw_rev = raw.get("task_rev", task.base_sha)
+    raw_rev = raw.get("task_rev")
     if not isinstance(raw_rev, str) or raw_rev != task.base_sha:
         return RunRecord(
             task_id=task.task_id,
@@ -896,7 +878,13 @@ def _normalize_run_entry(
     tot_tok = raw.get("total_tokens")
     cmds = raw.get("command_count")
 
-    if tot_tok is None and _is_strict_int(in_tok) and _is_strict_int(out_tok):
+    if (
+        tot_tok is None
+        and _is_strict_int(in_tok)
+        and _is_strict_int(out_tok)
+        and in_tok >= 0
+        and out_tok >= 0
+    ):
         tot_tok = in_tok + out_tok
 
     missing_fields: list[str] = []
@@ -904,6 +892,10 @@ def _normalize_run_entry(
         missing_fields.append("hidden_tests_passed")
     if not _is_strict_finite_number(wall) or float(wall) < 0:
         missing_fields.append("wall_seconds")
+    if in_tok is not None and (not _is_strict_int(in_tok) or in_tok < 0):
+        missing_fields.append("input_tokens")
+    if out_tok is not None and (not _is_strict_int(out_tok) or out_tok < 0):
+        missing_fields.append("output_tokens")
     if not _is_strict_int(tot_tok) or tot_tok < 0:
         missing_fields.append("total_tokens")
     if not _is_strict_int(cmds) or cmds < 0:
@@ -1062,6 +1054,21 @@ def evaluate_r002_decision(
     }
 
 
+def _parse_utc_date(timestamp: str | None) -> datetime.date | None:
+    if not isinstance(timestamp, str) or not timestamp.strip():
+        return None
+    normalized = timestamp.strip()
+    if normalized.endswith("Z"):
+        normalized = normalized[:-1] + "+00:00"
+    try:
+        parsed = datetime.datetime.fromisoformat(normalized)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return None
+    return parsed.astimezone(datetime.timezone.utc).date()
+
+
 def build_report(
     fixture: dict[str, Any],
     *,
@@ -1097,18 +1104,50 @@ def build_report(
 
     rule_date = datetime.date.fromisoformat(DECISION_RULE_DATE)
     decision_rule_preceded_all_runs = True
-    records: list[RunRecord] = []
+    raw_records: list[RunRecord] = []
 
     for task in tasks:
         for condition in CONDITIONS:
             for repeat in range(1, REPEATS_PER_CONDITION + 1):
                 raw = indexed.get((task.task_id, condition, repeat))
-                record = _normalize_run_entry(task, condition, repeat, raw)
-                if record.recorded_at and ISO_UTC_RE.fullmatch(record.recorded_at):
-                    run_date = datetime.date.fromisoformat(record.recorded_at[:10])
-                    if run_date < rule_date:
-                        decision_rule_preceded_all_runs = False
-                records.append(record)
+                raw_records.append(_normalize_run_entry(task, condition, repeat, raw))
+
+    # Exclude any (task_id, repeat) pair that suffered an infrastructure failure
+    # from BOTH conditions so single-arm infra errors cannot skew group medians.
+    infra_failed_pairs: dict[tuple[str, int], list[str]] = {}
+    for rec in raw_records:
+        if rec.status == "infra_failure":
+            infra_failed_pairs.setdefault((rec.task_id, rec.repeat), []).append(rec.condition)
+
+    records: list[RunRecord] = []
+    for rec in raw_records:
+        pair_key = (rec.task_id, rec.repeat)
+        if rec.status == "completed" and pair_key in infra_failed_pairs:
+            failed_conds = ", ".join(sorted(infra_failed_pairs[pair_key]))
+            rec = RunRecord(
+                task_id=rec.task_id,
+                task_rev=rec.task_rev,
+                size=rec.size,
+                condition=rec.condition,
+                repeat=rec.repeat,
+                status="infra_failure",
+                hidden_tests_passed=None,
+                wall_seconds=rec.wall_seconds,
+                input_tokens=rec.input_tokens,
+                output_tokens=rec.output_tokens,
+                total_tokens=rec.total_tokens,
+                command_count=rec.command_count,
+                failure_reason=(
+                    f"Excluded from both groups: paired run ({failed_conds}) "
+                    "suffered an infrastructure failure."
+                ),
+                recorded_at=rec.recorded_at,
+            )
+        if rec.status == "completed":
+            run_date = _parse_utc_date(rec.recorded_at)
+            if run_date is None or run_date < rule_date:
+                decision_rule_preceded_all_runs = False
+        records.append(rec)
 
     expected_per_condition = len(tasks) * REPEATS_PER_CONDITION
     summaries = {
@@ -1148,12 +1187,18 @@ def build_report(
     }
 
 
-def _fmt_num(value: float | int | None, suffix: str = "") -> str:
+def _fmt_num(value: float | int | None) -> str:
     if value is None:
         return "n/a"
     if isinstance(value, float):
-        return f"{value:.1f}{suffix}"
-    return f"{value:,}{suffix}"
+        return f"{value:.1f}"
+    return f"{value:,}"
+
+
+def _md_cell(value: str | None) -> str:
+    if not value:
+        return ""
+    return " ".join(value.replace("\r", "\n").splitlines()).replace("|", "\\|")
 
 
 def _fmt_rate(value: float | None, passed: int, completed: int) -> str:
@@ -1213,7 +1258,7 @@ def format_markdown_report(report: dict[str, Any]) -> str:
 
     for run in report["runs"]:
         short_rev = str(run["task_rev"])[:12]
-        notes = run["failure_reason"] or ""
+        notes = _md_cell(run["failure_reason"])
         lines.append(
             f"| `{run['task_id']}` | `{short_rev}` | `{run['condition']}` | {run['repeat']} | "
             f"{run['outcome_label']} | {_fmt_num(run['wall_seconds'])} | "
@@ -1233,7 +1278,7 @@ def format_markdown_report(report: dict[str, Any]) -> str:
         for run in report["excluded_runs"]:
             lines.append(
                 f"| `{run['task_id']}` | `{str(run['task_rev'])[:12]}` | "
-                f"`{run['condition']}` | {run['repeat']} | {run['failure_reason']} |"
+                f"`{run['condition']}` | {run['repeat']} | {_md_cell(run['failure_reason'])} |"
             )
 
     lines.extend(["", "## Missing Results (Gaps)", ""])
@@ -1249,7 +1294,7 @@ def format_markdown_report(report: dict[str, Any]) -> str:
         for run in report["missing_runs"]:
             lines.append(
                 f"| `{run['task_id']}` | `{str(run['task_rev'])[:12]}` | "
-                f"`{run['condition']}` | {run['repeat']} | {run['failure_reason']} |"
+                f"`{run['condition']}` | {run['repeat']} | {_md_cell(run['failure_reason'])} |"
             )
 
     lines.append("")
@@ -1288,10 +1333,6 @@ def run_comparison(
         if not isinstance(fixture, dict):
             raise ValueError("Fixture JSON root must be an object.")
         mode = str(fixture.get("mode", "recorded_fixture"))
-        if mode == "live":
-            # Recorded live results loaded from disk still make 0 new calls here.
-            fixture = dict(fixture)
-            fixture.setdefault("model_calls", 0)
     elif fake:
         fixture = generate_fake_fixture(select_tasks(pilot=pilot))
         mode = "fake_fixture"
@@ -1405,12 +1446,16 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     markdown = format_markdown_report(report)
-    if args.out_json is not None:
-        args.out_json.parent.mkdir(parents=True, exist_ok=True)
-        args.out_json.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
-    if args.out_md is not None:
-        args.out_md.parent.mkdir(parents=True, exist_ok=True)
-        args.out_md.write_text(markdown, encoding="utf-8")
+    try:
+        if args.out_json is not None:
+            args.out_json.parent.mkdir(parents=True, exist_ok=True)
+            args.out_json.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+        if args.out_md is not None:
+            args.out_md.parent.mkdir(parents=True, exist_ok=True)
+            args.out_md.write_text(markdown, encoding="utf-8")
+    except OSError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
 
     if args.json:
         print(json.dumps(report, indent=2))
