@@ -86,10 +86,18 @@ impl Drop for FrontierWatcher {
     fn drop(&mut self) {
         // Set atomic flag first so a saturated channel never blocks Drop, then nudge receiver.
         self.shutdown.store(true, Ordering::Release);
+        #[allow(
+            clippy::let_underscore_must_use,
+            reason = "best-effort shutdown nudge in Drop; atomic shutdown flag guarantees termination"
+        )]
         let _ = self.signal_tx.try_send(WatcherSignal::Shutdown);
         if let Ok(mut guard) = self.join_handle.lock()
             && let Some(handle) = guard.take()
         {
+            #[allow(
+                clippy::let_underscore_must_use,
+                reason = "best-effort background thread join in Drop cannot propagate errors"
+            )]
             let _ = handle.join();
         }
     }
@@ -145,6 +153,10 @@ impl FrontierWatcher {
     pub fn reload_workspaces(&self) {
         // Set durable flag first so channel saturation never drops a watch reload.
         self.reload_pending.store(true, Ordering::Release);
+        #[allow(
+            clippy::let_underscore_must_use,
+            reason = "best-effort channel nudge after setting durable reload_pending flag"
+        )]
         let _ = self.signal_tx.try_send(WatcherSignal::ReloadWorkspaces);
     }
 }
@@ -192,6 +204,10 @@ fn run_watcher_loop(
                     rescan_all: true,
                 },
             };
+            #[allow(
+                clippy::let_underscore_must_use,
+                reason = "bounded watcher signal channel drops bursts safely; periodic rescan catches up"
+            )]
             let _ = notify_tx.try_send(signal);
         }) {
             Ok(w) => Some(w),
@@ -249,6 +265,10 @@ fn run_watcher_loop(
     }
     // A client can connect before this baseline exists. Without this, a write landing in between
     // becomes the baseline and that client never hears about it. Subscribers drop repeats.
+    #[allow(
+        clippy::let_underscore_must_use,
+        reason = "broadcast send only fails when no SSE subscribers are connected"
+    )]
     let _ = frontier_tx.send(FrontierNotification {
         repository_id: None,
         reason: "watcher_started".to_owned(),
@@ -489,6 +509,10 @@ fn reconcile_workspaces(
             && !remaining_dirs.contains(entry.raw_dir.as_path())
             && let Some(w) = watcher.as_mut()
         {
+            #[allow(
+                clippy::let_underscore_must_use,
+                reason = "best-effort unwatch when removing a closed workspace directory"
+            )]
             let _ = w.unwatch(&entry.raw_dir);
         }
         last_seen.remove(&id);
@@ -515,6 +539,10 @@ fn reconcile_workspaces(
     }
     // Always notify subscribers (which compare the last published states) so no mutation
     // occurring between `open_workspace` and watch attachment can ever be missed.
+    #[allow(
+        clippy::let_underscore_must_use,
+        reason = "broadcast send only fails when no SSE subscribers are connected"
+    )]
     let _ = frontier_tx.send(FrontierNotification {
         repository_id: None,
         reason: "catalog_reload".to_owned(),
@@ -599,6 +627,10 @@ fn refresh_catalog_watch(
             && std::fs::symlink_metadata(parent).is_ok_and(|meta| meta.is_dir()));
     if let Some(existing) = watched_catalog_parent.as_ref() {
         if !valid_parent || existing.raw_dir != parent {
+            #[allow(
+                clippy::let_underscore_must_use,
+                reason = "best-effort unwatch of stale or invalid catalog parent directory"
+            )]
             let _ = w.unwatch(&existing.raw_dir);
             *watched_catalog_parent = None;
         }
@@ -640,6 +672,10 @@ fn refresh_watches(
                 let shared_with_catalog = watched_catalog_parent
                     .is_some_and(|c| c.raw_dir.as_path() == old_dir.as_path());
                 if !shared_with_catalog {
+                    #[allow(
+                        clippy::let_underscore_must_use,
+                        reason = "best-effort unwatch of replaced or invalid repository state directory"
+                    )]
                     let _ = w.unwatch(&old_dir);
                 }
                 watched_repos.remove(&repo.id);
@@ -726,6 +762,10 @@ fn scan_and_broadcast_changes<'a>(
         let changed = previous.is_none_or(|last| last.state != sample.state);
         last_seen.insert(repo.id.clone(), sample);
         if changed {
+            #[allow(
+                clippy::let_underscore_must_use,
+                reason = "broadcast send only fails when no SSE subscribers are connected"
+            )]
             let _ = frontier_tx.send(FrontierNotification {
                 repository_id: Some(repo.id.clone()),
                 reason: reason.to_owned(),

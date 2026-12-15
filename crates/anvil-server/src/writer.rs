@@ -159,10 +159,22 @@ impl WriteActorHandle {
                 ApiError::bad_gateway("writer_unavailable", "Single-writer actor is stopped.", &[])
             }
         })?;
-        reply_rx.await.map_err(|_| {
-            ApiError::bad_gateway("writer_unavailable", "Write actor dropped reply.", &[])
+        reply_rx.await.map_err(|err| {
+            ApiError::bad_gateway(
+                "writer_unavailable",
+                format!("Write actor dropped reply: {err}."),
+                &[],
+            )
         })?
     }
+}
+
+fn send_reply<T>(reply: oneshot::Sender<T>, res: T) {
+    #[allow(
+        clippy::let_underscore_must_use,
+        reason = "oneshot reply send only fails when the HTTP caller disconnected"
+    )]
+    let _ = reply.send(res);
 }
 
 fn emit_frontier(
@@ -170,6 +182,10 @@ fn emit_frontier(
     repo_id: Option<&str>,
     reason: &str,
 ) {
+    #[allow(
+        clippy::let_underscore_must_use,
+        reason = "broadcast send only fails when no SSE subscribers are connected"
+    )]
     let _ = frontier_tx.send(FrontierNotification {
         repository_id: repo_id.map(ToOwned::to_owned),
         reason: reason.to_owned(),
@@ -245,7 +261,7 @@ fn handle_command(
                 );
                 emit_frontier(frontier_tx, Some(&repo.id), "task_action");
             }
-            let _ = reply.send(res);
+            send_reply(reply, res);
         }
         WriteCommand::ConfirmClaimRenew {
             repo,
@@ -277,7 +293,7 @@ fn handle_command(
                 );
                 emit_frontier(frontier_tx, Some(&repo.id), "claim_renew");
             }
-            let _ = reply.send(res);
+            send_reply(reply, res);
         }
         WriteCommand::ReviseTask {
             repo,
@@ -311,7 +327,7 @@ fn handle_command(
                 );
                 emit_frontier(frontier_tx, Some(&repo.id), "task_revise");
             }
-            let _ = reply.send(res);
+            send_reply(reply, res);
         }
         WriteCommand::ConfirmPrdCreate {
             repo,
@@ -334,7 +350,7 @@ fn handle_command(
                 );
                 emit_frontier(frontier_tx, Some(&repo.id), "prd_create");
             }
-            let _ = reply.send(res);
+            send_reply(reply, res);
         }
         WriteCommand::RevisePrd {
             repo,
@@ -366,7 +382,7 @@ fn handle_command(
                 );
                 emit_frontier(frontier_tx, Some(&repo.id), "prd_revise");
             }
-            let _ = reply.send(res);
+            send_reply(reply, res);
         }
         WriteCommand::ConfirmPrdAction {
             repo,
@@ -404,7 +420,7 @@ fn handle_command(
                 );
                 emit_frontier(frontier_tx, Some(&repo.id), "prd_action");
             }
-            let _ = reply.send(res);
+            send_reply(reply, res);
         }
         WriteCommand::ConfirmPlanPrd {
             repo,
@@ -436,7 +452,7 @@ fn handle_command(
                 );
                 emit_frontier(frontier_tx, Some(&repo.id), "plan_prd");
             }
-            let _ = reply.send(res);
+            send_reply(reply, res);
         }
     }
 }
@@ -914,7 +930,11 @@ fn exec_confirm_task_action(
                 read_managed_prd_markdown(&repo.state_dir, task.prd_id.as_str())?
                     .map(|markdown| parse_prd(&markdown))
                     .transpose()
-                    .map_err(|_| action_error(Refusal::new(RefusalKind::StaleRevision)))?
+                    .map_err(|err| {
+                        action_error(
+                            Refusal::new(RefusalKind::StaleRevision).with_detail(err.to_string()),
+                        )
+                    })?
             } else {
                 None
             };

@@ -577,7 +577,9 @@ fn ensure_parent_dirs_no_symlink(path: &Path) -> Result<(PathBuf, String), ApiEr
                 {
                     use std::os::unix::fs::PermissionsExt;
                     if dir.file_name().and_then(|n| n.to_str()) == Some(ANVIL_STATE_DIRNAME) {
-                        let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+                        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).map_err(
+                            |e| ApiError::bad_gateway("catalog_io_error", e.to_string(), &[path]),
+                        )?;
                     }
                 }
             }
@@ -702,10 +704,10 @@ fn read_raw_serve_catalog(catalog_path: &Path) -> Result<ServeCatalogFile, ApiEr
             &[catalog_path],
         ));
     }
-    let text = String::from_utf8(buf).map_err(|_| {
+    let text = String::from_utf8(buf).map_err(|err| {
         ApiError::bad_gateway(
             "catalog_parse_failed",
-            "Serve catalog is not valid UTF-8.",
+            format!("Serve catalog is not valid UTF-8: {err}."),
             &[catalog_path],
         )
     })?;
@@ -834,6 +836,10 @@ pub fn save_serve_catalog(catalog_path: &Path, catalog: &ServeCatalogFile) -> Re
     })();
     drop(tmp_file);
     if let Err(err) = write_res {
+        #[allow(
+            clippy::let_underscore_must_use,
+            reason = "best-effort temp file cleanup while already returning the primary write error"
+        )]
         let _ = fs::remove_file(&tmp_path);
         return Err(ApiError::bad_gateway(
             "catalog_write_failed",
@@ -843,6 +849,10 @@ pub fn save_serve_catalog(catalog_path: &Path, catalog: &ServeCatalogFile) -> Re
     }
 
     if let Err(err) = fs::rename(&tmp_path, catalog_path) {
+        #[allow(
+            clippy::let_underscore_must_use,
+            reason = "best-effort temp file cleanup while already returning the primary rename error"
+        )]
         let _ = fs::remove_file(&tmp_path);
         return Err(ApiError::bad_gateway(
             "catalog_write_failed",
@@ -852,6 +862,10 @@ pub fn save_serve_catalog(catalog_path: &Path, catalog: &ServeCatalogFile) -> Re
     }
     #[cfg(unix)]
     if let Ok(dir) = File::open(&parent) {
+        #[allow(
+            clippy::let_underscore_must_use,
+            reason = "best-effort parent directory fsync after atomic rename; some filesystems return EINVAL"
+        )]
         let _ = dir.sync_all();
     }
     Ok(())
@@ -1057,20 +1071,20 @@ impl WorkspaceRegistry {
                 }
                 ensure_no_symlink_target(&raw)
                     .map_err(|e| ServerError::InvalidConfig(e.message))?;
-                let meta = fs::symlink_metadata(&raw).map_err(|_| {
-                    ServerError::InvalidConfig(
-                        "browse_root directory does not exist or is inaccessible".to_owned(),
-                    )
+                let meta = fs::symlink_metadata(&raw).map_err(|err| {
+                    ServerError::InvalidConfig(format!(
+                        "browse_root directory does not exist or is inaccessible: {err}"
+                    ))
                 })?;
                 if meta.file_type().is_symlink() || !meta.is_dir() {
                     return Err(ServerError::InvalidConfig(
                         "browse_root must be an existing non-symlink directory".to_owned(),
                     ));
                 }
-                let canonical = fs::canonicalize(&raw).map_err(|_| {
-                    ServerError::InvalidConfig(
-                        "browse_root directory could not be canonicalized".to_owned(),
-                    )
+                let canonical = fs::canonicalize(&raw).map_err(|err| {
+                    ServerError::InvalidConfig(format!(
+                        "browse_root directory could not be canonicalized: {err}"
+                    ))
                 })?;
                 if path_has_legacy_dot_anvil_component(&canonical) {
                     return Err(ServerError::InvalidConfig(
@@ -2181,10 +2195,13 @@ fn validate_path_mappings(
                     "Path mapping container_prefix is outside configured browse root.",
                 ));
             }
-            ensure_no_symlink_target(&container_raw).map_err(|_| {
+            ensure_no_symlink_target(&container_raw).map_err(|err| {
                 ApiError::forbidden(
                     "browse_root_violation",
-                    "Path mapping container_prefix cannot traverse a symlink under browse root.",
+                    format!(
+                        "Path mapping container_prefix cannot traverse a symlink under browse root ({})",
+                        err.message
+                    ),
                 )
             })?;
         } else {
@@ -2307,18 +2324,24 @@ fn extract_mapped_host_worktree_primary_root(
     }
 }
 
-fn read_sqlite_user_version_header_readonly(db_path: &Path) -> Result<Option<u32>, ()> {
-    let meta = fs::symlink_metadata(db_path).map_err(|_| ())?;
+fn read_sqlite_user_version_header_readonly(db_path: &Path) -> Result<Option<u32>, std::io::Error> {
+    let meta = fs::symlink_metadata(db_path)?;
     if meta.file_type().is_symlink() || !meta.is_file() {
-        return Err(());
+        return Err(std::io::Error::new(
+            ErrorKind::InvalidInput,
+            "database path is a symlink or not a regular file",
+        ));
     }
     let mut opts = OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]
     opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    let mut file = opts.open(db_path).map_err(|_| ())?;
-    if !file.metadata().map_err(|_| ())?.is_file() {
-        return Err(());
+    let mut file = opts.open(db_path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            ErrorKind::InvalidInput,
+            "database path is not a regular file",
+        ));
     }
     let mut header = [0u8; 100];
     let mut read_total = 0usize;
@@ -2327,7 +2350,7 @@ fn read_sqlite_user_version_header_readonly(db_path: &Path) -> Result<Option<u32
             Ok(0) => return Ok(None),
             Ok(n) => read_total += n,
             Err(err) if err.kind() == ErrorKind::Interrupted => continue,
-            Err(_) => return Err(()),
+            Err(err) => return Err(err),
         }
     }
     if &header[..16] != SQLITE_HEADER_MAGIC {
@@ -2727,7 +2750,7 @@ fn inspect_workspace_registration_readonly(
                 });
                 continue 'candidates;
             }
-            Ok(None) | Err(()) => {
+            Ok(None) | Err(_) => {
                 unsupported_diagnostics.push(WorkspaceDiagnostic {
                     code: "unsupported_source_format".to_owned(),
                     message: "Candidate .anvil-rs state.db is not a valid SQLite 3 database."

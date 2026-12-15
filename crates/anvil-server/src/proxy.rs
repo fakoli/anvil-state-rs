@@ -166,10 +166,10 @@ impl ParsedUpstreamOrigin {
                         "remote_host.url contains a non-numeric port.",
                     ));
                 }
-                let port = port_str.parse::<u16>().map_err(|_| {
+                let port = port_str.parse::<u16>().map_err(|err| {
                     ApiError::bad_request(
                         "invalid_remote_host_url",
-                        "remote_host.url contains an out-of-range port.",
+                        format!("remote_host.url contains an out-of-range port: {err}."),
                     )
                 })?;
                 if port == 0 || port.to_string() != port_str {
@@ -323,9 +323,12 @@ pub fn validate_forwarded_csrf_header(headers: &HeaderMap) -> Result<String, Api
             "Missing or duplicate X-Anvil-CSRF header.",
         ));
     }
-    let raw = csrf_headers[0]
-        .to_str()
-        .map_err(|_| ApiError::forbidden("invalid_csrf_token", "Malformed X-Anvil-CSRF header."))?;
+    let raw = csrf_headers[0].to_str().map_err(|err| {
+        ApiError::forbidden(
+            "invalid_csrf_token",
+            format!("Malformed X-Anvil-CSRF header: {err}."),
+        )
+    })?;
     if raw.is_empty()
         || raw.len() > MAX_CSRF_HEADER_BYTES
         || !raw.bytes().all(|b| (0x21..=0x7E).contains(&b))
@@ -361,9 +364,12 @@ fn validate_post_content_type(headers: &HeaderMap) -> Result<String, ApiError> {
             "Proxied POST requests require a single application/json Content-Type header.",
         ));
     }
-    let raw = all[0]
-        .to_str()
-        .map_err(|_| ApiError::bad_request("invalid_request", "Malformed Content-Type header."))?;
+    let raw = all[0].to_str().map_err(|err| {
+        ApiError::bad_request(
+            "invalid_request",
+            format!("Malformed Content-Type header: {err}."),
+        )
+    })?;
     let mut parts = raw.split(';');
     let media_type = parts.next().unwrap_or("").trim();
     if !media_type.eq_ignore_ascii_case("application/json") {
@@ -628,32 +634,33 @@ impl ProxyClient {
         match target.scheme {
             UpstreamScheme::HttpLoopback => {
                 let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, target.connect_port));
-                let stream = tokio::time::timeout(self.connect_timeout, TcpStream::connect(addr))
-                    .await
-                    .map_err(|_| ProxyTransportError::Timeout)?
-                    .map_err(|_| ProxyTransportError::Unreachable)?;
+                let stream =
+                    await_proxy_step(self.connect_timeout, TcpStream::connect(addr)).await?;
+                #[allow(
+                    clippy::let_underscore_must_use,
+                    reason = "TCP_NODELAY is a best-effort latency hint"
+                )]
                 let _ = stream.set_nodelay(true);
                 let io = TokioIo::new(stream);
-                let (mut sender, conn) = tokio::time::timeout(
+                let (mut sender, conn) = await_proxy_step(
                     self.connect_timeout,
                     hyper::client::conn::http1::Builder::new()
                         .max_buf_size(MAX_HTTP1_CLIENT_BUF_BYTES)
                         .handshake(io),
                 )
-                .await
-                .map_err(|_| ProxyTransportError::Timeout)?
-                .map_err(|_| ProxyTransportError::Unreachable)?;
+                .await?;
 
                 let conn_guard = ConnTaskGuard {
                     handle: tokio::spawn(async move {
+                        #[allow(
+                            clippy::let_underscore_must_use,
+                            reason = "hyper HTTP/1.1 connection driver errors surface via the request sender and body"
+                        )]
                         let _ = conn.await;
                     }),
                 };
 
-                let resp = tokio::time::timeout(head_timeout, sender.send_request(req))
-                    .await
-                    .map_err(|_| ProxyTransportError::Timeout)?
-                    .map_err(|_| ProxyTransportError::Unreachable)?;
+                let resp = await_proxy_step(head_timeout, sender.send_request(req)).await?;
 
                 Ok((resp, conn_guard))
             }
@@ -661,20 +668,18 @@ impl ProxyClient {
                 let connector = self
                     .tls_connector()
                     .map_err(ProxyTransportError::ApiError)?;
-                let server_name = ServerName::try_from(target.host.clone()).map_err(|_| {
+                let server_name = ServerName::try_from(target.host.clone()).map_err(|err| {
                     ProxyTransportError::ApiError(ApiError::bad_request(
                         "invalid_remote_host_url",
-                        "Remote HTTPS hostname is not a valid TLS server name.",
+                        format!("Remote HTTPS hostname is not a valid TLS server name: {err}."),
                     ))
                 })?;
 
-                let resolved = tokio::time::timeout(
+                let resolved = await_proxy_step(
                     self.connect_timeout,
                     tokio::net::lookup_host((target.host.as_str(), target.connect_port)),
                 )
-                .await
-                .map_err(|_| ProxyTransportError::Timeout)?
-                .map_err(|_| ProxyTransportError::Unreachable)?;
+                .await?;
 
                 let addrs: Vec<SocketAddr> = resolved
                     .filter(|addr| !is_disallowed_https_ip(addr.ip()))
@@ -706,39 +711,54 @@ impl ProxyClient {
                         ProxyTransportError::Unreachable
                     });
                 };
+                #[allow(
+                    clippy::let_underscore_must_use,
+                    reason = "TCP_NODELAY is a best-effort latency hint"
+                )]
                 let _ = stream.set_nodelay(true);
 
                 let tls_stream =
-                    tokio::time::timeout(self.tls_timeout, connector.connect(server_name, stream))
-                        .await
-                        .map_err(|_| ProxyTransportError::Timeout)?
-                        .map_err(|_| ProxyTransportError::Unreachable)?;
+                    await_proxy_step(self.tls_timeout, connector.connect(server_name, stream))
+                        .await?;
 
                 let io = TokioIo::new(tls_stream);
-                let (mut sender, conn) = tokio::time::timeout(
+                let (mut sender, conn) = await_proxy_step(
                     self.connect_timeout,
                     hyper::client::conn::http1::Builder::new()
                         .max_buf_size(MAX_HTTP1_CLIENT_BUF_BYTES)
                         .handshake(io),
                 )
-                .await
-                .map_err(|_| ProxyTransportError::Timeout)?
-                .map_err(|_| ProxyTransportError::Unreachable)?;
+                .await?;
 
                 let conn_guard = ConnTaskGuard {
                     handle: tokio::spawn(async move {
+                        #[allow(
+                            clippy::let_underscore_must_use,
+                            reason = "hyper HTTP/1.1 connection driver errors surface via the request sender and body"
+                        )]
                         let _ = conn.await;
                     }),
                 };
 
-                let resp = tokio::time::timeout(head_timeout, sender.send_request(req))
-                    .await
-                    .map_err(|_| ProxyTransportError::Timeout)?
-                    .map_err(|_| ProxyTransportError::Unreachable)?;
+                let resp = await_proxy_step(head_timeout, sender.send_request(req)).await?;
 
                 Ok((resp, conn_guard))
             }
         }
+    }
+}
+
+/// Collapse raw DNS, TCP, TLS, and HTTP/1.1 transport failures into bounded
+/// `Timeout` / `Unreachable` categories so internal network details never leak
+/// across proxy responses.
+async fn await_proxy_step<T, E>(
+    timeout: Duration,
+    fut: impl std::future::Future<Output = Result<T, E>>,
+) -> Result<T, ProxyTransportError> {
+    match tokio::time::timeout(timeout, fut).await {
+        Ok(Ok(val)) => Ok(val),
+        Ok(Err(_)) => Err(ProxyTransportError::Unreachable),
+        Err(_) => Err(ProxyTransportError::Timeout),
     }
 }
 
@@ -890,8 +910,11 @@ fn build_upstream_request(spec: UpstreamRequestSpec<'_>) -> Result<Request<Full<
         Some(ref q) => format!("{}?{q}", spec.target.subpath),
         None => spec.target.subpath.clone(),
     };
-    let uri = path_and_query.parse::<axum::http::Uri>().map_err(|_| {
-        ApiError::bad_request("invalid_request", "Invalid proxied URI path or query.")
+    let uri = path_and_query.parse::<axum::http::Uri>().map_err(|err| {
+        ApiError::bad_request(
+            "invalid_request",
+            format!("Invalid proxied URI path or query: {err}."),
+        )
     })?;
 
     let body_len = spec.body.len();
@@ -917,9 +940,12 @@ fn build_upstream_request(spec: UpstreamRequestSpec<'_>) -> Result<Request<Full<
         builder = builder.header("last-event-id", last_id);
     }
 
-    builder
-        .body(Full::new(spec.body))
-        .map_err(|_| ApiError::bad_request("invalid_request", "Failed to build upstream request."))
+    builder.body(Full::new(spec.body)).map_err(|err| {
+        ApiError::bad_request(
+            "invalid_request",
+            format!("Failed to build upstream request: {err}."),
+        )
+    })
 }
 
 async fn read_bounded_body(
@@ -935,13 +961,17 @@ async fn read_bounded_body(
         if remaining.is_zero() {
             return Err(ReadBoundedError::Timeout);
         }
-        let next = tokio::time::timeout(remaining, body.frame())
-            .await
-            .map_err(|_| ReadBoundedError::Timeout)?;
+        let next = match tokio::time::timeout(remaining, body.frame()).await {
+            Ok(item) => item,
+            Err(_) => return Err(ReadBoundedError::Timeout),
+        };
         let Some(frame_res) = next else {
             return Ok(out);
         };
-        let frame = frame_res.map_err(|_| ReadBoundedError::Io)?;
+        let frame = match frame_res {
+            Ok(frame) => frame,
+            Err(_) => return Err(ReadBoundedError::Io),
+        };
         if let Ok(data) = frame.into_data() {
             if out.len().saturating_add(data.len()) > limit {
                 return Err(ReadBoundedError::LimitExceeded);
@@ -1089,12 +1119,16 @@ async fn stream_proxied_sse(
     last_event_id: Option<String>,
 ) -> Result<Response, ApiError> {
     let permit: OwnedSemaphorePermit =
-        state.sse_permits.clone().try_acquire_owned().map_err(|_| {
-            ApiError::busy(
-                "too_many_connections",
-                "Too many active event streams. Retry shortly.",
-            )
-        })?;
+        state
+            .sse_permits
+            .clone()
+            .try_acquire_owned()
+            .map_err(|err| {
+                ApiError::busy(
+                    "too_many_connections",
+                    format!("Too many active event streams ({err}). Retry shortly."),
+                )
+            })?;
 
     let req = build_upstream_request(UpstreamRequestSpec {
         method: Method::GET,

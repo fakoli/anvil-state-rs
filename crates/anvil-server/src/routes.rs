@@ -211,8 +211,11 @@ fn percent_decode_query_value(raw: &str) -> Result<String, ApiError> {
             }
         }
     }
-    String::from_utf8(out).map_err(|_| {
-        ApiError::bad_request("invalid_request", "Query parameter is not valid UTF-8.")
+    String::from_utf8(out).map_err(|err| {
+        ApiError::bad_request(
+            "invalid_request",
+            format!("Query parameter is not valid UTF-8: {err}."),
+        )
     })
 }
 
@@ -489,6 +492,10 @@ async fn open_repository(
 
     if action == RepositoryOpenActionV2::Opened {
         state.watcher.reload_workspaces();
+        #[allow(
+            clippy::let_underscore_must_use,
+            reason = "broadcast send only fails when no SSE subscribers are connected"
+        )]
         let _ = state.frontier_tx.send(FrontierNotification {
             repository_id: None,
             reason: "workspace_opened".to_owned(),
@@ -525,14 +532,21 @@ async fn close_repository(
     // Accept empty body or `{}`; reject unexpected payload fields fail-closed.
     if !body.is_empty() {
         let trimmed = std::str::from_utf8(&body)
-            .map_err(|_| ApiError::bad_request("invalid_request", "Body must be valid UTF-8."))?
+            .map_err(|err| {
+                ApiError::bad_request(
+                    "invalid_request",
+                    format!("Body must be valid UTF-8: {err}."),
+                )
+            })?
             .trim();
         if !trimmed.is_empty() {
             let parsed: serde_json::Map<String, serde_json::Value> = serde_json::from_str(trimmed)
-                .map_err(|_| {
+                .map_err(|err| {
                     ApiError::bad_request(
                         "invalid_request",
-                        "Repository close endpoint accepts only an empty JSON object.",
+                        format!(
+                            "Repository close endpoint accepts only an empty JSON object: {err}."
+                        ),
                     )
                 })?;
             if !parsed.is_empty() {
@@ -552,6 +566,10 @@ async fn close_repository(
 
     state.read_pool.evict_repo(&valid_id);
     state.watcher.reload_workspaces();
+    #[allow(
+        clippy::let_underscore_must_use,
+        reason = "broadcast send only fails when no SSE subscribers are connected"
+    )]
     let _ = state.frontier_tx.send(FrontierNotification {
         repository_id: None,
         reason: "workspace_closed".to_owned(),
@@ -647,12 +665,16 @@ async fn stream_events(State(state): State<Arc<AppState>>, uri: Uri) -> Result<R
     };
 
     let permit: OwnedSemaphorePermit =
-        state.sse_permits.clone().try_acquire_owned().map_err(|_| {
-            ApiError::busy(
-                "too_many_connections",
-                "Too many active event streams. Retry shortly.",
-            )
-        })?;
+        state
+            .sse_permits
+            .clone()
+            .try_acquire_owned()
+            .map_err(|err| {
+                ApiError::busy(
+                    "too_many_connections",
+                    format!("Too many active event streams ({err}). Retry shortly."),
+                )
+            })?;
 
     build_sse_response(
         permit,
@@ -1175,10 +1197,10 @@ async fn revise_task(
     validate_task_id_param(&task_id, "task_id")?;
     let expected_status = parse_task_status_strict(&req.expected_status)?;
     let expected_updated_at =
-        Timestamp::parse_rfc3339_z(&req.expected_updated_at).map_err(|_| {
+        Timestamp::parse_rfc3339_z(&req.expected_updated_at).map_err(|err| {
             ApiError::bad_request(
                 "invalid_request",
-                "expected_updated_at must be a canonical RFC 3339 Z timestamp.",
+                format!("expected_updated_at must be a canonical RFC 3339 Z timestamp: {err}."),
             )
         })?;
     if req.title.is_none()
@@ -1614,8 +1636,14 @@ fn read_plan_source(
             .query_map([id.as_str()], |row| row.get::<_, String>(0))
             .map_err(db_error)?
         {
-            existing.insert(TaskId::new(row.map_err(db_error)?).map_err(|_| {
-                ApiError::bad_request("invalid_identifier", "Invalid stored task ID.")
+            existing.insert(TaskId::new(row.map_err(db_error)?).map_err(|err| {
+                ApiError::bad_request(
+                    "invalid_identifier",
+                    crate::error::sanitize_message(
+                        &format!("Invalid stored task ID: {err}."),
+                        &forbidden,
+                    ),
+                )
             })?);
         }
     }

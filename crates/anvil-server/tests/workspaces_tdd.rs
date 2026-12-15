@@ -528,8 +528,16 @@ async fn workspaces_tdd_browse_open_close_and_live_sse_state_revision_tag_withou
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
     let serve_task = tokio::spawn(async move {
+        #[allow(
+            clippy::let_underscore_must_use,
+            reason = "background test server exits on shutdown signal"
+        )]
         let _ = bound
             .serve_with_graceful_shutdown(async move {
+                #[allow(
+                    clippy::let_underscore_must_use,
+                    reason = "shutdown signal resolves on send or sender drop"
+                )]
                 let _ = shutdown_rx.await;
             })
             .await;
@@ -808,7 +816,15 @@ async fn workspaces_tdd_browse_open_close_and_live_sse_state_revision_tag_withou
         "closed repository must disappear from live SSE frontier"
     );
 
+    #[allow(
+        clippy::let_underscore_must_use,
+        reason = "best-effort test server shutdown signal"
+    )]
     let _ = shutdown_tx.send(());
+    #[allow(
+        clippy::let_underscore_must_use,
+        reason = "best-effort bounded wait for test server teardown"
+    )]
     let _ = tokio::time::timeout(Duration::from_secs(3), serve_task).await;
 }
 
@@ -1106,8 +1122,16 @@ async fn workspaces_tdd_zero_initial_repos_hot_notify_watcher_starts_cleanly() {
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
     let serve_task = tokio::spawn(async move {
+        #[allow(
+            clippy::let_underscore_must_use,
+            reason = "background test server exits on shutdown signal"
+        )]
         let _ = bound
             .serve_with_graceful_shutdown(async move {
+                #[allow(
+                    clippy::let_underscore_must_use,
+                    reason = "shutdown signal resolves on send or sender drop"
+                )]
                 let _ = shutdown_rx.await;
             })
             .await;
@@ -1174,7 +1198,15 @@ async fn workspaces_tdd_zero_initial_repos_hot_notify_watcher_starts_cleanly() {
         .expect("tag2");
     assert_ne!(tag1, tag2);
 
+    #[allow(
+        clippy::let_underscore_must_use,
+        reason = "best-effort test server shutdown signal"
+    )]
     let _ = shutdown_tx.send(());
+    #[allow(
+        clippy::let_underscore_must_use,
+        reason = "best-effort bounded wait for test server teardown"
+    )]
     let _ = tokio::time::timeout(Duration::from_secs(3), serve_task).await;
 }
 
@@ -1214,8 +1246,16 @@ async fn workspaces_tdd_nonzero_wal_advances_state_revision_tag_and_browse_trunc
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
     let serve_task = tokio::spawn(async move {
+        #[allow(
+            clippy::let_underscore_must_use,
+            reason = "background test server exits on shutdown signal"
+        )]
         let _ = bound
             .serve_with_graceful_shutdown(async move {
+                #[allow(
+                    clippy::let_underscore_must_use,
+                    reason = "shutdown signal resolves on send or sender drop"
+                )]
                 let _ = shutdown_rx.await;
             })
             .await;
@@ -1298,7 +1338,15 @@ async fn workspaces_tdd_nonzero_wal_advances_state_revision_tag_and_browse_trunc
         "non-zero state.db-wal must change state_revision_tag"
     );
 
+    #[allow(
+        clippy::let_underscore_must_use,
+        reason = "best-effort test server shutdown signal"
+    )]
     let _ = shutdown_tx.send(());
+    #[allow(
+        clippy::let_underscore_must_use,
+        reason = "best-effort bounded wait for test server teardown"
+    )]
     let _ = tokio::time::timeout(Duration::from_secs(3), serve_task).await;
 }
 
@@ -1345,6 +1393,10 @@ fn percent_encode_str(raw: &str) -> String {
             out.push(b as char);
         } else {
             use std::fmt::Write as _;
+            #[allow(
+                clippy::let_underscore_must_use,
+                reason = "fmt::Write on String is infallible"
+            )]
             let _ = write!(out, "%{b:02X}");
         }
     }

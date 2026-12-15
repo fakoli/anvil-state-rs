@@ -1193,6 +1193,10 @@ fn write_symlink_safe_file(path: &Path, contents: &str) -> Result<(), ToolError>
     impl Drop for TempFileGuard {
         fn drop(&mut self) {
             if let Some(p) = self.0.take() {
+                #[allow(
+                    clippy::let_underscore_must_use,
+                    reason = "best-effort temp file cleanup inside Drop cannot propagate errors"
+                )]
                 let _ = fs::remove_file(p);
             }
         }
@@ -2319,6 +2323,10 @@ fn deliver_packet(
         id: request_id,
         result,
     };
+    #[allow(
+        clippy::map_err_ignore,
+        reason = "PacketError::DeliveryLimit is a unit variant that maps any stdio frame size limit error"
+    )]
     canonical_json_bytes_with_limits(
         &response,
         CanonicalLimits {
@@ -2700,6 +2708,10 @@ pub(crate) fn handle_parse_prd(
     // skips system temp paths and `ANVIL_WEB_AUTO_ENROLL=0`, never overwrites `config`/`web_ui`,
     // and never fails `parse_prd`.
     if let Ok(status) = store.status() {
+        #[allow(
+            clippy::let_underscore_must_use,
+            reason = "best-effort serve-catalog auto-enrollment must never fail parse_prd"
+        )]
         let _ = crate::serve_catalog::auto_enroll_prd_workspace(
             &ws.repo_root,
             &ws.checkout_root,

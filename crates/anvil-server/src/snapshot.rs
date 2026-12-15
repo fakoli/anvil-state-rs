@@ -1003,6 +1003,10 @@ fn terminate_git_process_group(pgid: u32) {
             return;
         }
         let target = format!("-{pgid}");
+        #[allow(
+            clippy::let_underscore_must_use,
+            reason = "best-effort subprocess process-group termination; child may already have exited"
+        )]
         let _ = Command::new(resolve_kill_binary())
             .args(["-s", "KILL", "--", &target])
             .env_clear()
@@ -1015,6 +1019,10 @@ fn terminate_git_process_group(pgid: u32) {
     {
         if pgid != 0 {
             let pid_str = pgid.to_string();
+            #[allow(
+                clippy::let_underscore_must_use,
+                reason = "best-effort subprocess process-tree termination on Windows; child may already have exited"
+            )]
             let _ = Command::new("taskkill")
                 .args(["/PID", &pid_str, "/T", "/F"])
                 .stdin(Stdio::null())
@@ -1086,18 +1094,20 @@ fn run_readonly_git_bounded_with_bin(
         cmd.process_group(0);
     }
 
-    let mut child = cmd.spawn().map_err(|_| "Git executable unavailable.")?;
+    let mut child = cmd.spawn().map_err(|err| match err.kind() {
+        ErrorKind::NotFound => "Git executable not found.",
+        ErrorKind::PermissionDenied => "Git executable permission denied.",
+        _ => "Git executable unavailable.",
+    })?;
     let pgid = child.id();
     let Some(mut stdout) = child.stdout.take() else {
         terminate_git_process_group(pgid);
-        let _ = child.kill();
-        let _ = child.wait();
+        kill_and_reap_child(&mut child);
         return Err("Unable to capture Git stdout.");
     };
     let Some(mut stderr) = child.stderr.take() else {
         terminate_git_process_group(pgid);
-        let _ = child.kill();
-        let _ = child.wait();
+        kill_and_reap_child(&mut child);
         return Err("Unable to capture Git stderr.");
     };
 
@@ -1158,11 +1168,15 @@ fn run_readonly_git_bounded_with_bin(
                     // Terminate entire process group BEFORE reaping `child.wait()` so no grandchild
                     // holds stdout/stderr open and no recycled PID is ever signaled.
                     terminate_git_process_group(pgid);
+                    #[allow(
+                        clippy::let_underscore_must_use,
+                        reason = "best-effort child kill after timeout/truncation; process may already have exited"
+                    )]
                     let _ = child.kill();
                     let status = child.wait().ok();
                     if timed_out && !hit_trunc {
-                        let _ = reader.join();
-                        let _ = stderr_reader.join();
+                        join_reader_ignore(reader);
+                        join_reader_ignore(stderr_reader);
                         return Err("Git command timed out.");
                     }
                     break status.and_then(|s| s.code()).unwrap_or(1);
@@ -1171,17 +1185,16 @@ fn run_readonly_git_bounded_with_bin(
             }
             Err(_) => {
                 terminate_git_process_group(pgid);
-                let _ = child.kill();
-                let _ = child.wait();
-                let _ = reader.join();
-                let _ = stderr_reader.join();
+                kill_and_reap_child(&mut child);
+                join_reader_ignore(reader);
+                join_reader_ignore(stderr_reader);
                 return Err("Failed waiting for Git process.");
             }
         }
     };
 
     let Ok((bytes, truncated)) = reader.join() else {
-        let _ = stderr_reader.join();
+        join_reader_ignore(stderr_reader);
         return Err("Git output reader interrupted.");
     };
     let stderr_bytes = stderr_reader.join().unwrap_or_default();
@@ -1192,6 +1205,27 @@ fn run_readonly_git_bounded_with_bin(
         stderr: stderr_text,
         truncated,
     })
+}
+
+fn kill_and_reap_child(child: &mut std::process::Child) {
+    #[allow(
+        clippy::let_underscore_must_use,
+        reason = "best-effort child kill during error cleanup; process may already have exited"
+    )]
+    let _ = child.kill();
+    #[allow(
+        clippy::let_underscore_must_use,
+        reason = "best-effort child wait during error cleanup to avoid zombie processes"
+    )]
+    let _ = child.wait();
+}
+
+fn join_reader_ignore<T>(handle: std::thread::JoinHandle<T>) {
+    #[allow(
+        clippy::let_underscore_must_use,
+        reason = "best-effort reader thread join while already returning a Git subprocess error"
+    )]
+    let _ = handle.join();
 }
 
 fn run_readonly_git_bounded(
@@ -1749,6 +1783,10 @@ pub(crate) fn task_revision_sql(conn: &Connection) -> &'static str {
 
 pub(crate) fn read_task_revision(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<u64> {
     let revision: i64 = row.get(index)?;
+    #[allow(
+        clippy::map_err_ignore,
+        reason = "rusqlite::Error::IntegralValueOutOfRange directly encodes the TryFromIntError cause"
+    )]
     u64::try_from(revision).map_err(|_| rusqlite::Error::IntegralValueOutOfRange(index, revision))
 }
 
@@ -2038,6 +2076,10 @@ fn push_json_str(out: &mut Vec<u8>, s: &str) {
         out.extend_from_slice(s.as_bytes());
         out.push(b'"');
     } else {
+        #[allow(
+            clippy::let_underscore_must_use,
+            reason = "serializing &str into Vec<u8> is infallible"
+        )]
         let _ = serde_json::to_writer(out, s);
     }
 }
@@ -3171,10 +3213,10 @@ pub fn read_managed_prd_markdown(
             &[state_dir],
         ));
     }
-    let text = String::from_utf8(buf).map_err(|_| {
+    let text = String::from_utf8(buf).map_err(|err| {
         ApiError::bad_gateway(
             "prd_invalid_utf8",
-            "Managed PRD is not valid UTF-8.",
+            format!("Managed PRD is not valid UTF-8: {err}."),
             &[state_dir],
         )
     })?;
@@ -3395,10 +3437,10 @@ pub async fn build_prd_document(
 
         let approved_revision = approved_rev
             .map(|r| {
-                u64::try_from(r).map_err(|_| {
+                u64::try_from(r).map_err(|err| {
                     ApiError::bad_gateway(
                         "invalid_revision",
-                        "Invalid approved PRD revision.",
+                        format!("Invalid approved PRD revision: {err}."),
                         &forbidden,
                     )
                 })
@@ -3410,8 +3452,12 @@ pub async fn build_prd_document(
             stored_prd_id,
             title,
             status,
-            u64::try_from(rev).map_err(|_| {
-                ApiError::bad_gateway("invalid_revision", "Invalid PRD revision.", &forbidden)
+            u64::try_from(rev).map_err(|err| {
+                ApiError::bad_gateway(
+                    "invalid_revision",
+                    format!("Invalid PRD revision: {err}."),
+                    &forbidden,
+                )
             })?,
             approved_revision,
             content_sha256,
@@ -6061,7 +6107,12 @@ pub(crate) async fn scan_for_stream(
         scan
     })
     .await
-    .map_err(|_| ApiError::busy("frontier_busy", "Unable to scan repository. Retry shortly."))
+    .map_err(|err| {
+        ApiError::busy(
+            "frontier_busy",
+            format!("Unable to scan repository ({err}). Retry shortly."),
+        )
+    })
 }
 
 type FileStamp = (u64, u64, u64, u32);

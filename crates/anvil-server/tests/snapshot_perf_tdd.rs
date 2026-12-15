@@ -277,7 +277,7 @@ async fn thousand_task_snapshot_returns_complete_board_state_under_50ms_without_
         median < Duration::from_millis(50),
         "1,000-task snapshot median {median:?} (budget: <50 ms), all reads: {samples:?}"
     );
-    let _ = PrdId::new("PRD-default");
+    let _prd_id = PrdId::new("PRD-default").expect("valid PRD id");
 }
 
 const MIN_LARGE_LOG_EVENTS: u64 = 50_000;
