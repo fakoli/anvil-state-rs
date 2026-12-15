@@ -5525,7 +5525,7 @@ async fn t138_empty_path_startup_completes_readonly_requests_without_execution_r
     }
 
     let inspection_uri = format!("/api/v2/repositories/{repo_id}/tasks/default/T001/inspection");
-    let (status, inspection): (_, TaskInspectionResponseV2) = read_json(
+    let (status, inspection_raw): (_, serde_json::Value) = read_json(
         router
             .oneshot(
                 Request::builder()
@@ -5541,8 +5541,9 @@ async fn t138_empty_path_startup_completes_readonly_requests_without_execution_r
     .await;
     assert_eq!(status, StatusCode::OK);
     assert!(
-        inspection.execution.is_empty(),
-        "obsolete launcher metadata must be removed from task inspection: {:?}",
-        inspection.execution
+        inspection_raw.get("execution").is_none(),
+        "obsolete launcher metadata must be removed from task inspection: {inspection_raw}"
     );
+    let _inspection: TaskInspectionResponseV2 =
+        serde_json::from_value(inspection_raw).expect("valid TaskInspectionResponseV2");
 }

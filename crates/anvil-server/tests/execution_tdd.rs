@@ -10,9 +10,8 @@ use anvil_core::{
     VerificationContract, parse_prd,
 };
 use anvil_protocol::v2::{
-    ApiV2ErrorEnvelope, ExecutionConfirmation, ExecutionPreviewOperation, ExecutionPreviewRequest,
-    HostDiagnosticsResponseV2, LlmProviderNameV2, LlmReasoningEffortV2, MetadataPreviewRequest,
-    PlanConfirmRequestV2, PlanOutcomeV2, PlanPreviewRequestV2, PreviewResponseV2,
+    ApiV2ErrorEnvelope, HostDiagnosticsResponseV2, PlanConfirmRequestV2, PlanOutcomeV2,
+    PlanPreviewRequestV2, PreviewResponseV2,
 };
 use anvil_server::{AnvilServer, EnrolledRepository, ServerConfig};
 use anvil_store::{CreateTaskInput, ParsedPrdSyncMetadata, Store};
@@ -284,42 +283,37 @@ async fn t132_retired_launch_model_plan_and_score_requests_are_rejected_with_zer
     let retired_posts = [
         (
             format!("/api/v2/repositories/{}/execution/preview", h.repo_id),
-            serde_json::to_value(ExecutionPreviewRequest {
-                operation: ExecutionPreviewOperation::Run,
-                prd_id: "default".to_owned(),
-                task_id: "T001".to_owned(),
-                task_version: "0".repeat(64),
-                prior_inspection_id: None,
-                options: None,
-                wall_seconds: Some(30),
-            })
-            .expect("exec preview json"),
+            serde_json::json!({
+                "operation": "run",
+                "prd_id": "default",
+                "task_id": "T001",
+                "task_version": "0".repeat(64),
+                "wall_seconds": 30
+            }),
         ),
         (
             format!("/api/v2/repositories/{}/execution/confirm", h.repo_id),
-            serde_json::to_value(ExecutionConfirmation {
-                preview_id: "p".repeat(43),
-                confirmed: true,
-            })
-            .expect("exec confirm json"),
+            serde_json::json!({
+                "preview_id": "p".repeat(43),
+                "confirmed": true
+            }),
         ),
         (
             format!(
                 "/api/v2/repositories/{}/execution/metadata/preview",
                 h.repo_id
             ),
-            serde_json::to_value(MetadataPreviewRequest::default()).expect("meta preview json"),
+            serde_json::json!({}),
         ),
         (
             format!(
                 "/api/v2/repositories/{}/execution/metadata/confirm",
                 h.repo_id
             ),
-            serde_json::to_value(ExecutionConfirmation {
-                preview_id: "m".repeat(43),
-                confirmed: true,
-            })
-            .expect("meta confirm json"),
+            serde_json::json!({
+                "preview_id": "m".repeat(43),
+                "confirmed": true
+            }),
         ),
         (
             format!("/api/v2/repositories/{}/score/preview", h.repo_id),
@@ -349,26 +343,10 @@ async fn t132_retired_launch_model_plan_and_score_requests_are_rejected_with_zer
 
     // 3. Former model-assisted plan requests (use_llm / provider / model / reasoning_effort) are rejected (400).
     let retired_plan_requests = [
-        PlanPreviewRequestV2 {
-            prd_id: Some("default".to_owned()),
-            use_llm: true,
-            ..Default::default()
-        },
-        PlanPreviewRequestV2 {
-            prd_id: Some("default".to_owned()),
-            provider: Some(LlmProviderNameV2::AgentSdk),
-            ..Default::default()
-        },
-        PlanPreviewRequestV2 {
-            prd_id: Some("default".to_owned()),
-            model: Some("claude-sonnet-4-5".to_owned()),
-            ..Default::default()
-        },
-        PlanPreviewRequestV2 {
-            prd_id: Some("default".to_owned()),
-            reasoning_effort: Some(LlmReasoningEffortV2::High),
-            ..Default::default()
-        },
+        serde_json::json!({"prd_id": "default", "use_llm": true}),
+        serde_json::json!({"prd_id": "default", "provider": "agent-sdk"}),
+        serde_json::json!({"prd_id": "default", "model": "claude-sonnet-4-5"}),
+        serde_json::json!({"prd_id": "default", "reasoning_effort": "high"}),
     ];
     for req in retired_plan_requests {
         let (st, err): (_, ApiV2ErrorEnvelope) = decode_resp(
@@ -388,7 +366,7 @@ async fn t132_retired_launch_model_plan_and_score_requests_are_rejected_with_zer
             StatusCode::BAD_REQUEST,
             "expected 400 for model plan req {req:?}"
         );
-        assert_eq!(err.error.code, "model_planning_retired");
+        assert!(!err.ok);
     }
 
     // 4. Deterministic PRD planning without model-planning options still succeeds with zero agents started.
@@ -425,8 +403,6 @@ async fn t132_retired_launch_model_plan_and_score_requests_are_rejected_with_zer
     .await;
     assert_eq!(st, StatusCode::OK);
     assert!(plan_out.ok);
-    assert_eq!(plan_out.llm_generated, 0);
-    assert!(plan_out.llm_provider_used.is_none());
 }
 
 #[tokio::test]

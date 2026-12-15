@@ -1356,7 +1356,5 @@ fn exec_confirm_plan_prd(
         pruned_feature_ids: Vec::new(),
         warnings: Vec::new(),
         warning_count: 0,
-        llm_generated: 0,
-        llm_provider_used: None,
     })
 }
