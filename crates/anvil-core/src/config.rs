@@ -256,7 +256,8 @@ pub const ALLOWED_CLOSING_REVIEWER_EFFORTS: &[&str] = &["low", "medium", "high",
 /// Example owner-local configuration line shown in missing-reviewer notices (`R003`).
 pub const CLOSING_REVIEWER_EXAMPLE: &str = "closing_reviewer: \"claude claude-fable-5-2 high\"";
 
-const FORBIDDEN_CLOSING_MODEL_PREFIXES: &[&str] = &[
+/// Forbidden API/gateway prefixes rejected in agent model identifiers (`T013`, `T102`).
+pub const FORBIDDEN_AGENT_MODEL_PREFIXES: &[&str] = &[
     "gemini-api:",
     "blade:",
     "evergreen:",
@@ -264,6 +265,40 @@ const FORBIDDEN_CLOSING_MODEL_PREFIXES: &[&str] = &[
     "http:",
     "https:",
 ];
+
+/// Validate a caller-supplied agent model identifier against length, flag injection, disallowed
+/// characters, embedded secret literals, and forbidden API/gateway prefixes (`T013`, `T102`).
+pub fn validate_agent_model_identifier(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 256 {
+        return Err("model identifier must be 1..=256 characters".to_owned());
+    }
+    if trimmed.starts_with('-') {
+        return Err(
+            "model identifier must not start with '-' (CLI flag injection guard)".to_owned(),
+        );
+    }
+    let valid_chars = trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b':' | b'/' | b'@'));
+    if !valid_chars {
+        return Err("model identifier contains disallowed characters".to_owned());
+    }
+    if contains_secret_literal(trimmed) {
+        return Err("model identifier must not contain embedded secret literals".to_owned());
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if FORBIDDEN_AGENT_MODEL_PREFIXES
+        .iter()
+        .any(|prefix| lower.starts_with(prefix))
+    {
+        return Err(format!(
+            "model identifier '{}' uses a forbidden API/gateway prefix",
+            redact_text(trimmed),
+        ));
+    }
+    Ok(trimmed.to_owned())
+}
 
 /// Validated `closing_reviewer` triple (`<program> <model> <effort>`, `R003`, `T102`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -328,42 +363,12 @@ impl ClosingReviewerSpec {
             });
         }
 
-        let model = parts[1];
-        if model.is_empty() || model.len() > 256 {
-            return Err(ConfigError::InvalidValue {
+        let model = validate_agent_model_identifier(parts[1]).map_err(|reason| {
+            ConfigError::InvalidValue {
                 field: "closing_reviewer",
-                reason: "model identifier must be 1..=256 characters".to_owned(),
-            });
-        }
-        if model.starts_with('-') {
-            return Err(ConfigError::InvalidValue {
-                field: "closing_reviewer",
-                reason: "model identifier must not start with '-' (CLI flag injection guard)"
-                    .to_owned(),
-            });
-        }
-        let valid_model_chars = model.bytes().all(|b| {
-            b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b':' | b'/' | b'@')
-        });
-        if !valid_model_chars {
-            return Err(ConfigError::InvalidValue {
-                field: "closing_reviewer",
-                reason: "model identifier contains disallowed characters".to_owned(),
-            });
-        }
-        let lower_model = model.to_ascii_lowercase();
-        if FORBIDDEN_CLOSING_MODEL_PREFIXES
-            .iter()
-            .any(|prefix| lower_model.starts_with(prefix))
-        {
-            return Err(ConfigError::InvalidValue {
-                field: "closing_reviewer",
-                reason: format!(
-                    "model identifier '{}' uses a forbidden API/gateway prefix",
-                    redact_text(model),
-                ),
-            });
-        }
+                reason,
+            }
+        })?;
 
         let effort = parts[2].to_ascii_lowercase();
         if !ALLOWED_CLOSING_REVIEWER_EFFORTS.contains(&effort.as_str()) {
@@ -379,7 +384,7 @@ impl ClosingReviewerSpec {
 
         Ok(Self {
             program,
-            model: model.to_owned(),
+            model,
             effort,
         })
     }

@@ -350,4 +350,69 @@ fn t102_missing_closing_reviewer_records_not_reviewed_and_single_example_notice(
             .next_command
             .contains(CLOSING_REVIEWER_EXAMPLE)
     );
+    assert!(
+        missing_notices[0]
+            .next_command
+            .contains("~/.anvil-rs/config.yaml")
+    );
+    assert!(
+        !missing_notices[0]
+            .next_command
+            .contains("~/.config/anvil-rs/config.yaml")
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn t102_r1_regressions_reject_secret_model_and_symlinked_tests_dir() {
+    // F2: Direct build_closing_review_args and qualify_closing_reviewer_in_dir reject secret literals.
+    let fake_token = format!("{}{}", "ghp_", "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8");
+    let err = AllowlistedAgentCli::Claude
+        .build_closing_review_args(&fake_token, "high")
+        .unwrap_err();
+    assert!(matches!(err, AgentHelperError::InvalidModel { .. }));
+
+    let stub_bin = tempfile::tempdir().unwrap();
+    let path_override =
+        std::env::join_paths([stub_bin.path(), Path::new("/usr/bin"), Path::new("/bin")]).unwrap();
+    let parent_env = vec![(OsString::from("PATH"), path_override.clone())];
+
+    let secret_project = tempfile::tempdir().unwrap();
+    let secret_res = qualify_closing_reviewer_in_dir(
+        AllowlistedAgentCli::Claude,
+        &fake_token,
+        "high",
+        secret_project.path(),
+        &parent_env,
+        Some(path_override.as_os_str()),
+        10,
+    );
+    assert!(!secret_res.qualified);
+    assert!(!secret_res.binary_found);
+
+    // F4: Symlinked `tests/` directory pointing outside the project must NOT satisfy `added_test`.
+    let outside_dir = tempfile::tempdir().unwrap();
+    fs::write(outside_dir.path().join("outside_test.rs"), "fn fake() {}\n").unwrap();
+    let symlink_stub = format!(
+        "cat >/dev/null\nln -s '{}' tests\nprintf 'ok\\n' > test_run.log\nprintf '{{}}' > findings.json\n",
+        outside_dir.path().display()
+    );
+    write_stub_executable(stub_bin.path(), "claude", &symlink_stub);
+
+    let symlink_project = tempfile::tempdir().unwrap();
+    let symlink_res = qualify_closing_reviewer_in_dir(
+        AllowlistedAgentCli::Claude,
+        "claude-fable-5-2",
+        "high",
+        symlink_project.path(),
+        &parent_env,
+        Some(path_override.as_os_str()),
+        10,
+    );
+    assert!(symlink_res.binary_found);
+    assert!(
+        !symlink_res.added_test,
+        "symlinked tests/ directory must fail closed"
+    );
+    assert!(!symlink_res.qualified);
 }

@@ -40,11 +40,12 @@ pub use config::{
     CLOSING_REVIEWER_EXAMPLE, ClosingReviewerSpec, ConfigLayer, ConfigLoadOptions,
     DEFAULT_HEARTBEAT_SECS, DEFAULT_LEASE_SECS, DEFAULT_LEASE_WARNING_SECS,
     DEFAULT_MAX_CLAIM_AGE_SECS, DEFAULT_MAX_COMMAND_TIMEOUT_SECS, DEFAULT_MAX_OUTPUT_BYTES,
-    GitProvenanceChecker, MAX_CONFIG_BYTES, MAX_YAML_EVENTS, MAX_YAML_NESTING_DEPTH,
-    MAX_YAML_NODES, MAX_YAML_SCALAR_BYTES, RepoProvenanceChecker, StateLayout, YamlLimits,
-    global_config_path, load_config, load_config_layer_from_path, load_config_layer_from_str,
-    load_config_with_checker, merge_config_layers, parse_bounded_yaml, parse_bounded_yaml_default,
-    read_bounded_utf8_file, resolve_global_config_path, validate_yaml_events,
+    FORBIDDEN_AGENT_MODEL_PREFIXES, GitProvenanceChecker, MAX_CONFIG_BYTES, MAX_YAML_EVENTS,
+    MAX_YAML_NESTING_DEPTH, MAX_YAML_NODES, MAX_YAML_SCALAR_BYTES, RepoProvenanceChecker,
+    StateLayout, YamlLimits, global_config_path, load_config, load_config_layer_from_path,
+    load_config_layer_from_str, load_config_with_checker, merge_config_layers, parse_bounded_yaml,
+    parse_bounded_yaml_default, read_bounded_utf8_file, resolve_global_config_path,
+    validate_agent_model_identifier, validate_yaml_events,
 };
 pub use dependencies::{
     DependencyEdit, DependencyError, DependencyGraph, apply_dependency_edits, detect_cycle,

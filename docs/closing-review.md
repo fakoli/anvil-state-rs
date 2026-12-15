@@ -5,7 +5,7 @@ Anvil invokes the configured first-party coding-agent CLI directly in an isolate
 
 ## Configuring `closing_reviewer` (Owner-Only)
 
-Set `closing_reviewer` in your owner-local configuration file (`~/.config/anvil-rs/config.yaml`) using the three-token format `<program> <model> <effort>`:
+Set `closing_reviewer` in your owner-local configuration file (`~/.anvil-rs/config.yaml`, or `$ANVIL_RS_HOME/config.yaml` when `ANVIL_RS_HOME` is set) using the three-token format `<program> <model> <effort>`:
 
 ```yaml
 closing_reviewer: "claude claude-fable-5-2 high"
@@ -17,11 +17,13 @@ closing_reviewer: "claude claude-fable-5-2 high"
 - **Missing setting:** When `closing_reviewer` is unset, a due review is recorded as `not reviewed: no reviewer set` and Anvil emits a single notice showing the example line above.
 - **Validation guards:** Unknown programs or efforts are rejected with the permitted values; model identifiers reject leading `-` flags, disallowed characters, secret literals, and API/gateway URL prefixes (`http:`, `https:`, `gemini-api:`, `blade:`, `evergreen:`, `beyond-api:`).
 
-## Verified Write-Enabled Headless Start Lines
+## Write-Enabled Headless Start Lines
 
-Unlike read-only plan-mode invocations, a closing reviewer must write tests and its findings file inside its own isolated copy without interactive prompts. Every invocation receives its prompt on `stdin` (never argv), runs with a scrubbed allowlisted environment, and pins `ANVIL_RS_CLOSING=1` so state-mutating Anvil commands and hooks are blocked.
+Unlike read-only plan-mode invocations, a closing reviewer must write tests and its findings file inside its own isolated copy without interactive prompts. Every invocation receives its prompt on `stdin` (never argv), runs with a scrubbed allowlisted environment, and pins `ANVIL_RS_CLOSING=1` on the child environment (write-guard blocking of state-mutating Anvil commands and hooks on `ANVIL_RS_CLOSING=1` is wired in `T109`).
 
-| Program | Verified Write-Enabled Headless Arguments | Model Argument | Effort Argument | Isolation / Write Scope |
+The argument templates below were checked against each CLI's `--help` surface and verified in automated tests with isolated stub executables; each program must still pass live host qualification via `qualify_closing_reviewer_in_dir` before unattended closing runs accept it.
+
+| Program | Write-Enabled Headless Arguments | Model Argument | Effort Argument | Isolation / Write Scope |
 | --- | --- | --- | --- | --- |
 | `claude` | `-p --output-format text --setting-sources "" --no-session-persistence --permission-mode acceptEdits --disable-slash-commands` | `--model <model>` | `--effort <effort>` | Isolated copy + `acceptEdits` non-interactive mode |
 | `codex` | `exec --sandbox workspace-write --ephemeral -` | `-m <model>` | `-c model_reasoning_effort="<effort>"` | Built-in `workspace-write` sandbox |

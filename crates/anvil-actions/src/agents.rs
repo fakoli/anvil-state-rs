@@ -229,15 +229,6 @@ const FORBIDDEN_EXTRA_ENV_OVERRIDES: &[&str] = &[
     "LOGNAME",
 ];
 
-const FORBIDDEN_MODEL_PREFIXES: &[&str] = &[
-    "gemini-api:",
-    "blade:",
-    "evergreen:",
-    "beyond-api:",
-    "http:",
-    "https:",
-];
-
 /// Allowed reasoning/thinking effort levels.
 pub const ALLOWED_THINKING_LEVELS: &[&str] = &["off", "minimal", "low", "medium", "high", "xhigh"];
 
@@ -558,41 +549,10 @@ pub fn validate_closing_effort_arg(raw: &str) -> Result<String, AgentHelperError
 }
 
 /// Validate a caller-supplied model identifier against length, flag injection, disallowed
-/// characters, and forbidden API/gateway prefixes.
+/// characters, embedded secret literals, and forbidden API/gateway prefixes.
 pub fn validate_model_arg(raw: &str) -> Result<String, AgentHelperError> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.len() > 256 {
-        return Err(AgentHelperError::InvalidModel {
-            reason: "model identifier must be 1..=256 characters".to_owned(),
-        });
-    }
-    if trimmed.starts_with('-') {
-        return Err(AgentHelperError::InvalidModel {
-            reason: "model identifier must not start with '-' (CLI flag injection guard)"
-                .to_owned(),
-        });
-    }
-    let valid_chars = trimmed
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b':' | b'/' | b'@'));
-    if !valid_chars {
-        return Err(AgentHelperError::InvalidModel {
-            reason: "model identifier contains disallowed characters".to_owned(),
-        });
-    }
-    let lower = trimmed.to_ascii_lowercase();
-    if FORBIDDEN_MODEL_PREFIXES
-        .iter()
-        .any(|prefix| lower.starts_with(prefix))
-    {
-        return Err(AgentHelperError::InvalidModel {
-            reason: format!(
-                "model identifier '{}' uses a forbidden API/gateway prefix",
-                sanitize_token_for_error(trimmed)
-            ),
-        });
-    }
-    Ok(trimmed.to_owned())
+    anvil_core::validate_agent_model_identifier(raw)
+        .map_err(|reason| AgentHelperError::InvalidModel { reason })
 }
 
 /// Validate a caller-supplied reasoning/thinking effort level against [`ALLOWED_THINKING_LEVELS`].
@@ -1175,7 +1135,7 @@ pub fn record_missing_closing_reviewer(
                 review.prd_id
             ),
             next_command: format!(
-                "Add `{CLOSING_REVIEWER_EXAMPLE}` to ~/.config/anvil-rs/config.yaml"
+                "Add `{CLOSING_REVIEWER_EXAMPLE}` to ~/.anvil-rs/config.yaml (or $ANVIL_RS_HOME/config.yaml)"
             ),
             source: "closing:reviewer".to_owned(),
             audience: None,
@@ -1187,6 +1147,9 @@ pub fn record_missing_closing_reviewer(
 
 fn list_regular_filenames(dir: &Path) -> BTreeSet<String> {
     let mut names = BTreeSet::new();
+    if !fs::symlink_metadata(dir).is_ok_and(|meta| meta.file_type().is_dir()) {
+        return names;
+    }
     let Ok(entries) = fs::read_dir(dir) else {
         return names;
     };
@@ -1212,13 +1175,13 @@ fn terminate_qualification_child(child: &mut std::process::Child) {
     #[cfg(unix)]
     {
         let pid = child.id();
-        if pid > 0 {
+        if pid > 1 && i32::try_from(pid).is_ok() {
             #[allow(
                 clippy::let_underscore_must_use,
                 reason = "best-effort SIGKILL of isolated qualification process group before direct child kill"
             )]
             let _ = Command::new("kill")
-                .args(["-KILL", &format!("-{pid}")])
+                .args(["-s", "KILL", "--", &format!("-{pid}")])
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
