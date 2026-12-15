@@ -2430,6 +2430,90 @@ pub struct ClosingOwnerDecisionRecordedData {
     pub created_task_id: Option<TaskId>,
 }
 
+/// Reviewer-claimed requirement status in untrusted `findings.json` (`R007`, `T003`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RawClosingRequirementStatus {
+    Met,
+    NotMet,
+    CouldNotTell,
+}
+
+/// One requirement entry parsed from untrusted `findings.json` (`R007`, `T003`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RawClosingRequirement {
+    #[serde(alias = "requirement_id")]
+    pub req_id: String,
+    pub status: RawClosingRequirementStatus,
+    #[serde(default)]
+    pub test_command: Option<String>,
+}
+
+/// One finding entry parsed from untrusted `findings.json` (`R007`, `T003`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RawClosingFinding {
+    pub title: String,
+    pub user_impact: String,
+    #[serde(default)]
+    pub test_command: String,
+    #[serde(default)]
+    pub requirement_id: Option<String>,
+    #[serde(default)]
+    pub high_impact: bool,
+    #[serde(default)]
+    pub test_commit: Option<String>,
+    #[serde(default)]
+    pub linked_task_id: Option<String>,
+}
+
+/// Untrusted closing-review report parsed from `findings.json` (`R007`, `T003`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RawClosingReport {
+    #[serde(default)]
+    pub prd_id: Option<String>,
+    #[serde(default)]
+    pub review_id: Option<String>,
+    #[serde(default)]
+    pub integrated_commit: Option<String>,
+    #[serde(default)]
+    pub requirements: Vec<RawClosingRequirement>,
+    #[serde(default)]
+    pub findings: Vec<RawClosingFinding>,
+}
+
+/// Maximum number of requirement or finding entries accepted in one untrusted `findings.json`.
+pub const MAX_CLOSING_REPORT_ENTRIES: usize = 256;
+
+/// Parse and bound-check an untrusted `findings.json` payload (`R007`, `T003`).
+pub fn parse_untrusted_closing_report(
+    raw: &str,
+    max_bytes: usize,
+    max_depth: usize,
+) -> Result<RawClosingReport, String> {
+    if raw.len() > max_bytes {
+        return Err(format!("findings.json exceeded {max_bytes} byte limit"));
+    }
+    if !crate::is_valid_json_object_with_max_depth(raw, max_depth) {
+        return Err("findings.json is not a valid bounded-depth JSON object".to_owned());
+    }
+    let report: RawClosingReport =
+        serde_json::from_str(raw).map_err(|err| format!("findings.json schema error: {err}"))?;
+    if report.requirements.len() > MAX_CLOSING_REPORT_ENTRIES {
+        return Err(format!(
+            "findings.json exceeded maximum of {MAX_CLOSING_REPORT_ENTRIES} requirement entries"
+        ));
+    }
+    if report.findings.len() > MAX_CLOSING_REPORT_ENTRIES {
+        return Err(format!(
+            "findings.json exceeded maximum of {MAX_CLOSING_REPORT_ENTRIES} finding entries"
+        ));
+    }
+    Ok(report)
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod log_compat_tests {

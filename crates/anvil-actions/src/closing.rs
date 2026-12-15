@@ -1168,7 +1168,7 @@ fn is_safe_git_arg(raw: &str) -> bool {
             .any(|c| c.is_control() || anvil_core::is_bidi_control(c))
 }
 
-fn git_command(repo_dir: &Path) -> Command {
+pub(crate) fn git_command(repo_dir: &Path) -> Command {
     let mut cmd = Command::new("git");
     cmd.current_dir(repo_dir)
         .env("GIT_TERMINAL_PROMPT", "0")
@@ -1728,7 +1728,7 @@ fn ensure_private_dir(path: &Path, label: &str) -> Result<(), Refusal> {
     }
 }
 
-fn is_full_hex_oid(raw: &str) -> bool {
+pub(crate) fn is_full_hex_oid(raw: &str) -> bool {
     (raw.len() == 40 || raw.len() == 64)
         && raw.bytes().all(|b| b.is_ascii_hexdigit())
         && raw.bytes().any(|b| b != b'0')
@@ -1807,7 +1807,7 @@ fn materialize_isolated_commit_copy(
     Ok(())
 }
 
-fn is_git_ancestor(repo_dir: &Path, ancestor: &str, descendant: &str) -> bool {
+pub(crate) fn is_git_ancestor(repo_dir: &Path, ancestor: &str, descendant: &str) -> bool {
     if !is_full_hex_oid(ancestor) || !is_full_hex_oid(descendant) {
         return false;
     }
@@ -2775,20 +2775,72 @@ pub fn run_closing_review_check(
     timeout_secs: u64,
     low_priority: bool,
 ) -> Result<ClosingCheckOutput, Refusal> {
+    run_closing_review_check_with_env(
+        state_dir,
+        workspace,
+        program,
+        args,
+        timeout_secs,
+        low_priority,
+        None,
+    )
+}
+
+pub(crate) fn run_closing_review_check_with_env(
+    state_dir: &Path,
+    workspace: &ClosingReviewWorkspace,
+    program: &str,
+    args: &[&str],
+    timeout_secs: u64,
+    low_priority: bool,
+    path_override: Option<&OsStr>,
+) -> Result<ClosingCheckOutput, Refusal> {
     crate::require_not_closing_process("closing:run_check")?;
     let paths = ClosingReviewPaths::for_state_dir(state_dir);
     ensure_private_dir(&paths.root_dir, "closing root")?;
     let _check_lock = acquire_closing_file_lock(&paths.checks_lock_path, "closing-checks.lock")?;
 
+    let resolved_program: OsString = match path_override {
+        Some(path_val) => find_executable_in_path(program, Some(path_val))
+            .map(PathBuf::into_os_string)
+            .unwrap_or_else(|| OsString::from(program)),
+        None => OsString::from(program),
+    };
     let mut cmd = build_low_priority_command(
-        OsStr::new(program),
+        resolved_program.as_os_str(),
         &args.iter().map(OsString::from).collect::<Vec<_>>(),
-        None,
+        path_override,
         low_priority,
     );
+    cmd.env_clear();
+    for (k, v) in anvil_core::verify::sanitize_verification_env(std::env::vars_os()) {
+        if let Some(key_str) = k.to_str() {
+            let upper = key_str.to_ascii_uppercase();
+            if matches!(
+                upper.as_str(),
+                "FORCE_COLOR" | "CLICOLOR_FORCE" | "CARGO_TERM_COLOR" | "PY_COLORS"
+            ) {
+                continue;
+            }
+            if path_override.is_some() {
+                #[cfg(windows)]
+                let is_path = upper == "PATH";
+                #[cfg(not(windows))]
+                let is_path = key_str == "PATH";
+                if is_path {
+                    continue;
+                }
+            }
+        }
+        cmd.env(k, v);
+    }
+    if let Some(path_val) = path_override {
+        cmd.env("PATH", path_val);
+    }
     cmd.current_dir(&workspace.copy_dir)
         .env(crate::CLOSING_GUARD_ENV_VAR, "1")
         .env("CARGO_TARGET_DIR", &workspace.build_dir)
+        .env("NO_COLOR", "1")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
