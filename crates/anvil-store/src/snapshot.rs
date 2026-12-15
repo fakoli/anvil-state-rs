@@ -4,9 +4,11 @@ use std::collections::BTreeMap;
 
 use anvil_core::prd_parser::PrdRichContext;
 use anvil_core::{
-    ActorId, CheckOutcomeKind, CheckReuseInputs, ClaimId, ClaimStatus, ClosureResolution, EventId,
-    EvidenceGatePolicy, PendingCheckStatus, PrdId, PrdStatus, ProjectId, ProofId, TaskId,
-    TaskPriority, TaskStatus, Timestamp, VerificationContract, WorktreeKind,
+    ActorId, CheckOutcomeKind, CheckReuseInputs, ClaimId, ClaimStatus, ClosingAttemptOutcome,
+    ClosingFindingStatus, ClosingFindingTestPhase, ClosingOwnerDecisionKind,
+    ClosingRequirementResult, ClosingReviewStatus, ClosureResolution, EventId, EvidenceGatePolicy,
+    PendingCheckStatus, PrdId, PrdStatus, ProjectId, ProofId, TaskId, TaskPriority, TaskStatus,
+    Timestamp, VerificationContract, WorktreeKind,
 };
 use serde::{Deserialize, Serialize};
 
@@ -523,6 +525,179 @@ pub struct TaskLandingView {
     pub event_seq: u64,
 }
 
+/// Materialized closing review record covering every column of `closing_reviews` (`v0.6-delivery-closing:T101`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClosingReviewView {
+    /// Stable review identifier.
+    pub review_id: String,
+    /// Owning PRD identifier.
+    pub prd_id: PrdId,
+    /// Approved PRD revision reviewed.
+    pub approved_revision: u64,
+    /// Deterministic SHA-256 identity key of `(prd_id, approved_revision, task_commits)`.
+    pub result_key: String,
+    /// Exact contributing task set and their checked commit OIDs.
+    pub task_commits: BTreeMap<TaskId, String>,
+    /// Integrated `main` commit OID reviewed.
+    pub integrated_commit: String,
+    /// Current review lifecycle status.
+    pub status: ClosingReviewStatus,
+    /// True when started manually via `prd close ID`.
+    pub manual: bool,
+    /// Optional status/supersession reason.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// Per-requirement verification results.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub requirement_results: Vec<ClosingRequirementResult>,
+    /// Event sequence number that superseded this review, if superseded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub superseded_by_event_seq: Option<u64>,
+    /// Initial creation timestamp.
+    pub created_at: Timestamp,
+    /// Last update timestamp.
+    pub updated_at: Timestamp,
+    /// Last event sequence number touching this row.
+    pub event_seq: u64,
+}
+
+/// Materialized closing review attempt covering every column of `closing_review_attempts` (`T101`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClosingReviewAttemptView {
+    /// Event sequence number.
+    pub seq: u64,
+    /// Target review identifier.
+    pub review_id: String,
+    /// Owning PRD identifier.
+    pub prd_id: PrdId,
+    /// 1-based attempt number.
+    pub attempt_number: u32,
+    /// Configured reviewer spec, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reviewer_spec: Option<String>,
+    /// Attempt outcome.
+    pub outcome: ClosingAttemptOutcome,
+    /// Elapsed wall-clock duration in milliseconds.
+    pub duration_ms: u64,
+    /// Optional redacted diagnostic detail.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    /// Actor recording the attempt.
+    pub recorded_by: ActorId,
+    /// Timestamp recorded.
+    pub recorded_at: Timestamp,
+}
+
+/// Materialized closing finding covering every column of `closing_findings` (`T101`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClosingFindingView {
+    /// Stable finding identifier.
+    pub finding_id: String,
+    /// Owning closing review identifier.
+    pub review_id: String,
+    /// Owning PRD identifier.
+    pub prd_id: PrdId,
+    /// Concise finding title.
+    pub title: String,
+    /// User-observable impact description.
+    pub user_impact: String,
+    /// Counted test command proving the finding.
+    pub test_command: String,
+    /// Broken PRD requirement ID, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requirement_id: Option<String>,
+    /// True when high-impact.
+    pub high_impact: bool,
+    /// Retained Git ref (`refs/anvil/closing/...`), if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub test_commit_ref: Option<String>,
+    /// Current finding lifecycle status.
+    pub status: ClosingFindingStatus,
+    /// Optional status reason.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_reason: Option<String>,
+    /// Linked open or corrective small task ID, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linked_task_id: Option<TaskId>,
+    /// Dispute reason when blocked by an agent, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disputed_reason: Option<String>,
+    /// Actor recording the finding.
+    pub recorded_by: ActorId,
+    /// Initial creation timestamp.
+    pub created_at: Timestamp,
+    /// Last update timestamp.
+    pub updated_at: Timestamp,
+    /// Last event sequence number touching this row.
+    pub event_seq: u64,
+}
+
+/// Materialized closing finding test execution covering every column of `closing_finding_tests` (`T101`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClosingFindingTestView {
+    /// Event sequence number.
+    pub seq: u64,
+    /// Owning closing review identifier.
+    pub review_id: String,
+    /// Target finding identifier.
+    pub finding_id: String,
+    /// Owning PRD identifier.
+    pub prd_id: PrdId,
+    /// Execution phase (`confirmation` or `verification`).
+    pub phase: ClosingFindingTestPhase,
+    /// 1-based run number within the phase.
+    pub run_number: u32,
+    /// Commit OID tested.
+    pub commit_sha: String,
+    /// Exact test command executed.
+    pub command: String,
+    /// Counted test outcome.
+    pub outcome: CheckOutcomeKind,
+    /// Process exit code, if exited.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    /// Parsed test count, if available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub test_count: Option<u64>,
+    /// Bounded redacted output extract.
+    pub output_extract: String,
+    /// Elapsed duration in milliseconds.
+    pub duration_ms: u64,
+    /// Actor recording the test result.
+    pub recorded_by: ActorId,
+    /// Timestamp recorded.
+    pub recorded_at: Timestamp,
+}
+
+/// Materialized closing owner decision covering every column of `closing_owner_decisions` (`T101`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClosingOwnerDecisionView {
+    /// Event sequence number.
+    pub seq: u64,
+    /// Owning closing review identifier.
+    pub review_id: String,
+    /// Target finding identifier.
+    pub finding_id: String,
+    /// Owning PRD identifier.
+    pub prd_id: PrdId,
+    /// Owner disposition (`fix_it` or `leave_it`).
+    pub decision: ClosingOwnerDecisionKind,
+    /// Mandatory owner rationale.
+    pub reason: String,
+    /// Newly created corrective task ID when `decision == FixIt`, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_task_id: Option<TaskId>,
+    /// Actor recording the decision.
+    pub decided_by: ActorId,
+    /// Timestamp decided.
+    pub decided_at: Timestamp,
+}
+
 /// Full zero-skip-list deterministic projection payload covering all v2 SQLite tables
 /// for `replay_from_empty()` equivalence checks.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -562,6 +737,21 @@ pub struct CanonicalStateDocument {
     /// All recorded task landings sorted by `task_id`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub task_landings: Vec<TaskLandingView>,
+    /// All recorded closing reviews sorted by `(event_seq, review_id)`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub closing_reviews: Vec<ClosingReviewView>,
+    /// All recorded closing review attempts sorted by `seq`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub closing_review_attempts: Vec<ClosingReviewAttemptView>,
+    /// All recorded closing findings sorted by `(event_seq, finding_id)`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub closing_findings: Vec<ClosingFindingView>,
+    /// All recorded closing finding test runs sorted by `seq`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub closing_finding_tests: Vec<ClosingFindingTestView>,
+    /// All recorded closing owner decisions sorted by `seq`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub closing_owner_decisions: Vec<ClosingOwnerDecisionView>,
     /// All projected events sorted by `seq`.
     pub events_index: Vec<EventIndexView>,
 }
