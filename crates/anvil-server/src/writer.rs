@@ -1300,7 +1300,6 @@ fn exec_confirm_prd_action(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn exec_confirm_plan_prd(
     repo: &EnrolledRepository,
     actor: ActorId,

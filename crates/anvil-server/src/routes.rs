@@ -1595,7 +1595,7 @@ async fn confirm_prd_action(
 struct PlanSource {
     revision: u64,
     digest: String,
-    prepared: Vec<anvil_store::CreateTaskInput>,
+    task_count: usize,
 }
 
 fn read_plan_source(
@@ -1635,7 +1635,7 @@ fn read_plan_source(
     Ok(PlanSource {
         revision: prd.revision,
         digest: prd.content_sha256,
-        prepared,
+        task_count: prepared.len(),
     })
 }
 
@@ -1668,7 +1668,7 @@ async fn preview_plan_prd(
         .read_pool
         .with_read_tx(&repo.id, &repo.repo_root, &repo.state_dir, move |conn| {
             let plan = read_plan_source(conn, &preview_repo, &canon_prd)?;
-            Ok((plan.revision, plan.digest, plan.prepared.len()))
+            Ok((plan.revision, plan.digest, plan.task_count))
         })
         .await?;
 

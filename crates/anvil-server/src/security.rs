@@ -1409,5 +1409,4 @@ impl HostLogRing {
     }
 }
 
-/// Availability of supported local subscription CLI executables on `PATH`.
 pub use anvil_actions::agents::find_executable_in_path;
