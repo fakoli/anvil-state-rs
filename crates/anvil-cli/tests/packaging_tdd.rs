@@ -1159,6 +1159,8 @@ fn packaging_tdd_workspace_policy_guards_serde_json_cli_isolation_yaml_and_msrv(
         "todo",
         "unimplemented",
         "dbg_macro",
+        "let_underscore_must_use",
+        "map_err_ignore",
     ] {
         assert_eq!(
             unquote_toml_string(
@@ -3716,4 +3718,411 @@ fn t004_delivery_design_language_docs_links_anchors_and_source_refs_resolve_offl
             "{sibling} must link to docs/architecture.md#delivery-terms"
         );
     }
+}
+
+/// Comment- and string-aware Rust attribute scanner enforcing R014:
+/// every `allow`/`expect` mentioning `let_underscore_must_use` or `map_err_ignore`
+/// must be an outer (local) attribute with a non-empty `reason = "..."`.
+fn audit_error_lint_allows(source: &str, label: &str) -> Vec<String> {
+    const TARGETS: &[&str] = &["let_underscore_must_use", "map_err_ignore"];
+    let bytes = source.as_bytes();
+    let n = bytes.len();
+    let mut i = 0usize;
+    let mut line = 1usize;
+    let mut violations = Vec::new();
+
+    while i < n {
+        let b = bytes[i];
+        if b == b'\n' {
+            line += 1;
+            i += 1;
+            continue;
+        }
+        if b == b'/' && i + 1 < n && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < n && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && i + 1 < n && bytes[i + 1] == b'*' {
+            let mut depth = 1usize;
+            i += 2;
+            while i < n && depth > 0 {
+                if bytes[i] == b'\n' {
+                    line += 1;
+                    i += 1;
+                } else if bytes[i] == b'/' && i + 1 < n && bytes[i + 1] == b'*' {
+                    depth += 1;
+                    i += 2;
+                } else if bytes[i] == b'*' && i + 1 < n && bytes[i + 1] == b'/' {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        if (b == b'r' && i + 1 < n && (bytes[i + 1] == b'"' || bytes[i + 1] == b'#'))
+            || (b == b'b'
+                && i + 2 < n
+                && bytes[i + 1] == b'r'
+                && (bytes[i + 2] == b'"' || bytes[i + 2] == b'#'))
+        {
+            let mut j = i + if b == b'b' { 2 } else { 1 };
+            let mut hashes = 0usize;
+            while j < n && bytes[j] == b'#' {
+                hashes += 1;
+                j += 1;
+            }
+            if j < n && bytes[j] == b'"' {
+                j += 1;
+                while j < n {
+                    if bytes[j] == b'\n' {
+                        line += 1;
+                    }
+                    if bytes[j] == b'"'
+                        && j + hashes < n
+                        && bytes[j + 1..=j + hashes].iter().all(|c| *c == b'#')
+                    {
+                        j += 1 + hashes;
+                        break;
+                    }
+                    j += 1;
+                }
+                i = j;
+                continue;
+            }
+        }
+        if b == b'"' {
+            i += 1;
+            while i < n {
+                if bytes[i] == b'\\' {
+                    if i + 1 < n && bytes[i + 1] == b'\n' {
+                        line += 1;
+                    }
+                    i += 2;
+                } else if bytes[i] == b'"' {
+                    i += 1;
+                    break;
+                } else {
+                    if bytes[i] == b'\n' {
+                        line += 1;
+                    }
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        if b == b'#' {
+            let start_line = line;
+            let mut j = i + 1;
+            let is_inner = j < n && bytes[j] == b'!';
+            if is_inner {
+                j += 1;
+            }
+            if j < n && bytes[j] == b'[' {
+                let mut depth = 1usize;
+                j += 1;
+                let body_start = j;
+                while j < n && depth > 0 {
+                    match bytes[j] {
+                        b'\n' => {
+                            line += 1;
+                            j += 1;
+                        }
+                        b'"' => {
+                            j += 1;
+                            while j < n {
+                                if bytes[j] == b'\\' {
+                                    if j + 1 < n && bytes[j + 1] == b'\n' {
+                                        line += 1;
+                                    }
+                                    j += 2;
+                                } else if bytes[j] == b'"' {
+                                    j += 1;
+                                    break;
+                                } else {
+                                    if bytes[j] == b'\n' {
+                                        line += 1;
+                                    }
+                                    j += 1;
+                                }
+                            }
+                        }
+                        b'[' => {
+                            depth += 1;
+                            j += 1;
+                        }
+                        b']' => {
+                            depth -= 1;
+                            j += 1;
+                        }
+                        _ => j += 1,
+                    }
+                }
+                let body = source[body_start..j.saturating_sub(1)].trim();
+                let is_allow_or_expect = body.starts_with("allow(") || body.starts_with("expect(");
+                if is_allow_or_expect && TARGETS.iter().any(|t| body.contains(t)) {
+                    if is_inner {
+                        violations.push(format!(
+                            "{label}:{start_line}: blanket inner attribute forbidden for error lints"
+                        ));
+                    } else if !has_non_empty_reason(body) {
+                        violations.push(format!(
+                            "{label}:{start_line}: missing non-empty reason = \"...\" on error-lint allow"
+                        ));
+                    }
+                }
+                i = j;
+                continue;
+            }
+        }
+        i += 1;
+    }
+
+    violations
+}
+
+fn has_non_empty_reason(attr_body: &str) -> bool {
+    let Some(idx) = attr_body.find("reason") else {
+        return false;
+    };
+    let rest = attr_body[idx + "reason".len()..].trim_start();
+    let Some(rest) = rest.strip_prefix('=') else {
+        return false;
+    };
+    let val = rest.trim_start();
+    let inner = if let Some(after_r) = val.strip_prefix('r') {
+        let hashes = after_r.bytes().take_while(|b| *b == b'#').count();
+        let after_hashes = &after_r[hashes..];
+        let Some(after_quote) = after_hashes.strip_prefix('"') else {
+            return false;
+        };
+        let end_marker = format!("\"{}", "#".repeat(hashes));
+        let Some((text, _)) = after_quote.split_once(&end_marker) else {
+            return false;
+        };
+        text
+    } else if let Some(after_quote) = val.strip_prefix('"') {
+        let mut end = None;
+        let mut escaped = false;
+        for (pos, ch) in after_quote.char_indices() {
+            if escaped {
+                escaped = false;
+                continue;
+            }
+            if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                end = Some(pos);
+                break;
+            }
+        }
+        let Some(end_pos) = end else {
+            return false;
+        };
+        &after_quote[..end_pos]
+    } else {
+        return false;
+    };
+    !inner.trim().is_empty()
+}
+
+fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    let entries = fs::read_dir(dir).unwrap_or_else(|e| panic!("read_dir {}: {e}", dir.display()));
+    for entry in entries {
+        let path = entry.expect("dir entry").path();
+        if path.is_dir() {
+            collect_rs_files(&path, out);
+        } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+            out.push(path);
+        }
+    }
+}
+
+#[test]
+fn t006_workspace_error_lints_enforced_in_ci_and_reject_disposable_fixtures() {
+    let root = repo_root();
+
+    // 1. Root Cargo.toml denies both error lints workspace-wide, and every member inherits [lints].
+    let root_raw = fs::read_to_string(root.join("Cargo.toml")).expect("read root Cargo.toml");
+    let root_toml = parse_toml_sections(&root_raw);
+    let clippy = root_toml
+        .get("workspace.lints.clippy")
+        .expect("[workspace.lints.clippy] must exist");
+    for lint in ["let_underscore_must_use", "map_err_ignore"] {
+        assert_eq!(
+            unquote_toml_string(clippy.get(lint).unwrap_or_else(|| panic!(
+                "{lint} must be configured in [workspace.lints.clippy]"
+            ))),
+            "deny",
+            "{lint} must be denied workspace-wide"
+        );
+    }
+    let members_raw = root_toml
+        .get("workspace")
+        .and_then(|s| s.get("members"))
+        .expect("[workspace] members must exist");
+    for member in members_raw
+        .trim_matches(|c| c == '[' || c == ']')
+        .split(',')
+        .map(unquote_toml_string)
+        .filter(|m| !m.is_empty())
+    {
+        let manifest_path = root.join(&member).join("Cargo.toml");
+        let parsed = parse_toml_sections(
+            &fs::read_to_string(&manifest_path)
+                .unwrap_or_else(|e| panic!("read {}: {e}", manifest_path.display())),
+        );
+        let lints = parsed
+            .get("lints")
+            .unwrap_or_else(|| panic!("{member}/Cargo.toml must have [lints]"));
+        assert_eq!(
+            lints.get("workspace").map(String::as_str),
+            Some("true"),
+            "{member}/Cargo.toml must set [lints] workspace = true"
+        );
+    }
+
+    // 2. CI workflow runs workspace clippy with -D warnings AND checks R014 allow reasons.
+    let (ci_raw, _) = parse_workflow_yaml(".github/workflows/ci.yml");
+    assert!(
+        ci_raw.contains("cargo clippy --locked --workspace --all-targets -- -D warnings"),
+        "CI must run workspace clippy with -D warnings"
+    );
+    assert!(
+        ci_raw.contains("let_underscore_must_use") && ci_raw.contains("map_err_ignore"),
+        "CI policy guard must enforce reason requirement for let_underscore_must_use and map_err_ignore"
+    );
+
+    // 3. Audit every .rs file across crates/ for zero blanket inner allows and mandatory reasons.
+    let mut rs_files = Vec::new();
+    collect_rs_files(&root.join("crates"), &mut rs_files);
+    rs_files.sort();
+    assert!(!rs_files.is_empty(), "expected Rust sources under crates/");
+    let mut repo_violations = Vec::new();
+    for file in &rs_files {
+        let rel = file
+            .strip_prefix(&root)
+            .unwrap_or(file)
+            .display()
+            .to_string();
+        let content = fs::read_to_string(file).expect("read .rs file");
+        repo_violations.extend(audit_error_lint_allows(&content, &rel));
+    }
+    assert!(
+        repo_violations.is_empty(),
+        "R014 allow-reason policy violations found in workspace:\n{}",
+        repo_violations.join("\n")
+    );
+
+    // 4. Policy scanner rejects unreasoned local allow and blanket inner allow on disposable inputs.
+    let bad_unreasoned = r#"
+#[allow(clippy::let_underscore_must_use)]
+fn f() { let _ = Ok::<(), ()>(()); }
+"#;
+    assert!(
+        !audit_error_lint_allows(bad_unreasoned, "fixture_unreasoned.rs").is_empty(),
+        "policy scanner must reject #[allow(clippy::let_underscore_must_use)] without reason"
+    );
+    let bad_blanket = r#"
+#![allow(clippy::map_err_ignore, reason = "blanket")]
+fn f() {}
+"#;
+    assert!(
+        !audit_error_lint_allows(bad_blanket, "fixture_blanket.rs").is_empty(),
+        "policy scanner must reject blanket inner #![allow(clippy::map_err_ignore, ...)]"
+    );
+
+    // 5. Real `cargo clippy` on a disposable fixture crate using the exact workspace clippy lints
+    //    rejects discarded Result and dropped error cause without a reason, and accepts reasoned allows.
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let fixture_dir = tmp.path().join("disposable_lint_fixture");
+    let target_dir = tmp.path().join("target");
+    fs::create_dir_all(fixture_dir.join("src")).expect("create fixture src");
+    fs::write(
+        fixture_dir.join("Cargo.toml"),
+        r#"[package]
+name = "disposable_lint_fixture"
+version = "0.1.0"
+edition = "2024"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+let_underscore_must_use = "deny"
+map_err_ignore = "deny"
+"#,
+    )
+    .expect("write fixture Cargo.toml");
+
+    let run_clippy = |src: &str| {
+        fs::write(fixture_dir.join("src/lib.rs"), src).expect("write fixture lib.rs");
+        Command::new("cargo")
+            .args(["clippy", "--all-targets", "--", "-D", "warnings"])
+            .current_dir(&fixture_dir)
+            .env("CARGO_TARGET_DIR", &target_dir)
+            .output()
+            .expect("run cargo clippy on disposable fixture")
+    };
+
+    let discarded_res = run_clippy(
+        r#"fn fallible() -> Result<(), &'static str> { Err("boom") }
+pub fn demo() {
+    let _ = fallible();
+}
+"#,
+    );
+    assert!(
+        !discarded_res.status.success(),
+        "disposable fixture discarding Result without reason must be rejected by clippy"
+    );
+    let discarded_stderr = String::from_utf8_lossy(&discarded_res.stderr);
+    assert!(
+        discarded_stderr.contains("let_underscore_must_use"),
+        "expected let_underscore_must_use diagnostic, got:\n{discarded_stderr}"
+    );
+
+    let dropped_cause = run_clippy(
+        r#"fn fallible() -> Result<(), &'static str> { Err("boom") }
+pub fn demo() -> Result<(), &'static str> {
+    fallible().map_err(|_| "mapped")
+}
+"#,
+    );
+    assert!(
+        !dropped_cause.status.success(),
+        "disposable fixture dropping error cause without reason must be rejected by clippy"
+    );
+    let dropped_stderr = String::from_utf8_lossy(&dropped_cause.stderr);
+    assert!(
+        dropped_stderr.contains("map_err_ignore"),
+        "expected map_err_ignore diagnostic, got:\n{dropped_stderr}"
+    );
+
+    let reasoned_ok_src = r#"fn fallible() -> Result<(), &'static str> { Err("boom") }
+pub fn demo() -> Result<(), &'static str> {
+    #[allow(
+        clippy::let_underscore_must_use,
+        reason = "disposable fixture best-effort cleanup"
+    )]
+    let _ = fallible();
+    #[allow(
+        clippy::map_err_ignore,
+        reason = "disposable fixture intentionally maps to static error"
+    )]
+    fallible().map_err(|_| "mapped")
+}
+"#;
+    assert!(
+        audit_error_lint_allows(reasoned_ok_src, "fixture_ok.rs").is_empty(),
+        "valid local reasoned allows must pass policy scanner"
+    );
+    let reasoned_ok = run_clippy(reasoned_ok_src);
+    assert!(
+        reasoned_ok.status.success(),
+        "valid local reasoned allows must pass clippy, stderr:\n{}",
+        String::from_utf8_lossy(&reasoned_ok.stderr)
+    );
 }
