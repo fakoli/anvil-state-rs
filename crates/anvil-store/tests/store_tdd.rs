@@ -1505,7 +1505,7 @@ fn replay_snapshot_zero_skip_lists_covers_all_11_schema_tables_and_columns() {
         ("task_evidence", 7),
         ("task_labels", 10),
         ("task_landings", 8),
-        ("tasks", 19),
+        ("tasks", 20),
     ];
     for (table, expected_cols) in expected_col_counts {
         let mut col_stmt = conn
