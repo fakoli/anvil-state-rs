@@ -9,16 +9,17 @@ use std::path::Path;
 use std::sync::Arc;
 use std::thread;
 
-use anvil_actions::{Refusal, RefusalKind, apply, claims, plan};
+use anvil_actions::{Refusal, RefusalKind, apply, claims, findings, plan};
 use anvil_core::{
-    AcceptanceDecision, ActorId, ApprovalAuthority, ClaimId, ClosureResolution, ConfigError,
-    ConfigLayer, EventPayload, PrdId, PrdStatus, TaskId, TaskStatus, Timestamp, YamlLimits,
-    parse_prd,
+    AcceptanceDecision, ActorId, ApprovalAuthority, ClaimId, ClosingFindingStatus,
+    ClosingOwnerDecisionKind, ClosingReviewStatus, ClosureResolution, ConfigError, ConfigLayer,
+    EventPayload, PrdId, PrdStatus, TaskId, TaskStatus, Timestamp, YamlLimits, parse_prd,
 };
 use anvil_protocol::v2::{
-    ActionOutcomeV2, ClaimRenewOutcomeV2, CloseResolution, ConfirmTaskActionOutcomeV2,
-    HostLogLevelV2, HostLogSourceV2, PlanOutcomeV2, PrdActionKind, PrdDocumentResponseV2,
-    TaskActionKind, TaskLockActionKind, TaskLockOutcomeV2, TaskReviseRequestV2,
+    API_V2_VERSION, ActionOutcomeV2, ClaimRenewOutcomeV2, CloseResolution,
+    ClosingFindingDecisionOutcomeV2, ConfirmTaskActionOutcomeV2, HostLogLevelV2, HostLogSourceV2,
+    PlanOutcomeV2, PrdActionKind, PrdDocumentResponseV2, TaskActionKind, TaskLockActionKind,
+    TaskLockOutcomeV2, TaskReviseRequestV2,
 };
 use anvil_store::{
     ClaimIdentity, ParsedPrdSyncMetadata, PrdView, RecordProgressInput, RenewClaimInput,
@@ -109,6 +110,16 @@ pub enum WriteCommand {
         expected_revision: u64,
         expected_source_sha256: String,
         reply: oneshot::Sender<Result<PlanOutcomeV2, ApiError>>,
+    },
+    DecideClosingFinding {
+        repo: EnrolledRepository,
+        actor: ActorId,
+        prd_id: PrdId,
+        review_id: String,
+        finding_id: String,
+        decision: ClosingOwnerDecisionKind,
+        reason: String,
+        reply: oneshot::Sender<Result<ClosingFindingDecisionOutcomeV2, ApiError>>,
     },
 }
 
@@ -454,7 +465,144 @@ fn handle_command(
             }
             send_reply(reply, res);
         }
+        WriteCommand::DecideClosingFinding {
+            repo,
+            actor,
+            prd_id,
+            review_id,
+            finding_id,
+            decision,
+            reason,
+            reply,
+        } => {
+            let res = exec_decide_closing_finding(
+                &repo,
+                actor.clone(),
+                &prd_id,
+                &review_id,
+                &finding_id,
+                decision,
+                &reason,
+            );
+            if let Ok(ref outcome) = res {
+                host_logs.record(
+                    HostLogSourceV2::Controller,
+                    HostLogLevelV2::Info,
+                    format!("closing.decision.{}", outcome.decision.as_str()),
+                    Some(repo.id.clone()),
+                    Some(repo.label.clone()),
+                    Some(actor.to_string()),
+                    Some(format!("{}/{}", outcome.review_id, outcome.finding_id)),
+                    "Closing finding owner decision recorded.",
+                );
+                emit_frontier(frontier_tx, Some(&repo.id), "closing_finding_decision");
+            }
+            send_reply(reply, res);
+        }
     }
+}
+
+fn exec_decide_closing_finding(
+    repo: &EnrolledRepository,
+    actor: ActorId,
+    prd_id: &PrdId,
+    review_id: &str,
+    finding_id: &str,
+    decision: ClosingOwnerDecisionKind,
+    reason: &str,
+) -> Result<ClosingFindingDecisionOutcomeV2, ApiError> {
+    let forbidden = [repo.repo_root.as_path(), repo.state_dir.as_path()];
+    anvil_actions::require_not_closing_process("closing:owner_decision").map_err(action_error)?;
+
+    let trimmed_reason = reason.trim();
+    if trimmed_reason.is_empty() {
+        return Err(ApiError::bad_request(
+            "invalid_request",
+            "Owner decision reason is required.",
+        ));
+    }
+
+    let store = Store::open(&repo.state_dir).map_err(|e| map_store_error(&e, &forbidden))?;
+    let _prd = store
+        .get_prd(prd_id)
+        .map_err(|e| map_store_error(&e, &forbidden))?;
+
+    let reviews = store
+        .list_closing_reviews(Some(prd_id))
+        .map_err(|e| map_store_error(&e, &forbidden))?;
+    let Some(review) = reviews.into_iter().find(|r| r.review_id == review_id) else {
+        return Err(ApiError::not_found(
+            "closing_review_not_found",
+            "Closing review does not exist for this PRD.",
+        ));
+    };
+
+    let review_findings = store
+        .list_closing_findings(Some(review_id))
+        .map_err(|e| map_store_error(&e, &forbidden))?;
+    let Some(finding) = review_findings
+        .into_iter()
+        .find(|f| f.finding_id == finding_id && f.prd_id == *prd_id)
+    else {
+        return Err(ApiError::not_found(
+            "closing_finding_not_found",
+            "Closing finding does not exist for this closing review.",
+        ));
+    };
+
+    if review.status == ClosingReviewStatus::Superseded {
+        return Err(ApiError::conflict(
+            "stale_closing_finding",
+            "Closing review has been superseded; owner decision refused.",
+        ));
+    }
+    if finding.status != ClosingFindingStatus::AwaitingOwner {
+        return Err(ApiError::conflict(
+            "stale_closing_finding",
+            format!(
+                "Closing finding is `{}` and is no longer awaiting an owner decision.",
+                finding.status.as_str()
+            ),
+        ));
+    }
+
+    let now = Timestamp::now();
+    let outcome = findings::apply_closing_owner_decision(
+        &store,
+        review_id,
+        finding_id,
+        decision,
+        trimmed_reason,
+        &actor,
+        now,
+    )
+    .map_err(|refusal| {
+        if refusal.kind == RefusalKind::InvalidInput {
+            let detail = refusal.detail().unwrap_or("");
+            if detail.contains("superseded") || detail.contains("awaiting_owner") {
+                return ApiError::with_forbidden_paths(
+                    StatusCode::CONFLICT,
+                    "stale_closing_finding",
+                    detail,
+                    &forbidden,
+                );
+            }
+        }
+        action_error(refusal)
+    })?;
+
+    Ok(ClosingFindingDecisionOutcomeV2 {
+        api_version: API_V2_VERSION.to_owned(),
+        repository_id: repo.id.clone(),
+        prd_id: prd_id.to_string(),
+        review_id: outcome.review_id,
+        finding_id: outcome.finding_id,
+        decision: outcome.decision,
+        status: outcome.status,
+        reason: sanitize_message(trimmed_reason, &forbidden),
+        task_id: outcome.task_id.map(|id| id.to_string()),
+        recorded_at: now.to_rfc3339_z(),
+    })
 }
 
 /// Keep Git output, proof diagnostics, and session metadata off the wire.

@@ -9,15 +9,15 @@ use anvil_core::{ActorId, MAX_PRD_BYTES, TaskId, TaskStatus, Timestamp, parse_pr
 use anvil_protocol::v2::{
     API_V2_HOSTS_SCHEMA_ID, API_V2_VERSION, ActionConfirmation, CatalogResponseV2,
     CatalogWorkflowV2, ClaimRenewConfirmRequestV2, ClaimRenewOutcomeV2, ClaimRenewPreviewRequestV2,
-    ConfirmTaskActionOutcomeV2, ConflictsResponseV2, FilesystemBrowseResponseV2,
-    GlobalSettingsResponseV2, HostDiagnosticsResponseV2, HostDirectoryResponseV2, HostLogLevelV2,
-    HostLogSourceV2, InboxResponseV2, MachineIdentityV2, MergeCheckResponseV2,
-    PlanConfirmRequestV2, PlanOutcomeV2, PlanPreviewRequestV2, PrdActionConfirmRequestV2,
-    PrdActionKind, PrdActionPreviewRequestV2, PrdCreateConfirmRequestV2, PrdCreatePreviewRequestV2,
-    PrdDocumentResponseV2, PrdReviseRequestV2, PreviewResolutionV2, PreviewResponseV2,
-    RemoteHostSummaryV2, RepositoryCloseResponseV2, RepositoryOpenActionV2,
-    RepositoryOpenResponseV2, TaskActionKind, TaskActionPreviewRequestV2, TaskInspectionResponseV2,
-    TaskReviseRequestV2,
+    ClosingFindingDecisionOutcomeV2, ClosingFindingDecisionRequestV2, ConfirmTaskActionOutcomeV2,
+    ConflictsResponseV2, FilesystemBrowseResponseV2, GlobalSettingsResponseV2,
+    HostDiagnosticsResponseV2, HostDirectoryResponseV2, HostLogLevelV2, HostLogSourceV2,
+    InboxResponseV2, MachineIdentityV2, MergeCheckResponseV2, PlanConfirmRequestV2, PlanOutcomeV2,
+    PlanPreviewRequestV2, PrdActionConfirmRequestV2, PrdActionKind, PrdActionPreviewRequestV2,
+    PrdCreateConfirmRequestV2, PrdCreatePreviewRequestV2, PrdDocumentResponseV2,
+    PrdReviseRequestV2, PreviewResolutionV2, PreviewResponseV2, RemoteHostSummaryV2,
+    RepositoryCloseResponseV2, RepositoryOpenActionV2, RepositoryOpenResponseV2, TaskActionKind,
+    TaskActionPreviewRequestV2, TaskInspectionResponseV2, TaskReviseRequestV2,
 };
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, FromRequest, Path as AxumPath, Request, State};
@@ -317,6 +317,10 @@ pub fn build_api_v2_router(state: Arc<AppState>) -> Router {
         .route(
             "/api/v2/repositories/{repository_id}/prds/{prd_id}/revise",
             post(revise_prd),
+        )
+        .route(
+            "/api/v2/repositories/{repository_id}/prds/{prd_id}/closing-findings/{finding_id}/decision",
+            post(decide_closing_finding),
         )
         // Snapshot
         .route(
@@ -1416,6 +1420,49 @@ async fn revise_prd(
         })
         .await?;
     Ok(Json(doc))
+}
+
+async fn decide_closing_finding(
+    State(state): State<Arc<AppState>>,
+    AxumPath((repository_id, prd_id, finding_id)): AxumPath<(String, String, String)>,
+    uri: Uri,
+    StrictJson(req): StrictJson<ClosingFindingDecisionRequestV2>,
+) -> Result<Json<ClosingFindingDecisionOutcomeV2>, ApiError> {
+    reject_any_query(&uri)?;
+    let (repo, actor) = state.lookup_writable_repo(&repository_id)?;
+    let canonical_prd = normalize_prd_id(&prd_id)?;
+    validate_entity_id(&finding_id, "finding_id")?;
+    validate_entity_id(&req.review_id, "review_id")?;
+    validate_entity_id(&req.finding_id, "finding_id")?;
+    if req.finding_id != finding_id {
+        return Err(ApiError::bad_request(
+            "finding_id_mismatch",
+            "Request body finding_id does not match URL path finding_id.",
+        ));
+    }
+    let trimmed_reason = req.reason.trim();
+    if trimmed_reason.is_empty() || trimmed_reason.len() > 2048 {
+        return Err(ApiError::bad_request(
+            "invalid_request",
+            "Owner decision reason must be non-empty and at most 2048 bytes.",
+        ));
+    }
+    reject_secret_or_control_multiline(&req.reason, "reason")?;
+
+    let outcome = state
+        .writer
+        .execute(|reply| WriteCommand::DecideClosingFinding {
+            repo,
+            actor,
+            prd_id: canonical_prd,
+            review_id: req.review_id,
+            finding_id,
+            decision: req.decision,
+            reason: req.reason,
+            reply,
+        })
+        .await?;
+    Ok(Json(outcome))
 }
 
 async fn preview_prd_action(
