@@ -723,7 +723,8 @@ fn gap_trust_6_pre_edit_warns_on_active_claim_conflicts_for_relative_absolute_an
         "expected conflict details in Claude PreToolUse additionalContext: {parsed}"
     );
 
-    // 2. Antigravity absolute path -> emits decision="allow" + injectSteps conflict warning, exit 0!
+    // 2. Antigravity absolute path -> emits valid PreToolUse protojson decision="allow" + reason
+    //    conflict warning (never SessionStart-only injectSteps), exit 0!
     let agy_abs = json!({
         "conversationId": "agy-conv-1",
         "workspacePaths": [repo_s],
@@ -742,12 +743,14 @@ fn gap_trust_6_pre_edit_warns_on_active_claim_conflicts_for_relative_absolute_an
     assert_eq!(code, Some(0));
     assert!(stderr.is_empty());
     assert_eq!(parsed["decision"], "allow");
-    let msg = parsed["injectSteps"][0]["systemMessage"]["systemMessage"]
-        .as_str()
-        .unwrap_or("");
+    assert!(
+        parsed.get("injectSteps").is_none(),
+        "PreToolUse output must not emit SessionStart-only injectSteps: {parsed}"
+    );
+    let msg = parsed["reason"].as_str().unwrap_or("");
     assert!(
         msg.contains("src/core.rs") && msg.contains("worker-owner") && msg.contains("CLM-OWN1"),
-        "expected conflict details in Antigravity injectSteps: {parsed}"
+        "expected conflict details in Antigravity PreToolUse reason: {parsed}"
     );
 
     // 3. Same holder editing their own claimed file -> NO conflict warning!

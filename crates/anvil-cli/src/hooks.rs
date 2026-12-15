@@ -413,9 +413,7 @@ fn handle_pre_edit(
     let envelope = if antigravity {
         json!({
             "decision": "allow",
-            "injectSteps": [
-                { "systemMessage": { "systemMessage": warning } }
-            ]
+            "reason": warning,
         })
     } else {
         json!({
