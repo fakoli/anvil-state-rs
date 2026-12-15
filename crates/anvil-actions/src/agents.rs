@@ -1026,14 +1026,14 @@ pub fn qualify_closing_reviewer_in_dir(
             Ok(None) => {
                 if Instant::now() >= deadline {
                     timed_out = true;
-                    terminate_qualification_child(&mut child);
+                    terminate_process_group_child(&mut child);
                     break None;
                 }
                 std::thread::sleep(Duration::from_millis(20));
             }
             Err(err) => {
                 wait_err = Some(format!("wait failed: {err}"));
-                terminate_qualification_child(&mut child);
+                terminate_process_group_child(&mut child);
                 break None;
             }
         }
@@ -1172,7 +1172,7 @@ fn is_nonempty_regular_file(path: &Path) -> bool {
         .is_ok_and(|meta| meta.is_file() && !meta.file_type().is_symlink() && meta.len() > 0)
 }
 
-fn terminate_qualification_child(child: &mut std::process::Child) {
+pub(crate) fn terminate_process_group_child(child: &mut std::process::Child) {
     #[cfg(unix)]
     {
         let pid = child.id();

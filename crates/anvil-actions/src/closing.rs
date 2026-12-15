@@ -19,13 +19,17 @@ use anvil_core::fs_safe::{
     create_private_dir, ensure_not_symlink, open_private_nofollow_lock, write_private_nofollow_file,
 };
 use anvil_core::{
-    ActorId, ClosingResultIdentity, ClosingReviewRecordedData, ClosingReviewStatus, NoticeInput,
-    NoticeKind, PrdId, PrdStatus, TaskId, TaskStatus, Timestamp, parse_prd, redact_text,
+    ActorId, ClosingAttemptOutcome, ClosingResultIdentity, ClosingReviewAttemptRecordedData,
+    ClosingReviewRecordedData, ClosingReviewStatus, NoticeInput, NoticeKind, PrdId, PrdStatus,
+    TaskId, TaskStatus, Timestamp, parse_prd, redact_text,
 };
 use anvil_store::{ClosingReviewView, ReadOnlyStore, Store};
 
 use crate::agents::{
-    AgentHelperError, ClosingReviewerPlan, PreparedAgentCommand, prepare_closing_review_command,
+    AgentHelperError, AllowlistedAgentCli, ClosingReviewerPlan, NOT_REVIEWED_NO_REVIEWER_REASON,
+    PreparedAgentCommand, find_executable_in_path, prepare_closing_review_command,
+    record_missing_closing_reviewer, terminate_process_group_child,
+    validate_closing_reviewer_setting,
 };
 use crate::apply::inspect_task_landing;
 use crate::checks::{DEFAULT_MAX_BUILD_DIR_BYTES, RunnerPaths, directory_size_bytes};
@@ -1355,6 +1359,8 @@ pub struct ClosingReviewPaths {
     pub root_dir: PathBuf,
     pub build_dir: PathBuf,
     pub runs_dir: PathBuf,
+    pub run_lock_path: PathBuf,
+    pub checks_lock_path: PathBuf,
 }
 
 impl ClosingReviewPaths {
@@ -1363,10 +1369,14 @@ impl ClosingReviewPaths {
         let root_dir = state_dir.join(CLOSING_REVIEW_DIR_NAME);
         let build_dir = root_dir.join("build-dir");
         let runs_dir = root_dir.join("runs");
+        let run_lock_path = root_dir.join("closing-run.lock");
+        let checks_lock_path = root_dir.join("closing-checks.lock");
         Self {
             root_dir,
             build_dir,
             runs_dir,
+            run_lock_path,
+            checks_lock_path,
         }
     }
 
@@ -2400,4 +2410,803 @@ Write valid JSON matching:
         commit = review.integrated_commit,
         review_id = review.review_id,
     )
+}
+
+// ---------------------------------------------------------------------------
+// T002: Run the configured reviewer with single retry and low-priority checks
+// ---------------------------------------------------------------------------
+
+/// Default wall-clock limit per closing-review attempt (20 minutes, `R003`).
+pub const CLOSING_REVIEW_TIMEOUT_SECS: u64 = 20 * 60;
+/// Default maximum attempts per closing review (initial run + single retry, `R013`).
+pub const CLOSING_REVIEW_MAX_ATTEMPTS: u32 = 2;
+/// Maximum accepted size of `findings.json` (2 MiB, fail-closed bounded read).
+pub const MAX_CLOSING_FINDINGS_BYTES: u64 = 2 * 1024 * 1024;
+/// Maximum JSON nesting depth accepted in `findings.json`.
+const MAX_FINDINGS_JSON_DEPTH: usize = 64;
+/// Notice code emitted when a closing review fails or times out after retry (`R013`, `T002`).
+pub const NOTICE_CLOSING_REVIEW_FAILED: &str = "closing_review_failed";
+
+/// Configuration for executing one closing review (`T002`, `R003`, `R005`, `R013`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClosingRunConfig {
+    /// Isolated review folder & build-dir size limit settings.
+    pub folder: ClosingReviewFolderConfig,
+    /// Hard wall-clock timeout per attempt in seconds (clamped to `1..=CLOSING_REVIEW_TIMEOUT_SECS`).
+    pub timeout_secs: u64,
+    /// Maximum attempts (`1..=2`; defaults to `2` for single retry under `R013`).
+    pub max_attempts: u32,
+    /// Run the reviewer and reviewer checks at low OS priority (`nice -n 10` on Unix when available).
+    pub low_priority: bool,
+}
+
+impl Default for ClosingRunConfig {
+    fn default() -> Self {
+        Self {
+            folder: ClosingReviewFolderConfig::default(),
+            timeout_secs: CLOSING_REVIEW_TIMEOUT_SECS,
+            max_attempts: CLOSING_REVIEW_MAX_ATTEMPTS,
+            low_priority: true,
+        }
+    }
+}
+
+/// Structured result of running one closing review (`T002`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClosingRunOutcome {
+    pub review_id: String,
+    pub prd_id: PrdId,
+    /// Configured reviewer spec (`<program> <model> <effort>`), if set.
+    pub reviewer_spec: Option<String>,
+    /// Number of attempts executed (`0` when no reviewer is set, `1` or `2` otherwise).
+    pub attempts: u32,
+    /// True iff an attempt exited 0 and wrote a readable JSON object to `findings.json`.
+    pub succeeded: bool,
+    /// Final recorded attempt outcome.
+    pub final_outcome: ClosingAttemptOutcome,
+    /// Validated `findings.json` payload collected from the reviewer's own isolated run.
+    pub findings_json: Option<String>,
+    /// Redacted failure summary when `succeeded == false`.
+    pub failure_reason: Option<String>,
+    /// Cleanup report for `<state_dir>/closing-review/runs/<review_id>` and `build-dir`.
+    pub cleanup: ClosingCleanupReport,
+}
+
+/// Output of one serialized, low-priority reviewer check executed in the closing build folder (`R005`, `T002`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClosingCheckOutput {
+    pub exit_code: Option<i32>,
+    pub timed_out: bool,
+    pub duration_ms: u64,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+/// Run the configured closing reviewer once (with a single retry under `R013`) inside its own
+/// isolated review folder (`T002`, `R003`, `R005`, `R013`).
+///
+/// Guarantees:
+/// - Invokes ONLY the configured qualified program with its verified write-mode model/effort args;
+///   never falls back to another program.
+/// - Collects `findings.json` strictly from the reviewer's own isolated run directory.
+/// - Holds NO task claim, NO `check-runner/runner.lock`, and NO store write lock while the
+///   reviewer executes.
+/// - Retries once on crash, timeout, or unreadable `findings.json`; after a second failure records
+///   `ClosingReviewStatus::NotReviewed` and emits one `closing_review_failed` notice.
+/// - Always cleans up `<state_dir>/closing-review/runs/<review_id>/` and enforces `max_build_dir_bytes`.
+#[allow(clippy::too_many_arguments)]
+pub fn run_closing_review(
+    store: &Store,
+    repo_dir: &Path,
+    review: &ClosingReviewView,
+    reviewer_setting: Option<&str>,
+    qualified_programs: &[AllowlistedAgentCli],
+    parent_env: &[(OsString, OsString)],
+    path_override: Option<&OsStr>,
+    config: &ClosingRunConfig,
+    actor: &ActorId,
+    now: Timestamp,
+) -> Result<ClosingRunOutcome, Refusal> {
+    crate::require_not_closing_process("closing:run")?;
+
+    let Some(raw_setting) = reviewer_setting.map(str::trim).filter(|s| !s.is_empty()) else {
+        let _ = record_missing_closing_reviewer(store, review, actor.clone(), now)?;
+        return Ok(ClosingRunOutcome {
+            review_id: review.review_id.clone(),
+            prd_id: review.prd_id.clone(),
+            reviewer_spec: None,
+            attempts: 0,
+            succeeded: false,
+            final_outcome: ClosingAttemptOutcome::Crashed,
+            findings_json: None,
+            failure_reason: Some(NOT_REVIEWED_NO_REVIEWER_REASON.to_owned()),
+            cleanup: ClosingCleanupReport {
+                removed_run_dir: false,
+                build_dir_cleared: false,
+            },
+        });
+    };
+
+    // Strict validation: never fall back to any other program (T002 AC1).
+    let plan = validate_closing_reviewer_setting(raw_setting, qualified_programs)
+        .map_err(|err| Refusal::new(RefusalKind::InvalidInput).with_detail(err.to_string()))?;
+    let reviewer_spec = format!("{} {} {}", plan.cli.binary_name(), plan.model, plan.effort);
+
+    let paths = ClosingReviewPaths::for_state_dir(store.state_dir());
+    ensure_private_dir(&paths.root_dir, "closing root")?;
+    let _run_lock = acquire_closing_file_lock(&paths.run_lock_path, "closing-run.lock")?;
+    let workspace = prepare_closing_review_folder(store, repo_dir, review, &config.folder)?;
+
+    if review.status == ClosingReviewStatus::Due {
+        let _ = store.record_closing_review(
+            ClosingReviewRecordedData {
+                review_id: review.review_id.clone(),
+                prd_id: review.prd_id.clone(),
+                approved_revision: review.approved_revision,
+                result_key: review.result_key.clone(),
+                task_commits: review.task_commits.clone(),
+                integrated_commit: review.integrated_commit.clone(),
+                status: ClosingReviewStatus::Running,
+                manual: review.manual,
+                reason: None,
+                requirement_results: Vec::new(),
+            },
+            actor.clone(),
+            now,
+        )?;
+    }
+
+    let max_attempts = config.max_attempts.clamp(1, CLOSING_REVIEW_MAX_ATTEMPTS);
+    let timeout_secs = config.timeout_secs.clamp(1, CLOSING_REVIEW_TIMEOUT_SECS);
+    let prompt = format!(
+        "Perform the independent closing review for {} at commit {}.\n\
+         Read ../INSTRUCTIONS.md, ../APPROVED_PRD.md, ../COMBINED_DIFF.patch, and ../CONTEXT.md.\n\
+         Write your structured findings JSON object to ../findings.json before exiting.\n",
+        review.prd_id, review.integrated_commit
+    );
+
+    let mut attempts_run: u32 = 0;
+    let mut final_outcome = ClosingAttemptOutcome::Crashed;
+    let mut findings_json: Option<String> = None;
+    let mut failure_reason: Option<String> = None;
+
+    for attempt_number in 1..=max_attempts {
+        attempts_run = attempt_number;
+        if attempt_number > 1 {
+            match fs::symlink_metadata(&workspace.findings_path) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() || !meta.is_file() {
+                        return Err(Refusal::new(RefusalKind::IoError).with_detail(
+                            "findings.json before retry must not be a symlink or directory",
+                        ));
+                    }
+                    fs::remove_file(&workspace.findings_path).map_err(|err| {
+                        Refusal::new(RefusalKind::IoError)
+                            .with_detail(format!("remove stale findings.json before retry: {err}"))
+                    })?;
+                }
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                Err(err) => {
+                    return Err(Refusal::new(RefusalKind::IoError)
+                        .with_detail(format!("stat findings.json before retry: {err}")));
+                }
+            }
+        }
+
+        let attempt_start = Instant::now();
+        let attempt_ts = now
+            .checked_add_secs(i64::from(attempt_number.saturating_sub(1)))
+            .unwrap_or(now);
+        let _ = store.record_closing_review_attempt(
+            ClosingReviewAttemptRecordedData {
+                review_id: review.review_id.clone(),
+                prd_id: review.prd_id.clone(),
+                attempt_number,
+                reviewer_spec: Some(reviewer_spec.clone()),
+                outcome: ClosingAttemptOutcome::Started,
+                duration_ms: 0,
+                detail: None,
+            },
+            actor.clone(),
+            attempt_ts,
+        )?;
+
+        let prepared = match prepare_closing_review_command_for_workspace(
+            &workspace,
+            &plan,
+            parent_env,
+            path_override,
+        ) {
+            Ok(p) => p,
+            Err(err) => {
+                let reason = sanitize_notice_fallback_field(&err.to_string(), 200);
+                let elapsed_ms = u64::try_from(attempt_start.elapsed().as_millis()).unwrap_or(0);
+                final_outcome = ClosingAttemptOutcome::Crashed;
+                failure_reason = Some(reason.clone());
+                let _ = store.record_closing_review_attempt(
+                    ClosingReviewAttemptRecordedData {
+                        review_id: review.review_id.clone(),
+                        prd_id: review.prd_id.clone(),
+                        attempt_number,
+                        reviewer_spec: Some(reviewer_spec.clone()),
+                        outcome: ClosingAttemptOutcome::Crashed,
+                        duration_ms: elapsed_ms,
+                        detail: Some(reason),
+                    },
+                    actor.clone(),
+                    attempt_ts,
+                )?;
+                continue;
+            }
+        };
+
+        let (outcome, payload, detail) = execute_closing_reviewer_attempt(
+            &prepared,
+            &workspace.copy_dir,
+            &workspace.findings_path,
+            &prompt,
+            timeout_secs,
+            config.low_priority,
+        );
+        let elapsed_ms = u64::try_from(attempt_start.elapsed().as_millis()).unwrap_or(0);
+        final_outcome = outcome;
+
+        let _ = store.record_closing_review_attempt(
+            ClosingReviewAttemptRecordedData {
+                review_id: review.review_id.clone(),
+                prd_id: review.prd_id.clone(),
+                attempt_number,
+                reviewer_spec: Some(reviewer_spec.clone()),
+                outcome,
+                duration_ms: elapsed_ms,
+                detail: detail.clone(),
+            },
+            actor.clone(),
+            attempt_ts,
+        )?;
+
+        if outcome == ClosingAttemptOutcome::Succeeded {
+            findings_json = payload;
+            failure_reason = None;
+            break;
+        }
+        failure_reason = detail;
+    }
+
+    let cleanup = cleanup_closing_review_workspace(
+        store.state_dir(),
+        &review.review_id,
+        config.folder.max_build_dir_bytes,
+    )?;
+
+    let succeeded = final_outcome == ClosingAttemptOutcome::Succeeded && findings_json.is_some();
+    if !succeeded {
+        let short_detail = failure_reason
+            .as_deref()
+            .unwrap_or("reviewer did not produce a readable findings file");
+        let not_reviewed_reason =
+            sanitize_notice_fallback_field(&format!("not reviewed: {short_detail}"), 220);
+        let _ = store.record_closing_review(
+            ClosingReviewRecordedData {
+                review_id: review.review_id.clone(),
+                prd_id: review.prd_id.clone(),
+                approved_revision: review.approved_revision,
+                result_key: review.result_key.clone(),
+                task_commits: review.task_commits.clone(),
+                integrated_commit: review.integrated_commit.clone(),
+                status: ClosingReviewStatus::NotReviewed,
+                manual: review.manual,
+                reason: Some(not_reviewed_reason.clone()),
+                requirement_results: Vec::new(),
+            },
+            actor.clone(),
+            now,
+        )?;
+        crate::record_notice_or_warn(
+            store.state_dir(),
+            NoticeInput {
+                kind: NoticeKind::OneTimeEvent,
+                code: NOTICE_CLOSING_REVIEW_FAILED.to_owned(),
+                loss: format!(
+                    "Closing review {} for {} failed after {} attempt(s): {}",
+                    review.review_id, review.prd_id, attempts_run, short_detail
+                ),
+                next_command: format!("anvil-rs prd show --id {}", review.prd_id),
+                source: "closing:runner".to_owned(),
+                audience: None,
+            },
+            now,
+        );
+        failure_reason = Some(not_reviewed_reason);
+    }
+
+    Ok(ClosingRunOutcome {
+        review_id: review.review_id.clone(),
+        prd_id: review.prd_id.clone(),
+        reviewer_spec: Some(reviewer_spec),
+        attempts: attempts_run,
+        succeeded,
+        final_outcome,
+        findings_json,
+        failure_reason,
+        cleanup,
+    })
+}
+
+/// Run one reviewer verification command serialized under `<state_dir>/closing-review/closing-checks.lock`
+/// (strictly separate from `<state_dir>/check-runner/runner.lock`) at low priority inside the
+/// closing review's own `copy_dir` and `build_dir` (`R005`, `T002`).
+pub fn run_closing_review_check(
+    state_dir: &Path,
+    workspace: &ClosingReviewWorkspace,
+    program: &str,
+    args: &[&str],
+    timeout_secs: u64,
+    low_priority: bool,
+) -> Result<ClosingCheckOutput, Refusal> {
+    crate::require_not_closing_process("closing:run_check")?;
+    let paths = ClosingReviewPaths::for_state_dir(state_dir);
+    ensure_private_dir(&paths.root_dir, "closing root")?;
+    let _check_lock = acquire_closing_file_lock(&paths.checks_lock_path, "closing-checks.lock")?;
+
+    let mut cmd = build_low_priority_command(
+        OsStr::new(program),
+        &args.iter().map(OsString::from).collect::<Vec<_>>(),
+        None,
+        low_priority,
+    );
+    cmd.current_dir(&workspace.copy_dir)
+        .env(crate::CLOSING_GUARD_ENV_VAR, "1")
+        .env("CARGO_TARGET_DIR", &workspace.build_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+
+    let start = Instant::now();
+    let mut child = cmd.spawn().map_err(|err| {
+        Refusal::new(RefusalKind::IoError)
+            .with_detail(format!("spawn closing check `{program}` failed: {err}"))
+    })?;
+
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let stdout_handle = std::thread::spawn(move || read_bounded_pipe(stdout_pipe, 256 * 1024));
+    let stderr_handle = std::thread::spawn(move || read_bounded_pipe(stderr_pipe, 256 * 1024));
+
+    let clamped = timeout_secs.clamp(1, CLOSING_REVIEW_TIMEOUT_SECS);
+    let deadline = Instant::now()
+        .checked_add(Duration::from_secs(clamped))
+        .unwrap_or_else(Instant::now);
+
+    let (exit_code, timed_out) = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break (status.code(), false),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    terminate_process_group_child(&mut child);
+                    break (None, true);
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(err) => {
+                terminate_process_group_child(&mut child);
+                return Err(Refusal::new(RefusalKind::IoError)
+                    .with_detail(format!("wait closing check `{program}` failed: {err}")));
+            }
+        }
+    };
+
+    let stdout = stdout_handle.join().unwrap_or_default();
+    let stderr = stderr_handle.join().unwrap_or_default();
+    let duration_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(0);
+    Ok(ClosingCheckOutput {
+        exit_code,
+        timed_out,
+        duration_ms,
+        stdout,
+        stderr,
+    })
+}
+
+fn acquire_closing_file_lock(lock_path: &Path, label: &str) -> Result<File, Refusal> {
+    let file = open_private_nofollow_lock(lock_path).map_err(|err| {
+        Refusal::new(RefusalKind::IoError)
+            .with_detail(format!("open {label} {}: {err}", lock_path.display()))
+    })?;
+    file.lock().map_err(|err| {
+        Refusal::new(RefusalKind::IoError)
+            .with_detail(format!("lock {label} {}: {err}", lock_path.display()))
+    })?;
+    Ok(file)
+}
+
+fn build_low_priority_command(
+    binary: &OsStr,
+    args: &[OsString],
+    path_var: Option<&OsStr>,
+    low_priority: bool,
+) -> Command {
+    #[cfg(unix)]
+    if low_priority {
+        let lookup = path_var
+            .map(OsStr::to_os_string)
+            .or_else(|| std::env::var_os("PATH"));
+        if let Some(nice_path) = find_executable_in_path("nice", lookup.as_deref()) {
+            let mut cmd = Command::new(nice_path);
+            cmd.args(["-n", "10", "--"]).arg(binary).args(args);
+            return cmd;
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path_var, low_priority);
+    }
+    let mut cmd = Command::new(binary);
+    cmd.args(args);
+    cmd
+}
+
+fn execute_closing_reviewer_attempt(
+    prepared: &PreparedAgentCommand,
+    copy_dir: &Path,
+    findings_path: &Path,
+    prompt: &str,
+    timeout_secs: u64,
+    low_priority: bool,
+) -> (ClosingAttemptOutcome, Option<String>, Option<String>) {
+    let lookup_path = prepared.env.iter().rev().find_map(|(k, v)| {
+        #[cfg(windows)]
+        let is_path = k.to_str().is_some_and(|s| s.eq_ignore_ascii_case("PATH"));
+        #[cfg(not(windows))]
+        let is_path = k.to_str() == Some("PATH");
+        is_path.then_some(v.as_os_str())
+    });
+    let os_args: Vec<OsString> = prepared.args.iter().map(OsString::from).collect();
+    let mut cmd = build_low_priority_command(
+        prepared.binary_path.as_os_str(),
+        &os_args,
+        lookup_path,
+        low_priority,
+    );
+    cmd.env_clear();
+    for (k, v) in &prepared.env {
+        cmd.env(k, v);
+    }
+    cmd.current_dir(copy_dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(err) => {
+            return (
+                ClosingAttemptOutcome::Crashed,
+                None,
+                Some(sanitize_notice_fallback_field(
+                    &format!("failed to spawn {}: {err}", prepared.cli.binary_name()),
+                    200,
+                )),
+            );
+        }
+    };
+
+    if let Some(mut stdin) = child.stdin.take() {
+        use std::io::Write as _;
+        #[allow(
+            clippy::let_underscore_must_use,
+            reason = "best-effort prompt write to closing reviewer stdin; exit status and findings.json determine outcome"
+        )]
+        let _ = stdin.write_all(prompt.as_bytes());
+    }
+
+    let deadline = Instant::now()
+        .checked_add(Duration::from_secs(timeout_secs))
+        .unwrap_or_else(Instant::now);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    terminate_process_group_child(&mut child);
+                    return (
+                        ClosingAttemptOutcome::TimedOut,
+                        None,
+                        Some(format!(
+                            "{} timed out after {timeout_secs}s",
+                            prepared.cli.binary_name()
+                        )),
+                    );
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(err) => {
+                terminate_process_group_child(&mut child);
+                return (
+                    ClosingAttemptOutcome::Crashed,
+                    None,
+                    Some(sanitize_notice_fallback_field(
+                        &format!("wait {} failed: {err}", prepared.cli.binary_name()),
+                        200,
+                    )),
+                );
+            }
+        }
+    };
+
+    if !status.success() {
+        return (
+            ClosingAttemptOutcome::Crashed,
+            None,
+            Some(format!(
+                "{} exited with status {:?}",
+                prepared.cli.binary_name(),
+                status.code()
+            )),
+        );
+    }
+
+    match read_validated_findings_json(findings_path) {
+        Ok(json) => (ClosingAttemptOutcome::Succeeded, Some(json), None),
+        Err(reason) => (ClosingAttemptOutcome::UnreadableReport, None, Some(reason)),
+    }
+}
+
+fn read_validated_findings_json(path: &Path) -> Result<String, String> {
+    let meta = fs::symlink_metadata(path)
+        .map_err(|err| format!("findings.json was not written by the reviewer ({err})"))?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err("findings.json must be a regular non-symlink file".to_owned());
+    }
+    if meta.len() == 0 {
+        return Err("findings.json is empty".to_owned());
+    }
+    if meta.len() > MAX_CLOSING_FINDINGS_BYTES {
+        return Err(format!(
+            "findings.json exceeded {} byte limit",
+            MAX_CLOSING_FINDINGS_BYTES
+        ));
+    }
+    let file = File::open(path).map_err(|err| format!("open findings.json failed: {err}"))?;
+    let mut raw = Vec::new();
+    file.take(MAX_CLOSING_FINDINGS_BYTES.saturating_add(1))
+        .read_to_end(&mut raw)
+        .map_err(|err| format!("read findings.json failed: {err}"))?;
+    if u64::try_from(raw.len()).unwrap_or(u64::MAX) > MAX_CLOSING_FINDINGS_BYTES {
+        return Err(format!(
+            "findings.json exceeded {} byte limit",
+            MAX_CLOSING_FINDINGS_BYTES
+        ));
+    }
+    let text = String::from_utf8(raw)
+        .map_err(|err| format!("findings.json is not valid UTF-8 ({err})"))?;
+    if !is_valid_json_object(&text) {
+        return Err("findings.json is not a valid JSON object".to_owned());
+    }
+    Ok(text)
+}
+
+fn read_bounded_pipe<R: Read>(pipe: Option<R>, max_bytes: usize) -> String {
+    let Some(mut reader) = pipe else {
+        return String::new();
+    };
+    let mut retained = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                if retained.len() < max_bytes {
+                    let take = n.min(max_bytes - retained.len());
+                    retained.extend_from_slice(&chunk[..take]);
+                }
+            }
+        }
+    }
+    redact_text(&String::from_utf8_lossy(&retained))
+}
+
+/// Strict, bounded-depth RFC 8259 JSON object syntax validator (zero external dependencies).
+fn is_valid_json_object(raw: &str) -> bool {
+    struct Parser<'a> {
+        bytes: &'a [u8],
+        pos: usize,
+    }
+
+    impl<'a> Parser<'a> {
+        fn skip_ws(&mut self) {
+            while let Some(&b) = self.bytes.get(self.pos) {
+                if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
+                    self.pos += 1;
+                } else {
+                    break;
+                }
+            }
+        }
+
+        fn peek(&self) -> Option<u8> {
+            self.bytes.get(self.pos).copied()
+        }
+
+        fn parse_object(&mut self, depth: usize) -> bool {
+            if depth > MAX_FINDINGS_JSON_DEPTH {
+                return false;
+            }
+            if self.peek() != Some(b'{') {
+                return false;
+            }
+            self.pos += 1;
+            self.skip_ws();
+            if self.peek() == Some(b'}') {
+                self.pos += 1;
+                return true;
+            }
+            loop {
+                self.skip_ws();
+                if !self.parse_string() {
+                    return false;
+                }
+                self.skip_ws();
+                if self.peek() != Some(b':') {
+                    return false;
+                }
+                self.pos += 1;
+                self.skip_ws();
+                if !self.parse_value(depth + 1) {
+                    return false;
+                }
+                self.skip_ws();
+                match self.peek() {
+                    Some(b',') => self.pos += 1,
+                    Some(b'}') => {
+                        self.pos += 1;
+                        return true;
+                    }
+                    _ => return false,
+                }
+            }
+        }
+
+        fn parse_array(&mut self, depth: usize) -> bool {
+            if depth > MAX_FINDINGS_JSON_DEPTH {
+                return false;
+            }
+            if self.peek() != Some(b'[') {
+                return false;
+            }
+            self.pos += 1;
+            self.skip_ws();
+            if self.peek() == Some(b']') {
+                self.pos += 1;
+                return true;
+            }
+            loop {
+                self.skip_ws();
+                if !self.parse_value(depth + 1) {
+                    return false;
+                }
+                self.skip_ws();
+                match self.peek() {
+                    Some(b',') => self.pos += 1,
+                    Some(b']') => {
+                        self.pos += 1;
+                        return true;
+                    }
+                    _ => return false,
+                }
+            }
+        }
+
+        fn parse_value(&mut self, depth: usize) -> bool {
+            match self.peek() {
+                Some(b'{') => self.parse_object(depth),
+                Some(b'[') => self.parse_array(depth),
+                Some(b'"') => self.parse_string(),
+                Some(b't') => self.consume_literal(b"true"),
+                Some(b'f') => self.consume_literal(b"false"),
+                Some(b'n') => self.consume_literal(b"null"),
+                Some(b'-' | b'0'..=b'9') => self.parse_number(),
+                _ => false,
+            }
+        }
+
+        fn consume_literal(&mut self, lit: &[u8]) -> bool {
+            if self.bytes.get(self.pos..self.pos + lit.len()) == Some(lit) {
+                self.pos += lit.len();
+                true
+            } else {
+                false
+            }
+        }
+
+        fn parse_string(&mut self) -> bool {
+            if self.peek() != Some(b'"') {
+                return false;
+            }
+            self.pos += 1;
+            while let Some(b) = self.peek() {
+                self.pos += 1;
+                match b {
+                    b'"' => return true,
+                    b'\\' => match self.peek() {
+                        Some(b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't') => {
+                            self.pos += 1;
+                        }
+                        Some(b'u') => {
+                            self.pos += 1;
+                            for _ in 0..4 {
+                                if !self.peek().is_some_and(|h| h.is_ascii_hexdigit()) {
+                                    return false;
+                                }
+                                self.pos += 1;
+                            }
+                        }
+                        _ => return false,
+                    },
+                    0x00..=0x1F => return false,
+                    _ => {}
+                }
+            }
+            false
+        }
+
+        fn parse_number(&mut self) -> bool {
+            if self.peek() == Some(b'-') {
+                self.pos += 1;
+            }
+            match self.peek() {
+                Some(b'0') => self.pos += 1,
+                Some(b'1'..=b'9') => {
+                    self.pos += 1;
+                    while self.peek().is_some_and(|b| b.is_ascii_digit()) {
+                        self.pos += 1;
+                    }
+                }
+                _ => return false,
+            }
+            if self.peek() == Some(b'.') {
+                self.pos += 1;
+                if !self.peek().is_some_and(|b| b.is_ascii_digit()) {
+                    return false;
+                }
+                while self.peek().is_some_and(|b| b.is_ascii_digit()) {
+                    self.pos += 1;
+                }
+            }
+            if matches!(self.peek(), Some(b'e' | b'E')) {
+                self.pos += 1;
+                if matches!(self.peek(), Some(b'+' | b'-')) {
+                    self.pos += 1;
+                }
+                if !self.peek().is_some_and(|b| b.is_ascii_digit()) {
+                    return false;
+                }
+                while self.peek().is_some_and(|b| b.is_ascii_digit()) {
+                    self.pos += 1;
+                }
+            }
+            true
+        }
+    }
+
+    let mut parser = Parser {
+        bytes: raw.as_bytes(),
+        pos: 0,
+    };
+    parser.skip_ws();
+    if !parser.parse_object(0) {
+        return false;
+    }
+    parser.skip_ws();
+    parser.pos == parser.bytes.len()
 }

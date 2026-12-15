@@ -35,6 +35,12 @@ Each closing review runs inside `<state_dir>/closing-review/`, strictly separate
 
 When a review ends, `cleanup_closing_review_workspace` removes `<state_dir>/closing-review/runs/<review_id>/` and enforces the build-dir size cap without modifying any author worktree or `<state_dir>/check-runner/`.
 
+## Execution, Retry, Time Limit & Slot Isolation (`R003`, `R005`, `R013`, `T002`)
+
+- **Strict program selection (no fallback):** `run_closing_review` invokes ONLY the configured qualified CLI in `closing_reviewer` with its write-mode model and effort arguments; if the configured program is missing or unqualified, the run fails closed without falling back to another CLI.
+- **20-minute timeout & single retry (`R003`, `R013`):** Each attempt runs in an isolated process group with a 20-minute default timeout (`CLOSING_REVIEW_TIMEOUT_SECS`). If attempt 1 crashes, times out, or produces a missing/unreadable `findings.json`, Anvil records the attempt outcome and retries once. After a second failure or timeout, the PRD is recorded as `not reviewed` and emits a single `closing_review_failed` notice.
+- **Serialized low-priority checks without blocking authors (`R005`):** Closing runs and reviewer checks serialize under `<state_dir>/closing-review/closing-run.lock` and `<state_dir>/closing-review/closing-checks.lock` at low OS priority (`nice -n 10` on Unix when available) using `<state_dir>/closing-review/build-dir/`. They never acquire `<state_dir>/check-runner/runner.lock`, hold no task claim, and never delay task check submissions.
+
 The argument templates below were checked against each CLI's `--help` surface and verified in automated tests with isolated stub executables; each program must still pass live host qualification via `qualify_closing_reviewer_in_dir` before unattended closing runs accept it.
 
 | Program | Write-Enabled Headless Arguments | Model Argument | Effort Argument | Isolation / Write Scope |

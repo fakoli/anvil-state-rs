@@ -1190,3 +1190,516 @@ Deliver A and B.
         "T001 must not inherit T002 file src/b.rs: {t1_section}"
     );
 }
+
+#[cfg(unix)]
+fn setup_t002_repo_and_due_review(
+    base: &Path,
+    prd_slug: &str,
+) -> (
+    std::path::PathBuf,
+    std::path::PathBuf,
+    Store,
+    anvil_store::ClosingReviewView,
+    String,
+    String,
+) {
+    use std::process::Command;
+
+    let repo = base.join("repo");
+    fs::create_dir_all(repo.join("src")).unwrap();
+    let git = |args: &[&str]| -> String {
+        let out = Command::new("git")
+            .current_dir(&repo)
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.test")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.test")
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    };
+
+    git(&["init", "-b", "main"]);
+    fs::write(repo.join("src/lib.rs"), "pub fn v() -> u32 { 1 }\n").unwrap();
+    git(&["add", "-A"]);
+    git(&["commit", "-m", "initial commit"]);
+    let c1 = git(&["rev-parse", "HEAD"]);
+    let c1_tree = git(&["rev-parse", "HEAD^{tree}"]);
+
+    let state_dir = base.join("state");
+    let t0 = Timestamp::now();
+    let owner = ActorId::new("owner").unwrap();
+    let store = Store::init(
+        &state_dir,
+        ProjectId::new(prd_slug).unwrap(),
+        format!("Project {prd_slug}"),
+        owner.clone(),
+        t0,
+        EvidenceGatePolicy::default(),
+    )
+    .unwrap();
+
+    let prd_id = PrdId::new(format!("PRD-{prd_slug}")).unwrap();
+    let md = format!(
+        "# PRD {prd_slug}\n\n## Summary\n\nShip cleanly.\n\n## Goals\n\n- Deliver.\n\n## Requirements\n\n- R001: Works.\n\n## Features\n\n### F001: Core\n\nCore feature.\n\n**Requirements:** R001\n\n## Tasks\n\n### T001: Build\n\n**Feature:** F001\n**Likely files:** src/lib.rs\n\n**Acceptance criteria:**\n- Works.\n\n**Verification:**\n- `cargo test --locked -p demo`\n"
+    );
+    let parsed = parse_prd(&md).unwrap();
+    store
+        .sync_prd_bytes(
+            prd_id.clone(),
+            md.as_bytes(),
+            ParsedPrdSyncMetadata::from_parsed_prd(&parsed),
+            owner.clone(),
+            t0.checked_add_secs(1).unwrap(),
+        )
+        .unwrap();
+    let auth = ApprovalAuthority::human_confirmed(owner.clone());
+    store
+        .transition_prd(
+            &prd_id,
+            PrdStatus::Reviewed,
+            Some("reviewed".to_owned()),
+            None,
+            owner.clone(),
+            t0.checked_add_secs(2).unwrap(),
+        )
+        .unwrap();
+    store
+        .transition_prd(
+            &prd_id,
+            PrdStatus::Approved,
+            Some("approved".to_owned()),
+            Some(&auth),
+            owner.clone(),
+            t0.checked_add_secs(3).unwrap(),
+        )
+        .unwrap();
+    anvil_actions::plan::plan_approved(
+        &store,
+        &prd_id,
+        true,
+        owner.clone(),
+        t0.checked_add_secs(4).unwrap(),
+    )
+    .unwrap();
+
+    let task_id = TaskId::new(format!("{prd_slug}:T001")).unwrap();
+    let identity = ClosingResultIdentity {
+        prd_id: prd_id.clone(),
+        approved_revision: 1,
+        task_commits: BTreeMap::from([(task_id, c1.clone())]),
+    };
+    let result_key = identity.result_key().unwrap();
+    let review_id = identity.review_id().unwrap();
+    store
+        .record_closing_review(
+            ClosingReviewRecordedData {
+                review_id,
+                prd_id: prd_id.clone(),
+                approved_revision: 1,
+                result_key,
+                task_commits: identity.task_commits,
+                integrated_commit: c1.clone(),
+                status: ClosingReviewStatus::Due,
+                manual: false,
+                reason: None,
+                requirement_results: Vec::new(),
+            },
+            owner,
+            t0.checked_add_secs(5).unwrap(),
+        )
+        .unwrap();
+    let review = store.current_closing_review(&prd_id).unwrap().unwrap();
+    (repo, state_dir, store, review, c1, c1_tree)
+}
+
+#[cfg(unix)]
+#[test]
+fn t002_each_qualified_program_runs_once_with_exact_args_and_no_fallback() {
+    use anvil_actions::closing::{ClosingRunConfig, run_closing_review};
+    use anvil_core::ClosingAttemptOutcome;
+
+    let cases = [
+        (
+            AllowlistedAgentCli::Claude,
+            "claude-fable-5-2",
+            "high",
+            "acceptEdits",
+        ),
+        (
+            AllowlistedAgentCli::Codex,
+            "gpt-6-astra",
+            "xhigh",
+            "workspace-write",
+        ),
+        (
+            AllowlistedAgentCli::Agy,
+            "gemini-4-neon",
+            "medium",
+            "accept-edits",
+        ),
+        (
+            AllowlistedAgentCli::Pi,
+            "claude-fable-5-2",
+            "low",
+            "read,bash,edit,write",
+        ),
+    ];
+
+    let runner = ActorId::new("closing-runner").unwrap();
+
+    for (cli, model, effort, expected_flag) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let (repo, _state_dir, store, review, _c1, _c1_tree) =
+            setup_t002_repo_and_due_review(dir.path(), "prog");
+        let stub_bin = dir.path().join("bin");
+        fs::create_dir_all(&stub_bin).unwrap();
+        let call_log = dir.path().join("invocations.log");
+
+        // Install stubs for ALL four programs so any fallback invocation would be caught.
+        for prog in AllowlistedAgentCli::ALL {
+            let body = format!(
+                "cat >/dev/null\nprintf '%s|%s\\n' '{}' \"$*\" >> '{}'\nprintf '{{\"requirements\":[],\"findings\":[]}}\\n' > ../findings.json\n",
+                prog.binary_name(),
+                call_log.display()
+            );
+            write_stub_executable(&stub_bin, prog.binary_name(), &body);
+        }
+
+        let path_override =
+            std::env::join_paths([stub_bin.as_path(), Path::new("/usr/bin"), Path::new("/bin")])
+                .unwrap();
+        let parent_env = vec![(OsString::from("PATH"), path_override.clone())];
+        let setting = format!("{} {} {}", cli.binary_name(), model, effort);
+
+        let outcome = run_closing_review(
+            &store,
+            &repo,
+            &review,
+            Some(&setting),
+            &AllowlistedAgentCli::ALL,
+            &parent_env,
+            Some(path_override.as_os_str()),
+            &ClosingRunConfig {
+                timeout_secs: 15,
+                ..ClosingRunConfig::default()
+            },
+            &runner,
+            Timestamp::now(),
+        )
+        .unwrap();
+
+        assert!(
+            outcome.succeeded,
+            "{}: {:?}",
+            cli.binary_name(),
+            outcome.failure_reason
+        );
+        assert_eq!(outcome.attempts, 1);
+        assert_eq!(outcome.final_outcome, ClosingAttemptOutcome::Succeeded);
+        assert!(
+            outcome
+                .findings_json
+                .as_deref()
+                .unwrap()
+                .contains("findings")
+        );
+        assert!(outcome.cleanup.removed_run_dir);
+
+        let lines: Vec<String> = fs::read_to_string(&call_log)
+            .unwrap()
+            .lines()
+            .map(ToOwned::to_owned)
+            .collect();
+        assert_eq!(
+            lines.len(),
+            1,
+            "expected exactly 1 invocation for {}",
+            cli.binary_name()
+        );
+        assert!(lines[0].starts_with(&format!("{}|", cli.binary_name())));
+        assert!(lines[0].contains(model), "missing model in {}", lines[0]);
+        assert!(lines[0].contains(effort), "missing effort in {}", lines[0]);
+        assert!(
+            lines[0].contains(expected_flag),
+            "missing write-mode flag in {}",
+            lines[0]
+        );
+
+        // Unqualified program must fail closed with zero fallback invocations.
+        let other_qualified: Vec<_> = AllowlistedAgentCli::ALL
+            .into_iter()
+            .filter(|c| *c != cli)
+            .collect();
+        let err = run_closing_review(
+            &store,
+            &repo,
+            &review,
+            Some(&setting),
+            &other_qualified,
+            &parent_env,
+            Some(path_override.as_os_str()),
+            &ClosingRunConfig::default(),
+            &runner,
+            Timestamp::now(),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind, anvil_actions::RefusalKind::InvalidInput);
+        assert_eq!(
+            fs::read_to_string(&call_log).unwrap().lines().count(),
+            1,
+            "unqualified program must NOT fall back to any other CLI"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn t002_retry_on_crash_or_unreadable_and_not_reviewed_with_notice_after_second_failure_or_timeout()
+{
+    use anvil_actions::closing::{
+        ClosingRunConfig, NOTICE_CLOSING_REVIEW_FAILED, run_closing_review,
+    };
+    use anvil_core::ClosingAttemptOutcome;
+
+    let runner = ActorId::new("closing-runner").unwrap();
+
+    // Case 1: Attempt 1 crashes, attempt 2 succeeds -> 1 retry recorded, overall succeeds.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let (repo, _state_dir, store, review, _c1, _c1_tree) =
+            setup_t002_repo_and_due_review(dir.path(), "retry-crash");
+        let stub_bin = dir.path().join("bin");
+        fs::create_dir_all(&stub_bin).unwrap();
+        let counter_file = dir.path().join("count");
+        let body = format!(
+            "cat >/dev/null\nif [ ! -f '{}' ]; then\n  touch '{}'\n  exit 1\nfi\nprintf '{{\"findings\":[]}}\\n' > ../findings.json\n",
+            counter_file.display(),
+            counter_file.display()
+        );
+        write_stub_executable(&stub_bin, "claude", &body);
+        let path_override =
+            std::env::join_paths([stub_bin.as_path(), Path::new("/usr/bin"), Path::new("/bin")])
+                .unwrap();
+        let parent_env = vec![(OsString::from("PATH"), path_override.clone())];
+
+        let outcome = run_closing_review(
+            &store,
+            &repo,
+            &review,
+            Some("claude claude-fable-5-2 high"),
+            &AllowlistedAgentCli::ALL,
+            &parent_env,
+            Some(path_override.as_os_str()),
+            &ClosingRunConfig {
+                timeout_secs: 15,
+                ..ClosingRunConfig::default()
+            },
+            &runner,
+            Timestamp::now(),
+        )
+        .unwrap();
+        assert!(outcome.succeeded);
+        assert_eq!(outcome.attempts, 2);
+        let attempts = store
+            .list_closing_review_attempts(Some(review.review_id.as_str()))
+            .unwrap();
+        assert!(
+            attempts
+                .iter()
+                .any(|a| a.attempt_number == 1 && a.outcome == ClosingAttemptOutcome::Crashed)
+        );
+        assert!(
+            attempts
+                .iter()
+                .any(|a| a.attempt_number == 2 && a.outcome == ClosingAttemptOutcome::Succeeded)
+        );
+    }
+
+    // Case 2: Both attempts write unreadable findings.json -> NotReviewed + single notice.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let (repo, state_dir, store, review, _c1, _c1_tree) =
+            setup_t002_repo_and_due_review(dir.path(), "unreadable");
+        let stub_bin = dir.path().join("bin");
+        fs::create_dir_all(&stub_bin).unwrap();
+        write_stub_executable(
+            &stub_bin,
+            "claude",
+            "cat >/dev/null\nprintf 'not-valid-json' > ../findings.json\n",
+        );
+        let path_override =
+            std::env::join_paths([stub_bin.as_path(), Path::new("/usr/bin"), Path::new("/bin")])
+                .unwrap();
+        let parent_env = vec![(OsString::from("PATH"), path_override.clone())];
+        let now = Timestamp::now();
+
+        let outcome = run_closing_review(
+            &store,
+            &repo,
+            &review,
+            Some("claude claude-fable-5-2 high"),
+            &AllowlistedAgentCli::ALL,
+            &parent_env,
+            Some(path_override.as_os_str()),
+            &ClosingRunConfig {
+                timeout_secs: 15,
+                ..ClosingRunConfig::default()
+            },
+            &runner,
+            now,
+        )
+        .unwrap();
+        assert!(!outcome.succeeded);
+        assert_eq!(outcome.attempts, 2);
+        assert_eq!(
+            outcome.final_outcome,
+            ClosingAttemptOutcome::UnreadableReport
+        );
+        assert!(outcome.cleanup.removed_run_dir);
+
+        let updated = store
+            .current_closing_review(&review.prd_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(updated.status, ClosingReviewStatus::NotReviewed);
+        assert!(updated.reason.as_deref().unwrap().contains("not reviewed"));
+
+        let notices = inspect_doctor_notices(&state_dir, now.checked_add_secs(5).unwrap()).unwrap();
+        let failed_notices: Vec<_> = notices
+            .iter()
+            .filter(|n| n.code == NOTICE_CLOSING_REVIEW_FAILED)
+            .collect();
+        assert_eq!(failed_notices.len(), 1);
+    }
+
+    // Case 3: Timeout on both attempts -> TimedOut + NotReviewed + single notice.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let (repo, state_dir, store, review, _c1, _c1_tree) =
+            setup_t002_repo_and_due_review(dir.path(), "timeout");
+        let stub_bin = dir.path().join("bin");
+        fs::create_dir_all(&stub_bin).unwrap();
+        write_stub_executable(&stub_bin, "claude", "cat >/dev/null\nsleep 10\n");
+        let path_override =
+            std::env::join_paths([stub_bin.as_path(), Path::new("/usr/bin"), Path::new("/bin")])
+                .unwrap();
+        let parent_env = vec![(OsString::from("PATH"), path_override.clone())];
+        let now = Timestamp::now();
+
+        let outcome = run_closing_review(
+            &store,
+            &repo,
+            &review,
+            Some("claude claude-fable-5-2 high"),
+            &AllowlistedAgentCli::ALL,
+            &parent_env,
+            Some(path_override.as_os_str()),
+            &ClosingRunConfig {
+                timeout_secs: 1,
+                ..ClosingRunConfig::default()
+            },
+            &runner,
+            now,
+        )
+        .unwrap();
+        assert!(!outcome.succeeded);
+        assert_eq!(outcome.attempts, 2);
+        assert_eq!(outcome.final_outcome, ClosingAttemptOutcome::TimedOut);
+
+        let updated = store
+            .current_closing_review(&review.prd_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(updated.status, ClosingReviewStatus::NotReviewed);
+        let notices = inspect_doctor_notices(&state_dir, now.checked_add_secs(5).unwrap()).unwrap();
+        assert_eq!(
+            notices
+                .iter()
+                .filter(|n| n.code == NOTICE_CLOSING_REVIEW_FAILED)
+                .count(),
+            1
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn t002_task_check_runs_immediately_during_review_check_without_slot_contention() {
+    use std::time::{Duration, Instant};
+
+    use anvil_actions::checks::{CheckRequest, CheckRunnerConfig, run_check};
+    use anvil_actions::closing::{
+        ClosingReviewFolderConfig, prepare_closing_review_folder, run_closing_review_check,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let (repo, state_dir, store, review, c1, c1_tree) =
+        setup_t002_repo_and_due_review(dir.path(), "parallel");
+    let ws = prepare_closing_review_folder(
+        &store,
+        &repo,
+        &review,
+        &ClosingReviewFolderConfig::default(),
+    )
+    .unwrap();
+
+    let started_marker = dir.path().join("review_check_started");
+    let finished_marker = dir.path().join("review_check_finished");
+    let review_cmd = format!(
+        "touch '{}' && sleep 1 && touch '{}' && echo review-ok",
+        started_marker.display(),
+        finished_marker.display()
+    );
+
+    let bg_state_dir = state_dir.clone();
+    let bg_ws = ws.clone();
+    let handle = std::thread::spawn(move || {
+        run_closing_review_check(&bg_state_dir, &bg_ws, "sh", &["-c", &review_cmd], 10, true)
+    });
+
+    // Wait until the review check is actively holding closing-checks.lock.
+    let wait_deadline = Instant::now() + Duration::from_secs(5);
+    while !started_marker.exists() {
+        assert!(Instant::now() < wait_deadline, "review check never started");
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert!(
+        !finished_marker.exists(),
+        "review check must still be running when task check starts"
+    );
+
+    // Run a task check in the SAME project immediately while the closing check is sleeping.
+    let task_start = Instant::now();
+    let task_outcome = run_check(
+        &store,
+        &CheckRequest {
+            task_id: TaskId::new("parallel:T001").unwrap(),
+            claim_id: None,
+            command: "echo task-ok".to_owned(),
+            commit_sha: c1,
+            tree_sha: c1_tree,
+            source_repo_dir: repo,
+            actor: ActorId::new("author").unwrap(),
+            now: Timestamp::now(),
+        },
+        &CheckRunnerConfig {
+            timeout_secs: 10,
+            ..CheckRunnerConfig::default()
+        },
+    )
+    .unwrap();
+    let task_elapsed = task_start.elapsed();
+    assert_eq!(task_outcome.result.exit_code, Some(0));
+    assert!(
+        !finished_marker.exists() || task_elapsed < Duration::from_millis(900),
+        "task check must not wait for closing review check slot (elapsed={task_elapsed:?})"
+    );
+
+    let review_out = handle.join().unwrap().unwrap();
+    assert_eq!(review_out.exit_code, Some(0));
+    assert!(!review_out.timed_out);
+    assert!(review_out.stdout.contains("review-ok"));
+}
