@@ -4489,6 +4489,16 @@ impl Store {
         projection::list_added_checks(&conn, task_id)
     }
 
+    /// List chronological `--add-check` and `--replace-check` mutations strictly after the task's
+    /// latest `TaskRevised` event that overwrote `verification_commands` (`R3-F002`).
+    pub fn list_task_local_check_mutations(
+        &self,
+        task_id: &TaskId,
+    ) -> Result<Vec<projection::TaskLocalCheckMutation>, StoreError> {
+        let conn = open_store_db(&self.db_path(), false)?;
+        projection::list_task_local_check_mutations(&conn, task_id)
+    }
+
     /// Atomically commit passing automatic check proofs AND transition `task_id` to `done`
     /// in one `state.lock`, one `events.jsonl` write+fsync, and one SQLite transaction (`T103`).
     ///
@@ -4505,6 +4515,7 @@ impl Store {
         self.commit_automatic_submit_pass_with_labels(
             task_id,
             claim_id,
+            None,
             results,
             Vec::new(),
             actor,
@@ -4514,11 +4525,14 @@ impl Store {
 
     /// Atomically commit passing automatic check proofs, optional post-check `TaskLabelRecorded`
     /// labels (e.g. `"tests changed"`, `"tests changed, not reviewed"`), AND transition `task_id`
-    /// to `done` in one `state.lock` transaction after verifying `active_claim_id` custody (`R2-07`).
+    /// to `done` in one `state.lock` transaction after verifying `active_claim_id` custody,
+    /// `expected_task_revision`, and active `pending_checks` status (`R2-07`, `R3-F001`).
+    #[allow(clippy::too_many_arguments)]
     pub fn commit_automatic_submit_pass_with_labels(
         &self,
         task_id: &TaskId,
         claim_id: Option<&ClaimId>,
+        expected_task_revision: Option<u64>,
         results: Vec<CheckCompletedData>,
         extra_labels: Vec<TaskLabelRecordedData>,
         actor: ActorId,
@@ -4573,6 +4587,22 @@ impl Store {
             now,
             |lock, conn| {
                 let task = projection::load_task(conn, task_id)?;
+                if let Some(expected_rev) = expected_task_revision
+                    && task.revision != expected_rev
+                {
+                    return Err(StoreError::TaskRevisionConflict {
+                        task_id: task_id.to_string(),
+                        expected_revision: expected_rev,
+                        actual_revision: task.revision,
+                        reason: "task revision changed while automatic checks were running"
+                            .to_owned(),
+                    });
+                }
+                let referenced_check_ids: std::collections::BTreeSet<&str> = results
+                    .iter()
+                    .filter_map(|r| r.check_id.as_deref())
+                    .collect();
+                verify_pending_checks_not_cancelled(conn, task_id, &referenced_check_ids)?;
                 if let Some(required_rev) = task.resubmission_required_revision
                     && results.iter().any(|r| r.reused_from_result_id.is_some())
                 {
@@ -4665,6 +4695,7 @@ impl Store {
         self.commit_automatic_submit_failure_with_labels(
             task_id,
             claim_id,
+            None,
             results,
             Vec::new(),
             pending_update,
@@ -4674,12 +4705,14 @@ impl Store {
     }
 
     /// Atomically record failed automatic check result(s) and optional `TaskLabelRecorded` labels
-    /// while verifying active claim custody under `state.lock` (`R3-01`, `R3-02`).
+    /// while verifying active claim custody, `expected_task_revision`, and active `pending_checks`
+    /// status under `state.lock` (`R3-01`, `R3-02`, `R3-F001`).
     #[allow(clippy::too_many_arguments)]
     pub fn commit_automatic_submit_failure_with_labels(
         &self,
         task_id: &TaskId,
         claim_id: Option<&ClaimId>,
+        expected_task_revision: Option<u64>,
         results: Vec<CheckCompletedData>,
         labels: Vec<TaskLabelRecordedData>,
         pending_update: Option<CheckQueuedData>,
@@ -4708,6 +4741,25 @@ impl Store {
             now,
             |lock, conn| {
                 let task = projection::load_task(conn, task_id)?;
+                if let Some(expected_rev) = expected_task_revision
+                    && task.revision != expected_rev
+                {
+                    return Err(StoreError::TaskRevisionConflict {
+                        task_id: task_id.to_string(),
+                        expected_revision: expected_rev,
+                        actual_revision: task.revision,
+                        reason: "task revision changed while automatic checks were running"
+                            .to_owned(),
+                    });
+                }
+                let mut referenced_check_ids: std::collections::BTreeSet<&str> = results
+                    .iter()
+                    .filter_map(|r| r.check_id.as_deref())
+                    .collect();
+                if let Some(ref pending) = pending_update {
+                    referenced_check_ids.insert(pending.check_id.as_str());
+                }
+                verify_pending_checks_not_cancelled(conn, task_id, &referenced_check_ids)?;
                 if let Some(expected_cid) = claim_id
                     && (!matches!(task.status, TaskStatus::Claimed | TaskStatus::InProgress)
                         || task.active_claim_id.as_ref() != Some(expected_cid))
@@ -7466,6 +7518,34 @@ fn validate_safe_oid(field: &str, raw: &str) -> Result<(), StoreError> {
         return Err(StoreError::InvalidCheckResult {
             reason: format!("{field} must be a valid non-zero 40- or 64-character hex Git OID"),
         });
+    }
+    Ok(())
+}
+
+fn verify_pending_checks_not_cancelled(
+    conn: &Connection,
+    task_id: &TaskId,
+    check_ids: &std::collections::BTreeSet<&str>,
+) -> Result<(), StoreError> {
+    if check_ids.is_empty() {
+        return Ok(());
+    }
+    for row in projection::list_pending_checks(conn, Some(task_id))? {
+        if check_ids.contains(row.check_id.as_str())
+            && matches!(
+                row.status,
+                PendingCheckStatus::Cancelled | PendingCheckStatus::Superseded
+            )
+        {
+            return Err(StoreError::Transition(
+                TransitionError::EvidenceGateFailed {
+                    reason: format!(
+                        "pending check `{}` for task {task_id} is no longer active (status={:?})",
+                        row.check_id, row.status
+                    ),
+                },
+            ));
+        }
     }
     Ok(())
 }

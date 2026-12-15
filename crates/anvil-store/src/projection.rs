@@ -3694,6 +3694,66 @@ pub(crate) fn list_added_checks(
     Ok(out)
 }
 
+/// Chronological task-local check mutation (`--add-check` or `--replace-check`) recorded after
+/// the task's latest `TaskRevised` event that overwrote `verification_commands` (`R3-F002`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TaskLocalCheckMutation {
+    Added(String),
+    Replaced { old: Option<String>, new: String },
+}
+
+/// Replay `events_index` in `seq ASC` order for `task_id`, returning only `--add-check` and
+/// `--replace-check` mutations strictly after the latest `TaskRevised` event with
+/// `verification_commands.is_some()` (`R3-F002`).
+pub(crate) fn list_task_local_check_mutations(
+    conn: &Connection,
+    task_id: &TaskId,
+) -> Result<Vec<TaskLocalCheckMutation>, StoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT payload_json
+         FROM events_index
+         WHERE action IN ('task_revised', 'task_check_added', 'task_label_recorded')
+           AND json_extract(payload_json, '$.data.task_id') = ?1
+         ORDER BY seq ASC",
+    )?;
+    let mut rows = stmt.query(params![task_id.as_str()])?;
+    let mut mutations = Vec::new();
+    while let Some(row) = rows.next()? {
+        let raw_json: String = row.get(0)?;
+        let payload: EventPayload = serde_json::from_str(&raw_json)?;
+        match payload {
+            EventPayload::TaskRevised(data) if data.verification_commands.is_some() => {
+                mutations.clear();
+            }
+            EventPayload::TaskCheckAdded(data) => {
+                let trimmed = data.command.trim();
+                if !trimmed.is_empty() {
+                    mutations.push(TaskLocalCheckMutation::Added(trimmed.to_owned()));
+                }
+            }
+            EventPayload::TaskLabelRecorded(data) => {
+                if let Some(ref new_cmd) = data.replaced_check_new {
+                    let new_trimmed = new_cmd.trim();
+                    if !new_trimmed.is_empty() {
+                        let old_trimmed = data
+                            .replaced_check_old
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned);
+                        mutations.push(TaskLocalCheckMutation::Replaced {
+                            old: old_trimmed,
+                            new: new_trimmed.to_owned(),
+                        });
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(mutations)
+}
+
 /// List recorded task labels (optionally filtered to `task_id`), ordered by `seq ASC`.
 pub(crate) fn list_task_labels(
     conn: &Connection,

@@ -1555,6 +1555,7 @@ fn finalize_prepared_results(
                 store.commit_automatic_submit_failure_with_labels(
                     &task.task_id,
                     active_claim.map(|c| &c.claim_id),
+                    Some(task.revision),
                     Vec::new(),
                     reject_labels,
                     pending_for_commit,
@@ -1582,6 +1583,7 @@ fn finalize_prepared_results(
         store.commit_automatic_submit_pass_with_labels(
             &task.task_id,
             active_claim.map(|c| &c.claim_id),
+            Some(task.revision),
             completed_payloads,
             pending_labels,
             actor.clone(),
@@ -1637,10 +1639,12 @@ fn finalize_prepared_results(
         });
     }
 
-    store.commit_automatic_submit_failure(
+    store.commit_automatic_submit_failure_with_labels(
         &task.task_id,
         active_claim.map(|c| &c.claim_id),
+        Some(task.revision),
         completed_payloads,
+        Vec::new(),
         pending_update,
         actor.clone(),
         now,

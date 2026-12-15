@@ -730,38 +730,24 @@ fn merge_task_local_checks(
     prd_commands: &[String],
 ) -> Result<Vec<String>, Refusal> {
     let mut merged = prd_commands.to_vec();
-    let mut labels = store.list_task_labels(Some(&existing.task_id))?;
-    labels.sort_by_key(|label| label.seq);
-    for label in labels {
-        if label.label != crate::changed_tests::CHECK_REPLACED_LABEL {
-            continue;
-        }
-        let (Some(old_cmd), Some(new_cmd)) = (
-            label.replaced_check_old.as_deref(),
-            label.replaced_check_new.as_deref(),
-        ) else {
-            continue;
-        };
-        let old_trimmed = old_cmd.trim();
-        let new_trimmed = new_cmd.trim();
-        if old_trimmed.is_empty() || new_trimmed.is_empty() {
-            continue;
-        }
-        if let Some(slot) = merged.iter_mut().find(|cmd| cmd.trim() == old_trimmed) {
-            *slot = new_trimmed.to_owned();
-        }
-    }
-    for added in store.list_added_checks(&existing.task_id)? {
-        let trimmed = added.trim();
-        if !trimmed.is_empty()
-            && existing
-                .verification_contract
-                .required_commands
-                .iter()
-                .any(|cmd| cmd.trim() == trimmed)
-            && !merged.iter().any(|cmd| cmd.trim() == trimmed)
-        {
-            merged.push(added);
+    for mutation in store.list_task_local_check_mutations(&existing.task_id)? {
+        match mutation {
+            anvil_store::TaskLocalCheckMutation::Added(cmd) => {
+                if !merged.iter().any(|existing_cmd| existing_cmd == &cmd) {
+                    merged.push(cmd);
+                }
+            }
+            anvil_store::TaskLocalCheckMutation::Replaced { old, new } => {
+                if let Some(old_cmd) = old {
+                    for slot in &mut merged {
+                        if slot == &old_cmd {
+                            *slot = new.clone();
+                        }
+                    }
+                } else if !merged.iter().any(|existing_cmd| existing_cmd == &new) {
+                    merged.push(new);
+                }
+            }
         }
     }
     Ok(merged)

@@ -896,6 +896,7 @@ fn r3_01_r3_02_r3_03_review_rejection_reopens_done_guards_custody_and_truncates_
         .commit_automatic_submit_failure_with_labels(
             &tid,
             Some(&active_cid),
+            None,
             Vec::new(),
             vec![anvil_core::TaskLabelRecordedData {
                 task_id: tid.clone(),
