@@ -341,6 +341,89 @@ pub fn parse_runner_test_count(runner: TestRunnerKind, output: &str) -> Option<u
     }
 }
 
+/// Parse failed test count for the five recognized test runners (`v0.6-delivery-closing:T003`, `R008`).
+///
+/// Returns `Some(n)` with `n >= 1` only when the runner explicitly reported at least one executed
+/// test failing — compile errors, collection errors, and zero-test runs return `None` or `Some(0)`.
+#[must_use]
+pub fn parse_runner_failed_test_count(runner: TestRunnerKind, output: &str) -> Option<u64> {
+    match runner {
+        TestRunnerKind::CargoTest => parse_cargo_test_failed_count(output),
+        TestRunnerKind::CargoNextest => parse_cargo_nextest_failed_count(output),
+        TestRunnerKind::Pytest => parse_pytest_failed_count(output),
+        TestRunnerKind::Vitest => parse_vitest_failed_count(output),
+        TestRunnerKind::GoTest => parse_go_test_failed_count(output),
+    }
+}
+
+fn parse_cargo_test_failed_count(output: &str) -> Option<u64> {
+    let mut saw_marker = false;
+    let mut failed: u64 = 0;
+    for line in output.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("test result:") {
+            saw_marker = true;
+            if let Some(n) = extract_number_before_word(rest, "failed") {
+                failed = failed.saturating_add(n);
+            }
+        }
+    }
+    saw_marker.then_some(failed)
+}
+
+fn parse_cargo_nextest_failed_count(output: &str) -> Option<u64> {
+    let lower = output.to_ascii_lowercase();
+    for line in lower.lines() {
+        if line.contains("summary")
+            && let Some(n) = extract_number_before_word(line, "failed")
+        {
+            return Some(n);
+        }
+    }
+    None
+}
+
+fn parse_pytest_failed_count(output: &str) -> Option<u64> {
+    let lower = output.to_ascii_lowercase();
+    let mut failed: u64 = 0;
+    let mut saw = false;
+    for line in lower.lines() {
+        if let Some(n) = extract_number_before_word(line, "failed") {
+            failed = failed.saturating_add(n);
+            saw = true;
+        }
+    }
+    if failed > 0 {
+        return Some(failed);
+    }
+    if lower.contains("error during collection") || lower.contains("interrupted:") {
+        return None;
+    }
+    saw.then_some(failed)
+}
+
+fn parse_vitest_failed_count(output: &str) -> Option<u64> {
+    let lower = output.to_ascii_lowercase();
+    let mut last_failed: Option<u64> = None;
+    for line in lower.lines() {
+        let trimmed = line.trim();
+        if (trimmed.starts_with("tests ") || trimmed.starts_with("tests\t"))
+            && let Some(n) = extract_number_before_word(trimmed, "failed")
+        {
+            last_failed = Some(n);
+        }
+    }
+    last_failed
+}
+
+fn parse_go_test_failed_count(output: &str) -> Option<u64> {
+    let failed = output
+        .lines()
+        .filter(|line| line.trim().starts_with("--- FAIL:"))
+        .count() as u64;
+    (failed > 0).then_some(failed)
+}
+
 fn parse_cargo_test_count(output: &str) -> Option<u64> {
     let mut saw_marker = false;
     let mut total: u64 = 0;
@@ -518,7 +601,7 @@ fn combine_output(stdout: &[u8], stderr: &[u8]) -> String {
     }
 }
 
-fn bound_extract(raw: &str) -> String {
+pub(crate) fn bound_extract(raw: &str) -> String {
     let redacted = redact_text(raw);
     let trimmed = redacted.trim();
     if trimmed.len() <= MAX_EXTRACT_BYTES {

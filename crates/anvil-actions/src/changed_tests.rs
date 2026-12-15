@@ -663,7 +663,7 @@ impl Drop for RemoveDirOnDrop {
     }
 }
 
-fn is_test_or_harness_path(path: &str) -> bool {
+pub(crate) fn is_test_or_harness_path(path: &str) -> bool {
     let lower = path.to_ascii_lowercase();
     let file_name = lower.rsplit('/').next().unwrap_or(&lower);
 
