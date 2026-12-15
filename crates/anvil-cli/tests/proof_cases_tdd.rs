@@ -1459,3 +1459,399 @@ fn proof_cases_tdd_ci_workflow_runs_published_proof_cases_test() {
         ".github/workflows/ci.yml `check` job must run `cargo test --locked -p anvil-cli --test proof_cases_tdd`"
     );
 }
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PastRejectionsReport {
+    caught_count: usize,
+    missed_count: usize,
+    missed_wrong_behaviour_count: usize,
+    derived_review_scope: String,
+    miss_reasons: Vec<(String, String)>,
+}
+
+const MAX_PAST_REJECTIONS_SAMPLE: usize = 30;
+const MAX_PUBLIC_REASON_CHARS: usize = 200;
+
+fn derive_r018_review_scope(
+    missed_count: usize,
+    missed_wrong_behaviour_count: usize,
+) -> &'static str {
+    // R018: if more than a quarter of the missed rejections named wrong behaviour,
+    // then `review_scope` starts as `all`.
+    if missed_wrong_behaviour_count.saturating_mul(4) > missed_count {
+        "all"
+    } else {
+        "labelled"
+    }
+}
+
+fn contains_private_excerpt_marker(text: &str) -> Option<&'static str> {
+    if anvil_core::redact_text(text) != text {
+        return Some("secret or credential literal");
+    }
+    let lower = text.to_ascii_lowercase();
+    for (needle, label) in [
+        ("/home/", "unix home path"),
+        ("/users/", "macos home path"),
+        ("/data/workspaces/", "workspace absolute path"),
+        ("c:\\users\\", "windows home path"),
+        ("localhost:", "localhost reference"),
+        (".ts.net", "tailnet hostname"),
+        ("-----begin ", "private key block"),
+        ("```", "verbatim code excerpt"),
+    ] {
+        if lower.contains(needle) {
+            return Some(label);
+        }
+    }
+    if text.contains('\n') || text.contains('\r') {
+        return Some("multiline excerpt");
+    }
+    if text.contains('@') {
+        return Some("email or handle excerpt");
+    }
+    None
+}
+
+fn validate_past_rejections(raw_json: &str) -> Result<PastRejectionsReport, String> {
+    let parsed: Value =
+        serde_json::from_str(raw_json).map_err(|e| format!("invalid past-rejections JSON: {e}"))?;
+    let obj = parsed
+        .as_object()
+        .ok_or_else(|| "docs/past-rejections.json root must be a JSON object".to_owned())?;
+
+    for forbidden_key in [
+        "private_text",
+        "private_excerpt",
+        "excerpt",
+        "raw_excerpt",
+        "raw_quote",
+        "raw_events",
+        "source_text",
+    ] {
+        if obj.contains_key(forbidden_key) {
+            return Err(format!(
+                "docs/past-rejections.json must not contain private excerpt field `{forbidden_key}`"
+            ));
+        }
+    }
+
+    let schema_version = obj
+        .get("schema_version")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| "missing integer `schema_version`".to_owned())?;
+    if schema_version != 1 {
+        return Err(format!("expected schema_version 1, got {schema_version}"));
+    }
+
+    let sample_cap = obj
+        .get("sample_cap")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| "missing integer `sample_cap`".to_owned())? as usize;
+    if sample_cap == 0 || sample_cap > MAX_PAST_REJECTIONS_SAMPLE {
+        return Err(format!(
+            "sample_cap must be in 1..={MAX_PAST_REJECTIONS_SAMPLE}, got {sample_cap}"
+        ));
+    }
+
+    let total_inspected = obj
+        .get("total_rejections_inspected")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| "missing integer `total_rejections_inspected`".to_owned())?
+        as usize;
+    if total_inspected == 0 || total_inspected > sample_cap {
+        return Err(format!(
+            "total_rejections_inspected ({total_inspected}) must be in 1..={sample_cap}"
+        ));
+    }
+
+    let without_sha = obj
+        .get("commits_without_surviving_sha")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| "missing integer `commits_without_surviving_sha`".to_owned())?
+        as usize;
+    let surviving_checked = obj
+        .get("surviving_commits_checked")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| "missing integer `surviving_commits_checked`".to_owned())?
+        as usize;
+    if without_sha + surviving_checked != total_inspected {
+        return Err(format!(
+            "commits_without_surviving_sha ({without_sha}) + surviving_commits_checked ({surviving_checked}) != total_rejections_inspected ({total_inspected})"
+        ));
+    }
+
+    let caught_count =
+        obj.get("caught_count")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| "missing integer `caught_count`".to_owned())? as usize;
+    let missed_count =
+        obj.get("missed_count")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| "missing integer `missed_count`".to_owned())? as usize;
+    if caught_count + missed_count != surviving_checked {
+        return Err(format!(
+            "caught_count ({caught_count}) + missed_count ({missed_count}) != surviving_commits_checked ({surviving_checked})"
+        ));
+    }
+
+    let missed_wrong_behaviour_count = obj
+        .get("missed_wrong_behaviour_count")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| "missing integer `missed_wrong_behaviour_count`".to_owned())?
+        as usize;
+
+    let caught_arr = obj
+        .get("caught")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "missing array `caught`".to_owned())?;
+    if caught_arr.len() != caught_count {
+        return Err(format!(
+            "caught array length ({}) != caught_count ({caught_count})",
+            caught_arr.len()
+        ));
+    }
+
+    let missed_arr = obj
+        .get("missed")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "missing array `missed`".to_owned())?;
+    if missed_arr.len() != missed_count {
+        return Err(format!(
+            "missed array length ({}) != missed_count ({missed_count})",
+            missed_arr.len()
+        ));
+    }
+
+    let mut seen_ids = std::collections::BTreeSet::new();
+    for (idx, item) in caught_arr.iter().enumerate() {
+        let entry = item
+            .as_object()
+            .ok_or_else(|| format!("caught[{idx}] must be a JSON object"))?;
+        for forbidden_key in ["private_text", "private_excerpt", "excerpt", "raw_quote"] {
+            if entry.contains_key(forbidden_key) {
+                return Err(format!(
+                    "caught[{idx}] must not contain private excerpt field `{forbidden_key}`"
+                ));
+            }
+        }
+        let id = entry
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| format!("caught[{idx}] missing non-empty `id`"))?;
+        if !seen_ids.insert(id.to_owned()) {
+            return Err(format!("duplicate rejection id `{id}`"));
+        }
+        let reason = entry
+            .get("reason")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| format!("caught[{idx}] (`{id}`) missing non-empty `reason`"))?;
+        if reason.chars().count() > MAX_PUBLIC_REASON_CHARS {
+            return Err(format!(
+                "caught[{idx}] (`{id}`) reason exceeds {MAX_PUBLIC_REASON_CHARS} chars"
+            ));
+        }
+        if let Some(marker) = contains_private_excerpt_marker(reason) {
+            return Err(format!(
+                "caught[{idx}] (`{id}`) reason contains forbidden private excerpt ({marker})"
+            ));
+        }
+    }
+
+    let mut observed_wrong_behaviour = 0usize;
+    let mut miss_reasons = Vec::with_capacity(missed_arr.len());
+    for (idx, item) in missed_arr.iter().enumerate() {
+        let entry = item
+            .as_object()
+            .ok_or_else(|| format!("missed[{idx}] must be a JSON object"))?;
+        for forbidden_key in ["private_text", "private_excerpt", "excerpt", "raw_quote"] {
+            if entry.contains_key(forbidden_key) {
+                return Err(format!(
+                    "missed[{idx}] must not contain private excerpt field `{forbidden_key}`"
+                ));
+            }
+        }
+        let id = entry
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| format!("missed[{idx}] missing non-empty `id`"))?;
+        if !seen_ids.insert(id.to_owned()) {
+            return Err(format!("duplicate rejection id `{id}`"));
+        }
+        let category = entry
+            .get("reason_category")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| format!("missed[{idx}] (`{id}`) missing non-empty `reason_category`"))?;
+        if let Some(marker) = contains_private_excerpt_marker(category) {
+            return Err(format!(
+                "missed[{idx}] (`{id}`) reason_category contains forbidden private excerpt ({marker})"
+            ));
+        }
+        let names_wrong_behaviour = entry
+            .get("names_wrong_behaviour")
+            .and_then(Value::as_bool)
+            .ok_or_else(|| {
+                format!("missed[{idx}] (`{id}`) missing boolean `names_wrong_behaviour`")
+            })?;
+        if names_wrong_behaviour {
+            observed_wrong_behaviour += 1;
+        }
+        let reason = entry
+            .get("reason")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| format!("missed[{idx}] (`{id}`) missing non-empty `reason`"))?;
+        if reason.chars().count() > MAX_PUBLIC_REASON_CHARS {
+            return Err(format!(
+                "missed[{idx}] (`{id}`) reason exceeds {MAX_PUBLIC_REASON_CHARS} chars"
+            ));
+        }
+        if let Some(marker) = contains_private_excerpt_marker(reason) {
+            return Err(format!(
+                "missed[{idx}] (`{id}`) reason contains forbidden private excerpt ({marker})"
+            ));
+        }
+        miss_reasons.push((id.to_owned(), reason.to_owned()));
+    }
+
+    if observed_wrong_behaviour != missed_wrong_behaviour_count {
+        return Err(format!(
+            "missed_wrong_behaviour_count ({missed_wrong_behaviour_count}) != observed wrong-behaviour misses ({observed_wrong_behaviour})"
+        ));
+    }
+
+    let derived_review_scope = obj
+        .get("derived_review_scope")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "missing string `derived_review_scope`".to_owned())?;
+    let expected_scope = derive_r018_review_scope(missed_count, missed_wrong_behaviour_count);
+    if derived_review_scope != expected_scope {
+        return Err(format!(
+            "derived_review_scope `{derived_review_scope}` does not match R018 expectation `{expected_scope}` ({missed_wrong_behaviour_count}/{missed_count} wrong-behaviour misses)"
+        ));
+    }
+
+    // Final whole-file hygiene scan against raw JSON text.
+    for (needle, label) in [
+        ("/home/", "unix home path"),
+        ("/Users/", "macos home path"),
+        ("/data/workspaces/", "workspace absolute path"),
+        ("localhost:", "localhost reference"),
+        (".ts.net", "tailnet hostname"),
+    ] {
+        if raw_json.contains(needle) {
+            return Err(format!(
+                "docs/past-rejections.json contains forbidden private reference ({label})"
+            ));
+        }
+    }
+
+    Ok(PastRejectionsReport {
+        caught_count,
+        missed_count,
+        missed_wrong_behaviour_count,
+        derived_review_scope: derived_review_scope.to_owned(),
+        miss_reasons,
+    })
+}
+
+#[test]
+fn gap_history_2_past_rejections_report_counts_reasons_and_r018_review_scope() {
+    let root = repo_root();
+    let raw = fs::read_to_string(root.join("docs/past-rejections.json"))
+        .expect("docs/past-rejections.json must exist");
+    let report = validate_past_rejections(&raw)
+        .expect("committed docs/past-rejections.json must satisfy R018 and public-safe hygiene");
+
+    assert_eq!(report.caught_count, 1);
+    assert_eq!(report.missed_count, 13);
+    assert_eq!(report.missed_wrong_behaviour_count, 12);
+    assert_eq!(report.miss_reasons.len(), report.missed_count);
+    assert!(
+        report
+            .miss_reasons
+            .iter()
+            .all(|(_, r)| !r.trim().is_empty()),
+        "every missed rejection must carry a non-empty reason"
+    );
+    assert_eq!(
+        report.derived_review_scope,
+        derive_r018_review_scope(report.missed_count, report.missed_wrong_behaviour_count)
+    );
+    assert_eq!(report.derived_review_scope, "all");
+
+    // Verify docs/proof.md links docs/past-rejections.json and reports the derived review_scope.
+    let proof_md =
+        fs::read_to_string(root.join("docs/proof.md")).expect("docs/proof.md must exist");
+    assert!(
+        proof_md.contains("past-rejections.json"),
+        "docs/proof.md must link docs/past-rejections.json"
+    );
+    assert!(
+        proof_md.contains("Derived `review_scope` (R018)"),
+        "docs/proof.md must report the R018 derived review_scope"
+    );
+}
+
+#[test]
+fn gap_mkt_b_14_past_rejections_validator_rejects_missing_reason_private_excerpt_and_wrong_scope() {
+    let root = repo_root();
+    let raw = fs::read_to_string(root.join("docs/past-rejections.json"))
+        .expect("docs/past-rejections.json must exist");
+    let base: Value = serde_json::from_str(&raw).expect("valid json");
+
+    // 1. Missing/empty reason on a missed rejection must fail.
+    let mut missing_reason = base.clone();
+    missing_reason["missed"][0]["reason"] = Value::String("   ".to_owned());
+    let err = validate_past_rejections(&serde_json::to_string(&missing_reason).unwrap())
+        .expect_err("blank miss reason must fail");
+    assert!(err.contains("reason"), "unexpected error: {err}");
+
+    // 2. Private excerpt (home path, multiline verbatim quote, or private_excerpt field) must fail.
+    let mut home_leak = base.clone();
+    home_leak["missed"][0]["reason"] =
+        Value::String("Failed in /home/alice/private-repo/src/lib.rs".to_owned());
+    let err = validate_past_rejections(&serde_json::to_string(&home_leak).unwrap())
+        .expect_err("personal home path must fail");
+    assert!(err.contains("private excerpt"), "unexpected error: {err}");
+
+    let mut excerpt_field = base.clone();
+    excerpt_field["missed"][0]["private_excerpt"] = Value::String("secret diff".to_owned());
+    let err = validate_past_rejections(&serde_json::to_string(&excerpt_field).unwrap())
+        .expect_err("private_excerpt field must fail");
+    assert!(err.contains("private_excerpt"), "unexpected error: {err}");
+
+    let mut multiline_quote = base.clone();
+    multiline_quote["missed"][0]["reason"] = Value::String("line1\nline2".to_owned());
+    let err = validate_past_rejections(&serde_json::to_string(&multiline_quote).unwrap())
+        .expect_err("multiline excerpt must fail");
+    assert!(err.contains("multiline excerpt"), "unexpected error: {err}");
+
+    // 3. Wrong derived_review_scope must fail, and R018 boundary (exact 1/4 vs > 1/4) must hold.
+    let mut wrong_scope = base.clone();
+    wrong_scope["derived_review_scope"] = Value::String("labelled".to_owned());
+    let err = validate_past_rejections(&serde_json::to_string(&wrong_scope).unwrap())
+        .expect_err("mismatched derived_review_scope must fail");
+    assert!(err.contains("R018"), "unexpected error: {err}");
+
+    assert_eq!(derive_r018_review_scope(4, 1), "labelled");
+    assert_eq!(derive_r018_review_scope(4, 2), "all");
+    assert_eq!(derive_r018_review_scope(0, 0), "labelled");
+
+    // 4. Exceeding the 30-rejection cap must fail.
+    let mut over_cap = base;
+    over_cap["sample_cap"] = Value::from(31);
+    assert!(
+        validate_past_rejections(&serde_json::to_string(&over_cap).unwrap()).is_err(),
+        "sample_cap > 30 must fail"
+    );
+}
