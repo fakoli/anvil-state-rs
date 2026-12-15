@@ -25,11 +25,13 @@ use anvil_core::{
     ClosingFindingTestPhase, ClosingFindingTestRecordedData, ClosingRequirementResult,
     ClosingRequirementStatus, ClosingReviewRecordedData, ClosingReviewStatus, NoticeInput,
     NoticeKind, PrdId, RawClosingFinding, RawClosingReport, RawClosingRequirement,
-    RawClosingRequirementStatus, TaskId, Timestamp, contains_disallowed_secret_input,
-    is_bidi_control, is_collect_only_test_command, parse_prd, parse_untrusted_closing_report,
-    redact_text,
+    RawClosingRequirementStatus, TaskId, TaskPriority, TaskStatus, Timestamp,
+    closing_review_repair_description, contains_disallowed_secret_input, is_bidi_control,
+    is_collect_only_test_command, parse_prd, parse_untrusted_closing_report, redact_text,
 };
-use anvil_store::{ClosingReviewView, ReadOnlyStore, Store};
+use anvil_store::{ClosingFindingView, ClosingReviewView, ReadOnlyStore, Store, TaskView};
+
+use crate::add::{ClosingTaskRequest, add_closing_task};
 
 use crate::changed_tests::is_test_or_harness_path;
 use crate::closing::{
@@ -1575,4 +1577,552 @@ fn sanitize_untrusted_text(raw: &str, max_bytes: usize, fallback: &str) -> Strin
     } else {
         bounded
     }
+}
+
+// ---------------------------------------------------------------------------
+// T104: Route confirmed findings into corrective tasks, verified links, or owner inbox
+// ---------------------------------------------------------------------------
+
+/// Routing action taken for one closing-review finding (`R009`-`R011`, `T104`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClosingFindingRouteAction {
+    /// Confirmed finding broke a PRD requirement -> created a high-priority corrective small task
+    /// with the finding's test plus all checks of tasks in the carrying feature (`R009`).
+    CreatedRequirementTask {
+        task_id: TaskId,
+        priority: TaskPriority,
+        checks: Vec<String>,
+    },
+    /// Confirmed low-impact out-of-plan finding linked to an open covering task (`R010`).
+    LinkedExistingOpenTask { task_id: TaskId },
+    /// Confirmed low-impact out-of-plan finding -> created a low-priority corrective small task
+    /// without waiting for owner approval (`R010`, `D006`).
+    CreatedOutOfPlanTask {
+        task_id: TaskId,
+        priority: TaskPriority,
+        checks: Vec<String>,
+    },
+    /// Confirmed high-impact out-of-plan finding queued in the owner inbox (`R011`).
+    QueuedForOwnerInbox,
+    /// Finding was already routed/linked/queued/resolved on an earlier run (idempotent restart).
+    ReusedExisting {
+        status: ClosingFindingStatus,
+        linked_task_id: Option<TaskId>,
+    },
+    /// Finding was unconfirmed and creates no work (`R008`).
+    SkippedUnconfirmed,
+}
+
+/// Per-finding routing outcome (`T104`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClosingFindingRouteResult {
+    pub finding_id: String,
+    pub action: ClosingFindingRouteAction,
+}
+
+/// Summary of routing all findings for one closing review (`T104`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClosingRoutingSummary {
+    pub review_id: String,
+    pub prd_id: PrdId,
+    pub results: Vec<ClosingFindingRouteResult>,
+    pub created_tasks: Vec<TaskId>,
+    pub linked_existing_tasks: Vec<TaskId>,
+    pub awaiting_owner_count: usize,
+    pub reused_existing_count: usize,
+}
+
+/// Classification of one owner-inbox entry (`R011`, `T104`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClosingOwnerInboxKind {
+    /// Confirmed high-impact finding outside the PRD's plan (`R011`).
+    HighImpactOutOfPlan,
+    /// Confirmed finding whose corrective small task was blocked by an agent with a reason (`R011`).
+    DisputedByAgent {
+        task_id: TaskId,
+        disputed_reason: String,
+    },
+}
+
+/// Single deduplicated owner-inbox entry for a closing finding awaiting an owner decision (`R011`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClosingOwnerInboxEntry {
+    pub review_id: String,
+    pub finding_id: String,
+    pub prd_id: PrdId,
+    pub title: String,
+    pub user_impact: String,
+    pub test_command: String,
+    pub test_commit_ref: Option<String>,
+    pub kind: ClosingOwnerInboxKind,
+}
+
+/// Return `true` iff `candidate` is an open task whose title, description, or acceptance criteria
+/// genuinely cover `finding` (`R010`, `T104`).
+///
+/// A shared file in `candidate.conflict_files` alone is NEVER sufficient to link a finding.
+#[must_use]
+pub fn open_task_covers_finding(finding: &ClosingFindingView, candidate: &TaskView) -> bool {
+    let is_open = matches!(
+        candidate.status,
+        TaskStatus::Drafted
+            | TaskStatus::Reviewed
+            | TaskStatus::Ready
+            | TaskStatus::Claimed
+            | TaskStatus::NeedsReview
+    );
+    if !is_open {
+        return false;
+    }
+
+    let finding_marker = format!(
+        "Closing finding: {} / {}",
+        finding.review_id, finding.finding_id
+    );
+    if candidate.description.contains(&finding_marker) {
+        return false;
+    }
+
+    let finding_tokens =
+        extract_coverage_tokens(&format!("{} {}", finding.title, finding.user_impact));
+    if finding_tokens.len() < 2 {
+        return false;
+    }
+
+    let mut task_text = format!("{} {}", candidate.title, candidate.description);
+    for ac in &candidate.acceptance_criteria {
+        task_text.push(' ');
+        task_text.push_str(ac);
+    }
+    let task_tokens = extract_coverage_tokens(&task_text);
+    let shared = finding_tokens.intersection(&task_tokens).count();
+    shared >= 2
+}
+
+fn extract_coverage_tokens(text: &str) -> BTreeSet<String> {
+    const STOPWORDS: &[&str] = &[
+        "about", "after", "again", "before", "being", "between", "check", "checks", "code",
+        "could", "does", "error", "errors", "fail", "failed", "fails", "file", "files", "finding",
+        "from", "have", "into", "issue", "more", "must", "need", "needs", "none", "only", "other",
+        "path", "paths", "plan", "report", "review", "should", "small", "some", "still", "task",
+        "tasks", "test", "tests", "that", "their", "them", "then", "there", "these", "this",
+        "under", "user", "users", "when", "where", "which", "while", "with", "without", "work",
+    ];
+    let mut out = BTreeSet::new();
+    for raw in text.split(|c: char| !c.is_ascii_alphanumeric() && c != '_') {
+        let lower = raw.to_ascii_lowercase();
+        if lower.len() < 4 || lower.chars().all(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        if STOPWORDS.contains(&lower.as_str()) {
+            continue;
+        }
+        out.insert(lower);
+    }
+    out
+}
+
+/// Route all confirmed findings of `review_id` under `R009`-`R011` (`T104`).
+///
+/// Idempotent across runner restarts and duplicate calls: if a finding is already linked,
+/// awaiting owner, resolved, or left by owner — or if a corrective task carrying its
+/// `Closing finding: <review_id> / <finding_id>` marker already exists — reuses the existing
+/// task/state and creates zero duplicates.
+pub fn route_confirmed_findings(
+    store: &Store,
+    review_id: &str,
+    actor: &ActorId,
+    now: Timestamp,
+) -> Result<ClosingRoutingSummary, Refusal> {
+    crate::require_not_closing_process("closing:route_findings")?;
+
+    let review = store
+        .list_closing_reviews(None)?
+        .into_iter()
+        .find(|r| r.review_id == review_id)
+        .ok_or_else(|| {
+            Refusal::new(RefusalKind::NotFound)
+                .with_detail(format!("closing review {review_id} was not found"))
+        })?;
+    if review.status == ClosingReviewStatus::Superseded {
+        return Err(Refusal::new(RefusalKind::InvalidInput)
+            .with_detail(format!("closing review {review_id} has been superseded")));
+    }
+
+    let ro = ReadOnlyStore::open_consistent_read(store.state_dir())?;
+    let approved_prd = ro.load_approved_prd(&review.prd_id)?;
+    let parsed_prd = parse_prd(&approved_prd.markdown).map_err(|err| {
+        Refusal::new(RefusalKind::CoreError)
+            .with_detail(format!("parse approved PRD {}: {err}", review.prd_id))
+    })?;
+
+    let mut all_tasks = store.list_tasks()?;
+    let findings = store.list_closing_findings(Some(review_id))?;
+
+    let mut results = Vec::with_capacity(findings.len());
+    let mut created_tasks = Vec::new();
+    let mut linked_existing_tasks = Vec::new();
+    let mut awaiting_owner_count = 0usize;
+    let mut reused_existing_count = 0usize;
+
+    for finding in findings {
+        match finding.status {
+            ClosingFindingStatus::Unconfirmed => {
+                results.push(ClosingFindingRouteResult {
+                    finding_id: finding.finding_id,
+                    action: ClosingFindingRouteAction::SkippedUnconfirmed,
+                });
+                continue;
+            }
+            ClosingFindingStatus::Linked
+            | ClosingFindingStatus::AwaitingOwner
+            | ClosingFindingStatus::Resolved
+            | ClosingFindingStatus::LeftByOwner => {
+                if finding.status == ClosingFindingStatus::AwaitingOwner {
+                    awaiting_owner_count += 1;
+                }
+                reused_existing_count += 1;
+                results.push(ClosingFindingRouteResult {
+                    finding_id: finding.finding_id,
+                    action: ClosingFindingRouteAction::ReusedExisting {
+                        status: finding.status,
+                        linked_task_id: finding.linked_task_id,
+                    },
+                });
+                continue;
+            }
+            ClosingFindingStatus::Confirmed => {}
+        }
+
+        // Crash-recovery deduplication: if a corrective task for this `(review_id, finding_id)`
+        // was already created before a crash, link to it instead of creating a duplicate (`AC4`).
+        let marker = format!(
+            "Closing finding: {} / {}",
+            review.review_id, finding.finding_id
+        );
+        if let Some(existing) = all_tasks
+            .iter()
+            .find(|t| t.prd_id == review.prd_id && t.description.contains(&marker))
+        {
+            let existing_id = existing.task_id.clone();
+            record_finding_status_update(
+                store,
+                &finding,
+                ClosingFindingStatus::Linked,
+                None,
+                Some(existing_id.clone()),
+                finding.disputed_reason.clone(),
+                actor,
+                now,
+            )?;
+            reused_existing_count += 1;
+            results.push(ClosingFindingRouteResult {
+                finding_id: finding.finding_id,
+                action: ClosingFindingRouteAction::ReusedExisting {
+                    status: ClosingFindingStatus::Linked,
+                    linked_task_id: Some(existing_id),
+                },
+            });
+            continue;
+        }
+
+        // R009: Confirmed finding breaking a PRD requirement -> high-priority small task with
+        // reviewer's test + feature checks, even if reviewer supplied a linked_task_id.
+        if let Some(ref req_id) = finding.requirement_id {
+            let checks = collect_requirement_feature_checks(
+                &finding.test_command,
+                &parsed_prd,
+                &all_tasks,
+                &review.prd_id,
+                req_id,
+            );
+            let description = closing_review_repair_description(
+                &review.review_id,
+                &finding.finding_id,
+                &finding.user_impact,
+                finding.test_commit_ref.as_deref(),
+            );
+            let added = add_closing_task(
+                store,
+                ClosingTaskRequest {
+                    prd_id: review.prd_id.clone(),
+                    title: finding.title.clone(),
+                    description,
+                    priority: TaskPriority::High,
+                    checks: checks.clone(),
+                    files: Vec::new(),
+                    actor: actor.clone(),
+                    now,
+                },
+            )?;
+            record_finding_status_update(
+                store,
+                &finding,
+                ClosingFindingStatus::Linked,
+                None,
+                Some(added.task_id.clone()),
+                None,
+                actor,
+                now,
+            )?;
+            created_tasks.push(added.task_id.clone());
+            all_tasks = store.list_tasks()?;
+            results.push(ClosingFindingRouteResult {
+                finding_id: finding.finding_id,
+                action: ClosingFindingRouteAction::CreatedRequirementTask {
+                    task_id: added.task_id,
+                    priority: TaskPriority::High,
+                    checks,
+                },
+            });
+            continue;
+        }
+
+        // R011: High-impact out-of-plan finding waits in the owner inbox; create NO task yet.
+        if finding.high_impact {
+            record_finding_status_update(
+                store,
+                &finding,
+                ClosingFindingStatus::AwaitingOwner,
+                Some("high-impact finding outside PRD plan awaiting owner decision".to_owned()),
+                None,
+                None,
+                actor,
+                now,
+            )?;
+            awaiting_owner_count += 1;
+            results.push(ClosingFindingRouteResult {
+                finding_id: finding.finding_id,
+                action: ClosingFindingRouteAction::QueuedForOwnerInbox,
+            });
+            continue;
+        }
+
+        // R010: Low-impact out-of-plan finding links to a covering open task if supplied & valid,
+        // otherwise creates a low-priority small task automatically without owner approval (`D006`).
+        if let Some(ref candidate_id) = finding.linked_task_id
+            && let Some(candidate) = all_tasks.iter().find(|t| t.task_id == *candidate_id)
+            && open_task_covers_finding(&finding, candidate)
+        {
+            let linked_id = candidate.task_id.clone();
+            record_finding_status_update(
+                store,
+                &finding,
+                ClosingFindingStatus::Linked,
+                Some(format!("linked to covering open task {linked_id}")),
+                Some(linked_id.clone()),
+                None,
+                actor,
+                now,
+            )?;
+            linked_existing_tasks.push(linked_id.clone());
+            results.push(ClosingFindingRouteResult {
+                finding_id: finding.finding_id,
+                action: ClosingFindingRouteAction::LinkedExistingOpenTask { task_id: linked_id },
+            });
+            continue;
+        }
+
+        let checks = vec![finding.test_command.clone()];
+        let description = closing_review_repair_description(
+            &review.review_id,
+            &finding.finding_id,
+            &finding.user_impact,
+            finding.test_commit_ref.as_deref(),
+        );
+        let added = add_closing_task(
+            store,
+            ClosingTaskRequest {
+                prd_id: review.prd_id.clone(),
+                title: finding.title.clone(),
+                description,
+                priority: TaskPriority::Low,
+                checks: checks.clone(),
+                files: Vec::new(),
+                actor: actor.clone(),
+                now,
+            },
+        )?;
+        record_finding_status_update(
+            store,
+            &finding,
+            ClosingFindingStatus::Linked,
+            None,
+            Some(added.task_id.clone()),
+            None,
+            actor,
+            now,
+        )?;
+        created_tasks.push(added.task_id.clone());
+        all_tasks = store.list_tasks()?;
+        results.push(ClosingFindingRouteResult {
+            finding_id: finding.finding_id,
+            action: ClosingFindingRouteAction::CreatedOutOfPlanTask {
+                task_id: added.task_id,
+                priority: TaskPriority::Low,
+                checks,
+            },
+        });
+    }
+
+    Ok(ClosingRoutingSummary {
+        review_id: review.review_id,
+        prd_id: review.prd_id,
+        results,
+        created_tasks,
+        linked_existing_tasks,
+        awaiting_owner_count,
+        reused_existing_count,
+    })
+}
+
+/// Record an agent dispute when a corrective small task is blocked with a reason (`R011`, `T104`).
+///
+/// Moves the linked finding into `ClosingFindingStatus::AwaitingOwner` with `disputed_reason`
+/// so the owner inbox displays a single entry for the disputed finding.
+pub fn dispute_closing_finding_on_task_block(
+    store: &Store,
+    task_id: &TaskId,
+    reason: &str,
+    actor: &ActorId,
+    now: Timestamp,
+) -> Result<Option<String>, Refusal> {
+    crate::require_not_closing_process("closing:dispute_finding")?;
+    let trimmed = reason.trim();
+    if trimmed.is_empty() {
+        return Err(
+            Refusal::new(RefusalKind::InvalidInput).with_detail("dispute block reason is required")
+        );
+    }
+    let safe_reason = sanitize_untrusted_text(trimmed, MAX_FINDING_REASON_BYTES, "disputed");
+
+    let findings = store.list_closing_findings(None)?;
+    let Some(finding) = findings.into_iter().find(|f| {
+        f.linked_task_id.as_ref() == Some(task_id)
+            && matches!(
+                f.status,
+                ClosingFindingStatus::Linked | ClosingFindingStatus::AwaitingOwner
+            )
+    }) else {
+        return Ok(None);
+    };
+
+    record_finding_status_update(
+        store,
+        &finding,
+        ClosingFindingStatus::AwaitingOwner,
+        Some(format!("disputed by agent blocking {task_id}")),
+        finding.linked_task_id.clone(),
+        Some(safe_reason),
+        actor,
+        now,
+    )?;
+    Ok(Some(finding.finding_id))
+}
+
+/// List all deduplicated owner-inbox entries for closing findings awaiting an owner decision (`R011`, `T104`).
+pub fn list_owner_closing_inbox(store: &Store) -> Result<Vec<ClosingOwnerInboxEntry>, Refusal> {
+    let findings = store.list_closing_findings(None)?;
+    let mut seen: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut entries = Vec::new();
+    for f in findings {
+        if f.status != ClosingFindingStatus::AwaitingOwner {
+            continue;
+        }
+        if !seen.insert((f.review_id.clone(), f.finding_id.clone())) {
+            continue;
+        }
+        let kind = match (f.linked_task_id, f.disputed_reason) {
+            (Some(task_id), Some(disputed_reason)) => ClosingOwnerInboxKind::DisputedByAgent {
+                task_id,
+                disputed_reason,
+            },
+            _ => ClosingOwnerInboxKind::HighImpactOutOfPlan,
+        };
+        entries.push(ClosingOwnerInboxEntry {
+            review_id: f.review_id,
+            finding_id: f.finding_id,
+            prd_id: f.prd_id,
+            title: f.title,
+            user_impact: f.user_impact,
+            test_command: f.test_command,
+            test_commit_ref: f.test_commit_ref,
+            kind,
+        });
+    }
+    Ok(entries)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_finding_status_update(
+    store: &Store,
+    finding: &ClosingFindingView,
+    status: ClosingFindingStatus,
+    status_reason: Option<String>,
+    linked_task_id: Option<TaskId>,
+    disputed_reason: Option<String>,
+    actor: &ActorId,
+    now: Timestamp,
+) -> Result<(), Refusal> {
+    let _ = store.record_closing_finding(
+        ClosingFindingRecordedData {
+            finding_id: finding.finding_id.clone(),
+            review_id: finding.review_id.clone(),
+            prd_id: finding.prd_id.clone(),
+            title: finding.title.clone(),
+            user_impact: finding.user_impact.clone(),
+            test_command: finding.test_command.clone(),
+            requirement_id: finding.requirement_id.clone(),
+            high_impact: finding.high_impact,
+            test_commit_ref: finding.test_commit_ref.clone(),
+            status,
+            status_reason,
+            linked_task_id,
+            disputed_reason,
+        },
+        actor.clone(),
+        now,
+    )?;
+    Ok(())
+}
+
+fn collect_requirement_feature_checks(
+    finding_test_command: &str,
+    parsed_prd: &anvil_core::ParsedPrd,
+    all_tasks: &[TaskView],
+    prd_id: &PrdId,
+    req_id: &str,
+) -> Vec<String> {
+    let mut checks = vec![finding_test_command.to_owned()];
+    let carrying_features: BTreeSet<&str> = parsed_prd
+        .features
+        .iter()
+        .filter(|f| f.requirements.iter().any(|r| r == req_id))
+        .map(|f| f.id.as_str())
+        .collect();
+
+    for parsed_task in &parsed_prd.tasks {
+        if !carrying_features.contains(parsed_task.feature_id.as_str()) {
+            continue;
+        }
+        let store_task = all_tasks.iter().find(|t| {
+            t.prd_id == *prd_id
+                && (t.task_id == parsed_task.id
+                    || t.task_id.bare_part() == parsed_task.id.bare_part())
+        });
+        if let Some(task) = store_task {
+            for cmd in &task.verification_contract.required_commands {
+                if !checks.contains(cmd) {
+                    checks.push(cmd.clone());
+                }
+            }
+        } else {
+            for chk in &parsed_task.verification_checks {
+                if !checks.contains(&chk.command) {
+                    checks.push(chk.command.clone());
+                }
+            }
+        }
+    }
+    checks
 }

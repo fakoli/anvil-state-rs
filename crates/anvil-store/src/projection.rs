@@ -554,6 +554,7 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
         }
         EventPayload::TaskCreated(data) => {
             let unplanned = data.origin == Some(anvil_core::TaskOrigin::Unplanned);
+            let closing_review = data.origin == Some(anvil_core::TaskOrigin::ClosingReview);
             let owner = small_list_owner(tx)?;
             if unplanned {
                 if data.task_id.prd_prefix() != Some(TaskId::SMALL_LIST)
@@ -573,6 +574,21 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
                         params![data.prd_id.as_str(), TaskId::SMALL_LIST, anvil_core::sha256_hex(b""), &ts_str],
                     )?;
                     upsert_meta(tx, "small_list_owner", data.prd_id.as_str())?;
+                }
+            } else if closing_review {
+                if owner.as_ref() == Some(&data.prd_id)
+                    || data.title.trim().is_empty()
+                    || data.verification_contract.required_commands.is_empty()
+                    || data
+                        .verification_contract
+                        .required_commands
+                        .iter()
+                        .any(|c| c.trim().is_empty())
+                {
+                    return Err(projection_invariant(
+                        event.seq,
+                        "invalid closing-review corrective task",
+                    ));
                 }
             } else if owner.as_ref() == Some(&data.prd_id) {
                 return Err(projection_invariant(
@@ -614,7 +630,12 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
                     &data.title,
                     &data.description,
                     priority,
-                    if unplanned { TaskStatus::Ready } else { TaskStatus::Drafted }.to_string(),
+                    if unplanned || closing_review {
+                        TaskStatus::Ready
+                    } else {
+                        TaskStatus::Drafted
+                    }
+                    .to_string(),
                     &criteria_json,
                     &contract_json,
                     &depends_json,
@@ -625,7 +646,7 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
                     &ts_str,
                 ],
             )?;
-            if !unplanned {
+            if !unplanned && !closing_review {
                 supersede_closing_reviews_for_prd(
                     tx,
                     &data.prd_id,

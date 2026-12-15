@@ -822,6 +822,42 @@ fn optional_prefix(text: &str, mut end: usize) -> &str {
     &text[..end]
 }
 
+/// Format the canonical `git cherry-pick` instruction for a preserved closing-review test commit
+/// (`v0.6-delivery-closing:T104`, `R009`, `R010`).
+#[must_use]
+pub fn format_closing_cherry_pick_instruction(test_commit_ref: &str) -> String {
+    format!("git cherry-pick {}", sanitize_single_line(test_commit_ref))
+}
+
+/// Build the canonical repair-task description for a confirmed closing-review finding, including
+/// the deterministic finding reference and (when present) the `git cherry-pick` line for the
+/// preserved test commit under `refs/anvil/closing/` (`v0.6-delivery-closing:T104`).
+#[must_use]
+pub fn closing_review_repair_description(
+    review_id: &str,
+    finding_id: &str,
+    user_impact: &str,
+    test_commit_ref: Option<&str>,
+) -> String {
+    let mut parts = Vec::new();
+    parts.push(format!(
+        "Closing finding: {} / {}",
+        sanitize_single_line(review_id),
+        sanitize_single_line(finding_id)
+    ));
+    let impact = sanitize_multiline(&redact_text(user_impact));
+    if !impact.is_empty() {
+        parts.push(impact);
+    }
+    if let Some(commit_ref) = test_commit_ref.map(str::trim).filter(|s| !s.is_empty()) {
+        let cherry_pick = format_closing_cherry_pick_instruction(commit_ref);
+        parts.push(format!(
+            "To reproduce with the reviewer's preserved test commit:\n```bash\n{cherry_pick}\n```"
+        ));
+    }
+    parts.join("\n\n")
+}
+
 /// Render a deterministic compact or full work packet (Markdown + canonical-JSON-safe mirror).
 ///
 /// Compact (`PacketVariant::Lightweight`) packets trim ONLY ceremonial update-protocol prose

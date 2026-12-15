@@ -1415,6 +1415,8 @@ pub enum TaskOrigin {
     Manual,
     /// Created from the approved Markdown.
     Planned,
+    /// Corrective small task created from a confirmed closing-review finding (`v0.6-delivery-closing:T104`).
+    ClosingReview,
 }
 
 /// Payload for `task_created`.
