@@ -1115,7 +1115,7 @@ pub fn run_queued_check_worker(
         if run_result.is_err() {
             #[allow(
                 clippy::let_underscore_must_use,
-                reason = "best-effort cancellation of failed running check must not mask the worker error"
+                reason = "best-effort cancellation of failed running check before continuing the worker loop"
             )]
             let _ = store.record_check_queued(
                 CheckQueuedData {
