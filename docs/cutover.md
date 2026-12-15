@@ -54,7 +54,7 @@ chmod -R a-w "$backup_dir"
 
 ### Step C: Carry over unfinished PRD plans
 
-Choose which unfinished PRDs to keep and carry them over as Markdown with the **same filename**. `--carry` removes finished tasks (`done`, `accepted`, `closed`, `withdrawn`) and every dependency on them while preserving all remaining text unchanged, and refuses to overwrite an existing destination file:
+Choose which unfinished PRDs to keep and carry them over as Markdown with the **same filename**. `--carry` removes finished tasks (`done`, `accepted`, `closed`, `withdrawn`, `completed`) and every dependency on them, normalizes remaining multiline bullet or same-PRD qualified `**Dependencies:**` into `anvil-rs` inline comma-separated bare IDs while preserving all other text unchanged, and refuses to overwrite an existing destination file. If an unfinished task still references another PRD (`other-prd:Txxx`), `--carry` fails closed so you can move it to `**Depends on PRDs:** <other-prd>` (or pass `--allow-cross-prd-deps` to preserve it verbatim):
 
 ```bash
 python3 scripts/cutover_check.py \

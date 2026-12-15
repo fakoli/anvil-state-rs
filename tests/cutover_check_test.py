@@ -16,7 +16,20 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SCRIPT_PATH = REPO_ROOT / "scripts" / "cutover_check.py"
-ANVIL_RS_BIN = REPO_ROOT / "target" / "debug" / ("anvil-rs.exe" if os.name == "nt" else "anvil-rs")
+
+
+def _resolve_anvil_rs_bin() -> Path:
+    exe = "anvil-rs.exe" if os.name == "nt" else "anvil-rs"
+    env_bin = os.environ.get("ANVIL_RS_BIN", "").strip()
+    if env_bin:
+        return Path(env_bin)
+    target_dir = os.environ.get("CARGO_TARGET_DIR", "").strip()
+    if target_dir:
+        return Path(target_dir) / "debug" / exe
+    return REPO_ROOT / "target" / "debug" / exe
+
+
+ANVIL_RS_BIN = _resolve_anvil_rs_bin()
 
 
 def snapshot_tree(root: Path) -> dict[str, str]:
@@ -678,8 +691,29 @@ Carry unfinished tasks cleanly while preserving all prose and requirements.
         self.assertNotEqual(code_no_prd, 0)
         self.assertFalse(json.loads(out_no_prd)["ok"])
 
-        # With --prd feature-x: finished other-prd:T003 & unqualified T004 do NOT drop local T003/T004,
-        # finished other-prd:T002 IS stripped from cross-PRD deps, and unfinished other-prd:T001 stays.
+        # With --prd feature-x and NO --allow-cross-prd-deps: fails closed with actionable error (F003).
+        out_dir_blocked = self.tmp / "cross-out-blocked"
+        code_blk, out_blk, _ = run_cutover(
+            [
+                "--carry",
+                str(source_prd),
+                "--prd",
+                "feature-x",
+                "--tasks-json",
+                str(tasks_file),
+                "--out",
+                str(out_dir_blocked),
+                "--json",
+            ]
+        )
+        self.assertNotEqual(code_blk, 0)
+        blk_payload = json.loads(out_blk)
+        self.assertFalse(blk_payload["ok"])
+        self.assertIn("**Depends on PRDs:** other-prd", blk_payload["error"])
+        self.assertFalse((out_dir_blocked / "feature-x.md").exists())
+
+        # With --prd feature-x --allow-cross-prd-deps: finished other-prd:T003 & unqualified T004 do NOT
+        # drop local T003/T004, finished other-prd:T002 IS stripped, and unfinished other-prd:T001 stays.
         out_dir = self.tmp / "cross-out"
         code, out, err = run_cutover(
             [
@@ -687,6 +721,7 @@ Carry unfinished tasks cleanly while preserving all prose and requirements.
                 str(source_prd),
                 "--prd",
                 "feature-x",
+                "--allow-cross-prd-deps",
                 "--tasks-json",
                 str(tasks_file),
                 "--out",
@@ -704,6 +739,147 @@ Carry unfinished tasks cleanly while preserving all prose and requirements.
         self.assertNotIn("other-prd:T002", carried)
         self.assertNotIn("- T001\n", carried)
         self.assertNotIn("- feature-x:T001\n", carried)
+
+    def test_carry_normalizes_same_prd_qualified_and_blank_line_bullets_for_anvil_rs(self) -> None:
+        self.assertTrue(
+            ANVIL_RS_BIN.is_file(),
+            f"expected built anvil-rs binary at {ANVIL_RS_BIN}; run `cargo build --locked -p anvil-cli`",
+        )
+        source_prd = self.tmp / "norm-prd.md"
+        source_prd.write_text(
+            """# Project: Normalization Check
+
+## Summary
+
+Verify same-PRD qualified dependencies and blank-line-separated bullet dependencies parse cleanly.
+
+## Goals
+
+- Keep carried dependencies valid for anvil-rs.
+
+## Requirements
+
+- R001: Keep dependencies valid for anvil-rs.
+
+## Features
+
+### F001: Core
+
+**Requirements:** R001
+
+## Tasks
+
+### T001: Finished foundation
+
+**Feature:** F001
+**Priority:** high
+**Acceptance criteria:**
+- Done.
+**Verification:**
+- `cargo test`
+
+### T002: Unfinished base
+
+**Feature:** F001
+**Priority:** high
+**Dependencies:** norm-prd:T001
+**Acceptance criteria:**
+- Ready.
+**Verification:**
+- `cargo test`
+
+### T004: Inline same-PRD qualified dep
+
+**Feature:** F001
+**Priority:** medium
+**Dependencies:** norm-prd:T001, norm-prd:T002, PRD-norm-prd:T002
+**Acceptance criteria:**
+- Normalized to bare T002.
+**Verification:**
+- `cargo test`
+
+### T005: Blank-line-separated bullet deps
+
+**Feature:** F001
+**Priority:** low
+**Dependencies:**
+
+- T001
+- norm-prd:T004
+
+**Acceptance criteria:**
+- Normalized to bare T004 with trailing blank line preserved.
+**Verification:**
+- `cargo test`
+""",
+            encoding="utf-8",
+        )
+        tasks_file = self.tmp / "norm-tasks.json"
+        tasks_file.write_text(
+            json.dumps(
+                [
+                    {"task_id": "norm-prd:T001", "prd_id": "PRD-norm-prd", "status": "done"},
+                    {"task_id": "norm-prd:T002", "prd_id": "PRD-norm-prd", "status": "ready"},
+                    {"task_id": "norm-prd:T004", "prd_id": "PRD-norm-prd", "status": "ready"},
+                    {"task_id": "norm-prd:T005", "prd_id": "PRD-norm-prd", "status": "ready"},
+                ]
+            ),
+            encoding="utf-8",
+        )
+        out_dir = self.tmp / "norm-out"
+        code, out, err = run_cutover(
+            [
+                "--carry",
+                str(source_prd),
+                "--prd",
+                "norm-prd",
+                "--tasks-json",
+                str(tasks_file),
+                "--out",
+                str(out_dir),
+                "--json",
+            ]
+        )
+        self.assertEqual(code, 0, f"{out}\n{err}")
+        dest = out_dir / "norm-prd.md"
+        carried = dest.read_text(encoding="utf-8")
+        self.assertIn("**Dependencies:** T002\n", carried)
+        self.assertIn("**Dependencies:** T004\n\n**Acceptance criteria:**", carried)
+        self.assertNotIn("norm-prd:", carried)
+
+        rs_home = self.tmp / "norm-rs-home"
+        rs_repo = self.tmp / "norm-rs-repo"
+        rs_home.mkdir()
+        rs_repo.mkdir()
+        env = {**os.environ, "HOME": str(rs_home), "ANVIL_RS_HOME": str(rs_home / ".anvil-rs")}
+        for subcmd in (
+            ["init", "--name", "NormCheck"],
+            ["prd", "parse", "--id", "norm-prd", "--file", str(dest)],
+            ["prd", "approve", "--prd", "norm-prd"],
+            ["plan", "--prd", "norm-prd"],
+        ):
+            proc = subprocess.run(
+                [str(ANVIL_RS_BIN), "--cwd", str(rs_repo), "--json", *subcmd],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+
+        for bare_tid, expected_deps in (("T002", []), ("T004", ["T002"]), ("T005", ["T004"])):
+            show_proc = subprocess.run(
+                [str(ANVIL_RS_BIN), "--cwd", str(rs_repo), "--json", "show", f"norm-prd:{bare_tid}"],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(show_proc.returncode, 0, show_proc.stdout + show_proc.stderr)
+            show_data = json.loads(show_proc.stdout)["data"]
+            task_obj = show_data.get("task", show_data)
+            got = [str(d).split(":", 1)[-1] for d in task_obj["depends_on"]]
+            self.assertEqual(got, expected_deps)
 
     def test_carry_tasks_json_unwraps_anvil_envelope_and_rejects_malformed_shapes(self) -> None:
         source_prd = self.tmp / "env-prd.md"
@@ -793,8 +969,17 @@ Carry unfinished tasks cleanly while preserving all prose and requirements.
         self.assertFalse(payload_inc["ok"])
         self.assertEqual(payload_inc["status"], "incomplete")
 
+        # 1b. Writable legacy dir WITH MOVED.md alongside .anvil-rs must STILL be incomplete (F005).
+        (proj_inc / ".anvil" / "MOVED.md").write_text("Moved to anvil-rs\n", encoding="utf-8")
+        code_inc2, out_inc2, _ = run_cutover(["--project", str(proj_inc), "--home", str(self.tmp), "--json"])
+        self.assertNotEqual(code_inc2, 0)
+        payload_inc2 = json.loads(out_inc2)
+        self.assertFalse(payload_inc2["ok"])
+        self.assertEqual(payload_inc2["status"], "incomplete")
+        self.assertFalse(payload_inc2["legacy_locked"])
+
         # 2. Uppercase/punctuation project initialized via real `anvil-rs init --layout home`
-        # under custom ANVIL_RS_HOME resolves exact canonical workspace key (F002).
+        # under custom ANVIL_RS_HOME resolves exact canonical workspace key (F002, F009).
         custom_rs_home = self.tmp / "custom-rs-home"
         proj_upper = self.tmp / "My.App_One"
         proj_upper.mkdir()
@@ -807,6 +992,7 @@ Carry unfinished tasks cleanly while preserving all prose and requirements.
             check=False,
         )
         self.assertEqual(init_proc.returncode, 0, init_proc.stdout + init_proc.stderr)
+        expected_state_dir = Path(json.loads(init_proc.stdout)["data"]["state_dir"]).resolve()
 
         code_env, out_env, err_env = run_cutover(
             ["--project", str(proj_upper), "--home", str(self.tmp), "--json"],
@@ -815,10 +1001,9 @@ Carry unfinished tasks cleanly while preserving all prose and requirements.
         self.assertEqual(code_env, 0, f"{out_env}\n{err_env}")
         payload_env = json.loads(out_env)
         self.assertEqual(payload_env["status"], "moved")
-        self.assertIsNotNone(payload_env["rust_state_dir"])
-        self.assertTrue(payload_env["rust_state_dir"].startswith(str(custom_rs_home)))
+        self.assertEqual(Path(payload_env["rust_state_dir"]).resolve(), expected_state_dir)
 
-        # 3. Two projects sharing prefix (`app` and `app-v2`): `app-v2` has an active claim, `app` does not.
+        # 3. Two projects sharing prefix (`app` and `app-v2`): `app-v2` has an active claim, `app` does not (F009).
         app_a = self.tmp / "app"
         app_b = self.tmp / "app-v2"
         app_a.mkdir()
@@ -831,7 +1016,28 @@ Carry unfinished tasks cleanly while preserving all prose and requirements.
             check=False,
         )
         self.assertEqual(init_b.returncode, 0, init_b.stdout + init_b.stderr)
-        # Confirm `app` does NOT resolve `app-v2`'s workspace!
+        app_b_state_dir = Path(json.loads(init_b.stdout)["data"]["state_dir"])
+        conn_b = sqlite3.connect(str(app_b_state_dir / "state.db"))
+        try:
+            conn_b.execute("PRAGMA foreign_keys = OFF")
+            conn_b.execute(
+                "INSERT INTO claims (claim_id, task_id, prd_id, holder, status, claimed_at, lease_expires_at, "
+                "max_expires_at, last_progress_seq, last_renewed_progress_seq, renewed_count, conflict_files_json, updated_at) "
+                "VALUES ('CLM-B1', 'default:T001', 'PRD-default', 'worker-b', 'active', "
+                "'2026-12-14T00:00:00Z', '2026-12-14T01:00:00Z', '2026-12-14T02:00:00Z', 0, 0, 0, '[]', '2026-12-14T00:00:00Z')"
+            )
+            conn_b.commit()
+        finally:
+            conn_b.close()
+
+        # `app-v2` fails non-zero due to its active claim.
+        code_b, out_b, _ = run_cutover(
+            ["--project", str(app_b), "--home", str(self.tmp), "--rust-home", str(custom_rs_home), "--json"]
+        )
+        self.assertNotEqual(code_b, 0, out_b)
+        self.assertEqual(len(json.loads(out_b)["active_claims"]), 1)
+
+        # `app` does NOT resolve `app-v2`'s workspace or claim!
         code_a, out_a, _ = run_cutover(
             ["--project", str(app_a), "--home", str(self.tmp), "--rust-home", str(custom_rs_home), "--json"]
         )
@@ -839,6 +1045,71 @@ Carry unfinished tasks cleanly while preserving all prose and requirements.
         payload_a = json.loads(out_a)
         self.assertIsNone(payload_a["rust_state_dir"])
         self.assertEqual(payload_a["status"], "ready")
+
+    def test_project_discovers_shared_state_and_claims_from_linked_git_worktree(self) -> None:
+        self.assertTrue(
+            ANVIL_RS_BIN.is_file(),
+            f"expected built anvil-rs binary at {ANVIL_RS_BIN}; run `cargo build --locked -p anvil-cli`",
+        )
+        main_repo = self.tmp / "main-repo"
+        wt_dir = self.tmp / "linked-wt"
+        rs_home = self.tmp / "wt-rs-home"
+        main_repo.mkdir()
+        git_env = {
+            **os.environ,
+            "GIT_AUTHOR_NAME": "Test",
+            "GIT_AUTHOR_EMAIL": "test@example.test",
+            "GIT_COMMITTER_NAME": "Test",
+            "GIT_COMMITTER_EMAIL": "test@example.test",
+        }
+        for git_cmd in (
+            ["git", "init", "-b", "main"],
+            ["git", "commit", "--allow-empty", "-m", "root"],
+            ["git", "worktree", "add", "-b", "wt-branch", str(wt_dir)],
+        ):
+            proc = subprocess.run(git_cmd, cwd=str(main_repo), env=git_env, capture_output=True, text=True, check=False)
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+
+        init_env = {**os.environ, "HOME": str(self.tmp), "ANVIL_RS_HOME": str(rs_home)}
+        init_proc = subprocess.run(
+            [str(ANVIL_RS_BIN), "--cwd", str(main_repo), "--json", "init", "--layout", "home", "--name", "WtTest"],
+            env=init_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(init_proc.returncode, 0, init_proc.stdout + init_proc.stderr)
+        expected_state_dir = Path(json.loads(init_proc.stdout)["data"]["state_dir"]).resolve()
+
+        # Inspecting from the linked worktree path resolves the exact main repo's home workspace!
+        code_ok, out_ok, err_ok = run_cutover(
+            ["--project", str(wt_dir), "--home", str(self.tmp), "--rust-home", str(rs_home), "--json"]
+        )
+        self.assertEqual(code_ok, 0, f"{out_ok}\n{err_ok}")
+        payload_ok = json.loads(out_ok)
+        self.assertEqual(Path(payload_ok["rust_state_dir"]).resolve(), expected_state_dir)
+        self.assertEqual(payload_ok["status"], "moved")
+
+        # Active claim in shared state DB is detected when checking the linked worktree path!
+        conn = sqlite3.connect(str(expected_state_dir / "state.db"))
+        try:
+            conn.execute("PRAGMA foreign_keys = OFF")
+            conn.execute(
+                "INSERT INTO claims (claim_id, task_id, prd_id, holder, status, claimed_at, lease_expires_at, "
+                "max_expires_at, last_progress_seq, last_renewed_progress_seq, renewed_count, conflict_files_json, updated_at) "
+                "VALUES ('CLM-WT1', 'default:T001', 'PRD-default', 'worker-wt', 'active', "
+                "'2026-12-14T00:00:00Z', '2026-12-14T01:00:00Z', '2026-12-14T02:00:00Z', 0, 0, 0, '[]', '2026-12-14T00:00:00Z')"
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        code_clm, out_clm, _ = run_cutover(
+            ["--project", str(wt_dir), "--home", str(self.tmp), "--rust-home", str(rs_home), "--json"]
+        )
+        self.assertNotEqual(code_clm, 0, out_clm)
+        payload_clm = json.loads(out_clm)
+        self.assertEqual(len(payload_clm["active_claims"]), 1)
+        self.assertEqual(payload_clm["active_claims"][0]["claim_id"], "CLM-WT1")
 
     def test_project_reads_uncheckpointed_wal_in_writable_and_readonly_dirs_without_mutation(self) -> None:
         proj = self.tmp / "proj-uncheckpointed-wal"

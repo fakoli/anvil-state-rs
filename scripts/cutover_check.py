@@ -1,10 +1,14 @@
 #!/usr/bin/env python3
 """Read-only cutover preflight, machine/project/retirement checks, and PRD carry-over tool.
 
-Strictly stdlib-only Python (3.12+). Never mutates Anvil or Anvil-RS state,
-claims, or source files. The only write performed by this script is `--carry`,
-which writes a brand-new Markdown file with the same filename into `--out` and
-fails closed if the destination file already exists.
+Strictly stdlib-only Python (3.12+). Never mutates repository files, Anvil or
+Anvil-RS state directories, or claims. When `--project` or `--machine` inspects
+a SQLite database with a non-empty `-wal` file, it copies the DB and `-wal`
+into an ephemeral system temporary directory (`tempfile.TemporaryDirectory`)
+for read-only querying so the source state directory is never touched. The only
+persistent write performed by this script is `--carry`, which writes a brand-new
+Markdown file with the same filename into `--out` and fails closed if the
+destination already exists.
 """
 
 from __future__ import annotations
@@ -529,12 +533,17 @@ def _query_sqlite_uri(uri: str) -> tuple[list[dict[str, Any]], list[dict[str, An
         conn.close()
 
 
+def _stat_sig(path: Path) -> tuple[int, int, int]:
+    """Return `(st_ino, st_size, st_mtime_ns)` for copy-consistency verification."""
+    st = path.stat()
+    return (st.st_ino, st.st_size, st.st_mtime_ns)
+
+
 def read_sqlite_claims_and_tasks(db_path: Path) -> tuple[list[dict[str, Any]], list[dict[str, Any]], str | None]:
     """Read active claims and open tasks from a SQLite state DB strictly read-only."""
     if not db_path.is_file():
         return [], [], None
     wal_path = db_path.parent / f"{db_path.name}-wal"
-    shm_path = db_path.parent / f"{db_path.name}-shm"
     has_nonempty_wal = False
     if wal_path.is_file():
         try:
@@ -547,13 +556,19 @@ def read_sqlite_claims_and_tasks(db_path: Path) -> tuple[list[dict[str, Any]], l
             with tempfile.TemporaryDirectory(prefix="anvil-cutover-ro-") as tmp_dir:
                 tmp_root = Path(tmp_dir)
                 tmp_db = tmp_root / db_path.name
-                shutil.copyfile(db_path, tmp_db)
-                shutil.copyfile(wal_path, tmp_root / wal_path.name)
-                if shm_path.is_file():
-                    shutil.copyfile(shm_path, tmp_root / shm_path.name)
-                encoded_tmp = urllib.parse.quote(tmp_db.as_posix(), safe="/:")
-                active_claims, open_tasks = _query_sqlite_uri(f"file:{encoded_tmp}?mode=ro")
-                return active_claims, open_tasks, None
+                tmp_wal = tmp_root / wal_path.name
+                for _attempt in range(3):
+                    db_before = _stat_sig(db_path)
+                    wal_before = _stat_sig(wal_path)
+                    shutil.copyfile(db_path, tmp_db)
+                    shutil.copyfile(wal_path, tmp_wal)
+                    db_after = _stat_sig(db_path)
+                    wal_after = _stat_sig(wal_path)
+                    if db_before == db_after and wal_before == wal_after:
+                        encoded_tmp = urllib.parse.quote(tmp_db.as_posix(), safe="/:")
+                        active_claims, open_tasks = _query_sqlite_uri(f"file:{encoded_tmp}?mode=ro")
+                        return active_claims, open_tasks, None
+                return [], [], f"could not capture a consistent WAL snapshot of {db_path} after 3 attempts"
         except (OSError, sqlite3.Error) as exc:
             return [], [], f"sqlite read error on {db_path}: {exc}"
 
@@ -581,6 +596,87 @@ def has_move_note(legacy_dir: Path) -> bool:
 
 
 MAX_WORKSPACE_SLUG_BYTES = 48
+MAX_GITDIR_POINTER_BYTES = 4 * 1024
+
+
+def _read_bounded_small_text(path: Path, max_bytes: int = MAX_GITDIR_POINTER_BYTES) -> str | None:
+    """Read a small regular non-symlink text file safely with an upper byte bound."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return None
+        with os.fdopen(fd, "rb") as handle:
+            fd = -1
+            data = handle.read(max_bytes + 1)
+        if len(data) > max_bytes:
+            return None
+        return data.decode("utf-8", errors="replace")
+    except OSError:
+        return None
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+def resolve_linked_worktree_main_root(canonical_checkout: Path) -> Path | None:
+    """Mirror `anvil-store` `resolve_linked_worktree_main_root` (`prd_store.rs:130-189`)."""
+    dot_git = canonical_checkout / ".git"
+    if dot_git.is_symlink() or not dot_git.is_file():
+        return None
+    raw = _read_bounded_small_text(dot_git)
+    if not raw:
+        return None
+    first_line = raw.splitlines()[0].strip() if raw.splitlines() else ""
+    if not first_line.startswith("gitdir:"):
+        return None
+    target_raw = first_line[len("gitdir:") :].strip()
+    if not target_raw:
+        return None
+    target_path = Path(target_raw)
+    gitdir_abs = target_path if target_path.is_absolute() else (canonical_checkout / target_path)
+    try:
+        canonical_gitdir = gitdir_abs.resolve(strict=True)
+    except OSError:
+        return None
+    if not canonical_gitdir.is_dir():
+        return None
+
+    commondir_raw = _read_bounded_small_text(canonical_gitdir / "commondir")
+    if commondir_raw is not None and commondir_raw.strip():
+        common_p = Path(commondir_raw.strip())
+        joined = common_p if common_p.is_absolute() else (canonical_gitdir / common_p)
+        try:
+            common_git_dir = joined.resolve(strict=True)
+        except OSError:
+            return None
+    else:
+        parent = canonical_gitdir.parent
+        if parent.name != "worktrees":
+            return None
+        common_git_dir = parent.parent
+
+    if common_git_dir.name != ".git":
+        return None
+    try:
+        main_root = common_git_dir.parent.resolve(strict=True)
+    except OSError:
+        return None
+    return main_root if main_root.is_dir() else None
+
+
+def canonicalize_repo_root(project_path: Path) -> Path:
+    """Resolve symlinks and linked git worktree pointers to the main repository root."""
+    canonical = project_path.resolve()
+    main_root = resolve_linked_worktree_main_root(canonical)
+    return main_root if main_root is not None else canonical
 
 
 def sanitize_workspace_slug(raw: str) -> str:
@@ -603,7 +699,7 @@ def sanitize_workspace_slug(raw: str) -> str:
 
 def workspace_key_for_root(canonical_root: Path) -> str:
     """Compute `<sanitized-lowercase-slug>-<sha256(canonical_posix_path)[:8]>` matching `anvil-store`."""
-    resolved = canonical_root.resolve()
+    resolved = canonicalize_repo_root(canonical_root)
     slug = sanitize_workspace_slug(resolved.name)
     normalized_path = resolved.as_posix().replace("\\", "/")
     hash8 = hashlib.sha256(normalized_path.encode("utf-8")).hexdigest()[:8]
@@ -626,7 +722,7 @@ def find_project_state_dirs(
     rust_home: Path | None = None,
 ) -> tuple[Path | None, Path | None]:
     """Locate legacy (`.anvil`) and Rust (`.anvil-rs`) state directories for `project_path`."""
-    resolved = project_path.resolve()
+    resolved = canonicalize_repo_root(project_path)
     key = workspace_key_for_root(resolved)
     legacy = resolved / ".anvil"
     rust = resolved / ".anvil-rs"
@@ -679,7 +775,7 @@ def inspect_one_project(
                 errors.append(err)
 
     all_active_claims = [*legacy_claims, *rust_claims]
-    legacy_locked = legacy_dir is not None and (is_dir_read_only(legacy_dir) or has_move_note(legacy_dir))
+    legacy_locked = legacy_dir is not None and is_dir_read_only(legacy_dir) and has_move_note(legacy_dir)
 
     if errors or all_active_claims:
         status = "incomplete"
@@ -713,7 +809,7 @@ def check_project(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     if not project_path.is_dir():
         return 1, {"ok": False, "mode": "project", "error": f"project directory not found: {project_path}"}
     info = inspect_one_project(project_path, home_dir, rust_home=rust_home)
-    ok = info["status"] in {"ready", "moved"} and not info["active_claims"] and not info["errors"]
+    ok = info["status"] in {"ready", "moved"}
     return (0 if ok else 1), {"ok": ok, "mode": "project", **info}
 
 
@@ -787,9 +883,31 @@ def is_task_finished(token: str, finished_ids: set[str], finished_bare: set[str]
     return cleaned in finished_ids or cleaned in finished_bare
 
 
-def strip_finished_from_dep_list(raw_val: str, finished_ids: set[str], finished_bare: set[str]) -> list[str]:
-    """Filter finished task IDs out of a comma-separated dependency value."""
+def normalize_kept_dependency(token: str, target_prd: str | None) -> tuple[str, str | None]:
+    """Normalize unfinished same-PRD qualified deps to bare `Txxx`; flag cross-PRD deps."""
+    cleaned = token.strip()
+    bare_tok = cleaned.strip("`")
+    if ":" in bare_tok:
+        dep_prd_raw, dep_bare = bare_tok.split(":", 1)
+        dep_prd = normalize_prd_slug(dep_prd_raw)
+        if target_prd and dep_prd == target_prd:
+            return dep_bare, None
+        return cleaned, dep_prd
+    return cleaned, None
+
+
+def strip_finished_from_dep_list(
+    raw_val: str,
+    finished_ids: set[str],
+    finished_bare: set[str],
+    target_prd: str | None = None,
+) -> tuple[list[str], list[tuple[str, str]]]:
+    """Filter finished task IDs out of a comma-separated dependency value.
+
+    Returns `(kept_tokens, cross_prd_deps)` where each cross-PRD entry is `(raw_dep, dep_prd)`.
+    """
     kept: list[str] = []
+    cross_prd: list[tuple[str, str]] = []
     for token in raw_val.split(","):
         cleaned = token.strip()
         bare = cleaned.strip("`")
@@ -797,16 +915,21 @@ def strip_finished_from_dep_list(raw_val: str, finished_ids: set[str], finished_
             continue
         if is_task_finished(bare, finished_ids, finished_bare):
             continue
-        kept.append(cleaned)
-    return kept
+        norm_dep, other_prd = normalize_kept_dependency(cleaned, target_prd)
+        if other_prd is not None:
+            cross_prd.append((bare, other_prd))
+        if norm_dep not in kept:
+            kept.append(norm_dep)
+    return kept, cross_prd
 
 
 def rewrite_prd_carrying_unfinished(
     markdown: str,
     finished_ids: set[str],
     finished_bare: set[str],
-) -> tuple[str, int, int]:
-    """Return `(new_markdown, kept_task_count, dropped_task_count)` without altering other text."""
+    target_prd: str | None = None,
+) -> tuple[str, int, int, list[tuple[str, str, str]]]:
+    """Return `(new_markdown, kept_count, dropped_count, cross_prd_deps)`."""
     lines = markdown.splitlines(keepends=True)
     # Locate `## Tasks` section boundaries outside code fences.
     in_fence: tuple[str, int] | None = None
@@ -836,7 +959,7 @@ def rewrite_prd_carrying_unfinished(
                 break
 
     if tasks_start is None:
-        return markdown, 0, 0
+        return markdown, 0, 0, []
 
     # Partition `lines[tasks_start+1 : tasks_end]` into preamble + `### <TaskId>` blocks.
     in_fence = None
@@ -860,11 +983,12 @@ def rewrite_prd_carrying_unfinished(
             block_starts.append((idx, m_task.group(1)))
 
     if not block_starts:
-        return markdown, 0, 0
+        return markdown, 0, 0, []
 
     out_lines: list[str] = list(lines[: block_starts[0][0]])
     kept_count = 0
     dropped_count = 0
+    cross_prd_deps: list[tuple[str, str, str]] = []
 
     for b_idx, (start_i, task_id) in enumerate(block_starts):
         end_i = block_starts[b_idx + 1][0] if b_idx + 1 < len(block_starts) else tasks_end
@@ -903,22 +1027,33 @@ def rewrite_prd_carrying_unfinished(
                 val = m_dep.group(2).strip()
                 newline = "\r\n" if line.endswith("\r\n") else ("\n" if line.endswith("\n") else "")
                 if val:
-                    kept_deps = strip_finished_from_dep_list(val, finished_ids, finished_bare)
+                    kept_deps, inline_cross = strip_finished_from_dep_list(
+                        val, finished_ids, finished_bare, target_prd=target_prd
+                    )
+                    for raw_dep, dep_prd in inline_cross:
+                        cross_prd_deps.append((task_id, raw_dep, dep_prd))
                     if kept_deps:
                         filtered_block.append(
                             f"{indent}**Dependencies:** {', '.join(kept_deps)}{newline}"
                         )
                     i += 1
                     continue
-                # Multiline bullet list under `**Dependencies:**` -> normalize to inline comma-separated
-                # syntax because `anvil-core` `prd_parser.rs` only parses inline comma-separated deps.
+                # Multiline bullet list under `**Dependencies:**` (including optional blank lines
+                # before/between bullets) -> normalize to inline comma-separated syntax because
+                # `anvil-core` `prd_parser.rs` only parses inline comma-separated deps.
                 j = i + 1
                 kept_ids: list[str] = []
+                seen_bullet = False
+                last_bullet_end = i + 1
                 while j < len(block):
                     b_line = block[j]
+                    if b_line.strip() == "":
+                        j += 1
+                        continue
                     m_bul = BULLET_RE.match(b_line.rstrip("\r\n"))
                     if not m_bul:
                         break
+                    seen_bullet = True
                     item_raw = m_bul.group(2).strip()
                     item_val = item_raw.strip("`")
                     if (
@@ -926,13 +1061,21 @@ def rewrite_prd_carrying_unfinished(
                         and item_val.lower() != "none"
                         and not is_task_finished(item_val, finished_ids, finished_bare)
                     ):
-                        kept_ids.append(item_raw)
+                        norm_dep, other_prd = normalize_kept_dependency(item_raw, target_prd)
+                        if other_prd is not None:
+                            cross_prd_deps.append((task_id, item_val, other_prd))
+                        if norm_dep not in kept_ids:
+                            kept_ids.append(norm_dep)
                     j += 1
-                if kept_ids:
-                    filtered_block.append(
-                        f"{indent}**Dependencies:** {', '.join(kept_ids)}{newline}"
-                    )
-                i = j
+                    last_bullet_end = j
+                if seen_bullet:
+                    if kept_ids:
+                        filtered_block.append(
+                            f"{indent}**Dependencies:** {', '.join(kept_ids)}{newline}"
+                        )
+                    i = last_bullet_end
+                    continue
+                i += 1
                 continue
 
             filtered_block.append(line)
@@ -941,7 +1084,7 @@ def rewrite_prd_carrying_unfinished(
         out_lines.extend(filtered_block)
 
     out_lines.extend(lines[tasks_end:])
-    return "".join(out_lines), kept_count, dropped_count
+    return "".join(out_lines), kept_count, dropped_count, cross_prd_deps
 
 
 def carry_prd(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
@@ -1012,7 +1155,7 @@ def carry_prd(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     for status, raw_tid, task_prd, bare in parsed_tasks:
         if status not in FINISHED_TASK_STATUSES:
             continue
-        if raw_tid and ":" in raw_tid:
+        if ":" in raw_tid:
             finished_ids.add(raw_tid)
         if bare and task_prd:
             finished_ids.add(f"{task_prd}:{bare}")
@@ -1021,9 +1164,26 @@ def carry_prd(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
             finished_bare.add(bare)
 
     source_text = source_path.read_text(encoding="utf-8")
-    carried_text, kept_count, dropped_count = rewrite_prd_carrying_unfinished(
-        source_text, finished_ids, finished_bare
+    carried_text, kept_count, dropped_count, cross_prd_deps = rewrite_prd_carrying_unfinished(
+        source_text, finished_ids, finished_bare, target_prd=target_prd
     )
+
+    if cross_prd_deps and not getattr(args, "allow_cross_prd_deps", False):
+        dep_prds = sorted({dep_prd for _tid, _raw_dep, dep_prd in cross_prd_deps})
+        details = ", ".join(f"{tid} -> {raw_dep}" for tid, raw_dep, _prd in cross_prd_deps)
+        return 1, {
+            "ok": False,
+            "mode": "carry",
+            "error": (
+                f"unfinished cross-PRD task dependencies found ({details}); "
+                f"move cross-PRD prerequisites to `**Depends on PRDs:** {', '.join(dep_prds)}` "
+                f"(or re-run with --allow-cross-prd-deps to preserve them verbatim)"
+            ),
+            "cross_prd_dependencies": [
+                {"task_id": tid, "dependency": raw_dep, "prd_id": dep_prd}
+                for tid, raw_dep, dep_prd in cross_prd_deps
+            ],
+        }
 
     out_dir.mkdir(parents=True, exist_ok=True)
     # Atomic exclusive creation via temp file + hard link (never overwrites existing file or symlink).
@@ -1118,6 +1278,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     parser.add_argument("--out", metavar="DIR", help="Output directory for --carry.")
     parser.add_argument("--prd", metavar="PRD_ID", help="Optional PRD ID filter for --carry.")
+    parser.add_argument(
+        "--allow-cross-prd-deps",
+        action="store_true",
+        help="Preserve unfinished cross-PRD task dependencies verbatim during --carry instead of failing closed.",
+    )
     parser.add_argument("--tasks-json", metavar="FILE", help="Optional JSON task list override for --carry.")
     parser.add_argument("--tracker-cmd", default=os.environ.get("ANVIL_TRACKER_CMD", "anvil"))
     parser.add_argument("--rust-cmd", default=os.environ.get("ANVIL_RS_CMD", "anvil-rs"))
