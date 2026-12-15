@@ -1457,3 +1457,100 @@ PRDs without coverage annotations still parse cleanly.
         )
     );
 }
+
+#[test]
+fn t009_packet_with_prd_displays_uncovered_criteria_when_marks_present_and_omits_when_absent() {
+    use anvil_core::packets::render_work_packet_with_prd;
+    use anvil_core::{UncoveredCriterion, parse_prd};
+
+    let prd_with_marks = "\
+# Project: T009 Packet Coverage
+
+## Summary
+
+Show uncovered acceptance criteria in work packets.
+
+## Goals
+
+- Surface uncovered criteria without blocking.
+
+## Requirements
+
+- R007: Verification lines may end with `(covers 1, 2)`.
+
+## Features
+
+### F001: Coverage
+
+**Requirements:** R007
+
+## Tasks
+
+### T001: Cover first two criteria
+
+**Feature:** F001
+**Priority:** medium
+**Acceptance criteria:**
+- Criterion one covered.
+- Criterion two covered.
+- Criterion three uncovered.
+**Verification:**
+- `cargo test --locked -p anvil-core --test planning_tdd` (covers 1, 2)
+";
+    let parsed = parse_prd(prd_with_marks).expect("parse PRD with marks");
+    let input = WorkPacketInput {
+        variant: PacketVariant::Lightweight,
+        unplanned: false,
+        task_id: tid("T001"),
+        prd_id: pid("default"),
+        title: parsed.tasks[0].title.clone(),
+        status: TaskStatus::Ready,
+        priority: TaskPriority::Medium,
+        task_type: TaskType::Feature,
+        description: String::new(),
+        feature: parsed.features.first().cloned(),
+        requirements: Vec::new(),
+        acceptance_criteria: parsed.tasks[0].acceptance_criteria.clone(),
+        prior_refusals: Vec::new(),
+        likely_files: Vec::new(),
+        constraints: Vec::new(),
+        dependencies: Vec::new(),
+        decisions: Vec::new(),
+        prd_assumptions: Vec::new(),
+        verification: VerificationContract::default(),
+        required_proofs: Vec::new(),
+        required_evidence: Vec::new(),
+        claims: Vec::new(),
+        artifact_assertions: Vec::new(),
+        active_claim: None,
+    };
+
+    let packet = render_work_packet_with_prd(&input, &parsed).expect("render packet with prd");
+    assert_eq!(
+        packet.json.uncovered_criteria,
+        vec![UncoveredCriterion {
+            index: 3,
+            text: "Criterion three uncovered.".to_owned(),
+        }]
+    );
+    assert!(
+        packet.markdown.contains("## Uncovered acceptance criteria")
+            && packet
+                .markdown
+                .contains("- [criterion 3] Criterion three uncovered."),
+        "packet markdown must display uncovered third criterion:\n{}",
+        packet.markdown
+    );
+
+    let prd_without_marks = prd_with_marks.replace(" (covers 1, 2)", "");
+    let parsed_unmarked = parse_prd(&prd_without_marks).expect("parse PRD without marks");
+    let unmarked_packet =
+        render_work_packet_with_prd(&input, &parsed_unmarked).expect("render unmarked packet");
+    assert!(unmarked_packet.json.uncovered_criteria.is_empty());
+    assert!(
+        !unmarked_packet
+            .markdown
+            .contains("## Uncovered acceptance criteria"),
+        "packet without coverage marks must omit uncovered-criteria section"
+    );
+}

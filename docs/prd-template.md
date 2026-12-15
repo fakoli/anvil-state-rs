@@ -63,6 +63,21 @@ isolation — for instance, a save and a review can each pass alone while a
 concurrent edit invalidates the reviewer's decision, so `T002`'s check runs the
 two-writer conflict test (`cargo test --test prd_lineage_tdd`).
 
+Optionally link each verification command to the 1-based acceptance criteria it
+proves by ending the bullet with `(covers 1, 3)` — for example:
+
+```markdown
+**Verification:**
+- `cargo test --locked -p anvil-core --test prd_parser_tdd` (covers 1, 3)
+```
+
+Coverage marks are advisory and never block parsing or approval. When a PRD uses
+`(covers ...)`, `anvil-rs prd show`, `anvil-rs packet`, and task review display
+any uncovered criteria; when no coverage marks are present, `prd show` groups
+uncovered criteria into a single summary line. `prd show` also warns (with line
+number and cause) if a verification command names a missing test file that no
+task lists in `**Likely files:**` or a program that is not installed.
+
 Keep known failures visible during execution. The PRD template intentionally
 provides **no field for deferring a defect** and no list of suggested
 limitations to fill in: a limitation note cannot satisfy a failed acceptance

@@ -684,6 +684,33 @@ pub fn handle_show(
         }
     }
     let overlaps = task_overlaps(task, &tasks, &holders, &mut text);
+    let uncovered_criteria: Vec<anvil_core::UncoveredCriterion> = if !task.unplanned
+        && let Ok(approved) = store.load_approved_prd(&task.prd_id)
+    {
+        let cov = anvil_core::compute_prd_coverage(&approved.parsed);
+        if cov.has_any_coverage_marks {
+            let bare = task
+                .task_id
+                .as_str()
+                .rsplit_once(':')
+                .map_or(task.task_id.as_str(), |(_, suffix)| suffix);
+            cov.tasks
+                .into_iter()
+                .find(|t| t.task_id == task.task_id || t.task_id.as_str() == bare)
+                .map(|t| t.uncovered)
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        }
+    } else {
+        Vec::new()
+    };
+    if !uncovered_criteria.is_empty() {
+        let _ = write!(text, "\nUncovered criteria:");
+        for item in &uncovered_criteria {
+            let _ = write!(text, "\n- [criterion {}] {}", item.index, item.text);
+        }
+    }
 
     let mut payload = if global.full {
         let mut payload = serde_json::to_value(task)?;
@@ -733,6 +760,9 @@ pub fn handle_show(
     payload["owner_decisions"] = Value::Array(owner_decisions);
     payload["undeclared_changed_files"] = json!(undeclared_changed_files);
     payload["local_machine_statement"] = json!(local_machine_statement);
+    if !uncovered_criteria.is_empty() {
+        payload["uncovered_criteria"] = serde_json::to_value(&uncovered_criteria)?;
+    }
     Ok((text, payload))
 }
 

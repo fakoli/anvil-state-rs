@@ -11,9 +11,10 @@ use crate::canonical::{canonical_json_bytes, domain_separated_sha256};
 use crate::ids::{ActorId, ClaimId, PrdId, TaskId};
 use crate::models::{ClaimStatus, ProofKind, TaskStatus, VerificationContract};
 use crate::prd_parser::{
-    ArtifactAssertion, ParsedAssumption, ParsedFeature, ParsedPrd, RichSectionKind, TaskClaimSpec,
-    TaskPriority, TaskType,
+    ArtifactAssertion, ParsedAssumption, ParsedFeature, ParsedPrd, ParsedTask, RichSectionKind,
+    TaskClaimSpec, TaskPriority, TaskType,
 };
+use crate::readiness::{UncoveredCriterion, compute_task_coverage};
 use crate::redact::{REDACTED, contains_secret_literal, redact_text};
 use crate::rejection::TaskRejectionProvenance;
 use crate::time::Timestamp;
@@ -221,6 +222,9 @@ pub struct WorkPacketJson {
     pub requirements: Vec<PacketRequirementRef>,
     /// Acceptance criteria.
     pub acceptance_criteria: Vec<String>,
+    /// Uncovered acceptance criteria when the PRD declares `(covers ...)` marks (`R007`, `T009`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub uncovered_criteria: Vec<UncoveredCriterion>,
     /// Earlier refusals (review rejections and failed checks) for this task (`R003`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub prior_refusals: Vec<PacketRefusalRef>,
@@ -533,6 +537,7 @@ struct PacketContext {
     constraints: Vec<String>,
     decisions: Vec<PacketDecisionRef>,
     optional: Vec<OptionalBlock>,
+    uncovered_criteria: Vec<UncoveredCriterion>,
 }
 
 impl PacketContext {
@@ -541,8 +546,19 @@ impl PacketContext {
             constraints: input.constraints.clone(),
             decisions: input.decisions.clone(),
             optional: Vec::new(),
+            uncovered_criteria: Vec::new(),
         }
     }
+}
+
+fn find_parsed_task_for_packet<'a>(prd: &'a ParsedPrd, task_id: &TaskId) -> Option<&'a ParsedTask> {
+    let bare = task_id
+        .as_str()
+        .rsplit_once(':')
+        .map_or(task_id.as_str(), |(_, suffix)| suffix);
+    prd.tasks
+        .iter()
+        .find(|t| t.id == *task_id || t.id.as_str() == bare)
 }
 
 fn unsafe_instruction(text: &str) -> bool {
@@ -565,6 +581,18 @@ pub fn render_work_packet_with_prd(
     prd: &ParsedPrd,
 ) -> Result<WorkPacket, PacketError> {
     let mut context = PacketContext::from_input(input);
+    let prd_has_coverage_marks = prd
+        .tasks
+        .iter()
+        .any(|t| t.verification_checks.iter().any(|c| !c.covers.is_empty()));
+    if prd_has_coverage_marks
+        && let Some(parsed_task) = find_parsed_task_for_packet(prd, &input.task_id)
+    {
+        let cov = compute_task_coverage(parsed_task);
+        if !cov.uncovered.is_empty() {
+            context.uncovered_criteria = cov.uncovered;
+        }
+    }
     let requirements_in_scope = feature_requirements(input.feature.as_ref());
     let mut resolved_requirements = if !input.requirements.is_empty() {
         input.requirements.clone()
@@ -873,6 +901,23 @@ fn render_packet(input: &WorkPacketInput, context: Option<PacketContext>) -> Wor
         lines.push(String::new());
     }
 
+    let uncovered_criteria: Vec<UncoveredCriterion> = context
+        .uncovered_criteria
+        .iter()
+        .map(|item| UncoveredCriterion {
+            index: item.index,
+            text: sanitize_single_line(&redact_text(&item.text)),
+        })
+        .collect();
+    if !uncovered_criteria.is_empty() {
+        lines.push("## Uncovered acceptance criteria".to_owned());
+        lines.push(String::new());
+        for item in &uncovered_criteria {
+            lines.push(format!("- [criterion {}] {}", item.index, item.text));
+        }
+        lines.push(String::new());
+    }
+
     let bounded_refusals: Vec<PacketRefusalRef> = input
         .prior_refusals
         .iter()
@@ -1162,6 +1207,7 @@ fn render_packet(input: &WorkPacketInput, context: Option<PacketContext>) -> Wor
         description: input.description.clone(),
         requirements: input.requirements.clone(),
         acceptance_criteria: input.acceptance_criteria.clone(),
+        uncovered_criteria,
         prior_refusals: bounded_refusals,
         likely_files: input.likely_files.clone(),
         constraints,
