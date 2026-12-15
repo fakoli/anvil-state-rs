@@ -1010,7 +1010,7 @@ pub fn run_queued_check_worker(
     validate_runner_config(runner_cfg)?;
     let source_repo_root = resolve_source_repo_root(source_repo_dir)?;
     let paths = RunnerPaths::for_state_dir(store.state_dir());
-    let _lock = acquire_runner_lock(&paths)?;
+    let lock = acquire_runner_lock(&paths)?;
 
     let mut rows = store.list_pending_checks(None)?;
     rows.retain(|r| {
@@ -1134,6 +1134,18 @@ pub fn run_queued_check_worker(
                 Timestamp::now().max(now),
             );
         }
+    }
+    drop(lock);
+    // Reuse the existing runner after draining task checks (`v0.6-delivery-closing:T001`, `R001`):
+    // perform a non-blocking local landing check without holding `runner.lock` or any task claim.
+    if let Err(err) = crate::closing::record_due_reviews_if_landed(
+        store,
+        &source_repo_root,
+        "main",
+        actor,
+        Timestamp::now().max(now),
+    ) {
+        let _ = err;
     }
     Ok(())
 }
