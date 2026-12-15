@@ -67,6 +67,9 @@ LABEL org.opencontainers.image.title="Anvil State RS" \
       org.opencontainers.image.licenses="MIT OR Apache-2.0" \
       org.opencontainers.image.source="https://github.com/fakoli/anvil-state-rs"
 
+# Leaf runtime image: force-purging git's Perl and manpage dependencies keeps the image
+# within the 60 MiB compressed budget (scripts/container_acceptance.py); not intended for
+# downstream apt-get extension.
 RUN set -eux; \
     export DEBIAN_FRONTEND=noninteractive; \
     apt-get update; \
@@ -75,6 +78,7 @@ RUN set -eux; \
     if [ -n "${purge_pkgs}" ]; then \
         dpkg --purge --force-depends ${purge_pkgs}; \
     fi; \
+    find /usr/share/doc -depth -type f ! -name copyright -delete 2>/dev/null || true; \
     rm -rf \
         /usr/bin/scalar \
         /usr/lib/git-core/scalar \
@@ -85,7 +89,6 @@ RUN set -eux; \
         /usr/lib/git-core/git-http-fetch \
         /usr/lib/git-core/git-shell \
         /usr/lib/git-core/git-sh-i18n--envsubst \
-        /usr/share/doc/* \
         /usr/share/man/* \
         /usr/share/locale/* \
         /var/lib/apt/lists/* \
