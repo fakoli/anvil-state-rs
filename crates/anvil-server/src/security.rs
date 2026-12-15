@@ -9,7 +9,7 @@ use std::io::{ErrorKind, Read};
 use std::net::{IpAddr, SocketAddr};
 #[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -1468,82 +1468,7 @@ impl LocalCliProbe {
     }
 }
 
-fn is_safe_binary_name(binary: &str) -> bool {
-    !binary.is_empty()
-        && binary.len() <= 128
-        && binary != "."
-        && binary != ".."
-        && !binary.contains('/')
-        && !binary.contains('\\')
-        && !binary.contains('\0')
-        && !binary.chars().any(char::is_control)
-}
-
-fn is_executable_file(path: &std::path::Path) -> bool {
-    let Ok(meta) = std::fs::metadata(path) else {
-        return false;
-    };
-    if !meta.is_file() {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        (meta.permissions().mode() & 0o111) != 0
-    }
-    #[cfg(not(unix))]
-    {
-        true
-    }
-}
-
-/// Locate an executable binary on a provided `PATH` value without executing it.
-#[must_use]
-pub fn find_executable_in_path(binary: &str, path_var: Option<&OsStr>) -> Option<PathBuf> {
-    if !is_safe_binary_name(binary) {
-        return None;
-    }
-    let path_os = path_var?;
-    if path_os.is_empty() {
-        return None;
-    }
-    #[cfg(windows)]
-    let pathext: Vec<String> = {
-        let raw = std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".to_owned());
-        raw.split(';')
-            .filter_map(|ext| {
-                let trimmed = ext.trim();
-                if trimmed.is_empty() {
-                    None
-                } else if trimmed.starts_with('.') {
-                    Some(trimmed.to_owned())
-                } else {
-                    Some(format!(".{trimmed}"))
-                }
-            })
-            .collect()
-    };
-
-    for dir in std::env::split_paths(path_os) {
-        if dir.as_os_str().is_empty() {
-            continue;
-        }
-        let direct = dir.join(binary);
-        if is_executable_file(&direct) {
-            return Some(direct);
-        }
-        #[cfg(windows)]
-        {
-            for ext in &pathext {
-                let candidate = dir.join(format!("{binary}{ext}"));
-                if is_executable_file(&candidate) {
-                    return Some(candidate);
-                }
-            }
-        }
-    }
-    None
-}
+pub use anvil_actions::agents::find_executable_in_path;
 
 /// Probe `claude`, `codex`, `agy`, and `pi` executable availability on `PATH`.
 #[must_use]
