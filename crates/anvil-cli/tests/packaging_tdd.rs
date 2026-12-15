@@ -3438,3 +3438,282 @@ fn t005_legacy_signing_delegated_and_retired_commands_absent_from_source_and_hel
         String::from_utf8_lossy(&doctor.stdout)
     );
 }
+
+#[test]
+fn t004_delivery_design_language_docs_links_anchors_and_source_refs_resolve_offline() {
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::path::{Component, Path, PathBuf};
+
+    fn normalize_rel(base_dir: &Path, rel: &str) -> Option<PathBuf> {
+        let mut out = PathBuf::new();
+        for comp in base_dir.join(rel).components() {
+            match comp {
+                Component::CurDir => {}
+                Component::Normal(seg) => out.push(seg),
+                Component::ParentDir => {
+                    if !out.pop() {
+                        return None;
+                    }
+                }
+                Component::RootDir | Component::Prefix(_) => return None,
+            }
+        }
+        Some(out)
+    }
+
+    fn github_heading_slug(raw: &str) -> String {
+        let trimmed = raw.trim().trim_end_matches('#').trim();
+        let mut slug = String::new();
+        for ch in trimmed.chars() {
+            if ch.is_ascii_alphanumeric() {
+                slug.push(ch.to_ascii_lowercase());
+            } else if ch == ' ' || ch == '-' {
+                slug.push('-');
+            }
+        }
+        slug
+    }
+
+    fn extract_heading_slugs(markdown: &str) -> BTreeSet<String> {
+        let mut slugs = BTreeSet::new();
+        let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+        let mut in_fence: Option<(char, usize)> = None;
+        for line in markdown.lines() {
+            let trimmed = line.trim_start();
+            if let Some((fence_ch, fence_len)) = in_fence {
+                let count = trimmed.chars().take_while(|&c| c == fence_ch).count();
+                if count >= fence_len && trimmed[count..].trim().is_empty() {
+                    in_fence = None;
+                }
+                continue;
+            }
+            if let Some(first) = trimmed.chars().next().filter(|&c| c == '`' || c == '~') {
+                let count = trimmed.chars().take_while(|&c| c == first).count();
+                if count >= 3 {
+                    in_fence = Some((first, count));
+                    continue;
+                }
+            }
+            let hashes = trimmed.chars().take_while(|&c| c == '#').count();
+            if (1..=6).contains(&hashes) && trimmed.as_bytes().get(hashes) == Some(&b' ') {
+                let base = github_heading_slug(&trimmed[hashes + 1..]);
+                if !base.is_empty() {
+                    let entry = counts.entry(base.clone()).or_insert(0);
+                    let slug = if *entry == 0 {
+                        base
+                    } else {
+                        format!("{base}-{}", *entry)
+                    };
+                    *entry += 1;
+                    slugs.insert(slug);
+                }
+            }
+        }
+        slugs
+    }
+
+    fn extract_local_links(markdown: &str) -> Vec<(usize, String)> {
+        let mut links = Vec::new();
+        let mut in_fence: Option<(char, usize)> = None;
+        for (idx, line) in markdown.lines().enumerate() {
+            let trimmed = line.trim_start();
+            if let Some((fence_ch, fence_len)) = in_fence {
+                let count = trimmed.chars().take_while(|&c| c == fence_ch).count();
+                if count >= fence_len && trimmed[count..].trim().is_empty() {
+                    in_fence = None;
+                }
+                continue;
+            }
+            if let Some(first) = trimmed.chars().next().filter(|&c| c == '`' || c == '~') {
+                let count = trimmed.chars().take_while(|&c| c == first).count();
+                if count >= 3 {
+                    in_fence = Some((first, count));
+                    continue;
+                }
+            }
+            let bytes = line.as_bytes();
+            let mut i = 0;
+            let mut in_code = false;
+            while i < bytes.len() {
+                if bytes[i] == b'`' {
+                    in_code = !in_code;
+                    i += 1;
+                    continue;
+                }
+                if !in_code
+                    && bytes[i] == b'['
+                    && let Some(close_bracket) = line[i + 1..].find("](")
+                {
+                    let target_start = i + 1 + close_bracket + 2;
+                    if let Some(close_paren) = line[target_start..].find(')') {
+                        let raw_target = line[target_start..target_start + close_paren]
+                            .split_whitespace()
+                            .next()
+                            .unwrap_or("")
+                            .trim_start_matches('<')
+                            .trim_end_matches('>');
+                        if !raw_target.is_empty()
+                            && !raw_target.starts_with("http://")
+                            && !raw_target.starts_with("https://")
+                            && !raw_target.starts_with("mailto:")
+                        {
+                            links.push((idx + 1, raw_target.to_owned()));
+                        }
+                        i = target_start + close_paren + 1;
+                        continue;
+                    }
+                }
+                i += 1;
+            }
+        }
+        links
+    }
+
+    fn validate_entry_points(root: &Path, entry_points: &[&str]) -> Result<(), Vec<String>> {
+        let mut errors = Vec::new();
+        let mut heading_cache: BTreeMap<PathBuf, BTreeSet<String>> = BTreeMap::new();
+
+        for &entry in entry_points {
+            let entry_rel = PathBuf::from(entry);
+            let entry_abs = root.join(&entry_rel);
+            let Ok(markdown) = fs::read_to_string(&entry_abs) else {
+                errors.push(format!("missing entry point `{entry}`"));
+                continue;
+            };
+            let entry_dir = entry_rel.parent().unwrap_or_else(|| Path::new(""));
+            for (line_no, target) in extract_local_links(&markdown) {
+                let (path_part, anchor_part) = match target.split_once('#') {
+                    Some((p, a)) => (p, Some(a)),
+                    None => (target.as_str(), None),
+                };
+                let resolved_rel = if path_part.is_empty() {
+                    entry_rel.clone()
+                } else {
+                    match normalize_rel(entry_dir, path_part) {
+                        Some(rel) => rel,
+                        None => {
+                            errors.push(format!(
+                                "{entry}:{line_no}: link `{target}` escapes repository root"
+                            ));
+                            continue;
+                        }
+                    }
+                };
+                let resolved_abs = root.join(&resolved_rel);
+                if !resolved_abs.is_file() {
+                    errors.push(format!(
+                        "{entry}:{line_no}: broken local link `{target}` (missing `{}`)",
+                        resolved_rel.display()
+                    ));
+                    continue;
+                }
+                if let Some(anchor) = anchor_part {
+                    let slugs = heading_cache
+                        .entry(resolved_rel.clone())
+                        .or_insert_with(|| {
+                            let content = fs::read_to_string(&resolved_abs).unwrap_or_default();
+                            extract_heading_slugs(&content)
+                        });
+                    if !slugs.contains(anchor) {
+                        errors.push(format!(
+                            "{entry}:{line_no}: broken heading anchor `{target}` (`#{anchor}` not found in `{}`)",
+                            resolved_rel.display()
+                        ));
+                    }
+                }
+            }
+        }
+
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors)
+        }
+    }
+
+    // 1. Negative fixtures: missing local file link, renamed/missing heading anchor, and broken source link.
+    let tmp = tempfile::tempdir().unwrap();
+    fs::create_dir_all(tmp.path().join("docs")).unwrap();
+    fs::write(
+        tmp.path().join("docs/target.md"),
+        "# Target\n\n## Current Heading\n",
+    )
+    .unwrap();
+    fs::write(
+        tmp.path().join("docs/broken.md"),
+        "# Broken Fixture\n\n\
+         - [Missing file](missing.md)\n\
+         - [Renamed heading](target.md#old-heading)\n\
+         - [Missing source](../crates/anvil-core/src/nonexistent.rs)\n",
+    )
+    .unwrap();
+    let neg_errors = validate_entry_points(tmp.path(), &["docs/broken.md"]).unwrap_err();
+    assert!(
+        neg_errors.iter().any(|e| e.contains("missing.md")),
+        "expected missing file error, got: {neg_errors:?}"
+    );
+    assert!(
+        neg_errors
+            .iter()
+            .any(|e| e.contains("target.md#old-heading")),
+        "expected renamed heading anchor error, got: {neg_errors:?}"
+    );
+    assert!(
+        neg_errors.iter().any(|e| e.contains("nonexistent.rs")),
+        "expected missing source file error, got: {neg_errors:?}"
+    );
+
+    // 2. Real five entry points resolve every local doc link, heading anchor, and repo source path offline.
+    let root = repo_root();
+    const ENTRY_POINTS: &[&str] = &[
+        "README.md",
+        "docs/architecture.md",
+        "docs/prd-template.md",
+        "docs/web-setup.md",
+        "docs/container-deployment.md",
+    ];
+    let real_result = validate_entry_points(&root, ENTRY_POINTS);
+    assert!(
+        real_result.is_ok(),
+        "offline doc link/anchor/source check failed: {:?}",
+        real_result.unwrap_err()
+    );
+
+    // 3. Verify canonical delivery-term headings exist in docs/architecture.md and all four sibling
+    //    entry points link to docs/architecture.md.
+    let arch_md = fs::read_to_string(root.join("docs/architecture.md")).unwrap();
+    let arch_headings = extract_heading_slugs(&arch_md);
+    for required_slug in [
+        "delivery-terms",
+        "readiness",
+        "claim",
+        "proof",
+        "task-completion",
+        "integration",
+        "closing-review",
+        "follow-up",
+        "verified-resolution",
+        "measuring-delivery",
+        "proposed-closing-procedure",
+    ] {
+        assert!(
+            arch_headings.contains(required_slug),
+            "docs/architecture.md missing canonical heading anchor `#{required_slug}`"
+        );
+    }
+    for sibling in [
+        "README.md",
+        "docs/prd-template.md",
+        "docs/web-setup.md",
+        "docs/container-deployment.md",
+    ] {
+        let md = fs::read_to_string(root.join(sibling)).unwrap();
+        let links = extract_local_links(&md);
+        assert!(
+            links
+                .iter()
+                .any(|(_, target)| target.contains("architecture.md#delivery-terms")),
+            "{sibling} must link to docs/architecture.md#delivery-terms"
+        );
+    }
+}

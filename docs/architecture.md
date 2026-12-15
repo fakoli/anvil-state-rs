@@ -8,6 +8,99 @@ Suppose two changes need the same file and a third touches a separate component.
 
 Treat a stalled build as an operational problem. If work is ready and nobody can take it, make the cause visible. Judge design changes by how long ready work sits idle, how often an owner must intervene, how much verified work finishes and how many defects turn up later. A change that speeds up submission by hiding failures makes delivery worse.
 
+## Delivery terms
+
+Each term below has one canonical definition describing **who acts next**, **what action happens**, **what evidence proves the state**, and whether the behavior is **shipped** in this repository or **proposed** for a future release. Existing `anvil-rs` CLI and MCP command names are preserved unchanged.
+
+### Readiness
+
+- **Status:** Shipped.
+- **Actor:** An authorized reviewer approves the PRD revision (`anvil-rs prd approve`); a worker inspects eligible tasks with `anvil-rs next`.
+- **Action:** A task is ready when its owning PRD revision is approved, all declared prerequisite PRDs are approved and completed, and all upstream task dependencies are done. Unplanned small tasks created via `anvil-rs add` enter the ready queue immediately with their required check.
+- **Evidence:** Approved PRD lineage and satisfied dependency/prerequisite graph in [plan.rs](../crates/anvil-actions/src/plan.rs), [projection.rs](../crates/anvil-store/src/projection.rs), and [transitions.rs](../crates/anvil-core/src/transitions.rs).
+
+### Claim
+
+- **Status:** Shipped.
+- **Actor:** A worker acquires an exclusive lease with `anvil-rs claim` (CLI or MCP `claim`).
+- **Action:** Atomically reserves one eligible task, its declared conflict files and conflict groups across all PRDs in the project, and an isolated Git worktree and branch under `state.lock`.
+- **Evidence:** Durable `task_claimed` event with `claim_id`, monotonic generation, lease expiry, and checkout identity in [claims.rs](../crates/anvil-actions/src/claims.rs), [store.rs](../crates/anvil-store/src/store.rs), and [worktree.rs](../crates/anvil-git/src/worktree.rs).
+
+### Proof
+
+- **Status:** Shipped.
+- **Actor:** Anvil's local check runner, invoked when a worker runs `anvil-rs submit <task> --wait` (CLI or MCP `submit`).
+- **Action:** Verifies the claimed checkout is clean, materializes that exact Git tree into an isolated clean copy with its own build directory, and executes every planned check with a scrubbed environment.
+- **Evidence:** Passing local `check_results` bound to `(commit_sha, tree_sha, command)` plus any review labels (`tests changed`, `check replaced`) in [checks.rs](../crates/anvil-actions/src/checks.rs), [changed_tests.rs](../crates/anvil-actions/src/changed_tests.rs), and [gates.rs](../crates/anvil-core/src/gates.rs).
+
+### Task completion
+
+- **Status:** Shipped.
+- **Actor:** Anvil completes the task automatically once all required checks pass on the submitted commit; an authorized owner handles exceptions or reopening (`anvil-rs apply` or Workbench inbox).
+- **Action:** Atomically records the passing `check_results` and transitions the task to `done`, releasing its active lease. Missing or failing proof leaves the task unfinished and rejects premature completion.
+- **Evidence:** Durable `check_completed` and `task_completed` events in `events.jsonl` and SQLite projection ([submit.rs](../crates/anvil-actions/src/submit.rs), [apply.rs](../crates/anvil-actions/src/apply.rs), [store.rs](../crates/anvil-store/src/store.rs)).
+
+### Integration
+
+- **Status:** Shipped (Git/PR workflow and Workbench Merge Check).
+- **Actor:** An authorized integrator or reviewer lands the verified task commit onto the target integration branch (`main`).
+- **Action:** Checks branch overlap with **Merge Check** in the Workbench, resolves any merge conflicts by re-running `anvil-rs submit <task> --wait` on the updated commit, waits for required CI and reviews, and merges to the default branch.
+- **Evidence:** Merged commit on the default branch and recorded landing state in [landed.rs](../crates/anvil-git/src/landed.rs) and [routes.rs](../crates/anvil-server/src/routes.rs).
+
+### Closing review
+
+- **Status:** Proposed until verified (not yet shipped in the current engine).
+- **Actor:** An independent reviewer (never the task author), scheduled automatically once after the last task of an approved PRD revision completes and integrates.
+- **Action:** Inspects the combined commit against the approved PRD requirements using existing task evidence and focused reproductions, holding no task claim and never blocking unrelated builds.
+- **Evidence:** A closing record bound to `(PRD revision, integrated commit)` citing passing `check_results`, review decisions, and any reproduction output (see [Proposed closing procedure](#proposed-closing-procedure)).
+
+### Follow-up
+
+- **Status:** Proposed until verified (not yet shipped in the current engine).
+- **Actor:** An independent reviewer only (authors have no deferral option).
+- **Action:** For a confirmed defect outside the approved PRD scope, links real tracked work (or drafts the smallest suitable item) after checking existing acceptance criteria first. A draft link records work owed and grants no permission to implement it.
+- **Evidence:** Linked work item identifier, reproduction evidence, responsible owner or queue, and a testable acceptance criterion.
+
+### Verified resolution
+
+- **Status:** Proposed until verified (not yet shipped in the current engine).
+- **Actor:** An independent reviewer or verifier after a linked fix lands.
+- **Action:** Closes the original closing-review finding only when fresh verification demonstrates the required outcome on the fixing commit; never auto-succeeds on timeout, missing reviewer, or missing proof.
+- **Evidence:** Passing verification results on the fixing commit linked back to the original finding.
+
+## Measuring delivery
+
+Compare delivery changes over the **same workload and period** across five measurements together:
+
+| Measurement | What it tracks | How to inspect (shipped) |
+| --- | --- | --- |
+| **Idle time** | Time eligible ready work sits unclaimed or blocked. Treat sustained idle time with eligible work as an incident to diagnose. | `anvil-rs status`, `anvil-rs next`, `anvil-rs list`, `anvil-rs doctor` |
+| **Owner interruptions** | Decisions that require explicit owner intervention (approvals, inbox exceptions, disputed escalations). | Workbench review inbox (`anvil-rs web`), `anvil-rs prd show` |
+| **Verified completions** | Tasks reaching `done` with passing `check_results` bound to their committed tree. | `anvil-rs list --json`, `anvil-rs show <task>` |
+| **Regressions** | Failures discovered after integration or during combined testing. | CI / post-merge checks and reopened defect history |
+| **Reopened defects** | Completed tasks returned to `ready` after review or defect discovery. | `anvil-rs apply <task> --reopen --rationale "..."`, `events.jsonl` |
+
+**Reject false speedups:** Suppose Run A finishes a workload in 18 minutes with all required checks passing, while Run B finishes in 9 minutes by skipping a required check. Run B does **not** count as an improvement: `anvil-rs submit` reports `evidence_gate_failed` (missing required command proof), leaves the task unfinished, and rejects the apparent speedup.
+
+## Worked coordination and operator examples
+
+### Conflicting edits, independent work, and missing evidence
+
+Suppose an approved PRD has three ready tasks:
+
+- `T001` declares `src/parser.rs` (Worker A claims `T001`).
+- `T002` also declares `src/parser.rs`.
+- `T003` declares `src/render.rs` (independent).
+
+1. **Who waits and why:** Worker B tries to claim `T002` and receives a `file_conflict` refusal naming `T001`'s active holder and overlapping path `src/parser.rs`. `T002` waits until `T001`'s lease ends.
+2. **Independent work proceeds:** While `T002` waits (or while Worker A waits for review on `T001`), Worker B or another ready agent runs `anvil-rs claim` and immediately takes `T003` because `src/render.rs` has no conflict.
+3. **New commit invalidates prior proof:** If Worker A commits a follow-up fix on `T001` (or merges `main` into `T001`'s branch), the Git tree changes. Prior `check_results` bound to the old `(commit_sha, tree_sha)` cannot authorize the new commit; `anvil-rs submit T001 --wait` runs the required checks on the new tree.
+4. **Missing evidence reports a pending decision:** If a required check is missing or fails on the new commit, Anvil reports a pending decision (`evidence_gate_failed` with the missing/failing check) and rejects any premature claim of success.
+
+### Operator example: a healthy process does not prove a delivery passed
+
+In the Web Workbench or container deployment, `anvil-rs web healthcheck` and `GET /api/v2/healthz` returning HTTP `200` prove only that the server process is alive and serving requests. They never prove that a task's checks passed. If `T001`'s verification command failed on its latest commit, `/api/v2/healthz` still returns `200`, while `anvil-rs show T001`, `anvil-rs status`, and the Workbench review inbox report the failing `check_results` and block task completion.
+
 ## How the current engine coordinates work
 
 | Question | Responsibility | Implementation |
@@ -67,29 +160,54 @@ Run `anvil-rs hook stop-gate --actor worker` for an explicit claim holder. The h
 
 ## Proposed closing procedure
 
-The following procedure is a design for a future release. It runs after execution and adds no new field to a task submission.
+> **Status: Proposed until verified.** The procedure below is a design for a future release and is **not** shipped in the current `anvil-rs` engine. It runs after execution, adds no new field to task submission, and prescribes no new database schema.
 
 ### Start once after the last task
 
-When all tasks for an approved PRD revision are done, Anvil should automatically schedule an independent review of the combined result. The owner should never need to prompt it. Keep task completion and closing status separate. If integration is still running, wait for its result in the background. Hold no claim and leave unrelated builds free to proceed.
+When all tasks for an approved PRD revision are done, Anvil should automatically schedule an independent closing review of the combined commit without an owner prompt. Keep task completion and closing status separate. If integration is still running, wait for its result in the background. Hold no task claim and leave unrelated builds free to proceed.
 
-Bind the review to the PRD revision and the exact integrated commit. Repeated completion events should resume the same review. A changed result requires fresh evidence for the affected work.
+Bind the review to the delivery identity `(PRD revision, integrated commit)`. Authors have **no deferral option**: known failures remain actionable during execution, and an independent reviewer rejects any attempt to defer a failed acceptance criterion.
 
 ### Look for gaps between tasks
 
-Use existing task results, failures, retries, skipped checks, review comments and delivery notes. Compare the integrated behavior with the approved requirements. Reuse valid evidence and run a focused reproduction where results disagree. A clean review should close with a link to its evidence.
+Use existing task results, failures, retries, skipped checks, review comments, and delivery notes. Compare the integrated behavior with the approved requirements. Reuse valid evidence and run a focused reproduction where results disagree. A clean review closes with a link to its evidence.
 
-For example, a test may show that an editor hides stale text after a file changes. That leaves a separate question. Can a stale save overwrite a revision committed by another writer? Look for a test of two writers. If it is missing, reproduce the sequence and check that the losing save reports a conflict and the winning revision remains intact.
+For example, a test may show that an editor hides stale text after a file changes. That leaves a separate question: can a stale save overwrite a revision committed by another writer? Look for a test of two writers. If it is missing, reproduce the sequence and check that the losing save reports a conflict and the winning revision remains intact.
 
 ### Decide what happens to each finding
 
-A reviewer independent of the authors records the evidence, reasoning and next action. Authors cannot defer their own findings. Check existing tasks and draft requirements first. Link existing work when its acceptance criteria cover the failure. A shared file or similar title alone is insufficient.
+A reviewer independent of the authors records the evidence, reasoning, and next action. Check existing acceptance criteria first. Link existing work when its acceptance criteria cover the failure; a shared file or similar title alone is insufficient.
 
-| Finding | Action |
+| Finding | Decision & Next Action | Evidence Required |
+| --- | --- | --- |
+| **A required outcome fails** | Flag the affected delivery for **correction**. Name *which requirement failed*, *the correction needed*, and *the evidence required to accept it*. Preserve earlier evidence and send the fix through normal verification. Reject any author deferral — a link cannot turn a failure into a pass. | Failing check/reproduction on the integrated commit, then passing `check_results` on the fixing commit. |
+| **A confirmed defect falls outside the approved scope** | Independent reviewer creates or links a **follow-up** item with reproduction evidence, a responsible owner or queue, and a testable result. A draft link records work owed and grants **no permission to implement it**. Distinguish this from the later **Delivery Closing D006** proposal (proposed until verified), which would create a low-priority small task for a confirmed low-impact defect. | Reproduction evidence, owner/queue assignment, testable acceptance criterion, and later verified resolution. |
+| **Intentional behavior or already fixed** | Close as **intentional** or **already fixed** only when backed by a prior decision or passing verification. If evidence is missing, leave the conclusion **open**. | Cited decision ID (for example `D005`) or passing verification record. |
+| **High-impact or disputed finding** | Narrow **owner escalation** for that specific decision only. Retain all applicable safety and release gates and let unaffected work continue. | Concise summary of the disputed evidence and the exact owner decision needed. |
+
+### Synthetic delivery record (proposed example)
+
+The following synthetic record illustrates one mixed closing review across a completed PRD revision (proposed format, not a shipped schema):
+
+| Field | Example Value |
 | --- | --- |
-| A required outcome fails | Flag the affected delivery for correction. Preserve earlier evidence and send the fix through normal verification. A link cannot turn a failure into a pass. |
-| A confirmed defect falls outside the approved scope | The reviewer may defer it only to a tracked item with evidence, an owner or responsible queue and a testable outcome. If none exists, draft the smallest suitable item and link it. Keep the defect visible until the fix is verified. |
-| The behavior is intentional or already fixed | Cite the decision or passing verification. If evidence is missing, keep the question open. |
-| Impact is high or classification is disputed | Escalate the specific decision to the owner. Retain all applicable safety and release gates. Continue unaffected work. |
+| **PRD revision** | `PRD-v0.5-checkout` rev `3` |
+| **Commit** | `9f3c2a1` (integrated on `main`) |
+| **Evidence** | Task `check_results` for `T001`–`T004`, plus focused two-writer conflict reproduction |
+| **Reviewer** | `reviewer:independent-1` (distinct from all task authors) |
+| **Decision** | Mixed — 1 correction required (`R002`), 1 out-of-scope follow-up linked, 1 intentional behavior cited (`D005`), 1 disputed timeout escalated to owner; author deferral attempt on `R002` rejected; 1 unsupported hypothesis left `open` |
+| **Linked item** | `PRD-v0.5-checkout:T002` (correction for `R002`: stale-save conflict test required); `DRAFT-followup-metrics-null` (out-of-scope defect, owner: `queue:observability`, testable result: null metric returns `400`, draft link grants no implementation permission) |
+| **Verification status** | `pending_correction` (`0` unverified resolutions; closes only after `R002` fix passes verification and owner resolves escalation) |
 
-Track one finding per distinct failure even if several tasks mention it. Show outstanding reviews, decisions and linked work with delivery status. Resume interrupted reviews without creating duplicates. Resolve the original finding when verification of the linked fix demonstrates the required outcome.
+### Retries, failures, and commit changes
+
+Without prescribing a new database schema, closing review state obeys four invariants yielding **1 resumable review per delivery identity** and **0 unverified resolutions**:
+
+| Event | Required Behavior |
+| --- | --- |
+| **Duplicate completion notification arrives twice** | Deduplicate by delivery identity `(PRD revision, integrated commit)` and resume the single existing review (1 resumable review, zero duplicates). |
+| **Missing reviewer** | Keep the review `pending` and show uncertainty; never auto-succeed on timeout. |
+| **Failed review or failed reproduction** | Preserve prior evidence, record the failed attempt and uncertainty, and keep the review resumable (`0` unverified resolutions). |
+| **Integrated commit changes** | Preserve prior evidence as historical context, invalidate conclusions tied to the old commit, and require fresh verification on the new commit (`0` unverified resolutions). |
+
+Track one finding per distinct failure even if several tasks mention it. Resolve the original finding only when verification of the linked fix demonstrates the required outcome.

@@ -56,13 +56,23 @@ Installed plugins have their own release process.
 ### Plan for parallel work and verification
 
 Describe which tasks genuinely depend on one another and which files they
-share. Give each task an observable result. If two tasks interact, include a
-check for their combined behavior. For example, a save and a review can each
-pass alone while a simultaneous edit invalidates the reviewer's decision.
+share. Give each task an observable result. When one task depends on another
+(for example, `T002` depending on `T001`), include a verification check that
+exercises their combined interaction rather than testing each task only in
+isolation — for instance, a save and a review can each pass alone while a
+concurrent edit invalidates the reviewer's decision, so `T002`'s check runs the
+two-writer conflict test (`cargo test --test prd_lineage_tdd`).
 
-Keep known failures visible during execution. A list of limitations cannot
-replace a required check. The [architecture guide](architecture.md) describes
-how independent work can continue while an affected task needs attention.
+Keep known failures visible during execution. The PRD template intentionally
+provides **no field for deferring a defect** and no list of suggested
+limitations to fill in: a limitation note cannot satisfy a failed acceptance
+criterion. See the canonical [delivery terms](architecture.md#delivery-terms)
+in the [architecture guide](architecture.md) — [readiness](architecture.md#readiness),
+[claim](architecture.md#claim), [proof](architecture.md#proof),
+[task completion](architecture.md#task-completion), [integration](architecture.md#integration),
+and the proposed [closing review](architecture.md#closing-review),
+[follow-up](architecture.md#follow-up), and [verified resolution](architecture.md#verified-resolution)
+— for how independent work continues while an affected task needs attention.
 
 ### Optional level-two headings
 
