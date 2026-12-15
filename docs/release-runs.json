@@ -61,6 +61,48 @@
         "release_bundle_sha256": "0c8557504368ab275395ce3b508ee0b752e845dce6df2a6532c0ec3e5e33eb69",
         "rekor_log_url": "https://search.sigstore.dev?logIndex=4413576024"
       }
+    },
+    "macos": {
+      "status": "passed",
+      "run_id": 49650659976,
+      "run_number": 4,
+      "run_url": "https://github.com/fakoli/anvil-state-rs/actions/runs/49650659976",
+      "commit": "e44a74e42df4d9a36302748964e2d728b3524077",
+      "suite_commit": "e44a74e42df4d9a36302748964e2d728b3524077",
+      "recorded_at": "2026-12-15T21:45:36Z",
+      "systems": [
+        {
+          "system": "aarch64-apple-darwin",
+          "result": "passed",
+          "binary_archive": "anvil-rs-0.1.0-aarch64-apple-darwin.tar.gz",
+          "sha256": "4d0d40b99590d6c5873b645e9e704eb921764cc87b1017e350eb06185fa9840e",
+          "wheel_file": "anvil_state_rs-0.1.0-py3-none-macosx_11_0_arm64.whl",
+          "wheel_sha256": "eb900204c27d7c03caa4d357157242b6447ac93eb4e7a3219340f0a1955e327d",
+          "smoke": {
+            "result": "passed",
+            "task_id": "T001",
+            "completed_tasks": 1,
+            "active_claim_count": 0
+          }
+        },
+        {
+          "system": "x86_64-apple-darwin",
+          "result": "passed",
+          "binary_archive": "anvil-rs-0.1.0-x86_64-apple-darwin.tar.gz",
+          "sha256": "9b6d79fa4ba291b2b238b93839214de9afdde161181190c8370a7e172cff7b9a",
+          "wheel_file": "anvil_state_rs-0.1.0-py3-none-macosx_10_12_x86_64.whl",
+          "wheel_sha256": "7f3dcc596705f58093400fcb232ec74c28d018e15499a0061ac81910ee3eab65",
+          "smoke": {
+            "result": "skipped",
+            "reason": "cross-compiled x86_64-apple-darwin on macos-15 arm64 host; native smoke verified on aarch64-apple-darwin"
+          }
+        }
+      ],
+      "provenance": {
+        "release_bundle_artifact_id": 16933003109,
+        "release_bundle_sha256": "28e4b65ea716a9e33b47b54bb0614535f0c896a8baa1f3534645932bb109600b",
+        "rekor_log_url": "https://search.sigstore.dev?logIndex=4425694594"
+      }
     }
   }
 }
