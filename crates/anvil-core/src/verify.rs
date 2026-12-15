@@ -527,6 +527,10 @@ fn terminate_process_group(pgid: u32) {
     {
         if pgid != 0 {
             let pid_str = pgid.to_string();
+            #[allow(
+                clippy::let_underscore_must_use,
+                reason = "best-effort Windows process-tree kill; process may already have exited"
+            )]
             let _ = Command::new("taskkill")
                 .args(["/PID", &pid_str, "/T", "/F"])
                 .stdin(Stdio::null())

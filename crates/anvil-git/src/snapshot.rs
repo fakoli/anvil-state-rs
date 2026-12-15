@@ -352,13 +352,8 @@ impl TempIndexGuard {
                 })?;
             drop(dst);
         } else {
-            // Unborn/empty index: create an empty file only after git add populates it (do not
-            // pre-create 0-byte index file, as git treats an existing 0-byte index as corrupt).
-            #[allow(
-                clippy::let_underscore_must_use,
-                reason = "best-effort directory probe; git add populates the temporary index on demand"
-            )]
-            let _ = File::open(&dir);
+            // Unborn/empty index: leave the temporary index path absent so `git add` creates it
+            // on demand (git treats an existing 0-byte index file as corrupt).
         }
 
         Ok(Self { dir, index_path })
