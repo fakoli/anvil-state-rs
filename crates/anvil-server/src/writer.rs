@@ -927,14 +927,14 @@ fn exec_confirm_task_action(
             }
             let active_cid = apply::resolve_review_claim(&task, None).map_err(action_error)?;
             let parsed = if is_approve && !task.unplanned {
+                #[allow(
+                    clippy::map_err_ignore,
+                    reason = "action_error intentionally keeps internal PRD parse diagnostics off the wire"
+                )]
                 read_managed_prd_markdown(&repo.state_dir, task.prd_id.as_str())?
                     .map(|markdown| parse_prd(&markdown))
                     .transpose()
-                    .map_err(|err| {
-                        action_error(
-                            Refusal::new(RefusalKind::StaleRevision).with_detail(err.to_string()),
-                        )
-                    })?
+                    .map_err(|_| action_error(Refusal::new(RefusalKind::StaleRevision)))?
             } else {
                 None
             };

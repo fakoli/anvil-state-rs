@@ -1637,12 +1637,11 @@ fn read_plan_source(
             .map_err(db_error)?
         {
             existing.insert(TaskId::new(row.map_err(db_error)?).map_err(|err| {
-                ApiError::bad_request(
+                ApiError::with_forbidden_paths(
+                    StatusCode::BAD_REQUEST,
                     "invalid_identifier",
-                    crate::error::sanitize_message(
-                        &format!("Invalid stored task ID: {err}."),
-                        &forbidden,
-                    ),
+                    format!("Invalid stored task ID: {err}."),
+                    &forbidden,
                 )
             })?);
         }

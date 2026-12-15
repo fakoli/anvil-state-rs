@@ -724,10 +724,28 @@ fn ensure_parent_dirs_no_symlink(path: &Path) -> Result<(PathBuf, String), Serve
             }
             Ok(_) => {}
             Err(err) if err.kind() == ErrorKind::NotFound => {
-                fs::create_dir(&dir)?;
                 #[cfg(unix)]
-                if dir.file_name().and_then(|n| n.to_str()) == Some(ANVIL_STATE_DIRNAME) {
-                    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
+                {
+                    use std::os::unix::fs::DirBuilderExt;
+                    if dir.file_name().and_then(|n| n.to_str()) == Some(ANVIL_STATE_DIRNAME) {
+                        fs::DirBuilder::new().mode(0o700).create(&dir)?;
+                        if let Err(err) =
+                            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))
+                        {
+                            #[allow(
+                                clippy::let_underscore_must_use,
+                                reason = "best-effort rollback of newly created .anvil-rs directory after set_permissions failure"
+                            )]
+                            let _ = fs::remove_dir(&dir);
+                            return Err(ServeCatalogError::Io(err));
+                        }
+                    } else {
+                        fs::create_dir(&dir)?;
+                    }
+                }
+                #[cfg(not(unix))]
+                {
+                    fs::create_dir(&dir)?;
                 }
             }
             Err(err) => return Err(ServeCatalogError::Io(err)),

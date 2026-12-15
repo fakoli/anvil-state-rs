@@ -570,17 +570,41 @@ fn ensure_parent_dirs_no_symlink(path: &Path) -> Result<(PathBuf, String), ApiEr
             }
             Ok(_) => {}
             Err(err) if err.kind() == ErrorKind::NotFound => {
-                fs::create_dir(&dir).map_err(|e| {
-                    ApiError::bad_gateway("catalog_io_error", e.to_string(), &[path])
-                })?;
                 #[cfg(unix)]
                 {
-                    use std::os::unix::fs::PermissionsExt;
+                    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
                     if dir.file_name().and_then(|n| n.to_str()) == Some(ANVIL_STATE_DIRNAME) {
-                        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).map_err(
-                            |e| ApiError::bad_gateway("catalog_io_error", e.to_string(), &[path]),
-                        )?;
+                        fs::DirBuilder::new()
+                            .mode(0o700)
+                            .create(&dir)
+                            .map_err(|e| {
+                                ApiError::bad_gateway("catalog_io_error", e.to_string(), &[path])
+                            })?;
+                        if let Err(err) =
+                            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))
+                        {
+                            #[allow(
+                                clippy::let_underscore_must_use,
+                                reason = "best-effort rollback of newly created .anvil-rs directory after set_permissions failure"
+                            )]
+                            let _ = fs::remove_dir(&dir);
+                            return Err(ApiError::bad_gateway(
+                                "catalog_io_error",
+                                err.to_string(),
+                                &[path],
+                            ));
+                        }
+                    } else {
+                        fs::create_dir(&dir).map_err(|e| {
+                            ApiError::bad_gateway("catalog_io_error", e.to_string(), &[path])
+                        })?;
                     }
+                }
+                #[cfg(not(unix))]
+                {
+                    fs::create_dir(&dir).map_err(|e| {
+                        ApiError::bad_gateway("catalog_io_error", e.to_string(), &[path])
+                    })?;
                 }
             }
             Err(err) => {
@@ -2324,40 +2348,34 @@ fn extract_mapped_host_worktree_primary_root(
     }
 }
 
-fn read_sqlite_user_version_header_readonly(db_path: &Path) -> Result<Option<u32>, std::io::Error> {
-    let meta = fs::symlink_metadata(db_path)?;
+fn read_sqlite_user_version_header_readonly(db_path: &Path) -> Option<u32> {
+    let meta = fs::symlink_metadata(db_path).ok()?;
     if meta.file_type().is_symlink() || !meta.is_file() {
-        return Err(std::io::Error::new(
-            ErrorKind::InvalidInput,
-            "database path is a symlink or not a regular file",
-        ));
+        return None;
     }
     let mut opts = OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]
     opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    let mut file = opts.open(db_path)?;
-    if !file.metadata()?.is_file() {
-        return Err(std::io::Error::new(
-            ErrorKind::InvalidInput,
-            "database path is not a regular file",
-        ));
+    let mut file = opts.open(db_path).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
     }
     let mut header = [0u8; 100];
     let mut read_total = 0usize;
     while read_total < header.len() {
         match file.read(&mut header[read_total..]) {
-            Ok(0) => return Ok(None),
+            Ok(0) => return None,
             Ok(n) => read_total += n,
             Err(err) if err.kind() == ErrorKind::Interrupted => continue,
-            Err(err) => return Err(err),
+            Err(_) => return None,
         }
     }
     if &header[..16] != SQLITE_HEADER_MAGIC {
-        return Ok(None);
+        return None;
     }
     let version = u32::from_be_bytes([header[60], header[61], header[62], header[63]]);
-    Ok(Some(version))
+    Some(version)
 }
 
 fn rust_home_state_dir_for_root(root: &Path, rust_home: &Path) -> PathBuf {
@@ -2607,11 +2625,7 @@ fn probe_workspace_state(
             continue;
         }
         let db_path = cand.join(STATE_DB_FILENAME);
-        if read_sqlite_user_version_header_readonly(&db_path)
-            .ok()
-            .flatten()
-            != Some(SCHEMA_VERSION)
-        {
+        if read_sqlite_user_version_header_readonly(&db_path) != Some(SCHEMA_VERSION) {
             continue;
         }
         let Ok(canon_cand) = fs::canonicalize(&cand) else {
@@ -2740,8 +2754,8 @@ fn inspect_workspace_registration_readonly(
 
         let db_path = cand.join(STATE_DB_FILENAME);
         match read_sqlite_user_version_header_readonly(&db_path) {
-            Ok(Some(v)) if v == SCHEMA_VERSION => {}
-            Ok(Some(found)) => {
+            Some(v) if v == SCHEMA_VERSION => {}
+            Some(found) => {
                 unsupported_diagnostics.push(WorkspaceDiagnostic {
                     code: "schema_mismatch".to_owned(),
                     message: format!(
@@ -2750,7 +2764,7 @@ fn inspect_workspace_registration_readonly(
                 });
                 continue 'candidates;
             }
-            Ok(None) | Err(_) => {
+            None => {
                 unsupported_diagnostics.push(WorkspaceDiagnostic {
                     code: "unsupported_source_format".to_owned(),
                     message: "Candidate .anvil-rs state.db is not a valid SQLite 3 database."
