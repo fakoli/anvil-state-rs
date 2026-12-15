@@ -4650,11 +4650,7 @@ pub async fn build_task_inspection(
             task_map.insert("created_at".to_owned(), Value::String(task_row.created_at));
             task_map.insert("updated_at".to_owned(), Value::String(task_row.updated_at));
 
-            let mut execution = Map::new();
-            execution.insert(
-                "run".to_owned(),
-                Value::Bool(writable && task_row.status == "ready"),
-            );
+            let execution = Map::new();
 
             let evidence = if evidence_records.is_empty() {
                 None

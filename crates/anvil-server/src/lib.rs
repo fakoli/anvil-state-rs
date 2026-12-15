@@ -4,7 +4,6 @@
 
 pub mod assets;
 pub mod error;
-pub mod execution;
 pub mod proxy;
 pub mod read_pool;
 pub mod routes;
@@ -30,10 +29,6 @@ use tokio::sync::{Semaphore, broadcast, watch};
 
 pub use assets::{WEB_UI_CSP_HEADER, WebAssets, embedded_asset_paths};
 pub use error::{API_CSP_HEADER, ApiError, ServerError};
-pub use execution::{
-    ExecutionError, ExecutionOutcomeState, ExecutionRequest, ExecutionRunRecord,
-    ExecutionRunResult, LocalExecutionRunner, LocalHarnessCapability, LocalHarnessCli,
-};
 pub use proxy::{
     MAX_PROXY_RESPONSE_BYTES, ParsedUpstreamOrigin, ProxyClient, UpstreamScheme,
     validate_remote_host_id, validate_remote_host_url,
@@ -259,9 +254,6 @@ pub struct ServerConfig {
     pub watcher_debounce: Duration,
     /// Enable live `notify` parent-directory watching (`true` by default; `false` forces periodic rescan only).
     pub enable_fs_watcher: bool,
-    /// Optional explicit `PATH` override for bounded local harness CLI lookup and execution
-    /// (used for deterministic testing without mutating global process environment).
-    pub execution_path_override: Option<std::ffi::OsString>,
 }
 
 impl ServerConfig {
@@ -300,7 +292,6 @@ impl ServerConfig {
             frontier_rescan_interval: Duration::from_millis(DEFAULT_FRONTIER_RESCAN_MS),
             watcher_debounce: Duration::from_millis(DEFAULT_WATCHER_DEBOUNCE_MS),
             enable_fs_watcher: true,
-            execution_path_override: None,
         }
     }
 
@@ -542,7 +533,6 @@ impl AnvilServer {
         let sse_permits = Arc::new(Semaphore::new(config.max_sse_connections));
         let proxy_client =
             Arc::new(ProxyClient::new().with_max_response_bytes(config.max_proxy_response_bytes));
-        let execution_runner = Arc::new(LocalExecutionRunner::new(Arc::clone(&host_logs)));
 
         let state = Arc::new(AppState {
             machine: config.machine,
@@ -563,8 +553,6 @@ impl AnvilServer {
             shutdown_tx,
             sse_permits,
             host_logs,
-            execution_runner,
-            execution_path_override: config.execution_path_override,
             started_at: std::time::Instant::now(),
         });
 
@@ -608,12 +596,6 @@ impl AnvilServer {
     #[must_use]
     pub fn host_logs(&self) -> Arc<HostLogRing> {
         Arc::clone(&self.state.host_logs)
-    }
-
-    /// Return a shared handle to the bounded local harness CLI execution runner.
-    #[must_use]
-    pub fn execution_runner(&self) -> Arc<LocalExecutionRunner> {
-        Arc::clone(&self.state.execution_runner)
     }
 
     /// Bind a loopback TCP listener strictly on `127.0.0.1` and lock the live port into the origin policy.
@@ -687,12 +669,6 @@ impl BoundServer {
     #[must_use]
     pub fn host_logs(&self) -> Arc<HostLogRing> {
         Arc::clone(&self.state.host_logs)
-    }
-
-    /// Return a shared handle to the bounded local harness CLI execution runner.
-    #[must_use]
-    pub fn execution_runner(&self) -> Arc<LocalExecutionRunner> {
-        Arc::clone(&self.state.execution_runner)
     }
 
     /// Serve HTTP/SSE requests until stopped.
