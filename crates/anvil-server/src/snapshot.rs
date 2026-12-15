@@ -18,11 +18,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use anvil_core::{
-    ClosureResolution, MAX_PRD_BYTES, NoticeKind, ParsedPrd, PrdDecisionError, PrdId,
-    ReadinessProfile, TaskId, TaskPriority, TaskStatus, Timestamp, VerificationContract,
-    assess_behavioral_readiness_with_profile, contains_disallowed_secret_input,
-    extract_prd_decisions_from_parsed, inspect_open_notices, is_bidi_control, parse_prd,
-    redact_text, sha256_hex,
+    ClosureResolution, MAX_PRD_BYTES, NoticeKind, ParsedPrd, PrdCoverageReport, PrdDecisionError,
+    PrdId, PrdParseNotice, PrdRevisionDiff, ReadinessProfile, TaskId, TaskPriority, TaskStatus,
+    Timestamp, VerificationCheckWarning, VerificationContract,
+    assess_behavioral_readiness_with_profile, compute_prd_coverage,
+    contains_disallowed_secret_input, diff_prd_revisions, extract_prd_decisions_from_parsed,
+    inspect_open_notices, is_bidi_control, parse_prd, redact_text, sha256_hex,
 };
 use anvil_git::{
     GitMountDiagnostic, GitRepo, classify_git_stderr_diagnostic, inspect_git_mount_health,
@@ -36,9 +37,9 @@ use anvil_protocol::v2::{
     MergeCheckSharedSurfaceHitV2, MergeCheckSiblingConflictV2, MergeCheckSiblingHolderV2,
     MergeCheckSiblingSkippedV2, MergeCheckSiblingSurfaceV2, MergeCheckSiblingsV2,
     MergeCheckSurfaceSkippedV2, PrdDecisionItemV2, PrdDocumentResponseV2, PrdReadinessV2,
-    RepositorySnapshotResponseV2, RepositorySourceV2, RepositorySummaryV2, TaskEditabilityV2,
-    TaskInspectionResponseV2, TaskOwnerDecisionV2, TaskProofCheckItemV2, TaskProofLabelV2,
-    TaskProofSummaryV2,
+    PrdRevisionPreviewV2, RepositorySnapshotResponseV2, RepositorySourceV2, RepositorySummaryV2,
+    TaskEditabilityV2, TaskInspectionResponseV2, TaskOwnerDecisionV2, TaskProofCheckItemV2,
+    TaskProofLabelV2, TaskProofSummaryV2,
 };
 use anvil_store::{
     EVENTS_LOG_FILENAME, MANAGED_PRDS_DIRNAME, STATE_DB_FILENAME, STATE_LOCK_FILENAME,
@@ -3436,6 +3437,23 @@ pub(crate) fn project_prd_document(
         .map_err(|e| ApiError::bad_gateway("invalid_prd_id", e.to_string(), &forbidden))?;
     let ro = anvil_store::ReadOnlyStore::open(&repo.state_dir)
         .map_err(|e| crate::error::map_store_error(&e, &forbidden))?;
+    let approved_lookup = match ro.list_prds() {
+        Ok(prds) => match prds.into_iter().find(|p| p.prd_id == pid) {
+            Some(prd) => match prd.approved_revision {
+                Some(app_rev) => ApprovedPrdLookup::Approved(app_rev),
+                None => ApprovedPrdLookup::NoneApproved,
+            },
+            None => ApprovedPrdLookup::Unavailable,
+        },
+        Err(_err) => ApprovedPrdLookup::Unavailable,
+    };
+    let unavailable_or_no_approved = |reason: &str| match approved_lookup {
+        ApprovedPrdLookup::Approved(app_rev) => {
+            PrdRevisionPreviewV2::unavailable(Some(app_rev), reason)
+        }
+        ApprovedPrdLookup::NoneApproved => PrdRevisionPreviewV2::no_approved_revision(),
+        ApprovedPrdLookup::Unavailable => PrdRevisionPreviewV2::unavailable(None, reason),
+    };
     let verified = match ro.read_verified_prd_source(&pid) {
         Ok(verified) => verified,
         Err(anvil_store::StoreError::PrdSourceUnavailable { .. }) => {
@@ -3452,6 +3470,9 @@ pub(crate) fn project_prd_document(
                     .parse_warnings
                     .push("Verified PRD source is unavailable for the stored revision.".to_owned());
             }
+            document.revision_preview = Some(unavailable_or_no_approved(
+                "Verified current PRD source is unavailable for comparison.",
+            ));
             return Ok(document);
         }
         Err(err) => return Err(crate::error::map_store_error(&err, &forbidden)),
@@ -3466,6 +3487,9 @@ pub(crate) fn project_prd_document(
             "Verified PRD source differs from the inspected revision. Refresh and retry."
                 .to_owned(),
         );
+        document.revision_preview = Some(unavailable_or_no_approved(
+            "Verified PRD source differs from the inspected revision.",
+        ));
         return Ok(document);
     }
 
@@ -3484,6 +3508,9 @@ pub(crate) fn project_prd_document(
         Ok(source) => source,
         Err(warnings) => {
             document.parse_warnings.extend(warnings);
+            document.revision_preview = Some(unavailable_or_no_approved(
+                "Current PRD source could not be verified for comparison.",
+            ));
             return Ok(document);
         }
     };
@@ -3493,6 +3520,22 @@ pub(crate) fn project_prd_document(
     document.counts_by_kind = source.counts_by_kind;
     document.markdown = Some(markdown);
     document.content_available = true;
+    document.parse_notices = sanitize_parse_notices(&parsed.notices, &forbidden);
+    document.coverage = Some(sanitize_coverage_report(
+        compute_prd_coverage(&parsed),
+        &forbidden,
+    ));
+    document.verification_warnings = sanitize_verification_warnings(
+        anvil_actions::plan::inspect_prd_verification_warnings(&parsed, &repo.repo_root),
+        &forbidden,
+    );
+    document.revision_preview = Some(build_prd_revision_preview(
+        &ro,
+        &pid,
+        approved_lookup,
+        &parsed,
+        &forbidden,
+    ));
     if !parsed.rich_context.is_empty() {
         let findings =
             |profile| assess_behavioral_readiness_with_profile(&parsed, profile).findings;
@@ -3518,11 +3561,129 @@ pub(crate) fn project_prd_document(
         document.counts_by_kind.clear();
         document.rich_context = None;
         document.readiness = None;
+        document.parse_notices.clear();
+        document.coverage = None;
+        document.verification_warnings.clear();
+        document.revision_preview = Some(unavailable_or_no_approved(
+            "Revision preview unavailable because the PRD response exceeds the size limit.",
+        ));
         document.parse_warnings.push(
             "PRD content unavailable because the response exceeds the size limit.".to_owned(),
         );
     }
     Ok(document)
+}
+
+fn sanitize_parse_notices(notices: &[PrdParseNotice], forbidden: &[&Path]) -> Vec<PrdParseNotice> {
+    notices
+        .iter()
+        .map(|notice| PrdParseNotice {
+            section: notice.section.clone(),
+            line: notice.line,
+            message: sanitize_message(&notice.message, forbidden),
+        })
+        .collect()
+}
+
+fn sanitize_coverage_report(
+    mut report: PrdCoverageReport,
+    forbidden: &[&Path],
+) -> PrdCoverageReport {
+    report.summary_line = report
+        .summary_line
+        .as_deref()
+        .map(|s| sanitize_message(s, forbidden));
+    for task in &mut report.tasks {
+        for item in &mut task.uncovered {
+            item.text = sanitize_message(&item.text, forbidden);
+        }
+    }
+    report
+}
+
+fn sanitize_verification_warnings(
+    mut warnings: Vec<VerificationCheckWarning>,
+    forbidden: &[&Path],
+) -> Vec<VerificationCheckWarning> {
+    for warn in &mut warnings {
+        warn.command = sanitize_message(&warn.command, forbidden);
+        warn.cause = sanitize_message(&warn.cause, forbidden);
+    }
+    warnings
+}
+
+fn sanitize_revision_diff(mut diff: PrdRevisionDiff, forbidden: &[&Path]) -> PrdRevisionDiff {
+    for item in &mut diff.added {
+        item.title = sanitize_message(&item.title, forbidden);
+        for criterion in &mut item.acceptance_criteria {
+            *criterion = sanitize_message(criterion, forbidden);
+        }
+    }
+    for item in &mut diff.changed {
+        item.title = sanitize_message(&item.title, forbidden);
+        for change in &mut item.changes {
+            change.old = sanitize_message(&change.old, forbidden);
+            change.new = sanitize_message(&change.new, forbidden);
+        }
+    }
+    for item in &mut diff.removed {
+        item.title = sanitize_message(&item.title, forbidden);
+    }
+    diff
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ApprovedPrdLookup {
+    Approved(u64),
+    NoneApproved,
+    Unavailable,
+}
+
+fn build_prd_revision_preview(
+    ro: &anvil_store::ReadOnlyStore,
+    prd_id: &PrdId,
+    approved_lookup: ApprovedPrdLookup,
+    current_parsed: &ParsedPrd,
+    forbidden: &[&Path],
+) -> PrdRevisionPreviewV2 {
+    let app_rev = match approved_lookup {
+        ApprovedPrdLookup::Approved(app_rev) => app_rev,
+        ApprovedPrdLookup::NoneApproved => return PrdRevisionPreviewV2::no_approved_revision(),
+        ApprovedPrdLookup::Unavailable => {
+            return PrdRevisionPreviewV2::unavailable(
+                None,
+                "Approved PRD revision metadata is unavailable for comparison.",
+            );
+        }
+    };
+    let approved = match ro.load_approved_prd(prd_id) {
+        Ok(approved) => approved,
+        Err(_err) => {
+            return PrdRevisionPreviewV2::unavailable(
+                Some(app_rev),
+                "Verified approved PRD snapshot is unavailable for comparison.",
+            );
+        }
+    };
+    let tasks = match ro.list_tasks() {
+        Ok(tasks) => tasks,
+        Err(_err) => {
+            return PrdRevisionPreviewV2::unavailable(
+                Some(app_rev),
+                "Task state could not be loaded for revision comparison.",
+            );
+        }
+    };
+    let statuses: BTreeMap<TaskId, TaskStatus> = tasks
+        .into_iter()
+        .filter(|task| &task.prd_id == prd_id)
+        .map(|task| (task.task_id, task.status))
+        .collect();
+    let diff = sanitize_revision_diff(
+        diff_prd_revisions(&approved.parsed, current_parsed, &statuses),
+        forbidden,
+    );
+    PrdRevisionPreviewV2::available(app_rev, diff)
 }
 
 struct PrdResponseBudget(usize);

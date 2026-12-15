@@ -9624,3 +9624,273 @@ async fn gap_chk_21_blocked_tasks_surface_in_server_inbox() {
         .expect("blocked T002 must appear in server inbox");
     assert_eq!(row.inbox_kind.as_deref(), Some("blocked"));
 }
+
+#[tokio::test]
+async fn t183_prd_document_publishes_verified_revision_preview_notices_coverage_and_unavailable_state()
+ {
+    use anvil_core::ApprovalAuthority;
+    use anvil_protocol::v2::PrdRevisionPreviewStatusV2;
+
+    let h = TestHarness::new();
+    let store = Store::open(&h.state_dir).unwrap();
+    let actor = ActorId::new("reviewer").unwrap();
+    let worker = ActorId::new("worker-1").unwrap();
+    let now = Timestamp::now();
+    let prd_id = PrdId::new("PRD-t183").unwrap();
+
+    let v1_md = "\
+# Project: T183 Preview
+
+## Summary
+
+Initial approved plan for T183.
+
+## Goals
+
+- Keep revision previews accurate.
+
+## Requirements
+
+- R001: Compare approved and draft revisions.
+
+## Features
+
+### F001: Preview
+**Requirements:** R001
+
+## Tasks
+
+### T001: Keep ready task
+**Feature:** F001
+**Priority:** high
+**Acceptance criteria:**
+- Original T001 criterion.
+**Verification:**
+- `test -f README.md`
+
+### T002: Claimed in-progress task
+**Feature:** F001
+**Priority:** high
+**Acceptance criteria:**
+- Original T002 criterion.
+**Verification:**
+- `test -f README.md`
+
+### T003: Task to remove
+**Feature:** F001
+**Priority:** medium
+**Acceptance criteria:**
+- Original T003 criterion.
+**Verification:**
+- `test -f README.md`
+";
+    let parsed_v1 = anvil_core::parse_prd_for_id(&prd_id, v1_md).unwrap();
+    store
+        .sync_prd_bytes(
+            prd_id.clone(),
+            v1_md.as_bytes(),
+            anvil_store::ParsedPrdSyncMetadata::from_parsed_prd(&parsed_v1),
+            actor.clone(),
+            now,
+        )
+        .unwrap();
+
+    let server = h.build_server(true);
+    let uri = format!("/api/v2/repositories/{}/prds/PRD-t183", h.repo_id);
+
+    // 1. Initial unapproved draft reports `no_approved_revision` (never verified empty).
+    let doc_v1_draft = request_prd_document(&server, get_req(&uri)).await;
+    let p_initial = doc_v1_draft
+        .revision_preview
+        .as_ref()
+        .expect("initial draft must carry revision_preview");
+    assert_eq!(
+        p_initial.status,
+        PrdRevisionPreviewStatusV2::NoApprovedRevision
+    );
+    assert!(p_initial.diff.is_none());
+    assert!(!p_initial.is_verified_empty());
+
+    // 2. Approve v1, plan tasks, and claim T002 so live task statuses appear in the revision diff.
+    let inspected_v1 = store.get_prd(&prd_id).unwrap();
+    anvil_actions::plan::approve(
+        &store,
+        &inspected_v1,
+        Some("approve v1".to_owned()),
+        Some(&ApprovalAuthority::human_confirmed(actor.clone())),
+        actor.clone(),
+        now,
+    )
+    .unwrap();
+    anvil_actions::plan::plan_approved(&store, &prd_id, true, actor.clone(), now).unwrap();
+    let t2_id = TaskId::new("t183:T002").unwrap();
+    store
+        .claim_task(ClaimTaskInput {
+            task_id: t2_id,
+            holder: worker,
+            claim_id: anvil_core::ClaimId::new("CLM-T183-T2").unwrap(),
+            identity: ClaimIdentity::default(),
+            lease_ttl_secs: 300,
+            max_claim_age_secs: 1200,
+            now,
+        })
+        .unwrap();
+
+    // Verify approved v1 against itself reports `available` + `is_verified_empty() == true`.
+    let doc_v1_approved = request_prd_document(&server, get_req(&uri)).await;
+    let p_empty = doc_v1_approved
+        .revision_preview
+        .as_ref()
+        .expect("approved PRD must carry verified empty preview");
+    assert_eq!(p_empty.status, PrdRevisionPreviewStatusV2::Available);
+    assert_eq!(p_empty.approved_revision, Some(1));
+    assert!(p_empty.is_verified_empty());
+
+    // 3. Submit draft v2 with added T004, changed T001/T002, removed T003, unused prose under Tasks,
+    //    partial `(covers 1, 2)` coverage leaving criterion 3 uncovered, and a missing test file check.
+    let v2_md = "\
+# Project: T183 Preview
+
+## Summary
+
+Updated draft plan for T183.
+
+## Goals
+
+- Keep revision previews accurate.
+
+## Requirements
+
+- R001: Compare approved and draft revisions.
+
+## Features
+
+### F001: Preview
+**Requirements:** R001
+
+## Tasks
+
+Loose unused paragraph under Tasks that should surface as a parse notice.
+
+### T001: Keep ready task
+**Feature:** F001
+**Priority:** high
+**Acceptance criteria:**
+- Updated T001 criterion one.
+- Updated T001 criterion two.
+- Uncovered third criterion for review.
+**Verification:**
+- `test -f README.md` (covers 1, 2)
+- `python3 tests/missing_t183_test.py`
+
+### T002: Claimed in-progress task
+**Feature:** F001
+**Priority:** high
+**Acceptance criteria:**
+- Updated T002 criterion while claimed.
+**Verification:**
+- `test -f README.md`
+
+### T004: Newly added task
+**Feature:** F001
+**Priority:** low
+**Acceptance criteria:**
+- Brand new T004 criterion.
+**Verification:**
+- `test -f README.md`
+";
+    let parsed_v2 = anvil_core::parse_prd_for_id(&prd_id, v2_md).unwrap();
+    store
+        .sync_prd_bytes(
+            prd_id.clone(),
+            v2_md.as_bytes(),
+            anvil_store::ParsedPrdSyncMetadata::from_parsed_prd(&parsed_v2),
+            actor.clone(),
+            now,
+        )
+        .unwrap();
+
+    let events_before_read = std::fs::read(h.state_dir.join("events.jsonl")).unwrap();
+    let doc_v2 = request_prd_document(&server, get_req(&uri)).await;
+    // Read path must not mutate state or approve the revision.
+    assert_eq!(
+        std::fs::read(h.state_dir.join("events.jsonl")).unwrap(),
+        events_before_read
+    );
+    assert_eq!(doc_v2.status, "draft");
+
+    let preview = doc_v2
+        .revision_preview
+        .as_ref()
+        .expect("draft v2 must publish revision_preview");
+    assert_eq!(preview.status, PrdRevisionPreviewStatusV2::Available);
+    assert_eq!(preview.approved_revision, Some(1));
+    assert!(!preview.is_verified_empty());
+    let diff = preview.diff.as_ref().expect("available preview has diff");
+    assert_eq!(diff.added.len(), 1);
+    assert_eq!(diff.added[0].task_id.as_str(), "T004");
+    assert_eq!(diff.removed.len(), 1);
+    assert_eq!(diff.removed[0].task_id.as_str(), "T003");
+    assert_eq!(diff.removed[0].status, Some(TaskStatus::Ready));
+    assert_eq!(diff.changed.len(), 2);
+    let t1_change = diff
+        .changed
+        .iter()
+        .find(|c| c.task_id.as_str() == "T001")
+        .expect("T001 changed");
+    assert_eq!(t1_change.status, Some(TaskStatus::Ready));
+    let t2_change = diff
+        .changed
+        .iter()
+        .find(|c| c.task_id.as_str() == "T002")
+        .expect("T002 changed");
+    assert_eq!(t2_change.status, Some(TaskStatus::Claimed));
+
+    // Unused-text notices, uncovered criteria, and missing test file warning all surface.
+    assert!(
+        doc_v2
+            .parse_notices
+            .iter()
+            .any(|n| n.section == "tasks" && n.line > 0),
+        "expected unused-text notice under tasks, got: {:?}",
+        doc_v2.parse_notices
+    );
+    let cov = doc_v2.coverage.as_ref().expect("coverage report present");
+    assert!(cov.has_any_coverage_marks);
+    assert_eq!(cov.covered_criteria, 2);
+    assert_eq!(cov.uncovered_criteria, 3);
+    assert_eq!(cov.tasks[0].uncovered.len(), 1);
+    assert_eq!(cov.tasks[0].uncovered[0].index, 3);
+    assert_eq!(
+        cov.tasks[0].uncovered[0].text,
+        "Uncovered third criterion for review."
+    );
+    assert!(
+        doc_v2
+            .verification_warnings
+            .iter()
+            .any(|w| w.kind == "missing_test_file"
+                && w.cause.contains("tests/missing_t183_test.py")
+                && w.line > 0),
+        "expected missing_test_file warning, got: {:?}",
+        doc_v2.verification_warnings
+    );
+
+    // 4. When verified source is unavailable, the API reports `unavailable` and NEVER an empty diff.
+    let v2_sha = anvil_core::sha256_hex(v2_md.as_bytes());
+    let verified_copy = h.state_dir.join("prd-sources").join(format!("{v2_sha}.md"));
+    std::fs::remove_file(&verified_copy).unwrap();
+    let editable_copy = h.state_dir.join("prds").join("PRD-t183.md");
+    std::fs::write(&editable_copy, "diverged local edit\n").unwrap();
+
+    let doc_unavail = request_prd_document(&server, get_req(&uri)).await;
+    let p_unavail = doc_unavail
+        .revision_preview
+        .as_ref()
+        .expect("unavailable source must still report explicit unavailable preview");
+    assert_eq!(p_unavail.status, PrdRevisionPreviewStatusV2::Unavailable);
+    assert_eq!(p_unavail.approved_revision, Some(1));
+    assert!(p_unavail.diff.is_none());
+    assert!(p_unavail.unavailable_reason.is_some());
+    assert!(!p_unavail.is_verified_empty());
+}
