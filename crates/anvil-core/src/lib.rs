@@ -115,8 +115,9 @@ pub use prd_parser::{
 };
 pub use readiness::{
     PrdCoverageReport, ReadinessFinding, ReadinessProfile, ReadinessProfileError, ReadinessReport,
-    ReadinessSeverity, TaskCoverageReport, UncoveredCriterion, assess_behavioral_readiness,
-    assess_behavioral_readiness_with_profile, compute_prd_coverage, compute_task_coverage,
+    ReadinessSeverity, TaskCoverageReport, UncoveredCriterion, VerificationCheckWarning,
+    assess_behavioral_readiness, assess_behavioral_readiness_with_profile, compute_prd_coverage,
+    compute_task_coverage,
 };
 pub use redact::{
     DEFAULT_REDACT_MAX_DEPTH, MAX_SECRET_VALUE_BYTES, MAX_USERINFO_BYTES, REDACTED,

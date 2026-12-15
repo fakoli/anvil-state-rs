@@ -848,6 +848,18 @@ pub struct PrdCoverageReport {
     pub summary_line: Option<String>,
 }
 
+/// Advisory diagnostic for a PRD verification check referencing a missing test file or
+/// unavailable executable (`R008`, `MKT-B-11`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VerificationCheckWarning {
+    pub line: usize,
+    pub task_id: String,
+    pub kind: String,
+    pub command: String,
+    pub cause: String,
+}
+
 /// Compute deterministic criterion-to-check coverage for a single [`ParsedTask`] (`R007`, `T181`).
 #[must_use]
 pub fn compute_task_coverage(task: &ParsedTask) -> TaskCoverageReport {

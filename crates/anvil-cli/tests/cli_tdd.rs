@@ -10449,3 +10449,309 @@ Carry exact verification commands and prior review rejection findings into work 
         "packet markdown must carry exact command and prior failure text:\n{markdown}"
     );
 }
+
+#[test]
+fn gap_plan_10_coverage_links_surface_uncovered_criterion_in_prd_show_packet_and_review() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    let home = dir.path().join("home");
+    let state = dir.path().join("state");
+    fs::create_dir_all(&repo).unwrap();
+    fs::create_dir_all(&home).unwrap();
+    init_disposable_git_repo(&repo, &home);
+    fs::write(repo.join("README.md"), "# Gap PLAN-10\n").unwrap();
+    isolated_git_cmd(&repo, &home, &["add", "README.md"]);
+    isolated_git_cmd(&repo, &home, &["commit", "-m", "init"]);
+
+    let (ok_i, init_val) = run_json_in_dir(&repo, &home, &state, &["init", "--name", "GapPlan10"]);
+    assert!(ok_i, "{init_val}");
+
+    // 1. PRD with checks covering criteria 1 and 2 of 3 -> prd show, packet, and show/review all display uncovered criterion 3.
+    let prd_with_marks = "\
+# Project: Gap PLAN-10 Coverage Links
+
+## Summary
+
+Link verification checks to acceptance criteria via `(covers ...)` annotations.
+
+## Goals
+
+- Surface uncovered criteria consistently across prd show, packet, and review.
+
+## Requirements
+
+- R007: Verification lines may end with `(covers 1, 2)`.
+
+## Features
+
+### F001: Coverage Visibility
+
+**Requirements:** R007
+
+## Tasks
+
+### T001: Verify first two criteria
+
+**Feature:** F001
+**Priority:** high
+**Acceptance criteria:**
+- First criterion is covered.
+- Second criterion is covered.
+- Third criterion remains uncovered for review.
+**Verification:**
+- `test -f README.md` (covers 1, 2)
+";
+    let prd_file = repo.join("prd-marked.md");
+    fs::write(&prd_file, prd_with_marks).unwrap();
+    assert!(
+        run_json_in_dir(
+            &repo,
+            &home,
+            &state,
+            &["prd", "parse", "--file", prd_file.to_str().unwrap()],
+        )
+        .0
+    );
+
+    // `prd show` (JSON + text) displays uncovered third criterion.
+    let (ok_show, show_j) = run_json_in_dir(&repo, &home, &state, &["prd", "show"]);
+    assert!(ok_show, "{show_j}");
+    let cov = &show_j["data"]["coverage"];
+    assert_eq!(cov["has_any_coverage_marks"], Value::Bool(true));
+    assert_eq!(cov["uncovered_criteria"], Value::from(1));
+    assert_eq!(cov["tasks"][0]["uncovered"][0]["index"], Value::from(3));
+    assert_eq!(
+        cov["tasks"][0]["uncovered"][0]["text"],
+        "Third criterion remains uncovered for review."
+    );
+
+    // `prd approve` (review/approval) succeeds (advisory only, D001) and surfaces the same uncovered criterion.
+    let (ok_app, app_j) = run_json_in_dir(&repo, &home, &state, &["prd", "approve"]);
+    assert!(ok_app, "{app_j}");
+    assert_eq!(
+        app_j["data"]["coverage"]["tasks"][0]["uncovered"][0]["index"],
+        Value::from(3)
+    );
+    assert!(run_json_in_dir(&repo, &home, &state, &["plan"]).0);
+
+    // `packet` displays uncovered third criterion.
+    let (ok_pkt, pkt_j) = run_json_in_dir(&repo, &home, &state, &["packet", "T001"]);
+    assert!(ok_pkt, "{pkt_j}");
+    let pkt_md = pkt_j["data"]["markdown"].as_str().unwrap_or("");
+    assert!(
+        pkt_md.contains("## Uncovered acceptance criteria")
+            && pkt_md.contains("- [criterion 3] Third criterion remains uncovered for review."),
+        "packet markdown must display uncovered 3rd criterion:\n{pkt_md}"
+    );
+    assert_eq!(
+        pkt_j["data"]["packet"]["uncovered_criteria"][0]["index"],
+        Value::from(3)
+    );
+
+    // Task `show` (review surface) displays the same uncovered third criterion.
+    let (ok_tshow, tshow_j) = run_json_in_dir(&repo, &home, &state, &["show", "T001"]);
+    assert!(ok_tshow, "{tshow_j}");
+    assert_eq!(
+        tshow_j["data"]["uncovered_criteria"][0]["index"],
+        Value::from(3)
+    );
+    assert_eq!(
+        tshow_j["data"]["uncovered_criteria"][0]["text"],
+        "Third criterion remains uncovered for review."
+    );
+
+    // 2. PRD with NO coverage marks -> parses cleanly and `prd show` displays ONE summary line.
+    let prd_unmarked = prd_with_marks.replace(" (covers 1, 2)", "");
+    let prd_unmarked_file = repo.join("prd-unmarked.md");
+    fs::write(&prd_unmarked_file, prd_unmarked).unwrap();
+    let (ok_p2, p2_j) = run_json_in_dir(
+        &repo,
+        &home,
+        &state,
+        &[
+            "prd",
+            "parse",
+            "--id",
+            "unmarked",
+            "--file",
+            prd_unmarked_file.to_str().unwrap(),
+        ],
+    );
+    assert!(ok_p2, "{p2_j}");
+
+    let (ok_s2, s2_j) = run_json_in_dir(&repo, &home, &state, &["prd", "show", "--id", "unmarked"]);
+    assert!(ok_s2, "{s2_j}");
+    assert_eq!(
+        s2_j["data"]["coverage"]["has_any_coverage_marks"],
+        Value::Bool(false)
+    );
+    let summary = s2_j["data"]["coverage"]["summary_line"]
+        .as_str()
+        .expect("unmarked PRD must return one grouped summary_line");
+    assert!(
+        summary.contains("3 acceptance criteria") && summary.contains("1 task"),
+        "unexpected summary_line: {summary}"
+    );
+    let (ok_s2_txt, _, s2_stdout, s2_stderr) = run_cli_with_env(
+        Some(&repo),
+        &[("HOME", home.to_str().unwrap())],
+        &[
+            "--state-dir",
+            state.to_str().unwrap(),
+            "prd",
+            "show",
+            "--id",
+            "unmarked",
+        ],
+    );
+    assert!(ok_s2_txt, "{s2_stdout}\n{s2_stderr}");
+    assert!(
+        s2_stdout.contains(summary),
+        "text prd show must display the single grouped summary line:\n{s2_stdout}"
+    );
+    assert!(
+        !s2_stdout.contains("[criterion 1]"),
+        "unmarked PRD must not emit per-criterion warnings:\n{s2_stdout}"
+    );
+}
+
+#[test]
+fn gap_mkt_b_11_prd_show_warns_on_missing_test_file_and_unavailable_program_with_line_number() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    let home = dir.path().join("home");
+    let state = dir.path().join("state");
+    fs::create_dir_all(&repo).unwrap();
+    fs::create_dir_all(&home).unwrap();
+    init_disposable_git_repo(&repo, &home);
+    fs::create_dir_all(repo.join("tests/multi_file")).unwrap();
+    fs::write(repo.join("tests/existing_test.py"), "def test_ok(): pass\n").unwrap();
+    fs::write(repo.join("tests/multi_file/main.rs"), "fn main() {}\n").unwrap();
+    fs::create_dir_all(repo.join("packages/custom-pkg/tests")).unwrap();
+    fs::write(
+        repo.join("packages/custom-pkg/tests/pkg_suite.rs"),
+        "fn main() {}\n",
+    )
+    .unwrap();
+    fs::create_dir_all(repo.join("apps/web/tests")).unwrap();
+    fs::write(repo.join("apps/web/tests/app.test.ts"), "// ok\n").unwrap();
+    isolated_git_cmd(&repo, &home, &["add", "."]);
+    isolated_git_cmd(&repo, &home, &["commit", "-m", "init"]);
+
+    let (ok_i, init_val) = run_json_in_dir(&repo, &home, &state, &["init", "--name", "GapMktB11"]);
+    assert!(ok_i, "{init_val}");
+
+    let prd_md = "\
+# Project: Gap MKT-B-11 Check Warnings
+
+## Summary
+
+Warn in prd show when a check names a missing test file or unavailable program.
+
+## Goals
+
+- Surface broken check references with exact line numbers before execution.
+
+## Requirements
+
+- R008: Warn on missing test files and unavailable programs.
+
+## Features
+
+### F001: Check Diagnostics
+
+**Requirements:** R008
+
+## Tasks
+
+### T001: Checks with missing file and missing program
+
+**Feature:** F001
+**Priority:** high
+**Likely files:** tests/planned_new_test.py
+**Acceptance criteria:**
+- Missing test file warning includes line number and cause.
+- Unavailable program warning includes line number and cause.
+**Verification:**
+- `python3 tests/existing_test.py 2>&1` (covers 1)
+- `python3 tests/planned_new_test.py &>/dev/null` (covers 1)
+- `python3 -m unittest discover -s tests -p existing_test.py` (covers 1)
+- `cargo test --test multi_file` (covers 1)
+- `cargo test -p custom-pkg --test pkg_suite` (covers 1)
+- `cd apps/web && test -f tests/app.test.ts` (covers 1)
+- `[[ -f README.md ]] && command -v sh` (covers 1)
+- `python3 tests/unlisted_missing_test.py` (covers 1)
+- `anvil_nonexistent_tool_xyz_999 --version` (covers 2)
+";
+    let prd_file = repo.join("prd-r008.md");
+    fs::write(&prd_file, prd_md).unwrap();
+    assert!(
+        run_json_in_dir(
+            &repo,
+            &home,
+            &state,
+            &["prd", "parse", "--file", prd_file.to_str().unwrap()],
+        )
+        .0
+    );
+
+    let (ok_show, show_j) = run_json_in_dir(&repo, &home, &state, &["prd", "show"]);
+    assert!(ok_show, "{show_j}");
+    let warnings = show_j["data"]["verification_warnings"]
+        .as_array()
+        .expect("verification_warnings must be an array");
+
+    let missing_file_warn = warnings
+        .iter()
+        .find(|w| w["kind"] == "missing_test_file")
+        .expect("expected missing_test_file warning for tests/unlisted_missing_test.py");
+    assert!(
+        missing_file_warn["line"].as_u64().unwrap_or(0) > 0,
+        "missing_test_file warning must carry 1-based line number: {missing_file_warn}"
+    );
+    assert!(
+        missing_file_warn["cause"]
+            .as_str()
+            .unwrap_or("")
+            .contains("tests/unlisted_missing_test.py"),
+        "missing_test_file cause must name the missing file: {missing_file_warn}"
+    );
+
+    // Existing file and file listed in **Likely files:** must NOT trigger missing_test_file warnings.
+    assert!(
+        !warnings.iter().any(|w| w["cause"]
+            .as_str()
+            .unwrap_or("")
+            .contains("tests/existing_test.py")),
+        "existing test file must not trigger warning: {warnings:?}"
+    );
+    assert!(
+        !warnings.iter().any(|w| w["cause"]
+            .as_str()
+            .unwrap_or("")
+            .contains("tests/planned_new_test.py")),
+        "test file declared in task likely_files must not trigger warning: {warnings:?}"
+    );
+
+    let missing_prog_warn = warnings
+        .iter()
+        .find(|w| {
+            w["kind"] == "unavailable_program"
+                && w["cause"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("anvil_nonexistent_tool_xyz_999")
+        })
+        .expect("expected unavailable_program warning for anvil_nonexistent_tool_xyz_999");
+    assert!(
+        missing_prog_warn["line"].as_u64().unwrap_or(0) > 0,
+        "unavailable_program warning must carry 1-based line number: {missing_prog_warn}"
+    );
+    // Valid redirections, multi-file cargo targets, non-crates packages, cd chaining,
+    // unittest -p patterns, and shell builtins must produce zero false-positive warnings.
+    assert_eq!(
+        warnings.len(),
+        2,
+        "expected exactly 2 warnings (missing test file + unavailable program), got: {warnings:?}"
+    );
+}

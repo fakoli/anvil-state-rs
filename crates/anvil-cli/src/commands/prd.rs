@@ -942,10 +942,11 @@ pub fn handle_prd(
             }
 
             let source = verified_opt.as_ref().and_then(|verified| {
-                anvil_actions::plan::inspect_verified_markdown_for_display(
+                anvil_actions::plan::inspect_verified_markdown_for_display_in_repo(
                     &lineage,
                     &verified.markdown,
                     profile,
+                    Some(&ws.repo_root),
                 )
             });
             // The revision history retains its original metadata. Expose rich content only
@@ -1046,14 +1047,21 @@ pub fn handle_prd(
                     text.push_str(&format!("\nNext eligible: {next_str}"));
                 }
             }
-            let (readiness, open_decisions, context, parse_notices) = if let Some(
-                anvil_actions::plan::PrdDisplay {
-                    context,
-                    readiness,
-                    decisions,
-                    notices,
-                },
-            ) = source
+            let (
+                readiness,
+                open_decisions,
+                context,
+                parse_notices,
+                coverage,
+                verification_warnings,
+            ) = if let Some(anvil_actions::plan::PrdDisplay {
+                context,
+                readiness,
+                decisions,
+                notices,
+                coverage,
+                verification_warnings,
+            }) = source
             {
                 text.push('\n');
                 text.push_str(&render_readiness(&prd_id, &readiness));
@@ -1063,6 +1071,13 @@ pub fn handle_prd(
                     text.push_str(&format!(
                         "\nNotice [line {}, {}]: {}",
                         notice.line, notice.section, notice.message
+                    ));
+                }
+                render_prd_coverage_text(&mut text, &coverage);
+                for warn in &verification_warnings {
+                    text.push_str(&format!(
+                        "\nWarning [line {}, {}]: {}",
+                        warn.line, warn.kind, warn.cause
                     ));
                 }
                 for section in &context.sections {
@@ -1076,10 +1091,12 @@ pub fn handle_prd(
                     Some(decisions.decisions),
                     Some(context),
                     notices,
+                    Some(coverage),
+                    verification_warnings,
                 )
             } else {
                 text.push_str("\nReadiness and open decisions unavailable. Rich context unavailable because the verified submitted source is missing, unreadable, out of date or requires redaction.");
-                (None, None, None, Vec::new())
+                (None, None, None, Vec::new(), None, Vec::new())
             };
             let safe_markdown = if context.is_some() {
                 verified_opt.as_ref().and_then(|v| {
@@ -1118,6 +1135,8 @@ pub fn handle_prd(
                 "readiness": readiness,
                 "open_decisions": open_decisions,
                 "parse_notices": parse_notices,
+                "coverage": coverage,
+                "verification_warnings": verification_warnings,
                 "managed_prd_path": managed_path.display().to_string(),
                 "is_approval_current": approval_current,
                 "prerequisites": prerequisites,
@@ -1262,7 +1281,11 @@ pub fn handle_prd(
                 now,
             )?;
             let managed_path = ws.managed_prd_path(&prd_id);
-            let text = match revision_effect.as_ref() {
+            let coverage = store
+                .load_approved_prd(&prd_id)
+                .ok()
+                .map(|approved| anvil_core::compute_prd_coverage(&approved.parsed));
+            let mut text = match revision_effect.as_ref() {
                 Some(diff) if !diff.is_empty() => {
                     format!(
                         "{}\nPRD {prd_id} -> {target}",
@@ -1271,6 +1294,14 @@ pub fn handle_prd(
                 }
                 _ => format!("PRD {prd_id} -> {target}"),
             };
+            if let Some(ref cov) = coverage {
+                render_prd_coverage_text(&mut text, cov);
+            }
+            let display_text = if contains_disallowed_secret_input(&text) {
+                redact_text(&text)
+            } else {
+                text
+            };
             let mut data = json!({
                 "event_id": ev.id,
                 "prd_id": prd_id,
@@ -1278,12 +1309,16 @@ pub fn handle_prd(
                 "forced_prerequisites": force,
                 "managed_prd_path": managed_path.display().to_string(),
             });
+            if let Some(ref cov) = coverage {
+                let raw_cov = serde_json::to_value(cov)?;
+                data["coverage"] = redact_json_value_preserving_d001_fields(&raw_cov, |_| true);
+            }
             if let Some(diff) = revision_effect {
                 let raw_diff = json!(diff);
                 data["revision_effect"] =
                     redact_json_value_preserving_d001_fields(&raw_diff, |_| true);
             }
-            Ok((text, data))
+            Ok((display_text, data))
         }
     }
 }
@@ -1389,5 +1424,20 @@ pub(crate) fn format_unmet_prerequisite(u: &anvil_store::UnmetPrdPrerequisite) -
         format!("{} ({} open)", u.prd_id, u.open_task_count)
     } else {
         format!("{} (unmet)", u.prd_id)
+    }
+}
+
+fn render_prd_coverage_text(text: &mut String, cov: &anvil_core::PrdCoverageReport) {
+    if cov.has_any_coverage_marks {
+        for task in &cov.tasks {
+            if !task.uncovered.is_empty() {
+                text.push_str(&format!("\nUncovered criteria ({}):", task.task_id));
+                for item in &task.uncovered {
+                    text.push_str(&format!("\n- [criterion {}] {}", item.index, item.text));
+                }
+            }
+        }
+    } else if let Some(ref summary) = cov.summary_line {
+        text.push_str(&format!("\nCoverage: {summary}"));
     }
 }

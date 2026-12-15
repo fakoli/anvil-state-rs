@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+pub use anvil_core::VerificationCheckWarning;
 use anvil_core::{
     ActorId, ApprovalAuthority, DependencyEdit, DependencyGraph, Event, ParsedPrd, PrdId,
     PrdRevisionDiff, TaskId, TaskPriority, TaskRevisedData, TaskStatus, Timestamp,
@@ -19,6 +20,8 @@ pub struct PrdDisplay {
     pub readiness: anvil_core::ReadinessReport,
     pub decisions: anvil_core::PrdDecisionsReport,
     pub notices: Vec<anvil_core::PrdParseNotice>,
+    pub coverage: anvil_core::PrdCoverageReport,
+    pub verification_warnings: Vec<VerificationCheckWarning>,
 }
 
 /// Parse and validate already-verified submitted Markdown for display without re-statting
@@ -28,11 +31,26 @@ pub fn inspect_verified_markdown_for_display(
     markdown: &str,
     profile: anvil_core::ReadinessProfile,
 ) -> Option<PrdDisplay> {
+    inspect_verified_markdown_for_display_in_repo(lineage, markdown, profile, None)
+}
+
+/// Parse and validate already-verified submitted Markdown for display, optionally computing
+/// repository-aware verification check warnings (`R008`, `MKT-B-11`).
+pub fn inspect_verified_markdown_for_display_in_repo(
+    lineage: &anvil_store::PrdLineageView,
+    markdown: &str,
+    profile: anvil_core::ReadinessProfile,
+    repo_root: Option<&std::path::Path>,
+) -> Option<PrdDisplay> {
     let parsed = parse_prd(markdown).ok()?;
     if !lineage.matches_managed_source(Some(&parsed)) {
         return None;
     }
     parsed.rich_context.for_display()?;
+    let coverage = anvil_core::compute_prd_coverage(&parsed);
+    let verification_warnings = repo_root
+        .map(|root| inspect_prd_verification_warnings(&parsed, root))
+        .unwrap_or_default();
     Some(PrdDisplay {
         readiness: anvil_core::assess_behavioral_readiness_with_profile(&parsed, profile),
         decisions: anvil_core::extract_prd_decisions_from_parsed(
@@ -42,6 +60,8 @@ pub fn inspect_verified_markdown_for_display(
         ),
         context: parsed.rich_context,
         notices: parsed.notices,
+        coverage,
+        verification_warnings,
     })
 }
 
@@ -755,4 +775,524 @@ fn merge_task_local_checks(
         }
     }
     Ok(merged)
+}
+
+fn split_command_segments(cmd: &str) -> Vec<Vec<String>> {
+    let mut segments: Vec<Vec<String>> = Vec::new();
+    let mut current_seg: Vec<String> = Vec::new();
+    let mut current_tok = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut chars = cmd.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            } else {
+                current_tok.push(ch);
+            }
+            continue;
+        }
+        if in_double {
+            if ch == '"' {
+                in_double = false;
+            } else if ch == '\\'
+                && let Some(next) = chars.next()
+            {
+                current_tok.push(next);
+            } else {
+                current_tok.push(ch);
+            }
+            continue;
+        }
+        match ch {
+            '\'' => in_single = true,
+            '"' => in_double = true,
+            '\\' => {
+                if let Some(next) = chars.next() {
+                    current_tok.push(next);
+                }
+            }
+            c if c.is_ascii_whitespace() => {
+                if !current_tok.is_empty() {
+                    current_seg.push(std::mem::take(&mut current_tok));
+                }
+            }
+            '&' if current_tok.ends_with('>')
+                || current_tok.ends_with('<')
+                || chars.peek() == Some(&'>') =>
+            {
+                // Preserve shell redirections (`2>&1`, `1>&2`, `2>&-`, `&>/dev/null`, `&>>log`)
+                // as part of the current token rather than splitting into a bogus command segment.
+                current_tok.push(ch);
+            }
+            ';' | '|' | '&' => {
+                if !current_tok.is_empty() {
+                    current_seg.push(std::mem::take(&mut current_tok));
+                }
+                if (ch == '|' || ch == '&') && chars.peek() == Some(&ch) {
+                    let _ = chars.next();
+                }
+                if !current_seg.is_empty() {
+                    segments.push(std::mem::take(&mut current_seg));
+                }
+            }
+            _ => current_tok.push(ch),
+        }
+    }
+    if !current_tok.is_empty() {
+        current_seg.push(current_tok);
+    }
+    if !current_seg.is_empty() {
+        segments.push(current_seg);
+    }
+    segments
+}
+
+fn is_env_assignment_token(tok: &str) -> bool {
+    let Some((name, _)) = tok.split_once('=') else {
+        return false;
+    };
+    !name.is_empty()
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        && !name.as_bytes()[0].is_ascii_digit()
+}
+
+fn is_shell_builtin(prog: &str) -> bool {
+    matches!(
+        prog,
+        "test"
+            | "["
+            | "[["
+            | "cd"
+            | "echo"
+            | "printf"
+            | "true"
+            | "false"
+            | "export"
+            | "set"
+            | "unset"
+            | "if"
+            | "then"
+            | "else"
+            | "elif"
+            | "fi"
+            | "for"
+            | "while"
+            | "until"
+            | "do"
+            | "done"
+            | "case"
+            | "esac"
+            | "exit"
+            | "return"
+            | "command"
+            | "source"
+            | "."
+            | "exec"
+            | "eval"
+            | "builtin"
+            | "type"
+            | ":"
+            | "!"
+    )
+}
+
+fn is_test_file_token(path_str: &str) -> bool {
+    let lower = path_str.to_ascii_lowercase();
+    let has_code_ext = [
+        ".rs", ".py", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".go", ".sh",
+    ]
+    .iter()
+    .any(|ext| lower.ends_with(ext));
+    if !has_code_ext {
+        return false;
+    }
+    lower.contains("tests/")
+        || lower.contains("/test/")
+        || lower.starts_with("test/")
+        || lower.ends_with("_test.py")
+        || lower.ends_with("_test.rs")
+        || lower.ends_with("_tdd.rs")
+        || lower.ends_with("_test.go")
+        || lower.ends_with(".test.ts")
+        || lower.ends_with(".test.tsx")
+        || lower.ends_with(".test.js")
+        || lower.ends_with(".test.mjs")
+        || lower.ends_with(".spec.ts")
+        || lower.ends_with(".spec.js")
+}
+
+fn option_consumes_pattern_or_non_file_value(flag: &str) -> bool {
+    matches!(
+        flag,
+        "-p" | "--pattern"
+            | "-k"
+            | "-m"
+            | "-c"
+            | "-e"
+            | "--filter"
+            | "--glob"
+            | "--exclude"
+            | "--ignore"
+            | "-o"
+            | "--output"
+            | "--junitxml"
+            | "-s"
+            | "--start-directory"
+    )
+}
+
+fn cargo_test_target_exists_in_dir(
+    base_dir: &std::path::Path,
+    rel_prefix: &str,
+    test_name: &str,
+    declared_likely_files: &BTreeSet<String>,
+) -> bool {
+    let file_rel = if rel_prefix.is_empty() {
+        format!("tests/{test_name}.rs")
+    } else {
+        format!("{rel_prefix}/tests/{test_name}.rs")
+    };
+    let dir_main_rel = if rel_prefix.is_empty() {
+        format!("tests/{test_name}/main.rs")
+    } else {
+        format!("{rel_prefix}/tests/{test_name}/main.rs")
+    };
+    base_dir.join(&file_rel).exists()
+        || base_dir.join(&dir_main_rel).exists()
+        || declared_likely_files.contains(&file_rel)
+        || declared_likely_files.contains(&dir_main_rel)
+}
+
+fn cargo_test_target_exists_or_declared(
+    repo_root: &std::path::Path,
+    working_dir: &std::path::Path,
+    pkg: Option<&str>,
+    test_name: &str,
+    declared_likely_files: &BTreeSet<String>,
+) -> Option<String> {
+    if test_name.is_empty()
+        || test_name.contains('/')
+        || test_name.contains('\\')
+        || test_name.contains("..")
+    {
+        return None;
+    }
+    let expected_rel = if let Some(pkg_name) = pkg {
+        format!("crates/{pkg_name}/tests/{test_name}.rs")
+    } else {
+        format!("tests/{test_name}.rs")
+    };
+
+    // Check working_dir root and repo_root directly (both `tests/<name>.rs` and `tests/<name>/main.rs`).
+    if cargo_test_target_exists_in_dir(working_dir, "", test_name, declared_likely_files)
+        || cargo_test_target_exists_in_dir(repo_root, "", test_name, declared_likely_files)
+    {
+        return None;
+    }
+
+    // Check `crates/<pkg>` when `-p <pkg>` is given.
+    if let Some(pkg_name) = pkg
+        && (cargo_test_target_exists_in_dir(
+            working_dir,
+            &format!("crates/{pkg_name}"),
+            test_name,
+            declared_likely_files,
+        ) || cargo_test_target_exists_in_dir(
+            repo_root,
+            &format!("crates/{pkg_name}"),
+            test_name,
+            declared_likely_files,
+        ))
+    {
+        return None;
+    }
+
+    // Check any declared likely file ending with `/tests/<name>.rs` or `/tests/<name>/main.rs`.
+    let suffix_file = format!("/tests/{test_name}.rs");
+    let suffix_dir_main = format!("/tests/{test_name}/main.rs");
+    if declared_likely_files
+        .iter()
+        .any(|f| f.ends_with(&suffix_file) || f.ends_with(&suffix_dir_main))
+    {
+        return None;
+    }
+
+    // Check common workspace member container directories (`crates/*`, `apps/*`, `packages/*`)
+    // and direct top-level package subdirectories so non-`crates/` layouts do not false-positive.
+    for container in ["crates", "apps", "packages"] {
+        let dir = working_dir.join(container);
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                if let Some(name) = entry.file_name().to_str()
+                    && cargo_test_target_exists_in_dir(
+                        working_dir,
+                        &format!("{container}/{name}"),
+                        test_name,
+                        declared_likely_files,
+                    )
+                {
+                    return None;
+                }
+            }
+        }
+    }
+    if let Ok(entries) = std::fs::read_dir(working_dir) {
+        for entry in entries.flatten() {
+            if entry.file_type().is_ok_and(|ft| ft.is_dir())
+                && let Some(name) = entry.file_name().to_str()
+                && !name.starts_with('.')
+                && name != "target"
+                && name != "node_modules"
+                && cargo_test_target_exists_in_dir(
+                    working_dir,
+                    name,
+                    test_name,
+                    declared_likely_files,
+                )
+            {
+                return None;
+            }
+        }
+    }
+    Some(expected_rel)
+}
+
+fn join_relative_path(base_rel: &str, child: &str) -> String {
+    if base_rel.is_empty() {
+        child.to_owned()
+    } else {
+        format!("{base_rel}/{child}")
+    }
+}
+
+/// Inspect a parsed PRD's verification checks for missing test files (not present on disk and not
+/// declared in any task's `**Likely files:**`) and unavailable executables (`R008`, `MKT-B-11`).
+pub fn inspect_prd_verification_warnings(
+    parsed: &ParsedPrd,
+    repo_root: &std::path::Path,
+) -> Vec<VerificationCheckWarning> {
+    let mut declared_likely_files: BTreeSet<String> = BTreeSet::new();
+    for task in &parsed.tasks {
+        for raw_file in &task.likely_files {
+            if let Ok(norm) = anvil_core::normalize_conflict_path(raw_file) {
+                declared_likely_files.insert(norm);
+            }
+        }
+    }
+
+    let path_env = std::env::var_os("PATH");
+    let mut warnings = Vec::new();
+    for task in &parsed.tasks {
+        for check in &task.verification_checks {
+            // Track per-command working directory across chained `cd <dir> && ...` segments.
+            let mut current_dir: Option<std::path::PathBuf> = Some(repo_root.to_path_buf());
+            let mut current_rel = String::new();
+
+            for seg in split_command_segments(&check.command) {
+                let mut idx = 0usize;
+                while idx < seg.len() && is_env_assignment_token(&seg[idx]) {
+                    idx += 1;
+                }
+                if idx < seg.len() && seg[idx] == "env" {
+                    idx += 1;
+                    while idx < seg.len()
+                        && (seg[idx].starts_with('-') || is_env_assignment_token(&seg[idx]))
+                    {
+                        if seg[idx] == "-u" && idx + 1 < seg.len() {
+                            idx += 2;
+                        } else {
+                            idx += 1;
+                        }
+                    }
+                }
+                if idx >= seg.len() {
+                    continue;
+                }
+                let prog = &seg[idx];
+                let args = &seg[idx + 1..];
+
+                if prog == "cd" {
+                    let target = args
+                        .iter()
+                        .find(|a| !a.starts_with('-') || a.as_str() == "-")
+                        .map(String::as_str);
+                    match target {
+                        None | Some("-") => {
+                            current_dir = None;
+                            current_rel.clear();
+                        }
+                        Some(dir_arg)
+                            if dir_arg.contains('$')
+                                || dir_arg.starts_with('~')
+                                || std::path::Path::new(dir_arg).is_absolute() =>
+                        {
+                            current_dir = None;
+                            current_rel.clear();
+                        }
+                        Some(dir_arg) => {
+                            if let Some(ref base) = current_dir {
+                                let next_dir = base.join(dir_arg);
+                                let combined_rel = join_relative_path(&current_rel, dir_arg);
+                                if let Ok(norm_rel) =
+                                    anvil_core::normalize_conflict_path(&combined_rel)
+                                {
+                                    current_dir = Some(next_dir);
+                                    current_rel = norm_rel;
+                                } else {
+                                    current_dir = None;
+                                    current_rel.clear();
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
+
+                if !is_shell_builtin(prog) {
+                    if prog.contains('/') || prog.contains('\\') {
+                        let candidate = std::path::Path::new(prog);
+                        if candidate.is_absolute() {
+                            if !candidate.exists() {
+                                warnings.push(VerificationCheckWarning {
+                                    line: check.line,
+                                    task_id: task.id.to_string(),
+                                    kind: "unavailable_program".to_owned(),
+                                    command: check.command.clone(),
+                                    cause: format!("program `{prog}` was not found"),
+                                });
+                            }
+                        } else if let Some(ref work_dir) = current_dir {
+                            let resolved = work_dir.join(candidate);
+                            let declared = anvil_core::normalize_conflict_path(prog)
+                                .ok()
+                                .is_some_and(|n| {
+                                    declared_likely_files.contains(&n)
+                                        || declared_likely_files
+                                            .contains(&join_relative_path(&current_rel, &n))
+                                });
+                            if !resolved.exists() && !declared {
+                                warnings.push(VerificationCheckWarning {
+                                    line: check.line,
+                                    task_id: task.id.to_string(),
+                                    kind: "unavailable_program".to_owned(),
+                                    command: check.command.clone(),
+                                    cause: format!("program `{prog}` was not found"),
+                                });
+                            }
+                        }
+                    } else if crate::agents::find_executable_in_path(prog, path_env.as_deref())
+                        .is_none()
+                    {
+                        warnings.push(VerificationCheckWarning {
+                            line: check.line,
+                            task_id: task.id.to_string(),
+                            kind: "unavailable_program".to_owned(),
+                            command: check.command.clone(),
+                            cause: format!("program `{prog}` is not installed on PATH"),
+                        });
+                    }
+                }
+
+                let Some(ref work_dir) = current_dir else {
+                    continue;
+                };
+
+                if prog == "cargo"
+                    && matches!(args.first().map(String::as_str), Some("test" | "nextest"))
+                {
+                    let mut pkg: Option<&str> = None;
+                    let mut test_targets: Vec<&str> = Vec::new();
+                    let mut j = 0usize;
+                    while j < args.len() {
+                        match args[j].as_str() {
+                            "-p" | "--package" if j + 1 < args.len() => {
+                                pkg = Some(args[j + 1].as_str());
+                                j += 2;
+                            }
+                            "--test" if j + 1 < args.len() => {
+                                test_targets.push(args[j + 1].as_str());
+                                j += 2;
+                            }
+                            tok if tok.starts_with("--package=") => {
+                                pkg = tok.strip_prefix("--package=");
+                                j += 1;
+                            }
+                            tok if tok.starts_with("--test=") => {
+                                if let Some(name) = tok.strip_prefix("--test=") {
+                                    test_targets.push(name);
+                                }
+                                j += 1;
+                            }
+                            "--" => break,
+                            _ => j += 1,
+                        }
+                    }
+                    for target in test_targets {
+                        if let Some(missing) = cargo_test_target_exists_or_declared(
+                            repo_root,
+                            work_dir,
+                            pkg,
+                            target,
+                            &declared_likely_files,
+                        ) {
+                            warnings.push(VerificationCheckWarning {
+                                line: check.line,
+                                task_id: task.id.to_string(),
+                                kind: "missing_test_file".to_owned(),
+                                command: check.command.clone(),
+                                cause: format!(
+                                    "test file `{missing}` does not exist and is not listed in any task's likely files"
+                                ),
+                            });
+                        }
+                    }
+                } else {
+                    let mut skip_next = false;
+                    for tok in args {
+                        if skip_next {
+                            skip_next = false;
+                            continue;
+                        }
+                        if option_consumes_pattern_or_non_file_value(tok) {
+                            skip_next = true;
+                            continue;
+                        }
+                        if tok.starts_with('-')
+                            || tok.contains('*')
+                            || tok.contains('?')
+                            || tok.contains('[')
+                            || tok.contains("://")
+                        {
+                            continue;
+                        }
+                        let clean_path = tok.split("::").next().unwrap_or(tok);
+                        if !is_test_file_token(clean_path) {
+                            continue;
+                        }
+                        if let Ok(norm) = anvil_core::normalize_conflict_path(clean_path) {
+                            let repo_rel = join_relative_path(&current_rel, &norm);
+                            if !work_dir.join(&norm).exists()
+                                && !declared_likely_files.contains(&norm)
+                                && !declared_likely_files.contains(&repo_rel)
+                            {
+                                warnings.push(VerificationCheckWarning {
+                                    line: check.line,
+                                    task_id: task.id.to_string(),
+                                    kind: "missing_test_file".to_owned(),
+                                    command: check.command.clone(),
+                                    cause: format!(
+                                        "test file `{repo_rel}` does not exist and is not listed in any task's likely files"
+                                    ),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    warnings
 }
