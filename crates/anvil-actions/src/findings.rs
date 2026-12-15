@@ -1812,7 +1812,9 @@ pub fn route_confirmed_findings(
         // was already created before a crash, link to it instead of creating a duplicate (`AC4`, `F11`).
         let marker = closing_finding_marker(&review.review_id, &finding.finding_id);
         if let Some(existing) = all_tasks.iter().find(|t| {
-            t.prd_id == review.prd_id && t.description.lines().next() == Some(marker.as_str())
+            t.closing_review
+                && t.prd_id == review.prd_id
+                && t.description.lines().next() == Some(marker.as_str())
         }) {
             let existing_id = existing.task_id.clone();
             record_finding_status_update(
@@ -2005,10 +2007,13 @@ pub fn dispute_closing_finding_on_task_block(
     }
     let safe_reason = sanitize_untrusted_text(trimmed, MAX_FINDING_REASON_BYTES, "disputed");
 
+    let active_reviews = active_closing_review_ids(store)?;
     let findings = store.list_closing_findings(None)?;
     let mut disputed_ids = Vec::new();
     for finding in findings {
-        if finding.linked_task_id.as_ref() != Some(task_id) {
+        if !active_reviews.contains(&finding.review_id)
+            || finding.linked_task_id.as_ref() != Some(task_id)
+        {
             continue;
         }
         let is_disputable = finding.status == ClosingFindingStatus::Linked
@@ -2032,15 +2037,19 @@ pub fn dispute_closing_finding_on_task_block(
     Ok(disputed_ids)
 }
 
-/// List all owner-inbox entries for active (non-superseded) closing findings awaiting an owner
-/// decision (`R011`, `T104`, `F06`, `F10`).
-pub fn list_owner_closing_inbox(store: &Store) -> Result<Vec<ClosingOwnerInboxEntry>, Refusal> {
-    let active_reviews: BTreeSet<String> = store
+fn active_closing_review_ids(store: &Store) -> Result<BTreeSet<String>, Refusal> {
+    Ok(store
         .list_closing_reviews(None)?
         .into_iter()
         .filter(|r| r.status != ClosingReviewStatus::Superseded)
         .map(|r| r.review_id)
-        .collect();
+        .collect())
+}
+
+/// List all owner-inbox entries for active (non-superseded) closing findings awaiting an owner
+/// decision (`R011`, `T104`, `F06`, `F10`).
+pub fn list_owner_closing_inbox(store: &Store) -> Result<Vec<ClosingOwnerInboxEntry>, Refusal> {
+    let active_reviews = active_closing_review_ids(store)?;
     let findings = store.list_closing_findings(None)?;
     let mut entries = Vec::new();
     for f in findings {

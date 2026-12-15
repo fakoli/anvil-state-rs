@@ -1195,11 +1195,13 @@ impl Store {
                             .into(),
                     });
                 }
-                let mut ordinal: i64 = conn.query_row(
-                    "SELECT COUNT(*) + 1 FROM tasks WHERE prd_id = ?1",
-                    params![prd_id.as_str()],
-                    |row| row.get(0),
-                )?;
+                const CLOSING_REVIEW_TASK_ORDINAL_BASE: i64 = 9000;
+                let mut ordinal: i64 = CLOSING_REVIEW_TASK_ORDINAL_BASE
+                    + conn.query_row(
+                        "SELECT COUNT(*) + 1 FROM tasks WHERE prd_id = ?1 AND closing_review = 1",
+                        params![prd_id.as_str()],
+                        |row| row.get::<_, i64>(0),
+                    )?;
                 let prd_slug = prd_id.as_str().strip_prefix("PRD-").unwrap_or(prd_id.as_str());
                 let task_id = loop {
                     let candidate = TaskId::qualify(prd_slug, &format!("T{ordinal:03}"))?;

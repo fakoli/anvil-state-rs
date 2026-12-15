@@ -414,6 +414,12 @@ fn plan_parsed_with_expected_revision(
     for (input, priority) in prepare_prioritized_tasks(prd_id, parsed, qualify, &known)? {
         parsed_ids.insert(input.task_id.clone());
         if let Some(existing) = existing_map.get(&input.task_id).copied() {
+            if existing.closing_review {
+                return Err(Refusal::new(RefusalKind::InvalidInput).with_detail(format!(
+                    "planned task {} collides with existing closing-review corrective task; choose a distinct planned task ID",
+                    input.task_id
+                )));
+            }
             if !is_revision_apply {
                 existing_tasks.push(input.task_id);
                 continue;

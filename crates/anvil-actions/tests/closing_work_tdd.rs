@@ -556,13 +556,26 @@ fn t104_high_impact_out_of_plan_and_agent_dispute_show_single_inbox_entry_with_n
                 reason: Some("superseded".to_owned()),
                 requirement_results: Vec::new(),
             },
-            actor,
+            actor.clone(),
             now.checked_add_secs(6).unwrap(),
         )
         .unwrap();
     assert!(
         list_owner_closing_inbox(&store).unwrap().is_empty(),
         "superseded review findings must not remain in owner inbox"
+    );
+    // R2-F02: Blocking a task linked only from a superseded review is a no-op.
+    let stale_disputed = dispute_closing_finding_on_task_block(
+        &store,
+        &low_task_id,
+        "late block after supersession",
+        &actor,
+        now.checked_add_secs(7).unwrap(),
+    )
+    .unwrap();
+    assert!(
+        stale_disputed.is_empty(),
+        "superseded review findings must not be mutated or returned on task block"
     );
 }
 
@@ -599,6 +612,11 @@ fn t104_restart_and_duplicate_routing_preserve_single_task_excluded_from_unplann
             .unwrap();
     assert_eq!(first.created_tasks.len(), 1);
     let task_id = first.created_tasks[0].clone();
+    assert_eq!(
+        task_id.bare_part(),
+        "T9001",
+        "closing-review corrective task must use disjoint T9001+ namespace"
+    );
 
     // Duplicate routing / runner restart must NOT create a second task.
     let second =
@@ -670,5 +688,55 @@ fn t104_restart_and_duplicate_routing_preserve_single_task_excluded_from_unplann
     assert!(replayed_task.closing_review);
     let replayed_findings = store.list_closing_findings(Some(&review_id)).unwrap();
     assert_eq!(replayed_findings.len(), 1);
-    assert_eq!(replayed_findings[0].linked_task_id, Some(task_id));
+    assert_eq!(replayed_findings[0].linked_task_id, Some(task_id.clone()));
+
+    // R2-F01: A PRD revision colliding directly with an existing closing-review task ID fails
+    // closed with InvalidInput instead of overwriting or skipping the corrective task.
+    let colliding_prd = format!(
+        "{MULTI_FEATURE_PRD}\n### T9001: Colliding planned task ID\n\n**Feature:** F001\n**Likely files:** src/other.rs\n\n**Acceptance criteria:**\n- Collision fails closed.\n\n**Verification:**\n- `cargo test --locked -p auth --test other_tdd`\n"
+    );
+    let parsed_colliding = parse_prd(&colliding_prd).unwrap();
+    store
+        .sync_prd_bytes(
+            prd_id.clone(),
+            colliding_prd.as_bytes(),
+            ParsedPrdSyncMetadata::from_parsed_prd(&parsed_colliding),
+            actor.clone(),
+            now.checked_add_secs(6).unwrap(),
+        )
+        .unwrap();
+    let auth = ApprovalAuthority::human_confirmed(actor.clone());
+    store
+        .transition_prd(
+            &prd_id,
+            PrdStatus::Reviewed,
+            None,
+            None,
+            actor.clone(),
+            now.checked_add_secs(7).unwrap(),
+        )
+        .unwrap();
+    store
+        .transition_prd(
+            &prd_id,
+            PrdStatus::Approved,
+            None,
+            Some(&auth),
+            actor.clone(),
+            now.checked_add_secs(8).unwrap(),
+        )
+        .unwrap();
+    let plan_err = plan_approved(
+        &store,
+        &prd_id,
+        true,
+        actor.clone(),
+        now.checked_add_secs(9).unwrap(),
+    )
+    .expect_err("PRD revision colliding with a closing-review task ID must fail closed");
+    assert_eq!(plan_err.kind, anvil_actions::RefusalKind::InvalidInput);
+    // Original closing-review task remains intact and unmodified.
+    let intact = store.get_task(&task_id).unwrap();
+    assert!(intact.closing_review);
+    assert_eq!(intact.priority, TaskPriority::High);
 }
