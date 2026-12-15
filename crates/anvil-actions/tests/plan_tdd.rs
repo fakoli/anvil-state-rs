@@ -1416,3 +1416,434 @@ Apply approved revisions across ready, claimed, done, and removed tasks.
         "re-planning already-applied rev 2 must append zero events"
     );
 }
+
+#[test]
+fn r2_f001_f002_f004_f005_f008_f010_revision_apply_security_and_edge_cases() {
+    use anvil_actions::plan::plan_approved;
+    use anvil_core::{
+        AcceptanceDecision, AcceptanceProof, ApprovalAuthority, CheckCompletedData,
+        CheckOutcomeKind, CheckReuseInputs, ClaimId, PrdId, ProjectId, ProofId, TaskId, TaskStatus,
+        parse_prd,
+    };
+    use anvil_store::{ParsedPrdSyncMetadata, RecordProgressInput, Store};
+
+    let dir = tempfile::TempDir::new().unwrap();
+    let repo_dir = dir.path().join("repo");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    let run_git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .current_dir(&repo_dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run_git(&["init", "-b", "main"]);
+    run_git(&["config", "user.email", "test@example.com"]);
+    run_git(&["config", "user.name", "Test User"]);
+    std::fs::write(repo_dir.join("README.md"), "hello\n").unwrap();
+    run_git(&["add", "."]);
+    run_git(&["commit", "-m", "init"]);
+
+    let state_dir = dir.path().join(".anvil-rs");
+    let now = Timestamp::parse_rfc3339_z("2026-12-14T15:00:00Z").unwrap();
+    let store = Store::init(
+        &state_dir,
+        ProjectId::new("proj-r2-edge").unwrap(),
+        "Edge Revision Project",
+        actor(),
+        now,
+        anvil_core::EvidenceGatePolicy::default(),
+    )
+    .unwrap();
+    let prd_id = PrdId::new("PRD-edge-rev").unwrap();
+    let authority = ApprovalAuthority::human_confirmed(actor());
+    let holder_a = ActorId::new("worker-a").unwrap();
+
+    let v1_md = "\
+# Edge Revision PRD
+
+## Summary
+
+Exercise revision apply edge cases.
+
+## Goals
+
+- Verify safe revision application.
+
+## Requirements
+
+- R001: Handle revision edge cases cleanly.
+
+## Features
+
+### F001: Edge
+**Requirements:** R001
+
+## Tasks
+
+### T001: NeedsReview task
+**Feature:** F001
+**Priority:** high
+**Likely files:** ./src/b.rs, src/a.rs, src/a.rs
+**Acceptance criteria:**
+- V1 review criterion.
+**Verification:**
+- `test -f README.md`
+
+### T002: Second claimed task by same holder
+**Feature:** F001
+**Priority:** high
+**Acceptance criteria:**
+- V1 second claimed criterion.
+**Verification:**
+- `test -f README.md`
+
+### T003: Unclaimed blocked task
+**Feature:** F001
+**Priority:** medium
+**Acceptance criteria:**
+- V1 blocked criterion.
+**Verification:**
+- `test -f README.md`
+";
+
+    store
+        .sync_prd_bytes(
+            prd_id.clone(),
+            v1_md.as_bytes(),
+            ParsedPrdSyncMetadata::from_parsed_prd(&parse_prd(v1_md).unwrap()),
+            actor(),
+            now,
+        )
+        .unwrap();
+
+    // F-005: First-time draft PRD returns Ok(None) from preview_prd_revision.
+    assert!(
+        anvil_actions::plan::preview_prd_revision(&store, &prd_id, v1_md)
+            .unwrap()
+            .is_none()
+    );
+
+    let rev1 = store.get_prd(&prd_id).unwrap();
+    approve(&store, &rev1, None, Some(&authority), actor(), now).unwrap();
+    plan_approved(&store, &prd_id, false, actor(), now).unwrap();
+
+    let t1 = TaskId::new("edge-rev:T001").unwrap();
+    let t2 = TaskId::new("edge-rev:T002").unwrap();
+    let t3 = TaskId::new("edge-rev:T003").unwrap();
+
+    // Claim T001 -> InProgress -> NeedsReview (simulating a submitted task awaiting approval).
+    let clm1 = ClaimId::new("CLM-edge-t1").unwrap();
+    store
+        .claim_task(anvil_store::ClaimTaskInput {
+            task_id: t1.clone(),
+            claim_id: clm1.clone(),
+            holder: holder_a.clone(),
+            identity: Default::default(),
+            lease_ttl_secs: 600,
+            max_claim_age_secs: 2400,
+            now,
+        })
+        .unwrap();
+    store
+        .record_progress(RecordProgressInput {
+            claim_id: clm1.clone(),
+            task_id: t1.clone(),
+            phase: "implement".to_owned(),
+            summary: "done".to_owned(),
+            files_touched: vec!["README.md".to_owned()],
+            actor: holder_a.clone(),
+            expected_generation: Some(1),
+            session_id: None,
+            now,
+        })
+        .unwrap();
+    // Seed a reusable passing check result for the exact current git tree (F-001 test).
+    let tree_out = std::process::Command::new("git")
+        .current_dir(&repo_dir)
+        .args(["rev-parse", "HEAD^{tree}"])
+        .output()
+        .unwrap();
+    let tree_sha = String::from_utf8(tree_out.stdout)
+        .unwrap()
+        .trim()
+        .to_owned();
+    let commit_out = std::process::Command::new("git")
+        .current_dir(&repo_dir)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .unwrap();
+    let commit_sha = String::from_utf8(commit_out.stdout)
+        .unwrap()
+        .trim()
+        .to_owned();
+    let config = anvil_core::AnvilConfig::default();
+    let runner_cfg = anvil_actions::checks::CheckRunnerConfig::from_anvil_config(&config);
+    let (reuse_inputs, reuse_key) =
+        anvil_actions::checks::build_reuse_inputs(&tree_sha, "test -f README.md", &runner_cfg)
+            .unwrap();
+    store
+        .record_check_completed(
+            CheckCompletedData {
+                result_id: "chkres-cached-v1".to_owned(),
+                check_id: None,
+                task_id: t1.clone(),
+                claim_id: Some(clm1.clone()),
+                commit_sha: Some(commit_sha.clone()),
+                reuse_inputs: CheckReuseInputs { ..reuse_inputs },
+                reuse_key,
+                outcome: CheckOutcomeKind::Passed,
+                exit_code: Some(0),
+                attempt_count: 1,
+                test_count: Some(1),
+                output_extract: "ok".to_owned(),
+                next_step: None,
+                reused_from_result_id: None,
+                duration_ms: 1,
+            },
+            holder_a.clone(),
+            now,
+        )
+        .unwrap();
+    store
+        .submit_evidence(
+            &t1,
+            &clm1,
+            anvil_core::EvidenceBundle {
+                command_proofs: vec![anvil_core::CommandProof {
+                    id: ProofId::new("PRF-edge-cmd1").unwrap(),
+                    command: "test -f README.md".to_owned(),
+                    exit_code: 0,
+                    stdout_sha256: "0".repeat(64),
+                    stderr_sha256: "0".repeat(64),
+                    duration_ms: 1,
+                    recorded_at: now,
+                    working_dir_rel: Some(".".to_owned()),
+                }],
+                diff_proofs: Vec::new(),
+                assertion_proofs: Vec::new(),
+            },
+            holder_a.clone(),
+            now,
+        )
+        .unwrap();
+    assert_eq!(store.get_task(&t1).unwrap().status, TaskStatus::NeedsReview);
+
+    // Claim T002 by the SAME holder_a (for F-010 aggregated notice test).
+    let clm2 = ClaimId::new("CLM-edge-t2").unwrap();
+    store
+        .claim_task(anvil_store::ClaimTaskInput {
+            task_id: t2.clone(),
+            claim_id: clm2.clone(),
+            holder: holder_a.clone(),
+            identity: Default::default(),
+            lease_ttl_secs: 600,
+            max_claim_age_secs: 2400,
+            now,
+        })
+        .unwrap();
+
+    // Move unclaimed T003 to Blocked (for F-008 unclaimed Blocked update test).
+    store
+        .transition_task(
+            &t3,
+            TaskStatus::Blocked,
+            Some("waiting on upstream".to_owned()),
+            actor(),
+            now,
+        )
+        .unwrap();
+
+    // Revise PRD: change T001, T002, T003; keep T001's Likely files in canonical order (F-004).
+    let v2_md = v1_md
+        .replace("./src/b.rs, src/a.rs, src/a.rs", "src/a.rs, src/b.rs")
+        .replace("V1 review criterion.", "V2 review criterion.")
+        .replace(
+            "V1 second claimed criterion.",
+            "V2 second claimed criterion.",
+        )
+        .replace("V1 blocked criterion.", "V2 blocked criterion.");
+    store
+        .sync_prd_bytes(
+            prd_id.clone(),
+            v2_md.as_bytes(),
+            ParsedPrdSyncMetadata::from_parsed_prd(&parse_prd(&v2_md).unwrap()),
+            actor(),
+            now.checked_add_secs(1).unwrap(),
+        )
+        .unwrap();
+    let rev2 = store.get_prd(&prd_id).unwrap();
+    approve(
+        &store,
+        &rev2,
+        None,
+        Some(&authority),
+        actor(),
+        now.checked_add_secs(2).unwrap(),
+    )
+    .unwrap();
+
+    let out2 = plan_approved(
+        &store,
+        &prd_id,
+        false,
+        actor(),
+        now.checked_add_secs(3).unwrap(),
+    )
+    .unwrap();
+    // F-008: Unclaimed Blocked T003 is updated cleanly in `updated_tasks`, NOT `notified_claimed_tasks`.
+    assert_eq!(out2.updated_tasks, vec![t3.clone()]);
+    assert_eq!(out2.notified_claimed_tasks, vec![t1.clone(), t2.clone()]);
+
+    // F-002: T001 moved atomically from NeedsReview -> InProgress with resubmission_required_revision == Some(2).
+    let t1_after = store.get_task(&t1).unwrap();
+    assert_eq!(t1_after.status, TaskStatus::InProgress);
+    assert_eq!(t1_after.active_claim_id, Some(clm1.clone()));
+    assert_eq!(t1_after.resubmission_required_revision, Some(2));
+
+    // F-002 defensive guard: stale approval is refused while resubmission_required_revision is set.
+    let stale_accept = store.apply_inspected_review(
+        None,
+        AcceptanceProof {
+            id: ProofId::new("PRF-stale-approve").unwrap(),
+            project_id: ProjectId::new("proj-r2-edge").unwrap(),
+            prd_id: prd_id.clone(),
+            task_id: t1.clone(),
+            claim_id: clm1,
+            evidence_digest: "0".repeat(64),
+            decision: AcceptanceDecision::Approved,
+            reviewer_id: actor(),
+            accepted_at: now.checked_add_secs(4).unwrap(),
+            verified_proof_id: None,
+            rationale: None,
+            algorithm: "ed25519".to_owned(),
+            public_key: "0".repeat(64),
+            signer_id: "0".repeat(16),
+            signature: "0".repeat(128),
+        },
+        Some(&authority),
+        actor(),
+        now.checked_add_secs(4).unwrap(),
+    );
+    assert!(
+        stale_accept.is_err(),
+        "approval must be refused while resubmission_required_revision is set"
+    );
+
+    // F-010: Single aggregated notice for holder_a mentions BOTH T001 and T002.
+    let notices =
+        anvil_core::inspect_open_notices(store.state_dir(), Some(holder_a.as_str()), false)
+            .unwrap();
+    let resubmit_notices: Vec<_> = notices
+        .iter()
+        .filter(|n| n.code == "task_revision_resubmit_required")
+        .collect();
+    assert_eq!(resubmit_notices.len(), 1);
+    assert!(resubmit_notices[0].loss.contains("edge-rev:T001"));
+    assert!(resubmit_notices[0].loss.contains("edge-rev:T002"));
+
+    // F-001: Submitting T001 WITHOUT `--fresh` must bypass the cached same-tree pass (`reused == false`)
+    // and clear `resubmission_required_revision` on completion!
+    let submit_out = anvil_actions::submit::submit_automatic_sync(
+        &store,
+        anvil_actions::submit::AutoSubmitRequest {
+            task_id: &t1,
+            claim: None,
+            working_dir: &repo_dir,
+            add_checks: Vec::new(),
+            replace_check: None,
+            check_only: false,
+            wait: true,
+            fresh: false,
+            timeout_secs: 30,
+            wait_budget: std::time::Duration::from_secs(30),
+            actor: holder_a.clone(),
+            session_id: None,
+            config: &config,
+            program_version_override: None,
+        },
+        now.checked_add_secs(5).unwrap(),
+    )
+    .unwrap();
+    let checks = match submit_out {
+        anvil_actions::submit::AutoSubmitOutcome::Done { checks, .. } => checks,
+        other => {
+            assert!(
+                matches!(other, anvil_actions::submit::AutoSubmitOutcome::Done { .. }),
+                "expected Done outcome, got {other:?}"
+            );
+            Vec::new()
+        }
+    };
+    assert_eq!(checks.len(), 1);
+    assert!(
+        !checks[0].reused,
+        "resubmission_required_revision must bypass cached same-tree pass without --fresh"
+    );
+    assert_eq!(
+        store.get_task(&t1).unwrap().resubmission_required_revision,
+        None
+    );
+
+    // F-008: Releasing T002 clears `resubmission_required_revision`.
+    assert_eq!(
+        store.get_task(&t2).unwrap().resubmission_required_revision,
+        Some(2)
+    );
+    store
+        .release_claim(
+            &clm2,
+            "handing off",
+            holder_a,
+            now.checked_add_secs(6).unwrap(),
+        )
+        .unwrap();
+    assert_eq!(
+        store.get_task(&t2).unwrap().resubmission_required_revision,
+        None
+    );
+
+    // F-004: Re-planning rev 3 where T003 has unsorted/`./`-prefixed Likely files matching
+    // already-normalized conflict_files produces ZERO revision events.
+    let v3_md = v2_md.replace("src/a.rs, src/b.rs", "./src/b.rs, src/a.rs, src/a.rs");
+    store
+        .sync_prd_bytes(
+            prd_id.clone(),
+            v3_md.as_bytes(),
+            ParsedPrdSyncMetadata::from_parsed_prd(&parse_prd(&v3_md).unwrap()),
+            actor(),
+            now.checked_add_secs(7).unwrap(),
+        )
+        .unwrap();
+    let rev3 = store.get_prd(&prd_id).unwrap();
+    approve(
+        &store,
+        &rev3,
+        None,
+        Some(&authority),
+        actor(),
+        now.checked_add_secs(8).unwrap(),
+    )
+    .unwrap();
+    let events_before = std::fs::read(store.events_log_path()).unwrap();
+    let repeat = plan_approved(
+        &store,
+        &prd_id,
+        false,
+        actor(),
+        now.checked_add_secs(9).unwrap(),
+    )
+    .unwrap();
+    assert!(repeat.updated_tasks.is_empty());
+    assert!(repeat.notified_claimed_tasks.is_empty());
+    assert_eq!(
+        std::fs::read(store.events_log_path()).unwrap(),
+        events_before
+    );
+}

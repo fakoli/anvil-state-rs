@@ -328,9 +328,7 @@ fn task_overlaps(
     let mut overlaps = Vec::new();
     text.push_str("\nOverlaps:");
     for other in tasks {
-        if other.task_id == target.task_id
-            || matches!(other.status, TaskStatus::Done | TaskStatus::Closed)
-        {
+        if other.task_id == target.task_id || other.status.is_terminal() {
             continue;
         }
         let mut file_paths = Vec::new();
@@ -752,7 +750,7 @@ pub fn handle_list(
     };
 
     if args.open {
-        tasks.retain(|t| !matches!(t.status, TaskStatus::Done | TaskStatus::Closed));
+        tasks.retain(|t| !t.status.is_terminal());
     }
     if let Some(ref status_filter) = args.status {
         let wanted = status_filter.trim().to_ascii_lowercase();

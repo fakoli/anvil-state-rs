@@ -1505,6 +1505,7 @@ fn parse_task_status_str(raw: &str) -> Result<TaskStatus, ToolError> {
         "done" => Ok(TaskStatus::Done),
         "rejected" => Ok(TaskStatus::Rejected),
         "closed" => Ok(TaskStatus::Closed),
+        "withdrawn" => Ok(TaskStatus::Withdrawn),
         other => Err(ToolError::InvalidInput(format!(
             "unknown task status '{other}'"
         ))),
@@ -1866,7 +1867,7 @@ pub(crate) fn handle_list_tasks(
         tasks.retain(|t| t.status == filter);
     }
     if params.open {
-        tasks.retain(|t| !matches!(t.status, TaskStatus::Done | TaskStatus::Closed));
+        tasks.retain(|t| !t.status.is_terminal());
     }
 
     let total_matching = tasks.len();

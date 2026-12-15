@@ -1264,7 +1264,10 @@ pub fn handle_prd(
             let managed_path = ws.managed_prd_path(&prd_id);
             let text = match revision_effect.as_ref() {
                 Some(diff) if !diff.is_empty() => {
-                    format!("{}\nPRD {prd_id} -> {target}", diff.format_summary())
+                    format!(
+                        "{}\nPRD {prd_id} -> {target}",
+                        redact_text(&diff.format_summary())
+                    )
                 }
                 _ => format!("PRD {prd_id} -> {target}"),
             };
@@ -1276,7 +1279,9 @@ pub fn handle_prd(
                 "managed_prd_path": managed_path.display().to_string(),
             });
             if let Some(diff) = revision_effect {
-                data["revision_effect"] = json!(diff);
+                let raw_diff = json!(diff);
+                data["revision_effect"] =
+                    redact_json_value_preserving_d001_fields(&raw_diff, |_| true);
             }
             Ok((text, data))
         }

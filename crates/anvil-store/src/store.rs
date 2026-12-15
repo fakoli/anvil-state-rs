@@ -1836,6 +1836,8 @@ impl Store {
                 prd_cache.insert(prd.prd_id.clone(), (prd, lineage));
             }
             let mut task_cache: HashMap<TaskId, SimulatedBatchTask> = HashMap::new();
+            let mut revised_task_ids: std::collections::HashSet<TaskId> =
+                std::collections::HashSet::new();
             let mut policy: Option<EvidenceGatePolicy> = None;
             let mut project_id: Option<ProjectId> = None;
             let mut payloads = Vec::with_capacity(mutations.len());
@@ -1908,11 +1910,142 @@ impl Store {
                         }));
                     }
                     BatchMutation::ReviseTask(mut data) => {
-                        let task = projection::load_task(conn, &data.task_id)?;
-                        if let Some(ref files) = data.conflict_files {
-                            data.conflict_files = Some(projection::normalize_unique_paths(files)?);
+                        if !revised_task_ids.insert(data.task_id.clone()) {
+                            return Err(StoreError::InvalidTaskRevision {
+                                task_id: data.task_id.to_string(),
+                                reason: "duplicate task revision in batch".to_owned(),
+                            });
                         }
-                        let is_active_resubmit = data.resubmission_required_revision.is_some()
+                        let task = projection::load_task(conn, &data.task_id)?;
+                        if let BatchKind::Plan { inspected, .. } = kind
+                            && task.prd_id != inspected.prd_id
+                        {
+                            return Err(TransitionError::OwningPrdLineageMismatch {
+                                prd_id: inspected.prd_id.to_string(),
+                                reason: format!(
+                                    "plan revision target {} belongs to PRD {}",
+                                    data.task_id, task.prd_id
+                                ),
+                            }
+                            .into());
+                        }
+                        if let Some(ref raw) = data.title {
+                            data.title = Some(validate_single_line_task_text(
+                                &task.task_id,
+                                "title",
+                                raw,
+                                MAX_TITLE_BYTES,
+                            )?);
+                        }
+                        if let Some(ref raw) = data.description {
+                            validate_multiline_task_text(
+                                &task.task_id,
+                                "description",
+                                raw,
+                                MAX_TASK_DESCRIPTION_BYTES,
+                            )?;
+                        }
+                        if let Some(ref items) = data.acceptance_criteria {
+                            if items.len() > MAX_TASK_ACCEPTANCE_CRITERIA {
+                                return Err(StoreError::InvalidTaskRevision {
+                                    task_id: task.task_id.to_string(),
+                                    reason: format!(
+                                        "acceptance_criteria count {} exceeds maximum {}",
+                                        items.len(),
+                                        MAX_TASK_ACCEPTANCE_CRITERIA
+                                    ),
+                                });
+                            }
+                            let mut clean = Vec::with_capacity(items.len());
+                            for item in items {
+                                clean.push(validate_single_line_task_text(
+                                    &task.task_id,
+                                    "acceptance_criteria item",
+                                    item,
+                                    MAX_TASK_CRITERION_BYTES,
+                                )?);
+                            }
+                            data.acceptance_criteria = Some(clean);
+                        }
+                        if let Some(ref cmds) = data.verification_commands {
+                            if cmds.len() > MAX_VERIFICATION_COMMANDS {
+                                return Err(StoreError::InvalidTaskRevision {
+                                    task_id: task.task_id.to_string(),
+                                    reason: format!(
+                                        "verification_commands count {} exceeds maximum {}",
+                                        cmds.len(),
+                                        MAX_VERIFICATION_COMMANDS
+                                    ),
+                                });
+                            }
+                            let mut clean = Vec::with_capacity(cmds.len());
+                            for cmd in cmds {
+                                clean.push(validate_single_line_task_text(
+                                    &task.task_id,
+                                    "verification_commands item",
+                                    cmd,
+                                    MAX_COMMAND_BYTES,
+                                )?);
+                            }
+                            data.verification_commands = Some(clean);
+                        }
+                        if let Some(ref files) = data.conflict_files {
+                            if files.len() > MAX_TASK_CONFLICT_FILES {
+                                return Err(StoreError::InvalidTaskRevision {
+                                    task_id: task.task_id.to_string(),
+                                    reason: format!(
+                                        "likely_files count {} exceeds maximum {}",
+                                        files.len(),
+                                        MAX_TASK_CONFLICT_FILES
+                                    ),
+                                });
+                            }
+                            let normalized = projection::normalize_unique_paths(files)?;
+                            for path in &normalized {
+                                if contains_disallowed_secret_input(path) {
+                                    return Err(StoreError::InvalidTaskRevision {
+                                        task_id: task.task_id.to_string(),
+                                        reason: "likely_files cannot contain secret literals"
+                                            .to_owned(),
+                                    });
+                                }
+                            }
+                            data.conflict_files = Some(normalized);
+                        }
+                        let effective_criteria = data
+                            .acceptance_criteria
+                            .as_ref()
+                            .unwrap_or(&task.acceptance_criteria);
+                        let effective_commands = data
+                            .verification_commands
+                            .as_ref()
+                            .unwrap_or(&task.verification_contract.required_commands);
+                        if matches!(
+                            task.status,
+                            TaskStatus::Reviewed
+                                | TaskStatus::Ready
+                                | TaskStatus::Claimed
+                                | TaskStatus::InProgress
+                                | TaskStatus::Blocked
+                                | TaskStatus::NeedsReview
+                        ) && (effective_criteria.is_empty() || effective_commands.is_empty())
+                        {
+                            return Err(StoreError::InvalidTaskRevision {
+                                task_id: task.task_id.to_string(),
+                                reason: format!(
+                                    "cannot clear readiness contract in status {}",
+                                    task.status
+                                ),
+                            });
+                        }
+
+                        let plan_inspected_rev = match kind {
+                            BatchKind::Plan { inspected, .. } => Some(inspected.revision),
+                            _ => None,
+                        };
+                        let is_active_resubmit = plan_inspected_rev.is_some()
+                            && data.resubmission_required_revision == plan_inspected_rev
+                            && task.active_claim_id.is_some()
                             && matches!(
                                 task.status,
                                 TaskStatus::Claimed
@@ -1920,7 +2053,13 @@ impl Store {
                                     | TaskStatus::Blocked
                                     | TaskStatus::NeedsReview
                             );
+                        let is_unclaimed_blocked_plan_revision = plan_inspected_rev.is_some()
+                            && task.status == TaskStatus::Blocked
+                            && task.active_claim_id.is_none()
+                            && data.approved_prd_revision == plan_inspected_rev
+                            && data.resubmission_required_revision.is_none();
                         if !is_active_resubmit
+                            && !is_unclaimed_blocked_plan_revision
                             && (!task.status.is_editable() || task.active_claim_id.is_some())
                         {
                             return Err(StoreError::InvalidTaskRevision {
@@ -1945,6 +2084,36 @@ impl Store {
                                 reason: "task revision changed before batch commit".to_owned(),
                             });
                         }
+                        let mut updated_contract = task.verification_contract.clone();
+                        if let Some(ref cmds) = data.verification_commands {
+                            updated_contract.required_commands = cmds.clone();
+                        }
+                        let active_claim_holder = match &task.active_claim_id {
+                            Some(cid) => Some(projection::load_claim(conn, cid)?.holder),
+                            None => None,
+                        };
+                        let next_status =
+                            if is_active_resubmit && task.status == TaskStatus::NeedsReview {
+                                TaskStatus::InProgress
+                            } else {
+                                task.status
+                            };
+                        task_cache.insert(
+                            data.task_id.clone(),
+                            SimulatedBatchTask {
+                                unplanned: task.unplanned,
+                                prd_id: task.prd_id.clone(),
+                                title: data.title.clone().unwrap_or(task.title),
+                                status: next_status,
+                                acceptance_criteria: data
+                                    .acceptance_criteria
+                                    .clone()
+                                    .unwrap_or(task.acceptance_criteria),
+                                verification_contract: updated_contract,
+                                active_claim_id: task.active_claim_id,
+                                active_claim_holder,
+                            },
+                        );
                         payloads.push(EventPayload::TaskRevised(data));
                     }
                     BatchMutation::TransitionTask(input) => {
@@ -2011,6 +2180,19 @@ impl Store {
                                     kind: "Task",
                                     id: input.task_id.to_string(),
                                 })?;
+
+                        if let BatchKind::Plan { inspected, .. } = kind
+                            && sim.prd_id != inspected.prd_id
+                        {
+                            return Err(TransitionError::OwningPrdLineageMismatch {
+                                prd_id: inspected.prd_id.to_string(),
+                                reason: format!(
+                                    "plan transition target {} belongs to PRD {}",
+                                    input.task_id, sim.prd_id
+                                ),
+                            }
+                            .into());
+                        }
 
                         if !prd_cache.contains_key(&sim.prd_id) {
                             let prd = projection::load_task_owner(conn, &sim.prd_id)?;
@@ -3309,6 +3491,17 @@ impl Store {
                     &acceptance.claim_id,
                 )?;
                 if acceptance.decision == anvil_core::AcceptanceDecision::Approved {
+                    let task_view = projection::load_task(conn, &acceptance.task_id)?;
+                    if let Some(required_rev) = task_view.resubmission_required_revision {
+                        return Err(StoreError::Transition(
+                            TransitionError::EvidenceGateFailed {
+                                reason: format!(
+                                    "task {} requires fresh submission for approved PRD revision {required_rev} before approval",
+                                    acceptance.task_id
+                                ),
+                            },
+                        ));
+                    }
                     let submitted_commit = projection::load_latest_submitted_commit_sha(
                         conn,
                         &acceptance.task_id,
@@ -3364,6 +3557,16 @@ impl Store {
             |lock, conn| {
                 let policy = projection::load_policy(conn)?;
                 let ctx = projection::load_task_transition_context(conn, task_id)?;
+                let task_view = projection::load_task(conn, task_id)?;
+                if let Some(required_rev) = task_view.resubmission_required_revision {
+                    return Err(StoreError::Transition(
+                        TransitionError::EvidenceGateFailed {
+                            reason: format!(
+                                "task {task_id} requires fresh submission for approved PRD revision {required_rev} before completion"
+                            ),
+                        },
+                    ));
+                }
                 let submitted_evidence = projection::load_evidence_bundle(conn, task_id, claim_id)?;
                 let submitted_commit =
                     projection::load_latest_submitted_commit_sha(conn, task_id, claim_id)?;

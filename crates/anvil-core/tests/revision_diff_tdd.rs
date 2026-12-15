@@ -182,3 +182,50 @@ Initial summary text.
     assert_eq!(diff.removed[0].task_id.as_str(), "T002");
     assert_eq!(diff.removed[0].status, Some(TaskStatus::Done));
 }
+
+#[test]
+fn f011_cross_prd_dependency_prefix_change_detected() {
+    let base_md = "\
+# Cross PRD Diff
+
+## Summary
+
+Cross-PRD dependency prefix diff test.
+
+## Goals
+
+- Detect cross-PRD dependency prefix edits.
+
+## Requirements
+
+- R001: Track cross-PRD dependency prefixes.
+
+## Features
+
+### F001: Deps
+**Requirements:** R001
+
+## Tasks
+
+### T001: Wire client
+**Feature:** F001
+**Priority:** high
+**Acceptance criteria:**
+- Client connects cleanly.
+**Verification:**
+- `cargo test`
+";
+    let mut old = parse_prd(base_md).unwrap();
+    let mut new = parse_prd(base_md).unwrap();
+    old.tasks[0].dependencies = vec![TaskId::new("auth:T001").unwrap()];
+    new.tasks[0].dependencies = vec![TaskId::new("billing:T001").unwrap()];
+    let diff = diff_prd_revisions(&old, &new, &BTreeMap::new());
+    assert_eq!(diff.changed.len(), 1);
+    let dep_change = diff.changed[0]
+        .changes
+        .iter()
+        .find(|c| c.field == "dependencies")
+        .unwrap();
+    assert_eq!(dep_change.old, "auth:T001");
+    assert_eq!(dep_change.new, "billing:T001");
+}

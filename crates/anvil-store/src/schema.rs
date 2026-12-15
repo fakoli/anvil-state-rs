@@ -12,7 +12,7 @@ use std::collections::BTreeSet;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use rusqlite::{Connection, ErrorCode, OpenFlags, TransactionBehavior};
+use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, TransactionBehavior};
 
 use crate::error::StoreError;
 
@@ -950,6 +950,20 @@ pub(crate) fn table_column_names(
     Ok(cols)
 }
 
+fn tasks_table_needs_withdrawn_check_upgrade(conn: &Connection) -> Result<bool, StoreError> {
+    let tasks_ddl: Option<String> = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'tasks'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?
+        .flatten();
+    Ok(tasks_ddl
+        .as_deref()
+        .is_some_and(|ddl| ddl.contains("CHECK (status IN") && !ddl.contains("'withdrawn'")))
+}
+
 fn ensure_v2_additive_columns(conn: &mut Connection) -> Result<(), StoreError> {
     let task_cols = table_column_names(conn, "tasks")?;
     let claim_cols = table_column_names(conn, "claims")?;
@@ -957,31 +971,25 @@ fn ensure_v2_additive_columns(conn: &mut Connection) -> Result<(), StoreError> {
     let needs_tasks_upgrade = TASKS_ADDITIVE_COLUMNS
         .iter()
         .any(|(col, _)| !task_cols.contains(*col));
+    let needs_tasks_check_upgrade = tasks_table_needs_withdrawn_check_upgrade(conn)?;
     let needs_claims_upgrade = CLAIMS_ADDITIVE_COLUMNS
         .iter()
         .any(|(col, _)| !claim_cols.contains(*col));
     let needs_prds_upgrade = PRDS_ADDITIVE_COLUMNS
         .iter()
         .any(|(col, _)| !prd_cols.contains(*col));
-    if !needs_tasks_upgrade && !needs_claims_upgrade && !needs_prds_upgrade {
+    if !needs_tasks_upgrade
+        && !needs_tasks_check_upgrade
+        && !needs_claims_upgrade
+        && !needs_prds_upgrade
+    {
         return Ok(());
     }
-    let needs_tasks_check_upgrade = if needs_tasks_upgrade {
-        let tasks_ddl: String = conn
-            .query_row(
-                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'tasks'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap_or_default();
-        tasks_ddl.contains("CHECK (status IN") && !tasks_ddl.contains("'withdrawn'")
-    } else {
-        false
-    };
 
     if needs_tasks_check_upgrade {
         conn.execute_batch("PRAGMA foreign_keys = OFF;")?;
     }
+    let mut rebuilt_tasks = false;
     let upgrade_result = (|| -> Result<(), StoreError> {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let tx_task_cols = table_column_names(&tx, "tasks")?;
@@ -990,7 +998,7 @@ fn ensure_v2_additive_columns(conn: &mut Connection) -> Result<(), StoreError> {
                 tx.execute_batch(ddl)?;
             }
         }
-        if needs_tasks_check_upgrade {
+        if needs_tasks_check_upgrade && tasks_table_needs_withdrawn_check_upgrade(&tx)? {
             tx.execute_batch(
                 "CREATE TABLE tasks_withdrawn_upgrade (
                     task_id                    TEXT PRIMARY KEY,
@@ -1042,6 +1050,7 @@ fn ensure_v2_additive_columns(conn: &mut Connection) -> Result<(), StoreError> {
                 ALTER TABLE tasks_withdrawn_upgrade RENAME TO tasks;
                 CREATE INDEX IF NOT EXISTS idx_tasks_prd_status ON tasks(prd_id, status);",
             )?;
+            rebuilt_tasks = true;
         }
         let tx_claim_cols = table_column_names(&tx, "claims")?;
         for (col, ddl) in CLAIMS_ADDITIVE_COLUMNS {
@@ -1059,7 +1068,27 @@ fn ensure_v2_additive_columns(conn: &mut Connection) -> Result<(), StoreError> {
         Ok(())
     })();
     if needs_tasks_check_upgrade {
-        let _ = conn.execute_batch("PRAGMA foreign_keys = ON;");
+        let fk_reenable = conn
+            .execute_batch("PRAGMA foreign_keys = ON;")
+            .map_err(StoreError::from)
+            .and_then(|()| {
+                let fk_enabled: i64 =
+                    conn.query_row("PRAGMA foreign_keys;", [], |row| row.get(0))?;
+                if fk_enabled != 1 {
+                    return Err(StoreError::InvalidSchema(
+                        "failed to re-enable SQLite foreign_keys after tasks upgrade".to_owned(),
+                    ));
+                }
+                Ok(())
+            });
+        if upgrade_result.is_ok() {
+            fk_reenable?;
+            if rebuilt_tasks {
+                verify_foreign_keys(conn)?;
+            }
+        } else {
+            let _ = fk_reenable;
+        }
     }
     upgrade_result
 }

@@ -721,6 +721,7 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
 
             let cur_status = parse_task_status(&cur_status_str)?;
             let is_active_resubmit_revision = data.resubmission_required_revision.is_some()
+                && cur_active_claim_id.is_some()
                 && matches!(
                     cur_status,
                     TaskStatus::Claimed
@@ -728,7 +729,11 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
                         | TaskStatus::Blocked
                         | TaskStatus::NeedsReview
                 );
+            let is_unclaimed_blocked_prd_revision = cur_status == TaskStatus::Blocked
+                && cur_active_claim_id.is_none()
+                && data.approved_prd_revision.is_some();
             if !is_active_resubmit_revision
+                && !is_unclaimed_blocked_prd_revision
                 && (!cur_status.is_editable() || cur_active_claim_id.is_some())
             {
                 return Err(projection_invariant(
@@ -804,9 +809,16 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
                 }
             };
 
-            if matches!(cur_status, TaskStatus::Reviewed | TaskStatus::Ready)
-                && (effective_criteria.is_empty()
-                    || effective_contract.required_commands.is_empty())
+            if matches!(
+                cur_status,
+                TaskStatus::Reviewed
+                    | TaskStatus::Ready
+                    | TaskStatus::Claimed
+                    | TaskStatus::InProgress
+                    | TaskStatus::Blocked
+                    | TaskStatus::NeedsReview
+            ) && (effective_criteria.is_empty()
+                || effective_contract.required_commands.is_empty())
             {
                 return Err(projection_invariant(
                     event.seq,
@@ -851,6 +863,7 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
                          description = ?2,
                          priority = ?3,
                          revision = ?4,
+                         status = CASE WHEN status = 'needs_review' THEN 'in_progress' ELSE status END,
                          acceptance_criteria_json = ?5,
                          verification_contract_json = ?6,
                          depends_on_json = ?7,
@@ -860,6 +873,7 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
                          updated_at = ?11
                      WHERE task_id = ?12
                        AND revision = ?13
+                       AND active_claim_id IS NOT NULL
                        AND status IN ('claimed', 'in_progress', 'blocked', 'needs_review')",
                     params![
                         new_title,
@@ -872,6 +886,39 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
                         &new_conflict_json,
                         new_approved_prd_rev,
                         new_resubmit_rev,
+                        &ts_str,
+                        data.task_id.as_str(),
+                        prev_rev_i64,
+                    ],
+                )?
+            } else if is_unclaimed_blocked_prd_revision {
+                tx.execute(
+                    "UPDATE tasks
+                     SET title = ?1,
+                         description = ?2,
+                         priority = ?3,
+                         revision = ?4,
+                         acceptance_criteria_json = ?5,
+                         verification_contract_json = ?6,
+                         depends_on_json = ?7,
+                         conflict_files_json = ?8,
+                         approved_prd_revision = ?9,
+                         resubmission_required_revision = NULL,
+                         updated_at = ?10
+                     WHERE task_id = ?11
+                       AND revision = ?12
+                       AND active_claim_id IS NULL
+                       AND status = 'blocked'",
+                    params![
+                        new_title,
+                        new_description,
+                        new_priority,
+                        rev_i64,
+                        &new_criteria_json,
+                        &new_contract_json,
+                        &new_depends_json,
+                        &new_conflict_json,
+                        new_approved_prd_rev,
                         &ts_str,
                         data.task_id.as_str(),
                         prev_rev_i64,
@@ -974,7 +1021,7 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
                 let rows = tx.execute(
                     "UPDATE tasks
                      SET status = ?1, block_reason = ?2, closure_resolution = ?3,
-                         active_claim_id = NULL, updated_at = ?4
+                         active_claim_id = NULL, resubmission_required_revision = NULL, updated_at = ?4
                      WHERE task_id = ?5 AND status = ?6",
                     params![
                         data.to.to_string(),
@@ -1026,6 +1073,20 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
                     ],
                 )?;
                 expect_one_row(rows, event.seq, "task_status_changed_done")?;
+            } else if data.to == TaskStatus::Ready {
+                let rows = tx.execute(
+                    "UPDATE tasks
+                     SET status = ?1, block_reason = ?2, resubmission_required_revision = NULL, updated_at = ?3
+                     WHERE task_id = ?4 AND status = ?5",
+                    params![
+                        data.to.to_string(),
+                        block_reason,
+                        &ts_str,
+                        data.task_id.as_str(),
+                        data.from.to_string(),
+                    ],
+                )?;
+                expect_one_row(rows, event.seq, "task_status_changed_ready")?;
             } else {
                 let rows = tx.execute(
                     "UPDATE tasks SET status = ?1, block_reason = ?2, updated_at = ?3
@@ -1342,6 +1403,7 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
                 "UPDATE tasks
                  SET active_claim_id = NULL,
                      status = CASE WHEN status IN ('claimed', 'in_progress', 'needs_review') THEN 'ready' ELSE status END,
+                     resubmission_required_revision = NULL,
                      updated_at = ?1
                  WHERE task_id = ?2 AND active_claim_id = ?3",
                 params![&ts_str, data.task_id.as_str(), data.claim_id.as_str()],
@@ -1368,6 +1430,7 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
                 "UPDATE tasks
                  SET active_claim_id = NULL,
                      status = CASE WHEN status IN ('claimed', 'in_progress', 'needs_review') THEN 'ready' ELSE status END,
+                     resubmission_required_revision = NULL,
                      updated_at = ?1
                  WHERE task_id = ?2 AND active_claim_id = ?3",
                 params![&ts_str, data.task_id.as_str(), data.claim_id.as_str()],

@@ -1206,6 +1206,7 @@ fn parse_task_status_strict(raw: &str) -> Result<TaskStatus, ApiError> {
         "done" => Ok(TaskStatus::Done),
         "rejected" => Ok(TaskStatus::Rejected),
         "closed" => Ok(TaskStatus::Closed),
+        "withdrawn" => Ok(TaskStatus::Withdrawn),
         _ => Err(ApiError::bad_request(
             "invalid_request",
             "expected_status must be a valid canonical task status.",

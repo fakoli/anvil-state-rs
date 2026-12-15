@@ -59,7 +59,7 @@ impl fmt::Display for PrdStatus {
 
 /// Lifecycle status of a task.
 ///
-/// Covers all 12 valid statuses (`proposed` through `closed`). The legacy `stale`
+/// Covers all 13 valid statuses (`proposed` through `withdrawn`). The legacy `stale`
 /// task status is permanently absent by design (`R002`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

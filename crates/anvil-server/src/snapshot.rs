@@ -1809,7 +1809,14 @@ pub fn evaluate_task_editability(
 ) -> TaskEditabilityV2 {
     if matches!(
         status,
-        "claimed" | "in_progress" | "blocked" | "needs_review" | "accepted" | "done" | "closed"
+        "claimed"
+            | "in_progress"
+            | "blocked"
+            | "needs_review"
+            | "accepted"
+            | "done"
+            | "closed"
+            | "withdrawn"
     ) {
         return TaskEditabilityV2 {
             editable: false,
@@ -2196,7 +2203,7 @@ pub async fn build_repository_snapshot_json_bytes_with_source(
         fn record(&mut self, status: &str) {
             self.total += 1;
             match status {
-                "accepted" | "done" | "closed" => self.terminal += 1,
+                "accepted" | "done" | "closed" | "withdrawn" => self.terminal += 1,
                 "claimed" | "in_progress" | "needs_review" | "blocked" => self.active += 1,
                 "ready" => self.ready += 1,
                 "drafted" | "reviewed" | "rejected" => self.drafted += 1,
@@ -2610,7 +2617,14 @@ pub async fn build_repository_snapshot_json_bytes_with_source(
             edit_buf.push(b':');
             let edit_json = if matches!(
                 t.status.as_str(),
-                "claimed" | "in_progress" | "blocked" | "needs_review" | "accepted" | "done" | "closed"
+                "claimed"
+                    | "in_progress"
+                    | "blocked"
+                    | "needs_review"
+                    | "accepted"
+                    | "done"
+                    | "closed"
+                    | "withdrawn"
             ) {
                 EDIT_LOCKED_STATUS
             } else if has_active_claim {

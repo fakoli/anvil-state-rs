@@ -134,7 +134,7 @@ fn format_list(items: &[String]) -> String {
 
 fn format_deps(deps: &[TaskId]) -> String {
     deps.iter()
-        .map(|d| d.bare_part())
+        .map(TaskId::as_str)
         .collect::<Vec<_>>()
         .join(", ")
 }
@@ -169,8 +169,8 @@ fn task_field_changes(old: &ParsedTask, new: &ParsedTask) -> Vec<TaskFieldChange
             new: format_list(&new.verification_commands),
         });
     }
-    let old_deps: Vec<&str> = old.dependencies.iter().map(|d| d.bare_part()).collect();
-    let new_deps: Vec<&str> = new.dependencies.iter().map(|d| d.bare_part()).collect();
+    let old_deps: Vec<&str> = old.dependencies.iter().map(TaskId::as_str).collect();
+    let new_deps: Vec<&str> = new.dependencies.iter().map(TaskId::as_str).collect();
     if old_deps != new_deps {
         changes.push(TaskFieldChange {
             field: "dependencies".to_owned(),

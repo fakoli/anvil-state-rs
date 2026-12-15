@@ -767,7 +767,9 @@ pub fn submit_automatic_sync(
 
     let (task, active_claim, snapshot) = prepare_automatic_submit(store, &task, &request, now)?;
     let source_repo_root = resolve_source_repo_root(request.working_dir)?;
-    let runner_cfg = build_runner_config(&request);
+    let effective_fresh = request.fresh || task.resubmission_required_revision.is_some();
+    let mut runner_cfg = build_runner_config(&request);
+    runner_cfg.fresh = effective_fresh;
     let commands = task.verification_contract.required_commands.clone();
 
     let mut prepared_results: Vec<PreparedCheckResult> = Vec::with_capacity(commands.len());
@@ -829,7 +831,9 @@ pub fn submit_automatic(
     }
 
     let (task, active_claim, snapshot) = prepare_automatic_submit(store, &task, &request, now)?;
-    let runner_cfg = build_runner_config(&request);
+    let effective_fresh = request.fresh || task.resubmission_required_revision.is_some();
+    let mut runner_cfg = build_runner_config(&request);
+    runner_cfg.fresh = effective_fresh;
     let commands = task.verification_contract.required_commands.clone();
 
     // Fast path: if `!fresh` and every required command already has an `R004` reusable pass for
@@ -903,7 +907,7 @@ pub fn submit_automatic(
         status: PendingCheckStatus::Queued,
         worker_attempts: 0,
         worker_pid: None,
-        fresh: request.fresh || task.resubmission_required_revision.is_some(),
+        fresh: effective_fresh,
     };
     store.record_check_queued(queued_data.clone(), request.actor.clone(), now)?;
 

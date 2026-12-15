@@ -111,11 +111,15 @@ pub fn preview_prd_revision(
     prd_id: &PrdId,
     candidate_markdown: &str,
 ) -> Result<Option<PrdRevisionDiff>, Refusal> {
-    let prev = match store.load_approved_prd(prd_id) {
-        Ok(approved) => approved,
-        Err(StoreError::Transition(_) | StoreError::NotFound { .. }) => return Ok(None),
+    let prd = match store.get_prd(prd_id) {
+        Ok(prd) => prd,
+        Err(StoreError::NotFound { .. }) => return Ok(None),
         Err(err) => return Err(err.into()),
     };
+    if prd.approved_revision.is_none() || prd.approved_markdown.is_none() {
+        return Ok(None);
+    }
+    let prev = store.load_approved_prd(prd_id)?;
     let next = parse_prd(candidate_markdown)
         .map_err(|error| Refusal::new(RefusalKind::InvalidInput).with_detail(error.summary()))?;
     let statuses: BTreeMap<TaskId, TaskStatus> = store
@@ -395,7 +399,14 @@ fn plan_parsed_with_expected_revision(
                 TaskStatus::Done | TaskStatus::Closed | TaskStatus::Accepted
             ) {
                 existing_tasks.push(input.task_id.clone());
-                completed_earlier_revision.push((input.task_id, existing.approved_prd_revision));
+                if matches!(existing.status, TaskStatus::Done | TaskStatus::Accepted)
+                    && existing
+                        .approved_prd_revision
+                        .is_some_and(|rev| rev < inspected.revision)
+                {
+                    completed_earlier_revision
+                        .push((input.task_id, existing.approved_prd_revision));
+                }
                 continue;
             }
             if existing.status == TaskStatus::Withdrawn {
@@ -422,7 +433,17 @@ fn plan_parsed_with_expected_revision(
             }
 
             let next_rev = existing.revision.saturating_add(1);
-            if existing.status.is_editable() && existing.active_claim_id.is_none() {
+            let is_unclaimed_updatable = existing.active_claim_id.is_none()
+                && (existing.status.is_editable() || existing.status == TaskStatus::Blocked);
+            let is_active_claimed = existing.active_claim_id.is_some()
+                && matches!(
+                    existing.status,
+                    TaskStatus::Claimed
+                        | TaskStatus::InProgress
+                        | TaskStatus::Blocked
+                        | TaskStatus::NeedsReview
+                );
+            if is_unclaimed_updatable {
                 updated_tasks.push(input.task_id.clone());
                 revisions.push(TaskRevisedData {
                     task_id: input.task_id,
@@ -442,13 +463,7 @@ fn plan_parsed_with_expected_revision(
                         prd_id, inspected.revision
                     )),
                 });
-            } else if matches!(
-                existing.status,
-                TaskStatus::Claimed
-                    | TaskStatus::InProgress
-                    | TaskStatus::Blocked
-                    | TaskStatus::NeedsReview
-            ) {
+            } else if is_active_claimed {
                 notified_claimed_tasks.push(input.task_id.clone());
                 if let Some(ref cid) = existing.active_claim_id {
                     claim_notices.push((input.task_id.clone(), cid.clone()));
@@ -547,24 +562,40 @@ fn plan_parsed_with_expected_revision(
         now,
         from_approved_snapshot,
     )?;
+    let mut notices_by_holder: BTreeMap<String, Vec<TaskId>> = BTreeMap::new();
     for (task_id, claim_id) in claim_notices {
         if let Ok(claim) = store.get_claim(&claim_id) {
-            let _ = anvil_core::record_notice(
-                store.state_dir(),
-                anvil_core::NoticeInput {
-                    kind: anvil_core::NoticeKind::OneTimeEvent,
-                    code: "task_revision_resubmit_required".to_owned(),
-                    source: format!("plan:revise:{task_id}"),
-                    loss: format!(
-                        "Approved PRD {prd_id} rev {} changed {task_id}; review updated criteria and resubmit.",
-                        inspected.revision
-                    ),
-                    next_command: format!("anvil-rs packet {task_id}"),
-                    audience: Some(claim.holder.as_str().to_owned()),
-                },
-                now,
-            );
+            notices_by_holder
+                .entry(claim.holder.as_str().to_owned())
+                .or_default()
+                .push(task_id);
         }
+    }
+    for (holder, task_ids) in notices_by_holder {
+        let joined = task_ids
+            .iter()
+            .map(TaskId::as_str)
+            .collect::<Vec<_>>()
+            .join(", ");
+        let first_task = task_ids
+            .first()
+            .map(TaskId::as_str)
+            .unwrap_or(prd_id.as_str());
+        let _ = anvil_core::record_notice(
+            store.state_dir(),
+            anvil_core::NoticeInput {
+                kind: anvil_core::NoticeKind::OneTimeEvent,
+                code: "task_revision_resubmit_required".to_owned(),
+                source: format!("plan:revise:{prd_id}"),
+                loss: format!(
+                    "Approved PRD {prd_id} rev {} changed {joined}; review updated criteria and resubmit.",
+                    inspected.revision
+                ),
+                next_command: format!("anvil-rs packet {first_task}"),
+                audience: Some(holder),
+            },
+            now,
+        );
     }
     Ok(ExtendedPlanOutcome {
         outcome: PlanOutcome {
@@ -654,13 +685,18 @@ fn prepare_prioritized_tasks(
             task_id: task_id.clone(),
             depends_on: dependency.clone(),
         }));
-        let conflict_files = task
-            .likely_files
-            .iter()
-            .map(|path| path.trim_end_matches('/'))
-            .filter(|path| !path.is_empty())
-            .map(str::to_owned)
-            .collect();
+        let mut normalized_files = BTreeSet::new();
+        for path in &task.likely_files {
+            let trimmed = path.trim_end_matches('/');
+            if trimmed.is_empty() {
+                continue;
+            }
+            let normalized = anvil_core::normalize_conflict_path(trimmed).map_err(|error| {
+                Refusal::new(RefusalKind::InvalidInput).with_detail(error.to_string())
+            })?;
+            normalized_files.insert(normalized);
+        }
+        let conflict_files: Vec<String> = normalized_files.into_iter().collect();
         inputs.push((
             CreateTaskInput {
                 task_id,
