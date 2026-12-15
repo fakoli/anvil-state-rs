@@ -595,9 +595,9 @@ fn validate_existing_state_entries_not_legacy(state_dir: &Path) -> Result<(), St
                 events_path.display()
             )));
         };
-        let first_non_empty = std::str::from_utf8(raw_line).map_err(|_| {
+        let first_non_empty = std::str::from_utf8(raw_line).map_err(|err| {
             invalid_path_input(format!(
-                "refusing non-UTF-8 event log at {}",
+                "refusing non-UTF-8 event log at {} ({err})",
                 events_path.display()
             ))
         })?;
@@ -1957,6 +1957,10 @@ impl StagedTempFile {
 impl Drop for StagedTempFile {
     fn drop(&mut self) {
         if !self.committed {
+            #[allow(
+                clippy::let_underscore_must_use,
+                reason = "Drop cannot propagate cleanup IO errors for uncommitted staged temp file"
+            )]
             let _ = fs::remove_file(&self.path);
         }
     }
@@ -2093,10 +2097,10 @@ fn validate_prd_source_bytes(raw_bytes: &[u8]) -> Result<&str, StoreError> {
             format!("PRD source exceeds maximum allowed size ({MAX_PRD_BYTES} bytes)"),
         )));
     }
-    let text = std::str::from_utf8(raw_bytes).map_err(|_| {
+    let text = std::str::from_utf8(raw_bytes).map_err(|err| {
         StoreError::Io(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
-            "PRD source content must be valid UTF-8",
+            format!("PRD source content must be valid UTF-8 ({err})"),
         ))
     })?;
     let encoded_len = anvil_core::prd_json_encoded_len(text);
@@ -2620,11 +2624,11 @@ pub(crate) fn read_strict_verified_prd_copy_for_approval(
         });
     }
     let markdown =
-        std::str::from_utf8(&candidate_bytes).map_err(|_| StoreError::PrdSourceUnavailable {
+        std::str::from_utf8(&candidate_bytes).map_err(|err| StoreError::PrdSourceUnavailable {
             prd_id: prd.prd_id.to_string(),
             revision: prd.revision,
             expected_source_sha256: prd.content_sha256.clone(),
-            reason: format!("verified copy {verified_rel} is not valid UTF-8"),
+            reason: format!("verified copy {verified_rel} is not valid UTF-8 ({err})"),
         })?;
     Ok(markdown.to_owned())
 }

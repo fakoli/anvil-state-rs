@@ -181,10 +181,10 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
     let payload_json = String::from_utf8(payload_bytes)
         .map_err(|e| StoreError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, e)))?;
 
-    let seq_i64 = i64::try_from(event.seq).map_err(|_| StoreError::CorruptEventLog {
+    let seq_i64 = i64::try_from(event.seq).map_err(|err| StoreError::CorruptEventLog {
         line: 0,
         kind: EventLogCorruptionKind::SequenceGap,
-        reason: "event seq exceeds i64::MAX".to_owned(),
+        reason: format!("event seq exceeds i64::MAX ({err})"),
     })?;
 
     tx.execute(
@@ -307,11 +307,11 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
         }
         EventPayload::PrdRevised(data) => {
             let rev_i64 =
-                i64::try_from(data.revision).map_err(|_| StoreError::CorruptEventLog {
+                i64::try_from(data.revision).map_err(|err| StoreError::CorruptEventLog {
                     line: 0,
                     kind: EventLogCorruptionKind::ProjectionInvariant,
                     reason: format!(
-                        "event seq {} (prd_revised) revision {} exceeds i64::MAX",
+                        "event seq {} (prd_revised) revision {} exceeds i64::MAX ({err})",
                         event.seq, data.revision
                     ),
                 })?;
@@ -328,10 +328,10 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
                     ),
                 })?;
             let prev_rev_i64 =
-                i64::try_from(expected_prev_rev).map_err(|_| StoreError::CorruptEventLog {
+                i64::try_from(expected_prev_rev).map_err(|err| StoreError::CorruptEventLog {
                     line: 0,
                     kind: EventLogCorruptionKind::ProjectionInvariant,
-                    reason: "prd_revised previous revision exceeds i64::MAX".to_owned(),
+                    reason: format!("prd_revised previous revision exceeds i64::MAX ({err})"),
                 })?;
 
             let prereqs_json = encode_prd_prerequisites(
@@ -577,10 +577,12 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
             let approved_prd_rev_i64 = data
                 .approved_prd_revision
                 .map(|r| {
-                    i64::try_from(r).map_err(|_| {
+                    i64::try_from(r).map_err(|err| {
                         projection_invariant(
                             event.seq,
-                            format!("task_created approved_prd_revision {r} exceeds i64::MAX"),
+                            format!(
+                                "task_created approved_prd_revision {r} exceeds i64::MAX ({err})"
+                            ),
                         )
                     })
                 })
@@ -613,10 +615,13 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
             )?;
         }
         EventPayload::TaskRevised(data) => {
-            let rev_i64 = i64::try_from(data.revision).map_err(|_| {
+            let rev_i64 = i64::try_from(data.revision).map_err(|err| {
                 projection_invariant(
                     event.seq,
-                    format!("task_revised revision {} exceeds i64::MAX", data.revision),
+                    format!(
+                        "task_revised revision {} exceeds i64::MAX ({err})",
+                        data.revision
+                    ),
                 )
             })?;
             let expected_prev_rev = data
@@ -629,8 +634,11 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
                         format!("task_revised requires revision >= 2, got {}", data.revision),
                     )
                 })?;
-            let prev_rev_i64 = i64::try_from(expected_prev_rev).map_err(|_| {
-                projection_invariant(event.seq, "task_revised previous revision exceeds i64::MAX")
+            let prev_rev_i64 = i64::try_from(expected_prev_rev).map_err(|err| {
+                projection_invariant(
+                    event.seq,
+                    format!("task_revised previous revision exceeds i64::MAX ({err})"),
+                )
             })?;
 
             if data.title.is_none()
@@ -838,19 +846,21 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
                 None => cur_conflict_json,
             };
             let new_approved_prd_rev = match data.approved_prd_revision {
-                Some(r) => Some(i64::try_from(r).map_err(|_| {
+                Some(r) => Some(i64::try_from(r).map_err(|err| {
                     projection_invariant(
                         event.seq,
-                        format!("task_revised approved_prd_revision {r} exceeds i64::MAX"),
+                        format!("task_revised approved_prd_revision {r} exceeds i64::MAX ({err})"),
                     )
                 })?),
                 None => cur_approved_prd_rev,
             };
             let new_resubmit_rev = match data.resubmission_required_revision {
-                Some(r) => Some(i64::try_from(r).map_err(|_| {
+                Some(r) => Some(i64::try_from(r).map_err(|err| {
                     projection_invariant(
                         event.seq,
-                        format!("task_revised resubmission_required_revision {r} exceeds i64::MAX"),
+                        format!(
+                            "task_revised resubmission_required_revision {r} exceeds i64::MAX ({err})"
+                        ),
                     )
                 })?),
                 None => cur_resubmit_rev,
@@ -1171,10 +1181,10 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
             let conflict_json = canonical_json_string(&data.conflict_files)?;
             let groups_json = canonical_json_string(&data.conflict_groups)?;
             let gen_i64 =
-                i64::try_from(data.generation).map_err(|_| StoreError::CorruptEventLog {
+                i64::try_from(data.generation).map_err(|err| StoreError::CorruptEventLog {
                     line: 0,
                     kind: EventLogCorruptionKind::ProjectionInvariant,
-                    reason: "claim generation exceeds i64::MAX".to_owned(),
+                    reason: format!("claim generation exceeds i64::MAX ({err})"),
                 })?;
             tx.execute(
                 "INSERT INTO claims (
@@ -1286,10 +1296,10 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
                 });
             }
             let gen_i64 =
-                i64::try_from(data.generation).map_err(|_| StoreError::CorruptEventLog {
+                i64::try_from(data.generation).map_err(|err| StoreError::CorruptEventLog {
                     line: 0,
                     kind: EventLogCorruptionKind::ProjectionInvariant,
-                    reason: "attestation generation exceeds i64::MAX".to_owned(),
+                    reason: format!("attestation generation exceeds i64::MAX ({err})"),
                 })?;
             tx.execute(
                 "INSERT INTO progress_entries (seq, claim_id, task_id, phase, summary, files_touched_json, recorded_at)
@@ -1360,10 +1370,10 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
                 )?;
             }
             let prog_seq =
-                i64::try_from(data.progress_seq).map_err(|_| StoreError::CorruptEventLog {
+                i64::try_from(data.progress_seq).map_err(|err| StoreError::CorruptEventLog {
                     line: 0,
                     kind: EventLogCorruptionKind::SequenceGap,
-                    reason: "progress_seq exceeds i64::MAX".to_owned(),
+                    reason: format!("progress_seq exceeds i64::MAX ({err})"),
                 })?;
             let rows = tx.execute(
                 "UPDATE claims
@@ -1438,11 +1448,11 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
         }
         EventPayload::EvidenceAttemptRecorded(data) => {
             let duration_i64 =
-                i64::try_from(data.duration_ms).map_err(|_| StoreError::CorruptEventLog {
+                i64::try_from(data.duration_ms).map_err(|err| StoreError::CorruptEventLog {
                     line: 0,
                     kind: EventLogCorruptionKind::ProjectionInvariant,
                     reason: format!(
-                        "event seq {} (evidence_attempt_recorded) duration_ms exceeds i64::MAX",
+                        "event seq {} (evidence_attempt_recorded) duration_ms exceeds i64::MAX ({err})",
                         event.seq
                     ),
                 })?;
@@ -1643,8 +1653,9 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
             expect_one_row(task_rows, event.seq, "task_completed_task")?;
         }
         EventPayload::CheckQueued(data) => {
-            let seq_i64 = i64::try_from(event.seq)
-                .map_err(|_| projection_invariant(event.seq, "event seq exceeds i64::MAX"))?;
+            let seq_i64 = i64::try_from(event.seq).map_err(|err| {
+                projection_invariant(event.seq, format!("event seq exceeds i64::MAX ({err})"))
+            })?;
             if data.check_id.trim().is_empty() {
                 return Err(StoreError::InvalidCheckResult {
                     reason: "check_id must be non-empty".to_owned(),
@@ -1706,8 +1717,9 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
             )?;
         }
         EventPayload::CheckCompleted(data) => {
-            let seq_i64 = i64::try_from(event.seq)
-                .map_err(|_| projection_invariant(event.seq, "event seq exceeds i64::MAX"))?;
+            let seq_i64 = i64::try_from(event.seq).map_err(|err| {
+                projection_invariant(event.seq, format!("event seq exceeds i64::MAX ({err})"))
+            })?;
             if data.result_id.trim().is_empty() {
                 return Err(StoreError::InvalidCheckResult {
                     reason: "result_id must be non-empty".to_owned(),
@@ -1730,12 +1742,12 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
                 .test_count
                 .map(i64::try_from)
                 .transpose()
-                .map_err(|_| StoreError::InvalidCheckResult {
-                    reason: "test_count exceeds i64::MAX".to_owned(),
+                .map_err(|err| StoreError::InvalidCheckResult {
+                    reason: format!("test_count exceeds i64::MAX ({err})"),
                 })?;
             let duration_i64 =
-                i64::try_from(data.duration_ms).map_err(|_| StoreError::InvalidCheckResult {
-                    reason: "duration_ms exceeds i64::MAX".to_owned(),
+                i64::try_from(data.duration_ms).map_err(|err| StoreError::InvalidCheckResult {
+                    reason: format!("duration_ms exceeds i64::MAX ({err})"),
                 })?;
             tx.execute(
                 "INSERT INTO check_results (
@@ -2011,13 +2023,16 @@ fn canonical_json_string<T: serde::Serialize>(value: &T) -> Result<String, Store
 }
 
 fn decode_non_negative_u64(raw: i64, column: &str) -> Result<u64, StoreError> {
-    u64::try_from(raw)
-        .map_err(|_| StoreError::InvalidSchema(format!("negative integer {raw} in {column}")))
+    u64::try_from(raw).map_err(|err| {
+        StoreError::InvalidSchema(format!("negative integer {raw} in {column} ({err})"))
+    })
 }
 
 fn decode_non_negative_usize(raw: i64, column: &str) -> Result<usize, StoreError> {
-    usize::try_from(raw).map_err(|_| {
-        StoreError::InvalidSchema(format!("invalid count {raw} in {column} (out of range)"))
+    usize::try_from(raw).map_err(|err| {
+        StoreError::InvalidSchema(format!(
+            "invalid count {raw} in {column} (out of range: {err})"
+        ))
     })
 }
 
@@ -2063,10 +2078,10 @@ pub(crate) fn load_events_index_head(
         .optional()?;
     match row {
         Some((raw_seq, raw_id)) => {
-            let seq = u64::try_from(raw_seq).map_err(|_| StoreError::CorruptEventLog {
+            let seq = u64::try_from(raw_seq).map_err(|err| StoreError::CorruptEventLog {
                 line: 0,
                 kind: EventLogCorruptionKind::ProjectionInvariant,
-                reason: format!("negative seq {raw_seq} in events_index"),
+                reason: format!("negative seq {raw_seq} in events_index ({err})"),
             })?;
             Ok((seq, Some(EventId::new(raw_id)?)))
         }

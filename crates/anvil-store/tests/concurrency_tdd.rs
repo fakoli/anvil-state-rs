@@ -2370,6 +2370,10 @@ fn t003_twenty_four_concurrent_writers_with_half_killed_preserve_monotonic_log_a
     for (w, child) in &mut children {
         if *w % 2 == 1 {
             thread::sleep(Duration::from_millis(2));
+            #[allow(
+                clippy::let_underscore_must_use,
+                reason = "concurrent writer child may already have exited before SIGKILL"
+            )]
             let _ = child.kill();
         }
     }

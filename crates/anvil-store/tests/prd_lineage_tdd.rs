@@ -2012,7 +2012,15 @@ mod backup {
             )
             .unwrap();
         }
+        #[allow(
+            clippy::let_underscore_must_use,
+            reason = "optional SQLite -shm sidecar may already be absent after connection close"
+        )]
         let _ = fs::remove_file(renamed_legacy_db.join("state.db-shm"));
+        #[allow(
+            clippy::let_underscore_must_use,
+            reason = "optional SQLite -wal sidecar may already be absent after connection close"
+        )]
         let _ = fs::remove_file(renamed_legacy_db.join("state.db-wal"));
         assert!(validate_direct_rust_state_dir(&renamed_legacy_db).is_err());
         assert!(

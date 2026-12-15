@@ -300,7 +300,15 @@ fn gap_state_6_lagging_or_missing_projection_catches_up_preserving_active_claims
         drop(store);
 
         fs::remove_file(dir.path().join("state.db")).unwrap();
+        #[allow(
+            clippy::let_underscore_must_use,
+            reason = "optional SQLite -wal sidecar may already be absent after Store drop"
+        )]
         let _ = fs::remove_file(dir.path().join("state.db-wal"));
+        #[allow(
+            clippy::let_underscore_must_use,
+            reason = "optional SQLite -shm sidecar may already be absent after Store drop"
+        )]
         let _ = fs::remove_file(dir.path().join("state.db-shm"));
 
         let reopened = Store::open(dir.path()).unwrap();

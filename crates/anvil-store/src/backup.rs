@@ -547,12 +547,24 @@ struct BackupStagingGuard {
 impl Drop for BackupStagingGuard {
     fn drop(&mut self) {
         if let Some(ref p) = self.staging_db {
+            #[allow(
+                clippy::let_underscore_must_use,
+                reason = "Drop cannot propagate cleanup IO errors for backup staging SQLite files"
+            )]
             let _ = cleanup_sqlite_files(p);
         }
         if let Some(ref p) = self.staging_events {
+            #[allow(
+                clippy::let_underscore_must_use,
+                reason = "Drop cannot propagate cleanup IO errors for backup staging events file"
+            )]
             let _ = fs::remove_file(p);
         }
         if let Some(ref p) = self.staging_manifest {
+            #[allow(
+                clippy::let_underscore_must_use,
+                reason = "Drop cannot propagate cleanup IO errors for backup staging manifest file"
+            )]
             let _ = fs::remove_file(p);
         }
     }
@@ -566,9 +578,17 @@ struct RestoreStagingGuard {
 impl Drop for RestoreStagingGuard {
     fn drop(&mut self) {
         if let Some(ref p) = self.staging_events {
+            #[allow(
+                clippy::let_underscore_must_use,
+                reason = "Drop cannot propagate cleanup IO errors for restore staging events file"
+            )]
             let _ = fs::remove_file(p);
         }
         if let Some(ref p) = self.staging_db {
+            #[allow(
+                clippy::let_underscore_must_use,
+                reason = "Drop cannot propagate cleanup IO errors for restore staging SQLite files"
+            )]
             let _ = cleanup_sqlite_files(p);
         }
     }
