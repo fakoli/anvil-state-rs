@@ -172,3 +172,16 @@ Once all projects have run cleanly on `anvil-rs` for two weeks with zero rollbac
 ```bash
 python3 scripts/cutover_check.py --retired --json
 ```
+
+## 5. Agent and Carry-Over Trial Evidence
+
+Full release-binary trial results across all four agents (`claude-code`, `codex`, `antigravity`, `pi`), concurrent two-vendor execution, and 10-project PRD carry-over (`182/182` carried and parsed) are recorded in [docs/cutover-trial.json](cutover-trial.json) and validated by [tests/cutover_trial_test.py](../tests/cutover_trial_test.py):
+
+```bash
+python3 -m unittest discover -s tests -p cutover_trial_test.py
+```
+
+Operational notes observed during the trial:
+
+- **Long verification commands (> 60s):** `anvil-rs submit --wait` caps each verification command at 60 seconds by default. For projects with checks longer than 60 seconds, set `max_command_timeout_secs` (for example, `300`) in `$ANVIL_RS_HOME/config.yaml` (default `~/.anvil-rs/config.yaml`) or `<state_dir>/config.yaml`.
+- **Antigravity edit hooks (`anvil-rs 0.1.0`):** `anvil-rs install antigravity` writes legacy `pre_write_code`/`post_write_code` keys into `~/.gemini/config/hooks.json`, which `agy 1.5.31` does not invoke during file edits; MCP and instructions still work normally, and edit hooks are recorded as `unsupported` in the trial evidence.
