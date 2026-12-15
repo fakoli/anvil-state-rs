@@ -258,6 +258,94 @@ sys.exit(0)
         self.assertNotEqual(code_empty, 0)
         self.assertIn("zero `gap_` tests", out_empty)
 
+    def test_gaps_six_column_tables_summary_skip_already_fixed_after_cutover_and_space_refs(self) -> None:
+        tracker = self._make_fake_tracker(
+            [
+                {"task_id": "v0.5-plan-fidelity:T001", "prd_id": "PRD-v0.5-plan-fidelity", "status": "done"},
+                {"task_id": "v0.5-plan-fidelity:T009", "prd_id": "PRD-v0.5-plan-fidelity", "status": "ready"},
+            ]
+        )
+        cargo = self._make_fake_cargo(["gap_plan_1_wrapped_bullets"])
+        checklist = self.tmp / "gaps-6col.md"
+        checklist.write_text(
+            "\n".join(
+                [
+                    "# Gap checklist",
+                    "",
+                    "| Answer | Lines | Meaning |",
+                    "|---|---:|---|",
+                    "| Fix | 1 | Needs a passing `gap_` test |",
+                    "| Already fixed | 1 | No fault in Rust |",
+                    "",
+                    "## Planning",
+                    "",
+                    "| ID | Finding | Answer | Where | When | Note |",
+                    "|---|---|---|---|---|---|",
+                    "| STATE-1 | Something already fixed in finding prose | Already fixed |  |  | Rust fixed it |",
+                    "| STATE-4 | Prose mentioning fix and before cutover | Won't do |  |  | Not a fix |",
+                    "| PLAN-1 | Wrapped bullets truncated | Fix | `v0.5-plan-fidelity` T001 | Before cutover |  |",
+                    "| PLAN-10 | Deferred quality check | Fix | `v0.5-plan-fidelity` T009 | After cutover |  |",
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        code, out, err = run_cutover(
+            [
+                "--gaps",
+                str(checklist),
+                "--tracker-cmd",
+                f"{sys.executable} {tracker}",
+                "--cargo-cmd",
+                f"{sys.executable} {cargo}",
+                "--repo-root",
+                str(self.tmp),
+                "--json",
+            ]
+        )
+        self.assertEqual(code, 0, f"{out}\n{err}")
+        payload = json.loads(out)
+        self.assertTrue(payload["ok"])
+        self.assertEqual(payload["errors"], [])
+        self.assertEqual(payload["total_findings"], 4)
+
+        # Negative 6-column cases: unfinished before-cutover task, bare task ID, and missing gap_ test.
+        bad_6col = self.tmp / "gaps-6col-bad.md"
+        bad_6col.write_text(
+            "\n".join(
+                [
+                    "| ID | Finding | Answer | Where | When | Note |",
+                    "|---|---|---|---|---|---|",
+                    "| PLAN-2 | Unfinished task | Fix | `v0.5-plan-fidelity` T009 | Before cutover |  |",
+                    "| PLAN-3 | Bare task ref | Remove | T001 | Before cutover |  |",
+                    "| PLAN-8 | Missing gap test | Fix | `v0.5-plan-fidelity` T001 | Before cutover |  |",
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        bad_code, bad_out, _ = run_cutover(
+            [
+                "--gaps",
+                str(bad_6col),
+                "--tracker-cmd",
+                f"{sys.executable} {tracker}",
+                "--cargo-cmd",
+                f"{sys.executable} {cargo}",
+                "--repo-root",
+                str(self.tmp),
+                "--json",
+            ]
+        )
+        self.assertNotEqual(bad_code, 0)
+        bad_reasons = "\n".join(e["reason"] for e in json.loads(bad_out)["errors"])
+        self.assertIn("PLAN-2", bad_reasons)
+        self.assertIn("unfinished", bad_reasons)
+        self.assertIn("PLAN-3", bad_reasons)
+        self.assertIn("not PRD-qualified", bad_reasons)
+        self.assertIn("PLAN-8", bad_reasons)
+        self.assertIn("gap_plan_8_", bad_reasons)
+
         cargo_pass = self._make_fake_cargo(["gap_plan_1_enforces_rule", "gap_plan_10_other"])
         code_ok, out_ok, _ = run_cutover(
             [

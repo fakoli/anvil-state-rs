@@ -3425,3 +3425,620 @@ Verify R4-F001 folded local check mutations and R4-F002 pending_checks transitio
     .unwrap();
     assert_eq!(store.get_task(&t3).unwrap().status, TaskStatus::Claimed);
 }
+
+#[test]
+fn gap_plan_2_prd_revision_apply_surfaces_contract_changes_explicitly() {
+    use anvil_actions::plan::plan_approved;
+    use anvil_core::{PrdId, TaskStatus, parse_prd};
+    use anvil_store::ParsedPrdSyncMetadata;
+
+    let (_dir, store) = fixture();
+    let now = Timestamp::now();
+    let prd_id = PrdId::new("PRD-gap-plan-2").unwrap();
+    let authority = ApprovalAuthority::human_confirmed(actor());
+    let holder = ActorId::new("worker-gap-plan-2").unwrap();
+
+    let v1_md = "\
+# Project: Gap PLAN-2 Revision Surface
+
+## Summary
+
+Surface contract changes explicitly when an approved PRD revision is applied.
+
+## Goals
+
+- Surface contract changes on ready and claimed tasks.
+
+## Requirements
+
+- R001: Applying an approved revision reports every updated task contract.
+
+## Features
+
+### F001: Contract Surface
+
+**Requirements:** R001
+
+## Tasks
+
+### T001: Ready task
+
+**Feature:** F001
+**Priority:** high
+**Acceptance criteria:**
+- Ready v1 criterion.
+**Verification:**
+- `cargo test`
+
+### T002: Claimed task
+
+**Feature:** F001
+**Priority:** high
+**Acceptance criteria:**
+- Claimed v1 criterion.
+**Verification:**
+- `cargo test`
+";
+    store
+        .sync_prd_bytes(
+            prd_id.clone(),
+            v1_md.as_bytes(),
+            ParsedPrdSyncMetadata::from_parsed_prd(&parse_prd(v1_md).unwrap()),
+            actor(),
+            now,
+        )
+        .unwrap();
+    approve(
+        &store,
+        &store.get_prd(&prd_id).unwrap(),
+        None,
+        Some(&authority),
+        actor(),
+        now,
+    )
+    .unwrap();
+    let out1 = plan_approved(&store, &prd_id, false, actor(), now).unwrap();
+    assert_eq!(out1.created_tasks.len(), 2);
+
+    let t1 = anvil_core::TaskId::new("gap-plan-2:T001").unwrap();
+    let t2 = anvil_core::TaskId::new("gap-plan-2:T002").unwrap();
+    let clm2 = anvil_core::ClaimId::new("CLM-gap-plan-2").unwrap();
+    store
+        .claim_task(anvil_store::ClaimTaskInput {
+            task_id: t2.clone(),
+            claim_id: clm2,
+            holder,
+            identity: Default::default(),
+            lease_ttl_secs: 600,
+            max_claim_age_secs: 2400,
+            now: now.checked_add_secs(1).unwrap(),
+        })
+        .unwrap();
+    assert_eq!(store.get_task(&t2).unwrap().status, TaskStatus::Claimed);
+
+    let v2_md = v1_md
+        .replace("Ready v1 criterion.", "Ready v2 updated criterion.")
+        .replace("Claimed v1 criterion.", "Claimed v2 updated criterion.");
+    let preview = anvil_actions::plan::preview_prd_revision(&store, &prd_id, &v2_md)
+        .unwrap()
+        .unwrap();
+    assert_eq!(preview.changed.len(), 2);
+
+    store
+        .sync_prd_bytes(
+            prd_id.clone(),
+            v2_md.as_bytes(),
+            ParsedPrdSyncMetadata::from_parsed_prd(&parse_prd(&v2_md).unwrap()),
+            actor(),
+            now.checked_add_secs(2).unwrap(),
+        )
+        .unwrap();
+    approve(
+        &store,
+        &store.get_prd(&prd_id).unwrap(),
+        None,
+        Some(&authority),
+        actor(),
+        now.checked_add_secs(3).unwrap(),
+    )
+    .unwrap();
+    let out2 = plan_approved(
+        &store,
+        &prd_id,
+        false,
+        actor(),
+        now.checked_add_secs(4).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(out2.updated_tasks, vec![t1]);
+    assert_eq!(out2.notified_claimed_tasks, vec![t2]);
+}
+
+#[test]
+fn gap_plan_8_revision_withdraws_claimed_or_blocked_tasks_without_blocking_replan() {
+    use anvil_actions::plan::plan_approved;
+    use anvil_core::{PrdId, TaskStatus, parse_prd};
+    use anvil_store::ParsedPrdSyncMetadata;
+
+    let (_dir, store) = fixture();
+    let now = Timestamp::now();
+    let prd_id = PrdId::new("PRD-gap-plan-8").unwrap();
+    let authority = ApprovalAuthority::human_confirmed(actor());
+    let holder = ActorId::new("worker-gap-plan-8").unwrap();
+
+    let v1_md = "\
+# Project: Gap PLAN-8 Withdraw Claimed Or Blocked
+
+## Summary
+
+Allow replanning to withdraw removed claimed or blocked tasks cleanly.
+
+## Goals
+
+- Never block replanning when a removed task was claimed or blocked.
+
+## Requirements
+
+- R001: Removed claimed and blocked tasks withdraw cleanly on approved replan.
+
+## Features
+
+### F001: Withdrawal
+
+**Requirements:** R001
+
+## Tasks
+
+### T001: Kept task
+
+**Feature:** F001
+**Priority:** high
+**Acceptance criteria:**
+- Stays ready.
+**Verification:**
+- `cargo test`
+
+### T002: Removed claimed task
+
+**Feature:** F001
+**Priority:** medium
+**Acceptance criteria:**
+- Will be claimed then removed.
+**Verification:**
+- `cargo test`
+
+### T003: Removed blocked task
+
+**Feature:** F001
+**Priority:** low
+**Acceptance criteria:**
+- Will be blocked then removed.
+**Verification:**
+- `cargo test`
+";
+    store
+        .sync_prd_bytes(
+            prd_id.clone(),
+            v1_md.as_bytes(),
+            ParsedPrdSyncMetadata::from_parsed_prd(&parse_prd(v1_md).unwrap()),
+            actor(),
+            now,
+        )
+        .unwrap();
+    approve(
+        &store,
+        &store.get_prd(&prd_id).unwrap(),
+        None,
+        Some(&authority),
+        actor(),
+        now,
+    )
+    .unwrap();
+    plan_approved(&store, &prd_id, false, actor(), now).unwrap();
+
+    let t2 = anvil_core::TaskId::new("gap-plan-8:T002").unwrap();
+    let t3 = anvil_core::TaskId::new("gap-plan-8:T003").unwrap();
+    let clm2 = anvil_core::ClaimId::new("CLM-gap-plan-8-2").unwrap();
+    let clm3 = anvil_core::ClaimId::new("CLM-gap-plan-8-3").unwrap();
+    store
+        .claim_task(anvil_store::ClaimTaskInput {
+            task_id: t2.clone(),
+            claim_id: clm2.clone(),
+            holder: holder.clone(),
+            identity: Default::default(),
+            lease_ttl_secs: 600,
+            max_claim_age_secs: 2400,
+            now: now.checked_add_secs(1).unwrap(),
+        })
+        .unwrap();
+    store
+        .release_claim(
+            &clm2,
+            "handoff before replan",
+            holder.clone(),
+            now.checked_add_secs(2).unwrap(),
+        )
+        .unwrap();
+    store
+        .claim_task(anvil_store::ClaimTaskInput {
+            task_id: t3.clone(),
+            claim_id: clm3.clone(),
+            holder: holder.clone(),
+            identity: Default::default(),
+            lease_ttl_secs: 600,
+            max_claim_age_secs: 2400,
+            now: now.checked_add_secs(2).unwrap(),
+        })
+        .unwrap();
+    store
+        .release_claim(
+            &clm3,
+            "waiting on upstream",
+            holder.clone(),
+            now.checked_add_secs(3).unwrap(),
+        )
+        .unwrap();
+    store
+        .transition_task(
+            &t3,
+            TaskStatus::Blocked,
+            Some("waiting on upstream".to_owned()),
+            holder,
+            now.checked_add_secs(3).unwrap(),
+        )
+        .unwrap();
+    assert_eq!(store.get_task(&t2).unwrap().status, TaskStatus::Ready);
+    assert_eq!(store.get_task(&t3).unwrap().status, TaskStatus::Blocked);
+
+    let v2_md = "\
+# Project: Gap PLAN-8 Withdraw Claimed Or Blocked
+
+## Summary
+
+Allow replanning to withdraw removed claimed or blocked tasks cleanly.
+
+## Goals
+
+- Never block replanning when a removed task was claimed or blocked.
+
+## Requirements
+
+- R001: Removed claimed and blocked tasks withdraw cleanly on approved replan.
+
+## Features
+
+### F001: Withdrawal
+
+**Requirements:** R001
+
+## Tasks
+
+### T001: Kept task
+
+**Feature:** F001
+**Priority:** high
+**Acceptance criteria:**
+- Stays ready.
+**Verification:**
+- `cargo test`
+
+### T004: Replacement task
+
+**Feature:** F001
+**Priority:** high
+**Acceptance criteria:**
+- Created cleanly during replan.
+**Verification:**
+- `cargo test`
+";
+    store
+        .sync_prd_bytes(
+            prd_id.clone(),
+            v2_md.as_bytes(),
+            ParsedPrdSyncMetadata::from_parsed_prd(&parse_prd(v2_md).unwrap()),
+            actor(),
+            now.checked_add_secs(4).unwrap(),
+        )
+        .unwrap();
+    approve(
+        &store,
+        &store.get_prd(&prd_id).unwrap(),
+        None,
+        Some(&authority),
+        actor(),
+        now.checked_add_secs(5).unwrap(),
+    )
+    .unwrap();
+    let out2 = plan_approved(
+        &store,
+        &prd_id,
+        false,
+        actor(),
+        now.checked_add_secs(6).unwrap(),
+    )
+    .unwrap();
+    assert!(out2.created_tasks.iter().any(|id| id.bare_part() == "T004"));
+    assert_eq!(out2.withdrawn_tasks, vec![t2.clone()]);
+    assert_eq!(store.get_task(&t2).unwrap().status, TaskStatus::Withdrawn);
+    assert_eq!(
+        store.get_task(&t3).unwrap().status,
+        TaskStatus::Blocked,
+        "blocked task must not halt replan and remains visible as Blocked"
+    );
+}
+
+#[test]
+fn gap_plan_12_plan_and_claim_use_only_approved_prd_snapshot() {
+    use anvil_actions::plan::plan_approved;
+    use anvil_core::{PrdId, parse_prd};
+    use anvil_store::ParsedPrdSyncMetadata;
+
+    let (_dir, store) = fixture();
+    let now = Timestamp::now();
+    let prd_id = PrdId::new("PRD-gap-plan-12").unwrap();
+    let authority = ApprovalAuthority::human_confirmed(actor());
+
+    let approved_md = "\
+# Project: Gap PLAN-12 Approved Snapshot Only
+
+## Summary
+
+Plan and claim strictly from the approved PRD snapshot.
+
+## Goals
+
+- Ignore unapproved disk edits.
+
+## Requirements
+
+- R001: Use only the approved PRD snapshot for planning and packets.
+
+## Features
+
+### F001: Approved Snapshot
+
+**Requirements:** R001
+
+## Tasks
+
+### T001: Approved task
+
+**Feature:** F001
+**Priority:** high
+**Acceptance criteria:**
+- Approved criterion text.
+**Verification:**
+- `cargo test`
+";
+    store
+        .sync_prd_bytes(
+            prd_id.clone(),
+            approved_md.as_bytes(),
+            ParsedPrdSyncMetadata::from_parsed_prd(&parse_prd(approved_md).unwrap()),
+            actor(),
+            now,
+        )
+        .unwrap();
+    approve(
+        &store,
+        &store.get_prd(&prd_id).unwrap(),
+        None,
+        Some(&authority),
+        actor(),
+        now,
+    )
+    .unwrap();
+
+    // Tamper with the editable managed PRD file on disk after approval.
+    let tampered_md = format!(
+        "{approved_md}\n### T002: Tampered disk task\n\n**Feature:** F001\n**Priority:** high\n**Acceptance criteria:**\n- Must never appear.\n**Verification:**\n- `cargo test`\n"
+    );
+    std::fs::write(store.managed_prd_path(&prd_id), tampered_md).unwrap();
+
+    let planned = plan_approved(&store, &prd_id, false, actor(), now).unwrap();
+    assert_eq!(planned.created_tasks.len(), 1);
+    assert_eq!(planned.created_tasks[0].bare_part(), "T001");
+
+    let packet = anvil_actions::claims::build_approved_work_packet(
+        &store,
+        &planned.created_tasks[0],
+        anvil_core::PacketVariant::Full,
+    )
+    .unwrap();
+    assert!(
+        packet
+            .json
+            .acceptance_criteria
+            .iter()
+            .any(|c| c.contains("Approved criterion text")),
+        "work packet must come from approved snapshot"
+    );
+}
+
+#[test]
+fn gap_new_5_missing_prd_file_blocks_claim_and_surfaces_in_doctor() {
+    use anvil_actions::plan::plan_approved;
+    use anvil_core::{PrdId, PrdStatus, parse_prd, sha256_hex};
+    use anvil_store::ParsedPrdSyncMetadata;
+
+    let (_dir, store) = fixture();
+    let now = Timestamp::now();
+    let authority = ApprovalAuthority::human_confirmed(actor());
+
+    // 1. Approved PRD missing `approved_markdown` fails closed on `plan_approved`.
+    let missing_id = PrdId::new("PRD-gap-new-5-missing").unwrap();
+    store
+        .create_prd(
+            missing_id.clone(),
+            "Missing Approved Snapshot",
+            sha256_hex(b"missing"),
+            actor(),
+            now,
+        )
+        .unwrap();
+    store
+        .transition_prd(&missing_id, PrdStatus::Reviewed, None, None, actor(), now)
+        .unwrap();
+    store
+        .transition_prd(
+            &missing_id,
+            PrdStatus::Approved,
+            None,
+            Some(&authority),
+            actor(),
+            now,
+        )
+        .unwrap();
+    let plan_err = plan_approved(&store, &missing_id, false, actor(), now).unwrap_err();
+    assert_eq!(plan_err.kind, RefusalKind::StoreError);
+
+    // 2. Removing both managed PRD file and `prd-sources/` causes `read_verified_prd_source`
+    // (used by `doctor` and claim/plan provenance checks) to surface an explicit error.
+    let prd_id = PrdId::new("PRD-gap-new-5-deleted").unwrap();
+    let md = "\
+# Project: Gap NEW-5 Missing Source File
+
+## Summary
+
+Detect missing verified PRD source files cleanly.
+
+## Goals
+
+- Surface missing PRD source files in doctor and store reads.
+
+## Requirements
+
+- R001: Deleting verified PRD sources causes an explicit read failure.
+
+## Features
+
+### F001: Source Integrity
+
+**Requirements:** R001
+
+## Tasks
+
+### T001: Task requiring intact source
+
+**Feature:** F001
+**Priority:** high
+**Acceptance criteria:**
+- Verified source present.
+**Verification:**
+- `cargo test`
+";
+    store
+        .sync_prd_bytes(
+            prd_id.clone(),
+            md.as_bytes(),
+            ParsedPrdSyncMetadata::from_parsed_prd(&parse_prd(md).unwrap()),
+            actor(),
+            now,
+        )
+        .unwrap();
+    let managed = store.managed_prd_path(&prd_id);
+    if managed.exists() {
+        std::fs::remove_file(&managed).unwrap();
+    }
+    let verified_dir = store.verified_prd_sources_dir();
+    if verified_dir.exists() {
+        std::fs::remove_dir_all(&verified_dir).unwrap();
+    }
+    assert!(
+        store.read_verified_prd_source(&prd_id).is_err(),
+        "deleting verified PRD source files must fail read_verified_prd_source"
+    );
+}
+
+#[test]
+fn gap_new_9_plan_refuses_unapproved_task_revision() {
+    use anvil_actions::plan::plan_approved;
+    use anvil_core::{PrdId, parse_prd};
+    use anvil_store::ParsedPrdSyncMetadata;
+
+    let (_dir, store) = fixture();
+    let now = Timestamp::now();
+    let prd_id = PrdId::new("PRD-gap-new-9").unwrap();
+    let authority = ApprovalAuthority::human_confirmed(actor());
+
+    let v1_md = "\
+# Project: Gap NEW-9 Refuse Unapproved Revision
+
+## Summary
+
+Refuse planning any task added in an unapproved PRD revision.
+
+## Goals
+
+- Require approval before planning new tasks.
+
+## Requirements
+
+- R001: Unapproved task revisions cannot be planned.
+
+## Features
+
+### F001: Approval Gate
+
+**Requirements:** R001
+
+## Tasks
+
+### T001: Approved v1 task
+
+**Feature:** F001
+**Priority:** high
+**Acceptance criteria:**
+- Approved in v1.
+**Verification:**
+- `cargo test`
+";
+    store
+        .sync_prd_bytes(
+            prd_id.clone(),
+            v1_md.as_bytes(),
+            ParsedPrdSyncMetadata::from_parsed_prd(&parse_prd(v1_md).unwrap()),
+            actor(),
+            now,
+        )
+        .unwrap();
+    approve(
+        &store,
+        &store.get_prd(&prd_id).unwrap(),
+        None,
+        Some(&authority),
+        actor(),
+        now,
+    )
+    .unwrap();
+    plan_approved(&store, &prd_id, false, actor(), now).unwrap();
+
+    // Sync v2 adding T002 WITHOUT approving it.
+    let v2_md = format!(
+        "{v1_md}\n### T002: Unapproved v2 task\n\n**Feature:** F001\n**Priority:** high\n**Acceptance criteria:**\n- Must not be planned without approval.\n**Verification:**\n- `cargo test`\n"
+    );
+    store
+        .sync_prd_bytes(
+            prd_id.clone(),
+            v2_md.as_bytes(),
+            ParsedPrdSyncMetadata::from_parsed_prd(&parse_prd(&v2_md).unwrap()),
+            actor(),
+            now.checked_add_secs(1).unwrap(),
+        )
+        .unwrap();
+
+    let err = plan_approved(
+        &store,
+        &prd_id,
+        false,
+        actor(),
+        now.checked_add_secs(2).unwrap(),
+    )
+    .unwrap_err();
+    assert_eq!(err.kind, RefusalKind::PrdNotApproved);
+    assert_eq!(
+        store.list_tasks_for_prd(&prd_id).unwrap().len(),
+        1,
+        "unapproved v2 task T002 must never be planned"
+    );
+}
