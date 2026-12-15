@@ -421,47 +421,33 @@ fn check_managed_prd_readability(
         unreadable_prds.join(", ")
     );
     let next_command = format!("anvil-rs prd parse --prd {first_prd} --file <path>");
-    let input = NoticeInput {
+    if !anvil_actions::is_closing_process() {
+        let input = NoticeInput {
+            kind: NoticeKind::LastingFault,
+            code: "prd_unreadable".to_owned(),
+            loss: loss.clone(),
+            next_command: next_command.clone(),
+            source: "cli:status".to_owned(),
+            audience: None,
+        };
+        if record_notice(&ws.state_dir, input, now).is_ok() {
+            return None;
+        }
+    }
+    Some(NoticeRecord {
         kind: NoticeKind::LastingFault,
         code: "prd_unreadable".to_owned(),
-        loss: loss.clone(),
-        next_command: next_command.clone(),
+        loss,
+        next_command,
         source: "cli:status".to_owned(),
         audience: None,
-    };
-    if anvil_actions::is_closing_process() {
-        return Some(NoticeRecord {
-            kind: NoticeKind::LastingFault,
-            code: "prd_unreadable".to_owned(),
-            loss,
-            next_command,
-            source: "cli:status".to_owned(),
-            audience: None,
-            count: 1,
-            first_seen_at: now,
-            last_seen_at: now,
-            delivered_at: None,
-            cleared_at: None,
-            printed_for_actors: Vec::new(),
-        });
-    }
-    match record_notice(&ws.state_dir, input, now) {
-        Ok(_) => None,
-        Err(_) => Some(NoticeRecord {
-            kind: NoticeKind::LastingFault,
-            code: "prd_unreadable".to_owned(),
-            loss,
-            next_command,
-            source: "cli:status".to_owned(),
-            audience: None,
-            count: 1,
-            first_seen_at: now,
-            last_seen_at: now,
-            delivered_at: None,
-            cleared_at: None,
-            printed_for_actors: Vec::new(),
-        }),
-    }
+        count: 1,
+        first_seen_at: now,
+        last_seen_at: now,
+        delivered_at: None,
+        cleared_at: None,
+        printed_for_actors: Vec::new(),
+    })
 }
 
 /// Refuse state-mutating CLI commands when `ANVIL_RS_CLOSING` is set (`T109`), while keeping
@@ -484,9 +470,10 @@ fn closing_guard_for_command(command: &Commands) -> Result<(), CliError> {
             PrdAction::Managed(prd::PrdCommand::Approve { .. }) => Some("prd approve"),
             _ => None,
         },
-        Commands::Snapshot(SnapshotArgs {
-            action: SnapshotCommand::Restore { .. },
-        }) => Some("snapshot restore"),
+        Commands::Packet(args) if args.write_to_packets_dir => {
+            Some("packet --write-to-packets-dir")
+        }
+        Commands::Snapshot(_) => Some("snapshot"),
         Commands::Doctor(args) if args.repair => Some("doctor --repair"),
         Commands::Install(args) if args.write || args.rollback => Some("install"),
         Commands::Serve(args)
@@ -718,7 +705,7 @@ fn handle_status(
                 .worker_pid
                 .is_some_and(anvil_actions::checks::default_is_pid_alive)
     });
-    if has_dead_running {
+    if has_dead_running && !anvil_actions::is_closing_process() {
         recovery_attempted = true;
         match Store::open(&ws.state_dir) {
             Ok(writable_store) => {

@@ -1534,7 +1534,15 @@ fn safe_task_filename(task_id: &TaskId) -> String {
 // Execution surface tool handlers
 // ---------------------------------------------------------------------------
 
-fn deliver_mcp_notices(state_dir: &Path, actor: &str, now: Timestamp) -> Vec<NoticeRecord> {
+fn deliver_mcp_notices(
+    state_dir: &Path,
+    actor: &str,
+    now: Timestamp,
+    read_only: bool,
+) -> Vec<NoticeRecord> {
+    if read_only {
+        return inspect_open_notices(state_dir, Some(actor), false).unwrap_or_default();
+    }
     match consume_notices_for_actor(state_dir, actor, now) {
         Ok(delivered) => delivered,
         Err(_) => inspect_open_notices(state_dir, Some(actor), false).unwrap_or_default(),
@@ -1553,11 +1561,12 @@ fn open_ro_store_or_notices(
     state_dir: &Path,
     actor: &str,
     now: Timestamp,
+    read_only: bool,
 ) -> Result<ReadOnlyStore, ToolError> {
     match ReadOnlyStore::open_consistent_read(state_dir) {
         Ok(store) => Ok(store),
         Err(source) => {
-            let notices = deliver_mcp_notices(state_dir, actor, now);
+            let notices = deliver_mcp_notices(state_dir, actor, now, read_only);
             if notices.is_empty() {
                 Err(ToolError::Store(source))
             } else {
@@ -1576,6 +1585,7 @@ fn check_mcp_managed_prd_readability_with<F, G>(
     get_lineage: F,
     approved_snapshot_ok: G,
     now: Timestamp,
+    read_only: bool,
 ) -> Option<NoticeRecord>
 where
     F: Fn(&PrdId) -> Result<anvil_store::PrdLineageView, StoreError>,
@@ -1614,12 +1624,14 @@ where
     }
 
     if unreadable_prds.is_empty() {
-        drop(clear_lasting_notices_at(
-            &ws.state_dir,
-            "prd_unreadable",
-            None,
-            now,
-        ));
+        if !read_only {
+            drop(clear_lasting_notices_at(
+                &ws.state_dir,
+                "prd_unreadable",
+                None,
+                now,
+            ));
+        }
         return None;
     }
 
@@ -1632,31 +1644,33 @@ where
         unreadable_prds.join(", ")
     );
     let next_command = format!("anvil-rs prd parse --prd {first_prd} --file <path>");
-    let input = NoticeInput {
-        kind: NoticeKind::LastingFault,
-        code: "prd_unreadable".to_owned(),
-        loss: loss.clone(),
-        next_command: next_command.clone(),
-        source: "mcp:status".to_owned(),
-        audience: None,
-    };
-    match record_notice(&ws.state_dir, input, now) {
-        Ok(_) => None,
-        Err(_) => Some(NoticeRecord {
+    if !read_only {
+        let input = NoticeInput {
             kind: NoticeKind::LastingFault,
             code: "prd_unreadable".to_owned(),
-            loss,
-            next_command,
+            loss: loss.clone(),
+            next_command: next_command.clone(),
             source: "mcp:status".to_owned(),
             audience: None,
-            count: 1,
-            first_seen_at: now,
-            last_seen_at: now,
-            delivered_at: None,
-            cleared_at: None,
-            printed_for_actors: Vec::new(),
-        }),
+        };
+        if record_notice(&ws.state_dir, input, now).is_ok() {
+            return None;
+        }
     }
+    Some(NoticeRecord {
+        kind: NoticeKind::LastingFault,
+        code: "prd_unreadable".to_owned(),
+        loss,
+        next_command,
+        source: "mcp:status".to_owned(),
+        audience: None,
+        count: 1,
+        first_seen_at: now,
+        last_seen_at: now,
+        delivered_at: None,
+        cleared_at: None,
+        printed_for_actors: Vec::new(),
+    })
 }
 
 pub(crate) fn handle_get_project_status(
@@ -1673,17 +1687,20 @@ pub(crate) fn handle_get_project_status(
     };
     let ws = resolve_workspace(server, &scope)?;
     let actor = resolve_actor(server, scope.actor, "agent")?;
-    drop(clear_lasting_notices_at(
-        &ws.state_dir,
-        "config_error",
-        None,
-        now,
-    ));
+    let read_only = server.is_read_only();
+    if !read_only {
+        drop(clear_lasting_notices_at(
+            &ws.state_dir,
+            "config_error",
+            None,
+            now,
+        ));
+    }
     let prd_filter = match effective_prd(scope.prd, server.env_lookup()) {
         Some(raw) => Some(normalize_prd_input(&raw)?),
         None => None,
     };
-    let store = open_ro_store_or_notices(&ws.state_dir, actor.as_str(), now)?;
+    let store = open_ro_store_or_notices(&ws.state_dir, actor.as_str(), now, read_only)?;
     let status = store.status()?;
     let prds = store.list_prds()?;
     let all_tasks = store.list_tasks()?;
@@ -1783,6 +1800,7 @@ pub(crate) fn handle_get_project_status(
             }
         },
         now,
+        read_only,
     );
     let mut open_notices =
         inspect_open_notices(&ws.state_dir, Some(actor.as_str()), false).unwrap_or_default();
@@ -1793,7 +1811,9 @@ pub(crate) fn handle_get_project_status(
     {
         open_notices.push(fallback);
     }
-    if let Ok(delivered) = consume_notices_for_actor(&ws.state_dir, actor.as_str(), now) {
+    if !read_only
+        && let Ok(delivered) = consume_notices_for_actor(&ws.state_dir, actor.as_str(), now)
+    {
         for notice in delivered {
             if notice.kind == NoticeKind::OneTimeEvent
                 && !open_notices.iter().any(|n| {
@@ -1857,7 +1877,8 @@ pub(crate) fn handle_list_tasks(
     };
     let ws = resolve_workspace(server, &scope)?;
     let actor = resolve_actor(server, scope.actor, "agent")?;
-    let store = open_ro_store_or_notices(&ws.state_dir, actor.as_str(), now)?;
+    let store =
+        open_ro_store_or_notices(&ws.state_dir, actor.as_str(), now, server.is_read_only())?;
     let mut tasks = match effective_prd(scope.prd, server.env_lookup()) {
         Some(raw) => {
             let pid = normalize_prd_input(&raw)?;
@@ -1913,7 +1934,7 @@ pub(crate) fn handle_list_tasks(
     });
     attach_mcp_notices(
         &mut payload,
-        deliver_mcp_notices(&ws.state_dir, actor.as_str(), now),
+        deliver_mcp_notices(&ws.state_dir, actor.as_str(), now, server.is_read_only()),
     );
     Ok(payload)
 }
@@ -1932,7 +1953,8 @@ pub(crate) fn handle_get_task(
     };
     let ws = resolve_workspace(server, &scope)?;
     let actor = resolve_actor(server, scope.actor, "agent")?;
-    let store = open_ro_store_or_notices(&ws.state_dir, actor.as_str(), now)?;
+    let store =
+        open_ro_store_or_notices(&ws.state_dir, actor.as_str(), now, server.is_read_only())?;
     let prd_opt = effective_prd(scope.prd, server.env_lookup());
     let task_id = resolve_task_id(&store, &params.task_id, prd_opt.as_deref())?;
     let task = store.get_task(&task_id)?;
@@ -1983,7 +2005,7 @@ pub(crate) fn handle_get_task(
     });
     attach_mcp_notices(
         &mut payload,
-        deliver_mcp_notices(&ws.state_dir, actor.as_str(), now),
+        deliver_mcp_notices(&ws.state_dir, actor.as_str(), now, server.is_read_only()),
     );
     Ok(payload)
 }
@@ -2742,6 +2764,7 @@ pub(crate) fn handle_parse_prd(
             |id| store.get_prd_lineage(id),
             |prd| store.load_approved_prd(&prd.prd_id).is_ok(),
             now,
+            server.is_read_only(),
         ));
     }
     let mut payload = json!({
@@ -2768,7 +2791,7 @@ pub(crate) fn handle_parse_prd(
     }
     attach_mcp_notices(
         &mut payload,
-        deliver_mcp_notices(&ws.state_dir, actor.as_str(), now),
+        deliver_mcp_notices(&ws.state_dir, actor.as_str(), now, server.is_read_only()),
     );
     Ok(payload)
 }
@@ -2787,7 +2810,8 @@ pub(crate) fn handle_show_prd(
         },
     )?;
     let actor = resolve_actor(server, None, "agent")?;
-    let store = open_ro_store_or_notices(&ws.state_dir, actor.as_str(), now)?;
+    let store =
+        open_ro_store_or_notices(&ws.state_dir, actor.as_str(), now, server.is_read_only())?;
     let prd_id = resolve_target_prd(
         &store,
         effective_prd(params.prd.as_deref(), server.env_lookup()).as_deref(),
@@ -2903,7 +2927,7 @@ pub(crate) fn handle_show_prd(
     });
     attach_mcp_notices(
         &mut payload,
-        deliver_mcp_notices(&ws.state_dir, actor.as_str(), now),
+        deliver_mcp_notices(&ws.state_dir, actor.as_str(), now, server.is_read_only()),
     );
     Ok(payload)
 }

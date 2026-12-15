@@ -612,7 +612,7 @@ mod tests {
     }
 
     #[test]
-    fn closing_env_forces_mcp_server_read_only() {
+    fn closing_env_forces_mcp_server_read_only() -> Result<(), Box<dyn std::error::Error>> {
         let ro = AnvilMcpServer::new_with_env(McpServerConfig::default(), |k| {
             (k == anvil_actions::CLOSING_GUARD_ENV_VAR).then(|| "1".to_owned())
         });
@@ -620,5 +620,50 @@ mod tests {
 
         let rw = AnvilMcpServer::new_with_env(McpServerConfig::default(), |_| None);
         assert!(!rw.is_read_only());
+
+        // F004: Read-only MCP status under ANVIL_RS_CLOSING must not mutate notices.jsonl.
+        let dir = tempfile::tempdir()?;
+        let state_dir = dir.path().join(".anvil-rs");
+        let now = anvil_core::Timestamp::now();
+        let _store = anvil_store::Store::init(
+            &state_dir,
+            anvil_core::ProjectId::new("mcp-ro")?,
+            "MCP ReadOnly".to_owned(),
+            anvil_core::ActorId::new("owner")?,
+            now,
+            anvil_core::EvidenceGatePolicy::default(),
+        )?;
+        anvil_core::record_notice(
+            &state_dir,
+            anvil_core::NoticeInput {
+                kind: anvil_core::NoticeKind::OneTimeEvent,
+                code: "closing_ro_probe".to_owned(),
+                loss: "one-time notice should not be consumed by closing reviewer".to_owned(),
+                next_command: "anvil-rs status".to_owned(),
+                source: "test".to_owned(),
+                audience: None,
+            },
+            now,
+        )?;
+        let notices_path = state_dir.join("notices.jsonl");
+        let before_notices = std::fs::read_to_string(&notices_path)?;
+
+        let status = crate::tools::handle_get_project_status(
+            &ro,
+            crate::tools::ProjectScopeParams {
+                cwd: Some(dir.path().display().to_string()),
+                state_dir: Some(state_dir.display().to_string()),
+                prd: None,
+                full: false,
+            },
+        )
+        .map_err(|e| std::io::Error::other(e.to_string()))?;
+        assert_eq!(status["project_id"], "mcp-ro");
+        assert_eq!(
+            std::fs::read_to_string(&notices_path)?,
+            before_notices,
+            "MCP read-only status under ANVIL_RS_CLOSING must not mutate notices.jsonl"
+        );
+        Ok(())
     }
 }

@@ -436,6 +436,9 @@ impl From<CheckError> for Refusal {
             CheckError::Git(msg) => Self::new(RefusalKind::GitError).with_detail(msg),
             CheckError::Core(msg) => Self::new(RefusalKind::CoreError).with_detail(msg),
             CheckError::Io(msg) => Self::new(RefusalKind::IoError).with_detail(msg),
+            CheckError::ClosingReviewReadOnly(msg) => {
+                Self::new(RefusalKind::ClosingReviewReadOnly).with_detail(msg)
+            }
         }
     }
 }

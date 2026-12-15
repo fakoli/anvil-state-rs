@@ -10819,6 +10819,15 @@ fn t109_closing_marker_refuses_state_mutations_and_keeps_reads_and_author_comman
         &[
             "--json", "--actor", "reviewer", "doctor", "--repair", "--yes",
         ],
+        &[
+            "--json",
+            "--actor",
+            "reviewer",
+            "packet",
+            "T001",
+            "--write-to-packets-dir",
+        ],
+        &["--json", "--actor", "reviewer", "snapshot", "create"],
     ];
 
     for args in blocked_commands {
@@ -10869,5 +10878,49 @@ fn t109_closing_marker_refuses_state_mutations_and_keeps_reads_and_author_comman
     assert!(
         fs::read_to_string(&events_path).unwrap().lines().count() > before_events,
         "ordinary author claim must record an event"
+    );
+
+    // F001 regression: `anvil-rs status` under ANVIL_RS_CLOSING=1 with a dead `Running` pending
+    // check row must NOT trigger check recovery, create runner.lock, or mutate events.jsonl.
+    let claim_id =
+        anvil_core::ClaimId::new(claimed["claim"]["claim_id"].as_str().unwrap()).unwrap();
+    let store = anvil_store::Store::open(&state_dir).unwrap();
+    store
+        .record_check_queued(
+            anvil_core::CheckQueuedData {
+                check_id: "chk-dead-closing-probe".to_owned(),
+                task_id: anvil_core::TaskId::new("T001").unwrap(),
+                claim_id: Some(claim_id),
+                commands: vec!["cargo test".to_owned()],
+                commit_sha: "0123456789abcdef0123456789abcdef01234567".to_owned(),
+                tree_sha: "fedcba9876543210fedcba9876543210fedcba98".to_owned(),
+                status: anvil_core::PendingCheckStatus::Running,
+                worker_attempts: 1,
+                worker_pid: Some(999_999_999),
+                fresh: false,
+            },
+            anvil_core::ActorId::new("author").unwrap(),
+            anvil_core::Timestamp::now(),
+        )
+        .unwrap();
+    let before_dead_status_events = fs::read_to_string(&events_path).unwrap().lines().count();
+    let runner_lock = state_dir.join("check-runner").join("runner.lock");
+    assert!(!runner_lock.exists());
+
+    let (ok, status_val, stdout, stderr) =
+        run_cli_with_env(Some(repo), &closing_env, &["--json", "status"]);
+    assert!(
+        ok,
+        "status with dead pending check under ANVIL_RS_CLOSING must succeed read-only: {stdout} {stderr}"
+    );
+    assert_eq!(status_val["ok"], true);
+    assert_eq!(
+        fs::read_to_string(&events_path).unwrap().lines().count(),
+        before_dead_status_events,
+        "status under ANVIL_RS_CLOSING must not recover dead checks or mutate events.jsonl"
+    );
+    assert!(
+        !runner_lock.exists(),
+        "status under ANVIL_RS_CLOSING must not acquire check-runner/runner.lock"
     );
 }
