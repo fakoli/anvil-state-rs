@@ -1107,4 +1107,230 @@ describe("Task & PRD inline word processor, localStorage drafts, and CAS 409 rec
     fireEvent.keyDown(window, { key: "s", metaKey: true });
     expect(onSaveRevision).not.toHaveBeenCalled();
   });
+
+  it("t006: displays revision effects, unused text, and uncovered criteria before Approve PRD without adding a coverage gate", () => {
+    const digest = "c".repeat(64);
+    const prd: PrdDocumentResponseV2 = {
+      repository_id: REPO_ID,
+      prd_id: "PRD-plan",
+      title: "Plan Fidelity",
+      status: "draft",
+      revision: 2,
+      is_default: false,
+      content_available: true,
+      source_digest: digest,
+      content_digest: digest,
+      markdown: "# Project: Plan Fidelity\n",
+      decisions: [],
+      counts_by_kind: {},
+      revision_preview: {
+        status: "available",
+        approved_revision: 1,
+        diff: {
+          added: [
+            {
+              task_id: "T004",
+              title: "Add coverage panel",
+              acceptance_criteria: ["Displays uncovered criteria"],
+            },
+          ],
+          changed: [
+            {
+              task_id: "T002",
+              title: "Update claimed parser task",
+              status: "claimed",
+              changes: [
+                {
+                  field: "acceptance_criteria",
+                  old: "Old criterion",
+                  new: "New criterion",
+                },
+              ],
+            },
+          ],
+          removed: [
+            {
+              task_id: "T003",
+              title: "Retire obsolete task",
+              status: "ready",
+            },
+          ],
+        },
+      },
+      parse_notices: [
+        {
+          section: "tasks",
+          line: 19,
+          message: "Unused prose paragraph under Tasks",
+        },
+      ],
+      coverage: {
+        total_criteria: 3,
+        covered_criteria: 2,
+        uncovered_criteria: 1,
+        has_any_coverage_marks: true,
+        tasks: [
+          {
+            task_id: "T001",
+            total_criteria: 3,
+            covered_indices: [1, 2],
+            uncovered: [
+              {
+                index: 3,
+                text: "Third criterion remains uncovered for review.",
+              },
+            ],
+            has_coverage_marks: true,
+          },
+        ],
+      },
+      verification_warnings: [
+        {
+          line: 27,
+          task_id: "T001",
+          kind: "missing_test_file",
+          command: "python3 tests/missing_test.py",
+          cause: "test file `tests/missing_test.py` does not exist and is not listed in any task's likely files",
+        },
+      ],
+    };
+
+    const onRequestPrdAction = vi.fn();
+    render(
+      <PrdEditor
+        repositoryId={REPO_ID}
+        prd={prd}
+        workflowEnabled
+        saving={false}
+        onSavePrd={vi.fn()}
+        onRequestPrdAction={onRequestPrdAction}
+        onRegisterCasHandlers={vi.fn()}
+      />,
+    );
+
+    const addedTask = screen.getByText(/\+ T004/);
+    const changedTask = screen.getByText(/~ T002/);
+    const removedTask = screen.getByText(/- T003/);
+    const unusedNotice = screen.getByText("Unused prose paragraph under Tasks");
+    const uncoveredItem = screen.getByText(/\[criterion 3\] Third criterion remains uncovered for review\./);
+    const checkWarning = screen.getByText(/tests\/missing_test\.py/);
+    const approveBtn = screen.getByRole("button", { name: "Approve PRD" });
+
+    expect(screen.getByText("claimed")).toBeTruthy();
+    expect(screen.getByText("ready")).toBeTruthy();
+    expect(screen.getByText(/Old criterion → New criterion/)).toBeTruthy();
+
+    // Every revision effect, unused-text notice, uncovered criterion, and check warning
+    // MUST appear before the Approve PRD button in DOM order.
+    for (const el of [addedTask, changedTask, removedTask, unusedNotice, uncoveredItem, checkWarning]) {
+      expect(el.compareDocumentPosition(approveBtn) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    }
+
+    // Coverage is advisory only (D001): Approve PRD remains enabled and fires cleanly.
+    expect((approveBtn as HTMLButtonElement).disabled).toBe(false);
+    fireEvent.click(approveBtn);
+    expect(onRequestPrdAction).toHaveBeenCalledWith({
+      action: "approve",
+      expected_revision: 2,
+      expected_status: "draft",
+    });
+  });
+
+  it("t006: never displays a missing or unavailable revision preview as an unchanged plan, and distinguishes verified empty diff", () => {
+    const digest = "d".repeat(64);
+    const basePrd: PrdDocumentResponseV2 = {
+      repository_id: REPO_ID,
+      prd_id: "PRD-plan",
+      title: "Plan Fidelity",
+      status: "draft",
+      revision: 2,
+      is_default: false,
+      content_available: true,
+      source_digest: digest,
+      content_digest: digest,
+      markdown: "# Project: Plan Fidelity\n",
+      decisions: [],
+      counts_by_kind: {},
+    };
+
+    const props = {
+      repositoryId: REPO_ID,
+      workflowEnabled: true,
+      saving: false,
+      onSavePrd: vi.fn(),
+      onRequestPrdAction: vi.fn(),
+      onRegisterCasHandlers: vi.fn(),
+    };
+
+    // 1. Missing revision_preview field -> explicit unavailable warning, never "no task changes".
+    const { rerender } = render(<PrdEditor {...props} prd={basePrd} />);
+    expect(screen.getByText("Revision preview unavailable")).toBeTruthy();
+    expect(screen.queryByText(/no task changes/i)).toBeNull();
+
+    // 2. Explicit status: "unavailable" -> shows reason, never "no task changes".
+    rerender(
+      <PrdEditor
+        {...props}
+        prd={{
+          ...basePrd,
+          revision_preview: {
+            status: "unavailable",
+            approved_revision: 1,
+            unavailable_reason: "Verified approved PRD snapshot is unavailable for comparison.",
+          },
+        }}
+      />,
+    );
+    expect(screen.getByText("Revision preview unavailable")).toBeTruthy();
+    expect(
+      screen.getByText("Verified approved PRD snapshot is unavailable for comparison."),
+    ).toBeTruthy();
+    expect(screen.queryByText(/no task changes/i)).toBeNull();
+
+    // 2b. Unrecognized runtime status string -> fails closed to unavailable, never "no task changes".
+    rerender(
+      <PrdEditor
+        {...props}
+        prd={{
+          ...basePrd,
+          revision_preview: {
+            status: "unknown_future_status" as "unavailable",
+            approved_revision: 1,
+          },
+        }}
+      />,
+    );
+    expect(screen.getByText("Revision preview unavailable")).toBeTruthy();
+    expect(screen.queryByText(/no task changes/i)).toBeNull();
+
+    // 3. Verified empty diff -> clearly distinguished from unavailable.
+    rerender(
+      <PrdEditor
+        {...props}
+        prd={{
+          ...basePrd,
+          revision_preview: {
+            status: "available",
+            approved_revision: 1,
+            diff: { added: [], changed: [], removed: [] },
+          },
+          coverage: {
+            total_criteria: 3,
+            covered_criteria: 0,
+            uncovered_criteria: 3,
+            has_any_coverage_marks: false,
+            tasks: [],
+            summary_line: "3 acceptance criteria across 1 task have no (covers ...) marks.",
+          },
+        }}
+      />,
+    );
+    expect(screen.queryByText("Revision preview unavailable")).toBeNull();
+    expect(
+      screen.getByText("Verified comparison against approved v1: no task changes."),
+    ).toBeTruthy();
+    expect(
+      screen.getByText("3 acceptance criteria across 1 task have no (covers ...) marks."),
+    ).toBeTruthy();
+  });
 });
