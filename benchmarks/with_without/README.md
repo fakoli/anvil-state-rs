@@ -1,0 +1,83 @@
+# Anvil With/Without Comparison (`v0.6-daily-use:T101`)
+
+This directory defines the controlled before/after benchmark that measures whether working **with Anvil** (work packet + `skills/anvil/SKILL.md` guide) improves or slows down coding-agent outcomes compared to working **without Anvil** (plain-text goal and acceptance criteria) on real merged tasks from this repository.
+
+> **Status (`T101` — Offline Validation Only):** Zero live model calls have been run. `T102` (2-task / 8-run pilot) and `T001` (full comparison) remain gated on explicit owner budget approval under **D003**.
+
+## Decision Rule (`R002` — Recorded Before Any Model Run)
+
+- **Recorded Date:** `2026-12-15` (before the first live model run)
+- **Rule:**
+
+  > So few runs can show only a large difference. A part of the packet or guide is therefore cut only when it clearly adds time or tokens and the results show no sign that it helps. The report says this plainly.
+
+## Comparison Protocol (`R001` & `D003`)
+
+- **Task set:** 12 real merged tasks from this repository's `main` history spanning **4 small**, **4 medium**, and **4 large** changes across `anvil-core`, `anvil-store`, `anvil-actions`, `anvil-cli`, `anvil-mcp`, and `anvil-server`.
+- **Repeats per task:** Each task runs **twice with Anvil** (`with_anvil`, repeats 1–2) and **twice without Anvil** (`without_anvil`, repeats 1–2) — 4 runs per task (8 runs for the 2-task `T102` pilot; 48 runs for the full 12-task comparison).
+- **Condition parity:**
+  - Both conditions start from a clean detached checkout at the exact same pre-task commit (`base_sha`, the first parent of `merged_sha`).
+  - Held-back test files introduced or updated in `merged_sha` are withheld during the agent run and restored only during hidden-test evaluation.
+  - `with_anvil` receives the Anvil work packet generated from the pinned task metadata plus `skills/anvil/SKILL.md`.
+  - `without_anvil` receives the plain-text task goal and acceptance criteria without Anvil packet scaffolding or the Anvil guide.
+- **Per-run telemetry:** Every run records task ID, base commit revision (`task_rev`), condition, repeat index, hidden-test outcome (`PASS`, `FAIL`, `EXCLUDED (infra)`, or `MISSING (gap)`), wall-clock seconds, token counts (`input_tokens`, `output_tokens`, `total_tokens`), and shell/tool command count.
+- **Infrastructure failures:** Failures outside the agent's work (transient API outages, container/host errors, sandbox crashes) are recorded with `status = "infra_failure"`, listed in a dedicated **Excluded Infrastructure Failures** table, and **excluded from both groups** so neither pass rates nor medians are skewed.
+- **Missing results:** Any absent run slot or incomplete run record (such as a missing `hidden_tests_passed` boolean or missing metric) is recorded in **Missing Results (Gaps)** and **never counted as a pass**. Passing `--fail-on-missing` exits with status `2` while still outputting the gap report.
+
+## Selected Real Merged Tasks (12 Tasks)
+
+Tasks marked **Yes** in the **Pilot** column form the 2-task / 8-run `T102` pilot under **D003**.
+
+| Task ID | Size | Pilot | Source / PR | Base SHA (`base_sha`) | Merged SHA (`merged_sha`) | Held-Back Tests |
+| --- | --- | --- | --- | --- | --- | --- |
+| `T-SMALL-01` | small | **Yes** | `v0.5-plan-fidelity:T181` (#154) | `c935b54f05ba` | `2f5185d08d9e` | `crates/anvil-core/tests/prd_parser_tdd.rs`, `crates/anvil-core/tests/planning_tdd.rs` |
+| `T-SMALL-02` | small | No | `v0.5-no-silent-failures:T161` (#153) | `251cdda8a693` | `c935b54f05ba` | `crates/anvil-store/tests/concurrency_tdd.rs`, `crates/anvil-store/tests/prd_lineage_tdd.rs`, `crates/anvil-store/tests/recovery_tdd.rs` |
+| `T-SMALL-03` | small | No | `v0.5-plan-fidelity:T183` (#162) | `e44595e58647` | `f5a1a3c988fa` | `crates/anvil-server/tests/server_api_tdd.rs` |
+| `T-SMALL-04` | small | No | `fix/hooks-antigravity-schema` (#147) | `5ca2e74d0206` | `483a04a07b47` | `crates/anvil-cli/tests/hooks_tdd.rs`, `crates/anvil-cli/tests/install_tdd.rs` |
+| `T-MED-01` | medium | **Yes** | `v0.5-lean-core:T130` (#151) | `e6df73120b87` | `251cdda8a693` | `crates/anvil-actions/tests/agents_tdd.rs` |
+| `T-MED-02` | medium | No | `v0.5-plan-fidelity:T009` (#156) | `d44c4e187d38` | `9ff2614f38b2` | `crates/anvil-core/tests/planning_tdd.rs`, `crates/anvil-cli/tests/cli_tdd.rs` |
+| `T-MED-03` | medium | No | `v0.5-no-silent-failures:T162` (#164) | `bd4155c2d18d` | `2553a873d8fa` | `crates/anvil-mcp/tests/mcp_tdd.rs`, `crates/anvil-server/tests/{proxy,server_api,server,workspaces}_tdd.rs` |
+| `T-MED-04` | medium | No | `v0.5-plan-fidelity:BPF05A` (#138) | `638b53b65cd1` | `031e4136f80c` | `crates/anvil-store/tests/prd_lineage_tdd.rs`, `crates/anvil-actions/tests/plan_tdd.rs`, `crates/anvil-server/tests/server_api_tdd.rs` |
+| `T-LARGE-01` | large | No | `v0.5-plan-fidelity:BPF02` (#133) | `79fae068ffd6` | `f9f6f189c2e7` | `crates/anvil-core/tests/{models,prd_parser}_tdd.rs`, `crates/anvil-store/tests/{prd_lineage,recovery,store,write_coordinator}_tdd.rs` |
+| `T-LARGE-02` | large | No | `v0.5-plan-fidelity:BPF03A` (#134) | `f9f6f189c2e7` | `97b7d5ad591d` | `crates/anvil-core/tests/{core,planning}_tdd.rs`, `crates/anvil-actions/tests/{checks,claim,plan}_tdd.rs` |
+| `T-LARGE-03` | large | No | `v0.5-plan-fidelity:BPF04A` (#136) | `ad63866f128b` | `67c3d5a458c9` | `crates/anvil-core/tests/{models,prd_parser}_tdd.rs`, `crates/anvil-store/tests/{prd_lineage,store}_tdd.rs`, `crates/anvil-actions/tests/{claim,plan}_tdd.rs` |
+| `T-LARGE-04` | large | No | `v0.5-plan-fidelity:BPF05B` (#139) | `031e4136f80c` | `c096f05fbfee` | `crates/anvil-core/tests/revision_diff_tdd.rs`, `crates/anvil-actions/tests/{plan,states}_tdd.rs`, `crates/anvil-cli/tests/cli_tdd.rs`, `crates/anvil-store/tests/prd_lineage_tdd.rs` |
+
+Full 40-character SHAs, plain-text goals, acceptance criteria, and exact `cargo test` commands live in `benchmarks/with_without/run.py` and are verified against local Git history by `tests/with_without_test.py`.
+
+## `T102` Pilot Cost Estimate (`D003` — Owner Sign-Off Gate)
+
+Before launching `T102` (2 pilot tasks × 2 conditions × 2 repeats = **8 live runs** on `T-SMALL-01` and `T-MED-01`), the owner reviews and approves the expected budget:
+
+| Scenario | Tokens / Run | Pilot Total Tokens (8 runs) | Sequential Wall Time (8 runs) | Effective Cost / Run | Pilot Estimate (8 runs) | Full Extrapolation (48 runs) |
+| --- | --- | --- | --- | --- | --- | --- |
+| **Low** | 150,000 | 1,200,000 | ~40 min | $0.40 | **$3.20** | $19.20 |
+| **Expected** | 350,000 | 2,800,000 | ~80 min | $1.15 | **$9.20** | $55.20 |
+| **High** | 650,000 | 5,200,000 | ~144 min | $2.75 | **$22.00** | $132.00 |
+
+**Assumptions:**
+
+- Per-run token totals reflect multi-turn Rust coding-agent sessions with high prompt-cache hit rates (small tasks ~120k–350k tokens; medium tasks ~250k–700k tokens; output ~10k–45k tokens).
+- Wall time assumes sequential execution including `cargo test` build/test cycles; running 2 isolated worktrees in parallel halves elapsed clock time without changing token cost.
+- Per **D003**, the full `T001` budget must be re-calculated from the measured `T102` pilot numbers before launching the remaining runs.
+
+## Offline Validation Usage
+
+All commands below make **zero live model calls** and **zero network requests**:
+
+```bash
+# 1. Validate all 12 pinned git SHAs and held-back test paths against this repo
+python3 benchmarks/with_without/run.py --validate-manifest
+
+# 2. Run the offline deterministic fixture across all 12 tasks (48 synthetic runs)
+python3 benchmarks/with_without/run.py --fake
+
+# 3. Run the offline deterministic fixture on the 2-task / 8-run pilot subset
+python3 benchmarks/with_without/run.py --fake --pilot --json
+
+# 4. Print the machine-readable T102 pilot cost estimate
+python3 benchmarks/with_without/run.py --cost-estimate
+
+# 5. Run the full offline unit test suite
+python3 -m unittest discover -s tests -p with_without_test.py -v
+```
