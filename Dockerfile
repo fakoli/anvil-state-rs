@@ -71,7 +71,27 @@ RUN set -eux; \
     export DEBIAN_FRONTEND=noninteractive; \
     apt-get update; \
     apt-get install -y --no-install-recommends ca-certificates git; \
-    rm -rf /var/lib/apt/lists/* /tmp/* /var/tmp/*; \
+    purge_pkgs="$(dpkg-query -W -f='${Package}\n' 'perl' 'perl-modules-*' 'libperl*' 'liberror-perl' 'git-man' 'libgdbm*' 2>/dev/null || true)"; \
+    if [ -n "${purge_pkgs}" ]; then \
+        dpkg --purge --force-depends ${purge_pkgs}; \
+    fi; \
+    rm -rf \
+        /usr/bin/scalar \
+        /usr/lib/git-core/scalar \
+        /usr/lib/git-core/git-daemon \
+        /usr/lib/git-core/git-imap-send \
+        /usr/lib/git-core/git-http-backend \
+        /usr/lib/git-core/git-http-push \
+        /usr/lib/git-core/git-http-fetch \
+        /usr/lib/git-core/git-shell \
+        /usr/lib/git-core/git-sh-i18n--envsubst \
+        /usr/share/doc/* \
+        /usr/share/man/* \
+        /usr/share/locale/* \
+        /var/lib/apt/lists/* \
+        /tmp/* \
+        /var/tmp/*; \
+    git --version; \
     groupadd --gid 10001 --system anvil; \
     useradd --uid 10001 --gid 10001 --system --home-dir /var/lib/anvil --shell /usr/sbin/nologin anvil; \
     install -d -o 10001 -g 10001 -m 0700 /var/lib/anvil; \
