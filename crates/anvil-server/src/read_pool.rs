@@ -150,13 +150,18 @@ impl ReadOnlyPool {
             slot.permits.clone().acquire_owned(),
         )
         .await
-        .map_err(|_| {
+        .map_err(|err| {
             ApiError::busy(
                 "busy",
-                "Too many concurrent repository reads. Retry shortly.",
+                format!("Too many concurrent repository reads ({err}). Retry shortly."),
             )
         })?
-        .map_err(|_| ApiError::busy("busy", "Repository read pool is closed. Retry shortly."))?;
+        .map_err(|err| {
+            ApiError::busy(
+                "busy",
+                format!("Repository read pool is closed ({err}). Retry shortly."),
+            )
+        })?;
 
         tokio::task::spawn_blocking(move || {
             let _permit = permit;

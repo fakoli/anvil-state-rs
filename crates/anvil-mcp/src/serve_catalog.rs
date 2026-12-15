@@ -227,6 +227,10 @@ impl TempFileGuard {
 impl Drop for TempFileGuard {
     fn drop(&mut self) {
         if let Some(path) = self.0.take() {
+            #[allow(
+                clippy::let_underscore_must_use,
+                reason = "best-effort temp file cleanup inside Drop cannot propagate errors"
+            )]
             let _ = fs::remove_file(path);
         }
     }
@@ -343,9 +347,9 @@ pub fn validate_https_origin(raw: &str) -> Result<(), ServeCatalogError> {
                     "invalid allowed_https_origins authority {authority:?}"
                 )));
             }
-            let port = port_str.parse::<u16>().map_err(|_| {
+            let port = port_str.parse::<u16>().map_err(|err| {
                 ServeCatalogError::InvalidInput(format!(
-                    "invalid allowed_https_origins port in {authority:?}"
+                    "invalid allowed_https_origins port in {authority:?}: {err}"
                 ))
             })?;
             if port == 0 {
@@ -479,10 +483,10 @@ pub fn validate_remote_host_url(raw: &str) -> Result<String, ServeCatalogError> 
                     "remote_host.url contains a non-numeric port".to_owned(),
                 ));
             }
-            let port = port_str.parse::<u16>().map_err(|_| {
-                ServeCatalogError::InvalidInput(
-                    "remote_host.url contains an out-of-range port".to_owned(),
-                )
+            let port = port_str.parse::<u16>().map_err(|err| {
+                ServeCatalogError::InvalidInput(format!(
+                    "remote_host.url contains an out-of-range port: {err}"
+                ))
             })?;
             if port == 0 || port.to_string() != port_str {
                 return Err(ServeCatalogError::InvalidInput(
@@ -720,10 +724,28 @@ fn ensure_parent_dirs_no_symlink(path: &Path) -> Result<(PathBuf, String), Serve
             }
             Ok(_) => {}
             Err(err) if err.kind() == ErrorKind::NotFound => {
-                fs::create_dir(&dir)?;
                 #[cfg(unix)]
-                if dir.file_name().and_then(|n| n.to_str()) == Some(ANVIL_STATE_DIRNAME) {
-                    let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+                {
+                    use std::os::unix::fs::DirBuilderExt;
+                    if dir.file_name().and_then(|n| n.to_str()) == Some(ANVIL_STATE_DIRNAME) {
+                        fs::DirBuilder::new().mode(0o700).create(&dir)?;
+                        if let Err(err) =
+                            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))
+                        {
+                            #[allow(
+                                clippy::let_underscore_must_use,
+                                reason = "best-effort rollback of newly created .anvil-rs directory after set_permissions failure"
+                            )]
+                            let _ = fs::remove_dir(&dir);
+                            return Err(ServeCatalogError::Io(err));
+                        }
+                    } else {
+                        fs::create_dir(&dir)?;
+                    }
+                }
+                #[cfg(not(unix))]
+                {
+                    fs::create_dir(&dir)?;
                 }
             }
             Err(err) => return Err(ServeCatalogError::Io(err)),
@@ -827,8 +849,8 @@ pub fn load_serve_catalog(catalog_path: &Path) -> Result<ServeCatalogFile, Serve
             "serve catalog exceeds maximum size limit of {MAX_SERVE_CATALOG_BYTES} bytes"
         )));
     }
-    let text = String::from_utf8(buf).map_err(|_| {
-        ServeCatalogError::InvalidInput("serve catalog is not valid UTF-8".to_owned())
+    let text = String::from_utf8(buf).map_err(|err| {
+        ServeCatalogError::InvalidInput(format!("serve catalog is not valid UTF-8: {err}"))
     })?;
     if text.trim().is_empty() {
         return Ok(ServeCatalogFile::default_v2());
@@ -885,6 +907,10 @@ pub fn save_serve_catalog(
     guard.disarm();
     #[cfg(unix)]
     if let Ok(dir) = File::open(&parent) {
+        #[allow(
+            clippy::let_underscore_must_use,
+            reason = "best-effort parent directory fsync after atomic rename; some filesystems return EINVAL"
+        )]
         let _ = dir.sync_all();
     }
     Ok(())

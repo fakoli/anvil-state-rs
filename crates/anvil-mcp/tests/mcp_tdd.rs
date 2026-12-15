@@ -2447,6 +2447,10 @@ async fn security_regressions_managed_prd_fail_closed_harness_override() {
 
         let external_prd = tmp.path().join("external-prd.md");
         fs::write(&external_prd, SAMPLE_PRD_SIMPLE).expect("write external prd");
+        #[allow(
+            clippy::let_underscore_must_use,
+            reason = "test fixture cleanup removes managed PRD file if present before replacing with symlink"
+        )]
         let _ = fs::remove_file(&managed_prd);
         symlink(&external_prd, &managed_prd).expect("symlink managed prd");
 
@@ -2470,6 +2474,10 @@ async fn security_regressions_managed_prd_fail_closed_harness_override() {
         assert_eq!(t1.status.to_string(), "needs_review");
     }
 
+    #[allow(
+        clippy::let_underscore_must_use,
+        reason = "test fixture cleanup removes managed PRD file or symlink if present"
+    )]
     let _ = fs::remove_file(&managed_prd);
     // Parsing a weaker revision makes it current, but does not authorize it.
     let (prefix, remainder) = SAMPLE_PRD_SIMPLE

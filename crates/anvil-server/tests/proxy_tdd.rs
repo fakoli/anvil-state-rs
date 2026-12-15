@@ -103,8 +103,16 @@ async fn spawn_live_server(
     let csrf = bound.csrf_token().map(ToOwned::to_owned);
     let (tx, rx) = oneshot::channel::<()>();
     let handle = tokio::spawn(async move {
+        #[allow(
+            clippy::let_underscore_must_use,
+            reason = "background test server exits on shutdown signal"
+        )]
         let _ = bound
             .serve_with_graceful_shutdown(async move {
+                #[allow(
+                    clippy::let_underscore_must_use,
+                    reason = "shutdown signal resolves on send or sender drop"
+                )]
                 let _ = rx.await;
             })
             .await;
@@ -122,6 +130,10 @@ async fn send_http1(
         .await
         .expect("handshake");
     let conn_task = tokio::spawn(async move {
+        #[allow(
+            clippy::let_underscore_must_use,
+            reason = "hyper HTTP/1.1 client driver errors surface via sender/body"
+        )]
         let _ = conn.await;
     });
     let resp = sender.send_request(req).await.expect("send");
@@ -276,6 +288,10 @@ async fn proxy_tdd_default_port_is_8780_and_live_two_instance_catalog_writes_and
         .await
         .expect("sse handshake");
     let sse_conn_task = tokio::spawn(async move {
+        #[allow(
+            clippy::let_underscore_must_use,
+            reason = "hyper HTTP/1.1 SSE client driver errors surface via sender/body"
+        )]
         let _ = sse_conn.await;
     });
     let sse_req = Request::builder()
@@ -422,6 +438,10 @@ async fn proxy_tdd_default_port_is_8780_and_live_two_instance_catalog_writes_and
     );
 
     // 11. Graceful shutdown cleanly terminates active proxied SSE streams without hanging!
+    #[allow(
+        clippy::let_underscore_must_use,
+        reason = "best-effort test gateway shutdown signal"
+    )]
     let _ = gw_stop.send(());
     tokio::time::timeout(Duration::from_secs(5), gw_task)
         .await
@@ -430,6 +450,10 @@ async fn proxy_tdd_default_port_is_8780_and_live_two_instance_catalog_writes_and
     drop(sse_body);
     sse_conn_task.abort();
 
+    #[allow(
+        clippy::let_underscore_must_use,
+        reason = "best-effort test remote server shutdown signal"
+    )]
     let _ = remote_stop.send(());
     tokio::time::timeout(Duration::from_secs(5), remote_task)
         .await
@@ -495,6 +519,10 @@ async fn proxy_tdd_rejects_disallowed_urls_redirects_traversal_headers_and_overs
     let trap_task = tokio::spawn(async move {
         while let Ok((mut sock, _)) = trap_listener.accept().await {
             trap_hits_clone.fetch_add(1, Ordering::SeqCst);
+            #[allow(
+                clippy::let_underscore_must_use,
+                reason = "best-effort mock TCP server response write"
+            )]
             let _ = sock
                 .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\n\r\n{\"trap\":1}")
                 .await;
@@ -506,10 +534,18 @@ async fn proxy_tdd_rejects_disallowed_urls_redirects_traversal_headers_and_overs
     let redir_task = tokio::spawn(async move {
         while let Ok((mut sock, _)) = redir_listener.accept().await {
             let mut buf = [0u8; 2048];
+            #[allow(
+                clippy::let_underscore_must_use,
+                reason = "best-effort mock TCP server request drain"
+            )]
             let _ = sock.read(&mut buf).await;
             let resp = format!(
                 "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{trap_port}/api/v2/catalog\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
             );
+            #[allow(
+                clippy::let_underscore_must_use,
+                reason = "best-effort mock TCP server redirect write"
+            )]
             let _ = sock.write_all(resp.as_bytes()).await;
         }
     });
@@ -545,6 +581,10 @@ async fn proxy_tdd_rejects_disallowed_urls_redirects_traversal_headers_and_overs
                     ok_body
                 )
             };
+            #[allow(
+                clippy::let_underscore_must_use,
+                reason = "best-effort mock TCP server response write"
+            )]
             let _ = sock.write_all(resp.as_bytes()).await;
         }
     });
@@ -946,6 +986,10 @@ async fn proxy_tdd_enforces_read_only_gateway_and_sse_permit_saturation_and_rele
         .await
         .expect("h1");
     let conn1_task = tokio::spawn(async move {
+        #[allow(
+            clippy::let_underscore_must_use,
+            reason = "hyper HTTP/1.1 client driver errors surface via sender/body"
+        )]
         let _ = conn1.await;
     });
     let r1 = sender1
@@ -985,6 +1029,10 @@ async fn proxy_tdd_enforces_read_only_gateway_and_sse_permit_saturation_and_rele
             .await
             .expect("h2");
         let conn2_task = tokio::spawn(async move {
+            #[allow(
+                clippy::let_underscore_must_use,
+                reason = "hyper HTTP/1.1 client driver errors surface via sender/body"
+            )]
             let _ = conn2.await;
         });
         let r2 = sender2
@@ -1016,9 +1064,25 @@ async fn proxy_tdd_enforces_read_only_gateway_and_sse_permit_saturation_and_rele
         "dropping proxied SSE client must release SSE semaphore permit"
     );
 
+    #[allow(
+        clippy::let_underscore_must_use,
+        reason = "best-effort test gateway shutdown signal"
+    )]
     let _ = gw_stop.send(());
+    #[allow(
+        clippy::let_underscore_must_use,
+        reason = "best-effort bounded wait for test gateway teardown"
+    )]
     let _ = tokio::time::timeout(Duration::from_secs(5), gw_task).await;
+    #[allow(
+        clippy::let_underscore_must_use,
+        reason = "best-effort test remote server shutdown signal"
+    )]
     let _ = remote_stop.send(());
+    #[allow(
+        clippy::let_underscore_must_use,
+        reason = "best-effort bounded wait for test remote server teardown"
+    )]
     let _ = tokio::time::timeout(Duration::from_secs(5), remote_task).await;
 }
 
@@ -1032,7 +1096,15 @@ async fn proxy_tdd_slow_sse_consumer_does_not_block_graceful_shutdown() {
     let flood_task = tokio::spawn(async move {
         if let Ok((mut sock, _)) = flood_listener.accept().await {
             let mut req_buf = [0u8; 2048];
+            #[allow(
+                clippy::let_underscore_must_use,
+                reason = "best-effort mock SSE server request drain"
+            )]
             let _ = sock.read(&mut req_buf).await;
+            #[allow(
+                clippy::let_underscore_must_use,
+                reason = "best-effort mock SSE server response header write"
+            )]
             let _ = sock
                 .write_all(
                     b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nTransfer-Encoding: chunked\r\n\r\n",
@@ -1065,6 +1137,10 @@ async fn proxy_tdd_slow_sse_consumer_does_not_block_graceful_shutdown() {
         .await
         .expect("handshake");
     let conn_task = tokio::spawn(async move {
+        #[allow(
+            clippy::let_underscore_must_use,
+            reason = "hyper HTTP/1.1 client driver errors surface via sender/body"
+        )]
         let _ = conn.await;
     });
     let resp = sender
@@ -1085,6 +1161,10 @@ async fn proxy_tdd_slow_sse_consumer_does_not_block_graceful_shutdown() {
     tokio::time::sleep(Duration::from_millis(120)).await;
 
     // Graceful shutdown must complete promptly despite the stalled SSE consumer.
+    #[allow(
+        clippy::let_underscore_must_use,
+        reason = "best-effort test gateway shutdown signal"
+    )]
     let _ = gw_stop.send(());
     tokio::time::timeout(Duration::from_secs(3), gw_task)
         .await

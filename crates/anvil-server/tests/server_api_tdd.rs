@@ -2361,8 +2361,16 @@ async fn live_loopback_bind_and_sse_frontier_stream_work_end_to_end() {
 
     let (tx_shutdown, rx_shutdown) = tokio::sync::oneshot::channel::<()>();
     let serve_handle = tokio::spawn(async move {
+        #[allow(
+            clippy::let_underscore_must_use,
+            reason = "background test server exits on shutdown signal"
+        )]
         let _ = bound
             .serve_with_graceful_shutdown(async move {
+                #[allow(
+                    clippy::let_underscore_must_use,
+                    reason = "shutdown signal resolves on send or sender drop"
+                )]
                 let _ = rx_shutdown.await;
             })
             .await;
@@ -2444,6 +2452,10 @@ async fn live_loopback_bind_and_sse_frontier_stream_work_end_to_end() {
             )
             .expect("transition T001 for sse");
     }
+    #[allow(
+        clippy::let_underscore_must_use,
+        reason = "broadcast send returns Err only if no SSE subscribers remain"
+    )]
     let _ = frontier_tx.send(anvil_server::FrontierNotification {
         repository_id: Some(h.repo_id.clone()),
         reason: "task_action".to_owned(),
@@ -2482,7 +2494,15 @@ async fn live_loopback_bind_and_sse_frontier_stream_work_end_to_end() {
         hello.repositories[0].frontier_sha256
     );
 
+    #[allow(
+        clippy::let_underscore_must_use,
+        reason = "best-effort test server shutdown signal"
+    )]
     let _ = tx_shutdown.send(());
+    #[allow(
+        clippy::let_underscore_must_use,
+        reason = "best-effort bounded wait for test server teardown"
+    )]
     let _ = tokio::time::timeout(Duration::from_secs(3), serve_handle).await;
 }
 

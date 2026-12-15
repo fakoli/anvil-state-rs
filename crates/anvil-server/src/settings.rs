@@ -228,10 +228,10 @@ pub fn load_global_settings(path: &Path) -> Result<(StoredGlobalSettings, bool),
             &[path],
         ));
     }
-    let text = String::from_utf8(buf).map_err(|_| {
+    let text = String::from_utf8(buf).map_err(|err| {
         ApiError::bad_gateway(
             "settings_parse_failed",
-            "Settings file is not valid UTF-8.",
+            format!("Settings file is not valid UTF-8: {err}."),
             &[path],
         )
     })?;

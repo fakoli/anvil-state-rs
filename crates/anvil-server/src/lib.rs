@@ -471,10 +471,10 @@ impl ServerConfig {
         }
         let mut seen_ids = HashSet::with_capacity(self.repositories.len());
         for repo in &self.repositories {
-            validate_repo_id(&repo.id).map_err(|_| {
+            validate_repo_id(&repo.id).map_err(|err| {
                 ServerError::InvalidConfig(format!(
-                    "repository id {:?} must be 24 lowercase hex characters",
-                    repo.id
+                    "repository id {:?} must be 24 lowercase hex characters ({})",
+                    repo.id, err.message
                 ))
             })?;
             if !seen_ids.insert(repo.id.as_str()) {
@@ -698,6 +698,10 @@ impl BoundServer {
         )
         .with_graceful_shutdown(async move {
             signal.await;
+            #[allow(
+                clippy::let_underscore_must_use,
+                reason = "shutdown watch send only fails when all receivers have already dropped"
+            )]
             let _ = shutdown_tx.send(true);
         })
         .await?;

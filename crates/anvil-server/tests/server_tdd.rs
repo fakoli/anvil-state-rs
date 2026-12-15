@@ -59,6 +59,10 @@ impl CwdGuard {
 
 impl Drop for CwdGuard {
     fn drop(&mut self) {
+        #[allow(
+            clippy::let_underscore_must_use,
+            reason = "best-effort cwd restore inside Drop cannot propagate errors"
+        )]
         let _ = std::env::set_current_dir(&self.original);
     }
 }
@@ -332,8 +336,16 @@ async fn server_tdd_sse_notify_streams_live_frontier_on_external_writes_and_atom
     let addr = bound.local_addr();
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
     let task_handle = tokio::spawn(async move {
+        #[allow(
+            clippy::let_underscore_must_use,
+            reason = "background test server exits on shutdown signal"
+        )]
         let _ = bound
             .serve_with_graceful_shutdown(async move {
+                #[allow(
+                    clippy::let_underscore_must_use,
+                    reason = "shutdown signal resolves on send or sender drop"
+                )]
                 let _ = shutdown_rx.await;
             })
             .await;
@@ -423,7 +435,15 @@ async fn server_tdd_sse_notify_streams_live_frontier_on_external_writes_and_atom
         Some(sha_after_rename.as_str())
     );
 
+    #[allow(
+        clippy::let_underscore_must_use,
+        reason = "best-effort test server shutdown signal"
+    )]
     let _ = shutdown_tx.send(());
+    #[allow(
+        clippy::let_underscore_must_use,
+        reason = "best-effort test server join during teardown"
+    )]
     let _ = task_handle.await;
 }
 
@@ -442,8 +462,16 @@ async fn server_tdd_sse_recovers_via_periodic_rescan_fallback_when_fs_watcher_di
     let addr = bound.local_addr();
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
     let task_handle = tokio::spawn(async move {
+        #[allow(
+            clippy::let_underscore_must_use,
+            reason = "background test server exits on shutdown signal"
+        )]
         let _ = bound
             .serve_with_graceful_shutdown(async move {
+                #[allow(
+                    clippy::let_underscore_must_use,
+                    reason = "shutdown signal resolves on send or sender drop"
+                )]
                 let _ = shutdown_rx.await;
             })
             .await;
@@ -473,7 +501,15 @@ async fn server_tdd_sse_recovers_via_periodic_rescan_fallback_when_fs_watcher_di
         Some(initial_count + 1)
     );
 
+    #[allow(
+        clippy::let_underscore_must_use,
+        reason = "best-effort test server shutdown signal"
+    )]
     let _ = shutdown_tx.send(());
+    #[allow(
+        clippy::let_underscore_must_use,
+        reason = "best-effort test server join during teardown"
+    )]
     let _ = task_handle.await;
 }
 
@@ -512,8 +548,16 @@ async fn server_tdd_sse_deduplicates_frontier_frames_and_refuses_symlinked_state
     let csrf = bound.csrf_token().expect("csrf").to_owned();
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
     let task_handle = tokio::spawn(async move {
+        #[allow(
+            clippy::let_underscore_must_use,
+            reason = "background test server exits on shutdown signal"
+        )]
         let _ = bound
             .serve_with_graceful_shutdown(async move {
+                #[allow(
+                    clippy::let_underscore_must_use,
+                    reason = "shutdown signal resolves on send or sender drop"
+                )]
                 let _ = shutdown_rx.await;
             })
             .await;
@@ -638,6 +682,10 @@ async fn server_tdd_sse_deduplicates_frontier_frames_and_refuses_symlinked_state
     assert_ne!(sha2, sha1);
 
     for reason in ["task_action", "claim_renew", "periodic_rescan"] {
+        #[allow(
+            clippy::let_underscore_must_use,
+            reason = "broadcast send returns Err only if no SSE subscribers remain"
+        )]
         let _ = frontier_tx.send(FrontierNotification {
             repository_id: Some(seeded.enrolled.id.clone()),
             reason: reason.to_owned(),
@@ -661,7 +709,15 @@ async fn server_tdd_sse_deduplicates_frontier_frames_and_refuses_symlinked_state
         "unexpected duplicate SSE frontier frame in writer-after-watcher ordering (sha={sha2}): {dup2:?}"
     );
 
+    #[allow(
+        clippy::let_underscore_must_use,
+        reason = "best-effort test server shutdown signal"
+    )]
     let _ = shutdown_tx.send(());
+    #[allow(
+        clippy::let_underscore_must_use,
+        reason = "best-effort test server join during teardown"
+    )]
     let _ = task_handle.await;
 
     // Symlinked state_dir must never be watched and reports available == false fail-closed.
@@ -679,8 +735,16 @@ async fn server_tdd_sse_deduplicates_frontier_frames_and_refuses_symlinked_state
         let sym_addr = sym_bound.local_addr();
         let (tx, rx) = tokio::sync::oneshot::channel::<()>();
         let jh = tokio::spawn(async move {
+            #[allow(
+                clippy::let_underscore_must_use,
+                reason = "background test server exits on shutdown signal"
+            )]
             let _ = sym_bound
                 .serve_with_graceful_shutdown(async move {
+                    #[allow(
+                        clippy::let_underscore_must_use,
+                        reason = "shutdown signal resolves on send or sender drop"
+                    )]
                     let _ = rx.await;
                 })
                 .await;
@@ -690,7 +754,15 @@ async fn server_tdd_sse_deduplicates_frontier_frames_and_refuses_symlinked_state
         assert_eq!(ev, "hello");
         assert_eq!(hello.repositories.len(), 1);
         assert!(!hello.repositories[0].available);
+        #[allow(
+            clippy::let_underscore_must_use,
+            reason = "best-effort test server shutdown signal"
+        )]
         let _ = tx.send(());
+        #[allow(
+            clippy::let_underscore_must_use,
+            reason = "best-effort test server join during teardown"
+        )]
         let _ = jh.await;
     }
 }
@@ -727,8 +799,16 @@ async fn server_tdd_sse_reports_a_slow_write_once_after_it_finishes() {
     let addr = bound.local_addr();
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
     let server = tokio::spawn(async move {
+        #[allow(
+            clippy::let_underscore_must_use,
+            reason = "background test server exits on shutdown signal"
+        )]
         let _ = bound
             .serve_with_graceful_shutdown(async move {
+                #[allow(
+                    clippy::let_underscore_must_use,
+                    reason = "shutdown signal resolves on send or sender drop"
+                )]
                 let _ = shutdown_rx.await;
             })
             .await;
@@ -757,7 +837,15 @@ async fn server_tdd_sse_reports_a_slow_write_once_after_it_finishes() {
     let repeat = sse_data_within(&mut sse, Duration::from_millis(350)).await;
     assert_eq!(repeat, None, "sent the same write twice");
 
+    #[allow(
+        clippy::let_underscore_must_use,
+        reason = "best-effort test server shutdown signal"
+    )]
     let _ = shutdown_tx.send(());
+    #[allow(
+        clippy::let_underscore_must_use,
+        reason = "best-effort test server join during teardown"
+    )]
     let _ = server.await;
 }
 
@@ -781,6 +869,10 @@ async fn server_tdd_sse_busy_repo_preserves_last_sample_and_recovers_by_polling(
     let server = tokio::spawn(async move {
         bound
             .serve_with_graceful_shutdown(async move {
+                #[allow(
+                    clippy::let_underscore_must_use,
+                    reason = "shutdown signal resolves on send or sender drop"
+                )]
                 let _ = stop.await;
             })
             .await
@@ -911,6 +1003,10 @@ async fn server_tdd_sse_wal_checkpoint_does_not_duplicate_or_hide_database_only_
     let server = tokio::spawn(async move {
         bound
             .serve_with_graceful_shutdown(async move {
+                #[allow(
+                    clippy::let_underscore_must_use,
+                    reason = "shutdown signal resolves on send or sender drop"
+                )]
                 let _ = stop.await;
             })
             .await
@@ -987,8 +1083,16 @@ async fn server_tdd_embedded_web_assets_serve_over_loopback_with_csp_etag_spa_an
     let port = addr.port();
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
     let jh = tokio::spawn(async move {
+        #[allow(
+            clippy::let_underscore_must_use,
+            reason = "background test server exits on shutdown signal"
+        )]
         let _ = bound
             .serve_with_graceful_shutdown(async move {
+                #[allow(
+                    clippy::let_underscore_must_use,
+                    reason = "shutdown signal resolves on send or sender drop"
+                )]
                 let _ = shutdown_rx.await;
             })
             .await;
@@ -1189,7 +1293,15 @@ async fn server_tdd_embedded_web_assets_serve_over_loopback_with_csp_etag_spa_an
         assert_eq!(err.error.code, "method_not_allowed");
     }
 
+    #[allow(
+        clippy::let_underscore_must_use,
+        reason = "best-effort test server shutdown signal"
+    )]
     let _ = shutdown_tx.send(());
+    #[allow(
+        clippy::let_underscore_must_use,
+        reason = "best-effort test server join during teardown"
+    )]
     let _ = jh.await;
 }
 
@@ -1369,8 +1481,16 @@ async fn server_tdd_multi_repo_kanban_boards_and_embedded_ui_are_cwd_independent
     let addr = bound.local_addr();
     let (tx, rx) = tokio::sync::oneshot::channel::<()>();
     let jh = tokio::spawn(async move {
+        #[allow(
+            clippy::let_underscore_must_use,
+            reason = "background test server exits on shutdown signal"
+        )]
         let _ = bound
             .serve_with_graceful_shutdown(async move {
+                #[allow(
+                    clippy::let_underscore_must_use,
+                    reason = "shutdown signal resolves on send or sender drop"
+                )]
                 let _ = rx.await;
             })
             .await;
@@ -1390,7 +1510,15 @@ async fn server_tdd_multi_repo_kanban_boards_and_embedded_ui_are_cwd_independent
     assert_eq!(hello_beta.repositories.len(), 1);
     assert_eq!(hello_beta.repositories[0].repository_id, beta.enrolled.id);
 
+    #[allow(
+        clippy::let_underscore_must_use,
+        reason = "best-effort test server shutdown signal"
+    )]
     let _ = tx.send(());
+    #[allow(
+        clippy::let_underscore_must_use,
+        reason = "best-effort test server join during teardown"
+    )]
     let _ = jh.await;
 }
 
@@ -2663,8 +2791,16 @@ async fn server_tdd_task_revise_optimistic_cas_live_sse_frontier_and_typed_close
     let addr = bound.local_addr();
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
     let task_handle = tokio::spawn(async move {
+        #[allow(
+            clippy::let_underscore_must_use,
+            reason = "background test server exits on shutdown signal"
+        )]
         let _ = bound
             .serve_with_graceful_shutdown(async move {
+                #[allow(
+                    clippy::let_underscore_must_use,
+                    reason = "shutdown signal resolves on send or sender drop"
+                )]
                 let _ = shutdown_rx.await;
             })
             .await;
@@ -3172,7 +3308,15 @@ async fn server_tdd_task_revise_optimistic_cas_live_sse_frontier_and_typed_close
         Store::replay_from_empty(&seeded.state_dir).expect("replay_from_empty");
     assert_eq!(replay_report.state_sha256, live_snap.state_sha256);
 
+    #[allow(
+        clippy::let_underscore_must_use,
+        reason = "best-effort test server shutdown signal"
+    )]
     let _ = shutdown_tx.send(());
+    #[allow(
+        clippy::let_underscore_must_use,
+        reason = "best-effort test server join during teardown"
+    )]
     let _ = task_handle.await;
 }
 
@@ -4145,8 +4289,16 @@ async fn server_tdd_v04_t009_bearer_api_key_auth_protected_file_sse_writes_and_z
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
     let srv_handle = tokio::spawn(async move {
+        #[allow(
+            clippy::let_underscore_must_use,
+            reason = "background test server exits on shutdown signal"
+        )]
         let _ = bound
             .serve_with_graceful_shutdown(async move {
+                #[allow(
+                    clippy::let_underscore_must_use,
+                    reason = "shutdown signal resolves on send or sender drop"
+                )]
                 let _ = shutdown_rx.await;
             })
             .await;
@@ -4443,7 +4595,15 @@ async fn server_tdd_v04_t009_bearer_api_key_auth_protected_file_sse_writes_and_z
     assert!(!chunk_buf.contains(bearer_key));
 
     drop(reader);
+    #[allow(
+        clippy::let_underscore_must_use,
+        reason = "best-effort test server shutdown signal"
+    )]
     let _ = shutdown_tx.send(());
+    #[allow(
+        clippy::let_underscore_must_use,
+        reason = "best-effort test server join during teardown"
+    )]
     let _ = srv_handle.await;
 }
 
@@ -4522,8 +4682,16 @@ async fn server_tdd_v04_t010_tailscale_serve_trusted_ingress_allowlist_tagged_cl
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
     let srv_handle = tokio::spawn(async move {
+        #[allow(
+            clippy::let_underscore_must_use,
+            reason = "background test server exits on shutdown signal"
+        )]
         let _ = bound
             .serve_with_graceful_shutdown(async move {
+                #[allow(
+                    clippy::let_underscore_must_use,
+                    reason = "shutdown signal resolves on send or sender drop"
+                )]
                 let _ = shutdown_rx.await;
             })
             .await;
@@ -4865,7 +5033,15 @@ async fn server_tdd_v04_t010_tailscale_serve_trusted_ingress_allowlist_tagged_cl
     }
     assert_eq!(ev_name, "hello");
     drop(reader);
+    #[allow(
+        clippy::let_underscore_must_use,
+        reason = "best-effort test server shutdown signal"
+    )]
     let _ = shutdown_tx.send(());
+    #[allow(
+        clippy::let_underscore_must_use,
+        reason = "best-effort test server join during teardown"
+    )]
     let _ = srv_handle.await;
 
     // 3. AC2: Tagged-device traffic (no user identity) on explicitly configured `api-key` mode

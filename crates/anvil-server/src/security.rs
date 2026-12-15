@@ -157,9 +157,9 @@ pub fn parse_trusted_proxy_ip(raw: &str) -> Result<IpAddr, ServerError> {
         ));
     }
     let trimmed = raw.trim();
-    let parsed: IpAddr = trimmed.parse().map_err(|_| {
+    let parsed: IpAddr = trimmed.parse().map_err(|err| {
         ServerError::InvalidConfig(format!(
-            "trusted_proxy_ip {:?} must be a concrete IP address literal (wildcards and CIDRs are forbidden)",
+            "trusted_proxy_ip {:?} must be a concrete IP address literal (wildcards and CIDRs are forbidden): {err}",
             anvil_core::redact_text(trimmed)
         ))
     })?;
@@ -437,10 +437,13 @@ pub fn load_api_key_from_file(path: &Path) -> Result<ApiKeySecret, ServerError> 
 /// Load a bearer API key from a validated environment variable name (never echoing the value).
 pub fn load_api_key_from_env(var_name: &str) -> Result<ApiKeySecret, ServerError> {
     let valid_name = validate_api_key_env_name(var_name)?;
-    let raw = std::env::var(valid_name).map_err(|_| {
-        ServerError::InvalidConfig(format!(
-            "required API key environment variable {valid_name} is not set or not valid UTF-8"
-        ))
+    let raw = std::env::var(valid_name).map_err(|err| match err {
+        std::env::VarError::NotPresent => ServerError::InvalidConfig(format!(
+            "required API key environment variable {valid_name} is not set"
+        )),
+        std::env::VarError::NotUnicode(_) => ServerError::InvalidConfig(format!(
+            "required API key environment variable {valid_name} is not valid UTF-8"
+        )),
     })?;
     ApiKeySecret::new(raw)
 }
@@ -506,7 +509,11 @@ fn validate_authority_host_port(authority: &str) -> Result<(&str, Option<u16>), 
             if host.is_empty() || host.contains(':') {
                 return Err("malformed host");
             }
-            let port = port_str.parse::<u16>().map_err(|_| "invalid port")?;
+            let port = port_str.parse::<u16>().map_err(|err| match err.kind() {
+                std::num::IntErrorKind::PosOverflow => "port exceeds 65535",
+                std::num::IntErrorKind::Empty => "empty port",
+                _ => "invalid port",
+            })?;
             if port == 0 {
                 return Err("port 0 is invalid");
             }
@@ -799,9 +806,9 @@ impl SecurityPolicy {
                 "Request must carry exactly one valid Host header.",
             ));
         }
-        let host = hosts[0]
-            .to_str()
-            .map_err(|_| ApiError::forbidden("invalid_host", "Malformed Host header."))?;
+        let host = hosts[0].to_str().map_err(|err| {
+            ApiError::forbidden("invalid_host", format!("Malformed Host header: {err}."))
+        })?;
         if !self.is_allowed_host(host) {
             return Err(ApiError::forbidden(
                 "invalid_host",
@@ -830,9 +837,9 @@ impl SecurityPolicy {
             ));
         }
         let parsed_origin_authority = if let Some(raw_origin) = origins.first() {
-            let origin_str = raw_origin
-                .to_str()
-                .map_err(|_| ApiError::forbidden("invalid_origin", "Malformed Origin header."))?;
+            let origin_str = raw_origin.to_str().map_err(|err| {
+                ApiError::forbidden("invalid_origin", format!("Malformed Origin header: {err}."))
+            })?;
             let auth = self.validate_origin(origin_str).ok_or_else(|| {
                 ApiError::forbidden(
                     "invalid_origin",
@@ -990,11 +997,11 @@ fn verify_bearer_authorization(
             "Missing or duplicate Authorization header.",
         ));
     }
-    let raw = auth_headers[0].to_str().map_err(|_| {
+    let raw = auth_headers[0].to_str().map_err(|err| {
         ApiError::new(
             StatusCode::UNAUTHORIZED,
             "unauthorized",
-            "Malformed Authorization header.",
+            format!("Malformed Authorization header: {err}."),
         )
     })?;
     let Some((scheme, token)) = raw.split_once(' ') else {
@@ -1047,8 +1054,11 @@ fn verify_tailscale_serve_identity(
             "Duplicate Tailscale-User-Login headers are forbidden.",
         ));
     }
-    let raw_login = login_headers[0].to_str().map_err(|_| {
-        ApiError::forbidden("invalid_identity", "Malformed Tailscale-User-Login header.")
+    let raw_login = login_headers[0].to_str().map_err(|err| {
+        ApiError::forbidden(
+            "invalid_identity",
+            format!("Malformed Tailscale-User-Login header: {err}."),
+        )
     })?;
     let trimmed = raw_login.trim();
     if trimmed.is_empty() {
