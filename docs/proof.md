@@ -115,4 +115,6 @@ only, with no private text).
 - **Missed by clean-copy checks:** `13` (`12` named wrong behaviour; `1` named
   missing security validation)
 - **Derived `review_scope` (R018):** `all` (`12 / 13` missed rejections named
-  wrong behaviour, exceeding the `> 1/4` threshold)
+  wrong behaviour, exceeding the `> 1/4` threshold). `AnvilConfig::default().review_scope`
+  remains `"labelled"` by default so operators opt in explicitly by setting
+  `review_scope: all` alongside `review_command` in local settings.

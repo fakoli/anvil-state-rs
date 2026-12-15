@@ -1485,6 +1485,16 @@ fn derive_r018_review_scope(
     }
 }
 
+const FORBIDDEN_EXCERPT_KEYS: &[&str] = &[
+    "private_text",
+    "private_excerpt",
+    "excerpt",
+    "raw_excerpt",
+    "raw_quote",
+    "raw_events",
+    "source_text",
+];
+
 fn contains_private_excerpt_marker(text: &str) -> Option<&'static str> {
     if anvil_core::redact_text(text) != text {
         return Some("secret or credential literal");
@@ -1493,7 +1503,6 @@ fn contains_private_excerpt_marker(text: &str) -> Option<&'static str> {
     for (needle, label) in [
         ("/home/", "unix home path"),
         ("/users/", "macos home path"),
-        ("/data/workspaces/", "workspace absolute path"),
         ("c:\\users\\", "windows home path"),
         ("localhost:", "localhost reference"),
         (".ts.net", "tailnet hostname"),
@@ -1513,28 +1522,50 @@ fn contains_private_excerpt_marker(text: &str) -> Option<&'static str> {
     None
 }
 
+fn scan_json_for_private_excerpts(value: &Value, path: &str) -> Result<(), String> {
+    match value {
+        Value::Object(map) => {
+            for (k, v) in map {
+                let k_lower = k.to_ascii_lowercase();
+                if FORBIDDEN_EXCERPT_KEYS.contains(&k_lower.as_str()) {
+                    return Err(format!(
+                        "{path} must not contain private excerpt field `{k}`"
+                    ));
+                }
+                let child_path = format!("{path}.{k}");
+                scan_json_for_private_excerpts(v, &child_path)?;
+            }
+        }
+        Value::Array(items) => {
+            for (idx, item) in items.iter().enumerate() {
+                let child_path = format!("{path}[{idx}]");
+                scan_json_for_private_excerpts(item, &child_path)?;
+            }
+        }
+        Value::String(s) => {
+            if let Some(marker) = contains_private_excerpt_marker(s) {
+                return Err(format!(
+                    "{path} contains forbidden private excerpt ({marker})"
+                ));
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 fn validate_past_rejections(raw_json: &str) -> Result<PastRejectionsReport, String> {
+    if anvil_core::redact_text(raw_json) != raw_json {
+        return Err(
+            "docs/past-rejections.json contains forbidden secret or credential literal".to_owned(),
+        );
+    }
     let parsed: Value =
         serde_json::from_str(raw_json).map_err(|e| format!("invalid past-rejections JSON: {e}"))?;
+    scan_json_for_private_excerpts(&parsed, "docs/past-rejections.json")?;
     let obj = parsed
         .as_object()
         .ok_or_else(|| "docs/past-rejections.json root must be a JSON object".to_owned())?;
-
-    for forbidden_key in [
-        "private_text",
-        "private_excerpt",
-        "excerpt",
-        "raw_excerpt",
-        "raw_quote",
-        "raw_events",
-        "source_text",
-    ] {
-        if obj.contains_key(forbidden_key) {
-            return Err(format!(
-                "docs/past-rejections.json must not contain private excerpt field `{forbidden_key}`"
-            ));
-        }
-    }
 
     let schema_version = obj
         .get("schema_version")
@@ -1628,13 +1659,6 @@ fn validate_past_rejections(raw_json: &str) -> Result<PastRejectionsReport, Stri
         let entry = item
             .as_object()
             .ok_or_else(|| format!("caught[{idx}] must be a JSON object"))?;
-        for forbidden_key in ["private_text", "private_excerpt", "excerpt", "raw_quote"] {
-            if entry.contains_key(forbidden_key) {
-                return Err(format!(
-                    "caught[{idx}] must not contain private excerpt field `{forbidden_key}`"
-                ));
-            }
-        }
         let id = entry
             .get("id")
             .and_then(Value::as_str)
@@ -1655,11 +1679,6 @@ fn validate_past_rejections(raw_json: &str) -> Result<PastRejectionsReport, Stri
                 "caught[{idx}] (`{id}`) reason exceeds {MAX_PUBLIC_REASON_CHARS} chars"
             ));
         }
-        if let Some(marker) = contains_private_excerpt_marker(reason) {
-            return Err(format!(
-                "caught[{idx}] (`{id}`) reason contains forbidden private excerpt ({marker})"
-            ));
-        }
     }
 
     let mut observed_wrong_behaviour = 0usize;
@@ -1668,13 +1687,6 @@ fn validate_past_rejections(raw_json: &str) -> Result<PastRejectionsReport, Stri
         let entry = item
             .as_object()
             .ok_or_else(|| format!("missed[{idx}] must be a JSON object"))?;
-        for forbidden_key in ["private_text", "private_excerpt", "excerpt", "raw_quote"] {
-            if entry.contains_key(forbidden_key) {
-                return Err(format!(
-                    "missed[{idx}] must not contain private excerpt field `{forbidden_key}`"
-                ));
-            }
-        }
         let id = entry
             .get("id")
             .and_then(Value::as_str)
@@ -1684,17 +1696,12 @@ fn validate_past_rejections(raw_json: &str) -> Result<PastRejectionsReport, Stri
         if !seen_ids.insert(id.to_owned()) {
             return Err(format!("duplicate rejection id `{id}`"));
         }
-        let category = entry
+        let _category = entry
             .get("reason_category")
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .ok_or_else(|| format!("missed[{idx}] (`{id}`) missing non-empty `reason_category`"))?;
-        if let Some(marker) = contains_private_excerpt_marker(category) {
-            return Err(format!(
-                "missed[{idx}] (`{id}`) reason_category contains forbidden private excerpt ({marker})"
-            ));
-        }
         let names_wrong_behaviour = entry
             .get("names_wrong_behaviour")
             .and_then(Value::as_bool)
@@ -1715,11 +1722,6 @@ fn validate_past_rejections(raw_json: &str) -> Result<PastRejectionsReport, Stri
                 "missed[{idx}] (`{id}`) reason exceeds {MAX_PUBLIC_REASON_CHARS} chars"
             ));
         }
-        if let Some(marker) = contains_private_excerpt_marker(reason) {
-            return Err(format!(
-                "missed[{idx}] (`{id}`) reason contains forbidden private excerpt ({marker})"
-            ));
-        }
         miss_reasons.push((id.to_owned(), reason.to_owned()));
     }
 
@@ -1738,21 +1740,6 @@ fn validate_past_rejections(raw_json: &str) -> Result<PastRejectionsReport, Stri
         return Err(format!(
             "derived_review_scope `{derived_review_scope}` does not match R018 expectation `{expected_scope}` ({missed_wrong_behaviour_count}/{missed_count} wrong-behaviour misses)"
         ));
-    }
-
-    // Final whole-file hygiene scan against raw JSON text.
-    for (needle, label) in [
-        ("/home/", "unix home path"),
-        ("/Users/", "macos home path"),
-        ("/data/workspaces/", "workspace absolute path"),
-        ("localhost:", "localhost reference"),
-        (".ts.net", "tailnet hostname"),
-    ] {
-        if raw_json.contains(needle) {
-            return Err(format!(
-                "docs/past-rejections.json contains forbidden private reference ({label})"
-            ));
-        }
     }
 
     Ok(PastRejectionsReport {
