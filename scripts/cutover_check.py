@@ -174,26 +174,22 @@ def _parse_gap_table_headers(parts: list[str]) -> tuple[dict[str, int] | None, b
     if first in {"id", "finding", "finding id", "gap", "gap id"}:
         col_map: dict[str, int] = {"id": 0}
         for idx, name in enumerate(headers[1:], start=1):
-            if name in {"answer", "disposition", "decision"} and "answer" not in col_map:
+            if name in {"answer", "answer/timing", "disposition", "decision"} and "answer" not in col_map:
                 col_map["answer"] = idx
             elif name in {"where", "ref", "reference", "task"} and "where" not in col_map:
                 col_map["where"] = idx
             elif name in {"when", "timing"} and "when" not in col_map:
                 col_map["when"] = idx
-            elif name in {"finding", "description", "summary"} and "finding" not in col_map:
-                col_map["finding"] = idx
-            elif name in {"note", "notes"} and "note" not in col_map:
-                col_map["note"] = idx
         return col_map, False
     return None, False
 
 
-def _classify_gap_entry(answer: str, timing: str) -> tuple[bool, bool, bool]:
-    """Return `(is_before_cutover, is_after_cutover, is_fix)` strictly from answer & timing."""
+def _classify_gap_entry(answer: str, timing: str) -> tuple[bool, bool]:
+    """Return `(is_before_cutover, is_fix)` strictly from answer & timing."""
     answer_lower = answer.strip().lower()
     timing_lower = timing.strip().lower()
     combined = f"{answer_lower} {timing_lower}"
-    is_after_cutover = "after cutover" in timing_lower or "after-cutover" in timing_lower
+    is_after_cutover = "after cutover" in combined or "after-cutover" in combined
     is_before_cutover = (not is_after_cutover) and (
         "before cutover" in combined or "before-cutover" in combined
     )
@@ -203,7 +199,7 @@ def _classify_gap_entry(answer: str, timing: str) -> tuple[bool, bool, bool]:
         and (not is_after_cutover)
         and bool(re.search(r"\bfix\b|\bfixed\b", answer_lower))
     )
-    return is_before_cutover, is_after_cutover, is_fix
+    return is_before_cutover, is_fix
 
 
 def parse_gap_checklist(path: Path) -> list[dict[str, Any]]:
@@ -352,7 +348,7 @@ def check_gaps(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     for entry in entries:
         if entry["answer"].strip().lower() in OPEN_ANSWER_TOKENS:
             continue
-        is_before_cutover, _is_after_cutover, is_fix = _classify_gap_entry(
+        is_before_cutover, is_fix = _classify_gap_entry(
             entry["answer"], entry["timing"]
         )
         if is_before_cutover:
@@ -392,7 +388,7 @@ def check_gaps(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         if answer.lower() in OPEN_ANSWER_TOKENS:
             entry_errors.append(f"line {line_no} ({fid}): answer is omitted or still open ({answer!r})")
         else:
-            is_before_cutover, _is_after_cutover, is_fix = _classify_gap_entry(answer, timing)
+            is_before_cutover, is_fix = _classify_gap_entry(answer, timing)
 
             if is_before_cutover:
                 if tracker_err is not None:

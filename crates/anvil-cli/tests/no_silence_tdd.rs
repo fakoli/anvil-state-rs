@@ -683,7 +683,7 @@ fn failure_11_12_blocked_tasks_hooks_and_clean_lifecycle_emits_zero_notices() {
 }
 
 #[test]
-fn gap_chk_21_blocked_tasks_visible_in_status_and_inbox() {
+fn gap_chk_21_blocked_tasks_visible_in_status_and_list() {
     let (_tmp, home, repo, _state_dir) = setup_workspace();
 
     let (ok_clm, clm, _, err_clm) =

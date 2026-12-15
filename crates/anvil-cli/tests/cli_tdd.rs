@@ -10444,7 +10444,8 @@ Carry exact verification commands and prior review rejection findings into work 
         "packet must carry prior refusal findings:\npacket={packet}\nmd={markdown}"
     );
     assert!(
-        markdown.contains("grep -q 'Gap PLAN-13' README.md"),
-        "packet markdown must carry exact command and prior failure:\n{markdown}"
+        markdown.contains("grep -q 'Gap PLAN-13' README.md")
+            && (markdown.contains("Prior refusals") || markdown.contains("check_failed")),
+        "packet markdown must carry exact command and prior failure text:\n{markdown}"
     );
 }

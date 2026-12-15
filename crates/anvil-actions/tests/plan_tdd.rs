@@ -3555,7 +3555,8 @@ Surface contract changes explicitly when an approved PRD revision is applied.
 }
 
 #[test]
-fn gap_plan_8_revision_withdraws_claimed_or_blocked_tasks_without_blocking_replan() {
+fn gap_plan_8_revision_withdraws_previously_claimed_and_preserves_active_or_blocked_without_blocking_replan()
+ {
     use anvil_actions::plan::plan_approved;
     use anvil_core::{PrdId, TaskStatus, parse_prd};
     use anvil_store::ParsedPrdSyncMetadata;
@@ -3567,19 +3568,19 @@ fn gap_plan_8_revision_withdraws_claimed_or_blocked_tasks_without_blocking_repla
     let holder = ActorId::new("worker-gap-plan-8").unwrap();
 
     let v1_md = "\
-# Project: Gap PLAN-8 Withdraw Claimed Or Blocked
+# Project: Gap PLAN-8 Withdraw Previously Claimed Without Blocking Replan
 
 ## Summary
 
-Allow replanning to withdraw removed claimed or blocked tasks cleanly.
+Withdraw removed previously claimed tasks while preserving removed blocked or actively claimed tasks without halting replanning.
 
 ## Goals
 
-- Never block replanning when a removed task was claimed or blocked.
+- Never block replanning when removed tasks were previously claimed, actively claimed, or blocked.
 
 ## Requirements
 
-- R001: Removed claimed and blocked tasks withdraw cleanly on approved replan.
+- R001: Removed previously claimed tasks withdraw cleanly; blocked and actively claimed tasks do not halt replanning.
 
 ## Features
 
@@ -3598,12 +3599,12 @@ Allow replanning to withdraw removed claimed or blocked tasks cleanly.
 **Verification:**
 - `cargo test`
 
-### T002: Removed claimed task
+### T002: Removed previously claimed task
 
 **Feature:** F001
 **Priority:** medium
 **Acceptance criteria:**
-- Will be claimed then removed.
+- Will be claimed, released, then removed.
 **Verification:**
 - `cargo test`
 
@@ -3613,6 +3614,15 @@ Allow replanning to withdraw removed claimed or blocked tasks cleanly.
 **Priority:** low
 **Acceptance criteria:**
 - Will be blocked then removed.
+**Verification:**
+- `cargo test`
+
+### T004: Removed actively claimed task
+
+**Feature:** F001
+**Priority:** medium
+**Acceptance criteria:**
+- Remains actively claimed during replan.
 **Verification:**
 - `cargo test`
 ";
@@ -3638,8 +3648,10 @@ Allow replanning to withdraw removed claimed or blocked tasks cleanly.
 
     let t2 = anvil_core::TaskId::new("gap-plan-8:T002").unwrap();
     let t3 = anvil_core::TaskId::new("gap-plan-8:T003").unwrap();
+    let t4 = anvil_core::TaskId::new("gap-plan-8:T004").unwrap();
     let clm2 = anvil_core::ClaimId::new("CLM-gap-plan-8-2").unwrap();
     let clm3 = anvil_core::ClaimId::new("CLM-gap-plan-8-3").unwrap();
+    let clm4 = anvil_core::ClaimId::new("CLM-gap-plan-8-4").unwrap();
     store
         .claim_task(anvil_store::ClaimTaskInput {
             task_id: t2.clone(),
@@ -3683,27 +3695,39 @@ Allow replanning to withdraw removed claimed or blocked tasks cleanly.
             &t3,
             TaskStatus::Blocked,
             Some("waiting on upstream".to_owned()),
-            holder,
+            holder.clone(),
             now.checked_add_secs(3).unwrap(),
         )
         .unwrap();
+    store
+        .claim_task(anvil_store::ClaimTaskInput {
+            task_id: t4.clone(),
+            claim_id: clm4,
+            holder,
+            identity: Default::default(),
+            lease_ttl_secs: 600,
+            max_claim_age_secs: 2400,
+            now: now.checked_add_secs(3).unwrap(),
+        })
+        .unwrap();
     assert_eq!(store.get_task(&t2).unwrap().status, TaskStatus::Ready);
     assert_eq!(store.get_task(&t3).unwrap().status, TaskStatus::Blocked);
+    assert_eq!(store.get_task(&t4).unwrap().status, TaskStatus::Claimed);
 
     let v2_md = "\
-# Project: Gap PLAN-8 Withdraw Claimed Or Blocked
+# Project: Gap PLAN-8 Withdraw Previously Claimed Without Blocking Replan
 
 ## Summary
 
-Allow replanning to withdraw removed claimed or blocked tasks cleanly.
+Withdraw removed previously claimed tasks while preserving removed blocked or actively claimed tasks without halting replanning.
 
 ## Goals
 
-- Never block replanning when a removed task was claimed or blocked.
+- Never block replanning when removed tasks were previously claimed, actively claimed, or blocked.
 
 ## Requirements
 
-- R001: Removed claimed and blocked tasks withdraw cleanly on approved replan.
+- R001: Removed previously claimed tasks withdraw cleanly; blocked and actively claimed tasks do not halt replanning.
 
 ## Features
 
@@ -3722,7 +3746,7 @@ Allow replanning to withdraw removed claimed or blocked tasks cleanly.
 **Verification:**
 - `cargo test`
 
-### T004: Replacement task
+### T005: Replacement task
 
 **Feature:** F001
 **Priority:** high
@@ -3757,13 +3781,18 @@ Allow replanning to withdraw removed claimed or blocked tasks cleanly.
         now.checked_add_secs(6).unwrap(),
     )
     .unwrap();
-    assert!(out2.created_tasks.iter().any(|id| id.bare_part() == "T004"));
+    assert!(out2.created_tasks.iter().any(|id| id.bare_part() == "T005"));
     assert_eq!(out2.withdrawn_tasks, vec![t2.clone()]);
     assert_eq!(store.get_task(&t2).unwrap().status, TaskStatus::Withdrawn);
     assert_eq!(
         store.get_task(&t3).unwrap().status,
         TaskStatus::Blocked,
         "blocked task must not halt replan and remains visible as Blocked"
+    );
+    assert_eq!(
+        store.get_task(&t4).unwrap().status,
+        TaskStatus::Claimed,
+        "actively claimed task must remain undisturbed for its holder without halting replan"
     );
 }
 
@@ -3856,7 +3885,7 @@ Plan and claim strictly from the approved PRD snapshot.
 }
 
 #[test]
-fn gap_new_5_missing_prd_file_blocks_claim_and_surfaces_in_doctor() {
+fn gap_new_5_missing_prd_snapshot_refuses_plan_and_verified_source_read() {
     use anvil_actions::plan::plan_approved;
     use anvil_core::{PrdId, PrdStatus, parse_prd, sha256_hex};
     use anvil_store::ParsedPrdSyncMetadata;

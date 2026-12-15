@@ -633,3 +633,38 @@ fn f001_f003_f004_corrupt_or_v0_db_rebuilds_cleanly_and_approved_prd_small_is_ch
         );
     }
 }
+
+#[test]
+fn gap_new_5_missing_prd_file_surfaces_in_doctor_while_packet_uses_approved_snapshot() {
+    let (_tmp, home, repo, state_dir) = init_git_repo_with_ready_task();
+
+    // Remove managed PRD file on disk -> doctor must surface `prd_readability` warning.
+    let managed_prd = state_dir.join("prds/PRD-default.md");
+    assert!(managed_prd.is_file(), "expected managed PRD file");
+    fs::remove_file(&managed_prd).unwrap();
+
+    let (ok_doc, doc, _, err_doc) = run_cli(&repo, &home, &["doctor"], None);
+    assert!(ok_doc, "doctor failed: {doc} / {err_doc}");
+    let prd_finding = doc["data"]["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["check"] == "prd_readability")
+        .expect("doctor must surface prd_readability finding when PRD file is missing");
+    assert_eq!(prd_finding["severity"], "warning");
+    assert_eq!(prd_finding["detail"]["packet_requires_disk_file"], true);
+
+    // Removing the verified `prd-sources/` directory as well leaves zero disk PRD files;
+    // `packet` still builds strictly from the approved snapshot in SQLite while `doctor` continues
+    // to warn loudly about the missing disk file.
+    let verified_dir = state_dir.join("prd-sources");
+    if verified_dir.exists() {
+        fs::remove_dir_all(&verified_dir).unwrap();
+    }
+    let (ok_pkt, pkt, _, err_pkt) = run_cli(&repo, &home, &["packet", "T001"], None);
+    assert!(
+        ok_pkt,
+        "packet should resolve from stored approved snapshot: {pkt} / {err_pkt}"
+    );
+    assert_eq!(pkt["data"]["packet"]["task_id"], "T001");
+}

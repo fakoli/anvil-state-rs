@@ -258,6 +258,23 @@ sys.exit(0)
         self.assertNotEqual(code_empty, 0)
         self.assertIn("zero `gap_` tests", out_empty)
 
+        cargo_pass = self._make_fake_cargo(["gap_plan_1_enforces_rule", "gap_plan_10_other"])
+        code_ok, out_ok, _ = run_cutover(
+            [
+                "--gaps",
+                str(checklist),
+                "--tracker-cmd",
+                f"{sys.executable} {tracker}",
+                "--cargo-cmd",
+                f"{sys.executable} {cargo_pass}",
+                "--repo-root",
+                str(self.tmp),
+                "--json",
+            ]
+        )
+        self.assertEqual(code_ok, 0, out_ok)
+        self.assertTrue(json.loads(out_ok)["ok"])
+
     def test_gaps_six_column_tables_summary_skip_already_fixed_after_cutover_and_space_refs(self) -> None:
         tracker = self._make_fake_tracker(
             [
@@ -285,6 +302,12 @@ sys.exit(0)
                     "| STATE-4 | Prose mentioning fix and before cutover | Won't do |  |  | Not a fix |",
                     "| PLAN-1 | Wrapped bullets truncated | Fix | `v0.5-plan-fidelity` T001 | Before cutover |  |",
                     "| PLAN-10 | Deferred quality check | Fix | `v0.5-plan-fidelity` T009 | After cutover |  |",
+                    "",
+                    "| ID | Answer/Timing | Ref |",
+                    "|---|---|---|",
+                    "| PLAN-11 | fix after cutover | v0.5-plan-fidelity:T009 |",
+                    "",
+                    "- PLAN-12: fix after cutover",
                 ]
             )
             + "\n",
@@ -307,7 +330,7 @@ sys.exit(0)
         payload = json.loads(out)
         self.assertTrue(payload["ok"])
         self.assertEqual(payload["errors"], [])
-        self.assertEqual(payload["total_findings"], 4)
+        self.assertEqual(payload["total_findings"], 6)
 
         # Negative 6-column cases: unfinished before-cutover task, bare task ID, and missing gap_ test.
         bad_6col = self.tmp / "gaps-6col-bad.md"
@@ -345,23 +368,6 @@ sys.exit(0)
         self.assertIn("not PRD-qualified", bad_reasons)
         self.assertIn("PLAN-8", bad_reasons)
         self.assertIn("gap_plan_8_", bad_reasons)
-
-        cargo_pass = self._make_fake_cargo(["gap_plan_1_enforces_rule", "gap_plan_10_other"])
-        code_ok, out_ok, _ = run_cutover(
-            [
-                "--gaps",
-                str(checklist),
-                "--tracker-cmd",
-                f"{sys.executable} {tracker}",
-                "--cargo-cmd",
-                f"{sys.executable} {cargo_pass}",
-                "--repo-root",
-                str(self.tmp),
-                "--json",
-            ]
-        )
-        self.assertEqual(code_ok, 0, out_ok)
-        self.assertTrue(json.loads(out_ok)["ok"])
 
     def test_project_machine_and_retired_modes_are_readonly_and_accurate(self) -> None:
         home = self.tmp / "home"
