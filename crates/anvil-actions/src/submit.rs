@@ -930,6 +930,10 @@ pub fn submit_automatic(
     ) {
         let mut cancelled = queued_data;
         cancelled.status = PendingCheckStatus::Cancelled;
+        #[allow(
+            clippy::let_underscore_must_use,
+            reason = "best-effort check cancellation must not mask the original worker spawn error"
+        )]
         let _ = store.record_check_queued(cancelled, request.actor.clone(), now);
         return Err(spawn_err);
     }
@@ -1042,6 +1046,10 @@ pub fn run_queued_check_worker(
         };
         let stale_non_fresh = task.resubmission_required_revision.is_some() && !current.fresh;
         if !custody_ok || stale_non_fresh {
+            #[allow(
+                clippy::let_underscore_must_use,
+                reason = "best-effort cancellation of stale or uncustodied queued check before continuing worker loop"
+            )]
             let _ = store.record_check_queued(
                 CheckQueuedData {
                     check_id: current.check_id.clone(),
@@ -1105,6 +1113,10 @@ pub fn run_queued_check_worker(
             now,
         );
         if run_result.is_err() {
+            #[allow(
+                clippy::let_underscore_must_use,
+                reason = "best-effort cancellation of failed running check before continuing the worker loop"
+            )]
             let _ = store.record_check_queued(
                 CheckQueuedData {
                     check_id: current.check_id.clone(),
@@ -1549,7 +1561,7 @@ fn finalize_prepared_results(
                             now,
                         )?;
                     for notice in deferred.pending_notices {
-                        let _ = anvil_core::record_notice(store.state_dir(), notice, now);
+                        crate::record_notice_or_warn(store.state_dir(), notice, now);
                     }
                     let (status, returned_to_claimed) = if new_claim_id.is_some() {
                         (TaskStatus::Claimed, true)
@@ -1579,7 +1591,7 @@ fn finalize_prepared_results(
                     now,
                 )?;
                 for notice in deferred.pending_notices {
-                    let _ = anvil_core::record_notice(store.state_dir(), notice, now);
+                    crate::record_notice_or_warn(store.state_dir(), notice, now);
                 }
                 return Ok(AutoSubmitOutcome::Failed {
                     task_id: task.task_id.clone(),
@@ -1606,7 +1618,7 @@ fn finalize_prepared_results(
             now,
         )?;
         for notice in pending_notices {
-            let _ = anvil_core::record_notice(store.state_dir(), notice, now);
+            crate::record_notice_or_warn(store.state_dir(), notice, now);
         }
         let added_checks = store.list_added_checks(&task.task_id)?;
         return Ok(AutoSubmitOutcome::Done {
@@ -1871,6 +1883,10 @@ fn spawn_detached_check_worker(
         // Reap the detached child in a lightweight thread so long-lived MCP servers do not leak
         // `<defunct>` zombies while short-lived CLI processes still exit immediately (`F10`).
         std::thread::spawn(move || {
+            #[allow(
+                clippy::let_underscore_must_use,
+                reason = "detached reaper thread only prevents zombie processes; worker outcome is recorded in store"
+            )]
             let _ = child.wait();
         });
         return Ok(());
@@ -1886,6 +1902,10 @@ fn spawn_detached_check_worker(
     let config_owned = config.clone();
     std::thread::spawn(move || {
         if let Ok(bg_store) = Store::open(&state_dir_owned) {
+            #[allow(
+                clippy::let_underscore_must_use,
+                reason = "detached in-process check worker records its own outcome in store"
+            )]
             let _ = run_queued_check_worker(
                 &bg_store,
                 &repo_dir_owned,

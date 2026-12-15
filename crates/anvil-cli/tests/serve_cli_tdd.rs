@@ -138,7 +138,15 @@ impl ServerGuard {
                 return exit;
             }
             if Instant::now() >= deadline {
+                #[allow(
+                    clippy::let_underscore_must_use,
+                    reason = "best-effort kill before panicking on shutdown timeout"
+                )]
                 let _ = self.child.kill();
+                #[allow(
+                    clippy::let_underscore_must_use,
+                    reason = "best-effort reap before panicking on shutdown timeout"
+                )]
                 let _ = self.child.wait();
                 panic!("anvil-rs serve did not exit cleanly within 5s after SIGTERM");
             }
@@ -148,6 +156,10 @@ impl ServerGuard {
 
     #[cfg(not(unix))]
     fn terminate_gracefully(mut self) -> std::process::ExitStatus {
+        #[allow(
+            clippy::let_underscore_must_use,
+            reason = "best-effort kill on non-Unix before waiting on child"
+        )]
         let _ = self.child.kill();
         self.child.wait().expect("wait child")
     }
@@ -156,7 +168,15 @@ impl ServerGuard {
 impl Drop for ServerGuard {
     fn drop(&mut self) {
         if self.child.try_wait().ok().flatten().is_none() {
+            #[allow(
+                clippy::let_underscore_must_use,
+                reason = "Drop cannot propagate kill errors during test server cleanup"
+            )]
             let _ = self.child.kill();
+            #[allow(
+                clippy::let_underscore_must_use,
+                reason = "Drop cannot propagate wait errors during test server cleanup"
+            )]
             let _ = self.child.wait();
         }
     }
@@ -4590,7 +4610,15 @@ fn serve_cli_tdd_v04_t012_healthz_endpoint_and_builtin_healthcheck_probe_without
     let err_handle = std::thread::spawn(move || {
         if let Ok((mut s, _)) = err_listener.accept() {
             let mut req_buf = [0u8; 512];
+            #[allow(
+                clippy::let_underscore_must_use,
+                reason = "mock 503 server ignores client request bytes before sending fixed response"
+            )]
             let _ = s.read(&mut req_buf);
+            #[allow(
+                clippy::let_underscore_must_use,
+                reason = "mock 503 server write may fail if client closes early; client asserts exit status"
+            )]
             let _ = s.write_all(
                 b"HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"status\":\"unhealthy\"}",
             );
@@ -4610,6 +4638,10 @@ fn serve_cli_tdd_v04_t012_healthz_endpoint_and_builtin_healthcheck_probe_without
             "1000",
         ],
     );
+    #[allow(
+        clippy::let_underscore_must_use,
+        reason = "reap mock 503 listener thread after healthcheck finishes"
+    )]
     let _ = err_handle.join();
     assert!(!ok_503, "non-200 healthz must exit non-zero: {j_503}");
     assert_eq!(j_503["ok"], false);
@@ -4638,6 +4670,10 @@ fn serve_cli_tdd_v04_t012_healthz_endpoint_and_builtin_healthcheck_probe_without
         ],
     );
     let elapsed = t0.elapsed();
+    #[allow(
+        clippy::let_underscore_must_use,
+        reason = "reap mock tarpit listener thread after healthcheck timeout"
+    )]
     let _ = slow_handle.join();
     assert!(!ok_slow, "stalling server must time out non-zero: {j_slow}");
     assert_eq!(j_slow["ok"], false);
@@ -4652,6 +4688,10 @@ fn serve_cli_tdd_v04_t012_healthz_endpoint_and_builtin_healthcheck_probe_without
     let overflow_handle = std::thread::spawn(move || {
         if let Ok((mut s, _)) = overflow_listener.accept() {
             let mut req_buf = [0u8; 512];
+            #[allow(
+                clippy::let_underscore_must_use,
+                reason = "mock overflow server ignores client request bytes before sending crafted chunk"
+            )]
             let _ = s.read(&mut req_buf);
             // Send a valid first chunk (`1\r\na\r\n`, advancing `pos` to 6) followed by
             // `usize::MAX - 6 - 1` so `pos + len == usize::MAX - 1` and unchecked `end + 2` would overflow.
@@ -4659,6 +4699,10 @@ fn serve_cli_tdd_v04_t012_healthz_endpoint_and_builtin_healthcheck_probe_without
             let resp = format!(
                 "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n1\r\na\r\n{near_max:x}\r\n"
             );
+            #[allow(
+                clippy::let_underscore_must_use,
+                reason = "mock overflow server write may fail if client aborts early; client asserts exit status"
+            )]
             let _ = s.write_all(resp.as_bytes());
         }
     });
@@ -4676,6 +4720,10 @@ fn serve_cli_tdd_v04_t012_healthz_endpoint_and_builtin_healthcheck_probe_without
             "1000",
         ],
     );
+    #[allow(
+        clippy::let_underscore_must_use,
+        reason = "reap mock overflow listener thread after healthcheck finishes"
+    )]
     let _ = overflow_handle.join();
     assert!(
         !ok_ovf,
@@ -5081,9 +5129,21 @@ fn v04_t004_web_checks_actual_state_mounts_including_outside_home_and_enforces_e
 
         // Capture stderr after shutting down the overridden server cleanly.
         let mut stderr_pipe = guard.child.stderr.take().expect("piped stderr");
+        #[allow(
+            clippy::let_underscore_must_use,
+            reason = "best-effort kill of test server before reading captured stderr JSON"
+        )]
         let _ = guard.child.kill();
+        #[allow(
+            clippy::let_underscore_must_use,
+            reason = "best-effort reap of test server before reading captured stderr JSON"
+        )]
         let _ = guard.child.wait();
         let mut stderr_buf = String::new();
+        #[allow(
+            clippy::let_underscore_must_use,
+            reason = "best-effort stderr read; subsequent JSON parse asserts expected payload"
+        )]
         let _ = stderr_pipe.read_to_string(&mut stderr_buf);
         let override_diag: Value = serde_json::from_str(stderr_buf.trim()).unwrap_or_else(|e| {
             panic!("expected structured stderr override JSON for {label} ({e}): {stderr_buf}")
@@ -5438,6 +5498,10 @@ fn gap_new_15_cli_doctor_reports_quarantined_catalog_entry_and_serve_add_rejects
     #[cfg(unix)]
     let _ = guard.terminate_gracefully();
     let mut stderr_text = String::new();
+    #[allow(
+        clippy::let_underscore_must_use,
+        reason = "best-effort stderr read; subsequent assertions verify quarantine warning text"
+    )]
     let _ = std::io::Read::read_to_string(&mut stderr_pipe, &mut stderr_text);
     assert!(
         stderr_text.contains("quarantined malformed serve-catalog")

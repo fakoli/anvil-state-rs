@@ -1349,6 +1349,10 @@ fn hooks_skip_renewal_when_checkout_preparation_is_busy() {
     std::thread::scope(|scope| {
         let (finished, notified) = std::sync::mpsc::channel();
         scope.spawn(move || {
+            #[allow(
+                clippy::let_underscore_must_use,
+                reason = "timeout fallback ensures lock guard drops even if test panics or blocks"
+            )]
             let _ = notified.recv_timeout(std::time::Duration::from_secs(5));
             drop(guard);
         });

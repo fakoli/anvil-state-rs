@@ -604,7 +604,7 @@ fn plan_parsed_with_expected_revision(
             .first()
             .map(TaskId::as_str)
             .unwrap_or(prd_id.as_str());
-        let _ = anvil_core::record_notice(
+        crate::record_notice_or_warn(
             store.state_dir(),
             anvil_core::NoticeInput {
                 kind: anvil_core::NoticeKind::OneTimeEvent,

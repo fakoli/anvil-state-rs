@@ -59,6 +59,10 @@ fn build_batch_prd(task_count: usize) -> String {
     );
 
     for idx in 1..=task_count {
+        #[allow(
+            clippy::let_underscore_must_use,
+            reason = "fmt::Write for String is infallible"
+        )]
         let _ = write!(
             prd,
             "### T{idx:03}: Benchmark task {idx}\n\n\
@@ -204,6 +208,10 @@ impl StdioMcpProcess {
     fn shutdown_cleanly(mut self) -> (String, String) {
         drop(self.stdin.take());
         let mut trailing_stdout = String::new();
+        #[allow(
+            clippy::let_underscore_must_use,
+            reason = "best-effort trailing stdout drain before child.wait_with_output asserts exit status"
+        )]
         let _ = std::io::Read::read_to_string(&mut self.stdout, &mut trailing_stdout);
         let output = self.child.wait_with_output().expect("wait anvil-rs mcp");
         assert!(

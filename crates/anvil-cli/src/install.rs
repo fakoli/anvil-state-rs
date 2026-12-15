@@ -3075,9 +3075,9 @@ fn decompose_and_validate_existing_scoped_path(
     target_path: &Path,
     scope: TargetScope,
 ) -> Result<(Vec<String>, String), CliError> {
-    let rel = target_path.strip_prefix(scope_root).map_err(|_| {
+    let rel = target_path.strip_prefix(scope_root).map_err(|err| {
         CliError::InvalidInput(format!(
-            "recorded path {} escapes {} root {}",
+            "recorded path {} escapes {} root {} ({err})",
             target_path.display(),
             scope.as_str(),
             scope_root.display()
@@ -3260,10 +3260,11 @@ fn read_optional_regular_utf8(path: &Path) -> Result<Option<String>, CliError> {
     let Some(bytes) = read_optional_regular_bytes(path)? else {
         return Ok(None);
     };
-    let text = String::from_utf8(bytes).map_err(|_| {
+    let text = String::from_utf8(bytes).map_err(|err| {
         CliError::InvalidInput(format!(
-            "{} is not valid UTF-8 text; refusing to rewrite",
-            path.display()
+            "{} is not valid UTF-8 text ({}); refusing to rewrite",
+            path.display(),
+            err.utf8_error()
         ))
     })?;
     Ok(Some(text))
@@ -3286,6 +3287,10 @@ impl AtomicTempGuard {
 impl Drop for AtomicTempGuard {
     fn drop(&mut self) {
         if let Some(ref p) = self.path {
+            #[allow(
+                clippy::let_underscore_must_use,
+                reason = "Drop cannot propagate cleanup IO errors for uncommitted atomic temp file"
+            )]
             let _ = fs::remove_file(p);
         }
     }
@@ -3429,6 +3434,10 @@ fn write_atomic_file_under(
 
     #[cfg(unix)]
     if let Ok(dir) = File::open(&parent) {
+        #[allow(
+            clippy::let_underscore_must_use,
+            reason = "best-effort parent directory fsync after atomic rename; some filesystems return EINVAL"
+        )]
         let _ = dir.sync_all();
     }
 
@@ -3785,9 +3794,21 @@ fn run_resolved_native_command(
             Ok(None) => {
                 if deadline.is_none_or(|d| Instant::now() >= d) {
                     terminate_process_tree(&mut child, pgid);
+                    #[allow(
+                        clippy::let_underscore_must_use,
+                        reason = "best-effort reap of timed-out native CLI child before returning timeout error"
+                    )]
                     let _ = child.wait();
                     wait_for_process_group_exit(pgid);
+                    #[allow(
+                        clippy::let_underscore_must_use,
+                        reason = "best-effort stdout drain on timed-out native CLI child"
+                    )]
                     let _ = stdout_rx.recv_timeout(PIPE_DRAIN_GRACE);
+                    #[allow(
+                        clippy::let_underscore_must_use,
+                        reason = "best-effort stderr drain on timed-out native CLI child"
+                    )]
                     let _ = stderr_rx.recv_timeout(PIPE_DRAIN_GRACE);
                     break Err(format!(
                         "{program} timed out after {}s",
@@ -3801,6 +3822,10 @@ fn run_resolved_native_command(
             }
             Err(err) => {
                 terminate_process_tree(&mut child, pgid);
+                #[allow(
+                    clippy::let_underscore_must_use,
+                    reason = "best-effort reap after kill while returning original try_wait IO error"
+                )]
                 let _ = child.wait();
                 wait_for_process_group_exit(pgid);
                 break Err(format!("failed waiting for {program}: {err}"));
@@ -3857,6 +3882,10 @@ fn spawn_bounded_reader<R: Read + Send + 'static>(
                 }
             }
         }
+        #[allow(
+            clippy::let_underscore_must_use,
+            reason = "receiver may already be dropped after timeout pipe drain grace window"
+        )]
         let _ = tx.send(out);
     });
     rx
@@ -3864,6 +3893,10 @@ fn spawn_bounded_reader<R: Read + Send + 'static>(
 
 fn terminate_process_tree(child: &mut Child, pgid: u32) {
     terminate_process_group(pgid);
+    #[allow(
+        clippy::let_underscore_must_use,
+        reason = "native CLI child may already have exited after process-group SIGKILL"
+    )]
     let _ = child.kill();
 }
 
@@ -3904,6 +3937,10 @@ fn terminate_process_group(pgid: u32) {
     {
         if pgid != 0 {
             let pid_str = pgid.to_string();
+            #[allow(
+                clippy::let_underscore_must_use,
+                reason = "best-effort Windows process-tree kill; native CLI child may already have exited"
+            )]
             let _ = Command::new("taskkill")
                 .args(["/PID", &pid_str, "/T", "/F"])
                 .stdin(Stdio::null())
