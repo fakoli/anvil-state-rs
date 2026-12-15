@@ -1557,41 +1557,8 @@ pub fn prepare_closing_review_folder(
         );
     }
 
-    let paths = ClosingReviewPaths::for_state_dir(store.state_dir());
-    ensure_private_dir(&paths.root_dir, "closing root")?;
-    ensure_private_dir(&paths.runs_dir, "closing runs dir")?;
-    ensure_private_dir(&paths.build_dir, "closing build_dir")?;
-    let build_dir_cleared =
-        enforce_closing_build_dir_limit(&paths.build_dir, config.max_build_dir_bytes)?;
-
-    let run_dir = paths.run_dir(&review.review_id)?;
-    ensure_not_symlink(&run_dir).map_err(|err| {
-        Refusal::new(RefusalKind::IoError)
-            .with_detail(format!("closing run dir {}: {err}", run_dir.display()))
-    })?;
-    if run_dir.exists() {
-        fs::remove_dir_all(&run_dir).map_err(|err| {
-            Refusal::new(RefusalKind::IoError).with_detail(format!(
-                "reset closing run dir {}: {err}",
-                run_dir.display()
-            ))
-        })?;
-    }
-    create_private_dir(&run_dir).map_err(|err| {
-        Refusal::new(RefusalKind::IoError).with_detail(format!(
-            "create closing run dir {}: {err}",
-            run_dir.display()
-        ))
-    })?;
-
-    let copy_dir = run_dir.join("copy");
-    create_private_dir(&copy_dir).map_err(|err| {
-        Refusal::new(RefusalKind::IoError)
-            .with_detail(format!("create closing copy {}: {err}", copy_dir.display()))
-    })?;
-    materialize_isolated_commit_copy(repo_dir, &copy_dir, integrated_commit)?;
-
-    // Read all R004 inputs through ReadOnlyStore so no store write lock is held (R005).
+    // Read and validate all R004 inputs through ReadOnlyStore BEFORE any filesystem mutations so
+    // any refusal (such as StaleRevision) leaves existing closing-review folders untouched (R005).
     let ro = ReadOnlyStore::open_consistent_read(store.state_dir())?;
     let approved_prd_md = ro.load_approved_prd(&review.prd_id)?;
     if approved_prd_md.revision != review.approved_revision {
@@ -1635,6 +1602,40 @@ pub fn prepare_closing_review_folder(
         &all_landings,
     )?;
     let instructions_md = build_closing_instructions_markdown(review);
+
+    let paths = ClosingReviewPaths::for_state_dir(store.state_dir());
+    ensure_private_dir(&paths.root_dir, "closing root")?;
+    ensure_private_dir(&paths.runs_dir, "closing runs dir")?;
+    ensure_private_dir(&paths.build_dir, "closing build_dir")?;
+    let build_dir_cleared =
+        enforce_closing_build_dir_limit(&paths.build_dir, config.max_build_dir_bytes)?;
+
+    let run_dir = paths.run_dir(&review.review_id)?;
+    ensure_not_symlink(&run_dir).map_err(|err| {
+        Refusal::new(RefusalKind::IoError)
+            .with_detail(format!("closing run dir {}: {err}", run_dir.display()))
+    })?;
+    if run_dir.exists() {
+        fs::remove_dir_all(&run_dir).map_err(|err| {
+            Refusal::new(RefusalKind::IoError).with_detail(format!(
+                "reset closing run dir {}: {err}",
+                run_dir.display()
+            ))
+        })?;
+    }
+    create_private_dir(&run_dir).map_err(|err| {
+        Refusal::new(RefusalKind::IoError).with_detail(format!(
+            "create closing run dir {}: {err}",
+            run_dir.display()
+        ))
+    })?;
+
+    let copy_dir = run_dir.join("copy");
+    create_private_dir(&copy_dir).map_err(|err| {
+        Refusal::new(RefusalKind::IoError)
+            .with_detail(format!("create closing copy {}: {err}", copy_dir.display()))
+    })?;
+    materialize_isolated_commit_copy(repo_dir, &copy_dir, integrated_commit)?;
 
     let instructions_path = run_dir.join("INSTRUCTIONS.md");
     let approved_prd_path = run_dir.join("APPROVED_PRD.md");
@@ -1871,15 +1872,23 @@ fn resolve_closing_base_commit(
         .collect();
     task_commits.sort();
     task_commits.dedup();
-    if let Some(common) = common_ancestor_of(repo_dir, &task_commits)
-        && let Ok(parent) = run_closing_git(repo_dir, &["rev-parse", &format!("{common}^")], &[])
-    {
-        let trimmed = parent.trim();
-        if is_full_hex_oid(trimmed)
-            && is_git_ancestor(repo_dir, trimmed, integrated_commit)
-            && trimmed != integrated_commit
+    if let Some(common) = common_ancestor_of(repo_dir, &task_commits) {
+        if task_commits.iter().any(|c| c == &common) {
+            if let Ok(parent) =
+                run_closing_git(repo_dir, &["rev-parse", &format!("{common}^")], &[])
+            {
+                let trimmed = parent.trim();
+                if is_full_hex_oid(trimmed)
+                    && is_git_ancestor(repo_dir, trimmed, integrated_commit)
+                    && trimmed != integrated_commit
+                {
+                    return Some(trimmed.to_owned());
+                }
+            }
+        } else if is_git_ancestor(repo_dir, &common, integrated_commit)
+            && common != integrated_commit
         {
-            return Some(trimmed.to_owned());
+            return Some(common);
         }
     }
     None
@@ -2199,9 +2208,7 @@ fn build_closing_context_markdown(
             .and_then(|l| l.commit_sha.as_deref())
             .filter(|s| is_full_hex_oid(s));
         let unchecked = match (checked_commit, task_landed_sha) {
-            (Some(checked), Some(landed))
-                if checked != landed && is_git_ancestor(repo_dir, checked, landed) =>
-            {
+            (Some(checked), Some(landed)) => {
                 list_unchecked_commits_between(repo_dir, checked, landed, &all_prd_checked_commits)
             }
             _ => Vec::new(),

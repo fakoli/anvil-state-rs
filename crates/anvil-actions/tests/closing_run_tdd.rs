@@ -968,6 +968,10 @@ Keep external billing isolated.
     )
     .unwrap_err();
     assert_eq!(stale_err.kind, anvil_actions::RefusalKind::StaleRevision);
+    assert!(
+        ws_retry_2.context_path.is_file(),
+        "StaleRevision refusal must not wipe an existing valid closing run_dir"
+    );
 }
 
 #[cfg(unix)]
