@@ -2814,13 +2814,22 @@ pub(crate) fn run_closing_review_check_with_env(
     );
     cmd.env_clear();
     for (k, v) in anvil_core::verify::sanitize_verification_env(std::env::vars_os()) {
-        if path_override.is_some() {
-            #[cfg(windows)]
-            let is_path = k.to_str().is_some_and(|s| s.eq_ignore_ascii_case("PATH"));
-            #[cfg(not(windows))]
-            let is_path = k.to_str() == Some("PATH");
-            if is_path {
+        if let Some(key_str) = k.to_str() {
+            let upper = key_str.to_ascii_uppercase();
+            if matches!(
+                upper.as_str(),
+                "FORCE_COLOR" | "CLICOLOR_FORCE" | "CARGO_TERM_COLOR" | "PY_COLORS"
+            ) {
                 continue;
+            }
+            if path_override.is_some() {
+                #[cfg(windows)]
+                let is_path = upper == "PATH";
+                #[cfg(not(windows))]
+                let is_path = key_str == "PATH";
+                if is_path {
+                    continue;
+                }
             }
         }
         cmd.env(k, v);

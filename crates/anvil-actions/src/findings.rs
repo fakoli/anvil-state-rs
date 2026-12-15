@@ -796,8 +796,9 @@ fn execute_counted_test_once(
         (true, false) => check_out.stderr.clone(),
         (false, false) => format!("{}\n{}", check_out.stdout, check_out.stderr),
     };
-    let extract = sanitize_multiline_output_extract(&combined);
-    let lower_stderr = check_out.stderr.to_ascii_lowercase();
+    let plain_combined = strip_ansi_escapes(&combined);
+    let extract = sanitize_multiline_output_extract(&plain_combined);
+    let lower_stderr = strip_ansi_escapes(&check_out.stderr).to_ascii_lowercase();
 
     if check_out.timed_out {
         return CountedTestRunResult {
@@ -811,8 +812,8 @@ fn execute_counted_test_once(
         };
     }
 
-    let total_count = parse_runner_test_count(parsed.runner, &combined);
-    let failed_count = parse_runner_failed_test_count(parsed.runner, &combined);
+    let total_count = parse_runner_test_count(parsed.runner, &plain_combined);
+    let failed_count = parse_runner_failed_test_count(parsed.runner, &plain_combined);
 
     if check_out.exit_code == Some(0) {
         if total_count.is_some_and(|n| n >= 1) {
@@ -1223,9 +1224,14 @@ fn tokenize_shell_free(input: &str) -> Result<Vec<String>, String> {
     Ok(tokens)
 }
 
-fn find_forbidden_flag<'a>(args: &'a [String], forbidden: &[&str]) -> Option<&'a str> {
+fn find_forbidden_flag<'a>(
+    args: &'a [String],
+    forbidden_long: &[&str],
+    forbidden_short_chars: &[char],
+    allow_bundled_short: bool,
+) -> Option<&'a str> {
     for arg in args {
-        for &flag in forbidden {
+        for &flag in forbidden_long {
             if arg == flag
                 || arg
                     .strip_prefix(flag)
@@ -1233,6 +1239,51 @@ fn find_forbidden_flag<'a>(args: &'a [String], forbidden: &[&str]) -> Option<&'a
             {
                 return Some(arg.as_str());
             }
+        }
+        if let Some(rest) = arg.strip_prefix('-')
+            && !rest.starts_with('-')
+            && !rest.is_empty()
+        {
+            if let Some(first) = rest.chars().next()
+                && forbidden_short_chars.contains(&first)
+            {
+                return Some(arg.as_str());
+            }
+            if allow_bundled_short
+                && rest
+                    .chars()
+                    .take_while(char::is_ascii_alphabetic)
+                    .any(|c| forbidden_short_chars.contains(&c))
+            {
+                return Some(arg.as_str());
+            }
+        }
+    }
+    None
+}
+
+fn is_external_or_parent_path(value: &str) -> bool {
+    if value.starts_with('/') || value.starts_with('\\') {
+        return true;
+    }
+    let bytes = value.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return true;
+    }
+    value.split(['/', '\\']).any(|seg| seg == "..")
+}
+
+fn find_external_path_arg(args: &[String]) -> Option<&str> {
+    for arg in args {
+        let candidate = if let Some((_, rhs)) = arg.split_once('=') {
+            rhs
+        } else if arg.starts_with('-') {
+            continue;
+        } else {
+            arg.as_str()
+        };
+        if is_external_or_parent_path(candidate) {
+            return Some(arg.as_str());
         }
     }
     None
@@ -1243,42 +1294,70 @@ fn classify_allowlisted_runner(program: &str, args: &[String]) -> Result<TestRun
         "--no-run",
         "--list",
         "--config",
-        "-Z",
         "--target-dir",
         "--manifest-path",
         "--config-file",
+        "--archive-file",
+        "--binaries-metadata",
+        "--user-config-file",
+        "--tool-config-file",
+        "--workspace-remap",
     ];
-    const PYTEST_FORBIDDEN: &[&str] = &["--collect-only", "--co", "-o", "--override-ini", "-c"];
-    const VITEST_FORBIDDEN: &[&str] = &["list", "--list", "--config", "-c", "--root", "--dir"];
+    const CARGO_SHORT_FORBIDDEN: &[char] = &['Z'];
+    const PYTEST_FORBIDDEN: &[&str] = &[
+        "--collect-only",
+        "--co",
+        "--override-ini",
+        "--rootdir",
+        "--confcutdir",
+        "--basetemp",
+    ];
+    const PYTEST_SHORT_FORBIDDEN: &[char] = &['c', 'o'];
+    const VITEST_FORBIDDEN: &[&str] = &["list", "--list", "--config", "--root", "--dir"];
+    const VITEST_SHORT_FORBIDDEN: &[char] = &['c', 'r'];
     const GO_FORBIDDEN: &[&str] = &[
         "-exec",
         "--exec",
         "-toolexec",
         "--toolexec",
-        "-c",
+        "--C",
         "--c",
         "-list",
         "--list",
-        "-o",
         "--o",
         "-modfile",
         "--modfile",
         "-overlay",
         "--overlay",
     ];
+    const GO_SHORT_FORBIDDEN: &[char] = &['C', 'c', 'o'];
+
+    if let Some(ext) = find_external_path_arg(args) {
+        return Err(format!(
+            "disallowed external or parent-traversal path argument `{}`",
+            sanitize_untrusted_text(ext, 64, "path")
+        ));
+    }
 
     let prog_lower = program.to_ascii_lowercase();
     match prog_lower.as_str() {
         "cargo" => match args.first().map(String::as_str) {
             Some("test") => {
-                if let Some(bad) = find_forbidden_flag(&args[1..], CARGO_FORBIDDEN) {
+                if let Some(bad) =
+                    find_forbidden_flag(&args[1..], CARGO_FORBIDDEN, CARGO_SHORT_FORBIDDEN, false)
+                {
                     return Err(format!("disallowed cargo test flag `{bad}`"));
                 }
                 Ok(TestRunnerKind::CargoTest)
             }
             Some("nextest") => match args.get(1).map(String::as_str) {
                 Some("run") => {
-                    if let Some(bad) = find_forbidden_flag(&args[2..], CARGO_FORBIDDEN) {
+                    if let Some(bad) = find_forbidden_flag(
+                        &args[2..],
+                        CARGO_FORBIDDEN,
+                        CARGO_SHORT_FORBIDDEN,
+                        false,
+                    ) {
                         return Err(format!("disallowed cargo nextest flag `{bad}`"));
                     }
                     Ok(TestRunnerKind::CargoNextest)
@@ -1291,7 +1370,9 @@ fn classify_allowlisted_runner(program: &str, args: &[String]) -> Result<TestRun
             ),
         },
         "pytest" | "py.test" => {
-            if let Some(bad) = find_forbidden_flag(args, PYTEST_FORBIDDEN) {
+            if let Some(bad) =
+                find_forbidden_flag(args, PYTEST_FORBIDDEN, PYTEST_SHORT_FORBIDDEN, true)
+            {
                 return Err(format!("disallowed pytest flag `{bad}`"));
             }
             Ok(TestRunnerKind::Pytest)
@@ -1300,7 +1381,9 @@ fn classify_allowlisted_runner(program: &str, args: &[String]) -> Result<TestRun
             if args.first().map(String::as_str) == Some("-m")
                 && matches!(args.get(1).map(String::as_str), Some("pytest" | "py.test"))
             {
-                if let Some(bad) = find_forbidden_flag(&args[2..], PYTEST_FORBIDDEN) {
+                if let Some(bad) =
+                    find_forbidden_flag(&args[2..], PYTEST_FORBIDDEN, PYTEST_SHORT_FORBIDDEN, true)
+                {
                     return Err(format!("disallowed pytest flag `{bad}`"));
                 }
                 Ok(TestRunnerKind::Pytest)
@@ -1311,7 +1394,9 @@ fn classify_allowlisted_runner(program: &str, args: &[String]) -> Result<TestRun
             }
         }
         "vitest" => {
-            if let Some(bad) = find_forbidden_flag(args, VITEST_FORBIDDEN) {
+            if let Some(bad) =
+                find_forbidden_flag(args, VITEST_FORBIDDEN, VITEST_SHORT_FORBIDDEN, true)
+            {
                 return Err(format!("disallowed vitest flag `{bad}`"));
             }
             Ok(TestRunnerKind::Vitest)
@@ -1322,7 +1407,12 @@ fn classify_allowlisted_runner(program: &str, args: &[String]) -> Result<TestRun
                 Some("--no-install" | "--no")
             ) && args.get(1).map(String::as_str) == Some("vitest")
             {
-                if let Some(bad) = find_forbidden_flag(&args[2..], VITEST_FORBIDDEN) {
+                if let Some(bad) = find_forbidden_flag(
+                    &args[2..],
+                    VITEST_FORBIDDEN,
+                    VITEST_SHORT_FORBIDDEN,
+                    true,
+                ) {
                     return Err(format!("disallowed vitest flag `{bad}`"));
                 }
                 Ok(TestRunnerKind::Vitest)
@@ -1332,7 +1422,12 @@ fn classify_allowlisted_runner(program: &str, args: &[String]) -> Result<TestRun
         }
         "pnpm" => {
             if args.first().map(String::as_str) == Some("vitest") {
-                if let Some(bad) = find_forbidden_flag(&args[1..], VITEST_FORBIDDEN) {
+                if let Some(bad) = find_forbidden_flag(
+                    &args[1..],
+                    VITEST_FORBIDDEN,
+                    VITEST_SHORT_FORBIDDEN,
+                    true,
+                ) {
                     return Err(format!("disallowed vitest flag `{bad}`"));
                 }
                 Ok(TestRunnerKind::Vitest)
@@ -1342,7 +1437,9 @@ fn classify_allowlisted_runner(program: &str, args: &[String]) -> Result<TestRun
         }
         "go" => {
             if args.first().map(String::as_str) == Some("test") {
-                if let Some(bad) = find_forbidden_flag(&args[1..], GO_FORBIDDEN) {
+                if let Some(bad) =
+                    find_forbidden_flag(&args[1..], GO_FORBIDDEN, GO_SHORT_FORBIDDEN, false)
+                {
                     return Err(format!("disallowed go test flag `{bad}`"));
                 }
                 Ok(TestRunnerKind::GoTest)
@@ -1443,7 +1540,18 @@ fn sanitize_untrusted_text(raw: &str, max_bytes: usize, fallback: &str) -> Strin
     } else {
         trimmed.to_owned()
     };
-    let bounded = truncate_utf8_bytes(&safe, max_bytes);
+    let mut bounded = truncate_utf8_bytes(&safe, max_bytes);
+    // Re-check after truncation in case slicing split a `[REDACTED]` or `${ENV_VAR}` sentinel (`R2-F002`).
+    while contains_disallowed_secret_input(&bounded) {
+        if let Some(idx) = bounded.rfind(char::is_whitespace) {
+            bounded.truncate(idx);
+            let trimmed_end = bounded.trim_end().len();
+            bounded.truncate(trimmed_end);
+        } else {
+            bounded = truncate_utf8_bytes(anvil_core::REDACTED, max_bytes);
+            break;
+        }
+    }
     if bounded.trim().is_empty() {
         truncate_utf8_bytes(fallback, max_bytes)
     } else {

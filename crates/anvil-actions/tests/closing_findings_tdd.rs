@@ -253,14 +253,25 @@ fn t003_allowlist_and_all_five_runners_failed_count_parsers() {
     assert!(parse_counted_test_command("cargo test --no-run").is_err());
     assert!(parse_counted_test_command("pytest --collect-only").is_err());
 
-    // F004: Execution-hijacking and workspace-escaping runner flags must be rejected
+    // F004 + R2-F001: Execution-hijacking, attached/bundled short flags, and external paths must be rejected
     assert!(parse_counted_test_command("go test -exec sh ./...").is_err());
     assert!(parse_counted_test_command("go test -toolexec=sh ./...").is_err());
     assert!(parse_counted_test_command("go test --list . ./...").is_err());
+    assert!(parse_counted_test_command("go test -C /tmp ./...").is_err());
     assert!(parse_counted_test_command("cargo test --config build.rustc-wrapper=sh").is_err());
+    assert!(parse_counted_test_command("cargo test -Zunstable-options").is_err());
     assert!(parse_counted_test_command("cargo test --target-dir /tmp/escape").is_err());
     assert!(parse_counted_test_command("cargo test --manifest-path /tmp/Cargo.toml").is_err());
     assert!(parse_counted_test_command("cargo nextest run --config-file /tmp/bad.toml").is_err());
+    assert!(parse_counted_test_command("cargo nextest run --archive-file foo.tar.zst").is_err());
+    assert!(parse_counted_test_command("pytest -c/tmp/evil.ini").is_err());
+    assert!(parse_counted_test_command("pytest -oaddopts=--co").is_err());
+    assert!(parse_counted_test_command("pytest -qc evil.ini").is_err());
+    assert!(parse_counted_test_command("pytest --rootdir /tmp").is_err());
+    assert!(parse_counted_test_command("pytest /tmp/forged_test.py").is_err());
+    assert!(parse_counted_test_command("vitest -r /tmp").is_err());
+    assert!(parse_counted_test_command("vitest -c/tmp/evil.config.ts").is_err());
+    assert!(parse_counted_test_command("vitest run ../../forged.test.ts").is_err());
     assert!(parse_counted_test_command("npx vitest run").is_err());
 
     // Valid counted runner commands
@@ -299,6 +310,14 @@ fn t003_allowlist_and_all_five_runners_failed_count_parsers() {
             "stdout line: 9 failed retries\n=== 2 failed, 1 passed in 0.14s ==="
         ),
         Some(2)
+    );
+    // R2-F004: pytest -q summary lines >= 60s include parenthesized duration
+    assert_eq!(
+        parse_runner_failed_test_count(
+            TestRunnerKind::Pytest,
+            "1 failed, 2 passed in 65.12s (0:01:05)"
+        ),
+        Some(1)
     );
     // F003: Collection error mentioning "<N> failed" in stdout/traceback must NOT confirm!
     assert_eq!(
@@ -374,7 +393,7 @@ if printf '%s' "$*" | grep -q 'token_leak_tdd'; then
   : > run1_leak.tmp
   printf '\033[31mrunning 1 test\033[0m\007\n'
   printf 'test reproduces_token_leak ... \342\200\256FAILED\n'
-  echo "test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out"
+  printf '\033[31mtest result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out\033[0m\n'
   exit 101
 fi
 echo "running 2 tests"
@@ -388,7 +407,9 @@ exit 0
 
     // Finding 1 mentions literal credentials + multi-byte UTF-8 > 512 bytes (F002 + F009).
     // Finding 2 has a valid test_commit that PASSES (unconfirmed) so its ref must NOT be retained (F005).
+    // Finding 3 places an `Authorization: Bearer ...` sentinel across the 512-byte boundary (R2-F002).
     let long_utf8_suffix = "日本語テスト".repeat(60);
+    let boundary_pad = "a".repeat(485);
     let report = format!(
         r#"{{
   "prd_id": "{}",
@@ -412,6 +433,11 @@ exit 0
       "user_impact": "none",
       "test_command": "cargo test --locked --test valid_token_tdd",
       "test_commit": "{test_commit}"
+    }},
+    {{
+      "title": "{boundary_pad} Authorization: Bearer sk-test-secret-9999999999abcdef",
+      "user_impact": "boundary redaction check",
+      "test_command": "cargo test --locked --test valid_token_tdd"
     }}
   ]
 }}"#,
@@ -438,7 +464,7 @@ exit 0
     assert!(verification.accepted);
     assert_eq!(verification.review_status, ClosingReviewStatus::Completed);
     assert_eq!(verification.confirmed_count, 1);
-    assert_eq!(verification.unconfirmed_count, 1);
+    assert_eq!(verification.unconfirmed_count, 2);
     assert_eq!(verification.broken_requirements_count, 1);
     assert_eq!(verification.shown_requirements_count, 1);
 
@@ -482,7 +508,7 @@ exit 0
     let stored_findings = store
         .list_closing_findings(Some(review.review_id.as_str()))
         .unwrap();
-    assert_eq!(stored_findings.len(), 2);
+    assert_eq!(stored_findings.len(), 3);
     assert_eq!(stored_findings[0].status, ClosingFindingStatus::Confirmed);
     let stored_runs = store
         .list_closing_finding_tests(Some(review.review_id.as_str()), Some(f.finding_id.as_str()))

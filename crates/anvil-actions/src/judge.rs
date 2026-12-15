@@ -392,7 +392,10 @@ fn parse_pytest_failed_count(output: &str) -> Option<u64> {
     for line in lower.lines() {
         let trimmed = line.trim();
         let is_summary_line = (trimmed.starts_with('=') && trimmed.ends_with('='))
-            || (trimmed.contains(" in ") && (trimmed.ends_with('s') || trimmed.contains("s =")));
+            || (trimmed.contains(" in ")
+                && (trimmed.ends_with('s')
+                    || trimmed.contains("s =")
+                    || (trimmed.contains("s (") && trimmed.ends_with(')'))));
         if is_summary_line && let Some(n) = extract_number_before_word(trimmed, "failed") {
             last_failed = Some(n);
         }
