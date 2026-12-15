@@ -1518,6 +1518,7 @@ fn finalize_prepared_results(
                     let (new_claim_id, _) = store
                         .commit_automatic_submit_reopen_on_failure_with_labels(
                             &task.task_id,
+                            Some(task.revision),
                             Vec::new(),
                             reject_labels,
                             pending_for_commit,
@@ -1607,9 +1608,11 @@ fn finalize_prepared_results(
     if task.status == TaskStatus::Done {
         let lease_ttl = i64::try_from(config.default_lease_secs).unwrap_or(1800);
         let max_age = DEFAULT_MAX_CLAIM_AGE_SECS.max(lease_ttl);
-        let (new_claim_id, _) = store.commit_automatic_submit_reopen_on_failure(
+        let (new_claim_id, _) = store.commit_automatic_submit_reopen_on_failure_with_labels(
             &task.task_id,
+            Some(task.revision),
             completed_payloads,
+            Vec::new(),
             pending_update,
             ReopenClaimInput {
                 lease_ttl_secs: lease_ttl,

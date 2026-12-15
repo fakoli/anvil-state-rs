@@ -2715,3 +2715,252 @@ Verify R3-F001 and R3-F002 invariants.
         vec!["test -f a.txt".to_owned()]
     );
 }
+
+#[test]
+fn r5_r4sec01_done_reopen_failure_rejects_cancelled_pending_check_and_stale_revision() {
+    use anvil_actions::plan::plan_approved;
+    use anvil_core::{
+        ApprovalAuthority, CheckCompletedData, CheckOutcomeKind, CheckQueuedData, CheckReuseInputs,
+        ClaimId, PendingCheckStatus, PrdId, ProjectId, TaskId, TaskStatus, parse_prd,
+    };
+    use anvil_store::{ParsedPrdSyncMetadata, ReopenClaimInput, Store};
+
+    let dir = tempfile::TempDir::new().unwrap();
+    let state_dir = dir.path().join(".anvil-rs");
+    let now = Timestamp::parse_rfc3339_z("2026-12-14T18:00:00Z").unwrap();
+    let store = Store::init(
+        &state_dir,
+        ProjectId::new("proj-r5-sec01").unwrap(),
+        "R5 SEC01 Project",
+        actor(),
+        now,
+        anvil_core::EvidenceGatePolicy::default(),
+    )
+    .unwrap();
+    let prd_id = PrdId::new("PRD-r5-sec01").unwrap();
+    let authority = ApprovalAuthority::human_confirmed(actor());
+    let holder_a = ActorId::new("worker-a").unwrap();
+
+    let md = "\
+# R5 SEC01 PRD
+
+## Summary
+
+Verify Done-task reopen failure guards.
+
+## Goals
+
+- Prevent stale or cancelled pending checks from reopening a Done task.
+
+## Requirements
+
+- R001: Keep Done tasks intact when stale checks fail.
+
+## Features
+
+### F001: Reopen
+**Requirements:** R001
+
+## Tasks
+
+### T001: Done task
+**Feature:** F001
+**Priority:** high
+**Acceptance criteria:**
+- Task completes cleanly.
+**Verification:**
+- `test -f README.md`
+";
+    store
+        .sync_prd_bytes(
+            prd_id.clone(),
+            md.as_bytes(),
+            ParsedPrdSyncMetadata::from_parsed_prd(&parse_prd(md).unwrap()),
+            actor(),
+            now,
+        )
+        .unwrap();
+    let rev1 = store.get_prd(&prd_id).unwrap();
+    approve(&store, &rev1, None, Some(&authority), actor(), now).unwrap();
+    plan_approved(&store, &prd_id, false, actor(), now).unwrap();
+
+    let t1 = TaskId::new("r5-sec01:T001").unwrap();
+    let clm1 = ClaimId::new("CLM-r5-t1").unwrap();
+    store
+        .claim_task(anvil_store::ClaimTaskInput {
+            task_id: t1.clone(),
+            claim_id: clm1.clone(),
+            holder: holder_a.clone(),
+            identity: Default::default(),
+            lease_ttl_secs: 600,
+            max_claim_age_secs: 2400,
+            now,
+        })
+        .unwrap();
+    let make_reuse = || {
+        let inputs = CheckReuseInputs {
+            tree: "2".repeat(40),
+            command: "test -f README.md".to_owned(),
+            working_dir_rel: ".".to_owned(),
+            os: "linux-x86_64".to_owned(),
+            program_version: "test 1".to_owned(),
+            setup_commands: Vec::new(),
+            check_env: Default::default(),
+        };
+        let key = inputs.reuse_key().unwrap();
+        (inputs, key)
+    };
+    let (ri_pass, rk_pass) = make_reuse();
+    store
+        .commit_automatic_submit_pass(
+            &t1,
+            Some(&clm1),
+            vec![CheckCompletedData {
+                result_id: "chkres-done-pass".to_owned(),
+                check_id: None,
+                task_id: t1.clone(),
+                claim_id: Some(clm1.clone()),
+                commit_sha: Some("1".repeat(40)),
+                reuse_inputs: ri_pass,
+                reuse_key: rk_pass,
+                outcome: CheckOutcomeKind::Passed,
+                exit_code: Some(0),
+                attempt_count: 1,
+                test_count: Some(1),
+                output_extract: "ok".to_owned(),
+                next_step: None,
+                reused_from_result_id: None,
+                duration_ms: 1,
+            }],
+            holder_a.clone(),
+            now,
+        )
+        .unwrap();
+    let done_task = store.get_task(&t1).unwrap();
+    assert_eq!(done_task.status, TaskStatus::Done);
+
+    // Record a Cancelled pending check on the Done task.
+    store
+        .record_check_queued(
+            CheckQueuedData {
+                check_id: "chk-done-cancelled".to_owned(),
+                task_id: t1.clone(),
+                claim_id: None,
+                commands: vec!["test -f README.md".to_owned()],
+                commit_sha: "3".repeat(40),
+                tree_sha: "4".repeat(40),
+                status: PendingCheckStatus::Cancelled,
+                worker_attempts: 1,
+                worker_pid: Some(5000),
+                fresh: false,
+            },
+            holder_a.clone(),
+            now.checked_add_secs(1).unwrap(),
+        )
+        .unwrap();
+
+    let (ri_fail1, rk_fail1) = make_reuse();
+    let cancelled_err = store
+        .commit_automatic_submit_reopen_on_failure_with_labels(
+            &t1,
+            Some(done_task.revision),
+            vec![CheckCompletedData {
+                result_id: "chkres-done-cancelled-fail".to_owned(),
+                check_id: Some("chk-done-cancelled".to_owned()),
+                task_id: t1.clone(),
+                claim_id: None,
+                commit_sha: Some("3".repeat(40)),
+                reuse_inputs: ri_fail1,
+                reuse_key: rk_fail1,
+                outcome: CheckOutcomeKind::CheckFailed,
+                exit_code: Some(1),
+                attempt_count: 1,
+                test_count: Some(1),
+                output_extract: "fail".to_owned(),
+                next_step: None,
+                reused_from_result_id: None,
+                duration_ms: 1,
+            }],
+            Vec::new(),
+            Some(CheckQueuedData {
+                check_id: "chk-done-cancelled".to_owned(),
+                task_id: t1.clone(),
+                claim_id: None,
+                commands: vec!["test -f README.md".to_owned()],
+                commit_sha: "3".repeat(40),
+                tree_sha: "4".repeat(40),
+                status: PendingCheckStatus::Completed,
+                worker_attempts: 1,
+                worker_pid: Some(5000),
+                fresh: false,
+            }),
+            ReopenClaimInput {
+                lease_ttl_secs: 600,
+                max_age_secs: 2400,
+                session_id: None,
+                branch: None,
+                git_context: None,
+            },
+            "stale failure".to_owned(),
+            holder_a.clone(),
+            now.checked_add_secs(2).unwrap(),
+        )
+        .unwrap_err();
+    assert!(matches!(
+        cancelled_err,
+        anvil_store::StoreError::Transition(anvil_core::TransitionError::EvidenceGateFailed { .. })
+    ));
+    assert_eq!(store.get_task(&t1).unwrap().status, TaskStatus::Done);
+    assert_eq!(store.get_task(&t1).unwrap().active_claim_id, None);
+    let cancelled_row = store
+        .list_pending_checks(Some(&t1))
+        .unwrap()
+        .into_iter()
+        .find(|r| r.check_id == "chk-done-cancelled")
+        .unwrap();
+    assert_eq!(cancelled_row.status, PendingCheckStatus::Cancelled);
+
+    // Stale `expected_task_revision` must also be rejected without reopening `Done`.
+    let (ri_fail2, rk_fail2) = make_reuse();
+    let stale_rev_err = store
+        .commit_automatic_submit_reopen_on_failure_with_labels(
+            &t1,
+            Some(done_task.revision + 99),
+            vec![CheckCompletedData {
+                result_id: "chkres-done-stale-rev".to_owned(),
+                check_id: None,
+                task_id: t1.clone(),
+                claim_id: None,
+                commit_sha: Some("3".repeat(40)),
+                reuse_inputs: ri_fail2,
+                reuse_key: rk_fail2,
+                outcome: CheckOutcomeKind::CheckFailed,
+                exit_code: Some(1),
+                attempt_count: 1,
+                test_count: Some(1),
+                output_extract: "fail".to_owned(),
+                next_step: None,
+                reused_from_result_id: None,
+                duration_ms: 1,
+            }],
+            Vec::new(),
+            None,
+            ReopenClaimInput {
+                lease_ttl_secs: 600,
+                max_age_secs: 2400,
+                session_id: None,
+                branch: None,
+                git_context: None,
+            },
+            "stale revision failure".to_owned(),
+            holder_a,
+            now.checked_add_secs(3).unwrap(),
+        )
+        .unwrap_err();
+    assert!(matches!(
+        stale_rev_err,
+        anvil_store::StoreError::TaskRevisionConflict { .. }
+    ));
+    assert_eq!(store.get_task(&t1).unwrap().status, TaskStatus::Done);
+    assert_eq!(store.get_task(&t1).unwrap().active_claim_id, None);
+}

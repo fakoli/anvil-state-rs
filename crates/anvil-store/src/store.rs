@@ -4885,6 +4885,7 @@ impl Store {
     ) -> Result<(Option<ClaimId>, Vec<Event>), StoreError> {
         self.commit_automatic_submit_reopen_on_failure_with_labels(
             task_id,
+            None,
             results,
             Vec::new(),
             pending_update,
@@ -4896,11 +4897,13 @@ impl Store {
     }
 
     /// Atomically record failed resubmission checks + optional `TaskLabelRecorded` labels on a
-    /// previously `done` task AND return the task to the submitting `actor` (`R3-01`, `R3-02`).
+    /// previously `done` task AND return the task to the submitting `actor` after verifying
+    /// `expected_task_revision` and active `pending_checks` status (`R3-01`, `R3-02`, `R4-SEC-01`).
     #[allow(clippy::too_many_arguments)]
     pub fn commit_automatic_submit_reopen_on_failure_with_labels(
         &self,
         task_id: &TaskId,
+        expected_task_revision: Option<u64>,
         results: Vec<CheckCompletedData>,
         labels: Vec<TaskLabelRecordedData>,
         pending_update: Option<CheckQueuedData>,
@@ -4933,6 +4936,25 @@ impl Store {
                 // Reap expired leases first so stale locks do not block valid reopening (`F05`).
                 let _ = self.reap_stale_claims_locked(lock, conn, &actor, now, false)?;
                 let task = projection::load_task(conn, task_id)?;
+                if let Some(expected_rev) = expected_task_revision
+                    && task.revision != expected_rev
+                {
+                    return Err(StoreError::TaskRevisionConflict {
+                        task_id: task_id.to_string(),
+                        expected_revision: expected_rev,
+                        actual_revision: task.revision,
+                        reason: "task revision changed while automatic checks were running"
+                            .to_owned(),
+                    });
+                }
+                let mut referenced_check_ids: std::collections::BTreeSet<&str> = results
+                    .iter()
+                    .filter_map(|r| r.check_id.as_deref())
+                    .collect();
+                if let Some(ref pending) = pending_update {
+                    referenced_check_ids.insert(pending.check_id.as_str());
+                }
+                verify_pending_checks_not_cancelled(conn, task_id, &referenced_check_ids)?;
                 if task.status != TaskStatus::Done {
                     return Err(StoreError::Transition(
                         TransitionError::InvalidTaskTransition {
