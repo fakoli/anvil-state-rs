@@ -21,6 +21,7 @@ import subprocess
 import sys
 import tempfile
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Any
@@ -406,7 +407,8 @@ def probe_web_service(host: str, port: int, services_json: str | None) -> dict[s
     if listening:
         url = f"http://{host}:{port}/api/v2/healthz"
         try:
-            with urllib.request.urlopen(url, timeout=1.0) as resp:  # noqa: S310
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            with opener.open(url, timeout=1.0) as resp:  # noqa: S310
                 healthz_status = resp.status
                 body = resp.read(512).decode("utf-8", errors="replace")
                 if resp.status == 200 and '"ok"' in body:
@@ -477,15 +479,9 @@ def inspect_agent_installations(home_dir: Path) -> list[dict[str, Any]]:
     return results
 
 
-def read_sqlite_claims_and_tasks(db_path: Path) -> tuple[list[dict[str, Any]], list[dict[str, Any]], str | None]:
-    """Read active claims and open tasks from a SQLite state DB strictly read-only (`mode=ro`)."""
-    if not db_path.is_file():
-        return [], [], None
-    uri = f"file:{db_path.as_posix()}?mode=ro"
-    try:
-        conn = sqlite3.connect(uri, uri=True, timeout=2.0)
-    except sqlite3.Error as exc:
-        return [], [], f"cannot open {db_path}: {exc}"
+def _query_sqlite_uri(uri: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Open `uri` read-only and read active claims and open tasks."""
+    conn = sqlite3.connect(uri, uri=True, timeout=2.0)
     try:
         cur = conn.cursor()
         tables = {
@@ -519,11 +515,38 @@ def read_sqlite_claims_and_tasks(db_path: Path) -> tuple[list[dict[str, Any]], l
                         open_tasks.append(
                             {"task_id": str(tid), "prd_id": str(prd or ""), "status": str(status)}
                         )
-        return active_claims, open_tasks, None
-    except sqlite3.Error as exc:
-        return [], [], f"sqlite read error on {db_path}: {exc}"
+        return active_claims, open_tasks
     finally:
         conn.close()
+
+
+def read_sqlite_claims_and_tasks(db_path: Path) -> tuple[list[dict[str, Any]], list[dict[str, Any]], str | None]:
+    """Read active claims and open tasks from a SQLite state DB strictly read-only."""
+    if not db_path.is_file():
+        return [], [], None
+    encoded = urllib.parse.quote(db_path.as_posix(), safe="/:")
+    immutable_uri = f"file:{encoded}?mode=ro&immutable=1"
+    ro_uri = f"file:{encoded}?mode=ro"
+    wal_path = db_path.parent / f"{db_path.name}-wal"
+
+    if is_dir_read_only(db_path.parent) or not wal_path.exists():
+        try:
+            active_claims, open_tasks = _query_sqlite_uri(immutable_uri)
+            return active_claims, open_tasks, None
+        except sqlite3.Error as exc:
+            return [], [], f"sqlite read error on {db_path}: {exc}"
+
+    try:
+        active_claims, open_tasks = _query_sqlite_uri(ro_uri)
+        return active_claims, open_tasks, None
+    except sqlite3.OperationalError:
+        try:
+            active_claims, open_tasks = _query_sqlite_uri(immutable_uri)
+            return active_claims, open_tasks, None
+        except sqlite3.Error as exc:
+            return [], [], f"sqlite read error on {db_path}: {exc}"
+    except sqlite3.Error as exc:
+        return [], [], f"sqlite read error on {db_path}: {exc}"
 
 
 def is_dir_read_only(path: Path) -> bool:
@@ -690,6 +713,18 @@ def check_retired(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     }
 
 
+def is_task_finished(token: str, finished_ids: set[str], finished_bare: set[str]) -> bool:
+    """Return True iff `token` matches a finished task without cross-PRD bare collisions."""
+    cleaned = token.strip().strip("`")
+    if not cleaned:
+        return False
+    if ":" in cleaned:
+        dep_prd, dep_bare = cleaned.split(":", 1)
+        normalized = f"{normalize_prd_slug(dep_prd)}:{dep_bare}"
+        return cleaned in finished_ids or normalized in finished_ids
+    return cleaned in finished_ids or cleaned in finished_bare
+
+
 def strip_finished_from_dep_list(raw_val: str, finished_ids: set[str], finished_bare: set[str]) -> list[str]:
     """Filter finished task IDs out of a comma-separated dependency value."""
     kept: list[str] = []
@@ -698,8 +733,7 @@ def strip_finished_from_dep_list(raw_val: str, finished_ids: set[str], finished_
         bare = cleaned.strip("`")
         if not bare or bare.lower() == "none":
             continue
-        bare_part = bare.split(":", 1)[-1]
-        if bare in finished_ids or bare_part in finished_bare:
+        if is_task_finished(bare, finished_ids, finished_bare):
             continue
         kept.append(cleaned)
     return kept
@@ -772,8 +806,7 @@ def rewrite_prd_carrying_unfinished(
 
     for b_idx, (start_i, task_id) in enumerate(block_starts):
         end_i = block_starts[b_idx + 1][0] if b_idx + 1 < len(block_starts) else tasks_end
-        bare_part = task_id.split(":", 1)[-1]
-        if task_id in finished_ids or bare_part in finished_bare:
+        if is_task_finished(task_id, finished_ids, finished_bare):
             dropped_count += 1
             continue
 
@@ -824,8 +857,7 @@ def rewrite_prd_carrying_unfinished(
                     if not m_bul:
                         break
                     item_val = m_bul.group(2).strip().strip("`")
-                    item_bare = item_val.split(":", 1)[-1]
-                    if item_val not in finished_ids and item_bare not in finished_bare:
+                    if not is_task_finished(item_val, finished_ids, finished_bare):
                         kept_bullets.append(b_line)
                     j += 1
                 if kept_bullets:
@@ -905,24 +937,26 @@ def carry_prd(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     )
 
     out_dir.mkdir(parents=True, exist_ok=True)
-    # Double-check right before atomic write.
-    if dest_path.exists() or dest_path.is_symlink():
+    # Atomic exclusive creation via temp file + hard link (never overwrites existing file or symlink).
+    fd, tmp_name = tempfile.mkstemp(prefix=".cutover-carry-", suffix=".tmp", dir=str(out_dir))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as handle:
+            handle.write(carried_text)
+        os.chmod(tmp_name, 0o644)
+        os.link(tmp_name, dest_path)
+    except FileExistsError:
         return 1, {
             "ok": False,
             "mode": "carry",
             "error": f"destination already exists and will not be overwritten: {dest_path}",
         }
-    fd, tmp_name = tempfile.mkstemp(prefix=".cutover-carry-", suffix=".tmp", dir=str(out_dir))
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline="") as handle:
-            handle.write(carried_text)
-        os.replace(tmp_name, dest_path)
     except OSError as exc:
+        return 1, {"ok": False, "mode": "carry", "error": f"failed writing {dest_path}: {exc}"}
+    finally:
         try:
             os.unlink(tmp_name)
         except OSError:
             pass
-        return 1, {"ok": False, "mode": "carry", "error": f"failed writing {dest_path}: {exc}"}
 
     return 0, {
         "ok": True,

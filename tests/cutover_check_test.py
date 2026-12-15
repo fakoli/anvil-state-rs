@@ -502,7 +502,7 @@ Carry unfinished tasks cleanly while preserving all prose and requirements.
         self.assertIn("T001 context stays in prose", carried)
         self.assertIn("R001: Preserve remaining tasks and prose verbatim.", carried)
 
-        # Existing destination refuses and leaves destination byte-identical.
+        # Existing destination file refuses and leaves destination byte-identical.
         dest_before = dest.read_bytes()
         code_dup, out_dup, _ = run_cutover(
             [
@@ -520,6 +520,30 @@ Carry unfinished tasks cleanly while preserving all prose and requirements.
         self.assertNotEqual(code_dup, 0)
         self.assertIn("already exists", out_dup)
         self.assertEqual(dest.read_bytes(), dest_before)
+
+        # Existing symlink (including dangling symlink) at destination refuses without clobbering.
+        sym_dir = self.tmp / "carried-sym"
+        sym_dir.mkdir()
+        dangling_target = self.tmp / "never-create-me.md"
+        sym_dest = sym_dir / "feature-x.md"
+        sym_dest.symlink_to(dangling_target)
+        code_sym, out_sym, _ = run_cutover(
+            [
+                "--carry",
+                str(source_prd),
+                "--prd",
+                "feature-x",
+                "--tasks-json",
+                str(tasks_file),
+                "--out",
+                str(sym_dir),
+                "--json",
+            ]
+        )
+        self.assertNotEqual(code_sym, 0)
+        self.assertIn("already exists", out_sym)
+        self.assertTrue(sym_dest.is_symlink())
+        self.assertFalse(dangling_target.exists())
 
         # Verify built `anvil-rs` accepts and parses the carried PRD cleanly!
         rs_home = self.tmp / "rs-home"
@@ -556,6 +580,111 @@ Carry unfinished tasks cleanly while preserving all prose and requirements.
         self.assertEqual(parse_proc.returncode, 0, parse_proc.stdout + parse_proc.stderr)
         parsed_json = json.loads(parse_proc.stdout)
         self.assertEqual(parsed_json["data"]["task_count"], 3)
+
+    def test_carry_preserves_unfinished_cross_prd_dependency_with_same_bare_number(self) -> None:
+        source_prd = self.tmp / "feature-x.md"
+        source_prd.write_text(
+            """# Project: Cross-PRD Dep Safety
+
+## Tasks
+
+### T001: Finished local task
+
+**Priority:** high
+
+### T003: Unfinished inline cross-PRD dep
+
+**Priority:** high
+**Dependencies:** T001, other-prd:T001, PRD-other-prd:T001
+
+### T004: Unfinished bullet cross-PRD dep
+
+**Priority:** medium
+**Dependencies:**
+- T001
+- feature-x:T001
+- other-prd:T001
+""",
+            encoding="utf-8",
+        )
+        tasks_file = self.tmp / "cross-tasks.json"
+        tasks_file.write_text(
+            json.dumps(
+                [
+                    {"task_id": "feature-x:T001", "prd_id": "PRD-feature-x", "status": "done"},
+                    {"task_id": "feature-x:T003", "prd_id": "PRD-feature-x", "status": "ready"},
+                    {"task_id": "feature-x:T004", "prd_id": "PRD-feature-x", "status": "ready"},
+                    {"task_id": "other-prd:T001", "prd_id": "PRD-other-prd", "status": "ready"},
+                ]
+            ),
+            encoding="utf-8",
+        )
+        out_dir = self.tmp / "cross-out"
+        code, out, err = run_cutover(
+            [
+                "--carry",
+                str(source_prd),
+                "--prd",
+                "feature-x",
+                "--tasks-json",
+                str(tasks_file),
+                "--out",
+                str(out_dir),
+                "--json",
+            ]
+        )
+        self.assertEqual(code, 0, f"{out}\n{err}")
+        carried = (out_dir / "feature-x.md").read_text(encoding="utf-8")
+        self.assertNotIn("### T001:", carried)
+        self.assertIn("**Dependencies:** other-prd:T001, PRD-other-prd:T001", carried)
+        self.assertNotIn("- T001\n", carried)
+        self.assertNotIn("- feature-x:T001\n", carried)
+        self.assertIn("- other-prd:T001\n", carried)
+
+    def test_project_reads_readonly_wal_sqlite_without_shm_or_mutation(self) -> None:
+        # Include URI-sensitive characters (`#`, `%`) in the path and lock directory read-only (`a-w`).
+        proj = self.tmp / "proj#wal%check"
+        legacy_dir = proj / ".anvil"
+        db_path = legacy_dir / "state.db"
+        create_sqlite_state(
+            db_path,
+            tasks=[("T001", "PRD-default", "done"), ("T002", "PRD-default", "ready")],
+            claims=[],
+        )
+        # Switch DB into WAL mode, checkpoint, and remove `-shm`/`-wal` before `chmod -R a-w`.
+        conn = sqlite3.connect(str(db_path))
+        try:
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            conn.commit()
+        finally:
+            conn.close()
+        for suffix in ("-shm", "-wal"):
+            sidecar = legacy_dir / f"state.db{suffix}"
+            if sidecar.exists():
+                sidecar.unlink()
+        (legacy_dir / "MOVED.md").write_text("Moved to anvil-rs\n", encoding="utf-8")
+        (proj / ".anvil-rs").mkdir(parents=True, exist_ok=True)
+        create_sqlite_state(proj / ".anvil-rs" / "state.db", tasks=[], claims=[])
+
+        # Lock legacy dir + DB read-only (`chmod -R a-w`).
+        for item in sorted(legacy_dir.rglob("*"), reverse=True):
+            item.chmod(0o444 if item.is_file() else 0o555)
+        legacy_dir.chmod(0o555)
+        try:
+            code, out, err = run_cutover(
+                ["--project", str(proj), "--home", str(self.tmp), "--json"]
+            )
+            self.assertEqual(code, 0, f"{out}\n{err}")
+            payload = json.loads(out)
+            self.assertEqual(payload["status"], "moved")
+            self.assertEqual(payload["errors"], [])
+            self.assertEqual(len(payload["legacy_open_tasks"]), 1)
+            self.assertFalse((legacy_dir / "state.db-shm").exists())
+        finally:
+            legacy_dir.chmod(0o755)
+            for item in legacy_dir.rglob("*"):
+                item.chmod(0o644 if item.is_file() else 0o755)
 
     def test_guide_walkthrough_gap_blocks_switch_and_return_drill_under_five_minutes(self) -> None:
         guide = (REPO_ROOT / "docs" / "cutover.md").read_text(encoding="utf-8")
