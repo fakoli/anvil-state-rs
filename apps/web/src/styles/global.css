@@ -1145,8 +1145,7 @@ textarea {
 .cockpit-section-header,
 .cockpit-card-top,
 .diff-file-row,
-.proof-row,
-.agentic-strip-header {
+.proof-row {
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -1178,8 +1177,7 @@ textarea {
 }
 
 .editor-save-bar,
-.cockpit-action-row,
-.agentic-strip-buttons {
+.cockpit-action-row {
   display: flex;
   align-items: center;
   justify-content: flex-end;
@@ -1379,34 +1377,6 @@ textarea {
 .diff-line-header {
   color: var(--ink-muted);
   font-weight: 600;
-}
-
-.agentic-strip {
-  margin-top: auto;
-  padding: var(--space-sm) var(--space-md);
-  background: var(--bg-pane);
-  border: 1px solid var(--border-strong);
-  border-radius: var(--radius);
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-sm);
-}
-
-.agentic-strip-title {
-  color: var(--ink-primary);
-  font-size: var(--text-sm);
-}
-
-.agentic-strip-options {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) 100px;
-  gap: var(--space-sm);
-}
-
-.agentic-opt-field {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
 }
 
 .decision-resolve-row {

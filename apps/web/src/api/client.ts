@@ -10,18 +10,12 @@ import type {
   ClaimRenewPreviewRequestV2,
   ConfirmTaskActionOutcomeV2,
   ConflictsResponseV2,
-  ExecutionConfirmation,
-  ExecutionPreviewRequest,
-  ExecutionPreviewResponseV2,
-  ExecutionStatusResponseV2,
   FilesystemBrowseResponseV2,
   GlobalSettingsResponseV2,
-  HarnessesResponseV2,
   HostDiagnosticsResponseV2,
   HostDirectoryResponseV2,
   InboxResponseV2,
   MergeCheckResponseV2,
-  MetadataPreviewRequest,
   PlanConfirmRequestV2,
   PlanOutcomeV2,
   PlanPreviewRequestV2,
@@ -633,18 +627,34 @@ export class AnvilApiClient {
 
   async previewPlan(
     repositoryId: string,
-    body: PlanPreviewRequestV2 = {},
+    body: Pick<
+      PlanPreviewRequestV2,
+      "prd_id" | "expected_prd_revision" | "expected_source_digest" | "prune_force"
+    > = {},
     options?: RequestOptions,
   ): Promise<PreviewResponseV2> {
     const repo = assertValidRepoId(repositoryId);
+    const deterministicBody: Pick<
+      PlanPreviewRequestV2,
+      "prd_id" | "expected_prd_revision" | "expected_source_digest" | "prune_force"
+    > = {};
     if (body.prd_id !== undefined && body.prd_id !== null) {
-      assertValidPrdOrTaskId(body.prd_id, "prd_id");
+      deterministicBody.prd_id = assertValidPrdOrTaskId(body.prd_id, "prd_id");
+    }
+    if (body.expected_prd_revision !== undefined) {
+      deterministicBody.expected_prd_revision = body.expected_prd_revision;
+    }
+    if (body.expected_source_digest !== undefined) {
+      deterministicBody.expected_source_digest = body.expected_source_digest;
+    }
+    if (body.prune_force !== undefined) {
+      deterministicBody.prune_force = body.prune_force;
     }
     return this.requestJson(
       "PreviewResponseV2",
       "POST",
       `/api/v2/repositories/${repo}/plan/preview`,
-      body,
+      deterministicBody,
       options,
     );
   }
@@ -659,66 +669,6 @@ export class AnvilApiClient {
       "PlanOutcomeV2",
       "POST",
       `/api/v2/repositories/${repo}/plan/confirm`,
-      body,
-      options,
-    );
-  }
-
-  async previewExecution(
-    repositoryId: string,
-    body: ExecutionPreviewRequest,
-    options?: RequestOptions,
-  ): Promise<ExecutionPreviewResponseV2> {
-    const repo = assertValidRepoId(repositoryId);
-    return this.requestJson(
-      "ExecutionPreviewResponseV2",
-      "POST",
-      `/api/v2/repositories/${repo}/execution/preview`,
-      body,
-      options,
-    );
-  }
-
-  async confirmExecution(
-    repositoryId: string,
-    body: ExecutionConfirmation,
-    options?: RequestOptions,
-  ): Promise<ExecutionStatusResponseV2> {
-    const repo = assertValidRepoId(repositoryId);
-    return this.requestJson(
-      "ExecutionStatusResponseV2",
-      "POST",
-      `/api/v2/repositories/${repo}/execution/confirm`,
-      body,
-      options,
-    );
-  }
-
-  async previewExecutionMetadata(
-    repositoryId: string,
-    body: MetadataPreviewRequest = {},
-    options?: RequestOptions,
-  ): Promise<ExecutionPreviewResponseV2> {
-    const repo = assertValidRepoId(repositoryId);
-    return this.requestJson(
-      "ExecutionPreviewResponseV2",
-      "POST",
-      `/api/v2/repositories/${repo}/execution/metadata/preview`,
-      body,
-      options,
-    );
-  }
-
-  async confirmExecutionMetadata(
-    repositoryId: string,
-    body: ExecutionConfirmation,
-    options?: RequestOptions,
-  ): Promise<ExecutionStatusResponseV2> {
-    const repo = assertValidRepoId(repositoryId);
-    return this.requestJson(
-      "ExecutionStatusResponseV2",
-      "POST",
-      `/api/v2/repositories/${repo}/execution/metadata/confirm`,
       body,
       options,
     );
@@ -769,10 +719,6 @@ export class AnvilApiClient {
 
   async getSettings(options?: RequestOptions): Promise<GlobalSettingsResponseV2> {
     return this.requestJson("GlobalSettingsResponseV2", "GET", "/api/v2/settings", undefined, options);
-  }
-
-  async getHarnesses(options?: RequestOptions): Promise<HarnessesResponseV2> {
-    return this.requestJson("HarnessesResponseV2", "GET", "/api/v2/harnesses", undefined, options);
   }
 
   private async requestJson<K extends keyof JsonResponses>(

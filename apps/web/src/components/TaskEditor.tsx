@@ -1,15 +1,12 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useState } from "react";
 import type {
   ClaimTelemetryV2,
-  ExecutionOptions,
-  ExecutionStatusResponseV2,
   MergeCheckResponseV2,
   TaskInspectionResponseV2,
   TaskReviseRequestV2,
 } from "../api/schema.generated";
 import { isWebTaskAction } from "../api/snapshotTypes";
 import { buildTaskDraftKey, useLocalDraft } from "../hooks/useLocalDraft";
-import { AgenticStrip } from "./AgenticStrip";
 import { ClaimTelemetryStrip } from "./ClaimTelemetryStrip";
 import { MarkdownPreview } from "./MarkdownPreview";
 import { ReviewCockpit } from "./ReviewCockpit";
@@ -31,10 +28,7 @@ export interface TaskEditorProps {
   inspection: TaskInspectionResponseV2;
   workflowEnabled: boolean;
   saving: boolean;
-  executionBusy: boolean;
   shortcutDisabled?: boolean;
-  executionStatus: ExecutionStatusResponseV2 | null;
-  capabilitiesStatus?: ExecutionStatusResponseV2 | null;
   snapshotClaimTelemetry?: ClaimTelemetryV2 | null;
   mergeCheck?: MergeCheckResponseV2 | null;
   mergeCheckLoading?: boolean;
@@ -47,13 +41,6 @@ export interface TaskEditorProps {
   onRequestAction: (actionId: string) => void;
   onRenewClaim?: (claimId?: string) => void;
   onCheckMerge?: () => void;
-  onPreviewRun: (options: ExecutionOptions, wallSeconds: number) => void;
-  onPreviewContinue: (
-    priorInspectionId: string,
-    options: ExecutionOptions,
-    wallSeconds: number,
-  ) => void;
-  onPreviewCapabilities: (options: ExecutionOptions) => void;
   onRegisterCasHandlers: (handlers: {
     getRetryRequest: (latest: TaskInspectionResponseV2) => {
       request: TaskReviseRequestV2;
@@ -171,10 +158,7 @@ export function TaskEditor({
   inspection,
   workflowEnabled,
   saving,
-  executionBusy,
   shortcutDisabled = false,
-  executionStatus,
-  capabilitiesStatus = null,
   snapshotClaimTelemetry = null,
   mergeCheck = null,
   mergeCheckLoading = false,
@@ -183,9 +167,6 @@ export function TaskEditor({
   onRequestAction,
   onRenewClaim,
   onCheckMerge,
-  onPreviewRun,
-  onPreviewContinue,
-  onPreviewCapabilities,
   onRegisterCasHandlers,
 }: TaskEditorProps) {
   const [activeTab, setActiveTab] = useState<TaskRightTab>("details");
@@ -209,7 +190,6 @@ export function TaskEditor({
   });
 
   const canEdit = workflowEnabled && inspection.editable;
-  const canRunExecution = inspection.execution?.run === true;
 
   const triggerSave = useCallback(() => {
     if (!canEdit || !dirty || saving) {
@@ -636,17 +616,6 @@ export function TaskEditor({
           </div>
         )}
       </div>
-
-      <AgenticStrip
-        workflowEnabled={workflowEnabled}
-        canRun={canRunExecution}
-        executionStatus={executionStatus}
-        capabilitiesStatus={capabilitiesStatus}
-        busy={executionBusy}
-        onPreviewRun={onPreviewRun}
-        onPreviewContinue={onPreviewContinue}
-        onPreviewCapabilities={onPreviewCapabilities}
-      />
     </div>
   );
 }
