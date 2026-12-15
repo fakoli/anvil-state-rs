@@ -3,14 +3,18 @@
 //!
 //! Security & correctness invariants:
 //! - Treats `findings.json` as untrusted input: validates schema/bounds, redacts secrets in place
-//!   without refusing credential-related findings, and NEVER invokes a shell.
+//!   without refusing credential-related findings, strips ANSI/control/bidi characters from stored
+//!   extracts, enforces store-aligned UTF-8 byte caps, and NEVER invokes a shell.
 //! - Executes ONLY the five counted test runners listed by `v0.5-automatic-proof` (`cargo test`,
 //!   `cargo nextest run`, `pytest`, `vitest`, `go test`) via direct argv exec inside the isolated
-//!   closing workspace (`copy/` + `build-dir/`, `ANVIL_RS_CLOSING=1`, scrubbed env).
+//!   closing workspace (`copy/` + `build-dir/`, `ANVIL_RS_CLOSING=1`, scrubbed env), rejecting
+//!   execution-hijacking and workspace-escaping runner flags.
 //! - Validates any reviewer `test_commit` against `changed_tests::is_test_or_harness_path`
-//!   (`v0.5-automatic-proof` T004) before retaining it under `refs/anvil/closing/<review>/<finding>`.
-//! - Confirms a finding ONLY when its counted test runs twice on the reviewed commit and fails
-//!   with at least one counted failing test both times.
+//!   (`v0.5-automatic-proof` T004) and retains it under `refs/anvil/closing/<review>/<finding>`
+//!   only once confirmed.
+//! - Resets `workspace.copy_dir` cleanly before each test run and confirms a finding ONLY when its
+//!   counted test runs twice on the reviewed commit and fails with at least one counted failing
+//!   test both times.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
@@ -20,9 +24,10 @@ use anvil_core::{
     ActorId, CheckOutcomeKind, ClosingFindingRecordedData, ClosingFindingStatus,
     ClosingFindingTestPhase, ClosingFindingTestRecordedData, ClosingRequirementResult,
     ClosingRequirementStatus, ClosingReviewRecordedData, ClosingReviewStatus, NoticeInput,
-    NoticeKind, PrdId, RawClosingFinding, RawClosingReport, RawClosingRequirementStatus, TaskId,
-    Timestamp, contains_disallowed_secret_input, is_bidi_control, is_collect_only_test_command,
-    parse_prd, parse_untrusted_closing_report, redact_text,
+    NoticeKind, PrdId, RawClosingFinding, RawClosingReport, RawClosingRequirement,
+    RawClosingRequirementStatus, TaskId, Timestamp, contains_disallowed_secret_input,
+    is_bidi_control, is_collect_only_test_command, parse_prd, parse_untrusted_closing_report,
+    redact_text,
 };
 use anvil_store::{ClosingReviewView, ReadOnlyStore, Store};
 
@@ -42,6 +47,13 @@ use crate::sanitize_notice_fallback_field;
 const MAX_REPORT_JSON_DEPTH: usize = 64;
 /// Default timeout for a single finding or requirement confirmation test run (5 minutes).
 pub const DEFAULT_FINDING_CHECK_TIMEOUT_SECS: u64 = 5 * 60;
+
+/// Store-aligned UTF-8 byte caps matching `Store::record_closing_finding`.
+const MAX_FINDING_TITLE_BYTES: usize = 512;
+const MAX_FINDING_IMPACT_BYTES: usize = 2048;
+const MAX_FINDING_REASON_BYTES: usize = 2048;
+const MAX_FINDING_CMD_BYTES: usize = 1024;
+const MAX_REQUIREMENT_CMD_BYTES: usize = 512;
 
 /// Configuration for verifying a closing-review report (`T003`, `R007`, `R008`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -118,8 +130,8 @@ pub struct ClosingReportVerification {
 /// Parse and strictly allowlist a counted test command without ever invoking a shell (`R008`, `T003`).
 ///
 /// Rejects empty commands, shell metacharacters, collect-only/list invocations, path-qualified
-/// binaries, and any executable outside the five counted test runners (`cargo test`,
-/// `cargo nextest run`, `pytest`, `vitest`, `go test`).
+/// binaries, execution-hijacking / workspace-escaping flags, and any executable outside the five
+/// counted test runners (`cargo test`, `cargo nextest run`, `pytest`, `vitest`, `go test`).
 pub fn parse_counted_test_command(command: &str) -> Result<ParsedCountedTestCommand, String> {
     let trimmed = command.trim();
     if trimmed.is_empty() {
@@ -155,7 +167,7 @@ pub fn parse_counted_test_command(command: &str) -> Result<ParsedCountedTestComm
 }
 
 /// Verify an untrusted closing-review `findings.json` report against `review`, execute counted
-/// tests inside `workspace`, retain valid test-only commits under `refs/anvil/closing/`, and
+/// tests inside `workspace`, retain confirmed test-only commits under `refs/anvil/closing/`, and
 /// persist findings, test runs, and requirement results to `store` (`T003`, `R007`, `R008`, `R014`).
 #[allow(clippy::too_many_arguments)]
 pub fn verify_closing_report(
@@ -170,6 +182,27 @@ pub fn verify_closing_report(
 ) -> Result<ClosingReportVerification, Refusal> {
     crate::require_not_closing_process("closing:verify_report")?;
 
+    // Re-read the persisted review so stale snapshots cannot attach findings to terminal reviews (`F007`).
+    let live_review = store
+        .list_closing_reviews(Some(&review.prd_id))?
+        .into_iter()
+        .find(|r| r.review_id == review.review_id)
+        .ok_or_else(|| {
+            Refusal::new(RefusalKind::NotFound)
+                .with_detail(format!("closing review {} was not found", review.review_id))
+        })?;
+    if matches!(
+        live_review.status,
+        ClosingReviewStatus::Completed
+            | ClosingReviewStatus::NotReviewed
+            | ClosingReviewStatus::Superseded
+    ) {
+        return Err(Refusal::new(RefusalKind::InvalidInput).with_detail(format!(
+            "closing review {} is already terminal ({:?})",
+            live_review.review_id, live_review.status
+        )));
+    }
+
     let max_bytes = usize::try_from(MAX_CLOSING_FINDINGS_BYTES).unwrap_or(2 * 1024 * 1024);
     let report =
         match parse_untrusted_closing_report(raw_report_json, max_bytes, MAX_REPORT_JSON_DEPTH) {
@@ -177,7 +210,7 @@ pub fn verify_closing_report(
             Err(reason) => {
                 return record_rejected_report(
                     store,
-                    review,
+                    &live_review,
                     Vec::new(),
                     &format!("failed review: {reason}"),
                     actor,
@@ -186,10 +219,10 @@ pub fn verify_closing_report(
             }
         };
 
-    if let Some(reason) = validate_report_header(&report, review) {
+    if let Some(reason) = validate_report_header(&report, &live_review) {
         return record_rejected_report(
             store,
-            review,
+            &live_review,
             Vec::new(),
             &format!("failed review: {reason}"),
             actor,
@@ -199,18 +232,18 @@ pub fn verify_closing_report(
 
     // Load the exact approved PRD requirements to enforce zero omitted requirements (`R007`, `AC5`).
     let ro = ReadOnlyStore::open_consistent_read(store.state_dir())?;
-    let approved_prd = ro.load_approved_prd(&review.prd_id)?;
-    if approved_prd.revision != review.approved_revision {
+    let approved_prd = ro.load_approved_prd(&live_review.prd_id)?;
+    if approved_prd.revision != live_review.approved_revision {
         return Err(
             Refusal::new(RefusalKind::StaleRevision).with_detail(format!(
                 "approved PRD {} moved to revision {} (expected {})",
-                review.prd_id, approved_prd.revision, review.approved_revision
+                live_review.prd_id, approved_prd.revision, live_review.approved_revision
             )),
         );
     }
     let parsed_prd = parse_prd(&approved_prd.markdown).map_err(|err| {
         Refusal::new(RefusalKind::CoreError)
-            .with_detail(format!("parse approved PRD {}: {err}", review.prd_id))
+            .with_detail(format!("parse approved PRD {}: {err}", live_review.prd_id))
     })?;
     let expected_req_ids: Vec<String> = parsed_prd
         .requirements
@@ -218,13 +251,13 @@ pub fn verify_closing_report(
         .map(|r| r.id.clone())
         .collect();
 
-    let mut reported_reqs: BTreeMap<String, &anvil_core::RawClosingRequirement> = BTreeMap::new();
+    let mut reported_reqs: BTreeMap<String, &RawClosingRequirement> = BTreeMap::new();
     for req in &report.requirements {
         let key = req.req_id.trim().to_owned();
         if key.is_empty() {
             return record_rejected_report(
                 store,
-                review,
+                &live_review,
                 Vec::new(),
                 "failed review: report contained an empty requirement ID",
                 actor,
@@ -234,7 +267,7 @@ pub fn verify_closing_report(
         if reported_reqs.insert(key.clone(), req).is_some() {
             return record_rejected_report(
                 store,
-                review,
+                &live_review,
                 Vec::new(),
                 &format!("failed review: report listed duplicate requirement `{key}`"),
                 actor,
@@ -243,17 +276,29 @@ pub fn verify_closing_report(
         }
     }
 
-    let omitted_requirements: Vec<String> = expected_req_ids
-        .iter()
-        .filter(|id| !reported_reqs.contains_key(*id))
-        .cloned()
-        .collect();
+    let mut omitted_requirements: Vec<String> = Vec::new();
+    let mut ordered_reqs: Vec<(&str, &RawClosingRequirement)> =
+        Vec::with_capacity(expected_req_ids.len());
+    for req_id in &expected_req_ids {
+        if let Some(raw_req) = reported_reqs.get(req_id).copied() {
+            ordered_reqs.push((req_id.as_str(), raw_req));
+        } else {
+            omitted_requirements.push(req_id.clone());
+        }
+    }
     if !omitted_requirements.is_empty() {
         let reason = format!(
             "failed review: report omitted requirement(s): {}",
             omitted_requirements.join(", ")
         );
-        return record_rejected_report(store, review, omitted_requirements, &reason, actor, now);
+        return record_rejected_report(
+            store,
+            &live_review,
+            omitted_requirements,
+            &reason,
+            actor,
+            now,
+        );
     }
 
     let expected_req_set: BTreeSet<&str> = expected_req_ids.iter().map(String::as_str).collect();
@@ -262,20 +307,19 @@ pub fn verify_closing_report(
         Vec::with_capacity(report.findings.len());
     let mut broken_req_ids: BTreeSet<String> = BTreeSet::new();
 
+    // Evaluate all findings in memory first so mid-run errors never leave partial findings (`F007`).
     for (idx, raw_finding) in report.findings.iter().enumerate() {
-        let finding_id = format!("{}-F{:03}", review.review_id, idx + 1);
-        let verified = verify_one_finding(
-            store,
+        let finding_id = format!("{}-F{:03}", live_review.review_id, idx + 1);
+        let verified = evaluate_one_finding(
+            store.state_dir(),
             repo_dir,
             workspace,
-            review,
+            &live_review,
             &finding_id,
             raw_finding,
             &expected_req_set,
             timeout_secs,
             config,
-            actor,
-            now,
         )?;
         if verified.status == ClosingFindingStatus::Confirmed
             && let Some(ref req_id) = verified.requirement_id
@@ -285,73 +329,73 @@ pub fn verify_closing_report(
         verified_findings.push(verified);
     }
 
-    // Ensure copy_dir is clean at the reviewed commit before running requirement checks.
-    reset_copy_dir_to_commit(&workspace.copy_dir, &review.integrated_commit)?;
-
-    let mut requirement_results = Vec::with_capacity(expected_req_ids.len());
-    for req_id in &expected_req_ids {
-        let Some(raw_req) = reported_reqs.get(req_id).copied() else {
-            continue;
-        };
-        let sanitized_cmd = raw_req
-            .test_command
-            .as_deref()
-            .map(|c| sanitize_untrusted_text(c, 512, ""))
-            .filter(|c| !c.is_empty());
-
+    let mut requirement_results = Vec::with_capacity(ordered_reqs.len());
+    for (req_id, raw_req) in ordered_reqs {
         let result = if broken_req_ids.contains(req_id) {
             ClosingRequirementResult {
-                requirement_id: req_id.clone(),
+                requirement_id: req_id.to_owned(),
                 status: ClosingRequirementStatus::Broken,
-                test_command: sanitized_cmd,
+                test_command: sanitize_optional_req_cmd(raw_req.test_command.as_deref()),
                 reason: Some("broken by confirmed failing test".to_owned()),
             }
         } else {
             match raw_req.status {
                 RawClosingRequirementStatus::NotMet => ClosingRequirementResult {
-                    requirement_id: req_id.clone(),
+                    requirement_id: req_id.to_owned(),
                     status: ClosingRequirementStatus::ReportedNotMet,
-                    test_command: sanitized_cmd,
+                    test_command: sanitize_optional_req_cmd(raw_req.test_command.as_deref()),
                     reason: Some(
                         "reported not met without a confirmed failing test (creates no work)"
                             .to_owned(),
                     ),
                 },
                 RawClosingRequirementStatus::CouldNotTell => ClosingRequirementResult {
-                    requirement_id: req_id.clone(),
+                    requirement_id: req_id.to_owned(),
                     status: ClosingRequirementStatus::NotShown,
-                    test_command: sanitized_cmd,
+                    test_command: sanitize_optional_req_cmd(raw_req.test_command.as_deref()),
                     reason: Some("reviewer reported could not tell".to_owned()),
                 },
                 RawClosingRequirementStatus::Met => verify_requirement_met(
                     store.state_dir(),
                     workspace,
+                    &live_review.integrated_commit,
                     req_id,
                     raw_req.test_command.as_deref(),
                     timeout_secs,
                     config,
-                ),
+                )?,
             }
         };
         requirement_results.push(result);
     }
 
-    let _ = store.record_closing_review(
+    // Commit review completion first and verify `recorded.is_some()` before persisting findings (`F007`).
+    let recorded = store.record_closing_review(
         ClosingReviewRecordedData {
-            review_id: review.review_id.clone(),
-            prd_id: review.prd_id.clone(),
-            approved_revision: review.approved_revision,
-            result_key: review.result_key.clone(),
-            task_commits: review.task_commits.clone(),
-            integrated_commit: review.integrated_commit.clone(),
+            review_id: live_review.review_id.clone(),
+            prd_id: live_review.prd_id.clone(),
+            approved_revision: live_review.approved_revision,
+            result_key: live_review.result_key.clone(),
+            task_commits: live_review.task_commits.clone(),
+            integrated_commit: live_review.integrated_commit.clone(),
             status: ClosingReviewStatus::Completed,
-            manual: review.manual,
+            manual: live_review.manual,
             reason: None,
             requirement_results: requirement_results.clone(),
         },
         actor.clone(),
         now,
     )?;
+    if recorded.is_none() {
+        return Err(Refusal::new(RefusalKind::InvalidInput).with_detail(format!(
+            "closing review {} was already completed or superseded before verification could commit",
+            live_review.review_id
+        )));
+    }
+
+    for verified in &verified_findings {
+        persist_verified_finding(store, &live_review, verified, actor, now)?;
+    }
 
     let confirmed_count = verified_findings
         .iter()
@@ -376,8 +420,8 @@ pub fn verify_closing_report(
         .count();
 
     Ok(ClosingReportVerification {
-        review_id: review.review_id.clone(),
-        prd_id: review.prd_id.clone(),
+        review_id: live_review.review_id,
+        prd_id: live_review.prd_id,
         accepted: true,
         review_status: ClosingReviewStatus::Completed,
         rejection_reason: None,
@@ -393,9 +437,14 @@ pub fn verify_closing_report(
     })
 }
 
+fn sanitize_optional_req_cmd(raw: Option<&str>) -> Option<String> {
+    raw.map(|c| sanitize_untrusted_text(c, MAX_REQUIREMENT_CMD_BYTES, ""))
+        .filter(|c| !c.is_empty())
+}
+
 #[allow(clippy::too_many_arguments)]
-fn verify_one_finding(
-    store: &Store,
+fn evaluate_one_finding(
+    state_dir: &Path,
     repo_dir: &Path,
     workspace: &ClosingReviewWorkspace,
     review: &ClosingReviewView,
@@ -404,13 +453,19 @@ fn verify_one_finding(
     expected_req_set: &BTreeSet<&str>,
     timeout_secs: u64,
     config: &ClosingVerificationConfig,
-    actor: &ActorId,
-    now: Timestamp,
 ) -> Result<VerifiedClosingFinding, Refusal> {
-    let title = sanitize_untrusted_text(&raw.title, 480, "(untitled finding)");
-    let user_impact = sanitize_untrusted_text(&raw.user_impact, 1900, "(user impact not provided)");
+    let title = sanitize_untrusted_text(&raw.title, MAX_FINDING_TITLE_BYTES, "(untitled finding)");
+    let user_impact = sanitize_untrusted_text(
+        &raw.user_impact,
+        MAX_FINDING_IMPACT_BYTES,
+        "(user impact not provided)",
+    );
     let raw_cmd_trimmed = raw.test_command.trim();
-    let display_cmd = sanitize_untrusted_text(raw_cmd_trimmed, 1024, "(missing test command)");
+    let display_cmd = sanitize_untrusted_text(
+        raw_cmd_trimmed,
+        MAX_FINDING_CMD_BYTES,
+        "(missing test command)",
+    );
 
     let requirement_id = raw
         .requirement_id
@@ -425,18 +480,50 @@ fn verify_one_finding(
         .filter(|s| !s.is_empty())
         .and_then(|s| TaskId::new(s).ok());
 
-    let mut test_commit_ref: Option<String> = None;
-    let mut rejected_non_test_paths: Vec<String> = Vec::new();
     let mut runs: Vec<ClosingFindingTestRecordedData> = Vec::new();
 
     // 1. Validate the test command BEFORE running anything (`R008`, `AC3`).
     let parsed_cmd = match parse_counted_test_command(raw_cmd_trimmed) {
         Ok(parsed) => parsed,
         Err(reason) => {
-            return persist_verified_finding(
-                store,
-                review,
-                VerifiedClosingFinding {
+            return Ok(VerifiedClosingFinding {
+                finding_id: finding_id.to_owned(),
+                title,
+                user_impact,
+                test_command: display_cmd,
+                requirement_id,
+                high_impact: raw.high_impact,
+                test_commit_ref: None,
+                linked_task_id,
+                status: ClosingFindingStatus::Unconfirmed,
+                status_reason: Some(sanitize_untrusted_text(
+                    &reason,
+                    MAX_FINDING_REASON_BYTES,
+                    "unsupported command",
+                )),
+                runs: Vec::new(),
+                rejected_non_test_paths: Vec::new(),
+            });
+        }
+    };
+
+    // 2. If the reviewer supplied a `test_commit`, validate paths against Automatic Proof T004
+    //    and checkout in `copy_dir`; retain under `refs/anvil/closing/` only if confirmed (`F005`).
+    let mut target_commit = review.integrated_commit.clone();
+    let mut validated_test_commit: Option<String> = None;
+    if let Some(raw_commit) = raw
+        .test_commit
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        match validate_and_checkout_test_commit(&workspace.copy_dir, review, raw_commit) {
+            Ok(commit_oid) => {
+                target_commit = commit_oid.clone();
+                validated_test_commit = Some(commit_oid);
+            }
+            Err(rej) => {
+                return Ok(VerifiedClosingFinding {
                     finding_id: finding_id.to_owned(),
                     title,
                     user_impact,
@@ -447,81 +534,22 @@ fn verify_one_finding(
                     linked_task_id,
                     status: ClosingFindingStatus::Unconfirmed,
                     status_reason: Some(sanitize_untrusted_text(
-                        &reason,
-                        512,
-                        "unsupported command",
+                        &rej.reason,
+                        MAX_FINDING_REASON_BYTES,
+                        "invalid reviewer test commit",
                     )),
                     runs: Vec::new(),
-                    rejected_non_test_paths: Vec::new(),
-                },
-                actor,
-                now,
-            );
-        }
-    };
-
-    // 2. If the reviewer supplied a `test_commit`, validate paths against Automatic Proof T004
-    //    and retain under `refs/anvil/closing/` before executing (`R007`, `R014`, `AC4`).
-    let mut target_commit = review.integrated_commit.clone();
-    let mut checked_out_test_commit = false;
-    if let Some(raw_commit) = raw
-        .test_commit
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        match validate_and_retain_test_commit(
-            repo_dir,
-            &workspace.copy_dir,
-            review,
-            finding_id,
-            raw_commit,
-        ) {
-            Ok((retained_ref, commit_oid)) => {
-                test_commit_ref = Some(retained_ref);
-                target_commit = commit_oid;
-                checked_out_test_commit = true;
-            }
-            Err(rej) => {
-                rejected_non_test_paths = rej.non_test_paths;
-                return persist_verified_finding(
-                    store,
-                    review,
-                    VerifiedClosingFinding {
-                        finding_id: finding_id.to_owned(),
-                        title,
-                        user_impact,
-                        test_command: display_cmd,
-                        requirement_id,
-                        high_impact: raw.high_impact,
-                        test_commit_ref: None,
-                        linked_task_id,
-                        status: ClosingFindingStatus::Unconfirmed,
-                        status_reason: Some(sanitize_untrusted_text(
-                            &rej.reason,
-                            1024,
-                            "invalid reviewer test commit",
-                        )),
-                        runs: Vec::new(),
-                        rejected_non_test_paths,
-                    },
-                    actor,
-                    now,
-                );
+                    rejected_non_test_paths: rej.non_test_paths,
+                });
             }
         }
     } else {
         reset_copy_dir_to_commit(&workspace.copy_dir, &review.integrated_commit)?;
     }
 
-    // 3. Execute the counted test up to twice on `target_commit` (`R008`, `AC1`, `AC2`).
-    let run1 = execute_counted_test_once(
-        store.state_dir(),
-        workspace,
-        &parsed_cmd,
-        timeout_secs,
-        config,
-    );
+    // 3. Execute the counted test up to twice on `target_commit`, resetting `copy_dir` between
+    //    run 1 and run 2 so side effects never leak across runs (`R008`, `AC1`, `AC2`, `F006`).
+    let run1 = execute_counted_test_once(state_dir, workspace, &parsed_cmd, timeout_secs, config);
     runs.push(ClosingFindingTestRecordedData {
         review_id: review.review_id.clone(),
         finding_id: finding_id.to_owned(),
@@ -538,13 +566,9 @@ fn verify_one_finding(
     });
 
     let (status, status_reason) = if run1.counted_failure {
-        let run2 = execute_counted_test_once(
-            store.state_dir(),
-            workspace,
-            &parsed_cmd,
-            timeout_secs,
-            config,
-        );
+        reset_copy_dir_to_commit(&workspace.copy_dir, &target_commit)?;
+        let run2 =
+            execute_counted_test_once(state_dir, workspace, &parsed_cmd, timeout_secs, config);
         runs.push(ClosingFindingTestRecordedData {
             review_id: review.review_id.clone(),
             finding_id: finding_id.to_owned(),
@@ -570,49 +594,66 @@ fn verify_one_finding(
         } else {
             (
                 ClosingFindingStatus::Unconfirmed,
-                Some(format!(
-                    "second run did not confirm failure: {}",
-                    run2.reason
+                Some(sanitize_untrusted_text(
+                    &format!("second run did not confirm failure: {}", run2.reason),
+                    MAX_FINDING_REASON_BYTES,
+                    "second run did not confirm failure",
                 )),
             )
         }
     } else {
-        (ClosingFindingStatus::Unconfirmed, Some(run1.reason))
+        (
+            ClosingFindingStatus::Unconfirmed,
+            Some(sanitize_untrusted_text(
+                &run1.reason,
+                MAX_FINDING_REASON_BYTES,
+                "unconfirmed",
+            )),
+        )
     };
 
-    if checked_out_test_commit {
+    // Retain the validated test-only commit under `refs/anvil/closing/` ONLY when confirmed (`F005`).
+    let test_commit_ref = if status == ClosingFindingStatus::Confirmed
+        && let Some(ref commit_oid) = validated_test_commit
+    {
+        Some(retain_confirmed_test_commit(
+            repo_dir,
+            &workspace.copy_dir,
+            review,
+            finding_id,
+            commit_oid,
+        )?)
+    } else {
+        None
+    };
+
+    if validated_test_commit.is_some() {
         reset_copy_dir_to_commit(&workspace.copy_dir, &review.integrated_commit)?;
     }
 
-    persist_verified_finding(
-        store,
-        review,
-        VerifiedClosingFinding {
-            finding_id: finding_id.to_owned(),
-            title,
-            user_impact,
-            test_command: display_cmd,
-            requirement_id,
-            high_impact: raw.high_impact,
-            test_commit_ref,
-            linked_task_id,
-            status,
-            status_reason,
-            runs,
-            rejected_non_test_paths,
-        },
-        actor,
-        now,
-    )
+    Ok(VerifiedClosingFinding {
+        finding_id: finding_id.to_owned(),
+        title,
+        user_impact,
+        test_command: display_cmd,
+        requirement_id,
+        high_impact: raw.high_impact,
+        test_commit_ref,
+        linked_task_id,
+        status,
+        status_reason,
+        runs,
+        rejected_non_test_paths: Vec::new(),
+    })
 }
 
 fn persist_verified_finding(
     store: &Store,
     review: &ClosingReviewView,
-    verified: VerifiedClosingFinding,
+    verified: &VerifiedClosingFinding,
     actor: &ActorId,
     now: Timestamp,
-) -> Result<VerifiedClosingFinding, Refusal> {
+) -> Result<(), Refusal> {
     let _ = store.record_closing_finding(
         ClosingFindingRecordedData {
             finding_id: verified.finding_id.clone(),
@@ -639,53 +680,64 @@ fn persist_verified_finding(
             .unwrap_or(now);
         let _ = store.record_closing_finding_test(run.clone(), actor.clone(), run_ts)?;
     }
-    Ok(verified)
+    Ok(())
 }
 
 fn verify_requirement_met(
     state_dir: &Path,
     workspace: &ClosingReviewWorkspace,
+    integrated_commit: &str,
     req_id: &str,
     raw_command: Option<&str>,
     timeout_secs: u64,
     config: &ClosingVerificationConfig,
-) -> ClosingRequirementResult {
+) -> Result<ClosingRequirementResult, Refusal> {
     let Some(cmd_raw) = raw_command.map(str::trim).filter(|s| !s.is_empty()) else {
-        return ClosingRequirementResult {
+        return Ok(ClosingRequirementResult {
             requirement_id: req_id.to_owned(),
             status: ClosingRequirementStatus::NotShown,
             test_command: None,
             reason: Some("marked met without a test command".to_owned()),
-        };
+        });
     };
-    let display_cmd = sanitize_untrusted_text(cmd_raw, 512, "");
+    let display_cmd = sanitize_untrusted_text(cmd_raw, MAX_REQUIREMENT_CMD_BYTES, "");
     let parsed = match parse_counted_test_command(cmd_raw) {
         Ok(p) => p,
         Err(reason) => {
-            return ClosingRequirementResult {
+            return Ok(ClosingRequirementResult {
                 requirement_id: req_id.to_owned(),
                 status: ClosingRequirementStatus::NotShown,
                 test_command: Some(display_cmd),
-                reason: Some(sanitize_untrusted_text(&reason, 512, "unsupported command")),
-            };
+                reason: Some(sanitize_untrusted_text(
+                    &reason,
+                    MAX_FINDING_REASON_BYTES,
+                    "unsupported command",
+                )),
+            });
         }
     };
 
+    // Reset copy_dir cleanly before every requirement check (`F006`).
+    reset_copy_dir_to_commit(&workspace.copy_dir, integrated_commit)?;
     let run = execute_counted_test_once(state_dir, workspace, &parsed, timeout_secs, config);
     if run.outcome == CheckOutcomeKind::Passed && run.test_count.is_some_and(|n| n >= 1) {
-        ClosingRequirementResult {
+        Ok(ClosingRequirementResult {
             requirement_id: req_id.to_owned(),
             status: ClosingRequirementStatus::Shown,
             test_command: Some(display_cmd),
             reason: None,
-        }
+        })
     } else {
-        ClosingRequirementResult {
+        Ok(ClosingRequirementResult {
             requirement_id: req_id.to_owned(),
             status: ClosingRequirementStatus::NotShown,
             test_command: Some(display_cmd),
-            reason: Some(run.reason),
-        }
+            reason: Some(sanitize_untrusted_text(
+                &run.reason,
+                MAX_FINDING_REASON_BYTES,
+                "test did not pass",
+            )),
+        })
     }
 }
 
@@ -727,7 +779,7 @@ fn execute_counted_test_once(
                 outcome: CheckOutcomeKind::CouldNotRun,
                 exit_code: None,
                 test_count: None,
-                output_extract: bound_extract(&detail),
+                output_extract: sanitize_multiline_output_extract(&detail),
                 duration_ms: 0,
                 counted_failure: false,
                 reason: format!("test could not start: {detail}"),
@@ -744,7 +796,7 @@ fn execute_counted_test_once(
         (true, false) => check_out.stderr.clone(),
         (false, false) => format!("{}\n{}", check_out.stdout, check_out.stderr),
     };
-    let extract = bound_extract(&combined);
+    let extract = sanitize_multiline_output_extract(&combined);
     let lower_stderr = check_out.stderr.to_ascii_lowercase();
 
     if check_out.timed_out {
@@ -845,13 +897,11 @@ struct TestCommitRejection {
     non_test_paths: Vec<String>,
 }
 
-fn validate_and_retain_test_commit(
-    repo_dir: &Path,
+fn validate_and_checkout_test_commit(
     copy_dir: &Path,
     review: &ClosingReviewView,
-    finding_id: &str,
     raw_commit: &str,
-) -> Result<(String, String), TestCommitRejection> {
+) -> Result<String, TestCommitRejection> {
     if !is_full_hex_oid(raw_commit) {
         return Err(TestCommitRejection {
             reason: format!(
@@ -929,29 +979,6 @@ fn validate_and_retain_test_commit(
         });
     }
 
-    let ref_name = format!("refs/anvil/closing/{}/{}", review.review_id, finding_id);
-    let refspec = format!("{raw_commit}:{ref_name}");
-    let fetch_out = git_command(repo_dir)
-        .arg("fetch")
-        .arg("--no-tags")
-        .arg("--")
-        .arg(copy_dir)
-        .arg(&refspec)
-        .output()
-        .map_err(|err| TestCommitRejection {
-            reason: format!("retain reviewer test_commit under {ref_name} failed: {err}"),
-            non_test_paths: Vec::new(),
-        })?;
-    if !fetch_out.status.success() {
-        return Err(TestCommitRejection {
-            reason: format!(
-                "retain reviewer test_commit under {ref_name} failed: {}",
-                sanitize_notice_fallback_field(&String::from_utf8_lossy(&fetch_out.stderr), 160)
-            ),
-            non_test_paths: Vec::new(),
-        });
-    }
-
     reset_copy_dir_to_commit(copy_dir, raw_commit).map_err(|refusal| TestCommitRejection {
         reason: refusal
             .detail()
@@ -960,7 +987,43 @@ fn validate_and_retain_test_commit(
         non_test_paths: Vec::new(),
     })?;
 
-    Ok((ref_name, raw_commit.to_owned()))
+    Ok(raw_commit.to_owned())
+}
+
+fn retain_confirmed_test_commit(
+    repo_dir: &Path,
+    copy_dir: &Path,
+    review: &ClosingReviewView,
+    finding_id: &str,
+    commit_oid: &str,
+) -> Result<String, Refusal> {
+    let ref_name = format!("refs/anvil/closing/{}/{}", review.review_id, finding_id);
+    let refspec = format!("{commit_oid}:{ref_name}");
+    let fetch_out = git_command(repo_dir)
+        .env("GIT_CONFIG_COUNT", "1")
+        .env("GIT_CONFIG_KEY_0", "uploadpack.allowAnySHA1InWant")
+        .env("GIT_CONFIG_VALUE_0", "true")
+        .arg("fetch")
+        .arg("--force")
+        .arg("--no-tags")
+        .arg("--")
+        .arg(copy_dir)
+        .arg(&refspec)
+        .output()
+        .map_err(|err| {
+            Refusal::new(RefusalKind::IoError).with_detail(format!(
+                "retain reviewer test_commit under {ref_name} failed: {err}"
+            ))
+        })?;
+    if !fetch_out.status.success() {
+        return Err(
+            Refusal::new(RefusalKind::GitCommandFailed).with_detail(format!(
+                "retain reviewer test_commit under {ref_name} failed: {}",
+                sanitize_notice_fallback_field(&String::from_utf8_lossy(&fetch_out.stderr), 160)
+            )),
+        );
+    }
+    Ok(ref_name)
 }
 
 fn reset_copy_dir_to_commit(copy_dir: &Path, commit_oid: &str) -> Result<(), Refusal> {
@@ -1160,26 +1223,63 @@ fn tokenize_shell_free(input: &str) -> Result<Vec<String>, String> {
     Ok(tokens)
 }
 
+fn find_forbidden_flag<'a>(args: &'a [String], forbidden: &[&str]) -> Option<&'a str> {
+    for arg in args {
+        for &flag in forbidden {
+            if arg == flag
+                || arg
+                    .strip_prefix(flag)
+                    .is_some_and(|rest| rest.starts_with('='))
+            {
+                return Some(arg.as_str());
+            }
+        }
+    }
+    None
+}
+
 fn classify_allowlisted_runner(program: &str, args: &[String]) -> Result<TestRunnerKind, String> {
+    const CARGO_FORBIDDEN: &[&str] = &[
+        "--no-run",
+        "--list",
+        "--config",
+        "-Z",
+        "--target-dir",
+        "--manifest-path",
+        "--config-file",
+    ];
+    const PYTEST_FORBIDDEN: &[&str] = &["--collect-only", "--co", "-o", "--override-ini", "-c"];
+    const VITEST_FORBIDDEN: &[&str] = &["list", "--list", "--config", "-c", "--root", "--dir"];
+    const GO_FORBIDDEN: &[&str] = &[
+        "-exec",
+        "--exec",
+        "-toolexec",
+        "--toolexec",
+        "-c",
+        "--c",
+        "-list",
+        "--list",
+        "-o",
+        "--o",
+        "-modfile",
+        "--modfile",
+        "-overlay",
+        "--overlay",
+    ];
+
     let prog_lower = program.to_ascii_lowercase();
     match prog_lower.as_str() {
         "cargo" => match args.first().map(String::as_str) {
             Some("test") => {
-                if args
-                    .iter()
-                    .any(|a| a == "--no-run" || a == "--list" || a.starts_with("--list="))
-                {
-                    return Err("cargo test with --no-run or --list does not run tests".to_owned());
+                if let Some(bad) = find_forbidden_flag(&args[1..], CARGO_FORBIDDEN) {
+                    return Err(format!("disallowed cargo test flag `{bad}`"));
                 }
                 Ok(TestRunnerKind::CargoTest)
             }
             Some("nextest") => match args.get(1).map(String::as_str) {
                 Some("run") => {
-                    if args.iter().any(|a| a == "--no-run" || a == "--list") {
-                        return Err(
-                            "cargo nextest run with --no-run or --list does not run tests"
-                                .to_owned(),
-                        );
+                    if let Some(bad) = find_forbidden_flag(&args[2..], CARGO_FORBIDDEN) {
+                        return Err(format!("disallowed cargo nextest flag `{bad}`"));
                     }
                     Ok(TestRunnerKind::CargoNextest)
                 }
@@ -1191,11 +1291,8 @@ fn classify_allowlisted_runner(program: &str, args: &[String]) -> Result<TestRun
             ),
         },
         "pytest" | "py.test" => {
-            if args
-                .iter()
-                .any(|a| a == "--collect-only" || a == "--co" || a.starts_with("--collect-only="))
-            {
-                return Err("pytest --collect-only does not run tests".to_owned());
+            if let Some(bad) = find_forbidden_flag(args, PYTEST_FORBIDDEN) {
+                return Err(format!("disallowed pytest flag `{bad}`"));
             }
             Ok(TestRunnerKind::Pytest)
         }
@@ -1203,10 +1300,8 @@ fn classify_allowlisted_runner(program: &str, args: &[String]) -> Result<TestRun
             if args.first().map(String::as_str) == Some("-m")
                 && matches!(args.get(1).map(String::as_str), Some("pytest" | "py.test"))
             {
-                if args.iter().any(|a| {
-                    a == "--collect-only" || a == "--co" || a.starts_with("--collect-only=")
-                }) {
-                    return Err("pytest --collect-only does not run tests".to_owned());
+                if let Some(bad) = find_forbidden_flag(&args[2..], PYTEST_FORBIDDEN) {
+                    return Err(format!("disallowed pytest flag `{bad}`"));
                 }
                 Ok(TestRunnerKind::Pytest)
             } else {
@@ -1216,30 +1311,39 @@ fn classify_allowlisted_runner(program: &str, args: &[String]) -> Result<TestRun
             }
         }
         "vitest" => {
-            if args.iter().any(|a| a == "list" || a == "--list") {
-                return Err("vitest list does not run tests".to_owned());
+            if let Some(bad) = find_forbidden_flag(args, VITEST_FORBIDDEN) {
+                return Err(format!("disallowed vitest flag `{bad}`"));
             }
             Ok(TestRunnerKind::Vitest)
         }
-        "npx" | "pnpm" => {
-            if args.first().map(String::as_str) == Some("vitest") {
-                if args.iter().any(|a| a == "list" || a == "--list") {
-                    return Err("vitest list does not run tests".to_owned());
+        "npx" => {
+            if matches!(
+                args.first().map(String::as_str),
+                Some("--no-install" | "--no")
+            ) && args.get(1).map(String::as_str) == Some("vitest")
+            {
+                if let Some(bad) = find_forbidden_flag(&args[2..], VITEST_FORBIDDEN) {
+                    return Err(format!("disallowed vitest flag `{bad}`"));
                 }
                 Ok(TestRunnerKind::Vitest)
             } else {
-                Err(format!(
-                    "unsupported program `{program}` (only `{program} vitest` is a supported counted test runner)"
-                ))
+                Err("npx must specify `--no-install vitest` (or `--no vitest`) to prevent package downloads".to_owned())
+            }
+        }
+        "pnpm" => {
+            if args.first().map(String::as_str) == Some("vitest") {
+                if let Some(bad) = find_forbidden_flag(&args[1..], VITEST_FORBIDDEN) {
+                    return Err(format!("disallowed vitest flag `{bad}`"));
+                }
+                Ok(TestRunnerKind::Vitest)
+            } else {
+                Err("unsupported program `pnpm` (only `pnpm vitest` is a supported counted test runner)".to_owned())
             }
         }
         "go" => {
             if args.first().map(String::as_str) == Some("test") {
-                if args
-                    .iter()
-                    .any(|a| a == "-c" || a == "-list" || a.starts_with("-list="))
-                {
-                    return Err("go test with -c or -list does not run tests".to_owned());
+                if let Some(bad) = find_forbidden_flag(&args[1..], GO_FORBIDDEN) {
+                    return Err(format!("disallowed go test flag `{bad}`"));
                 }
                 Ok(TestRunnerKind::GoTest)
             } else {
@@ -1253,9 +1357,72 @@ fn classify_allowlisted_runner(program: &str, args: &[String]) -> Result<TestRun
     }
 }
 
-/// Sanitize and redact an untrusted closing-report text field IN PLACE without refusing the report
-/// (`R007`: findings about credential handling may name credentials, so redaction replaces them).
-fn sanitize_untrusted_text(raw: &str, max_chars: usize, fallback: &str) -> String {
+/// Strip ANSI CSI/OSC escape sequences, non-whitespace control characters, and Unicode bidi
+/// controls from runner output before redacting and bounding to `MAX_EXTRACT_BYTES` (`F001`).
+fn sanitize_multiline_output_extract(raw: &str) -> String {
+    let stripped = strip_ansi_escapes(raw);
+    let cleaned: String = stripped
+        .chars()
+        .filter(|&c| !is_bidi_control(c) && (!c.is_control() || matches!(c, '\n' | '\r' | '\t')))
+        .collect();
+    bound_extract(&cleaned)
+}
+
+fn strip_ansi_escapes(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '\x1b' {
+            out.push(c);
+            continue;
+        }
+        match chars.peek().copied() {
+            // CSI sequence: ESC [ ... <0x40..=0x7E>
+            Some('[') => {
+                let _ = chars.next();
+                for next in chars.by_ref() {
+                    if ('@'..='~').contains(&next) {
+                        break;
+                    }
+                }
+            }
+            // OSC sequence: ESC ] ... (BEL | ESC \)
+            Some(']') => {
+                let _ = chars.next();
+                while let Some(next) = chars.next() {
+                    if next == '\x07' {
+                        break;
+                    }
+                    if next == '\x1b' && chars.peek() == Some(&'\\') {
+                        let _ = chars.next();
+                        break;
+                    }
+                }
+            }
+            // Two-byte escape sequence (e.g. ESC ( B)
+            Some(_) => {
+                let _ = chars.next();
+            }
+            None => {}
+        }
+    }
+    out
+}
+
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_owned();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s[..end].to_owned()
+}
+
+/// Sanitize and redact an untrusted closing-report text field IN PLACE without refusing the report,
+/// enforcing a strict UTF-8 byte ceiling matching `Store::record_closing_finding` (`R007`, `F002`).
+fn sanitize_untrusted_text(raw: &str, max_bytes: usize, fallback: &str) -> String {
     let redacted = redact_text(raw);
     let collapsed: String = redacted
         .chars()
@@ -1276,5 +1443,10 @@ fn sanitize_untrusted_text(raw: &str, max_chars: usize, fallback: &str) -> Strin
     } else {
         trimmed.to_owned()
     };
-    safe.chars().take(max_chars).collect()
+    let bounded = truncate_utf8_bytes(&safe, max_bytes);
+    if bounded.trim().is_empty() {
+        truncate_utf8_bytes(fallback, max_bytes)
+    } else {
+        bounded
+    }
 }

@@ -240,6 +240,94 @@ Core feature.
 - `cargo test --locked -p demo`
 ";
 
+#[test]
+fn t003_allowlist_and_all_five_runners_failed_count_parsers() {
+    use anvil_actions::judge::{TestRunnerKind, parse_runner_failed_test_count};
+
+    // Unsupported programs, shell operators, path-qualified binaries, and collect-only flags
+    assert!(parse_counted_test_command("false").is_err());
+    assert!(parse_counted_test_command("grep foo src/lib.rs").is_err());
+    assert!(parse_counted_test_command("sh -c 'cargo test'").is_err());
+    assert!(parse_counted_test_command("cargo test; false").is_err());
+    assert!(parse_counted_test_command("/usr/bin/pytest -q").is_err());
+    assert!(parse_counted_test_command("cargo test --no-run").is_err());
+    assert!(parse_counted_test_command("pytest --collect-only").is_err());
+
+    // F004: Execution-hijacking and workspace-escaping runner flags must be rejected
+    assert!(parse_counted_test_command("go test -exec sh ./...").is_err());
+    assert!(parse_counted_test_command("go test -toolexec=sh ./...").is_err());
+    assert!(parse_counted_test_command("go test --list . ./...").is_err());
+    assert!(parse_counted_test_command("cargo test --config build.rustc-wrapper=sh").is_err());
+    assert!(parse_counted_test_command("cargo test --target-dir /tmp/escape").is_err());
+    assert!(parse_counted_test_command("cargo test --manifest-path /tmp/Cargo.toml").is_err());
+    assert!(parse_counted_test_command("cargo nextest run --config-file /tmp/bad.toml").is_err());
+    assert!(parse_counted_test_command("npx vitest run").is_err());
+
+    // Valid counted runner commands
+    assert!(parse_counted_test_command("cargo test --locked -p anvil-core").is_ok());
+    assert!(parse_counted_test_command("cargo nextest run --locked").is_ok());
+    assert!(parse_counted_test_command("pytest -q tests/test_ok.py").is_ok());
+    assert!(parse_counted_test_command("vitest run").is_ok());
+    assert!(parse_counted_test_command("npx --no-install vitest run").is_ok());
+    assert!(parse_counted_test_command("go test ./...").is_ok());
+
+    // F003 + F009: Failed test count parsing across all 5 counted runners
+    assert_eq!(
+        parse_runner_failed_test_count(
+            TestRunnerKind::CargoTest,
+            "test result: FAILED. 2 passed; 3 failed; 0 ignored"
+        ),
+        Some(3)
+    );
+    assert_eq!(
+        parse_runner_failed_test_count(
+            TestRunnerKind::CargoTest,
+            "error[E0425]: cannot find value `x`"
+        ),
+        None
+    );
+    assert_eq!(
+        parse_runner_failed_test_count(
+            TestRunnerKind::CargoNextest,
+            "Summary [ 0.42s] 4 tests run: 3 passed, 1 failed, 0 skipped"
+        ),
+        Some(1)
+    );
+    assert_eq!(
+        parse_runner_failed_test_count(
+            TestRunnerKind::Pytest,
+            "stdout line: 9 failed retries\n=== 2 failed, 1 passed in 0.14s ==="
+        ),
+        Some(2)
+    );
+    // F003: Collection error mentioning "<N> failed" in stdout/traceback must NOT confirm!
+    assert_eq!(
+        parse_runner_failed_test_count(
+            TestRunnerKind::Pytest,
+            "E   RuntimeError: 3 failed connections\n!!! Interrupted: 1 error during collection !!!"
+        ),
+        None
+    );
+    assert_eq!(
+        parse_runner_failed_test_count(TestRunnerKind::Vitest, " Tests  1 failed | 4 passed (5)"),
+        Some(1)
+    );
+    assert_eq!(
+        parse_runner_failed_test_count(
+            TestRunnerKind::GoTest,
+            "--- FAIL: TestAlpha (0.01s)\n--- FAIL: TestBeta (0.02s)\nFAIL"
+        ),
+        Some(2)
+    );
+    assert_eq!(
+        parse_runner_failed_test_count(
+            TestRunnerKind::GoTest,
+            "# pkg/foo [pkg/foo.test]\n./foo_test.go:10: undefined: bar\nFAIL\tpkg/foo [build failed]"
+        ),
+        None
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn t003_confirmed_finding_fails_twice_records_both_runs_retains_commit_and_redacts_secrets() {
@@ -262,7 +350,15 @@ fn t003_confirmed_finding_fails_twice_records_both_runs_retains_commit_and_redac
     git(&ws.copy_dir, &["commit", "-m", "add regression test"]);
     let test_commit = git(&ws.copy_dir, &["rev-parse", "HEAD"]);
 
-    // Stub `cargo` that fails `token_leak_tdd` twice (with a counted failing test) and passes `valid_token_tdd`.
+    // Reset copy_dir back to integrated_commit so `test_commit` is an unadvertised detached OID (F005).
+    git(
+        &ws.copy_dir,
+        &["checkout", "--force", "--detach", &review.integrated_commit],
+    );
+
+    // Stub `cargo` that:
+    // - emits ANSI color escapes, BEL control byte, and bidi control in failing output (F001)
+    // - creates a side-effect file in copy_dir on run 1 and passes if it leaked to run 2 (F006)
     let stub_bin = dir.path().join("bin");
     fs::create_dir_all(&stub_bin).unwrap();
     write_stub_executable(
@@ -270,8 +366,14 @@ fn t003_confirmed_finding_fails_twice_records_both_runs_retains_commit_and_redac
         "cargo",
         r#"
 if printf '%s' "$*" | grep -q 'token_leak_tdd'; then
-  echo "running 1 test"
-  echo "test reproduces_token_leak ... FAILED"
+  if [ -f run1_leak.tmp ]; then
+    echo "running 1 test"
+    echo "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out"
+    exit 0
+  fi
+  : > run1_leak.tmp
+  printf '\033[31mrunning 1 test\033[0m\007\n'
+  printf 'test reproduces_token_leak ... \342\200\256FAILED\n'
   echo "test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out"
   exit 101
 fi
@@ -284,7 +386,9 @@ exit 0
         std::env::join_paths([stub_bin.as_path(), Path::new("/usr/bin"), Path::new("/bin")])
             .unwrap();
 
-    // Finding mentions a literal credential — redaction MUST replace it in place and NEVER refuse the report.
+    // Finding 1 mentions literal credentials + multi-byte UTF-8 > 512 bytes (F002 + F009).
+    // Finding 2 has a valid test_commit that PASSES (unconfirmed) so its ref must NOT be retained (F005).
+    let long_utf8_suffix = "日本語テスト".repeat(60);
     let report = format!(
         r#"{{
   "prd_id": "{}",
@@ -296,20 +400,97 @@ exit 0
   ],
   "findings": [
     {{
-      "title": "Logs expose Authorization: Bearer sk-test-secret-1234567890abcdef",
-      "user_impact": "Operator log contains token ghp_1234567890abcdefghijklmnopqrstuvwxyz",
+      "title": "Logs expose Authorization: Bearer sk-test-secret-1234567890abcdef {long_utf8_suffix}",
+      "user_impact": "Operator log contains token ghp_1234567890abcdefghijklmnopqrstuvwxyz in audit trail",
       "test_command": "cargo test --locked --test token_leak_tdd",
       "requirement_id": "R001",
       "high_impact": true,
-      "test_commit": "{}"
+      "test_commit": "{test_commit}"
+    }},
+    {{
+      "title": "Passing test with test_commit must not retain ref",
+      "user_impact": "none",
+      "test_command": "cargo test --locked --test valid_token_tdd",
+      "test_commit": "{test_commit}"
     }}
   ]
 }}"#,
-        review.prd_id, review.review_id, review.integrated_commit, test_commit
+        review.prd_id, review.review_id, review.integrated_commit
     );
 
     let actor = ActorId::new("closing-verifier").unwrap();
     let verification = verify_closing_report(
+        &store,
+        &repo,
+        &ws,
+        &review,
+        &report,
+        &ClosingVerificationConfig {
+            timeout_secs: 15,
+            low_priority: false,
+            path_override: Some(path_override.clone()),
+        },
+        &actor,
+        Timestamp::now(),
+    )
+    .unwrap();
+
+    assert!(verification.accepted);
+    assert_eq!(verification.review_status, ClosingReviewStatus::Completed);
+    assert_eq!(verification.confirmed_count, 1);
+    assert_eq!(verification.unconfirmed_count, 1);
+    assert_eq!(verification.broken_requirements_count, 1);
+    assert_eq!(verification.shown_requirements_count, 1);
+
+    let f = &verification.findings[0];
+    assert_eq!(f.status, ClosingFindingStatus::Confirmed);
+    assert_eq!(f.runs.len(), 2);
+    assert_eq!(f.runs[0].run_number, 1);
+    assert_eq!(f.runs[1].run_number, 2);
+    assert_eq!(f.runs[0].outcome, CheckOutcomeKind::CheckFailed);
+    assert_eq!(f.runs[1].outcome, CheckOutcomeKind::CheckFailed);
+    assert_eq!(f.runs[0].test_count, Some(1));
+    assert_eq!(f.runs[1].test_count, Some(1));
+    assert!(f.title.len() <= 512, "title must fit Store 512-byte cap");
+    assert!(!f.runs[0].output_extract.contains('\x1b'));
+    assert!(!f.runs[0].output_extract.contains('\x07'));
+
+    // Secret values redacted in place with REDACTED marker while preserving surrounding prose (F009).
+    assert!(!f.title.contains("sk-test-secret-1234567890abcdef"));
+    assert!(f.title.contains("Logs expose"));
+    assert!(f.title.contains(anvil_core::REDACTED));
+    assert!(
+        !f.user_impact
+            .contains("ghp_1234567890abcdefghijklmnopqrstuvwxyz")
+    );
+    assert!(f.user_impact.contains("Operator log contains"));
+    assert!(f.user_impact.contains(anvil_core::REDACTED));
+
+    // Confirmed finding's test-only commit retained under `refs/anvil/closing/...` in main repo (F005).
+    let expected_ref = format!("refs/anvil/closing/{}/{}", review.review_id, f.finding_id);
+    assert_eq!(f.test_commit_ref.as_deref(), Some(expected_ref.as_str()));
+    assert_eq!(git(&repo, &["rev-parse", &expected_ref]), test_commit);
+
+    // Unconfirmed finding's test_commit must NOT be retained (F005).
+    assert_eq!(
+        verification.findings[1].status,
+        ClosingFindingStatus::Unconfirmed
+    );
+    assert!(verification.findings[1].test_commit_ref.is_none());
+
+    // Persisted in store with both confirmation runs.
+    let stored_findings = store
+        .list_closing_findings(Some(review.review_id.as_str()))
+        .unwrap();
+    assert_eq!(stored_findings.len(), 2);
+    assert_eq!(stored_findings[0].status, ClosingFindingStatus::Confirmed);
+    let stored_runs = store
+        .list_closing_finding_tests(Some(review.review_id.as_str()), Some(f.finding_id.as_str()))
+        .unwrap();
+    assert_eq!(stored_runs.len(), 2);
+
+    // F007: Re-verifying an already-Completed review with a stale Due snapshot must refuse!
+    let stale_err = verify_closing_report(
         &store,
         &repo,
         &ws,
@@ -323,47 +504,8 @@ exit 0
         &actor,
         Timestamp::now(),
     )
-    .unwrap();
-
-    assert!(verification.accepted);
-    assert_eq!(verification.review_status, ClosingReviewStatus::Completed);
-    assert_eq!(verification.confirmed_count, 1);
-    assert_eq!(verification.unconfirmed_count, 0);
-    assert_eq!(verification.broken_requirements_count, 1);
-    assert_eq!(verification.shown_requirements_count, 1);
-
-    let f = &verification.findings[0];
-    assert_eq!(f.status, ClosingFindingStatus::Confirmed);
-    assert_eq!(f.runs.len(), 2);
-    assert_eq!(f.runs[0].run_number, 1);
-    assert_eq!(f.runs[1].run_number, 2);
-    assert_eq!(f.runs[0].outcome, CheckOutcomeKind::CheckFailed);
-    assert_eq!(f.runs[1].outcome, CheckOutcomeKind::CheckFailed);
-    assert_eq!(f.runs[0].test_count, Some(1));
-    assert_eq!(f.runs[1].test_count, Some(1));
-
-    // Secret values redacted in place without refusing the report.
-    assert!(!f.title.contains("sk-test-secret-1234567890abcdef"));
-    assert!(
-        !f.user_impact
-            .contains("ghp_1234567890abcdefghijklmnopqrstuvwxyz")
-    );
-
-    // Reviewer test-only commit retained under `refs/anvil/closing/...` in main repo.
-    let expected_ref = format!("refs/anvil/closing/{}/{}", review.review_id, f.finding_id);
-    assert_eq!(f.test_commit_ref.as_deref(), Some(expected_ref.as_str()));
-    assert_eq!(git(&repo, &["rev-parse", &expected_ref]), test_commit);
-
-    // Persisted in store with both confirmation runs.
-    let stored_findings = store
-        .list_closing_findings(Some(review.review_id.as_str()))
-        .unwrap();
-    assert_eq!(stored_findings.len(), 1);
-    assert_eq!(stored_findings[0].status, ClosingFindingStatus::Confirmed);
-    let stored_runs = store
-        .list_closing_finding_tests(Some(review.review_id.as_str()), Some(f.finding_id.as_str()))
-        .unwrap();
-    assert_eq!(stored_runs.len(), 2);
+    .unwrap_err();
+    assert_eq!(stale_err.kind, anvil_actions::RefusalKind::InvalidInput);
 }
 
 #[cfg(unix)]
@@ -579,7 +721,6 @@ fn t003_rejects_unsupported_programs_without_running_them() {
     }
 }
 
-#[cfg(unix)]
 #[test]
 fn t003_non_test_file_in_reviewer_commit_reports_path_and_stays_unconfirmed() {
     let dir = tempfile::tempdir().unwrap();
@@ -656,7 +797,6 @@ fn t003_non_test_file_in_reviewer_commit_reports_path_and_stays_unconfirmed() {
     assert!(f.runs.is_empty());
 }
 
-#[cfg(unix)]
 #[test]
 fn t003_omitted_requirement_rejects_report_and_records_failed_review() {
     let dir = tempfile::tempdir().unwrap();

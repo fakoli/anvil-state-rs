@@ -385,21 +385,19 @@ fn parse_cargo_nextest_failed_count(output: &str) -> Option<u64> {
 
 fn parse_pytest_failed_count(output: &str) -> Option<u64> {
     let lower = output.to_ascii_lowercase();
-    let mut failed: u64 = 0;
-    let mut saw = false;
-    for line in lower.lines() {
-        if let Some(n) = extract_number_before_word(line, "failed") {
-            failed = failed.saturating_add(n);
-            saw = true;
-        }
-    }
-    if failed > 0 {
-        return Some(failed);
-    }
     if lower.contains("error during collection") || lower.contains("interrupted:") {
         return None;
     }
-    saw.then_some(failed)
+    let mut last_failed: Option<u64> = None;
+    for line in lower.lines() {
+        let trimmed = line.trim();
+        let is_summary_line = (trimmed.starts_with('=') && trimmed.ends_with('='))
+            || (trimmed.contains(" in ") && (trimmed.ends_with('s') || trimmed.contains("s =")));
+        if is_summary_line && let Some(n) = extract_number_before_word(trimmed, "failed") {
+            last_failed = Some(n);
+        }
+    }
+    last_failed
 }
 
 fn parse_vitest_failed_count(output: &str) -> Option<u64> {

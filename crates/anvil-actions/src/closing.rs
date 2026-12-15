@@ -2831,6 +2831,7 @@ pub(crate) fn run_closing_review_check_with_env(
     cmd.current_dir(&workspace.copy_dir)
         .env(crate::CLOSING_GUARD_ENV_VAR, "1")
         .env("CARGO_TARGET_DIR", &workspace.build_dir)
+        .env("NO_COLOR", "1")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
