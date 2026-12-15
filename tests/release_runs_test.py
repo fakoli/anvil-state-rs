@@ -1,4 +1,4 @@
-"""Offline validation tests for `docs/release-runs.json` (`v0.5-cutover:T002`)."""
+"""Offline validation tests for `docs/release-runs.json` (`v0.5-cutover:T002`, `T004`)."""
 
 from __future__ import annotations
 
@@ -23,6 +23,11 @@ LINUX_CONTAINER_ARCH_BY_SYSTEM = {
     "x86_64-unknown-linux-gnu": "linux/amd64",
     "aarch64-unknown-linux-gnu": "linux/arm64",
 }
+MACOS_REQUIRED_SYSTEMS = (
+    "aarch64-apple-darwin",
+    "x86_64-apple-darwin",
+)
+CROSS_COMPILED_SMOKE_EXEMPT_SYSTEMS = frozenset({"x86_64-apple-darwin"})
 
 COMMIT_SHA_RE = re.compile(r"[0-9a-f]{40}")
 SHA256_HEX_RE = re.compile(r"[0-9a-f]{64}")
@@ -87,7 +92,7 @@ def _is_valid_iso_utc(value: Any) -> bool:
 def validate_release_runs(
     payload: dict[str, Any],
     repo_root: Path,
-    required_platforms: tuple[str, ...] = ("linux",),
+    required_platforms: tuple[str, ...] = ("linux", "macos"),
 ) -> list[str]:
     """Validate a `docs/release-runs.json` structure and return a list of errors (empty == valid)."""
     errors: list[str] = []
@@ -150,7 +155,9 @@ def validate_release_runs(
         elif not _is_git_ancestor(repo_root, commit):
             errors.append(f"{prefix}.commit {commit} is not an ancestor of HEAD in {repo_root}")
 
-        if "suite_commit" in entry and entry["suite_commit"] != commit:
+        if platform_name == "macos" and "suite_commit" not in entry:
+            errors.append(f"{prefix}.suite_commit is required for macos")
+        elif "suite_commit" in entry and entry["suite_commit"] != commit:
             errors.append(
                 f"{prefix}.suite_commit ({entry['suite_commit']!r}) must match commit ({commit!r})"
             )
@@ -197,17 +204,34 @@ def validate_release_runs(
                 if not isinstance(smoke, dict):
                     errors.append(f"{sp}.smoke must be a JSON object")
                 else:
-                    if smoke.get("result") != "passed":
-                        errors.append(f"{sp}.smoke.result must be 'passed', got {smoke.get('result')!r}")
-                    tid = smoke.get("task_id")
-                    if not isinstance(tid, str) or not tid.strip():
-                        errors.append(f"{sp}.smoke.task_id must be a non-empty string")
-                    completed = smoke.get("completed_tasks")
-                    if not (_is_strict_int(completed) and completed == 1):
-                        errors.append(f"{sp}.smoke.completed_tasks must be 1, got {completed!r}")
-                    active_claims = smoke.get("active_claim_count")
-                    if not (_is_strict_int(active_claims) and active_claims == 0):
-                        errors.append(f"{sp}.smoke.active_claim_count must be 0, got {active_claims!r}")
+                    smoke_result = smoke.get("result")
+                    if (
+                        smoke_result == "skipped"
+                        and str(sys_name) in CROSS_COMPILED_SMOKE_EXEMPT_SYSTEMS
+                    ):
+                        reason = smoke.get("reason")
+                        if not isinstance(reason, str) or not reason.strip():
+                            errors.append(
+                                f"{sp}.smoke.reason must be a non-empty string when skipped"
+                            )
+                    else:
+                        if smoke_result != "passed":
+                            errors.append(
+                                f"{sp}.smoke.result must be 'passed', got {smoke_result!r}"
+                            )
+                        tid = smoke.get("task_id")
+                        if not isinstance(tid, str) or not tid.strip():
+                            errors.append(f"{sp}.smoke.task_id must be a non-empty string")
+                        completed = smoke.get("completed_tasks")
+                        if not (_is_strict_int(completed) and completed == 1):
+                            errors.append(
+                                f"{sp}.smoke.completed_tasks must be 1, got {completed!r}"
+                            )
+                        active_claims = smoke.get("active_claim_count")
+                        if not (_is_strict_int(active_claims) and active_claims == 0):
+                            errors.append(
+                                f"{sp}.smoke.active_claim_count must be 0, got {active_claims!r}"
+                            )
 
                 if platform_name == "linux":
                     container = sys_entry.get("container")
@@ -248,6 +272,10 @@ def validate_release_runs(
                 for required_sys in LINUX_CONTAINER_ARCH_BY_SYSTEM:
                     if required_sys not in seen_systems:
                         errors.append(f"{prefix}.systems missing required Linux target {required_sys!r}")
+            elif platform_name == "macos":
+                for required_sys in MACOS_REQUIRED_SYSTEMS:
+                    if required_sys not in seen_systems:
+                        errors.append(f"{prefix}.systems missing required macOS target {required_sys!r}")
 
         provenance = entry.get("provenance")
         if not isinstance(provenance, dict):
@@ -315,7 +343,10 @@ class ReleaseRunsTest(unittest.TestCase):
 
     def _base_payload(self, commit: str) -> dict[str, Any]:
         payload = json.loads(RELEASE_RUNS_PATH.read_text(encoding="utf-8"))
-        payload["platforms"]["linux"]["commit"] = commit
+        for plat_entry in payload["platforms"].values():
+            plat_entry["commit"] = commit
+            if "suite_commit" in plat_entry:
+                plat_entry["suite_commit"] = commit
         return payload
 
     def test_committed_release_runs_is_valid_and_public_safe(self) -> None:
@@ -449,6 +480,34 @@ class ReleaseRunsTest(unittest.TestCase):
             (
                 "mismatched suite_commit",
                 lambda p: p["platforms"]["linux"].__setitem__("suite_commit", orphan_sha),
+            ),
+            (
+                "missing macos platform",
+                lambda p: p["platforms"].pop("macos"),
+            ),
+            (
+                "missing macos suite_commit",
+                lambda p: p["platforms"]["macos"].pop("suite_commit"),
+            ),
+            (
+                "mismatched macos suite_commit",
+                lambda p: p["platforms"]["macos"].__setitem__("suite_commit", orphan_sha),
+            ),
+            (
+                "missing macos target",
+                lambda p: p["platforms"]["macos"]["systems"].pop(),
+            ),
+            (
+                "skipped smoke on native macos arm64 target",
+                lambda p: p["platforms"]["macos"]["systems"][0].__setitem__(
+                    "smoke", {"result": "skipped", "reason": "not allowed on native target"}
+                ),
+            ),
+            (
+                "skipped smoke without reason on cross x86_64-apple-darwin",
+                lambda p: p["platforms"]["macos"]["systems"][1].__setitem__(
+                    "smoke", {"result": "skipped", "reason": "   "}
+                ),
             ),
         ]
         for label, mutate in cases:
