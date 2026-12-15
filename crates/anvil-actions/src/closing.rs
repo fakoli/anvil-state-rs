@@ -785,21 +785,24 @@ pub fn poll_closing_once(
     if mark_running {
         if expired {
             let prd_names: Vec<&str> = expired_prds.iter().map(PrdId::as_str).collect();
-            crate::record_notice_or_warn(
-                store.state_dir(),
-                NoticeInput {
-                    kind: NoticeKind::OneTimeEvent,
-                    code: NOTICE_CLOSING_WAIT_EXPIRED.to_owned(),
-                    loss: format!(
-                        "Closing waiter stopped after 7 days waiting for landing on {}. Next Anvil command will recheck.",
-                        prd_names.join(", ")
-                    ),
-                    next_command: "anvil-rs status".to_owned(),
-                    source: "closing:waiter".to_owned(),
-                    audience: None,
-                },
-                now,
-            );
+            let expired_key = format!("expired:{}", prd_names.join(","));
+            if state.unlanded_notice_emitted.insert(expired_key) {
+                crate::record_notice_or_warn(
+                    store.state_dir(),
+                    NoticeInput {
+                        kind: NoticeKind::OneTimeEvent,
+                        code: NOTICE_CLOSING_WAIT_EXPIRED.to_owned(),
+                        loss: format!(
+                            "Closing waiter stopped after 7 days waiting for landing on {}. Next Anvil command will recheck.",
+                            prd_names.join(", ")
+                        ),
+                        next_command: "anvil-rs status".to_owned(),
+                        source: "closing:waiter".to_owned(),
+                        audience: None,
+                    },
+                    now,
+                );
+            }
             if !has_linked_findings {
                 state.running = false;
                 state.pid = None;
@@ -816,7 +819,28 @@ pub fn poll_closing_once(
 
     // Watch linked tasks and corrective tasks outside `closing-waiter.lock` (`T004`, `R010`, `R014`).
     let finding_watch = if has_linked_findings {
-        crate::findings::poll_closing_findings_once(store, repo_dir, &config.main_ref, actor, now)?
+        match crate::findings::poll_closing_findings_once(
+            store,
+            repo_dir,
+            &config.main_ref,
+            actor,
+            now,
+        ) {
+            Ok(report) => report,
+            Err(err) => {
+                if mark_running
+                    && let Ok(_lock) = acquire_closing_waiter_lock(&paths)
+                    && let Ok(mut latest_state) =
+                        load_waiter_state(&paths.closing_waiter_state_path)
+                    && latest_state.pid == Some(std::process::id())
+                {
+                    latest_state.running = false;
+                    latest_state.pid = None;
+                    if let Err(_save_err) = save_waiter_state(&paths, &latest_state) {}
+                }
+                return Err(err);
+            }
+        }
     } else {
         crate::findings::ClosingFindingWatchReport::default()
     };
@@ -825,9 +849,13 @@ pub fn poll_closing_once(
     if mark_running && has_linked_findings && !should_continue {
         let _lock = acquire_closing_waiter_lock(&paths)?;
         let mut latest_state = load_waiter_state(&paths.closing_waiter_state_path)?;
-        latest_state.running = false;
-        latest_state.pid = None;
-        save_waiter_state(&paths, &latest_state)?;
+        if latest_state.pid == Some(std::process::id())
+            && !has_pending_closing_work(store, repo_dir, &config.main_ref)?
+        {
+            latest_state.running = false;
+            latest_state.pid = None;
+            save_waiter_state(&paths, &latest_state)?;
+        }
     }
 
     Ok(ClosingPollReport {
@@ -1216,7 +1244,7 @@ pub(crate) fn git_command(repo_dir: &Path) -> Command {
     cmd
 }
 
-pub(crate) fn commit_exists_in_repo(repo_dir: &Path, oid: &str) -> bool {
+fn commit_exists_in_repo(repo_dir: &Path, oid: &str) -> bool {
     if !is_safe_git_arg(oid) {
         return false;
     }

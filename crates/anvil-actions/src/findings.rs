@@ -20,6 +20,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use anvil_core::{
     ActorId, CheckOutcomeKind, ClosingFindingRecordedData, ClosingFindingStatus,
@@ -40,10 +41,9 @@ use crate::changed_tests::is_test_or_harness_path;
 use crate::checks::DEFAULT_MAX_BUILD_DIR_BYTES;
 use crate::closing::{
     CLOSING_REVIEW_TIMEOUT_SECS, ClosingReviewPaths, ClosingReviewWorkspace,
-    MAX_CLOSING_FINDINGS_BYTES, NOTICE_CLOSING_REVIEW_FAILED, commit_exists_in_repo,
-    enforce_closing_build_dir_limit, ensure_private_dir, git_command, is_full_hex_oid,
-    is_git_ancestor, materialize_isolated_commit_copy, resolve_ref_oid,
-    run_closing_review_check_with_env,
+    MAX_CLOSING_FINDINGS_BYTES, NOTICE_CLOSING_REVIEW_FAILED, enforce_closing_build_dir_limit,
+    ensure_private_dir, git_command, is_full_hex_oid, is_git_ancestor,
+    materialize_isolated_commit_copy, resolve_ref_oid, run_closing_review_check_with_env,
 };
 use crate::judge::{
     TestRunnerKind, bound_extract, parse_runner_failed_test_count, parse_runner_test_count,
@@ -2203,6 +2203,15 @@ pub enum ClosingFindingWatchAction {
         finding_id: String,
         task_id: TaskId,
     },
+    /// Verification setup or execution failed for this finding (e.g., pruned reviewer test ref);
+    /// isolated so other findings continue cleanly (`F006`).
+    VerificationError {
+        review_id: String,
+        finding_id: String,
+        task_id: TaskId,
+        landed_commit: String,
+        detail: String,
+    },
 }
 
 /// Aggregate result of [`poll_closing_findings_once`] (`T004`, `R010`, `R014`).
@@ -2354,6 +2363,13 @@ pub fn poll_closing_findings_once_with_config(
     });
 
     let mut report = ClosingFindingWatchReport::default();
+    let verify_ctx = VerifyLandedContext {
+        store,
+        repo_dir,
+        config,
+        actor,
+        now,
+    };
 
     for finding in linked_findings {
         let Some(review) = active_reviews.get(&finding.review_id) else {
@@ -2374,152 +2390,53 @@ pub fn poll_closing_findings_once_with_config(
             continue;
         };
 
-        if !task.closing_review {
-            // Linked existing open task (`R010`).
-            if matches!(task.status, TaskStatus::Withdrawn | TaskStatus::Blocked) {
-                let (task_id, reused_existing) = ensure_corrective_task_for_finding(
-                    store,
-                    review,
-                    &finding,
-                    TaskPriority::Low,
-                    &all_tasks,
-                    actor,
-                    now,
-                )?;
-                let status_reason = format!(
-                    "linked task {} was {}; routed to corrective task {}",
-                    linked_task_id, task.status, task_id
-                );
-                record_finding_status_update(
-                    store,
-                    &finding,
-                    ClosingFindingStatus::Linked,
-                    Some(status_reason),
-                    Some(task_id.clone()),
-                    None,
-                    actor,
-                    now,
-                )?;
-                if !reused_existing {
-                    report.created_tasks.push(task_id.clone());
-                }
-                report.waiting_count += 1;
-                report
-                    .actions
-                    .push(ClosingFindingWatchAction::ReplacedUnavailableLinkedTask {
-                        review_id: finding.review_id,
-                        finding_id: finding.finding_id,
-                        previous_task_id: linked_task_id.clone(),
-                        task_id,
-                        reused_existing,
-                    });
-                continue;
-            }
-
-            if task.status != TaskStatus::Done {
-                report.waiting_count += 1;
-                report
-                    .actions
-                    .push(ClosingFindingWatchAction::WaitingForTask {
-                        review_id: finding.review_id,
-                        finding_id: finding.finding_id,
-                        task_id: linked_task_id.clone(),
-                    });
-                continue;
-            }
-
-            let Some(landed_commit) =
-                resolve_landed_commit_for_task(store, repo_dir, main_ref, linked_task_id)?
-            else {
-                // R014: never resolve before the linked fix has landed on `main_ref`.
-                report.waiting_count += 1;
-                report
-                    .actions
-                    .push(ClosingFindingWatchAction::WaitingForTask {
-                        review_id: finding.review_id,
-                        finding_id: finding.finding_id,
-                        task_id: linked_task_id.clone(),
-                    });
-                continue;
-            };
-
-            let ctx = VerifyLandedContext {
+        // Linked non-corrective task that was withdrawn, blocked, or closed (`R010`, `F005`).
+        if !task.closing_review
+            && matches!(
+                task.status,
+                TaskStatus::Withdrawn | TaskStatus::Blocked | TaskStatus::Closed
+            )
+        {
+            let (task_id, reused_existing) = ensure_corrective_task_for_finding(
                 store,
-                repo_dir,
-                config,
+                review,
+                &finding,
+                TaskPriority::Low,
+                &all_tasks,
                 actor,
                 now,
-            };
-            let run = verify_finding_on_landed_commit(&ctx, review, &finding, &landed_commit)?;
-            if run.outcome == CheckOutcomeKind::Passed && run.test_count.unwrap_or(0) >= 1 {
-                record_finding_status_update(
-                    store,
-                    &finding,
-                    ClosingFindingStatus::Resolved,
-                    Some(format!(
-                        "original reviewer test passed on landed commit {landed_commit}"
-                    )),
-                    Some(linked_task_id.clone()),
-                    None,
-                    actor,
-                    now,
-                )?;
-                report.resolved_count += 1;
-                report
-                    .actions
-                    .push(ClosingFindingWatchAction::ResolvedOnLandedCommit {
-                        review_id: finding.review_id,
-                        finding_id: finding.finding_id,
-                        task_id: linked_task_id.clone(),
-                        landed_commit,
-                    });
-            } else {
-                let (task_id, reused_existing) = ensure_corrective_task_for_finding(
-                    store,
-                    review,
-                    &finding,
-                    TaskPriority::Low,
-                    &all_tasks,
-                    actor,
-                    now,
-                )?;
-                let status_reason = sanitize_untrusted_text(
-                    &format!(
-                        "linked task {} landed at {} without fixing finding ({}); routed to corrective task {}",
-                        linked_task_id, landed_commit, run.reason, task_id
-                    ),
-                    MAX_FINDING_REASON_BYTES,
-                    "linked task landed without fixing finding",
-                );
-                record_finding_status_update(
-                    store,
-                    &finding,
-                    ClosingFindingStatus::Linked,
-                    Some(status_reason),
-                    Some(task_id.clone()),
-                    None,
-                    actor,
-                    now,
-                )?;
-                if !reused_existing {
-                    report.created_tasks.push(task_id.clone());
-                }
-                report.waiting_count += 1;
-                report
-                    .actions
-                    .push(ClosingFindingWatchAction::CreatedTaskAfterFailedLinkedFix {
-                        review_id: finding.review_id,
-                        finding_id: finding.finding_id,
-                        linked_task_id: linked_task_id.clone(),
-                        landed_commit,
-                        task_id,
-                        reused_existing,
-                    });
+            )?;
+            let status_reason = format!(
+                "linked task {} was {}; routed to corrective task {}",
+                linked_task_id, task.status, task_id
+            );
+            record_finding_status_update(
+                store,
+                &finding,
+                ClosingFindingStatus::Linked,
+                Some(status_reason),
+                Some(task_id.clone()),
+                None,
+                actor,
+                now,
+            )?;
+            if !reused_existing {
+                report.created_tasks.push(task_id.clone());
             }
+            report.waiting_count += 1;
+            report
+                .actions
+                .push(ClosingFindingWatchAction::ReplacedUnavailableLinkedTask {
+                    review_id: finding.review_id,
+                    finding_id: finding.finding_id,
+                    previous_task_id: linked_task_id.clone(),
+                    task_id,
+                    reused_existing,
+                });
             continue;
         }
 
-        // Corrective closing-review task (`R009` / `R010` / `R011` / `R014`).
+        // Shared `Done` -> landed -> verify -> resolve/handle-failure pipeline (`F008`).
         if task.status != TaskStatus::Done {
             report.waiting_count += 1;
             report
@@ -2535,7 +2452,7 @@ pub fn poll_closing_findings_once_with_config(
         let Some(landed_commit) =
             resolve_landed_commit_for_task(store, repo_dir, main_ref, linked_task_id)?
         else {
-            // R014: never resolve before the corrective fix has landed on `main_ref`.
+            // R014: never resolve before the fix/linked task has landed on `main_ref`.
             report.waiting_count += 1;
             report
                 .actions
@@ -2547,14 +2464,49 @@ pub fn poll_closing_findings_once_with_config(
             continue;
         };
 
-        let ctx = VerifyLandedContext {
-            store,
-            repo_dir,
-            config,
-            actor,
-            now,
-        };
-        let run = verify_finding_on_landed_commit(&ctx, review, &finding, &landed_commit)?;
+        let run =
+            match verify_finding_on_landed_commit(&verify_ctx, review, &finding, &landed_commit) {
+                Ok(run) => run,
+                Err(err) => {
+                    // F006: isolate per-finding verification errors so one broken ref or git error
+                    // never starves remaining findings or crashes the closing waiter loop.
+                    let detail = sanitize_untrusted_text(
+                        err.detail().unwrap_or_else(|| err.message()),
+                        MAX_FINDING_REASON_BYTES,
+                        "closing verification error",
+                    );
+                    let failed_run = CountedTestRunResult {
+                        outcome: CheckOutcomeKind::CouldNotRun,
+                        exit_code: None,
+                        test_count: Some(0),
+                        output_extract: detail.clone(),
+                        duration_ms: 0,
+                        counted_failure: false,
+                        reason: detail.clone(),
+                    };
+                    if let Err(_record_err) = record_verification_test_run(
+                        store,
+                        review,
+                        &finding,
+                        &landed_commit,
+                        &failed_run,
+                        actor,
+                        now,
+                    ) {}
+                    report.waiting_count += 1;
+                    report
+                        .actions
+                        .push(ClosingFindingWatchAction::VerificationError {
+                            review_id: finding.review_id,
+                            finding_id: finding.finding_id,
+                            task_id: linked_task_id.clone(),
+                            landed_commit,
+                            detail,
+                        });
+                    continue;
+                }
+            };
+
         if run.outcome == CheckOutcomeKind::Passed && run.test_count.unwrap_or(0) >= 1 {
             record_finding_status_update(
                 store,
@@ -2576,6 +2528,48 @@ pub fn poll_closing_findings_once_with_config(
                     finding_id: finding.finding_id,
                     task_id: linked_task_id.clone(),
                     landed_commit,
+                });
+        } else if !task.closing_review {
+            let (task_id, reused_existing) = ensure_corrective_task_for_finding(
+                store,
+                review,
+                &finding,
+                TaskPriority::Low,
+                &all_tasks,
+                actor,
+                now,
+            )?;
+            let status_reason = sanitize_untrusted_text(
+                &format!(
+                    "linked task {} landed at {} without fixing finding ({}); routed to corrective task {}",
+                    linked_task_id, landed_commit, run.reason, task_id
+                ),
+                MAX_FINDING_REASON_BYTES,
+                "linked task landed without fixing finding",
+            );
+            record_finding_status_update(
+                store,
+                &finding,
+                ClosingFindingStatus::Linked,
+                Some(status_reason),
+                Some(task_id.clone()),
+                None,
+                actor,
+                now,
+            )?;
+            if !reused_existing {
+                report.created_tasks.push(task_id.clone());
+            }
+            report.waiting_count += 1;
+            report
+                .actions
+                .push(ClosingFindingWatchAction::CreatedTaskAfterFailedLinkedFix {
+                    review_id: finding.review_id,
+                    finding_id: finding.finding_id,
+                    linked_task_id: linked_task_id.clone(),
+                    landed_commit,
+                    task_id,
+                    reused_existing,
                 });
         } else {
             let reopen_reason = sanitize_untrusted_text(
@@ -2681,20 +2675,10 @@ pub fn apply_closing_owner_decision(
                     finding_id: finding.finding_id.clone(),
                     prd_id: finding.prd_id.clone(),
                     decision,
-                    reason: safe_reason.clone(),
+                    reason: safe_reason,
                     created_task_id: None,
                 },
                 actor.clone(),
-                now,
-            )?;
-            record_finding_status_update(
-                store,
-                &finding,
-                ClosingFindingStatus::LeftByOwner,
-                Some(safe_reason),
-                finding.linked_task_id.clone(),
-                finding.disputed_reason.clone(),
-                actor,
                 now,
             )?;
             Ok(ClosingOwnerDecisionOutcome {
@@ -2710,7 +2694,10 @@ pub fn apply_closing_owner_decision(
             let task_id = if let Some(ref existing_tid) = finding.linked_task_id
                 && let Some(existing_task) = all_tasks.iter().find(|t| &t.task_id == existing_tid)
                 && existing_task.closing_review
-            {
+                && !matches!(
+                    existing_task.status,
+                    TaskStatus::Closed | TaskStatus::Withdrawn
+                ) {
                 if existing_task.status == TaskStatus::Blocked {
                     let _ = store.reopen_blocked_task(
                         existing_tid,
@@ -2738,20 +2725,10 @@ pub fn apply_closing_owner_decision(
                     finding_id: finding.finding_id.clone(),
                     prd_id: finding.prd_id.clone(),
                     decision,
-                    reason: safe_reason.clone(),
+                    reason: safe_reason,
                     created_task_id: Some(task_id.clone()),
                 },
                 actor.clone(),
-                now,
-            )?;
-            record_finding_status_update(
-                store,
-                &finding,
-                ClosingFindingStatus::Linked,
-                Some(format!("owner chose fix_it: {safe_reason}")),
-                Some(task_id.clone()),
-                None,
-                actor,
                 now,
             )?;
             Ok(ClosingOwnerDecisionOutcome {
@@ -2778,6 +2755,7 @@ fn ensure_corrective_task_for_finding(
     if let Some(existing) = all_tasks.iter().find(|t| {
         t.closing_review
             && t.prd_id == review.prd_id
+            && !matches!(t.status, TaskStatus::Closed | TaskStatus::Withdrawn)
             && t.description.lines().next() == Some(marker.as_str())
     }) {
         return Ok((existing.task_id.clone(), true));
@@ -2818,12 +2796,10 @@ fn resolve_landed_commit_for_task(
     if !landing.landed {
         return Ok(None);
     }
-    if let Some(commit) = landing.matched_commit {
-        if commit_exists_in_repo(repo_dir, &commit) && is_git_ancestor(repo_dir, &commit, &main_oid)
-        {
-            return Ok(Some(commit));
-        }
-        return Ok(None);
+    if let Some(commit) = landing.matched_commit
+        && is_git_ancestor(repo_dir, &commit, &main_oid)
+    {
+        return Ok(Some(commit));
     }
     if landing.manual {
         return Ok(Some(main_oid));
@@ -2903,11 +2879,14 @@ fn verify_finding_on_landed_commit(
     ensure_private_dir(&paths.build_dir, "closing build_dir")?;
     let _ = enforce_closing_build_dir_limit(&paths.build_dir, DEFAULT_MAX_BUILD_DIR_BYTES)?;
 
+    static VERIFY_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
+    let seq = VERIFY_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
     let unique = format!(
-        "verify-{}-{}-{}",
+        "verify-{}-{}-{}-{}",
         sanitize_verify_dir_segment(&review.review_id),
         sanitize_verify_dir_segment(&finding.finding_id),
-        std::process::id()
+        std::process::id(),
+        seq
     );
     let verify_root = paths.runs_dir.join(unique);
     if fs::symlink_metadata(&verify_root)
@@ -3230,7 +3209,7 @@ fn git_tree_entry_mode(
     rel_path: &str,
 ) -> Result<String, Refusal> {
     let out = git_command(repo_dir)
-        .args(["ls-tree", commit_oid, "--", rel_path])
+        .args(["--literal-pathspecs", "ls-tree", commit_oid, "--", rel_path])
         .output()
         .map_err(|err| {
             Refusal::new(RefusalKind::IoError)

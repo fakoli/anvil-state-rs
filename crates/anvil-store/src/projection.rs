@@ -2291,6 +2291,7 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
                  SET status = ?1,
                      status_reason = ?2,
                      linked_task_id = COALESCE(?3, linked_task_id),
+                     disputed_reason = CASE WHEN ?1 = 'linked' THEN NULL ELSE disputed_reason END,
                      updated_at = ?4,
                      event_seq = ?5
                  WHERE review_id = ?6 AND finding_id = ?7 AND prd_id = ?8",

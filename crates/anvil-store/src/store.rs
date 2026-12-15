@@ -4445,16 +4445,42 @@ impl Store {
             &target_id,
             now,
             |lock, conn| {
-                if !projection::closing_finding_exists(
-                    conn,
-                    &data.review_id,
-                    &data.finding_id,
-                    &data.prd_id,
-                )? {
+                let state: Option<(String, String)> = conn
+                    .query_row(
+                        "SELECT r.status, f.status
+                         FROM closing_findings f
+                         JOIN closing_reviews r
+                           ON r.review_id = f.review_id AND r.prd_id = f.prd_id
+                         WHERE f.review_id = ?1 AND f.finding_id = ?2 AND f.prd_id = ?3",
+                        params![
+                            data.review_id.as_str(),
+                            data.finding_id.as_str(),
+                            data.prd_id.as_str()
+                        ],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .optional()?;
+                let Some((review_status, finding_status)) = state else {
                     return Err(StoreError::InvalidCheckResult {
                         reason: format!(
                             "unknown closing finding ({}, {}) for PRD {}",
                             data.review_id, data.finding_id, data.prd_id
+                        ),
+                    });
+                };
+                if review_status == ClosingReviewStatus::Superseded.as_str() {
+                    return Err(StoreError::InvalidCheckResult {
+                        reason: format!(
+                            "closing review `{}` has been superseded; owner decision refused",
+                            data.review_id
+                        ),
+                    });
+                }
+                if finding_status != anvil_core::ClosingFindingStatus::AwaitingOwner.as_str() {
+                    return Err(StoreError::InvalidCheckResult {
+                        reason: format!(
+                            "closing finding `{}` is `{finding_status}` (expected `awaiting_owner`); owner decision refused",
+                            data.finding_id
                         ),
                     });
                 }
