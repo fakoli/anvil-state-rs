@@ -6799,67 +6799,112 @@
             "description": "Owner decision recorded on the current closing finding."
           },
           "400": {
-            "description": "Invalid request or missing decision reason.",
             "content": {
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/ApiV2ErrorEnvelope"
                 }
+              },
+              "text/html": {
+                "schema": {
+                  "type": "string"
+                }
               }
-            }
+            },
+            "description": "Invalid request, missing decision reason, or invalid identifier (JSON ApiV2ErrorEnvelope from API handlers; pre-dispatch malformed HTTP headers or truncated bodies return text/html)."
           },
           "401": {
-            "description": "Authentication required.",
             "content": {
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/ApiV2ErrorEnvelope"
                 }
               }
-            }
+            },
+            "description": "Authentication required."
           },
           "403": {
-            "description": "Write access or CSRF validation failed.",
             "content": {
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/ApiV2ErrorEnvelope"
                 }
+              },
+              "text/html": {
+                "schema": {
+                  "type": "string"
+                }
               }
-            }
+            },
+            "description": "Origin, CSRF, or write-access guard refused request (JSON ApiV2ErrorEnvelope from dispatchers; pre-dispatch Origin or CSRF refusals return text/html)."
           },
           "404": {
-            "description": "Repository, PRD, review, or finding not found.",
             "content": {
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/ApiV2ErrorEnvelope"
                 }
               }
-            }
+            },
+            "description": "Repository, PRD, review, or finding not found."
+          },
+          "405": {
+            "content": {
+              "text/html": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Writes disabled on read-only server (pre-dispatch HTTP error page)."
           },
           "409": {
-            "description": "Finding already resolved, superseded, or not awaiting owner.",
             "content": {
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/ApiV2ErrorEnvelope"
                 }
               }
-            }
+            },
+            "description": "Finding already resolved, superseded, or not awaiting owner."
+          },
+          "413": {
+            "content": {
+              "text/html": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Request body exceeds configured limit (pre-dispatch HTTP error page)."
           },
           "502": {
-            "description": "Repository state unavailable.",
             "content": {
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/ApiV2ErrorEnvelope"
                 }
               }
-            }
+            },
+            "description": "Repository state unavailable."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiV2ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Concurrency limit or stream capacity exceeded (JSON ApiV2ErrorEnvelope from SSE/dispatchers; HTTP request-slot exhaustion returns an empty 503 response)."
           }
         },
-        "summary": "Apply an authenticated owner fix_it or leave_it decision to a closing finding",
+        "security": [
+          {
+            "AnvilCsrfHeader": []
+          }
+        ],
+        "summary": "Apply an authenticated owner fix_it or leave_it decision to a closing finding.",
         "tags": [
           "closing"
         ]

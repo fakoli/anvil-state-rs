@@ -9,8 +9,8 @@ use std::fmt;
 
 pub use anvil_core::{
     ClosingFindingStatus, ClosingFindingTestPhase, ClosingOwnerDecisionKind,
-    ClosingRequirementResult, ClosingRequirementStatus, ClosingReviewStatus, PrdCoverageReport,
-    PrdParseNotice, PrdRevisionDiff, TaskPriority, VerificationCheckWarning,
+    ClosingRequirementResult, ClosingRequirementStatus, PrdCoverageReport, PrdParseNotice,
+    PrdRevisionDiff, TaskPriority, VerificationCheckWarning,
 };
 use anvil_core::{ReadinessFinding, prd_parser::PrdRichContext};
 use serde::de::{self, Deserializer};
@@ -138,7 +138,7 @@ fn default_true() -> bool {
     true
 }
 
-fn deserialize_non_empty_trimmed_str<'de, D>(deserializer: D) -> Result<String, D::Error>
+fn deserialize_non_blank_str<'de, D>(deserializer: D) -> Result<String, D::Error>
 where
     D: Deserializer<'de>,
 {
@@ -534,9 +534,9 @@ pub struct InboxClosingFindingItemV2 {
     pub repository_label: String,
     pub project_id: String,
     pub prd_id: String,
-    #[serde(deserialize_with = "deserialize_non_empty_trimmed_str")]
+    #[serde(deserialize_with = "deserialize_non_blank_str")]
     pub review_id: String,
-    #[serde(deserialize_with = "deserialize_non_empty_trimmed_str")]
+    #[serde(deserialize_with = "deserialize_non_blank_str")]
     pub finding_id: String,
     pub kind: InboxClosingFindingKindV2,
     pub title: String,
@@ -968,7 +968,7 @@ pub struct ClosingFindingTestRunV2 {
 pub struct ClosingOwnerDecisionRecordV2 {
     pub decision: ClosingOwnerDecisionKind,
     pub actor: String,
-    #[serde(deserialize_with = "deserialize_non_empty_trimmed_str")]
+    #[serde(deserialize_with = "deserialize_non_blank_str")]
     pub reason: String,
     pub recorded_at: String,
 }
@@ -977,9 +977,9 @@ pub struct ClosingOwnerDecisionRecordV2 {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ClosingFindingItemV2 {
-    #[serde(deserialize_with = "deserialize_non_empty_trimmed_str")]
+    #[serde(deserialize_with = "deserialize_non_blank_str")]
     pub review_id: String,
-    #[serde(deserialize_with = "deserialize_non_empty_trimmed_str")]
+    #[serde(deserialize_with = "deserialize_non_blank_str")]
     pub finding_id: String,
     pub title: String,
     pub user_impact: String,
@@ -1031,12 +1031,12 @@ pub struct PrdDeliveryStatusV2 {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ClosingFindingDecisionRequestV2 {
-    #[serde(deserialize_with = "deserialize_non_empty_trimmed_str")]
+    #[serde(deserialize_with = "deserialize_non_blank_str")]
     pub review_id: String,
-    #[serde(deserialize_with = "deserialize_non_empty_trimmed_str")]
+    #[serde(deserialize_with = "deserialize_non_blank_str")]
     pub finding_id: String,
     pub decision: ClosingOwnerDecisionKind,
-    #[serde(deserialize_with = "deserialize_non_empty_trimmed_str")]
+    #[serde(deserialize_with = "deserialize_non_blank_str")]
     pub reason: String,
 }
 
@@ -1051,13 +1051,13 @@ pub struct ClosingFindingDecisionOutcomeV2 {
     pub api_version: String,
     pub repository_id: String,
     pub prd_id: String,
-    #[serde(deserialize_with = "deserialize_non_empty_trimmed_str")]
+    #[serde(deserialize_with = "deserialize_non_blank_str")]
     pub review_id: String,
-    #[serde(deserialize_with = "deserialize_non_empty_trimmed_str")]
+    #[serde(deserialize_with = "deserialize_non_blank_str")]
     pub finding_id: String,
     pub decision: ClosingOwnerDecisionKind,
     pub status: ClosingFindingStatus,
-    #[serde(deserialize_with = "deserialize_non_empty_trimmed_str")]
+    #[serde(deserialize_with = "deserialize_non_blank_str")]
     pub reason: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_id: Option<String>,
