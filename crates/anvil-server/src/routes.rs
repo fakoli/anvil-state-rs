@@ -1640,16 +1640,6 @@ async fn preview_plan_prd(
     if let Some(ref exp_sha) = req.expected_source_digest {
         validate_sha256_hex(exp_sha, "expected_source_digest")?;
     }
-    if req.use_llm
-        || req.provider.is_some()
-        || req.model.is_some()
-        || req.reasoning_effort.is_some()
-    {
-        return Err(ApiError::bad_request(
-            "model_planning_retired",
-            "Model-assisted web planning was retired; use deterministic PRD planning without use_llm, provider, model, or reasoning_effort.",
-        ));
-    }
 
     let preview_repo = repo.clone();
     let (rev, sha, task_count) = state

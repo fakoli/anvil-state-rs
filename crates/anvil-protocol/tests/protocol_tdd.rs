@@ -5,30 +5,25 @@ use std::fmt::Debug;
 use std::path::PathBuf;
 
 use anvil_protocol::{
-    API_V2_ACCEPTANCE_NOT_GRANTED, API_V2_DTO_COUNT, API_V2_DTO_NAMES, API_V2_ENDPOINT_COUNT,
-    API_V2_HOSTS_SCHEMA_ID, API_V2_REPOSITORY_CLOSED_ACTION, API_V2_VERSION, AcceptanceDecision,
-    ActionConfirmation, ActionOutcomeV2, ActiveClaimSummaryV2, ApiV2ErrorDetail,
-    ApiV2ErrorEnvelope, CanonicalJsonError, CanonicalLimits, CatalogResponseV2, CatalogWorkflowV2,
+    API_V2_DTO_COUNT, API_V2_DTO_NAMES, API_V2_ENDPOINT_COUNT, API_V2_HOSTS_SCHEMA_ID,
+    API_V2_REPOSITORY_CLOSED_ACTION, API_V2_VERSION, AcceptanceDecision, ActionConfirmation,
+    ActionOutcomeV2, ActiveClaimSummaryV2, ApiV2ErrorDetail, ApiV2ErrorEnvelope,
+    CanonicalJsonError, CanonicalLimits, CatalogResponseV2, CatalogWorkflowV2,
     ClaimRenewConfirmRequestV2, ClaimRenewOutcomeV2, ClaimRenewPreviewRequestV2, ClaimStatus,
     ClaimTelemetryV2, CloseResolution, ClosureResolution, ConfirmTaskActionOutcomeV2,
-    ConflictGroupItemV2, ConflictsResponseV2, ContinuationState, DOMAIN_EVENT_ID,
-    DOMAIN_STATE_SNAPSHOT, DispatchState, ExecutionConfirmation, ExecutionContinuation,
-    ExecutionOperation, ExecutionOptions, ExecutionPreviewOperation, ExecutionPreviewRequest,
-    ExecutionPreviewResponseV2, ExecutionRunState, ExecutionStatusResponseV2,
+    ConflictGroupItemV2, ConflictsResponseV2, DOMAIN_EVENT_ID, DOMAIN_STATE_SNAPSHOT,
     FilesystemBrowseResponseV2, FilesystemEntryV2, FilesystemRootV2, FrontierEventV2,
     FrontierRepoStateV2, GitDiffFileStatV2, GitDiffSummaryV2, GlobalSettingsResponseV2,
-    HarnessBillingModeV2, HarnessCapabilityV2, HarnessIdV2, HarnessesResponseV2,
     HostDiagnosticsResponseV2, HostDirectoryResponseV2, HostLogEntryV2, HostLogLevelV2,
     HostLogSourceV2, HostWriteModeV2, HostWritePolicyV2, InboxDecisionItemV2, InboxNoticeItemV2,
-    InboxRepoErrorV2, InboxResponseV2, InboxSummaryV2, InboxTaskItemV2, LlmProviderNameV2,
-    LlmReasoningEffortV2, MachineIdentityV2, MergeCheckResponseV2, MergeCheckSharedSurfaceHitV2,
-    MergeCheckSiblingConflictV2, MergeCheckSiblingHolderV2, MergeCheckSiblingSkippedV2,
-    MergeCheckSiblingSurfaceV2, MergeCheckSiblingsV2, MergeCheckSurfaceSkippedV2,
-    MetadataPreviewRequest, PlanConfirmRequestV2, PlanOutcomeV2, PlanPreviewRequestV2,
-    PrdActionConfirmRequestV2, PrdActionKind, PrdActionPreviewRequestV2, PrdCreateConfirmRequestV2,
-    PrdCreatePreviewRequestV2, PrdDecisionItemV2, PrdDocumentResponseV2, PrdReviseRequestV2,
-    PrdStatus, PrdStatusFilter, PreviewResolutionV2, PreviewResponseV2, ProofKind,
-    RemoteHostSummaryV2, RepositoryCloseResponseV2, RepositoryOpenActionV2,
+    InboxRepoErrorV2, InboxResponseV2, InboxSummaryV2, InboxTaskItemV2, MachineIdentityV2,
+    MergeCheckResponseV2, MergeCheckSharedSurfaceHitV2, MergeCheckSiblingConflictV2,
+    MergeCheckSiblingHolderV2, MergeCheckSiblingSkippedV2, MergeCheckSiblingSurfaceV2,
+    MergeCheckSiblingsV2, MergeCheckSurfaceSkippedV2, PlanConfirmRequestV2, PlanOutcomeV2,
+    PlanPreviewRequestV2, PrdActionConfirmRequestV2, PrdActionKind, PrdActionPreviewRequestV2,
+    PrdCreateConfirmRequestV2, PrdCreatePreviewRequestV2, PrdDecisionItemV2, PrdDocumentResponseV2,
+    PrdReviseRequestV2, PrdStatus, PrdStatusFilter, PreviewResolutionV2, PreviewResponseV2,
+    ProofKind, RemoteHostSummaryV2, RepositoryCloseResponseV2, RepositoryOpenActionV2,
     RepositoryOpenRequestV2, RepositoryOpenResponseV2, RepositorySnapshotResponseV2,
     RepositorySourceV2, RepositorySummaryV2, TaskActionKind, TaskActionPreviewRequestV2,
     TaskEditabilityV2, TaskInspectionResponseV2, TaskLockActionKind, TaskLockOutcomeV2,
@@ -42,8 +37,6 @@ use serde_json::{Map, Value, json};
 
 const REPO_ID: &str = "0123456789abcdef01234567";
 const PREVIEW_ID: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-const INSPECTION_ID: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
-const JOB_ID: &str = "0123456789abcdef0123456789abcdef";
 const DIGEST_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const DIGEST_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 
@@ -370,16 +363,6 @@ fn all_api_v2_dtos_roundtrip_golden_fixtures_deny_unknown_fields_and_match_opena
         "id": "duplicate",
         "label": "Duplicate of another task"
     });
-    let exec_options = json!({
-        "provider": "openai",
-        "model": "gpt-5",
-        "thinking": "high"
-    });
-    let exec_continuation = json!({
-        "state": "requires_preview",
-        "reason": "Ready to continue.",
-        "prior_run_id": JOB_ID
-    });
     let global_settings = json!({
         "api_version": "2.0",
         "exists": true,
@@ -387,17 +370,6 @@ fn all_api_v2_dtos_roundtrip_golden_fixtures_deny_unknown_fields_and_match_opena
         "default_lease_secs": 14400,
         "max_command_timeout_secs": 60,
         "config_digest": DIGEST_A
-    });
-    let harness_cap = json!({
-        "id": "agy",
-        "label": "Antigravity CLI (Subscription)",
-        "billing_mode": "subscription",
-        "recommended": true,
-        "available": true,
-        "configured": true,
-        "status_detail": "agy CLI found on PATH",
-        "supports_reasoning_effort": true,
-        "supports_tiers": false
     });
     let conflict_group = json!({
         "id": "CG-1",
@@ -644,71 +616,6 @@ fn all_api_v2_dtos_roundtrip_golden_fixtures_deny_unknown_fields_and_match_opena
         schemas,
         &mut seen,
     );
-    assert_dto_contract::<ExecutionConfirmation>(
-        "ExecutionConfirmation",
-        json!({
-            "preview_id": PREVIEW_ID,
-            "confirmed": true
-        }),
-        schemas,
-        &mut seen,
-    );
-    assert_dto_contract::<ExecutionContinuation>(
-        "ExecutionContinuation",
-        exec_continuation.clone(),
-        schemas,
-        &mut seen,
-    );
-    assert_dto_contract::<ExecutionOptions>(
-        "ExecutionOptions",
-        exec_options.clone(),
-        schemas,
-        &mut seen,
-    );
-    assert_dto_contract::<ExecutionPreviewRequest>(
-        "ExecutionPreviewRequest",
-        json!({
-            "operation": "run",
-            "prd_id": "default",
-            "task_id": "T017.1",
-            "task_version": DIGEST_A,
-            "prior_inspection_id": INSPECTION_ID,
-            "options": exec_options,
-            "wall_seconds": 120
-        }),
-        schemas,
-        &mut seen,
-    );
-    assert_dto_contract::<ExecutionPreviewResponseV2>(
-        "ExecutionPreviewResponseV2",
-        json!({
-            "preview_id": PREVIEW_ID,
-            "inspection_id": INSPECTION_ID,
-            "operation": "run",
-            "title": "Run task T017.1",
-            "details": ["Dispatches task execution"],
-            "options": exec_options,
-            "requires_confirmation": true
-        }),
-        schemas,
-        &mut seen,
-    );
-    assert_dto_contract::<ExecutionStatusResponseV2>(
-        "ExecutionStatusResponseV2",
-        json!({
-            "inspection_id": INSPECTION_ID,
-            "operation": "run",
-            "state": "needs_review",
-            "dispatch_state": "consumed",
-            "run_id": JOB_ID,
-            "task_id": "T017.1",
-            "local_children_stopped": true,
-            "acceptance": "not_granted",
-            "continuation": exec_continuation
-        }),
-        schemas,
-        &mut seen,
-    );
     assert_dto_contract::<FilesystemBrowseResponseV2>(
         "FilesystemBrowseResponseV2",
         json!({
@@ -759,23 +666,6 @@ fn all_api_v2_dtos_roundtrip_golden_fixtures_deny_unknown_fields_and_match_opena
     assert_dto_contract::<GlobalSettingsResponseV2>(
         "GlobalSettingsResponseV2",
         global_settings,
-        schemas,
-        &mut seen,
-    );
-    assert_dto_contract::<HarnessCapabilityV2>(
-        "HarnessCapabilityV2",
-        harness_cap.clone(),
-        schemas,
-        &mut seen,
-    );
-    assert_dto_contract::<HarnessesResponseV2>(
-        "HarnessesResponseV2",
-        json!({
-            "api_version": "2.0",
-            "active_provider": "agy",
-            "llm_allow_api": false,
-            "harnesses": [harness_cap]
-        }),
         schemas,
         &mut seen,
     );
@@ -932,15 +822,6 @@ fn all_api_v2_dtos_roundtrip_golden_fixtures_deny_unknown_fields_and_match_opena
         schemas,
         &mut seen,
     );
-    assert_dto_contract::<MetadataPreviewRequest>(
-        "MetadataPreviewRequest",
-        json!({
-            "provider": "openai",
-            "model": "gpt-5"
-        }),
-        schemas,
-        &mut seen,
-    );
     assert_dto_contract::<PlanConfirmRequestV2>(
         "PlanConfirmRequestV2",
         json!({
@@ -962,9 +843,7 @@ fn all_api_v2_dtos_roundtrip_golden_fixtures_deny_unknown_fields_and_match_opena
             "pruned_task_ids": [],
             "pruned_feature_ids": [],
             "warnings": [],
-            "warning_count": 0,
-            "llm_generated": 0,
-            "llm_provider_used": null
+            "warning_count": 0
         }),
         schemas,
         &mut seen,
@@ -975,11 +854,6 @@ fn all_api_v2_dtos_roundtrip_golden_fixtures_deny_unknown_fields_and_match_opena
             "prd_id": "default",
             "expected_prd_revision": 4,
             "expected_source_digest": DIGEST_A,
-            "use_llm": false,
-            "no_llm": true,
-            "provider": "agy",
-            "model": "gemini-3-pro",
-            "reasoning_effort": "high",
             "prune_force": false
         }),
         schemas,
@@ -1242,7 +1116,6 @@ fn all_api_v2_dtos_roundtrip_golden_fixtures_deny_unknown_fields_and_match_opena
             "editability_reason": null,
             "task": { "id": "T017.1", "status": "in_progress", "unplanned": false },
             "actions": [{ "kind": "approve" }],
-            "execution": { "supported": true },
             "evidence": { "commands_run": ["cargo test -p anvil-protocol"] },
             "attempt_view": { "attempts": [] },
             "evidence_preflight": { "ready": true },
@@ -1316,26 +1189,9 @@ fn minimal_payloads_apply_openapi_defaults() {
     assert_eq!(settings.max_command_timeout_secs, 60);
 
     let plan_default = PlanPreviewRequestV2::default();
-    assert!(plan_default.no_llm);
-    assert!(!plan_default.use_llm);
     let plan_minimal: PlanPreviewRequestV2 =
         serde_json::from_value(json!({})).expect("minimal plan preview");
     assert_eq!(plan_minimal, plan_default);
-
-    let exec_status: ExecutionStatusResponseV2 = serde_json::from_value(json!({
-        "inspection_id": INSPECTION_ID,
-        "operation": "metadata",
-        "state": "capabilities_ready",
-        "continuation": { "reason": "No saved run." }
-    }))
-    .expect("minimal execution status");
-    assert_eq!(exec_status.dispatch_state, DispatchState::Unknown);
-    assert_eq!(exec_status.acceptance, API_V2_ACCEPTANCE_NOT_GRANTED);
-    assert_eq!(
-        exec_status.continuation.state,
-        ContinuationState::Unavailable
-    );
-    assert!(exec_status.run_id.is_none());
 
     let log_entry: HostLogEntryV2 = serde_json::from_value(json!({
         "timestamp": "2026-12-07T23:00:00Z",
@@ -1474,18 +1330,6 @@ fn const_fields_lease_bounds_and_csrf_debug_redaction_fail_closed() {
         .is_err()
     );
 
-    // ExecutionStatusResponseV2.acceptance cannot be forged to "granted".
-    assert!(
-        serde_json::from_value::<ExecutionStatusResponseV2>(json!({
-            "inspection_id": INSPECTION_ID,
-            "operation": "run",
-            "state": "needs_review",
-            "acceptance": "granted",
-            "continuation": { "reason": "done" }
-        }))
-        .is_err()
-    );
-
     // ApiV2ErrorEnvelope rejects ok: true; success outcomes reject ok: false.
     assert!(
         serde_json::from_value::<ApiV2ErrorEnvelope>(json!({
@@ -1515,17 +1359,6 @@ fn const_fields_lease_bounds_and_csrf_debug_redaction_fail_closed() {
         }))
         .is_err()
     );
-    assert!(
-        serde_json::from_value::<ExecutionPreviewResponseV2>(json!({
-            "preview_id": PREVIEW_ID,
-            "inspection_id": INSPECTION_ID,
-            "operation": "run",
-            "title": "t",
-            "details": [],
-            "requires_confirmation": false
-        }))
-        .is_err()
-    );
 
     // All confirm requests reject confirmed: false and missing confirmed.
     let unconfirmed = json!({ "preview_id": PREVIEW_ID, "confirmed": false });
@@ -1546,7 +1379,6 @@ fn const_fields_lease_bounds_and_csrf_debug_redaction_fail_closed() {
     }
     assert_confirm_fails_closed!(ActionConfirmation);
     assert_confirm_fails_closed!(ClaimRenewConfirmRequestV2);
-    assert_confirm_fails_closed!(ExecutionConfirmation);
     assert_confirm_fails_closed!(PlanConfirmRequestV2);
     assert_confirm_fails_closed!(PrdActionConfirmRequestV2);
     assert_confirm_fails_closed!(PrdCreateConfirmRequestV2);
@@ -1673,71 +1505,6 @@ fn all_24_api_v2_enums_and_core_domain_enums_roundtrip_and_reject_unknown() {
         (PrdStatusFilter::Draft, "draft"),
         (PrdStatusFilter::Reviewed, "reviewed"),
         (PrdStatusFilter::Approved, "approved"),
-    ]);
-    assert_enum_wire(&[
-        (ExecutionPreviewOperation::Run, "run"),
-        (ExecutionPreviewOperation::Continue, "continue"),
-    ]);
-    assert_enum_wire(&[
-        (ExecutionOperation::Run, "run"),
-        (ExecutionOperation::Continue, "continue"),
-        (ExecutionOperation::Metadata, "metadata"),
-    ]);
-    assert_enum_wire(&[
-        (ContinuationState::Unavailable, "unavailable"),
-        (ContinuationState::RequiresPreview, "requires_preview"),
-        (ContinuationState::Unknown, "unknown"),
-    ]);
-    assert_enum_wire(&[
-        (DispatchState::Unconsumed, "unconsumed"),
-        (DispatchState::Consumed, "consumed"),
-        (DispatchState::Unknown, "unknown"),
-    ]);
-    assert_enum_wire(&[
-        (ExecutionRunState::Unconsumed, "unconsumed"),
-        (ExecutionRunState::Unknown, "unknown"),
-        (ExecutionRunState::Dispatched, "dispatched"),
-        (
-            ExecutionRunState::RunningOrInterrupted,
-            "running_or_interrupted",
-        ),
-        (
-            ExecutionRunState::ReconciliationRequired,
-            "reconciliation_required",
-        ),
-        (ExecutionRunState::NeedsReview, "needs_review"),
-        (ExecutionRunState::FailedStopped, "failed_stopped"),
-        (ExecutionRunState::CapabilitiesReady, "capabilities_ready"),
-    ]);
-    assert_enum_wire(&[
-        (LlmProviderNameV2::AgentSdk, "agent-sdk"),
-        (LlmProviderNameV2::Codex, "codex"),
-        (LlmProviderNameV2::Agy, "agy"),
-        (LlmProviderNameV2::Harness, "harness"),
-        (LlmProviderNameV2::Openai, "openai"),
-        (LlmProviderNameV2::Anthropic, "anthropic"),
-        (LlmProviderNameV2::Bedrock, "bedrock"),
-        (LlmProviderNameV2::Custom, "custom"),
-    ]);
-    assert_enum_wire(&[
-        (LlmReasoningEffortV2::Low, "low"),
-        (LlmReasoningEffortV2::Medium, "medium"),
-        (LlmReasoningEffortV2::High, "high"),
-        (LlmReasoningEffortV2::Xhigh, "xhigh"),
-        (LlmReasoningEffortV2::Max, "max"),
-    ]);
-    assert_enum_wire(&[
-        (HarnessBillingModeV2::Subscription, "subscription"),
-        (HarnessBillingModeV2::ApiToken, "api_token"),
-    ]);
-    assert_enum_wire(&[
-        (HarnessIdV2::AgentSdk, "agent-sdk"),
-        (HarnessIdV2::Codex, "codex"),
-        (HarnessIdV2::Agy, "agy"),
-        (HarnessIdV2::Anthropic, "anthropic"),
-        (HarnessIdV2::Openai, "openai"),
-        (HarnessIdV2::Bedrock, "bedrock"),
-        (HarnessIdV2::Custom, "custom"),
     ]);
     assert_enum_wire(&[
         (HostWriteModeV2::ReadOnly, "read_only"),
@@ -2125,7 +1892,6 @@ fn t109_additive_proof_and_inbox_fields_preserve_backward_compat_and_never_inven
         "editability_reason": null,
         "task": {"id": "T001", "status": "ready"},
         "actions": [],
-        "execution": {"run": true},
         "evidence": null,
         "attempt_view": {},
         "evidence_preflight": {},
@@ -2154,4 +1920,125 @@ fn t109_additive_proof_and_inbox_fields_preserve_backward_compat_and_never_inven
         "outcome": "passed"
     });
     assert!(serde_json::from_value::<TaskProofCheckItemV2>(bad_check).is_err());
+}
+
+fn check_openapi_has_no_retired_launcher_contract(doc: &Value) -> Result<(), String> {
+    let paths = doc
+        .get("paths")
+        .and_then(Value::as_object)
+        .ok_or_else(|| "OpenAPI document missing paths object".to_owned())?;
+    for path in paths.keys() {
+        let lower = path.to_ascii_lowercase();
+        for forbidden in [
+            "/execution",
+            "/harnesses",
+            "/score",
+            "/model-plan",
+            "/launch",
+        ] {
+            if lower.contains(forbidden) {
+                return Err(format!(
+                    "forbidden retired route present in contract: {path}"
+                ));
+            }
+        }
+    }
+
+    let schemas = doc
+        .get("components")
+        .and_then(|c| c.get("schemas"))
+        .and_then(Value::as_object)
+        .ok_or_else(|| "OpenAPI document missing components.schemas object".to_owned())?;
+    for schema_name in schemas.keys() {
+        let lower = schema_name.to_ascii_lowercase();
+        for forbidden in ["execution", "harness", "metadatapreview", "score"] {
+            if lower.contains(forbidden) {
+                return Err(format!(
+                    "forbidden retired schema present in contract: {schema_name}"
+                ));
+            }
+        }
+    }
+
+    if let Some(props) = schemas
+        .get("PlanPreviewRequestV2")
+        .and_then(|s| s.get("properties"))
+        .and_then(Value::as_object)
+    {
+        for field in ["use_llm", "no_llm", "provider", "model", "reasoning_effort"] {
+            if props.contains_key(field) {
+                return Err(format!(
+                    "forbidden retired model-planning field on PlanPreviewRequestV2: {field}"
+                ));
+            }
+        }
+    }
+    if let Some(props) = schemas
+        .get("PlanOutcomeV2")
+        .and_then(|s| s.get("properties"))
+        .and_then(Value::as_object)
+    {
+        for field in ["llm_generated", "llm_provider_used"] {
+            if props.contains_key(field) {
+                return Err(format!(
+                    "forbidden retired model-planning field on PlanOutcomeV2: {field}"
+                ));
+            }
+        }
+    }
+    if let Some(props) = schemas
+        .get("TaskInspectionResponseV2")
+        .and_then(|s| s.get("properties"))
+        .and_then(Value::as_object)
+        && props.contains_key("execution")
+    {
+        return Err(
+            "forbidden retired launcher field on TaskInspectionResponseV2: execution".to_owned(),
+        );
+    }
+
+    Ok(())
+}
+
+#[test]
+fn gap_mkt_a_7_contract_has_no_execution_model_plan_or_score_routes_and_rejects_restored_fixture() {
+    let doc = load_openapi_doc();
+    assert_eq!(
+        check_openapi_has_no_retired_launcher_contract(&doc),
+        Ok(()),
+        "live API v2 OpenAPI contract must contain zero execution, harness, model planning, or scoring routes/schemas"
+    );
+
+    // Restoring any forbidden launch route in a fixture must be rejected by the contract guard.
+    for forbidden_route in [
+        "/api/v2/repositories/{repository_id}/execution/preview",
+        "/api/v2/harnesses",
+        "/api/v2/repositories/{repository_id}/score/preview",
+    ] {
+        let mut mutated = doc.clone();
+        mutated["paths"]
+            .as_object_mut()
+            .expect("paths object")
+            .insert(forbidden_route.to_owned(), json!({"post": {}}));
+        let err = check_openapi_has_no_retired_launcher_contract(&mutated)
+            .expect_err("contract guard must reject restored forbidden route");
+        assert!(
+            err.contains(forbidden_route),
+            "unexpected error for {forbidden_route}: {err}"
+        );
+    }
+
+    // Restoring retired model-planning properties on PlanPreviewRequestV2 must also be rejected.
+    let mut mutated_plan = doc.clone();
+    mutated_plan["components"]["schemas"]["PlanPreviewRequestV2"]["properties"]
+        .as_object_mut()
+        .expect("PlanPreviewRequestV2 properties")
+        .insert("use_llm".to_owned(), json!({"type": "boolean"}));
+    assert!(check_openapi_has_no_retired_launcher_contract(&mutated_plan).is_err());
+
+    // Wire DTO PlanPreviewRequestV2 fails closed on retired model-planning fields.
+    assert!(serde_json::from_value::<PlanPreviewRequestV2>(json!({"use_llm": true})).is_err());
+    assert!(
+        serde_json::from_value::<PlanPreviewRequestV2>(json!({"provider": "agent-sdk"})).is_err()
+    );
 }

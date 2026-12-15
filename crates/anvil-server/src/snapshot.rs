@@ -4650,8 +4650,6 @@ pub async fn build_task_inspection(
             task_map.insert("created_at".to_owned(), Value::String(task_row.created_at));
             task_map.insert("updated_at".to_owned(), Value::String(task_row.updated_at));
 
-            let execution = Map::new();
-
             let evidence = if evidence_records.is_empty() {
                 None
             } else {
@@ -4825,7 +4823,6 @@ pub async fn build_task_inspection(
                 editability_reason: editability.reason,
                 task: task_map,
                 actions,
-                execution,
                 evidence,
                 attempt_view,
                 evidence_preflight,

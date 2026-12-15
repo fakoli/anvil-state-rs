@@ -22,17 +22,14 @@ pub const API_V2_HOSTS_SCHEMA_ID: &str = "anvil.api.v2.hosts";
 /// Frozen machine identity kind (`const: "local"`).
 pub const API_V2_MACHINE_KIND_LOCAL: &str = "local";
 
-/// Frozen execution acceptance sentinel (`const: "not_granted"`).
-pub const API_V2_ACCEPTANCE_NOT_GRANTED: &str = "not_granted";
-
 /// Frozen repository close response action sentinel (`const: "closed"`).
 pub const API_V2_REPOSITORY_CLOSED_ACTION: &str = "closed";
 
 /// Frozen count of API v2 DTO structs in `contracts/api-v2.openapi.json`.
-pub const API_V2_DTO_COUNT: usize = 76;
+pub const API_V2_DTO_COUNT: usize = 67;
 
 /// Frozen count of API v2 HTTP/SSE endpoint paths in `contracts/api-v2.openapi.json`.
-pub const API_V2_ENDPOINT_COUNT: usize = 31;
+pub const API_V2_ENDPOINT_COUNT: usize = 26;
 
 /// Maximum permitted claim renewal lease duration in minutes (`(0, 1440]`).
 pub const MAX_CLAIM_RENEW_LEASE_MINUTES: f64 = 1440.0;
@@ -52,12 +49,6 @@ pub const API_V2_DTO_NAMES: [&str; API_V2_DTO_COUNT] = [
     "ClaimTelemetryV2",
     "ConflictGroupItemV2",
     "ConflictsResponseV2",
-    "ExecutionConfirmation",
-    "ExecutionContinuation",
-    "ExecutionOptions",
-    "ExecutionPreviewRequest",
-    "ExecutionPreviewResponseV2",
-    "ExecutionStatusResponseV2",
     "FilesystemBrowseResponseV2",
     "FilesystemEntryV2",
     "FilesystemRootV2",
@@ -66,8 +57,6 @@ pub const API_V2_DTO_NAMES: [&str; API_V2_DTO_COUNT] = [
     "GitDiffFileStatV2",
     "GitDiffSummaryV2",
     "GlobalSettingsResponseV2",
-    "HarnessCapabilityV2",
-    "HarnessesResponseV2",
     "HostDiagnosticsResponseV2",
     "HostDirectoryResponseV2",
     "HostLogEntryV2",
@@ -87,7 +76,6 @@ pub const API_V2_DTO_NAMES: [&str; API_V2_DTO_COUNT] = [
     "MergeCheckSiblingSurfaceV2",
     "MergeCheckSiblingsV2",
     "MergeCheckSurfaceSkippedV2",
-    "MetadataPreviewRequest",
     "PlanConfirmRequestV2",
     "PlanOutcomeV2",
     "PlanPreviewRequestV2",
@@ -129,24 +117,12 @@ fn default_hosts_schema_id() -> String {
     API_V2_HOSTS_SCHEMA_ID.to_string()
 }
 
-fn default_acceptance() -> String {
-    API_V2_ACCEPTANCE_NOT_GRANTED.to_string()
-}
-
 fn default_repository_closed_action() -> String {
     API_V2_REPOSITORY_CLOSED_ACTION.to_string()
 }
 
 fn default_true() -> bool {
     true
-}
-
-fn default_continuation_state() -> ContinuationState {
-    ContinuationState::Unavailable
-}
-
-fn default_dispatch_state() -> DispatchState {
-    DispatchState::Unknown
 }
 
 fn deserialize_const_str<'de, D>(
@@ -186,13 +162,6 @@ where
     D: Deserializer<'de>,
 {
     deserialize_const_str(deserializer, API_V2_HOSTS_SCHEMA_ID)
-}
-
-fn deserialize_acceptance<'de, D>(deserializer: D) -> Result<String, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    deserialize_const_str(deserializer, API_V2_ACCEPTANCE_NOT_GRANTED)
 }
 
 fn deserialize_repository_closed_action<'de, D>(deserializer: D) -> Result<String, D::Error>
@@ -749,7 +718,6 @@ pub struct TaskInspectionResponseV2 {
     pub editability_reason: Option<String>,
     pub task: Map<String, Value>,
     pub actions: Vec<Map<String, Value>>,
-    pub execution: Map<String, Value>,
     pub evidence: Option<Map<String, Value>>,
     pub attempt_view: Map<String, Value>,
     pub evidence_preflight: Map<String, Value>,
@@ -1016,159 +984,6 @@ pub struct PrdActionConfirmRequestV2 {
     pub resolution: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ExecutionOptions {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub provider: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub model: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub thinking: Option<String>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ExecutionPreviewOperation {
-    Run,
-    Continue,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ExecutionPreviewRequest {
-    pub operation: ExecutionPreviewOperation,
-    pub prd_id: String,
-    pub task_id: String,
-    pub task_version: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub prior_inspection_id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub options: Option<ExecutionOptions>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub wall_seconds: Option<u64>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ExecutionOperation {
-    Run,
-    Continue,
-    Metadata,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ExecutionPreviewResponseV2 {
-    pub preview_id: String,
-    pub inspection_id: String,
-    pub operation: ExecutionOperation,
-    pub title: String,
-    pub details: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub options: Option<ExecutionOptions>,
-    #[serde(default = "default_true", deserialize_with = "deserialize_true_const")]
-    pub requires_confirmation: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ExecutionConfirmation {
-    pub preview_id: String,
-    #[serde(deserialize_with = "deserialize_true_const")]
-    pub confirmed: bool,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ContinuationState {
-    Unavailable,
-    RequiresPreview,
-    Unknown,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ExecutionContinuation {
-    #[serde(default = "default_continuation_state")]
-    pub state: ContinuationState,
-    pub reason: String,
-    pub prior_run_id: Option<String>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum DispatchState {
-    Unconsumed,
-    Consumed,
-    Unknown,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ExecutionRunState {
-    Unconsumed,
-    Unknown,
-    Dispatched,
-    RunningOrInterrupted,
-    ReconciliationRequired,
-    NeedsReview,
-    FailedStopped,
-    CapabilitiesReady,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ExecutionStatusResponseV2 {
-    pub inspection_id: String,
-    pub operation: ExecutionOperation,
-    pub state: ExecutionRunState,
-    #[serde(default = "default_dispatch_state")]
-    pub dispatch_state: DispatchState,
-    pub run_id: Option<String>,
-    pub task_id: Option<String>,
-    #[serde(default)]
-    pub local_children_stopped: Option<bool>,
-    #[serde(
-        default = "default_acceptance",
-        deserialize_with = "deserialize_acceptance"
-    )]
-    pub acceptance: String,
-    pub continuation: ExecutionContinuation,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct MetadataPreviewRequest {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub provider: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub model: Option<String>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum LlmProviderNameV2 {
-    AgentSdk,
-    Codex,
-    Agy,
-    Harness,
-    Openai,
-    Anthropic,
-    Bedrock,
-    Custom,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum LlmReasoningEffortV2 {
-    Low,
-    Medium,
-    High,
-    Xhigh,
-    Max,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GlobalSettingsResponseV2 {
@@ -1183,52 +998,6 @@ pub struct GlobalSettingsResponseV2 {
     pub default_lease_secs: u64,
     pub max_command_timeout_secs: u64,
     pub config_digest: String,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum HarnessBillingModeV2 {
-    Subscription,
-    ApiToken,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum HarnessIdV2 {
-    AgentSdk,
-    Codex,
-    Agy,
-    Anthropic,
-    Openai,
-    Bedrock,
-    Custom,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct HarnessCapabilityV2 {
-    pub id: HarnessIdV2,
-    pub label: String,
-    pub billing_mode: HarnessBillingModeV2,
-    pub recommended: bool,
-    pub available: bool,
-    pub configured: bool,
-    pub status_detail: String,
-    pub supports_reasoning_effort: bool,
-    pub supports_tiers: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct HarnessesResponseV2 {
-    #[serde(
-        default = "default_api_version",
-        deserialize_with = "deserialize_api_version"
-    )]
-    pub api_version: String,
-    pub active_provider: String,
-    pub llm_allow_api: bool,
-    pub harnesses: Vec<HarnessCapabilityV2>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1437,7 +1206,7 @@ pub struct PrdCreateConfirmRequestV2 {
     pub confirmed: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PlanPreviewRequestV2 {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1447,33 +1216,7 @@ pub struct PlanPreviewRequestV2 {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub expected_source_digest: Option<String>,
     #[serde(default)]
-    pub use_llm: bool,
-    #[serde(default = "default_true")]
-    pub no_llm: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub provider: Option<LlmProviderNameV2>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub model: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub reasoning_effort: Option<LlmReasoningEffortV2>,
-    #[serde(default)]
     pub prune_force: bool,
-}
-
-impl Default for PlanPreviewRequestV2 {
-    fn default() -> Self {
-        Self {
-            prd_id: None,
-            expected_prd_revision: None,
-            expected_source_digest: None,
-            use_llm: false,
-            no_llm: true,
-            provider: None,
-            model: None,
-            reasoning_effort: None,
-            prune_force: false,
-        }
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1503,10 +1246,6 @@ pub struct PlanOutcomeV2 {
     pub warnings: Vec<String>,
     #[serde(default)]
     pub warning_count: u64,
-    #[serde(default)]
-    pub llm_generated: u64,
-    #[serde(default)]
-    pub llm_provider_used: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
