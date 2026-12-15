@@ -22,19 +22,19 @@ use anvil_core::{
     AcceptanceProof, ActorId, ApprovalAuthority, CheckCompletedData, CheckQueuedData,
     ClaimGitContext, ClaimId, ClaimProgressRecordedData, ClaimReapedData, ClaimReleasedData,
     ClaimRenewedData, ClaimStatus, ClosingFindingRecordedData, ClosingFindingTestRecordedData,
-    ClosingOwnerDecisionRecordedData, ClosingReviewAttemptRecordedData, ClosingReviewRecordedData,
-    ClosingReviewStatus, ClosureResolution, CommandProof, Event, EventId, EventPayload,
-    EvidenceBundle, EvidenceGatePolicy, EvidenceSubmittedData, MAX_COMMAND_BYTES, MAX_TITLE_BYTES,
-    MAX_VERIFICATION_COMMANDS, PendingCheckStatus, PrdApprovalLineage, PrdCreatedData, PrdId,
-    PrdStatus, PrdStatusChangedData, ProgressAttestedData, ProjectId, ProjectInitializedData,
-    TaskCheckAddedData, TaskClaimedData, TaskClosure, TaskCompletedData, TaskCompletionInput,
-    TaskCreatedData, TaskId, TaskLabelRecordedData, TaskLandedRecordedData, TaskPriority,
-    TaskReviewInput, TaskReviewedData, TaskRevisedData, TaskStatus, TaskStatusChangedData,
-    TaskTransitionContext, Timestamp, TransitionError, VerificationContract, VerifiedProof,
-    canonical_json_bytes, contains_disallowed_secret_input, redact_text,
-    validate_evidence_submission, validate_prd_transition, validate_task_claim,
-    validate_task_closure, validate_task_completion, validate_task_progress, validate_task_review,
-    validate_task_status_transition,
+    ClosingOwnerDecisionRecordedData, ClosingResultIdentity, ClosingReviewAttemptRecordedData,
+    ClosingReviewRecordedData, ClosingReviewStatus, ClosureResolution, CommandProof, Event,
+    EventId, EventPayload, EvidenceBundle, EvidenceGatePolicy, EvidenceSubmittedData,
+    MAX_COMMAND_BYTES, MAX_TITLE_BYTES, MAX_VERIFICATION_COMMANDS, PendingCheckStatus,
+    PrdApprovalLineage, PrdCreatedData, PrdId, PrdStatus, PrdStatusChangedData,
+    ProgressAttestedData, ProjectId, ProjectInitializedData, TaskCheckAddedData, TaskClaimedData,
+    TaskClosure, TaskCompletedData, TaskCompletionInput, TaskCreatedData, TaskId,
+    TaskLabelRecordedData, TaskLandedRecordedData, TaskPriority, TaskReviewInput, TaskReviewedData,
+    TaskRevisedData, TaskStatus, TaskStatusChangedData, TaskTransitionContext, Timestamp,
+    TransitionError, VerificationContract, VerifiedProof, canonical_json_bytes,
+    contains_disallowed_secret_input, redact_text, validate_evidence_submission,
+    validate_prd_transition, validate_task_claim, validate_task_closure, validate_task_completion,
+    validate_task_progress, validate_task_review, validate_task_status_transition,
 };
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
@@ -4053,14 +4053,40 @@ impl Store {
         actor: ActorId,
         now: Timestamp,
     ) -> Result<Option<Event>, StoreError> {
-        if data.review_id.trim().is_empty() || data.result_key.trim().is_empty() {
+        validate_safe_text_field("review_id", &data.review_id, 1, 128)?;
+        validate_safe_text_field("result_key", &data.result_key, 1, 128)?;
+        if data.approved_revision == 0 {
             return Err(StoreError::InvalidCheckResult {
-                reason: "closing review requires non-empty review_id and result_key".to_owned(),
+                reason: "closing review requires approved_revision >= 1".to_owned(),
             });
         }
         validate_safe_oid("integrated_commit", &data.integrated_commit)?;
         for commit in data.task_commits.values() {
             validate_safe_oid("task_commit", commit)?;
+        }
+        let expected_key = ClosingResultIdentity {
+            prd_id: data.prd_id.clone(),
+            approved_revision: data.approved_revision,
+            task_commits: data.task_commits.clone(),
+        }
+        .result_key()?;
+        if data.result_key != expected_key {
+            return Err(StoreError::InvalidCheckResult {
+                reason: "result_key does not match canonical ClosingResultIdentity digest"
+                    .to_owned(),
+            });
+        }
+        if let Some(reason) = &data.reason {
+            validate_safe_text_field("closing review reason", reason, 0, 2048)?;
+        }
+        for req in &data.requirement_results {
+            validate_safe_text_field("requirement_id", &req.requirement_id, 1, 128)?;
+            if let Some(cmd) = &req.test_command {
+                validate_safe_text_field("requirement test_command", cmd, 0, MAX_COMMAND_BYTES)?;
+            }
+            if let Some(reason) = &req.reason {
+                validate_safe_text_field("requirement reason", reason, 0, 2048)?;
+            }
         }
         let target_id = data.review_id.clone();
         self.run_locked_mutation(
@@ -4070,21 +4096,36 @@ impl Store {
             now,
             |lock, conn| {
                 let _ = projection::load_prd(conn, &data.prd_id)?;
-                let existing = projection::list_closing_reviews(conn, Some(&data.prd_id))?;
-                if let Some(active) = existing.iter().find(|r| {
-                    r.result_key == data.result_key && r.status != ClosingReviewStatus::Superseded
-                }) && ((active.review_id != data.review_id
+                if let Some(existing_by_id) =
+                    projection::get_closing_review_by_id(conn, &data.review_id)?
+                {
+                    if existing_by_id.prd_id != data.prd_id
+                        || existing_by_id.approved_revision != data.approved_revision
+                        || existing_by_id.result_key != data.result_key
+                    {
+                        return Err(StoreError::InvalidCheckResult {
+                            reason: "closing review_id already belongs to a different PRD, revision, or result_key"
+                                .to_owned(),
+                        });
+                    }
+                    if existing_by_id.status == ClosingReviewStatus::Superseded
+                        && data.status != ClosingReviewStatus::Superseded
+                    {
+                        return Ok(None);
+                    }
+                }
+                if let Some(active) = projection::find_active_closing_review_by_result(
+                    conn,
+                    &data.prd_id,
+                    &data.result_key,
+                )? && ((active.review_id != data.review_id
                     && data.status != ClosingReviewStatus::Superseded)
                     || (active.review_id == data.review_id
                         && active.status == data.status
+                        && active.integrated_commit == data.integrated_commit
                         && data.requirement_results.is_empty()
-                        && active.reason == data.reason))
+                        && (data.reason.is_none() || active.reason == data.reason)))
                 {
-                    return Ok(None);
-                }
-                if existing.iter().any(|r| {
-                    r.review_id == data.review_id && r.status == ClosingReviewStatus::Superseded
-                }) {
                     return Ok(None);
                 }
                 let ev = self.append_and_project_locked(
@@ -4106,6 +4147,18 @@ impl Store {
         actor: ActorId,
         now: Timestamp,
     ) -> Result<Event, StoreError> {
+        validate_safe_text_field("review_id", &data.review_id, 1, 128)?;
+        if data.attempt_number == 0 {
+            return Err(StoreError::InvalidCheckResult {
+                reason: "closing review attempt_number must be >= 1".to_owned(),
+            });
+        }
+        if let Some(spec) = &data.reviewer_spec {
+            validate_safe_text_field("reviewer_spec", spec, 0, 512)?;
+        }
+        if let Some(detail) = &data.detail {
+            validate_safe_multiline_text_field("attempt detail", detail, 16_384, true)?;
+        }
         let target_id = data.review_id.clone();
         self.run_locked_mutation(
             &actor,
@@ -4113,6 +4166,16 @@ impl Store {
             &target_id,
             now,
             |lock, conn| {
+                let review = projection::get_closing_review_by_id(conn, &data.review_id)?
+                    .ok_or_else(|| StoreError::InvalidCheckResult {
+                        reason: format!("unknown closing review_id {}", data.review_id),
+                    })?;
+                if review.prd_id != data.prd_id {
+                    return Err(StoreError::InvalidCheckResult {
+                        reason: "closing review attempt prd_id does not match parent review"
+                            .to_owned(),
+                    });
+                }
                 self.append_and_project_locked(
                     lock,
                     conn,
@@ -4131,10 +4194,27 @@ impl Store {
         actor: ActorId,
         now: Timestamp,
     ) -> Result<Event, StoreError> {
-        if data.finding_id.trim().is_empty() {
-            return Err(StoreError::InvalidCheckResult {
-                reason: "closing finding requires non-empty finding_id".to_owned(),
-            });
+        validate_safe_text_field("review_id", &data.review_id, 1, 128)?;
+        validate_safe_text_field("finding_id", &data.finding_id, 1, 128)?;
+        validate_safe_text_field("finding title", &data.title, 1, 512)?;
+        validate_safe_text_field("finding user_impact", &data.user_impact, 1, 2048)?;
+        validate_safe_text_field(
+            "finding test_command",
+            &data.test_command,
+            1,
+            MAX_COMMAND_BYTES,
+        )?;
+        if let Some(req_id) = &data.requirement_id {
+            validate_safe_text_field("finding requirement_id", req_id, 1, 128)?;
+        }
+        if let Some(commit_ref) = &data.test_commit_ref {
+            validate_safe_text_field("finding test_commit_ref", commit_ref, 1, 256)?;
+        }
+        if let Some(reason) = &data.status_reason {
+            validate_safe_text_field("finding status_reason", reason, 0, 2048)?;
+        }
+        if let Some(disputed) = &data.disputed_reason {
+            validate_safe_text_field("finding disputed_reason", disputed, 0, 2048)?;
         }
         let target_id = data.finding_id.clone();
         self.run_locked_mutation(
@@ -4143,6 +4223,15 @@ impl Store {
             &target_id,
             now,
             |lock, conn| {
+                let review = projection::get_closing_review_by_id(conn, &data.review_id)?
+                    .ok_or_else(|| StoreError::InvalidCheckResult {
+                        reason: format!("unknown closing review_id {}", data.review_id),
+                    })?;
+                if review.prd_id != data.prd_id {
+                    return Err(StoreError::InvalidCheckResult {
+                        reason: "closing finding prd_id does not match parent review".to_owned(),
+                    });
+                }
                 self.append_and_project_locked(
                     lock,
                     conn,
@@ -4157,11 +4246,26 @@ impl Store {
     /// Record a closing-finding confirmation or verification test run (`T101`, `R008`, `R014`).
     pub fn record_closing_finding_test(
         &self,
-        data: ClosingFindingTestRecordedData,
+        mut data: ClosingFindingTestRecordedData,
         actor: ActorId,
         now: Timestamp,
     ) -> Result<Event, StoreError> {
+        validate_safe_text_field("review_id", &data.review_id, 1, 128)?;
+        validate_safe_text_field("finding_id", &data.finding_id, 1, 128)?;
+        if data.run_number == 0 {
+            return Err(StoreError::InvalidCheckResult {
+                reason: "closing finding test run_number must be >= 1".to_owned(),
+            });
+        }
         validate_safe_oid("commit_sha", &data.commit_sha)?;
+        validate_safe_text_field("finding test command", &data.command, 1, MAX_COMMAND_BYTES)?;
+        validate_safe_multiline_text_field(
+            "finding test output_extract",
+            &data.output_extract,
+            16_384,
+            false,
+        )?;
+        data.output_extract = redact_text(&data.output_extract);
         let target_id = data.finding_id.clone();
         self.run_locked_mutation(
             &actor,
@@ -4169,6 +4273,19 @@ impl Store {
             &target_id,
             now,
             |lock, conn| {
+                if !projection::closing_finding_exists(
+                    conn,
+                    &data.review_id,
+                    &data.finding_id,
+                    &data.prd_id,
+                )? {
+                    return Err(StoreError::InvalidCheckResult {
+                        reason: format!(
+                            "unknown closing finding ({}, {}) for PRD {}",
+                            data.review_id, data.finding_id, data.prd_id
+                        ),
+                    });
+                }
                 self.append_and_project_locked(
                     lock,
                     conn,
@@ -4187,11 +4304,9 @@ impl Store {
         actor: ActorId,
         now: Timestamp,
     ) -> Result<Event, StoreError> {
-        if data.reason.trim().is_empty() {
-            return Err(StoreError::InvalidCheckResult {
-                reason: "closing owner decision requires a non-empty reason".to_owned(),
-            });
-        }
+        validate_safe_text_field("review_id", &data.review_id, 1, 128)?;
+        validate_safe_text_field("finding_id", &data.finding_id, 1, 128)?;
+        validate_safe_text_field("owner decision reason", &data.reason, 1, 2048)?;
         let target_id = data.finding_id.clone();
         self.run_locked_mutation(
             &actor,
@@ -4199,6 +4314,19 @@ impl Store {
             &target_id,
             now,
             |lock, conn| {
+                if !projection::closing_finding_exists(
+                    conn,
+                    &data.review_id,
+                    &data.finding_id,
+                    &data.prd_id,
+                )? {
+                    return Err(StoreError::InvalidCheckResult {
+                        reason: format!(
+                            "unknown closing finding ({}, {}) for PRD {}",
+                            data.review_id, data.finding_id, data.prd_id
+                        ),
+                    });
+                }
                 self.append_and_project_locked(
                     lock,
                     conn,
@@ -4246,13 +4374,14 @@ impl Store {
         projection::list_closing_findings(&conn, review_id)
     }
 
-    /// List recorded closing finding test runs (optionally filtered to `finding_id`).
+    /// List recorded closing finding test runs (optionally filtered by `review_id` and/or `finding_id`).
     pub fn list_closing_finding_tests(
         &self,
+        review_id: Option<&str>,
         finding_id: Option<&str>,
     ) -> Result<Vec<ClosingFindingTestView>, StoreError> {
         let conn = open_store_db(&self.db_path(), false)?;
-        projection::list_closing_finding_tests(&conn, finding_id)
+        projection::list_closing_finding_tests(&conn, review_id, finding_id)
     }
 
     /// List recorded closing owner decisions (optionally filtered to `review_id`).
@@ -6842,9 +6971,10 @@ impl ReadOnlyStore {
     /// List recorded closing finding test runs strictly read-only.
     pub fn list_closing_finding_tests(
         &self,
+        review_id: Option<&str>,
         finding_id: Option<&str>,
     ) -> Result<Vec<ClosingFindingTestView>, StoreError> {
-        projection::list_closing_finding_tests(&self.conn, finding_id)
+        projection::list_closing_finding_tests(&self.conn, review_id, finding_id)
     }
 
     /// List recorded closing owner decisions strictly read-only.
@@ -7887,6 +8017,32 @@ fn validate_safe_text_field(
         });
     }
     if contains_disallowed_secret_input(value) {
+        return Err(StoreError::InvalidCheckResult {
+            reason: format!("{field} cannot contain secret literals"),
+        });
+    }
+    Ok(())
+}
+
+fn validate_safe_multiline_text_field(
+    field: &str,
+    value: &str,
+    max_bytes: usize,
+    reject_secrets: bool,
+) -> Result<(), StoreError> {
+    if value.len() > max_bytes {
+        return Err(StoreError::InvalidCheckResult {
+            reason: format!("{field} exceeds {max_bytes} bytes"),
+        });
+    }
+    if value.chars().any(|c| {
+        anvil_core::is_bidi_control(c) || (c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+    }) {
+        return Err(StoreError::InvalidCheckResult {
+            reason: format!("{field} cannot contain control or bidirectional characters"),
+        });
+    }
+    if reject_secrets && contains_disallowed_secret_input(value) {
         return Err(StoreError::InvalidCheckResult {
             reason: format!("{field} cannot contain secret literals"),
         });

@@ -8,11 +8,11 @@ use anvil_core::prd_parser::PrdRichContext;
 use anvil_core::{
     AcceptanceProof, ActorId, CheckOutcomeKind, CheckReuseInputs, ClaimId, ClaimStatus,
     ClosingAttemptOutcome, ClosingFindingStatus, ClosingFindingTestPhase, ClosingOwnerDecisionKind,
-    ClosingRequirementResult, ClosingReviewStatus, ClosureResolution, DOMAIN_STATE_SNAPSHOT, Event,
-    EventId, EventPayload, EvidenceGatePolicy, PendingCheckStatus, PrdApprovalLineage, PrdId,
-    PrdStatus, ProjectId, ProofId, TaskId, TaskPriority, TaskStatus, TaskTransitionContext,
-    Timestamp, VerificationContract, VerifiedProof, WorktreeKind, canonical_json_bytes,
-    domain_separated_sha256,
+    ClosingRequirementResult, ClosingResultIdentity, ClosingReviewStatus, ClosureResolution,
+    DOMAIN_STATE_SNAPSHOT, Event, EventId, EventPayload, EvidenceGatePolicy, PendingCheckStatus,
+    PrdApprovalLineage, PrdId, PrdStatus, ProjectId, ProofId, TaskId, TaskPriority, TaskStatus,
+    TaskTransitionContext, Timestamp, VerificationContract, VerifiedProof, WorktreeKind,
+    canonical_json_bytes, domain_separated_sha256,
 };
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
 
@@ -461,6 +461,7 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
                     ],
                 )?;
             }
+            supersede_closing_reviews_for_prd(tx, &data.prd_id, seq_i64, &ts_str, "prd revised")?;
         }
         EventPayload::PrdStatusChanged(data) => {
             if data.to != PrdStatus::Approved
@@ -528,6 +529,13 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
                     ],
                 )?;
                 expect_one_row(rows, event.seq, "prd_status_changed")?;
+                supersede_closing_reviews_for_prd(
+                    tx,
+                    &data.prd_id,
+                    seq_i64,
+                    &ts_str,
+                    "prd re-approved",
+                )?;
             } else {
                 let rows = tx.execute(
                     "UPDATE prds
@@ -617,6 +625,15 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
                     &ts_str,
                 ],
             )?;
+            if !unplanned {
+                supersede_closing_reviews_for_prd(
+                    tx,
+                    &data.prd_id,
+                    seq_i64,
+                    &ts_str,
+                    "planned task added to prd",
+                )?;
+            }
         }
         EventPayload::TaskRevised(data) => {
             let rev_i64 = i64::try_from(data.revision).map_err(|err| {
@@ -1968,41 +1985,23 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
                     "closing_review_recorded requires non-empty review_id and result_key",
                 ));
             }
-            // Idempotency invariant (R002 / T101): a duplicate event for the same
-            // `(prd_id, result_key)` cannot create a second active review.
-            let existing_active: Option<String> = tx
-                .query_row(
-                    "SELECT review_id FROM closing_reviews
-                     WHERE prd_id = ?1 AND result_key = ?2 AND status != 'superseded'
-                     LIMIT 1",
-                    params![data.prd_id.as_str(), data.result_key.as_str()],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            if let Some(existing_id) = existing_active
-                && existing_id != data.review_id
-                && data.status != ClosingReviewStatus::Superseded
-            {
-                // Duplicate start/update targeting the same result under a different review_id:
-                // keep the original review row intact.
-                upsert_meta(tx, "last_event_seq", &event.seq.to_string())?;
-                upsert_meta(tx, "last_event_id", event.id.as_str())?;
-                return Ok(());
+            if data.approved_revision == 0 {
+                return Err(projection_invariant(
+                    event.seq,
+                    "closing_review_recorded requires approved_revision >= 1",
+                ));
             }
-            let existing_status: Option<String> = tx
-                .query_row(
-                    "SELECT status FROM closing_reviews WHERE review_id = ?1",
-                    params![data.review_id.as_str()],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            if existing_status.as_deref() == Some("superseded")
-                && data.status != ClosingReviewStatus::Superseded
-            {
-                // A superseded review remains historical and cannot be un-superseded by a late event.
-                upsert_meta(tx, "last_event_seq", &event.seq.to_string())?;
-                upsert_meta(tx, "last_event_id", event.id.as_str())?;
-                return Ok(());
+            let expected_key = ClosingResultIdentity {
+                prd_id: data.prd_id.clone(),
+                approved_revision: data.approved_revision,
+                task_commits: data.task_commits.clone(),
+            }
+            .result_key()?;
+            if data.result_key != expected_key {
+                return Err(projection_invariant(
+                    event.seq,
+                    "closing_review_recorded result_key does not match ClosingResultIdentity",
+                ));
             }
             let approved_rev_i64 = i64::try_from(data.approved_revision).map_err(|err| {
                 projection_invariant(
@@ -2010,51 +2009,103 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
                     format!("approved_revision exceeds i64::MAX ({err})"),
                 )
             })?;
-            let task_commits_json = canonical_json_string(&data.task_commits)?;
-            let req_results_json = canonical_json_string(&data.requirement_results)?;
-            let manual_i: i64 = i64::from(data.manual);
-            let superseded_seq: Option<i64> = if data.status == ClosingReviewStatus::Superseded {
-                Some(seq_i64)
-            } else {
-                None
-            };
-            tx.execute(
-                "INSERT INTO closing_reviews (
-                    review_id, prd_id, approved_revision, result_key, task_commits_json,
-                    integrated_commit, status, manual, reason, requirement_results_json,
-                    superseded_by_event_seq, created_at, updated_at, event_seq
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?12, ?13)
-                 ON CONFLICT(review_id) DO UPDATE SET
-                    integrated_commit = excluded.integrated_commit,
-                    status = excluded.status,
-                    reason = COALESCE(excluded.reason, closing_reviews.reason),
-                    requirement_results_json = CASE
-                        WHEN excluded.requirement_results_json = '[]'
-                        THEN closing_reviews.requirement_results_json
-                        ELSE excluded.requirement_results_json
-                    END,
-                    superseded_by_event_seq = COALESCE(
-                        excluded.superseded_by_event_seq,
-                        closing_reviews.superseded_by_event_seq
-                    ),
-                    updated_at = excluded.updated_at,
-                    event_seq = excluded.event_seq",
-                params![
-                    data.review_id.as_str(),
-                    data.prd_id.as_str(),
-                    approved_rev_i64,
-                    data.result_key.as_str(),
-                    task_commits_json,
-                    data.integrated_commit.as_str(),
-                    data.status.as_str(),
-                    manual_i,
-                    data.reason.as_deref(),
-                    req_results_json,
-                    superseded_seq,
-                    &ts_str,
-                    seq_i64,
-                ],
-            )?;
+            let mut skip_insert = false;
+            // Verify global review_id ownership: never allow a review_id to mutate another PRD,
+            // approved_revision, or result_key in place.
+            let existing_by_id: Option<(String, i64, String, String)> = tx
+                .query_row(
+                    "SELECT prd_id, approved_revision, result_key, status
+                     FROM closing_reviews
+                     WHERE review_id = ?1",
+                    params![data.review_id.as_str()],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .optional()?;
+            if let Some((existing_prd_id, existing_rev, existing_result_key, existing_status)) =
+                existing_by_id
+            {
+                if existing_prd_id != data.prd_id.as_str()
+                    || existing_rev != approved_rev_i64
+                    || existing_result_key != data.result_key
+                {
+                    return Err(projection_invariant(
+                        event.seq,
+                        "closing_review_recorded review_id collides with a different PRD, revision, or result_key",
+                    ));
+                }
+                if existing_status == "superseded" && data.status != ClosingReviewStatus::Superseded
+                {
+                    // A superseded review remains historical and cannot be un-superseded.
+                    skip_insert = true;
+                }
+            }
+            if !skip_insert {
+                // Idempotency invariant (R002 / T101): a duplicate event for the same
+                // `(prd_id, result_key)` cannot create a second active review.
+                let existing_active: Option<String> = tx
+                    .query_row(
+                        "SELECT review_id FROM closing_reviews
+                         WHERE prd_id = ?1 AND result_key = ?2 AND status != 'superseded'
+                         LIMIT 1",
+                        params![data.prd_id.as_str(), data.result_key.as_str()],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if let Some(existing_id) = existing_active
+                    && existing_id != data.review_id
+                    && data.status != ClosingReviewStatus::Superseded
+                {
+                    skip_insert = true;
+                }
+            }
+            if !skip_insert {
+                let task_commits_json = canonical_json_string(&data.task_commits)?;
+                let req_results_json = canonical_json_string(&data.requirement_results)?;
+                let manual_i: i64 = i64::from(data.manual);
+                let superseded_seq: Option<i64> = if data.status == ClosingReviewStatus::Superseded
+                {
+                    Some(seq_i64)
+                } else {
+                    None
+                };
+                tx.execute(
+                    "INSERT INTO closing_reviews (
+                        review_id, prd_id, approved_revision, result_key, task_commits_json,
+                        integrated_commit, status, manual, reason, requirement_results_json,
+                        superseded_by_event_seq, created_at, updated_at, event_seq
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?12, ?13)
+                     ON CONFLICT(review_id) DO UPDATE SET
+                        integrated_commit = excluded.integrated_commit,
+                        status = excluded.status,
+                        reason = COALESCE(excluded.reason, closing_reviews.reason),
+                        requirement_results_json = CASE
+                            WHEN excluded.requirement_results_json = '[]'
+                            THEN closing_reviews.requirement_results_json
+                            ELSE excluded.requirement_results_json
+                        END,
+                        superseded_by_event_seq = COALESCE(
+                            excluded.superseded_by_event_seq,
+                            closing_reviews.superseded_by_event_seq
+                        ),
+                        updated_at = excluded.updated_at,
+                        event_seq = excluded.event_seq",
+                    params![
+                        data.review_id.as_str(),
+                        data.prd_id.as_str(),
+                        approved_rev_i64,
+                        data.result_key.as_str(),
+                        task_commits_json,
+                        data.integrated_commit.as_str(),
+                        data.status.as_str(),
+                        manual_i,
+                        data.reason.as_deref(),
+                        req_results_json,
+                        superseded_seq,
+                        &ts_str,
+                        seq_i64,
+                    ],
+                )?;
+            }
         }
         EventPayload::ClosingReviewAttemptRecorded(data) => {
             let duration_i64 = i64::try_from(data.duration_ms).map_err(|err| {
@@ -2093,7 +2144,7 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
                     requirement_id, high_impact, test_commit_ref, status, status_reason,
                     linked_task_id, disputed_reason, recorded_by, created_at, updated_at, event_seq
                  ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?15, ?16)
-                 ON CONFLICT(finding_id) DO UPDATE SET
+                 ON CONFLICT(review_id, finding_id) DO UPDATE SET
                     title = excluded.title,
                     user_impact = excluded.user_impact,
                     test_command = excluded.test_command,
@@ -2194,23 +2245,26 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
                     }
                 }
             };
-            tx.execute(
+            let rows = tx.execute(
                 "UPDATE closing_findings
                  SET status = ?1,
                      status_reason = ?2,
                      linked_task_id = COALESCE(?3, linked_task_id),
                      updated_at = ?4,
                      event_seq = ?5
-                 WHERE finding_id = ?6",
+                 WHERE review_id = ?6 AND finding_id = ?7 AND prd_id = ?8",
                 params![
                     next_status.as_str(),
                     data.reason.as_str(),
                     data.created_task_id.as_ref().map(TaskId::as_str),
                     &ts_str,
                     seq_i64,
+                    data.review_id.as_str(),
                     data.finding_id.as_str(),
+                    data.prd_id.as_str(),
                 ],
             )?;
+            expect_one_row(rows, event.seq, "closing_owner_decision_recorded")?;
         }
     }
 
@@ -4284,7 +4338,7 @@ pub(crate) fn build_canonical_snapshot(
         closing_reviews: list_closing_reviews(&tx, None)?,
         closing_review_attempts: list_closing_review_attempts(&tx, None)?,
         closing_findings: list_closing_findings(&tx, None)?,
-        closing_finding_tests: list_closing_finding_tests(&tx, None)?,
+        closing_finding_tests: list_closing_finding_tests(&tx, None, None)?,
         closing_owner_decisions: list_closing_owner_decisions(&tx, None)?,
         events_index: list_events_index(&tx)?,
     };
@@ -4384,6 +4438,26 @@ fn insert_claim_locks(
     Ok(())
 }
 
+fn supersede_closing_reviews_for_prd(
+    tx: &Transaction<'_>,
+    prd_id: &PrdId,
+    event_seq: i64,
+    ts_str: &str,
+    reason: &str,
+) -> Result<(), StoreError> {
+    tx.execute(
+        "UPDATE closing_reviews
+         SET status = 'superseded',
+             reason = ?1,
+             superseded_by_event_seq = ?2,
+             updated_at = ?3,
+             event_seq = ?2
+         WHERE prd_id = ?4 AND status != 'superseded'",
+        params![reason, event_seq, ts_str, prd_id.as_str()],
+    )?;
+    Ok(())
+}
+
 fn supersede_closing_reviews_for_task(
     tx: &Transaction<'_>,
     task_id: &TaskId,
@@ -4391,9 +4465,6 @@ fn supersede_closing_reviews_for_task(
     ts_str: &str,
     reason: &str,
 ) -> Result<(), StoreError> {
-    if !table_exists(tx, "closing_reviews")? {
-        return Ok(());
-    }
     let mut stmt = tx.prepare(
         "SELECT review_id, task_commits_json
          FROM closing_reviews
@@ -4425,6 +4496,28 @@ fn supersede_closing_reviews_for_task(
     }
     Ok(())
 }
+
+fn collect_rows<T>(
+    conn: &Connection,
+    sql: &str,
+    params: impl rusqlite::Params,
+    parse: fn(&Row<'_>) -> Result<T, StoreError>,
+) -> Result<Vec<T>, StoreError> {
+    let mut stmt = conn.prepare(sql)?;
+    let mut rows = stmt.query(params)?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next()? {
+        out.push(parse(row)?);
+    }
+    Ok(out)
+}
+
+const CLOSING_REVIEW_COLS: &str = "review_id, prd_id, approved_revision, result_key, task_commits_json, integrated_commit, status, manual, reason, requirement_results_json, superseded_by_event_seq, created_at, updated_at, event_seq";
+const CLOSING_ATTEMPT_COLS: &str = "seq, review_id, prd_id, attempt_number, reviewer_spec, outcome, duration_ms, detail, recorded_by, recorded_at";
+const CLOSING_FINDING_COLS: &str = "finding_id, review_id, prd_id, title, user_impact, test_command, requirement_id, high_impact, test_commit_ref, status, status_reason, linked_task_id, disputed_reason, recorded_by, created_at, updated_at, event_seq";
+const CLOSING_FINDING_TEST_COLS: &str = "seq, review_id, finding_id, prd_id, phase, run_number, commit_sha, command, outcome, exit_code, test_count, output_extract, duration_ms, recorded_by, recorded_at";
+const CLOSING_OWNER_DECISION_COLS: &str =
+    "seq, review_id, finding_id, prd_id, decision, reason, created_task_id, decided_by, decided_at";
 
 fn parse_closing_review_row(row: &Row<'_>) -> Result<ClosingReviewView, StoreError> {
     let review_id: String = row.get(0)?;
@@ -4485,6 +4578,65 @@ fn parse_closing_review_row(row: &Row<'_>) -> Result<ClosingReviewView, StoreErr
     })
 }
 
+/// Look up a single closing review globally by `review_id`.
+pub(crate) fn get_closing_review_by_id(
+    conn: &Connection,
+    review_id: &str,
+) -> Result<Option<ClosingReviewView>, StoreError> {
+    if !table_exists(conn, "closing_reviews")? {
+        return Ok(None);
+    }
+    let sql = format!("SELECT {CLOSING_REVIEW_COLS} FROM closing_reviews WHERE review_id = ?1");
+    let mut rows = collect_rows(conn, &sql, params![review_id], parse_closing_review_row)?;
+    Ok(rows.pop())
+}
+
+/// Look up the active (non-superseded) closing review for `(prd_id, result_key)`.
+pub(crate) fn find_active_closing_review_by_result(
+    conn: &Connection,
+    prd_id: &PrdId,
+    result_key: &str,
+) -> Result<Option<ClosingReviewView>, StoreError> {
+    if !table_exists(conn, "closing_reviews")? {
+        return Ok(None);
+    }
+    let sql = format!(
+        "SELECT {CLOSING_REVIEW_COLS} FROM closing_reviews
+         WHERE prd_id = ?1 AND result_key = ?2 AND status != 'superseded'
+         ORDER BY event_seq DESC, review_id DESC
+         LIMIT 1"
+    );
+    let mut rows = collect_rows(
+        conn,
+        &sql,
+        params![prd_id.as_str(), result_key],
+        parse_closing_review_row,
+    )?;
+    Ok(rows.pop())
+}
+
+/// Verify whether a closing finding exists for `(review_id, finding_id, prd_id)`.
+pub(crate) fn closing_finding_exists(
+    conn: &Connection,
+    review_id: &str,
+    finding_id: &str,
+    prd_id: &PrdId,
+) -> Result<bool, StoreError> {
+    if !table_exists(conn, "closing_findings")? {
+        return Ok(false);
+    }
+    let found: Option<i64> = conn
+        .query_row(
+            "SELECT 1 FROM closing_findings
+             WHERE review_id = ?1 AND finding_id = ?2 AND prd_id = ?3
+             LIMIT 1",
+            params![review_id, finding_id, prd_id.as_str()],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(found.is_some())
+}
+
 /// List recorded closing reviews (optionally filtered to `prd_id`), ordered by `(event_seq, review_id)`.
 pub(crate) fn list_closing_reviews(
     conn: &Connection,
@@ -4493,34 +4645,20 @@ pub(crate) fn list_closing_reviews(
     if !table_exists(conn, "closing_reviews")? {
         return Ok(Vec::new());
     }
-    let mut out = Vec::new();
     if let Some(pid) = prd_id {
-        let mut stmt = conn.prepare(
-            "SELECT review_id, prd_id, approved_revision, result_key, task_commits_json,
-                    integrated_commit, status, manual, reason, requirement_results_json,
-                    superseded_by_event_seq, created_at, updated_at, event_seq
-             FROM closing_reviews
+        let sql = format!(
+            "SELECT {CLOSING_REVIEW_COLS} FROM closing_reviews
              WHERE prd_id = ?1
-             ORDER BY event_seq ASC, review_id ASC",
-        )?;
-        let mut rows = stmt.query(params![pid.as_str()])?;
-        while let Some(row) = rows.next()? {
-            out.push(parse_closing_review_row(row)?);
-        }
+             ORDER BY event_seq ASC, review_id ASC"
+        );
+        collect_rows(conn, &sql, params![pid.as_str()], parse_closing_review_row)
     } else {
-        let mut stmt = conn.prepare(
-            "SELECT review_id, prd_id, approved_revision, result_key, task_commits_json,
-                    integrated_commit, status, manual, reason, requirement_results_json,
-                    superseded_by_event_seq, created_at, updated_at, event_seq
-             FROM closing_reviews
-             ORDER BY event_seq ASC, review_id ASC",
-        )?;
-        let mut rows = stmt.query([])?;
-        while let Some(row) = rows.next()? {
-            out.push(parse_closing_review_row(row)?);
-        }
+        let sql = format!(
+            "SELECT {CLOSING_REVIEW_COLS} FROM closing_reviews
+             ORDER BY event_seq ASC, review_id ASC"
+        );
+        collect_rows(conn, &sql, [], parse_closing_review_row)
     }
-    Ok(out)
 }
 
 /// Return the latest non-superseded closing review for `prd_id`, if any.
@@ -4531,21 +4669,19 @@ pub(crate) fn current_closing_review(
     if !table_exists(conn, "closing_reviews")? {
         return Ok(None);
     }
-    let mut stmt = conn.prepare(
-        "SELECT review_id, prd_id, approved_revision, result_key, task_commits_json,
-                integrated_commit, status, manual, reason, requirement_results_json,
-                superseded_by_event_seq, created_at, updated_at, event_seq
-         FROM closing_reviews
+    let sql = format!(
+        "SELECT {CLOSING_REVIEW_COLS} FROM closing_reviews
          WHERE prd_id = ?1 AND status != 'superseded'
          ORDER BY event_seq DESC, review_id DESC
-         LIMIT 1",
+         LIMIT 1"
+    );
+    let mut rows = collect_rows(
+        conn,
+        &sql,
+        params![prd_id.as_str()],
+        parse_closing_review_row,
     )?;
-    let mut rows = stmt.query(params![prd_id.as_str()])?;
-    if let Some(row) = rows.next()? {
-        Ok(Some(parse_closing_review_row(row)?))
-    } else {
-        Ok(None)
-    }
+    Ok(rows.pop())
 }
 
 fn parse_closing_attempt_row(row: &Row<'_>) -> Result<ClosingReviewAttemptView, StoreError> {
@@ -4597,32 +4733,20 @@ pub(crate) fn list_closing_review_attempts(
     if !table_exists(conn, "closing_review_attempts")? {
         return Ok(Vec::new());
     }
-    let mut out = Vec::new();
     if let Some(rid) = review_id {
-        let mut stmt = conn.prepare(
-            "SELECT seq, review_id, prd_id, attempt_number, reviewer_spec,
-                    outcome, duration_ms, detail, recorded_by, recorded_at
-             FROM closing_review_attempts
+        let sql = format!(
+            "SELECT {CLOSING_ATTEMPT_COLS} FROM closing_review_attempts
              WHERE review_id = ?1
-             ORDER BY seq ASC",
-        )?;
-        let mut rows = stmt.query(params![rid])?;
-        while let Some(row) = rows.next()? {
-            out.push(parse_closing_attempt_row(row)?);
-        }
+             ORDER BY seq ASC"
+        );
+        collect_rows(conn, &sql, params![rid], parse_closing_attempt_row)
     } else {
-        let mut stmt = conn.prepare(
-            "SELECT seq, review_id, prd_id, attempt_number, reviewer_spec,
-                    outcome, duration_ms, detail, recorded_by, recorded_at
-             FROM closing_review_attempts
-             ORDER BY seq ASC",
-        )?;
-        let mut rows = stmt.query([])?;
-        while let Some(row) = rows.next()? {
-            out.push(parse_closing_attempt_row(row)?);
-        }
+        let sql = format!(
+            "SELECT {CLOSING_ATTEMPT_COLS} FROM closing_review_attempts
+             ORDER BY seq ASC"
+        );
+        collect_rows(conn, &sql, [], parse_closing_attempt_row)
     }
-    Ok(out)
 }
 
 fn parse_closing_finding_row(row: &Row<'_>) -> Result<ClosingFindingView, StoreError> {
@@ -4678,34 +4802,20 @@ pub(crate) fn list_closing_findings(
     if !table_exists(conn, "closing_findings")? {
         return Ok(Vec::new());
     }
-    let mut out = Vec::new();
     if let Some(rid) = review_id {
-        let mut stmt = conn.prepare(
-            "SELECT finding_id, review_id, prd_id, title, user_impact, test_command,
-                    requirement_id, high_impact, test_commit_ref, status, status_reason,
-                    linked_task_id, disputed_reason, recorded_by, created_at, updated_at, event_seq
-             FROM closing_findings
+        let sql = format!(
+            "SELECT {CLOSING_FINDING_COLS} FROM closing_findings
              WHERE review_id = ?1
-             ORDER BY event_seq ASC, finding_id ASC",
-        )?;
-        let mut rows = stmt.query(params![rid])?;
-        while let Some(row) = rows.next()? {
-            out.push(parse_closing_finding_row(row)?);
-        }
+             ORDER BY event_seq ASC, finding_id ASC"
+        );
+        collect_rows(conn, &sql, params![rid], parse_closing_finding_row)
     } else {
-        let mut stmt = conn.prepare(
-            "SELECT finding_id, review_id, prd_id, title, user_impact, test_command,
-                    requirement_id, high_impact, test_commit_ref, status, status_reason,
-                    linked_task_id, disputed_reason, recorded_by, created_at, updated_at, event_seq
-             FROM closing_findings
-             ORDER BY event_seq ASC, finding_id ASC",
-        )?;
-        let mut rows = stmt.query([])?;
-        while let Some(row) = rows.next()? {
-            out.push(parse_closing_finding_row(row)?);
-        }
+        let sql = format!(
+            "SELECT {CLOSING_FINDING_COLS} FROM closing_findings
+             ORDER BY event_seq ASC, finding_id ASC"
+        );
+        collect_rows(conn, &sql, [], parse_closing_finding_row)
     }
-    Ok(out)
 }
 
 fn parse_closing_finding_test_row(row: &Row<'_>) -> Result<ClosingFindingTestView, StoreError> {
@@ -4718,7 +4828,7 @@ fn parse_closing_finding_test_row(row: &Row<'_>) -> Result<ClosingFindingTestVie
     let commit_sha: String = row.get(6)?;
     let command: String = row.get(7)?;
     let outcome_raw: String = row.get(8)?;
-    let exit_code_i: Option<i64> = row.get(9)?;
+    let exit_code: Option<i32> = row.get(9)?;
     let test_count_i: Option<i64> = row.get(10)?;
     let output_extract: String = row.get(11)?;
     let duration_i: i64 = row.get(12)?;
@@ -4749,7 +4859,7 @@ fn parse_closing_finding_test_row(row: &Row<'_>) -> Result<ClosingFindingTestVie
         commit_sha,
         command,
         outcome,
-        exit_code: exit_code_i.map(|c| i32::try_from(c).unwrap_or(i32::MAX)),
+        exit_code,
         test_count: test_count_i
             .map(|c| {
                 u64::try_from(c).map_err(|err| {
@@ -4768,42 +4878,54 @@ fn parse_closing_finding_test_row(row: &Row<'_>) -> Result<ClosingFindingTestVie
     })
 }
 
-/// List closing finding test runs (optionally filtered to `finding_id`), ordered by `seq ASC`.
+/// List closing finding test runs (optionally filtered by `review_id` and/or `finding_id`),
+/// ordered by `seq ASC`.
 pub(crate) fn list_closing_finding_tests(
     conn: &Connection,
+    review_id: Option<&str>,
     finding_id: Option<&str>,
 ) -> Result<Vec<ClosingFindingTestView>, StoreError> {
     if !table_exists(conn, "closing_finding_tests")? {
         return Ok(Vec::new());
     }
-    let mut out = Vec::new();
-    if let Some(fid) = finding_id {
-        let mut stmt = conn.prepare(
-            "SELECT seq, review_id, finding_id, prd_id, phase, run_number, commit_sha,
-                    command, outcome, exit_code, test_count, output_extract, duration_ms,
-                    recorded_by, recorded_at
-             FROM closing_finding_tests
-             WHERE finding_id = ?1
-             ORDER BY seq ASC",
-        )?;
-        let mut rows = stmt.query(params![fid])?;
-        while let Some(row) = rows.next()? {
-            out.push(parse_closing_finding_test_row(row)?);
+    match (review_id, finding_id) {
+        (Some(rid), Some(fid)) => {
+            let sql = format!(
+                "SELECT {CLOSING_FINDING_TEST_COLS} FROM closing_finding_tests
+                 WHERE review_id = ?1 AND finding_id = ?2
+                 ORDER BY seq ASC"
+            );
+            collect_rows(
+                conn,
+                &sql,
+                params![rid, fid],
+                parse_closing_finding_test_row,
+            )
         }
-    } else {
-        let mut stmt = conn.prepare(
-            "SELECT seq, review_id, finding_id, prd_id, phase, run_number, commit_sha,
-                    command, outcome, exit_code, test_count, output_extract, duration_ms,
-                    recorded_by, recorded_at
-             FROM closing_finding_tests
-             ORDER BY seq ASC",
-        )?;
-        let mut rows = stmt.query([])?;
-        while let Some(row) = rows.next()? {
-            out.push(parse_closing_finding_test_row(row)?);
+        (Some(rid), None) => {
+            let sql = format!(
+                "SELECT {CLOSING_FINDING_TEST_COLS} FROM closing_finding_tests
+                 WHERE review_id = ?1
+                 ORDER BY seq ASC"
+            );
+            collect_rows(conn, &sql, params![rid], parse_closing_finding_test_row)
+        }
+        (None, Some(fid)) => {
+            let sql = format!(
+                "SELECT {CLOSING_FINDING_TEST_COLS} FROM closing_finding_tests
+                 WHERE finding_id = ?1
+                 ORDER BY seq ASC"
+            );
+            collect_rows(conn, &sql, params![fid], parse_closing_finding_test_row)
+        }
+        (None, None) => {
+            let sql = format!(
+                "SELECT {CLOSING_FINDING_TEST_COLS} FROM closing_finding_tests
+                 ORDER BY seq ASC"
+            );
+            collect_rows(conn, &sql, [], parse_closing_finding_test_row)
         }
     }
-    Ok(out)
 }
 
 fn parse_closing_owner_decision_row(row: &Row<'_>) -> Result<ClosingOwnerDecisionView, StoreError> {
@@ -4845,30 +4967,18 @@ pub(crate) fn list_closing_owner_decisions(
     if !table_exists(conn, "closing_owner_decisions")? {
         return Ok(Vec::new());
     }
-    let mut out = Vec::new();
     if let Some(rid) = review_id {
-        let mut stmt = conn.prepare(
-            "SELECT seq, review_id, finding_id, prd_id, decision, reason,
-                    created_task_id, decided_by, decided_at
-             FROM closing_owner_decisions
+        let sql = format!(
+            "SELECT {CLOSING_OWNER_DECISION_COLS} FROM closing_owner_decisions
              WHERE review_id = ?1
-             ORDER BY seq ASC",
-        )?;
-        let mut rows = stmt.query(params![rid])?;
-        while let Some(row) = rows.next()? {
-            out.push(parse_closing_owner_decision_row(row)?);
-        }
+             ORDER BY seq ASC"
+        );
+        collect_rows(conn, &sql, params![rid], parse_closing_owner_decision_row)
     } else {
-        let mut stmt = conn.prepare(
-            "SELECT seq, review_id, finding_id, prd_id, decision, reason,
-                    created_task_id, decided_by, decided_at
-             FROM closing_owner_decisions
-             ORDER BY seq ASC",
-        )?;
-        let mut rows = stmt.query([])?;
-        while let Some(row) = rows.next()? {
-            out.push(parse_closing_owner_decision_row(row)?);
-        }
+        let sql = format!(
+            "SELECT {CLOSING_OWNER_DECISION_COLS} FROM closing_owner_decisions
+             ORDER BY seq ASC"
+        );
+        collect_rows(conn, &sql, [], parse_closing_owner_decision_row)
     }
-    Ok(out)
 }

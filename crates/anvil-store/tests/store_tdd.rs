@@ -5905,11 +5905,11 @@ fn t101_closing_review_records_result_attempts_findings_tests_decisions_and_repl
     use std::collections::BTreeMap;
 
     use anvil_core::{
-        CheckOutcomeKind, ClosingAttemptOutcome, ClosingFindingRecordedData, ClosingFindingStatus,
+        ClosingAttemptOutcome, ClosingFindingRecordedData, ClosingFindingStatus,
         ClosingFindingTestPhase, ClosingFindingTestRecordedData, ClosingOwnerDecisionKind,
         ClosingOwnerDecisionRecordedData, ClosingRequirementResult, ClosingRequirementStatus,
         ClosingResultIdentity, ClosingReviewAttemptRecordedData, ClosingReviewRecordedData,
-        ClosingReviewStatus, EvidenceGatePolicy,
+        ClosingReviewStatus,
     };
 
     let tmp = tempfile::tempdir().unwrap();
@@ -6210,7 +6210,9 @@ fn t101_closing_review_records_result_attempts_findings_tests_decisions_and_repl
     let f2_view = findings.iter().find(|f| f.finding_id == f2).unwrap();
     assert_eq!(f2_view.status, ClosingFindingStatus::LeftByOwner);
 
-    let f1_tests = replayed.list_closing_finding_tests(Some(&f1)).unwrap();
+    let f1_tests = replayed
+        .list_closing_finding_tests(Some(&review_id), Some(&f1))
+        .unwrap();
     assert_eq!(f1_tests.len(), 2);
     assert!(
         f1_tests
@@ -6230,10 +6232,7 @@ fn t101_closing_review_records_result_attempts_findings_tests_decisions_and_repl
 fn t101_closing_review_supersedes_on_contributing_task_change_and_ignores_unrelated_tasks() {
     use std::collections::BTreeMap;
 
-    use anvil_core::{
-        CheckCompletedData, CheckOutcomeKind, CheckReuseInputs, ClosingResultIdentity,
-        ClosingReviewRecordedData, ClosingReviewStatus, EvidenceGatePolicy,
-    };
+    use anvil_core::{ClosingResultIdentity, ClosingReviewRecordedData, ClosingReviewStatus};
 
     let tmp = tempfile::tempdir().unwrap();
     let state_dir = tmp.path().join(".anvil-rs");
@@ -6475,6 +6474,381 @@ fn t101_closing_review_supersedes_on_contributing_task_change_and_ignores_unrela
     );
 
     // Full replay parity across both superseded reviews!
+    let live_sha = store.canonical_snapshot().unwrap().state_sha256;
+    let (replayed, _) = Store::replay_from_empty(&state_dir).unwrap();
+    assert_eq!(
+        replayed.canonical_snapshot().unwrap().state_sha256,
+        live_sha
+    );
+}
+
+#[test]
+fn t101_closing_review_enforces_composite_finding_scope_identity_hygiene_and_prd_supersession() {
+    use std::collections::BTreeMap;
+
+    use anvil_core::{
+        ClosingFindingRecordedData, ClosingFindingStatus, ClosingFindingTestPhase,
+        ClosingFindingTestRecordedData, ClosingOwnerDecisionKind, ClosingOwnerDecisionRecordedData,
+        ClosingResultIdentity, ClosingReviewRecordedData, ClosingReviewStatus,
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let state_dir = tmp.path().join(".anvil-rs");
+    let t0 = Timestamp::parse_rfc3339_z("2026-12-15T12:00:00Z").unwrap();
+    let lead = ActorId::new("human:lead").unwrap();
+    let runner = ActorId::new("anvil:closing-runner").unwrap();
+    let project_id = ProjectId::new("closing-invariants").unwrap();
+    let store = Store::init(
+        &state_dir,
+        project_id,
+        "Closing Invariants",
+        lead.clone(),
+        t0,
+        EvidenceGatePolicy::default(),
+    )
+    .unwrap();
+
+    let prd_a = PrdId::new("PRD-A").unwrap();
+    let prd_b = PrdId::new("PRD-B").unwrap();
+    for (idx, prd_id) in [&prd_a, &prd_b].iter().enumerate() {
+        let off = i64::try_from(idx * 4).unwrap();
+        let md = format!(
+            "# {prd_id}\n\n## Summary\nTest PRD {prd_id}.\n\n## Goals\n- Ship reliably.\n\n## Requirements\n- **R001**: Works end to end.\n"
+        );
+        let parsed = anvil_core::parse_prd(&md).unwrap();
+        store
+            .sync_prd_bytes(
+                (*prd_id).clone(),
+                md.as_bytes(),
+                anvil_store::ParsedPrdSyncMetadata::from_parsed_prd(&parsed),
+                lead.clone(),
+                t0.checked_add_secs(1 + off).unwrap(),
+            )
+            .unwrap();
+        store
+            .transition_prd(
+                prd_id,
+                PrdStatus::Reviewed,
+                Some("reviewed".to_owned()),
+                None,
+                lead.clone(),
+                t0.checked_add_secs(2 + off).unwrap(),
+            )
+            .unwrap();
+        let auth = anvil_core::ApprovalAuthority::human_confirmed(lead.clone());
+        store
+            .transition_prd(
+                prd_id,
+                PrdStatus::Approved,
+                Some("approved".to_owned()),
+                Some(&auth),
+                lead.clone(),
+                t0.checked_add_secs(3 + off).unwrap(),
+            )
+            .unwrap();
+    }
+
+    let c1 = "1111111111111111111111111111111111111111".to_owned();
+    let c2 = "2222222222222222222222222222222222222222".to_owned();
+    let id_a = ClosingResultIdentity {
+        prd_id: prd_a.clone(),
+        approved_revision: 1,
+        task_commits: BTreeMap::from([(TaskId::new("T001").unwrap(), c1.clone())]),
+    };
+    let key_a = id_a.result_key().unwrap();
+    let rev_a = id_a.review_id().unwrap();
+
+    let id_b = ClosingResultIdentity {
+        prd_id: prd_b.clone(),
+        approved_revision: 1,
+        task_commits: BTreeMap::from([(TaskId::new("T001").unwrap(), c2.clone())]),
+    };
+    let key_b = id_b.result_key().unwrap();
+    let rev_b = id_b.review_id().unwrap();
+
+    // F3: forged result_key and approved_revision == 0 must fail closed.
+    assert!(
+        store
+            .record_closing_review(
+                ClosingReviewRecordedData {
+                    review_id: rev_a.clone(),
+                    prd_id: prd_a.clone(),
+                    approved_revision: 1,
+                    result_key: "deadbeef".to_owned(),
+                    task_commits: id_a.task_commits.clone(),
+                    integrated_commit: c1.clone(),
+                    status: ClosingReviewStatus::Running,
+                    manual: false,
+                    reason: None,
+                    requirement_results: Vec::new(),
+                },
+                runner.clone(),
+                t0.checked_add_secs(10).unwrap(),
+            )
+            .is_err()
+    );
+    assert!(
+        store
+            .record_closing_review(
+                ClosingReviewRecordedData {
+                    review_id: rev_a.clone(),
+                    prd_id: prd_a.clone(),
+                    approved_revision: 0,
+                    result_key: key_a.clone(),
+                    task_commits: id_a.task_commits.clone(),
+                    integrated_commit: c1.clone(),
+                    status: ClosingReviewStatus::Running,
+                    manual: false,
+                    reason: None,
+                    requirement_results: Vec::new(),
+                },
+                runner.clone(),
+                t0.checked_add_secs(10).unwrap(),
+            )
+            .is_err()
+    );
+
+    // Record both PRD-A and PRD-B closing reviews.
+    store
+        .record_closing_review(
+            ClosingReviewRecordedData {
+                review_id: rev_a.clone(),
+                prd_id: prd_a.clone(),
+                approved_revision: 1,
+                result_key: key_a.clone(),
+                task_commits: id_a.task_commits.clone(),
+                integrated_commit: c1.clone(),
+                status: ClosingReviewStatus::Completed,
+                manual: false,
+                reason: Some("initial pass".to_owned()),
+                requirement_results: Vec::new(),
+            },
+            runner.clone(),
+            t0.checked_add_secs(11).unwrap(),
+        )
+        .unwrap();
+    store
+        .record_closing_review(
+            ClosingReviewRecordedData {
+                review_id: rev_b.clone(),
+                prd_id: prd_b.clone(),
+                approved_revision: 1,
+                result_key: key_b.clone(),
+                task_commits: id_b.task_commits.clone(),
+                integrated_commit: c2.clone(),
+                status: ClosingReviewStatus::Completed,
+                manual: false,
+                reason: None,
+                requirement_results: Vec::new(),
+            },
+            runner.clone(),
+            t0.checked_add_secs(12).unwrap(),
+        )
+        .unwrap();
+
+    // F2: retrying with reason: None when active review has Some(...) is an idempotent no-op.
+    assert!(
+        store
+            .record_closing_review(
+                ClosingReviewRecordedData {
+                    review_id: rev_a.clone(),
+                    prd_id: prd_a.clone(),
+                    approved_revision: 1,
+                    result_key: key_a.clone(),
+                    task_commits: id_a.task_commits.clone(),
+                    integrated_commit: c1.clone(),
+                    status: ClosingReviewStatus::Completed,
+                    manual: false,
+                    reason: None,
+                    requirement_results: Vec::new(),
+                },
+                runner.clone(),
+                t0.checked_add_secs(13).unwrap(),
+            )
+            .unwrap()
+            .is_none()
+    );
+
+    // F2: reusing rev_a under PRD-B must fail closed instead of overwriting PRD-A's row.
+    assert!(
+        store
+            .record_closing_review(
+                ClosingReviewRecordedData {
+                    review_id: rev_a.clone(),
+                    prd_id: prd_b.clone(),
+                    approved_revision: 1,
+                    result_key: key_b.clone(),
+                    task_commits: id_b.task_commits.clone(),
+                    integrated_commit: c2.clone(),
+                    status: ClosingReviewStatus::Running,
+                    manual: false,
+                    reason: None,
+                    requirement_results: Vec::new(),
+                },
+                runner.clone(),
+                t0.checked_add_secs(14).unwrap(),
+            )
+            .is_err()
+    );
+
+    // F1: both reviews record review-local "FND-001" without colliding or overwriting each other!
+    for (rid, pid, title) in [
+        (&rev_a, &prd_a, "PRD-A finding one"),
+        (&rev_b, &prd_b, "PRD-B finding one"),
+    ] {
+        store
+            .record_closing_finding(
+                ClosingFindingRecordedData {
+                    finding_id: "FND-001".to_owned(),
+                    review_id: rid.clone(),
+                    prd_id: pid.clone(),
+                    title: title.to_owned(),
+                    user_impact: "Visible impact".to_owned(),
+                    test_command: "cargo test".to_owned(),
+                    requirement_id: Some("R001".to_owned()),
+                    high_impact: false,
+                    test_commit_ref: None,
+                    status: ClosingFindingStatus::AwaitingOwner,
+                    status_reason: None,
+                    linked_task_id: None,
+                    disputed_reason: None,
+                },
+                runner.clone(),
+                t0.checked_add_secs(15).unwrap(),
+            )
+            .unwrap();
+    }
+    assert_eq!(store.list_closing_findings(Some(&rev_a)).unwrap().len(), 1);
+    assert_eq!(store.list_closing_findings(Some(&rev_b)).unwrap().len(), 1);
+
+    // F4: secret literal in finding title is rejected; secret in output_extract is redacted.
+    assert!(
+        store
+            .record_closing_finding(
+                ClosingFindingRecordedData {
+                    finding_id: "FND-BAD".to_owned(),
+                    review_id: rev_a.clone(),
+                    prd_id: prd_a.clone(),
+                    title: "Leaked ghp_123456789012345678901234567890123456".to_owned(),
+                    user_impact: "Impact".to_owned(),
+                    test_command: "cargo test".to_owned(),
+                    requirement_id: None,
+                    high_impact: false,
+                    test_commit_ref: None,
+                    status: ClosingFindingStatus::AwaitingOwner,
+                    status_reason: None,
+                    linked_task_id: None,
+                    disputed_reason: None,
+                },
+                runner.clone(),
+                t0.checked_add_secs(16).unwrap(),
+            )
+            .is_err()
+    );
+
+    store
+        .record_closing_finding_test(
+            ClosingFindingTestRecordedData {
+                review_id: rev_a.clone(),
+                finding_id: "FND-001".to_owned(),
+                prd_id: prd_a.clone(),
+                phase: ClosingFindingTestPhase::Confirmation,
+                run_number: 1,
+                commit_sha: c1.clone(),
+                command: "cargo test".to_owned(),
+                outcome: CheckOutcomeKind::CheckFailed,
+                exit_code: Some(101),
+                test_count: Some(1),
+                output_extract: "Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig\nfailed".to_owned(),
+                duration_ms: 42,
+            },
+            runner.clone(),
+            t0.checked_add_secs(17).unwrap(),
+        )
+        .unwrap();
+    store
+        .record_closing_finding_test(
+            ClosingFindingTestRecordedData {
+                review_id: rev_b.clone(),
+                finding_id: "FND-001".to_owned(),
+                prd_id: prd_b.clone(),
+                phase: ClosingFindingTestPhase::Confirmation,
+                run_number: 1,
+                commit_sha: c2.clone(),
+                command: "cargo test".to_owned(),
+                outcome: CheckOutcomeKind::Passed,
+                exit_code: Some(0),
+                test_count: Some(1),
+                output_extract: "ok".to_owned(),
+                duration_ms: 15,
+            },
+            runner,
+            t0.checked_add_secs(18).unwrap(),
+        )
+        .unwrap();
+
+    let tests_a = store
+        .list_closing_finding_tests(Some(&rev_a), Some("FND-001"))
+        .unwrap();
+    assert_eq!(tests_a.len(), 1);
+    assert!(!tests_a[0].output_extract.contains("eyJhbGciOiJIUzI1NiJ9"));
+    let tests_b = store
+        .list_closing_finding_tests(Some(&rev_b), Some("FND-001"))
+        .unwrap();
+    assert_eq!(tests_b.len(), 1);
+    assert_eq!(tests_b[0].outcome, CheckOutcomeKind::Passed);
+
+    // F1: owner decision on (rev_b, FND-001) updates ONLY rev_b's finding, leaving rev_a untouched.
+    store
+        .record_closing_owner_decision(
+            ClosingOwnerDecisionRecordedData {
+                review_id: rev_b.clone(),
+                finding_id: "FND-001".to_owned(),
+                prd_id: prd_b.clone(),
+                decision: ClosingOwnerDecisionKind::LeaveIt,
+                reason: "Accepted for PRD-B only".to_owned(),
+                created_task_id: None,
+            },
+            lead.clone(),
+            t0.checked_add_secs(19).unwrap(),
+        )
+        .unwrap();
+    assert_eq!(
+        store.list_closing_findings(Some(&rev_a)).unwrap()[0].status,
+        ClosingFindingStatus::AwaitingOwner
+    );
+    assert_eq!(
+        store.list_closing_findings(Some(&rev_b)).unwrap()[0].status,
+        ClosingFindingStatus::LeftByOwner
+    );
+
+    // F6: revising PRD-A supersedes PRD-A's active closing review while keeping PRD-B active.
+    let revised_md = "# PRD-A\n\n## Summary\nTest PRD PRD-A v2.\n\n## Goals\n- Ship reliably.\n\n## Requirements\n- **R001**: Works end to end.\n- **R002**: New requirement.\n";
+    let parsed_v2 = anvil_core::parse_prd(revised_md).unwrap();
+    store
+        .sync_prd_bytes(
+            prd_a.clone(),
+            revised_md.as_bytes(),
+            anvil_store::ParsedPrdSyncMetadata::from_parsed_prd(&parsed_v2),
+            lead,
+            t0.checked_add_secs(20).unwrap(),
+        )
+        .unwrap();
+    assert!(store.current_closing_review(&prd_a).unwrap().is_none());
+    assert_eq!(
+        store.list_closing_reviews(Some(&prd_a)).unwrap()[0].status,
+        ClosingReviewStatus::Superseded
+    );
+    assert_eq!(
+        store
+            .current_closing_review(&prd_b)
+            .unwrap()
+            .unwrap()
+            .review_id,
+        rev_b
+    );
+
+    // Full replay parity across all invariants.
     let live_sha = store.canonical_snapshot().unwrap().state_sha256;
     let (replayed, _) = Store::replay_from_empty(&state_dir).unwrap();
     assert_eq!(
