@@ -25,8 +25,8 @@ function passiveSource(): FrontierEventSourceLike {
   };
 }
 
-describe("Review & Evidence cockpit and preview-first Agentic Strip", () => {
-  it("renders 3-reviewer gate, command proofs, escaped unified git diff, and executes preview-first run/continue", async () => {
+describe("Review & Evidence cockpit and retired launcher removal", () => {
+  it("renders 3-reviewer gate, command proofs, escaped unified git diff, and exposes no launcher controls", async () => {
     const fetchMock = vi.fn<typeof fetch>().mockImplementation(async (input) => {
       const url = String(input);
       if (url.endsWith("/api/v2/catalog")) {
@@ -196,35 +196,6 @@ describe("Review & Evidence cockpit and preview-first Agentic Strip", () => {
           },
         });
       }
-      if (url.endsWith(`/execution/preview`)) {
-        return jsonResponse({
-          preview_id: "e".repeat(43),
-          inspection_id: "i".repeat(43),
-          operation: "run",
-          title: "Run task T001",
-          details: ["Task: T001", "Source: main"],
-          requires_confirmation: true,
-        });
-      }
-      if (url.endsWith(`/execution/confirm`)) {
-        return jsonResponse(
-          {
-            operation: "run",
-            state: "dispatched",
-            dispatch_state: "consumed",
-            inspection_id: "i".repeat(43),
-            run_id: "RUN-42",
-            task_id: "T001",
-            acceptance: "not_granted",
-            continuation: {
-              state: "requires_preview",
-              prior_run_id: "RUN-42",
-              reason: "Ready to continue.",
-            },
-          },
-          202,
-        );
-      }
       return jsonResponse({});
     });
 
@@ -244,20 +215,115 @@ describe("Review & Evidence cockpit and preview-first Agentic Strip", () => {
     );
     expect(document.querySelector("img")).toBeNull();
 
-    // Agentic Strip Preview Run -> Confirm
-    fireEvent.click(screen.getByRole("button", { name: "Preview Run" }));
-    await waitFor(() => {
-      expect(screen.getByRole("dialog")).toBeTruthy();
-      expect(screen.getByText("Run task T001")).toBeTruthy();
-    });
-    fireEvent.click(screen.getByRole("button", { name: "Confirm" }));
+    // Agent launcher, model planning, and scoring controls are retired.
+    expect(screen.queryByLabelText("Agentic Execution Strip")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Preview Run" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Preview Continue" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Inspect Capabilities" })).toBeNull();
+    expect(screen.queryByRole("button", { name: /^Score( Details)?$/i })).toBeNull();
+    const requestedUrls = fetchMock.mock.calls.map(([input]) => String(input));
+    expect(requestedUrls.some((url) => url.includes("/execution") || url.includes("/harnesses"))).toBe(
+      false,
+    );
+  });
 
-    await waitFor(() => {
-      expect(screen.queryByRole("dialog")).toBeNull();
-      expect(screen.getByText("RUN-42")).toBeTruthy();
-      expect(screen.getByText("not_granted")).toBeTruthy();
-      expect(screen.getByRole("button", { name: "Preview Continue" })).toBeTruthy();
+  it("displays a supported recovery view and starts no process when an invalid launcher URL is opened", async ({
+    onTestFinished,
+  }) => {
+    const originalUrl = window.location.href;
+    window.history.replaceState(null, "", "/execution/run?lens=execution");
+    onTestFinished(() => window.history.replaceState(null, "", originalUrl));
+
+    const fetchMock = vi.fn<typeof fetch>().mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.endsWith("/api/v2/catalog")) {
+        return jsonResponse({
+          api_version: "2.0",
+          machine: { id: "local", kind: "local", label: "dev" },
+          repositories: [
+            {
+              id: REPO_ID,
+              label: "anvil",
+              project_id: "anvil-ui-v2",
+              expected_schema_version: 28,
+              native_writer: true,
+              writable: true,
+            },
+          ],
+          workflow: { enabled: true, actor: "operator", reason: null },
+          csrf_token: "csrf-recovery-1",
+        });
+      }
+      if (url.endsWith("/api/v2/inbox")) {
+        return jsonResponse({
+          api_version: "2.0",
+          observed_at: "2026-12-07T15:00:00Z",
+          summary: {
+            repositories_total: 1,
+            repositories_ok: 1,
+            repositories_failed: 0,
+            needs_review_count: 0,
+            decision_count: 0,
+          },
+          tasks: [],
+          decisions: [],
+          repository_errors: [],
+        });
+      }
+      if (url.includes(`/repositories/${REPO_ID}/snapshot`)) {
+        return jsonResponse({
+          api_version: "2.0",
+          observed_at: "2026-12-07T15:00:00Z",
+          machine: { id: "local", kind: "local", label: "dev" },
+          repository: {
+            id: REPO_ID,
+            label: "anvil",
+            project_id: "anvil-ui-v2",
+            expected_schema_version: 28,
+            native_writer: true,
+            writable: true,
+          },
+          snapshot: {
+            payload: {
+              prds: [{ ref: { prd_id: "default" }, title: "Main PRD", status: "approved" }],
+              features: [],
+              tasks: [
+                {
+                  ref: { prd_id: "default", task_id: "T001" },
+                  unplanned: false,
+                  local_id: "T001",
+                  prd_ref: { prd_id: "default" },
+                  title: "Verify supported recovery view",
+                  status: "ready",
+                  priority: "high",
+                  dependency_refs: [],
+                },
+              ],
+            },
+          },
+          task_revisions: { "default:T001": 1 },
+          task_editability: { "default:T001": { editable: true, reason: null } },
+          workflow: { enabled: true, versions: { "default:T001": "v".repeat(64) }, actions: {} },
+        });
+      }
+      return jsonResponse({});
     });
+
+    const client = new AnvilApiClient({ fetchImpl: fetchMock });
+    render(<App client={client} createEventSource={passiveSource} />);
+
+    expect(await screen.findByText(/Verify supported recovery view/i)).toBeTruthy();
+    expect(
+      screen.getByText(/Web agent launch, model planning, and scoring routes were retired/i),
+    ).toBeTruthy();
+    expect(screen.queryByLabelText("Agentic Execution Strip")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Preview Run" })).toBeNull();
+    const requestedUrls = fetchMock.mock.calls.map(([input]) => String(input));
+    expect(
+      requestedUrls.some(
+        (url) => url.includes("/execution") || url.includes("/harnesses") || url.includes("/score"),
+      ),
+    ).toBe(false);
   });
 
   it("excludes acceptance_invalidation markers and invalidated accepted reviews inside attempt_view.current.reviews", async () => {

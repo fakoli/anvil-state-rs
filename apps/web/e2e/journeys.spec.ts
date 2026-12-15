@@ -381,7 +381,7 @@ function isPidAlive(pid: number): boolean {
 }
 
 test.describe.serial("Anvil Workbench v2 Live Rust E2E Journeys (J01–J14)", () => {
-  test("J01: List + Task Cockpit (SSE connected, repo switch, rail bounds, Task Word Processor v2, Execution Capabilities)", async ({
+  test("J01: List + Task Cockpit (SSE connected, repo switch, rail bounds, Task Word Processor v2, no launcher controls)", async ({
     page,
   }) => {
     const guards = attachStrictGuards(page);
@@ -405,13 +405,12 @@ test.describe.serial("Anvil Workbench v2 Live Rust E2E Journeys (J01–J14)", ()
     await expect(page.getByRole("tablist", { name: "Task inspection tabs" })).toBeVisible();
     await expect(page.getByText(/read-only|locked/i).first()).toBeVisible();
 
-    // T004 (ready) is editable -> inspect execution capabilities (Preview -> Confirm) and Preview Run (Cancel).
+    // T004 (ready) is editable and exposes no agent launcher, model planning, or scoring controls.
     await page.getByText("Add configuration schema validation").first().click();
-    const agenticStrip = page.getByLabel("Agentic Execution Strip");
-    await expect(agenticStrip).toBeVisible();
-    await agenticStrip.getByRole("button", { name: "Inspect Capabilities" }).click();
-    await confirmActionModal(page);
-    await expect(agenticStrip.getByText(/Capabilities:/i)).toBeVisible({ timeout: 15_000 });
+    await expect(page.getByLabel("Agentic Execution Strip")).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "Inspect Capabilities" })).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "Preview Run" })).toHaveCount(0);
+    await expect(page.getByRole("button", { name: /^Score( Details)?$/i })).toHaveCount(0);
 
     // Edit T004 title and save v2 revision directly via CAS, then verify persistence across reload.
     const titleInput = page.getByRole("textbox", { name: "Title", exact: true });
@@ -792,6 +791,36 @@ test.describe.serial("Anvil Workbench v2 Live Rust E2E Journeys (J01–J14)", ()
     await page.getByRole("button", { name: /Review Inbox/i }).click();
     await expect(page.getByRole("region", { name: "Cross-repository Review Inbox" })).toBeVisible();
     expect(retiredRequests).toEqual([]);
+    guards.assertClean();
+  });
+
+  test("J08b: An invalid launcher URL opens the supported recovery view without starting any process", async ({
+    page,
+  }) => {
+    const guards = attachStrictGuards(page);
+    const retiredLauncherRequests: string[] = [];
+    page.on("request", (request) => {
+      const { pathname } = new URL(request.url());
+      if (
+        pathname.includes("/api/v2/") &&
+        (pathname.includes("/execution") || pathname.includes("/harnesses"))
+      ) {
+        retiredLauncherRequests.push(pathname);
+      }
+    });
+
+    await waitForConnectedWorkbench(page, "/execution/run?lens=execution");
+    await expect(
+      page.getByText(/Web agent launch, model planning, and scoring routes were retired/i),
+    ).toBeVisible();
+    await selectRepository(page, "Alpha App");
+    await expect(page.getByLabel("Agentic Execution Strip")).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "Preview Run" })).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "Inspect Capabilities" })).toHaveCount(0);
+    await expect(page.getByRole("button", { name: /^Score( Details)?$/i })).toHaveCount(0);
+    await page.getByText("Build request middleware").first().click();
+    await expect(page.getByRole("tab", { name: /Review & Evidence/i })).toBeVisible();
+    expect(retiredLauncherRequests).toEqual([]);
     guards.assertClean();
   });
 

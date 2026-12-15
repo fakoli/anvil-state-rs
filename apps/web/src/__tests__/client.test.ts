@@ -137,9 +137,9 @@ describe("AnvilApiClient", () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
-  it("exposes no retired execution bundle operations", () => {
+  it("exposes no retired execution, launcher, harness, bundle, or scoring operations", () => {
     const methods = Object.getOwnPropertyNames(AnvilApiClient.prototype);
-    expect(methods.filter((name) => /bundle/i.test(name))).toEqual([]);
+    expect(methods.filter((name) => /bundle|execution|launch|harness|score/i.test(name))).toEqual([]);
   });
 
   it("rejects colons and traversal in prd_id/task_id", async () => {
@@ -190,7 +190,10 @@ describe("AnvilApiClient", () => {
 
     let caughtUnknown: unknown;
     try {
-      await client.confirmExecution(REPO_ID, { preview_id: "p".repeat(43), confirmed: true });
+      await client.confirmTaskAction(REPO_ID, "default", "T001", {
+        preview_id: "p".repeat(43),
+        confirmed: true,
+      });
     } catch (err) {
       caughtUnknown = err;
     }
@@ -226,11 +229,7 @@ describe("AnvilApiClient", () => {
       },
       inspection, documentResponse, inspection, documentResponse, { ok: true },
       preview, documentResponse, preview,
-      { ...preview, operation: "run", inspection_id: "i1" },
-      { ...preview, operation: "metadata", inspection_id: "i2" },
-      { operation: "metadata", inspection_id: "i2", state: "capabilities_ready", continuation: { reason: "done" } },
       settings,
-      { active_provider: "agy", llm_allow_api: false, harnesses: [] },
     );
     const client = new AnvilApiClient({
       baseUrl: "http://127.0.0.1:8780",
@@ -264,22 +263,9 @@ describe("AnvilApiClient", () => {
       confirmed: true,
     });
     await client.previewClaimRenew(REPO_ID, "default", "T001");
-    await client.previewExecution(REPO_ID, {
-      operation: "run",
-      prd_id: "default",
-      task_id: "T001",
-      task_version: "a".repeat(64),
-    });
-    await client.previewExecutionMetadata(REPO_ID);
-    await client.confirmExecutionMetadata(REPO_ID, {
-      preview_id: "p".repeat(43),
-      confirmed: true,
-    });
     await client.getSettings();
-    await client.getHarnesses();
-    expect(fetchMock).toHaveBeenCalledTimes(14);
-    expect(fetchMock.mock.calls[12]?.[0]).toBe("http://127.0.0.1:8780/api/v2/settings");
-    expect(fetchMock.mock.calls[13]?.[0]).toBe("http://127.0.0.1:8780/api/v2/harnesses");
+    expect(fetchMock).toHaveBeenCalledTimes(10);
+    expect(fetchMock.mock.calls[9]?.[0]).toBe("http://127.0.0.1:8780/api/v2/settings");
     expect(fetchMock.mock.calls[1]?.[0]).toBe(
       `http://127.0.0.1:8780/api/v2/repositories/${REPO_ID}/tasks/default/T001/inspection`,
     );
@@ -398,12 +384,18 @@ describe("AnvilApiClient", () => {
 
     await client.previewPrdCreate(REPO_ID, { prd_id: "campaign-x", title: "Campaign X" });
     await client.confirmPrdCreate(REPO_ID, { preview_id: "p".repeat(43), confirmed: true });
-    await client.previewPlan(REPO_ID, { prd_id: "default", use_llm: false });
+    await client.previewPlan(
+      REPO_ID,
+      { prd_id: "default", use_llm: true } as unknown as { prd_id: string },
+    );
     await client.confirmPlan(REPO_ID, { preview_id: "l".repeat(43), confirmed: true });
     expect(fetchMock).toHaveBeenCalledTimes(4);
     expect(fetchMock.mock.calls[0]?.[0]).toBe(
       `http://127.0.0.1:8780/api/v2/repositories/${REPO_ID}/prds/create/preview`,
     );
+    expect(JSON.parse(String(fetchMock.mock.calls[2]?.[1]?.body ?? "{}"))).toEqual({
+      prd_id: "default",
+    });
     expect(fetchMock.mock.calls[3]?.[0]).toBe(
       `http://127.0.0.1:8780/api/v2/repositories/${REPO_ID}/plan/confirm`,
     );

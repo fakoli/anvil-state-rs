@@ -4,9 +4,6 @@ import type {
   ActionConfirmation,
   CatalogResponseV2,
   ConflictsResponseV2,
-  ExecutionOptions,
-  ExecutionPreviewResponseV2,
-  ExecutionStatusResponseV2,
   FrontierEventV2,
   InboxResponseV2,
   MergeCheckResponseV2,
@@ -92,21 +89,50 @@ type PendingModal =
       prdId: string;
       taskId: string;
       preview: ConfirmModalPreview;
-    }
-  | {
-      kind: "execution";
-      repoId: string;
-      prdId: string;
-      taskId: string;
-      preview: ExecutionPreviewResponseV2;
-    }
-  | {
-      kind: "execution_metadata";
-      repoId: string;
-      prdId: string;
-      taskId: string;
-      preview: ExecutionPreviewResponseV2;
     };
+
+const RETIRED_LAUNCHER_SEGMENTS = new Set([
+  "execution",
+  "launcher",
+  "launch",
+  "agents",
+  "harnesses",
+  "score",
+  "scoring",
+  "model-plan",
+  "model-planning",
+]);
+
+function isRetiredLauncherLocation(pathname: string, search: string): boolean {
+  const segments = pathname
+    .toLowerCase()
+    .split("/")
+    .map((segment) => segment.trim())
+    .filter((segment) => segment.length > 0);
+  if (segments.some((segment) => RETIRED_LAUNCHER_SEGMENTS.has(segment))) {
+    return true;
+  }
+  const params = new URLSearchParams(search);
+  const lens = params.get("lens")?.trim().toLowerCase();
+  if (lens && RETIRED_LAUNCHER_SEGMENTS.has(lens)) {
+    return true;
+  }
+  const view = params.get("view")?.trim().toLowerCase();
+  if (view && RETIRED_LAUNCHER_SEGMENTS.has(view)) {
+    return true;
+  }
+  return false;
+}
+
+function getInitialRetiredLauncherNotice(): string | null {
+  if (typeof window === "undefined") {
+    return null;
+  }
+  if (isRetiredLauncherLocation(window.location.pathname, window.location.search)) {
+    return "Web agent launch, model planning, and scoring routes were retired. Showing the supported Workbench view.";
+  }
+  return null;
+}
 
 interface PendingJump {
   repoId: string;
@@ -181,7 +207,9 @@ export function App({ client: providedClient, createEventSource }: AppProps) {
   const [snapshotLoading, setSnapshotLoading] = useState<boolean>(false);
   const [conflictsLoading, setConflictsLoading] = useState<boolean>(false);
   const [rightLoading, setRightLoading] = useState<boolean>(false);
-  const [noticeBanner, setNoticeBanner] = useState<string | null>(null);
+  const [noticeBanner, setNoticeBanner] = useState<string | null>(() =>
+    getInitialRetiredLauncherNotice(),
+  );
 
   const [pendingModal, setPendingModal] = useState<PendingModal | null>(null);
   const [modalBusy, setModalBusy] = useState<boolean>(false);
@@ -194,12 +222,6 @@ export function App({ client: providedClient, createEventSource }: AppProps) {
   const [settingsOpen, setSettingsOpen] = useState<boolean>(false);
   const [createPrdModalOpen, setCreatePrdModalOpen] = useState<boolean>(false);
   const [openRepoModalOpen, setOpenRepoModalOpen] = useState<boolean>(false);
-  const [executionByTaskKey, setExecutionByTaskKey] = useState<
-    Record<string, ExecutionStatusResponseV2>
-  >({});
-  const [executionMetadataByRepoId, setExecutionMetadataByRepoId] = useState<
-    Record<string, ExecutionStatusResponseV2>
-  >({});
   const [mergeCheckByTaskKey, setMergeCheckByTaskKey] = useState<
     Record<string, MergeCheckResponseV2>
   >({});
@@ -792,8 +814,6 @@ export function App({ client: providedClient, createEventSource }: AppProps) {
     setPrdDocument(null);
     setConflicts(null);
     setFrontierLog([]);
-    setExecutionByTaskKey({});
-    setExecutionMetadataByRepoId({});
     setMergeCheckByTaskKey({});
     setMergeCheckLoadingByTaskKey({});
     setMergeCheckErrorByTaskKey({});
@@ -1479,26 +1499,6 @@ export function App({ client: providedClient, createEventSource }: AppProps) {
               };
             });
           }
-        } else if (pendingModal.kind === "execution") {
-          const execRes = await client.confirmExecution(pendingModal.repoId, {
-            preview_id: payload.preview_id,
-            confirmed: true,
-          });
-          if (confirmEpoch === modalEpochRef.current) {
-            const key = `${pendingModal.repoId}:${pendingModal.prdId}:${pendingModal.taskId}`;
-            setExecutionByTaskKey((prev) => ({ ...prev, [key]: execRes }));
-          }
-        } else if (pendingModal.kind === "execution_metadata") {
-          const metaRes = await client.confirmExecutionMetadata(pendingModal.repoId, {
-            preview_id: payload.preview_id,
-            confirmed: true,
-          });
-          if (confirmEpoch === modalEpochRef.current) {
-            setExecutionMetadataByRepoId((prev) => ({
-              ...prev,
-              [pendingModal.repoId]: metaRes,
-            }));
-          }
         }
         if (confirmEpoch !== modalEpochRef.current) {
           return;
@@ -1564,76 +1564,6 @@ export function App({ client: providedClient, createEventSource }: AppProps) {
       }
     },
     [client, selectedRepoId, prdDocument],
-  );
-
-  const handleRequestExecution = useCallback(
-    async (
-      operation: "run" | "continue" | "metadata",
-      options: ExecutionOptions,
-      wallSeconds = 600,
-      priorInspectionId?: string,
-    ) => {
-      const repoId = selectedRepoId;
-      if (!repoId || !taskInspection || modalBusyRef.current) {
-        return;
-      }
-      const previewSeq = ++previewSeqRef.current;
-      setNoticeBanner(null);
-      setModalError(null);
-      setModalRetryBlocked(false);
-      const taskKey = `${taskInspection.prd_id}:${taskInspection.task_id}`;
-      try {
-        if (operation === "metadata") {
-          const preview = await client.previewExecutionMetadata(repoId, {
-            ...(options.model ? { model: options.model } : {}),
-            ...(options.provider ? { provider: options.provider } : {}),
-          });
-          if (previewSeq !== previewSeqRef.current || modalBusyRef.current) {
-            return;
-          }
-          setPendingModal({
-            kind: "execution_metadata",
-            repoId,
-            prdId: taskInspection.prd_id,
-            taskId: taskInspection.task_id,
-            preview,
-          });
-        } else {
-          const taskVersion = parsedSnapshot?.versions[taskKey];
-          if (!taskVersion) {
-            setNoticeBanner(
-              `Task ${taskInspection.stored_task_id} is missing a current workflow version token; refresh and retry.`,
-            );
-            return;
-          }
-          const preview = await client.previewExecution(repoId, {
-            operation,
-            prd_id: taskInspection.prd_id,
-            task_id: taskInspection.task_id,
-            task_version: taskVersion,
-            wall_seconds: wallSeconds,
-            ...(priorInspectionId ? { prior_inspection_id: priorInspectionId } : {}),
-            ...(Object.keys(options).length > 0 ? { options } : {}),
-          });
-          if (previewSeq !== previewSeqRef.current || modalBusyRef.current) {
-            return;
-          }
-          setPendingModal({
-            kind: "execution",
-            repoId,
-            prdId: taskInspection.prd_id,
-            taskId: taskInspection.task_id,
-            preview,
-          });
-        }
-      } catch (err) {
-        if (previewSeq !== previewSeqRef.current) {
-          return;
-        }
-        setNoticeBanner(formatError(err, "Could not create execution preview."));
-      }
-    },
-    [client, selectedRepoId, taskInspection, parsedSnapshot],
   );
 
   const handleSaveTaskRevision = useCallback(
@@ -2269,7 +2199,7 @@ export function App({ client: providedClient, createEventSource }: AppProps) {
 
   const anyModalOpen = globalShortcutsDisabled || paletteOpen;
 
-  const currentExecutionKey =
+  const currentTaskScopeKey =
     selectedRepoId && taskInspection
       ? `${selectedRepoId}:${taskInspection.prd_id}:${taskInspection.task_id}`
       : null;
@@ -2285,23 +2215,20 @@ export function App({ client: providedClient, createEventSource }: AppProps) {
           inspection={taskInspection}
           workflowEnabled={parsedSnapshot?.workflowEnabled ?? false}
           saving={savingRevision}
-          executionBusy={modalBusy}
           shortcutDisabled={anyModalOpen}
-          executionStatus={currentExecutionKey ? (executionByTaskKey[currentExecutionKey] ?? null) : null}
-          capabilitiesStatus={executionMetadataByRepoId[selectedRepoId] ?? null}
           snapshotClaimTelemetry={
             snapshot?.claim_telemetry?.[
               `${taskInspection.prd_id}:${taskInspection.task_id}`
             ] ?? null
           }
           mergeCheck={
-            currentExecutionKey ? (mergeCheckByTaskKey[currentExecutionKey] ?? null) : null
+            currentTaskScopeKey ? (mergeCheckByTaskKey[currentTaskScopeKey] ?? null) : null
           }
           mergeCheckLoading={
-            currentExecutionKey ? Boolean(mergeCheckLoadingByTaskKey[currentExecutionKey]) : false
+            currentTaskScopeKey ? Boolean(mergeCheckLoadingByTaskKey[currentTaskScopeKey]) : false
           }
           mergeCheckError={
-            currentExecutionKey ? (mergeCheckErrorByTaskKey[currentExecutionKey] ?? null) : null
+            currentTaskScopeKey ? (mergeCheckErrorByTaskKey[currentTaskScopeKey] ?? null) : null
           }
           onSaveRevision={(req, onSaved, summary) => {
             void handleSaveTaskRevision(req, onSaved, summary);
@@ -2312,15 +2239,6 @@ export function App({ client: providedClient, createEventSource }: AppProps) {
           }}
           onCheckMerge={() => {
             void handleRunMergeCheck(taskInspection.prd_id, taskInspection.task_id);
-          }}
-          onPreviewRun={(opts, wall) => {
-            void handleRequestExecution("run", opts, wall);
-          }}
-          onPreviewContinue={(priorId, opts, wall) => {
-            void handleRequestExecution("continue", opts, wall, priorId);
-          }}
-          onPreviewCapabilities={(opts) => {
-            void handleRequestExecution("metadata", opts);
           }}
           onRegisterCasHandlers={handleRegisterTaskCasHandlers}
         />

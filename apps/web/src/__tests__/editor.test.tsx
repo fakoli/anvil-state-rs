@@ -1095,13 +1095,8 @@ describe("Task & PRD inline word processor, localStorage drafts, and CAS 409 rec
         inspection={inspection}
         workflowEnabled
         saving={false}
-        executionBusy={false}
-        executionStatus={null}
         onSaveRevision={onSaveRevision}
         onRequestAction={vi.fn()}
-        onPreviewRun={vi.fn()}
-        onPreviewContinue={vi.fn()}
-        onPreviewCapabilities={vi.fn()}
         onRegisterCasHandlers={vi.fn()}
       />,
     );
