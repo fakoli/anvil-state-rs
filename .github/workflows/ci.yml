@@ -146,7 +146,7 @@ jobs:
           CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
         run: |
           set -euo pipefail
-          cargo test --locked --release -p anvil-cli -p anvil-server -p anvil-store \
+          cargo test --locked --release --no-fail-fast -p anvil-cli -p anvil-server -p anvil-store \
             --test cli_tdd --test large_log_tdd --test mcp_cli_tdd --test serve_cli_tdd \
             --test server_tdd --test snapshot_perf_tdd --test store_tdd -- \
             --exact --test-threads=1 --nocapture \
@@ -224,7 +224,7 @@ jobs:
           CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
         run: |
           set -euo pipefail
-          cargo test --locked --release -p anvil-cli -p anvil-server -p anvil-store \
+          cargo test --locked --release --no-fail-fast -p anvil-cli -p anvil-server -p anvil-store \
             --test cli_tdd --test large_log_tdd --test mcp_cli_tdd --test serve_cli_tdd \
             --test server_tdd --test snapshot_perf_tdd --test store_tdd -- \
             --exact --test-threads=1 --nocapture \
