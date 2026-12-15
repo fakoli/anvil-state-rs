@@ -78,7 +78,7 @@ Compare delivery changes over the **same workload and period** across five measu
 | **Owner interruptions** | Decisions that require explicit owner intervention (approvals, inbox exceptions, disputed escalations). | Workbench review inbox (`anvil-rs web`), `anvil-rs prd show` |
 | **Verified completions** | Tasks reaching `done` with passing `check_results` bound to their committed tree. | `anvil-rs list --json`, `anvil-rs show <task>` |
 | **Regressions** | Failures discovered after integration or during combined testing. | CI / post-merge checks and reopened defect history |
-| **Reopened defects** | Completed tasks returned to `ready` after review or defect discovery. | `anvil-rs apply <task> --reopen --rationale "..."`, `events.jsonl` |
+| **Reopened defects** | Completed tasks returned to `ready` after review or defect discovery (`--reject` for `done` tasks; `--reopen` for `blocked`/`rejected` tasks). | `anvil-rs apply <task> --reject --rationale "..."`, `anvil-rs apply <task> --reopen --rationale "..."`, `events.jsonl` |
 
 **Reject false speedups:** Suppose Run A finishes a workload in 18 minutes with all required checks passing, while Run B finishes in 9 minutes by skipping a required check. Run B does **not** count as an improvement: `anvil-rs submit` reports `evidence_gate_failed` (missing required command proof), leaves the task unfinished, and rejects the apparent speedup.
 
