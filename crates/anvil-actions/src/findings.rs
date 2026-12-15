@@ -25,12 +25,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use anvil_core::{
     ActorId, CheckOutcomeKind, ClosingFindingRecordedData, ClosingFindingStatus,
     ClosingFindingTestPhase, ClosingFindingTestRecordedData, ClosingOwnerDecisionKind,
-    ClosingOwnerDecisionRecordedData, ClosingRequirementResult, ClosingRequirementStatus,
-    ClosingReviewRecordedData, ClosingReviewStatus, NoticeInput, NoticeKind, PrdId,
-    RawClosingFinding, RawClosingReport, RawClosingRequirement, RawClosingRequirementStatus,
-    TaskId, TaskPriority, TaskStatus, Timestamp, closing_finding_marker,
-    closing_review_repair_description, contains_disallowed_secret_input, is_bidi_control,
-    is_collect_only_test_command, parse_prd, parse_untrusted_closing_report, redact_text,
+    ClosingRequirementResult, ClosingRequirementStatus, ClosingReviewRecordedData,
+    ClosingReviewStatus, NoticeInput, NoticeKind, PrdId, RawClosingFinding, RawClosingReport,
+    RawClosingRequirement, RawClosingRequirementStatus, TaskId, TaskPriority, TaskStatus,
+    Timestamp, closing_finding_marker, closing_review_repair_description,
+    contains_disallowed_secret_input, is_bidi_control, is_collect_only_test_command, parse_prd,
+    parse_untrusted_closing_report, redact_text,
 };
 use anvil_store::{ClosingFindingView, ClosingReviewView, ReadOnlyStore, Store, TaskView};
 
@@ -2436,6 +2436,26 @@ pub fn poll_closing_findings_once_with_config(
             continue;
         }
 
+        // Manually closed or withdrawn corrective task (`R2-F005`): escalate to `AwaitingOwner` so
+        // it does not pin the closing waiter open indefinitely.
+        if task.closing_review && matches!(task.status, TaskStatus::Closed | TaskStatus::Withdrawn)
+        {
+            record_finding_status_update(
+                store,
+                &finding,
+                ClosingFindingStatus::AwaitingOwner,
+                Some(format!(
+                    "corrective task {} was {}; awaiting owner decision",
+                    linked_task_id, task.status
+                )),
+                None,
+                None,
+                actor,
+                now,
+            )?;
+            continue;
+        }
+
         // Shared `Done` -> landed -> verify -> resolve/handle-failure pipeline (`F008`).
         if task.status != TaskStatus::Done {
             report.waiting_count += 1;
@@ -2464,12 +2484,35 @@ pub fn poll_closing_findings_once_with_config(
             continue;
         };
 
+        // R2-F002: bound persistent verification setup/ref errors per `landed_commit` so a pruned
+        // or invalid reviewer test ref never spins the waiter or grows the event log unboundedly.
+        let prior_could_not_run = store
+            .list_closing_finding_tests(Some(&review.review_id), Some(&finding.finding_id))?
+            .into_iter()
+            .any(|t| {
+                t.phase == ClosingFindingTestPhase::Verification
+                    && t.commit_sha == landed_commit
+                    && t.outcome == CheckOutcomeKind::CouldNotRun
+            });
+        if prior_could_not_run {
+            report
+                .actions
+                .push(ClosingFindingWatchAction::VerificationError {
+                    review_id: finding.review_id,
+                    finding_id: finding.finding_id,
+                    task_id: linked_task_id.clone(),
+                    landed_commit,
+                    detail: "verification previously failed to run for this landed commit; skipped repeat retry".to_owned(),
+                });
+            continue;
+        }
+
         let run =
             match verify_finding_on_landed_commit(&verify_ctx, review, &finding, &landed_commit) {
                 Ok(run) => run,
                 Err(err) => {
-                    // F006: isolate per-finding verification errors so one broken ref or git error
-                    // never starves remaining findings or crashes the closing waiter loop.
+                    // F006 + R2-F002: isolate per-finding verification errors, record once per
+                    // `landed_commit`, and do not pin `waiting_count` open on persistent setup errors.
                     let detail = sanitize_untrusted_text(
                         err.detail().unwrap_or_else(|| err.message()),
                         MAX_FINDING_REASON_BYTES,
@@ -2493,7 +2536,6 @@ pub fn poll_closing_findings_once_with_config(
                         actor,
                         now,
                     ) {}
-                    report.waiting_count += 1;
                     report
                         .actions
                         .push(ClosingFindingWatchAction::VerificationError {
@@ -2636,110 +2678,28 @@ pub fn apply_closing_owner_decision(
             .with_detail("owner decision reason is required"));
     }
     let safe_reason = sanitize_untrusted_text(trimmed, MAX_FINDING_REASON_BYTES, "owner decision");
-
-    let review = store
-        .list_closing_reviews(None)?
-        .into_iter()
-        .find(|r| r.review_id == review_id)
-        .ok_or_else(|| {
-            Refusal::new(RefusalKind::NotFound)
-                .with_detail(format!("closing review `{review_id}` not found"))
+    let (status, task_id) = store
+        .apply_closing_owner_decision_atomic(
+            review_id,
+            finding_id,
+            decision,
+            &safe_reason,
+            actor.clone(),
+            now,
+        )
+        .map_err(|err| match err {
+            anvil_store::StoreError::InvalidCheckResult { reason } => {
+                Refusal::new(RefusalKind::InvalidInput).with_detail(reason)
+            }
+            other => Refusal::from(other),
         })?;
-    if review.status == ClosingReviewStatus::Superseded {
-        return Err(Refusal::new(RefusalKind::InvalidInput).with_detail(format!(
-            "closing review `{review_id}` has been superseded; owner decision refused"
-        )));
-    }
-
-    let finding = store
-        .list_closing_findings(Some(review_id))?
-        .into_iter()
-        .find(|f| f.finding_id == finding_id)
-        .ok_or_else(|| {
-            Refusal::new(RefusalKind::NotFound).with_detail(format!(
-                "closing finding `{finding_id}` not found in review `{review_id}`"
-            ))
-        })?;
-    if finding.status != ClosingFindingStatus::AwaitingOwner {
-        return Err(Refusal::new(RefusalKind::InvalidInput).with_detail(format!(
-            "closing finding `{finding_id}` is `{}` (expected `awaiting_owner`); owner decision refused",
-            finding.status.as_str()
-        )));
-    }
-
-    match decision {
-        ClosingOwnerDecisionKind::LeaveIt => {
-            let _ = store.record_closing_owner_decision(
-                ClosingOwnerDecisionRecordedData {
-                    review_id: review.review_id.clone(),
-                    finding_id: finding.finding_id.clone(),
-                    prd_id: finding.prd_id.clone(),
-                    decision,
-                    reason: safe_reason,
-                    created_task_id: None,
-                },
-                actor.clone(),
-                now,
-            )?;
-            Ok(ClosingOwnerDecisionOutcome {
-                review_id: review.review_id,
-                finding_id: finding.finding_id,
-                decision,
-                status: ClosingFindingStatus::LeftByOwner,
-                task_id: None,
-            })
-        }
-        ClosingOwnerDecisionKind::FixIt => {
-            let all_tasks = store.list_tasks()?;
-            let task_id = if let Some(ref existing_tid) = finding.linked_task_id
-                && let Some(existing_task) = all_tasks.iter().find(|t| &t.task_id == existing_tid)
-                && existing_task.closing_review
-                && !matches!(
-                    existing_task.status,
-                    TaskStatus::Closed | TaskStatus::Withdrawn
-                ) {
-                if existing_task.status == TaskStatus::Blocked {
-                    let _ = store.reopen_blocked_task(
-                        existing_tid,
-                        &safe_reason,
-                        actor.clone(),
-                        now,
-                    )?;
-                }
-                existing_tid.clone()
-            } else {
-                let (tid, _) = ensure_corrective_task_for_finding(
-                    store,
-                    &review,
-                    &finding,
-                    TaskPriority::High,
-                    &all_tasks,
-                    actor,
-                    now,
-                )?;
-                tid
-            };
-            let _ = store.record_closing_owner_decision(
-                ClosingOwnerDecisionRecordedData {
-                    review_id: review.review_id.clone(),
-                    finding_id: finding.finding_id.clone(),
-                    prd_id: finding.prd_id.clone(),
-                    decision,
-                    reason: safe_reason,
-                    created_task_id: Some(task_id.clone()),
-                },
-                actor.clone(),
-                now,
-            )?;
-            Ok(ClosingOwnerDecisionOutcome {
-                review_id: review.review_id,
-                finding_id: finding.finding_id,
-                decision,
-                status: ClosingFindingStatus::Linked,
-                task_id: Some(task_id),
-            })
-        }
-    }
+    Ok(ClosingOwnerDecisionOutcome {
+        review_id: review_id.to_owned(),
+        finding_id: finding_id.to_owned(),
+        decision,
+        status,
+        task_id,
+    })
 }
 
 fn ensure_corrective_task_for_finding(

@@ -784,9 +784,16 @@ pub fn poll_closing_once(
 
     if mark_running {
         if expired {
-            let prd_names: Vec<&str> = expired_prds.iter().map(PrdId::as_str).collect();
-            let expired_key = format!("expired:{}", prd_names.join(","));
-            if state.unlanded_notice_emitted.insert(expired_key) {
+            let newly_expired: Vec<&str> = expired_prds
+                .iter()
+                .filter(|prd| {
+                    state
+                        .unlanded_notice_emitted
+                        .insert(format!("{}:expired", prd.as_str()))
+                })
+                .map(PrdId::as_str)
+                .collect();
+            if !newly_expired.is_empty() {
                 crate::record_notice_or_warn(
                     store.state_dir(),
                     NoticeInput {
@@ -794,7 +801,7 @@ pub fn poll_closing_once(
                         code: NOTICE_CLOSING_WAIT_EXPIRED.to_owned(),
                         loss: format!(
                             "Closing waiter stopped after 7 days waiting for landing on {}. Next Anvil command will recheck.",
-                            prd_names.join(", ")
+                            newly_expired.join(", ")
                         ),
                         next_command: "anvil-rs status".to_owned(),
                         source: "closing:waiter".to_owned(),
@@ -849,9 +856,7 @@ pub fn poll_closing_once(
     if mark_running && has_linked_findings && !should_continue {
         let _lock = acquire_closing_waiter_lock(&paths)?;
         let mut latest_state = load_waiter_state(&paths.closing_waiter_state_path)?;
-        if latest_state.pid == Some(std::process::id())
-            && !has_pending_closing_work(store, repo_dir, &config.main_ref)?
-        {
+        if latest_state.pid == Some(std::process::id()) {
             latest_state.running = false;
             latest_state.pid = None;
             save_waiter_state(&paths, &latest_state)?;
@@ -945,6 +950,9 @@ where
         for since in state.prd_wait_since.values_mut() {
             *since = now;
         }
+        state
+            .unlanded_notice_emitted
+            .retain(|key| !key.ends_with(":expired"));
     }
     save_waiter_state(&paths, &state)?;
 

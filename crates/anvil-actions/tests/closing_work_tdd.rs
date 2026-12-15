@@ -2017,4 +2017,58 @@ fn t004_r1_regressions_fix_it_2048_manual_squash_closed_and_error_isolation() {
         ClosingFindingWatchAction::ResolvedOnLandedCommit { finding_id, landed_commit, .. }
             if finding_id == &fid_squash && landed_commit == &main_oid
     )));
+
+    // R2-F002: A second poll tick does NOT re-run or append a duplicate CouldNotRun event for
+    // `fid_pruned`.
+    let pruned_tests_before = store
+        .list_closing_finding_tests(Some(&review_id), Some(&fid_pruned))
+        .unwrap()
+        .len();
+    assert_eq!(pruned_tests_before, 1);
+    let _second_watch = poll_closing_findings_once_with_config(
+        &store,
+        &repo,
+        "main",
+        &cfg,
+        &actor,
+        now.checked_add_secs(21).unwrap(),
+    )
+    .unwrap();
+    let pruned_tests_after = store
+        .list_closing_finding_tests(Some(&review_id), Some(&fid_pruned))
+        .unwrap()
+        .len();
+    assert_eq!(
+        pruned_tests_after, 1,
+        "persistent VerificationError must not append unbounded CouldNotRun events"
+    );
+
+    // R2-F005: Manually closing a corrective task escalates the finding to AwaitingOwner instead
+    // of spinning in WaitingForTask indefinitely.
+    let _ = store
+        .transition_task(
+            &high_tid,
+            TaskStatus::Closed,
+            Some("operator closed corrective task".to_owned()),
+            actor.clone(),
+            now.checked_add_secs(22).unwrap(),
+        )
+        .unwrap();
+    let _third_watch = poll_closing_findings_once_with_config(
+        &store,
+        &repo,
+        "main",
+        &cfg,
+        &actor,
+        now.checked_add_secs(23).unwrap(),
+    )
+    .unwrap();
+    let escalated = store
+        .list_closing_findings(Some(&review_id))
+        .unwrap()
+        .into_iter()
+        .find(|f| f.finding_id == fid_high)
+        .unwrap();
+    assert_eq!(escalated.status, ClosingFindingStatus::AwaitingOwner);
+    assert_eq!(escalated.linked_task_id, None);
 }
