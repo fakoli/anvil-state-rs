@@ -4130,7 +4130,7 @@ const MAX_ASSERTION_YAML_DEPTH: usize = 16;
 /// non-Core-Schema tags (`!custom`, `!include`, `!!omap`, `!!pairs`, `!!set`,
 /// `!!binary`, `!!timestamp`, `!!merge`), multi-doc streams, and depth/event bombs
 /// before Serde deserialization runs.
-fn prevalidate_assertion_yaml_events(yaml: &str) -> Result<(), &'static str> {
+fn prevalidate_assertion_yaml_events(yaml: &str) -> Result<(), String> {
     let mut parser_opts = YamlParserOptions::default();
     parser_opts.disallow_directives = true;
     parser_opts.flow_nesting_limit = MAX_ASSERTION_YAML_DEPTH + 1;
@@ -4141,44 +4141,45 @@ fn prevalidate_assertion_yaml_events(yaml: &str) -> Result<(), &'static str> {
     let mut documents = 0usize;
 
     for item in YamlEventParser::new_from_str_with_options(yaml, parser_opts) {
-        let (event, _span) = item.map_err(|_| "YAML scan error or disallowed directive")?;
+        let (event, _span) =
+            item.map_err(|err| format!("YAML scan error or disallowed directive: {err}"))?;
         events += 1;
         if events > MAX_ASSERTION_YAML_EVENTS {
-            return Err("YAML event limit exceeded");
+            return Err("YAML event limit exceeded".to_owned());
         }
         match event {
             YamlEvent::DocumentStart { .. } => {
                 documents += 1;
                 if documents > 1 {
-                    return Err("multiple YAML documents are forbidden");
+                    return Err("multiple YAML documents are forbidden".to_owned());
                 }
             }
             YamlEvent::Alias { .. } | YamlEvent::UnresolvedAlias { .. } => {
-                return Err("YAML aliases are forbidden");
+                return Err("YAML aliases are forbidden".to_owned());
             }
             YamlEvent::Scalar { anchor_id, tag, .. } => {
                 if anchor_id != 0 {
-                    return Err("YAML anchors are forbidden");
+                    return Err("YAML anchors are forbidden".to_owned());
                 }
                 if let Some(t) = tag
                     && !t.is_yaml_core_schema()
                 {
-                    return Err("non-Core-Schema YAML tag is forbidden");
+                    return Err("non-Core-Schema YAML tag is forbidden".to_owned());
                 }
             }
             YamlEvent::SequenceStart { anchor_id, tag, .. }
             | YamlEvent::MappingStart { anchor_id, tag, .. } => {
                 if anchor_id != 0 {
-                    return Err("YAML anchors are forbidden");
+                    return Err("YAML anchors are forbidden".to_owned());
                 }
                 if let Some(t) = tag
                     && !t.is_yaml_core_schema()
                 {
-                    return Err("non-Core-Schema YAML tag is forbidden");
+                    return Err("non-Core-Schema YAML tag is forbidden".to_owned());
                 }
                 depth += 1;
                 if depth > MAX_ASSERTION_YAML_DEPTH {
-                    return Err("YAML nesting depth limit exceeded");
+                    return Err("YAML nesting depth limit exceeded".to_owned());
                 }
             }
             YamlEvent::SequenceEnd { .. } | YamlEvent::MappingEnd { .. } => {
@@ -4259,9 +4260,11 @@ where
         where
             E: de::Error,
         {
-            i64::try_from(v)
-                .map(AssertionValue::Int)
-                .map_err(|_| de::Error::custom("integer value exceeds signed i64 canonical range"))
+            i64::try_from(v).map(AssertionValue::Int).map_err(|err| {
+                de::Error::custom(format!(
+                    "integer value exceeds signed i64 canonical range: {err}"
+                ))
+            })
         }
 
         fn visit_f64<E>(self, v: f64) -> Result<Self::Value, E>

@@ -673,6 +673,10 @@ pub fn render_work_packet_with_prd(
     let mut effective_input = input.clone();
     effective_input.requirements = std::mem::take(&mut resolved_requirements);
     let packet = render_packet(&effective_input, Some(context));
+    #[allow(
+        clippy::map_err_ignore,
+        reason = "PacketError::DeliveryLimit is a unit variant summarizing canonical JSON delivery-bound failure"
+    )]
     canonical_json_bytes(&packet).map_err(|_| PacketError::DeliveryLimit)?;
     Ok(packet)
 }

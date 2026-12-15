@@ -9,6 +9,7 @@ use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::error::CoreError;
 use crate::ids::normalize_conflict_path;
 use crate::prd_parser::{ArtifactAssertion, AssertionValue, Predicate, PredicateOp};
 
@@ -1028,11 +1029,17 @@ fn read_confined_artifact_file(
     project_root: &Path,
     declared_artifact: &str,
 ) -> Result<Vec<u8>, ConfinedReadError> {
-    let norm = normalize_conflict_path(declared_artifact).map_err(|_| {
-        ConfinedReadError::Escape(sanitize_bounded(
-            &format!("artifact path '{declared_artifact}' escapes the project root"),
-            MAX_FAILURE_MESSAGE_CHARS,
-        ))
+    let norm = normalize_conflict_path(declared_artifact).map_err(|err| {
+        let detail = match &err {
+            CoreError::InvalidConflictPath { reason, .. } => *reason,
+            _ => "",
+        };
+        let msg = if detail.is_empty() {
+            format!("artifact path '{declared_artifact}' escapes the project root ({err})")
+        } else {
+            format!("artifact path '{declared_artifact}' escapes the project root ({detail})")
+        };
+        ConfinedReadError::Escape(sanitize_bounded(&msg, MAX_FAILURE_MESSAGE_CHARS))
     })?;
 
     let canonical_root = fs::canonicalize(project_root).map_err(|e| {

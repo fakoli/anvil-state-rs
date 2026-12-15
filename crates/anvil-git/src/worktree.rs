@@ -445,36 +445,47 @@ fn is_foreign_os_absolute_path(raw: &str) -> bool {
     }
 }
 
-fn read_small_regular_file_nofollow(path: &Path, max_bytes: usize) -> Result<String, &'static str> {
-    let meta = fs::symlink_metadata(path).map_err(|_| "Git metadata pointer is unreadable.")?;
+fn read_small_regular_file_nofollow(path: &Path, max_bytes: usize) -> Result<String, String> {
+    let meta = fs::symlink_metadata(path)
+        .map_err(|err| format!("Git metadata pointer is unreadable ({}).", err.kind()))?;
     if meta.file_type().is_symlink() || !meta.is_file() {
-        return Err("Git metadata pointer is a symlink or non-regular file.");
+        return Err("Git metadata pointer is a symlink or non-regular file.".to_owned());
     }
-    let file = OpenOptions::new()
-        .read(true)
-        .open(path)
-        .map_err(|_| "Git metadata pointer could not be opened safely.")?;
-    let opened_meta = file
-        .metadata()
-        .map_err(|_| "Git metadata pointer metadata could not be read.")?;
+    let file = OpenOptions::new().read(true).open(path).map_err(|err| {
+        format!(
+            "Git metadata pointer could not be opened safely ({}).",
+            err.kind()
+        )
+    })?;
+    let opened_meta = file.metadata().map_err(|err| {
+        format!(
+            "Git metadata pointer metadata could not be read ({}).",
+            err.kind()
+        )
+    })?;
     if !opened_meta.is_file() {
-        return Err("Git metadata pointer is not a regular file.");
+        return Err("Git metadata pointer is not a regular file.".to_owned());
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
         if (meta.dev(), meta.ino()) != (opened_meta.dev(), opened_meta.ino()) {
-            return Err("Git metadata pointer changed while opening.");
+            return Err("Git metadata pointer changed while opening.".to_owned());
         }
     }
     let mut bytes = Vec::new();
     file.take((max_bytes as u64).saturating_add(1))
         .read_to_end(&mut bytes)
-        .map_err(|_| "Git metadata pointer could not be read.")?;
+        .map_err(|err| format!("Git metadata pointer could not be read ({}).", err.kind()))?;
     if bytes.len() > max_bytes {
-        return Err("Git metadata pointer exceeds safe size limit.");
+        return Err("Git metadata pointer exceeds safe size limit.".to_owned());
     }
-    String::from_utf8(bytes).map_err(|_| "Git metadata pointer is not valid UTF-8.")
+    String::from_utf8(bytes).map_err(|err| {
+        format!(
+            "Git metadata pointer is not valid UTF-8 ({}).",
+            err.utf8_error()
+        )
+    })
 }
 
 /// Inspect `<repo_root>/.git` read-only (zero subprocesses, zero mutations) to diagnose
@@ -509,7 +520,7 @@ pub fn inspect_git_mount_health(repo_root: &Path) -> Option<GitMountDiagnostic> 
 
     let raw_content = match read_small_regular_file_nofollow(&dot_git, MAX_GITDIR_POINTER_BYTES) {
         Ok(text) => text,
-        Err(reason) => return Some(GitMountDiagnostic::invalid_git_pointer(reason)),
+        Err(reason) => return Some(GitMountDiagnostic::invalid_git_pointer(&reason)),
     };
     let Some(first_line) = raw_content.lines().next() else {
         return Some(GitMountDiagnostic::invalid_git_pointer(
@@ -1132,7 +1143,11 @@ pub fn resolve_claim_base(
 
 fn parse_remote_head(output: &[u8]) -> Result<(String, String), GitError> {
     let invalid_head = || GitError::InvalidInput("remote has no default branch".to_owned());
-    let output = std::str::from_utf8(output).map_err(|_| invalid_head())?;
+    let output = std::str::from_utf8(output).map_err(|err| {
+        GitError::InvalidInput(format!(
+            "remote has no default branch (non-UTF-8 ls-remote output: {err})"
+        ))
+    })?;
     let mut head = output
         .lines()
         .filter_map(|line| line.strip_suffix("\tHEAD"));
@@ -1227,8 +1242,9 @@ fn local_default_branch(
         let mut candidate = None;
         for branch in references.local_branches().map_err(git_error)? {
             let branch = branch.map_err(git_error)?;
-            let name = std::str::from_utf8(branch.name().shorten())
-                .map_err(|_| GitError::InvalidInput("non-UTF-8 local branch name".to_owned()))?;
+            let name = std::str::from_utf8(branch.name().shorten()).map_err(|err| {
+                GitError::InvalidInput(format!("non-UTF-8 local branch name: {err}"))
+            })?;
             if !managed.contains(name) && candidate.replace(name.to_owned()).is_some() {
                 return Ok(None);
             }
@@ -1584,6 +1600,13 @@ fn custody_error() -> GitError {
     )
 }
 
+fn custody_error_with_cause(cause: impl std::fmt::Display) -> GitError {
+    GitError::InvalidInput(format!(
+        "unsafe worktree reuse ({}). Check git worktree list and restore the original checkout and branch before retrying",
+        redact_text(&cause.to_string())
+    ))
+}
+
 fn verify_linked_checkout(repo: &GitRepo, linked: &GitRepo, path: &Path) -> Result<(), GitError> {
     claim_path(path)?;
     if let Some(diagnostic) = inspect_git_mount_health(path) {
@@ -1605,9 +1628,9 @@ fn verify_linked_checkout(repo: &GitRepo, linked: &GitRepo, path: &Path) -> Resu
     let registration = repo
         .repo
         .worktree_proxy_by_id(id)
-        .map_err(|_| custody_error())?
+        .map_err(custody_error_with_cause)?
         .ok_or_else(custody_error)?;
-    let registered_path = registration.base().map_err(|_| custody_error())?;
+    let registered_path = registration.base().map_err(custody_error_with_cause)?;
     reject_state_components(&registered_path)?;
     if registration.is_locked()
         || registration.is_prunable()
@@ -1666,7 +1689,7 @@ pub fn verified_claim_checkout(
     if kind == WorktreeKind::AnvilManaged {
         let marker = linked.git_dir().join(ANVIL_MANAGED_WORKTREE_MARKER);
         if !matches_marked_task_branch(task, &previous.branch)
-            || read_small_regular_file_nofollow(&marker, 512).map_err(|_| custody_error())?
+            || read_small_regular_file_nofollow(&marker, 512).map_err(custody_error_with_cause)?
                 != managed_marker(task, &previous.branch)
         {
             return Err(custody_error());
@@ -2320,7 +2343,7 @@ fn validate_target_path_for_creation(
                 })?;
                 let tail = target_path
                     .strip_prefix(ancestor)
-                    .map_err(|_| custody_error())?;
+                    .map_err(custody_error_with_cause)?;
                 let resolved = fs::canonicalize(ancestor)?.join(tail);
                 claim_path(&resolved)?;
                 if protected(&resolved) {
@@ -2442,9 +2465,21 @@ fn run_git_until(
             Ok(None) => {
                 if Instant::now() >= deadline {
                     terminate_process_tree(&mut child, pgid);
+                    #[allow(
+                        clippy::let_underscore_must_use,
+                        reason = "best-effort reap of timed-out git child before returning GitCommandTimedOut"
+                    )]
                     let _ = child.wait();
                     wait_for_process_group_exit(pgid);
+                    #[allow(
+                        clippy::let_underscore_must_use,
+                        reason = "best-effort stdout drain on timed-out git child before returning GitCommandTimedOut"
+                    )]
                     let _ = stdout_rx.recv_timeout(PIPE_DRAIN_GRACE);
+                    #[allow(
+                        clippy::let_underscore_must_use,
+                        reason = "best-effort stderr drain on timed-out git child before returning GitCommandTimedOut"
+                    )]
                     let _ = stderr_rx.recv_timeout(PIPE_DRAIN_GRACE);
                     return Err(GitError::GitCommandTimedOut {
                         args: args.to_vec(),
@@ -2456,6 +2491,10 @@ fn run_git_until(
             }
             Err(err) => {
                 terminate_process_tree(&mut child, pgid);
+                #[allow(
+                    clippy::let_underscore_must_use,
+                    reason = "best-effort reap after kill while returning original try_wait IO error"
+                )]
                 let _ = child.wait();
                 wait_for_process_group_exit(pgid);
                 return Err(err.into());
@@ -2487,6 +2526,10 @@ fn terminate_process_tree(child: &mut Child, pgid: u32) {
     // Signal the entire process group BEFORE `child.wait()` reaps the leader so `pgid`
     // is guaranteed unrecycled by the OS.
     terminate_process_group(pgid);
+    #[allow(
+        clippy::let_underscore_must_use,
+        reason = "git child may already have exited after process-group SIGKILL"
+    )]
     let _ = child.kill();
 }
 
@@ -2528,6 +2571,10 @@ fn terminate_process_group(pgid: u32) {
     {
         if pgid != 0 {
             let pid_str = pgid.to_string();
+            #[allow(
+                clippy::let_underscore_must_use,
+                reason = "best-effort Windows process-tree kill; git child may already have exited"
+            )]
             let _ = Command::new("taskkill")
                 .args(["/PID", &pid_str, "/T", "/F"])
                 .stdin(Stdio::null())
@@ -2590,6 +2637,10 @@ fn spawn_bounded_reader<R: Read + Send + 'static>(
                 }
             }
         }
+        #[allow(
+            clippy::let_underscore_must_use,
+            reason = "receiver may already be dropped after timeout pipe drain grace window"
+        )]
         let _ = tx.send(out);
     });
     rx

@@ -1440,7 +1440,15 @@ capture_evidence: false
 
         #[test]
         fn validate_yaml_events_never_panics_on_arbitrary_input(s in "\\PC{0,256}") {
+            #[allow(
+                clippy::let_underscore_must_use,
+                reason = "proptest verifies panic-freedom on arbitrary input; both Ok and Err are valid"
+            )]
             let _ = validate_yaml_events(&s, YamlLimits::default());
+            #[allow(
+                clippy::let_underscore_must_use,
+                reason = "proptest verifies panic-freedom on arbitrary input; both Ok and Err are valid"
+            )]
             let _ = load_config_layer_from_str(&s, YamlLimits::default());
         }
     }

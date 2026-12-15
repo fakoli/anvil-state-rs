@@ -264,7 +264,15 @@ fn run_git_piped_to_patch_id(root: &Path, producer_args: &[&str]) -> Result<Stri
         })?;
 
     let Some(producer_stdout) = producer.stdout.take() else {
+        #[allow(
+            clippy::let_underscore_must_use,
+            reason = "best-effort cleanup of git producer after stdout pipe capture failure"
+        )]
         let _ = producer.kill();
+        #[allow(
+            clippy::let_underscore_must_use,
+            reason = "best-effort reap of git producer after stdout pipe capture failure"
+        )]
         let _ = producer.wait();
         return Err(GitError::GitCommandFailed {
             args: producer_args.iter().map(|s| (*s).to_owned()).collect(),
@@ -283,7 +291,15 @@ fn run_git_piped_to_patch_id(root: &Path, producer_args: &[&str]) -> Result<Stri
     {
         Ok(child) => child,
         Err(err) => {
+            #[allow(
+                clippy::let_underscore_must_use,
+                reason = "best-effort kill of git producer while returning patch-id spawn error"
+            )]
             let _ = producer.kill();
+            #[allow(
+                clippy::let_underscore_must_use,
+                reason = "best-effort reap of git producer while returning patch-id spawn error"
+            )]
             let _ = producer.wait();
             return Err(GitError::GitCommandFailed {
                 args: vec!["patch-id".to_owned(), "--stable".to_owned()],
@@ -354,7 +370,15 @@ fn read_bounded<R: Read>(reader: Option<R>, cap: u64) -> Vec<u8> {
         return Vec::new();
     };
     let mut buf = Vec::new();
+    #[allow(
+        clippy::let_underscore_must_use,
+        reason = "best-effort bounded pipe read; child exit status is verified by caller"
+    )]
     let _ = r.by_ref().take(cap).read_to_end(&mut buf);
+    #[allow(
+        clippy::let_underscore_must_use,
+        reason = "best-effort pipe drain to prevent child deadlock; child exit status is verified by caller"
+    )]
     let _ = std::io::copy(&mut r, &mut std::io::sink());
     buf
 }
