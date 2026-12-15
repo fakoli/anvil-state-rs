@@ -31,6 +31,7 @@ use crate::workspace::{
     safe_task_filename,
 };
 
+#[cfg(not(target_os = "macos"))]
 const PROC_MOUNTINFO_PATH: &str = "/proc/self/mountinfo";
 pub(crate) const MOUNTINFO_PATH_ENV: &str = "ANVIL_RS_MOUNTINFO_PATH";
 const MAX_MOUNTINFO_BYTES: usize = 1024 * 1024;
@@ -251,7 +252,7 @@ fn read_mount_entries() -> Result<Vec<MountInfoEntry>, String> {
     }
     #[cfg(target_os = "macos")]
     {
-        return read_macos_mount_entries();
+        read_macos_mount_entries()
     }
     #[cfg(not(target_os = "macos"))]
     {
