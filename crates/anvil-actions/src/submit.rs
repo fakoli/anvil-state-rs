@@ -1035,7 +1035,8 @@ pub fn run_queued_check_worker(
             (None, TaskStatus::Done) => true,
             _ => false,
         };
-        if !custody_ok {
+        let stale_non_fresh = task.resubmission_required_revision.is_some() && !current.fresh;
+        if !custody_ok || stale_non_fresh {
             let _ = store.record_check_queued(
                 CheckQueuedData {
                     check_id: current.check_id.clone(),

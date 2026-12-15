@@ -1987,7 +1987,32 @@ impl Store {
                                     MAX_COMMAND_BYTES,
                                 )?);
                             }
+                            if task.unplanned
+                                && (clean.is_empty()
+                                    || clean
+                                        .iter()
+                                        .any(|cmd| !anvil_core::gates::is_effective_small_check(cmd)))
+                            {
+                                return Err(StoreError::InvalidTaskRevision {
+                                    task_id: task.task_id.to_string(),
+                                    reason: SMALL_CHECK_HINT.into(),
+                                });
+                            }
                             data.verification_commands = Some(clean);
+                        }
+                        if let Some(ref raw_note) = data.note {
+                            let trimmed = raw_note.trim();
+                            if trimmed.is_empty() {
+                                data.note = None;
+                            } else {
+                                validate_multiline_task_text(
+                                    &task.task_id,
+                                    "note",
+                                    trimmed,
+                                    MAX_TASK_REVISION_NOTE_BYTES,
+                                )?;
+                                data.note = Some(trimmed.to_owned());
+                            }
                         }
                         if let Some(ref files) = data.conflict_files {
                             if files.len() > MAX_TASK_CONFLICT_FILES {
@@ -2043,7 +2068,15 @@ impl Store {
                             BatchKind::Plan { inspected, .. } => Some(inspected.revision),
                             _ => None,
                         };
+                        if plan_inspected_rev.is_none() && data.approved_prd_revision.is_some() {
+                            return Err(StoreError::InvalidTaskRevision {
+                                task_id: data.task_id.to_string(),
+                                reason: "approved_prd_revision can only be set during approved PRD planning"
+                                    .to_owned(),
+                            });
+                        }
                         let is_active_resubmit = plan_inspected_rev.is_some()
+                            && data.approved_prd_revision == plan_inspected_rev
                             && data.resubmission_required_revision == plan_inspected_rev
                             && task.active_claim_id.is_some()
                             && matches!(
@@ -2053,6 +2086,13 @@ impl Store {
                                     | TaskStatus::Blocked
                                     | TaskStatus::NeedsReview
                             );
+                        if data.resubmission_required_revision.is_some() && !is_active_resubmit {
+                            return Err(StoreError::InvalidTaskRevision {
+                                task_id: data.task_id.to_string(),
+                                reason: "resubmission_required_revision can only be set on active claimed tasks during approved PRD planning"
+                                    .to_owned(),
+                            });
+                        }
                         let is_unclaimed_blocked_plan_revision = plan_inspected_rev.is_some()
                             && task.status == TaskStatus::Blocked
                             && task.active_claim_id.is_none()
@@ -2114,6 +2154,27 @@ impl Store {
                                 active_claim_holder,
                             },
                         );
+                        if is_active_resubmit {
+                            for row in projection::list_pending_checks(conn, Some(&data.task_id))? {
+                                if matches!(
+                                    row.status,
+                                    PendingCheckStatus::Queued | PendingCheckStatus::Running
+                                ) {
+                                    payloads.push(EventPayload::CheckQueued(CheckQueuedData {
+                                        check_id: row.check_id,
+                                        task_id: row.task_id,
+                                        claim_id: row.claim_id,
+                                        commit_sha: row.commit_sha,
+                                        tree_sha: row.tree_sha,
+                                        commands: row.commands,
+                                        status: PendingCheckStatus::Cancelled,
+                                        worker_attempts: row.worker_attempts,
+                                        worker_pid: row.worker_pid,
+                                        fresh: row.fresh,
+                                    }));
+                                }
+                            }
+                        }
                         payloads.push(EventPayload::TaskRevised(data));
                     }
                     BatchMutation::TransitionTask(input) => {
@@ -4512,6 +4573,17 @@ impl Store {
             now,
             |lock, conn| {
                 let task = projection::load_task(conn, task_id)?;
+                if let Some(required_rev) = task.resubmission_required_revision
+                    && results.iter().any(|r| r.reused_from_result_id.is_some())
+                {
+                    return Err(StoreError::Transition(
+                        TransitionError::EvidenceGateFailed {
+                            reason: format!(
+                                "task {task_id} requires fresh check execution for approved PRD revision {required_rev}; reused check results are rejected"
+                            ),
+                        },
+                    ));
+                }
                 // Verify every currently required command is satisfied by a passing result in this batch (`F08`).
                 for required_cmd in &task.verification_contract.required_commands {
                     let trimmed = required_cmd.trim();

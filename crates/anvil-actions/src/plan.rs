@@ -413,11 +413,16 @@ fn plan_parsed_with_expected_revision(
                 existing_tasks.push(input.task_id);
                 continue;
             }
+            let effective_commands = merge_task_local_checks(
+                store,
+                existing,
+                &input.verification_contract.required_commands,
+            )?;
             let title_changed = existing.title != input.title;
             let priority_changed = existing.priority != priority;
             let criteria_changed = existing.acceptance_criteria != input.acceptance_criteria;
-            let commands_changed = existing.verification_contract.required_commands
-                != input.verification_contract.required_commands;
+            let commands_changed =
+                existing.verification_contract.required_commands != effective_commands;
             let deps_changed = existing.depends_on != input.depends_on;
             let files_changed = existing.conflict_files != input.conflict_files;
             let spec_changed = title_changed
@@ -452,8 +457,7 @@ fn plan_parsed_with_expected_revision(
                     description: None,
                     priority: priority_changed.then_some(priority),
                     acceptance_criteria: criteria_changed.then_some(input.acceptance_criteria),
-                    verification_commands: commands_changed
-                        .then_some(input.verification_contract.required_commands),
+                    verification_commands: commands_changed.then_some(effective_commands),
                     conflict_files: files_changed.then_some(input.conflict_files),
                     depends_on: deps_changed.then_some(input.depends_on),
                     approved_prd_revision: Some(inspected.revision),
@@ -475,8 +479,7 @@ fn plan_parsed_with_expected_revision(
                     description: None,
                     priority: priority_changed.then_some(priority),
                     acceptance_criteria: criteria_changed.then_some(input.acceptance_criteria),
-                    verification_commands: commands_changed
-                        .then_some(input.verification_contract.required_commands),
+                    verification_commands: commands_changed.then_some(effective_commands),
                     conflict_files: files_changed.then_some(input.conflict_files),
                     depends_on: deps_changed.then_some(input.depends_on),
                     approved_prd_revision: Some(inspected.revision),
@@ -719,4 +722,47 @@ fn prepare_prioritized_tasks(
     apply_dependency_edits(&graph, &edits)
         .map_err(|error| Refusal::new(RefusalKind::InvalidInput).with_detail(error.to_string()))?;
     Ok(inputs)
+}
+
+fn merge_task_local_checks(
+    store: &Store,
+    existing: &anvil_store::TaskView,
+    prd_commands: &[String],
+) -> Result<Vec<String>, Refusal> {
+    let mut merged = prd_commands.to_vec();
+    let mut labels = store.list_task_labels(Some(&existing.task_id))?;
+    labels.sort_by_key(|label| label.seq);
+    for label in labels {
+        if label.label != crate::changed_tests::CHECK_REPLACED_LABEL {
+            continue;
+        }
+        let (Some(old_cmd), Some(new_cmd)) = (
+            label.replaced_check_old.as_deref(),
+            label.replaced_check_new.as_deref(),
+        ) else {
+            continue;
+        };
+        let old_trimmed = old_cmd.trim();
+        let new_trimmed = new_cmd.trim();
+        if old_trimmed.is_empty() || new_trimmed.is_empty() {
+            continue;
+        }
+        if let Some(slot) = merged.iter_mut().find(|cmd| cmd.trim() == old_trimmed) {
+            *slot = new_trimmed.to_owned();
+        }
+    }
+    for added in store.list_added_checks(&existing.task_id)? {
+        let trimmed = added.trim();
+        if !trimmed.is_empty()
+            && existing
+                .verification_contract
+                .required_commands
+                .iter()
+                .any(|cmd| cmd.trim() == trimmed)
+            && !merged.iter().any(|cmd| cmd.trim() == trimmed)
+        {
+            merged.push(added);
+        }
+    }
+    Ok(merged)
 }

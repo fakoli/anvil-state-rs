@@ -936,10 +936,10 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
                          depends_on_json = ?7,
                          conflict_files_json = ?8,
                          approved_prd_revision = ?9,
-                         resubmission_required_revision = ?10,
-                         updated_at = ?11
-                     WHERE task_id = ?12
-                       AND revision = ?13
+                         resubmission_required_revision = NULL,
+                         updated_at = ?10
+                     WHERE task_id = ?11
+                       AND revision = ?12
                        AND active_claim_id IS NULL
                        AND status IN ('proposed', 'drafted', 'reviewed', 'ready', 'rejected')",
                     params![
@@ -952,7 +952,6 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
                         &new_depends_json,
                         &new_conflict_json,
                         new_approved_prd_rev,
-                        new_resubmit_rev,
                         &ts_str,
                         data.task_id.as_str(),
                         prev_rev_i64,
