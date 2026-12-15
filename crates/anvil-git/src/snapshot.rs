@@ -69,9 +69,13 @@ pub fn snapshot_clean_checkout(repo_dir: &Path) -> Result<CommitTreeSnapshot, Gi
     }
 
     let head_raw =
-        run_git_stdout(root, &["rev-parse", "--verify", "HEAD"], None).map_err(|_| {
-            GitError::UnbornHead {
-                repo_root: root.to_path_buf(),
+        run_git_stdout(root, &["rev-parse", "--verify", "HEAD"], None).map_err(|err| {
+            if matches!(err, GitError::GitCommandFailed { exit_code: 128, .. }) {
+                GitError::UnbornHead {
+                    repo_root: root.to_path_buf(),
+                }
+            } else {
+                err
             }
         })?;
     let commit = parse_hex_oid(&head_raw).ok_or_else(|| GitError::UnbornHead {
@@ -350,6 +354,10 @@ impl TempIndexGuard {
         } else {
             // Unborn/empty index: create an empty file only after git add populates it (do not
             // pre-create 0-byte index file, as git treats an existing 0-byte index as corrupt).
+            #[allow(
+                clippy::let_underscore_must_use,
+                reason = "best-effort directory probe; git add populates the temporary index on demand"
+            )]
             let _ = File::open(&dir);
         }
 
@@ -363,6 +371,10 @@ impl TempIndexGuard {
 
 impl Drop for TempIndexGuard {
     fn drop(&mut self) {
+        #[allow(
+            clippy::let_underscore_must_use,
+            reason = "Drop cannot propagate cleanup IO errors for temporary index directory"
+        )]
         let _ = fs::remove_dir_all(&self.dir);
     }
 }

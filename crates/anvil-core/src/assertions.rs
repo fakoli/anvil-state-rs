@@ -1028,9 +1028,9 @@ fn read_confined_artifact_file(
     project_root: &Path,
     declared_artifact: &str,
 ) -> Result<Vec<u8>, ConfinedReadError> {
-    let norm = normalize_conflict_path(declared_artifact).map_err(|_| {
+    let norm = normalize_conflict_path(declared_artifact).map_err(|err| {
         ConfinedReadError::Escape(sanitize_bounded(
-            &format!("artifact path '{declared_artifact}' escapes the project root"),
+            &format!("artifact path '{declared_artifact}' escapes the project root ({err})"),
             MAX_FAILURE_MESSAGE_CHARS,
         ))
     })?;

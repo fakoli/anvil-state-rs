@@ -277,6 +277,10 @@ impl LocalCommandRunner {
                 }
                 Err(source) => {
                     terminate_process_tree(&mut child, pgid);
+                    #[allow(
+                        clippy::let_underscore_must_use,
+                        reason = "best-effort reap after kill while returning original try_wait IO error"
+                    )]
                     let _ = child.wait();
                     wait_for_process_group_exit(pgid);
                     return Err(VerifyError::CommandIo {
@@ -378,6 +382,10 @@ enum ReaderWait {
 fn spawn_bounded_reader<R: Read + Send + 'static>(reader: R, max_bytes: usize) -> PipeReader {
     let (tx, rx) = mpsc::sync_channel(1);
     let handle = thread::spawn(move || {
+        #[allow(
+            clippy::let_underscore_must_use,
+            reason = "receiver may already be dropped after timeout drain grace window"
+        )]
         let _ = tx.send(read_bounded(reader, max_bytes));
     });
     PipeReader { rx, handle }
@@ -391,10 +399,18 @@ fn collect_reader_until(
     let remaining = deadline.saturating_duration_since(Instant::now());
     match reader.rx.recv_timeout(remaining) {
         Ok(Ok(out)) => {
+            #[allow(
+                clippy::let_underscore_must_use,
+                reason = "reader thread already sent output; join only reaps thread handle"
+            )]
             let _ = reader.handle.join();
             Ok(ReaderWait::Done(out))
         }
         Ok(Err(source)) => {
+            #[allow(
+                clippy::let_underscore_must_use,
+                reason = "reader thread already sent IO error; join only reaps thread handle"
+            )]
             let _ = reader.handle.join();
             Err(VerifyError::CommandIo {
                 command: redact_text(command),
@@ -403,6 +419,10 @@ fn collect_reader_until(
         }
         Err(mpsc::RecvTimeoutError::Timeout) => Ok(ReaderWait::TimedOut(reader)),
         Err(mpsc::RecvTimeoutError::Disconnected) => {
+            #[allow(
+                clippy::let_underscore_must_use,
+                reason = "reader channel disconnected; returning reader_panic_error after reaping thread"
+            )]
             let _ = reader.handle.join();
             Err(reader_panic_error(command))
         }
@@ -417,10 +437,18 @@ fn drain_reader_after_kill(
     let remaining = drain_deadline.saturating_duration_since(Instant::now());
     match reader.rx.recv_timeout(remaining) {
         Ok(Ok(out)) => {
+            #[allow(
+                clippy::let_underscore_must_use,
+                reason = "reader thread already sent drained output; join only reaps thread handle"
+            )]
             let _ = reader.handle.join();
             Ok(out)
         }
         Ok(Err(source)) => {
+            #[allow(
+                clippy::let_underscore_must_use,
+                reason = "reader thread already sent IO error; join only reaps thread handle"
+            )]
             let _ = reader.handle.join();
             Err(VerifyError::CommandIo {
                 command: redact_text(command),
@@ -433,6 +461,10 @@ fn drain_reader_after_kill(
             Ok((Vec::new(), true))
         }
         Err(mpsc::RecvTimeoutError::Disconnected) => {
+            #[allow(
+                clippy::let_underscore_must_use,
+                reason = "reader channel disconnected; returning reader_panic_error after reaping thread"
+            )]
             let _ = reader.handle.join();
             Err(reader_panic_error(command))
         }
@@ -450,6 +482,10 @@ fn terminate_process_tree(child: &mut Child, pgid: u32) {
     // Signal the entire process group BEFORE `child.wait()` reaps the leader so `pgid`
     // is guaranteed unrecycled by the OS.
     terminate_process_group(pgid);
+    #[allow(
+        clippy::let_underscore_must_use,
+        reason = "child may already have exited after process-group SIGKILL"
+    )]
     let _ = child.kill();
 }
 

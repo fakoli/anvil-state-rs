@@ -622,7 +622,9 @@ impl GitRepo {
             .map(|name| {
                 std::str::from_utf8(name.as_bstr().as_bytes())
                     .map(str::to_owned)
-                    .map_err(|_| GitError::InvalidInput("non-UTF-8 Git branch name".to_owned()))
+                    .map_err(|err| {
+                        GitError::InvalidInput(format!("non-UTF-8 Git branch name: {err}"))
+                    })
             })
             .transpose()?;
         let branch = full_ref

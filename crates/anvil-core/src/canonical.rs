@@ -337,6 +337,10 @@ impl<'a> Serializer for CanonicalSerializer<'a> {
     }
 
     fn serialize_i128(self, v: i128) -> Result<Self::Ok, Self::Error> {
+        #[allow(
+            clippy::map_err_ignore,
+            reason = "TryFromIntError only indicates i64 overflow, which CanonicalJsonError::IntegerOutOfRange already captures"
+        )]
         let int_val = i64::try_from(v).map_err(|_| {
             SerError(CanonicalJsonError::IntegerOutOfRange {
                 path: self.state.format_path(),
@@ -358,6 +362,10 @@ impl<'a> Serializer for CanonicalSerializer<'a> {
     }
 
     fn serialize_u64(self, v: u64) -> Result<Self::Ok, Self::Error> {
+        #[allow(
+            clippy::map_err_ignore,
+            reason = "TryFromIntError only indicates i64 overflow, which CanonicalJsonError::IntegerOutOfRange already captures"
+        )]
         let int_val = i64::try_from(v).map_err(|_| {
             SerError(CanonicalJsonError::IntegerOutOfRange {
                 path: self.state.format_path(),
@@ -367,6 +375,10 @@ impl<'a> Serializer for CanonicalSerializer<'a> {
     }
 
     fn serialize_u128(self, v: u128) -> Result<Self::Ok, Self::Error> {
+        #[allow(
+            clippy::map_err_ignore,
+            reason = "TryFromIntError only indicates i64 overflow, which CanonicalJsonError::IntegerOutOfRange already captures"
+        )]
         let int_val = i64::try_from(v).map_err(|_| {
             SerError(CanonicalJsonError::IntegerOutOfRange {
                 path: self.state.format_path(),

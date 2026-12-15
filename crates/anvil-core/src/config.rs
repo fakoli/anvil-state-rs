@@ -809,6 +809,10 @@ fn read_config_text(
         });
     }
 
+    #[allow(
+        clippy::map_err_ignore,
+        reason = "FromUtf8Error only indicates invalid UTF-8 and must not leak raw file bytes"
+    )]
     String::from_utf8(buf).map_err(|_| ConfigError::InvalidUtf8 {
         path: path.display().to_string(),
     })
@@ -1149,6 +1153,10 @@ fn terminate_probe_process_tree(child: &mut std::process::Child) {
     #[cfg(unix)]
     {
         let pgid = format!("-{}", child.id());
+        #[allow(
+            clippy::let_underscore_must_use,
+            reason = "best-effort SIGKILL on probe process group that may already have exited"
+        )]
         let _ = Command::new("kill")
             .args(["-s", "KILL", "--", &pgid])
             .stdin(Stdio::null())
@@ -1156,6 +1164,10 @@ fn terminate_probe_process_tree(child: &mut std::process::Child) {
             .stderr(Stdio::null())
             .status();
     }
+    #[allow(
+        clippy::let_underscore_must_use,
+        reason = "best-effort kill on probe child that may already have exited"
+    )]
     let _ = child.kill();
 }
 
@@ -1180,6 +1192,10 @@ fn run_command_bounded(mut cmd: Command, timeout: Duration) -> Option<(i32, Vec<
             Ok(None) => {
                 if Instant::now() >= deadline {
                     terminate_probe_process_tree(&mut child);
+                    #[allow(
+                        clippy::let_underscore_must_use,
+                        reason = "best-effort reap of timed-out probe child before returning None"
+                    )]
                     let _ = child.wait();
                     break None;
                 }
@@ -1187,6 +1203,10 @@ fn run_command_bounded(mut cmd: Command, timeout: Duration) -> Option<(i32, Vec<
             }
             Err(_) => {
                 terminate_probe_process_tree(&mut child);
+                #[allow(
+                    clippy::let_underscore_must_use,
+                    reason = "best-effort reap of failed probe child before returning None"
+                )]
                 let _ = child.wait();
                 break None;
             }
