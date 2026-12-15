@@ -2472,15 +2472,72 @@ fn gap_plan_9_install_wires_supported_hooks_preserves_siblings_avoids_duplicates
         assert_eq!(fs::read_to_string(&settings_path).unwrap(), dup_json);
     }
 
-    // 2. Antigravity: preserves non-Anvil hooks, zero duplicates on repeat, byte-identical rollback.
+    // 2. Antigravity: top-level named `"anvil-rs"` PreToolUse/PostToolUse schema, sibling
+    // preservation, legacy `hooks.{pre,post}_write_code` migration, zero duplicates on repeat,
+    // stale binary update in place, and byte-identical rollback.
     {
         let tmp = TempDir::new().unwrap();
         let home = tmp.path().join("home");
         let project = tmp.path().join("project");
-        fs::create_dir_all(home.join(".gemini/config")).unwrap();
+        fs::create_dir_all(&home).unwrap();
         fs::create_dir_all(&project).unwrap();
         let hooks_path = home.join(".gemini/config/hooks.json");
+        let expected_matcher =
+            "edit_file|write_file|replace_file_content|multi_replace_file_content|write_to_file";
+
+        // 2a. Fresh install writes top-level `"anvil-rs"` (never a `"hooks"` wrapper) and
+        // rollback deletes the created file cleanly.
+        let fresh = run_json_ok(&home, &project, &["install", "antigravity", "--write"], &[]);
+        assert_eq!(fresh["hooks"]["status"], "supported");
+        assert_eq!(fresh["hooks"]["action"], "wrote");
+        let live: Value = serde_json::from_str(&fs::read_to_string(&hooks_path).unwrap()).unwrap();
+        assert!(
+            live.get("hooks").is_none(),
+            "fresh Antigravity hooks.json must not create a top-level \"hooks\" wrapper: {live}"
+        );
+        for (event, subcmd) in [
+            ("PreToolUse", "hook pre-edit"),
+            ("PostToolUse", "hook post-edit"),
+        ] {
+            let arr = live["anvil-rs"][event].as_array().unwrap();
+            assert_eq!(arr.len(), 1, "expected 1 {event} matcher group: {live}");
+            assert_eq!(arr[0]["matcher"], expected_matcher);
+            let inner = arr[0]["hooks"].as_array().unwrap();
+            assert_eq!(inner.len(), 1);
+            assert_eq!(inner[0]["type"], "command");
+            assert!(
+                inner[0]["command"].as_str().unwrap().ends_with(subcmd),
+                "unexpected {event} command: {live}"
+            );
+        }
+        run_json_ok(
+            &home,
+            &project,
+            &["install", "antigravity", "--rollback"],
+            &[],
+        );
+        assert!(
+            !hooks_path.exists(),
+            "fresh Antigravity hooks.json must be deleted on rollback"
+        );
+
+        // 2b. Preserves sibling top-level hooks and non-Anvil `"hooks"` entries, updates stale
+        // binary paths in place with zero duplicates, and restores byte-identically on rollback.
+        fs::create_dir_all(home.join(".gemini/config")).unwrap();
         let original_bytes = r#"{
+  "lint-checker": {
+    "PostToolUse": [
+      {
+        "matcher": "run_command",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "./scripts/lint.sh"
+          }
+        ]
+      }
+    ]
+  },
   "hooks": {
     "pre_write_code": [
       {
@@ -2501,18 +2558,56 @@ fn gap_plan_9_install_wires_supported_hooks_preserves_siblings_avoids_duplicates
         );
 
         let live: Value = serde_json::from_str(&fs::read_to_string(&hooks_path).unwrap()).unwrap();
-        let pre = live["hooks"]["pre_write_code"].as_array().unwrap();
-        assert_eq!(pre.len(), 2);
-        assert_eq!(pre[0]["command"], "user-guard --strict");
         assert_eq!(
-            live["hooks"]["post_write_code"].as_array().unwrap().len(),
-            1
+            live["lint-checker"]["PostToolUse"][0]["hooks"][0]["command"],
+            "./scripts/lint.sh"
         );
+        let legacy_pre = live["hooks"]["pre_write_code"].as_array().unwrap();
+        assert_eq!(legacy_pre.len(), 1);
+        assert_eq!(legacy_pre[0]["command"], "user-guard --strict");
+        assert_eq!(live["anvil-rs"]["PreToolUse"].as_array().unwrap().len(), 1);
+        assert_eq!(live["anvil-rs"]["PostToolUse"].as_array().unwrap().len(), 1);
 
         // Second run: 0 duplicates, 0 changes!
         let second = run_json_ok(&home, &project, &["install", "antigravity", "--write"], &[]);
         assert_eq!(second["changes"], 0);
         assert_eq!(second["hooks"]["action"], "unchanged");
+
+        // Re-running with a different binary path updates `"anvil-rs"` commands in place with 0 duplicates.
+        let alt_bin_dir = tmp.path().join("alt-bin");
+        fs::create_dir_all(&alt_bin_dir).unwrap();
+        write_stub(&alt_bin_dir, "anvil-rs", "#!/bin/sh\nexit 0\n");
+        let alt_bin = alt_bin_dir.join("anvil-rs");
+        let third = run_json_ok(
+            &home,
+            &project,
+            &[
+                "install",
+                "antigravity",
+                "--write",
+                "--binary",
+                alt_bin.to_str().unwrap(),
+            ],
+            &[],
+        );
+        assert_eq!(third["hooks"]["action"], "merged");
+        let updated: Value =
+            serde_json::from_str(&fs::read_to_string(&hooks_path).unwrap()).unwrap();
+        assert_eq!(
+            updated["anvil-rs"]["PreToolUse"].as_array().unwrap().len(),
+            1
+        );
+        assert_eq!(
+            updated["anvil-rs"]["PostToolUse"].as_array().unwrap().len(),
+            1
+        );
+        assert!(
+            updated["anvil-rs"]["PreToolUse"][0]["hooks"][0]["command"]
+                .as_str()
+                .unwrap()
+                .contains("alt-bin/anvil-rs hook pre-edit"),
+            "expected updated binary path in PreToolUse: {updated}"
+        );
 
         // Rollback restores original bytes identically!
         run_json_ok(
@@ -2527,11 +2622,108 @@ fn gap_plan_9_install_wires_supported_hooks_preserves_siblings_avoids_duplicates
             "Antigravity hooks.json must restore byte-identically on rollback"
         );
 
-        // Pre-existing empty `"hooks": {}` and empty managed `"pre_write_code": []` restore
+        // 2c. Upgrade from legacy `hooks.{pre,post}_write_code` removes only legacy `anvil-rs`
+        // commands (dropping empty `"hooks"` when nothing else remains) and rolls back cleanly.
+        let legacy_only_bytes = r#"{
+  "hooks": {
+    "pre_write_code": [
+      {
+        "command": "/old/bin/anvil-rs hook pre-edit"
+      }
+    ],
+    "post_write_code": [
+      {
+        "command": "/old/bin/anvil-rs hook post-edit"
+      }
+    ]
+  }
+}
+"#;
+        fs::write(&hooks_path, legacy_only_bytes).unwrap();
+        run_json_ok(&home, &project, &["install", "antigravity", "--write"], &[]);
+        let migrated: Value =
+            serde_json::from_str(&fs::read_to_string(&hooks_path).unwrap()).unwrap();
+        assert!(
+            migrated.get("hooks").is_none(),
+            "empty legacy \"hooks\" wrapper must be dropped after migrating anvil-rs commands: {migrated}"
+        );
+        assert_eq!(
+            migrated["anvil-rs"]["PreToolUse"].as_array().unwrap().len(),
+            1
+        );
+        assert_eq!(
+            migrated["anvil-rs"]["PostToolUse"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        run_json_ok(
+            &home,
+            &project,
+            &["install", "antigravity", "--rollback"],
+            &[],
+        );
+        assert_eq!(
+            fs::read_to_string(&hooks_path).unwrap(),
+            legacy_only_bytes,
+            "legacy-only Antigravity hooks.json must restore byte-identically on rollback"
+        );
+
+        let legacy_mixed_bytes = r#"{
+  "hooks": {
+    "pre_write_code": [
+      {
+        "command": "user-guard --strict"
+      },
+      {
+        "command": "/old/bin/anvil-rs hook pre-edit"
+      }
+    ],
+    "post_write_code": [
+      {
+        "command": "/old/bin/anvil-rs hook post-edit"
+      }
+    ]
+  }
+}
+"#;
+        fs::write(&hooks_path, legacy_mixed_bytes).unwrap();
+        run_json_ok(&home, &project, &["install", "antigravity", "--write"], &[]);
+        let migrated_mixed: Value =
+            serde_json::from_str(&fs::read_to_string(&hooks_path).unwrap()).unwrap();
+        let remaining_pre = migrated_mixed["hooks"]["pre_write_code"]
+            .as_array()
+            .unwrap();
+        assert_eq!(remaining_pre.len(), 1);
+        assert_eq!(remaining_pre[0]["command"], "user-guard --strict");
+        assert!(migrated_mixed["hooks"].get("post_write_code").is_none());
+        assert_eq!(
+            migrated_mixed["anvil-rs"]["PreToolUse"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        run_json_ok(
+            &home,
+            &project,
+            &["install", "antigravity", "--rollback"],
+            &[],
+        );
+        assert_eq!(
+            fs::read_to_string(&hooks_path).unwrap(),
+            legacy_mixed_bytes,
+            "mixed legacy Antigravity hooks.json must restore byte-identically on rollback"
+        );
+
+        // 2d. Pre-existing empty containers (both new `"anvil-rs"` and legacy `"hooks"`) restore
         // byte-identically on unmodified rollback (R2 F1).
         for empty_hooks_bytes in [
             "{\"hooks\": {}}\n",
             "{\"hooks\": {\"pre_write_code\": []}}\n",
+            "{\"anvil-rs\": {}}\n",
+            "{\"anvil-rs\": {\"PreToolUse\": []}}\n",
         ] {
             fs::write(&hooks_path, empty_hooks_bytes).unwrap();
             run_json_ok(&home, &project, &["install", "antigravity", "--write"], &[]);

@@ -847,6 +847,9 @@ struct HooksPlan {
 }
 
 const CLAUDE_HOOK_EDIT_MATCHER: &str = "Edit|Write|MultiEdit";
+const ANTIGRAVITY_HOOK_NAME: &str = "anvil-rs";
+const ANTIGRAVITY_HOOK_EDIT_MATCHER: &str =
+    "edit_file|write_file|replace_file_content|multi_replace_file_content|write_to_file";
 
 fn shell_quote_binary(path: &Path) -> String {
     let raw = path.display().to_string();
@@ -967,9 +970,11 @@ fn is_anvil_hook_command(cmd: &str, subcommand: &str) -> bool {
     matches!(basename, "anvil-rs" | "anvil-rs.exe")
 }
 
-fn upsert_claude_hook_event(
-    hooks_obj: &mut Map<String, Value>,
+fn upsert_grouped_hook_event(
+    container_obj: &mut Map<String, Value>,
+    container_label: &str,
     event_name: &str,
+    matcher: &str,
     subcommand: &str,
     command: &str,
     path: &Path,
@@ -978,12 +983,12 @@ fn upsert_claude_hook_event(
         "type": "command",
         "command": command,
     });
-    let list = hooks_obj
+    let list = container_obj
         .entry(event_name.to_owned())
         .or_insert_with(|| Value::Array(Vec::new()));
     let arr = list.as_array_mut().ok_or_else(|| {
         CliError::InvalidInput(format!(
-            "cannot merge hooks into {}: key hooks.{event_name} is not a JSON array",
+            "cannot merge hooks into {}: key {container_label}.{event_name} is not a JSON array",
             path.display()
         ))
     })?;
@@ -1000,46 +1005,88 @@ fn upsert_claude_hook_event(
         }
     }
     arr.push(json!({
-        "matcher": CLAUDE_HOOK_EDIT_MATCHER,
+        "matcher": matcher,
         "hooks": [inner_hook],
     }));
     Ok(())
 }
 
-fn upsert_antigravity_hook_event(
-    hooks_obj: &mut Map<String, Value>,
-    event_name: &str,
-    subcommand: &str,
-    command: &str,
-    path: &Path,
-) -> Result<(), CliError> {
-    let entry_val = json!({ "command": command });
-    let list = hooks_obj
-        .entry(event_name.to_owned())
-        .or_insert_with(|| Value::Array(Vec::new()));
-    let arr = list.as_array_mut().ok_or_else(|| {
-        CliError::InvalidInput(format!(
-            "cannot merge hooks into {}: key hooks.{event_name} is not a JSON array",
-            path.display()
-        ))
-    })?;
-    let mut found_idx = None;
-    for (idx, item) in arr.iter().enumerate() {
-        if item
-            .get("command")
-            .and_then(Value::as_str)
-            .is_some_and(|c| c == command || is_anvil_hook_command(c, subcommand))
+fn strip_grouped_hook_events(
+    container_obj: &mut Map<String, Value>,
+    pre_exact: Option<&str>,
+    post_exact: Option<&str>,
+) -> bool {
+    let mut removed_any = false;
+    for (event_name, subcmd, exact) in [
+        ("PreToolUse", "pre-edit", pre_exact),
+        ("PostToolUse", "post-edit", post_exact),
+    ] {
+        if let Some(arr) = container_obj
+            .get_mut(event_name)
+            .and_then(Value::as_array_mut)
         {
-            found_idx = Some(idx);
-            break;
+            let mut removed_in_event = false;
+            arr.retain_mut(|item| {
+                let Some(inner) = item.get_mut("hooks").and_then(Value::as_array_mut) else {
+                    return true;
+                };
+                let before = inner.len();
+                inner.retain(|h| {
+                    !h.get("command").and_then(Value::as_str).is_some_and(|c| {
+                        exact.is_some_and(|e| c == e) || is_anvil_hook_command(c, subcmd)
+                    })
+                });
+                let removed_here = inner.len() < before;
+                if removed_here {
+                    removed_in_event = true;
+                }
+                !(removed_here && inner.is_empty())
+            });
+            if removed_in_event {
+                removed_any = true;
+                if arr.is_empty() {
+                    container_obj.remove(event_name);
+                }
+            }
         }
     }
-    if let Some(idx) = found_idx {
-        arr[idx] = entry_val;
-    } else {
-        arr.push(entry_val);
+    removed_any
+}
+
+fn strip_legacy_antigravity_hooks(
+    root: &mut Map<String, Value>,
+    pre_exact: Option<&str>,
+    post_exact: Option<&str>,
+) {
+    let Some(hooks_obj) = root.get_mut("hooks").and_then(Value::as_object_mut) else {
+        return;
+    };
+    let mut removed_any = false;
+    for (event_name, subcmd, exact) in [
+        ("pre_write_code", "pre-edit", pre_exact),
+        ("post_write_code", "post-edit", post_exact),
+    ] {
+        if let Some(arr) = hooks_obj.get_mut(event_name).and_then(Value::as_array_mut) {
+            let before = arr.len();
+            arr.retain(|item| {
+                !item
+                    .get("command")
+                    .and_then(Value::as_str)
+                    .is_some_and(|c| {
+                        exact.is_some_and(|e| c == e) || is_anvil_hook_command(c, subcmd)
+                    })
+            });
+            if arr.len() < before {
+                removed_any = true;
+                if arr.is_empty() {
+                    hooks_obj.remove(event_name);
+                }
+            }
+        }
     }
-    Ok(())
+    if removed_any && hooks_obj.is_empty() {
+        root.remove("hooks");
+    }
 }
 
 fn merge_json_hooks_config(
@@ -1054,30 +1101,67 @@ fn merge_json_hooks_config(
         Some(raw) => parse_strict_json_object(raw, path, target)?,
     };
 
-    let hooks_val = root
-        .entry("hooks".to_owned())
-        .or_insert_with(|| Value::Object(Map::new()));
-    let hooks_obj = hooks_val.as_object_mut().ok_or_else(|| {
-        CliError::InvalidInput(format!(
-            "cannot merge hooks into {}: key \"hooks\" is not a JSON object",
-            path.display()
-        ))
-    })?;
-
     match target {
         InstallTarget::ClaudeCode => {
-            upsert_claude_hook_event(hooks_obj, "PreToolUse", "pre-edit", pre_cmd, path)?;
-            upsert_claude_hook_event(hooks_obj, "PostToolUse", "post-edit", post_cmd, path)?;
-        }
-        InstallTarget::Antigravity => {
-            upsert_antigravity_hook_event(hooks_obj, "pre_write_code", "pre-edit", pre_cmd, path)?;
-            upsert_antigravity_hook_event(
+            let hooks_val = root
+                .entry("hooks".to_owned())
+                .or_insert_with(|| Value::Object(Map::new()));
+            let hooks_obj = hooks_val.as_object_mut().ok_or_else(|| {
+                CliError::InvalidInput(format!(
+                    "cannot merge hooks into {}: key \"hooks\" is not a JSON object",
+                    path.display()
+                ))
+            })?;
+            upsert_grouped_hook_event(
                 hooks_obj,
-                "post_write_code",
+                "hooks",
+                "PreToolUse",
+                CLAUDE_HOOK_EDIT_MATCHER,
+                "pre-edit",
+                pre_cmd,
+                path,
+            )?;
+            upsert_grouped_hook_event(
+                hooks_obj,
+                "hooks",
+                "PostToolUse",
+                CLAUDE_HOOK_EDIT_MATCHER,
                 "post-edit",
                 post_cmd,
                 path,
             )?;
+        }
+        InstallTarget::Antigravity => {
+            let anvil_val = root
+                .entry(ANTIGRAVITY_HOOK_NAME.to_owned())
+                .or_insert_with(|| Value::Object(Map::new()));
+            let anvil_obj = anvil_val.as_object_mut().ok_or_else(|| {
+                CliError::InvalidInput(format!(
+                    "cannot merge hooks into {}: key \"{ANTIGRAVITY_HOOK_NAME}\" is not a JSON object",
+                    path.display()
+                ))
+            })?;
+            upsert_grouped_hook_event(
+                anvil_obj,
+                ANTIGRAVITY_HOOK_NAME,
+                "PreToolUse",
+                ANTIGRAVITY_HOOK_EDIT_MATCHER,
+                "pre-edit",
+                pre_cmd,
+                path,
+            )?;
+            upsert_grouped_hook_event(
+                anvil_obj,
+                ANTIGRAVITY_HOOK_NAME,
+                "PostToolUse",
+                ANTIGRAVITY_HOOK_EDIT_MATCHER,
+                "post-edit",
+                post_cmd,
+                path,
+            )?;
+            // Cleanly migrate any legacy `anvil-rs` commands out of `hooks.{pre,post}_write_code`
+            // while preserving sibling user entries untouched.
+            strip_legacy_antigravity_hooks(&mut root, Some(pre_cmd), Some(post_cmd));
         }
         InstallTarget::Codex | InstallTarget::Pi => {}
     }
@@ -1106,79 +1190,56 @@ fn strip_anvil_hooks_from_doc(
         .and_then(|e| e.get("post_edit"))
         .and_then(Value::as_str);
 
-    let Some(hooks_val) = root.get_mut("hooks") else {
-        return Some((root, true));
-    };
-    let Some(hooks_obj) = hooks_val.as_object_mut() else {
-        return Some((root, false));
-    };
-    let mut removed_any_from_hooks = false;
-
     match target {
         InstallTarget::ClaudeCode => {
-            for (event_name, subcmd, exact) in [
-                ("PreToolUse", "pre-edit", pre_exact),
-                ("PostToolUse", "post-edit", post_exact),
-            ] {
-                if let Some(arr) = hooks_obj.get_mut(event_name).and_then(Value::as_array_mut) {
-                    let mut removed_in_event = false;
-                    arr.retain_mut(|item| {
-                        let Some(inner) = item.get_mut("hooks").and_then(Value::as_array_mut)
-                        else {
-                            return true;
-                        };
-                        let before = inner.len();
-                        inner.retain(|h| {
-                            !h.get("command").and_then(Value::as_str).is_some_and(|c| {
-                                exact.is_some_and(|e| c == e) || is_anvil_hook_command(c, subcmd)
-                            })
-                        });
-                        let removed_here = inner.len() < before;
-                        if removed_here {
-                            removed_in_event = true;
-                        }
-                        !(removed_here && inner.is_empty())
-                    });
-                    if removed_in_event {
-                        removed_any_from_hooks = true;
-                        if arr.is_empty() {
-                            hooks_obj.remove(event_name);
-                        }
-                    }
-                }
+            let Some(hooks_val) = root.get_mut("hooks") else {
+                return Some((root, true));
+            };
+            let Some(hooks_obj) = hooks_val.as_object_mut() else {
+                return Some((root, false));
+            };
+            let removed_any = strip_grouped_hook_events(hooks_obj, pre_exact, post_exact);
+            if removed_any && hooks_obj.is_empty() {
+                root.remove("hooks");
             }
+            Some((root, true))
         }
         InstallTarget::Antigravity => {
-            for (event_name, subcmd, exact) in [
-                ("pre_write_code", "pre-edit", pre_exact),
-                ("post_write_code", "post-edit", post_exact),
-            ] {
-                if let Some(arr) = hooks_obj.get_mut(event_name).and_then(Value::as_array_mut) {
-                    let before = arr.len();
-                    arr.retain(|item| {
-                        !item
-                            .get("command")
-                            .and_then(Value::as_str)
-                            .is_some_and(|c| {
-                                exact.is_some_and(|e| c == e) || is_anvil_hook_command(c, subcmd)
-                            })
-                    });
-                    if arr.len() < before {
-                        removed_any_from_hooks = true;
-                        if arr.is_empty() {
-                            hooks_obj.remove(event_name);
-                        }
-                    }
+            if let Some(anvil_val) = root.get_mut(ANTIGRAVITY_HOOK_NAME) {
+                let Some(anvil_obj) = anvil_val.as_object_mut() else {
+                    return Some((root, false));
+                };
+                let removed_any = strip_grouped_hook_events(anvil_obj, pre_exact, post_exact);
+                if removed_any && anvil_obj.is_empty() {
+                    root.remove(ANTIGRAVITY_HOOK_NAME);
                 }
             }
+            strip_legacy_antigravity_hooks(&mut root, pre_exact, post_exact);
+            Some((root, true))
         }
-        InstallTarget::Codex | InstallTarget::Pi => {}
+        InstallTarget::Codex | InstallTarget::Pi => Some((root, true)),
     }
+}
 
-    if removed_any_from_hooks && hooks_obj.is_empty() {
-        root.remove("hooks");
+fn normalize_empty_hook_container(
+    doc: &mut Map<String, Value>,
+    container_key: &str,
+    managed_events: &[&str],
+) {
+    if let Some(obj) = doc.get_mut(container_key).and_then(Value::as_object_mut) {
+        for event_name in managed_events {
+            if obj
+                .get(*event_name)
+                .and_then(Value::as_array)
+                .is_some_and(Vec::is_empty)
+            {
+                obj.remove(*event_name);
+            }
+        }
+        if obj.is_empty() {
+            doc.remove(container_key);
+        }
     }
-    Some((root, true))
 }
 
 fn normalize_empty_managed_hooks_for_compare(
@@ -1186,24 +1247,27 @@ fn normalize_empty_managed_hooks_for_compare(
     target: InstallTarget,
 ) -> Map<String, Value> {
     let mut normalized = doc.clone();
-    let managed_events: &[&str] = match target {
-        InstallTarget::ClaudeCode => &["PreToolUse", "PostToolUse"],
-        InstallTarget::Antigravity => &["pre_write_code", "post_write_code"],
-        InstallTarget::Codex | InstallTarget::Pi => &[],
-    };
-    if let Some(hooks_obj) = normalized.get_mut("hooks").and_then(Value::as_object_mut) {
-        for event_name in managed_events {
-            if hooks_obj
-                .get(*event_name)
-                .and_then(Value::as_array)
-                .is_some_and(Vec::is_empty)
-            {
-                hooks_obj.remove(*event_name);
-            }
+    match target {
+        InstallTarget::ClaudeCode => {
+            normalize_empty_hook_container(
+                &mut normalized,
+                "hooks",
+                &["PreToolUse", "PostToolUse"],
+            );
         }
-        if hooks_obj.is_empty() {
-            normalized.remove("hooks");
+        InstallTarget::Antigravity => {
+            normalize_empty_hook_container(
+                &mut normalized,
+                ANTIGRAVITY_HOOK_NAME,
+                &["PreToolUse", "PostToolUse"],
+            );
+            normalize_empty_hook_container(
+                &mut normalized,
+                "hooks",
+                &["pre_write_code", "post_write_code"],
+            );
         }
+        InstallTarget::Codex | InstallTarget::Pi => {}
     }
     normalized
 }
@@ -1233,10 +1297,14 @@ fn rollback_hooks_config_file(
         }));
     };
     if !live_mergeable {
+        let managed_key = match client {
+            InstallTarget::Antigravity => ANTIGRAVITY_HOOK_NAME,
+            _ => "hooks",
+        };
         return Ok(json!({
             "path": path.display().to_string(),
             "action": "skipped",
-            "note": "key \"hooks\" is no longer a JSON object; left untouched",
+            "note": format!("key \"{managed_key}\" is no longer a JSON object; left untouched"),
         }));
     }
 

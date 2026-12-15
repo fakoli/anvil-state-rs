@@ -184,4 +184,4 @@ python3 -m unittest discover -s tests -p cutover_trial_test.py
 Operational notes observed during the trial:
 
 - **Long verification commands (> 60s):** `anvil-rs submit --wait` caps each verification command at 60 seconds by default. For projects with checks longer than 60 seconds, set `max_command_timeout_secs` (for example, `300`) in `$ANVIL_RS_HOME/config.yaml` (default `~/.anvil-rs/config.yaml`) or `<state_dir>/config.yaml`.
-- **Antigravity edit hooks (`anvil-rs 0.1.0`):** `anvil-rs install antigravity` writes legacy `pre_write_code`/`post_write_code` keys into `~/.gemini/config/hooks.json`, which `agy 1.5.31` does not invoke during file edits; MCP and instructions still work normally, and edit hooks are recorded as `unsupported` in the trial evidence.
+- **Antigravity edit hooks:** `anvil-rs install antigravity` writes top-level named `"anvil-rs"` `PreToolUse` and `PostToolUse` hooks into `~/.gemini/config/hooks.json` matching `agy 1.5.31` (migrating any legacy `hooks.pre_write_code`/`hooks.post_write_code` entries from `anvil-rs 0.1.0`, which had been recorded as `unsupported` in the initial `0.1.0` trial evidence).
