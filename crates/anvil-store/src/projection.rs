@@ -1660,14 +1660,28 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
                     params![&ts_str, seq_i64, data.task_id.as_str(), &data.check_id],
                 )?;
             }
-            let existing_queued_at: Option<String> = tx
+            let existing_row: Option<(String, String)> = tx
                 .query_row(
-                    "SELECT queued_at FROM pending_checks WHERE check_id = ?1",
+                    "SELECT queued_at, status FROM pending_checks WHERE check_id = ?1",
                     params![&data.check_id],
-                    |row| row.get(0),
+                    |row| Ok((row.get(0)?, row.get(1)?)),
                 )
                 .optional()?;
-            let queued_at = existing_queued_at.unwrap_or_else(|| ts_str.clone());
+            if let Some((_, ref existing_status)) = existing_row
+                && matches!(
+                    existing_status.as_str(),
+                    "cancelled" | "superseded" | "completed"
+                )
+                && matches!(
+                    data.status,
+                    PendingCheckStatus::Queued | PendingCheckStatus::Running
+                )
+            {
+                return Ok(());
+            }
+            let queued_at = existing_row
+                .map(|(q, _)| q)
+                .unwrap_or_else(|| ts_str.clone());
             let commands_json = serde_json::to_string(&data.commands)?;
             tx.execute(
                 "INSERT OR REPLACE INTO pending_checks (
@@ -3717,32 +3731,91 @@ pub(crate) fn list_task_local_check_mutations(
          ORDER BY seq ASC",
     )?;
     let mut rows = stmt.query(params![task_id.as_str()])?;
-    let mut mutations = Vec::new();
+    let mut mutations: Vec<TaskLocalCheckMutation> = Vec::new();
     while let Some(row) = rows.next()? {
         let raw_json: String = row.get(0)?;
         let payload: EventPayload = serde_json::from_str(&raw_json)?;
         match payload {
-            EventPayload::TaskRevised(data) if data.verification_commands.is_some() => {
-                mutations.clear();
+            EventPayload::TaskRevised(data) => {
+                if let Some(cmds) = data.verification_commands {
+                    let mut retained = Vec::with_capacity(mutations.len());
+                    for mutation in mutations.drain(..) {
+                        match mutation {
+                            TaskLocalCheckMutation::Added(cmd) => {
+                                if cmds.iter().any(|c| c.trim() == cmd) {
+                                    retained.push(TaskLocalCheckMutation::Added(cmd));
+                                }
+                            }
+                            TaskLocalCheckMutation::Replaced { old, new } => {
+                                if cmds.iter().any(|c| c.trim() == new) {
+                                    if old
+                                        .as_deref()
+                                        .is_some_and(|o| cmds.iter().any(|c| c.trim() == o))
+                                    {
+                                        retained.push(TaskLocalCheckMutation::Added(new));
+                                    } else {
+                                        retained
+                                            .push(TaskLocalCheckMutation::Replaced { old, new });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    mutations = retained;
+                }
             }
             EventPayload::TaskCheckAdded(data) => {
                 let trimmed = data.command.trim();
-                if !trimmed.is_empty() {
+                if !trimmed.is_empty()
+                    && !mutations.iter().any(|m| match m {
+                        TaskLocalCheckMutation::Added(c) => c == trimmed,
+                        TaskLocalCheckMutation::Replaced { new, .. } => new == trimmed,
+                    })
+                {
                     mutations.push(TaskLocalCheckMutation::Added(trimmed.to_owned()));
                 }
             }
             EventPayload::TaskLabelRecorded(data) => {
                 if let Some(ref new_cmd) = data.replaced_check_new {
                     let new_trimmed = new_cmd.trim();
-                    if !new_trimmed.is_empty() {
-                        let old_trimmed = data
-                            .replaced_check_old
-                            .as_deref()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_owned);
+                    if new_trimmed.is_empty() {
+                        continue;
+                    }
+                    let old_trimmed = data
+                        .replaced_check_old
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned);
+                    if let Some(old_cmd) = old_trimmed {
+                        if let Some(pos) = mutations.iter().position(|m| match m {
+                            TaskLocalCheckMutation::Added(c) => c == &old_cmd,
+                            TaskLocalCheckMutation::Replaced { new, .. } => new == &old_cmd,
+                        }) {
+                            match &mut mutations[pos] {
+                                TaskLocalCheckMutation::Added(c) => {
+                                    *c = new_trimmed.to_owned();
+                                }
+                                TaskLocalCheckMutation::Replaced { old: orig_old, new } => {
+                                    if orig_old.as_deref() == Some(new_trimmed) {
+                                        mutations.remove(pos);
+                                    } else {
+                                        *new = new_trimmed.to_owned();
+                                    }
+                                }
+                            }
+                        } else {
+                            mutations.push(TaskLocalCheckMutation::Replaced {
+                                old: Some(old_cmd),
+                                new: new_trimmed.to_owned(),
+                            });
+                        }
+                    } else if !mutations.iter().any(|m| match m {
+                        TaskLocalCheckMutation::Added(c) => c == new_trimmed,
+                        TaskLocalCheckMutation::Replaced { new, .. } => new == new_trimmed,
+                    }) {
                         mutations.push(TaskLocalCheckMutation::Replaced {
-                            old: old_trimmed,
+                            old: None,
                             new: new_trimmed.to_owned(),
                         });
                     }

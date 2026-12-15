@@ -2964,3 +2964,464 @@ Verify Done-task reopen failure guards.
     assert_eq!(store.get_task(&t1).unwrap().status, TaskStatus::Done);
     assert_eq!(store.get_task(&t1).unwrap().active_claim_id, None);
 }
+
+#[test]
+fn r6_r4f001_r4f002_folded_local_check_mutations_and_pending_check_transitions() {
+    use anvil_actions::plan::plan_approved;
+    use anvil_core::{
+        ApprovalAuthority, CheckQueuedData, ClaimId, PendingCheckStatus, PrdId, ProjectId, ProofId,
+        TaskId, TaskLabelRecordedData, TaskStatus, parse_prd,
+    };
+    use anvil_store::{ParsedPrdSyncMetadata, RecordProgressInput, Store};
+
+    let dir = tempfile::TempDir::new().unwrap();
+    let repo_dir = dir.path().join("repo");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    let run_git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .current_dir(&repo_dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run_git(&["init", "-b", "main"]);
+    run_git(&["config", "user.email", "test@example.com"]);
+    run_git(&["config", "user.name", "Test User"]);
+    std::fs::write(repo_dir.join("README.md"), "hello\n").unwrap();
+    run_git(&["add", "."]);
+    run_git(&["commit", "-m", "init"]);
+
+    let state_dir = dir.path().join(".anvil-rs");
+    let now = Timestamp::parse_rfc3339_z("2026-12-14T19:00:00Z").unwrap();
+    let store = Store::init(
+        &state_dir,
+        ProjectId::new("proj-r6-f001").unwrap(),
+        "R6 F001 Project",
+        actor(),
+        now,
+        anvil_core::EvidenceGatePolicy::default(),
+    )
+    .unwrap();
+    let prd_id = PrdId::new("PRD-r6-f001").unwrap();
+    let authority = ApprovalAuthority::human_confirmed(actor());
+    let holder_a = ActorId::new("worker-a").unwrap();
+
+    let v1_md = "\
+# R6 PRD
+
+## Summary
+
+Verify R4-F001 folded local check mutations and R4-F002 pending_checks transition guards.
+
+## Goals
+
+- Keep local checks idempotent across PRD revisions and enforce terminal pending_checks transitions.
+
+## Requirements
+
+- R001: Preserve local checks and reject invalid pending_checks transitions.
+
+## Features
+
+### F001: R6
+**Requirements:** R001
+
+## Tasks
+
+### T001: Add-check plus replace-check on added command
+**Feature:** F001
+**Priority:** high
+**Acceptance criteria:**
+- T001 criterion.
+**Verification:**
+- `test -f README.md`
+
+### T002: Multi-command with replace-check on cmd1
+**Feature:** F001
+**Priority:** high
+**Acceptance criteria:**
+- T002 criterion.
+**Verification:**
+- `test -f a.txt`
+- `test -f b.txt`
+
+### T003: Unrelated task for rev 3
+**Feature:** F001
+**Priority:** medium
+**Acceptance criteria:**
+- T003 v1 criterion.
+**Verification:**
+- `test -f README.md`
+";
+    store
+        .sync_prd_bytes(
+            prd_id.clone(),
+            v1_md.as_bytes(),
+            ParsedPrdSyncMetadata::from_parsed_prd(&parse_prd(v1_md).unwrap()),
+            actor(),
+            now,
+        )
+        .unwrap();
+    let rev1 = store.get_prd(&prd_id).unwrap();
+    approve(&store, &rev1, None, Some(&authority), actor(), now).unwrap();
+    plan_approved(&store, &prd_id, false, actor(), now).unwrap();
+
+    let t1 = TaskId::new("r6-f001:T001").unwrap();
+    let t2 = TaskId::new("r6-f001:T002").unwrap();
+    let t3 = TaskId::new("r6-f001:T003").unwrap();
+
+    // T001: --add-check "git status --short" then --replace-check on that added command -> "git diff --stat"
+    let clm1 = ClaimId::new("CLM-r6-t1").unwrap();
+    store
+        .claim_task(anvil_store::ClaimTaskInput {
+            task_id: t1.clone(),
+            claim_id: clm1.clone(),
+            holder: holder_a.clone(),
+            identity: Default::default(),
+            lease_ttl_secs: 600,
+            max_claim_age_secs: 2400,
+            now,
+        })
+        .unwrap();
+    store
+        .add_task_check(&t1, "git status --short", holder_a.clone(), now)
+        .unwrap();
+    store
+        .replace_task_check(
+            &t1,
+            Some(&clm1),
+            None,
+            Some("git status --short"),
+            "git diff --stat",
+            holder_a.clone(),
+            now,
+        )
+        .unwrap();
+    store
+        .record_task_label(
+            TaskLabelRecordedData {
+                task_id: t1.clone(),
+                label: anvil_actions::changed_tests::CHECK_REPLACED_LABEL.to_owned(),
+                commit_sha: None,
+                detail: None,
+                replaced_check_old: Some("git status --short".to_owned()),
+                replaced_check_new: Some("git diff --stat".to_owned()),
+                review_command: None,
+            },
+            holder_a.clone(),
+            now,
+        )
+        .unwrap();
+
+    // T002: --replace-check on cmd1 ("test -f a.txt" -> "test -s a.txt")
+    store
+        .record_task_label(
+            TaskLabelRecordedData {
+                task_id: t2.clone(),
+                label: anvil_actions::changed_tests::CHECK_REPLACED_LABEL.to_owned(),
+                commit_sha: None,
+                detail: None,
+                replaced_check_old: Some("test -f a.txt".to_owned()),
+                replaced_check_new: Some("test -s a.txt".to_owned()),
+                review_command: None,
+            },
+            holder_a.clone(),
+            now,
+        )
+        .unwrap();
+
+    // PRD rev 2: change T001's PRD command ("test -f README.md" -> "test -s README.md")
+    // AND change T002's cmd2 ("test -f b.txt" -> "test -s b.txt").
+    let v2_md = v1_md
+        .replacen("`test -f README.md`", "`test -s README.md`", 1)
+        .replace("`test -f b.txt`", "`test -s b.txt`");
+    store
+        .sync_prd_bytes(
+            prd_id.clone(),
+            v2_md.as_bytes(),
+            ParsedPrdSyncMetadata::from_parsed_prd(&parse_prd(&v2_md).unwrap()),
+            actor(),
+            now.checked_add_secs(1).unwrap(),
+        )
+        .unwrap();
+    let rev2 = store.get_prd(&prd_id).unwrap();
+    approve(
+        &store,
+        &rev2,
+        None,
+        Some(&authority),
+        actor(),
+        now.checked_add_secs(2).unwrap(),
+    )
+    .unwrap();
+    plan_approved(
+        &store,
+        &prd_id,
+        false,
+        actor(),
+        now.checked_add_secs(3).unwrap(),
+    )
+    .unwrap();
+
+    assert_eq!(
+        store
+            .get_task(&t1)
+            .unwrap()
+            .verification_contract
+            .required_commands,
+        vec!["test -s README.md".to_owned(), "git diff --stat".to_owned()]
+    );
+    assert_eq!(
+        store
+            .get_task(&t2)
+            .unwrap()
+            .verification_contract
+            .required_commands,
+        vec!["test -s a.txt".to_owned(), "test -s b.txt".to_owned()]
+    );
+
+    // Re-planning rev 2 must be a ZERO-EVENT no-op for both T001 and T002!
+    let events_after_rev2 = std::fs::read(store.events_log_path()).unwrap();
+    let repeat_rev2 = plan_approved(
+        &store,
+        &prd_id,
+        false,
+        actor(),
+        now.checked_add_secs(4).unwrap(),
+    )
+    .unwrap();
+    assert!(repeat_rev2.updated_tasks.is_empty());
+    assert!(repeat_rev2.notified_claimed_tasks.is_empty());
+    assert_eq!(
+        std::fs::read(store.events_log_path()).unwrap(),
+        events_after_rev2
+    );
+
+    // Move T001 to NeedsReview, then rev 3 touches ONLY T003 -> T001 must stay NeedsReview with local check intact!
+    store
+        .record_progress(RecordProgressInput {
+            claim_id: clm1.clone(),
+            task_id: t1.clone(),
+            phase: "implement".to_owned(),
+            summary: "done".to_owned(),
+            files_touched: vec!["README.md".to_owned()],
+            actor: holder_a.clone(),
+            expected_generation: Some(1),
+            session_id: None,
+            now: now.checked_add_secs(5).unwrap(),
+        })
+        .unwrap();
+    store
+        .submit_evidence(
+            &t1,
+            &clm1,
+            anvil_core::EvidenceBundle {
+                command_proofs: vec![
+                    anvil_core::CommandProof {
+                        id: ProofId::new("PRF-r6-c1").unwrap(),
+                        command: "test -s README.md".to_owned(),
+                        exit_code: 0,
+                        stdout_sha256: "0".repeat(64),
+                        stderr_sha256: "0".repeat(64),
+                        duration_ms: 1,
+                        recorded_at: now.checked_add_secs(5).unwrap(),
+                        working_dir_rel: Some(".".to_owned()),
+                    },
+                    anvil_core::CommandProof {
+                        id: ProofId::new("PRF-r6-c2").unwrap(),
+                        command: "git diff --stat".to_owned(),
+                        exit_code: 0,
+                        stdout_sha256: "0".repeat(64),
+                        stderr_sha256: "0".repeat(64),
+                        duration_ms: 1,
+                        recorded_at: now.checked_add_secs(5).unwrap(),
+                        working_dir_rel: Some(".".to_owned()),
+                    },
+                ],
+                diff_proofs: Vec::new(),
+                assertion_proofs: Vec::new(),
+            },
+            holder_a.clone(),
+            now.checked_add_secs(5).unwrap(),
+        )
+        .unwrap();
+    assert_eq!(store.get_task(&t1).unwrap().status, TaskStatus::NeedsReview);
+
+    let v3_md = v2_md.replace("T003 v1 criterion.", "T003 v3 criterion.");
+    store
+        .sync_prd_bytes(
+            prd_id.clone(),
+            v3_md.as_bytes(),
+            ParsedPrdSyncMetadata::from_parsed_prd(&parse_prd(&v3_md).unwrap()),
+            actor(),
+            now.checked_add_secs(6).unwrap(),
+        )
+        .unwrap();
+    let rev3 = store.get_prd(&prd_id).unwrap();
+    approve(
+        &store,
+        &rev3,
+        None,
+        Some(&authority),
+        actor(),
+        now.checked_add_secs(7).unwrap(),
+    )
+    .unwrap();
+    let out3 = plan_approved(
+        &store,
+        &prd_id,
+        false,
+        actor(),
+        now.checked_add_secs(8).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(out3.updated_tasks, vec![t3.clone()]);
+    assert!(out3.notified_claimed_tasks.is_empty());
+    assert_eq!(store.get_task(&t1).unwrap().status, TaskStatus::NeedsReview);
+
+    // R4-F002: Verify pending_checks transition guards (`Cancelled -> Running/Queued`,
+    // `Superseded -> Running`, `Completed -> Running`, `Running -> Queued`, stale rev).
+    let make_row = |id: &str, status: PendingCheckStatus| CheckQueuedData {
+        check_id: id.to_owned(),
+        task_id: t3.clone(),
+        claim_id: None,
+        commands: vec!["test -f README.md".to_owned()],
+        commit_sha: "1".repeat(40),
+        tree_sha: "2".repeat(40),
+        status,
+        worker_attempts: 0,
+        worker_pid: None,
+        fresh: true,
+    };
+    let t3_rev = store.get_task(&t3).unwrap().revision;
+    let stale_err = store
+        .record_check_queued_checked(
+            make_row("chk-stale-rev", PendingCheckStatus::Queued),
+            Some(t3_rev + 99),
+            holder_a.clone(),
+            now.checked_add_secs(9).unwrap(),
+        )
+        .unwrap_err();
+    assert!(matches!(
+        stale_err,
+        anvil_store::StoreError::TaskRevisionConflict { .. }
+    ));
+
+    for (id, terminal_status) in [
+        ("chk-term-cancelled", PendingCheckStatus::Cancelled),
+        ("chk-term-superseded", PendingCheckStatus::Superseded),
+        ("chk-term-completed", PendingCheckStatus::Completed),
+    ] {
+        store
+            .record_check_queued(
+                make_row(id, terminal_status),
+                holder_a.clone(),
+                now.checked_add_secs(10).unwrap(),
+            )
+            .unwrap();
+        for next in [PendingCheckStatus::Running, PendingCheckStatus::Queued] {
+            let err = store
+                .record_check_queued(
+                    make_row(id, next),
+                    holder_a.clone(),
+                    now.checked_add_secs(11).unwrap(),
+                )
+                .unwrap_err();
+            assert!(matches!(
+                err,
+                anvil_store::StoreError::Transition(
+                    anvil_core::TransitionError::EvidenceGateFailed { .. }
+                )
+            ));
+        }
+    }
+
+    store
+        .record_check_queued(
+            make_row("chk-backwards", PendingCheckStatus::Running),
+            holder_a.clone(),
+            now.checked_add_secs(12).unwrap(),
+        )
+        .unwrap();
+    let backwards_err = store
+        .record_check_queued(
+            make_row("chk-backwards", PendingCheckStatus::Queued),
+            holder_a.clone(),
+            now.checked_add_secs(13).unwrap(),
+        )
+        .unwrap_err();
+    assert!(matches!(
+        backwards_err,
+        anvil_store::StoreError::Transition(anvil_core::TransitionError::EvidenceGateFailed { .. })
+    ));
+
+    // A queued `--fresh` check cancelled before `run_queued_check_worker` runs is skipped cleanly.
+    let clm3 = ClaimId::new("CLM-r6-t3").unwrap();
+    store
+        .claim_task(anvil_store::ClaimTaskInput {
+            task_id: t3.clone(),
+            claim_id: clm3.clone(),
+            holder: holder_a.clone(),
+            identity: Default::default(),
+            lease_ttl_secs: 600,
+            max_claim_age_secs: 2400,
+            now: now.checked_add_secs(14).unwrap(),
+        })
+        .unwrap();
+    store
+        .record_check_queued(
+            CheckQueuedData {
+                check_id: "chk-fresh-cancelled".to_owned(),
+                task_id: t3.clone(),
+                claim_id: Some(clm3.clone()),
+                commands: vec!["test -f README.md".to_owned()],
+                commit_sha: "1".repeat(40),
+                tree_sha: "2".repeat(40),
+                status: PendingCheckStatus::Queued,
+                worker_attempts: 0,
+                worker_pid: None,
+                fresh: true,
+            },
+            holder_a.clone(),
+            now.checked_add_secs(15).unwrap(),
+        )
+        .unwrap();
+    store
+        .record_check_queued(
+            CheckQueuedData {
+                check_id: "chk-fresh-cancelled".to_owned(),
+                task_id: t3.clone(),
+                claim_id: Some(clm3),
+                commands: vec!["test -f README.md".to_owned()],
+                commit_sha: "1".repeat(40),
+                tree_sha: "2".repeat(40),
+                status: PendingCheckStatus::Cancelled,
+                worker_attempts: 0,
+                worker_pid: None,
+                fresh: true,
+            },
+            holder_a.clone(),
+            now.checked_add_secs(16).unwrap(),
+        )
+        .unwrap();
+    let config = anvil_core::AnvilConfig::default();
+    let runner_cfg = anvil_actions::checks::CheckRunnerConfig::from_anvil_config(&config);
+    anvil_actions::submit::run_queued_check_worker(
+        &store,
+        &repo_dir,
+        Some("chk-fresh-cancelled"),
+        &runner_cfg,
+        &config,
+        &holder_a,
+        None,
+        now.checked_add_secs(17).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(store.get_task(&t3).unwrap().status, TaskStatus::Claimed);
+}

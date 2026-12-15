@@ -3805,6 +3805,19 @@ impl Store {
         actor: ActorId,
         now: Timestamp,
     ) -> Result<Event, StoreError> {
+        self.record_check_queued_checked(data, None, actor, now)
+    }
+
+    /// Record a queued/running/superseded/cancelled automatic check while enforcing optional
+    /// `expected_task_revision` and terminal `pending_checks` immutability under `state.lock`
+    /// (`R4-F002`).
+    pub fn record_check_queued_checked(
+        &self,
+        data: CheckQueuedData,
+        expected_task_revision: Option<u64>,
+        actor: ActorId,
+        now: Timestamp,
+    ) -> Result<Event, StoreError> {
         if data.check_id.trim().is_empty() {
             return Err(StoreError::InvalidCheckResult {
                 reason: "check_id must be non-empty".to_owned(),
@@ -3812,7 +3825,50 @@ impl Store {
         }
         let target_id = data.task_id.to_string();
         self.run_locked_mutation(&actor, "check_queued", &target_id, now, |lock, conn| {
-            let _ = projection::load_task(conn, &data.task_id)?;
+            let task = projection::load_task(conn, &data.task_id)?;
+            if let Some(expected_rev) = expected_task_revision
+                && task.revision != expected_rev
+            {
+                return Err(StoreError::TaskRevisionConflict {
+                    task_id: data.task_id.to_string(),
+                    expected_revision: expected_rev,
+                    actual_revision: task.revision,
+                    reason: "task revision changed before pending check transition".to_owned(),
+                });
+            }
+            let existing_status: Option<String> = conn
+                .query_row(
+                    "SELECT status FROM pending_checks WHERE check_id = ?1",
+                    params![&data.check_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if let Some(ref current_status) = existing_status {
+                if matches!(
+                    current_status.as_str(),
+                    "cancelled" | "superseded" | "completed"
+                ) {
+                    return Err(StoreError::Transition(
+                        TransitionError::EvidenceGateFailed {
+                            reason: format!(
+                                "pending check `{}` is already terminal (status={current_status}); cannot transition to {}",
+                                data.check_id,
+                                data.status.as_str()
+                            ),
+                        },
+                    ));
+                }
+                if current_status == "running" && data.status == PendingCheckStatus::Queued {
+                    return Err(StoreError::Transition(
+                        TransitionError::EvidenceGateFailed {
+                            reason: format!(
+                                "pending check `{}` cannot transition backwards from running to queued",
+                                data.check_id
+                            ),
+                        },
+                    ));
+                }
+            }
             self.append_and_project_locked(
                 lock,
                 conn,

@@ -739,9 +739,13 @@ fn merge_task_local_checks(
             }
             anvil_store::TaskLocalCheckMutation::Replaced { old, new } => {
                 if let Some(old_cmd) = old {
-                    for slot in &mut merged {
-                        if slot == &old_cmd {
-                            *slot = new.clone();
+                    if merged.iter().any(|existing_cmd| existing_cmd == &new) {
+                        merged.retain(|existing_cmd| existing_cmd != &old_cmd);
+                    } else {
+                        for slot in &mut merged {
+                            if slot == &old_cmd {
+                                *slot = new.clone();
+                            }
                         }
                     }
                 } else if !merged.iter().any(|existing_cmd| existing_cmd == &new) {

@@ -909,7 +909,12 @@ pub fn submit_automatic(
         worker_pid: None,
         fresh: effective_fresh,
     };
-    store.record_check_queued(queued_data.clone(), request.actor.clone(), now)?;
+    store.record_check_queued_checked(
+        queued_data.clone(),
+        Some(task.revision),
+        request.actor.clone(),
+        now,
+    )?;
 
     // Spawn detached worker (external `anvil-rs` process when available, else detached thread
     // for in-process test harnesses like `mcp_tdd`). Best-effort cancel if spawning fails (`R2-F04`).
@@ -1057,7 +1062,7 @@ pub fn run_queued_check_worker(
         }
 
         let next_attempts = current.worker_attempts.saturating_add(1);
-        store.record_check_queued(
+        match store.record_check_queued_checked(
             CheckQueuedData {
                 check_id: current.check_id.clone(),
                 task_id: current.task_id.clone(),
@@ -1070,9 +1075,19 @@ pub fn run_queued_check_worker(
                 worker_pid: Some(std::process::id()),
                 fresh: current.fresh,
             },
+            Some(task.revision),
             actor.clone(),
             now,
-        )?;
+        ) {
+            Ok(_) => {}
+            Err(
+                anvil_store::StoreError::Transition(_)
+                | anvil_store::StoreError::TaskRevisionConflict { .. },
+            ) => {
+                continue;
+            }
+            Err(err) => return Err(err.into()),
+        }
 
         // Any failure after transitioning to `Running` must transition the row out of `Running`
         // (`Cancelled`) so rows are never stranded with a dead PID (`F01`).
