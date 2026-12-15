@@ -2,9 +2,9 @@
 //! recording (`v0.6-delivery-closing:T001`, `R001`, `R002`).
 //!
 //! Reuses the existing per-project check-runner directory (`<state_dir>/check-runner/`) with its
-//! own sidecar lock (`closing-waiter.lock`) and state file (`closing-waiter.state`) so closing
-//! never holds a task claim, never holds `runner.lock` across polling, and never blocks task
-//! checks or author commands (`R005`).
+//! own sidecar locks (`closing-waiter.lock`, `closing-fetch.lock`) and state file
+//! (`closing-waiter.state`) so closing never holds a task claim, never holds `runner.lock` across
+//! polling, and never blocks task checks or author commands (`R005`).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, TryLockError};
@@ -568,31 +568,24 @@ pub fn poll_closing_once(
     // Network I/O runs WITHOUT holding `closing-waiter.lock` (`F002`), serialized across
     // concurrent pollers via a non-blocking `closing-fetch.lock` so Git ref locks never race.
     let mut fetch_outcome: Option<(&str, Result<(), String>)> = None;
-    if needs_fetch
-        && let Some(ref remote) = config.remote
-        && let Some(_fetch_lock) = try_acquire_closing_fetch_lock(&paths)?
-    {
-        fetch_outcome = Some((
-            remote.as_str(),
-            fetch_remote_branch(
-                repo_dir,
-                remote,
-                &config.remote_branch,
-                config.fetch_timeout_secs,
-            ),
-        ));
+    let mut fetch_skipped_contended = false;
+    if needs_fetch && let Some(ref remote) = config.remote {
+        if let Some(_fetch_lock) = try_acquire_closing_fetch_lock(&paths)? {
+            fetch_outcome = Some((
+                remote.as_str(),
+                fetch_remote_branch(
+                    repo_dir,
+                    remote,
+                    &config.remote_branch,
+                    config.fetch_timeout_secs,
+                ),
+            ));
+        } else {
+            fetch_skipped_contended = true;
+        }
     }
     let fetch_attempted = fetch_outcome.is_some();
     let fetch_succeeded = fetch_outcome.as_ref().map(|(_, res)| res.is_ok());
-
-    // Re-assess ONLY `WaitingToLand` PRDs when `git fetch` actually succeeded (`F006`).
-    if fetch_succeeded == Some(true) {
-        for (prd_id, readiness) in &mut candidates {
-            if matches!(readiness, PrdClosingReadiness::WaitingToLand { .. }) {
-                *readiness = assess_prd_closing(store, repo_dir, &config.main_ref, prd_id)?;
-            }
-        }
-    }
 
     // Acquire `closing-waiter.lock` ONLY for fast local state + store recording.
     let _lock = acquire_closing_waiter_lock(&paths)?;
@@ -602,6 +595,16 @@ pub fn poll_closing_once(
         state.pid = Some(std::process::id());
         state.started_at.get_or_insert(now);
         state.expired_at = None;
+    }
+
+    // Re-assess `WaitingToLand` PRDs under `closing-waiter.lock` whenever a fetch succeeded OR
+    // another concurrent poller held `closing-fetch.lock` so we observe reviews it recorded.
+    if fetch_succeeded == Some(true) || fetch_skipped_contended {
+        for (prd_id, readiness) in &mut candidates {
+            if matches!(readiness, PrdClosingReadiness::WaitingToLand { .. }) {
+                *readiness = assess_prd_closing(store, repo_dir, &config.main_ref, prd_id)?;
+            }
+        }
     }
 
     // Prune stale wait tracking ONLY for PRDs currently tracked in `state.prd_wait_since`
@@ -614,12 +617,12 @@ pub fn poll_closing_once(
         .filter_map(|id| PrdId::new(id.clone()).ok())
         .collect();
     for tracked_id in stale_tracked {
-        let still_waiting = match store.get_prd(&tracked_id) {
-            Ok(prd) if prd.status == PrdStatus::Approved => matches!(
-                assess_prd_closing(store, repo_dir, &config.main_ref, &tracked_id)?,
-                PrdClosingReadiness::WaitingToLand { .. }
-            ),
-            _ => false,
+        let still_waiting = match assess_prd_closing(store, repo_dir, &config.main_ref, &tracked_id)
+        {
+            Ok(PrdClosingReadiness::WaitingToLand { .. }) => true,
+            Ok(_) => false,
+            Err(err) if err.kind == RefusalKind::NotFound => false,
+            Err(err) => return Err(err),
         };
         if !still_waiting {
             clear_prd_wait_tracking(&mut state, &tracked_id);
@@ -890,16 +893,21 @@ fn try_acquire_closing_fetch_lock(
     paths: &RunnerPaths,
 ) -> Result<Option<ClosingWaiterLockGuard>, Refusal> {
     ensure_runner_root(paths)?;
-    let fetch_lock_path = paths.root_dir.join("closing-fetch.lock");
-    let lock_file = open_private_nofollow_lock(&fetch_lock_path).map_err(|err| {
-        Refusal::new(RefusalKind::IoError)
-            .with_detail(format!("open {}: {err}", fetch_lock_path.display()))
+    let lock_file = open_private_nofollow_lock(&paths.closing_fetch_lock_path).map_err(|err| {
+        Refusal::new(RefusalKind::IoError).with_detail(format!(
+            "open {}: {err}",
+            paths.closing_fetch_lock_path.display()
+        ))
     })?;
     match lock_file.try_lock() {
         Ok(()) => Ok(Some(ClosingWaiterLockGuard { _file: lock_file })),
         Err(TryLockError::WouldBlock) => Ok(None),
-        Err(TryLockError::Error(err)) => Err(Refusal::new(RefusalKind::IoError)
-            .with_detail(format!("try_lock {}: {err}", fetch_lock_path.display()))),
+        Err(TryLockError::Error(err)) => {
+            Err(Refusal::new(RefusalKind::IoError).with_detail(format!(
+                "try_lock {}: {err}",
+                paths.closing_fetch_lock_path.display()
+            )))
+        }
     }
 }
 
@@ -1287,22 +1295,12 @@ fn fetch_remote_branch(
             Ok(None) => {
                 if Instant::now() >= deadline {
                     terminate_fetch_child(&mut child);
-                    #[allow(
-                        clippy::let_underscore_must_use,
-                        reason = "bounded grace wait for stderr reader after killing timed-out fetch"
-                    )]
-                    let _ = stderr_rx.recv_timeout(Duration::from_millis(200));
                     return Err(format!("git fetch timed out after {clamped_timeout}s"));
                 }
                 std::thread::sleep(Duration::from_millis(25));
             }
             Err(err) => {
                 terminate_fetch_child(&mut child);
-                #[allow(
-                    clippy::let_underscore_must_use,
-                    reason = "bounded grace wait for stderr reader after wait failure"
-                )]
-                let _ = stderr_rx.recv_timeout(Duration::from_millis(200));
                 return Err(sanitize_notice_fallback_field(
                     &format!("wait git fetch failed: {err}"),
                     MAX_FETCH_ERROR_CHARS,

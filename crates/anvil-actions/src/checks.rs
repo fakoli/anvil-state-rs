@@ -218,6 +218,7 @@ pub struct RunnerPaths {
     pub lock_path: PathBuf,
     pub setup_hash_path: PathBuf,
     pub closing_waiter_lock_path: PathBuf,
+    pub closing_fetch_lock_path: PathBuf,
     pub closing_waiter_state_path: PathBuf,
 }
 
@@ -232,6 +233,7 @@ impl RunnerPaths {
             lock_path: root_dir.join("runner.lock"),
             setup_hash_path: root_dir.join("setup.hash"),
             closing_waiter_lock_path: root_dir.join("closing-waiter.lock"),
+            closing_fetch_lock_path: root_dir.join("closing-fetch.lock"),
             closing_waiter_state_path: root_dir.join("closing-waiter.state"),
             root_dir,
         }
