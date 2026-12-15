@@ -160,6 +160,9 @@ pub struct TaskView {
     /// True only for work added to the built-in small list.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unplanned: bool,
+    /// True only for corrective small tasks created from a closing review (`v0.6-delivery-closing:T104`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub closing_review: bool,
     /// Task identifier.
     pub task_id: TaskId,
     /// Owning PRD identifier.

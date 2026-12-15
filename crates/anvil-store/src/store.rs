@@ -989,9 +989,10 @@ impl Store {
                 ],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )?;
-            let manual =
-                origin.as_deref() == Some("manual") || (origin.is_none() && added_after_content);
-            if !manual {
+            let allowed_non_prd_origin =
+                matches!(origin.as_deref(), Some("manual" | "closing_review"))
+                    || (origin.is_none() && added_after_content);
+            if !allowed_non_prd_origin {
                 return Err(stale("The approved PRD omits a planned or historical task. Restore the task and approve the revised PRD before proceeding.").into());
             }
         }
@@ -1141,6 +1142,134 @@ impl Store {
                     depends_on: Vec::new(),
                     verification_contract: VerificationContract {
                         required_commands: vec![check],
+                        ..VerificationContract::default()
+                    },
+                    approved_prd_revision: None,
+                });
+                self.append_and_project_locked(lock, conn, actor, now, payload)?;
+                Ok(task_id)
+            },
+        )
+    }
+
+    /// Atomically allocate and publish a ready corrective small task originating from a confirmed
+    /// closing-review finding (`v0.6-delivery-closing:T104`, `R009`, `R010`).
+    ///
+    /// Carries the owning PRD's `prd_id` and explicit `priority`, is excluded from the unplanned
+    /// count (`origin: Some(TaskOrigin::ClosingReview)`), and starts in `TaskStatus::Ready`
+    /// without superseding the active closing review.
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_closing_review_task(
+        &self,
+        prd_id: &PrdId,
+        title: &str,
+        description: &str,
+        priority: anvil_core::TaskPriority,
+        checks: &[String],
+        files: &[String],
+        actor: ActorId,
+        now: Timestamp,
+    ) -> Result<TaskId, StoreError> {
+        let actor_ref = actor.clone();
+        self.run_locked_mutation(
+            &actor_ref,
+            "task_created",
+            prd_id.as_str(),
+            now,
+            |lock, conn| {
+                let prd_exists: bool = conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM prds WHERE prd_id = ?1)",
+                    params![prd_id.as_str()],
+                    |row| row.get(0),
+                )?;
+                if !prd_exists {
+                    return Err(StoreError::NotFound {
+                        kind: "PRD",
+                        id: prd_id.to_string(),
+                    });
+                }
+                if projection::small_list_owner(conn)?.as_ref() == Some(prd_id) {
+                    return Err(StoreError::InvalidTaskRevision {
+                        task_id: prd_id.to_string(),
+                        reason: "closing-review corrective task cannot belong to the unplanned small list"
+                            .into(),
+                    });
+                }
+                const CLOSING_REVIEW_TASK_ORDINAL_BASE: i64 = 9000;
+                let mut ordinal: i64 = CLOSING_REVIEW_TASK_ORDINAL_BASE
+                    + conn.query_row(
+                        "SELECT COUNT(*) + 1 FROM tasks WHERE prd_id = ?1 AND closing_review = 1",
+                        params![prd_id.as_str()],
+                        |row| row.get::<_, i64>(0),
+                    )?;
+                let prd_slug = prd_id.as_str().strip_prefix("PRD-").unwrap_or(prd_id.as_str());
+                let task_id = loop {
+                    let candidate = TaskId::qualify(prd_slug, &format!("T{ordinal:03}"))?;
+                    if !task_exists_in_db(conn, &candidate)? {
+                        break candidate;
+                    }
+                    ordinal += 1;
+                };
+                let title =
+                    validate_single_line_task_text(&task_id, "title", title, MAX_TITLE_BYTES)?;
+                validate_safe_multiline_text_field("description", description, 4096, true)?;
+                if checks.is_empty()
+                    || checks.len() > anvil_core::verify::MAX_VERIFICATION_COMMANDS
+                {
+                    return Err(StoreError::InvalidTaskRevision {
+                        task_id: task_id.to_string(),
+                        reason: format!(
+                            "closing-review task must declare 1..={} verification checks",
+                            anvil_core::verify::MAX_VERIFICATION_COMMANDS
+                        ),
+                    });
+                }
+                let mut deduped_checks = Vec::with_capacity(checks.len());
+                for raw_check in checks {
+                    let check = validate_single_line_task_text(
+                        &task_id,
+                        "check",
+                        raw_check,
+                        MAX_COMMAND_BYTES,
+                    )?;
+                    if anvil_core::is_collect_only_test_command(&check) {
+                        return Err(StoreError::InvalidTaskRevision {
+                            task_id: task_id.to_string(),
+                            reason: "collect-only or list-only commands cannot be closing-review checks"
+                                .into(),
+                        });
+                    }
+                    if !deduped_checks.contains(&check) {
+                        deduped_checks.push(check);
+                    }
+                }
+                if files.len() > MAX_TASK_CONFLICT_FILES
+                    || files
+                        .iter()
+                        .any(|file| contains_disallowed_secret_input(file))
+                {
+                    return Err(StoreError::InvalidTaskRevision {
+                        task_id: task_id.to_string(),
+                        reason: "Too many file paths or a path contains a secret literal.".into(),
+                    });
+                }
+                let files = files
+                    .iter()
+                    .map(|path| path.trim_end_matches('/').to_owned())
+                    .collect::<Vec<_>>();
+                let payload = EventPayload::TaskCreated(TaskCreatedData {
+                    origin: Some(anvil_core::TaskOrigin::ClosingReview),
+                    task_id: task_id.clone(),
+                    prd_id: prd_id.clone(),
+                    acceptance_criteria: vec![title.clone()],
+                    title,
+                    description: description.to_owned(),
+                    priority: Some(priority),
+                    conflict_files: projection::normalize_unique_paths(&files)?,
+                    conflict_groups: Vec::new(),
+                    depends_on: Vec::new(),
+                    verification_contract: VerificationContract {
+                        required_commands: deduped_checks,
                         ..VerificationContract::default()
                     },
                     approved_prd_revision: None,

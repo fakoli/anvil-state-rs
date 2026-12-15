@@ -265,7 +265,7 @@ pub fn assess_prd_closing(
     let planned_tasks: Vec<_> = store
         .list_tasks_for_prd(prd_id)?
         .into_iter()
-        .filter(|t| !t.unplanned)
+        .filter(|t| !t.unplanned && !t.closing_review)
         .collect();
 
     let mut done_tasks = Vec::new();

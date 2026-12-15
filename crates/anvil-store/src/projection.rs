@@ -92,12 +92,17 @@ fn task_select_columns(conn: &Connection) -> Result<String, StoreError> {
     } else {
         "NULL"
     };
+    let closing_review_expr = if cols.contains("closing_review") {
+        "closing_review"
+    } else {
+        "0"
+    };
     Ok(format!(
         "task_id, prd_id, title, {desc_expr}, {prio_expr}, {rev_expr}, status, \
          acceptance_criteria_json, verification_contract_json, depends_on_json, \
          conflict_files_json, conflict_groups_json, active_claim_id, block_reason, \
          {closure_expr}, created_at, updated_at, prd_id IN ({SMALL_OWNER_QUERY}), \
-         {approved_prd_rev_expr}, {resubmit_rev_expr}"
+         {approved_prd_rev_expr}, {resubmit_rev_expr}, {closing_review_expr}"
     ))
 }
 
@@ -554,6 +559,7 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
         }
         EventPayload::TaskCreated(data) => {
             let unplanned = data.origin == Some(anvil_core::TaskOrigin::Unplanned);
+            let closing_review = data.origin == Some(anvil_core::TaskOrigin::ClosingReview);
             let owner = small_list_owner(tx)?;
             if unplanned {
                 if data.task_id.prd_prefix() != Some(TaskId::SMALL_LIST)
@@ -573,6 +579,21 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
                         params![data.prd_id.as_str(), TaskId::SMALL_LIST, anvil_core::sha256_hex(b""), &ts_str],
                     )?;
                     upsert_meta(tx, "small_list_owner", data.prd_id.as_str())?;
+                }
+            } else if closing_review {
+                if owner.as_ref() == Some(&data.prd_id)
+                    || data.title.trim().is_empty()
+                    || data.verification_contract.required_commands.is_empty()
+                    || data
+                        .verification_contract
+                        .required_commands
+                        .iter()
+                        .any(|c| c.trim().is_empty())
+                {
+                    return Err(projection_invariant(
+                        event.seq,
+                        "invalid closing-review corrective task",
+                    ));
                 }
             } else if owner.as_ref() == Some(&data.prd_id) {
                 return Err(projection_invariant(
@@ -606,26 +627,32 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
                     depends_on_json, conflict_files_json, conflict_groups_json,
                     active_claim_id, block_reason, closure_resolution,
                     approved_prd_revision, resubmission_required_revision,
-                    created_at, updated_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6, ?7, ?8, ?9, ?10, ?11, NULL, NULL, NULL, ?12, NULL, ?13, ?14)",
+                    closing_review, created_at, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6, ?7, ?8, ?9, ?10, ?11, NULL, NULL, NULL, ?12, NULL, ?13, ?14, ?15)",
                 params![
                     data.task_id.as_str(),
                     data.prd_id.as_str(),
                     &data.title,
                     &data.description,
                     priority,
-                    if unplanned { TaskStatus::Ready } else { TaskStatus::Drafted }.to_string(),
+                    if unplanned || closing_review {
+                        TaskStatus::Ready
+                    } else {
+                        TaskStatus::Drafted
+                    }
+                    .to_string(),
                     &criteria_json,
                     &contract_json,
                     &depends_json,
                     &conflict_json,
                     &groups_json,
                     approved_prd_rev_i64,
+                    i64::from(closing_review),
                     &ts_str,
                     &ts_str,
                 ],
             )?;
-            if !unplanned {
+            if !unplanned && !closing_review {
                 supersede_closing_reviews_for_prd(
                     tx,
                     &data.prd_id,
@@ -2161,7 +2188,10 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
                     test_commit_ref = COALESCE(excluded.test_commit_ref, closing_findings.test_commit_ref),
                     status = excluded.status,
                     status_reason = COALESCE(excluded.status_reason, closing_findings.status_reason),
-                    linked_task_id = COALESCE(excluded.linked_task_id, closing_findings.linked_task_id),
+                    linked_task_id = CASE
+                        WHEN excluded.status = 'awaiting_owner' AND excluded.disputed_reason IS NULL THEN NULL
+                        ELSE COALESCE(excluded.linked_task_id, closing_findings.linked_task_id)
+                    END,
                     disputed_reason = COALESCE(excluded.disputed_reason, closing_findings.disputed_reason),
                     updated_at = excluded.updated_at,
                     event_seq = excluded.event_seq",
@@ -3022,6 +3052,7 @@ fn decode_prd_requirement_row(
 
 struct RawTaskRow {
     unplanned: bool,
+    closing_review: bool,
     task_id: String,
     prd_id: String,
     title: String,
@@ -3046,6 +3077,7 @@ struct RawTaskRow {
 fn read_raw_task_row(r: &Row<'_>) -> rusqlite::Result<RawTaskRow> {
     Ok(RawTaskRow {
         unplanned: r.get(17)?,
+        closing_review: r.get::<_, i64>(20)? != 0,
         task_id: r.get(0)?,
         prd_id: r.get(1)?,
         title: r.get(2)?,
@@ -3136,6 +3168,7 @@ fn decode_task_row(row: RawTaskRow) -> Result<TaskView, StoreError> {
     };
     Ok(TaskView {
         unplanned: row.unplanned,
+        closing_review: row.closing_review,
         task_id: TaskId::new(row.task_id)?,
         prd_id: PrdId::new(row.prd_id)?,
         title: row.title,
