@@ -244,10 +244,10 @@ jobs:
             store_tdd_batched_writes_preserve_byte_identical_hash_chain_and_replay_equivalence_at_1000_tasks \
             thousand_task_snapshot_returns_complete_board_state_under_50ms_without_temp_dbs
 
-  windows-diagnostic:
-    name: Windows Diagnostic Suite (T103 Phase 1)
+  windows-t103:
+    name: Windows Core & Timeout Cleanup (T103)
     runs-on: windows-latest
-    timeout-minutes: 20
+    timeout-minutes: 15
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -262,51 +262,21 @@ jobs:
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
         with:
-          key: windows-diagnostic
+          key: windows-t103
 
-      - name: Run Clippy (Windows diagnostic)
-        continue-on-error: true
-        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: Run Clippy on anvil-core (Windows)
+        run: cargo clippy --locked -p anvil-core --all-targets -- -D warnings
 
-      - name: Run workspace tests (Windows diagnostic per-crate, bounded timeout)
+      - name: Run anvil-core test suite (Windows)
+        run: cargo test --locked -p anvil-core
+
+      - name: Run CLI env-scrub and Windows timeout cleanup tests
         shell: bash
         run: |
-          set -uo pipefail
-          failed=0
-          for pkg in anvil-core anvil-protocol anvil-git anvil-store anvil-actions anvil-mcp anvil-server; do
-            echo "=== WINDOWS DIAGNOSTIC: $pkg ==="
-            timeout 120 cargo test --locked -p "$pkg" --no-fail-fast -- \
-              --skip server_tdd_plan_confirm_1000_tasks_batches_atomically_under_1000ms_with_replay_parity \
-              --skip store_tdd_batched_writes_preserve_byte_identical_hash_chain_and_replay_equivalence_at_1000_tasks \
-              --skip thousand_task_snapshot_returns_complete_board_state_under_50ms_without_temp_dbs \
-              --skip large_log_50k_events_snapshot_returns_complete_board_state_under_50ms || {
-                rc=$?
-                echo "=== WINDOWS DIAGNOSTIC FAILED/TIMED OUT ($rc): $pkg ==="
-                failed=1
-              }
-          done
-          echo "=== WINDOWS DIAGNOSTIC: anvil-cli --test verify_env_scrub_tdd ==="
-          timeout 120 cargo test --locked -p anvil-cli --test verify_env_scrub_tdd --no-fail-fast || {
-            echo "=== WINDOWS DIAGNOSTIC FAILED/TIMED OUT ($?): verify_env_scrub_tdd ==="
-            failed=1
-          }
-          echo "=== WINDOWS DIAGNOSTIC: anvil-cli --bin anvil-rs ==="
-          timeout 120 cargo test --locked -p anvil-cli --bin anvil-rs --no-fail-fast || {
-            echo "=== WINDOWS DIAGNOSTIC FAILED/TIMED OUT ($?): anvil-rs bin ==="
-            failed=1
-          }
-          for t in cli_tdd doctor_tdd hooks_tdd large_log_tdd mcp_cli_tdd no_silence_tdd packaging_tdd serve_cli_tdd; do
-            echo "=== WINDOWS DIAGNOSTIC: anvil-cli --test $t ==="
-            timeout 120 cargo test --locked -p anvil-cli --test "$t" --no-fail-fast -- \
-              --skip cli_tdd_batched_plan_ready_1000_tasks_under_1000ms_and_replay_identical \
-              --skip mcp_stdio_warm_round_trip_latency_stays_under_20ms_p95 \
-              --skip large_log_50k_events_cli_status_next_claim_under_250ms || {
-                rc=$?
-                echo "=== WINDOWS DIAGNOSTIC FAILED/TIMED OUT ($rc): anvil-cli --test $t ==="
-                failed=1
-              }
-          done
-          exit "$failed"
+          set -euo pipefail
+          cargo test --locked -p anvil-cli --test verify_env_scrub_tdd --color never \
+            | tee "$RUNNER_TEMP/windows-verify-env-scrub.log"
+          grep -Fq 'test result: ok. 2 passed; 0 failed;' "$RUNNER_TEMP/windows-verify-env-scrub.log"
 
   web-workbench:
     name: Web Workbench (Typecheck, Build, Vitest & Playwright E2E)

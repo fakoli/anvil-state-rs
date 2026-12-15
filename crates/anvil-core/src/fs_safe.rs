@@ -8,10 +8,16 @@ use std::path::Path;
 
 /// Create a brand-new owner-private directory (`0o700` on Unix), failing if it already exists.
 pub fn create_private_dir(path: &Path) -> io::Result<()> {
-    let mut builder = DirBuilder::new();
     #[cfg(unix)]
-    builder.mode(0o700);
-    builder.create(path)
+    {
+        let mut builder = DirBuilder::new();
+        builder.mode(0o700);
+        builder.create(path)
+    }
+    #[cfg(not(unix))]
+    {
+        DirBuilder::new().create(path)
+    }
 }
 
 /// Fail closed if `path` exists and is a symbolic link (does not follow `path`).

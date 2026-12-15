@@ -1345,8 +1345,47 @@ proptest! {
 
 /// Lets a loaded CI runner start a shell and record the grandchild PID before the deadline.
 /// Must stay well below the 5 s `sleep` that a broken kill would leave running.
+#[cfg(unix)]
 const GRANDCHILD_TIMEOUT: Duration = Duration::from_millis(1500);
+#[cfg(unix)]
 const GRANDCHILD_KILL_LIMIT_MS: u64 = 3200;
+
+/// Lets a loaded Windows CI runner start PowerShell, spawn a grandchild `ping.exe`, and
+/// record PIDs before the timeout fires, while staying far below the 30 s grandchild sleep.
+#[cfg(windows)]
+const WINDOWS_GRANDCHILD_TIMEOUT: Duration = Duration::from_secs(3);
+#[cfg(windows)]
+const WINDOWS_GRANDCHILD_KILL_LIMIT_MS: u64 = 8000;
+
+#[cfg(windows)]
+fn assert_windows_process_terminated(pid: &str) {
+    let tasklist = std::env::var_os("SystemRoot")
+        .or_else(|| std::env::var_os("WINDIR"))
+        .map(|root| {
+            std::path::PathBuf::from(root)
+                .join("System32")
+                .join("tasklist.exe")
+        })
+        .filter(|path| path.is_file())
+        .unwrap_or_else(|| std::path::PathBuf::from("tasklist.exe"));
+    let needle = format!(",\"{pid}\",");
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let output = std::process::Command::new(&tasklist)
+            .args(["/FI", &format!("PID eq {pid}"), "/NH", "/FO", "CSV"])
+            .stdin(std::process::Stdio::null())
+            .output()
+            .expect("invoke tasklist.exe");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        if !stdout.contains(&needle) {
+            return;
+        }
+        if std::time::Instant::now() >= deadline {
+            panic!("Windows process {pid} survived Job Object timeout kill! tasklist={stdout}");
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
 
 #[cfg(unix)]
 fn assert_unix_process_terminated(pid: &str) {
@@ -1468,6 +1507,99 @@ fn verify_timeout_kills_grandchild_process_groups_and_leaked_background_pipes_de
             let gc_pid = std::fs::read_to_string(&pfile).unwrap();
             assert_unix_process_terminated(gc_pid.trim());
         }
+    }
+
+    #[cfg(windows)]
+    {
+        let ps_escape = |p: &std::path::Path| p.display().to_string().replace('\'', "''");
+
+        // 1. Live child + live grandchild: Job Object termination kills the entire process tree.
+        let pid_file = dir.path().join("win_tree.pid");
+        let tmp_file = dir.path().join("win_tree.pid.tmp");
+        let tree_script = dir.path().join("win_tree.ps1");
+        std::fs::write(
+            &tree_script,
+            format!(
+                "$gc = Start-Process -FilePath \"$env:SystemRoot\\System32\\ping.exe\" -ArgumentList '-n','30','127.0.0.1' -NoNewWindow -PassThru\r\n\
+                 Set-Content -Path '{}' -Value \"$PID,$($gc.Id)\" -NoNewline\r\n\
+                 Move-Item -Force '{}' '{}'\r\n\
+                 Start-Sleep -Seconds 30\r\n",
+                ps_escape(&tmp_file),
+                ps_escape(&tmp_file),
+                ps_escape(&pid_file),
+            ),
+        )
+        .unwrap();
+        let tree_exec = runner
+            .run(&CommandSpec {
+                command: format!(
+                    "powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"{}\"",
+                    tree_script.display()
+                ),
+                cwd: dir.path().to_path_buf(),
+                timeout: WINDOWS_GRANDCHILD_TIMEOUT,
+                max_output_bytes: 1024,
+            })
+            .unwrap();
+        assert!(
+            tree_exec.timed_out,
+            "Windows live process tree must time out"
+        );
+        assert_eq!(tree_exec.exit_code, -1);
+        assert!(
+            tree_exec.duration_ms < WINDOWS_GRANDCHILD_KILL_LIMIT_MS,
+            "Windows live process tree took {}ms",
+            tree_exec.duration_ms
+        );
+        let pids = std::fs::read_to_string(&pid_file)
+            .expect("PowerShell script must record child and grandchild PIDs before timeout");
+        for pid in pids.trim().split(',').filter(|s| !s.is_empty()) {
+            assert_windows_process_terminated(pid);
+        }
+
+        // 2. Early-exiting direct child + surviving background grandchild:
+        //    Windows Job Object catches and terminates the orphaned grandchild even after `cmd.exe`
+        //    and `powershell.exe` have already exited.
+        let orphan_pid_file = dir.path().join("win_orphan.pid");
+        let orphan_tmp_file = dir.path().join("win_orphan.pid.tmp");
+        let orphan_script = dir.path().join("win_orphan.ps1");
+        std::fs::write(
+            &orphan_script,
+            format!(
+                "$gc = Start-Process -FilePath \"$env:SystemRoot\\System32\\ping.exe\" -ArgumentList '-n','30','127.0.0.1' -NoNewWindow -PassThru\r\n\
+                 Set-Content -Path '{}' -Value \"$($gc.Id)\" -NoNewline\r\n\
+                 Move-Item -Force '{}' '{}'\r\n\
+                 exit 0\r\n",
+                ps_escape(&orphan_tmp_file),
+                ps_escape(&orphan_tmp_file),
+                ps_escape(&orphan_pid_file),
+            ),
+        )
+        .unwrap();
+        let orphan_exec = runner
+            .run(&CommandSpec {
+                command: format!(
+                    "powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"{}\"",
+                    orphan_script.display()
+                ),
+                cwd: dir.path().to_path_buf(),
+                timeout: WINDOWS_GRANDCHILD_TIMEOUT,
+                max_output_bytes: 1024,
+            })
+            .unwrap();
+        assert!(
+            orphan_exec.timed_out,
+            "Windows orphaned grandchild must trigger Job Object timeout"
+        );
+        assert_eq!(orphan_exec.exit_code, -1);
+        assert!(
+            orphan_exec.duration_ms < WINDOWS_GRANDCHILD_KILL_LIMIT_MS,
+            "Windows orphaned grandchild took {}ms",
+            orphan_exec.duration_ms
+        );
+        let orphan_pid = std::fs::read_to_string(&orphan_pid_file)
+            .expect("PowerShell script must record orphaned grandchild PID before timeout");
+        assert_windows_process_terminated(orphan_pid.trim());
     }
 
     // 4. Zero-byte capture cap drains stdout cleanly without hanging or SIGPIPE deadlock

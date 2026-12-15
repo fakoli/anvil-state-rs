@@ -110,7 +110,9 @@ closing_reviewer: "claude claude-fable-5-2 high"
             .and_then(Path::parent)
             .expect("workspace root")
             .join("Cargo.lock");
-        let lock_text = fs::read_to_string(&lock_path).expect("Cargo.lock must be readable");
+        let lock_text = fs::read_to_string(&lock_path)
+            .expect("Cargo.lock must be readable")
+            .replace("\r\n", "\n");
 
         assert!(
             lock_text.contains("name = \"serde-saphyr\"\nversion = \"3."),
