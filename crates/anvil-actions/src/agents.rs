@@ -650,10 +650,6 @@ pub fn find_executable_in_path(binary: &str, path_var: Option<&OsStr>) -> Option
         if dir.as_os_str().is_empty() {
             continue;
         }
-        let direct = dir.join(binary);
-        if is_executable_file(&direct) {
-            return Some(direct);
-        }
         #[cfg(windows)]
         {
             for ext in &pathext {
@@ -661,6 +657,23 @@ pub fn find_executable_in_path(binary: &str, path_var: Option<&OsStr>) -> Option
                 if is_executable_file(&candidate) {
                     return Some(candidate);
                 }
+            }
+            let lower_bin = binary.to_ascii_lowercase();
+            if pathext
+                .iter()
+                .any(|ext| lower_bin.ends_with(&ext.to_ascii_lowercase()))
+            {
+                let direct = dir.join(binary);
+                if is_executable_file(&direct) {
+                    return Some(direct);
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let direct = dir.join(binary);
+            if is_executable_file(&direct) {
+                return Some(direct);
             }
         }
     }
@@ -717,14 +730,15 @@ pub fn prepare_bounded_command(
 ) -> Result<PreparedAgentCommand, AgentHelperError> {
     let cli = AllowlistedAgentCli::parse(raw_program)?;
     let args = cli.build_headless_args(model, thinking)?;
-    let lookup_path = path_override.map(OsStr::to_os_string).or_else(|| {
-        parent_env
-            .iter()
-            .find(|(k, _)| k.to_str().is_some_and(|s| s.eq_ignore_ascii_case("PATH")))
-            .map(|(_, v)| v.clone())
+    let env = build_scrubbed_execution_env(parent_env, extra_env, path_override);
+    let lookup_path = env.iter().rev().find_map(|(k, v)| {
+        #[cfg(windows)]
+        let is_path = k.to_str().is_some_and(|s| s.eq_ignore_ascii_case("PATH"));
+        #[cfg(not(windows))]
+        let is_path = k.to_str() == Some("PATH");
+        is_path.then(|| v.clone())
     });
     let binary_path = cli.resolve_binary(lookup_path.as_deref())?;
-    let env = build_scrubbed_execution_env(parent_env, extra_env, path_override);
     Ok(PreparedAgentCommand {
         cli,
         binary_path,

@@ -22,9 +22,8 @@ pub use anvil_actions::agents::{
     SCRUBBED_EXECUTION_ENV_VARS, build_scrubbed_execution_env, is_scrubbed_execution_env_var,
 };
 use anvil_actions::agents::{
-    AgentHelperError, AllowlistedAgentCli, is_forbidden_extra_env_var, is_valid_posix_env_key,
-    validate_model_arg as actions_validate_model_arg,
-    validate_thinking_arg as actions_validate_thinking_arg,
+    AgentHelperError, AllowlistedAgentCli, find_executable_in_path, is_forbidden_extra_env_var,
+    is_valid_posix_env_key,
 };
 use anvil_core::{Timestamp, contains_secret_literal, redact_text};
 use anvil_protocol::v2::{HostLogLevelV2, HostLogSourceV2};
@@ -34,7 +33,7 @@ use thiserror::Error;
 use tokio::sync::{Semaphore, watch};
 
 use crate::error::{ApiError, sanitize_message};
-use crate::security::{HostLogRing, find_executable_in_path, generate_hex_token};
+use crate::security::{HostLogRing, generate_hex_token};
 use crate::settings::ensure_no_symlink_target;
 
 /// Maximum concurrently running local harness CLI subprocesses.
@@ -131,7 +130,7 @@ impl LocalHarnessCli {
     ) -> Result<Vec<String>, ExecutionError> {
         self.to_allowlisted()
             .build_headless_args(model, thinking)
-            .map_err(map_agent_helper_error)
+            .map_err(|err| map_agent_helper_error(self, err))
     }
 }
 
@@ -1210,27 +1209,19 @@ fn truncate_utf8_clean(input: &str, max_bytes: usize) -> (String, bool) {
     (input[..cut].to_owned(), true)
 }
 
-fn map_agent_helper_error(err: AgentHelperError) -> ExecutionError {
+fn map_agent_helper_error(harness: LocalHarnessCli, err: AgentHelperError) -> ExecutionError {
     match err {
         AgentHelperError::DisallowedProgram { requested } => {
             ExecutionError::DisallowedHarness { requested }
         }
         AgentHelperError::InvalidModel { reason }
         | AgentHelperError::InvalidThinking { reason } => ExecutionError::InvalidRequest { reason },
-        AgentHelperError::BinaryNotFound { program } => ExecutionError::InvalidRequest {
-            reason: format!("allowlisted CLI executable '{program}' was not found on PATH"),
+        AgentHelperError::BinaryNotFound { program } => ExecutionError::BinaryMissing {
+            harness,
+            binary: program,
+            detail: format!("allowlisted CLI executable '{program}' was not found on PATH"),
         },
     }
-}
-
-#[allow(dead_code)]
-fn validate_model_arg(raw: &str) -> Result<String, ExecutionError> {
-    actions_validate_model_arg(raw).map_err(map_agent_helper_error)
-}
-
-#[allow(dead_code)]
-fn validate_thinking_arg(raw: &str) -> Result<String, ExecutionError> {
-    actions_validate_thinking_arg(raw).map_err(map_agent_helper_error)
 }
 
 #[cfg(unix)]

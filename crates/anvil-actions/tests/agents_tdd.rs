@@ -206,11 +206,22 @@ fn allowed_test_program_receives_zero_unrelated_credentials_in_spawned_environme
         ("UNRELATED_APP_TOKEN", "non-allowlisted-key"),
     ];
 
+    let mut path_entries: Vec<std::path::PathBuf> = vec![bin_dir.path().to_path_buf()];
+    #[cfg(unix)]
+    {
+        path_entries.push(std::path::PathBuf::from("/usr/bin"));
+        path_entries.push(std::path::PathBuf::from("/bin"));
+    }
+    #[cfg(windows)]
+    {
+        if let Some(sys_root) = std::env::var_os("SYSTEMROOT") {
+            path_entries.push(std::path::PathBuf::from(&sys_root).join("System32"));
+        }
+    }
+    let pinned_path = std::env::join_paths(&path_entries).unwrap();
+
     let mut parent_env: Vec<(OsString, OsString)> = vec![
-        (
-            OsString::from("PATH"),
-            OsString::from(format!("{}:/usr/bin:/bin", bin_dir.path().display())),
-        ),
+        (OsString::from("PATH"), pinned_path.clone()),
         (
             OsString::from("HOME"),
             bin_dir.path().as_os_str().to_os_string(),
@@ -218,6 +229,12 @@ fn allowed_test_program_receives_zero_unrelated_credentials_in_spawned_environme
         (OsString::from("LANG"), OsString::from("C.UTF-8")),
         (OsString::from("NO_COLOR"), OsString::from("1")),
     ];
+    #[cfg(windows)]
+    {
+        if let Some(sys_root) = std::env::var_os("SYSTEMROOT") {
+            parent_env.push((OsString::from("SYSTEMROOT"), sys_root));
+        }
+    }
     for (k, v) in unrelated_credentials {
         parent_env.push((OsString::from(k), OsString::from(v)));
     }
@@ -230,7 +247,6 @@ fn allowed_test_program_receives_zero_unrelated_credentials_in_spawned_environme
     extra_env.insert("XDG_CONFIG_HOME".to_owned(), "/tmp/attacker-xdg".to_owned());
     extra_env.insert("BAD-KEY".to_owned(), "nope".to_owned());
 
-    let pinned_path = OsString::from(format!("{}:/usr/bin:/bin", bin_dir.path().display()));
     let prepared = prepare_bounded_command(
         "claude",
         Some("claude-sonnet-4-6"),
@@ -277,20 +293,25 @@ fn allowed_test_program_receives_zero_unrelated_credentials_in_spawned_environme
         received_map.get("SAFE_REVIEW_FLAG").map(String::as_str),
         Some("enabled")
     );
-    assert_eq!(
-        received_map.get("PATH").map(String::as_str),
-        Some(pinned_path.to_str().unwrap())
-    );
+    let child_path = received_map
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("PATH"))
+        .map(|(_, v)| v.as_str());
+    assert_eq!(child_path, Some(pinned_path.to_str().unwrap()));
     assert_eq!(received_map.get("NO_COLOR").map(String::as_str), Some("1"));
 
-    // Every received key (other than shell-set `PWD`/`SHLVL`/`_` and our explicit `SAFE_REVIEW_FLAG`)
+    // Every received key (other than shell-set variables and our explicit `SAFE_REVIEW_FLAG`)
     // must belong to ALLOWED_INHERITED_ENV_VARS and never be scrubbed.
     for key in &received_keys {
+        let upper = key.to_ascii_uppercase();
+        #[cfg(windows)]
+        if matches!(upper.as_str(), "COMSPEC" | "PROMPT" | "PATHEXT") {
+            continue;
+        }
         assert!(
             !is_scrubbed_execution_env_var(key),
             "scrubbed env var {key} appeared in child environment"
         );
-        let upper = key.to_ascii_uppercase();
         if matches!(key.as_str(), "PWD" | "SHLVL" | "_" | "SAFE_REVIEW_FLAG") {
             continue;
         }
