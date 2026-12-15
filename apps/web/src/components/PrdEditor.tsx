@@ -99,6 +99,201 @@ function isValidReference(reference: string): boolean {
   }
 }
 
+function PrdPreApprovalReview({
+  prd,
+  showApproveButton,
+  onApprove,
+}: {
+  prd: PrdDocumentResponseV2;
+  showApproveButton: boolean;
+  onApprove: () => void;
+}) {
+  const isUnapproved = prd.status === "draft" || prd.status === "reviewed";
+  const hasVerifiedDigest = getVerifiedPrdDigest(prd) !== null;
+  const preview = prd.revision_preview;
+  const parseNotices = hasVerifiedDigest ? (prd.parse_notices ?? []) : [];
+  const coverage = hasVerifiedDigest ? prd.coverage : undefined;
+  const verificationWarnings = hasVerifiedDigest ? (prd.verification_warnings ?? []) : [];
+
+  const uncoveredTasks = coverage?.has_any_coverage_marks
+    ? coverage.tasks.filter((task) => task.uncovered.length > 0)
+    : [];
+  const showCoverage = Boolean(
+    coverage &&
+      (uncoveredTasks.length > 0 ||
+        (!coverage.has_any_coverage_marks && coverage.summary_line)),
+  );
+  const showPreview =
+    isUnapproved ||
+    preview?.status === "unavailable" ||
+    Boolean(
+      hasVerifiedDigest &&
+        preview?.status === "available" &&
+        preview.diff &&
+        (preview.diff.added.length > 0 ||
+          preview.diff.changed.length > 0 ||
+          preview.diff.removed.length > 0),
+    );
+
+  if (
+    !showApproveButton &&
+    !showPreview &&
+    parseNotices.length === 0 &&
+    !showCoverage &&
+    verificationWarnings.length === 0
+  ) {
+    return null;
+  }
+
+  const diff = hasVerifiedDigest && preview?.status === "available" ? preview.diff : undefined;
+  const hasTaskChanges = Boolean(
+    diff && (diff.added.length > 0 || diff.changed.length > 0 || diff.removed.length > 0),
+  );
+  const isUnavailable =
+    preview == null ||
+    preview.status === "unavailable" ||
+    (!hasVerifiedDigest && preview.status !== "no_approved_revision") ||
+    (preview.status === "available" && diff == null);
+
+  return (
+    <section
+      className="cockpit-section prd-revision-review"
+      aria-label="PRD revision effects and advisories"
+    >
+      {showPreview && (
+        <div className="cockpit-list">
+          <h3 className="inbox-section-title">Revision Effects</h3>
+          {isUnavailable ? (
+            <div className="inbox-error-card" role="status">
+              <strong>Revision preview unavailable</strong>
+              <p className="cockpit-card-body">
+                {preview?.unavailable_reason ??
+                  "Verified comparison against the approved PRD is unavailable; do not treat this as an unchanged plan."}
+              </p>
+            </div>
+          ) : preview.status === "no_approved_revision" ? (
+            <p className="pane-muted">
+              Initial draft — no previously approved revision to compare.
+            </p>
+          ) : !hasTaskChanges ? (
+            <p className="pane-muted">
+              Verified comparison against approved v{preview.approved_revision ?? 1}: no task
+              changes.
+            </p>
+          ) : (
+            <div className="cockpit-list">
+              <p className="pane-muted">
+                Comparing against approved v{preview.approved_revision ?? 1}: +
+                {diff!.added.length} added, ~{diff!.changed.length} changed, -
+                {diff!.removed.length} removed
+              </p>
+              {diff!.added.map((task) => (
+                <div key={`add-${task.task_id}`} className="cockpit-card">
+                  <div className="cockpit-card-top">
+                    <span>
+                      <strong>+ {task.task_id}</strong> · {task.title}
+                    </span>
+                    <span className="prd-status-pill">added</span>
+                  </div>
+                </div>
+              ))}
+              {diff!.changed.map((task) => (
+                <div key={`chg-${task.task_id}`} className="cockpit-card">
+                  <div className="cockpit-card-top">
+                    <span>
+                      <strong>~ {task.task_id}</strong> · {task.title}
+                    </span>
+                    <span className="prd-status-pill">{task.status ?? "unplanned"}</span>
+                  </div>
+                  {task.changes.map((change, index) => (
+                    <p key={index} className="pane-muted">
+                      <strong>{change.field}:</strong> {change.old} → {change.new}
+                    </p>
+                  ))}
+                </div>
+              ))}
+              {diff!.removed.map((task) => (
+                <div key={`rem-${task.task_id}`} className="cockpit-card">
+                  <div className="cockpit-card-top">
+                    <span>
+                      <strong>- {task.task_id}</strong> · {task.title}
+                    </span>
+                    <span className="prd-status-pill">{task.status ?? "unplanned"}</span>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
+      {parseNotices.length > 0 && (
+        <div className="cockpit-list">
+          <h3 className="inbox-section-title">Unused Text Notices ({parseNotices.length})</h3>
+          {parseNotices.map((notice, index) => (
+            <div key={index} className="cockpit-card" role="status">
+              <span className="pane-muted">
+                Line {notice.line} · {notice.section}
+              </span>
+              <span>{notice.message}</span>
+            </div>
+          ))}
+        </div>
+      )}
+
+      {showCoverage && coverage && (
+        <div className="cockpit-list">
+          <h3 className="inbox-section-title">
+            Criterion Coverage (advisory · {coverage.uncovered_criteria} uncovered)
+          </h3>
+          {coverage.has_any_coverage_marks ? (
+            uncoveredTasks.map((task) => (
+              <div key={task.task_id} className="cockpit-card">
+                <strong>Uncovered criteria ({task.task_id})</strong>
+                {task.uncovered.map((item) => (
+                  <span key={item.index}>
+                    [criterion {item.index}] {item.text}
+                  </span>
+                ))}
+              </div>
+            ))
+          ) : (
+            coverage.summary_line && (
+              <p className="pane-muted" role="status">
+                {coverage.summary_line}
+              </p>
+            )
+          )}
+        </div>
+      )}
+
+      {verificationWarnings.length > 0 && (
+        <div className="cockpit-list">
+          <h3 className="inbox-section-title">
+            Verification Check Warnings ({verificationWarnings.length})
+          </h3>
+          {verificationWarnings.map((warn, index) => (
+            <div key={index} className="cockpit-card" role="status">
+              <span className="pane-muted">
+                Line {warn.line} · {warn.task_id} · {warn.kind}
+              </span>
+              <span>{warn.cause}</span>
+            </div>
+          ))}
+        </div>
+      )}
+
+      {showApproveButton && (
+        <div className="cockpit-action-row">
+          <button type="button" className="btn-primary" onClick={onApprove}>
+            Approve PRD
+          </button>
+        </div>
+      )}
+    </section>
+  );
+}
+
 function PrdInspection({ prd }: { prd: PrdDocumentResponseV2 }) {
   const [profile, setProfile] = useState<"lean" | "standard" | "rich">("standard");
   const sections = prd.rich_context?.sections;
@@ -259,6 +454,8 @@ export function PrdEditor({
   }, [triggerSave, shortcutDisabled]);
 
   const status = prd.status;
+  const approvableStatus = status === "draft" || status === "reviewed" ? status : null;
+  const showApproveButton = canEdit && !dirty && !saving && approvableStatus !== null;
   return (
     <div className="right-editor-shell">
       <div className="right-editor-header">
@@ -267,24 +464,6 @@ export function PrdEditor({
           <span className="prd-status-pill">{prd.status}</span>
           <span className="rev-pill">v{prd.revision}</span>
           {dirty && <span className="draft-pill">Unsaved draft</span>}
-        </div>
-
-        <div className="cockpit-action-row">
-          {canEdit && !dirty && !saving && (status === "draft" || status === "reviewed") && (
-            <button
-              type="button"
-              className="btn-primary"
-              onClick={() =>
-                onRequestPrdAction({
-                  action: "approve",
-                  expected_revision: prd.revision,
-                  expected_status: status,
-                })
-              }
-            >
-              Approve PRD
-            </button>
-          )}
         </div>
       </div>
 
@@ -296,6 +475,21 @@ export function PrdEditor({
 
       <div className="right-editor-scroll">
         <div className="editor-form-stack">
+          {!dirty && markdown === serverMarkdown && (
+            <PrdPreApprovalReview
+              prd={prd}
+              showApproveButton={showApproveButton}
+              onApprove={() => {
+                if (approvableStatus !== null) {
+                  onRequestPrdAction({
+                    action: "approve",
+                    expected_revision: prd.revision,
+                    expected_status: approvableStatus,
+                  });
+                }
+              }}
+            />
+          )}
           {needsReconciliation && (
             <section
               className="inbox-error-card prd-reconcile-panel"
