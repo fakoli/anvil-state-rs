@@ -1,0 +1,66 @@
+{
+  "schema_version": 1,
+  "repository": "fakoli/anvil-state-rs",
+  "workflow": ".github/workflows/release.yml",
+  "platforms": {
+    "linux": {
+      "status": "passed",
+      "run_id": 49473575109,
+      "run_number": 3,
+      "run_url": "https://github.com/fakoli/anvil-state-rs/actions/runs/49473575109",
+      "commit": "96e6e17f6ba243d04d17e075ef78aa8b631c122f",
+      "recorded_at": "2026-12-15T05:56:40Z",
+      "systems": [
+        {
+          "system": "x86_64-unknown-linux-gnu",
+          "result": "passed",
+          "binary_archive": "anvil-rs-0.1.0-x86_64-unknown-linux-gnu.tar.gz",
+          "sha256": "2b25185906f59556dc67571b7907124bf7a9b3046bc8c5ca7d07a77c7c324b7f",
+          "wheel_file": "anvil_state_rs-0.1.0-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl",
+          "wheel_sha256": "9bb7042ebdf0c9b04e27da6c8bdac43ee35c09615041b6beab452bd9ac8264bd",
+          "smoke": {
+            "result": "passed",
+            "task_id": "T001",
+            "completed_tasks": 1,
+            "active_claim_count": 0
+          },
+          "container": {
+            "arch": "linux/amd64",
+            "image_digest": "sha256:181156fa6357330c09a3301f43450fba6666d25de1ed143cbad6b5417fbdd880",
+            "compressed_size_mib": 55.554,
+            "startup_p95_ms": 197.89,
+            "warm_rss_max_mib": 16.211,
+            "result": "passed"
+          }
+        },
+        {
+          "system": "aarch64-unknown-linux-gnu",
+          "result": "passed",
+          "binary_archive": "anvil-rs-0.1.0-aarch64-unknown-linux-gnu.tar.gz",
+          "sha256": "c93dc83b7635ebd0e42c7579ff7f5249c8e2323ba72c57fa301eef56983a9e22",
+          "wheel_file": "anvil_state_rs-0.1.0-py3-none-manylinux2014_aarch64.manylinux_2_17_aarch64.whl",
+          "wheel_sha256": "36a092f9bd41e7edbcb87dcff04c15f955a8f208cc4a8ba829a2176e7a7c4d66",
+          "smoke": {
+            "result": "passed",
+            "task_id": "T001",
+            "completed_tasks": 1,
+            "active_claim_count": 0
+          },
+          "container": {
+            "arch": "linux/arm64",
+            "image_digest": "sha256:ed7664e157a3980f8c23f14427a6e2a51cedd89a5bbe7dbaec0e4d4245c1655c",
+            "compressed_size_mib": 54.58,
+            "startup_p95_ms": 111.58,
+            "warm_rss_max_mib": 13.973,
+            "result": "passed"
+          }
+        }
+      ],
+      "provenance": {
+        "release_bundle_artifact_id": 16849006089,
+        "release_bundle_sha256": "0c8557504368ab275395ce3b508ee0b752e845dce6df2a6532c0ec3e5e33eb69",
+        "rekor_log_url": "https://search.sigstore.dev?logIndex=4413576024"
+      }
+    }
+  }
+}
