@@ -4305,16 +4305,10 @@ fn cli_tdd_retained_commands_cold_start_and_end_to_end() {
     assert!(ok_init, "init failed: {init_json} / {err_init}");
     let state_dir = Path::new(init_json["data"]["state_dir"].as_str().unwrap()).to_path_buf();
 
-    let check_script = Path::new(repo_s).join("check_env.sh");
-    fs::write(
-        &check_script,
-        "test -z \"${PYTEST_ADDOPTS:-}\" && echo ok\n",
-    )
-    .unwrap();
     let verify_cmd = if cfg!(unix) {
         "sh ./check_env.sh"
     } else {
-        "test -f check_env.sh"
+        "git diff --check"
     };
 
     // 3. Author default PRD (with an open question for T006) + named PRD `v2` (cross-PRD dep & file overlap).

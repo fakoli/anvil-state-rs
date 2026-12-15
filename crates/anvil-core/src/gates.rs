@@ -786,6 +786,12 @@ pub fn is_effective_small_check(check: &str) -> bool {
                                 && runner_check(module, tokens) == Some(true)
                         });
                     }
+                    Some("--test") if matches!(program, "node" | "nodejs") => {
+                        return tokens.all(check_input);
+                    }
+                    Some("test") if matches!(program, "bun" | "deno") => {
+                        return tokens.all(check_input);
+                    }
                     first => first,
                 };
                 target.is_some_and(|name| {
