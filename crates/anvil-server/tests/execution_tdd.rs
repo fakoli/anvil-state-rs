@@ -224,18 +224,46 @@ async fn decode_resp<T: DeserializeOwned>(resp: axum::response::Response) -> (St
 #[cfg(unix)]
 #[tokio::test]
 async fn t132_retired_launch_model_plan_and_score_requests_are_rejected_with_zero_agents_started() {
-    let h = ExecHttpHarness::new(true);
-    let bin_dir = h._tmp.path().join("retired-mock-bin");
-    std::fs::create_dir_all(&bin_dir).expect("mkdir mock bin");
-    let spawn_marker = h._tmp.path().join("agent-started.marker");
-    let script = format!(
-        "printf \"started\\n\" >> \"{marker}\"\nexit 0\n",
-        marker = spawn_marker.display()
-    );
-    for cli in ["claude", "codex", "agy", "pi"] {
-        write_mock_script(&bin_dir, cli, &script);
+    if std::env::var_os("ANVIL_T132_MOCK_BIN_CHILD").is_none() {
+        let tmp = TempDir::new().expect("tempdir");
+        let bin_dir = tmp.path().join("retired-mock-bin");
+        std::fs::create_dir_all(&bin_dir).expect("mkdir mock bin");
+        let spawn_marker = tmp.path().join("agent-started.marker");
+        let script = format!(
+            "printf \"started\\n\" >> \"{marker}\"\nexit 0\n",
+            marker = spawn_marker.display()
+        );
+        for cli in ["claude", "codex", "agy", "pi"] {
+            write_mock_script(&bin_dir, cli, &script);
+        }
+        let mut path_entries = vec![bin_dir];
+        if let Some(existing) = std::env::var_os("PATH") {
+            path_entries.extend(std::env::split_paths(&existing));
+        }
+        let mock_path = std::env::join_paths(path_entries).expect("join mock PATH");
+        let exe = std::env::current_exe().expect("current test binary");
+        let output = std::process::Command::new(exe)
+            .arg("--exact")
+            .arg("t132_retired_launch_model_plan_and_score_requests_are_rejected_with_zero_agents_started")
+            .arg("--nocapture")
+            .env("PATH", mock_path)
+            .env("ANVIL_T132_MOCK_BIN_CHILD", "1")
+            .output()
+            .expect("spawn mock-PATH child test");
+        assert!(
+            output.status.success(),
+            "mock-PATH child test failed: stdout={}\nstderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            !spawn_marker.exists(),
+            "retired routes and model-planning refusals must start zero agent processes"
+        );
+        return;
     }
 
+    let h = ExecHttpHarness::new(true);
     let server = h.build_server(true);
     let csrf = server.csrf_token().expect("csrf").to_owned();
     let router = server.router();
@@ -399,12 +427,6 @@ async fn t132_retired_launch_model_plan_and_score_requests_are_rejected_with_zer
     assert!(plan_out.ok);
     assert_eq!(plan_out.llm_generated, 0);
     assert!(plan_out.llm_provider_used.is_none());
-
-    // 5. Proof that ZERO agent processes were started across all retired requests.
-    assert!(
-        !spawn_marker.exists(),
-        "retired routes and model-planning refusals must start zero agent processes"
-    );
 }
 
 #[tokio::test]
