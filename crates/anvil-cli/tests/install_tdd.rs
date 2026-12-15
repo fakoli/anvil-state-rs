@@ -796,6 +796,10 @@ fn install_marker_splice_and_rollback_preserve_prose_and_reject_stray_duplicate_
 
     // 3. Rollback all-or-nothing pre-validation: if `CLAUDE.md` is later corrupted with a
     //    code-fenced marker, `install claude-code --rollback` MUST fail closed BEFORE touching `.mcp.json`!
+    #[allow(
+        clippy::let_underscore_must_use,
+        reason = "AGENTS.md may already be absent before claude-code rollback test setup"
+    )]
     let _ = fs::remove_file(&agents_path);
     let _ = run_json_ok(&home, &proj, &["install", "claude-code", "--write"], &[]);
     let mcp_before = fs::read_to_string(proj.join(".mcp.json")).unwrap();

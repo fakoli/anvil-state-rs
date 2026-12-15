@@ -607,10 +607,11 @@ fn handle_enroll(
     }
 
     let ws = resolve_workspace(&target_global, None)?;
-    let state_meta = fs::symlink_metadata(&ws.state_dir).map_err(|_| {
+    let state_meta = fs::symlink_metadata(&ws.state_dir).map_err(|err| {
         CliError::NotFound(format!(
-            "repository is not initialized (missing Anvil state at {})",
-            ws.state_dir.display()
+            "repository is not initialized (missing Anvil state at {}: {})",
+            ws.state_dir.display(),
+            err.kind()
         ))
     })?;
     if state_meta.file_type().is_symlink() || !state_meta.is_dir() {
@@ -1540,6 +1541,10 @@ fn enforce_startup_wal_mount_policy(
         });
         if let Ok(line) = serde_json::to_string(&diag) {
             let mut stderr = io::stderr().lock();
+            #[allow(
+                clippy::let_underscore_must_use,
+                reason = "best-effort WAL mount diagnostic JSON write to stderr"
+            )]
             let _ = writeln!(stderr, "{line}");
         }
 
@@ -1704,6 +1709,10 @@ fn emit_readiness(info: ReadinessInfo<'_>) -> Result<(), CliError> {
         });
         if let Ok(line) = serde_json::to_string(&diag) {
             let mut stderr = io::stderr().lock();
+            #[allow(
+                clippy::let_underscore_must_use,
+                reason = "best-effort WAL mount diagnostic JSON write to stderr"
+            )]
             let _ = writeln!(stderr, "{line}");
         }
     }
@@ -1728,10 +1737,10 @@ fn decode_http_response_body(headers: &str, raw_body: &[u8]) -> Result<Vec<u8>, 
         };
         let size_line = String::from_utf8_lossy(&raw_body[pos..pos + rel]);
         let hex_part = size_line.split(';').next().unwrap_or("").trim();
-        let len = usize::from_str_radix(hex_part, 16).map_err(|_| {
-            CliError::Server(ServerError::Runtime(
-                "healthcheck received malformed chunked encoding".to_owned(),
-            ))
+        let len = usize::from_str_radix(hex_part, 16).map_err(|err| {
+            CliError::Server(ServerError::Runtime(format!(
+                "healthcheck received malformed chunked encoding ({err})"
+            )))
         })?;
         pos = pos
             .checked_add(rel)
@@ -1888,10 +1897,10 @@ fn handle_healthcheck(
     }
 
     let body_bytes = decode_http_response_body(&header_text, &raw[sep + 4..])?;
-    let payload: serde_json::Value = serde_json::from_slice(&body_bytes).map_err(|_| {
-        CliError::Server(ServerError::Runtime(
-            "healthcheck response body is not valid JSON".to_owned(),
-        ))
+    let payload: serde_json::Value = serde_json::from_slice(&body_bytes).map_err(|err| {
+        CliError::Server(ServerError::Runtime(format!(
+            "healthcheck response body is not valid JSON ({err})"
+        )))
     })?;
     if payload.get("status").and_then(serde_json::Value::as_str) != Some("ok") {
         return Err(CliError::Server(ServerError::Runtime(
@@ -1938,6 +1947,10 @@ fn handle_healthcheck(
 
 async fn shutdown_signal() {
     let ctrl_c = async {
+        #[allow(
+            clippy::let_underscore_must_use,
+            reason = "Ctrl+C signal listener returning Err still triggers graceful shutdown"
+        )]
         let _ = tokio::signal::ctrl_c().await;
     };
 

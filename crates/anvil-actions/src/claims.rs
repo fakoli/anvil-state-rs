@@ -374,8 +374,11 @@ pub fn claim_with_precondition(
     };
 
     let lease_ttl_secs = args.ttl_secs.unwrap_or(
-        i64::try_from(args.config.default_lease_secs)
-            .map_err(|_| invalid_input("The configured lease duration is too large."))?,
+        i64::try_from(args.config.default_lease_secs).map_err(|err| {
+            invalid_input(format!(
+                "The configured lease duration is too large ({err})."
+            ))
+        })?,
     );
     let default_max_age = anvil_core::DEFAULT_MAX_CLAIM_AGE_SECS
         .max(lease_ttl_secs)
@@ -548,6 +551,10 @@ pub fn claim_with_precondition(
         && let Some((ref repo, _)) = git
         && let Some(main_ref) = detect_local_main_ref(repo.worktree_root())
     {
+        #[allow(
+            clippy::let_underscore_must_use,
+            reason = "best-effort cleanup of already-landed worktrees must not fail an already-committed claim"
+        )]
         let _ = cleanup_landed_worktrees(store, repo.worktree_root(), main_ref);
     }
     Ok(ClaimResult {
@@ -1152,6 +1159,10 @@ pub fn cleanup_landed_worktrees(
                             .is_ok_and(|s| s.is_landed())
                     });
                 if safe_to_delete {
+                    #[allow(
+                        clippy::let_underscore_must_use,
+                        reason = "best-effort branch deletion after worktree removal; branch may already be absent or checked out elsewhere"
+                    )]
                     let _ = clean_git_command(repo_dir)
                         .args(["branch", "-D", "--", branch.trim()])
                         .output();

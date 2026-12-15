@@ -25,6 +25,20 @@ use crate::workspace::{
 
 const DEFAULT_LIST_LIMIT: usize = 50;
 
+fn push_fmt(buf: &mut String, args: std::fmt::Arguments<'_>) {
+    #[allow(
+        clippy::let_underscore_must_use,
+        reason = "fmt::Write for String is infallible"
+    )]
+    let _ = buf.write_fmt(args);
+}
+
+macro_rules! append_fmt {
+    ($dst:expr, $($arg:tt)*) => {
+        push_fmt(&mut $dst, format_args!($($arg)*))
+    };
+}
+
 #[derive(Debug, Clone, Copy, ValueEnum)]
 pub enum WorktreeKindArg {
     Primary,
@@ -353,13 +367,15 @@ fn task_overlaps(
             continue;
         }
         let holder = holders.get(&other.task_id);
-        let _ = write!(
+        push_fmt(
             text,
-            "\n  {}{} ({}): {}",
-            other.task_id,
-            unplanned_marker(other.unplanned),
-            holder.map_or_else(|| "planned".to_owned(), |actor| format!("held by {actor}")),
-            reasons.join(", ")
+            format_args!(
+                "\n  {}{} ({}): {}",
+                other.task_id,
+                unplanned_marker(other.unplanned),
+                holder.map_or_else(|| "planned".to_owned(), |actor| format!("held by {actor}")),
+                reasons.join(", ")
+            ),
         );
         overlaps.push(json!({
             "task_id": other.task_id,
@@ -402,7 +418,7 @@ pub fn handle_show(
         .map(TaskId::as_str)
         .collect::<Vec<_>>()
         .join(", ");
-    let _ = write!(
+    append_fmt!(
         text,
         "\nDependencies: {}",
         if dependencies.is_empty() {
@@ -440,7 +456,7 @@ pub fn handle_show(
         } else {
             ""
         };
-        let _ = write!(
+        append_fmt!(
             text,
             "\n  - {}{}",
             anvil_core::packets::display_verification_command(command),
@@ -450,23 +466,23 @@ pub fn handle_show(
     if let Some(ref checked) = check_status.checked_commit {
         if check_status.head_unchecked {
             let head = check_status.head_commit.as_deref().unwrap_or("unknown");
-            let _ = write!(
+            append_fmt!(
                 text,
                 "\nProof: checked {checked}; branch head {head} is unchecked"
             );
         } else {
-            let _ = write!(text, "\nProof: checked {checked}");
+            append_fmt!(text, "\nProof: checked {checked}");
         }
     }
     if !check_status.dirty_paths.is_empty() {
-        let _ = write!(
+        append_fmt!(
             text,
             "\nUncommitted changes: {}",
             check_status.dirty_paths.join(", ")
         );
     }
     if let Some(ref pending) = check_status.pending_check {
-        let _ = write!(
+        append_fmt!(
             text,
             "\nPending check: {} ({}) for {}",
             pending.check_id,
@@ -523,7 +539,7 @@ pub fn handle_show(
             } else {
                 format!(" [{}]", tags.join(", "))
             };
-            let _ = write!(
+            append_fmt!(
                 text,
                 "\n  - {}: {display_label}{suffix}",
                 anvil_core::packets::display_verification_command(&cr.command),
@@ -542,7 +558,7 @@ pub fn handle_show(
                 "recorded_at": cr.recorded_at,
             }));
         }
-        let _ = write!(text, "\nNote: {local_machine_statement}");
+        append_fmt!(text, "\nNote: {local_machine_statement}");
     }
     let labels = store.list_task_labels(Some(&task_id)).unwrap_or_default();
     let landing = store
@@ -586,16 +602,16 @@ pub fn handle_show(
             } else {
                 None
             };
-            let _ = write!(
+            append_fmt!(
                 text,
                 "\nOwner decision: {decision_kind} by {}",
                 lbl.recorded_by
             );
             if let Some(ref reason) = lbl.detail {
-                let _ = write!(text, " ({reason})");
+                append_fmt!(text, " ({reason})");
             }
             if !failed_checks.is_empty() {
-                let _ = write!(text, " [failed: {}]", failed_checks.join(", "));
+                append_fmt!(text, " [failed: {}]", failed_checks.join(", "));
             }
             owner_decisions.push(json!({
                 "decision": decision_kind,
@@ -630,18 +646,18 @@ pub fn handle_show(
             && last_dismiss_seq.is_some_and(|ds| lbl.seq <= ds);
         let dismissed_suffix = if dismissed { " [dismissed]" } else { "" };
         if let (Some(old), Some(new)) = (&lbl.replaced_check_old, &lbl.replaced_check_new) {
-            let _ = write!(
+            append_fmt!(
                 text,
                 "\nLabel: {} ({old} -> {new}){dismissed_suffix}",
                 lbl.label
             );
         } else {
-            let _ = write!(text, "\nLabel: {}{dismissed_suffix}", lbl.label);
+            append_fmt!(text, "\nLabel: {}{dismissed_suffix}", lbl.label);
         }
     }
     let changed_tests_vec: Vec<String> = changed_tests.into_iter().collect();
     if !changed_tests_vec.is_empty() {
-        let _ = write!(text, "\nChanged tests: {}", changed_tests_vec.join(", "));
+        append_fmt!(text, "\nChanged tests: {}", changed_tests_vec.join(", "));
     }
     let declared_set: std::collections::HashSet<String> = task
         .conflict_files
@@ -670,7 +686,7 @@ pub fn handle_show(
     }
     let undeclared_changed_files: Vec<String> = undeclared_set.into_iter().collect();
     if !undeclared_changed_files.is_empty() {
-        let _ = write!(
+        append_fmt!(
             text,
             "\nUndeclared changed files: {}",
             undeclared_changed_files.join(", ")
@@ -678,9 +694,9 @@ pub fn handle_show(
     }
     if let Some(ref land) = landing {
         if land.unchecked_commits {
-            let _ = write!(text, "\nLanding: landed (merged with unchecked commits)");
+            append_fmt!(text, "\nLanding: landed (merged with unchecked commits)");
         } else {
-            let _ = write!(text, "\nLanding: landed");
+            append_fmt!(text, "\nLanding: landed");
         }
     }
     let overlaps = task_overlaps(task, &tasks, &holders, &mut text);
@@ -706,9 +722,9 @@ pub fn handle_show(
         Vec::new()
     };
     if !uncovered_criteria.is_empty() {
-        let _ = write!(text, "\nUncovered criteria:");
+        append_fmt!(text, "\nUncovered criteria:");
         for item in &uncovered_criteria {
-            let _ = write!(text, "\n- [criterion {}] {}", item.index, item.text);
+            append_fmt!(text, "\n- [criterion {}] {}", item.index, item.text);
         }
     }
 
@@ -891,7 +907,7 @@ pub fn handle_add(
     let mut text = format!("Added {} [unplanned]", result.task_id);
     let mut data = if let Some(claim) = result.claim {
         let (description, payload) = claim_output(claim, ClaimIsolationMode::Auto);
-        let _ = write!(text, "\n{description}");
+        append_fmt!(text, "\n{description}");
         payload
     } else {
         json!({"status": "ready"})
@@ -1049,7 +1065,7 @@ fn claim_output(result: ClaimResult, mode: ClaimIsolationMode) -> (String, Value
         claim.lease_expires_at
     );
     if let Some(worktree) = prepared {
-        let _ = write!(
+        append_fmt!(
             text,
             "\nWorktree {} on {}. Start {}.",
             worktree.worktree_root.display(),
@@ -1057,30 +1073,30 @@ fn claim_output(result: ClaimResult, mode: ClaimIsolationMode) -> (String, Value
             worktree.start_sha
         );
         if let Some(fallback) = worktree.fallback_reason {
-            let _ = write!(
+            append_fmt!(
                 text,
                 " Using the local default {} ({fallback}).",
                 worktree.base_sha
             );
         } else {
-            let _ = write!(text, " Fetched default {}.", worktree.base_sha);
+            append_fmt!(text, " Fetched default {}.", worktree.base_sha);
         }
         if worktree.action == IsolationAction::ReuseAnvilWorktree {
             let commits = worktree.commits_ahead;
             let files = dirty_paths.len();
-            let _ = write!(
+            append_fmt!(
                 text,
                 "\nResumed with {commits} commit{} and {files} uncommitted file{}.",
                 if commits == 1 { "" } else { "s" },
                 if files == 1 { "" } else { "s" }
             );
             for path in dirty_paths {
-                let _ = write!(text, "\n  {path:?}");
+                append_fmt!(text, "\n  {path:?}");
             }
         }
     }
     if let Some(warning) = claim.overlap_warning() {
-        let _ = write!(text, "\n{warning}");
+        append_fmt!(text, "\n{warning}");
     }
     (
         text,
@@ -1300,6 +1316,10 @@ pub fn handle_packet(
     if redact_json_value(&data) != data {
         return Err(PacketError::UnsafeMandatoryContext.into());
     }
+    #[allow(
+        clippy::map_err_ignore,
+        reason = "PacketError::DeliveryLimit is a unit variant summarizing canonical JSON delivery-bound failure"
+    )]
     canonical_json_bytes(&JsonOkEnvelope {
         ok: true,
         command: "packet",

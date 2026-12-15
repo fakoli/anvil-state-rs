@@ -1023,8 +1023,20 @@ fn handle_doctor_repair(
 
     if !args.yes {
         let mut stderr = std::io::stderr();
+        #[allow(
+            clippy::let_underscore_must_use,
+            reason = "best-effort interactive prompt write to stderr; confirmation still requires explicit stdin yes"
+        )]
         let _ = writeln!(stderr, "{}", summary_lines.join("\n"));
+        #[allow(
+            clippy::let_underscore_must_use,
+            reason = "best-effort interactive prompt write to stderr; confirmation still requires explicit stdin yes"
+        )]
         let _ = write!(stderr, "Proceed with repair? [y/N]: ");
+        #[allow(
+            clippy::let_underscore_must_use,
+            reason = "best-effort stderr flush before reading interactive repair confirmation"
+        )]
         let _ = stderr.flush();
 
         let mut line = String::new();

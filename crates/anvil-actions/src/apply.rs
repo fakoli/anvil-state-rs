@@ -313,7 +313,7 @@ pub fn apply_reject(
                 continue;
             };
             if let Ok(dep_claim) = store.get_claim(dep_claim_id) {
-                let _ = anvil_core::record_notice(
+                crate::record_notice_or_warn(
                     store.state_dir(),
                     anvil_core::NoticeInput {
                         kind: anvil_core::NoticeKind::OneTimeEvent,

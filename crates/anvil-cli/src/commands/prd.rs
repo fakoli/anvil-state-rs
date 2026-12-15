@@ -476,11 +476,10 @@ fn read_draft_base_sidecar(draft_path: &Path) -> Result<Option<PrdDraftBaseSidec
     }
     let sidecar_path = draft_base_sidecar_path(draft_path);
     let raw = read_bounded_utf8_with_limit(&sidecar_path, MAX_DRAFT_BASE_SIDECAR_BYTES)?;
-    let mut parsed: PrdDraftBaseSidecar = serde_json::from_str(&raw).map_err(|_| {
-        CliError::InvalidInput(
-            "PRD draft base sidecar is malformed; compare with current submission and reconcile."
-                .to_owned(),
-        )
+    let mut parsed: PrdDraftBaseSidecar = serde_json::from_str(&raw).map_err(|err| {
+        CliError::InvalidInput(format!(
+            "PRD draft base sidecar is malformed ({err}); compare with current submission and reconcile."
+        ))
     })?;
     parsed.base_source_sha256 = parsed.base_source_sha256.trim().to_ascii_lowercase();
     if parsed.schema_version != DRAFT_BASE_SIDECAR_SCHEMA_VERSION
@@ -780,6 +779,10 @@ pub fn handle_prd(
             // skips system temp paths and `ANVIL_WEB_AUTO_ENROLL=0`, never overwrites `config`/`web_ui`,
             // and never fails `prd parse`.
             if let Ok(status) = store.status() {
+                #[allow(
+                    clippy::let_underscore_must_use,
+                    reason = "best-effort web catalog auto-enrollment must never fail prd parse"
+                )]
                 let _ = anvil_mcp::serve_catalog::auto_enroll_prd_workspace(
                     &ws.repo_root,
                     &ws.checkout_root,
@@ -819,11 +822,19 @@ pub fn handle_prd(
                 base_source_sha256: prd_view.content_sha256.clone(),
             };
             if used_sidecar || sidecar_exists || is_managed_source {
+                #[allow(
+                    clippy::let_underscore_must_use,
+                    reason = "best-effort draft base sidecar update after PRD commit succeeded"
+                )]
                 let _ = write_draft_base_sidecar(&source_path, &updated_sidecar);
             }
             if !is_managed_source && matches!(outcome, PrdSyncOutcome::Created { .. }) {
                 // Seed the managed file's sidecar on initial creation so a later local edit to
                 // the managed default path carries rev 1's base automatically.
+                #[allow(
+                    clippy::let_underscore_must_use,
+                    reason = "best-effort managed draft base sidecar seeding after PRD creation succeeded"
+                )]
                 let _ = write_draft_base_sidecar(managed_path, &updated_sidecar);
             }
 

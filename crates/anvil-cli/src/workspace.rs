@@ -880,6 +880,10 @@ impl TempFileCleanupGuard {
 impl Drop for TempFileCleanupGuard {
     fn drop(&mut self) {
         if let Some(ref p) = self.path {
+            #[allow(
+                clippy::let_underscore_must_use,
+                reason = "Drop cannot propagate cleanup IO errors for uncommitted temp file"
+            )]
             let _ = fs::remove_file(p);
         }
     }
@@ -950,6 +954,10 @@ fn sync_parent_dir_best_effort(dir: &Path) {
         opts.read(true)
             .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW);
         if let Ok(handle) = opts.open(dir) {
+            #[allow(
+                clippy::let_underscore_must_use,
+                reason = "best-effort parent directory fsync after atomic rename; some filesystems return EINVAL"
+            )]
             let _ = handle.sync_all();
         }
     }

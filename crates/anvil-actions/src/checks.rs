@@ -1301,6 +1301,10 @@ fn prepare_clean_copy(
                 paths.clean_copy_dir.display()
             ))
         })?;
+        #[allow(
+            clippy::let_underscore_must_use,
+            reason = "setup hash file may already be absent when wiping clean copy for --fresh"
+        )]
         let _ = fs::remove_file(&paths.setup_hash_path);
     }
 

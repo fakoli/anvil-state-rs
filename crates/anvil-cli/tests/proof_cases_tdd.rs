@@ -330,6 +330,10 @@ impl StdioMcpClient {
 impl Drop for StdioMcpClient {
     fn drop(&mut self) {
         drop(self.stdin.take());
+        #[allow(
+            clippy::let_underscore_must_use,
+            reason = "Drop cannot propagate child wait errors during test cleanup"
+        )]
         let _ = self.child.wait();
     }
 }

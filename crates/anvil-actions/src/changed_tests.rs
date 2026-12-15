@@ -9,7 +9,7 @@ use std::time::Duration;
 use anvil_core::verify::{CommandSpec, LocalCommandRunner, MAX_OUTPUT_BYTES};
 use anvil_core::{
     ActorId, AnvilConfig, NoticeInput, NoticeKind, TaskId, TaskLabelRecordedData, Timestamp,
-    VerifyError, record_notice, redact_text,
+    VerifyError, redact_text,
 };
 use anvil_store::Store;
 
@@ -246,7 +246,7 @@ pub fn evaluate_changed_tests_and_review(
         store.record_task_label(label, req.actor.clone(), req.now)?;
     }
     for notice in deferred.pending_notices {
-        let _ = record_notice(store.state_dir(), notice, req.now);
+        crate::record_notice_or_warn(store.state_dir(), notice, req.now);
     }
     Ok(deferred.evaluation)
 }
@@ -655,6 +655,10 @@ struct RemoveDirOnDrop(PathBuf);
 
 impl Drop for RemoveDirOnDrop {
     fn drop(&mut self) {
+        #[allow(
+            clippy::let_underscore_must_use,
+            reason = "Drop cannot propagate cleanup IO errors for temporary original-tests checkout"
+        )]
         let _ = std::fs::remove_dir_all(&self.0);
     }
 }

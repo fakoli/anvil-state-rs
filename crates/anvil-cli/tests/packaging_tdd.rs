@@ -1367,10 +1367,10 @@ fn validate_dockerfile_hardening(content: &str) -> Result<(), String> {
         .ok_or_else(|| format!("runtime USER `{final_user}` must specify numeric UID:GID"))?;
     let uid: u32 = uid_str
         .parse()
-        .map_err(|_| format!("runtime USER UID `{uid_str}` must be numeric"))?;
+        .map_err(|err| format!("runtime USER UID `{uid_str}` must be numeric ({err})"))?;
     let gid: u32 = gid_str
         .parse()
-        .map_err(|_| format!("runtime USER GID `{gid_str}` must be numeric"))?;
+        .map_err(|err| format!("runtime USER GID `{gid_str}` must be numeric ({err})"))?;
     if uid == 0 || gid == 0 {
         return Err(format!(
             "runtime USER `{final_user}` must be non-root (UID != 0 and GID != 0)"
@@ -1576,10 +1576,10 @@ fn validate_compose_hardening(raw_yaml: &str) -> Result<(), String> {
         .ok_or_else(|| format!("services.anvil-web user `{user}` must be UID:GID"))?;
     let uid: u32 = uid_s
         .parse()
-        .map_err(|_| format!("non-numeric UID `{uid_s}`"))?;
+        .map_err(|err| format!("non-numeric UID `{uid_s}` ({err})"))?;
     let gid: u32 = gid_s
         .parse()
-        .map_err(|_| format!("non-numeric GID `{gid_s}`"))?;
+        .map_err(|err| format!("non-numeric GID `{gid_s}` ({err})"))?;
     if uid == 0 || gid == 0 {
         return Err(format!("services.anvil-web user `{user}` must be non-root"));
     }
