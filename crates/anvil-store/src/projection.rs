@@ -2192,7 +2192,10 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
                         WHEN excluded.status = 'awaiting_owner' AND excluded.disputed_reason IS NULL THEN NULL
                         ELSE COALESCE(excluded.linked_task_id, closing_findings.linked_task_id)
                     END,
-                    disputed_reason = COALESCE(excluded.disputed_reason, closing_findings.disputed_reason),
+                    disputed_reason = CASE
+                        WHEN excluded.status = 'linked' AND excluded.disputed_reason IS NULL THEN NULL
+                        ELSE COALESCE(excluded.disputed_reason, closing_findings.disputed_reason)
+                    END,
                     updated_at = excluded.updated_at,
                     event_seq = excluded.event_seq",
                 params![

@@ -207,6 +207,8 @@ pub struct ClosingPollReport {
     pub expired: bool,
     /// True when the waiter should stay alive for another poll tick.
     pub should_continue: bool,
+    /// Post-landing / linked-work watch actions executed on this tick (`T004`, `R010`, `R014`).
+    pub finding_watch: crate::findings::ClosingFindingWatchReport,
 }
 
 /// Outcome of [`ensure_closing_waiter_running`].
@@ -416,7 +418,7 @@ pub fn has_pending_closing_work(
             | PrdClosingReadiness::AlreadyRecorded { .. } => {}
         }
     }
-    Ok(false)
+    crate::findings::has_active_linked_closing_findings(store)
 }
 
 /// Non-blocking single local check run by the existing check worker after draining queued task
@@ -574,6 +576,15 @@ pub fn poll_closing_once(
             | PrdClosingReadiness::NoFinishedTasks
             | PrdClosingReadiness::AlreadyRecorded { .. } => {}
         }
+    }
+    if !needs_fetch
+        && crate::findings::has_unlanded_done_linked_closing_findings(
+            store,
+            repo_dir,
+            &config.main_ref,
+        )?
+    {
+        needs_fetch = true;
     }
 
     // Network I/O runs WITHOUT holding `closing-waiter.lock` (`F002`), serialized across
@@ -768,7 +779,8 @@ pub fn poll_closing_once(
     }
 
     let expired = !expired_prds.is_empty() && waiting_prds.len() == expired_prds.len();
-    let should_continue = !waiting_prds.is_empty() && !expired;
+    let prd_should_continue = !waiting_prds.is_empty() && !expired;
+    let has_linked_findings = crate::findings::has_active_linked_closing_findings(store)?;
 
     if mark_running {
         if expired {
@@ -788,16 +800,35 @@ pub fn poll_closing_once(
                 },
                 now,
             );
-            state.running = false;
-            state.pid = None;
+            if !has_linked_findings {
+                state.running = false;
+                state.pid = None;
+            }
             state.expired_at = Some(now);
-        } else if !should_continue {
+        } else if !prd_should_continue && !has_linked_findings {
             state.running = false;
             state.pid = None;
         }
     }
 
     save_waiter_state(&paths, &state)?;
+    drop(_lock);
+
+    // Watch linked tasks and corrective tasks outside `closing-waiter.lock` (`T004`, `R010`, `R014`).
+    let finding_watch = if has_linked_findings {
+        crate::findings::poll_closing_findings_once(store, repo_dir, &config.main_ref, actor, now)?
+    } else {
+        crate::findings::ClosingFindingWatchReport::default()
+    };
+
+    let should_continue = prd_should_continue || finding_watch.waiting_count > 0;
+    if mark_running && has_linked_findings && !should_continue {
+        let _lock = acquire_closing_waiter_lock(&paths)?;
+        let mut latest_state = load_waiter_state(&paths.closing_waiter_state_path)?;
+        latest_state.running = false;
+        latest_state.pid = None;
+        save_waiter_state(&paths, &latest_state)?;
+    }
 
     Ok(ClosingPollReport {
         checked_at: now,
@@ -807,6 +838,7 @@ pub fn poll_closing_once(
         waiting_prds,
         expired,
         should_continue,
+        finding_watch,
     })
 }
 
@@ -1184,7 +1216,7 @@ pub(crate) fn git_command(repo_dir: &Path) -> Command {
     cmd
 }
 
-fn commit_exists_in_repo(repo_dir: &Path, oid: &str) -> bool {
+pub(crate) fn commit_exists_in_repo(repo_dir: &Path, oid: &str) -> bool {
     if !is_safe_git_arg(oid) {
         return false;
     }
@@ -1194,7 +1226,7 @@ fn commit_exists_in_repo(repo_dir: &Path, oid: &str) -> bool {
         .is_ok_and(|out| out.status.success())
 }
 
-fn resolve_ref_oid(repo_dir: &Path, git_ref: &str) -> Option<String> {
+pub(crate) fn resolve_ref_oid(repo_dir: &Path, git_ref: &str) -> Option<String> {
     if !is_safe_git_arg(git_ref) {
         return None;
     }
@@ -1704,7 +1736,7 @@ fn validate_closing_review_id(review_id: &str) -> Result<(), Refusal> {
     Ok(())
 }
 
-fn ensure_private_dir(path: &Path, label: &str) -> Result<(), Refusal> {
+pub(crate) fn ensure_private_dir(path: &Path, label: &str) -> Result<(), Refusal> {
     ensure_not_symlink(path).map_err(|err| {
         Refusal::new(RefusalKind::IoError).with_detail(format!("{label} {}: {err}", path.display()))
     })?;
@@ -1771,7 +1803,7 @@ fn run_closing_git(
     run_closing_git_os(repo_dir, &os_args, extra_env)
 }
 
-fn materialize_isolated_commit_copy(
+pub(crate) fn materialize_isolated_commit_copy(
     source_repo_dir: &Path,
     copy_dir: &Path,
     integrated_commit: &str,
