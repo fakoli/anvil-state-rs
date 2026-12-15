@@ -1322,48 +1322,32 @@ fn t002_each_qualified_program_runs_once_with_exact_args_and_no_fallback() {
     use anvil_core::ClosingAttemptOutcome;
 
     let cases = [
-        (
-            AllowlistedAgentCli::Claude,
-            "claude-fable-5-2",
-            "high",
-            "acceptEdits",
-        ),
-        (
-            AllowlistedAgentCli::Codex,
-            "gpt-6-astra",
-            "xhigh",
-            "workspace-write",
-        ),
-        (
-            AllowlistedAgentCli::Agy,
-            "gemini-4-neon",
-            "medium",
-            "accept-edits",
-        ),
-        (
-            AllowlistedAgentCli::Pi,
-            "claude-fable-5-2",
-            "low",
-            "read,bash,edit,write",
-        ),
+        (AllowlistedAgentCli::Claude, "claude-fable-5-2", "high"),
+        (AllowlistedAgentCli::Codex, "gpt-6-astra", "xhigh"),
+        (AllowlistedAgentCli::Agy, "gemini-4-neon", "medium"),
+        (AllowlistedAgentCli::Pi, "claude-fable-5-2", "low"),
     ];
 
     let runner = ActorId::new("closing-runner").unwrap();
 
-    for (cli, model, effort, expected_flag) in cases {
+    for (cli, model, effort) in cases {
         let dir = tempfile::tempdir().unwrap();
         let (repo, _state_dir, store, review, _c1, _c1_tree) =
             setup_t002_repo_and_due_review(dir.path(), "prog");
         let stub_bin = dir.path().join("bin");
         fs::create_dir_all(&stub_bin).unwrap();
         let call_log = dir.path().join("invocations.log");
+        let argv_log = dir.path().join("argv.log");
 
         // Install stubs for ALL four programs so any fallback invocation would be caught.
+        // Each stub asserts cwd is the isolated run_dir (containing INSTRUCTIONS.md and copy/)
+        // and writes findings.json directly inside cwd so workspace-write sandboxes work (F1).
         for prog in AllowlistedAgentCli::ALL {
             let body = format!(
-                "cat >/dev/null\nprintf '%s|%s\\n' '{}' \"$*\" >> '{}'\nprintf '{{\"requirements\":[],\"findings\":[]}}\\n' > ../findings.json\n",
+                "cat >/dev/null\n[ -f INSTRUCTIONS.md ] && [ -d copy ] || exit 97\nprintf '%s\\n' '{}' >> '{}'\nprintf '%s\\n' \"$@\" > '{}'\nprintf '{{\"requirements\":[],\"findings\":[]}}\\n' > findings.json\n",
                 prog.binary_name(),
-                call_log.display()
+                call_log.display(),
+                argv_log.display()
             );
             write_stub_executable(&stub_bin, prog.binary_name(), &body);
         }
@@ -1398,7 +1382,10 @@ fn t002_each_qualified_program_runs_once_with_exact_args_and_no_fallback() {
             outcome.failure_reason
         );
         assert_eq!(outcome.attempts, 1);
-        assert_eq!(outcome.final_outcome, ClosingAttemptOutcome::Succeeded);
+        assert_eq!(
+            outcome.final_outcome,
+            Some(ClosingAttemptOutcome::Succeeded)
+        );
         assert!(
             outcome
                 .findings_json
@@ -1408,24 +1395,28 @@ fn t002_each_qualified_program_runs_once_with_exact_args_and_no_fallback() {
         );
         assert!(outcome.cleanup.removed_run_dir);
 
-        let lines: Vec<String> = fs::read_to_string(&call_log)
+        let invoked: Vec<String> = fs::read_to_string(&call_log)
             .unwrap()
             .lines()
             .map(ToOwned::to_owned)
             .collect();
         assert_eq!(
-            lines.len(),
-            1,
-            "expected exactly 1 invocation for {}",
+            invoked,
+            vec![cli.binary_name().to_owned()],
+            "expected exactly 1 invocation of {}",
             cli.binary_name()
         );
-        assert!(lines[0].starts_with(&format!("{}|", cli.binary_name())));
-        assert!(lines[0].contains(model), "missing model in {}", lines[0]);
-        assert!(lines[0].contains(effort), "missing effort in {}", lines[0]);
-        assert!(
-            lines[0].contains(expected_flag),
-            "missing write-mode flag in {}",
-            lines[0]
+        let captured_argv: Vec<String> = fs::read_to_string(&argv_log)
+            .unwrap()
+            .lines()
+            .map(ToOwned::to_owned)
+            .collect();
+        let expected_argv = cli.build_closing_review_args(model, effort).unwrap();
+        assert_eq!(
+            captured_argv,
+            expected_argv,
+            "exact argv mismatch for {}",
+            cli.binary_name()
         );
 
         // Unqualified program must fail closed with zero fallback invocations.
@@ -1453,6 +1444,29 @@ fn t002_each_qualified_program_runs_once_with_exact_args_and_no_fallback() {
             "unqualified program must NOT fall back to any other CLI"
         );
     }
+
+    // Unset closing_reviewer records NotReviewed with attempts=0 and final_outcome=None (F6).
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let (repo, _state_dir, store, review, _c1, _c1_tree) =
+            setup_t002_repo_and_due_review(dir.path(), "unset");
+        let outcome = run_closing_review(
+            &store,
+            &repo,
+            &review,
+            None,
+            &AllowlistedAgentCli::ALL,
+            &[],
+            None,
+            &ClosingRunConfig::default(),
+            &runner,
+            Timestamp::now(),
+        )
+        .unwrap();
+        assert!(!outcome.succeeded);
+        assert_eq!(outcome.attempts, 0);
+        assert_eq!(outcome.final_outcome, None);
+    }
 }
 
 #[cfg(unix)]
@@ -1475,7 +1489,7 @@ fn t002_retry_on_crash_or_unreadable_and_not_reviewed_with_notice_after_second_f
         fs::create_dir_all(&stub_bin).unwrap();
         let counter_file = dir.path().join("count");
         let body = format!(
-            "cat >/dev/null\nif [ ! -f '{}' ]; then\n  touch '{}'\n  exit 1\nfi\nprintf '{{\"findings\":[]}}\\n' > ../findings.json\n",
+            "cat >/dev/null\nif [ ! -f '{}' ]; then\n  touch '{}'\n  exit 1\nfi\nprintf '{{\"findings\":[]}}\\n' > findings.json\n",
             counter_file.display(),
             counter_file.display()
         );
@@ -1528,7 +1542,7 @@ fn t002_retry_on_crash_or_unreadable_and_not_reviewed_with_notice_after_second_f
         write_stub_executable(
             &stub_bin,
             "claude",
-            "cat >/dev/null\nprintf 'not-valid-json' > ../findings.json\n",
+            "cat >/dev/null\nprintf 'not-valid-json' > findings.json\n",
         );
         let path_override =
             std::env::join_paths([stub_bin.as_path(), Path::new("/usr/bin"), Path::new("/bin")])
@@ -1556,7 +1570,7 @@ fn t002_retry_on_crash_or_unreadable_and_not_reviewed_with_notice_after_second_f
         assert_eq!(outcome.attempts, 2);
         assert_eq!(
             outcome.final_outcome,
-            ClosingAttemptOutcome::UnreadableReport
+            Some(ClosingAttemptOutcome::UnreadableReport)
         );
         assert!(outcome.cleanup.removed_run_dir);
 
@@ -1573,6 +1587,35 @@ fn t002_retry_on_crash_or_unreadable_and_not_reviewed_with_notice_after_second_f
             .filter(|n| n.code == NOTICE_CLOSING_REVIEW_FAILED)
             .collect();
         assert_eq!(failed_notices.len(), 1);
+
+        // Re-running with a stale Due snapshot after review became terminal must refuse
+        // and must NOT emit a second failure notice (F4).
+        let stale_err = run_closing_review(
+            &store,
+            &repo,
+            &review,
+            Some("claude claude-fable-5-2 high"),
+            &AllowlistedAgentCli::ALL,
+            &parent_env,
+            Some(path_override.as_os_str()),
+            &ClosingRunConfig {
+                timeout_secs: 15,
+                ..ClosingRunConfig::default()
+            },
+            &runner,
+            now.checked_add_secs(6).unwrap(),
+        )
+        .unwrap_err();
+        assert_eq!(stale_err.kind, anvil_actions::RefusalKind::InvalidInput);
+        let notices_after =
+            inspect_doctor_notices(&state_dir, now.checked_add_secs(7).unwrap()).unwrap();
+        assert_eq!(
+            notices_after
+                .iter()
+                .filter(|n| n.code == NOTICE_CLOSING_REVIEW_FAILED)
+                .count(),
+            1
+        );
     }
 
     // Case 3: Timeout on both attempts -> TimedOut + NotReviewed + single notice.
@@ -1607,7 +1650,7 @@ fn t002_retry_on_crash_or_unreadable_and_not_reviewed_with_notice_after_second_f
         .unwrap();
         assert!(!outcome.succeeded);
         assert_eq!(outcome.attempts, 2);
-        assert_eq!(outcome.final_outcome, ClosingAttemptOutcome::TimedOut);
+        assert_eq!(outcome.final_outcome, Some(ClosingAttemptOutcome::TimedOut));
 
         let updated = store
             .current_closing_review(&review.prd_id)
@@ -1622,6 +1665,51 @@ fn t002_retry_on_crash_or_unreadable_and_not_reviewed_with_notice_after_second_f
                 .count(),
             1
         );
+    }
+
+    // Case 4: Attempt 1 mutates copy/ and leaves a symlink at findings.json -> attempt 2
+    // resets the isolated run_dir cleanly (F2 + F3) and succeeds.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let (repo, _state_dir, store, review, _c1, _c1_tree) =
+            setup_t002_repo_and_due_review(dir.path(), "reset-dirty");
+        let stub_bin = dir.path().join("bin");
+        fs::create_dir_all(&stub_bin).unwrap();
+        let counter_file = dir.path().join("dirty_count");
+        let body = format!(
+            "cat >/dev/null\nif [ ! -f '{}' ]; then\n  touch '{}'\n  printf 'dirty' > copy/dirty.txt\n  ln -s /etc/hosts findings.json\n  exit 0\nfi\n[ ! -e copy/dirty.txt ] && [ ! -L findings.json ] || exit 98\nprintf '{{\"findings\":[]}}\\n' > findings.json\n",
+            counter_file.display(),
+            counter_file.display()
+        );
+        write_stub_executable(&stub_bin, "claude", &body);
+        let path_override =
+            std::env::join_paths([stub_bin.as_path(), Path::new("/usr/bin"), Path::new("/bin")])
+                .unwrap();
+        let parent_env = vec![(OsString::from("PATH"), path_override.clone())];
+
+        let outcome = run_closing_review(
+            &store,
+            &repo,
+            &review,
+            Some("claude claude-fable-5-2 high"),
+            &AllowlistedAgentCli::ALL,
+            &parent_env,
+            Some(path_override.as_os_str()),
+            &ClosingRunConfig {
+                timeout_secs: 15,
+                ..ClosingRunConfig::default()
+            },
+            &runner,
+            Timestamp::now(),
+        )
+        .unwrap();
+        assert!(outcome.succeeded, "{:?}", outcome.failure_reason);
+        assert_eq!(outcome.attempts, 2);
+        assert_eq!(
+            outcome.final_outcome,
+            Some(ClosingAttemptOutcome::Succeeded)
+        );
+        assert!(outcome.cleanup.removed_run_dir);
     }
 }
 

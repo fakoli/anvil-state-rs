@@ -16,20 +16,20 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use anvil_core::fs_safe::{
-    create_private_dir, ensure_not_symlink, open_private_nofollow_lock, write_private_nofollow_file,
+    create_private_dir, ensure_not_symlink, open_private_nofollow_lock,
+    read_nofollow_regular_file_bounded, write_private_nofollow_file,
 };
 use anvil_core::{
     ActorId, ClosingAttemptOutcome, ClosingResultIdentity, ClosingReviewAttemptRecordedData,
     ClosingReviewRecordedData, ClosingReviewStatus, NoticeInput, NoticeKind, PrdId, PrdStatus,
-    TaskId, TaskStatus, Timestamp, parse_prd, redact_text,
+    TaskId, TaskStatus, Timestamp, is_valid_json_object_with_max_depth, parse_prd, redact_text,
 };
 use anvil_store::{ClosingReviewView, ReadOnlyStore, Store};
 
 use crate::agents::{
     AgentHelperError, AllowlistedAgentCli, ClosingReviewerPlan, NOT_REVIEWED_NO_REVIEWER_REASON,
     PreparedAgentCommand, find_executable_in_path, prepare_closing_review_command,
-    record_missing_closing_reviewer, terminate_process_group_child,
-    validate_closing_reviewer_setting,
+    record_missing_closing_reviewer, validate_closing_reviewer_setting, wait_process_group_child,
 };
 use crate::apply::inspect_task_landing;
 use crate::checks::{DEFAULT_MAX_BUILD_DIR_BYTES, RunnerPaths, directory_size_bytes};
@@ -2462,8 +2462,8 @@ pub struct ClosingRunOutcome {
     pub attempts: u32,
     /// True iff an attempt exited 0 and wrote a readable JSON object to `findings.json`.
     pub succeeded: bool,
-    /// Final recorded attempt outcome.
-    pub final_outcome: ClosingAttemptOutcome,
+    /// Final recorded attempt outcome (`None` when `attempts == 0`, e.g. no reviewer configured).
+    pub final_outcome: Option<ClosingAttemptOutcome>,
     /// Validated `findings.json` payload collected from the reviewer's own isolated run.
     pub findings_json: Option<String>,
     /// Redacted failure summary when `succeeded == false`.
@@ -2509,15 +2509,41 @@ pub fn run_closing_review(
 ) -> Result<ClosingRunOutcome, Refusal> {
     crate::require_not_closing_process("closing:run")?;
 
+    let paths = ClosingReviewPaths::for_state_dir(store.state_dir());
+    ensure_private_dir(&paths.root_dir, "closing root")?;
+    let _run_lock = acquire_closing_file_lock(&paths.run_lock_path, "closing-run.lock")?;
+
+    // Re-read the persisted review under `closing-run.lock` so stale `Due` snapshots cannot
+    // re-run an already-terminal review or emit duplicate failure notices (`F4`).
+    let live_review = store
+        .list_closing_reviews(Some(&review.prd_id))?
+        .into_iter()
+        .find(|r| r.review_id == review.review_id)
+        .ok_or_else(|| {
+            Refusal::new(RefusalKind::NotFound)
+                .with_detail(format!("closing review {} was not found", review.review_id))
+        })?;
+    if matches!(
+        live_review.status,
+        ClosingReviewStatus::Completed
+            | ClosingReviewStatus::NotReviewed
+            | ClosingReviewStatus::Superseded
+    ) {
+        return Err(Refusal::new(RefusalKind::InvalidInput).with_detail(format!(
+            "closing review {} is already terminal ({:?})",
+            live_review.review_id, live_review.status
+        )));
+    }
+
     let Some(raw_setting) = reviewer_setting.map(str::trim).filter(|s| !s.is_empty()) else {
-        let _ = record_missing_closing_reviewer(store, review, actor.clone(), now)?;
+        let _ = record_missing_closing_reviewer(store, &live_review, actor.clone(), now)?;
         return Ok(ClosingRunOutcome {
-            review_id: review.review_id.clone(),
-            prd_id: review.prd_id.clone(),
+            review_id: live_review.review_id.clone(),
+            prd_id: live_review.prd_id.clone(),
             reviewer_spec: None,
             attempts: 0,
             succeeded: false,
-            final_outcome: ClosingAttemptOutcome::Crashed,
+            final_outcome: None,
             findings_json: None,
             failure_reason: Some(NOT_REVIEWED_NO_REVIEWER_REASON.to_owned()),
             cleanup: ClosingCleanupReport {
@@ -2532,152 +2558,155 @@ pub fn run_closing_review(
         .map_err(|err| Refusal::new(RefusalKind::InvalidInput).with_detail(err.to_string()))?;
     let reviewer_spec = format!("{} {} {}", plan.cli.binary_name(), plan.model, plan.effort);
 
-    let paths = ClosingReviewPaths::for_state_dir(store.state_dir());
-    ensure_private_dir(&paths.root_dir, "closing root")?;
-    let _run_lock = acquire_closing_file_lock(&paths.run_lock_path, "closing-run.lock")?;
-    let workspace = prepare_closing_review_folder(store, repo_dir, review, &config.folder)?;
+    let mut workspace =
+        prepare_closing_review_folder(store, repo_dir, &live_review, &config.folder)?;
 
-    if review.status == ClosingReviewStatus::Due {
-        let _ = store.record_closing_review(
-            ClosingReviewRecordedData {
-                review_id: review.review_id.clone(),
-                prd_id: review.prd_id.clone(),
-                approved_revision: review.approved_revision,
-                result_key: review.result_key.clone(),
-                task_commits: review.task_commits.clone(),
-                integrated_commit: review.integrated_commit.clone(),
-                status: ClosingReviewStatus::Running,
-                manual: review.manual,
-                reason: None,
-                requirement_results: Vec::new(),
-            },
-            actor.clone(),
-            now,
-        )?;
-    }
-
-    let max_attempts = config.max_attempts.clamp(1, CLOSING_REVIEW_MAX_ATTEMPTS);
-    let timeout_secs = config.timeout_secs.clamp(1, CLOSING_REVIEW_TIMEOUT_SECS);
-    let prompt = format!(
-        "Perform the independent closing review for {} at commit {}.\n\
-         Read ../INSTRUCTIONS.md, ../APPROVED_PRD.md, ../COMBINED_DIFF.patch, and ../CONTEXT.md.\n\
-         Write your structured findings JSON object to ../findings.json before exiting.\n",
-        review.prd_id, review.integrated_commit
-    );
-
-    let mut attempts_run: u32 = 0;
-    let mut final_outcome = ClosingAttemptOutcome::Crashed;
-    let mut findings_json: Option<String> = None;
-    let mut failure_reason: Option<String> = None;
-
-    for attempt_number in 1..=max_attempts {
-        attempts_run = attempt_number;
-        if attempt_number > 1 {
-            match fs::symlink_metadata(&workspace.findings_path) {
-                Ok(meta) => {
-                    if meta.file_type().is_symlink() || !meta.is_file() {
-                        return Err(Refusal::new(RefusalKind::IoError).with_detail(
-                            "findings.json before retry must not be a symlink or directory",
-                        ));
-                    }
-                    fs::remove_file(&workspace.findings_path).map_err(|err| {
-                        Refusal::new(RefusalKind::IoError)
-                            .with_detail(format!("remove stale findings.json before retry: {err}"))
-                    })?;
-                }
-                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-                Err(err) => {
-                    return Err(Refusal::new(RefusalKind::IoError)
-                        .with_detail(format!("stat findings.json before retry: {err}")));
-                }
+    let run_result: Result<(u32, ClosingAttemptOutcome, Option<String>, Option<String>), Refusal> =
+        (|| {
+            if live_review.status == ClosingReviewStatus::Due {
+                let _ = store.record_closing_review(
+                    ClosingReviewRecordedData {
+                        review_id: live_review.review_id.clone(),
+                        prd_id: live_review.prd_id.clone(),
+                        approved_revision: live_review.approved_revision,
+                        result_key: live_review.result_key.clone(),
+                        task_commits: live_review.task_commits.clone(),
+                        integrated_commit: live_review.integrated_commit.clone(),
+                        status: ClosingReviewStatus::Running,
+                        manual: live_review.manual,
+                        reason: None,
+                        requirement_results: Vec::new(),
+                    },
+                    actor.clone(),
+                    now,
+                )?;
             }
-        }
 
-        let attempt_start = Instant::now();
-        let attempt_ts = now
-            .checked_add_secs(i64::from(attempt_number.saturating_sub(1)))
-            .unwrap_or(now);
-        let _ = store.record_closing_review_attempt(
-            ClosingReviewAttemptRecordedData {
-                review_id: review.review_id.clone(),
-                prd_id: review.prd_id.clone(),
-                attempt_number,
-                reviewer_spec: Some(reviewer_spec.clone()),
-                outcome: ClosingAttemptOutcome::Started,
-                duration_ms: 0,
-                detail: None,
-            },
-            actor.clone(),
-            attempt_ts,
-        )?;
+            let max_attempts = config.max_attempts.clamp(1, CLOSING_REVIEW_MAX_ATTEMPTS);
+            let timeout_secs = config.timeout_secs.clamp(1, CLOSING_REVIEW_TIMEOUT_SECS);
+            let prompt = format!(
+                "Perform the independent closing review for {} at commit {}.\n\
+             Read INSTRUCTIONS.md, APPROVED_PRD.md, COMBINED_DIFF.patch, and CONTEXT.md in this directory.\n\
+             Inspect and run tests in copy/ as described in INSTRUCTIONS.md.\n\
+             Write your structured findings JSON object to findings.json in this directory before exiting.\n",
+                live_review.prd_id, live_review.integrated_commit
+            );
 
-        let prepared = match prepare_closing_review_command_for_workspace(
-            &workspace,
-            &plan,
-            parent_env,
-            path_override,
-        ) {
-            Ok(p) => p,
-            Err(err) => {
-                let reason = sanitize_notice_fallback_field(&err.to_string(), 200);
-                let elapsed_ms = u64::try_from(attempt_start.elapsed().as_millis()).unwrap_or(0);
-                final_outcome = ClosingAttemptOutcome::Crashed;
-                failure_reason = Some(reason.clone());
+            let mut attempts_run: u32 = 0;
+            let mut final_outcome = ClosingAttemptOutcome::Crashed;
+            let mut findings_json: Option<String> = None;
+            let mut failure_reason: Option<String> = None;
+
+            for attempt_number in 1..=max_attempts {
+                attempts_run = attempt_number;
+                if attempt_number > 1 {
+                    // Reset the entire isolated run directory before retrying so attempt 2 starts
+                    // from a clean copy of `integrated_commit` with zero stale artifacts or symlinks.
+                    let _ = cleanup_closing_review_workspace(
+                        store.state_dir(),
+                        &live_review.review_id,
+                        config.folder.max_build_dir_bytes,
+                    )?;
+                    workspace = prepare_closing_review_folder(
+                        store,
+                        repo_dir,
+                        &live_review,
+                        &config.folder,
+                    )?;
+                }
+
+                let attempt_start = Instant::now();
+                let attempt_ts = now
+                    .checked_add_secs(i64::from(attempt_number.saturating_sub(1)))
+                    .unwrap_or(now);
                 let _ = store.record_closing_review_attempt(
                     ClosingReviewAttemptRecordedData {
-                        review_id: review.review_id.clone(),
-                        prd_id: review.prd_id.clone(),
+                        review_id: live_review.review_id.clone(),
+                        prd_id: live_review.prd_id.clone(),
                         attempt_number,
                         reviewer_spec: Some(reviewer_spec.clone()),
-                        outcome: ClosingAttemptOutcome::Crashed,
-                        duration_ms: elapsed_ms,
-                        detail: Some(reason),
+                        outcome: ClosingAttemptOutcome::Started,
+                        duration_ms: 0,
+                        detail: None,
                     },
                     actor.clone(),
                     attempt_ts,
                 )?;
-                continue;
+
+                let prepared = match prepare_closing_review_command_for_workspace(
+                    &workspace,
+                    &plan,
+                    parent_env,
+                    path_override,
+                ) {
+                    Ok(p) => p,
+                    Err(err) => {
+                        let reason = sanitize_notice_fallback_field(&err.to_string(), 200);
+                        let elapsed_ms =
+                            u64::try_from(attempt_start.elapsed().as_millis()).unwrap_or(0);
+                        final_outcome = ClosingAttemptOutcome::Crashed;
+                        failure_reason = Some(reason.clone());
+                        let _ = store.record_closing_review_attempt(
+                            ClosingReviewAttemptRecordedData {
+                                review_id: live_review.review_id.clone(),
+                                prd_id: live_review.prd_id.clone(),
+                                attempt_number,
+                                reviewer_spec: Some(reviewer_spec.clone()),
+                                outcome: ClosingAttemptOutcome::Crashed,
+                                duration_ms: elapsed_ms,
+                                detail: Some(reason),
+                            },
+                            actor.clone(),
+                            attempt_ts,
+                        )?;
+                        continue;
+                    }
+                };
+
+                let (outcome, payload, detail) = execute_closing_reviewer_attempt(
+                    &prepared,
+                    &workspace.run_dir,
+                    &workspace.findings_path,
+                    &prompt,
+                    timeout_secs,
+                    config.low_priority,
+                );
+                let elapsed_ms = u64::try_from(attempt_start.elapsed().as_millis()).unwrap_or(0);
+                final_outcome = outcome;
+
+                let _ = store.record_closing_review_attempt(
+                    ClosingReviewAttemptRecordedData {
+                        review_id: live_review.review_id.clone(),
+                        prd_id: live_review.prd_id.clone(),
+                        attempt_number,
+                        reviewer_spec: Some(reviewer_spec.clone()),
+                        outcome,
+                        duration_ms: elapsed_ms,
+                        detail: detail.clone(),
+                    },
+                    actor.clone(),
+                    attempt_ts,
+                )?;
+
+                if outcome == ClosingAttemptOutcome::Succeeded {
+                    findings_json = payload;
+                    failure_reason = None;
+                    break;
+                }
+                failure_reason = detail;
             }
-        };
 
-        let (outcome, payload, detail) = execute_closing_reviewer_attempt(
-            &prepared,
-            &workspace.copy_dir,
-            &workspace.findings_path,
-            &prompt,
-            timeout_secs,
-            config.low_priority,
-        );
-        let elapsed_ms = u64::try_from(attempt_start.elapsed().as_millis()).unwrap_or(0);
-        final_outcome = outcome;
+            Ok((attempts_run, final_outcome, findings_json, failure_reason))
+        })();
 
-        let _ = store.record_closing_review_attempt(
-            ClosingReviewAttemptRecordedData {
-                review_id: review.review_id.clone(),
-                prd_id: review.prd_id.clone(),
-                attempt_number,
-                reviewer_spec: Some(reviewer_spec.clone()),
-                outcome,
-                duration_ms: elapsed_ms,
-                detail: detail.clone(),
-            },
-            actor.clone(),
-            attempt_ts,
-        )?;
-
-        if outcome == ClosingAttemptOutcome::Succeeded {
-            findings_json = payload;
-            failure_reason = None;
-            break;
-        }
-        failure_reason = detail;
-    }
-
-    let cleanup = cleanup_closing_review_workspace(
+    // Always clean up `<state_dir>/closing-review/runs/<review_id>/`, even if the loop erred.
+    let cleanup_result = cleanup_closing_review_workspace(
         store.state_dir(),
-        &review.review_id,
+        &live_review.review_id,
         config.folder.max_build_dir_bytes,
-    )?;
+    );
+    let (attempts_run, final_outcome, findings_json, mut failure_reason) = run_result?;
+    let cleanup = cleanup_result?;
 
     let succeeded = final_outcome == ClosingAttemptOutcome::Succeeded && findings_json.is_some();
     if !succeeded {
@@ -2686,47 +2715,49 @@ pub fn run_closing_review(
             .unwrap_or("reviewer did not produce a readable findings file");
         let not_reviewed_reason =
             sanitize_notice_fallback_field(&format!("not reviewed: {short_detail}"), 220);
-        let _ = store.record_closing_review(
+        let recorded = store.record_closing_review(
             ClosingReviewRecordedData {
-                review_id: review.review_id.clone(),
-                prd_id: review.prd_id.clone(),
-                approved_revision: review.approved_revision,
-                result_key: review.result_key.clone(),
-                task_commits: review.task_commits.clone(),
-                integrated_commit: review.integrated_commit.clone(),
+                review_id: live_review.review_id.clone(),
+                prd_id: live_review.prd_id.clone(),
+                approved_revision: live_review.approved_revision,
+                result_key: live_review.result_key.clone(),
+                task_commits: live_review.task_commits.clone(),
+                integrated_commit: live_review.integrated_commit.clone(),
                 status: ClosingReviewStatus::NotReviewed,
-                manual: review.manual,
+                manual: live_review.manual,
                 reason: Some(not_reviewed_reason.clone()),
                 requirement_results: Vec::new(),
             },
             actor.clone(),
             now,
         )?;
-        crate::record_notice_or_warn(
-            store.state_dir(),
-            NoticeInput {
-                kind: NoticeKind::OneTimeEvent,
-                code: NOTICE_CLOSING_REVIEW_FAILED.to_owned(),
-                loss: format!(
-                    "Closing review {} for {} failed after {} attempt(s): {}",
-                    review.review_id, review.prd_id, attempts_run, short_detail
-                ),
-                next_command: format!("anvil-rs prd show --id {}", review.prd_id),
-                source: "closing:runner".to_owned(),
-                audience: None,
-            },
-            now,
-        );
+        if recorded.is_some() {
+            crate::record_notice_or_warn(
+                store.state_dir(),
+                NoticeInput {
+                    kind: NoticeKind::OneTimeEvent,
+                    code: NOTICE_CLOSING_REVIEW_FAILED.to_owned(),
+                    loss: format!(
+                        "Closing review {} for {} failed after {} attempt(s): {}",
+                        live_review.review_id, live_review.prd_id, attempts_run, short_detail
+                    ),
+                    next_command: format!("anvil-rs prd show --id {}", live_review.prd_id),
+                    source: "closing:runner".to_owned(),
+                    audience: None,
+                },
+                now,
+            );
+        }
         failure_reason = Some(not_reviewed_reason);
     }
 
     Ok(ClosingRunOutcome {
-        review_id: review.review_id.clone(),
-        prd_id: review.prd_id.clone(),
+        review_id: live_review.review_id,
+        prd_id: live_review.prd_id,
         reviewer_spec: Some(reviewer_spec),
         attempts: attempts_run,
         succeeded,
-        final_outcome,
+        final_outcome: Some(final_outcome),
         findings_json,
         failure_reason,
         cleanup,
@@ -2779,27 +2810,15 @@ pub fn run_closing_review_check(
     let stderr_handle = std::thread::spawn(move || read_bounded_pipe(stderr_pipe, 256 * 1024));
 
     let clamped = timeout_secs.clamp(1, CLOSING_REVIEW_TIMEOUT_SECS);
-    let deadline = Instant::now()
-        .checked_add(Duration::from_secs(clamped))
-        .unwrap_or_else(Instant::now);
-
-    let (exit_code, timed_out) = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break (status.code(), false),
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    terminate_process_group_child(&mut child);
-                    break (None, true);
-                }
-                std::thread::sleep(Duration::from_millis(20));
-            }
+    let (exit_code, timed_out) =
+        match wait_process_group_child(&mut child, Duration::from_secs(clamped)) {
+            Ok(Some(status)) => (status.code(), false),
+            Ok(None) => (None, true),
             Err(err) => {
-                terminate_process_group_child(&mut child);
                 return Err(Refusal::new(RefusalKind::IoError)
                     .with_detail(format!("wait closing check `{program}` failed: {err}")));
             }
-        }
-    };
+        };
 
     let stdout = stdout_handle.join().unwrap_or_default();
     let stderr = stderr_handle.join().unwrap_or_default();
@@ -2853,7 +2872,7 @@ fn build_low_priority_command(
 
 fn execute_closing_reviewer_attempt(
     prepared: &PreparedAgentCommand,
-    copy_dir: &Path,
+    run_dir: &Path,
     findings_path: &Path,
     prompt: &str,
     timeout_secs: u64,
@@ -2877,7 +2896,7 @@ fn execute_closing_reviewer_attempt(
     for (k, v) in &prepared.env {
         cmd.env(k, v);
     }
-    cmd.current_dir(copy_dir)
+    cmd.current_dir(run_dir)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -2910,37 +2929,27 @@ fn execute_closing_reviewer_attempt(
         let _ = stdin.write_all(prompt.as_bytes());
     }
 
-    let deadline = Instant::now()
-        .checked_add(Duration::from_secs(timeout_secs))
-        .unwrap_or_else(Instant::now);
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    terminate_process_group_child(&mut child);
-                    return (
-                        ClosingAttemptOutcome::TimedOut,
-                        None,
-                        Some(format!(
-                            "{} timed out after {timeout_secs}s",
-                            prepared.cli.binary_name()
-                        )),
-                    );
-                }
-                std::thread::sleep(Duration::from_millis(25));
-            }
-            Err(err) => {
-                terminate_process_group_child(&mut child);
-                return (
-                    ClosingAttemptOutcome::Crashed,
-                    None,
-                    Some(sanitize_notice_fallback_field(
-                        &format!("wait {} failed: {err}", prepared.cli.binary_name()),
-                        200,
-                    )),
-                );
-            }
+    let status = match wait_process_group_child(&mut child, Duration::from_secs(timeout_secs)) {
+        Ok(Some(status)) => status,
+        Ok(None) => {
+            return (
+                ClosingAttemptOutcome::TimedOut,
+                None,
+                Some(format!(
+                    "{} timed out after {timeout_secs}s",
+                    prepared.cli.binary_name()
+                )),
+            );
+        }
+        Err(err) => {
+            return (
+                ClosingAttemptOutcome::Crashed,
+                None,
+                Some(sanitize_notice_fallback_field(
+                    &format!("wait {} failed: {err}", prepared.cli.binary_name()),
+                    200,
+                )),
+            );
         }
     };
 
@@ -2963,34 +2972,14 @@ fn execute_closing_reviewer_attempt(
 }
 
 fn read_validated_findings_json(path: &Path) -> Result<String, String> {
-    let meta = fs::symlink_metadata(path)
-        .map_err(|err| format!("findings.json was not written by the reviewer ({err})"))?;
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        return Err("findings.json must be a regular non-symlink file".to_owned());
-    }
-    if meta.len() == 0 {
+    let raw = read_nofollow_regular_file_bounded(path, MAX_CLOSING_FINDINGS_BYTES)
+        .map_err(|err| format!("read findings.json failed ({err})"))?;
+    if raw.is_empty() {
         return Err("findings.json is empty".to_owned());
-    }
-    if meta.len() > MAX_CLOSING_FINDINGS_BYTES {
-        return Err(format!(
-            "findings.json exceeded {} byte limit",
-            MAX_CLOSING_FINDINGS_BYTES
-        ));
-    }
-    let file = File::open(path).map_err(|err| format!("open findings.json failed: {err}"))?;
-    let mut raw = Vec::new();
-    file.take(MAX_CLOSING_FINDINGS_BYTES.saturating_add(1))
-        .read_to_end(&mut raw)
-        .map_err(|err| format!("read findings.json failed: {err}"))?;
-    if u64::try_from(raw.len()).unwrap_or(u64::MAX) > MAX_CLOSING_FINDINGS_BYTES {
-        return Err(format!(
-            "findings.json exceeded {} byte limit",
-            MAX_CLOSING_FINDINGS_BYTES
-        ));
     }
     let text = String::from_utf8(raw)
         .map_err(|err| format!("findings.json is not valid UTF-8 ({err})"))?;
-    if !is_valid_json_object(&text) {
+    if !is_valid_json_object_with_max_depth(&text, MAX_FINDINGS_JSON_DEPTH) {
         return Err("findings.json is not a valid JSON object".to_owned());
     }
     Ok(text)
@@ -3014,199 +3003,4 @@ fn read_bounded_pipe<R: Read>(pipe: Option<R>, max_bytes: usize) -> String {
         }
     }
     redact_text(&String::from_utf8_lossy(&retained))
-}
-
-/// Strict, bounded-depth RFC 8259 JSON object syntax validator (zero external dependencies).
-fn is_valid_json_object(raw: &str) -> bool {
-    struct Parser<'a> {
-        bytes: &'a [u8],
-        pos: usize,
-    }
-
-    impl<'a> Parser<'a> {
-        fn skip_ws(&mut self) {
-            while let Some(&b) = self.bytes.get(self.pos) {
-                if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
-                    self.pos += 1;
-                } else {
-                    break;
-                }
-            }
-        }
-
-        fn peek(&self) -> Option<u8> {
-            self.bytes.get(self.pos).copied()
-        }
-
-        fn parse_object(&mut self, depth: usize) -> bool {
-            if depth > MAX_FINDINGS_JSON_DEPTH {
-                return false;
-            }
-            if self.peek() != Some(b'{') {
-                return false;
-            }
-            self.pos += 1;
-            self.skip_ws();
-            if self.peek() == Some(b'}') {
-                self.pos += 1;
-                return true;
-            }
-            loop {
-                self.skip_ws();
-                if !self.parse_string() {
-                    return false;
-                }
-                self.skip_ws();
-                if self.peek() != Some(b':') {
-                    return false;
-                }
-                self.pos += 1;
-                self.skip_ws();
-                if !self.parse_value(depth + 1) {
-                    return false;
-                }
-                self.skip_ws();
-                match self.peek() {
-                    Some(b',') => self.pos += 1,
-                    Some(b'}') => {
-                        self.pos += 1;
-                        return true;
-                    }
-                    _ => return false,
-                }
-            }
-        }
-
-        fn parse_array(&mut self, depth: usize) -> bool {
-            if depth > MAX_FINDINGS_JSON_DEPTH {
-                return false;
-            }
-            if self.peek() != Some(b'[') {
-                return false;
-            }
-            self.pos += 1;
-            self.skip_ws();
-            if self.peek() == Some(b']') {
-                self.pos += 1;
-                return true;
-            }
-            loop {
-                self.skip_ws();
-                if !self.parse_value(depth + 1) {
-                    return false;
-                }
-                self.skip_ws();
-                match self.peek() {
-                    Some(b',') => self.pos += 1,
-                    Some(b']') => {
-                        self.pos += 1;
-                        return true;
-                    }
-                    _ => return false,
-                }
-            }
-        }
-
-        fn parse_value(&mut self, depth: usize) -> bool {
-            match self.peek() {
-                Some(b'{') => self.parse_object(depth),
-                Some(b'[') => self.parse_array(depth),
-                Some(b'"') => self.parse_string(),
-                Some(b't') => self.consume_literal(b"true"),
-                Some(b'f') => self.consume_literal(b"false"),
-                Some(b'n') => self.consume_literal(b"null"),
-                Some(b'-' | b'0'..=b'9') => self.parse_number(),
-                _ => false,
-            }
-        }
-
-        fn consume_literal(&mut self, lit: &[u8]) -> bool {
-            if self.bytes.get(self.pos..self.pos + lit.len()) == Some(lit) {
-                self.pos += lit.len();
-                true
-            } else {
-                false
-            }
-        }
-
-        fn parse_string(&mut self) -> bool {
-            if self.peek() != Some(b'"') {
-                return false;
-            }
-            self.pos += 1;
-            while let Some(b) = self.peek() {
-                self.pos += 1;
-                match b {
-                    b'"' => return true,
-                    b'\\' => match self.peek() {
-                        Some(b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't') => {
-                            self.pos += 1;
-                        }
-                        Some(b'u') => {
-                            self.pos += 1;
-                            for _ in 0..4 {
-                                if !self.peek().is_some_and(|h| h.is_ascii_hexdigit()) {
-                                    return false;
-                                }
-                                self.pos += 1;
-                            }
-                        }
-                        _ => return false,
-                    },
-                    0x00..=0x1F => return false,
-                    _ => {}
-                }
-            }
-            false
-        }
-
-        fn parse_number(&mut self) -> bool {
-            if self.peek() == Some(b'-') {
-                self.pos += 1;
-            }
-            match self.peek() {
-                Some(b'0') => self.pos += 1,
-                Some(b'1'..=b'9') => {
-                    self.pos += 1;
-                    while self.peek().is_some_and(|b| b.is_ascii_digit()) {
-                        self.pos += 1;
-                    }
-                }
-                _ => return false,
-            }
-            if self.peek() == Some(b'.') {
-                self.pos += 1;
-                if !self.peek().is_some_and(|b| b.is_ascii_digit()) {
-                    return false;
-                }
-                while self.peek().is_some_and(|b| b.is_ascii_digit()) {
-                    self.pos += 1;
-                }
-            }
-            if matches!(self.peek(), Some(b'e' | b'E')) {
-                self.pos += 1;
-                if matches!(self.peek(), Some(b'+' | b'-')) {
-                    self.pos += 1;
-                }
-                if !self.peek().is_some_and(|b| b.is_ascii_digit()) {
-                    return false;
-                }
-                while self.peek().is_some_and(|b| b.is_ascii_digit()) {
-                    self.pos += 1;
-                }
-            }
-            true
-        }
-    }
-
-    let mut parser = Parser {
-        bytes: raw.as_bytes(),
-        pos: 0,
-    };
-    parser.skip_ws();
-    if !parser.parse_object(0) {
-        return false;
-    }
-    parser.skip_ws();
-    parser.pos == parser.bytes.len()
 }

@@ -1,7 +1,7 @@
 //! Symlink-safe, owner-private filesystem helpers shared across workspace crates.
 
 use std::fs::{self, DirBuilder, File, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::Path;
@@ -80,4 +80,38 @@ pub fn write_private_nofollow_file(path: &Path, data: &[u8]) -> io::Result<()> {
     file.write_all(data)?;
     file.sync_all()?;
     Ok(())
+}
+
+/// Read a regular non-symlink file up to `max_bytes`, opening with `O_NOFOLLOW | O_NONBLOCK`
+/// on Unix and verifying `is_file()` via post-open `fstat` to prevent symlink/FIFO TOCTOU races.
+pub fn read_nofollow_regular_file_bounded(path: &Path, max_bytes: u64) -> io::Result<Vec<u8>> {
+    ensure_not_symlink(path)?;
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    let file = opts.open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("path {} is not a regular file", path.display()),
+        ));
+    }
+    if meta.len() > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("file {} exceeded {max_bytes} byte limit", path.display()),
+        ));
+    }
+    let mut raw = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut raw)?;
+    if u64::try_from(raw.len()).unwrap_or(u64::MAX) > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("file {} exceeded {max_bytes} byte limit", path.display()),
+        ));
+    }
+    Ok(raw)
 }
