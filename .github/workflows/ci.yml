@@ -73,6 +73,9 @@ jobs:
             exit 1
           fi
 
+          # 4. Enforce R014 error-lint allow reason policy and disposable clippy fixtures (single source of truth in packaging_tdd).
+          cargo test --locked -p anvil-cli --test packaging_tdd -- --exact t006_workspace_error_lints_enforced_in_ci_and_reject_disposable_fixtures
+
       - name: Validate pyproject.toml maturin metadata
         shell: bash
         run: |
