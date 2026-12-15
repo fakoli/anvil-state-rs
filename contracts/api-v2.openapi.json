@@ -2582,6 +2582,91 @@
             "title": "Counts By Kind",
             "type": "object"
           },
+          "coverage": {
+            "additionalProperties": false,
+            "properties": {
+              "covered_criteria": {
+                "minimum": 0,
+                "type": "integer"
+              },
+              "has_any_coverage_marks": {
+                "type": "boolean"
+              },
+              "summary_line": {
+                "type": "string"
+              },
+              "tasks": {
+                "items": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "covered_indices": {
+                      "items": {
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "type": "array"
+                    },
+                    "has_coverage_marks": {
+                      "type": "boolean"
+                    },
+                    "task_id": {
+                      "type": "string"
+                    },
+                    "total_criteria": {
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "uncovered": {
+                      "items": {
+                        "additionalProperties": false,
+                        "properties": {
+                          "index": {
+                            "minimum": 0,
+                            "type": "integer"
+                          },
+                          "text": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "index",
+                          "text"
+                        ],
+                        "type": "object"
+                      },
+                      "type": "array"
+                    }
+                  },
+                  "required": [
+                    "task_id",
+                    "total_criteria",
+                    "covered_indices",
+                    "uncovered",
+                    "has_coverage_marks"
+                  ],
+                  "type": "object"
+                },
+                "type": "array"
+              },
+              "total_criteria": {
+                "minimum": 0,
+                "type": "integer"
+              },
+              "uncovered_criteria": {
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "total_criteria",
+              "covered_criteria",
+              "uncovered_criteria",
+              "has_any_coverage_marks",
+              "tasks"
+            ],
+            "title": "Coverage",
+            "type": "object"
+          },
           "decisions": {
             "items": {
               "$ref": "#/components/schemas/PrdDecisionItemV2"
@@ -2604,6 +2689,31 @@
             ],
             "default": null,
             "title": "Markdown"
+          },
+          "parse_notices": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "line": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "message": {
+                  "type": "string"
+                },
+                "section": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "section",
+                "line",
+                "message"
+              ],
+              "type": "object"
+            },
+            "title": "Parse Notices",
+            "type": "array"
           },
           "parse_warnings": {
             "items": {
@@ -2768,6 +2878,166 @@
             "title": "Revision",
             "type": "integer"
           },
+          "revision_preview": {
+            "additionalProperties": false,
+            "properties": {
+              "approved_revision": {
+                "minimum": 0,
+                "type": "integer"
+              },
+              "diff": {
+                "additionalProperties": false,
+                "properties": {
+                  "added": {
+                    "items": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "acceptance_criteria": {
+                          "items": {
+                            "type": "string"
+                          },
+                          "type": "array"
+                        },
+                        "task_id": {
+                          "type": "string"
+                        },
+                        "title": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "task_id",
+                        "title",
+                        "acceptance_criteria"
+                      ],
+                      "type": "object"
+                    },
+                    "type": "array"
+                  },
+                  "changed": {
+                    "items": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "changes": {
+                          "items": {
+                            "additionalProperties": false,
+                            "properties": {
+                              "field": {
+                                "type": "string"
+                              },
+                              "new": {
+                                "type": "string"
+                              },
+                              "old": {
+                                "type": "string"
+                              }
+                            },
+                            "required": [
+                              "field",
+                              "old",
+                              "new"
+                            ],
+                            "type": "object"
+                          },
+                          "type": "array"
+                        },
+                        "status": {
+                          "enum": [
+                            "proposed",
+                            "drafted",
+                            "reviewed",
+                            "ready",
+                            "claimed",
+                            "in_progress",
+                            "blocked",
+                            "needs_review",
+                            "accepted",
+                            "done",
+                            "rejected",
+                            "closed",
+                            "withdrawn"
+                          ],
+                          "type": "string"
+                        },
+                        "task_id": {
+                          "type": "string"
+                        },
+                        "title": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "task_id",
+                        "title",
+                        "changes"
+                      ],
+                      "type": "object"
+                    },
+                    "type": "array"
+                  },
+                  "removed": {
+                    "items": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "status": {
+                          "enum": [
+                            "proposed",
+                            "drafted",
+                            "reviewed",
+                            "ready",
+                            "claimed",
+                            "in_progress",
+                            "blocked",
+                            "needs_review",
+                            "accepted",
+                            "done",
+                            "rejected",
+                            "closed",
+                            "withdrawn"
+                          ],
+                          "type": "string"
+                        },
+                        "task_id": {
+                          "type": "string"
+                        },
+                        "title": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "task_id",
+                        "title"
+                      ],
+                      "type": "object"
+                    },
+                    "type": "array"
+                  }
+                },
+                "required": [
+                  "added",
+                  "changed",
+                  "removed"
+                ],
+                "type": "object"
+              },
+              "status": {
+                "enum": [
+                  "available",
+                  "no_approved_revision",
+                  "unavailable"
+                ],
+                "type": "string"
+              },
+              "unavailable_reason": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "status"
+            ],
+            "title": "Revision Preview",
+            "type": "object"
+          },
           "rich_context": {
             "additionalProperties": false,
             "properties": {
@@ -2869,6 +3139,39 @@
           "title": {
             "title": "Title",
             "type": "string"
+          },
+          "verification_warnings": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "cause": {
+                  "type": "string"
+                },
+                "command": {
+                  "type": "string"
+                },
+                "kind": {
+                  "type": "string"
+                },
+                "line": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "task_id": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "line",
+                "task_id",
+                "kind",
+                "command",
+                "cause"
+              ],
+              "type": "object"
+            },
+            "title": "Verification Warnings",
+            "type": "array"
           }
         },
         "required": [

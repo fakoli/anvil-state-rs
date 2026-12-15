@@ -22,13 +22,14 @@ use anvil_protocol::{
     MergeCheckSiblingsV2, MergeCheckSurfaceSkippedV2, PlanConfirmRequestV2, PlanOutcomeV2,
     PlanPreviewRequestV2, PrdActionConfirmRequestV2, PrdActionKind, PrdActionPreviewRequestV2,
     PrdCreateConfirmRequestV2, PrdCreatePreviewRequestV2, PrdDecisionItemV2, PrdDocumentResponseV2,
-    PrdReviseRequestV2, PrdStatus, PrdStatusFilter, PreviewResolutionV2, PreviewResponseV2,
-    ProofKind, RemoteHostSummaryV2, RepositoryCloseResponseV2, RepositoryOpenActionV2,
-    RepositoryOpenRequestV2, RepositoryOpenResponseV2, RepositorySnapshotResponseV2,
-    RepositorySourceV2, RepositorySummaryV2, TaskActionKind, TaskActionPreviewRequestV2,
-    TaskEditabilityV2, TaskInspectionResponseV2, TaskLockActionKind, TaskLockOutcomeV2,
-    TaskOwnerDecisionV2, TaskPriority, TaskProofCheckItemV2, TaskProofLabelV2, TaskProofSummaryV2,
-    TaskReviseRequestV2, TaskStatus, TaskType, canonical_json_bytes, canonical_json_value_bytes,
+    PrdReviseRequestV2, PrdRevisionPreviewStatusV2, PrdRevisionPreviewV2, PrdStatus,
+    PrdStatusFilter, PreviewResolutionV2, PreviewResponseV2, ProofKind, RemoteHostSummaryV2,
+    RepositoryCloseResponseV2, RepositoryOpenActionV2, RepositoryOpenRequestV2,
+    RepositoryOpenResponseV2, RepositorySnapshotResponseV2, RepositorySourceV2,
+    RepositorySummaryV2, TaskActionKind, TaskActionPreviewRequestV2, TaskEditabilityV2,
+    TaskInspectionResponseV2, TaskLockActionKind, TaskLockOutcomeV2, TaskOwnerDecisionV2,
+    TaskPriority, TaskProofCheckItemV2, TaskProofLabelV2, TaskProofSummaryV2, TaskReviseRequestV2,
+    TaskStatus, TaskType, canonical_json_bytes, canonical_json_value_bytes,
     domain_separated_sha256, sha256_hex,
 };
 use serde::Serialize;
@@ -928,6 +929,76 @@ fn all_api_v2_dtos_roundtrip_golden_fixtures_deny_unknown_fields_and_match_opena
             "counts_by_kind": { "open_question": 1 },
             "rich_context": { "sections": [] },
             "readiness": { "lean": [], "standard": [], "rich": [] },
+            "revision_preview": {
+                "status": "available",
+                "approved_revision": 3,
+                "diff": {
+                    "added": [
+                        {
+                            "task_id": "T004",
+                            "title": "Add coverage check",
+                            "acceptance_criteria": ["Reports uncovered criteria"]
+                        }
+                    ],
+                    "changed": [
+                        {
+                            "task_id": "T002",
+                            "title": "Update parser",
+                            "status": "claimed",
+                            "changes": [
+                                {
+                                    "field": "acceptance_criteria",
+                                    "old": "Parses basic bullets",
+                                    "new": "Parses wrapped bullets"
+                                }
+                            ]
+                        }
+                    ],
+                    "removed": [
+                        {
+                            "task_id": "T003",
+                            "title": "Obsolete task",
+                            "status": "ready"
+                        }
+                    ]
+                }
+            },
+            "parse_notices": [
+                {
+                    "section": "tasks",
+                    "line": 42,
+                    "message": "Unused prose paragraph under Tasks"
+                }
+            ],
+            "coverage": {
+                "total_criteria": 3,
+                "covered_criteria": 2,
+                "uncovered_criteria": 1,
+                "has_any_coverage_marks": true,
+                "tasks": [
+                    {
+                        "task_id": "T001",
+                        "total_criteria": 3,
+                        "covered_indices": [1, 2],
+                        "uncovered": [
+                            {
+                                "index": 3,
+                                "text": "Third criterion remains uncovered"
+                            }
+                        ],
+                        "has_coverage_marks": true
+                    }
+                ]
+            },
+            "verification_warnings": [
+                {
+                    "line": 55,
+                    "task_id": "T001",
+                    "kind": "missing_test_file",
+                    "command": "python3 tests/missing_test.py",
+                    "cause": "test file `tests/missing_test.py` does not exist and is not listed in any task's likely files"
+                }
+            ],
             "parse_warnings": []
         }),
         schemas,
@@ -2041,4 +2112,110 @@ fn gap_mkt_a_7_contract_has_no_execution_model_plan_or_score_routes_and_rejects_
     assert!(
         serde_json::from_value::<PlanPreviewRequestV2>(json!({"provider": "agent-sdk"})).is_err()
     );
+}
+
+#[test]
+fn t182_prd_revision_preview_and_coverage_contract_distinguishes_missing_from_empty_diff() {
+    let doc = load_openapi_doc();
+    let schemas = doc["components"]["schemas"]
+        .as_object()
+        .expect("components.schemas");
+    let prd_props = schemas["PrdDocumentResponseV2"]["properties"]
+        .as_object()
+        .expect("PrdDocumentResponseV2.properties");
+    for field in [
+        "revision_preview",
+        "parse_notices",
+        "coverage",
+        "verification_warnings",
+    ] {
+        assert!(
+            prd_props.contains_key(field),
+            "PrdDocumentResponseV2 OpenAPI schema must expose `{field}`"
+        );
+    }
+
+    // 1. Legacy payload omitting all four additive fields deserializes cleanly and omits them on re-serialization.
+    let base_payload = json!({
+        "repository_id": REPO_ID,
+        "prd_id": "default",
+        "title": "Plan Fidelity",
+        "status": "draft",
+        "revision": 2,
+        "is_default": true,
+        "content_available": true,
+        "decisions": [],
+        "counts_by_kind": {}
+    });
+    let legacy: PrdDocumentResponseV2 = serde_json::from_value(base_payload.clone()).unwrap();
+    assert!(legacy.revision_preview.is_none());
+    assert!(legacy.parse_notices.is_empty());
+    assert!(legacy.coverage.is_none());
+    assert!(legacy.verification_warnings.is_empty());
+    let legacy_wire = serde_json::to_value(&legacy).unwrap();
+    for field in [
+        "revision_preview",
+        "parse_notices",
+        "coverage",
+        "verification_warnings",
+    ] {
+        assert!(
+            legacy_wire.get(field).is_none(),
+            "absent/empty `{field}` must be omitted from wire JSON"
+        );
+    }
+
+    // 2. Verified empty difference vs. missing/unavailable preview vs. no prior approved revision.
+    let empty_diff = PrdRevisionPreviewV2::available(1, anvil_protocol::PrdRevisionDiff::default());
+    assert_eq!(empty_diff.status, PrdRevisionPreviewStatusV2::Available);
+    assert!(empty_diff.is_verified_empty());
+
+    let unavailable = PrdRevisionPreviewV2::unavailable(
+        Some(1),
+        "Verified approved PRD snapshot is unavailable for comparison.",
+    );
+    assert_eq!(unavailable.status, PrdRevisionPreviewStatusV2::Unavailable);
+    assert!(unavailable.diff.is_none());
+    assert!(!unavailable.is_verified_empty());
+
+    let no_approved = PrdRevisionPreviewV2::no_approved_revision();
+    assert_eq!(
+        no_approved.status,
+        PrdRevisionPreviewStatusV2::NoApprovedRevision
+    );
+    assert!(no_approved.diff.is_none());
+    assert!(!no_approved.is_verified_empty());
+
+    // Round-trip both unavailable and empty-diff variants inside PrdDocumentResponseV2.
+    let mut with_empty = base_payload.clone();
+    with_empty["revision_preview"] = serde_json::to_value(&empty_diff).unwrap();
+    let parsed_empty: PrdDocumentResponseV2 = serde_json::from_value(with_empty).unwrap();
+    assert!(
+        parsed_empty
+            .revision_preview
+            .as_ref()
+            .is_some_and(PrdRevisionPreviewV2::is_verified_empty)
+    );
+
+    let mut with_unavail = base_payload.clone();
+    with_unavail["revision_preview"] = serde_json::to_value(&unavailable).unwrap();
+    let parsed_unavail: PrdDocumentResponseV2 = serde_json::from_value(with_unavail).unwrap();
+    let unavail_preview = parsed_unavail
+        .revision_preview
+        .as_ref()
+        .expect("unavailable preview present");
+    assert_eq!(
+        unavail_preview.status,
+        PrdRevisionPreviewStatusV2::Unavailable
+    );
+    assert!(!unavail_preview.is_verified_empty());
+    assert!(unavail_preview.diff.is_none());
+
+    // 3. Unknown fields inside revision_preview fail closed.
+    let mut bad_preview = base_payload;
+    bad_preview["revision_preview"] = json!({
+        "status": "available",
+        "unexpected_key": true
+    });
+    assert!(serde_json::from_value::<PrdDocumentResponseV2>(bad_preview).is_err());
 }

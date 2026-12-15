@@ -7,7 +7,9 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
-pub use anvil_core::TaskPriority;
+pub use anvil_core::{
+    PrdCoverageReport, PrdParseNotice, PrdRevisionDiff, TaskPriority, VerificationCheckWarning,
+};
 use anvil_core::{ReadinessFinding, prd_parser::PrdRichContext};
 use serde::de::{self, Deserializer};
 use serde::{Deserialize, Serialize};
@@ -751,6 +753,84 @@ pub struct PrdReadinessV2 {
     pub rich: Vec<ReadinessFinding>,
 }
 
+/// Status of the approved-to-draft revision comparison (`R005`, `T182`).
+///
+/// Explicitly distinguishes a verified comparison (including a verified empty diff)
+/// from an unavailable comparison so clients never mistake a missing preview for an
+/// unchanged plan.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PrdRevisionPreviewStatusV2 {
+    /// Both approved and draft revisions were verified and compared; `diff` is present
+    /// (empty `added`/`changed`/`removed` means a verified empty difference).
+    Available,
+    /// No prior approved revision exists yet (initial draft approval).
+    NoApprovedRevision,
+    /// A verified comparison could not be computed; `diff` is absent and clients must
+    /// not display this as an unchanged plan.
+    Unavailable,
+}
+
+/// Approved-to-draft revision comparison preview on [`PrdDocumentResponseV2`] (`R005`, `T182`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PrdRevisionPreviewV2 {
+    /// Whether a verified comparison succeeded, no approved revision exists yet, or comparison is unavailable.
+    pub status: PrdRevisionPreviewStatusV2,
+    /// Revision number of the currently approved PRD, when one exists.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approved_revision: Option<u64>,
+    /// Structured task additions, changes (with current task status and field diffs), and removals
+    /// (with current task status). Present only when `status == Available`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff: Option<PrdRevisionDiff>,
+    /// Safe, redacted explanation when `status == Unavailable`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unavailable_reason: Option<String>,
+}
+
+impl PrdRevisionPreviewV2 {
+    /// Construct a verified comparison preview against `approved_revision`.
+    #[must_use]
+    pub fn available(approved_revision: u64, diff: PrdRevisionDiff) -> Self {
+        Self {
+            status: PrdRevisionPreviewStatusV2::Available,
+            approved_revision: Some(approved_revision),
+            diff: Some(diff),
+            unavailable_reason: None,
+        }
+    }
+
+    /// Construct a preview state indicating no approved revision exists yet.
+    #[must_use]
+    pub fn no_approved_revision() -> Self {
+        Self {
+            status: PrdRevisionPreviewStatusV2::NoApprovedRevision,
+            approved_revision: None,
+            diff: None,
+            unavailable_reason: None,
+        }
+    }
+
+    /// Construct an explicit unavailable preview state that cannot be mistaken for an empty diff.
+    #[must_use]
+    pub fn unavailable(approved_revision: Option<u64>, reason: impl Into<String>) -> Self {
+        Self {
+            status: PrdRevisionPreviewStatusV2::Unavailable,
+            approved_revision,
+            diff: None,
+            unavailable_reason: Some(reason.into()),
+        }
+    }
+
+    /// Returns `true` only when a verified comparison succeeded and produced zero task changes.
+    #[must_use]
+    pub fn is_verified_empty(&self) -> bool {
+        self.status == PrdRevisionPreviewStatusV2::Available
+            && self.diff.as_ref().is_some_and(PrdRevisionDiff::is_empty)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PrdDocumentResponseV2 {
@@ -779,6 +859,18 @@ pub struct PrdDocumentResponseV2 {
     pub rich_context: Option<PrdRichContext>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub readiness: Option<PrdReadinessV2>,
+    /// Approved-to-draft revision comparison preview (`R005`, `T182`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision_preview: Option<PrdRevisionPreviewV2>,
+    /// Non-fatal unused-text parse notices anchored to 1-based line numbers (`R002`, `T182`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parse_notices: Vec<PrdParseNotice>,
+    /// Advisory criterion-to-check coverage report (`R007`, `D001`, `T182`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coverage: Option<PrdCoverageReport>,
+    /// Advisory diagnostics for verification checks referencing missing test files or unavailable programs (`R008`, `T182`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub verification_warnings: Vec<VerificationCheckWarning>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
