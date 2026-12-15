@@ -112,7 +112,6 @@ struct TestHarness {
     repo_root: PathBuf,
     state_dir: PathBuf,
     settings_path: PathBuf,
-    mock_bin_path: std::ffi::OsString,
     repo_id: String,
     actor: ActorId,
 }
@@ -205,39 +204,11 @@ impl TestHarness {
             .expect("create T002");
 
         let repo_id = EnrolledRepository::repository_id_for_root(&repo_root);
-        let mock_bin = tmp.path().join("mock-exec-bin");
-        std::fs::create_dir_all(&mock_bin).expect("mkdir mock-exec-bin");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let claude_path = mock_bin.join("claude");
-            std::fs::write(
-                &claude_path,
-                "#!/bin/sh\ncat >/dev/null\nprintf 'mock-claude-ok'\n",
-            )
-            .expect("write mock claude");
-            std::fs::set_permissions(&claude_path, std::fs::Permissions::from_mode(0o755))
-                .expect("chmod mock claude");
-        }
-        #[cfg(windows)]
-        {
-            std::fs::write(
-                mock_bin.join("claude.cmd"),
-                "@echo off\r\necho mock-claude-ok\r\n",
-            )
-            .expect("write mock claude cmd");
-        }
-        let mut path_entries = vec![mock_bin];
-        if let Some(sys_path) = std::env::var_os("PATH") {
-            path_entries.extend(std::env::split_paths(&sys_path));
-        }
-        let mock_bin_path = std::env::join_paths(path_entries).expect("join mock PATH");
         Self {
             _tmp: tmp,
             repo_root,
             state_dir,
             settings_path,
-            mock_bin_path,
             repo_id,
             actor,
         }
@@ -253,7 +224,6 @@ impl TestHarness {
             None
         };
         cfg.allowed_https_origins = vec!["https://anvil.example.test".to_owned()];
-        cfg.execution_path_override = Some(self.mock_bin_path.clone());
         cfg.repositories = vec![EnrolledRepository::new(
             "demo-repo",
             self.repo_root.clone(),

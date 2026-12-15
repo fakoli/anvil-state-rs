@@ -5414,3 +5414,135 @@ async fn unauthorized_approval_preserves_the_preview_and_event_log() {
         PrdStatus::Approved
     );
 }
+
+#[tokio::test]
+async fn t138_empty_path_startup_completes_readonly_requests_without_execution_runner() {
+    if std::env::var_os("ANVIL_T138_EMPTY_PATH_CHILD").is_none() {
+        let exe = std::env::current_exe().expect("current test binary");
+        let output = std::process::Command::new(exe)
+            .arg("--exact")
+            .arg("t138_empty_path_startup_completes_readonly_requests_without_execution_runner")
+            .arg("--nocapture")
+            .env("PATH", "")
+            .env("ANVIL_T138_EMPTY_PATH_CHILD", "1")
+            .output()
+            .expect("spawn empty-PATH child test");
+        assert!(
+            output.status.success(),
+            "empty-PATH child test failed: stdout={}\nstderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+
+    assert_eq!(
+        std::env::var_os("PATH").as_deref(),
+        Some(std::ffi::OsStr::new("")),
+        "child process must run with an empty command search path"
+    );
+
+    let tmp = TempDir::new().expect("tempdir");
+    let repo_root = tmp.path().join("repo");
+    let state_dir = repo_root.join(anvil_store::ANVIL_STATE_DIRNAME);
+    let settings_path = tmp.path().join("settings.yaml");
+    std::fs::create_dir_all(&repo_root).expect("mkdir repo");
+
+    let actor = ActorId::new("t138-reader").expect("actor");
+    let now = Timestamp::now();
+    let store = Store::init(
+        &state_dir,
+        ProjectId::new("t138-empty-path").expect("pid"),
+        "Empty Path Demo",
+        actor.clone(),
+        now,
+        EvidenceGatePolicy::default(),
+    )
+    .expect("init store");
+    let prd_id = PrdId::new("PRD-default").expect("prd");
+    let prd_md = "# Project: Empty Path\n\n## Summary\n\nRead-only startup without PATH.\n\n## Goals\n\n- Keep read-only web startup independent of PATH.\n\n## Requirements\n\n- R001: Serve read-only requests.\n\n## Features\n\n### F001: Core\n\n**Requirements:** R001\n\n## Tasks\n\n### T001: Verify empty PATH startup\n\n**Feature:** F001\n**Priority:** low\n\n**Acceptance criteria:**\n\n- Read-only requests return 200.\n\n**Verification:**\n\n- `cargo test --locked -p anvil-server`\n";
+    let parsed = anvil_core::parse_prd(prd_md).expect("parse prd");
+    store
+        .sync_prd_bytes(
+            prd_id.clone(),
+            prd_md.as_bytes(),
+            ParsedPrdSyncMetadata::from_parsed_prd(&parsed),
+            actor.clone(),
+            now,
+        )
+        .expect("sync prd");
+    store
+        .create_task(
+            CreateTaskInput {
+                task_id: TaskId::new("T001").expect("T001"),
+                prd_id,
+                title: "Verify empty PATH startup".to_owned(),
+                acceptance_criteria: vec!["Read-only requests return 200.".to_owned()],
+                conflict_files: Vec::new(),
+                conflict_groups: Vec::new(),
+                depends_on: Vec::new(),
+                verification_contract: VerificationContract {
+                    required_commands: vec!["cargo test --locked -p anvil-server".to_owned()],
+                    ..VerificationContract::default()
+                },
+            },
+            actor,
+            now,
+        )
+        .expect("create T001");
+
+    let repo_id = EnrolledRepository::repository_id_for_root(&repo_root);
+    let mut cfg = ServerConfig::loopback(settings_path);
+    cfg.bind_addr = SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 8780));
+    cfg.repositories = vec![EnrolledRepository::new(
+        "empty-path-repo",
+        repo_root,
+        state_dir,
+        "t138-empty-path",
+    )];
+    let server = AnvilServer::new(cfg).expect("server starts cleanly with empty PATH");
+    let router = server.router();
+
+    for uri in [
+        "/api/v2/healthz".to_owned(),
+        "/api/v2/catalog".to_owned(),
+        "/api/v2/inbox".to_owned(),
+        format!("/api/v2/repositories/{repo_id}/snapshot"),
+    ] {
+        let resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(&uri)
+                    .header(header::HOST, "127.0.0.1:8780")
+                    .body(Body::empty())
+                    .expect("build request"),
+            )
+            .await
+            .expect("send request");
+        assert_eq!(resp.status(), StatusCode::OK, "uri={uri}");
+    }
+
+    let inspection_uri = format!("/api/v2/repositories/{repo_id}/tasks/default/T001/inspection");
+    let (status, inspection): (_, TaskInspectionResponseV2) = read_json(
+        router
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(&inspection_uri)
+                    .header(header::HOST, "127.0.0.1:8780")
+                    .body(Body::empty())
+                    .expect("build inspection request"),
+            )
+            .await
+            .expect("send inspection request"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        inspection.execution.is_empty(),
+        "obsolete launcher metadata must be removed from task inspection: {:?}",
+        inspection.execution
+    );
+}

@@ -1,7 +1,6 @@
 //! Complete Axum 0.8 router implementing all API v2 HTTP/SSE endpoints (`R022`, `T004.1`).
 
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::ffi::OsString;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -32,7 +31,6 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast, watch};
 
 use crate::assets::serve_embedded_web;
 use crate::error::ApiError;
-use crate::execution::LocalExecutionRunner;
 use crate::proxy::{
     ProxyClient, list_merged_remote_host_summaries, proxy_api_v2_get, proxy_api_v2_post,
 };
@@ -79,16 +77,6 @@ pub struct AppState {
     pub shutdown_tx: watch::Sender<bool>,
     pub sse_permits: Arc<Semaphore>,
     pub host_logs: Arc<HostLogRing>,
-    #[allow(
-        dead_code,
-        reason = "Retained until T138 removes detached web runner from AppState"
-    )]
-    pub execution_runner: Arc<LocalExecutionRunner>,
-    #[allow(
-        dead_code,
-        reason = "Retained until T138 removes detached web runner from AppState"
-    )]
-    pub execution_path_override: Option<OsString>,
     pub started_at: Instant,
 }
 
