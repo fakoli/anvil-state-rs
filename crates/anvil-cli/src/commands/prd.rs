@@ -942,10 +942,11 @@ pub fn handle_prd(
             }
 
             let source = verified_opt.as_ref().and_then(|verified| {
-                anvil_actions::plan::inspect_verified_markdown_for_display(
+                anvil_actions::plan::inspect_verified_markdown_for_display_in_repo(
                     &lineage,
                     &verified.markdown,
                     profile,
+                    Some(&ws.repo_root),
                 )
             });
             // The revision history retains its original metadata. Expose rich content only
@@ -1058,6 +1059,8 @@ pub fn handle_prd(
                 readiness,
                 decisions,
                 notices,
+                coverage,
+                verification_warnings,
             }) = source
             {
                 text.push('\n');
@@ -1070,20 +1073,8 @@ pub fn handle_prd(
                         notice.line, notice.section, notice.message
                     ));
                 }
-                let (cov_opt, check_warnings) = verified_opt
-                    .as_ref()
-                    .and_then(|v| anvil_core::parse_prd(&v.markdown).ok())
-                    .map(|parsed_prd| {
-                        let cov = anvil_core::compute_prd_coverage(&parsed_prd);
-                        let warnings =
-                            inspect_prd_verification_warnings(&parsed_prd, &ws.repo_root);
-                        (Some(cov), warnings)
-                    })
-                    .unwrap_or((None, Vec::new()));
-                if let Some(ref cov) = cov_opt {
-                    render_prd_coverage_text(&mut text, cov);
-                }
-                for warn in &check_warnings {
+                render_prd_coverage_text(&mut text, &coverage);
+                for warn in &verification_warnings {
                     text.push_str(&format!(
                         "\nWarning [line {}, {}]: {}",
                         warn.line, warn.kind, warn.cause
@@ -1100,8 +1091,8 @@ pub fn handle_prd(
                     Some(decisions.decisions),
                     Some(context),
                     notices,
-                    cov_opt,
-                    check_warnings,
+                    Some(coverage),
+                    verification_warnings,
                 )
             } else {
                 text.push_str("\nReadiness and open decisions unavailable. Rich context unavailable because the verified submitted source is missing, unreadable, out of date or requires redaction.");
@@ -1306,6 +1297,11 @@ pub fn handle_prd(
             if let Some(ref cov) = coverage {
                 render_prd_coverage_text(&mut text, cov);
             }
+            let display_text = if contains_disallowed_secret_input(&text) {
+                redact_text(&text)
+            } else {
+                text
+            };
             let mut data = json!({
                 "event_id": ev.id,
                 "prd_id": prd_id,
@@ -1314,14 +1310,15 @@ pub fn handle_prd(
                 "managed_prd_path": managed_path.display().to_string(),
             });
             if let Some(ref cov) = coverage {
-                data["coverage"] = serde_json::to_value(cov)?;
+                let raw_cov = serde_json::to_value(cov)?;
+                data["coverage"] = redact_json_value_preserving_d001_fields(&raw_cov, |_| true);
             }
             if let Some(diff) = revision_effect {
                 let raw_diff = json!(diff);
                 data["revision_effect"] =
                     redact_json_value_preserving_d001_fields(&raw_diff, |_| true);
             }
-            Ok((text, data))
+            Ok((display_text, data))
         }
     }
 }
@@ -1430,15 +1427,6 @@ pub(crate) fn format_unmet_prerequisite(u: &anvil_store::UnmetPrdPrerequisite) -
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
-struct VerificationCheckWarning {
-    line: usize,
-    task_id: String,
-    kind: &'static str,
-    command: String,
-    cause: String,
-}
-
 fn render_prd_coverage_text(text: &mut String, cov: &anvil_core::PrdCoverageReport) {
     if cov.has_any_coverage_marks {
         for task in &cov.tasks {
@@ -1452,370 +1440,4 @@ fn render_prd_coverage_text(text: &mut String, cov: &anvil_core::PrdCoverageRepo
     } else if let Some(ref summary) = cov.summary_line {
         text.push_str(&format!("\nCoverage: {summary}"));
     }
-}
-
-fn split_command_segments(cmd: &str) -> Vec<Vec<String>> {
-    let mut segments: Vec<Vec<String>> = Vec::new();
-    let mut current_seg: Vec<String> = Vec::new();
-    let mut current_tok = String::new();
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut chars = cmd.chars().peekable();
-
-    while let Some(ch) = chars.next() {
-        if in_single {
-            if ch == '\'' {
-                in_single = false;
-            } else {
-                current_tok.push(ch);
-            }
-            continue;
-        }
-        if in_double {
-            if ch == '"' {
-                in_double = false;
-            } else if ch == '\\'
-                && let Some(next) = chars.next()
-            {
-                current_tok.push(next);
-            } else {
-                current_tok.push(ch);
-            }
-            continue;
-        }
-        match ch {
-            '\'' => in_single = true,
-            '"' => in_double = true,
-            '\\' => {
-                if let Some(next) = chars.next() {
-                    current_tok.push(next);
-                }
-            }
-            c if c.is_ascii_whitespace() => {
-                if !current_tok.is_empty() {
-                    current_seg.push(std::mem::take(&mut current_tok));
-                }
-            }
-            ';' | '|' | '&' => {
-                if !current_tok.is_empty() {
-                    current_seg.push(std::mem::take(&mut current_tok));
-                }
-                if (ch == '|' || ch == '&') && chars.peek() == Some(&ch) {
-                    let _ = chars.next();
-                }
-                if !current_seg.is_empty() {
-                    segments.push(std::mem::take(&mut current_seg));
-                }
-            }
-            _ => current_tok.push(ch),
-        }
-    }
-    if !current_tok.is_empty() {
-        current_seg.push(current_tok);
-    }
-    if !current_seg.is_empty() {
-        segments.push(current_seg);
-    }
-    segments
-}
-
-fn is_env_assignment_token(tok: &str) -> bool {
-    let Some((name, _)) = tok.split_once('=') else {
-        return false;
-    };
-    !name.is_empty()
-        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-        && !name.as_bytes()[0].is_ascii_digit()
-}
-
-fn is_shell_builtin(prog: &str) -> bool {
-    matches!(
-        prog,
-        "test"
-            | "["
-            | "cd"
-            | "echo"
-            | "printf"
-            | "true"
-            | "false"
-            | "export"
-            | "set"
-            | "unset"
-            | "if"
-            | "then"
-            | "else"
-            | "elif"
-            | "fi"
-            | "for"
-            | "while"
-            | "do"
-            | "done"
-            | "exit"
-            | "return"
-            | ":"
-            | "!"
-    )
-}
-
-fn is_executable_file(path: &Path) -> bool {
-    let Ok(meta) = fs::metadata(path) else {
-        return false;
-    };
-    if !meta.is_file() {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        meta.permissions().mode() & 0o111 != 0
-    }
-    #[cfg(not(unix))]
-    {
-        true
-    }
-}
-
-fn is_program_in_path(program: &str) -> bool {
-    let Some(path_var) = std::env::var_os("PATH") else {
-        return false;
-    };
-    for dir in std::env::split_paths(&path_var) {
-        let candidate = dir.join(program);
-        if is_executable_file(&candidate) {
-            return true;
-        }
-        #[cfg(windows)]
-        {
-            let pathext =
-                std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".to_owned());
-            for ext in pathext.split(';').filter(|e| !e.is_empty()) {
-                let with_ext = dir.join(format!("{program}{ext}"));
-                if is_executable_file(&with_ext) {
-                    return true;
-                }
-            }
-        }
-    }
-    false
-}
-
-fn is_test_file_token(path_str: &str) -> bool {
-    let lower = path_str.to_ascii_lowercase();
-    let has_code_ext = [
-        ".rs", ".py", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".go", ".sh",
-    ]
-    .iter()
-    .any(|ext| lower.ends_with(ext));
-    if !has_code_ext {
-        return false;
-    }
-    lower.contains("tests/")
-        || lower.contains("/test/")
-        || lower.starts_with("test/")
-        || lower.ends_with("_test.py")
-        || lower.ends_with("_test.rs")
-        || lower.ends_with("_tdd.rs")
-        || lower.ends_with("_test.go")
-        || lower.ends_with(".test.ts")
-        || lower.ends_with(".test.tsx")
-        || lower.ends_with(".test.js")
-        || lower.ends_with(".test.mjs")
-        || lower.ends_with(".spec.ts")
-        || lower.ends_with(".spec.js")
-}
-
-fn cargo_test_target_exists_or_declared(
-    repo_root: &Path,
-    pkg: Option<&str>,
-    test_name: &str,
-    declared_likely_files: &BTreeSet<String>,
-) -> Option<String> {
-    if test_name.is_empty()
-        || test_name.contains('/')
-        || test_name.contains('\\')
-        || test_name.contains("..")
-    {
-        return None;
-    }
-    let expected_rel = if let Some(pkg_name) = pkg {
-        format!("crates/{pkg_name}/tests/{test_name}.rs")
-    } else {
-        format!("tests/{test_name}.rs")
-    };
-    let root_candidate = format!("tests/{test_name}.rs");
-    if repo_root.join(&expected_rel).exists()
-        || repo_root.join(&root_candidate).exists()
-        || declared_likely_files.contains(&expected_rel)
-        || declared_likely_files.contains(&root_candidate)
-    {
-        return None;
-    }
-    if pkg.is_none() {
-        let crates_dir = repo_root.join("crates");
-        if let Ok(entries) = fs::read_dir(&crates_dir) {
-            for entry in entries.flatten() {
-                if let Some(name) = entry.file_name().to_str() {
-                    let candidate = format!("crates/{name}/tests/{test_name}.rs");
-                    if repo_root.join(&candidate).exists()
-                        || declared_likely_files.contains(&candidate)
-                    {
-                        return None;
-                    }
-                }
-            }
-        }
-    }
-    Some(expected_rel)
-}
-
-fn inspect_prd_verification_warnings(
-    parsed: &anvil_core::ParsedPrd,
-    repo_root: &Path,
-) -> Vec<VerificationCheckWarning> {
-    let mut declared_likely_files: BTreeSet<String> = BTreeSet::new();
-    for task in &parsed.tasks {
-        for raw_file in &task.likely_files {
-            if let Ok(norm) = anvil_core::normalize_conflict_path(raw_file) {
-                declared_likely_files.insert(norm);
-            }
-        }
-    }
-
-    let mut warnings = Vec::new();
-    for task in &parsed.tasks {
-        for check in &task.verification_checks {
-            for seg in split_command_segments(&check.command) {
-                let mut idx = 0usize;
-                while idx < seg.len() && is_env_assignment_token(&seg[idx]) {
-                    idx += 1;
-                }
-                if idx < seg.len() && seg[idx] == "env" {
-                    idx += 1;
-                    while idx < seg.len()
-                        && (seg[idx].starts_with('-') || is_env_assignment_token(&seg[idx]))
-                    {
-                        if seg[idx] == "-u" && idx + 1 < seg.len() {
-                            idx += 2;
-                        } else {
-                            idx += 1;
-                        }
-                    }
-                }
-                if idx >= seg.len() {
-                    continue;
-                }
-                let prog = &seg[idx];
-                if !is_shell_builtin(prog) {
-                    if prog.contains('/') || prog.contains('\\') {
-                        let candidate = Path::new(prog);
-                        let resolved = if candidate.is_absolute() {
-                            candidate.to_path_buf()
-                        } else {
-                            repo_root.join(candidate)
-                        };
-                        let declared = anvil_core::normalize_conflict_path(prog)
-                            .ok()
-                            .is_some_and(|n| declared_likely_files.contains(&n));
-                        if !resolved.exists() && !declared {
-                            warnings.push(VerificationCheckWarning {
-                                line: check.line,
-                                task_id: task.id.to_string(),
-                                kind: "unavailable_program",
-                                command: check.command.clone(),
-                                cause: format!("program `{prog}` was not found"),
-                            });
-                        }
-                    } else if !is_program_in_path(prog) {
-                        warnings.push(VerificationCheckWarning {
-                            line: check.line,
-                            task_id: task.id.to_string(),
-                            kind: "unavailable_program",
-                            command: check.command.clone(),
-                            cause: format!("program `{prog}` is not installed on PATH"),
-                        });
-                    }
-                }
-
-                let args = &seg[idx + 1..];
-                if prog == "cargo"
-                    && matches!(args.first().map(String::as_str), Some("test" | "nextest"))
-                {
-                    let mut pkg: Option<&str> = None;
-                    let mut test_targets: Vec<&str> = Vec::new();
-                    let mut j = 0usize;
-                    while j < args.len() {
-                        match args[j].as_str() {
-                            "-p" | "--package" if j + 1 < args.len() => {
-                                pkg = Some(args[j + 1].as_str());
-                                j += 2;
-                            }
-                            "--test" if j + 1 < args.len() => {
-                                test_targets.push(args[j + 1].as_str());
-                                j += 2;
-                            }
-                            tok if tok.starts_with("--package=") => {
-                                pkg = tok.strip_prefix("--package=");
-                                j += 1;
-                            }
-                            tok if tok.starts_with("--test=") => {
-                                if let Some(name) = tok.strip_prefix("--test=") {
-                                    test_targets.push(name);
-                                }
-                                j += 1;
-                            }
-                            "--" => break,
-                            _ => j += 1,
-                        }
-                    }
-                    for target in test_targets {
-                        if let Some(missing) = cargo_test_target_exists_or_declared(
-                            repo_root,
-                            pkg,
-                            target,
-                            &declared_likely_files,
-                        ) {
-                            warnings.push(VerificationCheckWarning {
-                                line: check.line,
-                                task_id: task.id.to_string(),
-                                kind: "missing_test_file",
-                                command: check.command.clone(),
-                                cause: format!(
-                                    "test file `{missing}` does not exist and is not listed in any task's likely files"
-                                ),
-                            });
-                        }
-                    }
-                } else {
-                    for tok in args {
-                        if tok.starts_with('-')
-                            || tok.contains('*')
-                            || tok.contains('?')
-                            || tok.contains("://")
-                        {
-                            continue;
-                        }
-                        let clean_path = tok.split("::").next().unwrap_or(tok);
-                        if !is_test_file_token(clean_path) {
-                            continue;
-                        }
-                        if let Ok(norm) = anvil_core::normalize_conflict_path(clean_path)
-                            && !repo_root.join(&norm).exists()
-                            && !declared_likely_files.contains(&norm)
-                        {
-                            warnings.push(VerificationCheckWarning {
-                                line: check.line,
-                                task_id: task.id.to_string(),
-                                kind: "missing_test_file",
-                                command: check.command.clone(),
-                                cause: format!(
-                                    "test file `{norm}` does not exist and is not listed in any task's likely files"
-                                ),
-                            });
-                        }
-                    }
-                }
-            }
-        }
-    }
-    warnings
 }

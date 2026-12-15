@@ -10624,8 +10624,17 @@ fn gap_mkt_b_11_prd_show_warns_on_missing_test_file_and_unavailable_program_with
     fs::create_dir_all(&repo).unwrap();
     fs::create_dir_all(&home).unwrap();
     init_disposable_git_repo(&repo, &home);
-    fs::create_dir_all(repo.join("tests")).unwrap();
+    fs::create_dir_all(repo.join("tests/multi_file")).unwrap();
     fs::write(repo.join("tests/existing_test.py"), "def test_ok(): pass\n").unwrap();
+    fs::write(repo.join("tests/multi_file/main.rs"), "fn main() {}\n").unwrap();
+    fs::create_dir_all(repo.join("packages/custom-pkg/tests")).unwrap();
+    fs::write(
+        repo.join("packages/custom-pkg/tests/pkg_suite.rs"),
+        "fn main() {}\n",
+    )
+    .unwrap();
+    fs::create_dir_all(repo.join("apps/web/tests")).unwrap();
+    fs::write(repo.join("apps/web/tests/app.test.ts"), "// ok\n").unwrap();
     isolated_git_cmd(&repo, &home, &["add", "."]);
     isolated_git_cmd(&repo, &home, &["commit", "-m", "init"]);
 
@@ -10664,8 +10673,13 @@ Warn in prd show when a check names a missing test file or unavailable program.
 - Missing test file warning includes line number and cause.
 - Unavailable program warning includes line number and cause.
 **Verification:**
-- `python3 tests/existing_test.py` (covers 1)
-- `python3 tests/planned_new_test.py` (covers 1)
+- `python3 tests/existing_test.py 2>&1` (covers 1)
+- `python3 tests/planned_new_test.py &>/dev/null` (covers 1)
+- `python3 -m unittest discover -s tests -p existing_test.py` (covers 1)
+- `cargo test --test multi_file` (covers 1)
+- `cargo test -p custom-pkg --test pkg_suite` (covers 1)
+- `cd apps/web && test -f tests/app.test.ts` (covers 1)
+- `[[ -f README.md ]] && command -v sh` (covers 1)
 - `python3 tests/unlisted_missing_test.py` (covers 1)
 - `anvil_nonexistent_tool_xyz_999 --version` (covers 2)
 ";
@@ -10732,5 +10746,12 @@ Warn in prd show when a check names a missing test file or unavailable program.
     assert!(
         missing_prog_warn["line"].as_u64().unwrap_or(0) > 0,
         "unavailable_program warning must carry 1-based line number: {missing_prog_warn}"
+    );
+    // Valid redirections, multi-file cargo targets, non-crates packages, cd chaining,
+    // unittest -p patterns, and shell builtins must produce zero false-positive warnings.
+    assert_eq!(
+        warnings.len(),
+        2,
+        "expected exactly 2 warnings (missing test file + unavailable program), got: {warnings:?}"
     );
 }

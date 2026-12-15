@@ -2803,10 +2803,11 @@ pub(crate) fn handle_show_prd(
         Err(err) => return Err(ToolError::Store(err)),
     };
     let display = verified_opt.as_ref().and_then(|verified| {
-        anvil_actions::plan::inspect_verified_markdown_for_display(
+        anvil_actions::plan::inspect_verified_markdown_for_display_in_repo(
             &lineage,
             &verified.markdown,
             anvil_core::ReadinessProfile::Standard,
+            Some(&ws.repo_root),
         )
     });
     let safe_markdown = if display.is_some() {
@@ -2874,6 +2875,11 @@ pub(crate) fn handle_show_prd(
         "readiness": display.as_ref().map(|view| &view.readiness),
         "open_decisions": display.as_ref().map(|view| &view.decisions.decisions),
         "parse_notices": display.as_ref().map(|view| view.notices.as_slice()).unwrap_or(&[]),
+        "coverage": display.as_ref().map(|view| &view.coverage),
+        "verification_warnings": display
+            .as_ref()
+            .map(|view| view.verification_warnings.as_slice())
+            .unwrap_or(&[]),
         "managed_prd_path": managed.display().to_string(),
         "is_approval_current": approval_current,
         "prerequisites": prerequisites,
