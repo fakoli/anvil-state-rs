@@ -10,20 +10,25 @@ use anvil_protocol::{
     ActionOutcomeV2, ActiveClaimSummaryV2, ApiV2ErrorDetail, ApiV2ErrorEnvelope,
     CanonicalJsonError, CanonicalLimits, CatalogResponseV2, CatalogWorkflowV2,
     ClaimRenewConfirmRequestV2, ClaimRenewOutcomeV2, ClaimRenewPreviewRequestV2, ClaimStatus,
-    ClaimTelemetryV2, CloseResolution, ClosureResolution, ConfirmTaskActionOutcomeV2,
+    ClaimTelemetryV2, CloseResolution, ClosingFindingDecisionOutcomeV2,
+    ClosingFindingDecisionRequestV2, ClosingFindingItemV2, ClosingFindingStatus,
+    ClosingFindingTestPhase, ClosingFindingTestRunV2, ClosingOwnerDecisionKind,
+    ClosingOwnerDecisionRecordV2, ClosureResolution, ConfirmTaskActionOutcomeV2,
     ConflictGroupItemV2, ConflictsResponseV2, DOMAIN_EVENT_ID, DOMAIN_STATE_SNAPSHOT,
     FilesystemBrowseResponseV2, FilesystemEntryV2, FilesystemRootV2, FrontierEventV2,
     FrontierRepoStateV2, GitDiffFileStatV2, GitDiffSummaryV2, GlobalSettingsResponseV2,
     HostDiagnosticsResponseV2, HostDirectoryResponseV2, HostLogEntryV2, HostLogLevelV2,
-    HostLogSourceV2, HostWriteModeV2, HostWritePolicyV2, InboxDecisionItemV2, InboxNoticeItemV2,
-    InboxRepoErrorV2, InboxResponseV2, InboxSummaryV2, InboxTaskItemV2, MachineIdentityV2,
-    MergeCheckResponseV2, MergeCheckSharedSurfaceHitV2, MergeCheckSiblingConflictV2,
-    MergeCheckSiblingHolderV2, MergeCheckSiblingSkippedV2, MergeCheckSiblingSurfaceV2,
-    MergeCheckSiblingsV2, MergeCheckSurfaceSkippedV2, PlanConfirmRequestV2, PlanOutcomeV2,
-    PlanPreviewRequestV2, PrdActionConfirmRequestV2, PrdActionKind, PrdActionPreviewRequestV2,
-    PrdCreateConfirmRequestV2, PrdCreatePreviewRequestV2, PrdDecisionItemV2, PrdDocumentResponseV2,
-    PrdReviseRequestV2, PrdRevisionPreviewStatusV2, PrdRevisionPreviewV2, PrdStatus,
-    PrdStatusFilter, PreviewResolutionV2, PreviewResponseV2, ProofKind, RemoteHostSummaryV2,
+    HostLogSourceV2, HostWriteModeV2, HostWritePolicyV2, InboxClosingFindingItemV2,
+    InboxClosingFindingKindV2, InboxDecisionItemV2, InboxNoticeItemV2, InboxRepoErrorV2,
+    InboxResponseV2, InboxSummaryV2, InboxTaskItemV2, MachineIdentityV2, MergeCheckResponseV2,
+    MergeCheckSharedSurfaceHitV2, MergeCheckSiblingConflictV2, MergeCheckSiblingHolderV2,
+    MergeCheckSiblingSkippedV2, MergeCheckSiblingSurfaceV2, MergeCheckSiblingsV2,
+    MergeCheckSurfaceSkippedV2, PlanConfirmRequestV2, PlanOutcomeV2, PlanPreviewRequestV2,
+    PrdActionConfirmRequestV2, PrdActionKind, PrdActionPreviewRequestV2, PrdCreateConfirmRequestV2,
+    PrdCreatePreviewRequestV2, PrdDecisionItemV2, PrdDeliveryCountsV2, PrdDeliveryProgressV2,
+    PrdDeliveryStateV2, PrdDeliveryStatusV2, PrdDocumentResponseV2, PrdReviseRequestV2,
+    PrdRevisionPreviewStatusV2, PrdRevisionPreviewV2, PrdStatus, PrdStatusFilter,
+    PreviewResolutionV2, PreviewResponseV2, ProofKind, RemoteHostSummaryV2,
     RepositoryCloseResponseV2, RepositoryOpenActionV2, RepositoryOpenRequestV2,
     RepositoryOpenResponseV2, RepositorySnapshotResponseV2, RepositorySourceV2,
     RepositorySummaryV2, TaskActionKind, TaskActionPreviewRequestV2, TaskEditabilityV2,
@@ -497,7 +502,8 @@ fn all_api_v2_dtos_roundtrip_golden_fixtures_deny_unknown_fields_and_match_opena
         "decision_count": 1,
         "blocked_count": 0,
         "labelled_count": 0,
-        "notice_count": 1
+        "notice_count": 1,
+        "closing_finding_count": 1
     });
 
     // All frozen API v2 DTOs in alphabetical order matching API_V2_DTO_NAMES:
@@ -718,6 +724,145 @@ fn all_api_v2_dtos_roundtrip_golden_fixtures_deny_unknown_fields_and_match_opena
         "first_seen_at": "2026-12-07T14:55:00Z",
         "last_seen_at": "2026-12-07T15:00:00Z"
     });
+    let closing_test_run = json!({
+        "phase": "confirmation",
+        "run_number": 1,
+        "commit_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "command": "cargo test --locked -p anvil-store --test store_tdd",
+        "passed": false,
+        "exit_code": 101,
+        "test_count": 1,
+        "output_extract": "assertion left == right failed",
+        "recorded_at": "2026-12-15T12:00:00Z"
+    });
+    let closing_owner_decision = json!({
+        "decision": "fix_it",
+        "actor": "human:owner",
+        "reason": "Must protect persisted state on concurrent save",
+        "recorded_at": "2026-12-15T12:05:00Z"
+    });
+    let closing_finding = json!({
+        "review_id": "CLSR-0123456789abcdef",
+        "finding_id": "F001",
+        "title": "Concurrent save can overwrite newer PRD revision",
+        "user_impact": "A second author loses edits without a stale conflict",
+        "test_command": "cargo test --locked -p anvil-store --test store_tdd",
+        "status": "awaiting_owner",
+        "broken_requirement_id": "R011",
+        "high_impact": true,
+        "unconfirmed_reason": "none",
+        "test_commit_ref": "refs/anvil/closing/CLSR-0123456789abcdef/F001",
+        "linked_task_id": "small:T001",
+        "disputed_reason": "Agent disputes test precondition",
+        "test_runs": [closing_test_run.clone()],
+        "owner_decision": closing_owner_decision.clone(),
+        "recorded_at": "2026-12-15T12:01:00Z"
+    });
+    let delivery_progress = json!({
+        "since": "2026-12-15T11:30:00Z",
+        "last_fetch_at": "2026-12-15T11:50:00Z",
+        "last_fetch_error": "none",
+        "runner_running": true
+    });
+    let delivery_counts = json!({
+        "confirmed_open_findings": 1,
+        "unconfirmed_findings": 0,
+        "awaiting_owner_findings": 1,
+        "resolved_findings": 0,
+        "left_by_owner_findings": 0,
+        "requirements_shown": 4,
+        "requirements_not_shown": 1,
+        "requirements_reported_not_met": 0,
+        "requirements_broken": 1
+    });
+    let delivery_status = json!({
+        "state": "open_findings",
+        "summary_label": "open findings, 1 requirement not shown",
+        "reason": "none",
+        "review_id": "CLSR-0123456789abcdef",
+        "approved_revision": 4,
+        "integrated_commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "progress": delivery_progress.clone(),
+        "counts": delivery_counts.clone(),
+        "requirements": [
+            {
+                "requirement_id": "R001",
+                "status": "shown",
+                "test_command": "cargo test --locked -p anvil-store",
+                "reason": "verified passing"
+            }
+        ],
+        "findings": [closing_finding.clone()]
+    });
+    let inbox_closing_finding = json!({
+        "repository_id": REPO_ID,
+        "repository_label": "anvil",
+        "project_id": "anvil-rs",
+        "prd_id": "default",
+        "review_id": "CLSR-0123456789abcdef",
+        "finding_id": "F001",
+        "kind": "disputed_by_agent",
+        "title": "Concurrent save can overwrite newer PRD revision",
+        "user_impact": "A second author loses edits without a stale conflict",
+        "test_command": "cargo test --locked -p anvil-store --test store_tdd",
+        "output_extract": "assertion left == right failed",
+        "test_commit_ref": "refs/anvil/closing/CLSR-0123456789abcdef/F001",
+        "linked_task_id": "small:T001",
+        "disputed_reason": "Agent disputes test precondition",
+        "recorded_at": "2026-12-15T12:01:00Z"
+    });
+    assert_dto_contract::<ClosingFindingDecisionOutcomeV2>(
+        "ClosingFindingDecisionOutcomeV2",
+        json!({
+            "api_version": "2.0",
+            "repository_id": REPO_ID,
+            "prd_id": "default",
+            "review_id": "CLSR-0123456789abcdef",
+            "finding_id": "F001",
+            "decision": "fix_it",
+            "status": "linked",
+            "reason": "Fix the race before release",
+            "task_id": "small:T002",
+            "recorded_at": "2026-12-15T12:05:00Z"
+        }),
+        schemas,
+        &mut seen,
+    );
+    assert_dto_contract::<ClosingFindingDecisionRequestV2>(
+        "ClosingFindingDecisionRequestV2",
+        json!({
+            "review_id": "CLSR-0123456789abcdef",
+            "finding_id": "F001",
+            "decision": "fix_it",
+            "reason": "Fix the race before release"
+        }),
+        schemas,
+        &mut seen,
+    );
+    assert_dto_contract::<ClosingFindingItemV2>(
+        "ClosingFindingItemV2",
+        closing_finding,
+        schemas,
+        &mut seen,
+    );
+    assert_dto_contract::<ClosingFindingTestRunV2>(
+        "ClosingFindingTestRunV2",
+        closing_test_run,
+        schemas,
+        &mut seen,
+    );
+    assert_dto_contract::<ClosingOwnerDecisionRecordV2>(
+        "ClosingOwnerDecisionRecordV2",
+        closing_owner_decision,
+        schemas,
+        &mut seen,
+    );
+    assert_dto_contract::<InboxClosingFindingItemV2>(
+        "InboxClosingFindingItemV2",
+        inbox_closing_finding.clone(),
+        schemas,
+        &mut seen,
+    );
     assert_dto_contract::<InboxDecisionItemV2>(
         "InboxDecisionItemV2",
         inbox_decision.clone(),
@@ -744,6 +889,7 @@ fn all_api_v2_dtos_roundtrip_golden_fixtures_deny_unknown_fields_and_match_opena
             "tasks": [inbox_task],
             "decisions": [inbox_decision],
             "notices": [inbox_notice],
+            "closing_findings": [inbox_closing_finding],
             "repository_errors": [inbox_repo_error],
             "summary": inbox_summary
         }),
@@ -910,6 +1056,24 @@ fn all_api_v2_dtos_roundtrip_golden_fixtures_deny_unknown_fields_and_match_opena
         schemas,
         &mut seen,
     );
+    assert_dto_contract::<PrdDeliveryCountsV2>(
+        "PrdDeliveryCountsV2",
+        delivery_counts,
+        schemas,
+        &mut seen,
+    );
+    assert_dto_contract::<PrdDeliveryProgressV2>(
+        "PrdDeliveryProgressV2",
+        delivery_progress,
+        schemas,
+        &mut seen,
+    );
+    assert_dto_contract::<PrdDeliveryStatusV2>(
+        "PrdDeliveryStatusV2",
+        delivery_status.clone(),
+        schemas,
+        &mut seen,
+    );
     assert_dto_contract::<PrdDocumentResponseV2>(
         "PrdDocumentResponseV2",
         json!({
@@ -999,6 +1163,7 @@ fn all_api_v2_dtos_roundtrip_golden_fixtures_deny_unknown_fields_and_match_opena
                     "cause": "test file `tests/missing_test.py` does not exist and is not listed in any task's likely files"
                 }
             ],
+            "delivery": delivery_status,
             "parse_warnings": []
         }),
         schemas,
@@ -2218,4 +2383,281 @@ fn t182_prd_revision_preview_and_coverage_contract_distinguishes_missing_from_em
         "unexpected_key": true
     });
     assert!(serde_json::from_value::<PrdDocumentResponseV2>(bad_preview).is_err());
+}
+
+#[test]
+fn t106_delivery_status_findings_and_owner_decisions_contract() {
+    let doc = load_openapi_doc();
+    let paths = doc["paths"].as_object().expect("paths");
+    assert!(
+        paths.contains_key(
+            "/api/v2/repositories/{repository_id}/prds/{prd_id}/closing-findings/{finding_id}/decision"
+        ),
+        "OpenAPI must expose closing finding owner decision endpoint"
+    );
+
+    // Generated TypeScript schema exposes the delivery, findings, and owner-decision types.
+    let ts_path = repo_root().join("apps/web/src/api/schema.generated.ts");
+    let ts_raw = std::fs::read_to_string(&ts_path).expect("read schema.generated.ts");
+    for symbol in [
+        "PrdDeliveryStatusV2",
+        "PrdDeliveryProgressV2",
+        "PrdDeliveryCountsV2",
+        "ClosingFindingItemV2",
+        "ClosingFindingTestRunV2",
+        "ClosingOwnerDecisionRecordV2",
+        "InboxClosingFindingItemV2",
+        "ClosingFindingDecisionRequestV2",
+        "ClosingFindingDecisionOutcomeV2",
+    ] {
+        assert!(
+            ts_raw.contains(&format!("export interface {symbol} {{")),
+            "schema.generated.ts must export interface {symbol}"
+        );
+    }
+
+    // 1. Waiting (`waiting_to_land`), unresolved (`open_findings`), and delivered (`delivered`)
+    //    examples round-trip cleanly with state, progress, reason, counts, and findings.
+    let waiting: PrdDeliveryStatusV2 = serde_json::from_value(json!({
+        "state": "waiting_to_land",
+        "summary_label": "waiting to land",
+        "approved_revision": 3,
+        "progress": {
+            "since": "2026-12-15T10:00:00Z",
+            "last_fetch_at": "2026-12-15T10:10:00Z",
+            "runner_running": true
+        },
+        "counts": {}
+    }))
+    .expect("waiting delivery fixture");
+    assert_eq!(waiting.state, PrdDeliveryStateV2::WaitingToLand);
+    assert!(waiting.progress.as_ref().is_some_and(|p| p.runner_running));
+
+    let unresolved: PrdDeliveryStatusV2 = serde_json::from_value(json!({
+        "state": "open_findings",
+        "summary_label": "open findings, 1 unconfirmed",
+        "review_id": "CLSR-0123456789abcdef",
+        "approved_revision": 3,
+        "integrated_commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "counts": {
+            "confirmed_open_findings": 1,
+            "unconfirmed_findings": 1,
+            "awaiting_owner_findings": 1,
+            "requirements_broken": 1
+        },
+        "findings": [
+            {
+                "review_id": "CLSR-0123456789abcdef",
+                "finding_id": "F001",
+                "title": "Race overwrites saved PRD",
+                "user_impact": "Edits are silently lost",
+                "test_command": "cargo test --locked -p anvil-store",
+                "status": "awaiting_owner",
+                "high_impact": true,
+                "test_runs": [
+                    {
+                        "phase": "confirmation",
+                        "run_number": 1,
+                        "commit_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                        "command": "cargo test --locked -p anvil-store",
+                        "passed": false,
+                        "exit_code": 101,
+                        "test_count": 1,
+                        "output_extract": "test failed",
+                        "recorded_at": "2026-12-15T10:20:00Z"
+                    }
+                ],
+                "recorded_at": "2026-12-15T10:21:00Z"
+            }
+        ]
+    }))
+    .expect("unresolved delivery fixture");
+    assert_eq!(unresolved.state, PrdDeliveryStateV2::OpenFindings);
+    assert_eq!(unresolved.counts.awaiting_owner_findings, 1);
+    assert_eq!(unresolved.findings.len(), 1);
+    assert_eq!(
+        unresolved.findings[0].status,
+        ClosingFindingStatus::AwaitingOwner
+    );
+    assert_eq!(
+        unresolved.findings[0].test_runs[0].phase,
+        ClosingFindingTestPhase::Confirmation
+    );
+
+    let delivered: PrdDeliveryStatusV2 = serde_json::from_value(json!({
+        "state": "delivered",
+        "summary_label": "delivered, 2 requirements not shown",
+        "review_id": "CLSR-0123456789abcdef",
+        "approved_revision": 3,
+        "integrated_commit": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "counts": {
+            "resolved_findings": 1,
+            "left_by_owner_findings": 1,
+            "requirements_shown": 5,
+            "requirements_not_shown": 2,
+            "requirements_reported_not_met": 1
+        },
+        "findings": [
+            {
+                "review_id": "CLSR-0123456789abcdef",
+                "finding_id": "F002",
+                "title": "Minor log formatting edge case",
+                "user_impact": "Cosmetic whitespace in debug log",
+                "test_command": "cargo test --locked -p anvil-cli",
+                "status": "left_by_owner",
+                "owner_decision": {
+                    "decision": "leave_it",
+                    "actor": "human:owner",
+                    "reason": "Acceptable cosmetic behavior for v0.6",
+                    "recorded_at": "2026-12-15T10:40:00Z"
+                },
+                "recorded_at": "2026-12-15T10:21:00Z"
+            }
+        ]
+    }))
+    .expect("delivered fixture");
+    assert_eq!(delivered.state, PrdDeliveryStateV2::Delivered);
+    assert_eq!(delivered.counts.requirements_not_shown, 2);
+    assert_eq!(delivered.counts.requirements_reported_not_met, 1);
+    assert_eq!(
+        delivered.findings[0]
+            .owner_decision
+            .as_ref()
+            .map(|d| d.decision),
+        Some(ClosingOwnerDecisionKind::LeaveIt)
+    );
+
+    let not_reviewed: PrdDeliveryStatusV2 = serde_json::from_value(json!({
+        "state": "not_reviewed",
+        "summary_label": "not reviewed: no reviewer set",
+        "reason": "no reviewer set",
+        "counts": {}
+    }))
+    .expect("not_reviewed fixture");
+    assert_eq!(not_reviewed.state, PrdDeliveryStateV2::NotReviewed);
+    assert_eq!(not_reviewed.reason.as_deref(), Some("no reviewer set"));
+
+    // Inbox closing finding & owner decision request/outcome round-trip.
+    let inbox_entry: InboxClosingFindingItemV2 = serde_json::from_value(json!({
+        "repository_id": REPO_ID,
+        "repository_label": "anvil",
+        "project_id": "anvil-rs",
+        "prd_id": "default",
+        "review_id": "CLSR-0123456789abcdef",
+        "finding_id": "F001",
+        "kind": "high_impact_out_of_plan",
+        "title": "High-impact leak",
+        "user_impact": "Exposes token",
+        "test_command": "cargo test --locked -p anvil-server",
+        "output_extract": "token leaked",
+        "recorded_at": "2026-12-15T10:21:00Z"
+    }))
+    .expect("inbox closing finding");
+    assert_eq!(
+        inbox_entry.kind,
+        InboxClosingFindingKindV2::HighImpactOutOfPlan
+    );
+
+    let decision_req: ClosingFindingDecisionRequestV2 = serde_json::from_value(json!({
+        "review_id": "CLSR-0123456789abcdef",
+        "finding_id": "F001",
+        "decision": "fix_it",
+        "reason": "Must be fixed immediately"
+    }))
+    .expect("valid decision request");
+    assert_eq!(decision_req.decision, ClosingOwnerDecisionKind::FixIt);
+
+    let decision_out: ClosingFindingDecisionOutcomeV2 = serde_json::from_value(json!({
+        "api_version": "2.0",
+        "repository_id": REPO_ID,
+        "prd_id": "default",
+        "review_id": "CLSR-0123456789abcdef",
+        "finding_id": "F001",
+        "decision": "fix_it",
+        "status": "linked",
+        "reason": "Must be fixed immediately",
+        "task_id": "small:T003",
+        "recorded_at": "2026-12-15T10:45:00Z"
+    }))
+    .expect("valid decision outcome");
+    assert_eq!(decision_out.task_id.as_deref(), Some("small:T003"));
+
+    // 2. Negative fixtures: omitting required identity, blank identity/reason, invalid decision,
+    //    invalid state, or unknown fields are all rejected fail-closed.
+    for bad_req in [
+        // Missing review_id
+        json!({
+            "finding_id": "F001",
+            "decision": "fix_it",
+            "reason": "Fix it"
+        }),
+        // Missing finding_id
+        json!({
+            "review_id": "CLSR-0123456789abcdef",
+            "decision": "fix_it",
+            "reason": "Fix it"
+        }),
+        // Blank review_id
+        json!({
+            "review_id": "   ",
+            "finding_id": "F001",
+            "decision": "fix_it",
+            "reason": "Fix it"
+        }),
+        // Blank finding_id
+        json!({
+            "review_id": "CLSR-0123456789abcdef",
+            "finding_id": "",
+            "decision": "fix_it",
+            "reason": "Fix it"
+        }),
+        // Blank reason
+        json!({
+            "review_id": "CLSR-0123456789abcdef",
+            "finding_id": "F001",
+            "decision": "leave_it",
+            "reason": "  \t "
+        }),
+        // Invalid decision enum value
+        json!({
+            "review_id": "CLSR-0123456789abcdef",
+            "finding_id": "F001",
+            "decision": "defer",
+            "reason": "Later"
+        }),
+        // Unknown field rejected by deny_unknown_fields
+        json!({
+            "review_id": "CLSR-0123456789abcdef",
+            "finding_id": "F001",
+            "decision": "fix_it",
+            "reason": "Fix it",
+            "extra": true
+        }),
+    ] {
+        assert!(
+            serde_json::from_value::<ClosingFindingDecisionRequestV2>(bad_req.clone()).is_err(),
+            "ClosingFindingDecisionRequestV2 must reject invalid fixture: {bad_req}"
+        );
+    }
+
+    // Finding missing review_id or invalid delivery state must also be rejected.
+    assert!(
+        serde_json::from_value::<ClosingFindingItemV2>(json!({
+            "finding_id": "F001",
+            "title": "Missing review id",
+            "user_impact": "Impact",
+            "test_command": "cargo test",
+            "status": "confirmed",
+            "recorded_at": "2026-12-15T10:21:00Z"
+        }))
+        .is_err()
+    );
+    assert!(
+        serde_json::from_value::<PrdDeliveryStatusV2>(json!({
+            "state": "unknown_state",
+            "summary_label": "unknown",
+            "counts": {}
+        }))
+        .is_err()
+    );
 }

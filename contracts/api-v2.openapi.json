@@ -512,6 +512,325 @@
         "title": "ClaimTelemetryV2",
         "type": "object"
       },
+      "ClosingFindingDecisionOutcomeV2": {
+        "additionalProperties": false,
+        "description": "Response payload confirming an owner decision applied to a closing finding (R011, R014).",
+        "properties": {
+          "api_version": {
+            "const": "2.0",
+            "default": "2.0",
+            "type": "string"
+          },
+          "decision": {
+            "enum": [
+              "fix_it",
+              "leave_it"
+            ],
+            "type": "string"
+          },
+          "finding_id": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "prd_id": {
+            "type": "string"
+          },
+          "reason": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "recorded_at": {
+            "type": "string"
+          },
+          "repository_id": {
+            "type": "string"
+          },
+          "review_id": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "status": {
+            "enum": [
+              "confirmed",
+              "unconfirmed",
+              "awaiting_owner",
+              "linked",
+              "resolved",
+              "left_by_owner"
+            ],
+            "type": "string"
+          },
+          "task_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "repository_id",
+          "prd_id",
+          "review_id",
+          "finding_id",
+          "decision",
+          "status",
+          "reason",
+          "recorded_at"
+        ],
+        "title": "ClosingFindingDecisionOutcomeV2",
+        "type": "object"
+      },
+      "ClosingFindingDecisionRequestV2": {
+        "additionalProperties": false,
+        "description": "Request payload binding an owner fix_it or leave_it decision to a specific closing review and finding (R011).",
+        "properties": {
+          "decision": {
+            "enum": [
+              "fix_it",
+              "leave_it"
+            ],
+            "type": "string"
+          },
+          "finding_id": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "reason": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "review_id": {
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "review_id",
+          "finding_id",
+          "decision",
+          "reason"
+        ],
+        "title": "ClosingFindingDecisionRequestV2",
+        "type": "object"
+      },
+      "ClosingFindingItemV2": {
+        "additionalProperties": false,
+        "description": "Closing review finding bound to its review and finding identity (R007-R014).",
+        "properties": {
+          "broken_requirement_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "disputed_reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "finding_id": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "high_impact": {
+            "default": false,
+            "type": "boolean"
+          },
+          "linked_task_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "owner_decision": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ClosingOwnerDecisionRecordV2"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "recorded_at": {
+            "type": "string"
+          },
+          "review_id": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "status": {
+            "enum": [
+              "confirmed",
+              "unconfirmed",
+              "awaiting_owner",
+              "linked",
+              "resolved",
+              "left_by_owner"
+            ],
+            "type": "string"
+          },
+          "test_command": {
+            "type": "string"
+          },
+          "test_commit_ref": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "test_runs": {
+            "default": [],
+            "items": {
+              "$ref": "#/components/schemas/ClosingFindingTestRunV2"
+            },
+            "type": "array"
+          },
+          "title": {
+            "type": "string"
+          },
+          "unconfirmed_reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "user_impact": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "review_id",
+          "finding_id",
+          "title",
+          "user_impact",
+          "test_command",
+          "status",
+          "recorded_at"
+        ],
+        "title": "ClosingFindingItemV2",
+        "type": "object"
+      },
+      "ClosingFindingTestRunV2": {
+        "additionalProperties": false,
+        "description": "Recorded confirmation or post-fix verification test run for a closing finding (R008, R014).",
+        "properties": {
+          "command": {
+            "type": "string"
+          },
+          "commit_sha": {
+            "type": "string"
+          },
+          "exit_code": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "output_extract": {
+            "default": "",
+            "type": "string"
+          },
+          "passed": {
+            "type": "boolean"
+          },
+          "phase": {
+            "enum": [
+              "confirmation",
+              "verification"
+            ],
+            "type": "string"
+          },
+          "recorded_at": {
+            "type": "string"
+          },
+          "run_number": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "test_count": {
+            "anyOf": [
+              {
+                "minimum": 0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "phase",
+          "run_number",
+          "commit_sha",
+          "command",
+          "passed",
+          "recorded_at"
+        ],
+        "title": "ClosingFindingTestRunV2",
+        "type": "object"
+      },
+      "ClosingOwnerDecisionRecordV2": {
+        "additionalProperties": false,
+        "description": "Recorded owner disposition for a disputed or high-impact closing finding (R011, R014).",
+        "properties": {
+          "actor": {
+            "type": "string"
+          },
+          "decision": {
+            "enum": [
+              "fix_it",
+              "leave_it"
+            ],
+            "type": "string"
+          },
+          "reason": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "recorded_at": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "decision",
+          "actor",
+          "reason",
+          "recorded_at"
+        ],
+        "title": "ClosingOwnerDecisionRecordV2",
+        "type": "object"
+      },
       "ConflictGroupItemV2": {
         "additionalProperties": false,
         "properties": {
@@ -1298,6 +1617,100 @@
         "title": "HostWritePolicyV2",
         "type": "object"
       },
+      "InboxClosingFindingItemV2": {
+        "additionalProperties": false,
+        "description": "Owner inbox entry for a closing finding awaiting a fix_it or leave_it decision (R011).",
+        "properties": {
+          "disputed_reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "finding_id": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "kind": {
+            "enum": [
+              "high_impact_out_of_plan",
+              "disputed_by_agent"
+            ],
+            "type": "string"
+          },
+          "linked_task_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "output_extract": {
+            "default": "",
+            "type": "string"
+          },
+          "prd_id": {
+            "type": "string"
+          },
+          "project_id": {
+            "type": "string"
+          },
+          "recorded_at": {
+            "type": "string"
+          },
+          "repository_id": {
+            "type": "string"
+          },
+          "repository_label": {
+            "type": "string"
+          },
+          "review_id": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "test_command": {
+            "type": "string"
+          },
+          "test_commit_ref": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "title": {
+            "type": "string"
+          },
+          "user_impact": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "repository_id",
+          "repository_label",
+          "project_id",
+          "prd_id",
+          "review_id",
+          "finding_id",
+          "kind",
+          "title",
+          "user_impact",
+          "test_command",
+          "recorded_at"
+        ],
+        "title": "InboxClosingFindingItemV2",
+        "type": "object"
+      },
       "InboxDecisionItemV2": {
         "additionalProperties": false,
         "properties": {
@@ -1531,6 +1944,14 @@
             },
             "title": "Tasks",
             "type": "array"
+          },
+          "closing_findings": {
+            "default": [],
+            "description": "Closing findings awaiting an owner fix_it or leave_it decision (R011).",
+            "items": {
+              "$ref": "#/components/schemas/InboxClosingFindingItemV2"
+            },
+            "type": "array"
           }
         },
         "required": [
@@ -1587,6 +2008,12 @@
             "default": 0,
             "minimum": 0,
             "title": "Labelled Count",
+            "type": "integer"
+          },
+          "closing_finding_count": {
+            "default": 0,
+            "minimum": 0,
+            "title": "Closing Finding Count",
             "type": "integer"
           }
         },
@@ -2550,6 +2977,237 @@
         "title": "PrdDecisionItemV2",
         "type": "object"
       },
+      "PrdDeliveryCountsV2": {
+        "additionalProperties": false,
+        "description": "Summary counts of closing review findings and requirement proof coverage (R012).",
+        "properties": {
+          "awaiting_owner_findings": {
+            "default": 0,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "confirmed_open_findings": {
+            "default": 0,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "left_by_owner_findings": {
+            "default": 0,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "requirements_broken": {
+            "default": 0,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "requirements_not_shown": {
+            "default": 0,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "requirements_reported_not_met": {
+            "default": 0,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "requirements_shown": {
+            "default": 0,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "resolved_findings": {
+            "default": 0,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "unconfirmed_findings": {
+            "default": 0,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "title": "PrdDeliveryCountsV2",
+        "type": "object"
+      },
+      "PrdDeliveryProgressV2": {
+        "additionalProperties": false,
+        "description": "Progress telemetry for waiting or active closing review states (R012).",
+        "properties": {
+          "last_fetch_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "last_fetch_error": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "runner_running": {
+            "type": "boolean"
+          },
+          "since": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "runner_running"
+        ],
+        "title": "PrdDeliveryProgressV2",
+        "type": "object"
+      },
+      "PrdDeliveryStatusV2": {
+        "additionalProperties": false,
+        "description": "Shared PRD delivery state, progress, counts, requirement proofs, and findings (R012).",
+        "properties": {
+          "approved_revision": {
+            "anyOf": [
+              {
+                "minimum": 0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "counts": {
+            "$ref": "#/components/schemas/PrdDeliveryCountsV2"
+          },
+          "findings": {
+            "default": [],
+            "items": {
+              "$ref": "#/components/schemas/ClosingFindingItemV2"
+            },
+            "type": "array"
+          },
+          "integrated_commit": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "progress": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PrdDeliveryProgressV2"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "requirements": {
+            "default": [],
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "reason": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "requirement_id": {
+                  "type": "string"
+                },
+                "status": {
+                  "enum": [
+                    "shown",
+                    "not_shown",
+                    "reported_not_met",
+                    "broken"
+                  ],
+                  "type": "string"
+                },
+                "test_command": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                }
+              },
+              "required": [
+                "requirement_id",
+                "status"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "review_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "state": {
+            "enum": [
+              "building",
+              "waiting_to_land",
+              "in_review",
+              "open_findings",
+              "delivered",
+              "not_reviewed"
+            ],
+            "type": "string"
+          },
+          "summary_label": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "state",
+          "summary_label",
+          "counts"
+        ],
+        "title": "PrdDeliveryStatusV2",
+        "type": "object"
+      },
       "PrdDocumentResponseV2": {
         "additionalProperties": false,
         "properties": {
@@ -3172,6 +3830,17 @@
             },
             "title": "Verification Warnings",
             "type": "array"
+          },
+          "delivery": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PrdDeliveryStatusV2"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Shared PRD delivery state, progress, counts, requirement proofs, and closing findings (R012)."
           }
         },
         "required": [
@@ -6071,6 +6740,129 @@
           }
         ],
         "summary": "Create a single-use preview token for PRD review, approval, or decision resolution."
+      }
+    },
+    "/api/v2/repositories/{repository_id}/prds/{prd_id}/closing-findings/{finding_id}/decision": {
+      "post": {
+        "operationId": "decideClosingFinding",
+        "parameters": [
+          {
+            "description": "24-character lowercase hexadecimal catalog repository identifier.",
+            "in": "path",
+            "name": "repository_id",
+            "required": true,
+            "schema": {
+              "pattern": "^[0-9a-f]{24}$",
+              "type": "string"
+            }
+          },
+          {
+            "description": "PRD identifier (`default` or project PRD slug). Colons (`:`), `..`, and slashes are rejected before and after percent-decoding.",
+            "in": "path",
+            "name": "prd_id",
+            "required": true,
+            "schema": {
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Closing finding identifier bound to the active review.",
+            "in": "path",
+            "name": "finding_id",
+            "required": true,
+            "schema": {
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ClosingFindingDecisionRequestV2"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ClosingFindingDecisionOutcomeV2"
+                }
+              }
+            },
+            "description": "Owner decision recorded on the current closing finding."
+          },
+          "400": {
+            "description": "Invalid request or missing decision reason.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiV2ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiV2ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Write access or CSRF validation failed.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiV2ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Repository, PRD, review, or finding not found.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiV2ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Finding already resolved, superseded, or not awaiting owner.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiV2ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "Repository state unavailable.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiV2ErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "summary": "Apply an authenticated owner fix_it or leave_it decision to a closing finding",
+        "tags": [
+          "closing"
+        ]
       }
     },
     "/api/v2/repositories/{repository_id}/prds/{prd_id}/revise": {
