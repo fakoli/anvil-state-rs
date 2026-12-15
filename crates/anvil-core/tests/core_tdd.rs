@@ -1359,6 +1359,10 @@ const WINDOWS_GRANDCHILD_KILL_LIMIT_MS: u64 = 8000;
 
 #[cfg(windows)]
 fn assert_windows_process_terminated(pid: &str) {
+    let pid_num: u32 = pid
+        .parse()
+        .unwrap_or_else(|err| panic!("expected numeric Windows PID, got {pid:?}: {err}"));
+    assert!(pid_num > 0, "expected non-zero Windows PID, got {pid:?}");
     let tasklist = std::env::var_os("SystemRoot")
         .or_else(|| std::env::var_os("WINDIR"))
         .map(|root| {
@@ -1368,20 +1372,26 @@ fn assert_windows_process_terminated(pid: &str) {
         })
         .filter(|path| path.is_file())
         .unwrap_or_else(|| std::path::PathBuf::from("tasklist.exe"));
-    let needle = format!(",\"{pid}\",");
+    let needle = format!(",\"{pid_num}\",");
     let deadline = std::time::Instant::now() + Duration::from_secs(2);
     loop {
         let output = std::process::Command::new(&tasklist)
-            .args(["/FI", &format!("PID eq {pid}"), "/NH", "/FO", "CSV"])
+            .args(["/FI", &format!("PID eq {pid_num}"), "/NH", "/FO", "CSV"])
             .stdin(std::process::Stdio::null())
             .output()
             .expect("invoke tasklist.exe");
         let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success(),
+            "tasklist.exe failed for PID {pid_num} (status={:?}, stdout={stdout}, stderr={stderr})",
+            output.status
+        );
         if !stdout.contains(&needle) {
             return;
         }
         if std::time::Instant::now() >= deadline {
-            panic!("Windows process {pid} survived Job Object timeout kill! tasklist={stdout}");
+            panic!("Windows process {pid_num} survived Job Object timeout kill! tasklist={stdout}");
         }
         std::thread::sleep(Duration::from_millis(25));
     }
@@ -1520,7 +1530,8 @@ fn verify_timeout_kills_grandchild_process_groups_and_leaked_background_pipes_de
         std::fs::write(
             &tree_script,
             format!(
-                "$gc = Start-Process -FilePath \"$env:SystemRoot\\System32\\ping.exe\" -ArgumentList '-n','30','127.0.0.1' -NoNewWindow -PassThru\r\n\
+                "$ErrorActionPreference = 'Stop'\r\n\
+                 $gc = Start-Process -FilePath \"$env:SystemRoot\\System32\\ping.exe\" -ArgumentList '-n','30','127.0.0.1' -NoNewWindow -PassThru\r\n\
                  Set-Content -Path '{}' -Value \"$PID,$($gc.Id)\" -NoNewline\r\n\
                  Move-Item -Force '{}' '{}'\r\n\
                  Start-Sleep -Seconds 30\r\n",
@@ -1553,7 +1564,13 @@ fn verify_timeout_kills_grandchild_process_groups_and_leaked_background_pipes_de
         );
         let pids = std::fs::read_to_string(&pid_file)
             .expect("PowerShell script must record child and grandchild PIDs before timeout");
-        for pid in pids.trim().split(',').filter(|s| !s.is_empty()) {
+        let pid_list: Vec<&str> = pids.trim().split(',').collect();
+        assert_eq!(
+            pid_list.len(),
+            2,
+            "expected exactly 2 PIDs (child + grandchild), got {pids:?}"
+        );
+        for pid in pid_list {
             assert_windows_process_terminated(pid);
         }
 
@@ -1566,7 +1583,8 @@ fn verify_timeout_kills_grandchild_process_groups_and_leaked_background_pipes_de
         std::fs::write(
             &orphan_script,
             format!(
-                "$gc = Start-Process -FilePath \"$env:SystemRoot\\System32\\ping.exe\" -ArgumentList '-n','30','127.0.0.1' -NoNewWindow -PassThru\r\n\
+                "$ErrorActionPreference = 'Stop'\r\n\
+                 $gc = Start-Process -FilePath \"$env:SystemRoot\\System32\\ping.exe\" -ArgumentList '-n','30','127.0.0.1' -NoNewWindow -PassThru\r\n\
                  Set-Content -Path '{}' -Value \"$($gc.Id)\" -NoNewline\r\n\
                  Move-Item -Force '{}' '{}'\r\n\
                  exit 0\r\n",

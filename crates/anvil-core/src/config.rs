@@ -1261,11 +1261,21 @@ fn strip_windows_verbatim_prefix(path: &Path) -> PathBuf {
     #[cfg(windows)]
     {
         let raw = path.to_string_lossy();
-        if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
-            return PathBuf::from(format!(r"\\{unc}"));
-        }
-        if let Some(stripped) = raw.strip_prefix(r"\\?\") {
-            return PathBuf::from(stripped);
+        if let Some(rest) = raw.strip_prefix(r"\\?\") {
+            let bytes = rest.as_bytes();
+            if bytes
+                .get(..4)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(br"UNC\"))
+            {
+                return PathBuf::from(format!(r"\\{}", &rest[4..]));
+            }
+            if bytes.len() >= 3
+                && bytes[0].is_ascii_alphabetic()
+                && bytes[1] == b':'
+                && (bytes[2] == b'\\' || bytes[2] == b'/')
+            {
+                return PathBuf::from(rest);
+            }
         }
     }
     path.to_path_buf()

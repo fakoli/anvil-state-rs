@@ -307,15 +307,6 @@ impl LocalCommandRunner {
                     ReaderWait::TimedOut(pending) => {
                         stdout_reader = Some(pending);
                         timed_out = true;
-                        terminate_process_tree(&mut child, pgid);
-                        #[cfg(windows)]
-                        {
-                            #[allow(
-                                clippy::let_underscore_must_use,
-                                reason = "best-effort job-object reap after stdout-reader timeout termination"
-                            )]
-                            let _ = child.wait();
-                        }
                     }
                 }
             }
@@ -325,16 +316,18 @@ impl LocalCommandRunner {
                     ReaderWait::TimedOut(pending) => {
                         stderr_reader = Some(pending);
                         timed_out = true;
-                        terminate_process_tree(&mut child, pgid);
-                        #[cfg(windows)]
-                        {
-                            #[allow(
-                                clippy::let_underscore_must_use,
-                                reason = "best-effort job-object reap after stderr-reader timeout termination"
-                            )]
-                            let _ = child.wait();
-                        }
                     }
+                }
+            }
+            if timed_out {
+                terminate_process_tree(&mut child, pgid);
+                #[cfg(windows)]
+                {
+                    #[allow(
+                        clippy::let_underscore_must_use,
+                        reason = "best-effort job-object reap after reader-timeout termination"
+                    )]
+                    let _ = child.wait();
                 }
             }
         }

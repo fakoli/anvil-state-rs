@@ -372,25 +372,35 @@ exit /b 1\r\n";
     }
 
     fn assert_windows_process_terminated(pid: &str) {
+        let pid_num: u32 = pid
+            .parse()
+            .unwrap_or_else(|err| panic!("expected numeric Windows PID, got {pid:?}: {err}"));
+        assert!(pid_num > 0, "expected non-zero Windows PID, got {pid:?}");
         let tasklist = std::env::var_os("SystemRoot")
             .or_else(|| std::env::var_os("WINDIR"))
             .map(|root| PathBuf::from(root).join("System32").join("tasklist.exe"))
             .filter(|path| path.is_file())
             .unwrap_or_else(|| PathBuf::from("tasklist.exe"));
-        let needle = format!(",\"{pid}\",");
+        let needle = format!(",\"{pid_num}\",");
         let deadline = Instant::now() + Duration::from_secs(2);
         loop {
             let output = Command::new(&tasklist)
-                .args(["/FI", &format!("PID eq {pid}"), "/NH", "/FO", "CSV"])
+                .args(["/FI", &format!("PID eq {pid_num}"), "/NH", "/FO", "CSV"])
                 .stdin(Stdio::null())
                 .output()
                 .expect("invoke tasklist.exe");
             let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                output.status.success(),
+                "tasklist.exe failed for PID {pid_num} (status={:?}, stdout={stdout}, stderr={stderr})",
+                output.status
+            );
             if !stdout.contains(&needle) {
                 return;
             }
             if Instant::now() >= deadline {
-                panic!("Windows process {pid} survived submit timeout kill! tasklist={stdout}");
+                panic!("Windows process {pid_num} survived submit timeout kill! tasklist={stdout}");
             }
             std::thread::sleep(Duration::from_millis(25));
         }
@@ -508,7 +518,8 @@ exit /b 1\r\n";
         .unwrap();
         fs::write(
             work_dir.join("slow_check.ps1"),
-            "$gc = Start-Process -FilePath \"$env:SystemRoot\\System32\\ping.exe\" -ArgumentList '-n','30','127.0.0.1' -NoNewWindow -PassThru\r\n\
+            "$ErrorActionPreference = 'Stop'\r\n\
+             $gc = Start-Process -FilePath \"$env:SystemRoot\\System32\\ping.exe\" -ArgumentList '-n','30','127.0.0.1' -NoNewWindow -PassThru\r\n\
              Set-Content -Path 'gc.pid.tmp' -Value \"$PID,$($gc.Id)\" -NoNewline\r\n\
              Move-Item -Force 'gc.pid.tmp' 'gc.pid'\r\n\
              Start-Sleep -Seconds 30\r\n",
@@ -554,7 +565,13 @@ exit /b 1\r\n";
 
         let pids = fs::read_to_string(work_dir.join("gc.pid"))
             .expect("slow_check.ps1 must record child and grandchild PIDs before timeout");
-        for pid in pids.trim().split(',').filter(|s| !s.is_empty()) {
+        let pid_list: Vec<&str> = pids.trim().split(',').collect();
+        assert_eq!(
+            pid_list.len(),
+            2,
+            "expected exactly 2 PIDs (child + grandchild), got {pids:?}"
+        );
+        for pid in pid_list {
             assert_windows_process_terminated(pid);
         }
     }
