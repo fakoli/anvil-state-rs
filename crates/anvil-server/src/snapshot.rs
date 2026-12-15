@@ -3425,6 +3425,10 @@ pub(crate) fn project_prd_document(
         counts_by_kind: BTreeMap::new(),
         rich_context: None,
         readiness: None,
+        revision_preview: None,
+        parse_notices: Vec::new(),
+        coverage: None,
+        verification_warnings: Vec::new(),
         parse_warnings: Vec::new(),
     };
 

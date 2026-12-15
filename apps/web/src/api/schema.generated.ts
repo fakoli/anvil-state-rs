@@ -431,9 +431,31 @@ export interface PrdDocumentResponseV2 {
   content_available: boolean;
   content_digest?: string | null;
   counts_by_kind: Record<string, number>;
+  coverage?: {
+    covered_criteria: number;
+    has_any_coverage_marks: boolean;
+    summary_line?: string;
+    tasks: {
+      covered_indices: number[];
+      has_coverage_marks: boolean;
+      task_id: string;
+      total_criteria: number;
+      uncovered: {
+        index: number;
+        text: string;
+      }[];
+    }[];
+    total_criteria: number;
+    uncovered_criteria: number;
+  };
   decisions: PrdDecisionItemV2[];
   is_default: boolean;
   markdown?: string | null;
+  parse_notices?: {
+    line: number;
+    message: string;
+    section: string;
+  }[];
   parse_warnings?: string[];
   prd_id: string;
   readiness?: {
@@ -467,6 +489,33 @@ export interface PrdDocumentResponseV2 {
   };
   repository_id: string;
   revision: number;
+  revision_preview?: {
+    approved_revision?: number;
+    diff?: {
+      added: {
+        acceptance_criteria: string[];
+        task_id: string;
+        title: string;
+      }[];
+      changed: ({
+        changes: {
+          field: string;
+          new: string;
+          old: string;
+        }[];
+        status?: "proposed" | "drafted" | "reviewed" | "ready" | "claimed" | "in_progress" | "blocked" | "needs_review" | "accepted" | "done" | "rejected" | "closed" | "withdrawn";
+        task_id: string;
+        title: string;
+      })[];
+      removed: ({
+        status?: "proposed" | "drafted" | "reviewed" | "ready" | "claimed" | "in_progress" | "blocked" | "needs_review" | "accepted" | "done" | "rejected" | "closed" | "withdrawn";
+        task_id: string;
+        title: string;
+      })[];
+    };
+    status: "available" | "no_approved_revision" | "unavailable";
+    unavailable_reason?: string;
+  };
   rich_context?: {
     sections: ({
       blocks: {
@@ -483,6 +532,13 @@ export interface PrdDocumentResponseV2 {
   source_size_bytes?: number | null;
   status: string;
   title: string;
+  verification_warnings?: {
+    cause: string;
+    command: string;
+    kind: string;
+    line: number;
+    task_id: string;
+  }[];
 }
 
 export interface PrdReviseRequestV2 {
@@ -705,7 +761,7 @@ export const REQUIRED_RESPONSE_FIELDS = {
   InboxResponseV2: {"api_version?":"string","decisions":[{"decision_id":"string","kind":"string","location":"string","prd_id":"string","prd_ref?":"string","project_id":"string","repository_id":"string","repository_label":"string","suggested_resolution_field":"string","text":"string"}],"notices?":[{"audience?":{"$nullable":"string"},"code":"string","count":"integer","first_seen_at":"string","kind":"string","last_seen_at":"string","loss":"string","next_command":"string","repository_id":"string","repository_label":"string","source":"string"}],"observed_at":"string","repository_errors":[{"code":"string","message":"string","repository_id":"string","repository_label":"string"}],"summary":{"blocked_count?":"integer","decision_count":"integer","needs_review_count":"integer","notice_count?":"integer","repositories_failed":"integer","repositories_ok":"integer","repositories_total":"integer","labelled_count?":"integer"},"tasks":[{"actions":[{}],"blocked_reason?":{"$nullable":"string"},"has_evidence":"boolean","next_command?":{"$nullable":"string"},"prd_id":"string","priority":"string","project_id":"string","repository_id":"string","repository_label":"string","revision":"integer","status?":{"$nullable":"string"},"stored_task_id":"string","task_id":"string","title":"string","unplanned":"boolean","updated_at":"string","inbox_kind?":{"$nullable":"string"},"labels?":["string"],"last_failing_output?":{"$nullable":"string"}}]},
   MergeCheckResponseV2: {"api_version?":"string","available":"boolean","base_reason?":{"$nullable":"string"},"base_ref?":{"$nullable":"string"},"behind_count?":{"$nullable":"integer"},"branch?":{"$nullable":"string"},"conflict_probe?":{"$nullable":"string"},"has_conflicts?":{"$nullable":"boolean"},"ok":"boolean","prd_id":"string","reason?":{"$nullable":"string"},"remote_checked?":"boolean","repository_id":"string","siblings?":{"conflicts?":[{"branch":"string","files":["string"],"tasks":[{"claim_id":"string","claimed_by":"string","task_id":"string"}]}],"probed?":"integer","shared_surfaces?":[{"branch":"string","surfaces":[{"files":["string"],"sibling_files":["string"],"surface":"string"}],"tasks":[{"claim_id":"string","claimed_by":"string","task_id":"string"}]}],"skipped?":[{"branch?":{"$nullable":"string"},"reason":"string","tasks":[{"claim_id":"string","claimed_by":"string","task_id":"string"}]}],"surface_skipped?":[{"branch":"string","reason":"string"}],"truncated?":"boolean"},"stored_task_id":"string","task_id":"string"},
   PlanOutcomeV2: {"conflict_groups":"integer","features":"integer","ok?":"boolean","prd_id":"string","created_tasks?":["string"],"pruned_feature_ids?":["string"],"pruned_task_ids?":["string"],"tasks":"integer","warning_count?":"integer","warnings?":["string"]},
-  PrdDocumentResponseV2: {"api_version?":"string","content_available":"boolean","content_digest?":{"$nullable":"string"},"counts_by_kind":{"$values":"integer"},"decisions":[{"context_paragraph":"string","id":"string","kind":"string","location":"string","prd_ref?":"string","suggested_resolution_field":"string","text":"string"}],"is_default":"boolean","markdown?":{"$nullable":"string"},"parse_warnings?":["string"],"prd_id":"string","readiness?":{"lean":[{"category":"string","challenge_question":"string","id":"string","line?":"integer","location":"string","message":"string","severity":"string"}],"rich":[{"category":"string","challenge_question":"string","id":"string","line?":"integer","location":"string","message":"string","severity":"string"}],"standard":[{"category":"string","challenge_question":"string","id":"string","line?":"integer","location":"string","message":"string","severity":"string"}]},"repository_id":"string","revision":"integer","rich_context?":{"sections":[{"blocks":[{"asset_references":["string"],"markdown":"string","required":"boolean","requirement_ids":["string"]}],"heading":"string","kind":"string"}]},"source_digest?":{"$nullable":"string"},"source_size_bytes?":{"$nullable":"integer"},"status":"string","title":"string"},
+  PrdDocumentResponseV2: {"api_version?":"string","content_available":"boolean","content_digest?":{"$nullable":"string"},"counts_by_kind":{"$values":"integer"},"coverage?":{"covered_criteria":"integer","has_any_coverage_marks":"boolean","summary_line?":"string","tasks":[{"covered_indices":["integer"],"has_coverage_marks":"boolean","task_id":"string","total_criteria":"integer","uncovered":[{"index":"integer","text":"string"}]}],"total_criteria":"integer","uncovered_criteria":"integer"},"decisions":[{"context_paragraph":"string","id":"string","kind":"string","location":"string","prd_ref?":"string","suggested_resolution_field":"string","text":"string"}],"is_default":"boolean","markdown?":{"$nullable":"string"},"parse_notices?":[{"line":"integer","message":"string","section":"string"}],"parse_warnings?":["string"],"prd_id":"string","readiness?":{"lean":[{"category":"string","challenge_question":"string","id":"string","line?":"integer","location":"string","message":"string","severity":"string"}],"rich":[{"category":"string","challenge_question":"string","id":"string","line?":"integer","location":"string","message":"string","severity":"string"}],"standard":[{"category":"string","challenge_question":"string","id":"string","line?":"integer","location":"string","message":"string","severity":"string"}]},"repository_id":"string","revision":"integer","revision_preview?":{"approved_revision?":"integer","diff?":{"added":[{"acceptance_criteria":["string"],"task_id":"string","title":"string"}],"changed":[{"changes":[{"field":"string","new":"string","old":"string"}],"status?":"string","task_id":"string","title":"string"}],"removed":[{"status?":"string","task_id":"string","title":"string"}]},"status":"string","unavailable_reason?":"string"},"rich_context?":{"sections":[{"blocks":[{"asset_references":["string"],"markdown":"string","required":"boolean","requirement_ids":["string"]}],"heading":"string","kind":"string"}]},"source_digest?":{"$nullable":"string"},"source_size_bytes?":{"$nullable":"integer"},"status":"string","title":"string","verification_warnings?":[{"cause":"string","command":"string","kind":"string","line":"integer","task_id":"string"}]},
   PreviewResponseV2: {"details":["string"],"preview_id":"string","requires_confirmation?":"boolean","requires_reason?":"boolean","resolutions?":[{"id":"string","label":"string"}],"title":"string"},
   RepositoryCloseResponseV2: {"action?":"string","api_version?":"string","repository_id":"string"},
   RepositoryOpenResponseV2: {"action":"string","api_version?":"string","repository":{"expected_schema_version":"integer","id":"string","label":"string","native_writer":"boolean","project_id":"string","removable?":"boolean","source?":"string","writable":"boolean"}},
