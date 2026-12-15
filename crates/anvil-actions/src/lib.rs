@@ -9,6 +9,7 @@ pub mod apply;
 pub mod changed_tests;
 pub mod checks;
 pub mod claims;
+pub mod closing;
 pub mod judge;
 pub mod plan;
 pub mod release;
@@ -17,7 +18,7 @@ pub mod workspace;
 
 const MAX_FALLBACK_FIELD_CHARS: usize = 256;
 
-fn sanitize_notice_fallback_field(raw: &str, max_chars: usize) -> String {
+pub(crate) fn sanitize_notice_fallback_field(raw: &str, max_chars: usize) -> String {
     let single_line = raw
         .lines()
         .map(str::trim)
