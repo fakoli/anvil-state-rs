@@ -46,11 +46,13 @@ pub use schema::{
     verify_foreign_keys,
 };
 pub use snapshot::{
-    CanonicalStateDocument, CanonicalStateSnapshot, CheckResultView, ClaimView, ConflictLockView,
-    EventIndexView, EvidenceAttemptView, EvidenceRecordView, PendingCheckView, PrdEligibility,
-    PrdPrerequisiteGraph, PrdRequirementStatus, PrdRequirementView, PrdRevisionView, PrdView,
-    ProgressView, ProjectStatus, ReplayReport, SNAPSHOT_COVERED_TABLES, TaskLabelView,
-    TaskLandingView, TaskView, UNCHECKED_OVERLAP_WARNING, UnmetPrdPrerequisite,
+    CanonicalStateDocument, CanonicalStateSnapshot, CheckResultView, ClaimView,
+    ClosingFindingTestView, ClosingFindingView, ClosingOwnerDecisionView, ClosingReviewAttemptView,
+    ClosingReviewView, ConflictLockView, EventIndexView, EvidenceAttemptView, EvidenceRecordView,
+    PendingCheckView, PrdEligibility, PrdPrerequisiteGraph, PrdRequirementStatus,
+    PrdRequirementView, PrdRevisionView, PrdView, ProgressView, ProjectStatus, ReplayReport,
+    SNAPSHOT_COVERED_TABLES, TaskLabelView, TaskLandingView, TaskView, UNCHECKED_OVERLAP_WARNING,
+    UnmetPrdPrerequisite,
 };
 pub use store::{
     AUDIT_LOG_FILENAME, AuditKind, AuditRecord, BatchMutation, ClaimPreparation, ClaimTaskInput,

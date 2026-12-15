@@ -72,6 +72,11 @@ const PRDS_ADDITIVE_COLUMNS: &[(&str, &str)] = &[
 pub const REQUIRED_TABLES: &[&str] = &[
     "check_results",
     "claims",
+    "closing_finding_tests",
+    "closing_findings",
+    "closing_owner_decisions",
+    "closing_review_attempts",
+    "closing_reviews",
     "conflict_locks",
     "events_index",
     "evidence_attempts",
@@ -91,6 +96,11 @@ pub const REQUIRED_TABLES: &[&str] = &[
 /// tolerated as absent when inspecting older v2 databases strictly read-only.
 const ADDITIVE_V2_TABLES: &[&str] = &[
     "check_results",
+    "closing_finding_tests",
+    "closing_findings",
+    "closing_owner_decisions",
+    "closing_review_attempts",
+    "closing_reviews",
     "pending_checks",
     "task_labels",
     "task_landings",
@@ -173,6 +183,113 @@ CREATE TABLE IF NOT EXISTS task_landings (
     recorded_at        TEXT NOT NULL,
     event_seq          INTEGER NOT NULL CHECK (event_seq >= 1)
 );
+
+CREATE TABLE IF NOT EXISTS closing_reviews (
+    review_id                TEXT PRIMARY KEY,
+    prd_id                   TEXT NOT NULL REFERENCES prds(prd_id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+    approved_revision        INTEGER NOT NULL CHECK (approved_revision >= 1),
+    result_key               TEXT NOT NULL,
+    task_commits_json        TEXT NOT NULL,
+    integrated_commit        TEXT NOT NULL,
+    status                   TEXT NOT NULL CHECK (status IN ('due', 'running', 'completed', 'not_reviewed', 'superseded')),
+    manual                   INTEGER NOT NULL DEFAULT 0 CHECK (manual IN (0, 1)),
+    reason                   TEXT,
+    requirement_results_json TEXT NOT NULL DEFAULT '[]',
+    superseded_by_event_seq  INTEGER,
+    created_at               TEXT NOT NULL,
+    updated_at               TEXT NOT NULL,
+    event_seq                INTEGER NOT NULL CHECK (event_seq >= 1)
+);
+
+CREATE INDEX IF NOT EXISTS idx_closing_reviews_prd_result
+    ON closing_reviews(prd_id, result_key, event_seq);
+
+CREATE INDEX IF NOT EXISTS idx_closing_reviews_prd_status
+    ON closing_reviews(prd_id, status, event_seq);
+
+CREATE TABLE IF NOT EXISTS closing_review_attempts (
+    seq            INTEGER PRIMARY KEY CHECK (seq >= 1),
+    review_id      TEXT NOT NULL REFERENCES closing_reviews(review_id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+    prd_id         TEXT NOT NULL REFERENCES prds(prd_id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+    attempt_number INTEGER NOT NULL CHECK (attempt_number >= 1),
+    reviewer_spec  TEXT,
+    outcome        TEXT NOT NULL CHECK (outcome IN (
+                       'started', 'succeeded', 'timed_out', 'crashed',
+                       'unreadable_report', 'missing_requirement'
+                   )),
+    duration_ms    INTEGER NOT NULL CHECK (duration_ms >= 0),
+    detail         TEXT,
+    recorded_by    TEXT NOT NULL,
+    recorded_at    TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_closing_review_attempts_review
+    ON closing_review_attempts(review_id, seq);
+
+CREATE TABLE IF NOT EXISTS closing_findings (
+    finding_id      TEXT PRIMARY KEY,
+    review_id       TEXT NOT NULL REFERENCES closing_reviews(review_id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+    prd_id          TEXT NOT NULL REFERENCES prds(prd_id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+    title           TEXT NOT NULL,
+    user_impact     TEXT NOT NULL,
+    test_command    TEXT NOT NULL,
+    requirement_id  TEXT,
+    high_impact     INTEGER NOT NULL DEFAULT 0 CHECK (high_impact IN (0, 1)),
+    test_commit_ref TEXT,
+    status          TEXT NOT NULL CHECK (status IN (
+                        'confirmed', 'unconfirmed', 'awaiting_owner',
+                        'linked', 'resolved', 'left_by_owner'
+                    )),
+    status_reason   TEXT,
+    linked_task_id  TEXT,
+    disputed_reason TEXT,
+    recorded_by     TEXT NOT NULL,
+    created_at      TEXT NOT NULL,
+    updated_at      TEXT NOT NULL,
+    event_seq       INTEGER NOT NULL CHECK (event_seq >= 1)
+);
+
+CREATE INDEX IF NOT EXISTS idx_closing_findings_review
+    ON closing_findings(review_id, event_seq);
+
+CREATE TABLE IF NOT EXISTS closing_finding_tests (
+    seq            INTEGER PRIMARY KEY CHECK (seq >= 1),
+    review_id      TEXT NOT NULL REFERENCES closing_reviews(review_id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+    finding_id     TEXT NOT NULL REFERENCES closing_findings(finding_id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+    prd_id         TEXT NOT NULL REFERENCES prds(prd_id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+    phase          TEXT NOT NULL CHECK (phase IN ('confirmation', 'verification')),
+    run_number     INTEGER NOT NULL CHECK (run_number >= 1),
+    commit_sha     TEXT NOT NULL,
+    command        TEXT NOT NULL,
+    outcome        TEXT NOT NULL CHECK (outcome IN (
+                       'passed', 'passed_flaky', 'check_failed', 'no_tests_ran',
+                       'could_not_run', 'timed_out', 'uncommitted_changes'
+                   )),
+    exit_code      INTEGER,
+    test_count     INTEGER,
+    output_extract TEXT NOT NULL,
+    duration_ms    INTEGER NOT NULL CHECK (duration_ms >= 0),
+    recorded_by    TEXT NOT NULL,
+    recorded_at    TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_closing_finding_tests_finding
+    ON closing_finding_tests(finding_id, seq);
+
+CREATE TABLE IF NOT EXISTS closing_owner_decisions (
+    seq             INTEGER PRIMARY KEY CHECK (seq >= 1),
+    review_id       TEXT NOT NULL REFERENCES closing_reviews(review_id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+    finding_id      TEXT NOT NULL REFERENCES closing_findings(finding_id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+    prd_id          TEXT NOT NULL REFERENCES prds(prd_id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+    decision        TEXT NOT NULL CHECK (decision IN ('fix_it', 'leave_it')),
+    reason          TEXT NOT NULL,
+    created_task_id TEXT,
+    decided_by      TEXT NOT NULL,
+    decided_at      TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_closing_owner_decisions_review
+    ON closing_owner_decisions(review_id, seq);
 "#;
 
 /// Observed SQLite connection PRAGMA configuration verified at open/init time.
@@ -497,6 +614,113 @@ CREATE TABLE IF NOT EXISTS task_landings (
     recorded_at        TEXT NOT NULL,
     event_seq          INTEGER NOT NULL CHECK (event_seq >= 1)
 );
+
+CREATE TABLE IF NOT EXISTS closing_reviews (
+    review_id                TEXT PRIMARY KEY,
+    prd_id                   TEXT NOT NULL REFERENCES prds(prd_id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+    approved_revision        INTEGER NOT NULL CHECK (approved_revision >= 1),
+    result_key               TEXT NOT NULL,
+    task_commits_json        TEXT NOT NULL,
+    integrated_commit        TEXT NOT NULL,
+    status                   TEXT NOT NULL CHECK (status IN ('due', 'running', 'completed', 'not_reviewed', 'superseded')),
+    manual                   INTEGER NOT NULL DEFAULT 0 CHECK (manual IN (0, 1)),
+    reason                   TEXT,
+    requirement_results_json TEXT NOT NULL DEFAULT '[]',
+    superseded_by_event_seq  INTEGER,
+    created_at               TEXT NOT NULL,
+    updated_at               TEXT NOT NULL,
+    event_seq                INTEGER NOT NULL CHECK (event_seq >= 1)
+);
+
+CREATE INDEX IF NOT EXISTS idx_closing_reviews_prd_result
+    ON closing_reviews(prd_id, result_key, event_seq);
+
+CREATE INDEX IF NOT EXISTS idx_closing_reviews_prd_status
+    ON closing_reviews(prd_id, status, event_seq);
+
+CREATE TABLE IF NOT EXISTS closing_review_attempts (
+    seq            INTEGER PRIMARY KEY CHECK (seq >= 1),
+    review_id      TEXT NOT NULL REFERENCES closing_reviews(review_id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+    prd_id         TEXT NOT NULL REFERENCES prds(prd_id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+    attempt_number INTEGER NOT NULL CHECK (attempt_number >= 1),
+    reviewer_spec  TEXT,
+    outcome        TEXT NOT NULL CHECK (outcome IN (
+                       'started', 'succeeded', 'timed_out', 'crashed',
+                       'unreadable_report', 'missing_requirement'
+                   )),
+    duration_ms    INTEGER NOT NULL CHECK (duration_ms >= 0),
+    detail         TEXT,
+    recorded_by    TEXT NOT NULL,
+    recorded_at    TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_closing_review_attempts_review
+    ON closing_review_attempts(review_id, seq);
+
+CREATE TABLE IF NOT EXISTS closing_findings (
+    finding_id      TEXT PRIMARY KEY,
+    review_id       TEXT NOT NULL REFERENCES closing_reviews(review_id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+    prd_id          TEXT NOT NULL REFERENCES prds(prd_id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+    title           TEXT NOT NULL,
+    user_impact     TEXT NOT NULL,
+    test_command    TEXT NOT NULL,
+    requirement_id  TEXT,
+    high_impact     INTEGER NOT NULL DEFAULT 0 CHECK (high_impact IN (0, 1)),
+    test_commit_ref TEXT,
+    status          TEXT NOT NULL CHECK (status IN (
+                        'confirmed', 'unconfirmed', 'awaiting_owner',
+                        'linked', 'resolved', 'left_by_owner'
+                    )),
+    status_reason   TEXT,
+    linked_task_id  TEXT,
+    disputed_reason TEXT,
+    recorded_by     TEXT NOT NULL,
+    created_at      TEXT NOT NULL,
+    updated_at      TEXT NOT NULL,
+    event_seq       INTEGER NOT NULL CHECK (event_seq >= 1)
+);
+
+CREATE INDEX IF NOT EXISTS idx_closing_findings_review
+    ON closing_findings(review_id, event_seq);
+
+CREATE TABLE IF NOT EXISTS closing_finding_tests (
+    seq            INTEGER PRIMARY KEY CHECK (seq >= 1),
+    review_id      TEXT NOT NULL REFERENCES closing_reviews(review_id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+    finding_id     TEXT NOT NULL REFERENCES closing_findings(finding_id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+    prd_id         TEXT NOT NULL REFERENCES prds(prd_id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+    phase          TEXT NOT NULL CHECK (phase IN ('confirmation', 'verification')),
+    run_number     INTEGER NOT NULL CHECK (run_number >= 1),
+    commit_sha     TEXT NOT NULL,
+    command        TEXT NOT NULL,
+    outcome        TEXT NOT NULL CHECK (outcome IN (
+                       'passed', 'passed_flaky', 'check_failed', 'no_tests_ran',
+                       'could_not_run', 'timed_out', 'uncommitted_changes'
+                   )),
+    exit_code      INTEGER,
+    test_count     INTEGER,
+    output_extract TEXT NOT NULL,
+    duration_ms    INTEGER NOT NULL CHECK (duration_ms >= 0),
+    recorded_by    TEXT NOT NULL,
+    recorded_at    TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_closing_finding_tests_finding
+    ON closing_finding_tests(finding_id, seq);
+
+CREATE TABLE IF NOT EXISTS closing_owner_decisions (
+    seq             INTEGER PRIMARY KEY CHECK (seq >= 1),
+    review_id       TEXT NOT NULL REFERENCES closing_reviews(review_id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+    finding_id      TEXT NOT NULL REFERENCES closing_findings(finding_id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+    prd_id          TEXT NOT NULL REFERENCES prds(prd_id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+    decision        TEXT NOT NULL CHECK (decision IN ('fix_it', 'leave_it')),
+    reason          TEXT NOT NULL,
+    created_task_id TEXT,
+    decided_by      TEXT NOT NULL,
+    decided_at      TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_closing_owner_decisions_review
+    ON closing_owner_decisions(review_id, seq);
 "#;
 
 /// Open and validate a clean v2 SQLite WAL projection connection.

@@ -1214,6 +1214,16 @@ pub enum EventPayload {
     TaskLabelRecorded(TaskLabelRecordedData),
     /// Task landing disposition recorded (`T008`, `R019`, `apply --landed`).
     TaskLandedRecorded(TaskLandedRecordedData),
+    /// Delivery closing review created or transitioned (`v0.6-delivery-closing:T101`, `R001`, `R002`).
+    ClosingReviewRecorded(ClosingReviewRecordedData),
+    /// Delivery closing review agent attempt recorded (`v0.6-delivery-closing:T101`, `R013`).
+    ClosingReviewAttemptRecorded(ClosingReviewAttemptRecordedData),
+    /// Delivery closing review finding created or updated (`v0.6-delivery-closing:T101`, `R007`-`R010`).
+    ClosingFindingRecorded(ClosingFindingRecordedData),
+    /// Delivery closing finding confirmation or verification test run recorded (`v0.6-delivery-closing:T101`, `R008`, `R014`).
+    ClosingFindingTestRecorded(ClosingFindingTestRecordedData),
+    /// Owner decision on a disputed or high-impact closing finding (`v0.6-delivery-closing:T101`, `R011`, `R014`).
+    ClosingOwnerDecisionRecorded(ClosingOwnerDecisionRecordedData),
 }
 
 impl EventPayload {
@@ -1245,6 +1255,11 @@ impl EventPayload {
             Self::TaskCheckAdded(_) => "task_check_added",
             Self::TaskLabelRecorded(_) => "task_label_recorded",
             Self::TaskLandedRecorded(_) => "task_landed_recorded",
+            Self::ClosingReviewRecorded(_) => "closing_review_recorded",
+            Self::ClosingReviewAttemptRecorded(_) => "closing_review_attempt_recorded",
+            Self::ClosingFindingRecorded(_) => "closing_finding_recorded",
+            Self::ClosingFindingTestRecorded(_) => "closing_finding_test_recorded",
+            Self::ClosingOwnerDecisionRecorded(_) => "closing_owner_decision_recorded",
         }
     }
 }
@@ -2006,6 +2021,413 @@ pub struct TaskLandedRecordedData {
     /// Optional operator reason or detection detail.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+}
+
+/// Domain separation prefix for deterministic closing-review result identity (`R002`, `T101`).
+pub const DOMAIN_CLOSING_RESULT_KEY: &str = "anvil.closing.result.v1\0";
+
+/// Stable identity of one delivered PRD result (`R002`, `T101`).
+///
+/// Bound to the PRD ID, approved revision, and sorted map of contributing task IDs
+/// to their checked commit SHAs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClosingResultIdentity {
+    /// Owning PRD identifier.
+    pub prd_id: PrdId,
+    /// Approved PRD revision that produced the contributing tasks.
+    pub approved_revision: u64,
+    /// Sorted map of contributing task IDs to their checked commit OIDs.
+    pub task_commits: BTreeMap<TaskId, String>,
+}
+
+impl ClosingResultIdentity {
+    /// Compute the deterministic domain-separated SHA-256 identity key for this delivered result.
+    pub fn result_key(&self) -> Result<String, CanonicalJsonError> {
+        domain_separated_sha256(DOMAIN_CLOSING_RESULT_KEY, self)
+    }
+
+    /// Derive the deterministic review identifier (`CLSR-<16 hex>`) for this delivered result.
+    pub fn review_id(&self) -> Result<String, CanonicalJsonError> {
+        let key = self.result_key()?;
+        let prefix = key.get(..16).unwrap_or(key.as_str());
+        Ok(format!("CLSR-{prefix}"))
+    }
+}
+
+/// Lifecycle state of one recorded closing review (`R001`, `R002`, `R012`, `R013`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClosingReviewStatus {
+    /// All contributing tasks landed; a single review is due.
+    Due,
+    /// Reviewer agent process is actively running.
+    Running,
+    /// Reviewer finished and its report was verified.
+    Completed,
+    /// Review could not complete (e.g. no reviewer configured or failed twice under R013).
+    NotReviewed,
+    /// Invalidated because a contributing task was reopened, revised, or checked again (kept as history).
+    Superseded,
+}
+
+impl ClosingReviewStatus {
+    /// Canonical lowercase wire/SQL representation.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Due => "due",
+            Self::Running => "running",
+            Self::Completed => "completed",
+            Self::NotReviewed => "not_reviewed",
+            Self::Superseded => "superseded",
+        }
+    }
+
+    /// Parse canonical lowercase wire/SQL representation.
+    #[must_use]
+    pub fn from_db_str(raw: &str) -> Option<Self> {
+        match raw {
+            "due" => Some(Self::Due),
+            "running" => Some(Self::Running),
+            "completed" => Some(Self::Completed),
+            "not_reviewed" => Some(Self::NotReviewed),
+            "superseded" => Some(Self::Superseded),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for ClosingReviewStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Outcome of a single closing-review agent run attempt (`R013`, `T101`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClosingAttemptOutcome {
+    /// Attempt process started.
+    Started,
+    /// Attempt produced a valid, readable findings report.
+    Succeeded,
+    /// Attempt exceeded the 20-minute time limit.
+    TimedOut,
+    /// Attempt exited abnormally without a readable report.
+    Crashed,
+    /// Attempt wrote a report that failed schema/untrusted validation.
+    UnreadableReport,
+    /// Attempt report omitted one or more PRD requirements (`R007`).
+    MissingRequirement,
+}
+
+impl ClosingAttemptOutcome {
+    /// Canonical lowercase wire/SQL representation.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Started => "started",
+            Self::Succeeded => "succeeded",
+            Self::TimedOut => "timed_out",
+            Self::Crashed => "crashed",
+            Self::UnreadableReport => "unreadable_report",
+            Self::MissingRequirement => "missing_requirement",
+        }
+    }
+
+    /// Parse canonical lowercase wire/SQL representation.
+    #[must_use]
+    pub fn from_db_str(raw: &str) -> Option<Self> {
+        match raw {
+            "started" => Some(Self::Started),
+            "succeeded" => Some(Self::Succeeded),
+            "timed_out" => Some(Self::TimedOut),
+            "crashed" => Some(Self::Crashed),
+            "unreadable_report" => Some(Self::UnreadableReport),
+            "missing_requirement" => Some(Self::MissingRequirement),
+            _ => None,
+        }
+    }
+}
+
+/// Verified status of one PRD requirement in a closing review (`R007`, `R008`, `R012`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClosingRequirementStatus {
+    /// Requirement marked met and backed by a passing counted test.
+    Shown,
+    /// Requirement marked met or could-not-tell without a passing counted test.
+    NotShown,
+    /// Requirement reported not met by reviewer without a confirmed failing test (`R012` separate count).
+    ReportedNotMet,
+    /// Requirement broken and backed by a confirmed failing test (`R009`).
+    Broken,
+}
+
+/// Per-requirement proof record preserved inside a closing review (`R007`, `R008`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClosingRequirementResult {
+    /// PRD requirement identifier (e.g. `R001`).
+    pub requirement_id: String,
+    /// Verified proof status.
+    pub status: ClosingRequirementStatus,
+    /// Counted test command cited by the reviewer, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub test_command: Option<String>,
+    /// Optional reviewer or verification note.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// Lifecycle state of one closing review finding (`R008`-`R011`, `R014`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClosingFindingStatus {
+    /// Proven by two consecutive failing runs of a counted test on the reviewed commit.
+    Confirmed,
+    /// Could not be confirmed (passed, failed once, compile error, unsupported program, non-test edit).
+    Unconfirmed,
+    /// Waiting in the owner inbox (high-impact out-of-plan or disputed via blocked corrective task).
+    AwaitingOwner,
+    /// Linked to a covering open task or corrective small task.
+    Linked,
+    /// Resolved by original reviewer test passing on a landed fix/linked commit.
+    Resolved,
+    /// Closed by explicit owner "leave it" decision with a reason.
+    LeftByOwner,
+}
+
+impl ClosingFindingStatus {
+    /// Canonical lowercase wire/SQL representation.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Confirmed => "confirmed",
+            Self::Unconfirmed => "unconfirmed",
+            Self::AwaitingOwner => "awaiting_owner",
+            Self::Linked => "linked",
+            Self::Resolved => "resolved",
+            Self::LeftByOwner => "left_by_owner",
+        }
+    }
+
+    /// Parse canonical lowercase wire/SQL representation.
+    #[must_use]
+    pub fn from_db_str(raw: &str) -> Option<Self> {
+        match raw {
+            "confirmed" => Some(Self::Confirmed),
+            "unconfirmed" => Some(Self::Unconfirmed),
+            "awaiting_owner" => Some(Self::AwaitingOwner),
+            "linked" => Some(Self::Linked),
+            "resolved" => Some(Self::Resolved),
+            "left_by_owner" => Some(Self::LeftByOwner),
+            _ => None,
+        }
+    }
+}
+
+/// Phase in which a closing finding's test was executed (`R008`, `R014`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClosingFindingTestPhase {
+    /// Initial double-run confirmation on the reviewed integrated commit (`R008`).
+    Confirmation,
+    /// Post-fix verification re-running the reviewer's original test files on a landed commit (`R014`).
+    Verification,
+}
+
+impl ClosingFindingTestPhase {
+    /// Canonical lowercase wire/SQL representation.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Confirmation => "confirmation",
+            Self::Verification => "verification",
+        }
+    }
+
+    /// Parse canonical lowercase wire/SQL representation.
+    #[must_use]
+    pub fn from_db_str(raw: &str) -> Option<Self> {
+        match raw {
+            "confirmation" => Some(Self::Confirmation),
+            "verification" => Some(Self::Verification),
+            _ => None,
+        }
+    }
+}
+
+/// Owner disposition for a disputed or high-impact out-of-plan closing finding (`R011`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClosingOwnerDecisionKind {
+    /// Create/keep a ready corrective small task to fix the finding.
+    FixIt,
+    /// Accept the finding as-is with a recorded reason (does not record a passing test).
+    LeaveIt,
+}
+
+impl ClosingOwnerDecisionKind {
+    /// Canonical lowercase wire/SQL representation.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::FixIt => "fix_it",
+            Self::LeaveIt => "leave_it",
+        }
+    }
+
+    /// Parse canonical lowercase wire/SQL representation.
+    #[must_use]
+    pub fn from_db_str(raw: &str) -> Option<Self> {
+        match raw {
+            "fix_it" => Some(Self::FixIt),
+            "leave_it" => Some(Self::LeaveIt),
+            _ => None,
+        }
+    }
+}
+
+/// Payload for `closing_review_recorded` (`v0.6-delivery-closing:T101`, `R001`, `R002`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClosingReviewRecordedData {
+    /// Stable review identifier (typically `ClosingResultIdentity::review_id()`).
+    pub review_id: String,
+    /// Owning PRD identifier.
+    pub prd_id: PrdId,
+    /// Approved PRD revision being reviewed.
+    pub approved_revision: u64,
+    /// Deterministic SHA-256 identity key of `(prd_id, approved_revision, task_commits)`.
+    pub result_key: String,
+    /// Exact set of contributing task IDs and their checked commit OIDs.
+    pub task_commits: BTreeMap<TaskId, String>,
+    /// Integrated `main` commit OID containing the landed work.
+    pub integrated_commit: String,
+    /// Current review lifecycle state.
+    pub status: ClosingReviewStatus,
+    /// True when triggered manually via `prd close ID`.
+    #[serde(default)]
+    pub manual: bool,
+    /// Optional status reason (e.g. `"no reviewer set"` or supersession cause).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// Per-requirement verification results recorded once the review completes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub requirement_results: Vec<ClosingRequirementResult>,
+}
+
+/// Payload for `closing_review_attempt_recorded` (`v0.6-delivery-closing:T101`, `R013`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClosingReviewAttemptRecordedData {
+    /// Target review identifier.
+    pub review_id: String,
+    /// Owning PRD identifier.
+    pub prd_id: PrdId,
+    /// 1-based attempt number (`1` or `2`).
+    pub attempt_number: u32,
+    /// Configured reviewer spec (`<program> <model> <effort>`), if set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reviewer_spec: Option<String>,
+    /// Outcome of this attempt.
+    pub outcome: ClosingAttemptOutcome,
+    /// Elapsed wall-clock duration in milliseconds.
+    pub duration_ms: u64,
+    /// Optional redacted diagnostic detail.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+/// Payload for `closing_finding_recorded` (`v0.6-delivery-closing:T101`, `R007`-`R010`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClosingFindingRecordedData {
+    /// Stable finding identifier within the review.
+    pub finding_id: String,
+    /// Owning closing review identifier.
+    pub review_id: String,
+    /// Owning PRD identifier.
+    pub prd_id: PrdId,
+    /// Concise finding title.
+    pub title: String,
+    /// User-observable impact description.
+    pub user_impact: String,
+    /// Counted test command proving the finding.
+    pub test_command: String,
+    /// Broken PRD requirement ID, if the finding violates a PRD requirement (`R009`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requirement_id: Option<String>,
+    /// True when the finding is high-impact (`R011`).
+    #[serde(default)]
+    pub high_impact: bool,
+    /// Retained Git ref (`refs/anvil/closing/...`) holding the reviewer's test-only commit, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub test_commit_ref: Option<String>,
+    /// Current finding lifecycle status.
+    pub status: ClosingFindingStatus,
+    /// Optional status detail (e.g. unconfirmed reason).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_reason: Option<String>,
+    /// Linked open task or corrective small task ID, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linked_task_id: Option<TaskId>,
+    /// Reason recorded when an agent disputes the finding by blocking its corrective task (`R011`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disputed_reason: Option<String>,
+}
+
+/// Payload for `closing_finding_test_recorded` (`v0.6-delivery-closing:T101`, `R008`, `R014`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClosingFindingTestRecordedData {
+    /// Owning closing review identifier.
+    pub review_id: String,
+    /// Target finding identifier.
+    pub finding_id: String,
+    /// Owning PRD identifier.
+    pub prd_id: PrdId,
+    /// Execution phase (`confirmation` or `verification`).
+    pub phase: ClosingFindingTestPhase,
+    /// 1-based run number within the phase.
+    pub run_number: u32,
+    /// Commit OID on which the test ran.
+    pub commit_sha: String,
+    /// Exact test command executed.
+    pub command: String,
+    /// Counted test outcome classification.
+    pub outcome: CheckOutcomeKind,
+    /// Process exit code, if exited normally.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    /// Parsed test count, if available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub test_count: Option<u64>,
+    /// Bounded redacted output extract.
+    pub output_extract: String,
+    /// Elapsed wall-clock duration in milliseconds.
+    pub duration_ms: u64,
+}
+
+/// Payload for `closing_owner_decision_recorded` (`v0.6-delivery-closing:T101`, `R011`, `R014`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClosingOwnerDecisionRecordedData {
+    /// Owning closing review identifier.
+    pub review_id: String,
+    /// Target finding identifier.
+    pub finding_id: String,
+    /// Owning PRD identifier.
+    pub prd_id: PrdId,
+    /// Owner disposition (`fix_it` or `leave_it`).
+    pub decision: ClosingOwnerDecisionKind,
+    /// Mandatory owner rationale.
+    pub reason: String,
+    /// Newly created corrective task ID when `decision == FixIt`, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_task_id: Option<TaskId>,
 }
 
 #[cfg(test)]

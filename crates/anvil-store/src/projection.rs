@@ -7,10 +7,12 @@ use std::path::Path;
 use anvil_core::prd_parser::PrdRichContext;
 use anvil_core::{
     AcceptanceProof, ActorId, CheckOutcomeKind, CheckReuseInputs, ClaimId, ClaimStatus,
-    ClosureResolution, DOMAIN_STATE_SNAPSHOT, Event, EventId, EventPayload, EvidenceGatePolicy,
-    PendingCheckStatus, PrdApprovalLineage, PrdId, PrdStatus, ProjectId, ProofId, TaskId,
-    TaskPriority, TaskStatus, TaskTransitionContext, Timestamp, VerificationContract,
-    VerifiedProof, WorktreeKind, canonical_json_bytes, domain_separated_sha256,
+    ClosingAttemptOutcome, ClosingFindingStatus, ClosingFindingTestPhase, ClosingOwnerDecisionKind,
+    ClosingRequirementResult, ClosingReviewStatus, ClosureResolution, DOMAIN_STATE_SNAPSHOT, Event,
+    EventId, EventPayload, EvidenceGatePolicy, PendingCheckStatus, PrdApprovalLineage, PrdId,
+    PrdStatus, ProjectId, ProofId, TaskId, TaskPriority, TaskStatus, TaskTransitionContext,
+    Timestamp, VerificationContract, VerifiedProof, WorktreeKind, canonical_json_bytes,
+    domain_separated_sha256,
 };
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
 
@@ -18,10 +20,12 @@ use crate::claims;
 use crate::error::{EventLogCorruptionKind, StoreError};
 use crate::schema::{self, SCHEMA_VERSION};
 use crate::snapshot::{
-    CanonicalStateDocument, CanonicalStateSnapshot, CheckResultView, ClaimView, ConflictLockView,
-    EventIndexView, EvidenceAttemptView, EvidenceRecordView, PendingCheckView, PrdEligibility,
-    PrdPrerequisiteGraph, PrdRequirementStatus, PrdRequirementView, PrdRevisionView, PrdView,
-    ProgressView, ProjectStatus, TaskLabelView, TaskLandingView, TaskView, UnmetPrdPrerequisite,
+    CanonicalStateDocument, CanonicalStateSnapshot, CheckResultView, ClaimView,
+    ClosingFindingTestView, ClosingFindingView, ClosingOwnerDecisionView, ClosingReviewAttemptView,
+    ClosingReviewView, ConflictLockView, EventIndexView, EvidenceAttemptView, EvidenceRecordView,
+    PendingCheckView, PrdEligibility, PrdPrerequisiteGraph, PrdRequirementStatus,
+    PrdRequirementView, PrdRevisionView, PrdView, ProgressView, ProjectStatus, TaskLabelView,
+    TaskLandingView, TaskView, UnmetPrdPrerequisite,
 };
 
 // A task-created event owns this partition. No PRD or approval event is
@@ -969,6 +973,13 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
                 )?
             };
             expect_one_row(rows, event.seq, "task_revised")?;
+            supersede_closing_reviews_for_task(
+                tx,
+                &data.task_id,
+                seq_i64,
+                &ts_str,
+                &format!("superseded by revision of task {}", data.task_id),
+            )?;
         }
         EventPayload::TaskStatusChanged(data) => {
             if data.to != TaskStatus::Closed && data.closure_resolution.is_some() {
@@ -1117,6 +1128,20 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
                 tx.execute(
                     "DELETE FROM task_landings WHERE task_id = ?1",
                     params![data.task_id.as_str()],
+                )?;
+            }
+            if (data.from == TaskStatus::Done && data.to != TaskStatus::Done)
+                || data.to == TaskStatus::Rejected
+            {
+                supersede_closing_reviews_for_task(
+                    tx,
+                    &data.task_id,
+                    seq_i64,
+                    &ts_str,
+                    &format!(
+                        "superseded by task {} transition {} -> {}",
+                        data.task_id, data.from, data.to
+                    ),
                 )?;
             }
         }
@@ -1609,6 +1634,13 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
                     ],
                 )?;
                 expect_one_row(task_rows, event.seq, "task_reviewed_rejected_task")?;
+                supersede_closing_reviews_for_task(
+                    tx,
+                    &data.task_id,
+                    seq_i64,
+                    &ts_str,
+                    &format!("superseded by rejection of task {}", data.task_id),
+                )?;
             } else {
                 let task_rows = tx.execute(
                     "UPDATE tasks SET status = ?1, updated_at = ?2
@@ -1715,6 +1747,15 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
                     seq_i64,
                 ],
             )?;
+            if data.status == PendingCheckStatus::Queued {
+                supersede_closing_reviews_for_task(
+                    tx,
+                    &data.task_id,
+                    seq_i64,
+                    &ts_str,
+                    &format!("superseded by new check queued for task {}", data.task_id),
+                )?;
+            }
         }
         EventPayload::CheckCompleted(data) => {
             let seq_i64 = i64::try_from(event.seq).map_err(|err| {
@@ -1787,6 +1828,13 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
                     params![&ts_str, seq_i64, cid],
                 )?;
             }
+            supersede_closing_reviews_for_task(
+                tx,
+                &data.task_id,
+                seq_i64,
+                &ts_str,
+                &format!("superseded by new check result for task {}", data.task_id),
+            )?;
         }
         EventPayload::TaskCheckAdded(data) => {
             let trimmed = data.command.trim();
@@ -1910,6 +1958,257 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
                     event.actor.as_str(),
                     &ts_str,
                     seq_i64,
+                ],
+            )?;
+        }
+        EventPayload::ClosingReviewRecorded(data) => {
+            if data.review_id.trim().is_empty() || data.result_key.trim().is_empty() {
+                return Err(projection_invariant(
+                    event.seq,
+                    "closing_review_recorded requires non-empty review_id and result_key",
+                ));
+            }
+            // Idempotency invariant (R002 / T101): a duplicate event for the same
+            // `(prd_id, result_key)` cannot create a second active review.
+            let existing_active: Option<String> = tx
+                .query_row(
+                    "SELECT review_id FROM closing_reviews
+                     WHERE prd_id = ?1 AND result_key = ?2 AND status != 'superseded'
+                     LIMIT 1",
+                    params![data.prd_id.as_str(), data.result_key.as_str()],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(existing_id) = existing_active
+                && existing_id != data.review_id
+                && data.status != ClosingReviewStatus::Superseded
+            {
+                // Duplicate start/update targeting the same result under a different review_id:
+                // keep the original review row intact.
+                upsert_meta(tx, "last_event_seq", &event.seq.to_string())?;
+                upsert_meta(tx, "last_event_id", event.id.as_str())?;
+                return Ok(());
+            }
+            let existing_status: Option<String> = tx
+                .query_row(
+                    "SELECT status FROM closing_reviews WHERE review_id = ?1",
+                    params![data.review_id.as_str()],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if existing_status.as_deref() == Some("superseded")
+                && data.status != ClosingReviewStatus::Superseded
+            {
+                // A superseded review remains historical and cannot be un-superseded by a late event.
+                upsert_meta(tx, "last_event_seq", &event.seq.to_string())?;
+                upsert_meta(tx, "last_event_id", event.id.as_str())?;
+                return Ok(());
+            }
+            let approved_rev_i64 = i64::try_from(data.approved_revision).map_err(|err| {
+                projection_invariant(
+                    event.seq,
+                    format!("approved_revision exceeds i64::MAX ({err})"),
+                )
+            })?;
+            let task_commits_json = canonical_json_string(&data.task_commits)?;
+            let req_results_json = canonical_json_string(&data.requirement_results)?;
+            let manual_i: i64 = i64::from(data.manual);
+            let superseded_seq: Option<i64> = if data.status == ClosingReviewStatus::Superseded {
+                Some(seq_i64)
+            } else {
+                None
+            };
+            tx.execute(
+                "INSERT INTO closing_reviews (
+                    review_id, prd_id, approved_revision, result_key, task_commits_json,
+                    integrated_commit, status, manual, reason, requirement_results_json,
+                    superseded_by_event_seq, created_at, updated_at, event_seq
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?12, ?13)
+                 ON CONFLICT(review_id) DO UPDATE SET
+                    integrated_commit = excluded.integrated_commit,
+                    status = excluded.status,
+                    reason = COALESCE(excluded.reason, closing_reviews.reason),
+                    requirement_results_json = CASE
+                        WHEN excluded.requirement_results_json = '[]'
+                        THEN closing_reviews.requirement_results_json
+                        ELSE excluded.requirement_results_json
+                    END,
+                    superseded_by_event_seq = COALESCE(
+                        excluded.superseded_by_event_seq,
+                        closing_reviews.superseded_by_event_seq
+                    ),
+                    updated_at = excluded.updated_at,
+                    event_seq = excluded.event_seq",
+                params![
+                    data.review_id.as_str(),
+                    data.prd_id.as_str(),
+                    approved_rev_i64,
+                    data.result_key.as_str(),
+                    task_commits_json,
+                    data.integrated_commit.as_str(),
+                    data.status.as_str(),
+                    manual_i,
+                    data.reason.as_deref(),
+                    req_results_json,
+                    superseded_seq,
+                    &ts_str,
+                    seq_i64,
+                ],
+            )?;
+        }
+        EventPayload::ClosingReviewAttemptRecorded(data) => {
+            let duration_i64 = i64::try_from(data.duration_ms).map_err(|err| {
+                projection_invariant(event.seq, format!("duration_ms exceeds i64::MAX ({err})"))
+            })?;
+            tx.execute(
+                "INSERT INTO closing_review_attempts (
+                    seq, review_id, prd_id, attempt_number, reviewer_spec,
+                    outcome, duration_ms, detail, recorded_by, recorded_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                params![
+                    seq_i64,
+                    data.review_id.as_str(),
+                    data.prd_id.as_str(),
+                    i64::from(data.attempt_number),
+                    data.reviewer_spec.as_deref(),
+                    data.outcome.as_str(),
+                    duration_i64,
+                    data.detail.as_deref(),
+                    event.actor.as_str(),
+                    &ts_str,
+                ],
+            )?;
+        }
+        EventPayload::ClosingFindingRecorded(data) => {
+            if data.finding_id.trim().is_empty() {
+                return Err(projection_invariant(
+                    event.seq,
+                    "closing_finding_recorded requires non-empty finding_id",
+                ));
+            }
+            let high_impact_i: i64 = i64::from(data.high_impact);
+            tx.execute(
+                "INSERT INTO closing_findings (
+                    finding_id, review_id, prd_id, title, user_impact, test_command,
+                    requirement_id, high_impact, test_commit_ref, status, status_reason,
+                    linked_task_id, disputed_reason, recorded_by, created_at, updated_at, event_seq
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?15, ?16)
+                 ON CONFLICT(finding_id) DO UPDATE SET
+                    title = excluded.title,
+                    user_impact = excluded.user_impact,
+                    test_command = excluded.test_command,
+                    requirement_id = COALESCE(excluded.requirement_id, closing_findings.requirement_id),
+                    high_impact = excluded.high_impact,
+                    test_commit_ref = COALESCE(excluded.test_commit_ref, closing_findings.test_commit_ref),
+                    status = excluded.status,
+                    status_reason = COALESCE(excluded.status_reason, closing_findings.status_reason),
+                    linked_task_id = COALESCE(excluded.linked_task_id, closing_findings.linked_task_id),
+                    disputed_reason = COALESCE(excluded.disputed_reason, closing_findings.disputed_reason),
+                    updated_at = excluded.updated_at,
+                    event_seq = excluded.event_seq",
+                params![
+                    data.finding_id.as_str(),
+                    data.review_id.as_str(),
+                    data.prd_id.as_str(),
+                    data.title.as_str(),
+                    data.user_impact.as_str(),
+                    data.test_command.as_str(),
+                    data.requirement_id.as_deref(),
+                    high_impact_i,
+                    data.test_commit_ref.as_deref(),
+                    data.status.as_str(),
+                    data.status_reason.as_deref(),
+                    data.linked_task_id.as_ref().map(TaskId::as_str),
+                    data.disputed_reason.as_deref(),
+                    event.actor.as_str(),
+                    &ts_str,
+                    seq_i64,
+                ],
+            )?;
+        }
+        EventPayload::ClosingFindingTestRecorded(data) => {
+            let duration_i64 = i64::try_from(data.duration_ms).map_err(|err| {
+                projection_invariant(event.seq, format!("duration_ms exceeds i64::MAX ({err})"))
+            })?;
+            let test_count_i64 = data
+                .test_count
+                .map(|c| {
+                    i64::try_from(c).map_err(|err| {
+                        projection_invariant(
+                            event.seq,
+                            format!("test_count exceeds i64::MAX ({err})"),
+                        )
+                    })
+                })
+                .transpose()?;
+            tx.execute(
+                "INSERT INTO closing_finding_tests (
+                    seq, review_id, finding_id, prd_id, phase, run_number, commit_sha,
+                    command, outcome, exit_code, test_count, output_extract, duration_ms,
+                    recorded_by, recorded_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+                params![
+                    seq_i64,
+                    data.review_id.as_str(),
+                    data.finding_id.as_str(),
+                    data.prd_id.as_str(),
+                    data.phase.as_str(),
+                    i64::from(data.run_number),
+                    data.commit_sha.as_str(),
+                    data.command.as_str(),
+                    data.outcome.as_str(),
+                    data.exit_code.map(i64::from),
+                    test_count_i64,
+                    data.output_extract.as_str(),
+                    duration_i64,
+                    event.actor.as_str(),
+                    &ts_str,
+                ],
+            )?;
+        }
+        EventPayload::ClosingOwnerDecisionRecorded(data) => {
+            tx.execute(
+                "INSERT INTO closing_owner_decisions (
+                    seq, review_id, finding_id, prd_id, decision, reason,
+                    created_task_id, decided_by, decided_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![
+                    seq_i64,
+                    data.review_id.as_str(),
+                    data.finding_id.as_str(),
+                    data.prd_id.as_str(),
+                    data.decision.as_str(),
+                    data.reason.as_str(),
+                    data.created_task_id.as_ref().map(TaskId::as_str),
+                    event.actor.as_str(),
+                    &ts_str,
+                ],
+            )?;
+            let next_status = match data.decision {
+                ClosingOwnerDecisionKind::LeaveIt => ClosingFindingStatus::LeftByOwner,
+                ClosingOwnerDecisionKind::FixIt => {
+                    if data.created_task_id.is_some() {
+                        ClosingFindingStatus::Linked
+                    } else {
+                        ClosingFindingStatus::Confirmed
+                    }
+                }
+            };
+            tx.execute(
+                "UPDATE closing_findings
+                 SET status = ?1,
+                     status_reason = ?2,
+                     linked_task_id = COALESCE(?3, linked_task_id),
+                     updated_at = ?4,
+                     event_seq = ?5
+                 WHERE finding_id = ?6",
+                params![
+                    next_status.as_str(),
+                    data.reason.as_str(),
+                    data.created_task_id.as_ref().map(TaskId::as_str),
+                    &ts_str,
+                    seq_i64,
+                    data.finding_id.as_str(),
                 ],
             )?;
         }
@@ -3982,6 +4281,11 @@ pub(crate) fn build_canonical_snapshot(
         check_results: list_check_results(&tx, None)?,
         task_labels: list_task_labels(&tx, None)?,
         task_landings: list_task_landings(&tx, None)?,
+        closing_reviews: list_closing_reviews(&tx, None)?,
+        closing_review_attempts: list_closing_review_attempts(&tx, None)?,
+        closing_findings: list_closing_findings(&tx, None)?,
+        closing_finding_tests: list_closing_finding_tests(&tx, None)?,
+        closing_owner_decisions: list_closing_owner_decisions(&tx, None)?,
         events_index: list_events_index(&tx)?,
     };
     drop(tx);
@@ -4078,4 +4382,493 @@ fn insert_claim_locks(
         )?;
     }
     Ok(())
+}
+
+fn supersede_closing_reviews_for_task(
+    tx: &Transaction<'_>,
+    task_id: &TaskId,
+    event_seq: i64,
+    ts_str: &str,
+    reason: &str,
+) -> Result<(), StoreError> {
+    if !table_exists(tx, "closing_reviews")? {
+        return Ok(());
+    }
+    let mut stmt = tx.prepare(
+        "SELECT review_id, task_commits_json
+         FROM closing_reviews
+         WHERE status != 'superseded'",
+    )?;
+    let mut to_supersede: Vec<String> = Vec::new();
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let review_id: String = row.get(0)?;
+        let task_commits_json: String = row.get(1)?;
+        let task_commits: BTreeMap<TaskId, String> = serde_json::from_str(&task_commits_json)?;
+        if task_commits.contains_key(task_id) {
+            to_supersede.push(review_id);
+        }
+    }
+    drop(rows);
+    drop(stmt);
+    for review_id in to_supersede {
+        tx.execute(
+            "UPDATE closing_reviews
+             SET status = 'superseded',
+                 reason = ?1,
+                 superseded_by_event_seq = ?2,
+                 updated_at = ?3,
+                 event_seq = ?2
+             WHERE review_id = ?4 AND status != 'superseded'",
+            params![reason, event_seq, ts_str, &review_id],
+        )?;
+    }
+    Ok(())
+}
+
+fn parse_closing_review_row(row: &Row<'_>) -> Result<ClosingReviewView, StoreError> {
+    let review_id: String = row.get(0)?;
+    let prd_id_raw: String = row.get(1)?;
+    let approved_rev_i: i64 = row.get(2)?;
+    let result_key: String = row.get(3)?;
+    let task_commits_json: String = row.get(4)?;
+    let integrated_commit: String = row.get(5)?;
+    let status_raw: String = row.get(6)?;
+    let manual_i: i64 = row.get(7)?;
+    let reason: Option<String> = row.get(8)?;
+    let req_results_json: String = row.get(9)?;
+    let superseded_by_i: Option<i64> = row.get(10)?;
+    let created_at_raw: String = row.get(11)?;
+    let updated_at_raw: String = row.get(12)?;
+    let event_seq_i: i64 = row.get(13)?;
+
+    let status = ClosingReviewStatus::from_db_str(&status_raw).ok_or_else(|| {
+        StoreError::InvalidSchema(format!("unknown closing_reviews status: {status_raw:?}"))
+    })?;
+    let task_commits: BTreeMap<TaskId, String> = serde_json::from_str(&task_commits_json)?;
+    let requirement_results: Vec<ClosingRequirementResult> =
+        serde_json::from_str(&req_results_json)?;
+    let approved_revision = u64::try_from(approved_rev_i).map_err(|err| {
+        StoreError::InvalidSchema(format!(
+            "negative closing_reviews.approved_revision {approved_rev_i}: {err}"
+        ))
+    })?;
+    let superseded_by_event_seq = superseded_by_i
+        .map(|s| {
+            u64::try_from(s).map_err(|err| {
+                StoreError::InvalidSchema(format!(
+                    "negative closing_reviews.superseded_by_event_seq {s}: {err}"
+                ))
+            })
+        })
+        .transpose()?;
+    let event_seq = u64::try_from(event_seq_i).map_err(|err| {
+        StoreError::InvalidSchema(format!(
+            "negative closing_reviews.event_seq {event_seq_i}: {err}"
+        ))
+    })?;
+    Ok(ClosingReviewView {
+        review_id,
+        prd_id: PrdId::new(prd_id_raw)?,
+        approved_revision,
+        result_key,
+        task_commits,
+        integrated_commit,
+        status,
+        manual: manual_i != 0,
+        reason,
+        requirement_results,
+        superseded_by_event_seq,
+        created_at: Timestamp::parse_rfc3339_z(&created_at_raw)?,
+        updated_at: Timestamp::parse_rfc3339_z(&updated_at_raw)?,
+        event_seq,
+    })
+}
+
+/// List recorded closing reviews (optionally filtered to `prd_id`), ordered by `(event_seq, review_id)`.
+pub(crate) fn list_closing_reviews(
+    conn: &Connection,
+    prd_id: Option<&PrdId>,
+) -> Result<Vec<ClosingReviewView>, StoreError> {
+    if !table_exists(conn, "closing_reviews")? {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    if let Some(pid) = prd_id {
+        let mut stmt = conn.prepare(
+            "SELECT review_id, prd_id, approved_revision, result_key, task_commits_json,
+                    integrated_commit, status, manual, reason, requirement_results_json,
+                    superseded_by_event_seq, created_at, updated_at, event_seq
+             FROM closing_reviews
+             WHERE prd_id = ?1
+             ORDER BY event_seq ASC, review_id ASC",
+        )?;
+        let mut rows = stmt.query(params![pid.as_str()])?;
+        while let Some(row) = rows.next()? {
+            out.push(parse_closing_review_row(row)?);
+        }
+    } else {
+        let mut stmt = conn.prepare(
+            "SELECT review_id, prd_id, approved_revision, result_key, task_commits_json,
+                    integrated_commit, status, manual, reason, requirement_results_json,
+                    superseded_by_event_seq, created_at, updated_at, event_seq
+             FROM closing_reviews
+             ORDER BY event_seq ASC, review_id ASC",
+        )?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            out.push(parse_closing_review_row(row)?);
+        }
+    }
+    Ok(out)
+}
+
+/// Return the latest non-superseded closing review for `prd_id`, if any.
+pub(crate) fn current_closing_review(
+    conn: &Connection,
+    prd_id: &PrdId,
+) -> Result<Option<ClosingReviewView>, StoreError> {
+    if !table_exists(conn, "closing_reviews")? {
+        return Ok(None);
+    }
+    let mut stmt = conn.prepare(
+        "SELECT review_id, prd_id, approved_revision, result_key, task_commits_json,
+                integrated_commit, status, manual, reason, requirement_results_json,
+                superseded_by_event_seq, created_at, updated_at, event_seq
+         FROM closing_reviews
+         WHERE prd_id = ?1 AND status != 'superseded'
+         ORDER BY event_seq DESC, review_id DESC
+         LIMIT 1",
+    )?;
+    let mut rows = stmt.query(params![prd_id.as_str()])?;
+    if let Some(row) = rows.next()? {
+        Ok(Some(parse_closing_review_row(row)?))
+    } else {
+        Ok(None)
+    }
+}
+
+fn parse_closing_attempt_row(row: &Row<'_>) -> Result<ClosingReviewAttemptView, StoreError> {
+    let seq_i: i64 = row.get(0)?;
+    let review_id: String = row.get(1)?;
+    let prd_id_raw: String = row.get(2)?;
+    let attempt_i: i64 = row.get(3)?;
+    let reviewer_spec: Option<String> = row.get(4)?;
+    let outcome_raw: String = row.get(5)?;
+    let duration_i: i64 = row.get(6)?;
+    let detail: Option<String> = row.get(7)?;
+    let actor_raw: String = row.get(8)?;
+    let ts_raw: String = row.get(9)?;
+
+    let outcome = ClosingAttemptOutcome::from_db_str(&outcome_raw).ok_or_else(|| {
+        StoreError::InvalidSchema(format!(
+            "unknown closing_review_attempts outcome: {outcome_raw:?}"
+        ))
+    })?;
+    Ok(ClosingReviewAttemptView {
+        seq: u64::try_from(seq_i).map_err(|err| {
+            StoreError::InvalidSchema(format!("negative closing_review_attempts.seq: {err}"))
+        })?,
+        review_id,
+        prd_id: PrdId::new(prd_id_raw)?,
+        attempt_number: u32::try_from(attempt_i).map_err(|err| {
+            StoreError::InvalidSchema(format!(
+                "invalid closing_review_attempts.attempt_number: {err}"
+            ))
+        })?,
+        reviewer_spec,
+        outcome,
+        duration_ms: u64::try_from(duration_i).map_err(|err| {
+            StoreError::InvalidSchema(format!(
+                "negative closing_review_attempts.duration_ms: {err}"
+            ))
+        })?,
+        detail,
+        recorded_by: ActorId::new(actor_raw)?,
+        recorded_at: Timestamp::parse_rfc3339_z(&ts_raw)?,
+    })
+}
+
+/// List closing review attempts (optionally filtered to `review_id`), ordered by `seq ASC`.
+pub(crate) fn list_closing_review_attempts(
+    conn: &Connection,
+    review_id: Option<&str>,
+) -> Result<Vec<ClosingReviewAttemptView>, StoreError> {
+    if !table_exists(conn, "closing_review_attempts")? {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    if let Some(rid) = review_id {
+        let mut stmt = conn.prepare(
+            "SELECT seq, review_id, prd_id, attempt_number, reviewer_spec,
+                    outcome, duration_ms, detail, recorded_by, recorded_at
+             FROM closing_review_attempts
+             WHERE review_id = ?1
+             ORDER BY seq ASC",
+        )?;
+        let mut rows = stmt.query(params![rid])?;
+        while let Some(row) = rows.next()? {
+            out.push(parse_closing_attempt_row(row)?);
+        }
+    } else {
+        let mut stmt = conn.prepare(
+            "SELECT seq, review_id, prd_id, attempt_number, reviewer_spec,
+                    outcome, duration_ms, detail, recorded_by, recorded_at
+             FROM closing_review_attempts
+             ORDER BY seq ASC",
+        )?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            out.push(parse_closing_attempt_row(row)?);
+        }
+    }
+    Ok(out)
+}
+
+fn parse_closing_finding_row(row: &Row<'_>) -> Result<ClosingFindingView, StoreError> {
+    let finding_id: String = row.get(0)?;
+    let review_id: String = row.get(1)?;
+    let prd_id_raw: String = row.get(2)?;
+    let title: String = row.get(3)?;
+    let user_impact: String = row.get(4)?;
+    let test_command: String = row.get(5)?;
+    let requirement_id: Option<String> = row.get(6)?;
+    let high_impact_i: i64 = row.get(7)?;
+    let test_commit_ref: Option<String> = row.get(8)?;
+    let status_raw: String = row.get(9)?;
+    let status_reason: Option<String> = row.get(10)?;
+    let linked_task_raw: Option<String> = row.get(11)?;
+    let disputed_reason: Option<String> = row.get(12)?;
+    let actor_raw: String = row.get(13)?;
+    let created_raw: String = row.get(14)?;
+    let updated_raw: String = row.get(15)?;
+    let event_seq_i: i64 = row.get(16)?;
+
+    let status = ClosingFindingStatus::from_db_str(&status_raw).ok_or_else(|| {
+        StoreError::InvalidSchema(format!("unknown closing_findings status: {status_raw:?}"))
+    })?;
+    Ok(ClosingFindingView {
+        finding_id,
+        review_id,
+        prd_id: PrdId::new(prd_id_raw)?,
+        title,
+        user_impact,
+        test_command,
+        requirement_id,
+        high_impact: high_impact_i != 0,
+        test_commit_ref,
+        status,
+        status_reason,
+        linked_task_id: linked_task_raw.map(TaskId::new).transpose()?,
+        disputed_reason,
+        recorded_by: ActorId::new(actor_raw)?,
+        created_at: Timestamp::parse_rfc3339_z(&created_raw)?,
+        updated_at: Timestamp::parse_rfc3339_z(&updated_raw)?,
+        event_seq: u64::try_from(event_seq_i).map_err(|err| {
+            StoreError::InvalidSchema(format!("negative closing_findings.event_seq: {err}"))
+        })?,
+    })
+}
+
+/// List closing findings (optionally filtered to `review_id`), ordered by `(event_seq, finding_id)`.
+pub(crate) fn list_closing_findings(
+    conn: &Connection,
+    review_id: Option<&str>,
+) -> Result<Vec<ClosingFindingView>, StoreError> {
+    if !table_exists(conn, "closing_findings")? {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    if let Some(rid) = review_id {
+        let mut stmt = conn.prepare(
+            "SELECT finding_id, review_id, prd_id, title, user_impact, test_command,
+                    requirement_id, high_impact, test_commit_ref, status, status_reason,
+                    linked_task_id, disputed_reason, recorded_by, created_at, updated_at, event_seq
+             FROM closing_findings
+             WHERE review_id = ?1
+             ORDER BY event_seq ASC, finding_id ASC",
+        )?;
+        let mut rows = stmt.query(params![rid])?;
+        while let Some(row) = rows.next()? {
+            out.push(parse_closing_finding_row(row)?);
+        }
+    } else {
+        let mut stmt = conn.prepare(
+            "SELECT finding_id, review_id, prd_id, title, user_impact, test_command,
+                    requirement_id, high_impact, test_commit_ref, status, status_reason,
+                    linked_task_id, disputed_reason, recorded_by, created_at, updated_at, event_seq
+             FROM closing_findings
+             ORDER BY event_seq ASC, finding_id ASC",
+        )?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            out.push(parse_closing_finding_row(row)?);
+        }
+    }
+    Ok(out)
+}
+
+fn parse_closing_finding_test_row(row: &Row<'_>) -> Result<ClosingFindingTestView, StoreError> {
+    let seq_i: i64 = row.get(0)?;
+    let review_id: String = row.get(1)?;
+    let finding_id: String = row.get(2)?;
+    let prd_id_raw: String = row.get(3)?;
+    let phase_raw: String = row.get(4)?;
+    let run_i: i64 = row.get(5)?;
+    let commit_sha: String = row.get(6)?;
+    let command: String = row.get(7)?;
+    let outcome_raw: String = row.get(8)?;
+    let exit_code_i: Option<i64> = row.get(9)?;
+    let test_count_i: Option<i64> = row.get(10)?;
+    let output_extract: String = row.get(11)?;
+    let duration_i: i64 = row.get(12)?;
+    let actor_raw: String = row.get(13)?;
+    let ts_raw: String = row.get(14)?;
+
+    let phase = ClosingFindingTestPhase::from_db_str(&phase_raw).ok_or_else(|| {
+        StoreError::InvalidSchema(format!(
+            "unknown closing_finding_tests phase: {phase_raw:?}"
+        ))
+    })?;
+    let outcome = CheckOutcomeKind::parse(&outcome_raw).ok_or_else(|| {
+        StoreError::InvalidSchema(format!(
+            "unknown closing_finding_tests outcome: {outcome_raw:?}"
+        ))
+    })?;
+    Ok(ClosingFindingTestView {
+        seq: u64::try_from(seq_i).map_err(|err| {
+            StoreError::InvalidSchema(format!("negative closing_finding_tests.seq: {err}"))
+        })?,
+        review_id,
+        finding_id,
+        prd_id: PrdId::new(prd_id_raw)?,
+        phase,
+        run_number: u32::try_from(run_i).map_err(|err| {
+            StoreError::InvalidSchema(format!("invalid closing_finding_tests.run_number: {err}"))
+        })?,
+        commit_sha,
+        command,
+        outcome,
+        exit_code: exit_code_i.map(|c| i32::try_from(c).unwrap_or(i32::MAX)),
+        test_count: test_count_i
+            .map(|c| {
+                u64::try_from(c).map_err(|err| {
+                    StoreError::InvalidSchema(format!(
+                        "negative closing_finding_tests.test_count: {err}"
+                    ))
+                })
+            })
+            .transpose()?,
+        output_extract,
+        duration_ms: u64::try_from(duration_i).map_err(|err| {
+            StoreError::InvalidSchema(format!("negative closing_finding_tests.duration_ms: {err}"))
+        })?,
+        recorded_by: ActorId::new(actor_raw)?,
+        recorded_at: Timestamp::parse_rfc3339_z(&ts_raw)?,
+    })
+}
+
+/// List closing finding test runs (optionally filtered to `finding_id`), ordered by `seq ASC`.
+pub(crate) fn list_closing_finding_tests(
+    conn: &Connection,
+    finding_id: Option<&str>,
+) -> Result<Vec<ClosingFindingTestView>, StoreError> {
+    if !table_exists(conn, "closing_finding_tests")? {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    if let Some(fid) = finding_id {
+        let mut stmt = conn.prepare(
+            "SELECT seq, review_id, finding_id, prd_id, phase, run_number, commit_sha,
+                    command, outcome, exit_code, test_count, output_extract, duration_ms,
+                    recorded_by, recorded_at
+             FROM closing_finding_tests
+             WHERE finding_id = ?1
+             ORDER BY seq ASC",
+        )?;
+        let mut rows = stmt.query(params![fid])?;
+        while let Some(row) = rows.next()? {
+            out.push(parse_closing_finding_test_row(row)?);
+        }
+    } else {
+        let mut stmt = conn.prepare(
+            "SELECT seq, review_id, finding_id, prd_id, phase, run_number, commit_sha,
+                    command, outcome, exit_code, test_count, output_extract, duration_ms,
+                    recorded_by, recorded_at
+             FROM closing_finding_tests
+             ORDER BY seq ASC",
+        )?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            out.push(parse_closing_finding_test_row(row)?);
+        }
+    }
+    Ok(out)
+}
+
+fn parse_closing_owner_decision_row(row: &Row<'_>) -> Result<ClosingOwnerDecisionView, StoreError> {
+    let seq_i: i64 = row.get(0)?;
+    let review_id: String = row.get(1)?;
+    let finding_id: String = row.get(2)?;
+    let prd_id_raw: String = row.get(3)?;
+    let decision_raw: String = row.get(4)?;
+    let reason: String = row.get(5)?;
+    let created_task_raw: Option<String> = row.get(6)?;
+    let actor_raw: String = row.get(7)?;
+    let ts_raw: String = row.get(8)?;
+
+    let decision = ClosingOwnerDecisionKind::from_db_str(&decision_raw).ok_or_else(|| {
+        StoreError::InvalidSchema(format!(
+            "unknown closing_owner_decisions decision: {decision_raw:?}"
+        ))
+    })?;
+    Ok(ClosingOwnerDecisionView {
+        seq: u64::try_from(seq_i).map_err(|err| {
+            StoreError::InvalidSchema(format!("negative closing_owner_decisions.seq: {err}"))
+        })?,
+        review_id,
+        finding_id,
+        prd_id: PrdId::new(prd_id_raw)?,
+        decision,
+        reason,
+        created_task_id: created_task_raw.map(TaskId::new).transpose()?,
+        decided_by: ActorId::new(actor_raw)?,
+        decided_at: Timestamp::parse_rfc3339_z(&ts_raw)?,
+    })
+}
+
+/// List closing owner decisions (optionally filtered to `review_id`), ordered by `seq ASC`.
+pub(crate) fn list_closing_owner_decisions(
+    conn: &Connection,
+    review_id: Option<&str>,
+) -> Result<Vec<ClosingOwnerDecisionView>, StoreError> {
+    if !table_exists(conn, "closing_owner_decisions")? {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    if let Some(rid) = review_id {
+        let mut stmt = conn.prepare(
+            "SELECT seq, review_id, finding_id, prd_id, decision, reason,
+                    created_task_id, decided_by, decided_at
+             FROM closing_owner_decisions
+             WHERE review_id = ?1
+             ORDER BY seq ASC",
+        )?;
+        let mut rows = stmt.query(params![rid])?;
+        while let Some(row) = rows.next()? {
+            out.push(parse_closing_owner_decision_row(row)?);
+        }
+    } else {
+        let mut stmt = conn.prepare(
+            "SELECT seq, review_id, finding_id, prd_id, decision, reason,
+                    created_task_id, decided_by, decided_at
+             FROM closing_owner_decisions
+             ORDER BY seq ASC",
+        )?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            out.push(parse_closing_owner_decision_row(row)?);
+        }
+    }
+    Ok(out)
 }
