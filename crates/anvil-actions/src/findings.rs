@@ -303,16 +303,15 @@ pub fn verify_closing_report(
 
     let expected_req_set: BTreeSet<&str> = expected_req_ids.iter().map(String::as_str).collect();
     let timeout_secs = config.timeout_secs.clamp(1, CLOSING_REVIEW_TIMEOUT_SECS);
-    let mut verified_findings: Vec<VerifiedClosingFinding> =
+    let mut verified_findings: Vec<(VerifiedClosingFinding, Option<String>)> =
         Vec::with_capacity(report.findings.len());
     let mut broken_req_ids: BTreeSet<String> = BTreeSet::new();
 
     // Evaluate all findings in memory first so mid-run errors never leave partial findings (`F007`).
     for (idx, raw_finding) in report.findings.iter().enumerate() {
         let finding_id = format!("{}-F{:03}", live_review.review_id, idx + 1);
-        let verified = evaluate_one_finding(
+        let (verified, confirmed_commit_oid) = evaluate_one_finding(
             store.state_dir(),
-            repo_dir,
             workspace,
             &live_review,
             &finding_id,
@@ -326,7 +325,7 @@ pub fn verify_closing_report(
         {
             broken_req_ids.insert(req_id.clone());
         }
-        verified_findings.push(verified);
+        verified_findings.push((verified, confirmed_commit_oid));
     }
 
     let mut requirement_results = Vec::with_capacity(ordered_reqs.len());
@@ -393,15 +392,27 @@ pub fn verify_closing_report(
         )));
     }
 
-    for verified in &verified_findings {
-        persist_verified_finding(store, &live_review, verified, actor, now)?;
+    let mut final_findings: Vec<VerifiedClosingFinding> =
+        Vec::with_capacity(verified_findings.len());
+    for (mut verified, confirmed_commit_oid) in verified_findings {
+        if let Some(ref commit_oid) = confirmed_commit_oid {
+            verified.test_commit_ref = Some(retain_confirmed_test_commit(
+                repo_dir,
+                &workspace.copy_dir,
+                &live_review,
+                &verified.finding_id,
+                commit_oid,
+            )?);
+        }
+        persist_verified_finding(store, &live_review, &verified, actor, now)?;
+        final_findings.push(verified);
     }
 
-    let confirmed_count = verified_findings
+    let confirmed_count = final_findings
         .iter()
         .filter(|f| f.status == ClosingFindingStatus::Confirmed)
         .count();
-    let unconfirmed_count = verified_findings.len().saturating_sub(confirmed_count);
+    let unconfirmed_count = final_findings.len().saturating_sub(confirmed_count);
     let shown_requirements_count = requirement_results
         .iter()
         .filter(|r| r.status == ClosingRequirementStatus::Shown)
@@ -427,7 +438,7 @@ pub fn verify_closing_report(
         rejection_reason: None,
         omitted_requirements: Vec::new(),
         requirement_results,
-        findings: verified_findings,
+        findings: final_findings,
         confirmed_count,
         unconfirmed_count,
         shown_requirements_count,
@@ -445,7 +456,6 @@ fn sanitize_optional_req_cmd(raw: Option<&str>) -> Option<String> {
 #[allow(clippy::too_many_arguments)]
 fn evaluate_one_finding(
     state_dir: &Path,
-    repo_dir: &Path,
     workspace: &ClosingReviewWorkspace,
     review: &ClosingReviewView,
     finding_id: &str,
@@ -453,7 +463,7 @@ fn evaluate_one_finding(
     expected_req_set: &BTreeSet<&str>,
     timeout_secs: u64,
     config: &ClosingVerificationConfig,
-) -> Result<VerifiedClosingFinding, Refusal> {
+) -> Result<(VerifiedClosingFinding, Option<String>), Refusal> {
     let title = sanitize_untrusted_text(&raw.title, MAX_FINDING_TITLE_BYTES, "(untitled finding)");
     let user_impact = sanitize_untrusted_text(
         &raw.user_impact,
@@ -486,24 +496,27 @@ fn evaluate_one_finding(
     let parsed_cmd = match parse_counted_test_command(raw_cmd_trimmed) {
         Ok(parsed) => parsed,
         Err(reason) => {
-            return Ok(VerifiedClosingFinding {
-                finding_id: finding_id.to_owned(),
-                title,
-                user_impact,
-                test_command: display_cmd,
-                requirement_id,
-                high_impact: raw.high_impact,
-                test_commit_ref: None,
-                linked_task_id,
-                status: ClosingFindingStatus::Unconfirmed,
-                status_reason: Some(sanitize_untrusted_text(
-                    &reason,
-                    MAX_FINDING_REASON_BYTES,
-                    "unsupported command",
-                )),
-                runs: Vec::new(),
-                rejected_non_test_paths: Vec::new(),
-            });
+            return Ok((
+                VerifiedClosingFinding {
+                    finding_id: finding_id.to_owned(),
+                    title,
+                    user_impact,
+                    test_command: display_cmd,
+                    requirement_id,
+                    high_impact: raw.high_impact,
+                    test_commit_ref: None,
+                    linked_task_id,
+                    status: ClosingFindingStatus::Unconfirmed,
+                    status_reason: Some(sanitize_untrusted_text(
+                        &reason,
+                        MAX_FINDING_REASON_BYTES,
+                        "unsupported command",
+                    )),
+                    runs: Vec::new(),
+                    rejected_non_test_paths: Vec::new(),
+                },
+                None,
+            ));
         }
     };
 
@@ -523,24 +536,27 @@ fn evaluate_one_finding(
                 validated_test_commit = Some(commit_oid);
             }
             Err(rej) => {
-                return Ok(VerifiedClosingFinding {
-                    finding_id: finding_id.to_owned(),
-                    title,
-                    user_impact,
-                    test_command: display_cmd,
-                    requirement_id,
-                    high_impact: raw.high_impact,
-                    test_commit_ref: None,
-                    linked_task_id,
-                    status: ClosingFindingStatus::Unconfirmed,
-                    status_reason: Some(sanitize_untrusted_text(
-                        &rej.reason,
-                        MAX_FINDING_REASON_BYTES,
-                        "invalid reviewer test commit",
-                    )),
-                    runs: Vec::new(),
-                    rejected_non_test_paths: rej.non_test_paths,
-                });
+                return Ok((
+                    VerifiedClosingFinding {
+                        finding_id: finding_id.to_owned(),
+                        title,
+                        user_impact,
+                        test_command: display_cmd,
+                        requirement_id,
+                        high_impact: raw.high_impact,
+                        test_commit_ref: None,
+                        linked_task_id,
+                        status: ClosingFindingStatus::Unconfirmed,
+                        status_reason: Some(sanitize_untrusted_text(
+                            &rej.reason,
+                            MAX_FINDING_REASON_BYTES,
+                            "invalid reviewer test commit",
+                        )),
+                        runs: Vec::new(),
+                        rejected_non_test_paths: rej.non_test_paths,
+                    },
+                    None,
+                ));
             }
         }
     } else {
@@ -612,17 +628,9 @@ fn evaluate_one_finding(
         )
     };
 
-    // Retain the validated test-only commit under `refs/anvil/closing/` ONLY when confirmed (`F005`).
-    let test_commit_ref = if status == ClosingFindingStatus::Confirmed
-        && let Some(ref commit_oid) = validated_test_commit
-    {
-        Some(retain_confirmed_test_commit(
-            repo_dir,
-            &workspace.copy_dir,
-            review,
-            finding_id,
-            commit_oid,
-        )?)
+    // Defer ref retention until after `record_closing_review(Completed)` commits (`R3-F003`).
+    let confirmed_commit_oid = if status == ClosingFindingStatus::Confirmed {
+        validated_test_commit.clone()
     } else {
         None
     };
@@ -631,20 +639,23 @@ fn evaluate_one_finding(
         reset_copy_dir_to_commit(&workspace.copy_dir, &review.integrated_commit)?;
     }
 
-    Ok(VerifiedClosingFinding {
-        finding_id: finding_id.to_owned(),
-        title,
-        user_impact,
-        test_command: display_cmd,
-        requirement_id,
-        high_impact: raw.high_impact,
-        test_commit_ref,
-        linked_task_id,
-        status,
-        status_reason,
-        runs,
-        rejected_non_test_paths: Vec::new(),
-    })
+    Ok((
+        VerifiedClosingFinding {
+            finding_id: finding_id.to_owned(),
+            title,
+            user_impact,
+            test_command: display_cmd,
+            requirement_id,
+            high_impact: raw.high_impact,
+            test_commit_ref: None,
+            linked_task_id,
+            status,
+            status_reason,
+            runs,
+            rejected_non_test_paths: Vec::new(),
+        },
+        confirmed_commit_oid,
+    ))
 }
 
 fn persist_verified_finding(
@@ -1267,7 +1278,11 @@ fn is_external_or_parent_path(value: &str) -> bool {
         return true;
     }
     let bytes = value.as_bytes();
-    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+    if bytes.len() >= 2
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && bytes.get(2) != Some(&b':')
+    {
         return true;
     }
     value.split(['/', '\\']).any(|seg| seg == "..")
@@ -1320,17 +1335,20 @@ fn classify_allowlisted_runner(program: &str, args: &[String]) -> Result<TestRun
         "--exec",
         "-toolexec",
         "--toolexec",
+        "-C",
         "--C",
+        "-c",
         "--c",
         "-list",
         "--list",
+        "-o",
         "--o",
         "-modfile",
         "--modfile",
         "-overlay",
         "--overlay",
     ];
-    const GO_SHORT_FORBIDDEN: &[char] = &['C', 'c', 'o'];
+    const GO_SHORT_FORBIDDEN: &[char] = &[];
 
     if let Some(ext) = find_external_path_arg(args) {
         return Err(format!(

@@ -274,13 +274,18 @@ fn t003_allowlist_and_all_five_runners_failed_count_parsers() {
     assert!(parse_counted_test_command("vitest run ../../forged.test.ts").is_err());
     assert!(parse_counted_test_command("npx vitest run").is_err());
 
-    // Valid counted runner commands
+    // Valid counted runner commands (including R3-F001 go flags and R3-F002 single-letter Rust filter)
     assert!(parse_counted_test_command("cargo test --locked -p anvil-core").is_ok());
+    assert!(parse_counted_test_command("cargo test a::b").is_ok());
     assert!(parse_counted_test_command("cargo nextest run --locked").is_ok());
     assert!(parse_counted_test_command("pytest -q tests/test_ok.py").is_ok());
     assert!(parse_counted_test_command("vitest run").is_ok());
     assert!(parse_counted_test_command("npx --no-install vitest run").is_ok());
     assert!(parse_counted_test_command("go test ./...").is_ok());
+    assert!(parse_counted_test_command("go test -count=1 ./...").is_ok());
+    assert!(parse_counted_test_command("go test -cover -cpu=1 ./...").is_ok());
+    assert!(parse_counted_test_command("go test -c ./...").is_err());
+    assert!(parse_counted_test_command("go test -o out.bin ./...").is_err());
 
     // F003 + F009: Failed test count parsing across all 5 counted runners
     assert_eq!(
