@@ -423,6 +423,7 @@ pub fn record_due_reviews_if_landed(
     actor: &ActorId,
     now: Timestamp,
 ) -> Result<Vec<ClosingReviewView>, Refusal> {
+    crate::require_not_closing_process("closing:record_due")?;
     let mut prds = store.list_prds()?;
     prds.sort_by(|a, b| a.prd_id.cmp(&b.prd_id));
     let mut recorded_reviews = Vec::new();
@@ -475,6 +476,7 @@ pub fn record_manual_closing_due(
     actor: &ActorId,
     now: Timestamp,
 ) -> Result<ClosingReviewView, Refusal> {
+    crate::require_not_closing_process("closing:manual_due")?;
     match assess_prd_closing(store, repo_dir, main_ref, prd_id)? {
         PrdClosingReadiness::AlreadyRecorded { review } => Ok(review),
         PrdClosingReadiness::ReadyToRecordDue {
@@ -538,6 +540,7 @@ pub fn poll_closing_once(
     now: Timestamp,
     mark_running: bool,
 ) -> Result<ClosingPollReport, Refusal> {
+    crate::require_not_closing_process("closing:poll")?;
     let paths = RunnerPaths::for_state_dir(store.state_dir());
 
     let mut prds = store.list_prds()?;
@@ -808,6 +811,7 @@ pub fn run_closing_waiter_loop<C: ClosingClock>(
     clock: &C,
     actor: &ActorId,
 ) -> Result<Vec<ClosingPollReport>, Refusal> {
+    crate::require_not_closing_process("closing:waiter_loop")?;
     let mut reports = Vec::new();
     let sleep_secs = u64::try_from(config.poll_interval_secs.max(1)).unwrap_or(600);
     loop {
@@ -843,6 +847,7 @@ where
     F: Fn(u32) -> bool,
     L: FnOnce() -> Result<u32, Refusal>,
 {
+    crate::require_not_closing_process("closing:ensure_waiter")?;
     if !has_pending_closing_work(store, repo_dir, main_ref)? {
         return Ok(ClosingWaiterEnsureOutcome::NoPendingWork);
     }

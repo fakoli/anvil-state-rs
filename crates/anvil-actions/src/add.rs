@@ -36,6 +36,7 @@ pub struct AddOutcome {
 }
 
 pub fn add(store: &Store, request: AddRequest<'_>) -> Result<AddOutcome, Refusal> {
+    crate::require_not_closing_process("add")?;
     let task_id = store
         .add_small_task(
             &request.title,

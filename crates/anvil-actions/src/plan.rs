@@ -112,6 +112,7 @@ pub fn approve_with_options(
     actor: ActorId,
     now: Timestamp,
 ) -> Result<Event, Refusal> {
+    crate::require_not_closing_process("prd approve")?;
     Ok(store.approve_inspected_prd_with_options(
         inspected,
         note,
@@ -231,6 +232,7 @@ pub fn plan_approved_with_extras(
     actor: ActorId,
     now: Timestamp,
 ) -> Result<ExtendedPlanOutcome, Refusal> {
+    crate::require_not_closing_process("plan")?;
     let inspected = store.get_prd(prd_id)?;
     let expected = ExpectedPrdRevision::from_prd(&inspected);
     plan_approved_inspected(
@@ -256,6 +258,7 @@ pub fn plan_approved_with_expected_revision(
     actor: ActorId,
     now: Timestamp,
 ) -> Result<ExtendedPlanOutcome, Refusal> {
+    crate::require_not_closing_process("plan")?;
     let inspected = store.get_prd(prd_id)?;
     plan_approved_inspected(
         store,
@@ -354,6 +357,7 @@ pub fn plan_with_expected_revision(
     actor: ActorId,
     now: Timestamp,
 ) -> Result<ExtendedPlanOutcome, Refusal> {
+    crate::require_not_closing_process("plan")?;
     if inspected.revision != expected.expected_revision
         || inspected.content_sha256 != expected.expected_source_sha256
     {

@@ -293,6 +293,12 @@ fn cli_notice_actor(global: &GlobalOpts) -> String {
 }
 
 fn deliver_cli_notices(state_dir: &Path, actor: &str, now: Timestamp) -> Option<String> {
+    if anvil_actions::is_closing_process() {
+        return match inspect_open_notices(state_dir, Some(actor), false) {
+            Ok(open) => format_notices_stderr(&open),
+            Err(_) => None,
+        };
+    }
     match consume_notices_for_actor(state_dir, actor, now) {
         Ok(delivered) => format_notices_stderr(&delivered),
         Err(_) => {
@@ -313,7 +319,7 @@ fn resolve_workspace_recording_config_notice(
 ) -> Result<ResolvedWorkspace, CliError> {
     match resolve_workspace(global, None) {
         Ok(ws) => {
-            if is_initialized_state_dir(&ws.state_dir) {
+            if !anvil_actions::is_closing_process() && is_initialized_state_dir(&ws.state_dir) {
                 drop(clear_lasting_notices_at(
                     &ws.state_dir,
                     "config_error",
@@ -324,7 +330,8 @@ fn resolve_workspace_recording_config_notice(
             Ok(ws)
         }
         Err(err) => {
-            if let CliError::Action(ref refusal) = err
+            if !anvil_actions::is_closing_process()
+                && let CliError::Action(ref refusal) = err
                 && refusal.kind == anvil_actions::RefusalKind::ConfigError
                 && let Ok((ws, Some(cfg_err))) = resolve_workspace_lenient_config(global)
                 && is_initialized_state_dir(&ws.state_dir)
@@ -394,12 +401,14 @@ fn check_managed_prd_readability(
     }
 
     if unreadable_prds.is_empty() {
-        drop(clear_lasting_notices_at(
-            &ws.state_dir,
-            "prd_unreadable",
-            None,
-            now,
-        ));
+        if !anvil_actions::is_closing_process() {
+            drop(clear_lasting_notices_at(
+                &ws.state_dir,
+                "prd_unreadable",
+                None,
+                now,
+            ));
+        }
         return None;
     }
 
@@ -420,6 +429,22 @@ fn check_managed_prd_readability(
         source: "cli:status".to_owned(),
         audience: None,
     };
+    if anvil_actions::is_closing_process() {
+        return Some(NoticeRecord {
+            kind: NoticeKind::LastingFault,
+            code: "prd_unreadable".to_owned(),
+            loss,
+            next_command,
+            source: "cli:status".to_owned(),
+            audience: None,
+            count: 1,
+            first_seen_at: now,
+            last_seen_at: now,
+            delivered_at: None,
+            cleared_at: None,
+            printed_for_actors: Vec::new(),
+        });
+    }
     match record_notice(&ws.state_dir, input, now) {
         Ok(_) => None,
         Err(_) => Some(NoticeRecord {
@@ -439,8 +464,57 @@ fn check_managed_prd_readability(
     }
 }
 
+/// Refuse state-mutating CLI commands when `ANVIL_RS_CLOSING` is set (`T109`), while keeping
+/// read-only inspection (`status`, `list`, `show`, `next`, `packet`, `prd list`, `prd show`,
+/// `prd parse --compare`, `doctor`, `web list`, `mcp` in read-only mode) and hooks available.
+fn closing_guard_for_command(command: &Commands) -> Result<(), CliError> {
+    if !anvil_actions::is_closing_process() {
+        return Ok(());
+    }
+    let blocked_action: Option<&str> = match command {
+        Commands::Init(_) => Some("init"),
+        Commands::Plan(_) => Some("plan"),
+        Commands::Add(_) => Some("add"),
+        Commands::Claim(_) => Some("claim"),
+        Commands::Release(_) => Some("release"),
+        Commands::Submit(_) => Some("submit"),
+        Commands::Apply(_) => Some("apply"),
+        Commands::Prd(args) => match &args.action {
+            PrdAction::Managed(prd::PrdCommand::Parse { compare: false, .. }) => Some("prd parse"),
+            PrdAction::Managed(prd::PrdCommand::Approve { .. }) => Some("prd approve"),
+            _ => None,
+        },
+        Commands::Snapshot(SnapshotArgs {
+            action: SnapshotCommand::Restore { .. },
+        }) => Some("snapshot restore"),
+        Commands::Doctor(args) if args.repair => Some("doctor --repair"),
+        Commands::Install(args) if args.write || args.rollback => Some("install"),
+        Commands::Serve(args)
+            if args.allow_writes
+                || matches!(
+                    args.action,
+                    Some(
+                        crate::serve::ServeCommand::Enroll { .. }
+                            | crate::serve::ServeCommand::Unenroll { .. }
+                            | crate::serve::ServeCommand::HostAdd { .. }
+                            | crate::serve::ServeCommand::HostRemove { .. }
+                            | crate::serve::ServeCommand::Config { .. }
+                    )
+                ) =>
+        {
+            Some("web")
+        }
+        _ => None,
+    };
+    if let Some(action) = blocked_action {
+        anvil_actions::require_not_closing_process(action)?;
+    }
+    Ok(())
+}
+
 pub fn dispatch(command: Commands, global: &GlobalOpts) -> Result<CommandOutput, CliError> {
     let now = Timestamp::now();
+    closing_guard_for_command(&command)?;
 
     // Commands with no required workspace must still reject a retired setting
     // when one is present. Keep recovery usable without an initialized home.

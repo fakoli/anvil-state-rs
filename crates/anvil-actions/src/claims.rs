@@ -350,6 +350,7 @@ pub fn claim_with_precondition(
     args: ClaimRequest<'_>,
     precondition: Option<anvil_store::store::ClaimPrecondition>,
 ) -> Result<ClaimResult, Refusal> {
+    crate::require_not_closing_process("claim")?;
     let task_id = args.task_id.clone();
     let holder = args.holder.clone();
     let mode = args.mode;
@@ -758,6 +759,7 @@ fn renew_with(
     mut input: RenewClaimInput,
     write: fn(&Store, RenewClaimInput) -> Result<RenewalOutcome, StoreError>,
 ) -> Result<RenewalOutcome, Refusal> {
+    crate::require_not_closing_process("renew")?;
     let claim = store.get_claim(&input.claim_id)?;
     verify_holder(store, &claim, &input.actor, true)?;
     input.session_id = effective_session(&claim, input.session_id);
@@ -773,6 +775,7 @@ pub fn release(
     force: bool,
     session_id: Option<&str>,
 ) -> Result<Event, Refusal> {
+    crate::require_not_closing_process("release")?;
     let claim = store.get_claim(claim_id)?;
     if !force || claim.status != ClaimStatus::Active {
         verify_holder(store, &claim, &actor, true)?;
@@ -997,6 +1000,7 @@ pub fn cleanup_landed_worktrees(
     repo_dir: &Path,
     main_ref: &str,
 ) -> Result<LandedCleanupReport, Refusal> {
+    crate::require_not_closing_process("cleanup_landed_worktrees")?;
     let mut report = LandedCleanupReport::default();
     let all_tasks = store.list_tasks()?;
     if !all_tasks.iter().any(|t| t.status == TaskStatus::Done) {

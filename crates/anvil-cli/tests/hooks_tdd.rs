@@ -1710,3 +1710,100 @@ fn hooks_stop_gate_redacts_output_and_ignores_unreadable_state() {
         assert!(sg_c_err.is_empty());
     }
 }
+
+#[test]
+fn t109_closing_marker_hooks_exit_cleanly_without_state_change_or_nested_review() {
+    let (temp, store, claim) = expired_hook_lease(900, false);
+    let state_dir = store.state_dir().to_path_buf();
+    let events_path = state_dir.join("events.jsonl");
+    let notices_path = state_dir.join("notices.jsonl");
+    let waiter_state_path = state_dir.join("closing-waiter.state");
+
+    let before_snapshot = store.canonical_snapshot().unwrap();
+    let before_events = fs::read_to_string(&events_path).unwrap().lines().count();
+    let before_notices = fs::read_to_string(&notices_path).ok();
+
+    let repo_str = temp.path().to_str().unwrap();
+    let file_str = temp.path().join("src/a.rs").to_str().unwrap().to_owned();
+    let base_env = [
+        ("ANVIL_STATE_LAYOUT", "local"),
+        ("ANVIL_ACTOR", "worker"),
+        ("ANVIL_SESSION_ID", "worker-session"),
+        ("ANVIL_CLAIM_ID", "CLM-HOOK"),
+        ("ANVIL_RS_CLOSING", "1"),
+    ];
+
+    let standard_payload = json!({
+        "cwd": repo_str,
+        "tool_input": { "file_path": file_str },
+    })
+    .to_string();
+
+    for hook in [
+        "session-start",
+        "pre-edit",
+        "post-edit",
+        "heartbeat",
+        "stop-gate",
+    ] {
+        let (code, _, stdout, stderr) = run_cli_with_env_and_stdin(
+            Some(temp.path()),
+            &base_env,
+            &["hook", hook],
+            Some(&standard_payload),
+        );
+        assert_eq!(code, Some(0), "{hook}: {stdout} / {stderr}");
+        assert!(
+            stdout.is_empty() && stderr.is_empty(),
+            "{hook} under ANVIL_RS_CLOSING must be silent: {stdout:?} / {stderr:?}"
+        );
+    }
+
+    // Antigravity pre-edit must still allow writing tests/report in the review copy.
+    let agy_pre_edit = json!({
+        "conversationId": "conv-closing-1",
+        "toolCall": { "args": { "file_path": file_str } },
+    })
+    .to_string();
+    let (code, _, stdout, stderr) = run_cli_with_env_and_stdin(
+        Some(temp.path()),
+        &base_env,
+        &["hook", "pre-edit"],
+        Some(&agy_pre_edit),
+    );
+    assert_eq!(code, Some(0), "agy pre-edit: {stdout} / {stderr}");
+    let agy_json: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
+    assert_eq!(agy_json["decision"], "allow");
+    assert!(stderr.is_empty());
+
+    // Antigravity post-edit acknowledges cleanly without mutating state.
+    let agy_post_edit = json!({
+        "conversationId": "conv-closing-1",
+        "toolCall": { "args": { "file_path": file_str } },
+    })
+    .to_string();
+    let (code, _, stdout, stderr) = run_cli_with_env_and_stdin(
+        Some(temp.path()),
+        &base_env,
+        &["hook", "post-edit"],
+        Some(&agy_post_edit),
+    );
+    assert_eq!(code, Some(0), "agy post-edit: {stdout} / {stderr}");
+    assert_eq!(stdout.trim(), "{}");
+    assert!(stderr.is_empty());
+
+    // Zero state mutations, zero notice mutations, and zero nested closing waiter started.
+    assert_eq!(store.canonical_snapshot().unwrap(), before_snapshot);
+    assert_eq!(
+        fs::read_to_string(&events_path).unwrap().lines().count(),
+        before_events
+    );
+    assert_eq!(fs::read_to_string(&notices_path).ok(), before_notices);
+    assert!(!waiter_state_path.exists());
+
+    // Ordinary author hook without ANVIL_RS_CLOSING remains available and renews the lease.
+    invoke_lease_hook(&temp, "post-edit", "worker", "worker-session", "CLM-HOOK");
+    let resumed = store.get_claim(&claim.claim_id).unwrap();
+    assert_eq!(resumed.renewed_count, 1);
+    assert!(resumed.last_progress_seq > claim.last_progress_seq);
+}

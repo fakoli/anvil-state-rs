@@ -48,6 +48,7 @@ const SNAPSHOT_ENV_KEYS: &[&str] = &[
     "ANVIL_SESSION_TAG",
     "ANVIL_WEB_AUTO_ENROLL",
     "ANVIL_MCP_READ_ONLY",
+    anvil_actions::CLOSING_GUARD_ENV_VAR,
     "CLAUDE_CODE",
     "CLAUDECODE",
     "CLAUDE_CODE_SESSION_ID",
@@ -284,7 +285,9 @@ impl AnvilMcpServer {
     /// True when this MCP client is restricted to read-only operations.
     #[must_use]
     pub fn is_read_only(&self) -> bool {
-        self.config.read_only || env_truthy(&|key| self.env.get(key), "ANVIL_MCP_READ_ONLY")
+        self.config.read_only
+            || env_truthy(&|key| self.env.get(key), "ANVIL_MCP_READ_ONLY")
+            || anvil_actions::is_closing_process_env_os(|key| self.env.get_os(key))
     }
 
     pub(crate) fn env_lookup(&self) -> &EnvLookup {
@@ -606,5 +609,16 @@ mod tests {
         assert_eq!(env.get_os("ANVIL_RS_STATE_DIR"), Some(path));
         assert!(env.get_os("HOME").is_none());
         assert!(!format!("{env:?}").contains("fixture"));
+    }
+
+    #[test]
+    fn closing_env_forces_mcp_server_read_only() {
+        let ro = AnvilMcpServer::new_with_env(McpServerConfig::default(), |k| {
+            (k == anvil_actions::CLOSING_GUARD_ENV_VAR).then(|| "1".to_owned())
+        });
+        assert!(ro.is_read_only());
+
+        let rw = AnvilMcpServer::new_with_env(McpServerConfig::default(), |_| None);
+        assert!(!rw.is_read_only());
     }
 }

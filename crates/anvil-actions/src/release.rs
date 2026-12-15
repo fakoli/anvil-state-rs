@@ -35,6 +35,7 @@ pub fn release_blocked(
     actor: &ActorId,
     now: Timestamp,
 ) -> Result<StateTransitionResult, Refusal> {
+    crate::require_not_closing_process("release --blocked")?;
     let trimmed = reason.trim();
     if trimmed.is_empty() {
         return Err(Refusal::new(RefusalKind::InvalidInput)
@@ -161,6 +162,7 @@ pub fn maybe_block_after_check_refusal(
     actor: &ActorId,
     now: Timestamp,
 ) -> Result<Option<StateTransitionResult>, Refusal> {
+    crate::require_not_closing_process("block_after_check_refusal")?;
     if outcome == CheckOutcomeKind::CouldNotRun || outcome.is_reusable_pass() {
         return Ok(None);
     }

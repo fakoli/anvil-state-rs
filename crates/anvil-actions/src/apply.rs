@@ -55,6 +55,7 @@ pub fn apply<Export>(
     now: Timestamp,
     export_proof: impl FnOnce(&EventId, &AcceptanceProof) -> Result<Export, Refusal>,
 ) -> Result<Applied<Export>, Refusal> {
+    crate::require_not_closing_process("apply")?;
     let Review {
         task_id,
         claim_id,
@@ -189,6 +190,7 @@ pub fn reopen(
     reason: &str,
     now: Timestamp,
 ) -> Result<(), Refusal> {
+    crate::require_not_closing_process("reopen")?;
     if reason.trim().is_empty() {
         return Err(Refusal::new(RefusalKind::InvalidInput)
             .with_detail("Reopening a rejected task requires a reason."));
@@ -214,6 +216,7 @@ pub fn close_tasks<E>(
     now: Timestamp,
     resolve: impl Fn(&str) -> Result<TaskId, E>,
 ) -> Result<Vec<(TaskId, EventId)>, CloseError<E>> {
+    crate::require_not_closing_process("close_tasks").map_err(CloseError::Refused)?;
     let reason = reason.trim();
     if reason.is_empty() || targets.is_empty() {
         return Err(CloseError::Refused(
@@ -283,6 +286,7 @@ pub fn apply_reject(
     actor: &ActorId,
     now: Timestamp,
 ) -> Result<crate::release::StateTransitionResult, Refusal> {
+    crate::require_not_closing_process("apply --reject")?;
     let trimmed = reason.trim();
     if trimmed.is_empty() {
         return Err(Refusal::new(RefusalKind::InvalidInput)
@@ -349,6 +353,7 @@ pub fn apply_reopen(
     actor: &ActorId,
     now: Timestamp,
 ) -> Result<crate::release::StateTransitionResult, Refusal> {
+    crate::require_not_closing_process("apply --reopen")?;
     let trimmed = reason.trim();
     if trimmed.is_empty() {
         return Err(Refusal::new(RefusalKind::InvalidInput)
@@ -382,6 +387,7 @@ pub fn apply_landed(
     actor: &ActorId,
     now: Timestamp,
 ) -> Result<TaskLandingReport, Refusal> {
+    crate::require_not_closing_process("apply --landed")?;
     let task = store.get_task(task_id)?;
     if task.status != TaskStatus::Done {
         return Err(Refusal::new(RefusalKind::InvalidInput)

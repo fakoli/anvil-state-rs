@@ -1106,6 +1106,7 @@ pub fn record_missing_closing_reviewer(
     actor: ActorId,
     now: Timestamp,
 ) -> Result<bool, Refusal> {
+    crate::require_not_closing_process("closing:record_missing_reviewer")?;
     let ev = store.record_closing_review(
         ClosingReviewRecordedData {
             review_id: review.review_id.clone(),

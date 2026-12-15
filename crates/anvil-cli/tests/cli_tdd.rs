@@ -10755,3 +10755,119 @@ Warn in prd show when a check names a missing test file or unavailable program.
         "expected exactly 2 warnings (missing test file + unavailable program), got: {warnings:?}"
     );
 }
+
+#[test]
+fn t109_closing_marker_refuses_state_mutations_and_keeps_reads_and_author_commands_working() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path();
+    let home = repo.to_str().unwrap();
+
+    // Set up an initialized workspace with an approved PRD and planned task via ordinary author commands.
+    let call = |args: &[&str]| lease_command(repo, "author", args, true)["data"].clone();
+    let init_data = call(&["init"]);
+    let state_dir = PathBuf::from(init_data["state_dir"].as_str().unwrap());
+    fs::write(repo.join("prd.md"), sample_prd_markdown("Closing Guard")).unwrap();
+    call(&["prd", "parse", "--file", "prd.md"]);
+    call(&["prd", "approve"]);
+    call(&["plan"]);
+
+    let events_path = state_dir.join("events.jsonl");
+    let before_events = fs::read_to_string(&events_path).unwrap().lines().count();
+    assert!(before_events > 0);
+
+    let closing_env = [("HOME", home), ("ANVIL_RS_CLOSING", "1")];
+
+    // Every state-changing command must fail closed with `closing_review_read_only`.
+    let blocked_commands: &[&[&str]] = &[
+        &["--json", "--actor", "reviewer", "claim", "T001"],
+        &[
+            "--json",
+            "--actor",
+            "reviewer",
+            "add",
+            "Disallowed small task",
+            "--check",
+            "cargo test",
+        ],
+        &["--json", "--actor", "reviewer", "release", "CLM-none"],
+        &[
+            "--json",
+            "--actor",
+            "reviewer",
+            "submit",
+            "T001",
+            "--cmd",
+            "cargo test",
+        ],
+        &[
+            "--json",
+            "--actor",
+            "reviewer",
+            "apply",
+            "T001",
+            "--decision",
+            "rejected",
+            "--rationale",
+            "should fail",
+        ],
+        &["--json", "--actor", "reviewer", "plan"],
+        &["--json", "--actor", "reviewer", "prd", "approve"],
+        &[
+            "--json", "--actor", "reviewer", "prd", "parse", "--file", "prd.md",
+        ],
+        &["--json", "--actor", "reviewer", "init"],
+        &[
+            "--json", "--actor", "reviewer", "doctor", "--repair", "--yes",
+        ],
+    ];
+
+    for args in blocked_commands {
+        let (ok, parsed, stdout, stderr) = run_cli_with_env(Some(repo), &closing_env, args);
+        assert!(
+            !ok,
+            "{args:?} must fail under ANVIL_RS_CLOSING: stdout={stdout} stderr={stderr}"
+        );
+        assert_eq!(parsed["ok"], false, "{args:?}: {parsed}");
+        assert_eq!(
+            parsed["error"]["code"],
+            RefusalKind::ClosingReviewReadOnly.code(),
+            "{args:?}: {parsed}"
+        );
+    }
+
+    // Stored event count must be completely unchanged after all blocked mutation attempts.
+    assert_eq!(
+        fs::read_to_string(&events_path).unwrap().lines().count(),
+        before_events,
+        "blocked commands under ANVIL_RS_CLOSING must not mutate events.jsonl"
+    );
+
+    // Read-only inspection commands remain available under ANVIL_RS_CLOSING and do not mutate state.
+    for args in [
+        &["--json", "status"][..],
+        &["--json", "list"],
+        &["--json", "show", "T001"],
+        &["--json", "next"],
+        &["--json", "prd", "list"],
+        &["--json", "prd", "show"],
+        &["--json", "doctor"],
+    ] {
+        let (ok, _, stdout, stderr) = run_cli_with_env(Some(repo), &closing_env, args);
+        assert!(
+            ok,
+            "read-only {args:?} must succeed under ANVIL_RS_CLOSING: stdout={stdout} stderr={stderr}"
+        );
+    }
+    assert_eq!(
+        fs::read_to_string(&events_path).unwrap().lines().count(),
+        before_events
+    );
+
+    // Ordinary author commands without ANVIL_RS_CLOSING remain available and advance state.
+    let claimed = call(&["claim", "T001"]);
+    assert_eq!(claimed["claim"]["task_id"], "T001");
+    assert!(
+        fs::read_to_string(&events_path).unwrap().lines().count() > before_events,
+        "ordinary author claim must record an event"
+    );
+}
