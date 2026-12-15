@@ -3061,6 +3061,14 @@ fn t181_verification_coverage_suffix_parses_separately_and_preserves_command() {
     assert_eq!(range_cmd, "cargo test --locked");
     assert_eq!(range_covers, vec![1, 2, 4]);
 
+    // Cumulative index expansion across repeated ranges must be bounded (`F001`).
+    let repeated_ranges = format!("`cargo test` (covers {})", ["1-600", "1-600"].join(", "));
+    let (_, bounded_covers) = split_verification_coverage_suffix(&repeated_ranges);
+    assert!(
+        bounded_covers.is_empty(),
+        "cumulative range expansion exceeding cap must be rejected"
+    );
+
     let md = "\
 # Project: T181 Coverage Parsing
 

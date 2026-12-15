@@ -925,8 +925,13 @@ pub fn compute_prd_coverage(prd: &ParsedPrd) -> PrdCoverageReport {
         } else {
             "tasks"
         };
+        let verb = if uncovered_criteria == 1 {
+            "has"
+        } else {
+            "have"
+        };
         Some(format!(
-            "No coverage marks declared: {uncovered_criteria} acceptance {criterion_word} across {tasks_with_criteria} {task_word} have no `(covers ...)` check mapping."
+            "No coverage marks declared: {uncovered_criteria} acceptance {criterion_word} across {tasks_with_criteria} {task_word} {verb} no `(covers ...)` check mapping."
         ))
     } else {
         None

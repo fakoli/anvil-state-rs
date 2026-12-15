@@ -1440,4 +1440,20 @@ PRDs without coverage annotations still parse cleanly.
         summary.contains("3 acceptance criteria") && summary.contains("2 tasks"),
         "unexpected grouped summary: {summary}"
     );
+
+    // Singular summary grammar (`F002`): 1 criterion across 1 task uses "has".
+    let single_unmarked = without_marks
+        .replace("- Criterion B.\n", "")
+        .split("\n### T002:")
+        .next()
+        .unwrap()
+        .to_owned();
+    let single_report =
+        compute_prd_coverage(&parse_prd(&single_unmarked).expect("parse single unmarked"));
+    assert_eq!(
+        single_report.summary_line.as_deref(),
+        Some(
+            "No coverage marks declared: 1 acceptance criterion across 1 task has no `(covers ...)` check mapping."
+        )
+    );
 }

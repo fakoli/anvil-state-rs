@@ -3783,11 +3783,21 @@ fn parse_tasks_section(
             valid_covers.sort_unstable();
             valid_covers.dedup();
             if !invalid_covers.is_empty() {
-                let bad_list = invalid_covers
+                invalid_covers.sort_unstable();
+                invalid_covers.dedup();
+                const MAX_REPORTED_INVALID_COVERS: usize = 16;
+                let overflow = invalid_covers
+                    .len()
+                    .saturating_sub(MAX_REPORTED_INVALID_COVERS);
+                let mut bad_list = invalid_covers
                     .iter()
+                    .take(MAX_REPORTED_INVALID_COVERS)
                     .map(ToString::to_string)
                     .collect::<Vec<_>>()
                     .join(", ");
+                if overflow > 0 {
+                    bad_list.push_str(&format!(", ... (+{overflow} more)"));
+                }
                 notices.push(
                     "tasks",
                     check_line,
@@ -4738,13 +4748,20 @@ fn parse_coverage_index_list(spec: &str) -> Option<Vec<usize>> {
         if let Some((start_s, end_s)) = token.split_once('-') {
             let start = start_s.trim().parse::<usize>().ok()?;
             let end = end_s.trim().parse::<usize>().ok()?;
-            if start > end || end.saturating_sub(start) >= MAX_COVERAGE_RANGE_SPAN {
+            if start > end {
+                return None;
+            }
+            let span = end.saturating_sub(start).saturating_add(1);
+            if indices.len().saturating_add(span) > MAX_COVERAGE_RANGE_SPAN {
                 return None;
             }
             for idx in start..=end {
                 indices.push(idx);
             }
         } else {
+            if indices.len() >= MAX_COVERAGE_RANGE_SPAN {
+                return None;
+            }
             let idx = token.parse::<usize>().ok()?;
             indices.push(idx);
         }
