@@ -590,10 +590,10 @@ Plan strictly from stored approved text.
 **Acceptance criteria:**
 - Created from approved revision 1.
 **Verification:**
-- `echo approved-v1`
+- `cargo test`
 ";
     let v2_unapproved_md = format!(
-        "{v1_md}\n### T002: Unapproved draft task\n\n**Feature:** F001\n**Priority:** high\n**Acceptance criteria:**\n- Must never be created from an unapproved draft.\n**Verification:**\n- `echo unapproved-v2`\n"
+        "{v1_md}\n### T002: Unapproved draft task\n\n**Feature:** F001\n**Priority:** high\n**Acceptance criteria:**\n- Must never be created from an unapproved draft.\n**Verification:**\n- `cargo check`\n"
     );
 
     let parsed_v1 = parse_prd(v1_md).unwrap();
@@ -946,4 +946,109 @@ Also depends on PRD-a.
     )
     .unwrap();
     assert_eq!(store.get_prd(&prd_c).unwrap().status, PrdStatus::Approved);
+}
+
+#[test]
+fn t005_approve_refuses_trivial_only_checks_naming_task_and_accepts_mixed() {
+    use anvil_actions::plan::approve;
+    use anvil_core::{
+        ApprovalAuthority, EvidenceGatePolicy, PrdId, PrdStatus, ProjectId, Timestamp, parse_prd,
+    };
+    use anvil_store::{ParsedPrdSyncMetadata, Store};
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let state_dir = tmp.path().join(".anvil-rs");
+    let now = Timestamp::parse_rfc3339_z("2026-06-10T14:00:00Z").unwrap();
+    let store = Store::init(
+        &state_dir,
+        ProjectId::new("t005-actions").unwrap(),
+        "T005 Actions Gate".to_owned(),
+        actor(),
+        now,
+        EvidenceGatePolicy::default(),
+    )
+    .unwrap();
+    let authority = ApprovalAuthority::human_confirmed(actor());
+
+    let trivial_md = "\
+# Project: Trivial Check
+
+## Summary
+
+Task only has echo ok.
+
+## Goals
+
+- Refuse trivial checks.
+
+## Requirements
+
+- R001: Require effective checks.
+
+## Features
+
+### F001: Gate
+
+**Requirements:** R001
+
+## Tasks
+
+### T001: Trivial task
+
+**Feature:** F001
+**Priority:** high
+**Acceptance criteria:**
+- Must fail when broken.
+**Verification:**
+- `echo ok`
+";
+    let trivial_id = PrdId::new("PRD-trivial").unwrap();
+    store
+        .sync_prd_bytes(
+            trivial_id.clone(),
+            trivial_md.as_bytes(),
+            ParsedPrdSyncMetadata::from_parsed_prd(&parse_prd(trivial_md).unwrap()),
+            actor(),
+            now.checked_add_secs(1).unwrap(),
+        )
+        .unwrap();
+    let inspected_trivial = store.get_prd(&trivial_id).unwrap();
+    let err = approve(
+        &store,
+        &inspected_trivial,
+        None,
+        Some(&authority),
+        actor(),
+        now.checked_add_secs(2).unwrap(),
+    )
+    .unwrap_err();
+    assert_eq!(err.kind, RefusalKind::InvalidInput);
+    assert!(err.to_string().contains("T001"), "must name T001: {err}");
+    assert_eq!(store.get_prd(&trivial_id).unwrap().status, PrdStatus::Draft);
+
+    let mixed_md = trivial_md.replace("- `echo ok`", "- `true`\n- `cargo test`");
+    let mixed_id = PrdId::new("PRD-mixed").unwrap();
+    store
+        .sync_prd_bytes(
+            mixed_id.clone(),
+            mixed_md.as_bytes(),
+            ParsedPrdSyncMetadata::from_parsed_prd(&parse_prd(&mixed_md).unwrap()),
+            actor(),
+            now.checked_add_secs(3).unwrap(),
+        )
+        .unwrap();
+    let inspected_mixed = store.get_prd(&mixed_id).unwrap();
+    approve(
+        &store,
+        &inspected_mixed,
+        None,
+        Some(&authority),
+        actor(),
+        now.checked_add_secs(4).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        store.get_prd(&mixed_id).unwrap().status,
+        PrdStatus::Approved
+    );
 }

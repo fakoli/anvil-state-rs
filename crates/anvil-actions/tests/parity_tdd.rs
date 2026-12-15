@@ -40,7 +40,7 @@ use anvil_store::Store;
 use project::{SOURCE, actor, fixture, reviewed};
 
 fn reviewed_source() -> String {
-    SOURCE.replace("cargo test", "printf ok")
+    SOURCE.replace("cargo test", "test -f state.db && printf ok")
 }
 
 fn claimed_task(now: Timestamp) -> (tempfile::TempDir, Store, TaskId, ClaimId) {
@@ -277,7 +277,11 @@ fn state_only_submission_keeps_the_lease_on_refusal_and_never_fabricates_a_commi
             Some(&claim_id)
         );
     }
-    let submitted = run(vec!["printf ok".to_owned()], Some(&parsed)).unwrap();
+    let submitted = run(
+        vec!["test -f state.db && printf ok".to_owned()],
+        Some(&parsed),
+    )
+    .unwrap();
     assert_eq!(submitted.claim_id, claim_id);
     assert!(submitted.commit_sha.is_none());
     assert_eq!(
@@ -298,7 +302,7 @@ fn live_writer_rejects_a_lease_that_expired_after_the_supplied_check_time() {
         task_id: task_id.clone(),
         claim_id: claim_id.clone(),
         actor: actor(),
-        command: "printf ok".into(),
+        command: "test -f state.db && printf ok".into(),
         exit_code: 0,
         passed: true,
         duration_ms: 1,
@@ -537,7 +541,7 @@ fn duplicate_work_cannot_restore_a_submitted_lease() {
         let evidence = anvil_core::EvidenceBundle {
             command_proofs: vec![anvil_core::CommandProof {
                 id: anvil_core::ProofId::new("PRF-first").unwrap(),
-                command: "printf ok".into(),
+                command: "test -f state.db && printf ok".into(),
                 exit_code: 0,
                 stdout_sha256: anvil_core::sha256_hex(b"ok"),
                 stderr_sha256: anvil_core::sha256_hex(b""),
@@ -562,7 +566,7 @@ fn duplicate_work_cannot_restore_a_submitted_lease() {
                 claim: None,
                 actor: actor(),
                 session_id: None,
-                commands: vec!["printf ok".into()],
+                commands: vec!["test -f state.db && printf ok".into()],
                 diff_files: vec![],
                 category: EvidenceCategory::Completion,
                 timeout_secs: 5,
@@ -642,7 +646,7 @@ fn reopening_requires_a_rejection_and_keeps_its_proof() {
             actor: actor(),
             claim: None,
             session_id: None,
-            commands: vec!["printf ok".into()],
+            commands: vec!["test -f state.db && printf ok".into()],
             diff_files: vec![],
             category: EvidenceCategory::Completion,
             timeout_secs: 5,

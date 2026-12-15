@@ -1169,6 +1169,7 @@ Run only approved verification commands.
 **Acceptance criteria:**
 - Only the approved command runs.
 **Verification:**
+- `test -f hello.txt`
 - `{approved_cmd}`
 "
     );
@@ -1214,7 +1215,10 @@ Run only approved verification commands.
     fs::remove_file(&managed).unwrap();
 
     let resolved = resolve_approved_check_commands(&store, &task_id).unwrap();
-    assert_eq!(resolved, vec![approved_cmd.clone()]);
+    assert_eq!(
+        resolved,
+        vec!["test -f hello.txt".to_owned(), approved_cmd.clone()]
+    );
 
     let cfg = CheckRunnerConfig {
         program_version_override: Some("test-1.0".to_owned()),
@@ -1234,8 +1238,12 @@ Run only approved verification commands.
         &cfg,
     )
     .expect("approved check must run from stored snapshot");
-    assert_eq!(outcomes.len(), 1);
-    assert_eq!(outcomes[0].result.outcome, CheckOutcomeKind::Passed);
+    assert_eq!(outcomes.len(), 2);
+    assert!(
+        outcomes
+            .iter()
+            .all(|o| o.result.outcome == CheckOutcomeKind::Passed)
+    );
     assert!(
         approved_marker.exists(),
         "approved check must have executed"
@@ -1334,7 +1342,14 @@ Run only approved verification commands.
         )
         .unwrap();
     let with_added = resolve_approved_check_commands(&store, &task_id).unwrap();
-    assert_eq!(with_added, vec![approved_cmd.clone(), cmd2.clone()]);
+    assert_eq!(
+        with_added,
+        vec![
+            "test -f hello.txt".to_owned(),
+            approved_cmd.clone(),
+            cmd2.clone(),
+        ]
+    );
 
     // Seed pass for both commands (command 2 executes once).
     let first_batch = run_approved_checks_for_task(
@@ -1351,7 +1366,7 @@ Run only approved verification commands.
         &cfg,
     )
     .unwrap();
-    assert_eq!(first_batch.len(), 2);
+    assert_eq!(first_batch.len(), 3);
     assert_eq!(
         fs::read_to_string(&cmd2_counter).unwrap().lines().count(),
         1
@@ -1373,9 +1388,9 @@ Run only approved verification commands.
         &fresh_cfg,
     )
     .unwrap();
-    assert_eq!(fresh_batch.len(), 2);
+    assert_eq!(fresh_batch.len(), 3);
     assert!(
-        !fresh_batch[1].reused,
+        !fresh_batch[2].reused,
         "command 2 under --fresh must NOT reuse cached pass"
     );
     assert_eq!(

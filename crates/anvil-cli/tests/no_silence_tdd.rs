@@ -83,7 +83,7 @@ Zero silent failures across all surfaces.
 **Acceptance Criteria:**
 - Feature passes checks
 **Verification:**
-- `true`
+- `test -f README.md`
 "#
     )
 }
@@ -249,7 +249,7 @@ fn gap_surface_2_gap_chk_20_failure_04_05_missing_prd_and_config_yaml_error() {
         "approved PRD with intact stored snapshot must not raise prd_unreadable: {status_approved}"
     );
     let draft_file = repo.join("draft.md");
-    fs::write(&draft_file, "# Project: Draft\n## Summary\nDraft summary.\n## Goals\n- Ship.\n## Requirements\n- R001: Keep draft readable.\n## Features\n### F001: Draft\n**Requirements:** R001\n## Tasks\n### T001: Draft task\n**Feature:** F001\n**Priority:** low\n**Acceptance criteria:**\n- Draft parses.\n**Verification:**\n- `printf ok`\n").unwrap();
+    fs::write(&draft_file, "# Project: Draft\n## Summary\nDraft summary.\n## Goals\n- Ship.\n## Requirements\n- R001: Keep draft readable.\n## Features\n### F001: Draft\n**Requirements:** R001\n## Tasks\n### T001: Draft task\n**Feature:** F001\n**Priority:** low\n**Acceptance criteria:**\n- Draft parses.\n**Verification:**\n- `test -f README.md`\n").unwrap();
     let (ok_draft, _, _, _) = run_cli(
         &repo,
         &home,
@@ -635,7 +635,14 @@ fn failure_11_12_blocked_tasks_hooks_and_clean_lifecycle_emits_zero_notices() {
         let (ok, sub, _, err) = run_cli(
             &worktree,
             &home,
-            &["--actor", "worker", "submit", "T001", "--cmd", "true"],
+            &[
+                "--actor",
+                "worker",
+                "submit",
+                "T001",
+                "--cmd",
+                "test -f README.md",
+            ],
             None,
         );
         assert!(ok, "submit failed: {sub} / {err}");

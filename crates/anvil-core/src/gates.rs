@@ -865,6 +865,30 @@ pub fn is_effective_small_check(check: &str) -> bool {
     })
 }
 
+/// Return the ordered list of task IDs whose non-empty `verification_commands` contain
+/// no command that can fail according to [`is_effective_small_check`] (`R008`, `T005`).
+///
+/// Tasks with empty `verification_commands` are not flagged here (they retain their
+/// existing readiness gate). Tasks that include at least one effective check alongside
+/// a trivial command (for example, `true` and `cargo test`) are accepted.
+#[must_use]
+pub fn tasks_without_effective_checks(
+    parsed: &crate::prd_parser::ParsedPrd,
+) -> Vec<crate::ids::TaskId> {
+    parsed
+        .tasks
+        .iter()
+        .filter(|task| {
+            !task.verification_commands.is_empty()
+                && !task
+                    .verification_commands
+                    .iter()
+                    .any(|cmd| is_effective_small_check(cmd))
+        })
+        .map(|task| task.id.clone())
+        .collect()
+}
+
 /// True iff `cmd` invokes a recognized test runner AND is NOT a collect-only invocation.
 #[must_use]
 pub fn is_valid_test_command(cmd: &str) -> bool {

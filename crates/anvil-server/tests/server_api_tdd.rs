@@ -7004,6 +7004,7 @@ Operators manage auth settings with Token limit: 4096.
 
 **Verification:**
 
+- `cargo test`
 - `cargo test -- --api-key-env=ANVIL_SERVER_TOKEN`
 "
     );

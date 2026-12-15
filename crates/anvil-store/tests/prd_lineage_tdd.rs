@@ -4725,4 +4725,149 @@ Revised foundation PRD now back in draft.
             "transitive ineligibility must propagate from PRD-a -> PRD-b -> PRD-c"
         );
     }
+
+    #[test]
+    fn t005_store_refuses_prd_approval_when_no_check_can_fail_and_accepts_mixed() {
+        use anvil_core::ApprovalAuthority;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state_dir = tmp.path().join(".anvil-rs");
+        let t0 = ts("2026-06-10T12:00:00Z");
+        let store = Store::init(
+            &state_dir,
+            ProjectId::new("t005-store").unwrap(),
+            "T005 Store Gate".to_owned(),
+            actor("human:owner"),
+            t0,
+            EvidenceGatePolicy::default(),
+        )
+        .unwrap();
+        let authority = ApprovalAuthority::human_confirmed(actor("human:owner"));
+
+        let prd_doc = |checks: &str| {
+            format!(
+                "\
+# Project: T005 Store Check
+
+## Summary
+
+Store-level approval gate for checks that cannot fail.
+
+## Goals
+
+- Refuse trivial checks.
+
+## Requirements
+
+- R001: Require at least one check that can fail.
+
+## Features
+
+### F001: Core
+
+**Requirements:** R001
+
+## Tasks
+
+### T001: Target task
+
+**Feature:** F001
+**Priority:** high
+**Acceptance criteria:**
+- Verified by a check that can fail.
+**Verification:**
+{checks}
+"
+            )
+        };
+
+        for (slug, checks) in [("only-true", "- `true`"), ("only-echo", "- `echo ok`")] {
+            let pid = PrdId::new(format!("PRD-{slug}")).unwrap();
+            let md = prd_doc(checks);
+            store
+                .sync_prd_bytes(
+                    pid.clone(),
+                    md.as_bytes(),
+                    ParsedPrdSyncMetadata::from_parsed_prd(&parse_prd(&md).unwrap()),
+                    actor("human:owner"),
+                    t0.checked_add_secs(1).unwrap(),
+                )
+                .unwrap();
+            store
+                .transition_prd(
+                    &pid,
+                    PrdStatus::Reviewed,
+                    None,
+                    None,
+                    actor("human:owner"),
+                    t0.checked_add_secs(2).unwrap(),
+                )
+                .unwrap();
+            let events_before = fs::read(store.events_log_path()).unwrap();
+            let err = store
+                .transition_prd(
+                    &pid,
+                    PrdStatus::Approved,
+                    None,
+                    Some(&authority),
+                    actor("human:owner"),
+                    t0.checked_add_secs(3).unwrap(),
+                )
+                .unwrap_err();
+            match err {
+                StoreError::IneffectivePrdChecks {
+                    ref task_ids,
+                    ref task_ids_display,
+                    ..
+                } => {
+                    assert_eq!(task_ids, &[TaskId::new("T001").unwrap()]);
+                    assert_eq!(task_ids_display, "T001");
+                }
+                other => panic!("expected IneffectivePrdChecks for {slug}, got {other:?}"),
+            }
+            assert_eq!(
+                fs::read(store.events_log_path()).unwrap(),
+                events_before,
+                "refused approval must record zero events"
+            );
+            assert_eq!(store.get_prd(&pid).unwrap().status, PrdStatus::Reviewed);
+        }
+
+        // Mixed `true` + real test command passes.
+        let mixed_id = PrdId::new("PRD-mixed").unwrap();
+        let mixed_md = prd_doc("- `true`\n- `cargo test`");
+        store
+            .sync_prd_bytes(
+                mixed_id.clone(),
+                mixed_md.as_bytes(),
+                ParsedPrdSyncMetadata::from_parsed_prd(&parse_prd(&mixed_md).unwrap()),
+                actor("human:owner"),
+                t0.checked_add_secs(4).unwrap(),
+            )
+            .unwrap();
+        store
+            .transition_prd(
+                &mixed_id,
+                PrdStatus::Reviewed,
+                None,
+                None,
+                actor("human:owner"),
+                t0.checked_add_secs(5).unwrap(),
+            )
+            .unwrap();
+        store
+            .transition_prd(
+                &mixed_id,
+                PrdStatus::Approved,
+                None,
+                Some(&authority),
+                actor("human:owner"),
+                t0.checked_add_secs(6).unwrap(),
+            )
+            .unwrap();
+        assert_eq!(
+            store.get_prd(&mixed_id).unwrap().status,
+            PrdStatus::Approved
+        );
+    }
 }

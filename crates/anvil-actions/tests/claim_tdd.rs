@@ -774,7 +774,7 @@ Build packets from approved PRD text.
 **Acceptance criteria:**
 - Both approved requirements appear in the packet.
 **Verification:**
-- `echo packet-check`
+- `cargo test`
 ";
     let v2_draft_md = v1_md.replace(
         "Include the first approved requirement verbatim in packets.",
@@ -857,7 +857,7 @@ Build packets from approved PRD text.
     let bundle = EvidenceBundle {
         command_proofs: vec![CommandProof {
             id: ProofId::new("PRF-cmd-1").unwrap(),
-            command: "echo packet-check".to_owned(),
+            command: "cargo test".to_owned(),
             exit_code: 0,
             stdout_sha256: "a".repeat(64),
             stderr_sha256: "b".repeat(64),
@@ -954,7 +954,7 @@ Build packets from approved PRD text.
     let silent_bundle = EvidenceBundle {
         command_proofs: vec![CommandProof {
             id: ProofId::new("PRF-cmd-2").unwrap(),
-            command: "echo packet-check".to_owned(),
+            command: "cargo test".to_owned(),
             exit_code: 0,
             stdout_sha256: "a".repeat(64),
             stderr_sha256: "b".repeat(64),

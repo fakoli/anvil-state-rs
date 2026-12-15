@@ -126,7 +126,7 @@ Implement core hook engine.
 
 **Verification:**
 
-- `printf 'core-ok'`
+- `test -f prd.md && printf 'core-ok'`
 "#
     )
 }
@@ -1036,7 +1036,7 @@ fn hooks_stop_gate_is_strictly_readonly_and_enforces_shared_evidence_gate() {
             "submit",
             "T001",
             "--cmd",
-            "printf 'core-ok'",
+            "test -f prd.md && printf 'core-ok'",
         ],
         None,
     );

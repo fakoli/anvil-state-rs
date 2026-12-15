@@ -886,6 +886,31 @@ impl Store {
                                 &self.state_dir,
                                 &prd,
                             )?;
+                        let parsed = anvil_core::parse_prd(&verified_md).map_err(|err| {
+                            StoreError::PrdSourceUnavailable {
+                                prd_id: prd.prd_id.to_string(),
+                                revision: prd.revision,
+                                expected_source_sha256: prd.content_sha256.clone(),
+                                reason: format!(
+                                    "verified PRD Markdown failed parsing before approval: {}",
+                                    err.summary()
+                                ),
+                            }
+                        })?;
+                        let ineffective_tasks = anvil_core::tasks_without_effective_checks(&parsed);
+                        if !ineffective_tasks.is_empty() {
+                            let task_ids_display = ineffective_tasks
+                                .iter()
+                                .map(TaskId::as_str)
+                                .collect::<Vec<_>>()
+                                .join(", ");
+                            return Err(StoreError::IneffectivePrdChecks {
+                                prd_id: prd.prd_id.to_string(),
+                                task_ids: ineffective_tasks,
+                                task_ids_display,
+                                hint: SMALL_CHECK_HINT,
+                            });
+                        }
                         (
                             Some(verified_md),
                             Some(prd.revision),

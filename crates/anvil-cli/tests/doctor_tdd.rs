@@ -78,7 +78,7 @@ Deterministic local state management.
 **Likely Files:**
 - `src/lib.rs`
 **Verification:**
-- `true`
+- `test -f README.md`
 "#
     )
 }

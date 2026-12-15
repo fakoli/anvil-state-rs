@@ -676,7 +676,7 @@ Implement core functionality.
 
 **Verification:**
 
-- `printf 'core-ok'`
+- `test -f prd.md && printf 'core-ok'`
 
 ### T002: Wire CLI consumer
 
@@ -693,7 +693,7 @@ Wire CLI command into consumer.
 
 **Verification:**
 
-- `printf 'cli-ok'`
+- `test -f prd.md && printf 'cli-ok'`
 "#
     )
 }
@@ -1180,7 +1180,7 @@ fn active_session_rejects_same_actor_before_submission_or_release() {
         "--cmd",
         "mkdir session-check-ran",
         "--cmd",
-        "printf 'core-ok'",
+        "test -f prd.md && printf 'core-ok'",
     ];
     for session in [&[][..], &["--session-id", "unrelated"]] {
         for command in [&submit[..], &["release", "CLM-A"]] {
@@ -1204,7 +1204,12 @@ fn active_sessionless_claim_remains_usable_from_a_harness() {
     let temp = claimed_project();
     let repo = temp.path();
     for args in [
-        &["submit", "T001", "--cmd", "printf 'core-ok'"][..],
+        &[
+            "submit",
+            "T001",
+            "--cmd",
+            "test -f prd.md && printf 'core-ok'",
+        ][..],
         &["release", "CLM-A"],
     ] {
         let mut command = vec!["--json", "--actor", "worker-a"];
@@ -1581,7 +1586,7 @@ fn reclaim_using_store_remedy(repo: &Path, id: &str, prd: &str) -> anvil_store::
             "--claim",
             active.as_str(),
             "--cmd",
-            "printf 'core-ok'",
+            "test -f prd.md && printf 'core-ok'",
         ],
         true,
     );
@@ -2393,7 +2398,7 @@ fn cli_full_surface_prd_parse_plan_next_packet_preflight_snapshot_and_proof() {
         pkt_json["data"]["markdown"]
             .as_str()
             .unwrap()
-            .contains("printf 'core-ok'")
+            .contains("test -f prd.md && printf 'core-ok'")
     );
     assert!(
         pkt_json["data"]["markdown"]
@@ -2510,7 +2515,7 @@ fn cli_non_completion_submit_categories_refuse_transition_and_preserve_attempts(
                 "--category",
                 cat,
                 "--cmd",
-                "printf 'core-ok'",
+                "test -f prd.md && printf 'core-ok'",
             ],
         );
         assert!(
@@ -2553,7 +2558,7 @@ fn cli_non_completion_submit_categories_refuse_transition_and_preserve_attempts(
             "--category",
             "completion",
             "--cmd",
-            "printf 'core-ok'",
+            "test -f prd.md && printf 'core-ok'",
         ],
     );
     assert!(ok_comp, "completion submit failed: {comp_json} / {err}");
@@ -2799,7 +2804,7 @@ Produce worktree-local source and JSON artifact.
 
 **Verification:**
 
-- `printf 'wt-ok'`
+- `git diff --check && printf 'wt-ok'`
 
 **Claims:** worktree_artifact_ready
 
@@ -2874,7 +2879,7 @@ Produce worktree-local source and JSON artifact.
             "submit",
             "T001",
             "--cmd",
-            "printf 'wt-ok'",
+            "git diff --check && printf 'wt-ok'",
         ],
     );
     assert!(ok_sub, "submit in wt failed: {sub_json} / {err}");
@@ -3478,7 +3483,7 @@ fn cli_offline_proof_and_snapshot_commands_succeed_without_home_env() {
             "submit",
             "T001",
             "--cmd",
-            "printf 'core-ok'",
+            "test -f prd.md && printf 'core-ok'",
         ],
     );
     assert!(ok);
@@ -3740,7 +3745,7 @@ fn generate_scale_prd_markdown(task_count: usize) -> String {
              **Acceptance criteria:**\n\n\
              - Unit {idx:04} passes verification cleanly.\n\n\
              **Verification:**\n\n\
-             - `printf 'ok-{idx:04}'`\n\n"
+             - `git diff --check && printf 'ok-{idx:04}'`\n\n"
         ));
     }
     out
@@ -4300,10 +4305,16 @@ fn cli_tdd_retained_commands_cold_start_and_end_to_end() {
     assert!(ok_init, "init failed: {init_json} / {err_init}");
     let state_dir = Path::new(init_json["data"]["state_dir"].as_str().unwrap()).to_path_buf();
 
+    let check_script = Path::new(repo_s).join("check_env.sh");
+    fs::write(
+        &check_script,
+        "test -z \"${PYTEST_ADDOPTS:-}\" && echo ok\n",
+    )
+    .unwrap();
     let verify_cmd = if cfg!(unix) {
-        "sh -c 'test -z \"${PYTEST_ADDOPTS:-}\" && echo ok'"
+        "sh ./check_env.sh"
     } else {
-        "echo ok"
+        "test -f check_env.sh"
     };
 
     // 3. Author default PRD (with an open question for T006) + named PRD `v2` (cross-PRD dep & file overlap).
@@ -4373,7 +4384,7 @@ Downstream verification task depending on T001.
 
 **Verification:**
 
-- `echo ok`
+- `git diff --check && echo ok`
 "#
     );
 
@@ -4420,7 +4431,7 @@ Extend shared module alongside default PRD.
 
 **Verification:**
 
-- `echo ok`
+- `git diff --check && echo ok`
 "#;
 
     let prds_dir = state_dir.join("prds");
@@ -4501,7 +4512,12 @@ Extend shared module alongside default PRD.
 
     // Commit a change in the claimed linked checkout.
     fs::write(wt_path.join("src/app.py"), "VALUE = 2\n").unwrap();
-    run_git(&wt_path, &["add", "src/app.py"]);
+    fs::write(
+        wt_path.join("check_env.sh"),
+        "test -z \"${PYTEST_ADDOPTS:-}\" && echo ok\n",
+    )
+    .unwrap();
+    run_git(&wt_path, &["add", "src/app.py", "check_env.sh"]);
     run_git(
         &wt_path,
         &[
@@ -5371,7 +5387,7 @@ fn cli_packet_context_preserves_controls_and_refuses_unverified_source_or_unsafe
     assert_eq!(baseline["packet_context_bytes"], 0);
     assert_eq!(
         baseline["required_proofs"][0]["command"],
-        "printf 'core-ok'"
+        "test -f prd.md && printf 'core-ok'"
     );
     assert_eq!(baseline["assumptions"][0]["id"], "A001");
 
@@ -5817,7 +5833,12 @@ fn shared_lifecycle_returns_the_expected_code_and_runnable_remedy() {
                 fs::write(managed, "malformed source").unwrap();
                 let res = run(
                     "author",
-                    &["submit", "T001", "--cmd", "printf 'core-ok'"],
+                    &[
+                        "submit",
+                        "T001",
+                        "--cmd",
+                        "test -f prd.md && printf 'core-ok'",
+                    ],
                     true,
                 );
                 assert_eq!(res["data"]["status"], "needs_review");
@@ -6688,13 +6709,19 @@ fn gap_plan_4_packet_and_task_keep_checks_and_dependencies_without_scores() {
     let task = run(&["--full", "show", "T002"]);
     let text = lookup_text(project.path(), &["show", "T002"]);
     assert!(text.contains("Dependencies: T001"));
-    assert!(text.contains("Checks:\n  - printf 'cli-ok'"), "{text}");
+    assert!(
+        text.contains("Checks:\n  - test -f prd.md && printf 'cli-ok'"),
+        "{text}"
+    );
     assert_eq!(packet["dependencies_open"][0]["id"], "T001");
-    assert_eq!(packet["required_proofs"][0]["command"], "printf 'cli-ok'");
+    assert_eq!(
+        packet["required_proofs"][0]["command"],
+        "test -f prd.md && printf 'cli-ok'"
+    );
     assert_eq!(task["depends_on"], serde_json::json!(["T001"]));
     assert_eq!(
         task["verification_contract"]["required_commands"][0],
-        "printf 'cli-ok'"
+        "test -f prd.md && printf 'cli-ok'"
     );
     for view in [packet, &output, &task] {
         for key in ["score", "scores", "review_tier", "governor", "risk_ceiling"] {
@@ -6705,9 +6732,10 @@ fn gap_plan_4_packet_and_task_keep_checks_and_dependencies_without_scores() {
 
 #[test]
 fn displayed_checks_distinguish_literal_commands_from_previews() {
-    let command = "printf 'a\tb\u{2028}c\u{2029}d'";
-    let project =
-        prepare_project(&sample_prd_markdown("Checks").replace("printf 'cli-ok'", command));
+    let command = "test -f prd.md && printf 'a\tb\u{2028}c\u{2029}d'";
+    let project = prepare_project(
+        &sample_prd_markdown("Checks").replace("test -f prd.md && printf 'cli-ok'", command),
+    );
     for action in ["show", "packet"] {
         let text = lookup_text(project.path(), &[action, "T002"]);
         assert!(
@@ -6817,7 +6845,7 @@ fn next_reference_reclaims_the_offered_task_across_prds() {
         )));
         let mut command = vec!["--json"];
         command.extend(submit.split_ascii_whitespace());
-        command.extend(["--cmd", "printf 'core-ok'"]);
+        command.extend(["--cmd", "test -f prd.md && printf 'core-ok'"]);
         let mut env = vec![("HOME", repo.to_str().unwrap())];
         if plan_after_offer {
             env.extend([("ANVIL_PRD", "other"), ("ANVIL_SESSION_ID", "ambient")]);
@@ -6891,7 +6919,7 @@ Token limit: 4096; password: hashed before storage; clone ssh://git@example.test
 
 **Verification:**
 
-- `printf 'ok'`
+- `git diff --check && printf 'ok'`
 ";
     let prd_file = repo.join("prd.md");
     fs::write(&prd_file, prd_md).unwrap();
@@ -9359,7 +9387,7 @@ Keep approved work immutable while reporting divergent or missing editable draft
 **Acceptance criteria:**
 - Packet stays identical when the editable file changes or disappears.
 **Verification:**
-- `printf 'approved-ok'`
+- `git diff --check && printf 'approved-ok'`
 ";
     let seed = repo.join("prd.md");
     fs::write(&seed, v1_md).unwrap();
@@ -9401,7 +9429,7 @@ Keep approved work immutable while reporting divergent or missing editable draft
 
     // Scenario A: Editable copy edited on disk (adds T002) without parsing.
     let v2_md = format!(
-        "{v1_md}\n### T002: Draft-only task\n**Feature:** F001\n**Priority:** low\n**Acceptance criteria:**\n- Must not be planned while unapproved.\n**Verification:**\n- `printf 'draft-only'`\n"
+        "{v1_md}\n### T002: Draft-only task\n**Feature:** F001\n**Priority:** low\n**Acceptance criteria:**\n- Must not be planned while unapproved.\n**Verification:**\n- `git diff --check && printf 'draft-only'`\n"
     );
     fs::write(&managed, &v2_md).unwrap();
 
@@ -9569,15 +9597,27 @@ fn gap_new_18_t110_cli_prd_prerequisites_topological_order_cycles_and_force_appr
     let zeta_file = repo.join("zeta.md");
     let mid_file = repo.join("mid.md");
     let alpha_file = repo.join("alpha.md");
-    fs::write(&zeta_file, prd_doc("Zeta Foundation", "", "printf ok")).unwrap();
+    fs::write(
+        &zeta_file,
+        prd_doc("Zeta Foundation", "", "git diff --check"),
+    )
+    .unwrap();
     fs::write(
         &mid_file,
-        prd_doc("Mid Layer", "**Depends on PRDs:** zeta\n", "printf ok"),
+        prd_doc(
+            "Mid Layer",
+            "**Depends on PRDs:** zeta\n",
+            "git diff --check",
+        ),
     )
     .unwrap();
     fs::write(
         &alpha_file,
-        prd_doc("Alpha Top", "**Depends on PRDs:** mid\n", "printf ok"),
+        prd_doc(
+            "Alpha Top",
+            "**Depends on PRDs:** mid\n",
+            "git diff --check",
+        ),
     )
     .unwrap();
 
@@ -9611,7 +9651,7 @@ fn gap_new_18_t110_cli_prd_prerequisites_topological_order_cycles_and_force_appr
     let self_file = repo.join("self.md");
     fs::write(
         &self_file,
-        prd_doc("Self Loop", "**Depends on PRDs:** self\n", "printf ok"),
+        prd_doc("Self Loop", "**Depends on PRDs:** self\n", "cargo test"),
     )
     .unwrap();
     let events_before = fs::read(state.join("events.jsonl")).unwrap();
@@ -9635,7 +9675,7 @@ fn gap_new_18_t110_cli_prd_prerequisites_topological_order_cycles_and_force_appr
     let cycle_file = repo.join("zeta-cycle.md");
     fs::write(
         &cycle_file,
-        prd_doc("Zeta Cycle", "**Depends on PRDs:** alpha\n", "printf ok"),
+        prd_doc("Zeta Cycle", "**Depends on PRDs:** alpha\n", "cargo test"),
     )
     .unwrap();
     let (ok_cyc, cyc_err) = run_json_in_dir(
@@ -9842,4 +9882,162 @@ fn gap_new_18_t110_cli_prd_prerequisites_topological_order_cycles_and_force_appr
     let (ok_next3, next3) = run_json_in_dir(&repo, &home, &state, &["next"]);
     assert!(ok_next3, "{next3}");
     assert_eq!(next3["data"]["task"]["task_id"], "mid:T001");
+}
+
+#[test]
+fn gap_new_6_t005_prd_approve_refuses_checks_that_cannot_fail_and_accepts_mixed() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&repo).unwrap();
+
+    let (ok_init, init_out, _, err_init) = run_cli_with_env(
+        None,
+        &[("HOME", home.to_str().unwrap())],
+        &[
+            "--cwd",
+            repo.to_str().unwrap(),
+            "--json",
+            "--actor",
+            "lead",
+            "init",
+            "--name",
+            "T005 Gate",
+        ],
+    );
+    assert!(ok_init, "init failed: {init_out} / {err_init}");
+    let state = PathBuf::from(init_out["data"]["state_dir"].as_str().unwrap());
+
+    let make_prd = |checks: &str| {
+        format!(
+            "\
+# Project: Check Gate Demo
+
+## Summary
+
+Verify approval refuses tasks whose checks cannot fail.
+
+## Goals
+
+- Refuse trivial checks on approval.
+
+## Requirements
+
+- R001: Every task check list must include a command that can fail.
+
+## Features
+
+### F001: Gate
+
+**Requirements:** R001
+
+## Tasks
+
+### T001: Real check task
+
+**Feature:** F001
+**Priority:** high
+**Acceptance criteria:**
+- Passes real checks.
+**Verification:**
+- `cargo test`
+
+### T002: Suspect check task
+
+**Feature:** F001
+**Priority:** high
+**Acceptance criteria:**
+- Must include a check that can fail.
+**Verification:**
+{checks}
+"
+        )
+    };
+
+    // 1. Only `true` -> `prd approve` refuses naming T002 and leaves PRD unapproved.
+    let only_true = repo.join("only_true.md");
+    fs::write(&only_true, make_prd("- `true`")).unwrap();
+    let (ok_p1, p1) = run_json_in_dir(
+        &repo,
+        &home,
+        &state,
+        &[
+            "prd",
+            "parse",
+            "--id",
+            "only-true",
+            "--file",
+            only_true.to_str().unwrap(),
+        ],
+    );
+    assert!(ok_p1, "{p1}");
+    let (ok_a1, a1) = run_json_in_dir(
+        &repo,
+        &home,
+        &state,
+        &["--actor", "lead", "prd", "approve", "--prd", "only-true"],
+    );
+    assert!(!ok_a1, "expected refusal for `true`-only task: {a1}");
+    let msg1 = a1["error"]["detail"].as_str().unwrap_or("");
+    assert!(msg1.contains("T002"), "refusal must name T002: {a1}");
+    let (ok_s1, s1) = run_json_in_dir(&repo, &home, &state, &["prd", "show", "--prd", "only-true"]);
+    assert!(ok_s1, "{s1}");
+    assert_eq!(s1["data"]["lineage"]["status"], "draft");
+
+    // 2. Only `echo ok` -> `prd approve` refuses naming T002 and leaves PRD unapproved.
+    let only_echo = repo.join("only_echo.md");
+    fs::write(&only_echo, make_prd("- `echo ok`")).unwrap();
+    let (ok_p2, p2) = run_json_in_dir(
+        &repo,
+        &home,
+        &state,
+        &[
+            "prd",
+            "parse",
+            "--id",
+            "only-echo",
+            "--file",
+            only_echo.to_str().unwrap(),
+        ],
+    );
+    assert!(ok_p2, "{p2}");
+    let (ok_a2, a2) = run_json_in_dir(
+        &repo,
+        &home,
+        &state,
+        &["--actor", "lead", "prd", "approve", "--prd", "only-echo"],
+    );
+    assert!(!ok_a2, "expected refusal for `echo ok`-only task: {a2}");
+    let msg2 = a2["error"]["detail"].as_str().unwrap_or("");
+    assert!(msg2.contains("T002"), "refusal must name T002: {a2}");
+    let (ok_s2, s2) = run_json_in_dir(&repo, &home, &state, &["prd", "show", "--prd", "only-echo"]);
+    assert!(ok_s2, "{s2}");
+    assert_eq!(s2["data"]["lineage"]["status"], "draft");
+
+    // 3. `true` AND a real test command (`cargo test`) -> `prd approve` accepts it!
+    let mixed = repo.join("mixed.md");
+    fs::write(&mixed, make_prd("- `true`\n- `cargo test`")).unwrap();
+    let (ok_p3, p3) = run_json_in_dir(
+        &repo,
+        &home,
+        &state,
+        &[
+            "prd",
+            "parse",
+            "--id",
+            "mixed",
+            "--file",
+            mixed.to_str().unwrap(),
+        ],
+    );
+    assert!(ok_p3, "{p3}");
+    let (ok_a3, a3) = run_json_in_dir(
+        &repo,
+        &home,
+        &state,
+        &["--actor", "lead", "prd", "approve", "--prd", "mixed"],
+    );
+    assert!(ok_a3, "mixed `true` + `cargo test` must be accepted: {a3}");
+    assert_eq!(a3["data"]["status"], "approved");
 }
