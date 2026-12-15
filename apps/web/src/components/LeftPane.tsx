@@ -1,6 +1,12 @@
 import { useEffect, useMemo, useState } from "react";
 import type { ClaimTelemetryV2 } from "../api/schema.generated";
-import type { ParsedSnapshot, TaskEntry, WorkflowActionEntry } from "../api/snapshotTypes";
+import type {
+  ParsedSnapshot,
+  PrdEntry,
+  TaskEntry,
+  UnmetPrdPrerequisite,
+  WorkflowActionEntry,
+} from "../api/snapshotTypes";
 import { ColumnsView } from "./ColumnsView";
 import { DependencyGraph } from "./DependencyGraph";
 import { StagesView } from "./StagesView";
@@ -32,6 +38,41 @@ export interface LeftPaneProps {
   onRefuseTransition: (message: string) => void;
 }
 
+function formatUnmetPrerequisite(unmet: UnmetPrdPrerequisite): string {
+  if (unmet.missing) {
+    return `${unmet.prd_id} (missing)`;
+  }
+  if (unmet.total_task_count === 0) {
+    return `${unmet.prd_id} (unplanned)`;
+  }
+  if (unmet.open_task_count > 0) {
+    return `${unmet.prd_id} (${unmet.open_task_count} open)`;
+  }
+  return `${unmet.prd_id} (unmet)`;
+}
+
+function formatPrdOptionLabel(
+  prd: PrdEntry,
+  showPrerequisiteBadges: boolean,
+  isComplete: boolean,
+): string {
+  const base = prd.unplanned ? prd.title : `${prd.title} (${prd.prd_id})`;
+  if (!showPrerequisiteBadges || prd.unplanned) {
+    return base;
+  }
+  const unmet = prd.unmet_prerequisites ?? [];
+  if (unmet.length > 0) {
+    return `${base} — waiting on ${unmet.map(formatUnmetPrerequisite).join(", ")}`;
+  }
+  if (isComplete) {
+    return `${base} — complete`;
+  }
+  if (prd.eligible !== false) {
+    return `${base} — next eligible`;
+  }
+  return base;
+}
+
 export function LeftPane({
   repositoryId,
   repositoryLabel,
@@ -61,6 +102,39 @@ export function LeftPane({
 
   const prds = parsedSnapshot?.prds ?? [];
   const activePrd = prds.find((item) => item.prd_id === selectedPrdId) ?? prds[0] ?? null;
+  const showPrerequisiteBadges = prds.some(
+    (item) =>
+      !item.unplanned &&
+      ((item.prerequisites?.length ?? 0) > 0 || (item.unmet_prerequisites?.length ?? 0) > 0),
+  );
+  const completedPrdIds = useMemo(() => {
+    const approvedPrdIds = new Set(
+      (parsedSnapshot?.prds ?? [])
+        .filter((p) => !p.unplanned && p.status === "approved")
+        .map((p) => p.prd_id),
+    );
+    const counts = new Map<string, { total: number; terminal: number }>();
+    for (const task of parsedSnapshot?.tasks ?? []) {
+      if (task.unplanned || !approvedPrdIds.has(task.prd_id)) {
+        continue;
+      }
+      const entry = counts.get(task.prd_id) ?? { total: 0, terminal: 0 };
+      entry.total += 1;
+      if (task.status === "done" || task.status === "closed") {
+        entry.terminal += 1;
+      }
+      counts.set(task.prd_id, entry);
+    }
+    const done = new Set<string>();
+    for (const [prdId, { total, terminal }] of counts) {
+      if (total > 0 && terminal === total) {
+        done.add(prdId);
+      }
+    }
+    return done;
+  }, [parsedSnapshot]);
+  const activeUnmet = activePrd?.unmet_prerequisites ?? [];
+  const activePrdComplete = activePrd ? completedPrdIds.has(activePrd.prd_id) : false;
 
   const visibleTasks = useMemo(() => {
     const allTasks = parsedSnapshot?.tasks ?? [];
@@ -99,12 +173,43 @@ export function LeftPane({
               ) : (
                 prds.map((prd) => (
                   <option key={prd.prd_id} value={prd.prd_id}>
-                    {prd.unplanned ? prd.title : `${prd.title} (${prd.prd_id})`}
+                    {formatPrdOptionLabel(
+                      prd,
+                      showPrerequisiteBadges,
+                      completedPrdIds.has(prd.prd_id),
+                    )}
                   </option>
                 ))
               )}
             </select>
             {activePrd && <span className="prd-status-pill">{activePrd.status}</span>}
+            {showPrerequisiteBadges && activePrd && !activePrd.unplanned && activeUnmet.length > 0 && (
+              <span
+                className="prd-status-pill"
+                data-testid="prd-unmet-prerequisites"
+              >
+                waiting on {activeUnmet.map(formatUnmetPrerequisite).join(", ")}
+              </span>
+            )}
+            {showPrerequisiteBadges &&
+              activePrd &&
+              !activePrd.unplanned &&
+              activeUnmet.length === 0 &&
+              activePrdComplete && (
+                <span className="prd-status-pill" data-testid="prd-complete-badge">
+                  complete
+                </span>
+              )}
+            {showPrerequisiteBadges &&
+              activePrd &&
+              !activePrd.unplanned &&
+              activeUnmet.length === 0 &&
+              !activePrdComplete &&
+              activePrd.eligible !== false && (
+                <span className="prd-status-pill" data-testid="prd-eligible-badge">
+                  next eligible
+                </span>
+              )}
           </div>
 
           <div className="prd-view-actions">

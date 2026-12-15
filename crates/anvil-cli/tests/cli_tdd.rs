@@ -2063,8 +2063,27 @@ fn cli_rich_prd_show_never_substitutes_the_checkout_default_for_a_named_prd() {
         assert_eq!(shown.get("readiness"), Some(&Value::Null));
         assert_eq!(shown.get("open_decisions"), Some(&Value::Null));
     }
-    let (fallback, _) = run_rich_prd(&temp, &assess);
-    assert_eq!(fallback, initial);
+    let (mut fallback, _) = run_rich_prd(&temp, &assess);
+    assert_eq!(
+        fallback["build_order"],
+        serde_json::json!(["PRD-default", "PRD-v4"])
+    );
+    assert_eq!(
+        fallback["eligible_prds"],
+        serde_json::json!(["PRD-default", "PRD-v4"])
+    );
+    let mut expected_initial = initial;
+    fallback.as_object_mut().unwrap().remove("build_order");
+    fallback.as_object_mut().unwrap().remove("eligible_prds");
+    expected_initial
+        .as_object_mut()
+        .unwrap()
+        .remove("build_order");
+    expected_initial
+        .as_object_mut()
+        .unwrap()
+        .remove("eligible_prds");
+    assert_eq!(fallback, expected_initial);
 }
 
 #[test]
@@ -9513,4 +9532,314 @@ Keep approved work immutable while reporting divergent or missing editable draft
     assert!(!ok_plan_b, "plan on unapproved draft must fail: {plan_b}");
     let (_, list_b) = run_json_in_dir(&repo, &home, &state, &["list"]);
     assert_eq!(list_b["data"]["tasks"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn gap_new_18_t110_cli_prd_prerequisites_topological_order_cycles_and_force_approval() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    let home = dir.path().join("home");
+    let state = dir.path().join("state");
+    fs::create_dir_all(&repo).unwrap();
+    fs::create_dir_all(&home).unwrap();
+    for args in [
+        &["init", "-b", "main"][..],
+        &["config", "user.name", "Test"][..],
+        &["config", "user.email", "test@example.test"][..],
+        &["commit", "--allow-empty", "-m", "init"][..],
+    ] {
+        let st = Command::new("git")
+            .args(args)
+            .current_dir(&repo)
+            .status()
+            .unwrap();
+        assert!(st.success(), "git {args:?} failed");
+    }
+
+    let (ok_init, _) = run_json_in_dir(&repo, &home, &state, &["init", "--name", "Prereq CLI"]);
+    assert!(ok_init);
+
+    let prd_doc = |title: &str, dep_line: &str, cmd: &str| {
+        format!(
+            "# Project: {title}\n{dep_line}\n## Summary\n\nOrdered delivery.\n\n## Goals\n\n- Respect prerequisite order.\n\n## Requirements\n\n- R001: Deliver {title}.\n\n## Features\n\n### F001: Core\n**Requirements:** R001\n\n## Tasks\n\n### T001: Complete {title}\n**Feature:** F001\n**Priority:** high\n**Acceptance criteria:**\n- {title} finishes.\n**Verification:**\n- `{cmd}`\n"
+        )
+    };
+
+    // Reverse alphabetical chain: alpha -> mid -> zeta (topological order: zeta, mid, alpha).
+    let zeta_file = repo.join("zeta.md");
+    let mid_file = repo.join("mid.md");
+    let alpha_file = repo.join("alpha.md");
+    fs::write(&zeta_file, prd_doc("Zeta Foundation", "", "printf ok")).unwrap();
+    fs::write(
+        &mid_file,
+        prd_doc("Mid Layer", "**Depends on PRDs:** zeta\n", "printf ok"),
+    )
+    .unwrap();
+    fs::write(
+        &alpha_file,
+        prd_doc("Alpha Top", "**Depends on PRDs:** mid\n", "printf ok"),
+    )
+    .unwrap();
+
+    let mut zeta_sha = String::new();
+    for (id, file) in [
+        ("alpha", &alpha_file),
+        ("mid", &mid_file),
+        ("zeta", &zeta_file),
+    ] {
+        let (ok, out) = run_json_in_dir(
+            &repo,
+            &home,
+            &state,
+            &[
+                "prd",
+                "parse",
+                "--id",
+                id,
+                "--file",
+                file.to_str().unwrap(),
+                "--expect-absent",
+            ],
+        );
+        assert!(ok, "parse {id} failed: {out}");
+        if id == "zeta" {
+            zeta_sha = out["data"]["source_sha256"].as_str().unwrap().to_owned();
+        }
+    }
+
+    // Self-dependency rejected offline without mutating state.
+    let self_file = repo.join("self.md");
+    fs::write(
+        &self_file,
+        prd_doc("Self Loop", "**Depends on PRDs:** self\n", "printf ok"),
+    )
+    .unwrap();
+    let events_before = fs::read(state.join("events.jsonl")).unwrap();
+    let (ok_self, self_err) = run_json_in_dir(
+        &repo,
+        &home,
+        &state,
+        &[
+            "prd",
+            "parse",
+            "--id",
+            "self",
+            "--file",
+            self_file.to_str().unwrap(),
+        ],
+    );
+    assert!(!ok_self, "self-dep must fail: {self_err}");
+    assert_eq!(fs::read(state.join("events.jsonl")).unwrap(), events_before);
+
+    // Cycle (zeta -> alpha -> mid -> zeta) rejected before publication without mutating state.
+    let cycle_file = repo.join("zeta-cycle.md");
+    fs::write(
+        &cycle_file,
+        prd_doc("Zeta Cycle", "**Depends on PRDs:** alpha\n", "printf ok"),
+    )
+    .unwrap();
+    let (ok_cyc, cyc_err) = run_json_in_dir(
+        &repo,
+        &home,
+        &state,
+        &[
+            "prd",
+            "parse",
+            "--id",
+            "zeta",
+            "--file",
+            cycle_file.to_str().unwrap(),
+            "--base-revision",
+            "1",
+            "--base-digest",
+            &zeta_sha,
+        ],
+    );
+    assert!(!ok_cyc, "cycle must fail: {cyc_err}");
+    assert!(
+        cyc_err.to_string().contains("PRD-zeta") && cyc_err.to_string().contains("PRD-alpha"),
+        "cycle error must name cycle PRDs: {cyc_err}"
+    );
+    assert_eq!(fs::read(state.join("events.jsonl")).unwrap(), events_before);
+
+    // Approve & plan zeta so it has 1 open task.
+    assert!(run_json_in_dir(&repo, &home, &state, &["prd", "approve", "--id", "zeta"]).0);
+    assert!(run_json_in_dir(&repo, &home, &state, &["--prd", "zeta", "plan"]).0);
+
+    let expected_order = serde_json::json!(["PRD-zeta", "PRD-mid", "PRD-alpha"]);
+    let expected_eligible = serde_json::json!(["PRD-zeta"]);
+
+    // 1. `prd list` (JSON + text)
+    let (ok_list, list_json) = run_json_in_dir(&repo, &home, &state, &["prd", "list"]);
+    assert!(ok_list, "{list_json}");
+    assert_eq!(list_json["data"]["build_order"], expected_order);
+    assert_eq!(list_json["data"]["eligible_prds"], expected_eligible);
+    let list_ids: Vec<&str> = list_json["data"]["prds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["prd_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(list_ids, vec!["PRD-zeta", "PRD-mid", "PRD-alpha"]);
+    assert_eq!(list_json["data"]["prds"][0]["eligible"], true);
+    assert_eq!(list_json["data"]["prds"][1]["eligible"], false);
+    assert_eq!(
+        list_json["data"]["prds"][1]["unmet_prerequisites"][0]["prd_id"],
+        "PRD-zeta"
+    );
+    assert_eq!(
+        list_json["data"]["prds"][1]["unmet_prerequisites"][0]["open_task_count"],
+        1
+    );
+    assert_eq!(list_json["data"]["prds"][2]["eligible"], false);
+    assert_eq!(
+        list_json["data"]["prds"][2]["unmet_prerequisites"][0]["prd_id"],
+        "PRD-mid"
+    );
+    let (_, _, list_text, _) = run_cli_with_env(
+        Some(&repo),
+        &[
+            ("HOME", home.to_str().unwrap()),
+            ("ANVIL_WEB_AUTO_ENROLL", "0"),
+        ],
+        &["--state-dir", state.to_str().unwrap(), "prd", "list"],
+    );
+    assert!(list_text.contains("Next eligible: PRD-zeta"), "{list_text}");
+    assert!(
+        list_text.find("PRD-zeta").unwrap() < list_text.find("PRD-mid").unwrap()
+            && list_text.find("PRD-mid").unwrap() < list_text.find("PRD-alpha").unwrap(),
+        "prd list text must be in topological order: {list_text}"
+    );
+    assert!(
+        list_text.contains("waiting on: PRD-zeta (1 open)"),
+        "{list_text}"
+    );
+
+    // 2. `prd show` (JSON + text)
+    let (ok_show, show_json) =
+        run_json_in_dir(&repo, &home, &state, &["prd", "show", "--id", "mid"]);
+    assert!(ok_show, "{show_json}");
+    assert_eq!(show_json["data"]["build_order"], expected_order);
+    assert_eq!(show_json["data"]["eligible_prds"], expected_eligible);
+    assert_eq!(show_json["data"]["eligible"], false);
+    assert_eq!(
+        show_json["data"]["unmet_prerequisites"][0]["prd_id"],
+        "PRD-zeta"
+    );
+    let (_, _, show_text, _) = run_cli_with_env(
+        Some(&repo),
+        &[
+            ("HOME", home.to_str().unwrap()),
+            ("ANVIL_WEB_AUTO_ENROLL", "0"),
+        ],
+        &[
+            "--state-dir",
+            state.to_str().unwrap(),
+            "prd",
+            "show",
+            "--id",
+            "mid",
+        ],
+    );
+    assert!(
+        show_text.contains("Unmet prerequisites: PRD-zeta (1 open)"),
+        "{show_text}"
+    );
+    assert!(
+        show_text.contains("Build order: PRD-zeta -> PRD-mid -> PRD-alpha"),
+        "{show_text}"
+    );
+    assert!(show_text.contains("Next eligible: PRD-zeta"), "{show_text}");
+
+    // 3. `status` (JSON + text)
+    let (ok_st, st_json) = run_json_in_dir(&repo, &home, &state, &["status"]);
+    assert!(ok_st, "{st_json}");
+    assert_eq!(st_json["data"]["build_order"], expected_order);
+    assert_eq!(st_json["data"]["eligible_prds"], expected_eligible);
+    let st_ids: Vec<&str> = st_json["data"]["prds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["prd_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(st_ids, vec!["PRD-zeta", "PRD-mid", "PRD-alpha"]);
+    let (_, _, st_text, _) = run_cli_with_env(
+        Some(&repo),
+        &[
+            ("HOME", home.to_str().unwrap()),
+            ("ANVIL_WEB_AUTO_ENROLL", "0"),
+        ],
+        &["--state-dir", state.to_str().unwrap(), "status"],
+    );
+    assert!(
+        st_text.contains("PRD build order: PRD-zeta -> PRD-mid -> PRD-alpha"),
+        "{st_text}"
+    );
+    assert!(
+        st_text.contains("Next eligible PRDs: PRD-zeta"),
+        "{st_text}"
+    );
+
+    // 4. Early `prd approve --id mid` fails with blocking ID + open count; `--force` succeeds,
+    //    but `next` still withholds `mid:T001` until `zeta:T001` finishes!
+    let (ok_early, early_err) =
+        run_json_in_dir(&repo, &home, &state, &["prd", "approve", "--id", "mid"]);
+    assert!(!ok_early, "early approve must fail: {early_err}");
+    assert_eq!(early_err["error"]["code"], "unmet_prd_prerequisites");
+    assert!(
+        early_err["error"]["detail"]
+            .as_str()
+            .unwrap()
+            .contains("PRD-zeta")
+            && early_err["error"]["detail"].as_str().unwrap().contains("1"),
+        "early approve error must name blocking PRD and open count: {early_err}"
+    );
+
+    let (ok_force, force_out) = run_json_in_dir(
+        &repo,
+        &home,
+        &state,
+        &["prd", "approve", "--id", "mid", "--force"],
+    );
+    assert!(ok_force, "forced approve must succeed: {force_out}");
+    assert_eq!(force_out["data"]["forced_prerequisites"], true);
+    assert!(run_json_in_dir(&repo, &home, &state, &["--prd", "mid", "plan"]).0);
+
+    // `next` must pick `zeta:T001` first, and once `zeta:T001` is claimed, `next` must NOT offer `mid:T001`!
+    let (ok_next1, next1) = run_json_in_dir(&repo, &home, &state, &["next"]);
+    assert!(ok_next1, "{next1}");
+    assert_eq!(next1["data"]["task"]["task_id"], "zeta:T001");
+
+    let (ok_claim, claim_out) = run_json_in_dir(
+        &repo,
+        &home,
+        &state,
+        &["--actor", "worker", "claim", "zeta:T001"],
+    );
+    assert!(ok_claim, "{claim_out}");
+    let claim_wt = claim_out["data"]["claim"]["git_context"]["worktree_root"]
+        .as_str()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| repo.clone());
+
+    let (ok_next2, next2) = run_json_in_dir(&repo, &home, &state, &["next"]);
+    assert!(ok_next2, "{next2}");
+    assert!(
+        next2["data"]["task"].is_null(),
+        "next must withhold mid:T001 while zeta:T001 is open: {next2}"
+    );
+
+    // Complete `zeta:T001` -> now `mid:T001` becomes available via `next`!
+    let (ok_sub, sub_out) = run_json_in_dir(
+        &claim_wt,
+        &home,
+        &state,
+        &["--actor", "worker", "submit", "zeta:T001", "--wait"],
+    );
+    assert!(ok_sub, "{sub_out}");
+    assert_eq!(sub_out["data"]["status"], "done");
+
+    let (ok_next3, next3) = run_json_in_dir(&repo, &home, &state, &["next"]);
+    assert!(ok_next3, "{next3}");
+    assert_eq!(next3["data"]["task"]["task_id"], "mid:T001");
 }

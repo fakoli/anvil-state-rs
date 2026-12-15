@@ -9393,3 +9393,88 @@ async fn t011_two_author_workbench_and_cli_rev5_to_rev7_both_directions_detached
     run_direction(true).await;
     run_direction(false).await;
 }
+
+#[tokio::test]
+async fn gap_new_18_t111_workbench_snapshot_preserves_topological_order_and_unmet_prerequisites() {
+    let h = TestHarness::new();
+    let store = Store::open(&h.state_dir).unwrap();
+    let actor = ActorId::new("operator").unwrap();
+    let now = Timestamp::now();
+
+    let prd_doc = |title: &str, dep_line: &str| {
+        format!(
+            "# Project: {title}\n{dep_line}\n## Summary\n\nOrdered Workbench delivery.\n\n## Goals\n\n- Respect order.\n\n## Requirements\n\n- R001: Deliver {title}.\n\n## Features\n\n### F001: Core\n**Requirements:** R001\n\n## Tasks\n\n### T001: Complete {title}\n**Feature:** F001\n**Priority:** high\n**Acceptance criteria:**\n- {title} finishes.\n**Verification:**\n- `printf ok`\n"
+        )
+    };
+
+    for (id, title, dep) in [
+        ("PRD-alpha", "Alpha Top", "**Depends on PRDs:** mid\n"),
+        ("PRD-mid", "Mid Layer", "**Depends on PRDs:** zeta\n"),
+        ("PRD-zeta", "Zeta Base", ""),
+        ("PRD-orphan", "Orphan", "**Depends on PRDs:** missing-prd\n"),
+    ] {
+        let md = prd_doc(title, dep);
+        let prd_id = PrdId::new(id).unwrap();
+        let parsed = anvil_core::parse_prd_for_id(&prd_id, &md).unwrap();
+        store
+            .sync_prd_bytes(
+                prd_id,
+                md.as_bytes(),
+                anvil_store::ParsedPrdSyncMetadata::from_parsed_prd(&parsed),
+                actor.clone(),
+                now,
+            )
+            .unwrap();
+    }
+
+    let server = h.build_server(true);
+    let (status, snap): (StatusCode, RepositorySnapshotResponseV2) = read_json(
+        server
+            .router()
+            .oneshot(get_req(&format!(
+                "/api/v2/repositories/{}/snapshot",
+                h.repo_id
+            )))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let payload = &snap.snapshot["payload"];
+    let prds = payload["prds"].as_array().unwrap();
+    let prd_ids: Vec<&str> = prds.iter().map(|p| p["id"].as_str().unwrap()).collect();
+    let build_order: Vec<&str> = payload["build_order"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert_eq!(prd_ids, build_order);
+    let pos = |id: &str| prd_ids.iter().position(|&x| x == id).unwrap();
+    assert!(pos("PRD-zeta") < pos("PRD-mid") && pos("PRD-mid") < pos("PRD-alpha"));
+
+    let eligible_prds: Vec<&str> = payload["eligible_prds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert!(eligible_prds.contains(&"PRD-zeta"));
+    assert!(!eligible_prds.contains(&"PRD-mid"));
+    assert!(!eligible_prds.contains(&"PRD-alpha"));
+    assert!(!eligible_prds.contains(&"PRD-orphan"));
+
+    let mid_row = prds.iter().find(|p| p["id"] == "PRD-mid").unwrap();
+    assert_eq!(mid_row["eligible"], false);
+    assert_eq!(mid_row["prerequisites"], serde_json::json!(["PRD-zeta"]));
+    assert_eq!(mid_row["unmet_prerequisites"][0]["prd_id"], "PRD-zeta");
+
+    let orphan_row = prds.iter().find(|p| p["id"] == "PRD-orphan").unwrap();
+    assert_eq!(orphan_row["eligible"], false);
+    assert_eq!(
+        orphan_row["unmet_prerequisites"][0]["prd_id"],
+        "PRD-missing-prd"
+    );
+    assert_eq!(orphan_row["unmet_prerequisites"][0]["missing"], true);
+}

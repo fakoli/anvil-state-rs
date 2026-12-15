@@ -257,4 +257,388 @@ describe("LeftPane, PRD selector, and StagesView", () => {
     const requests = fetchMock.mock.calls.map(([input]) => new URL(String(input), window.location.href));
     expect(requests.some(({ pathname }) => pathname.split("/").includes("bundles"))).toBe(false);
   });
+
+  it("gap_new_18: displays PRDs in topological dependency order, marks next eligible, and names unmet prerequisites", async () => {
+    const fetchMock = vi.fn<typeof fetch>().mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.endsWith("/api/v2/catalog")) {
+        return jsonResponse({
+          api_version: "2.0",
+          machine: { id: "local", kind: "local", label: "dev" },
+          repositories: [
+            {
+              id: REPO_ID,
+              label: "anvil",
+              project_id: "anvil-ui-v2",
+              expected_schema_version: 28,
+              native_writer: true,
+              writable: true,
+            },
+          ],
+          workflow: { enabled: true, actor: "operator", reason: null },
+          csrf_token: "csrf-1",
+        });
+      }
+      if (url.endsWith("/api/v2/inbox")) {
+        return jsonResponse({
+          api_version: "2.0",
+          observed_at: "2026-12-07T15:00:00Z",
+          summary: {
+            repositories_total: 1,
+            repositories_ok: 1,
+            repositories_failed: 0,
+            needs_review_count: 0,
+            decision_count: 0,
+          },
+          tasks: [],
+          decisions: [],
+          repository_errors: [],
+        });
+      }
+      if (url.includes(`/api/v2/repositories/${REPO_ID}/snapshot`)) {
+        return jsonResponse({
+          api_version: "2.0",
+          observed_at: "2026-12-07T15:00:00Z",
+          machine: { id: "local", kind: "local", label: "dev" },
+          repository: {
+            id: REPO_ID,
+            label: "anvil",
+            project_id: "anvil-ui-v2",
+            expected_schema_version: 28,
+            native_writer: true,
+            writable: true,
+          },
+          snapshot: {
+            payload: {
+              build_order: ["PRD-zeta", "PRD-mid", "PRD-alpha"],
+              eligible_prds: ["PRD-zeta"],
+              prds: [
+                {
+                  id: "PRD-zeta",
+                  ref: { prd_id: "zeta" },
+                  title: "Zeta Base",
+                  status: "approved",
+                  prerequisites: [],
+                  unmet_prerequisites: [],
+                  eligible: true,
+                },
+                {
+                  id: "PRD-mid",
+                  ref: { prd_id: "mid" },
+                  title: "Mid Layer",
+                  status: "draft",
+                  prerequisites: ["PRD-zeta"],
+                  unmet_prerequisites: [
+                    { prd_id: "PRD-zeta", missing: false, open_task_count: 1, total_task_count: 1 },
+                  ],
+                  eligible: false,
+                },
+                {
+                  id: "PRD-alpha",
+                  ref: { prd_id: "alpha" },
+                  title: "Alpha Top",
+                  status: "draft",
+                  prerequisites: ["PRD-mid"],
+                  unmet_prerequisites: [
+                    { prd_id: "PRD-mid", missing: false, open_task_count: 0, total_task_count: 0 },
+                  ],
+                  eligible: false,
+                },
+              ],
+              features: [],
+              tasks: [],
+            },
+          },
+          task_revisions: {},
+          task_editability: {},
+          workflow: { enabled: true, actions: {}, versions: {}, closures: {}, review_blockers: {} },
+        });
+      }
+      return jsonResponse({});
+    });
+
+    const client = new AnvilApiClient({ fetchImpl: fetchMock });
+    render(<App client={client} createEventSource={passiveSource} />);
+
+    const selector = (await screen.findByLabelText("Active PRD")) as HTMLSelectElement;
+    await waitFor(() => {
+      expect(selector.options.length).toBe(3);
+    });
+    const optionValues = Array.from(selector.options).map((o) => o.value);
+    expect(optionValues).toEqual(["zeta", "mid", "alpha"]);
+    expect(selector.options[0]?.textContent).toContain("next eligible");
+    expect(selector.options[1]?.textContent).toContain("waiting on PRD-zeta (1 open)");
+    expect(selector.options[2]?.textContent).toContain("waiting on PRD-mid (unplanned)");
+
+    // Active PRD defaults to first in topological order (`zeta`) -> marked next eligible.
+    expect(screen.getByTestId("prd-eligible-badge").textContent).toContain("next eligible");
+
+    // Switching to `mid` displays unmet prerequisite `PRD-zeta (1 open)`.
+    fireEvent.change(selector, { target: { value: "mid" } });
+    expect(screen.getByTestId("prd-unmet-prerequisites").textContent).toContain(
+      "waiting on PRD-zeta (1 open)",
+    );
+
+    // Switching to `alpha` displays unmet prerequisite `PRD-mid (unplanned)`.
+    fireEvent.change(selector, { target: { value: "alpha" } });
+    expect(screen.getByTestId("prd-unmet-prerequisites").textContent).toContain(
+      "waiting on PRD-mid (unplanned)",
+    );
+  });
+
+  it("gap_new_18_f3: labels completed upstream PRD as complete rather than next eligible", async () => {
+    const fetchMock = vi.fn<typeof fetch>().mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.endsWith("/api/v2/catalog")) {
+        return jsonResponse({
+          api_version: "2.0",
+          machine: { id: "local", kind: "local", label: "dev" },
+          repositories: [
+            {
+              id: REPO_ID,
+              label: "anvil",
+              project_id: "anvil-ui-v2",
+              expected_schema_version: 28,
+              native_writer: true,
+              writable: true,
+            },
+          ],
+          workflow: { enabled: true, actor: "operator", reason: null },
+          csrf_token: "csrf-1",
+        });
+      }
+      if (url.endsWith("/api/v2/inbox")) {
+        return jsonResponse({
+          api_version: "2.0",
+          observed_at: "2026-12-07T15:00:00Z",
+          summary: {
+            repositories_total: 1,
+            repositories_ok: 1,
+            repositories_failed: 0,
+            needs_review_count: 0,
+            decision_count: 0,
+          },
+          tasks: [],
+          decisions: [],
+          repository_errors: [],
+        });
+      }
+      if (url.includes(`/api/v2/repositories/${REPO_ID}/snapshot`)) {
+        return jsonResponse({
+          api_version: "2.0",
+          observed_at: "2026-12-07T15:00:00Z",
+          machine: { id: "local", kind: "local", label: "dev" },
+          repository: {
+            id: REPO_ID,
+            label: "anvil",
+            project_id: "anvil-ui-v2",
+            expected_schema_version: 28,
+            native_writer: true,
+            writable: true,
+          },
+          snapshot: {
+            payload: {
+              build_order: ["PRD-zeta", "PRD-mid"],
+              eligible_prds: ["PRD-zeta", "PRD-mid"],
+              prds: [
+                {
+                  id: "PRD-zeta",
+                  ref: { prd_id: "zeta" },
+                  title: "Zeta Base",
+                  status: "approved",
+                  prerequisites: [],
+                  unmet_prerequisites: [],
+                  eligible: true,
+                },
+                {
+                  id: "PRD-mid",
+                  ref: { prd_id: "mid" },
+                  title: "Mid Layer",
+                  status: "approved",
+                  prerequisites: ["PRD-zeta"],
+                  unmet_prerequisites: [],
+                  eligible: true,
+                },
+              ],
+              features: [],
+              tasks: [
+                {
+                  id: "zeta:T001",
+                  ref: { prd_id: "zeta", task_id: "T001" },
+                  prd_ref: { prd_id: "zeta" },
+                  unplanned: false,
+                  local_id: "T001",
+                  title: "Finish zeta",
+                  status: "done",
+                },
+                {
+                  id: "mid:T001",
+                  ref: { prd_id: "mid", task_id: "T001" },
+                  prd_ref: { prd_id: "mid" },
+                  unplanned: false,
+                  local_id: "T001",
+                  title: "Build mid",
+                  status: "ready",
+                },
+              ],
+            },
+          },
+          task_revisions: {},
+          task_editability: {},
+          workflow: { enabled: true, actions: {}, versions: {}, closures: {}, review_blockers: {} },
+        });
+      }
+      return jsonResponse({});
+    });
+
+    const client = new AnvilApiClient({ fetchImpl: fetchMock });
+    render(<App client={client} createEventSource={passiveSource} />);
+
+    const selector = (await screen.findByLabelText("Active PRD")) as HTMLSelectElement;
+    await waitFor(() => {
+      expect(selector.options.length).toBe(2);
+    });
+    expect(selector.options[0]?.textContent).toContain("complete");
+    expect(selector.options[0]?.textContent).not.toContain("next eligible");
+    expect(selector.options[1]?.textContent).toContain("next eligible");
+    expect(screen.getByTestId("prd-complete-badge").textContent).toContain("complete");
+
+    fireEvent.change(selector, { target: { value: "mid" } });
+    expect(screen.getByTestId("prd-eligible-badge").textContent).toContain("next eligible");
+  });
+
+  it("gap_new_18_r2_f1: never labels accepted-task or revised-draft PRDs as complete", async () => {
+    const fetchMock = vi.fn<typeof fetch>().mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.endsWith("/api/v2/catalog")) {
+        return jsonResponse({
+          api_version: "2.0",
+          machine: { id: "local", kind: "local", label: "dev" },
+          repositories: [
+            {
+              id: REPO_ID,
+              label: "anvil",
+              project_id: "anvil-ui-v2",
+              expected_schema_version: 28,
+              native_writer: true,
+              writable: true,
+            },
+          ],
+          workflow: { enabled: true, actor: "operator", reason: null },
+          csrf_token: "csrf-1",
+        });
+      }
+      if (url.endsWith("/api/v2/inbox")) {
+        return jsonResponse({
+          api_version: "2.0",
+          observed_at: "2026-12-07T15:00:00Z",
+          summary: {
+            repositories_total: 1,
+            repositories_ok: 1,
+            repositories_failed: 0,
+            needs_review_count: 0,
+            decision_count: 0,
+          },
+          tasks: [],
+          decisions: [],
+          repository_errors: [],
+        });
+      }
+      if (url.includes(`/api/v2/repositories/${REPO_ID}/snapshot`)) {
+        return jsonResponse({
+          api_version: "2.0",
+          observed_at: "2026-12-07T15:00:00Z",
+          machine: { id: "local", kind: "local", label: "dev" },
+          repository: {
+            id: REPO_ID,
+            label: "anvil",
+            project_id: "anvil-ui-v2",
+            expected_schema_version: 28,
+            native_writer: true,
+            writable: true,
+          },
+          snapshot: {
+            payload: {
+              build_order: ["PRD-acc", "PRD-rev", "PRD-down"],
+              eligible_prds: ["PRD-acc", "PRD-rev"],
+              prds: [
+                {
+                  id: "PRD-acc",
+                  ref: { prd_id: "acc" },
+                  title: "Accepted Task PRD",
+                  status: "approved",
+                  prerequisites: [],
+                  unmet_prerequisites: [],
+                  eligible: true,
+                },
+                {
+                  id: "PRD-rev",
+                  ref: { prd_id: "rev" },
+                  title: "Revised Draft PRD",
+                  status: "draft",
+                  prerequisites: [],
+                  unmet_prerequisites: [],
+                  eligible: true,
+                },
+                {
+                  id: "PRD-down",
+                  ref: { prd_id: "down" },
+                  title: "Downstream PRD",
+                  status: "draft",
+                  prerequisites: ["PRD-acc", "PRD-rev"],
+                  unmet_prerequisites: [
+                    { prd_id: "PRD-acc", missing: false, open_task_count: 1, total_task_count: 1 },
+                    { prd_id: "PRD-rev", missing: false, open_task_count: 0, total_task_count: 1 },
+                  ],
+                  eligible: false,
+                },
+              ],
+              features: [],
+              tasks: [
+                {
+                  id: "acc:T001",
+                  ref: { prd_id: "acc", task_id: "T001" },
+                  prd_ref: { prd_id: "acc" },
+                  unplanned: false,
+                  local_id: "T001",
+                  title: "Accepted but not done",
+                  status: "accepted",
+                },
+                {
+                  id: "rev:T001",
+                  ref: { prd_id: "rev", task_id: "T001" },
+                  prd_ref: { prd_id: "rev" },
+                  unplanned: false,
+                  local_id: "T001",
+                  title: "Old done task under revised draft",
+                  status: "done",
+                },
+              ],
+            },
+          },
+          task_revisions: {},
+          task_editability: {},
+          workflow: { enabled: true, actions: {}, versions: {}, closures: {}, review_blockers: {} },
+        });
+      }
+      return jsonResponse({});
+    });
+
+    const client = new AnvilApiClient({ fetchImpl: fetchMock });
+    render(<App client={client} createEventSource={passiveSource} />);
+
+    const selector = (await screen.findByLabelText("Active PRD")) as HTMLSelectElement;
+    await waitFor(() => {
+      expect(selector.options.length).toBe(3);
+    });
+    // Neither `acc` (task status "accepted") nor `rev` (PRD status "draft") may be labeled complete.
+    expect(selector.options[0]?.textContent).not.toContain("complete");
+    expect(selector.options[0]?.textContent).toContain("next eligible");
+    expect(screen.queryByTestId("prd-complete-badge")).toBeNull();
+    expect(screen.getByTestId("prd-eligible-badge").textContent).toContain("next eligible");
+
+    fireEvent.change(selector, { target: { value: "rev" } });
+    expect(selector.options[1]?.textContent).not.toContain("complete");
+    expect(screen.queryByTestId("prd-complete-badge")).toBeNull();
+  });
 });

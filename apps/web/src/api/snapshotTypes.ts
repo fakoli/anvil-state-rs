@@ -19,11 +19,21 @@ export type KanbanColumnId =
   | "blocked"
   | "closed";
 
+export interface UnmetPrdPrerequisite {
+  prd_id: string;
+  missing: boolean;
+  open_task_count: number;
+  total_task_count: number;
+}
+
 export interface PrdEntry {
   unplanned?: boolean;
   prd_id: string;
   title: string;
   status: string;
+  prerequisites?: string[];
+  unmet_prerequisites?: UnmetPrdPrerequisite[];
+  eligible?: boolean;
 }
 
 export interface FeatureEntry {
@@ -144,10 +154,39 @@ export function parseSnapshotData(
     if (!prdId) {
       continue;
     }
+    const prerequisites = Array.isArray(rec.prerequisites)
+      ? rec.prerequisites.filter((p): p is string => typeof p === "string")
+      : [];
+    const unmetPrerequisites: UnmetPrdPrerequisite[] = [];
+    if (Array.isArray(rec.unmet_prerequisites)) {
+      for (const unmetRaw of rec.unmet_prerequisites) {
+        const unmetRec = asRecord(unmetRaw);
+        if (!unmetRec) {
+          continue;
+        }
+        const depId = asString(unmetRec.prd_id);
+        if (!depId) {
+          continue;
+        }
+        unmetPrerequisites.push({
+          prd_id: depId,
+          missing: unmetRec.missing === true,
+          open_task_count:
+            typeof unmetRec.open_task_count === "number" ? unmetRec.open_task_count : 0,
+          total_task_count:
+            typeof unmetRec.total_task_count === "number" ? unmetRec.total_task_count : 0,
+        });
+      }
+    }
+    const eligible =
+      typeof rec.eligible === "boolean" ? rec.eligible : unmetPrerequisites.length === 0;
     prds.push({
       prd_id: prdId,
       title: asString(rec.title) || prdId,
       status: asString(rec.status, "draft"),
+      prerequisites,
+      unmet_prerequisites: unmetPrerequisites,
+      eligible,
     });
   }
 

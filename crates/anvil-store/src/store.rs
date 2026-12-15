@@ -7108,6 +7108,14 @@ fn latest_submitted_head_commit(evidence: &EvidenceBundle) -> Option<&str> {
     })
 }
 
+/// Compute the deterministic PRD prerequisite graph and topological build order
+/// on an already-open SQLite connection (`R011`).
+pub fn prd_prerequisite_graph_on_conn(
+    conn: &Connection,
+) -> Result<PrdPrerequisiteGraph, StoreError> {
+    projection::compute_prd_prerequisite_graph(conn)
+}
+
 /// Read-only projection helper matching [`require_passing_local_check_results`] (`T108`).
 ///
 /// Returns `Ok(true)` iff `task_id` has passing local `check_results` scoped to `claim_id` and

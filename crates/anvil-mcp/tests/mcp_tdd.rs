@@ -5291,3 +5291,91 @@ Introductory note before tasks in MCP test.
 
     client.shutdown().await;
 }
+
+#[tokio::test]
+async fn gap_new_18_t111_mcp_status_and_show_prd_match_topological_order_and_unmet_prerequisites() {
+    let (_tmp, home, repo_dir, env) = make_repo_and_home();
+    let _state_dir = init_workspace(
+        &repo_dir,
+        &home.join(".anvil-rs"),
+        StateLayout::Home,
+        EvidenceGatePolicy::default(),
+    );
+    let mut client = LiveMcpClient::spawn(
+        McpServerConfig {
+            project_root: Some(repo_dir.clone()),
+            actor: Some("agent".to_owned()),
+            ..McpServerConfig::default()
+        },
+        env,
+    )
+    .await;
+
+    let prd_doc = |title: &str, dep_line: &str| {
+        format!(
+            "# Project: {title}\n{dep_line}\n## Summary\n\nOrdered MCP delivery.\n\n## Goals\n\n- Respect order.\n\n## Requirements\n\n- R001: Deliver {title}.\n\n## Features\n\n### F001: Core\n**Requirements:** R001\n\n## Tasks\n\n### T001: Complete {title}\n**Feature:** F001\n**Priority:** high\n**Acceptance criteria:**\n- {title} finishes.\n**Verification:**\n- `printf ok`\n"
+        )
+    };
+
+    // Reverse alphabetical chain: alpha -> mid -> zeta, plus orphan -> missing.
+    for (id, title, dep) in [
+        ("alpha", "Alpha Top", "**Depends on PRDs:** mid\n"),
+        ("mid", "Mid Layer", "**Depends on PRDs:** zeta\n"),
+        ("zeta", "Zeta Base", ""),
+        ("orphan", "Orphan", "**Depends on PRDs:** missing-prd\n"),
+    ] {
+        let p = repo_dir.join(format!("{id}.md"));
+        fs::write(&p, prd_doc(title, dep)).unwrap();
+        client
+            .call_ok(
+                "parse_prd",
+                json!({
+                    "id": id,
+                    "file": p.to_str().unwrap(),
+                    "expect_absent": true
+                }),
+            )
+            .await;
+    }
+
+    let st = client.call_ok("status", json!({})).await;
+    let build_order: Vec<&str> = st["build_order"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    let prd_ids: Vec<&str> = st["prds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["prd_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(prd_ids, build_order);
+    let pos = |id: &str| prd_ids.iter().position(|&x| x == id).unwrap();
+    assert!(pos("PRD-zeta") < pos("PRD-mid") && pos("PRD-mid") < pos("PRD-alpha"));
+    assert_eq!(st["eligible_prds"], json!(["PRD-zeta"]));
+
+    let orphan_row = st["prds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["prd_id"] == "PRD-orphan")
+        .unwrap();
+    assert_eq!(orphan_row["eligible"], false);
+    assert_eq!(
+        orphan_row["unmet_prerequisites"][0]["prd_id"],
+        "PRD-missing-prd"
+    );
+    assert_eq!(orphan_row["unmet_prerequisites"][0]["missing"], true);
+
+    let shown_mid = client.call_ok("show_prd", json!({ "prd": "mid" })).await;
+    assert_eq!(shown_mid["build_order"], st["build_order"]);
+    assert_eq!(shown_mid["eligible_prds"], json!(["PRD-zeta"]));
+    assert_eq!(shown_mid["eligible"], false);
+    assert_eq!(shown_mid["prerequisites"], json!(["PRD-zeta"]));
+    assert_eq!(shown_mid["unmet_prerequisites"][0]["prd_id"], "PRD-zeta");
+
+    let _ = home;
+    client.shutdown().await;
+}
