@@ -18,7 +18,7 @@ pub mod workspace;
 
 const MAX_FALLBACK_FIELD_CHARS: usize = 256;
 
-fn sanitize_notice_fallback_field(raw: &str, max_chars: usize) -> String {
+pub(crate) fn sanitize_notice_fallback_field(raw: &str, max_chars: usize) -> String {
     let single_line = raw
         .lines()
         .map(str::trim)

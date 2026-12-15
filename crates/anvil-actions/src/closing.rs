@@ -2,29 +2,30 @@
 //! recording (`v0.6-delivery-closing:T001`, `R001`, `R002`).
 //!
 //! Reuses the existing per-project check-runner directory (`<state_dir>/check-runner/`) with its
-//! own sidecar lock (`closing-waiter.lock`) and state file (`closing-waiter.json`) so closing
+//! own sidecar lock (`closing-waiter.lock`) and state file (`closing-waiter.state`) so closing
 //! never holds a task claim, never holds `runner.lock` across polling, and never blocks task
 //! checks or author commands (`R005`).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
-use std::io;
+use std::io::{self, Read};
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anvil_core::fs_safe::{
     create_private_dir, ensure_not_symlink, open_private_nofollow_lock, write_private_nofollow_file,
 };
 use anvil_core::{
     ActorId, ClosingResultIdentity, ClosingReviewRecordedData, ClosingReviewStatus, NoticeInput,
-    NoticeKind, PrdId, PrdStatus, TaskId, TaskStatus, Timestamp, redact_text,
+    NoticeKind, PrdId, PrdStatus, TaskId, TaskStatus, Timestamp,
 };
 use anvil_store::{ClosingReviewView, Store};
 
 use crate::apply::inspect_task_landing;
 use crate::checks::RunnerPaths;
 use crate::refusal::{Refusal, RefusalKind};
+use crate::sanitize_notice_fallback_field;
 
 /// Polling interval while waiting for finished PRD tasks to land on `main` (10 minutes, `R001`).
 pub const CLOSING_POLL_INTERVAL_SECS: i64 = 10 * 60;
@@ -34,6 +35,8 @@ pub const CLOSING_UNLANDED_NOTICE_SECS: i64 = 24 * 60 * 60;
 pub const CLOSING_MAX_WAIT_SECS: i64 = 7 * 24 * 60 * 60;
 /// Number of consecutive `git fetch` failures before raising a fetch-failure notice (`R001`).
 pub const CLOSING_CONSECUTIVE_FETCH_FAILURES_NOTICE: u32 = 3;
+/// Default upper time bound for a single `git fetch` subprocess in seconds (`F002`).
+pub const CLOSING_FETCH_TIMEOUT_SECS: u64 = 60;
 
 /// Notice code emitted when a finished PRD task remains unlanded for 24 hours (`R001`).
 pub const NOTICE_CLOSING_UNLANDED_24H: &str = "closing_unlanded_24h";
@@ -86,6 +89,8 @@ pub struct ClosingWaiterConfig {
     pub unlanded_notice_secs: i64,
     /// Maximum wait duration before exiting with a notice (defaults to [`CLOSING_MAX_WAIT_SECS`]).
     pub max_wait_secs: i64,
+    /// Timeout in seconds for each `git fetch` subprocess (defaults to [`CLOSING_FETCH_TIMEOUT_SECS`]).
+    pub fetch_timeout_secs: u64,
 }
 
 impl Default for ClosingWaiterConfig {
@@ -97,6 +102,7 @@ impl Default for ClosingWaiterConfig {
             poll_interval_secs: CLOSING_POLL_INTERVAL_SECS,
             unlanded_notice_secs: CLOSING_UNLANDED_NOTICE_SECS,
             max_wait_secs: CLOSING_MAX_WAIT_SECS,
+            fetch_timeout_secs: CLOSING_FETCH_TIMEOUT_SECS,
         }
     }
 }
@@ -148,7 +154,7 @@ pub struct ClosingWaiterStatus {
     pub running: bool,
     /// Recorded waiter PID, if any.
     pub pid: Option<u32>,
-    /// True when `closing-waiter.json` recorded `running = true` but the PID is no longer alive.
+    /// True when `closing-waiter.state` recorded `running = true` but the PID is no longer alive.
     pub dead_pid_detected: bool,
     /// Timestamp of the most recent `git fetch` attempt.
     pub last_fetch_at: Option<Timestamp>,
@@ -287,6 +293,7 @@ pub fn assess_prd_closing(
     let mut task_commits = BTreeMap::new();
     let mut fallback_integrated_commit: Option<String> = None;
 
+    let main_ref_oid = resolve_ref_oid(repo_dir, main_ref);
     for task in &done_tasks {
         let checked_commit = latest_checked_commit_for_task(store, &task.task_id)?;
         let manual_landing = store
@@ -311,9 +318,9 @@ pub fn assess_prd_closing(
             continue;
         };
         task_commits.insert(task.task_id.clone(), oid.clone());
-        if !commit_exists_in_repo(repo_dir, oid) {
-            // Checked commit is not yet present in this repository's object database (for example,
-            // it lives on another clone's branch prior to merge + fetch).
+        if main_ref_oid.is_none() || !commit_exists_in_repo(repo_dir, oid) {
+            // Either `main_ref` (e.g. `refs/remotes/origin/main`) has not been fetched yet or
+            // the checked commit is not yet present in this repository's object database.
             unlanded_tasks.push(task.task_id.clone());
             continue;
         }
@@ -343,18 +350,40 @@ pub fn assess_prd_closing(
         Refusal::new(RefusalKind::CoreError)
             .with_detail(format!("failed to compute closing result key: {err}"))
     })?;
-    let review_id = identity.review_id().map_err(|err| {
+    let base_review_id = identity.review_id().map_err(|err| {
         Refusal::new(RefusalKind::CoreError)
             .with_detail(format!("failed to compute closing review_id: {err}"))
     })?;
 
-    if let Some(existing) = store.current_closing_review(prd_id)?
-        && existing.result_key == result_key
+    let existing_reviews = store.list_closing_reviews(Some(prd_id))?;
+    if let Some(active) = existing_reviews
+        .iter()
+        .rev()
+        .find(|r| r.result_key == result_key && r.status != ClosingReviewStatus::Superseded)
     {
-        return Ok(PrdClosingReadiness::AlreadyRecorded { review: existing });
+        return Ok(PrdClosingReadiness::AlreadyRecorded {
+            review: active.clone(),
+        });
     }
 
-    let integrated_commit = resolve_ref_oid(repo_dir, main_ref)
+    // Derive a deterministic replacement review_id when a prior review for the exact same
+    // `result_key` was superseded (for example, a rejected task re-completed at the same commit),
+    // so concurrent callers still converge on one ID while `Store::record_closing_review` accepts it.
+    let prior_superseded_count = existing_reviews
+        .iter()
+        .filter(|r| {
+            r.result_key == result_key
+                || r.review_id == base_review_id
+                || r.review_id.starts_with(&format!("{base_review_id}-r"))
+        })
+        .count();
+    let review_id = if prior_superseded_count == 0 {
+        base_review_id
+    } else {
+        format!("{base_review_id}-r{}", prior_superseded_count + 1)
+    };
+
+    let integrated_commit = main_ref_oid
         .or(fallback_integrated_commit)
         .ok_or_else(|| {
             Refusal::new(RefusalKind::GitError).with_detail(format!(
@@ -395,7 +424,10 @@ pub fn has_pending_closing_work(
 }
 
 /// Non-blocking single local check run by the existing check worker after draining queued task
-/// checks (`T001`, `R001`). Never fetches the network and never sleeps.
+/// checks (`T001`, `R001`).
+///
+/// Never fetches the network, never sleeps, never acquires `closing-waiter.lock`, and never
+/// mutates `closing-waiter.state` (so it cannot clobber a live background waiter).
 pub fn record_due_reviews_if_landed(
     store: &Store,
     repo_dir: &Path,
@@ -403,9 +435,44 @@ pub fn record_due_reviews_if_landed(
     actor: &ActorId,
     now: Timestamp,
 ) -> Result<Vec<ClosingReviewView>, Refusal> {
-    let cfg = ClosingWaiterConfig::local_only(main_ref);
-    let report = poll_closing_once(store, repo_dir, &cfg, actor, now, false)?;
-    Ok(report.recorded_reviews)
+    let mut prds = store.list_prds()?;
+    prds.sort_by(|a, b| a.prd_id.cmp(&b.prd_id));
+    let mut recorded_reviews = Vec::new();
+    for prd in prds {
+        if prd.status != PrdStatus::Approved {
+            continue;
+        }
+        if let PrdClosingReadiness::ReadyToRecordDue {
+            identity,
+            result_key,
+            review_id,
+            integrated_commit,
+        } = assess_prd_closing(store, repo_dir, main_ref, &prd.prd_id)?
+        {
+            let recorded = store.record_closing_review(
+                ClosingReviewRecordedData {
+                    review_id,
+                    prd_id: identity.prd_id,
+                    approved_revision: identity.approved_revision,
+                    result_key,
+                    task_commits: identity.task_commits,
+                    integrated_commit,
+                    status: ClosingReviewStatus::Due,
+                    manual: false,
+                    reason: None,
+                    requirement_results: Vec::new(),
+                },
+                actor.clone(),
+                now,
+            )?;
+            if recorded.is_some()
+                && let Some(view) = store.current_closing_review(&prd.prd_id)?
+            {
+                recorded_reviews.push(view);
+            }
+        }
+    }
+    Ok(recorded_reviews)
 }
 
 /// Manually record a `Due` closing review for `prd_id` (`prd close ID`, `R002`).
@@ -467,10 +534,11 @@ pub fn record_manual_closing_due(
     }
 }
 
-/// Run a single deterministic poll tick under `closing-waiter.lock`:
+/// Run a single deterministic poll tick:
 /// 1. Identifies approved PRDs with finished tasks.
-/// 2. If `config.remote` is configured and any PRD is waiting to land (or needs checking), fetches
-///    `remote_branch` from `remote` and tracks consecutive fetch failures (raising a notice at 3).
+/// 2. If `config.remote` is configured and any PRD is waiting to land, fetches `remote_branch`
+///    from `remote` **without** holding `closing-waiter.lock` (bounded by `fetch_timeout_secs`)
+///    and tracks consecutive fetch failures (raising a notice at 3).
 /// 3. Records `Due` closing reviews idempotently for every newly landed PRD (holding no claim).
 /// 4. Tracks per-PRD wait start timestamps, emits the 24-hour unlanded reminder notice naming the
 ///    tasks and `apply --landed`, and enforces the 7-day wait deadline notice + clean shutdown.
@@ -483,6 +551,60 @@ pub fn poll_closing_once(
     mark_running: bool,
 ) -> Result<ClosingPollReport, Refusal> {
     let paths = RunnerPaths::for_state_dir(store.state_dir());
+
+    let mut prds = store.list_prds()?;
+    prds.sort_by(|a, b| a.prd_id.cmp(&b.prd_id));
+
+    // Pass 1 (outside `closing-waiter.lock`): assess every approved PRD once and retain readiness.
+    let mut non_waiting_prds: Vec<PrdId> = Vec::new();
+    let mut candidates: Vec<(PrdId, PrdClosingReadiness)> = Vec::new();
+    let mut needs_fetch = false;
+    for prd in &prds {
+        if prd.status != PrdStatus::Approved {
+            non_waiting_prds.push(prd.prd_id.clone());
+            continue;
+        }
+        let readiness = assess_prd_closing(store, repo_dir, &config.main_ref, &prd.prd_id)?;
+        match readiness {
+            PrdClosingReadiness::WaitingToLand { .. } => {
+                needs_fetch = true;
+                candidates.push((prd.prd_id.clone(), readiness));
+            }
+            PrdClosingReadiness::ReadyToRecordDue { .. } => {
+                candidates.push((prd.prd_id.clone(), readiness));
+            }
+            PrdClosingReadiness::Building
+            | PrdClosingReadiness::NoFinishedTasks
+            | PrdClosingReadiness::AlreadyRecorded { .. } => {
+                non_waiting_prds.push(prd.prd_id.clone());
+            }
+        }
+    }
+
+    // Network I/O runs WITHOUT holding `closing-waiter.lock` (`F002`), bounded by `fetch_timeout_secs`.
+    let mut fetch_attempted = false;
+    let mut fetch_outcome: Option<Result<(), String>> = None;
+    if needs_fetch && let Some(ref remote) = config.remote {
+        fetch_attempted = true;
+        fetch_outcome = Some(fetch_remote_branch(
+            repo_dir,
+            remote,
+            &config.remote_branch,
+            config.fetch_timeout_secs,
+        ));
+    }
+    let fetch_succeeded = fetch_outcome.as_ref().map(Result::is_ok);
+
+    // Re-assess ONLY `WaitingToLand` PRDs when `git fetch` actually succeeded (`F006`).
+    if fetch_succeeded == Some(true) {
+        for (prd_id, readiness) in &mut candidates {
+            if matches!(readiness, PrdClosingReadiness::WaitingToLand { .. }) {
+                *readiness = assess_prd_closing(store, repo_dir, &config.main_ref, prd_id)?;
+            }
+        }
+    }
+
+    // Acquire `closing-waiter.lock` ONLY for fast local state + store recording.
     let _lock = acquire_closing_waiter_lock(&paths)?;
     let mut state = load_waiter_state(&paths.closing_waiter_state_path)?;
     if mark_running {
@@ -492,47 +614,21 @@ pub fn poll_closing_once(
         state.expired_at = None;
     }
 
-    let mut prds = store.list_prds()?;
-    prds.sort_by(|a, b| a.prd_id.cmp(&b.prd_id));
-
-    // Pre-check whether any approved PRD has all planned tasks done and needs landing verification.
-    let mut candidate_prds = Vec::new();
-    for prd in &prds {
-        if prd.status != PrdStatus::Approved {
-            state.prd_wait_since.remove(prd.prd_id.as_str());
-            continue;
-        }
-        match assess_prd_closing(store, repo_dir, &config.main_ref, &prd.prd_id)? {
-            PrdClosingReadiness::WaitingToLand { .. }
-            | PrdClosingReadiness::ReadyToRecordDue { .. } => {
-                candidate_prds.push(prd.prd_id.clone());
-            }
-            PrdClosingReadiness::Building
-            | PrdClosingReadiness::NoFinishedTasks
-            | PrdClosingReadiness::AlreadyRecorded { .. } => {
-                state.prd_wait_since.remove(prd.prd_id.as_str());
-            }
-        }
+    for prd_id in &non_waiting_prds {
+        clear_prd_wait_tracking(&mut state, prd_id);
     }
 
-    // Attempt `git fetch` when a remote is configured and at least one PRD is waiting/candidate.
-    let mut fetch_attempted = false;
-    let mut fetch_succeeded = None;
-    if !candidate_prds.is_empty()
-        && let Some(ref remote) = config.remote
-    {
-        fetch_attempted = true;
+    if let Some(outcome) = fetch_outcome {
+        let remote = config.remote.as_deref().unwrap_or("origin");
         state.last_fetch_at = Some(now);
-        match fetch_remote_branch(repo_dir, remote, &config.remote_branch) {
+        match outcome {
             Ok(()) => {
-                fetch_succeeded = Some(true);
                 state.last_fetch_ok = Some(true);
                 state.last_fetch_error = None;
                 state.consecutive_fetch_failures = 0;
                 state.fetch_failure_notice_emitted = false;
             }
             Err(err_summary) => {
-                fetch_succeeded = Some(false);
                 state.last_fetch_ok = Some(false);
                 state.last_fetch_error = Some(err_summary.clone());
                 state.consecutive_fetch_failures =
@@ -561,13 +657,13 @@ pub fn poll_closing_once(
         }
     }
 
-    // Re-assess candidates after fetch, record due reviews, and check 24h / 7d timers.
+    // Record due reviews and evaluate 24h / 7d timers.
     let mut recorded_reviews = Vec::new();
     let mut waiting_prds: BTreeMap<PrdId, Vec<TaskId>> = BTreeMap::new();
     let mut expired_prds: Vec<PrdId> = Vec::new();
 
-    for prd_id in candidate_prds {
-        match assess_prd_closing(store, repo_dir, &config.main_ref, &prd_id)? {
+    for (prd_id, readiness) in candidates {
+        match readiness {
             PrdClosingReadiness::ReadyToRecordDue {
                 identity,
                 result_key,
@@ -590,7 +686,7 @@ pub fn poll_closing_once(
                     actor.clone(),
                     now,
                 )?;
-                state.prd_wait_since.remove(prd_id.as_str());
+                clear_prd_wait_tracking(&mut state, &prd_id);
                 if recorded.is_some()
                     && let Some(view) = store.current_closing_review(&prd_id)?
                 {
@@ -645,7 +741,7 @@ pub fn poll_closing_once(
             PrdClosingReadiness::Building
             | PrdClosingReadiness::NoFinishedTasks
             | PrdClosingReadiness::AlreadyRecorded { .. } => {
-                state.prd_wait_since.remove(prd_id.as_str());
+                clear_prd_wait_tracking(&mut state, &prd_id);
             }
         }
     }
@@ -653,29 +749,31 @@ pub fn poll_closing_once(
     let expired = !expired_prds.is_empty() && waiting_prds.len() == expired_prds.len();
     let should_continue = !waiting_prds.is_empty() && !expired;
 
-    if expired {
-        let prd_names: Vec<&str> = expired_prds.iter().map(PrdId::as_str).collect();
-        crate::record_notice_or_warn(
-            store.state_dir(),
-            NoticeInput {
-                kind: NoticeKind::OneTimeEvent,
-                code: NOTICE_CLOSING_WAIT_EXPIRED.to_owned(),
-                loss: format!(
-                    "Closing waiter stopped after 7 days waiting for landing on {}. Next Anvil command will recheck.",
-                    prd_names.join(", ")
-                ),
-                next_command: "anvil-rs status".to_owned(),
-                source: "closing:waiter".to_owned(),
-                audience: None,
-            },
-            now,
-        );
-        state.running = false;
-        state.pid = None;
-        state.expired_at = Some(now);
-    } else if !should_continue && mark_running {
-        state.running = false;
-        state.pid = None;
+    if mark_running {
+        if expired {
+            let prd_names: Vec<&str> = expired_prds.iter().map(PrdId::as_str).collect();
+            crate::record_notice_or_warn(
+                store.state_dir(),
+                NoticeInput {
+                    kind: NoticeKind::OneTimeEvent,
+                    code: NOTICE_CLOSING_WAIT_EXPIRED.to_owned(),
+                    loss: format!(
+                        "Closing waiter stopped after 7 days waiting for landing on {}. Next Anvil command will recheck.",
+                        prd_names.join(", ")
+                    ),
+                    next_command: "anvil-rs status".to_owned(),
+                    source: "closing:waiter".to_owned(),
+                    audience: None,
+                },
+                now,
+            );
+            state.running = false;
+            state.pid = None;
+            state.expired_at = Some(now);
+        } else if !should_continue {
+            state.running = false;
+            state.pid = None;
+        }
     }
 
     save_waiter_state(&paths, &state)?;
@@ -721,7 +819,7 @@ pub fn run_closing_waiter_loop<C: ClosingClock>(
 /// work (`R001`, `T001`).
 ///
 /// If the previous waiter process died (or exited after 7 days), invokes `launch_waiter` to start
-/// a replacement waiter process, records the new PID in `closing-waiter.json`, and returns its
+/// a replacement waiter process, records the new PID in `closing-waiter.state`, and returns its
 /// running status.
 pub fn ensure_closing_waiter_running<F, L>(
     store: &Store,
@@ -890,7 +988,10 @@ fn encode_waiter_state(state: &ClosingWaiterState) -> String {
         lines.push(format!("last_fetch_ok={ok}"));
     }
     if let Some(ref err) = state.last_fetch_error {
-        lines.push(format!("last_fetch_error={}", redact_and_bound(err)));
+        lines.push(format!(
+            "last_fetch_error={}",
+            sanitize_notice_fallback_field(err, MAX_FETCH_ERROR_CHARS)
+        ));
     }
     lines.push(format!(
         "consecutive_fetch_failures={}",
@@ -960,7 +1061,8 @@ fn parse_waiter_state(text: &str) -> Result<ClosingWaiterState, String> {
                 );
             }
             "last_fetch_error" => {
-                state.last_fetch_error = Some(redact_and_bound(val));
+                state.last_fetch_error =
+                    Some(sanitize_notice_fallback_field(val, MAX_FETCH_ERROR_CHARS));
             }
             "consecutive_fetch_failures" => {
                 state.consecutive_fetch_failures = val
@@ -1062,33 +1164,100 @@ fn resolve_ref_oid(repo_dir: &Path, git_ref: &str) -> Option<String> {
     valid.then_some(oid)
 }
 
-fn fetch_remote_branch(repo_dir: &Path, remote: &str, branch: &str) -> Result<(), String> {
+fn clear_prd_wait_tracking(state: &mut ClosingWaiterState, prd_id: &PrdId) {
+    state.prd_wait_since.remove(prd_id.as_str());
+    let prefix = format!("{}:", prd_id.as_str());
+    state
+        .unlanded_notice_emitted
+        .retain(|key| !key.starts_with(&prefix));
+}
+
+fn fetch_remote_branch(
+    repo_dir: &Path,
+    remote: &str,
+    branch: &str,
+    timeout_secs: u64,
+) -> Result<(), String> {
     if !is_safe_git_arg(remote) || !is_safe_git_arg(branch) {
         return Err("invalid remote or branch name".to_owned());
     }
-    let out = git_command(repo_dir)
+    let mut child = git_command(repo_dir)
         .args(["fetch", "--no-tags", "--", remote, branch])
-        .output()
-        .map_err(|err| redact_and_bound(&format!("spawn git fetch failed: {err}")))?;
-    if out.status.success() {
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|err| {
+            sanitize_notice_fallback_field(
+                &format!("spawn git fetch failed: {err}"),
+                MAX_FETCH_ERROR_CHARS,
+            )
+        })?;
+    let mut stderr_pipe = child.stderr.take();
+    let stderr_handle = std::thread::spawn(move || -> String {
+        let mut buf = Vec::new();
+        if let Some(ref mut pipe) = stderr_pipe {
+            let mut limited = pipe.take(16 * 1024);
+            #[allow(
+                clippy::let_underscore_must_use,
+                reason = "best-effort stderr read for git fetch diagnostics; exit status determines failure"
+            )]
+            let _ = limited.read_to_end(&mut buf);
+        }
+        String::from_utf8_lossy(&buf).into_owned()
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(timeout_secs.max(1));
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    #[allow(
+                        clippy::let_underscore_must_use,
+                        reason = "best-effort kill of timed-out git fetch child before reaping"
+                    )]
+                    let _ = child.kill();
+                    #[allow(
+                        clippy::let_underscore_must_use,
+                        reason = "reap timed-out git fetch child to avoid zombies"
+                    )]
+                    let _ = child.wait();
+                    #[allow(
+                        clippy::let_underscore_must_use,
+                        reason = "reap stderr reader thread after killing timed-out git fetch"
+                    )]
+                    let _ = stderr_handle.join();
+                    return Err(format!(
+                        "git fetch timed out after {}s",
+                        timeout_secs.max(1)
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(err) => {
+                #[allow(
+                    clippy::let_underscore_must_use,
+                    reason = "reap stderr reader thread after wait failure"
+                )]
+                let _ = stderr_handle.join();
+                return Err(sanitize_notice_fallback_field(
+                    &format!("wait git fetch failed: {err}"),
+                    MAX_FETCH_ERROR_CHARS,
+                ));
+            }
+        }
+    };
+    let stderr = stderr_handle.join().unwrap_or_default();
+    if status.success() {
         return Ok(());
     }
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    let first_line = stderr
-        .lines()
-        .map(str::trim)
-        .find(|l| !l.is_empty())
-        .unwrap_or("git fetch exited with non-zero status");
-    Err(redact_and_bound(first_line))
-}
-
-fn redact_and_bound(raw: &str) -> String {
-    let cleaned: String = raw
-        .chars()
-        .filter(|&c| !c.is_control() && !anvil_core::is_bidi_control(c))
-        .collect();
-    redact_text(&cleaned)
-        .chars()
-        .take(MAX_FETCH_ERROR_CHARS)
-        .collect()
+    let summary = if stderr.trim().is_empty() {
+        "git fetch exited with non-zero status"
+    } else {
+        stderr.as_str()
+    };
+    Err(sanitize_notice_fallback_field(
+        summary,
+        MAX_FETCH_ERROR_CHARS,
+    ))
 }

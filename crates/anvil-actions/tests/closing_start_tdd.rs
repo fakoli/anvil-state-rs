@@ -18,7 +18,7 @@ use anvil_actions::closing::{
     ClosingWaiterConfig, ClosingWaiterEnsureOutcome, NOTICE_CLOSING_FETCH_FAILED,
     NOTICE_CLOSING_UNLANDED_24H, NOTICE_CLOSING_WAIT_EXPIRED, PrdClosingReadiness,
     assess_prd_closing, ensure_closing_waiter_running, inspect_closing_waiter, poll_closing_once,
-    run_closing_waiter_loop,
+    record_due_reviews_if_landed, record_manual_closing_due, run_closing_waiter_loop,
 };
 use anvil_core::{
     ActorId, ApprovalAuthority, CheckCompletedData, CheckOutcomeKind, CheckReuseInputs, ClaimId,
@@ -635,18 +635,17 @@ fn t001_24h_unlanded_notice_three_fetch_failures_and_7d_expiry_recheck() {
         let rep = poll_closing_once(&fx.store, &fx.local_repo, &cfg, &fx.runner, ts, true).unwrap();
         assert!(rep.fetch_attempted);
         assert_eq!(rep.fetch_succeeded, Some(false));
-    }
-    let after_fetch_fails = at_24h
-        .checked_add_secs(CLOSING_POLL_INTERVAL_SECS * 3)
-        .unwrap();
-    let notices_fetch = inspect_doctor_notices(&fx.state_dir, after_fetch_fails).unwrap();
-    assert_eq!(
-        notices_fetch
+        let count = inspect_doctor_notices(&fx.state_dir, ts)
+            .unwrap()
             .iter()
             .filter(|n| n.code == NOTICE_CLOSING_FETCH_FAILED)
-            .count(),
-        1
-    );
+            .count();
+        let expected = usize::from(step >= 3);
+        assert_eq!(
+            count, expected,
+            "fetch failure notice count after step {step}"
+        );
+    }
 
     // Advance to +7 days: waiter exits with expiry notice, and next command rechecks/restarts.
     let at_7d = start.checked_add_secs(CLOSING_MAX_WAIT_SECS).unwrap();
@@ -895,4 +894,144 @@ fn t001_database_replay_records_zero_new_reviews() {
         replayed.list_closing_reviews(Some(&prd_id)).unwrap().len(),
         1
     );
+}
+
+#[test]
+fn t001_manual_close_same_commit_recompletion_missing_remote_ref_and_live_waiter_isolation() {
+    let fx = RemoteRepoFixture::new("closing-t001-edge-fixes");
+    let prd_id = fx.create_approved_prd("PRD-E1", 1);
+    let (c1, t1) = fx.commit_on_branch("feat/e1", "e1.txt", "e1\n");
+    let task_id = fx.create_done_task_at_commit(&prd_id, "T001", &c1, &t1, 10);
+
+    // F001: a live background waiter is running; `record_due_reviews_if_landed` must NOT clobber
+    // its `running`/`pid` or set `expired_at` even when called 8 days later against local `"main"`.
+    let cfg = ClosingWaiterConfig::default();
+    let start = fx.t0.checked_add_secs(50).unwrap();
+    let r_wait =
+        poll_closing_once(&fx.store, &fx.local_repo, &cfg, &fx.runner, start, true).unwrap();
+    assert!(r_wait.should_continue);
+    let waiter_pid = std::process::id();
+
+    let far_future = start
+        .checked_add_secs(CLOSING_MAX_WAIT_SECS + 3600)
+        .unwrap();
+    let local_recorded =
+        record_due_reviews_if_landed(&fx.store, &fx.local_repo, "main", &fx.runner, far_future)
+            .unwrap();
+    assert!(local_recorded.is_empty());
+    let live_waiter = inspect_closing_waiter(&fx.state_dir, |p| p == waiter_pid).unwrap();
+    assert!(live_waiter.running);
+    assert_eq!(live_waiter.pid, Some(waiter_pid));
+    assert!(live_waiter.expired_at.is_none());
+
+    // F003: prune `refs/remotes/origin/main` locally after merging to remote; `assess_prd_closing`
+    // must classify as `WaitingToLand` (not `GitError`), and `poll_closing_once` fetches & records.
+    let _ = fx.merge_branch_to_remote_main("feat/e1");
+    git(
+        &fx.local_repo,
+        &["update-ref", "-d", "refs/remotes/origin/main"],
+    );
+    assert!(matches!(
+        assess_prd_closing(&fx.store, &fx.local_repo, &cfg.main_ref, &prd_id).unwrap(),
+        PrdClosingReadiness::WaitingToLand { .. }
+    ));
+    let fetched = poll_closing_once(
+        &fx.store,
+        &fx.local_repo,
+        &cfg,
+        &fx.runner,
+        start.checked_add_secs(60).unwrap(),
+        true,
+    )
+    .unwrap();
+    assert_eq!(fetched.fetch_succeeded, Some(true));
+    assert_eq!(fetched.recorded_reviews.len(), 1);
+    let first_id = fetched.recorded_reviews[0].review_id.clone();
+
+    // F009: `record_manual_closing_due` is idempotent on an already-recorded result.
+    let manual_repeat = record_manual_closing_due(
+        &fx.store,
+        &fx.local_repo,
+        &cfg.main_ref,
+        &prd_id,
+        &fx.lead,
+        start.checked_add_secs(70).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(manual_repeat.review_id, first_id);
+    assert_eq!(
+        fx.store.list_closing_reviews(Some(&prd_id)).unwrap().len(),
+        1
+    );
+
+    // F004: reject task and re-complete at the EXACT SAME `checked_commit` -> replacement review
+    // derives `-r2` and records cleanly via `record_manual_closing_due` without colliding with
+    // the `Superseded` base review_id!
+    fx.store
+        .reject_done_task(
+            &task_id,
+            "Re-verify same commit",
+            fx.lead.clone(),
+            start.checked_add_secs(80).unwrap(),
+        )
+        .unwrap();
+    let claim2 = claim_for_test(
+        &fx.store,
+        &task_id,
+        fx.lead.clone(),
+        "CLM-T001-SAME-COMMIT",
+        start.checked_add_secs(85).unwrap(),
+    );
+    let reuse_inputs = CheckReuseInputs {
+        tree: t1,
+        command: "cargo test".to_owned(),
+        working_dir_rel: ".".to_owned(),
+        os: "linux-x86_64".to_owned(),
+        program_version: "rustc 1.85.0".to_owned(),
+        setup_commands: Vec::new(),
+        check_env: Default::default(),
+    };
+    let reuse_key = reuse_inputs.reuse_key().unwrap();
+    fx.store
+        .commit_automatic_submit_pass(
+            &task_id,
+            Some(&claim2),
+            vec![CheckCompletedData {
+                result_id: "RES-T001-SAME-COMMIT".to_owned(),
+                check_id: None,
+                task_id: task_id.clone(),
+                claim_id: Some(claim2.clone()),
+                commit_sha: Some(c1),
+                reuse_inputs,
+                reuse_key,
+                outcome: CheckOutcomeKind::Passed,
+                exit_code: Some(0),
+                attempt_count: 1,
+                test_count: Some(3),
+                output_extract: "ok".to_owned(),
+                next_step: None,
+                reused_from_result_id: None,
+                duration_ms: 50,
+            }],
+            fx.lead.clone(),
+            start.checked_add_secs(90).unwrap(),
+        )
+        .unwrap();
+
+    let replacement = record_manual_closing_due(
+        &fx.store,
+        &fx.local_repo,
+        &cfg.main_ref,
+        &prd_id,
+        &fx.lead,
+        start.checked_add_secs(95).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(replacement.review_id, format!("{first_id}-r2"));
+    assert_eq!(replacement.status, ClosingReviewStatus::Due);
+    assert!(replacement.manual);
+    let all = fx.store.list_closing_reviews(Some(&prd_id)).unwrap();
+    assert_eq!(all.len(), 2);
+    assert_eq!(all[0].status, ClosingReviewStatus::Superseded);
+    assert_eq!(all[1].status, ClosingReviewStatus::Due);
 }
