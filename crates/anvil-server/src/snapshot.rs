@@ -3367,22 +3367,43 @@ pub async fn build_prd_document(
                 "PRD does not exist in this repository.",
             ));
         }
-        let row: Option<(String, String, String, String, i64)> = conn
+        let row: Option<(String, String, String, String, i64, Option<i64>)> = conn
             .query_row(
-                "SELECT prd_id, title, status, content_sha256, revision
+                "SELECT prd_id, title, status, content_sha256, revision, approved_revision
                  FROM prds WHERE prd_id = ?1 OR prd_id = ?2 LIMIT 1",
                 params![prd_owned, requested_prd],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                    ))
+                },
             )
             .optional()
             .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden))?;
 
-        let Some((stored_prd_id, title, status, content_sha256, rev)) = row else {
+        let Some((stored_prd_id, title, status, content_sha256, rev, approved_rev)) = row else {
             return Err(ApiError::not_found(
                 "prd_not_found",
                 "PRD does not exist in this repository.",
             ));
         };
+
+        let approved_revision = approved_rev
+            .map(|r| {
+                u64::try_from(r).map_err(|_| {
+                    ApiError::bad_gateway(
+                        "invalid_revision",
+                        "Invalid approved PRD revision.",
+                        &forbidden,
+                    )
+                })
+            })
+            .transpose()?;
 
         project_prd_document(
             &repo_clone,
@@ -3392,6 +3413,7 @@ pub async fn build_prd_document(
             u64::try_from(rev).map_err(|_| {
                 ApiError::bad_gateway("invalid_revision", "Invalid PRD revision.", &forbidden)
             })?,
+            approved_revision,
             content_sha256,
         )
     })
@@ -3406,6 +3428,7 @@ pub(crate) fn project_prd_document(
     title: String,
     status: String,
     revision: u64,
+    approved_revision: Option<u64>,
     content_digest: String,
 ) -> Result<PrdDocumentResponseV2, ApiError> {
     let forbidden = [repo.repo_root.as_path(), repo.state_dir.as_path()];
@@ -3435,24 +3458,11 @@ pub(crate) fn project_prd_document(
 
     let pid = anvil_core::PrdId::new(&document.prd_id)
         .map_err(|e| ApiError::bad_gateway("invalid_prd_id", e.to_string(), &forbidden))?;
-    let ro = anvil_store::ReadOnlyStore::open(&repo.state_dir)
+    let ro = anvil_store::ReadOnlyStore::open_consistent_read(&repo.state_dir)
         .map_err(|e| crate::error::map_store_error(&e, &forbidden))?;
-    let approved_lookup = match ro.list_prds() {
-        Ok(prds) => match prds.into_iter().find(|p| p.prd_id == pid) {
-            Some(prd) => match prd.approved_revision {
-                Some(app_rev) => ApprovedPrdLookup::Approved(app_rev),
-                None => ApprovedPrdLookup::NoneApproved,
-            },
-            None => ApprovedPrdLookup::Unavailable,
-        },
-        Err(_err) => ApprovedPrdLookup::Unavailable,
-    };
-    let unavailable_or_no_approved = |reason: &str| match approved_lookup {
-        ApprovedPrdLookup::Approved(app_rev) => {
-            PrdRevisionPreviewV2::unavailable(Some(app_rev), reason)
-        }
-        ApprovedPrdLookup::NoneApproved => PrdRevisionPreviewV2::no_approved_revision(),
-        ApprovedPrdLookup::Unavailable => PrdRevisionPreviewV2::unavailable(None, reason),
+    let unavailable_or_no_approved = |reason: &str| match approved_revision {
+        Some(app_rev) => PrdRevisionPreviewV2::unavailable(Some(app_rev), reason),
+        None => PrdRevisionPreviewV2::no_approved_revision(),
     };
     let verified = match ro.read_verified_prd_source(&pid) {
         Ok(verified) => verified,
@@ -3532,7 +3542,9 @@ pub(crate) fn project_prd_document(
     document.revision_preview = Some(build_prd_revision_preview(
         &ro,
         &pid,
-        approved_lookup,
+        approved_revision,
+        document.revision,
+        &document.status,
         &parsed,
         &forbidden,
     ));
@@ -3592,10 +3604,10 @@ fn sanitize_coverage_report(
     report.summary_line = report
         .summary_line
         .as_deref()
-        .map(|s| sanitize_message(s, forbidden));
+        .map(|s| scrub_stored_text_untruncated(s, forbidden));
     for task in &mut report.tasks {
         for item in &mut task.uncovered {
-            item.text = sanitize_message(&item.text, forbidden);
+            item.text = scrub_stored_text_untruncated(&item.text, forbidden);
         }
     }
     report
@@ -3614,47 +3626,35 @@ fn sanitize_verification_warnings(
 
 fn sanitize_revision_diff(mut diff: PrdRevisionDiff, forbidden: &[&Path]) -> PrdRevisionDiff {
     for item in &mut diff.added {
-        item.title = sanitize_message(&item.title, forbidden);
+        item.title = scrub_stored_text_untruncated(&item.title, forbidden);
         for criterion in &mut item.acceptance_criteria {
-            *criterion = sanitize_message(criterion, forbidden);
+            *criterion = scrub_stored_text_untruncated(criterion, forbidden);
         }
     }
     for item in &mut diff.changed {
-        item.title = sanitize_message(&item.title, forbidden);
+        item.title = scrub_stored_text_untruncated(&item.title, forbidden);
         for change in &mut item.changes {
-            change.old = sanitize_message(&change.old, forbidden);
-            change.new = sanitize_message(&change.new, forbidden);
+            change.old = scrub_stored_text_untruncated(&change.old, forbidden);
+            change.new = scrub_stored_text_untruncated(&change.new, forbidden);
         }
     }
     for item in &mut diff.removed {
-        item.title = sanitize_message(&item.title, forbidden);
+        item.title = scrub_stored_text_untruncated(&item.title, forbidden);
     }
     diff
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ApprovedPrdLookup {
-    Approved(u64),
-    NoneApproved,
-    Unavailable,
 }
 
 fn build_prd_revision_preview(
     ro: &anvil_store::ReadOnlyStore,
     prd_id: &PrdId,
-    approved_lookup: ApprovedPrdLookup,
+    approved_revision: Option<u64>,
+    current_revision: u64,
+    current_status: &str,
     current_parsed: &ParsedPrd,
     forbidden: &[&Path],
 ) -> PrdRevisionPreviewV2 {
-    let app_rev = match approved_lookup {
-        ApprovedPrdLookup::Approved(app_rev) => app_rev,
-        ApprovedPrdLookup::NoneApproved => return PrdRevisionPreviewV2::no_approved_revision(),
-        ApprovedPrdLookup::Unavailable => {
-            return PrdRevisionPreviewV2::unavailable(
-                None,
-                "Approved PRD revision metadata is unavailable for comparison.",
-            );
-        }
+    let Some(app_rev) = approved_revision else {
+        return PrdRevisionPreviewV2::no_approved_revision();
     };
     let approved = match ro.load_approved_prd(prd_id) {
         Ok(approved) => approved,
@@ -3665,7 +3665,16 @@ fn build_prd_revision_preview(
             );
         }
     };
-    let tasks = match ro.list_tasks() {
+    if approved.revision != app_rev
+        || approved.revision > current_revision
+        || (approved.revision == current_revision && current_status != "approved")
+    {
+        return PrdRevisionPreviewV2::unavailable(
+            Some(app_rev),
+            "Approved PRD snapshot revision changed concurrently; refresh to recompute comparison.",
+        );
+    }
+    let tasks = match ro.list_tasks_for_prd(prd_id) {
         Ok(tasks) => tasks,
         Err(_err) => {
             return PrdRevisionPreviewV2::unavailable(
@@ -3676,7 +3685,6 @@ fn build_prd_revision_preview(
     };
     let statuses: BTreeMap<TaskId, TaskStatus> = tasks
         .into_iter()
-        .filter(|task| &task.prd_id == prd_id)
         .map(|task| (task.task_id, task.status))
         .collect();
     let diff = sanitize_revision_diff(

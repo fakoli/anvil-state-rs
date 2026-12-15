@@ -9672,7 +9672,7 @@ Initial approved plan for T183.
 **Feature:** F001
 **Priority:** high
 **Acceptance criteria:**
-- Original T002 criterion.
+- Original T002 criterion with long shared prefix: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa old-tail.
 **Verification:**
 - `test -f README.md`
 
@@ -9787,7 +9787,7 @@ Loose unused paragraph under Tasks that should surface as a parse notice.
 **Feature:** F001
 **Priority:** high
 **Acceptance criteria:**
-- Updated T002 criterion while claimed.
+- Original T002 criterion with long shared prefix: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa new-tail.
 **Verification:**
 - `test -f README.md`
 
@@ -9845,6 +9845,15 @@ Loose unused paragraph under Tasks that should surface as a parse notice.
         .find(|c| c.task_id.as_str() == "T002")
         .expect("T002 changed");
     assert_eq!(t2_change.status, Some(TaskStatus::Claimed));
+    // Verify diffs past byte 512 are NOT truncated to identical prefixes (F001).
+    let t2_ac = t2_change
+        .changes
+        .iter()
+        .find(|c| c.field == "acceptance_criteria")
+        .expect("T002 acceptance_criteria diff");
+    assert_ne!(t2_ac.old, t2_ac.new);
+    assert!(t2_ac.old.ends_with("old-tail."));
+    assert!(t2_ac.new.ends_with("new-tail."));
 
     // Unused-text notices, uncovered criteria, and missing test file warning all surface.
     assert!(
