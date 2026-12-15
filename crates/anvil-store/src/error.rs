@@ -406,6 +406,22 @@ pub enum StoreError {
         /// Human-readable summary naming each unmet prerequisite and its open task count/status.
         reason: String,
     },
+
+    /// Approving a PRD was refused because one or more tasks declare verification commands
+    /// that cannot fail (`R008`, `T005`).
+    #[error(
+        "Cannot approve {prd_id}: task(s) {task_ids_display} have no verification command that can fail. {hint}"
+    )]
+    IneffectivePrdChecks {
+        /// Target PRD identifier whose approval was refused.
+        prd_id: String,
+        /// Ordered offending task IDs.
+        task_ids: Vec<anvil_core::TaskId>,
+        /// Comma-separated offending task IDs for display.
+        task_ids_display: String,
+        /// Actionable remediation hint shared with `add`.
+        hint: &'static str,
+    },
 }
 
 impl StoreError {

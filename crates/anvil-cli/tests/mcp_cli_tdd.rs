@@ -69,7 +69,7 @@ fn build_batch_prd(task_count: usize) -> String {
              **Acceptance criteria:**\n\n\
              - Task {idx} passes verification.\n\n\
              **Verification:**\n\n\
-             - `:`\n\n"
+             - `test -f README.md`\n\n"
         );
     }
     prd
@@ -666,7 +666,7 @@ fn mcp_submits_the_exact_task_recovered_by_the_cli() {
     assert_eq!(task["active_claim"]["claim_id"], *claim);
     let (submitted, _) = client.call_ok_timed(
         "submit",
-        json!({"task_id":"T001","prd":"PRD-default","claim":claim,"commands":[":"],"cwd":checkout}),
+        json!({"task_id":"T001","prd":"PRD-default","claim":claim,"commands":["test -f README.md"],"cwd":checkout}),
     );
     assert_eq!(submitted["status"], "needs_review");
     assert_eq!(submitted["claim_id"], *claim);
@@ -745,7 +745,7 @@ fn mcp_stdio_warm_round_trip_latency_stays_under_20ms_p95() {
             json!({
                 "task_id": task_id,
                 "cwd": checkout,
-                "commands": [":"],
+                "commands": ["test -f README.md"],
                 "files_changed": [format!("src/bench_{idx:03}.rs")]
             }),
         );
@@ -1315,7 +1315,7 @@ fn cli_and_mcp_refuse_the_same_unverified_submission_without_mutating_it() {
     mcp.call_ok_timed("claim", json!({"task_id":"T001"}));
     let (submission, _) = mcp.call_ok_timed(
         "submit",
-        json!({"task_id":"T001","commands":[":"],"files_changed":["src/bench_001.rs"]}),
+        json!({"task_id":"T001","commands":["test -f README.md"],"files_changed":["src/bench_001.rs"]}),
     );
     assert_eq!(submission["status"], "needs_review");
     let state = anvil_store::Store::open(init["data"]["state_dir"].as_str().unwrap()).unwrap();
@@ -2004,7 +2004,7 @@ Prove CLI and MCP serve byte-identical approved packets with requirements and ea
 **Acceptance criteria:**
 - Both clients return byte-identical packet Markdown.
 **Verification:**
-- `test -f ok.txt || (echo 'missing ok.txt sentinel' >&2; exit 1)`
+- `cat ok.txt`
 ";
     let prd_file = repo.join("prd.md");
     fs::write(&prd_file, v1_md).unwrap();
@@ -2064,7 +2064,7 @@ Prove CLI and MCP serve byte-identical approved packets with requirements and ea
     assert!(baseline_cli_md.contains("Include the full text of the first requirement"));
     assert!(baseline_cli_md.contains("Include the full text of the second requirement"));
     assert!(baseline_cli_md.contains("## Earlier refusals"));
-    assert!(baseline_cli_md.contains("missing ok.txt sentinel"));
+    assert!(baseline_cli_md.contains("ok.txt"));
     assert!(baseline_cli_md.contains("anvil-rs submit"));
     // Empty sections omitted (no Non-Goals -> no `## Constraints / non-goals`).
     assert!(!baseline_cli_md.contains("## Constraints / non-goals"));

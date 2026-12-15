@@ -62,6 +62,7 @@ pub use gates::{
     VERIFICATION_LINT_RUNNERS, check_double_submit_conflict, enforce_evidence_gate,
     evaluate_claims, evaluate_evidence_gate, evidence_complete, is_collect_only_test_command,
     is_valid_test_command, is_verification_command, lint_intent, preview_evidence_gate,
+    tasks_without_effective_checks,
 };
 pub use ids::{
     ActorId, ClaimId, EventId, MAX_WORKSPACE_LABEL_BYTES, PrdId, ProjectId, ProofId, TaskId,

@@ -158,7 +158,7 @@ Implement primary MCP handler.
 
 **Verification:**
 
-- `echo ok-t001`
+- `test -f README.md && echo ok-t001`
 
 **Claims:** t001_ready
 
@@ -188,7 +188,7 @@ Follow-up runs after T001 completes.
 
 **Verification:**
 
-- `echo ok-t002`
+- `test -f README.md && echo ok-t002`
 "#;
 
 const SAMPLE_PRD_FEATURE_X: &str = r#"# PRD: Feature X Partition
@@ -245,7 +245,7 @@ Shared file task for conflict testing.
 
 **Verification:**
 
-- `echo ok-fx-t001`
+- `test -f README.md && echo ok-fx-t001`
 "#;
 
 const SAMPLE_PRD_SIMPLE: &str = r#"# PRD: Simple Evidence Gate
@@ -302,7 +302,7 @@ Exercise failing and missing-artifact evidence submissions.
 
 **Verification:**
 
-- `echo verified-t001`
+- `test -f README.md && echo verified-t001`
 
 **Claims:** result_ok
 
@@ -331,7 +331,7 @@ Exercise passing evidence with valid artifact assertion.
 
 **Verification:**
 
-- `echo verified-t002`
+- `test -f README.md && echo verified-t002`
 
 **Claims:** result_ok
 
@@ -510,6 +510,7 @@ fn make_repo_and_home() -> (TempDir, PathBuf, PathBuf, BTreeMap<String, String>)
     let repo = tmp.path().join("repo");
     fs::create_dir_all(&home).expect("create fake home");
     fs::create_dir_all(&repo).expect("create fixture root");
+    fs::write(repo.join("README.md"), "# fixture\n").expect("create fixture readme");
 
     let mut env = BTreeMap::new();
     env.insert("HOME".to_owned(), home.display().to_string());
@@ -934,7 +935,7 @@ async fn shared_lifecycle_matches_cli_refusals_and_records_the_submitted_head() 
                 assert_ne!(submission_head, git(&repo, &["rev-parse", "HEAD"]));
                 (
                     "submit",
-                    json!({"task_id":"T001","actor":"author","session_id":"author-session","commands":["echo verified-t001"]}),
+                    json!({"task_id":"T001","actor":"author","session_id":"author-session","commands":["test -f README.md && echo verified-t001"]}),
                 )
             }
         };
@@ -1188,7 +1189,7 @@ async fn gitless_submission_requires_independent_verification_before_approval() 
             "submit",
             json!({
                 "task_id": "T001",
-                "commands": ["echo ok-t001"],
+                "commands": ["test -f README.md && echo ok-t001"],
                 "files_changed": ["src/lib.rs"]
             }),
         )
@@ -1557,7 +1558,7 @@ async fn scoped_mcp_work_uses_the_exact_stored_task_before_qualified_aliases() {
     let task = client.call_ok("get_task", scoped).await;
     assert_eq!(task["active_claim"]["claim_id"], *claim);
     let submitted = client.call_ok("submit",
-        json!({"task_id":"T001","prd":"PRD-default","claim":claim,"commands":["echo verified-t001"]})).await;
+        json!({"task_id":"T001","prd":"PRD-default","claim":claim,"commands":["test -f README.md && echo verified-t001"]})).await;
     assert_eq!(submitted["status"], "needs_review");
     let sibling = anvil_core::TaskId::new("default:T001").unwrap();
     assert_eq!(
@@ -1651,7 +1652,7 @@ async fn submit_returns_structured_advisory_gate_verdicts_and_enforces_guards() 
             "submit",
             json!({
                 "task_id": "T001",
-                "commands": ["echo verified-t001"],
+                "commands": ["test -f README.md && echo verified-t001"],
                 "category": "diagnostic"
             }),
         )
@@ -1716,7 +1717,7 @@ async fn submit_returns_structured_advisory_gate_verdicts_and_enforces_guards() 
             "submit",
             json!({
                 "task_id": "T001",
-                "commands": ["echo verified-t001"],
+                "commands": ["test -f README.md && echo verified-t001"],
                 "files_changed": ["src/main.rs"]
             }),
         )
@@ -1749,7 +1750,7 @@ async fn submit_returns_structured_advisory_gate_verdicts_and_enforces_guards() 
             "submit",
             json!({
                 "task_id": "T002",
-                "commands": ["echo verified-t002"],
+                "commands": ["test -f README.md && echo verified-t002"],
                 "files_changed": ["src/other.rs"]
             }),
         )
@@ -1916,7 +1917,7 @@ async fn security_fail_closed_invariants_multi_prd_delegation_redaction_and_syml
             json!({
                 "task_id": "T001",
                 "prd": "default",
-                "commands": ["echo ok-t001"],
+                "commands": ["test -f README.md && echo ok-t001"],
                 "files_changed": ["src/lib.rs"]
             }),
         )
@@ -2310,6 +2311,7 @@ async fn review_regressions_worktree_precedence_anchor_scoping_and_preexec_guard
         "invalid files_changed path must fail closed before running commands"
     );
 
+    fs::write(scoped_repo.join("README.md"), "# scoped\n").unwrap();
     client
         .call_ok(
             "submit",
@@ -2317,7 +2319,7 @@ async fn review_regressions_worktree_precedence_anchor_scoping_and_preexec_guard
                 "cwd": scoped_repo.display().to_string(),
                 "task_id": "T001",
                 "prd": "default",
-                "commands": ["echo ok-t001"],
+                "commands": ["test -f README.md && echo ok-t001"],
                 "files_changed": ["src/lib.rs"]
             }),
         )
@@ -2391,7 +2393,7 @@ async fn security_regressions_managed_prd_fail_closed_harness_override() {
             "submit",
             json!({
                 "task_id": "T001",
-                "commands": ["echo verified-t001"],
+                "commands": ["test -f README.md && echo verified-t001"],
                 "files_changed": ["src/main.rs"]
             }),
         )
@@ -3228,7 +3230,7 @@ async fn mcp_packet_context_is_complete_scoped_and_fails_closed_before_writing()
     assert_eq!(baseline["packet_context_bytes"], 0);
     assert_eq!(
         baseline["required_proofs"][0]["command"],
-        "echo verified-t001"
+        "test -f README.md && echo verified-t001"
     );
     assert_eq!(baseline["assumptions"][0]["id"], "A001");
     assert_eq!(baseline["claims"][0]["id"], "result_ok");
@@ -3849,7 +3851,7 @@ Token limit: 4096; password: hashed before storage.
 
 **Verification:**
 
-- `printf 'ok'`
+- `test -f artifacts/auth.json && printf 'ok'`
 ";
     let prd_path = scratch.path().join("repo").join("prd.md");
     fs::write(&prd_path, prd_md).unwrap();
@@ -3937,7 +3939,7 @@ Token limit: 4096; password: hashed before storage.
             json!({
                 "task_id": "T001",
                 "prd": "default",
-                "commands": ["printf 'ok'"],
+                "commands": ["test -f artifacts/auth.json && printf 'ok'"],
                 "files_changed": ["src/auth.rs"]
             }),
         )
@@ -5313,7 +5315,7 @@ async fn gap_new_18_t111_mcp_status_and_show_prd_match_topological_order_and_unm
 
     let prd_doc = |title: &str, dep_line: &str| {
         format!(
-            "# Project: {title}\n{dep_line}\n## Summary\n\nOrdered MCP delivery.\n\n## Goals\n\n- Respect order.\n\n## Requirements\n\n- R001: Deliver {title}.\n\n## Features\n\n### F001: Core\n**Requirements:** R001\n\n## Tasks\n\n### T001: Complete {title}\n**Feature:** F001\n**Priority:** high\n**Acceptance criteria:**\n- {title} finishes.\n**Verification:**\n- `printf ok`\n"
+            "# Project: {title}\n{dep_line}\n## Summary\n\nOrdered MCP delivery.\n\n## Goals\n\n- Respect order.\n\n## Requirements\n\n- R001: Deliver {title}.\n\n## Features\n\n### F001: Core\n**Requirements:** R001\n\n## Tasks\n\n### T001: Complete {title}\n**Feature:** F001\n**Priority:** high\n**Acceptance criteria:**\n- {title} finishes.\n**Verification:**\n- `cargo test`\n"
         )
     };
 

@@ -296,6 +296,7 @@ pub fn map_store_error(err: &StoreError, forbidden_paths: &[&Path]) -> ApiError 
         | StoreError::InvalidAttestation(_)
         | StoreError::InvalidLease(_)
         | StoreError::InvalidTaskRevision { .. }
+        | StoreError::IneffectivePrdChecks { .. }
         | StoreError::Json(_) => ApiError::with_forbidden_paths(
             StatusCode::BAD_REQUEST,
             "invalid_request",

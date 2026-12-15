@@ -315,7 +315,9 @@ impl From<&StoreError> for RefusalKind {
             StoreError::NotInitialized(_) => Kind::NotInitialized,
             StoreError::AlreadyInitialized(_) => Kind::AlreadyInitialized,
             StoreError::AlreadyExists { .. } => Kind::AlreadyExists,
-            StoreError::PrdPrerequisiteCycle { .. } => Kind::InvalidInput,
+            StoreError::PrdPrerequisiteCycle { .. } | StoreError::IneffectivePrdChecks { .. } => {
+                Kind::InvalidInput
+            }
             StoreError::UnmetPrdPrerequisites { .. } => Kind::UnmetPrdPrerequisites,
             StoreError::Transition(TransitionError::InvalidTaskTransition { .. }) => {
                 Kind::InvalidInput

@@ -412,10 +412,26 @@ fn ineffective_checks_and_invalid_input_leave_no_task_or_list() {
         "git --no-pager diff --check",
         "git diff --check -- version",
         "git diff --check",
+        "node --test",
+        "node --test tests/math.test.mjs",
+        "bun test",
+        "deno test tests/a.ts",
     ] {
         assert!(
             anvil_core::gates::is_effective_small_check(valid),
             "{valid}"
+        );
+    }
+    for rejected in [
+        "node --test -e \"0\"",
+        "node --test --dry-run",
+        "node --test --help",
+        "node --test /dev/null",
+        "node -e \"0\"",
+    ] {
+        assert!(
+            !anvil_core::gates::is_effective_small_check(rejected),
+            "expected rejected: {rejected}"
         );
     }
     let before = store.canonical_snapshot().unwrap();
