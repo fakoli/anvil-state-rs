@@ -266,6 +266,20 @@ fn t104_broken_requirement_creates_high_priority_task_with_feature_checks_and_ch
     assert_eq!(task.priority, TaskPriority::High);
     assert_eq!(task.status, TaskStatus::Ready);
     assert!(!task.unplanned, "closing review task must not be unplanned");
+    assert!(
+        task.closing_review,
+        "closing review flag must be projected (F03)"
+    );
+
+    // F01: ClosingReview tasks must pass `inspect_evidence_source` against the approved PRD
+    // so `submit()` and `apply(--approve)` never fail with OwningPrdLineageMismatch.
+    let parsed_prd = parse_prd(MULTI_FEATURE_PRD).unwrap();
+    assert!(
+        store
+            .inspect_evidence_source(&task, Some(&parsed_prd))
+            .is_ok(),
+        "ClosingReview task must be accepted by inspect_evidence_source"
+    );
 
     // Repair packet includes the exact `git cherry-pick <refs/anvil/closing/...>` instruction.
     let packet =
@@ -346,7 +360,8 @@ fn t104_low_impact_out_of_plan_links_covering_open_task_rejects_shared_file_only
                 prd_id: prd_id.clone(),
                 title: "Retry jitter overflows unsigned duration on backoff".to_owned(),
                 user_impact: "Exponential backoff panics when jitter saturates".to_owned(),
-                test_command: "cargo test --locked -p retry --test jitter_overflow_tdd".to_owned(),
+                // F02: Counted runner command rejected by `is_effective_small_check` must still route cleanly!
+                test_command: "npx --no-install vitest run tests/jitter.test.ts".to_owned(),
                 requirement_id: None,
                 high_impact: false,
                 test_commit_ref: None,
@@ -391,7 +406,7 @@ fn t104_low_impact_out_of_plan_links_covering_open_task_rejects_shared_file_only
             assert_eq!(*priority, TaskPriority::Low);
             assert_eq!(
                 checks,
-                &vec!["cargo test --locked -p retry --test jitter_overflow_tdd".to_owned()]
+                &vec!["npx --no-install vitest run tests/jitter.test.ts".to_owned()]
             );
             let created = store.get_task(task_id).unwrap();
             assert_eq!(created.priority, TaskPriority::Low);
@@ -408,7 +423,9 @@ fn t104_high_impact_out_of_plan_and_agent_dispute_show_single_inbox_entry_with_n
     let (store, prd_id, review_id, actor, now) = setup_store_with_completed_review(dir.path());
     let tasks_before = store.list_tasks().unwrap().len();
 
-    // Finding 1: high-impact out-of-plan -> waits in owner inbox, NO task created.
+    // Finding 1: high-impact out-of-plan with an untrusted `linked_task_id` -> waits in owner
+    // inbox, clears `linked_task_id`, NO task created, and cannot be hijacked by dispute (F04).
+    let unrelated_task = TaskId::new("closing-t104:T001").unwrap();
     let _ = store
         .record_closing_finding(
             ClosingFindingRecordedData {
@@ -423,7 +440,7 @@ fn t104_high_impact_out_of_plan_and_agent_dispute_show_single_inbox_entry_with_n
                 test_commit_ref: None,
                 status: ClosingFindingStatus::Confirmed,
                 status_reason: None,
-                linked_task_id: None,
+                linked_task_id: Some(unrelated_task.clone()),
                 disputed_reason: None,
             },
             actor.clone(),
@@ -472,20 +489,28 @@ fn t104_high_impact_out_of_plan_and_agent_dispute_show_single_inbox_entry_with_n
         ClosingOwnerInboxKind::HighImpactOutOfPlan
     );
 
-    // Agent disputes Finding 2 by blocking its corrective task with a reason.
-    let low_task_id = summary.created_tasks[0].clone();
-    let disputed_id = dispute_closing_finding_on_task_block(
+    // F04: Blocking the unrelated task supplied by the reviewer must NOT hijack F001.
+    let hijacked = dispute_closing_finding_on_task_block(
         &store,
-        &low_task_id,
-        "Test assumes 80-column terminal but spec targets 100 columns",
+        &unrelated_task,
+        "unrelated block",
         &actor,
         now.checked_add_secs(3).unwrap(),
     )
     .unwrap();
-    assert_eq!(
-        disputed_id.as_deref(),
-        Some(format!("{review_id}-F002").as_str())
-    );
+    assert!(hijacked.is_empty());
+
+    // Agent disputes Finding 2 by blocking its corrective task with a reason.
+    let low_task_id = summary.created_tasks[0].clone();
+    let disputed_ids = dispute_closing_finding_on_task_block(
+        &store,
+        &low_task_id,
+        "Test assumes 80-column terminal but spec targets 100 columns",
+        &actor,
+        now.checked_add_secs(4).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(disputed_ids, vec![format!("{review_id}-F002")]);
 
     // Calling dispute again still produces a single inbox entry for that finding.
     let _ = dispute_closing_finding_on_task_block(
@@ -493,7 +518,7 @@ fn t104_high_impact_out_of_plan_and_agent_dispute_show_single_inbox_entry_with_n
         &low_task_id,
         "Test assumes 80-column terminal but spec targets 100 columns",
         &actor,
-        now.checked_add_secs(4).unwrap(),
+        now.checked_add_secs(5).unwrap(),
     )
     .unwrap();
 
@@ -509,6 +534,36 @@ fn t104_high_impact_out_of_plan_and_agent_dispute_show_single_inbox_entry_with_n
         ClosingOwnerInboxKind::DisputedByAgent { task_id, disputed_reason }
             if task_id == &low_task_id && disputed_reason.contains("80-column")
     )));
+
+    // F06: Superseding the review removes its AwaitingOwner findings from the owner inbox.
+    let existing_rev = store
+        .list_closing_reviews(Some(&prd_id))
+        .unwrap()
+        .into_iter()
+        .find(|r| r.review_id == review_id)
+        .unwrap();
+    let _ = store
+        .record_closing_review(
+            ClosingReviewRecordedData {
+                review_id: existing_rev.review_id,
+                prd_id: existing_rev.prd_id,
+                approved_revision: existing_rev.approved_revision,
+                result_key: existing_rev.result_key,
+                task_commits: existing_rev.task_commits,
+                integrated_commit: existing_rev.integrated_commit,
+                status: ClosingReviewStatus::Superseded,
+                manual: existing_rev.manual,
+                reason: Some("superseded".to_owned()),
+                requirement_results: Vec::new(),
+            },
+            actor,
+            now.checked_add_secs(6).unwrap(),
+        )
+        .unwrap();
+    assert!(
+        list_owner_closing_inbox(&store).unwrap().is_empty(),
+        "superseded review findings must not remain in owner inbox"
+    );
 }
 
 #[test]
@@ -612,6 +667,7 @@ fn t104_restart_and_duplicate_routing_preserve_single_task_excluded_from_unplann
     assert_eq!(replayed_task.priority, TaskPriority::High);
     assert_eq!(replayed_task.status, TaskStatus::Ready);
     assert!(!replayed_task.unplanned);
+    assert!(replayed_task.closing_review);
     let replayed_findings = store.list_closing_findings(Some(&review_id)).unwrap();
     assert_eq!(replayed_findings.len(), 1);
     assert_eq!(replayed_findings[0].linked_task_id, Some(task_id));

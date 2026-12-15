@@ -525,7 +525,10 @@ fn plan_parsed_with_expected_revision(
     // Withdraw removed pre-claim tasks on revision apply; leave removed active tasks available to their holder.
     if is_revision_apply {
         for existing in &existing_views {
-            if existing.unplanned || parsed_ids.contains(&existing.task_id) {
+            if existing.unplanned
+                || existing.closing_review
+                || parsed_ids.contains(&existing.task_id)
+            {
                 continue;
             }
             if existing.status.is_editable() && existing.active_claim_id.is_none() {

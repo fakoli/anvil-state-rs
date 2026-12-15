@@ -822,6 +822,17 @@ fn optional_prefix(text: &str, mut end: usize) -> &str {
     &text[..end]
 }
 
+/// Format the canonical first-line finding marker embedded in closing-review repair task
+/// descriptions (`v0.6-delivery-closing:T104`, `F11`).
+#[must_use]
+pub fn closing_finding_marker(review_id: &str, finding_id: &str) -> String {
+    format!(
+        "Closing finding: {} / {}",
+        sanitize_single_line(review_id),
+        sanitize_single_line(finding_id)
+    )
+}
+
 /// Format the canonical `git cherry-pick` instruction for a preserved closing-review test commit
 /// (`v0.6-delivery-closing:T104`, `R009`, `R010`).
 #[must_use]
@@ -840,11 +851,7 @@ pub fn closing_review_repair_description(
     test_commit_ref: Option<&str>,
 ) -> String {
     let mut parts = Vec::new();
-    parts.push(format!(
-        "Closing finding: {} / {}",
-        sanitize_single_line(review_id),
-        sanitize_single_line(finding_id)
-    ));
+    parts.push(closing_finding_marker(review_id, finding_id));
     let impact = sanitize_multiline(&redact_text(user_impact));
     if !impact.is_empty() {
         parts.push(impact);

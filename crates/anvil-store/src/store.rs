@@ -989,9 +989,10 @@ impl Store {
                 ],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )?;
-            let manual =
-                origin.as_deref() == Some("manual") || (origin.is_none() && added_after_content);
-            if !manual {
+            let allowed_non_prd_origin =
+                matches!(origin.as_deref(), Some("manual" | "closing_review"))
+                    || (origin.is_none() && added_after_content);
+            if !allowed_non_prd_origin {
                 return Err(stale("The approved PRD omits a planned or historical task. Restore the task and approve the revised PRD before proceeding.").into());
             }
         }
@@ -1210,10 +1211,15 @@ impl Store {
                 let title =
                     validate_single_line_task_text(&task_id, "title", title, MAX_TITLE_BYTES)?;
                 validate_safe_multiline_text_field("description", description, 4096, true)?;
-                if checks.is_empty() {
+                if checks.is_empty()
+                    || checks.len() > anvil_core::verify::MAX_VERIFICATION_COMMANDS
+                {
                     return Err(StoreError::InvalidTaskRevision {
                         task_id: task_id.to_string(),
-                        reason: SMALL_CHECK_HINT.into(),
+                        reason: format!(
+                            "closing-review task must declare 1..={} verification checks",
+                            anvil_core::verify::MAX_VERIFICATION_COMMANDS
+                        ),
                     });
                 }
                 let mut deduped_checks = Vec::with_capacity(checks.len());
@@ -1224,10 +1230,11 @@ impl Store {
                         raw_check,
                         MAX_COMMAND_BYTES,
                     )?;
-                    if !anvil_core::gates::is_effective_small_check(&check) {
+                    if anvil_core::is_collect_only_test_command(&check) {
                         return Err(StoreError::InvalidTaskRevision {
                             task_id: task_id.to_string(),
-                            reason: SMALL_CHECK_HINT.into(),
+                            reason: "collect-only or list-only commands cannot be closing-review checks"
+                                .into(),
                         });
                     }
                     if !deduped_checks.contains(&check) {
