@@ -203,7 +203,8 @@ pub fn illegal_transition_refusal(task_id: &TaskId, from: TaskStatus, to: TaskSt
         TaskStatus::NeedsReview
         | TaskStatus::Accepted
         | TaskStatus::Rejected
-        | TaskStatus::Closed => {
+        | TaskStatus::Closed
+        | TaskStatus::Withdrawn => {
             format!("anvil-rs show {task_id}")
         }
     };

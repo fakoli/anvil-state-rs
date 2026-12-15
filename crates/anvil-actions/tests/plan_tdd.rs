@@ -419,6 +419,7 @@ fn historical_plans_are_drafted_until_their_recorded_status_changes() {
                 required_commands: vec!["cargo test".into()],
                 ..Default::default()
             },
+            approved_prd_revision: None,
         }),
     )
     .unwrap();
@@ -1050,5 +1051,368 @@ Task only has echo ok.
     assert_eq!(
         store.get_prd(&mixed_id).unwrap().status,
         PrdStatus::Approved
+    );
+}
+
+#[test]
+fn t004_apply_approved_revision_three_task_example_withdrawal_and_unchanged_zero_events() {
+    use anvil_actions::plan::plan_approved;
+    use anvil_core::{PrdId, TaskId, TaskStatus, parse_prd};
+    use anvil_store::ParsedPrdSyncMetadata;
+    let (_dir, store) = fixture();
+    let now = Timestamp::now();
+    let prd_id = PrdId::new("PRD-rev-apply").unwrap();
+    let authority = ApprovalAuthority::human_confirmed(actor());
+    let holder_a = ActorId::new("worker-a").unwrap();
+    let holder_b = ActorId::new("worker-b").unwrap();
+
+    let v1_md = "\
+# Project: Revision Apply
+
+## Summary
+
+Apply approved revisions across ready, claimed, done, and removed tasks.
+
+## Goals
+
+- Apply R006 atomically.
+
+## Requirements
+
+- R001: Handle ready, claimed, done, and removed tasks cleanly.
+
+## Features
+
+### F001: Lifecycle
+**Requirements:** R001
+
+## Tasks
+
+### T001: Ready task
+**Feature:** F001
+**Priority:** high
+**Acceptance criteria:**
+- Ready v1 criterion.
+**Verification:**
+- `cargo test`
+
+### T002: Claimed task
+**Feature:** F001
+**Priority:** high
+**Acceptance criteria:**
+- Claimed v1 criterion.
+**Verification:**
+- `cargo test`
+
+### T003: Done task
+**Feature:** F001
+**Priority:** high
+**Acceptance criteria:**
+- Done v1 criterion.
+**Verification:**
+- `cargo test`
+
+### T004: Removed ready task
+**Feature:** F001
+**Priority:** low
+**Acceptance criteria:**
+- Will be removed while ready.
+**Verification:**
+- `cargo test`
+
+### T005: Removed in-progress task
+**Feature:** F001
+**Priority:** low
+**Acceptance criteria:**
+- Will be removed while in progress.
+**Verification:**
+- `cargo test`
+";
+
+    store
+        .sync_prd_bytes(
+            prd_id.clone(),
+            v1_md.as_bytes(),
+            ParsedPrdSyncMetadata::from_parsed_prd(&parse_prd(v1_md).unwrap()),
+            actor(),
+            now,
+        )
+        .unwrap();
+    let rev1 = store.get_prd(&prd_id).unwrap();
+    approve(&store, &rev1, None, Some(&authority), actor(), now).unwrap();
+    let out1 = plan_approved(&store, &prd_id, false, actor(), now).unwrap();
+    assert_eq!(out1.created_tasks.len(), 5);
+
+    // Unchanged PRD planned again -> ZERO new events!
+    let events_before_noop = std::fs::read(store.events_log_path()).unwrap();
+    let out_noop = plan_approved(&store, &prd_id, false, actor(), now).unwrap();
+    assert!(out_noop.created_tasks.is_empty());
+    assert!(out_noop.updated_tasks.is_empty());
+    assert!(out_noop.withdrawn_tasks.is_empty());
+    assert_eq!(
+        std::fs::read(store.events_log_path()).unwrap(),
+        events_before_noop,
+        "re-planning unchanged PRD must append zero events"
+    );
+
+    let t1 = TaskId::new("rev-apply:T001").unwrap();
+    let t2 = TaskId::new("rev-apply:T002").unwrap();
+    let t3 = TaskId::new("rev-apply:T003").unwrap();
+    let t4 = TaskId::new("rev-apply:T004").unwrap();
+    let t5 = TaskId::new("rev-apply:T005").unwrap();
+    let t6 = TaskId::new("rev-apply:T006").unwrap();
+
+    // Claim T002 (Claimed), complete T003 (Done), claim + progress T005 (InProgress).
+    let clm2 = anvil_core::ClaimId::new("CLM-t004-2").unwrap();
+    store
+        .claim_task(anvil_store::ClaimTaskInput {
+            task_id: t2.clone(),
+            claim_id: clm2.clone(),
+            holder: holder_a.clone(),
+            identity: Default::default(),
+            lease_ttl_secs: 600,
+            max_claim_age_secs: 2400,
+            now,
+        })
+        .unwrap();
+    let clm3 = anvil_core::ClaimId::new("CLM-t004-3").unwrap();
+    store
+        .claim_task(anvil_store::ClaimTaskInput {
+            task_id: t3.clone(),
+            claim_id: clm3.clone(),
+            holder: holder_a.clone(),
+            identity: Default::default(),
+            lease_ttl_secs: 600,
+            max_claim_age_secs: 2400,
+            now,
+        })
+        .unwrap();
+    let reuse_inputs = anvil_core::CheckReuseInputs {
+        tree: "1".repeat(40),
+        command: "cargo test".to_owned(),
+        working_dir_rel: ".".to_owned(),
+        os: "linux-x86_64".to_owned(),
+        program_version: "cargo 1.98".to_owned(),
+        setup_commands: Vec::new(),
+        check_env: Default::default(),
+    };
+    let reuse_key = reuse_inputs.reuse_key().unwrap();
+    store
+        .commit_automatic_submit_pass(
+            &t3,
+            Some(&clm3),
+            vec![anvil_core::CheckCompletedData {
+                result_id: "chkres-t004-3".to_owned(),
+                check_id: None,
+                task_id: t3.clone(),
+                claim_id: Some(clm3.clone()),
+                commit_sha: Some("2".repeat(40)),
+                reuse_inputs,
+                reuse_key,
+                outcome: anvil_core::CheckOutcomeKind::Passed,
+                exit_code: Some(0),
+                attempt_count: 1,
+                test_count: Some(1),
+                output_extract: "1 passed".to_owned(),
+                next_step: None,
+                reused_from_result_id: None,
+                duration_ms: 5,
+            }],
+            holder_a.clone(),
+            now,
+        )
+        .unwrap();
+    let clm5 = anvil_core::ClaimId::new("CLM-t004-5").unwrap();
+    store
+        .claim_task(anvil_store::ClaimTaskInput {
+            task_id: t5.clone(),
+            claim_id: clm5.clone(),
+            holder: holder_b.clone(),
+            identity: Default::default(),
+            lease_ttl_secs: 600,
+            max_claim_age_secs: 2400,
+            now,
+        })
+        .unwrap();
+    store
+        .record_progress(anvil_store::RecordProgressInput {
+            task_id: t5.clone(),
+            claim_id: clm5.clone(),
+            actor: holder_b.clone(),
+            expected_generation: Some(1),
+            session_id: None,
+            phase: "implementing".to_owned(),
+            summary: "halfway done".to_owned(),
+            files_touched: Vec::new(),
+            now,
+        })
+        .unwrap();
+    assert_eq!(store.get_task(&t5).unwrap().status, TaskStatus::InProgress);
+
+    // Revise PRD: change T001, T002, T003; remove T004 & T005; add T006.
+    let v2_md = "\
+# Project: Revision Apply
+
+## Summary
+
+Apply approved revisions across ready, claimed, done, and removed tasks.
+
+## Goals
+
+- Apply R006 atomically.
+
+## Requirements
+
+- R001: Handle ready, claimed, done, and removed tasks cleanly.
+
+## Features
+
+### F001: Lifecycle
+**Requirements:** R001
+
+## Tasks
+
+### T001: Ready task
+**Feature:** F001
+**Priority:** high
+**Acceptance criteria:**
+- Ready v2 updated criterion.
+**Verification:**
+- `cargo test`
+
+### T002: Claimed task
+**Feature:** F001
+**Priority:** high
+**Acceptance criteria:**
+- Claimed v2 updated criterion.
+**Verification:**
+- `cargo test`
+
+### T003: Done task
+**Feature:** F001
+**Priority:** high
+**Acceptance criteria:**
+- Done v2 criterion should not mutate completed rev 1 task.
+**Verification:**
+- `cargo test`
+
+### T006: Newly added task
+**Feature:** F001
+**Priority:** medium
+**Acceptance criteria:**
+- New rev 2 task ready.
+**Verification:**
+- `cargo test`
+";
+
+    let preview = anvil_actions::plan::preview_prd_revision(&store, &prd_id, v2_md)
+        .unwrap()
+        .unwrap();
+    assert_eq!(preview.added.len(), 1);
+    assert_eq!(preview.changed.len(), 3);
+    assert_eq!(preview.removed.len(), 2);
+
+    store
+        .sync_prd_bytes(
+            prd_id.clone(),
+            v2_md.as_bytes(),
+            ParsedPrdSyncMetadata::from_parsed_prd(&parse_prd(v2_md).unwrap()),
+            actor(),
+            now.checked_add_secs(1).unwrap(),
+        )
+        .unwrap();
+    let rev2 = store.get_prd(&prd_id).unwrap();
+    approve(
+        &store,
+        &rev2,
+        None,
+        Some(&authority),
+        actor(),
+        now.checked_add_secs(2).unwrap(),
+    )
+    .unwrap();
+
+    let out2 = plan_approved(
+        &store,
+        &prd_id,
+        false,
+        actor(),
+        now.checked_add_secs(3).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(out2.created_tasks, vec![t6.clone()]);
+    assert_eq!(out2.updated_tasks, vec![t1.clone()]);
+    assert_eq!(out2.notified_claimed_tasks, vec![t2.clone()]);
+    assert_eq!(out2.withdrawn_tasks, vec![t4.clone()]);
+    assert_eq!(out2.completed_earlier_revision, vec![(t3.clone(), Some(1))]);
+
+    // T001 updated in place with rev 2 criteria.
+    let updated_t1 = store.get_task(&t1).unwrap();
+    assert_eq!(updated_t1.status, TaskStatus::Ready);
+    assert_eq!(
+        updated_t1.acceptance_criteria,
+        vec!["Ready v2 updated criterion.".to_owned()]
+    );
+    assert_eq!(updated_t1.approved_prd_revision, Some(2));
+
+    // T002 preserved active claim, requires fresh resubmit, and notified holder_a.
+    let updated_t2 = store.get_task(&t2).unwrap();
+    assert_eq!(updated_t2.active_claim_id, Some(clm2));
+    assert_eq!(updated_t2.resubmission_required_revision, Some(2));
+    let notices =
+        anvil_core::inspect_open_notices(store.state_dir(), Some(holder_a.as_str()), false)
+            .unwrap();
+    assert!(
+        notices
+            .iter()
+            .any(|n| n.code == "task_revision_resubmit_required"),
+        "claimed holder must receive resubmit notice: {notices:?}"
+    );
+
+    // T003 left intact against rev 1.
+    let kept_t3 = store.get_task(&t3).unwrap();
+    assert_eq!(kept_t3.status, TaskStatus::Done);
+    assert_eq!(kept_t3.approved_prd_revision, Some(1));
+    assert_eq!(
+        kept_t3.acceptance_criteria,
+        vec!["Done v1 criterion.".to_owned()]
+    );
+
+    // T004 withdrawn (`claim` rejected); T005 remains InProgress for holder_b.
+    assert_eq!(store.get_task(&t4).unwrap().status, TaskStatus::Withdrawn);
+    assert!(
+        store
+            .claim_task(anvil_store::ClaimTaskInput {
+                task_id: t4.clone(),
+                claim_id: anvil_core::ClaimId::new("CLM-withdrawn-fail").unwrap(),
+                holder: holder_a.clone(),
+                identity: Default::default(),
+                lease_ttl_secs: 600,
+                max_claim_age_secs: 2400,
+                now: now.checked_add_secs(4).unwrap(),
+            })
+            .is_err()
+    );
+    let kept_t5 = store.get_task(&t5).unwrap();
+    assert_eq!(kept_t5.status, TaskStatus::InProgress);
+    assert_eq!(kept_t5.active_claim_id, Some(clm5));
+
+    // Re-planning rev 2 again records ZERO new events!
+    let events_after_rev2 = std::fs::read(store.events_log_path()).unwrap();
+    let out_repeat = plan_approved(
+        &store,
+        &prd_id,
+        false,
+        actor(),
+        now.checked_add_secs(5).unwrap(),
+    )
+    .unwrap();
+    assert!(out_repeat.created_tasks.is_empty());
+    assert!(out_repeat.updated_tasks.is_empty());
+    assert!(out_repeat.withdrawn_tasks.is_empty());
+    assert_eq!(
+        std::fs::read(store.events_log_path()).unwrap(),
+        events_after_rev2,
+        "re-planning already-applied rev 2 must append zero events"
     );
 }

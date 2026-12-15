@@ -322,7 +322,7 @@ fn transitions_strict_evidence_gate_is_on_by_default_and_enforces_full_lifecycle
     );
 
     // Dead `stale` task status is permanently absent
-    assert_eq!(TaskStatus::ALL.len(), 12);
+    assert_eq!(TaskStatus::ALL.len(), 13);
     assert!(serde_json::from_str::<TaskStatus>(r#""stale""#).is_err());
 
     // PRD lifecycle (permanent approval requires explicit human authority)

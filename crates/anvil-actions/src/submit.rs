@@ -903,7 +903,7 @@ pub fn submit_automatic(
         status: PendingCheckStatus::Queued,
         worker_attempts: 0,
         worker_pid: None,
-        fresh: request.fresh,
+        fresh: request.fresh || task.resubmission_required_revision.is_some(),
     };
     store.record_check_queued(queued_data.clone(), request.actor.clone(), now)?;
 

@@ -721,3 +721,87 @@ fn f07_f08_f09_atomic_block_streak_reset_on_reopen_display_next_and_session_cust
         "reopen_blocked_task must reject bidi control chars"
     );
 }
+
+#[test]
+fn t102_withdrawn_state_replay_and_claim_rejection() {
+    let tmp = TempDir::new().unwrap();
+    let state_dir = tmp.path().join("state");
+    let (store, ids, actor, ts) = setup(&state_dir, 2);
+    let ready_id = &ids[0];
+    let claimed_id = &ids[1];
+
+    // Claim the second task -> withdrawing an active task must be rejected.
+    let _cid = claim_one(&store, claimed_id, "CLM-t102-active", &actor, ts);
+    assert!(
+        store
+            .transition_task(
+                claimed_id,
+                TaskStatus::Withdrawn,
+                Some("Attempted withdraw on claimed task".to_owned()),
+                actor.clone(),
+                ts.checked_add_secs(1).unwrap(),
+            )
+            .is_err(),
+        "claimed task must not transition to withdrawn"
+    );
+
+    // Withdraw the Ready task -> succeeds and replays cleanly to Withdrawn.
+    store
+        .transition_task(
+            ready_id,
+            TaskStatus::Withdrawn,
+            Some("Removed in revised PRD".to_owned()),
+            actor.clone(),
+            ts.checked_add_secs(2).unwrap(),
+        )
+        .unwrap();
+
+    let (replayed, _) = Store::replay_from_empty(&state_dir).unwrap();
+    let withdrawn_task = replayed.get_task(ready_id).unwrap();
+    assert_eq!(withdrawn_task.status, TaskStatus::Withdrawn);
+
+    // Claiming a withdrawn task is rejected, and `next` does not offer it.
+    assert!(
+        replayed
+            .claim_task(ClaimTaskInput {
+                task_id: ready_id.clone(),
+                claim_id: ClaimId::new("CLM-t102-withdrawn").unwrap(),
+                holder: actor.clone(),
+                identity: ClaimIdentity::default(),
+                lease_ttl_secs: 600,
+                max_claim_age_secs: 2400,
+                now: ts.checked_add_secs(3).unwrap(),
+            })
+            .is_err(),
+        "claim on withdrawn task must be rejected"
+    );
+    assert!(
+        anvil_actions::claims::next(
+            &state_dir,
+            None,
+            &actor,
+            None,
+            ts.checked_add_secs(3).unwrap(),
+            tmp.path(),
+        )
+        .unwrap()
+        .is_none(),
+        "next must not offer withdrawn tasks"
+    );
+
+    // All transitions OUT of Withdrawn are rejected.
+    for target in TaskStatus::ALL {
+        assert!(
+            replayed
+                .transition_task(
+                    ready_id,
+                    target,
+                    Some("attempted escape from withdrawn".to_owned()),
+                    actor.clone(),
+                    ts.checked_add_secs(4).unwrap(),
+                )
+                .is_err(),
+            "transition withdrawn -> {target} must be rejected"
+        );
+    }
+}

@@ -1956,6 +1956,7 @@ fn concurrency_replay_rejects_smuggled_conflict_group_path_and_zero_generation()
                 conflict_groups: Vec::new(),
                 depends_on: Vec::new(),
                 verification_contract: VerificationContract::default(),
+                approved_prd_revision: None,
             }),
         )
         .unwrap();

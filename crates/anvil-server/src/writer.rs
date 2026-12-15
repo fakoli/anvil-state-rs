@@ -1387,6 +1387,7 @@ fn exec_confirm_plan_prd(
     let plan::PlanOutcome {
         created_tasks,
         existing_tasks,
+        ..
     } = result.outcome;
     let total_tasks = created_tasks.len() + existing_tasks.len();
     let warning_count = u64::try_from(llm_warnings.len()).unwrap_or(u64::MAX);

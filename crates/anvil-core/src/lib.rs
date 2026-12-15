@@ -20,6 +20,7 @@ pub mod prd_parser;
 pub mod readiness;
 pub mod redact;
 pub mod rejection;
+pub mod revision_diff;
 pub mod time;
 pub mod transitions;
 pub mod verify;
@@ -126,6 +127,10 @@ pub use rejection::{
     MAX_REJECTION_QUALITY_FINDINGS, RejectionCategory, RejectionDerivationInput, RejectionError,
     RejectionProcessPredicate, RejectionQualityFindingCode, RejectionReasonCode,
     TaskRejectionProvenance, derive_task_rejection_provenance,
+};
+pub use revision_diff::{
+    AddedTaskDiff, ChangedTaskDiff, PrdRevisionDiff, RemovedTaskDiff, TaskFieldChange,
+    diff_prd_revisions,
 };
 pub use time::Timestamp;
 pub use transitions::{

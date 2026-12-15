@@ -10035,3 +10035,207 @@ Verify approval refuses tasks whose checks cannot fail.
     assert!(ok_a3, "mixed `true` + `cargo test` must be accepted: {a3}");
     assert_eq!(a3["data"]["status"], "approved");
 }
+
+#[test]
+fn t003_t004_cli_prd_approve_preview_and_plan_revision_apply() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    let home = dir.path().join("home");
+    let state = dir.path().join("state");
+    fs::create_dir_all(&repo).unwrap();
+    fs::create_dir_all(&home).unwrap();
+    for args in [
+        &["init", "-b", "main"][..],
+        &["config", "user.name", "Test"][..],
+        &["config", "user.email", "test@example.test"][..],
+        &["commit", "--allow-empty", "-m", "init"][..],
+    ] {
+        assert!(
+            Command::new("git")
+                .args(args)
+                .current_dir(&repo)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+
+    assert!(run_json_in_dir(&repo, &home, &state, &["init", "--name", "Rev Apply CLI"]).0);
+    let prd_file = repo.join("prd.md");
+    let v1_md = "\
+# Project: CLI Rev Apply
+
+## Summary
+
+Verify CLI approve preview and plan revision apply.
+
+## Goals
+
+- Keep CLI revision workflow transparent.
+
+## Requirements
+
+- R001: Preview and apply PRD revisions cleanly.
+
+## Features
+
+### F001: Revision
+**Requirements:** R001
+
+## Tasks
+
+### T001: Ready item
+**Feature:** F001
+**Priority:** high
+**Acceptance criteria:**
+- Ready v1 criterion.
+**Verification:**
+- `test -f prd.md`
+
+### T002: Claimed item
+**Feature:** F001
+**Priority:** high
+**Acceptance criteria:**
+- Claimed v1 criterion.
+**Verification:**
+- `test -f prd.md`
+
+### T003: Removed item
+**Feature:** F001
+**Priority:** low
+**Acceptance criteria:**
+- Will be withdrawn on rev 2.
+**Verification:**
+- `test -f prd.md`
+";
+    fs::write(&prd_file, v1_md).unwrap();
+    let (ok_p1, p1) = run_json_in_dir(
+        &repo,
+        &home,
+        &state,
+        &["prd", "parse", "--file", prd_file.to_str().unwrap()],
+    );
+    assert!(ok_p1, "{p1}");
+    let rev1_sha = p1["data"]["source_sha256"].as_str().unwrap().to_owned();
+    assert!(run_json_in_dir(&repo, &home, &state, &["prd", "approve"]).0);
+    assert!(run_json_in_dir(&repo, &home, &state, &["plan"]).0);
+
+    // Claim T002 as `worker-cli`.
+    assert!(
+        run_json_in_dir(
+            &repo,
+            &home,
+            &state,
+            &["--actor", "worker-cli", "claim", "T002"]
+        )
+        .0
+    );
+
+    // Revise PRD: change T001 & T002, remove T003, add T004.
+    let v2_md = "\
+# Project: CLI Rev Apply
+
+## Summary
+
+Verify CLI approve preview and plan revision apply.
+
+## Goals
+
+- Keep CLI revision workflow transparent.
+
+## Requirements
+
+- R001: Preview and apply PRD revisions cleanly.
+
+## Features
+
+### F001: Revision
+**Requirements:** R001
+
+## Tasks
+
+### T001: Ready item
+**Feature:** F001
+**Priority:** high
+**Acceptance criteria:**
+- Ready v2 updated criterion.
+**Verification:**
+- `test -f prd.md`
+
+### T002: Claimed item
+**Feature:** F001
+**Priority:** high
+**Acceptance criteria:**
+- Claimed v2 updated criterion.
+**Verification:**
+- `test -f prd.md`
+
+### T004: Added item
+**Feature:** F001
+**Priority:** medium
+**Acceptance criteria:**
+- Added in rev 2.
+**Verification:**
+- `test -f prd.md`
+";
+    fs::write(&prd_file, v2_md).unwrap();
+    let (ok_p2, p2) = run_json_in_dir(
+        &repo,
+        &home,
+        &state,
+        &[
+            "prd",
+            "parse",
+            "--file",
+            prd_file.to_str().unwrap(),
+            "--base-revision",
+            "1",
+            "--base-digest",
+            &rev1_sha,
+        ],
+    );
+    assert!(ok_p2, "{p2}");
+
+    // `prd approve` displays the revision effect preview in JSON.
+    let (ok_app2, app2) = run_json_in_dir(&repo, &home, &state, &["prd", "approve"]);
+    assert!(ok_app2, "{app2}");
+    assert_eq!(
+        app2["data"]["revision_effect"]["added"][0]["task_id"],
+        "T004"
+    );
+    assert_eq!(
+        app2["data"]["revision_effect"]["changed"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(
+        app2["data"]["revision_effect"]["removed"][0]["task_id"],
+        "T003"
+    );
+
+    // `plan` applies rev 2 atomically: updates T001, notifies worker-cli for T002, withdraws T003, creates T004.
+    let (ok_plan2, plan2) = run_json_in_dir(&repo, &home, &state, &["plan"]);
+    assert!(ok_plan2, "{plan2}");
+    assert_eq!(plan2["data"]["created_count"], 1);
+    assert_eq!(plan2["data"]["updated_count"], 1);
+    assert_eq!(plan2["data"]["notified_claimed_count"], 1);
+    assert_eq!(plan2["data"]["withdrawn_count"], 1);
+
+    // Holder's next command (`status`) surfaces the resubmission notice!
+    let (ok_st, st) = run_json_in_dir(&repo, &home, &state, &["--actor", "worker-cli", "status"]);
+    assert!(ok_st, "{st}");
+    assert!(
+        st["data"]["notices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|n| n["code"] == "task_revision_resubmit_required"),
+        "holder next command must receive resubmit notice: {st}"
+    );
+
+    // Withdrawn T003 cannot be claimed.
+    let (ok_clm3, clm3) = run_json_in_dir(&repo, &home, &state, &["claim", "T003"]);
+    assert!(!ok_clm3, "claiming withdrawn T003 must fail: {clm3}");
+}

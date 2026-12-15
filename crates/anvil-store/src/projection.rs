@@ -78,11 +78,22 @@ fn task_select_columns(conn: &Connection) -> Result<String, StoreError> {
     } else {
         "NULL"
     };
+    let approved_prd_rev_expr = if cols.contains("approved_prd_revision") {
+        "approved_prd_revision"
+    } else {
+        "NULL"
+    };
+    let resubmit_rev_expr = if cols.contains("resubmission_required_revision") {
+        "resubmission_required_revision"
+    } else {
+        "NULL"
+    };
     Ok(format!(
         "task_id, prd_id, title, {desc_expr}, {prio_expr}, {rev_expr}, status, \
          acceptance_criteria_json, verification_contract_json, depends_on_json, \
          conflict_files_json, conflict_groups_json, active_claim_id, block_reason, \
-         {closure_expr}, created_at, updated_at, prd_id IN ({SMALL_OWNER_QUERY})"
+         {closure_expr}, created_at, updated_at, prd_id IN ({SMALL_OWNER_QUERY}), \
+         {approved_prd_rev_expr}, {resubmit_rev_expr}"
     ))
 }
 
@@ -563,13 +574,26 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
             let conflict_json = canonical_json_string(&data.conflict_files)?;
             let groups_json = canonical_json_string(&data.conflict_groups)?;
             let priority = data.priority.unwrap_or_default().as_str();
+            let approved_prd_rev_i64 = data
+                .approved_prd_revision
+                .map(|r| {
+                    i64::try_from(r).map_err(|_| {
+                        projection_invariant(
+                            event.seq,
+                            format!("task_created approved_prd_revision {r} exceeds i64::MAX"),
+                        )
+                    })
+                })
+                .transpose()?;
             tx.execute(
                 "INSERT INTO tasks (
                     task_id, prd_id, title, description, priority, revision, status,
                     acceptance_criteria_json, verification_contract_json,
                     depends_on_json, conflict_files_json, conflict_groups_json,
-                    active_claim_id, block_reason, closure_resolution, created_at, updated_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6, ?7, ?8, ?9, ?10, ?11, NULL, NULL, NULL, ?12, ?13)",
+                    active_claim_id, block_reason, closure_resolution,
+                    approved_prd_revision, resubmission_required_revision,
+                    created_at, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6, ?7, ?8, ?9, ?10, ?11, NULL, NULL, NULL, ?12, NULL, ?13, ?14)",
                 params![
                     data.task_id.as_str(),
                     data.prd_id.as_str(),
@@ -582,6 +606,7 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
                     &depends_json,
                     &conflict_json,
                     &groups_json,
+                    approved_prd_rev_i64,
                     &ts_str,
                     &ts_str,
                 ],
@@ -614,6 +639,9 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
                 && data.acceptance_criteria.is_none()
                 && data.verification_commands.is_none()
                 && data.conflict_files.is_none()
+                && data.depends_on.is_none()
+                && data.approved_prd_revision.is_none()
+                && data.resubmission_required_revision.is_none()
             {
                 return Err(projection_invariant(
                     event.seq,
@@ -653,13 +681,17 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
                 cur_status_str,
                 cur_criteria_json,
                 cur_contract_json,
+                cur_depends_json,
                 cur_conflict_json,
                 cur_active_claim_id,
+                cur_approved_prd_rev,
+                cur_resubmit_rev,
             ) = tx
                 .query_row(
                     "SELECT title, description, priority, revision, status,
                             acceptance_criteria_json, verification_contract_json,
-                            conflict_files_json, active_claim_id
+                            depends_on_json, conflict_files_json, active_claim_id,
+                            approved_prd_revision, resubmission_required_revision
                      FROM tasks WHERE task_id = ?1",
                     params![data.task_id.as_str()],
                     |r| {
@@ -672,7 +704,10 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
                             r.get::<_, String>(5)?,
                             r.get::<_, String>(6)?,
                             r.get::<_, String>(7)?,
-                            r.get::<_, Option<String>>(8)?,
+                            r.get::<_, String>(8)?,
+                            r.get::<_, Option<String>>(9)?,
+                            r.get::<_, Option<i64>>(10)?,
+                            r.get::<_, Option<i64>>(11)?,
                         ))
                     },
                 )
@@ -685,7 +720,17 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
                 })?;
 
             let cur_status = parse_task_status(&cur_status_str)?;
-            if !cur_status.is_editable() || cur_active_claim_id.is_some() {
+            let is_active_resubmit_revision = data.resubmission_required_revision.is_some()
+                && matches!(
+                    cur_status,
+                    TaskStatus::Claimed
+                        | TaskStatus::InProgress
+                        | TaskStatus::Blocked
+                        | TaskStatus::NeedsReview
+                );
+            if !is_active_resubmit_revision
+                && (!cur_status.is_editable() || cur_active_claim_id.is_some())
+            {
                 return Err(projection_invariant(
                     event.seq,
                     format!(
@@ -772,38 +817,101 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
                 ));
             }
 
+            let new_depends_json = match &data.depends_on {
+                Some(deps) => canonical_json_string(deps)?,
+                None => cur_depends_json,
+            };
             let new_conflict_json = match &data.conflict_files {
                 Some(files) => canonical_json_string(files)?,
                 None => cur_conflict_json,
             };
+            let new_approved_prd_rev = match data.approved_prd_revision {
+                Some(r) => Some(i64::try_from(r).map_err(|_| {
+                    projection_invariant(
+                        event.seq,
+                        format!("task_revised approved_prd_revision {r} exceeds i64::MAX"),
+                    )
+                })?),
+                None => cur_approved_prd_rev,
+            };
+            let new_resubmit_rev = match data.resubmission_required_revision {
+                Some(r) => Some(i64::try_from(r).map_err(|_| {
+                    projection_invariant(
+                        event.seq,
+                        format!("task_revised resubmission_required_revision {r} exceeds i64::MAX"),
+                    )
+                })?),
+                None => cur_resubmit_rev,
+            };
 
-            let rows = tx.execute(
-                "UPDATE tasks
-                 SET title = ?1,
-                     description = ?2,
-                     priority = ?3,
-                     revision = ?4,
-                     acceptance_criteria_json = ?5,
-                     verification_contract_json = ?6,
-                     conflict_files_json = ?7,
-                     updated_at = ?8
-                 WHERE task_id = ?9
-                   AND revision = ?10
-                   AND active_claim_id IS NULL
-                   AND status IN ('proposed', 'drafted', 'reviewed', 'ready', 'rejected')",
-                params![
-                    new_title,
-                    new_description,
-                    new_priority,
-                    rev_i64,
-                    &new_criteria_json,
-                    &new_contract_json,
-                    &new_conflict_json,
-                    &ts_str,
-                    data.task_id.as_str(),
-                    prev_rev_i64,
-                ],
-            )?;
+            let rows = if is_active_resubmit_revision {
+                tx.execute(
+                    "UPDATE tasks
+                     SET title = ?1,
+                         description = ?2,
+                         priority = ?3,
+                         revision = ?4,
+                         acceptance_criteria_json = ?5,
+                         verification_contract_json = ?6,
+                         depends_on_json = ?7,
+                         conflict_files_json = ?8,
+                         approved_prd_revision = ?9,
+                         resubmission_required_revision = ?10,
+                         updated_at = ?11
+                     WHERE task_id = ?12
+                       AND revision = ?13
+                       AND status IN ('claimed', 'in_progress', 'blocked', 'needs_review')",
+                    params![
+                        new_title,
+                        new_description,
+                        new_priority,
+                        rev_i64,
+                        &new_criteria_json,
+                        &new_contract_json,
+                        &new_depends_json,
+                        &new_conflict_json,
+                        new_approved_prd_rev,
+                        new_resubmit_rev,
+                        &ts_str,
+                        data.task_id.as_str(),
+                        prev_rev_i64,
+                    ],
+                )?
+            } else {
+                tx.execute(
+                    "UPDATE tasks
+                     SET title = ?1,
+                         description = ?2,
+                         priority = ?3,
+                         revision = ?4,
+                         acceptance_criteria_json = ?5,
+                         verification_contract_json = ?6,
+                         depends_on_json = ?7,
+                         conflict_files_json = ?8,
+                         approved_prd_revision = ?9,
+                         resubmission_required_revision = ?10,
+                         updated_at = ?11
+                     WHERE task_id = ?12
+                       AND revision = ?13
+                       AND active_claim_id IS NULL
+                       AND status IN ('proposed', 'drafted', 'reviewed', 'ready', 'rejected')",
+                    params![
+                        new_title,
+                        new_description,
+                        new_priority,
+                        rev_i64,
+                        &new_criteria_json,
+                        &new_contract_json,
+                        &new_depends_json,
+                        &new_conflict_json,
+                        new_approved_prd_rev,
+                        new_resubmit_rev,
+                        &ts_str,
+                        data.task_id.as_str(),
+                        prev_rev_i64,
+                    ],
+                )?
+            };
             expect_one_row(rows, event.seq, "task_revised")?;
         }
         EventPayload::TaskStatusChanged(data) => {
@@ -907,7 +1015,8 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
                 }
                 let rows = tx.execute(
                     "UPDATE tasks
-                     SET status = ?1, block_reason = NULL, active_claim_id = NULL, updated_at = ?2
+                     SET status = ?1, block_reason = NULL, active_claim_id = NULL,
+                         resubmission_required_revision = NULL, updated_at = ?2
                      WHERE task_id = ?3 AND status = ?4",
                     params![
                         data.to.to_string(),
@@ -1335,7 +1444,7 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
                 )?;
             }
             let rows = tx.execute(
-                "UPDATE tasks SET status = ?1, updated_at = ?2
+                "UPDATE tasks SET status = ?1, resubmission_required_revision = NULL, updated_at = ?2
                  WHERE task_id = ?3 AND active_claim_id = ?4 AND status IN ('claimed', 'in_progress')",
                 params![
                     TaskStatus::NeedsReview.to_string(),
@@ -1460,7 +1569,7 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
             )?;
             let task_rows = tx.execute(
                 "UPDATE tasks
-                 SET status = ?1, active_claim_id = NULL, updated_at = ?2
+                 SET status = ?1, active_claim_id = NULL, resubmission_required_revision = NULL, updated_at = ?2
                  WHERE task_id = ?3 AND active_claim_id = ?4 AND status = 'accepted'",
                 params![
                     TaskStatus::Done.to_string(),
@@ -2132,7 +2241,7 @@ pub(crate) fn compute_prd_prerequisite_graph(
         let sql = format!(
             "SELECT prd_id,
                     COUNT(*) AS total_tasks,
-                    SUM(CASE WHEN status NOT IN ('done', 'closed') THEN 1 ELSE 0 END) AS open_tasks
+                    SUM(CASE WHEN status NOT IN ('done', 'closed', 'withdrawn') THEN 1 ELSE 0 END) AS open_tasks
              FROM tasks
              WHERE prd_id NOT IN ({SMALL_OWNER_QUERY})
              GROUP BY prd_id"
@@ -2476,6 +2585,8 @@ struct RawTaskRow {
     active_claim_id: Option<String>,
     block_reason: Option<String>,
     closure_resolution: Option<String>,
+    approved_prd_revision: Option<i64>,
+    resubmission_required_revision: Option<i64>,
     created_at: String,
     updated_at: String,
 }
@@ -2498,6 +2609,8 @@ fn read_raw_task_row(r: &Row<'_>) -> rusqlite::Result<RawTaskRow> {
         active_claim_id: r.get(12)?,
         block_reason: r.get(13)?,
         closure_resolution: r.get(14)?,
+        approved_prd_revision: r.get(18)?,
+        resubmission_required_revision: r.get(19)?,
         created_at: r.get(15)?,
         updated_at: r.get(16)?,
     })
@@ -2586,6 +2699,14 @@ fn decode_task_row(row: RawTaskRow) -> Result<TaskView, StoreError> {
         active_claim_id,
         block_reason: row.block_reason,
         closure_resolution,
+        approved_prd_revision: row
+            .approved_prd_revision
+            .map(|v| decode_non_negative_u64(v, "tasks.approved_prd_revision"))
+            .transpose()?,
+        resubmission_required_revision: row
+            .resubmission_required_revision
+            .map(|v| decode_non_negative_u64(v, "tasks.resubmission_required_revision"))
+            .transpose()?,
         created_at: Timestamp::parse_rfc3339_z(&row.created_at)?,
         updated_at: Timestamp::parse_rfc3339_z(&row.updated_at)?,
     })
@@ -3693,6 +3814,7 @@ fn parse_task_status(raw: &str) -> Result<TaskStatus, StoreError> {
         "blocked" => Ok(TaskStatus::Blocked),
         "rejected" => Ok(TaskStatus::Rejected),
         "closed" => Ok(TaskStatus::Closed),
+        "withdrawn" => Ok(TaskStatus::Withdrawn),
         other => Err(StoreError::InvalidSchema(format!(
             "unknown Task status in SQLite projection: {other:?}"
         ))),

@@ -194,6 +194,8 @@ pub struct ReviseTaskInput {
 pub enum BatchMutation {
     /// Create a new task in `drafted` state under an owning PRD.
     CreateTask(CreateTaskInput),
+    /// Revise an existing task specification atomically as part of an approved PRD revision (`R006`, `T004`).
+    ReviseTask(TaskRevisedData),
     /// Transition a task through the state machine.
     TransitionTask(TransitionTaskInput),
 }
@@ -1138,6 +1140,7 @@ impl Store {
                         required_commands: vec![check],
                         ..VerificationContract::default()
                     },
+                    approved_prd_revision: None,
                 });
                 self.append_and_project_locked(lock, conn, actor, now, payload)?;
                 Ok(task_id)
@@ -1200,6 +1203,7 @@ impl Store {
                 conflict_groups,
                 depends_on: input.depends_on,
                 verification_contract: input.verification_contract,
+                approved_prd_revision: None,
             });
             self.append_and_project_locked(lock, conn, actor, now, payload)
         })
@@ -1471,6 +1475,9 @@ impl Store {
                 acceptance_criteria,
                 verification_commands,
                 conflict_files,
+                depends_on: None,
+                approved_prd_revision: None,
+                resubmission_required_revision: None,
                 note,
             });
             self.append_and_project_locked(lock, conn, actor, now, payload)
@@ -1627,6 +1634,64 @@ impl Store {
         }
         mutations.extend(extras.into_iter().map(BatchMutation::CreateTask));
         mutations.extend(promotions);
+        let kind = BatchKind::Plan {
+            inspected,
+            expected,
+            priorities: &priorities,
+            from_approved_snapshot,
+        };
+        self.run_batch_mutations(mutations, actor, now, kind)
+    }
+
+    /// Atomically apply an approved PRD revision to the task table in a single transaction (`R006`, `T004`):
+    /// creates added tasks (and promotes them to `ready`), revises changed pre-claim tasks in place,
+    /// marks changed active tasks as requiring a fresh submission while preserving active claims,
+    /// withdraws removed pre-claim tasks, and records zero events when nothing changed.
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_approved_revision_plan(
+        &self,
+        inspected: &PrdView,
+        expected: &ExpectedPrdRevision,
+        planned: Vec<(CreateTaskInput, TaskPriority)>,
+        revisions: Vec<TaskRevisedData>,
+        withdrawals: Vec<TransitionTaskInput>,
+        extras: Vec<CreateTaskInput>,
+        actor: ActorId,
+        now: Timestamp,
+        from_approved_snapshot: bool,
+    ) -> Result<Vec<Event>, StoreError> {
+        if planned
+            .iter()
+            .map(|(task, _)| task)
+            .chain(&extras)
+            .any(|task| task.prd_id != inspected.prd_id)
+        {
+            return Err(TransitionError::OwningPrdLineageMismatch {
+                prd_id: inspected.prd_id.to_string(),
+                reason: "plan contains tasks for another PRD".to_owned(),
+            }
+            .into());
+        }
+        let mut priorities = Vec::with_capacity(planned.len());
+        let mut mutations = Vec::with_capacity(
+            planned.len() * 3 + revisions.len() + withdrawals.len() + extras.len(),
+        );
+        let mut promotions = Vec::with_capacity(planned.len() * 2);
+        for (task, priority) in planned {
+            priorities.push(priority);
+            for to in [TaskStatus::Reviewed, TaskStatus::Ready] {
+                promotions.push(BatchMutation::TransitionTask(TransitionTaskInput {
+                    task_id: task.task_id.clone(),
+                    to,
+                    reason: None,
+                }));
+            }
+            mutations.push(BatchMutation::CreateTask(task));
+        }
+        mutations.extend(extras.into_iter().map(BatchMutation::CreateTask));
+        mutations.extend(promotions);
+        mutations.extend(revisions.into_iter().map(BatchMutation::ReviseTask));
+        mutations.extend(withdrawals.into_iter().map(BatchMutation::TransitionTask));
         let kind = BatchKind::Plan {
             inspected,
             expected,
@@ -1839,7 +1904,48 @@ impl Store {
                             conflict_groups,
                             depends_on: input.depends_on,
                             verification_contract: input.verification_contract,
+                            approved_prd_revision: inspected_prd.map(|p| p.revision),
                         }));
+                    }
+                    BatchMutation::ReviseTask(mut data) => {
+                        let task = projection::load_task(conn, &data.task_id)?;
+                        if let Some(ref files) = data.conflict_files {
+                            data.conflict_files = Some(projection::normalize_unique_paths(files)?);
+                        }
+                        let is_active_resubmit = data.resubmission_required_revision.is_some()
+                            && matches!(
+                                task.status,
+                                TaskStatus::Claimed
+                                    | TaskStatus::InProgress
+                                    | TaskStatus::Blocked
+                                    | TaskStatus::NeedsReview
+                            );
+                        if !is_active_resubmit
+                            && (!task.status.is_editable() || task.active_claim_id.is_some())
+                        {
+                            return Err(StoreError::InvalidTaskRevision {
+                                task_id: data.task_id.to_string(),
+                                reason: format!(
+                                    "cannot revise task in status {} (active_claim_id={:?})",
+                                    task.status, task.active_claim_id
+                                ),
+                            });
+                        }
+                        let expected_rev = task.revision.checked_add(1).ok_or_else(|| {
+                            StoreError::InvalidTaskRevision {
+                                task_id: data.task_id.to_string(),
+                                reason: "task revision counter overflow".to_owned(),
+                            }
+                        })?;
+                        if data.revision != expected_rev {
+                            return Err(StoreError::TaskRevisionConflict {
+                                task_id: data.task_id.to_string(),
+                                expected_revision: data.revision.saturating_sub(1),
+                                actual_revision: task.revision,
+                                reason: "task revision changed before batch commit".to_owned(),
+                            });
+                        }
+                        payloads.push(EventPayload::TaskRevised(data));
                     }
                     BatchMutation::TransitionTask(input) => {
                         if let Some(ref reason) = input.reason
@@ -1960,6 +2066,9 @@ impl Store {
                 }
             }
 
+            if payloads.is_empty() {
+                return Ok(Vec::new());
+            }
             self.append_and_project_batch_locked(lock, conn, actor, now, payloads)
         })
     }

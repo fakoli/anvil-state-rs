@@ -557,6 +557,17 @@ pub fn validate_task_status_transition(
             }
             Ok(())
         }
+        (
+            TaskStatus::Proposed
+            | TaskStatus::Drafted
+            | TaskStatus::Reviewed
+            | TaskStatus::Ready
+            | TaskStatus::Rejected,
+            TaskStatus::Withdrawn,
+        ) => {
+            require_no_active_claim(ctx, "cannot withdraw task while an active claim is held")?;
+            Ok(())
+        }
         (_, TaskStatus::Closed) => {
             require_non_empty_reason(reason, to)?;
             Ok(())
