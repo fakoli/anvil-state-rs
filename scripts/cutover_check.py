@@ -10,6 +10,7 @@ fails closed if the destination file already exists.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -91,6 +92,27 @@ def split_command_arg(raw: str) -> list[str]:
     return tokens if tokens else [raw]
 
 
+def unwrap_task_list(payload: Any) -> tuple[list[dict[str, Any]], str | None]:
+    """Unwrap a task list from raw list or `{\"data\": ...}` / `{\"tasks\": ...}` envelopes."""
+    raw_list: Any = None
+    if isinstance(payload, list):
+        raw_list = payload
+    elif isinstance(payload, dict):
+        data = payload.get("data", payload)
+        if isinstance(data, list):
+            raw_list = data
+        elif isinstance(data, dict):
+            for key in ("tasks", "items"):
+                if key in data:
+                    raw_list = data[key]
+                    break
+    if not isinstance(raw_list, list):
+        return [], "unrecognized task list JSON shape"
+    if not all(isinstance(item, dict) for item in raw_list):
+        return [], "task list JSON entries must all be objects"
+    return raw_list, None
+
+
 def extract_tracker_tasks(tracker_cmd: list[str], cwd: Path | None = None) -> tuple[list[dict[str, Any]], str | None]:
     """Query tasks read-only from the installed tracker (`<tracker> list --json`)."""
     code, out, err = run_cmd_capture([*tracker_cmd, "list", "--json"], cwd=cwd, timeout=30)
@@ -100,18 +122,7 @@ def extract_tracker_tasks(tracker_cmd: list[str], cwd: Path | None = None) -> tu
         payload = json.loads(out)
     except json.JSONDecodeError as exc:
         return [], f"tracker output is not valid JSON: {exc}"
-    if isinstance(payload, list):
-        return [item for item in payload if isinstance(item, dict)], None
-    if isinstance(payload, dict):
-        data = payload.get("data", payload)
-        if isinstance(data, list):
-            return [item for item in data if isinstance(item, dict)], None
-        if isinstance(data, dict):
-            for key in ("tasks", "items"):
-                val = data.get(key)
-                if isinstance(val, list):
-                    return [item for item in val if isinstance(item, dict)], None
-    return [], "unrecognized tracker JSON task list shape"
+    return unwrap_task_list(payload)
 
 
 def build_qualified_task_map(tasks: list[dict[str, Any]]) -> dict[tuple[str, str], str]:
@@ -148,15 +159,13 @@ def parse_gap_checklist(path: Path) -> list[dict[str, Any]]:
             continue
         if "|" in stripped:
             parts = [cell.strip() for cell in stripped.strip("|").split("|")]
-            if not parts:
-                continue
             first = parts[0].lstrip("-* ").strip().strip("`")
             if first.lower() in {"id", "finding", "finding id", "gap", "gap id"}:
                 continue
             finding_id = first
-            answer = parts[1].strip().strip("`") if len(parts) > 1 else ""
-            timing = parts[2].strip().strip("`") if len(parts) > 2 else ""
-            ref = parts[3].strip().strip("`") if len(parts) > 3 else ""
+            answer = parts[1].strip("`") if len(parts) > 1 else ""
+            timing = parts[2].strip("`") if len(parts) > 2 else ""
+            ref = parts[3].strip("`") if len(parts) > 3 else ""
             # Support 3-column rows: `ID | Answer/Timing | Ref`
             if len(parts) == 3:
                 ref = timing
@@ -435,7 +444,7 @@ def inspect_agent_installations(home_dir: Path) -> list[dict[str, Any]]:
         rust_hits: list[str] = []
         for rel in rel_dirs:
             base = home_dir / rel
-            if not base.exists() or not base.is_dir():
+            if not base.is_dir():
                 continue
             for root, _dirs, files in os.walk(base):
                 root_path = Path(root)
@@ -524,27 +533,35 @@ def read_sqlite_claims_and_tasks(db_path: Path) -> tuple[list[dict[str, Any]], l
     """Read active claims and open tasks from a SQLite state DB strictly read-only."""
     if not db_path.is_file():
         return [], [], None
+    wal_path = db_path.parent / f"{db_path.name}-wal"
+    shm_path = db_path.parent / f"{db_path.name}-shm"
+    has_nonempty_wal = False
+    if wal_path.is_file():
+        try:
+            has_nonempty_wal = wal_path.stat().st_size > 0
+        except OSError as exc:
+            return [], [], f"cannot stat WAL file {wal_path}: {exc}"
+
+    if has_nonempty_wal:
+        try:
+            with tempfile.TemporaryDirectory(prefix="anvil-cutover-ro-") as tmp_dir:
+                tmp_root = Path(tmp_dir)
+                tmp_db = tmp_root / db_path.name
+                shutil.copyfile(db_path, tmp_db)
+                shutil.copyfile(wal_path, tmp_root / wal_path.name)
+                if shm_path.is_file():
+                    shutil.copyfile(shm_path, tmp_root / shm_path.name)
+                encoded_tmp = urllib.parse.quote(tmp_db.as_posix(), safe="/:")
+                active_claims, open_tasks = _query_sqlite_uri(f"file:{encoded_tmp}?mode=ro")
+                return active_claims, open_tasks, None
+        except (OSError, sqlite3.Error) as exc:
+            return [], [], f"sqlite read error on {db_path}: {exc}"
+
     encoded = urllib.parse.quote(db_path.as_posix(), safe="/:")
     immutable_uri = f"file:{encoded}?mode=ro&immutable=1"
-    ro_uri = f"file:{encoded}?mode=ro"
-    wal_path = db_path.parent / f"{db_path.name}-wal"
-
-    if is_dir_read_only(db_path.parent) or not wal_path.exists():
-        try:
-            active_claims, open_tasks = _query_sqlite_uri(immutable_uri)
-            return active_claims, open_tasks, None
-        except sqlite3.Error as exc:
-            return [], [], f"sqlite read error on {db_path}: {exc}"
-
     try:
-        active_claims, open_tasks = _query_sqlite_uri(ro_uri)
+        active_claims, open_tasks = _query_sqlite_uri(immutable_uri)
         return active_claims, open_tasks, None
-    except sqlite3.OperationalError:
-        try:
-            active_claims, open_tasks = _query_sqlite_uri(immutable_uri)
-            return active_claims, open_tasks, None
-        except sqlite3.Error as exc:
-            return [], [], f"sqlite read error on {db_path}: {exc}"
     except sqlite3.Error as exc:
         return [], [], f"sqlite read error on {db_path}: {exc}"
 
@@ -563,35 +580,78 @@ def has_move_note(legacy_dir: Path) -> bool:
     return any((legacy_dir / name).is_file() for name in MOVE_NOTE_FILENAMES)
 
 
-def find_project_state_dirs(project_path: Path, home_dir: Path) -> tuple[Path | None, Path | None]:
+MAX_WORKSPACE_SLUG_BYTES = 48
+
+
+def sanitize_workspace_slug(raw: str) -> str:
+    """Match `anvil-store` `sanitize_workspace_slug` (`prd_store.rs`)."""
+    out: list[str] = []
+    last_dash = False
+    for ch in raw:
+        if len(out) >= MAX_WORKSPACE_SLUG_BYTES:
+            break
+        if (ch.isascii() and ch.isalnum()) or ch == "_":
+            out.append(ch.lower())
+            last_dash = False
+        elif not last_dash and out:
+            out.append("-")
+            last_dash = True
+    while out and out[-1] == "-":
+        out.pop()
+    return "".join(out) if out else "workspace"
+
+
+def workspace_key_for_root(canonical_root: Path) -> str:
+    """Compute `<sanitized-lowercase-slug>-<sha256(canonical_posix_path)[:8]>` matching `anvil-store`."""
+    resolved = canonical_root.resolve()
+    slug = sanitize_workspace_slug(resolved.name)
+    normalized_path = resolved.as_posix().replace("\\", "/")
+    hash8 = hashlib.sha256(normalized_path.encode("utf-8")).hexdigest()[:8]
+    return f"{slug}-{hash8}"
+
+
+def resolve_rust_home(home_dir: Path, rust_home_arg: str | None = None) -> Path:
+    """Resolve Rust home directory: `--rust-home` -> `ANVIL_RS_HOME` -> `<home>/.anvil-rs`."""
+    if rust_home_arg:
+        return Path(rust_home_arg).expanduser()
+    env_home = os.environ.get("ANVIL_RS_HOME", "").strip()
+    if env_home:
+        return Path(env_home).expanduser()
+    return home_dir / ".anvil-rs"
+
+
+def find_project_state_dirs(
+    project_path: Path,
+    home_dir: Path,
+    rust_home: Path | None = None,
+) -> tuple[Path | None, Path | None]:
     """Locate legacy (`.anvil`) and Rust (`.anvil-rs`) state directories for `project_path`."""
-    legacy = project_path / ".anvil"
-    rust = project_path / ".anvil-rs"
+    resolved = project_path.resolve()
+    key = workspace_key_for_root(resolved)
+    legacy = resolved / ".anvil"
+    rust = resolved / ".anvil-rs"
     legacy_dir = legacy if legacy.is_dir() else None
     rust_dir = rust if rust.is_dir() else None
 
     if legacy_dir is None:
-        ws_root = home_dir / ".anvil" / "workspaces"
-        if ws_root.is_dir():
-            for child in sorted(ws_root.iterdir()):
-                cand = child / ".anvil"
-                if cand.is_dir() and child.name.startswith(project_path.name):
-                    legacy_dir = cand
-                    break
+        cand = home_dir / ".anvil" / "workspaces" / key / ".anvil"
+        if cand.is_dir():
+            legacy_dir = cand
     if rust_dir is None:
-        ws_root = home_dir / ".anvil-rs" / "workspaces"
-        if ws_root.is_dir():
-            for child in sorted(ws_root.iterdir()):
-                cand = child / ".anvil-rs"
-                if cand.is_dir() and child.name.startswith(project_path.name):
-                    rust_dir = cand
-                    break
+        effective_rust_home = rust_home if rust_home is not None else resolve_rust_home(home_dir)
+        cand = effective_rust_home / "workspaces" / key / ".anvil-rs"
+        if cand.is_dir():
+            rust_dir = cand
     return legacy_dir, rust_dir
 
 
-def inspect_one_project(project_path: Path, home_dir: Path) -> dict[str, Any]:
+def inspect_one_project(
+    project_path: Path,
+    home_dir: Path,
+    rust_home: Path | None = None,
+) -> dict[str, Any]:
     """Inspect one project directory read-only and classify as `ready`, `moved`, or `incomplete`."""
-    legacy_dir, rust_dir = find_project_state_dirs(project_path, home_dir)
+    legacy_dir, rust_dir = find_project_state_dirs(project_path, home_dir, rust_home=rust_home)
     legacy_claims: list[dict[str, Any]] = []
     legacy_open_tasks: list[dict[str, Any]] = []
     rust_claims: list[dict[str, Any]] = []
@@ -649,16 +709,18 @@ def check_project(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     """Inspect a single project path and fail non-zero on active claims or incomplete state."""
     project_path = Path(args.project).resolve()
     home_dir = Path(args.home).expanduser()
+    rust_home = resolve_rust_home(home_dir, getattr(args, "rust_home", None))
     if not project_path.is_dir():
         return 1, {"ok": False, "mode": "project", "error": f"project directory not found: {project_path}"}
-    info = inspect_one_project(project_path, home_dir)
-    ok = len(info["active_claims"]) == 0 and len(info["errors"]) == 0
+    info = inspect_one_project(project_path, home_dir, rust_home=rust_home)
+    ok = info["status"] in {"ready", "moved"} and not info["active_claims"] and not info["errors"]
     return (0 if ok else 1), {"ok": ok, "mode": "project", **info}
 
 
 def check_machine(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     """Produce a read-only machine readiness report."""
     home_dir = Path(args.home).expanduser()
+    rust_home = resolve_rust_home(home_dir, getattr(args, "rust_home", None))
     py_ver = probe_version(split_command_arg(args.tracker_cmd))
     rs_ver = probe_version(split_command_arg(args.rust_cmd))
     web = probe_web_service(args.web_host, args.web_port, args.services_json)
@@ -668,7 +730,7 @@ def check_machine(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     for raw_proj in args.project_dir or []:
         p = Path(raw_proj).resolve()
         if p.is_dir():
-            projects.append(inspect_one_project(p, home_dir))
+            projects.append(inspect_one_project(p, home_dir, rust_home=rust_home))
 
     projects_with_activity = [
         p
@@ -765,7 +827,7 @@ def rewrite_prd_carrying_unfinished(
             if run >= 3:
                 in_fence = (ch, run)
                 continue
-        if stripped.startswith("## ") and not stripped.startswith("###"):
+        if stripped.startswith("## "):
             heading = stripped[3:].strip().lower()
             if tasks_start is None and heading == "tasks":
                 tasks_start = idx
@@ -848,21 +910,28 @@ def rewrite_prd_carrying_unfinished(
                         )
                     i += 1
                     continue
-                # Multiline bullet list under `**Dependencies:**`
+                # Multiline bullet list under `**Dependencies:**` -> normalize to inline comma-separated
+                # syntax because `anvil-core` `prd_parser.rs` only parses inline comma-separated deps.
                 j = i + 1
-                kept_bullets: list[str] = []
+                kept_ids: list[str] = []
                 while j < len(block):
                     b_line = block[j]
                     m_bul = BULLET_RE.match(b_line.rstrip("\r\n"))
                     if not m_bul:
                         break
-                    item_val = m_bul.group(2).strip().strip("`")
-                    if not is_task_finished(item_val, finished_ids, finished_bare):
-                        kept_bullets.append(b_line)
+                    item_raw = m_bul.group(2).strip()
+                    item_val = item_raw.strip("`")
+                    if (
+                        item_val
+                        and item_val.lower() != "none"
+                        and not is_task_finished(item_val, finished_ids, finished_bare)
+                    ):
+                        kept_ids.append(item_raw)
                     j += 1
-                if kept_bullets:
-                    filtered_block.append(line)
-                    filtered_block.extend(kept_bullets)
+                if kept_ids:
+                    filtered_block.append(
+                        f"{indent}**Dependencies:** {', '.join(kept_ids)}{newline}"
+                    )
                 i = j
                 continue
 
@@ -895,9 +964,11 @@ def carry_prd(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     if args.tasks_json:
         try:
             raw_tasks = json.loads(Path(args.tasks_json).read_text(encoding="utf-8"))
-            tasks = raw_tasks if isinstance(raw_tasks, list) else raw_tasks.get("tasks", [])
         except (OSError, json.JSONDecodeError) as exc:
             return 1, {"ok": False, "mode": "carry", "error": f"failed reading --tasks-json: {exc}"}
+        tasks, err = unwrap_task_list(raw_tasks)
+        if err is not None:
+            return 1, {"ok": False, "mode": "carry", "error": f"invalid --tasks-json: {err}"}
     else:
         tasks, err = extract_tracker_tasks(
             split_command_arg(args.tracker_cmd), cwd=Path(args.repo_root)
@@ -905,13 +976,11 @@ def carry_prd(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         if err is not None:
             return 1, {"ok": False, "mode": "carry", "error": err}
 
-    target_prd = normalize_prd_slug(args.prd) if args.prd else None
-    finished_ids: set[str] = set()
-    finished_bare: set[str] = set()
+    parsed_tasks: list[tuple[str, str, str, str]] = []
+    distinct_prds: set[str] = set()
+    has_unqualified_prd = False
     for task in tasks:
         status = str(task.get("status") or "").strip().lower()
-        if status not in FINISHED_TASK_STATUSES:
-            continue
         raw_tid = str(task.get("task_id") or task.get("id") or "").strip()
         raw_prd = str(task.get("prd_id") or task.get("prd") or "").strip()
         m_qual = PRD_QUALIFIED_TASK_RE.match(raw_tid)
@@ -921,15 +990,35 @@ def carry_prd(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         else:
             task_prd = normalize_prd_slug(raw_prd) if raw_prd else ""
             bare = raw_tid.split(":", 1)[-1]
-        if target_prd and task_prd and task_prd != target_prd:
+        if task_prd:
+            distinct_prds.add(task_prd)
+        elif raw_tid:
+            has_unqualified_prd = True
+        parsed_tasks.append((status, raw_tid, task_prd, bare))
+
+    target_prd = normalize_prd_slug(args.prd) if args.prd else None
+    if target_prd is None:
+        if len(distinct_prds) == 1 and not has_unqualified_prd:
+            target_prd = next(iter(distinct_prds))
+        elif len(distinct_prds) > 1 or has_unqualified_prd:
+            return 1, {
+                "ok": False,
+                "mode": "carry",
+                "error": "--prd PRD_ID is required when tracker tasks span multiple PRDs or omit prd_id",
+            }
+
+    finished_ids: set[str] = set()
+    finished_bare: set[str] = set()
+    for status, raw_tid, task_prd, bare in parsed_tasks:
+        if status not in FINISHED_TASK_STATUSES:
             continue
-        if raw_tid:
+        if raw_tid and ":" in raw_tid:
             finished_ids.add(raw_tid)
-        if bare:
+        if bare and task_prd:
+            finished_ids.add(f"{task_prd}:{bare}")
+            finished_ids.add(f"PRD-{task_prd}:{bare}")
+        if bare and target_prd and task_prd == target_prd:
             finished_bare.add(bare)
-            if task_prd:
-                finished_ids.add(f"{task_prd}:{bare}")
-                finished_ids.add(f"PRD-{task_prd}:{bare}")
 
     source_text = source_path.read_text(encoding="utf-8")
     carried_text, kept_count, dropped_count = rewrite_prd_carrying_unfinished(
@@ -1035,6 +1124,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--cargo-cmd", default=os.environ.get("ANVIL_CARGO_CMD", "cargo"))
     parser.add_argument("--repo-root", default=".", help="Repository root for cargo/tracker commands.")
     parser.add_argument("--home", default=str(Path.home()), help="Home directory for agent/state inspection.")
+    parser.add_argument(
+        "--rust-home",
+        default=None,
+        help="Optional Rust Anvil home directory (overrides ANVIL_RS_HOME and <home>/.anvil-rs).",
+    )
     parser.add_argument("--web-host", default="127.0.0.1", help="Web service loopback host.")
     parser.add_argument("--web-port", type=int, default=8780, help="Web service port.")
     parser.add_argument("--services-json", metavar="FILE", help="Optional fixture web-service JSON.")

@@ -21,6 +21,15 @@ python3 scripts/cutover_check.py --project /srv/projects/my-app
 
 Stop if `--gaps` exits non-zero (missing answer, unfinished "before cutover" task, or missing/failing `gap_` test) or if `--project` exits non-zero due to an active claim.
 
+The private gap-register checklist uses Markdown table rows (`| ID | Answer | Timing | Ref |`, or a 3-column `| ID | Answer | Ref |` variant) or bullet lines (`- ID: answer`). Rows whose answer/timing contains `before cutover` must reference a PRD-qualified task (`<prd>:Txxx`, never a bare task number) that is finished in that exact PRD; rows containing `fix`/`fixed` must have at least one passing Cargo test named `gap_<normalized_id>_*` (for example `PLAN-1` -> `gap_plan_1_*`):
+
+```markdown
+| ID | Answer | Timing | Ref |
+| --- | --- | --- | --- |
+| PLAN-1 | fixed | before cutover | v0.5-plan-fidelity:T005 |
+| WEB-2 | kept as documented | after cutover | docs/web-setup.md |
+```
+
 ## 2. Move One Project
 
 ### Step A: Finish or release active claims
@@ -38,7 +47,9 @@ python3 scripts/cutover_check.py --project /srv/projects/my-app
 Archive the existing Python Anvil state directory (either `<repo>/.anvil` or `~/.anvil/workspaces/<key>/.anvil`) outside the repository before initializing Rust state:
 
 ```bash
-cp -a /path/to/legacy/.anvil /path/to/backups/my-app-legacy-anvil-$(date -u +%Y%m%d)
+backup_dir="/path/to/backups/my-app-legacy-anvil-$(date -u +%Y%m%d)"
+cp -a /path/to/legacy/.anvil "$backup_dir"
+chmod -R a-w "$backup_dir"
 ```
 
 ### Step C: Carry over unfinished PRD plans
@@ -93,6 +104,11 @@ Stop any Python Anvil web server bound to `127.0.0.1:8780`, then start `anvil-rs
 ```bash
 anvil-rs web enroll /srv/projects/my-app --label "My App"
 anvil-rs web --host 127.0.0.1 --port 8780
+```
+
+In a second terminal (or after starting the service via systemd/launchd), confirm the web server is healthy:
+
+```bash
 anvil-rs web healthcheck --json
 curl -fsS http://127.0.0.1:8780/api/v2/healthz
 ```

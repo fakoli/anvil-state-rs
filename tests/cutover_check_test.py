@@ -65,11 +65,17 @@ def create_sqlite_state(
         conn.close()
 
 
-def run_cutover(args: list[str], cwd: Path | None = None) -> tuple[int, str, str]:
+def run_cutover(
+    args: list[str],
+    cwd: Path | None = None,
+    env: dict[str, str] | None = None,
+) -> tuple[int, str, str]:
     """Run `scripts/cutover_check.py` in a subprocess and capture `(code, stdout, stderr)`."""
+    proc_env = {**os.environ, **env} if env is not None else None
     proc = subprocess.run(
         [sys.executable, str(SCRIPT_PATH), *args],
         cwd=str(cwd or REPO_ROOT),
+        env=proc_env,
         capture_output=True,
         text=True,
         timeout=60,
@@ -497,7 +503,8 @@ Carry unfinished tasks cleanly while preserving all prose and requirements.
         self.assertIn("**Dependencies:** T002", carried)
         self.assertNotIn("**Dependencies:** T001", carried)
         self.assertNotIn("- T003\n", carried)
-        self.assertIn("- T004\n", carried)
+        self.assertNotIn("- T004\n", carried)
+        self.assertIn("**Dependencies:** T004", carried)
         # Other prose references remain preserved verbatim.
         self.assertIn("T001 context stays in prose", carried)
         self.assertIn("R001: Preserve remaining tasks and prose verbatim.", carried)
@@ -581,6 +588,38 @@ Carry unfinished tasks cleanly while preserving all prose and requirements.
         parsed_json = json.loads(parse_proc.stdout)
         self.assertEqual(parsed_json["data"]["task_count"], 3)
 
+        # Approve, plan, and assert actual parsed dependency edges inside `anvil-rs` (F001).
+        for subcmd in (
+            ["prd", "approve", "--prd", "feature-x"],
+            ["plan", "--prd", "feature-x"],
+        ):
+            proc = subprocess.run(
+                [str(ANVIL_RS_BIN), "--cwd", str(rs_repo), "--json", *subcmd],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+
+        deps_by_bare: dict[str, list[str]] = {}
+        for bare_tid in ("T002", "T004", "T005"):
+            show_proc = subprocess.run(
+                [str(ANVIL_RS_BIN), "--cwd", str(rs_repo), "--json", "show", f"feature-x:{bare_tid}"],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(show_proc.returncode, 0, show_proc.stdout + show_proc.stderr)
+            show_data = json.loads(show_proc.stdout)["data"]
+            task_obj = show_data.get("task", show_data)
+            raw_deps = task_obj["depends_on"]
+            deps_by_bare[bare_tid] = [str(d).split(":", 1)[-1] for d in raw_deps]
+        self.assertEqual(deps_by_bare["T002"], [])
+        self.assertEqual(deps_by_bare["T004"], ["T002"])
+        self.assertEqual(deps_by_bare["T005"], ["T004"])
+
     def test_carry_preserves_unfinished_cross_prd_dependency_with_same_bare_number(self) -> None:
         source_prd = self.tmp / "feature-x.md"
         source_prd.write_text(
@@ -595,7 +634,7 @@ Carry unfinished tasks cleanly while preserving all prose and requirements.
 ### T003: Unfinished inline cross-PRD dep
 
 **Priority:** high
-**Dependencies:** T001, other-prd:T001, PRD-other-prd:T001
+**Dependencies:** T001, other-prd:T001, other-prd:T002, PRD-other-prd:T001
 
 ### T004: Unfinished bullet cross-PRD dep
 
@@ -604,6 +643,7 @@ Carry unfinished tasks cleanly while preserving all prose and requirements.
 - T001
 - feature-x:T001
 - other-prd:T001
+- other-prd:T002
 """,
             encoding="utf-8",
         )
@@ -615,10 +655,31 @@ Carry unfinished tasks cleanly while preserving all prose and requirements.
                     {"task_id": "feature-x:T003", "prd_id": "PRD-feature-x", "status": "ready"},
                     {"task_id": "feature-x:T004", "prd_id": "PRD-feature-x", "status": "ready"},
                     {"task_id": "other-prd:T001", "prd_id": "PRD-other-prd", "status": "ready"},
+                    {"task_id": "other-prd:T002", "prd_id": "PRD-other-prd", "status": "done"},
+                    {"task_id": "other-prd:T003", "prd_id": "PRD-other-prd", "status": "done"},
+                    {"task_id": "T004", "status": "done"},
                 ]
             ),
             encoding="utf-8",
         )
+        # Omitting --prd on multi-PRD task list must fail closed (F005).
+        out_missing_prd = self.tmp / "cross-out-no-prd"
+        code_no_prd, out_no_prd, _ = run_cutover(
+            [
+                "--carry",
+                str(source_prd),
+                "--tasks-json",
+                str(tasks_file),
+                "--out",
+                str(out_missing_prd),
+                "--json",
+            ]
+        )
+        self.assertNotEqual(code_no_prd, 0)
+        self.assertFalse(json.loads(out_no_prd)["ok"])
+
+        # With --prd feature-x: finished other-prd:T003 & unqualified T004 do NOT drop local T003/T004,
+        # finished other-prd:T002 IS stripped from cross-PRD deps, and unfinished other-prd:T001 stays.
         out_dir = self.tmp / "cross-out"
         code, out, err = run_cutover(
             [
@@ -636,10 +697,215 @@ Carry unfinished tasks cleanly while preserving all prose and requirements.
         self.assertEqual(code, 0, f"{out}\n{err}")
         carried = (out_dir / "feature-x.md").read_text(encoding="utf-8")
         self.assertNotIn("### T001:", carried)
+        self.assertIn("### T003:", carried)
+        self.assertIn("### T004:", carried)
         self.assertIn("**Dependencies:** other-prd:T001, PRD-other-prd:T001", carried)
+        self.assertIn("**Dependencies:** other-prd:T001\n", carried)
+        self.assertNotIn("other-prd:T002", carried)
         self.assertNotIn("- T001\n", carried)
         self.assertNotIn("- feature-x:T001\n", carried)
-        self.assertIn("- other-prd:T001\n", carried)
+
+    def test_carry_tasks_json_unwraps_anvil_envelope_and_rejects_malformed_shapes(self) -> None:
+        source_prd = self.tmp / "env-prd.md"
+        source_prd.write_text(
+            """# Project: Envelope Check
+
+## Tasks
+
+### T001: Done task
+
+**Priority:** high
+
+### T002: Open task
+
+**Priority:** high
+**Dependencies:** T001
+""",
+            encoding="utf-8",
+        )
+        envelope_file = self.tmp / "anvil-list-envelope.json"
+        envelope_file.write_text(
+            json.dumps(
+                {
+                    "ok": True,
+                    "command": "list",
+                    "data": {
+                        "tasks": [
+                            {"task_id": "env-prd:T001", "prd_id": "PRD-env-prd", "status": "done"},
+                            {"task_id": "env-prd:T002", "prd_id": "PRD-env-prd", "status": "ready"},
+                        ]
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        out_dir = self.tmp / "env-out"
+        code, out, err = run_cutover(
+            [
+                "--carry",
+                str(source_prd),
+                "--prd",
+                "env-prd",
+                "--tasks-json",
+                str(envelope_file),
+                "--out",
+                str(out_dir),
+                "--json",
+            ]
+        )
+        self.assertEqual(code, 0, f"{out}\n{err}")
+        res = json.loads(out)
+        self.assertEqual(res["dropped_tasks"], 1)
+        self.assertEqual(res["kept_tasks"], 1)
+
+        for idx, bad_json in enumerate(("null", '"oops"', '{"tasks": "not-a-list"}', "[123]")):
+            bad_file = self.tmp / f"bad-{idx}.json"
+            bad_file.write_text(bad_json, encoding="utf-8")
+            bad_code, bad_out, bad_err = run_cutover(
+                [
+                    "--carry",
+                    str(source_prd),
+                    "--prd",
+                    "env-prd",
+                    "--tasks-json",
+                    str(bad_file),
+                    "--out",
+                    str(self.tmp / f"bad-out-{idx}"),
+                    "--json",
+                ]
+            )
+            self.assertNotEqual(bad_code, 0, f"{bad_out}\n{bad_err}")
+            self.assertEqual(bad_err.strip(), "")
+            self.assertFalse(json.loads(bad_out)["ok"])
+
+    def test_project_fails_nonzero_on_incomplete_and_resolves_canonical_rust_home_keys(self) -> None:
+        self.assertTrue(
+            ANVIL_RS_BIN.is_file(),
+            f"expected built anvil-rs binary at {ANVIL_RS_BIN}; run `cargo build --locked -p anvil-cli`",
+        )
+        # 1. Incomplete project (legacy + Rust both exist, legacy NOT locked) must exit non-zero (F003).
+        proj_inc = self.tmp / "proj-incomplete"
+        create_sqlite_state(proj_inc / ".anvil" / "state.db", tasks=[], claims=[])
+        create_sqlite_state(proj_inc / ".anvil-rs" / "state.db", tasks=[], claims=[])
+        code_inc, out_inc, _ = run_cutover(["--project", str(proj_inc), "--home", str(self.tmp), "--json"])
+        self.assertNotEqual(code_inc, 0)
+        payload_inc = json.loads(out_inc)
+        self.assertFalse(payload_inc["ok"])
+        self.assertEqual(payload_inc["status"], "incomplete")
+
+        # 2. Uppercase/punctuation project initialized via real `anvil-rs init --layout home`
+        # under custom ANVIL_RS_HOME resolves exact canonical workspace key (F002).
+        custom_rs_home = self.tmp / "custom-rs-home"
+        proj_upper = self.tmp / "My.App_One"
+        proj_upper.mkdir()
+        init_env = {**os.environ, "HOME": str(self.tmp), "ANVIL_RS_HOME": str(custom_rs_home)}
+        init_proc = subprocess.run(
+            [str(ANVIL_RS_BIN), "--cwd", str(proj_upper), "--json", "init", "--layout", "home", "--name", "MyApp"],
+            env=init_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(init_proc.returncode, 0, init_proc.stdout + init_proc.stderr)
+
+        code_env, out_env, err_env = run_cutover(
+            ["--project", str(proj_upper), "--home", str(self.tmp), "--json"],
+            env={"ANVIL_RS_HOME": str(custom_rs_home)},
+        )
+        self.assertEqual(code_env, 0, f"{out_env}\n{err_env}")
+        payload_env = json.loads(out_env)
+        self.assertEqual(payload_env["status"], "moved")
+        self.assertIsNotNone(payload_env["rust_state_dir"])
+        self.assertTrue(payload_env["rust_state_dir"].startswith(str(custom_rs_home)))
+
+        # 3. Two projects sharing prefix (`app` and `app-v2`): `app-v2` has an active claim, `app` does not.
+        app_a = self.tmp / "app"
+        app_b = self.tmp / "app-v2"
+        app_a.mkdir()
+        app_b.mkdir()
+        init_b = subprocess.run(
+            [str(ANVIL_RS_BIN), "--cwd", str(app_b), "--json", "init", "--layout", "home", "--name", "AppV2"],
+            env=init_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(init_b.returncode, 0, init_b.stdout + init_b.stderr)
+        # Confirm `app` does NOT resolve `app-v2`'s workspace!
+        code_a, out_a, _ = run_cutover(
+            ["--project", str(app_a), "--home", str(self.tmp), "--rust-home", str(custom_rs_home), "--json"]
+        )
+        self.assertEqual(code_a, 0, out_a)
+        payload_a = json.loads(out_a)
+        self.assertIsNone(payload_a["rust_state_dir"])
+        self.assertEqual(payload_a["status"], "ready")
+
+    def test_project_reads_uncheckpointed_wal_in_writable_and_readonly_dirs_without_mutation(self) -> None:
+        proj = self.tmp / "proj-uncheckpointed-wal"
+        legacy_dir = proj / ".anvil"
+        db_path = legacy_dir / "state.db"
+        create_sqlite_state(db_path, tasks=[("T001", "PRD-default", "ready")], claims=[])
+
+        # Write an active claim into `-wal` without checkpointing it into `state.db`.
+        conn = sqlite3.connect(str(db_path))
+        try:
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA wal_autocheckpoint=0")
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            # Hold a second read connection open during commit + close so SQLite keeps the `-wal` file intact.
+            reader = sqlite3.connect(str(db_path))
+            try:
+                reader.execute("BEGIN")
+                reader.execute("SELECT COUNT(*) FROM claims").fetchall()
+                conn.execute(
+                    "INSERT INTO claims (claim_id, task_id, holder, status) VALUES (?, ?, ?, ?)",
+                    ("CLM-WAL", "T001", "worker-wal", "active"),
+                )
+                conn.commit()
+                # Copy raw db+wal snapshot while `-wal` is guaranteed non-empty, then release connections.
+                wal_path = legacy_dir / "state.db-wal"
+                self.assertTrue(wal_path.is_file() and wal_path.stat().st_size > 0)
+                saved_db = db_path.read_bytes()
+                saved_wal = wal_path.read_bytes()
+            finally:
+                reader.close()
+        finally:
+            conn.close()
+
+        # Restore exact uncheckpointed db + wal state with zero `-shm` sidecar.
+        for suffix in ("-shm", "-wal"):
+            sidecar = legacy_dir / f"state.db{suffix}"
+            if sidecar.exists():
+                sidecar.unlink()
+        db_path.write_bytes(saved_db)
+        (legacy_dir / "state.db-wal").write_bytes(saved_wal)
+
+        # 1. Writable dir: sees active claim from `-wal` AND does not create `-shm`.
+        before = snapshot_tree(legacy_dir)
+        code_w, out_w, err_w = run_cutover(["--project", str(proj), "--home", str(self.tmp), "--json"])
+        self.assertNotEqual(code_w, 0, f"{out_w}\n{err_w}")
+        payload_w = json.loads(out_w)
+        self.assertEqual(payload_w["errors"], [])
+        self.assertEqual(len(payload_w["active_claims"]), 1)
+        self.assertEqual(payload_w["active_claims"][0]["claim_id"], "CLM-WAL")
+        self.assertFalse((legacy_dir / "state.db-shm").exists())
+        self.assertEqual(snapshot_tree(legacy_dir), before)
+
+        # 2. Read-only dir (`chmod -R a-w`): STILL sees uncheckpointed active claim from `-wal`!
+        for item in sorted(legacy_dir.rglob("*"), reverse=True):
+            item.chmod(0o444 if item.is_file() else 0o555)
+        legacy_dir.chmod(0o555)
+        try:
+            code_ro, out_ro, err_ro = run_cutover(["--project", str(proj), "--home", str(self.tmp), "--json"])
+            self.assertNotEqual(code_ro, 0, f"{out_ro}\n{err_ro}")
+            payload_ro = json.loads(out_ro)
+            self.assertEqual(payload_ro["errors"], [])
+            self.assertEqual(len(payload_ro["active_claims"]), 1)
+            self.assertEqual(payload_ro["active_claims"][0]["claim_id"], "CLM-WAL")
+        finally:
+            legacy_dir.chmod(0o755)
+            for item in legacy_dir.rglob("*"):
+                item.chmod(0o644 if item.is_file() else 0o755)
 
     def test_project_reads_readonly_wal_sqlite_without_shm_or_mutation(self) -> None:
         # Include URI-sensitive characters (`#`, `%`) in the path and lock directory read-only (`a-w`).
