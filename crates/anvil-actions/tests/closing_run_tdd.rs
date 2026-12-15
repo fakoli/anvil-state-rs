@@ -937,4 +937,252 @@ Keep external billing isolated.
         fs::read_to_string(&author_worktree_sentinel).unwrap(),
         "fn wip() {}"
     );
+
+    // 5. F1 regression: second prepare_closing_review_folder call after cleanup AND immediate
+    //    retry both succeed cleanly without AlreadyExists errors.
+    let ws_retry_1 = prepare_closing_review_folder(
+        &store,
+        &repo,
+        &review,
+        &ClosingReviewFolderConfig::default(),
+    )
+    .unwrap();
+    assert!(ws_retry_1.copy_dir.join("src/planned.rs").is_file());
+    let ws_retry_2 = prepare_closing_review_folder(
+        &store,
+        &repo,
+        &review,
+        &ClosingReviewFolderConfig::default(),
+    )
+    .unwrap();
+    assert!(ws_retry_2.copy_dir.join("src/planned.rs").is_file());
+
+    // 6. F5 regression: mismatched approved_revision fails closed with StaleRevision.
+    let mut stale_review = review.clone();
+    stale_review.approved_revision = 99;
+    let stale_err = prepare_closing_review_folder(
+        &store,
+        &repo,
+        &stale_review,
+        &ClosingReviewFolderConfig::default(),
+    )
+    .unwrap_err();
+    assert_eq!(stale_err.kind, anvil_actions::RefusalKind::StaleRevision);
+}
+
+#[cfg(unix)]
+#[test]
+fn t103_r1_multi_task_prd_does_not_misattribute_later_task_commits_or_files() {
+    use std::process::Command;
+
+    use anvil_actions::closing::{ClosingReviewFolderConfig, prepare_closing_review_folder};
+    use anvil_core::TaskLandedRecordedData;
+
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    fs::create_dir_all(repo.join("src")).unwrap();
+    let git = |args: &[&str]| -> String {
+        let out = Command::new("git")
+            .current_dir(&repo)
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.test")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.test")
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    };
+
+    git(&["init", "-b", "main"]);
+    fs::write(repo.join("src/a.rs"), "pub fn a() {}\n").unwrap();
+    git(&["add", "-A"]);
+    git(&["commit", "-m", "base"]);
+
+    fs::write(repo.join("src/a.rs"), "pub fn a() -> u32 { 1 }\n").unwrap();
+    git(&["add", "-A"]);
+    git(&["commit", "-m", "T001 change"]);
+    let c1 = git(&["rev-parse", "HEAD"]);
+
+    fs::write(repo.join("src/b.rs"), "pub fn b() -> u32 { 2 }\n").unwrap();
+    git(&["add", "-A"]);
+    git(&["commit", "-m", "T002 change"]);
+    let c2 = git(&["rev-parse", "HEAD"]);
+
+    let state_dir = dir.path().join("state");
+    let t0 = Timestamp::now();
+    let owner = ActorId::new("owner").unwrap();
+    let store = Store::init(
+        &state_dir,
+        ProjectId::new("multi-t103").unwrap(),
+        "Multi T103".to_owned(),
+        owner.clone(),
+        t0,
+        EvidenceGatePolicy::default(),
+    )
+    .unwrap();
+
+    let prd_id = PrdId::new("PRD-multi").unwrap();
+    let md = r#"# Multi Task PRD
+
+## Summary
+
+Two tasks.
+
+## Goals
+
+- Ship both.
+
+## Requirements
+
+- R001: Deliver A and B.
+
+## Features
+
+### F001: Core
+
+Deliver A and B.
+
+**Requirements:** R001
+
+## Tasks
+
+### T001: Deliver A
+
+**Feature:** F001
+**Likely files:** src/a.rs
+
+**Acceptance criteria:**
+- A works.
+
+**Verification:**
+- `cargo test --locked -p demo`
+
+### T002: Deliver B
+
+**Feature:** F001
+**Likely files:** src/b.rs
+
+**Acceptance criteria:**
+- B works.
+
+**Verification:**
+- `cargo test --locked -p demo`
+"#;
+    let parsed = parse_prd(md).unwrap();
+    store
+        .sync_prd_bytes(
+            prd_id.clone(),
+            md.as_bytes(),
+            ParsedPrdSyncMetadata::from_parsed_prd(&parsed),
+            owner.clone(),
+            t0.checked_add_secs(1).unwrap(),
+        )
+        .unwrap();
+    let auth = ApprovalAuthority::human_confirmed(owner.clone());
+    store
+        .transition_prd(
+            &prd_id,
+            PrdStatus::Reviewed,
+            Some("reviewed".to_owned()),
+            None,
+            owner.clone(),
+            t0.checked_add_secs(2).unwrap(),
+        )
+        .unwrap();
+    store
+        .transition_prd(
+            &prd_id,
+            PrdStatus::Approved,
+            Some("approved".to_owned()),
+            Some(&auth),
+            owner.clone(),
+            t0.checked_add_secs(3).unwrap(),
+        )
+        .unwrap();
+    anvil_actions::plan::plan_approved(
+        &store,
+        &prd_id,
+        true,
+        owner.clone(),
+        t0.checked_add_secs(4).unwrap(),
+    )
+    .unwrap();
+
+    let t1 = TaskId::new("multi:T001").unwrap();
+    let t2 = TaskId::new("multi:T002").unwrap();
+    store
+        .record_task_landed(
+            TaskLandedRecordedData {
+                task_id: t1.clone(),
+                commit_sha: Some(c1.clone()),
+                manual: false,
+                unchecked_commits: false,
+                reason: None,
+            },
+            owner.clone(),
+            t0.checked_add_secs(5).unwrap(),
+        )
+        .unwrap();
+    store
+        .record_task_landed(
+            TaskLandedRecordedData {
+                task_id: t2.clone(),
+                commit_sha: Some(c2.clone()),
+                manual: false,
+                unchecked_commits: false,
+                reason: None,
+            },
+            owner.clone(),
+            t0.checked_add_secs(6).unwrap(),
+        )
+        .unwrap();
+
+    let identity = ClosingResultIdentity {
+        prd_id: prd_id.clone(),
+        approved_revision: 1,
+        task_commits: BTreeMap::from([(t1.clone(), c1), (t2.clone(), c2.clone())]),
+    };
+    let result_key = identity.result_key().unwrap();
+    let review_id = identity.review_id().unwrap();
+    store
+        .record_closing_review(
+            ClosingReviewRecordedData {
+                review_id,
+                prd_id: prd_id.clone(),
+                approved_revision: 1,
+                result_key,
+                task_commits: identity.task_commits,
+                integrated_commit: c2,
+                status: ClosingReviewStatus::Due,
+                manual: false,
+                reason: None,
+                requirement_results: Vec::new(),
+            },
+            owner,
+            t0.checked_add_secs(7).unwrap(),
+        )
+        .unwrap();
+    let review = store.current_closing_review(&prd_id).unwrap().unwrap();
+
+    let ws = prepare_closing_review_folder(
+        &store,
+        &repo,
+        &review,
+        &ClosingReviewFolderConfig::default(),
+    )
+    .unwrap();
+    let ctx = fs::read_to_string(&ws.context_path).unwrap();
+    let t1_start = ctx.find("### multi:T001").unwrap();
+    let t2_start = ctx.find("### multi:T002").unwrap();
+    let t1_section = &ctx[t1_start..t2_start];
+    assert!(
+        t1_section.contains("- **Unchecked Commits:** none"),
+        "T001 must not inherit T002 commit as unchecked: {t1_section}"
+    );
+    assert!(
+        t1_section.contains("- **Files Changed Outside Plan:** none"),
+        "T001 must not inherit T002 file src/b.rs: {t1_section}"
+    );
 }
