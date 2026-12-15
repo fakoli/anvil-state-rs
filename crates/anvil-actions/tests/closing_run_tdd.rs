@@ -416,3 +416,525 @@ fn t102_r1_regressions_reject_secret_model_and_symlinked_tests_dir() {
     );
     assert!(!symlink_res.qualified);
 }
+
+#[cfg(unix)]
+#[test]
+fn t103_review_folder_displays_retries_unchecked_commits_and_all_r004_inputs() {
+    use std::process::Command;
+
+    use anvil_actions::closing::{
+        ClosingReviewFolderConfig, cleanup_closing_review_workspace,
+        prepare_closing_review_command_for_workspace, prepare_closing_review_folder,
+    };
+    use anvil_core::{
+        CheckCompletedData, CheckOutcomeKind, CheckReuseInputs, ClaimId, TaskLabelRecordedData,
+        TaskLandedRecordedData,
+    };
+    use anvil_store::{ClaimIdentity, ClaimTaskInput};
+
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    let git = |args: &[&str]| -> String {
+        let out = Command::new("git")
+            .current_dir(&repo)
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.test")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.test")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    };
+
+    git(&["init", "-b", "main"]);
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::write(repo.join("src/planned.rs"), "pub fn v() -> u32 { 0 }\n").unwrap();
+    git(&["add", "-A"]);
+    git(&["commit", "-m", "initial base"]);
+    let _base_sha = git(&["rev-parse", "HEAD"]);
+
+    // Commit C1: checked commit touching planned file + out-of-plan file.
+    fs::write(repo.join("src/planned.rs"), "pub fn v() -> u32 { 1 }\n").unwrap();
+    fs::write(
+        repo.join("src/extra_outside.rs"),
+        "pub fn extra() -> bool { true }\n",
+    )
+    .unwrap();
+    git(&["add", "-A"]);
+    git(&["commit", "-m", "T001 checked implementation"]);
+    let c1 = git(&["rev-parse", "HEAD"]);
+    let c1_tree = git(&["rev-parse", "HEAD^{tree}"]);
+
+    // Commit C2: unchecked follow-up commit landed on main.
+    fs::write(
+        repo.join("src/unchecked_followup.rs"),
+        "pub fn followup() -> u32 { 2 }\n",
+    )
+    .unwrap();
+    git(&["add", "-A"]);
+    git(&["commit", "-m", "unchecked follow-up tweak"]);
+    let c2 = git(&["rev-parse", "HEAD"]);
+
+    // Commit C3: later commit on main AFTER integrated_commit (must NOT appear in copy/ or diff!).
+    fs::write(
+        repo.join("src/later_after_review.rs"),
+        "pub fn later() -> u32 { 3 }\n",
+    )
+    .unwrap();
+    git(&["add", "-A"]);
+    git(&["commit", "-m", "unrelated later commit"]);
+    let _c3 = git(&["rev-parse", "HEAD"]);
+
+    let state_dir = dir.path().join("state");
+    let t0 = Timestamp::now();
+    let owner = ActorId::new("owner").unwrap();
+    let author = ActorId::new("author-a").unwrap();
+    let store = Store::init(
+        &state_dir,
+        ProjectId::new("closing-t103").unwrap(),
+        "Closing T103".to_owned(),
+        owner.clone(),
+        t0,
+        EvidenceGatePolicy::default(),
+    )
+    .unwrap();
+
+    // Target PRD being reviewed.
+    let target_prd_id = PrdId::new("PRD-target").unwrap();
+    let target_md = r#"# Target Delivery PRD
+
+## Summary
+
+Deliver planned module cleanly.
+
+## Goals
+
+- Ship planned module with verified checks.
+
+## Requirements
+
+- R001: Deliver planned module cleanly.
+
+## Features
+
+### F001: Planned Module
+
+Deliver planned module.
+
+**Requirements:** R001
+
+## Tasks
+
+### T001: Implement planned module
+
+**Feature:** F001
+**Likely files:** src/planned.rs
+
+**Acceptance criteria:**
+- Planned module returns 1.
+
+**Verification:**
+- `cargo test --locked -p demo`
+"#;
+    let parsed_target = parse_prd(target_md).unwrap();
+    store
+        .sync_prd_bytes(
+            target_prd_id.clone(),
+            target_md.as_bytes(),
+            ParsedPrdSyncMetadata::from_parsed_prd(&parsed_target),
+            owner.clone(),
+            t0.checked_add_secs(1).unwrap(),
+        )
+        .unwrap();
+    let auth = ApprovalAuthority::human_confirmed(owner.clone());
+    store
+        .transition_prd(
+            &target_prd_id,
+            PrdStatus::Reviewed,
+            Some("reviewed".to_owned()),
+            None,
+            owner.clone(),
+            t0.checked_add_secs(2).unwrap(),
+        )
+        .unwrap();
+    store
+        .transition_prd(
+            &target_prd_id,
+            PrdStatus::Approved,
+            Some("approved".to_owned()),
+            Some(&auth),
+            owner.clone(),
+            t0.checked_add_secs(3).unwrap(),
+        )
+        .unwrap();
+
+    // Another PRD with requirements & an open task.
+    let other_prd_id = PrdId::new("PRD-other").unwrap();
+    let other_md = r#"# Other Active PRD
+
+## Summary
+
+Keep external billing isolated.
+
+## Goals
+
+- Maintain billing isolation and audit trails.
+
+## Requirements
+
+- R010: Keep external billing isolated.
+- R011: Preserve audit trails.
+
+## Features
+
+### F001: Billing Isolation
+
+Keep external billing isolated.
+
+**Requirements:** R010, R011
+
+## Tasks
+
+### T001: Pending billing task
+
+**Feature:** F001
+**Likely files:** src/billing.rs
+
+**Acceptance criteria:**
+- Billing stays isolated.
+
+**Verification:**
+- `cargo test --locked -p billing`
+"#;
+    let parsed_other = parse_prd(other_md).unwrap();
+    store
+        .sync_prd_bytes(
+            other_prd_id.clone(),
+            other_md.as_bytes(),
+            ParsedPrdSyncMetadata::from_parsed_prd(&parsed_other),
+            owner.clone(),
+            t0.checked_add_secs(4).unwrap(),
+        )
+        .unwrap();
+    store
+        .transition_prd(
+            &other_prd_id,
+            PrdStatus::Reviewed,
+            Some("reviewed".to_owned()),
+            None,
+            owner.clone(),
+            t0.checked_add_secs(5).unwrap(),
+        )
+        .unwrap();
+    store
+        .transition_prd(
+            &other_prd_id,
+            PrdStatus::Approved,
+            Some("approved".to_owned()),
+            Some(&auth),
+            owner.clone(),
+            t0.checked_add_secs(6).unwrap(),
+        )
+        .unwrap();
+
+    // Plan both PRDs.
+    anvil_actions::plan::plan_approved(
+        &store,
+        &target_prd_id,
+        true,
+        owner.clone(),
+        t0.checked_add_secs(7).unwrap(),
+    )
+    .unwrap();
+    anvil_actions::plan::plan_approved(
+        &store,
+        &other_prd_id,
+        true,
+        owner.clone(),
+        t0.checked_add_secs(8).unwrap(),
+    )
+    .unwrap();
+
+    let target_task_id = TaskId::new("target:T001").unwrap();
+    let claim_id = ClaimId::new("CLM-T103-1").unwrap();
+    store
+        .claim_task(ClaimTaskInput {
+            claim_id: claim_id.clone(),
+            task_id: target_task_id.clone(),
+            holder: author.clone(),
+            lease_ttl_secs: 3600,
+            max_claim_age_secs: 7200,
+            identity: ClaimIdentity {
+                worktree_kind: Some(anvil_core::WorktreeKind::AnvilManaged),
+                ..ClaimIdentity::default()
+            },
+            now: t0.checked_add_secs(9).unwrap(),
+        })
+        .unwrap();
+
+    let reuse_inputs = CheckReuseInputs {
+        tree: c1_tree.clone(),
+        command: "cargo test --locked -p demo".to_owned(),
+        working_dir_rel: ".".to_owned(),
+        setup_commands: Vec::new(),
+        check_env: BTreeMap::new(),
+        os: "linux".to_owned(),
+        program_version: "cargo 1.85.0".to_owned(),
+    };
+    let reuse_key = reuse_inputs.reuse_key().unwrap();
+
+    // Failed refusal check result + retried passing check result (`attempt_count: 2`).
+    store
+        .record_check_completed(
+            CheckCompletedData {
+                result_id: "res-fail-1".to_owned(),
+                check_id: None,
+                task_id: target_task_id.clone(),
+                claim_id: Some(claim_id.clone()),
+                commit_sha: Some(c1.clone()),
+                reuse_key: reuse_key.clone(),
+                reuse_inputs: reuse_inputs.clone(),
+                outcome: CheckOutcomeKind::CheckFailed,
+                exit_code: Some(101),
+                attempt_count: 1,
+                test_count: Some(1),
+                output_extract: "assertion failed".to_owned(),
+                next_step: Some("fix failing test".to_owned()),
+                reused_from_result_id: None,
+                duration_ms: 120,
+            },
+            author.clone(),
+            t0.checked_add_secs(10).unwrap(),
+        )
+        .unwrap();
+    store
+        .record_check_completed(
+            CheckCompletedData {
+                result_id: "res-pass-2".to_owned(),
+                check_id: None,
+                task_id: target_task_id.clone(),
+                claim_id: Some(claim_id),
+                commit_sha: Some(c1.clone()),
+                reuse_key,
+                reuse_inputs,
+                outcome: CheckOutcomeKind::PassedFlaky,
+                exit_code: Some(0),
+                attempt_count: 2,
+                test_count: Some(2),
+                output_extract: "ok".to_owned(),
+                next_step: None,
+                reused_from_result_id: None,
+                duration_ms: 140,
+            },
+            author.clone(),
+            t0.checked_add_secs(11).unwrap(),
+        )
+        .unwrap();
+
+    store
+        .record_task_label(
+            TaskLabelRecordedData {
+                task_id: target_task_id.clone(),
+                label: "merged with unchecked commits".to_owned(),
+                commit_sha: Some(c2.clone()),
+                detail: Some("follow-up commit landed after check".to_owned()),
+                replaced_check_old: None,
+                replaced_check_new: None,
+                review_command: None,
+            },
+            owner.clone(),
+            t0.checked_add_secs(12).unwrap(),
+        )
+        .unwrap();
+    store
+        .record_task_landed(
+            TaskLandedRecordedData {
+                task_id: target_task_id.clone(),
+                commit_sha: Some(c2.clone()),
+                manual: false,
+                unchecked_commits: true,
+                reason: None,
+            },
+            owner.clone(),
+            t0.checked_add_secs(11).unwrap(),
+        )
+        .unwrap();
+
+    let identity = ClosingResultIdentity {
+        prd_id: target_prd_id.clone(),
+        approved_revision: 1,
+        task_commits: BTreeMap::from([(target_task_id.clone(), c1.clone())]),
+    };
+    let result_key = identity.result_key().unwrap();
+    let review_id = identity.review_id().unwrap();
+    store
+        .record_closing_review(
+            ClosingReviewRecordedData {
+                review_id: review_id.clone(),
+                prd_id: target_prd_id.clone(),
+                approved_revision: 1,
+                result_key,
+                task_commits: identity.task_commits,
+                integrated_commit: c2.clone(),
+                status: ClosingReviewStatus::Due,
+                manual: false,
+                reason: None,
+                requirement_results: Vec::new(),
+            },
+            owner,
+            t0.checked_add_secs(12).unwrap(),
+        )
+        .unwrap();
+    let review = store
+        .current_closing_review(&target_prd_id)
+        .unwrap()
+        .unwrap();
+
+    // Create sentinel files in check-runner and an author worktree to verify isolation on cleanup.
+    let check_runner_sentinel = state_dir
+        .join("check-runner")
+        .join("build-dir")
+        .join("keep.txt");
+    fs::create_dir_all(check_runner_sentinel.parent().unwrap()).unwrap();
+    fs::write(&check_runner_sentinel, "check-runner-untouched").unwrap();
+    let author_worktree_sentinel = dir.path().join("author-wt").join("wip.rs");
+    fs::create_dir_all(author_worktree_sentinel.parent().unwrap()).unwrap();
+    fs::write(&author_worktree_sentinel, "fn wip() {}").unwrap();
+
+    let ws = prepare_closing_review_folder(
+        &store,
+        &repo,
+        &review,
+        &ClosingReviewFolderConfig::default(),
+    )
+    .unwrap();
+
+    // 1. Copy is materialized at C2 (integrated_commit) and excludes later commit C3.
+    assert!(ws.copy_dir.join("src/planned.rs").is_file());
+    assert!(ws.copy_dir.join("src/unchecked_followup.rs").is_file());
+    assert!(
+        !ws.copy_dir.join("src/later_after_review.rs").exists(),
+        "isolated review copy must exclude commits after integrated_commit"
+    );
+
+    // 2. Approved PRD, combined diff, instructions, and full R004 context are present.
+    let approved_prd = fs::read_to_string(&ws.approved_prd_path).unwrap();
+    assert!(approved_prd.contains("Target Delivery PRD"));
+    assert!(approved_prd.contains("R001: Deliver planned module cleanly."));
+
+    let diff = fs::read_to_string(&ws.combined_diff_path).unwrap();
+    assert!(diff.contains("src/planned.rs"));
+    assert!(diff.contains("src/unchecked_followup.rs"));
+    assert!(!diff.contains("src/later_after_review.rs"));
+
+    let instructions = fs::read_to_string(&ws.instructions_path).unwrap();
+    assert!(instructions.contains("ANVIL_RS_CLOSING=1"));
+    assert!(instructions.contains("findings.json"));
+
+    let ctx = fs::read_to_string(&ws.context_path).unwrap();
+    assert!(ctx.contains("author-a"), "missing author identity: {ctx}");
+    assert!(ctx.contains("refusals=`1`"), "missing refusal count: {ctx}");
+    assert!(ctx.contains("retries=`1`"), "missing retry count: {ctx}");
+    assert!(ctx.contains("PassedFlaky"), "missing check history: {ctx}");
+    assert!(
+        ctx.contains("merged with unchecked commits"),
+        "missing label: {ctx}"
+    );
+    assert!(
+        ctx.contains(&c2[..12]) && ctx.contains("unchecked follow-up tweak"),
+        "missing unchecked commit: {ctx}"
+    );
+    assert!(
+        ctx.contains("src/extra_outside.rs") && ctx.contains("src/unchecked_followup.rs"),
+        "missing out-of-plan files: {ctx}"
+    );
+    assert!(ctx.contains("other:T001"), "missing open task: {ctx}");
+    assert!(
+        ctx.contains("R010") && ctx.contains("R011"),
+        "missing other PRD requirements: {ctx}"
+    );
+
+    // 3. Reviewer command pins ANVIL_RS_CLOSING=1 and isolated CARGO_TARGET_DIR, allowing local
+    //    test + findings writes without mutating Anvil state.
+    let stub_bin = tempfile::tempdir().unwrap();
+    let path_override =
+        std::env::join_paths([stub_bin.path(), Path::new("/usr/bin"), Path::new("/bin")]).unwrap();
+    let reviewer_stub = format!(
+        "test \"${{ANVIL_RS_CLOSING:-}}\" = \"1\"\ntest \"${{CARGO_TARGET_DIR:-}}\" = \"{}\"\ncat >/dev/null\nmkdir -p tests\nprintf 'fn closing_repro() {{}}\\n' > tests/closing_repro.rs\nprintf '{{\"findings\":[]}}\\n' > '{}'\n",
+        ws.build_dir.display(),
+        ws.findings_path.display(),
+    );
+    write_stub_executable(stub_bin.path(), "claude", &reviewer_stub);
+    let plan = validate_closing_reviewer_setting(
+        "claude claude-fable-5-2 high",
+        &AllowlistedAgentCli::ALL,
+    )
+    .unwrap();
+    let parent_env = vec![
+        (OsString::from("PATH"), path_override.clone()),
+        (
+            OsString::from("ANTHROPIC_API_KEY"),
+            OsString::from("sk-secret"),
+        ),
+    ];
+    let prepared = prepare_closing_review_command_for_workspace(
+        &ws,
+        &plan,
+        &parent_env,
+        Some(path_override.as_os_str()),
+    )
+    .unwrap();
+    assert!(anvil_actions::is_closing_process_env_os(|k| {
+        prepared
+            .env
+            .iter()
+            .rev()
+            .find(|(ek, _)| ek == k)
+            .map(|(_, v)| v.clone())
+    }));
+    let before_events = fs::read_to_string(state_dir.join("events.jsonl"))
+        .unwrap()
+        .lines()
+        .count();
+    let status = prepared
+        .to_command()
+        .current_dir(&ws.copy_dir)
+        .stdin(std::process::Stdio::null())
+        .status()
+        .unwrap();
+    assert!(status.success());
+    assert!(ws.copy_dir.join("tests/closing_repro.rs").is_file());
+    assert!(ws.findings_path.is_file());
+    assert_eq!(
+        fs::read_to_string(state_dir.join("events.jsonl"))
+            .unwrap()
+            .lines()
+            .count(),
+        before_events,
+        "reviewer run must not mutate Anvil state"
+    );
+
+    // 4. Cleanup + oversized build-dir enforcement leave check-runner and author worktree untouched.
+    fs::write(ws.build_dir.join("big.bin"), vec![0u8; 256]).unwrap();
+    let cleanup = cleanup_closing_review_workspace(&state_dir, &review.review_id, 64).unwrap();
+    assert!(cleanup.removed_run_dir);
+    assert!(cleanup.build_dir_cleared);
+    assert!(!ws.run_dir.exists());
+    assert!(ws.build_dir.is_dir());
+    assert!(!ws.build_dir.join("big.bin").exists());
+    assert_eq!(
+        fs::read_to_string(&check_runner_sentinel).unwrap(),
+        "check-runner-untouched"
+    );
+    assert_eq!(
+        fs::read_to_string(&author_worktree_sentinel).unwrap(),
+        "fn wip() {}"
+    );
+}

@@ -19,7 +19,21 @@ closing_reviewer: "claude claude-fable-5-2 high"
 
 ## Write-Enabled Headless Start Lines
 
-Unlike read-only plan-mode invocations, a closing reviewer must write tests and its findings file inside its own isolated copy without interactive prompts. Every invocation receives its prompt on `stdin` (never argv), runs with a scrubbed allowlisted environment, and pins `ANVIL_RS_CLOSING=1` on the child environment (write-guard blocking of state-mutating Anvil commands and hooks on `ANVIL_RS_CLOSING=1` is wired in `T109`).
+Unlike read-only plan-mode invocations, a closing reviewer must write tests and its findings file inside its own isolated copy without interactive prompts. Every invocation receives its prompt on `stdin` (never argv), runs with a scrubbed allowlisted environment, pins `ANVIL_RS_CLOSING=1` so state-mutating Anvil commands and hooks fail closed (`T109`), and points `CARGO_TARGET_DIR` at the closing review's own size-capped build folder (`T103`).
+
+## Isolated Review Folder & Cleanup (`R004`, `R005`, `T103`)
+
+Each closing review runs inside `<state_dir>/closing-review/`, strictly separate from `<state_dir>/check-runner/` and all author worktrees, and holds no task claim or store write lock:
+
+- `<state_dir>/closing-review/runs/<review_id>/copy/` — Shallow (`--depth=1`) detached copy of the integrated commit with zero later commits and no remote pointing at the main checkout.
+- `<state_dir>/closing-review/build-dir/` — Dedicated build folder capped at `max_build_dir_bytes` (same default limit as the task check-runner); cleared and recreated when oversized without touching `<state_dir>/check-runner/` or any author worktree.
+- `INSTRUCTIONS.md` — Independent review instructions, test-proof rules, `ANVIL_RS_CLOSING=1` guardrails, and the `findings.json` schema.
+- `APPROVED_PRD.md` — Exact stored approved PRD markdown for the reviewed revision.
+- `COMBINED_DIFF.patch` — Bounded, redacted diff of the reviewed change up to the integrated commit.
+- `CONTEXT.md` — All `R004` inputs (author identities, per-task commits, checks, refusals, retries, labels, unchecked commits, files changed outside plan, open tasks, and other PRD requirements) with zero author-supplied known-problem fields (`R006`).
+- `findings.json` — Structured output file written by the reviewer.
+
+When a review ends, `cleanup_closing_review_workspace` removes `<state_dir>/closing-review/runs/<review_id>/` and enforces the build-dir size cap without modifying any author worktree or `<state_dir>/check-runner/`.
 
 The argument templates below were checked against each CLI's `--help` surface and verified in automated tests with isolated stub executables; each program must still pass live host qualification via `qualify_closing_reviewer_in_dir` before unattended closing runs accept it.
 
