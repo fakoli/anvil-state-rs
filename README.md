@@ -6,7 +6,11 @@ Clean-slate Rust 2024 implementation of the **Anvil State** event-sourced projec
 
 Keep verified work moving. Coordinate conflicting changes, let independent tasks proceed in parallel and interrupt the owner only for decisions that need their authority. Every accepted task still needs evidence.
 
-The [architecture guide](docs/architecture.md) explains how claims, approvals and proof work together. It also describes a [proposed closing procedure](docs/architecture.md#proposed-closing-procedure) for finding defects across completed tasks.
+For example, when `T001` and `T002` both edit `src/parser.rs`, `T001`'s active claim holds `src/parser.rs` so `T002` waits with a `file_conflict` refusal; meanwhile, while a reviewer waits on `T001`, another ready agent can claim and complete independent `T003` (`src/render.rs`) immediately.
+
+Compare delivery changes over the **same workload and period** using five measurements together — idle time (treating sustained idle time with eligible work as an incident to diagnose), owner interruptions, verified completions, regressions, and reopened defects — see [Measuring delivery](docs/architecture.md#measuring-delivery). A run that shortens elapsed time by skipping a required check reports the failed outcome (`evidence_gate_failed`) and rejects the apparent improvement.
+
+The [architecture guide](docs/architecture.md) defines all eight canonical [delivery terms](docs/architecture.md#delivery-terms) — [readiness](docs/architecture.md#readiness), [claim](docs/architecture.md#claim), [proof](docs/architecture.md#proof), [task completion](docs/architecture.md#task-completion), [integration](docs/architecture.md#integration), and the proposed [closing review](docs/architecture.md#closing-review), [follow-up](docs/architecture.md#follow-up), and [verified resolution](docs/architecture.md#verified-resolution) — alongside the [proposed closing procedure](docs/architecture.md#proposed-closing-procedure).
 
 ## Start a project
 

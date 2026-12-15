@@ -255,6 +255,10 @@ curl -fsSN --max-time 3 http://127.0.0.1:8780/api/v2/events
 
 If startup fails before binding, check `anvil-rs --json web config` and `anvil-rs doctor --json` for invalid catalog paths, symlink rejections, WAL mount diagnostics, or origin/host count limits, and inspect service logs (`journalctl --user -u anvil-web.service` on Linux or `launchctl print` on macOS).
 
+### Process Health vs. Delivery Proof
+
+A passing `anvil-rs web healthcheck` or HTTP `200` from `/api/v2/healthz` proves only that the web server process is alive — not that any task delivery passed. For example, if a task's verification check fails on its latest commit while `anvil-rs web` stays healthy, `/api/v2/healthz` still returns `200`, whereas `anvil-rs status`, `anvil-rs show <task>`, and the Workbench review inbox report the failing `check_results` and block completion. See the canonical [delivery terms](architecture.md#delivery-terms) ([readiness](architecture.md#readiness), [claim](architecture.md#claim), [proof](architecture.md#proof), [task completion](architecture.md#task-completion), [integration](architecture.md#integration), and the proposed [closing review](architecture.md#closing-review), [follow-up](architecture.md#follow-up), and [verified resolution](architecture.md#verified-resolution)) and the [operator example](architecture.md#worked-coordination-and-operator-examples) in [architecture.md](architecture.md).
+
 ## CLI Reference Summary
 
 Run `anvil-rs web --help` for server options or `anvil-rs --help` for the full command list.

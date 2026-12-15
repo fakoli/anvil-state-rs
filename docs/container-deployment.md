@@ -138,6 +138,10 @@ Verify registered hosts with `anvil-rs web host-list`. Remote hosts appear autom
 - **Absent agent CLIs:** By design, the container image excludes `claude`, `codex`, `agy`, `pi`, and provider tokens. Execution confirm endpoints fail closed with HTTP `503 harness_unavailable` and zero task state mutations.
 - **Healthcheck & graceful `SIGTERM`:** The image uses exec-form `ENTRYPOINT ["/usr/local/bin/anvil-rs"]`, `STOPSIGNAL SIGTERM`, and built-in `HEALTHCHECK CMD ["/usr/local/bin/anvil-rs", "web", "healthcheck"]` (zero `curl`/`wget` dependencies). Sending `SIGTERM` drains active HTTP/SSE connections and exits `0`.
 
+## Process Health vs. Delivery Proof
+
+A `healthy` container status (`docker compose -f deploy/compose.yml ps`), exit `0` from `anvil-rs web healthcheck`, and HTTP `200` from `/api/v2/healthz` prove only that the container process is running — never that a delivery passed. If a task's required verification check fails on its latest commit while the container remains healthy, inspect the failing `check_results` via `anvil-rs status`, `anvil-rs show <task>`, or the Workbench review inbox before treating the task as done. See the canonical [delivery terms](architecture.md#delivery-terms) ([readiness](architecture.md#readiness), [claim](architecture.md#claim), [proof](architecture.md#proof), [task completion](architecture.md#task-completion), [integration](architecture.md#integration), and the proposed [closing review](architecture.md#closing-review), [follow-up](architecture.md#follow-up), and [verified resolution](architecture.md#verified-resolution)) and the [operator example](architecture.md#worked-coordination-and-operator-examples) in [architecture.md](architecture.md).
+
 ## Reproducible Container Qualification & Acceptance
 
 Run the zero-dependency Python qualification harness to verify hardened runtime behavior with zero host mounts (`--read-only`, non-root `10001:10001`, `cap_drop=ALL`, `no-new-privileges`, loopback-only publishing, built-in `healthcheck`, strict CSP, `/api/v2/catalog`, `/api/v2/events` SSE framing, `/etc` browse-root confinement, and graceful `SIGTERM` cleanup with `0` lingering containers):
