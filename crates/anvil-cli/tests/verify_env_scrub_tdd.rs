@@ -351,7 +351,7 @@ Verify timed-out verification commands terminate their entire process tree.
 
 **Verification:**
 
-- `powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File slow_check.ps1`
+- `pytest -q tests/test_timeout.py`
 "#;
 
     fn write_windows_pytest_shim(bin_dir: &Path) {
@@ -489,10 +489,23 @@ exit /b 1\r\n";
         let root = tempfile::tempdir().unwrap();
         let state_dir = root.path().join("state");
         let work_dir = root.path().join("repo");
+        let shim_bin = root.path().join("shim-bin");
 
         fs::create_dir_all(work_dir.join("src")).unwrap();
+        fs::create_dir_all(work_dir.join("tests")).unwrap();
+        fs::create_dir_all(&shim_bin).unwrap();
         fs::write(work_dir.join("src/app.py"), "x = 1\n").unwrap();
+        fs::write(
+            work_dir.join("tests/test_timeout.py"),
+            "def test_t(): pass\n",
+        )
+        .unwrap();
         fs::write(work_dir.join("prd.md"), TIMEOUT_PRD_MD).unwrap();
+        fs::write(
+            shim_bin.join("pytest.cmd"),
+            "@echo off\r\npowershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File slow_check.ps1\r\n",
+        )
+        .unwrap();
         fs::write(
             work_dir.join("slow_check.ps1"),
             "$gc = Start-Process -FilePath \"$env:SystemRoot\\System32\\ping.exe\" -ArgumentList '-n','30','127.0.0.1' -NoNewWindow -PassThru\r\n\
@@ -501,6 +514,9 @@ exit /b 1\r\n";
              Start-Sleep -Seconds 30\r\n",
         )
         .unwrap();
+
+        let orig_path = std::env::var("PATH").unwrap_or_default();
+        let shim_path = format!("{};{orig_path}", shim_bin.display());
 
         for args in [
             vec!["init", "--name", "WinTimeout"],
@@ -522,13 +538,13 @@ exit /b 1\r\n";
                 "submit",
                 "T001",
                 "--cmd",
-                "powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File slow_check.ps1",
+                "pytest -q tests/test_timeout.py",
                 "--timeout-secs",
                 "3",
                 "--diff-file",
                 "src/app.py",
             ],
-            &[],
+            &[("PATH", shim_path.as_str())],
         );
         assert!(
             !submit_ok,
