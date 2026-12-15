@@ -1,12 +1,11 @@
 import { useEffect, useMemo, useState } from "react";
 import type { ClaimTelemetryV2 } from "../api/schema.generated";
-import {
-  statusToColumn,
-  type ParsedSnapshot,
-  type PrdEntry,
-  type TaskEntry,
-  type UnmetPrdPrerequisite,
-  type WorkflowActionEntry,
+import type {
+  ParsedSnapshot,
+  PrdEntry,
+  TaskEntry,
+  UnmetPrdPrerequisite,
+  WorkflowActionEntry,
 } from "../api/snapshotTypes";
 import { ColumnsView } from "./ColumnsView";
 import { DependencyGraph } from "./DependencyGraph";
@@ -109,21 +108,26 @@ export function LeftPane({
       ((item.prerequisites?.length ?? 0) > 0 || (item.unmet_prerequisites?.length ?? 0) > 0),
   );
   const completedPrdIds = useMemo(() => {
-    const counts = new Map<string, { total: number; closed: number }>();
+    const approvedPrdIds = new Set(
+      (parsedSnapshot?.prds ?? [])
+        .filter((p) => !p.unplanned && p.status === "approved")
+        .map((p) => p.prd_id),
+    );
+    const counts = new Map<string, { total: number; terminal: number }>();
     for (const task of parsedSnapshot?.tasks ?? []) {
-      if (task.unplanned) {
+      if (task.unplanned || !approvedPrdIds.has(task.prd_id)) {
         continue;
       }
-      const entry = counts.get(task.prd_id) ?? { total: 0, closed: 0 };
+      const entry = counts.get(task.prd_id) ?? { total: 0, terminal: 0 };
       entry.total += 1;
-      if (statusToColumn(task.status) === "closed") {
-        entry.closed += 1;
+      if (task.status === "done" || task.status === "closed") {
+        entry.terminal += 1;
       }
       counts.set(task.prd_id, entry);
     }
     const done = new Set<string>();
-    for (const [prdId, { total, closed }] of counts) {
-      if (total > 0 && closed === total) {
+    for (const [prdId, { total, terminal }] of counts) {
+      if (total > 0 && terminal === total) {
         done.add(prdId);
       }
     }
