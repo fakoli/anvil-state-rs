@@ -7,9 +7,10 @@
 //! polling, and never blocks task checks or author commands (`R005`).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, TryLockError};
 use std::io::{self, Read};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -19,12 +20,15 @@ use anvil_core::fs_safe::{
 };
 use anvil_core::{
     ActorId, ClosingResultIdentity, ClosingReviewRecordedData, ClosingReviewStatus, NoticeInput,
-    NoticeKind, PrdId, PrdStatus, TaskId, TaskStatus, Timestamp,
+    NoticeKind, PrdId, PrdStatus, TaskId, TaskStatus, Timestamp, parse_prd, redact_text,
 };
-use anvil_store::{ClosingReviewView, Store};
+use anvil_store::{ClosingReviewView, ReadOnlyStore, Store};
 
+use crate::agents::{
+    AgentHelperError, ClosingReviewerPlan, PreparedAgentCommand, prepare_closing_review_command,
+};
 use crate::apply::inspect_task_landing;
-use crate::checks::RunnerPaths;
+use crate::checks::{DEFAULT_MAX_BUILD_DIR_BYTES, RunnerPaths, directory_size_bytes};
 use crate::refusal::{Refusal, RefusalKind};
 use crate::sanitize_notice_fallback_field;
 
@@ -1328,4 +1332,1072 @@ fn fetch_remote_branch(
         summary,
         MAX_FETCH_ERROR_CHARS,
     ))
+}
+
+// ---------------------------------------------------------------------------
+// T103: Isolated closing-review folder, R004 context bundle, and cleanup
+// ---------------------------------------------------------------------------
+
+/// Directory under `<state_dir>` owned exclusively by closing reviews (`R005`, `T103`).
+pub const CLOSING_REVIEW_DIR_NAME: &str = "closing-review";
+/// Maximum bytes written to `COMBINED_DIFF.patch` before truncating with a marker.
+pub const MAX_COMBINED_DIFF_BYTES: usize = 512 * 1024;
+/// Maximum unchecked commits listed per task in `CONTEXT.md`.
+const MAX_UNCHECKED_COMMITS_PER_TASK: usize = 32;
+/// Maximum out-of-plan file paths listed per task in `CONTEXT.md`.
+const MAX_OUT_OF_PLAN_FILES_PER_TASK: usize = 64;
+
+/// Paths owned by closing reviews under `<state_dir>/closing-review/` (`R005`, `T103`).
+///
+/// Kept strictly separate from `<state_dir>/check-runner/` and all author worktrees.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClosingReviewPaths {
+    pub root_dir: PathBuf,
+    pub build_dir: PathBuf,
+    pub runs_dir: PathBuf,
+}
+
+impl ClosingReviewPaths {
+    #[must_use]
+    pub fn for_state_dir(state_dir: &Path) -> Self {
+        let root_dir = state_dir.join(CLOSING_REVIEW_DIR_NAME);
+        let build_dir = root_dir.join("build-dir");
+        let runs_dir = root_dir.join("runs");
+        Self {
+            root_dir,
+            build_dir,
+            runs_dir,
+        }
+    }
+
+    /// Return the validated per-review run directory `<state_dir>/closing-review/runs/<review_id>`.
+    pub fn run_dir(&self, review_id: &str) -> Result<PathBuf, Refusal> {
+        validate_closing_review_id(review_id)?;
+        Ok(self.runs_dir.join(review_id))
+    }
+}
+
+/// Configuration for preparing an isolated closing-review workspace (`T103`, `R004`, `R005`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClosingReviewFolderConfig {
+    /// Size cap for `<state_dir>/closing-review/build-dir/` (matches check-runner default).
+    pub max_build_dir_bytes: u64,
+}
+
+impl Default for ClosingReviewFolderConfig {
+    fn default() -> Self {
+        Self {
+            max_build_dir_bytes: DEFAULT_MAX_BUILD_DIR_BYTES,
+        }
+    }
+}
+
+/// Materialized isolated closing-review folder ready for one reviewer agent run (`T103`, `R004`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClosingReviewWorkspace {
+    pub review_id: String,
+    pub prd_id: PrdId,
+    pub integrated_commit: String,
+    pub base_commit: Option<String>,
+    pub run_dir: PathBuf,
+    pub copy_dir: PathBuf,
+    pub build_dir: PathBuf,
+    pub instructions_path: PathBuf,
+    pub approved_prd_path: PathBuf,
+    pub combined_diff_path: PathBuf,
+    pub context_path: PathBuf,
+    pub findings_path: PathBuf,
+    pub build_dir_cleared: bool,
+}
+
+/// Outcome of cleaning up a finished closing-review workspace and enforcing its build-dir cap (`T103`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClosingCleanupReport {
+    pub removed_run_dir: bool,
+    pub build_dir_cleared: bool,
+}
+
+/// Enforce `max_bytes` on `<state_dir>/closing-review/build-dir/` without touching
+/// `<state_dir>/check-runner/` or any author worktree (`R005`, `T103`).
+pub fn enforce_closing_build_dir_limit(build_dir: &Path, max_bytes: u64) -> Result<bool, Refusal> {
+    crate::require_not_closing_process("closing:enforce_build_dir_limit")?;
+    ensure_not_symlink(build_dir).map_err(|err| {
+        Refusal::new(RefusalKind::IoError)
+            .with_detail(format!("closing build_dir {}: {err}", build_dir.display()))
+    })?;
+    if !build_dir.exists() {
+        return Ok(false);
+    }
+    let size = directory_size_bytes(build_dir).map_err(|err| {
+        Refusal::new(RefusalKind::IoError).with_detail(format!("measure closing build_dir: {err}"))
+    })?;
+    if size <= max_bytes {
+        return Ok(false);
+    }
+    fs::remove_dir_all(build_dir).map_err(|err| {
+        Refusal::new(RefusalKind::IoError).with_detail(format!(
+            "clear oversized closing build_dir {}: {err}",
+            build_dir.display()
+        ))
+    })?;
+    create_private_dir(build_dir).map_err(|err| {
+        Refusal::new(RefusalKind::IoError).with_detail(format!(
+            "recreate closing build_dir {}: {err}",
+            build_dir.display()
+        ))
+    })?;
+    Ok(true)
+}
+
+/// Remove a completed closing review's isolated run directory and enforce the closing build-dir
+/// limit without modifying any author worktree or the task check-runner directory (`R005`, `T103`).
+pub fn cleanup_closing_review_workspace(
+    state_dir: &Path,
+    review_id: &str,
+    max_build_dir_bytes: u64,
+) -> Result<ClosingCleanupReport, Refusal> {
+    crate::require_not_closing_process("closing:cleanup")?;
+    let paths = ClosingReviewPaths::for_state_dir(state_dir);
+    let run_dir = paths.run_dir(review_id)?;
+    ensure_not_symlink(&paths.root_dir).map_err(|err| {
+        Refusal::new(RefusalKind::IoError)
+            .with_detail(format!("closing root {}: {err}", paths.root_dir.display()))
+    })?;
+    ensure_not_symlink(&paths.runs_dir).map_err(|err| {
+        Refusal::new(RefusalKind::IoError).with_detail(format!(
+            "closing runs dir {}: {err}",
+            paths.runs_dir.display()
+        ))
+    })?;
+    ensure_not_symlink(&run_dir).map_err(|err| {
+        Refusal::new(RefusalKind::IoError)
+            .with_detail(format!("closing run dir {}: {err}", run_dir.display()))
+    })?;
+
+    let removed_run_dir = if run_dir.exists() {
+        fs::remove_dir_all(&run_dir).map_err(|err| {
+            Refusal::new(RefusalKind::IoError).with_detail(format!(
+                "remove closing run dir {}: {err}",
+                run_dir.display()
+            ))
+        })?;
+        true
+    } else {
+        false
+    };
+    let build_dir_cleared = enforce_closing_build_dir_limit(&paths.build_dir, max_build_dir_bytes)?;
+    Ok(ClosingCleanupReport {
+        removed_run_dir,
+        build_dir_cleared,
+    })
+}
+
+/// Prepare a scrubbed, write-enabled headless closing-review command bound to `workspace`
+/// (`T102`, `T109`, `T103`).
+///
+/// Pins `ANVIL_RS_CLOSING=1` (preventing recursive state mutations and hooks) and redirects
+/// `CARGO_TARGET_DIR` to `workspace.build_dir` so test builds never touch the task check-runner's
+/// build folder.
+pub fn prepare_closing_review_command_for_workspace(
+    workspace: &ClosingReviewWorkspace,
+    plan: &ClosingReviewerPlan,
+    parent_env: &[(OsString, OsString)],
+    path_override: Option<&OsStr>,
+) -> Result<PreparedAgentCommand, AgentHelperError> {
+    let mut prepared = prepare_closing_review_command(plan, parent_env, path_override)?;
+    prepared.env.retain(|(k, _)| {
+        #[cfg(windows)]
+        let is_target_dir = k
+            .to_str()
+            .is_some_and(|s| s.eq_ignore_ascii_case("CARGO_TARGET_DIR"));
+        #[cfg(not(windows))]
+        let is_target_dir = k.to_str() == Some("CARGO_TARGET_DIR");
+        !is_target_dir
+    });
+    prepared.env.push((
+        OsString::from("CARGO_TARGET_DIR"),
+        workspace.build_dir.as_os_str().to_os_string(),
+    ));
+    Ok(prepared)
+}
+
+/// Prepare an isolated closing-review folder for `review` containing:
+/// - a shallow detached copy of `review.integrated_commit` with zero later commits (`copy/`),
+/// - an isolated size-capped build folder (`<state_dir>/closing-review/build-dir/`),
+/// - `INSTRUCTIONS.md` (trial-derived independent review protocol & `findings.json` contract),
+/// - `APPROVED_PRD.md` (exact stored approved PRD markdown),
+/// - `COMBINED_DIFF.patch` (bounded, redacted diff of the reviewed change), and
+/// - `CONTEXT.md` (all `R004` inputs: author identities, per-task commits, checks, refusals,
+///   retries, labels, unchecked commits, files changed outside plan, open tasks, and other PRD
+///   requirements — with zero author-supplied known-problem fields per `R006`).
+///
+/// Uses `ReadOnlyStore` for all store reads so no store write lock is ever held (`R005`).
+pub fn prepare_closing_review_folder(
+    store: &Store,
+    repo_dir: &Path,
+    review: &ClosingReviewView,
+    config: &ClosingReviewFolderConfig,
+) -> Result<ClosingReviewWorkspace, Refusal> {
+    crate::require_not_closing_process("closing:prepare_folder")?;
+    validate_closing_review_id(&review.review_id)?;
+    let integrated_commit = review.integrated_commit.trim();
+    if !is_full_hex_oid(integrated_commit) {
+        return Err(
+            Refusal::new(RefusalKind::InvalidGitRevision).with_detail(format!(
+                "closing review integrated_commit must be a 40- or 64-char non-zero hex OID, got `{}`",
+                sanitize_notice_fallback_field(integrated_commit, 64)
+            )),
+        );
+    }
+    if !commit_exists_in_repo(repo_dir, integrated_commit) {
+        return Err(
+            Refusal::new(RefusalKind::InvalidGitRevision).with_detail(format!(
+                "integrated commit {integrated_commit} was not found in repository"
+            )),
+        );
+    }
+
+    // Read and validate all R004 inputs through ReadOnlyStore BEFORE any filesystem mutations so
+    // any refusal (such as StaleRevision) leaves existing closing-review folders untouched (R005).
+    let ro = ReadOnlyStore::open_consistent_read(store.state_dir())?;
+    let approved_prd_md = ro.load_approved_prd(&review.prd_id)?;
+    if approved_prd_md.revision != review.approved_revision {
+        return Err(Refusal::new(RefusalKind::StaleRevision).with_detail(format!(
+            "stored approved PRD {} is at revision {}, but closing review {} expects revision {}",
+            review.prd_id, approved_prd_md.revision, review.review_id, review.approved_revision
+        )));
+    }
+    let all_prds = ro.list_prds()?;
+    let all_tasks = ro.list_tasks()?;
+    let all_claims = ro.list_claims()?;
+    let all_check_results = ro.list_check_results(None)?;
+    let all_labels = ro.list_task_labels(None)?;
+    let all_landings = ro.list_task_landings(None)?;
+
+    let prd_tasks: Vec<_> = all_tasks
+        .iter()
+        .filter(|t| t.prd_id == review.prd_id && !t.unplanned)
+        .collect();
+    let prd_task_ids: BTreeSet<&TaskId> = prd_tasks.iter().map(|t| &t.task_id).collect();
+
+    let base_commit = resolve_closing_base_commit(
+        repo_dir,
+        integrated_commit,
+        review,
+        &all_claims,
+        &prd_task_ids,
+    );
+    let combined_diff = collect_combined_diff(repo_dir, base_commit.as_deref(), integrated_commit)?;
+    let context_md = build_closing_context_markdown(
+        &ro,
+        repo_dir,
+        review,
+        base_commit.as_deref(),
+        &prd_tasks,
+        &all_prds,
+        &all_tasks,
+        &all_claims,
+        &all_check_results,
+        &all_labels,
+        &all_landings,
+    )?;
+    let instructions_md = build_closing_instructions_markdown(review);
+
+    let paths = ClosingReviewPaths::for_state_dir(store.state_dir());
+    ensure_private_dir(&paths.root_dir, "closing root")?;
+    ensure_private_dir(&paths.runs_dir, "closing runs dir")?;
+    ensure_private_dir(&paths.build_dir, "closing build_dir")?;
+    let build_dir_cleared =
+        enforce_closing_build_dir_limit(&paths.build_dir, config.max_build_dir_bytes)?;
+
+    let run_dir = paths.run_dir(&review.review_id)?;
+    ensure_not_symlink(&run_dir).map_err(|err| {
+        Refusal::new(RefusalKind::IoError)
+            .with_detail(format!("closing run dir {}: {err}", run_dir.display()))
+    })?;
+    if run_dir.exists() {
+        fs::remove_dir_all(&run_dir).map_err(|err| {
+            Refusal::new(RefusalKind::IoError).with_detail(format!(
+                "reset closing run dir {}: {err}",
+                run_dir.display()
+            ))
+        })?;
+    }
+    create_private_dir(&run_dir).map_err(|err| {
+        Refusal::new(RefusalKind::IoError).with_detail(format!(
+            "create closing run dir {}: {err}",
+            run_dir.display()
+        ))
+    })?;
+
+    let copy_dir = run_dir.join("copy");
+    create_private_dir(&copy_dir).map_err(|err| {
+        Refusal::new(RefusalKind::IoError)
+            .with_detail(format!("create closing copy {}: {err}", copy_dir.display()))
+    })?;
+    materialize_isolated_commit_copy(repo_dir, &copy_dir, integrated_commit)?;
+
+    let instructions_path = run_dir.join("INSTRUCTIONS.md");
+    let approved_prd_path = run_dir.join("APPROVED_PRD.md");
+    let combined_diff_path = run_dir.join("COMBINED_DIFF.patch");
+    let context_path = run_dir.join("CONTEXT.md");
+    let findings_path = run_dir.join("findings.json");
+
+    write_private_nofollow_file(&instructions_path, instructions_md.as_bytes()).map_err(|err| {
+        Refusal::new(RefusalKind::IoError).with_detail(format!("write INSTRUCTIONS.md: {err}"))
+    })?;
+    write_private_nofollow_file(&approved_prd_path, approved_prd_md.markdown.as_bytes()).map_err(
+        |err| {
+            Refusal::new(RefusalKind::IoError).with_detail(format!("write APPROVED_PRD.md: {err}"))
+        },
+    )?;
+    write_private_nofollow_file(&combined_diff_path, combined_diff.as_bytes()).map_err(|err| {
+        Refusal::new(RefusalKind::IoError).with_detail(format!("write COMBINED_DIFF.patch: {err}"))
+    })?;
+    write_private_nofollow_file(&context_path, context_md.as_bytes()).map_err(|err| {
+        Refusal::new(RefusalKind::IoError).with_detail(format!("write CONTEXT.md: {err}"))
+    })?;
+
+    Ok(ClosingReviewWorkspace {
+        review_id: review.review_id.clone(),
+        prd_id: review.prd_id.clone(),
+        integrated_commit: integrated_commit.to_owned(),
+        base_commit,
+        run_dir,
+        copy_dir,
+        build_dir: paths.build_dir,
+        instructions_path,
+        approved_prd_path,
+        combined_diff_path,
+        context_path,
+        findings_path,
+        build_dir_cleared,
+    })
+}
+
+fn validate_closing_review_id(review_id: &str) -> Result<(), Refusal> {
+    let trimmed = review_id.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 128
+        || trimmed != review_id
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        || trimmed.contains("..")
+        || trimmed.starts_with('.')
+    {
+        return Err(Refusal::new(RefusalKind::InvalidInput).with_detail(format!(
+            "invalid closing review_id `{}`",
+            sanitize_notice_fallback_field(review_id, 64)
+        )));
+    }
+    Ok(())
+}
+
+fn ensure_private_dir(path: &Path, label: &str) -> Result<(), Refusal> {
+    ensure_not_symlink(path).map_err(|err| {
+        Refusal::new(RefusalKind::IoError).with_detail(format!("{label} {}: {err}", path.display()))
+    })?;
+    match create_private_dir(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+            let meta = fs::symlink_metadata(path).map_err(|meta_err| {
+                Refusal::new(RefusalKind::IoError)
+                    .with_detail(format!("stat {label} {}: {meta_err}", path.display()))
+            })?;
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(Refusal::new(RefusalKind::IoError).with_detail(format!(
+                    "{label} {} exists but is not a regular directory",
+                    path.display()
+                )));
+            }
+            Ok(())
+        }
+        Err(err) => Err(Refusal::new(RefusalKind::IoError)
+            .with_detail(format!("create {label} {}: {err}", path.display()))),
+    }
+}
+
+fn is_full_hex_oid(raw: &str) -> bool {
+    (raw.len() == 40 || raw.len() == 64)
+        && raw.bytes().all(|b| b.is_ascii_hexdigit())
+        && raw.bytes().any(|b| b != b'0')
+}
+
+fn run_closing_git_os(
+    repo_dir: &Path,
+    args: &[&OsStr],
+    extra_env: &[(&str, &str)],
+) -> Result<String, Refusal> {
+    let mut cmd = git_command(repo_dir);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for (k, v) in extra_env {
+        cmd.env(k, v);
+    }
+    let out = cmd.output().map_err(|err| {
+        Refusal::new(RefusalKind::GitError)
+            .with_detail(format!("spawn git {:?} failed: {err}", args))
+    })?;
+    if !out.status.success() {
+        let stderr = sanitize_notice_fallback_field(
+            &String::from_utf8_lossy(&out.stderr),
+            MAX_FETCH_ERROR_CHARS,
+        );
+        return Err(Refusal::new(RefusalKind::GitCommandFailed)
+            .with_detail(format!("git {:?} failed: {stderr}", args)));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+fn run_closing_git(
+    repo_dir: &Path,
+    args: &[&str],
+    extra_env: &[(&str, &str)],
+) -> Result<String, Refusal> {
+    let os_args: Vec<&OsStr> = args.iter().map(OsStr::new).collect();
+    run_closing_git_os(repo_dir, &os_args, extra_env)
+}
+
+fn materialize_isolated_commit_copy(
+    source_repo_dir: &Path,
+    copy_dir: &Path,
+    integrated_commit: &str,
+) -> Result<(), Refusal> {
+    let canonical_source = fs::canonicalize(source_repo_dir).map_err(|err| {
+        Refusal::new(RefusalKind::IoError).with_detail(format!(
+            "canonicalize source repo {}: {err}",
+            source_repo_dir.display()
+        ))
+    })?;
+    run_closing_git(copy_dir, &["init", "--quiet"], &[])?;
+    let fetch_env = [
+        ("GIT_CONFIG_COUNT", "1"),
+        ("GIT_CONFIG_KEY_0", "uploadpack.allowAnySHA1InWant"),
+        ("GIT_CONFIG_VALUE_0", "true"),
+    ];
+    let fetch_args: [&OsStr; 8] = [
+        OsStr::new("fetch"),
+        OsStr::new("--quiet"),
+        OsStr::new("--no-tags"),
+        OsStr::new("--force"),
+        OsStr::new("--depth=1"),
+        OsStr::new("--"),
+        canonical_source.as_os_str(),
+        OsStr::new(integrated_commit),
+    ];
+    run_closing_git_os(copy_dir, &fetch_args, &fetch_env)?;
+    run_closing_git(
+        copy_dir,
+        &["checkout", "--quiet", "--force", "--detach", "FETCH_HEAD"],
+        &[],
+    )?;
+    Ok(())
+}
+
+fn is_git_ancestor(repo_dir: &Path, ancestor: &str, descendant: &str) -> bool {
+    if !is_full_hex_oid(ancestor) || !is_full_hex_oid(descendant) {
+        return false;
+    }
+    git_command(repo_dir)
+        .args(["merge-base", "--is-ancestor", ancestor, descendant])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+fn git_merge_base(repo_dir: &Path, left: &str, right: &str) -> Option<String> {
+    if !is_full_hex_oid(left) || !is_full_hex_oid(right) {
+        return None;
+    }
+    let out = run_closing_git(repo_dir, &["merge-base", left, right], &[]).ok()?;
+    let trimmed = out.trim();
+    is_full_hex_oid(trimmed).then(|| trimmed.to_owned())
+}
+
+fn common_ancestor_of(repo_dir: &Path, commits: &[String]) -> Option<String> {
+    let mut iter = commits.iter();
+    let mut acc = iter.next()?.clone();
+    for cand in iter {
+        acc = git_merge_base(repo_dir, &acc, cand)?;
+    }
+    Some(acc)
+}
+
+fn resolve_closing_base_commit(
+    repo_dir: &Path,
+    integrated_commit: &str,
+    review: &ClosingReviewView,
+    all_claims: &[anvil_store::ClaimView],
+    prd_task_ids: &BTreeSet<&TaskId>,
+) -> Option<String> {
+    let mut candidates: Vec<String> = Vec::new();
+    for claim in all_claims {
+        if !prd_task_ids.contains(&claim.task_id) {
+            continue;
+        }
+        if let Some(ref ctx) = claim.git_context {
+            let base = ctx.base_sha.trim();
+            let start = ctx.start_sha.trim();
+            if is_git_ancestor(repo_dir, base, integrated_commit) && base != integrated_commit {
+                candidates.push(base.to_owned());
+            } else if is_git_ancestor(repo_dir, start, integrated_commit)
+                && start != integrated_commit
+            {
+                candidates.push(start.to_owned());
+            }
+        }
+    }
+    candidates.sort();
+    candidates.dedup();
+    if let Some(common) = common_ancestor_of(repo_dir, &candidates)
+        && is_git_ancestor(repo_dir, &common, integrated_commit)
+        && common != integrated_commit
+    {
+        return Some(common);
+    }
+
+    // Fallback: parent of the common ancestor of checked task commits that are ancestors of
+    // integrated_commit.
+    let mut task_commits: Vec<String> = review
+        .task_commits
+        .values()
+        .map(|c| c.trim())
+        .filter(|c| is_full_hex_oid(c) && is_git_ancestor(repo_dir, c, integrated_commit))
+        .map(ToOwned::to_owned)
+        .collect();
+    task_commits.sort();
+    task_commits.dedup();
+    if let Some(common) = common_ancestor_of(repo_dir, &task_commits) {
+        if task_commits.iter().any(|c| c == &common) {
+            if let Ok(parent) =
+                run_closing_git(repo_dir, &["rev-parse", &format!("{common}^")], &[])
+            {
+                let trimmed = parent.trim();
+                if is_full_hex_oid(trimmed)
+                    && is_git_ancestor(repo_dir, trimmed, integrated_commit)
+                    && trimmed != integrated_commit
+                {
+                    return Some(trimmed.to_owned());
+                }
+            }
+        } else if is_git_ancestor(repo_dir, &common, integrated_commit)
+            && common != integrated_commit
+        {
+            return Some(common);
+        }
+    }
+    None
+}
+
+fn collect_combined_diff(
+    repo_dir: &Path,
+    base_commit: Option<&str>,
+    integrated_commit: &str,
+) -> Result<String, Refusal> {
+    let raw = match base_commit {
+        Some(base) => {
+            let range = format!("{base}..{integrated_commit}");
+            run_closing_git(repo_dir, &["diff", "--stat", "--patch", &range], &[])?
+        }
+        None => run_closing_git(
+            repo_dir,
+            &["show", "--stat", "--patch", integrated_commit],
+            &[],
+        )?,
+    };
+    let redacted = redact_text(&raw);
+    if redacted.len() <= MAX_COMBINED_DIFF_BYTES {
+        return Ok(redacted);
+    }
+    let mut end = MAX_COMBINED_DIFF_BYTES;
+    while end > 0 && !redacted.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut truncated = redacted[..end].to_owned();
+    truncated.push_str(
+        "\n\n[TRUNCATED: combined diff exceeded 512 KiB; inspect checked-out files directly inside copy/]\n",
+    );
+    Ok(truncated)
+}
+
+fn list_commit_changed_files(
+    repo_dir: &Path,
+    from_exclusive: Option<&str>,
+    to_inclusive: &str,
+) -> Vec<String> {
+    let output = match from_exclusive {
+        Some(from) if is_full_hex_oid(from) && from != to_inclusive => {
+            let range = format!("{from}..{to_inclusive}");
+            run_closing_git(repo_dir, &["diff", "--name-only", &range], &[])
+        }
+        _ => run_closing_git(
+            repo_dir,
+            &[
+                "diff-tree",
+                "--no-commit-id",
+                "--name-only",
+                "--root",
+                "-m",
+                "--first-parent",
+                "-r",
+                to_inclusive,
+            ],
+            &[],
+        ),
+    };
+    let Ok(text) = output else {
+        return Vec::new();
+    };
+    let mut files: Vec<String> = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(ToOwned::to_owned)
+        .collect();
+    files.sort();
+    files.dedup();
+    files
+}
+
+fn list_unchecked_commits_between(
+    repo_dir: &Path,
+    checked_commit: &str,
+    integrated_commit: &str,
+    checked_set: &BTreeSet<String>,
+) -> Vec<String> {
+    if !is_full_hex_oid(checked_commit)
+        || !is_full_hex_oid(integrated_commit)
+        || checked_commit == integrated_commit
+        || !is_git_ancestor(repo_dir, checked_commit, integrated_commit)
+    {
+        return Vec::new();
+    }
+    let range = format!("{checked_commit}..{integrated_commit}");
+    let Ok(log) = run_closing_git(
+        repo_dir,
+        &[
+            "log",
+            "--no-merges",
+            "--format=%H %s",
+            &format!("-n{MAX_UNCHECKED_COMMITS_PER_TASK}"),
+            &range,
+        ],
+        &[],
+    ) else {
+        return Vec::new();
+    };
+    let mut commits = Vec::new();
+    for line in log.lines() {
+        let Some((sha, subject)) = line.split_once(' ') else {
+            continue;
+        };
+        if !checked_set.contains(sha) {
+            let short = &sha[..sha.len().min(12)];
+            let safe_subject = sanitize_notice_fallback_field(subject, 120);
+            commits.push(format!("{short} {safe_subject}"));
+        }
+    }
+    commits
+}
+
+fn file_matches_declared_plan(changed_path: &str, conflict_files: &[String]) -> bool {
+    if conflict_files.is_empty() {
+        return true;
+    }
+    let norm = changed_path.trim_start_matches("./");
+    conflict_files.iter().any(|declared| {
+        let dec = declared.trim_start_matches("./").trim_end_matches('/');
+        !dec.is_empty()
+            && (norm == dec
+                || norm
+                    .strip_prefix(dec)
+                    .is_some_and(|rest| rest.starts_with('/')))
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_closing_context_markdown(
+    ro: &ReadOnlyStore,
+    repo_dir: &Path,
+    review: &ClosingReviewView,
+    base_commit: Option<&str>,
+    prd_tasks: &[&anvil_store::TaskView],
+    all_prds: &[anvil_store::PrdView],
+    all_tasks: &[anvil_store::TaskView],
+    all_claims: &[anvil_store::ClaimView],
+    all_check_results: &[anvil_store::CheckResultView],
+    all_labels: &[anvil_store::TaskLabelView],
+    all_landings: &[anvil_store::TaskLandingView],
+) -> Result<String, Refusal> {
+    macro_rules! mdln {
+        ($dst:expr) => {
+            $dst.push('\n');
+        };
+        ($dst:expr, $($arg:tt)+) => {
+            $dst.push_str(&format!($($arg)+));
+            $dst.push('\n');
+        };
+    }
+
+    let mut md = String::new();
+    mdln!(md, "# Closing Review Context: {}\n", review.prd_id);
+    mdln!(md, "- **Review ID:** `{}`", review.review_id);
+    mdln!(
+        md,
+        "- **PRD:** `{}` (approved revision `{}`)",
+        review.prd_id,
+        review.approved_revision
+    );
+    mdln!(
+        md,
+        "- **Integrated Commit:** `{}`",
+        review.integrated_commit
+    );
+    if let Some(base) = base_commit {
+        mdln!(md, "- **Base Commit:** `{base}`");
+    }
+    mdln!(md, "- **Result Key:** `{}`\n", review.result_key);
+
+    let prd_task_ids: BTreeSet<&TaskId> = prd_tasks.iter().map(|t| &t.task_id).collect();
+    let mut authors: BTreeSet<String> = BTreeSet::new();
+    for claim in all_claims {
+        if prd_task_ids.contains(&claim.task_id) {
+            authors.insert(claim.holder.to_string());
+        }
+    }
+    for landing in all_landings {
+        if prd_task_ids.contains(&landing.task_id) {
+            authors.insert(landing.recorded_by.to_string());
+        }
+    }
+
+    mdln!(md, "## Author Identities\n");
+    if authors.is_empty() {
+        mdln!(md, "- (none recorded)\n");
+    } else {
+        for author in &authors {
+            mdln!(md, "- `{}`", sanitize_notice_fallback_field(author, 96));
+        }
+        mdln!(md);
+    }
+
+    mdln!(md, "## Planned Tasks & Execution History\n");
+    let mut sorted_tasks: Vec<_> = prd_tasks.to_vec();
+    sorted_tasks.sort_by(|a, b| a.task_id.cmp(&b.task_id));
+
+    let mut all_prd_checked_commits: BTreeSet<String> =
+        review.task_commits.values().cloned().collect();
+    for chk in all_check_results {
+        if prd_task_ids.contains(&chk.task_id)
+            && chk.outcome.is_reusable_pass()
+            && let Some(ref c) = chk.commit_sha
+        {
+            all_prd_checked_commits.insert(c.clone());
+        }
+    }
+
+    for task in sorted_tasks {
+        let safe_title = sanitize_notice_fallback_field(&task.title, 160);
+        mdln!(
+            md,
+            "### {} — {} (`{}`)\n",
+            task.task_id,
+            safe_title,
+            task.status
+        );
+
+        let task_claims: Vec<_> = all_claims
+            .iter()
+            .filter(|c| c.task_id == task.task_id)
+            .collect();
+        let task_checks: Vec<_> = all_check_results
+            .iter()
+            .filter(|c| c.task_id == task.task_id)
+            .collect();
+        let task_labels: Vec<_> = all_labels
+            .iter()
+            .filter(|l| l.task_id == task.task_id)
+            .collect();
+        let task_landing = all_landings
+            .iter()
+            .rev()
+            .find(|l| l.task_id == task.task_id);
+        let task_attempts = ro.list_evidence_attempts(&task.task_id, None)?;
+
+        let checked_commit = review
+            .task_commits
+            .get(&task.task_id)
+            .map(String::as_str)
+            .or(task_landing.and_then(|l| l.commit_sha.as_deref()));
+
+        if let Some(sha) = checked_commit {
+            mdln!(md, "- **Checked Commit:** `{sha}`");
+        } else {
+            mdln!(md, "- **Checked Commit:** (none recorded)");
+        }
+        if let Some(landing) = task_landing {
+            mdln!(
+                md,
+                "- **Landing:** commit=`{}` manual=`{}` unchecked_commits=`{}`",
+                landing.commit_sha.as_deref().unwrap_or("none"),
+                landing.manual,
+                landing.unchecked_commits
+            );
+        }
+
+        // Checks history
+        let mut refusal_count: usize = 0;
+        let mut retry_count: usize = 0;
+        mdln!(md, "- **Checks ({} recorded):**", task_checks.len());
+        if task_checks.is_empty() {
+            mdln!(md, "  - (none)");
+        } else {
+            for chk in &task_checks {
+                if !chk.outcome.is_reusable_pass() {
+                    refusal_count = refusal_count.saturating_add(1);
+                }
+                if chk.attempt_count > 1 {
+                    retry_count = retry_count.saturating_add(
+                        usize::try_from(chk.attempt_count.saturating_sub(1)).unwrap_or(1),
+                    );
+                }
+                mdln!(
+                    md,
+                    "  - `{}` outcome=`{:?}` exit=`{:?}` attempts=`{}` tests=`{:?}` reused=`{}` commit=`{}`",
+                    sanitize_notice_fallback_field(&chk.command, 120),
+                    chk.outcome,
+                    chk.exit_code,
+                    chk.attempt_count,
+                    chk.test_count,
+                    chk.reused_from_result_id.is_some(),
+                    chk.commit_sha.as_deref().unwrap_or("none")
+                );
+            }
+        }
+        let failed_evidence_attempts = task_attempts.iter().filter(|a| !a.passed).count();
+        refusal_count = refusal_count.saturating_add(failed_evidence_attempts);
+        if task_claims.len() > 1 {
+            retry_count = retry_count.saturating_add(task_claims.len().saturating_sub(1));
+        }
+        mdln!(
+            md,
+            "- **Refusals & Retries:** refusals=`{refusal_count}` retries=`{retry_count}` claims=`{}` evidence_attempts=`{}`",
+            task_claims.len(),
+            task_attempts.len()
+        );
+
+        // Labels
+        if task_labels.is_empty() {
+            mdln!(md, "- **Labels:** none");
+        } else {
+            let labels_str: Vec<String> = task_labels
+                .iter()
+                .map(|l| sanitize_notice_fallback_field(&l.label, 80))
+                .collect();
+            mdln!(md, "- **Labels:** {}", labels_str.join(", "));
+        }
+
+        // Unchecked commits scoped to this task's own landing range (avoiding attributing
+        // subsequent tasks' commits in multi-task PRDs).
+        let task_landed_sha = task_landing
+            .and_then(|l| l.commit_sha.as_deref())
+            .filter(|s| is_full_hex_oid(s));
+        let unchecked = match (checked_commit, task_landed_sha) {
+            (Some(checked), Some(landed)) => {
+                list_unchecked_commits_between(repo_dir, checked, landed, &all_prd_checked_commits)
+            }
+            _ => Vec::new(),
+        };
+        let has_unchecked_flag = task_landing.is_some_and(|l| l.unchecked_commits)
+            || task_labels.iter().any(|l| l.label.contains("unchecked"));
+        if unchecked.is_empty() && !has_unchecked_flag {
+            mdln!(md, "- **Unchecked Commits:** none");
+        } else {
+            mdln!(
+                md,
+                "- **Unchecked Commits ({}, flagged={}):**",
+                unchecked.len(),
+                has_unchecked_flag
+            );
+            for item in &unchecked {
+                mdln!(md, "  - `{item}`");
+            }
+        }
+
+        // Files changed outside plan scoped strictly to this task's own commits.
+        let changed_files = match checked_commit {
+            Some(sha) if is_full_hex_oid(sha) => {
+                let claim_base = task_claims.iter().rev().find_map(|c| {
+                    c.git_context.as_ref().and_then(|g| {
+                        let base = g.base_sha.trim();
+                        let start = g.start_sha.trim();
+                        if is_git_ancestor(repo_dir, base, sha) && base != sha {
+                            Some(base)
+                        } else if is_git_ancestor(repo_dir, start, sha) && start != sha {
+                            Some(start)
+                        } else {
+                            None
+                        }
+                    })
+                });
+                let mut files = list_commit_changed_files(repo_dir, claim_base, sha);
+                if let Some(landed) = task_landed_sha
+                    && sha != landed
+                    && is_git_ancestor(repo_dir, sha, landed)
+                {
+                    files.extend(list_commit_changed_files(repo_dir, Some(sha), landed));
+                    files.sort();
+                    files.dedup();
+                }
+                files
+            }
+            _ => Vec::new(),
+        };
+        let outside_plan: Vec<String> = changed_files
+            .into_iter()
+            .filter(|p| !file_matches_declared_plan(p, &task.conflict_files))
+            .take(MAX_OUT_OF_PLAN_FILES_PER_TASK)
+            .collect();
+        if outside_plan.is_empty() {
+            mdln!(md, "- **Files Changed Outside Plan:** none\n");
+        } else {
+            mdln!(
+                md,
+                "- **Files Changed Outside Plan ({}):**",
+                outside_plan.len()
+            );
+            for p in &outside_plan {
+                mdln!(md, "  - `{}`", sanitize_notice_fallback_field(p, 160));
+            }
+            mdln!(md);
+        }
+    }
+
+    // Open tasks across the workspace
+    mdln!(md, "## Open Tasks Across Workspace\n");
+    let mut open_tasks: Vec<_> = all_tasks
+        .iter()
+        .filter(|t| {
+            !matches!(
+                t.status,
+                TaskStatus::Done
+                    | TaskStatus::Accepted
+                    | TaskStatus::Closed
+                    | TaskStatus::Withdrawn
+            )
+        })
+        .collect();
+    open_tasks.sort_by(|a, b| a.task_id.cmp(&b.task_id));
+    if open_tasks.is_empty() {
+        mdln!(md, "- (none)\n");
+    } else {
+        for t in open_tasks {
+            mdln!(
+                md,
+                "- `{}` (`{}`, `{}`): {}",
+                t.task_id,
+                t.prd_id,
+                t.status,
+                sanitize_notice_fallback_field(&t.title, 120)
+            );
+        }
+        mdln!(md);
+    }
+
+    // Other PRD requirements
+    mdln!(md, "## Requirements of Other PRDs\n");
+    let mut other_prds: Vec<_> = all_prds
+        .iter()
+        .filter(|p| p.prd_id != review.prd_id)
+        .collect();
+    other_prds.sort_by(|a, b| a.prd_id.cmp(&b.prd_id));
+    let mut wrote_other_reqs = false;
+    for prd in other_prds {
+        let Some(ref raw_md) = prd.approved_markdown else {
+            continue;
+        };
+        let Ok(parsed) = parse_prd(raw_md) else {
+            continue;
+        };
+        if parsed.requirements.is_empty() {
+            continue;
+        }
+        wrote_other_reqs = true;
+        mdln!(md, "### {} (`{}`)\n", prd.prd_id, prd.status);
+        for req in &parsed.requirements {
+            mdln!(
+                md,
+                "- `{}`: {}",
+                sanitize_notice_fallback_field(&req.id, 32),
+                sanitize_notice_fallback_field(&req.text, 200)
+            );
+        }
+        mdln!(md);
+    }
+    if !wrote_other_reqs {
+        mdln!(md, "- (none)\n");
+    }
+
+    Ok(redact_text(&md))
+}
+
+fn build_closing_instructions_markdown(review: &ClosingReviewView) -> String {
+    format!(
+        r#"# Closing Review Instructions ({prd_id})
+
+You are an independent senior engineer performing the single closing review for `{prd_id}` at commit `{commit}` (`review_id`: `{review_id}`).
+
+## Workspace Layout
+
+- `copy/` — Isolated copy of `{commit}` with zero later commits. Edit and run tests here; `CARGO_TARGET_DIR` points to the isolated closing build folder.
+- `APPROVED_PRD.md` — The exact approved PRD text you are verifying.
+- `COMBINED_DIFF.patch` — The combined change delivered for `{prd_id}`.
+- `CONTEXT.md` — Author identities, per-task commits, checks, refusals, retries, labels, unchecked commits, files changed outside plan, open tasks, and other PRD requirements.
+- `findings.json` — Write your structured review result to this file before exiting.
+
+## Guardrails
+
+- `ANVIL_RS_CLOSING=1` is set on your environment: state-mutating Anvil commands (`claim`, `add`, `submit`, `apply`, etc.) are refused and hooks are no-ops. Do not try to claim tasks or mutate Anvil state.
+- Do not rely on author assurances. A finding counts only when a test in `copy/` reproduces it and fails on `{commit}`.
+- Verify every requirement in `APPROVED_PRD.md` and report every requirement ID explicitly as `met`, `not_met`, or `could_not_tell` with the test command that demonstrates it.
+
+## Output Schema (`findings.json`)
+
+Write valid JSON matching:
+
+```json
+{{
+  "prd_id": "{prd_id}",
+  "review_id": "{review_id}",
+  "integrated_commit": "{commit}",
+  "requirements": [
+    {{
+      "req_id": "R001",
+      "status": "met",
+      "test_command": "cargo test --locked ..."
+    }}
+  ],
+  "findings": [
+    {{
+      "title": "Short defect title",
+      "user_impact": "What a user or operator observes",
+      "test_command": "cargo test --locked ...",
+      "requirement_id": "R001",
+      "high_impact": false,
+      "test_commit": null,
+      "linked_task_id": null
+    }}
+  ]
+}}
+```
+"#,
+        prd_id = review.prd_id,
+        commit = review.integrated_commit,
+        review_id = review.review_id,
+    )
 }
