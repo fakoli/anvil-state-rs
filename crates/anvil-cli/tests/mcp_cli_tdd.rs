@@ -242,8 +242,9 @@ fn percentile_ms(samples: &[Duration], pct: f64) -> f64 {
 
 fn make_temp_workspace() -> (TempDir, PathBuf, PathBuf) {
     let tmp = TempDir::new().expect("tempdir");
-    let home = tmp.path().join("home");
-    let repo = tmp.path().join("repo");
+    let root = fs::canonicalize(tmp.path()).expect("canonicalize tempdir");
+    let home = root.join("home");
+    let repo = root.join("repo");
     fs::create_dir_all(&home).expect("create fake home");
     init_git_repo(&repo, &home);
     (tmp, home, repo)

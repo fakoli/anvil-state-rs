@@ -132,8 +132,8 @@ pub(crate) fn inspect_state_wal_mount(state_dir: &Path) -> WalMountReport {
         }
     };
 
-    let mountinfo_raw = match read_mountinfo_text() {
-        Ok(text) => text,
+    let entries = match read_mount_entries() {
+        Ok(entries) => entries,
         Err(reason) => {
             return WalMountReport {
                 state_dir: state_dir.to_path_buf(),
@@ -146,8 +146,6 @@ pub(crate) fn inspect_state_wal_mount(state_dir: &Path) -> WalMountReport {
             };
         }
     };
-
-    let entries = parse_mountinfo(&mountinfo_raw);
     let Some(matched) = find_longest_mount_match(&canonical_target, &entries) else {
         return WalMountReport {
             state_dir: state_dir.to_path_buf(),
@@ -239,15 +237,83 @@ fn resolve_canonical_mount_target(state_dir: &Path) -> Result<PathBuf, String> {
     }
 }
 
-fn read_mountinfo_text() -> Result<String, String> {
+fn read_mount_entries() -> Result<Vec<MountInfoEntry>, String> {
     if let Some(raw_override) = std::env::var_os(MOUNTINFO_PATH_ENV).filter(|v| !v.is_empty()) {
         let path = PathBuf::from(raw_override);
         validate_mountinfo_override_path(&path)?;
-        return read_bounded_utf8_with_limit(&path, MAX_MOUNTINFO_BYTES)
-            .map_err(|err| format!("mountinfo override could not be read safely: {err}"));
+        let raw = read_bounded_utf8_with_limit(&path, MAX_MOUNTINFO_BYTES)
+            .map_err(|err| format!("mountinfo override could not be read safely: {err}"))?;
+        return Ok(parse_mountinfo(&raw));
     }
-    read_bounded_utf8_with_limit(Path::new(PROC_MOUNTINFO_PATH), MAX_MOUNTINFO_BYTES)
-        .map_err(|err| format!("mount inspection unavailable ({PROC_MOUNTINFO_PATH}): {err}"))
+    #[cfg(target_os = "macos")]
+    {
+        return read_macos_mount_entries();
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let raw = read_bounded_utf8_with_limit(Path::new(PROC_MOUNTINFO_PATH), MAX_MOUNTINFO_BYTES)
+            .map_err(|err| {
+                format!("mount inspection unavailable ({PROC_MOUNTINFO_PATH}): {err}")
+            })?;
+        Ok(parse_mountinfo(&raw))
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn read_macos_mount_entries() -> Result<Vec<MountInfoEntry>, String> {
+    let output = std::process::Command::new("/sbin/mount")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|err| format!("mount inspection unavailable (/sbin/mount): {}", err.kind()))?;
+    if !output.status.success() {
+        return Err(format!(
+            "mount inspection failed (/sbin/mount exited with {})",
+            output.status
+        ));
+    }
+    if output.stdout.len() > MAX_MOUNTINFO_BYTES {
+        return Err(format!(
+            "mount inspection output exceeded {MAX_MOUNTINFO_BYTES} bytes"
+        ));
+    }
+    let raw = String::from_utf8(output.stdout)
+        .map_err(|_| "mount inspection output was not valid UTF-8".to_owned())?;
+    Ok(parse_macos_mount_output(&raw))
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn parse_macos_mount_output(raw: &str) -> Vec<MountInfoEntry> {
+    let mut entries = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        let Some(without_close) = trimmed.strip_suffix(')') else {
+            continue;
+        };
+        let Some((lhs, opts)) = without_close.rsplit_once(" (") else {
+            continue;
+        };
+        let Some((_, mount_point_str)) = lhs.split_once(" on ") else {
+            continue;
+        };
+        let mount_point = PathBuf::from(mount_point_str);
+        if !mount_point.is_absolute() {
+            continue;
+        }
+        let fs_type = opts
+            .split(',')
+            .next()
+            .map(str::trim)
+            .unwrap_or_default()
+            .to_owned();
+        if fs_type.is_empty() {
+            continue;
+        }
+        entries.push(MountInfoEntry {
+            mount_point,
+            fs_type,
+        });
+    }
+    entries
 }
 
 fn validate_mountinfo_override_path(path: &Path) -> Result<(), String> {
@@ -416,6 +482,10 @@ pub(crate) fn classify_wal_fs_type(fs_type: &str) -> WalMountSafety {
                 | "prl_fs"
                 | "drvfs"
                 | "wslfs"
+                | "afpfs"
+                | "webdav"
+                | "osxfuse"
+                | "macfuse"
         )
     {
         return WalMountSafety::Unsafe;
@@ -1819,5 +1889,37 @@ malformed line without separator
             "/a b\\c\td"
         );
         assert_eq!(unescape_mountinfo_field("/a\\777b\\99z"), "/a\\777b\\99z");
+    }
+
+    #[test]
+    fn parse_macos_mount_output_handles_apfs_spaces_and_network_shares() {
+        let raw = "\
+/dev/disk3s1s1 on / (apfs, sealed, local, read-only, journaled)
+/dev/disk3s5 on /System/Volumes/Data (apfs, local, journaled, nobrowse)
+//user@host/share on /Volumes/Shared Drive (smbfs, nodev, nosuid)
+map auto_home on /System/Volumes/Data/home (autofs, automounted, nobrowse)
+malformed line without parens
+/dev/bad on relative/path (apfs, local)
+";
+        let entries = parse_macos_mount_output(raw);
+        assert_eq!(entries.len(), 4);
+
+        let data = find_longest_mount_match(
+            Path::new("/System/Volumes/Data/Users/dev/project/.anvil-rs"),
+            &entries,
+        )
+        .expect("match /System/Volumes/Data");
+        assert_eq!(data.fs_type, "apfs");
+        assert_eq!(classify_wal_fs_type(&data.fs_type), WalMountSafety::Local);
+
+        let smb = find_longest_mount_match(Path::new("/Volumes/Shared Drive/repo"), &entries)
+            .expect("match /Volumes/Shared Drive");
+        assert_eq!(smb.fs_type, "smbfs");
+        assert_eq!(classify_wal_fs_type(&smb.fs_type), WalMountSafety::Unsafe);
+
+        let root = find_longest_mount_match(Path::new("/private/var/folders/tmp"), &entries)
+            .expect("match /");
+        assert_eq!(root.fs_type, "apfs");
+        assert_eq!(classify_wal_fs_type(&root.fs_type), WalMountSafety::Local);
     }
 }
