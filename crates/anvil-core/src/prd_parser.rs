@@ -412,6 +412,20 @@ pub struct ArtifactAssertion {
     pub must_not_fail_before: Option<String>,
 }
 
+/// One parsed verification check bullet from a task's `**Verification:**` list (`R007`, `T181`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VerificationCheckSpec {
+    /// Executable verification command with any trailing `(covers ...)` suffix stripped.
+    pub command: String,
+    /// Sorted, deduplicated 1-based acceptance-criterion indices named by `(covers ...)`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub covers: Vec<usize>,
+    /// 1-based line number of this verification bullet in the PRD Markdown.
+    #[serde(default)]
+    pub line: usize,
+}
+
 /// One task block parsed from `## Tasks`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -434,8 +448,11 @@ pub struct ParsedTask {
     pub dependencies: Vec<TaskId>,
     /// Per-task acceptance criteria bullets.
     pub acceptance_criteria: Vec<String>,
-    /// Literal shell verification commands.
+    /// Literal shell verification commands (with any `(covers ...)` suffix stripped).
     pub verification_commands: Vec<String>,
+    /// Structured verification checks with optional `(covers ...)` annotations and line numbers (`R007`, `T181`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub verification_checks: Vec<VerificationCheckSpec>,
     /// Optional evidence claims.
     pub claims: Vec<TaskClaimSpec>,
     /// Optional declarative artifact assertions parsed from fenced YAML.
@@ -3428,7 +3445,7 @@ fn parse_tasks_section(
         let mut likely_files = Vec::new();
         let mut dependencies = Vec::new();
         let mut acceptance_criteria: Vec<String> = Vec::new();
-        let mut verification_commands: Vec<String> = Vec::new();
+        let mut verification_entries: Vec<(String, usize)> = Vec::new();
         let mut claims = Vec::new();
         let mut seen_claim_ids: BTreeSet<String> = BTreeSet::new();
         let mut artifact_assertions = Vec::new();
@@ -3689,7 +3706,7 @@ fn parse_tasks_section(
                     }
                     ListMode::Verification => {
                         if !item.is_empty() {
-                            verification_commands.push(item.to_owned());
+                            verification_entries.push((item.to_owned(), line_no));
                             list_base_indent = indent;
                             list_blank_lines = 0;
                         }
@@ -3729,10 +3746,10 @@ fn parse_tasks_section(
                     continue;
                 }
             } else if list_mode == ListMode::Verification
-                && !verification_commands.is_empty()
+                && !verification_entries.is_empty()
                 && list_blank_lines == 0
             {
-                if let Some(last) = verification_commands.last_mut() {
+                if let Some((last, _)) = verification_entries.last_mut() {
                     last.push(' ');
                     last.push_str(trimmed);
                 }
@@ -3746,13 +3763,56 @@ fn parse_tasks_section(
             i += 1;
         }
 
-        let verification_commands: Vec<String> = verification_commands
-            .into_iter()
-            .filter_map(|raw| {
-                let cmd = unwrap_backticks(raw.trim()).trim();
-                (!cmd.is_empty()).then(|| cmd.to_owned())
-            })
-            .collect();
+        let criteria_len = acceptance_criteria.len();
+        let mut verification_commands: Vec<String> = Vec::new();
+        let mut verification_checks: Vec<VerificationCheckSpec> = Vec::new();
+        for (raw, check_line) in verification_entries {
+            let (cmd, raw_covers) = split_verification_coverage_suffix(&raw);
+            if cmd.is_empty() {
+                continue;
+            }
+            let mut valid_covers: Vec<usize> = Vec::new();
+            let mut invalid_covers: Vec<usize> = Vec::new();
+            for idx in raw_covers {
+                if idx >= 1 && idx <= criteria_len {
+                    valid_covers.push(idx);
+                } else {
+                    invalid_covers.push(idx);
+                }
+            }
+            valid_covers.sort_unstable();
+            valid_covers.dedup();
+            if !invalid_covers.is_empty() {
+                invalid_covers.sort_unstable();
+                invalid_covers.dedup();
+                const MAX_REPORTED_INVALID_COVERS: usize = 16;
+                let overflow = invalid_covers
+                    .len()
+                    .saturating_sub(MAX_REPORTED_INVALID_COVERS);
+                let mut bad_list = invalid_covers
+                    .iter()
+                    .take(MAX_REPORTED_INVALID_COVERS)
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                if overflow > 0 {
+                    bad_list.push_str(&format!(", ... (+{overflow} more)"));
+                }
+                notices.push(
+                    "tasks",
+                    check_line,
+                    format!(
+                        "Task '{task_id}': coverage annotation references out-of-range criterion index ({bad_list}); task defines {criteria_len} acceptance criteria."
+                    ),
+                );
+            }
+            verification_commands.push(cmd.clone());
+            verification_checks.push(VerificationCheckSpec {
+                command: cmd,
+                covers: valid_covers,
+                line: check_line,
+            });
+        }
 
         // Cross-validate bound claim references on artifact assertions after all
         // task fields have been parsed (field order within a task block is flexible).
@@ -3795,6 +3855,7 @@ fn parse_tasks_section(
             dependencies,
             acceptance_criteria,
             verification_commands,
+            verification_checks,
             claims,
             artifact_assertions,
             line: h3.line,
@@ -4631,6 +4692,81 @@ fn unwrap_backticks(s: &str) -> &str {
     } else {
         trimmed
     }
+}
+
+/// Maximum number of indices expanded from a single `(covers ...)` range to bound work.
+const MAX_COVERAGE_RANGE_SPAN: usize = 1024;
+
+/// Parse an optional trailing `(covers 1, 3)` suffix separately from a verification command (`R007`, `T181`).
+///
+/// Leaves shell commands that merely end with `)` (for example, `sh -c "(echo ok)"`) untouched.
+/// Returns `(command_without_suffix, parsed_1_based_indices)` where `command_without_suffix` has
+/// outer backticks unwrapped and whitespace trimmed.
+#[must_use]
+pub fn split_verification_coverage_suffix(raw: &str) -> (String, Vec<usize>) {
+    let trimmed = raw.trim();
+    if let Some(without_close) = trimmed.strip_suffix(')')
+        && let Some(open_idx) = without_close.rfind('(')
+    {
+        let inside = without_close[open_idx + 1..].trim();
+        let rest_opt = inside
+            .get(..6)
+            .filter(|prefix| prefix.eq_ignore_ascii_case("covers"))
+            .and_then(|_| inside.get(6..))
+            .and_then(|tail| {
+                let first = tail.chars().next()?;
+                if first == ':' || first.is_ascii_whitespace() {
+                    Some(tail.trim_start_matches(|c: char| c == ':' || c.is_ascii_whitespace()))
+                } else {
+                    None
+                }
+            });
+
+        if let Some(rest) = rest_opt
+            && let Some(indices) = parse_coverage_index_list(rest)
+        {
+            let before = without_close[..open_idx].trim();
+            let cmd = unwrap_backticks(before).trim().to_owned();
+            return (cmd, indices);
+        }
+    }
+
+    let cmd = unwrap_backticks(trimmed).trim().to_owned();
+    (cmd, Vec::new())
+}
+
+fn parse_coverage_index_list(spec: &str) -> Option<Vec<usize>> {
+    if spec.is_empty() {
+        return None;
+    }
+    let mut indices = Vec::new();
+    for part in spec.split(',') {
+        let token = part.trim();
+        if token.is_empty() {
+            return None;
+        }
+        if let Some((start_s, end_s)) = token.split_once('-') {
+            let start = start_s.trim().parse::<usize>().ok()?;
+            let end = end_s.trim().parse::<usize>().ok()?;
+            if start > end {
+                return None;
+            }
+            let span = end.saturating_sub(start).saturating_add(1);
+            if indices.len().saturating_add(span) > MAX_COVERAGE_RANGE_SPAN {
+                return None;
+            }
+            for idx in start..=end {
+                indices.push(idx);
+            }
+        } else {
+            if indices.len() >= MAX_COVERAGE_RANGE_SPAN {
+                return None;
+            }
+            let idx = token.parse::<usize>().ok()?;
+            indices.push(idx);
+        }
+    }
+    (!indices.is_empty()).then_some(indices)
 }
 
 /// Category of an unresolved decision discovered in a PRD document.

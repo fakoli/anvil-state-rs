@@ -1313,3 +1313,147 @@ fn r1_f02_f03_f04_refusals_compose_redaction_with_control_sanitization_and_dynam
         packet.markdown
     );
 }
+
+#[test]
+fn t181_coverage_report_lists_only_uncovered_criterion_when_marks_present_and_groups_summary_when_missing()
+ {
+    use anvil_core::{UncoveredCriterion, compute_prd_coverage, compute_task_coverage, parse_prd};
+
+    // AC 1: Three criteria with checks covering 1 and 3 -> unchanged command + only criterion 2 uncovered.
+    let with_marks = "\
+# Project: T181 Coverage Report
+
+## Summary
+
+Report criterion-to-check coverage consistently for all readers.
+
+## Goals
+
+- Identify uncovered acceptance criteria without blocking automatic flow.
+
+## Requirements
+
+- R007: Verification lines may end with `(covers 1, 3)`.
+
+## Features
+
+### F001: Coverage
+
+**Requirements:** R007
+
+## Tasks
+
+### T001: Partial coverage task
+
+**Feature:** F001
+**Priority:** medium
+**Acceptance criteria:**
+- First criterion checked by unit test.
+- Second criterion left uncovered.
+- Third criterion checked by unit test.
+**Verification:**
+- `cargo test --locked -p anvil-core --test prd_parser_tdd` (covers 1, 3)
+";
+
+    let parsed = parse_prd(with_marks).expect("parse PRD with marks");
+    assert_eq!(
+        parsed.tasks[0].verification_commands,
+        vec!["cargo test --locked -p anvil-core --test prd_parser_tdd".to_owned()]
+    );
+
+    let report = compute_prd_coverage(&parsed);
+    assert_eq!(report, compute_prd_coverage(&parsed));
+    assert!(report.has_any_coverage_marks);
+    assert_eq!(report.total_criteria, 3);
+    assert_eq!(report.covered_criteria, 2);
+    assert_eq!(report.uncovered_criteria, 1);
+    assert!(
+        report.summary_line.is_none(),
+        "when coverage marks are present, readers list specific uncovered criteria rather than the no-marks summary"
+    );
+    assert_eq!(report.tasks.len(), 1);
+    assert_eq!(report.tasks[0].covered_indices, vec![1, 3]);
+    assert_eq!(
+        report.tasks[0].uncovered,
+        vec![UncoveredCriterion {
+            index: 2,
+            text: "Second criterion left uncovered.".to_owned(),
+        }]
+    );
+    assert_eq!(report.tasks[0], compute_task_coverage(&parsed.tasks[0]));
+
+    // AC 2: Missing coverage marks -> parser accepts file and report groups uncovered criteria into ONE summary.
+    let without_marks = "\
+# Project: T181 No Coverage Marks
+
+## Summary
+
+PRDs without coverage annotations still parse cleanly.
+
+## Goals
+
+- Keep coverage advisory.
+
+## Requirements
+
+- R007: Coverage marks are optional.
+
+## Features
+
+### F001: Coverage
+
+**Requirements:** R007
+
+## Tasks
+
+### T001: First unannotated task
+
+**Feature:** F001
+**Priority:** medium
+**Acceptance criteria:**
+- Criterion A.
+- Criterion B.
+**Verification:**
+- `cargo test --locked -p anvil-core --test prd_parser_tdd`
+
+### T002: Second unannotated task
+
+**Feature:** F001
+**Priority:** medium
+**Acceptance criteria:**
+- Criterion C.
+**Verification:**
+- `cargo test --locked -p anvil-core --test planning_tdd`
+";
+
+    let parsed_unmarked = parse_prd(without_marks).expect("PRD without coverage marks must parse");
+    let unmarked_report = compute_prd_coverage(&parsed_unmarked);
+    assert!(!unmarked_report.has_any_coverage_marks);
+    assert_eq!(unmarked_report.total_criteria, 3);
+    assert_eq!(unmarked_report.covered_criteria, 0);
+    assert_eq!(unmarked_report.uncovered_criteria, 3);
+    let summary = unmarked_report
+        .summary_line
+        .as_deref()
+        .expect("missing coverage marks must group uncovered criteria into one summary line");
+    assert!(
+        summary.contains("3 acceptance criteria") && summary.contains("2 tasks"),
+        "unexpected grouped summary: {summary}"
+    );
+
+    // Singular summary grammar (`F002`): 1 criterion across 1 task uses "has".
+    let single_unmarked = without_marks
+        .replace("- Criterion B.\n", "")
+        .split("\n### T002:")
+        .next()
+        .unwrap()
+        .to_owned();
+    let single_report =
+        compute_prd_coverage(&parse_prd(&single_unmarked).expect("parse single unmarked"));
+    assert_eq!(
+        single_report.summary_line.as_deref(),
+        Some(
+            "No coverage marks declared: 1 acceptance criterion across 1 task has no `(covers ...)` check mapping."
+        )
+    );
+}

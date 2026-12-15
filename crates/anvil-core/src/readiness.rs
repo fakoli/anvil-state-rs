@@ -10,7 +10,8 @@ use std::str::FromStr;
 use pulldown_cmark::{Event, LinkType, Parser, Tag, TagEnd};
 use serde::{Deserialize, Serialize};
 
-use crate::prd_parser::{ParsedPrd, RichSectionKind};
+use crate::ids::TaskId;
+use crate::prd_parser::{ParsedPrd, ParsedTask, RichSectionKind};
 
 /// Advisory checks are selected explicitly, never inferred from the PRD ID.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -798,4 +799,150 @@ fn append_decision(decisions: &mut String, line: &str) {
     }
     decisions.push_str(line);
     decisions.push('\n');
+}
+
+/// One acceptance criterion that is not covered by any `(covers ...)` verification annotation (`R007`, `T181`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UncoveredCriterion {
+    /// 1-based criterion index in `ParsedTask::acceptance_criteria`.
+    pub index: usize,
+    /// Criterion text as written in the PRD.
+    pub text: String,
+}
+
+/// Deterministic criterion-to-check coverage report for one parsed task (`R007`, `T181`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskCoverageReport {
+    /// Canonical task identifier.
+    pub task_id: TaskId,
+    /// Total acceptance criteria declared on this task.
+    pub total_criteria: usize,
+    /// Sorted, deduplicated 1-based criterion indices covered by at least one verification check.
+    pub covered_indices: Vec<usize>,
+    /// Uncovered acceptance criteria in document order.
+    pub uncovered: Vec<UncoveredCriterion>,
+    /// True when at least one verification check on this task declared a `(covers ...)` annotation.
+    pub has_coverage_marks: bool,
+}
+
+/// Deterministic criterion-to-check coverage report for a whole parsed PRD (`R007`, `T181`).
+///
+/// Pure and advisory-only (`D001`): never blocks parsing or approval.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PrdCoverageReport {
+    /// Total acceptance criteria across all parsed tasks.
+    pub total_criteria: usize,
+    /// Total acceptance criteria covered by at least one `(covers ...)` mark.
+    pub covered_criteria: usize,
+    /// Total acceptance criteria with no covering check.
+    pub uncovered_criteria: usize,
+    /// True when at least one task in the PRD carries a `(covers ...)` mark.
+    pub has_any_coverage_marks: bool,
+    /// Per-task coverage breakdown in PRD task order.
+    pub tasks: Vec<TaskCoverageReport>,
+    /// Grouped one-line summary when the PRD has uncovered criteria and zero coverage marks (`T181`, `T009`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary_line: Option<String>,
+}
+
+/// Compute deterministic criterion-to-check coverage for a single [`ParsedTask`] (`R007`, `T181`).
+#[must_use]
+pub fn compute_task_coverage(task: &ParsedTask) -> TaskCoverageReport {
+    let total_criteria = task.acceptance_criteria.len();
+    let mut covered = BTreeSet::new();
+    let mut has_coverage_marks = false;
+
+    for check in &task.verification_checks {
+        if !check.covers.is_empty() {
+            has_coverage_marks = true;
+            for &idx in &check.covers {
+                if idx >= 1 && idx <= total_criteria {
+                    covered.insert(idx);
+                }
+            }
+        }
+    }
+
+    let mut uncovered = Vec::new();
+    for (zero_idx, text) in task.acceptance_criteria.iter().enumerate() {
+        let one_idx = zero_idx + 1;
+        if !covered.contains(&one_idx) {
+            uncovered.push(UncoveredCriterion {
+                index: one_idx,
+                text: text.clone(),
+            });
+        }
+    }
+
+    TaskCoverageReport {
+        task_id: task.id.clone(),
+        total_criteria,
+        covered_indices: covered.into_iter().collect(),
+        uncovered,
+        has_coverage_marks,
+    }
+}
+
+/// Compute deterministic criterion-to-check coverage across all tasks in a [`ParsedPrd`] (`R007`, `T181`).
+///
+/// When no task carries `(covers ...)` annotations and at least one acceptance criterion exists,
+/// `summary_line` groups all uncovered criteria into a single summary string so callers avoid
+/// emitting one warning per criterion.
+#[must_use]
+pub fn compute_prd_coverage(prd: &ParsedPrd) -> PrdCoverageReport {
+    let mut tasks = Vec::with_capacity(prd.tasks.len());
+    let mut total_criteria = 0usize;
+    let mut covered_criteria = 0usize;
+    let mut uncovered_criteria = 0usize;
+    let mut tasks_with_criteria = 0usize;
+    let mut has_any_coverage_marks = false;
+
+    for task in &prd.tasks {
+        let report = compute_task_coverage(task);
+        if report.total_criteria > 0 {
+            tasks_with_criteria += 1;
+        }
+        total_criteria += report.total_criteria;
+        covered_criteria += report.covered_indices.len();
+        uncovered_criteria += report.uncovered.len();
+        if report.has_coverage_marks {
+            has_any_coverage_marks = true;
+        }
+        tasks.push(report);
+    }
+
+    let summary_line = if !has_any_coverage_marks && uncovered_criteria > 0 {
+        let criterion_word = if uncovered_criteria == 1 {
+            "criterion"
+        } else {
+            "criteria"
+        };
+        let task_word = if tasks_with_criteria == 1 {
+            "task"
+        } else {
+            "tasks"
+        };
+        let verb = if uncovered_criteria == 1 {
+            "has"
+        } else {
+            "have"
+        };
+        Some(format!(
+            "No coverage marks declared: {uncovered_criteria} acceptance {criterion_word} across {tasks_with_criteria} {task_word} {verb} no `(covers ...)` check mapping."
+        ))
+    } else {
+        None
+    };
+
+    PrdCoverageReport {
+        total_criteria,
+        covered_criteria,
+        uncovered_criteria,
+        has_any_coverage_marks,
+        tasks,
+        summary_line,
+    }
 }

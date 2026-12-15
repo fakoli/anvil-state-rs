@@ -3035,3 +3035,100 @@ Tasks below execute in dependency order and cover the core milestone scope.
         "expected a non-blocking parse notice for prose under `## Tasks`"
     );
 }
+
+#[test]
+fn t181_verification_coverage_suffix_parses_separately_and_preserves_command() {
+    use anvil_core::split_verification_coverage_suffix;
+
+    let (cmd, covers) =
+        split_verification_coverage_suffix("`cargo test --locked -p anvil-core` (covers 1, 3)");
+    assert_eq!(cmd, "cargo test --locked -p anvil-core");
+    assert_eq!(covers, vec![1, 3]);
+
+    // Shell commands ending in `)` without `covers` must never be altered.
+    let (shell_cmd, shell_covers) =
+        split_verification_coverage_suffix(r#"`sh -c "(test -f Cargo.toml)"`"#);
+    assert_eq!(shell_cmd, r#"sh -c "(test -f Cargo.toml)""#);
+    assert!(shell_covers.is_empty());
+
+    let (py_cmd, py_covers) = split_verification_coverage_suffix(r#"python3 -c "print(1)""#);
+    assert_eq!(py_cmd, r#"python3 -c "print(1)""#);
+    assert!(py_covers.is_empty());
+
+    // Case-insensitive + range syntax + colon form.
+    let (range_cmd, range_covers) =
+        split_verification_coverage_suffix("`cargo test --locked` (Covers: 1-2, 4)");
+    assert_eq!(range_cmd, "cargo test --locked");
+    assert_eq!(range_covers, vec![1, 2, 4]);
+
+    // Cumulative index expansion across repeated ranges must be bounded (`F001`).
+    let repeated_ranges = format!("`cargo test` (covers {})", ["1-600", "1-600"].join(", "));
+    let (_, bounded_covers) = split_verification_coverage_suffix(&repeated_ranges);
+    assert!(
+        bounded_covers.is_empty(),
+        "cumulative range expansion exceeding cap must be rejected"
+    );
+
+    let md = "\
+# Project: T181 Coverage Parsing
+
+## Summary
+
+Parse `(covers ...)` suffixes separately from executable verification commands.
+
+## Goals
+
+- Keep commands unchanged while recording covered acceptance criteria.
+
+## Requirements
+
+- R001: Parse optional `(covers 1, 3)` suffixes on verification bullets.
+
+## Features
+
+### F001: Coverage Annotations
+
+**Requirements:** R001
+
+## Tasks
+
+### T001: Parse coverage marks cleanly
+
+**Feature:** F001
+**Priority:** medium
+**Acceptance criteria:**
+- Criterion one is verified.
+- Criterion two is not yet covered.
+- Criterion three is verified.
+**Verification:**
+- `cargo test --locked -p anvil-core --test prd_parser_tdd` (covers 1, 3)
+- `sh -c \"(test -f Cargo.toml)\"`
+- `cargo test --locked -p anvil-core --test planning_tdd` (covers 0, 99)
+";
+
+    let parsed = parse_prd(md).expect("PRD with coverage annotations must parse cleanly");
+    assert_eq!(parsed.tasks.len(), 1);
+    let task = &parsed.tasks[0];
+    assert_eq!(
+        task.verification_commands,
+        vec![
+            "cargo test --locked -p anvil-core --test prd_parser_tdd".to_owned(),
+            "sh -c \"(test -f Cargo.toml)\"".to_owned(),
+            "cargo test --locked -p anvil-core --test planning_tdd".to_owned(),
+        ]
+    );
+    assert_eq!(task.verification_checks.len(), 3);
+    assert_eq!(task.verification_checks[0].covers, vec![1, 3]);
+    assert!(task.verification_checks[0].line > 0);
+    assert!(task.verification_checks[1].covers.is_empty());
+    // Out-of-range indices (0, 99) are dropped from valid `covers` and reported via a parse notice.
+    assert!(task.verification_checks[2].covers.is_empty());
+    assert!(
+        parsed
+            .notices
+            .iter()
+            .any(|n| n.message.contains("out-of-range criterion index (0, 99)")),
+        "expected out-of-range coverage notice, got: {:?}",
+        parsed.notices
+    );
+}
