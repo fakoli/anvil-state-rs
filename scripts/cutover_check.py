@@ -50,6 +50,7 @@ TASK_HEADING_RE = re.compile(
 )
 BOLD_DEPS_RE = re.compile(r"^(\s*)\*\*Dependencies:?\*\*:?(.*)$", re.IGNORECASE)
 BULLET_RE = re.compile(r"^(\s*[-*+]\s+)(.*)$")
+PYTHON_ANVIL_STATE_RE = re.compile(r"\banvil-state\b(?!-rs)")
 
 
 def normalize_finding_id(finding_id: str) -> str:
@@ -472,7 +473,7 @@ def inspect_agent_installations(home_dir: Path) -> list[dict[str, Any]]:
                     has_rust = "anvil-rs" in content or "anvil-rs" in rel_display
                     has_python = (
                         "anvil-mcp" in content
-                        or "anvil-state" in content
+                        or bool(PYTHON_ANVIL_STATE_RE.search(content))
                         or "anvil-continuous-delivery" in content
                         or ("\"anvil\"" in content and not has_rust)
                     )

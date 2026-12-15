@@ -1263,6 +1263,97 @@ Verify same-PRD qualified dependencies and blank-line-separated bullet dependenc
         elapsed = time.monotonic() - start
         self.assertLess(elapsed, 300.0, "return drill must finish well under 5 minutes")
 
+    def test_agent_scan_does_not_flag_anvil_state_rs_paths_as_python_anvil(self) -> None:
+        home = self.tmp / "rs-only-home"
+        (home / ".codex").mkdir(parents=True)
+        (home / ".gemini" / "config").mkdir(parents=True)
+        (home / ".codex" / "config.toml").write_text(
+            'command = "/opt/anvil-state-rs/bin/anvil-rs"\n',
+            encoding="utf-8",
+        )
+        (home / ".gemini" / "config" / "mcp_config.json").write_text(
+            json.dumps(
+                {
+                    "mcpServers": {
+                        "anvil-rs": {
+                            "command": "/opt/anvil-state-rs/bin/anvil-rs",
+                            "args": ["mcp"],
+                        }
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        services_file = self.tmp / "rs-only-services.json"
+        services_file.write_text(
+            json.dumps({"listening": True, "host": "127.0.0.1", "port": 8780, "kind": "anvil-rs"}),
+            encoding="utf-8",
+        )
+        missing_tracker = str(self.tmp / "nonexistent-anvil-bin")
+
+        # --machine reports rust_anvil_present=True and python_anvil_present=False for both agents.
+        code_m, out_m, err_m = run_cutover(
+            [
+                "--machine",
+                "--home",
+                str(home),
+                "--tracker-cmd",
+                missing_tracker,
+                "--rust-cmd",
+                str(ANVIL_RS_BIN),
+                "--services-json",
+                str(services_file),
+                "--json",
+            ]
+        )
+        self.assertEqual(code_m, 0, f"{out_m}\n{err_m}")
+        agents = {a["agent"]: a for a in json.loads(out_m)["agents"]}
+        self.assertTrue(agents["codex"]["rust_anvil_present"])
+        self.assertFalse(agents["codex"]["python_anvil_present"])
+        self.assertTrue(agents["antigravity"]["rust_anvil_present"])
+        self.assertFalse(agents["antigravity"]["python_anvil_present"])
+
+        # --retired exits 0 with zero remaining plugins.
+        code_r, out_r, err_r = run_cutover(
+            [
+                "--retired",
+                "--home",
+                str(home),
+                "--tracker-cmd",
+                missing_tracker,
+                "--services-json",
+                str(services_file),
+                "--json",
+            ]
+        )
+        self.assertEqual(code_r, 0, f"{out_r}\n{err_r}")
+        ret = json.loads(out_r)
+        self.assertTrue(ret["ok"])
+        self.assertEqual(ret["remaining_plugins"], [])
+
+        # Adding a genuine Python `anvil-state` reference flips python_anvil_present=True and fails --retired.
+        (home / ".codex" / "legacy.toml").write_text(
+            'install = "uv tool install anvil-state"\n',
+            encoding="utf-8",
+        )
+        code_r2, out_r2, _ = run_cutover(
+            [
+                "--retired",
+                "--home",
+                str(home),
+                "--tracker-cmd",
+                missing_tracker,
+                "--services-json",
+                str(services_file),
+                "--json",
+            ]
+        )
+        self.assertNotEqual(code_r2, 0)
+        ret2 = json.loads(out_r2)
+        self.assertFalse(ret2["ok"])
+        self.assertEqual(len(ret2["remaining_plugins"]), 1)
+        self.assertEqual(ret2["remaining_plugins"][0]["agent"], "codex")
+
 
 if __name__ == "__main__":
     unittest.main()
