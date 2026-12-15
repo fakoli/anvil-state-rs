@@ -244,6 +244,43 @@ jobs:
             store_tdd_batched_writes_preserve_byte_identical_hash_chain_and_replay_equivalence_at_1000_tasks \
             thousand_task_snapshot_returns_complete_board_state_under_50ms_without_temp_dbs
 
+  windows-diagnostic:
+    name: Windows Diagnostic Suite (T103 Phase 1)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: windows-diagnostic
+
+      - name: Run Clippy (Windows diagnostic)
+        continue-on-error: true
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+
+      - name: Run workspace tests (Windows diagnostic, no-fail-fast)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --workspace --locked --no-fail-fast -- \
+            --skip proof_cases_tdd_ \
+            --skip cli_tdd_batched_plan_ready_1000_tasks_under_1000ms_and_replay_identical \
+            --skip mcp_stdio_warm_round_trip_latency_stays_under_20ms_p95 \
+            --skip server_tdd_plan_confirm_1000_tasks_batches_atomically_under_1000ms_with_replay_parity \
+            --skip store_tdd_batched_writes_preserve_byte_identical_hash_chain_and_replay_equivalence_at_1000_tasks \
+            --skip thousand_task_snapshot_returns_complete_board_state_under_50ms_without_temp_dbs \
+            --skip large_log_50k_events_cli_status_next_claim_under_250ms \
+            --skip large_log_50k_events_snapshot_returns_complete_board_state_under_50ms
+
   web-workbench:
     name: Web Workbench (Typecheck, Build, Vitest & Playwright E2E)
     runs-on: ubuntu-latest
