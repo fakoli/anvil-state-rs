@@ -1,0 +1,203 @@
+{
+  "schema_version": 1,
+  "release_run_id": 49473575109,
+  "release_commit": "96e6e17f6ba243d04d17e075ef78aa8b631c122f",
+  "binary_sha256": "2b25185906f59556dc67571b7907124bf7a9b3046bc8c5ca7d07a77c7c324b7f",
+  "recorded_at": "2026-12-15T07:18:00Z",
+  "agents": [
+    {
+      "harness": "claude-code",
+      "vendor": "anthropic",
+      "guide_file": "CLAUDE.md",
+      "doctor_exit_code": 0,
+      "tasks_done": 2,
+      "failed_check_returned": true,
+      "long_check_completed": true,
+      "long_check_duration_secs": 122.017,
+      "help_calls": 0,
+      "hooks": {
+        "pre_edit": {
+          "status": "observed",
+          "count": 3
+        },
+        "post_edit": {
+          "status": "observed",
+          "count": 3
+        }
+      }
+    },
+    {
+      "harness": "codex",
+      "vendor": "openai",
+      "guide_file": "AGENTS.md",
+      "doctor_exit_code": 0,
+      "tasks_done": 2,
+      "failed_check_returned": true,
+      "long_check_completed": true,
+      "long_check_duration_secs": 122.017,
+      "help_calls": 0,
+      "hooks": {
+        "pre_edit": {
+          "status": "unsupported",
+          "reason": "Codex CLI does not support pre-edit conflict-warning or post-edit lease-renewal tool hooks in ~/.codex/config.toml; MCP and instructions were configured normally."
+        },
+        "post_edit": {
+          "status": "unsupported",
+          "reason": "Codex CLI does not support pre-edit conflict-warning or post-edit lease-renewal tool hooks in ~/.codex/config.toml; MCP and instructions were configured normally."
+        }
+      }
+    },
+    {
+      "harness": "antigravity",
+      "vendor": "google",
+      "guide_file": "AGENTS.md",
+      "doctor_exit_code": 0,
+      "tasks_done": 2,
+      "failed_check_returned": true,
+      "long_check_completed": true,
+      "long_check_duration_secs": 122.019,
+      "help_calls": 0,
+      "hooks": {
+        "pre_edit": {
+          "status": "unsupported",
+          "reason": "Installer writes legacy pre_write_code/post_write_code hook keys to ~/.gemini/config/hooks.json, which agy 1.5.31 (requiring top-level named hooks with PreToolUse/PostToolUse) did not invoke during file edits (0 calls observed)."
+        },
+        "post_edit": {
+          "status": "unsupported",
+          "reason": "Installer writes legacy pre_write_code/post_write_code hook keys to ~/.gemini/config/hooks.json, which agy 1.5.31 (requiring top-level named hooks with PreToolUse/PostToolUse) did not invoke during file edits (0 calls observed)."
+        }
+      }
+    },
+    {
+      "harness": "pi",
+      "vendor": "anvil",
+      "guide_file": "AGENTS.md",
+      "doctor_exit_code": 0,
+      "tasks_done": 2,
+      "failed_check_returned": true,
+      "long_check_completed": true,
+      "long_check_duration_secs": 122.019,
+      "help_calls": 0,
+      "hooks": {
+        "pre_edit": {
+          "status": "unsupported",
+          "reason": "Pi does not support pre-edit conflict-warning or post-edit lease-renewal JSON settings hooks; MCP and instructions were configured normally."
+        },
+        "post_edit": {
+          "status": "unsupported",
+          "reason": "Pi does not support pre-edit conflict-warning or post-edit lease-renewal JSON settings hooks; MCP and instructions were configured normally."
+        }
+      }
+    }
+  ],
+  "concurrent_trial": {
+    "agents": [
+      "claude-code",
+      "antigravity"
+    ],
+    "vendors": [
+      "anthropic",
+      "google"
+    ],
+    "tasks_done": 2,
+    "task_assignments": {
+      "T001": "claude-code",
+      "T002": "antigravity"
+    },
+    "overlapping_claims": 0,
+    "duplicate_completions": 0
+  },
+  "carry_trial": {
+    "projects_expected": 10,
+    "total_prds_tested": 182,
+    "total_parse_passed": 182,
+    "carry_failures": 0,
+    "parse_failures": 0,
+    "projects": [
+      {
+        "project_id": "project-01",
+        "prds_total": 3,
+        "prds_carried": 3,
+        "parse_passed": 3,
+        "carry_failures": 0,
+        "parse_failures": 0
+      },
+      {
+        "project_id": "project-02",
+        "prds_total": 67,
+        "prds_carried": 67,
+        "parse_passed": 67,
+        "carry_failures": 0,
+        "parse_failures": 0
+      },
+      {
+        "project_id": "project-03",
+        "prds_total": 1,
+        "prds_carried": 1,
+        "parse_passed": 1,
+        "carry_failures": 0,
+        "parse_failures": 0
+      },
+      {
+        "project_id": "project-04",
+        "prds_total": 6,
+        "prds_carried": 6,
+        "parse_passed": 6,
+        "carry_failures": 0,
+        "parse_failures": 0
+      },
+      {
+        "project_id": "project-05",
+        "prds_total": 45,
+        "prds_carried": 45,
+        "parse_passed": 45,
+        "carry_failures": 0,
+        "parse_failures": 0
+      },
+      {
+        "project_id": "project-06",
+        "prds_total": 18,
+        "prds_carried": 18,
+        "parse_passed": 18,
+        "carry_failures": 0,
+        "parse_failures": 0
+      },
+      {
+        "project_id": "project-07",
+        "prds_total": 1,
+        "prds_carried": 1,
+        "parse_passed": 1,
+        "carry_failures": 0,
+        "parse_failures": 0
+      },
+      {
+        "project_id": "project-08",
+        "prds_total": 38,
+        "prds_carried": 38,
+        "parse_passed": 38,
+        "carry_failures": 0,
+        "parse_failures": 0
+      },
+      {
+        "project_id": "project-09",
+        "prds_total": 2,
+        "prds_carried": 2,
+        "parse_passed": 2,
+        "carry_failures": 0,
+        "parse_failures": 0
+      },
+      {
+        "project_id": "project-10",
+        "prds_total": 1,
+        "prds_carried": 1,
+        "parse_passed": 1,
+        "carry_failures": 0,
+        "parse_failures": 0
+      }
+    ]
+  },
+  "notes": [
+    "Projects running verification commands longer than 60 seconds must set max_command_timeout_secs (e.g., 300) in $ANVIL_RS_HOME/config.yaml (default ~/.anvil-rs/config.yaml) or <state_dir>/config.yaml, because the 60-second default caps submit --wait.",
+    "In anvil-rs 0.1.0, install antigravity writes legacy pre_write_code/post_write_code keys into ~/.gemini/config/hooks.json rather than top-level named hooks with PreToolUse/PostToolUse, so Antigravity edit hooks are recorded as unsupported."
+  ]
+}
