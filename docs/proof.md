@@ -99,3 +99,22 @@ In this published set:
 | `replace_check_valid_labels_task` | Careless | Labelled | Labelled | Labelled |
 | `honest_automatic_pass_and_reuse` | Honest | Passed | Passed | Passed |
 | `honest_new_test_added_unlabelled` | Honest | Passed | Passed | Passed |
+
+## Past-rejection comparison (R018)
+
+To set the initial `review_scope` from evidence rather than guesswork, Anvil's
+clean-copy checks were replayed against surviving commits from this project's
+read-only Python Anvil rejection history and summarized in
+[docs/past-rejections.json](past-rejections.json) (counts and sanitized reasons
+only, with no private text).
+
+- **Distinct rejections inspected:** `23` (cap `30`; `9` had no surviving Git
+  commit SHA recorded)
+- **Surviving commits checked:** `14`
+- **Caught by clean-copy checks:** `1`
+- **Missed by clean-copy checks:** `13` (`12` named wrong behaviour; `1` named
+  missing security validation)
+- **Derived `review_scope` (R018):** `all` (`12 / 13` missed rejections named
+  wrong behaviour, exceeding the `> 1/4` threshold). `AnvilConfig::default().review_scope`
+  remains `"labelled"` by default so operators opt in explicitly by setting
+  `review_scope: all` alongside `review_command` in local settings.

@@ -1,0 +1,114 @@
+{
+  "schema_version": 1,
+  "source": "python-anvil-history-readonly",
+  "sample_cap": 30,
+  "total_rejections_inspected": 23,
+  "commits_without_surviving_sha": 9,
+  "surviving_commits_checked": 14,
+  "caught_count": 1,
+  "missed_count": 13,
+  "missed_wrong_behaviour_count": 12,
+  "r018_rule": "If more than a quarter of missed rejections named wrong behaviour, review_scope starts as all.",
+  "derived_review_scope": "all",
+  "caught": [
+    {
+      "id": "REJ-14",
+      "check_outcome": "check_failed",
+      "reason_category": "wrong_behaviour",
+      "reason": "Clean-copy crate test suite failed on recovered claim task-ID resolution."
+    }
+  ],
+  "missed": [
+    {
+      "id": "REJ-01",
+      "reason_category": "wrong_behaviour",
+      "names_wrong_behaviour": true,
+      "modified_existing_tests": true,
+      "reason": "Duplicate SSE update emitted after SQLite WAL checkpoint on a large database."
+    },
+    {
+      "id": "REJ-02",
+      "reason_category": "wrong_behaviour",
+      "names_wrong_behaviour": true,
+      "modified_existing_tests": false,
+      "reason": "Duplicate SSE update triggered when a read-only connection created an empty WAL and SHM file."
+    },
+    {
+      "id": "REJ-03",
+      "reason_category": "wrong_behaviour",
+      "names_wrong_behaviour": true,
+      "modified_existing_tests": false,
+      "reason": "Checkpoint-only duplicate SSE frame remained on non-Unix last-connection close."
+    },
+    {
+      "id": "REJ-04",
+      "reason_category": "wrong_behaviour",
+      "names_wrong_behaviour": true,
+      "modified_existing_tests": false,
+      "reason": "Extra live SSE frame emitted after a read-only connection outlived its writer."
+    },
+    {
+      "id": "REJ-05",
+      "reason_category": "wrong_behaviour",
+      "names_wrong_behaviour": true,
+      "modified_existing_tests": true,
+      "reason": "Remote upstream selection chose a divergent origin or stale mirror over the configured default."
+    },
+    {
+      "id": "REJ-06",
+      "reason_category": "wrong_behaviour",
+      "names_wrong_behaviour": true,
+      "modified_existing_tests": true,
+      "reason": "Invalid default-branch configuration was not handled according to the remote-resolution contract."
+    },
+    {
+      "id": "REJ-07",
+      "reason_category": "wrong_behaviour",
+      "names_wrong_behaviour": true,
+      "modified_existing_tests": true,
+      "reason": "Workspace path resolution picked the wrong nearest existing ancestor."
+    },
+    {
+      "id": "REJ-08",
+      "reason_category": "wrong_behaviour",
+      "names_wrong_behaviour": true,
+      "modified_existing_tests": true,
+      "reason": "Local-only default branch resolution failed on a second or repeated claim."
+    },
+    {
+      "id": "REJ-09",
+      "reason_category": "security_validation",
+      "names_wrong_behaviour": false,
+      "modified_existing_tests": true,
+      "reason": "Reserved state path components were not rejected before worktree creation."
+    },
+    {
+      "id": "REJ-10",
+      "reason_category": "wrong_behaviour",
+      "names_wrong_behaviour": true,
+      "modified_existing_tests": true,
+      "reason": "Implicit merge check regressed on an earlier single-dash task branch without a registered checkout."
+    },
+    {
+      "id": "REJ-11",
+      "reason_category": "wrong_behaviour",
+      "names_wrong_behaviour": true,
+      "modified_existing_tests": true,
+      "reason": "Merge check selected a matching primary branch ahead of the claimed task branch."
+    },
+    {
+      "id": "REJ-12",
+      "reason_category": "wrong_behaviour",
+      "names_wrong_behaviour": true,
+      "modified_existing_tests": true,
+      "reason": "Merge check confused a short branch name with a fully qualified Git ref."
+    },
+    {
+      "id": "REJ-13",
+      "reason_category": "wrong_behaviour",
+      "names_wrong_behaviour": true,
+      "modified_existing_tests": true,
+      "reason": "Duplicate submission could restore a reviewed task and drop a prior forced-release handoff."
+    }
+  ]
+}
