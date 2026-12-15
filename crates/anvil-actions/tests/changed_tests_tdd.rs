@@ -490,10 +490,9 @@ fn f04_f05_f11_inline_cfg_test_no_prod_revert_exit1_stderr_rejected_and_wired_su
     let (store_f04, tid_f04, _, _) = init_store_and_task(&state_f04);
     let cid_f04 = anvil_core::ClaimId::new("CLM-f04-01").unwrap();
     let prep = store_f04.prepare_live_claim(&tid_f04).unwrap();
-    let repo_id = anvil_git::GitRepo::discover(&repo)
-        .unwrap()
-        .repository_id()
-        .to_owned();
+    let discovered = anvil_git::GitRepo::discover(&repo).unwrap();
+    let repo_id = discovered.repository_id().to_owned();
+    let canonical_worktree_root = discovered.worktree_root().to_string_lossy().into_owned();
     store_f04
         .claim_prepared_task(
             anvil_store::ClaimTaskInput {
@@ -508,7 +507,7 @@ fn f04_f05_f11_inline_cfg_test_no_prod_revert_exit1_stderr_rejected_and_wired_su
             Some("main".to_owned()),
             Some(anvil_core::ClaimGitContext {
                 repository_id: repo_id,
-                worktree_root: repo.to_string_lossy().into_owned(),
+                worktree_root: canonical_worktree_root,
                 start_sha: base,
                 base_sha: head,
             }),
@@ -673,10 +672,9 @@ fn r3_01_r3_02_r3_03_review_rejection_reopens_done_guards_custody_and_truncates_
     let (store, tid, actor, ts) = init_store_and_task(&state_dir);
     let cid1 = anvil_core::ClaimId::new("CLM-r3-01").unwrap();
     let prep = store.prepare_live_claim(&tid).unwrap();
-    let repo_id = anvil_git::GitRepo::discover(&repo)
-        .unwrap()
-        .repository_id()
-        .to_owned();
+    let discovered = anvil_git::GitRepo::discover(&repo).unwrap();
+    let repo_id = discovered.repository_id().to_owned();
+    let canonical_worktree_root = discovered.worktree_root().to_string_lossy().into_owned();
     store
         .claim_prepared_task(
             anvil_store::ClaimTaskInput {
@@ -691,7 +689,7 @@ fn r3_01_r3_02_r3_03_review_rejection_reopens_done_guards_custody_and_truncates_
             Some("main".to_owned()),
             Some(anvil_core::ClaimGitContext {
                 repository_id: repo_id.clone(),
-                worktree_root: repo.to_string_lossy().into_owned(),
+                worktree_root: canonical_worktree_root,
                 start_sha: base.clone(),
                 base_sha: base.clone(),
             }),
