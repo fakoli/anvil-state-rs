@@ -1532,10 +1532,7 @@ fn verify_timeout_kills_grandchild_process_groups_and_leaked_background_pipes_de
         .unwrap();
         let tree_exec = runner
             .run(&CommandSpec {
-                command: format!(
-                    "powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"{}\"",
-                    tree_script.display()
-                ),
+                command: "powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File win_tree.ps1".to_owned(),
                 cwd: dir.path().to_path_buf(),
                 timeout: WINDOWS_GRANDCHILD_TIMEOUT,
                 max_output_bytes: 1024,
@@ -1543,7 +1540,10 @@ fn verify_timeout_kills_grandchild_process_groups_and_leaked_background_pipes_de
             .unwrap();
         assert!(
             tree_exec.timed_out,
-            "Windows live process tree must time out"
+            "Windows live process tree must time out (exit_code={}, stdout={}, stderr={})",
+            tree_exec.exit_code,
+            String::from_utf8_lossy(&tree_exec.stdout),
+            String::from_utf8_lossy(&tree_exec.stderr)
         );
         assert_eq!(tree_exec.exit_code, -1);
         assert!(
@@ -1578,10 +1578,7 @@ fn verify_timeout_kills_grandchild_process_groups_and_leaked_background_pipes_de
         .unwrap();
         let orphan_exec = runner
             .run(&CommandSpec {
-                command: format!(
-                    "powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"{}\"",
-                    orphan_script.display()
-                ),
+                command: "powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File win_orphan.ps1".to_owned(),
                 cwd: dir.path().to_path_buf(),
                 timeout: WINDOWS_GRANDCHILD_TIMEOUT,
                 max_output_bytes: 1024,
@@ -1589,7 +1586,10 @@ fn verify_timeout_kills_grandchild_process_groups_and_leaked_background_pipes_de
             .unwrap();
         assert!(
             orphan_exec.timed_out,
-            "Windows orphaned grandchild must trigger Job Object timeout"
+            "Windows orphaned grandchild must trigger Job Object timeout (exit_code={}, stdout={}, stderr={})",
+            orphan_exec.exit_code,
+            String::from_utf8_lossy(&orphan_exec.stdout),
+            String::from_utf8_lossy(&orphan_exec.stderr)
         );
         assert_eq!(orphan_exec.exit_code, -1);
         assert!(
