@@ -356,9 +356,9 @@ pub(crate) fn next_task_generation(conn: &Connection, task_id: &TaskId) -> Resul
         params![task_id.as_str()],
         |r| r.get(0),
     )?;
-    let current = u64::try_from(max_gen).map_err(|_| {
+    let current = u64::try_from(max_gen).map_err(|err| {
         StoreError::InvalidSchema(format!(
-            "negative claim generation {max_gen} for task {task_id}"
+            "negative claim generation {max_gen} for task {task_id} ({err})"
         ))
     })?;
     current.checked_add(1).ok_or_else(|| {

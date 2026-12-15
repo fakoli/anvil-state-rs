@@ -5222,6 +5222,10 @@ impl Store {
             Ok(val) => Ok(val),
             Err(err) => {
                 if !matches!(err, StoreError::ProjectionFailedAfterLog { .. }) {
+                    #[allow(
+                        clippy::let_underscore_must_use,
+                        reason = "best-effort rejection audit write must not mask the primary store error"
+                    )]
                     let _ = self.append_audit_locked(
                         &lock,
                         &AuditRecord {
@@ -5578,6 +5582,10 @@ impl Store {
             let failed_target = targets.get(failed_idx).map(String::as_str).unwrap_or("*");
             let reason = sanitize_audit_text(&proj_err.to_string(), MAX_AUDIT_REASON_BYTES);
             if let Some(ev) = failed_event {
+                #[allow(
+                    clippy::let_underscore_must_use,
+                    reason = "best-effort audit write must not mask ProjectionFailedAfterLog error"
+                )]
                 let _ = self.append_audit_locked(
                     lock,
                     &AuditRecord {
@@ -5626,7 +5634,15 @@ impl Store {
         let prev_len = file.metadata()?.len();
         if let Err(write_err) = file.write_all(&line) {
             if file.metadata().is_ok_and(|m| m.len() > prev_len) {
+                #[allow(
+                    clippy::let_underscore_must_use,
+                    reason = "best-effort audit partial-write truncation must not mask the original write IO error"
+                )]
                 let _ = file.set_len(prev_len);
+                #[allow(
+                    clippy::let_underscore_must_use,
+                    reason = "best-effort audit rollback sync must not mask the original write IO error"
+                )]
                 let _ = file.sync_all();
             }
             return Err(StoreError::Io(write_err));
@@ -6252,10 +6268,10 @@ fn read_bounded_utf8_slice(file: &mut File, start: u64, end: u64) -> Result<Stri
             ),
         });
     }
-    let slice_len = usize::try_from(byte_len).map_err(|_| StoreError::CorruptEventLog {
+    let slice_len = usize::try_from(byte_len).map_err(|err| StoreError::CorruptEventLog {
         line: 0,
         kind: EventLogCorruptionKind::LineEncoding,
-        reason: "tail event line length exceeds usize".to_owned(),
+        reason: format!("tail event line length exceeds usize ({err})"),
     })?;
     let mut raw = vec![0u8; slice_len];
     file.seek(SeekFrom::Start(start))?;
@@ -6355,6 +6371,10 @@ pub(crate) fn replay_events_into_staging_db(
         Ok(())
     })();
     if let Err(err) = build_res {
+        #[allow(
+            clippy::let_underscore_must_use,
+            reason = "best-effort staging DB cleanup must not mask the original replay error"
+        )]
         let _ = cleanup_sqlite_files(staging_db);
         return Err(err);
     }
@@ -7546,7 +7566,15 @@ where
 {
     if let Err(io_err) = writer(log_file) {
         if log_file.metadata().is_ok_and(|m| m.len() > prev_len) {
+            #[allow(
+                clippy::let_underscore_must_use,
+                reason = "best-effort event log partial-write truncation must not mask the original write IO error"
+            )]
             let _ = log_file.set_len(prev_len);
+            #[allow(
+                clippy::let_underscore_must_use,
+                reason = "best-effort event log rollback sync must not mask the original write IO error"
+            )]
             let _ = log_file.sync_all();
         }
         return Err(StoreError::Io(io_err));

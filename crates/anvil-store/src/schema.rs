@@ -723,9 +723,9 @@ pub fn inspect_pragmas(conn: &Connection) -> Result<SchemaPragmas, StoreError> {
     let busy_timeout_raw: i64 = conn.query_row("PRAGMA busy_timeout;", [], |row| row.get(0))?;
     let synchronous: i64 = conn.query_row("PRAGMA synchronous;", [], |row| row.get(0))?;
 
-    let busy_timeout_ms = u32::try_from(busy_timeout_raw).map_err(|_| {
+    let busy_timeout_ms = u32::try_from(busy_timeout_raw).map_err(|err| {
         StoreError::InvalidSchema(format!(
-            "PRAGMA busy_timeout returned out-of-range value {busy_timeout_raw}"
+            "PRAGMA busy_timeout returned out-of-range value {busy_timeout_raw} ({err})"
         ))
     })?;
 
@@ -1087,6 +1087,10 @@ fn ensure_v2_additive_columns(conn: &mut Connection) -> Result<(), StoreError> {
                 verify_foreign_keys(conn)?;
             }
         } else {
+            #[allow(
+                clippy::let_underscore_must_use,
+                reason = "primary upgrade_result error takes precedence over foreign_keys re-enable cleanup"
+            )]
             let _ = fk_reenable;
         }
     }
