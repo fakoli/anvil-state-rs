@@ -2018,8 +2018,16 @@ fn t004_r1_regressions_fix_it_2048_manual_squash_closed_and_error_isolation() {
             if finding_id == &fid_squash && landed_commit == &main_oid
     )));
 
-    // R2-F002: A second poll tick does NOT re-run or append a duplicate CouldNotRun event for
-    // `fid_pruned`.
+    // R2-F002 + R3-F001: Pruned ref escalates to `AwaitingOwner` (`linked_task_id: None`) so a
+    // second poll tick does NOT re-run, append a duplicate CouldNotRun event, or respawn a waiter.
+    let pruned_finding = store
+        .list_closing_findings(Some(&review_id))
+        .unwrap()
+        .into_iter()
+        .find(|f| f.finding_id == fid_pruned)
+        .unwrap();
+    assert_eq!(pruned_finding.status, ClosingFindingStatus::AwaitingOwner);
+    assert_eq!(pruned_finding.linked_task_id, None);
     let pruned_tests_before = store
         .list_closing_finding_tests(Some(&review_id), Some(&fid_pruned))
         .unwrap()

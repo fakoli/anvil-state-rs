@@ -2484,70 +2484,104 @@ pub fn poll_closing_findings_once_with_config(
             continue;
         };
 
-        // R2-F002: bound persistent verification setup/ref errors per `landed_commit` so a pruned
-        // or invalid reviewer test ref never spins the waiter or grows the event log unboundedly.
-        let prior_could_not_run = store
-            .list_closing_finding_tests(Some(&review.review_id), Some(&finding.finding_id))?
-            .into_iter()
-            .any(|t| {
-                t.phase == ClosingFindingTestPhase::Verification
-                    && t.commit_sha == landed_commit
-                    && t.outcome == CheckOutcomeKind::CouldNotRun
-            });
-        if prior_could_not_run {
-            report
-                .actions
-                .push(ClosingFindingWatchAction::VerificationError {
-                    review_id: finding.review_id,
-                    finding_id: finding.finding_id,
-                    task_id: linked_task_id.clone(),
-                    landed_commit,
-                    detail: "verification previously failed to run for this landed commit; skipped repeat retry".to_owned(),
-                });
-            continue;
-        }
-
-        let run =
-            match verify_finding_on_landed_commit(&verify_ctx, review, &finding, &landed_commit) {
-                Ok(run) => run,
-                Err(err) => {
-                    // F006 + R2-F002: isolate per-finding verification errors, record once per
-                    // `landed_commit`, and do not pin `waiting_count` open on persistent setup errors.
-                    let detail = sanitize_untrusted_text(
-                        err.detail().unwrap_or_else(|| err.message()),
-                        MAX_FINDING_REASON_BYTES,
-                        "closing verification error",
-                    );
-                    let failed_run = CountedTestRunResult {
-                        outcome: CheckOutcomeKind::CouldNotRun,
-                        exit_code: None,
-                        test_count: Some(0),
-                        output_extract: detail.clone(),
-                        duration_ms: 0,
-                        counted_failure: false,
-                        reason: detail.clone(),
-                    };
-                    if let Err(_record_err) = record_verification_test_run(
-                        store,
-                        review,
-                        &finding,
-                        &landed_commit,
-                        &failed_run,
-                        actor,
-                        now,
-                    ) {}
-                    report
-                        .actions
-                        .push(ClosingFindingWatchAction::VerificationError {
-                            review_id: finding.review_id,
-                            finding_id: finding.finding_id,
-                            task_id: linked_task_id.clone(),
-                            landed_commit,
-                            detail,
-                        });
-                    continue;
-                }
-            };
+        // R2-F002 + R3-F001 + R3-F003: isolate verification setup/runner errors (both `Err` and
+        // `Ok(CouldNotRun)`), record once per `landed_commit`, and escalate to `AwaitingOwner` so
+        // persistent errors surface in the owner inbox without respawning the waiter loop or
+        // falsely reopening a `Done` corrective task.
+        let run = match verify_finding_on_landed_commit(
+            &verify_ctx,
+            review,
+            &finding,
+            &landed_commit,
+        ) {
+            Ok(run) if run.outcome == CheckOutcomeKind::CouldNotRun => {
+                let detail = sanitize_untrusted_text(
+                    &run.reason,
+                    MAX_FINDING_REASON_BYTES,
+                    "closing verification could not run",
+                );
+                let status_reason = sanitize_untrusted_text(
+                    &format!(
+                        "closing verification could not run on landed commit {landed_commit}: {detail}"
+                    ),
+                    MAX_FINDING_REASON_BYTES,
+                    "closing verification could not run",
+                );
+                record_finding_status_update(
+                    store,
+                    &finding,
+                    ClosingFindingStatus::AwaitingOwner,
+                    Some(status_reason),
+                    None,
+                    None,
+                    actor,
+                    now,
+                )?;
+                report
+                    .actions
+                    .push(ClosingFindingWatchAction::VerificationError {
+                        review_id: finding.review_id,
+                        finding_id: finding.finding_id,
+                        task_id: linked_task_id.clone(),
+                        landed_commit,
+                        detail,
+                    });
+                continue;
+            }
+            Ok(run) => run,
+            Err(err) => {
+                let detail = sanitize_untrusted_text(
+                    err.detail().unwrap_or_else(|| err.message()),
+                    MAX_FINDING_REASON_BYTES,
+                    "closing verification error",
+                );
+                let failed_run = CountedTestRunResult {
+                    outcome: CheckOutcomeKind::CouldNotRun,
+                    exit_code: None,
+                    test_count: Some(0),
+                    output_extract: detail.clone(),
+                    duration_ms: 0,
+                    counted_failure: false,
+                    reason: detail.clone(),
+                };
+                if let Err(_record_err) = record_verification_test_run(
+                    store,
+                    review,
+                    &finding,
+                    &landed_commit,
+                    &failed_run,
+                    actor,
+                    now,
+                ) {}
+                let status_reason = sanitize_untrusted_text(
+                    &format!(
+                        "closing verification error on landed commit {landed_commit}: {detail}"
+                    ),
+                    MAX_FINDING_REASON_BYTES,
+                    "closing verification error",
+                );
+                record_finding_status_update(
+                    store,
+                    &finding,
+                    ClosingFindingStatus::AwaitingOwner,
+                    Some(status_reason),
+                    None,
+                    None,
+                    actor,
+                    now,
+                )?;
+                report
+                    .actions
+                    .push(ClosingFindingWatchAction::VerificationError {
+                        review_id: finding.review_id,
+                        finding_id: finding.finding_id,
+                        task_id: linked_task_id.clone(),
+                        landed_commit,
+                        detail,
+                    });
+                continue;
+            }
+        };
 
         if run.outcome == CheckOutcomeKind::Passed && run.test_count.unwrap_or(0) >= 1 {
             record_finding_status_update(
@@ -2688,8 +2722,12 @@ pub fn apply_closing_owner_decision(
             now,
         )
         .map_err(|err| match err {
-            anvil_store::StoreError::InvalidCheckResult { reason } => {
+            anvil_store::StoreError::InvalidCheckResult { reason }
+            | anvil_store::StoreError::InvalidTaskRevision { reason, .. } => {
                 Refusal::new(RefusalKind::InvalidInput).with_detail(reason)
+            }
+            anvil_store::StoreError::Core(core_err) => {
+                Refusal::new(RefusalKind::InvalidInput).with_detail(core_err.to_string())
             }
             other => Refusal::from(other),
         })?;

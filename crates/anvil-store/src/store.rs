@@ -4606,7 +4606,8 @@ impl Store {
                     }
                     anvil_core::ClosingOwnerDecisionKind::FixIt => {
                         let prd_tasks = projection::list_tasks_for_prd(conn, &prd_id)?;
-                        let existing_linked = linked_task_id_raw
+                        let marker = anvil_core::closing_finding_marker(review_id, finding_id);
+                        let existing_reusable = linked_task_id_raw
                             .as_deref()
                             .and_then(|raw| TaskId::new(raw).ok())
                             .and_then(|tid| prd_tasks.iter().find(|t| t.task_id == tid))
@@ -4616,139 +4617,127 @@ impl Store {
                                         t.status,
                                         TaskStatus::Closed | TaskStatus::Withdrawn
                                     )
+                            })
+                            .or_else(|| {
+                                prd_tasks.iter().find(|t| {
+                                    t.closing_review
+                                        && !matches!(
+                                            t.status,
+                                            TaskStatus::Closed | TaskStatus::Withdrawn
+                                        )
+                                        && t.description.lines().next() == Some(marker.as_str())
+                                })
                             });
 
-                        let task_id = if let Some(existing) = existing_linked {
+                        let mut payloads: Vec<EventPayload> = Vec::with_capacity(2);
+                        let task_id = if let Some(existing) = existing_reusable {
                             if existing.status == TaskStatus::Blocked {
-                                let _ = self.append_and_project_locked(
-                                    lock,
-                                    conn,
-                                    actor.clone(),
-                                    now,
-                                    EventPayload::TaskStatusChanged(TaskStatusChangedData {
+                                payloads.push(EventPayload::TaskStatusChanged(
+                                    TaskStatusChangedData {
                                         task_id: existing.task_id.clone(),
                                         from: TaskStatus::Blocked,
                                         to: TaskStatus::Ready,
                                         reason: Some(reason.to_owned()),
                                         closure_resolution: None,
-                                    }),
-                                )?;
+                                    },
+                                ));
                             }
                             existing.task_id.clone()
                         } else {
-                            let marker = anvil_core::closing_finding_marker(review_id, finding_id);
-                            if let Some(existing) = prd_tasks.iter().find(|t| {
-                                t.closing_review
-                                    && !matches!(
-                                        t.status,
-                                        TaskStatus::Closed | TaskStatus::Withdrawn
-                                    )
-                                    && t.description.lines().next() == Some(marker.as_str())
-                            }) {
-                                existing.task_id.clone()
-                            } else {
-                                if projection::small_list_owner(conn)?.as_ref() == Some(&prd_id) {
-                                    return Err(StoreError::InvalidTaskRevision {
-                                        task_id: prd_id.to_string(),
-                                        reason: "closing-review corrective task cannot belong to the unplanned small list".into(),
-                                    });
-                                }
-                                const CLOSING_REVIEW_TASK_ORDINAL_BASE: i64 = 9000;
-                                let mut ordinal: i64 = CLOSING_REVIEW_TASK_ORDINAL_BASE
-                                    + conn.query_row(
-                                        "SELECT COUNT(*) + 1 FROM tasks WHERE prd_id = ?1 AND closing_review = 1",
-                                        params![prd_id.as_str()],
-                                        |r| r.get::<_, i64>(0),
-                                    )?;
-                                let prd_slug = prd_id
-                                    .as_str()
-                                    .strip_prefix("PRD-")
-                                    .unwrap_or(prd_id.as_str());
-                                let new_tid = loop {
-                                    let candidate =
-                                        TaskId::qualify(prd_slug, &format!("T{ordinal:03}"))?;
-                                    if !task_exists_in_db(conn, &candidate)? {
-                                        break candidate;
-                                    }
-                                    ordinal += 1;
-                                };
-                                let safe_title = validate_single_line_task_text(
-                                    &new_tid,
-                                    "title",
-                                    &title,
-                                    MAX_TITLE_BYTES,
-                                )?;
-                                let description = anvil_core::closing_review_repair_description(
-                                    review_id,
-                                    finding_id,
-                                    &user_impact,
-                                    test_commit_ref.as_deref(),
-                                );
-                                validate_safe_multiline_text_field(
-                                    "description",
-                                    &description,
-                                    4096,
-                                    true,
-                                )?;
-                                let safe_check = validate_single_line_task_text(
-                                    &new_tid,
-                                    "check",
-                                    &test_command,
-                                    MAX_COMMAND_BYTES,
-                                )?;
-                                if anvil_core::is_collect_only_test_command(&safe_check) {
-                                    return Err(StoreError::InvalidTaskRevision {
-                                        task_id: new_tid.to_string(),
-                                        reason: format!(
-                                            "check `{safe_check}` is collect-only and cannot prove a fix"
-                                        ),
-                                    });
-                                }
-                                let _ = self.append_and_project_locked(
-                                    lock,
-                                    conn,
-                                    actor.clone(),
-                                    now,
-                                    EventPayload::TaskCreated(TaskCreatedData {
-                                        task_id: new_tid.clone(),
-                                        prd_id: prd_id.clone(),
-                                        title: safe_title,
-                                        description,
-                                        priority: Some(TaskPriority::High),
-                                        acceptance_criteria: vec![format!(
-                                            "Run `{safe_check}` and pass"
-                                        )],
-                                        verification_contract: VerificationContract {
-                                            required_commands: vec![safe_check],
-                                            require_independent_verification: false,
-                                            ..VerificationContract::default()
-                                        },
-                                        depends_on: Vec::new(),
-                                        conflict_files: Vec::new(),
-                                        conflict_groups: Vec::new(),
-                                        approved_prd_revision: None,
-                                        origin: Some(anvil_core::TaskOrigin::ClosingReview),
-                                    }),
-                                )?;
-                                new_tid
+                            if projection::small_list_owner(conn)?.as_ref() == Some(&prd_id) {
+                                return Err(StoreError::InvalidTaskRevision {
+                                    task_id: prd_id.to_string(),
+                                    reason: "closing-review corrective task cannot belong to the unplanned small list".into(),
+                                });
                             }
+                            const CLOSING_REVIEW_TASK_ORDINAL_BASE: i64 = 9000;
+                            let mut ordinal: i64 = CLOSING_REVIEW_TASK_ORDINAL_BASE
+                                + conn.query_row(
+                                    "SELECT COUNT(*) + 1 FROM tasks WHERE prd_id = ?1 AND closing_review = 1",
+                                    params![prd_id.as_str()],
+                                    |r| r.get::<_, i64>(0),
+                                )?;
+                            let prd_slug = prd_id
+                                .as_str()
+                                .strip_prefix("PRD-")
+                                .unwrap_or(prd_id.as_str());
+                            let new_tid = loop {
+                                let candidate =
+                                    TaskId::qualify(prd_slug, &format!("T{ordinal:03}"))?;
+                                if !task_exists_in_db(conn, &candidate)? {
+                                    break candidate;
+                                }
+                                ordinal += 1;
+                            };
+                            let safe_title = validate_single_line_task_text(
+                                &new_tid,
+                                "title",
+                                &title,
+                                MAX_TITLE_BYTES,
+                            )?;
+                            let description = anvil_core::closing_review_repair_description(
+                                review_id,
+                                finding_id,
+                                &user_impact,
+                                test_commit_ref.as_deref(),
+                            );
+                            validate_safe_multiline_text_field(
+                                "description",
+                                &description,
+                                4096,
+                                true,
+                            )?;
+                            let safe_check = validate_single_line_task_text(
+                                &new_tid,
+                                "check",
+                                &test_command,
+                                MAX_COMMAND_BYTES,
+                            )?;
+                            if anvil_core::is_collect_only_test_command(&safe_check) {
+                                return Err(StoreError::InvalidTaskRevision {
+                                    task_id: new_tid.to_string(),
+                                    reason: format!(
+                                        "check `{safe_check}` is collect-only and cannot prove a fix"
+                                    ),
+                                });
+                            }
+                            payloads.push(EventPayload::TaskCreated(TaskCreatedData {
+                                task_id: new_tid.clone(),
+                                prd_id: prd_id.clone(),
+                                title: safe_title,
+                                description,
+                                priority: Some(TaskPriority::High),
+                                acceptance_criteria: vec![format!("Run `{safe_check}` and pass")],
+                                verification_contract: VerificationContract {
+                                    required_commands: vec![safe_check],
+                                    require_independent_verification: false,
+                                    ..VerificationContract::default()
+                                },
+                                depends_on: Vec::new(),
+                                conflict_files: Vec::new(),
+                                conflict_groups: Vec::new(),
+                                approved_prd_revision: None,
+                                origin: Some(anvil_core::TaskOrigin::ClosingReview),
+                            }));
+                            new_tid
                         };
 
-                        let _ = self.append_and_project_locked(
+                        payloads.push(EventPayload::ClosingOwnerDecisionRecorded(
+                            ClosingOwnerDecisionRecordedData {
+                                review_id: review_id.to_owned(),
+                                finding_id: finding_id.to_owned(),
+                                prd_id,
+                                decision,
+                                reason: reason.to_owned(),
+                                created_task_id: Some(task_id.clone()),
+                            },
+                        ));
+                        let _ = self.append_and_project_batch_locked(
                             lock,
                             conn,
                             actor.clone(),
                             now,
-                            EventPayload::ClosingOwnerDecisionRecorded(
-                                ClosingOwnerDecisionRecordedData {
-                                    review_id: review_id.to_owned(),
-                                    finding_id: finding_id.to_owned(),
-                                    prd_id,
-                                    decision,
-                                    reason: reason.to_owned(),
-                                    created_task_id: Some(task_id.clone()),
-                                },
-                            ),
+                            payloads,
                         )?;
                         Ok((anvil_core::ClosingFindingStatus::Linked, Some(task_id)))
                     }
