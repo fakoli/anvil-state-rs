@@ -123,17 +123,16 @@ function PrdPreApprovalReview({
       (uncoveredTasks.length > 0 ||
         (!coverage.has_any_coverage_marks && coverage.summary_line)),
   );
+  const diff = hasVerifiedDigest && preview?.status === "available" ? preview.diff : undefined;
+  const hasTaskChanges = Boolean(
+    diff && (diff.added.length > 0 || diff.changed.length > 0 || diff.removed.length > 0),
+  );
+  const isUnavailable =
+    preview == null || (preview.status !== "no_approved_revision" && diff == null);
   const showPreview =
     isUnapproved ||
-    preview?.status === "unavailable" ||
-    Boolean(
-      hasVerifiedDigest &&
-        preview?.status === "available" &&
-        preview.diff &&
-        (preview.diff.added.length > 0 ||
-          preview.diff.changed.length > 0 ||
-          preview.diff.removed.length > 0),
-    );
+    hasTaskChanges ||
+    (preview != null && preview.status !== "no_approved_revision" && diff == null);
 
   if (
     !showApproveButton &&
@@ -144,16 +143,6 @@ function PrdPreApprovalReview({
   ) {
     return null;
   }
-
-  const diff = hasVerifiedDigest && preview?.status === "available" ? preview.diff : undefined;
-  const hasTaskChanges = Boolean(
-    diff && (diff.added.length > 0 || diff.changed.length > 0 || diff.removed.length > 0),
-  );
-  const isUnavailable =
-    preview == null ||
-    preview.status === "unavailable" ||
-    (!hasVerifiedDigest && preview.status !== "no_approved_revision") ||
-    (preview.status === "available" && diff == null);
 
   return (
     <section

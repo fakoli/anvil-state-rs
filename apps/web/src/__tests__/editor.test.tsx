@@ -1287,6 +1287,22 @@ describe("Task & PRD inline word processor, localStorage drafts, and CAS 409 rec
     ).toBeTruthy();
     expect(screen.queryByText(/no task changes/i)).toBeNull();
 
+    // 2b. Unrecognized runtime status string -> fails closed to unavailable, never "no task changes".
+    rerender(
+      <PrdEditor
+        {...props}
+        prd={{
+          ...basePrd,
+          revision_preview: {
+            status: "unknown_future_status" as "unavailable",
+            approved_revision: 1,
+          },
+        }}
+      />,
+    );
+    expect(screen.getByText("Revision preview unavailable")).toBeTruthy();
+    expect(screen.queryByText(/no task changes/i)).toBeNull();
+
     // 3. Verified empty diff -> clearly distinguished from unavailable.
     rerender(
       <PrdEditor
