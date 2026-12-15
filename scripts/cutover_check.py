@@ -1,0 +1,1038 @@
+#!/usr/bin/env python3
+"""Read-only cutover preflight, machine/project/retirement checks, and PRD carry-over tool.
+
+Strictly stdlib-only Python (3.12+). Never mutates Anvil or Anvil-RS state,
+claims, or source files. The only write performed by this script is `--carry`,
+which writes a brand-new Markdown file with the same filename into `--out` and
+fails closed if the destination file already exists.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shutil
+import socket
+import sqlite3
+import stat
+import subprocess
+import sys
+import tempfile
+import urllib.error
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+FINISHED_TASK_STATUSES = frozenset({"done", "accepted", "closed", "withdrawn", "completed"})
+OPEN_ANSWER_TOKENS = frozenset({"", "tbd", "todo", "open", "?", "-", "n/a", "pending", "unanswered"})
+AGENT_DIRS = (
+    ("claude-code", (".claude",)),
+    ("codex", (".codex",)),
+    ("pi", (".pi",)),
+    ("antigravity", (".gemini", ".agents")),
+)
+MOVE_NOTE_FILENAMES = ("MOVED.md", "MOVED_TO_ANVIL_RS.txt", "MOVED_TO_ANVIL_RS.md")
+
+PRD_QUALIFIED_TASK_RE = re.compile(
+    r"^(?:PRD-)?([A-Za-z0-9][A-Za-z0-9._-]{0,59}):(T[0-9]{3,9}(?:\.[0-9]{1,4}){0,4})$"
+)
+BARE_TASK_RE = re.compile(r"^(T[0-9]{3,9}(?:\.[0-9]{1,4}){0,4})$")
+TASK_HEADING_RE = re.compile(
+    r"^###\s+((?:[A-Za-z0-9][A-Za-z0-9._-]{0,63}:)?T[0-9]{3,9}(?:\.[0-9]{1,4}){0,4})\b"
+)
+BOLD_DEPS_RE = re.compile(r"^(\s*)\*\*Dependencies:?\*\*:?(.*)$", re.IGNORECASE)
+BULLET_RE = re.compile(r"^(\s*[-*+]\s+)(.*)$")
+
+
+def normalize_finding_id(finding_id: str) -> str:
+    """Normalize a finding ID (for example `PLAN-1` -> `plan_1`)."""
+    return re.sub(r"[^a-z0-9]+", "_", finding_id.strip().lower()).strip("_")
+
+
+def normalize_prd_slug(raw_prd: str) -> str:
+    """Normalize a PRD identifier by stripping an optional `PRD-` prefix."""
+    cleaned = raw_prd.strip()
+    if cleaned.startswith("PRD-"):
+        return cleaned[4:]
+    return cleaned
+
+
+def run_cmd_capture(
+    cmd: list[str],
+    *,
+    cwd: Path | None = None,
+    timeout: int = 120,
+) -> tuple[int, str, str]:
+    """Run a read-only subprocess and return `(returncode, stdout, stderr)`."""
+    try:
+        proc = subprocess.run(
+            cmd,
+            cwd=str(cwd) if cwd else None,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+        return proc.returncode, proc.stdout, proc.stderr
+    except FileNotFoundError:
+        return 127, "", f"command not found: {cmd[0]}"
+    except subprocess.TimeoutExpired:
+        return 124, "", f"command timed out: {' '.join(cmd)}"
+
+
+def split_command_arg(raw: str) -> list[str]:
+    """Split a command override string into argv tokens safely."""
+    import shlex
+
+    tokens = shlex.split(raw)
+    return tokens if tokens else [raw]
+
+
+def extract_tracker_tasks(tracker_cmd: list[str], cwd: Path | None = None) -> tuple[list[dict[str, Any]], str | None]:
+    """Query tasks read-only from the installed tracker (`<tracker> list --json`)."""
+    code, out, err = run_cmd_capture([*tracker_cmd, "list", "--json"], cwd=cwd, timeout=30)
+    if code != 0:
+        return [], f"tracker `{ ' '.join(tracker_cmd) } list --json` exited {code}: {err.strip() or out.strip()}"
+    try:
+        payload = json.loads(out)
+    except json.JSONDecodeError as exc:
+        return [], f"tracker output is not valid JSON: {exc}"
+    if isinstance(payload, list):
+        return [item for item in payload if isinstance(item, dict)], None
+    if isinstance(payload, dict):
+        data = payload.get("data", payload)
+        if isinstance(data, list):
+            return [item for item in data if isinstance(item, dict)], None
+        if isinstance(data, dict):
+            for key in ("tasks", "items"):
+                val = data.get(key)
+                if isinstance(val, list):
+                    return [item for item in val if isinstance(item, dict)], None
+    return [], "unrecognized tracker JSON task list shape"
+
+
+def build_qualified_task_map(tasks: list[dict[str, Any]]) -> dict[tuple[str, str], str]:
+    """Map `(normalized_prd_slug, bare_task_id)` -> lowercase status string."""
+    mapping: dict[tuple[str, str], str] = {}
+    for task in tasks:
+        raw_id = str(task.get("task_id") or task.get("id") or "").strip()
+        raw_prd = str(task.get("prd_id") or task.get("prd") or "").strip()
+        status = str(task.get("status") or "").strip().lower()
+        if not raw_id:
+            continue
+        m_qual = PRD_QUALIFIED_TASK_RE.match(raw_id)
+        if m_qual:
+            prd_slug = normalize_prd_slug(m_qual.group(1))
+            bare = m_qual.group(2)
+        else:
+            bare = raw_id.split(":", 1)[-1]
+            prd_slug = normalize_prd_slug(raw_prd) if raw_prd else ""
+        if prd_slug and bare:
+            mapping[(prd_slug, bare)] = status
+    return mapping
+
+
+def parse_gap_checklist(path: Path) -> list[dict[str, Any]]:
+    """Parse a gap register checklist file into structured finding records."""
+    entries: list[dict[str, Any]] = []
+    lines = path.read_text(encoding="utf-8").splitlines()
+    for line_no, raw_line in enumerate(lines, start=1):
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#") or stripped.startswith("<!--"):
+            continue
+        # Skip Markdown table separator rows like `| --- | --- |`
+        if re.fullmatch(r"\|?[\s:|-]+\|?", stripped) and "-" in stripped:
+            continue
+        if "|" in stripped:
+            parts = [cell.strip() for cell in stripped.strip("|").split("|")]
+            if not parts:
+                continue
+            first = parts[0].lstrip("-* ").strip().strip("`")
+            if first.lower() in {"id", "finding", "finding id", "gap", "gap id"}:
+                continue
+            finding_id = first
+            answer = parts[1].strip().strip("`") if len(parts) > 1 else ""
+            timing = parts[2].strip().strip("`") if len(parts) > 2 else ""
+            ref = parts[3].strip().strip("`") if len(parts) > 3 else ""
+            # Support 3-column rows: `ID | Answer/Timing | Ref`
+            if len(parts) == 3:
+                ref = timing
+                timing = ""
+            entries.append(
+                {
+                    "line": line_no,
+                    "finding_id": finding_id,
+                    "answer": answer,
+                    "timing": timing,
+                    "reference": ref,
+                    "raw": raw_line,
+                }
+            )
+            continue
+        # Support simple bullet lines `- FINDING-ID: answer` (or missing answer `- FINDING-ID:`)
+        m_bullet = re.match(r"^[-*]\s+([A-Za-z][A-Za-z0-9_-]*)\s*(?::\s*(.*))?$", stripped)
+        if m_bullet:
+            entries.append(
+                {
+                    "line": line_no,
+                    "finding_id": m_bullet.group(1).strip(),
+                    "answer": (m_bullet.group(2) or "").strip(),
+                    "timing": "",
+                    "reference": "",
+                    "raw": raw_line,
+                }
+            )
+    return entries
+
+
+def discover_cargo_tests(cargo_cmd: list[str], repo_root: Path) -> tuple[list[str], str | None]:
+    """Discover all test names via `<cargo> test -- --list`."""
+    code, out, err = run_cmd_capture([*cargo_cmd, "test", "--", "--list"], cwd=repo_root, timeout=180)
+    if code != 0:
+        return [], f"cargo test -- --list exited {code}: {err.strip() or out.strip()}"
+    tests: list[str] = []
+    for line in out.splitlines():
+        stripped = line.strip()
+        if stripped.endswith(": test"):
+            tests.append(stripped[: -len(": test")].strip())
+    return tests, None
+
+
+def matching_gap_tests(discovered_tests: list[str], finding_id: str) -> list[str]:
+    """Return discovered tests strictly matching `gap_<normalized_id>_` (trailing `_` enforced)."""
+    norm = normalize_finding_id(finding_id)
+    if not norm:
+        return []
+    prefix = f"gap_{norm}_"
+    matches: list[str] = []
+    for test_name in discovered_tests:
+        leaf = test_name.rsplit("::", 1)[-1]
+        if leaf.startswith(prefix) or test_name.startswith(prefix):
+            matches.append(test_name)
+    return matches
+
+
+def run_gap_test_filter(cargo_cmd: list[str], repo_root: Path, filter_prefix: str) -> tuple[bool, str]:
+    """Run matching gap tests via `<cargo> test <filter_prefix>` and require pass."""
+    code, out, err = run_cmd_capture([*cargo_cmd, "test", filter_prefix], cwd=repo_root, timeout=180)
+    if code != 0:
+        detail = (err.strip() or out.strip()).splitlines()
+        summary = detail[-1] if detail else f"exit {code}"
+        return False, f"test `{filter_prefix}` failed (exit {code}): {summary}"
+    passed_total = 0
+    for m in re.finditer(r"test result:\s*ok\.\s*(\d+)\s+passed;\s*(\d+)\s+failed", out):
+        passed_total += int(m.group(1))
+        if int(m.group(2)) > 0:
+            return False, f"test `{filter_prefix}` reported failures"
+    if passed_total == 0:
+        return False, f"test `{filter_prefix}` executed 0 passing tests"
+    return True, f"{passed_total} passed"
+
+
+def check_gaps(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
+    """Validate an R001 gap register checklist file."""
+    gaps_path = Path(args.gaps)
+    if not gaps_path.is_file():
+        return 1, {"ok": False, "mode": "gaps", "file": str(gaps_path), "errors": [f"checklist not found: {gaps_path}"]}
+
+    entries = parse_gap_checklist(gaps_path)
+    errors: list[dict[str, Any]] = []
+    checked: list[dict[str, Any]] = []
+
+    if not entries:
+        errors.append({"line": 0, "finding_id": "", "reason": "checklist contains zero findings"})
+        return 1, {"ok": False, "mode": "gaps", "file": str(gaps_path), "checked": checked, "errors": errors}
+
+    needs_tracker = False
+    needs_cargo = False
+    for entry in entries:
+        combined = f"{entry['answer']} {entry['timing']}".lower()
+        if "before cutover" in combined or "before-cutover" in combined:
+            needs_tracker = True
+        if re.search(r"\bfix\b|\bfixed\b", combined):
+            needs_cargo = True
+
+    tracker_map: dict[tuple[str, str], str] = {}
+    tracker_err: str | None = None
+    if needs_tracker:
+        tracker_tasks, tracker_err = extract_tracker_tasks(
+            split_command_arg(args.tracker_cmd), cwd=Path(args.repo_root)
+        )
+        if tracker_err is None:
+            tracker_map = build_qualified_task_map(tracker_tasks)
+
+    discovered_tests: list[str] = []
+    cargo_err: str | None = None
+    all_gap_tests: list[str] = []
+    if needs_cargo:
+        discovered_tests, cargo_err = discover_cargo_tests(
+            split_command_arg(args.cargo_cmd), Path(args.repo_root)
+        )
+        if cargo_err is None:
+            all_gap_tests = [
+                t for t in discovered_tests if t.rsplit("::", 1)[-1].startswith("gap_")
+            ]
+
+    for entry in entries:
+        line_no = entry["line"]
+        fid = entry["finding_id"]
+        answer = entry["answer"].strip()
+        timing = entry["timing"].strip()
+        ref = entry["reference"].strip()
+        combined = f"{answer} {timing}".lower()
+        entry_errors: list[str] = []
+
+        if answer.lower() in OPEN_ANSWER_TOKENS:
+            entry_errors.append(f"line {line_no} ({fid}): answer is omitted or still open ({answer!r})")
+        else:
+            is_before_cutover = "before cutover" in combined or "before-cutover" in combined
+            is_fix = bool(re.search(r"\bfix\b|\bfixed\b", combined))
+
+            if is_before_cutover:
+                if tracker_err is not None:
+                    entry_errors.append(f"line {line_no} ({fid}): {tracker_err}")
+                else:
+                    candidate_ref = ref or ""
+                    if not candidate_ref:
+                        # Also allow task ID embedded in timing or answer
+                        m_emb = re.search(
+                            r"(?:PRD-)?[A-Za-z0-9][A-Za-z0-9._-]{0,59}:T[0-9]{3,9}(?:\.[0-9]{1,4}){0,4}",
+                            f"{timing} {answer}",
+                        )
+                        if m_emb:
+                            candidate_ref = m_emb.group(0)
+                    m_qual = PRD_QUALIFIED_TASK_RE.match(candidate_ref)
+                    if not m_qual:
+                        if BARE_TASK_RE.match(candidate_ref):
+                            entry_errors.append(
+                                f"line {line_no} ({fid}): bare task ID `{candidate_ref}` is not PRD-qualified; specify `<prd>:{candidate_ref}`"
+                            )
+                        else:
+                            entry_errors.append(
+                                f"line {line_no} ({fid}): 'before cutover' finding requires a PRD-qualified task ID (`<prd>:Txxx`), got {candidate_ref!r}"
+                            )
+                    else:
+                        prd_slug = normalize_prd_slug(m_qual.group(1))
+                        bare_tid = m_qual.group(2)
+                        status = tracker_map.get((prd_slug, bare_tid))
+                        if status is None:
+                            entry_errors.append(
+                                f"line {line_no} ({fid}): required task `{prd_slug}:{bare_tid}` not found in tracker"
+                            )
+                        elif status not in FINISHED_TASK_STATUSES:
+                            entry_errors.append(
+                                f"line {line_no} ({fid}): required task `{prd_slug}:{bare_tid}` is unfinished (status={status!r})"
+                            )
+
+            if is_fix:
+                if cargo_err is not None:
+                    entry_errors.append(f"line {line_no} ({fid}): {cargo_err}")
+                elif not all_gap_tests:
+                    entry_errors.append(
+                        f"line {line_no} ({fid}): zero `gap_` tests discovered via `cargo test -- --list`"
+                    )
+                else:
+                    norm_id = normalize_finding_id(fid)
+                    matches = matching_gap_tests(discovered_tests, fid)
+                    if not matches:
+                        entry_errors.append(
+                            f"line {line_no} ({fid}): missing matching `gap_{norm_id}_` test in `cargo test -- --list`"
+                        )
+                    else:
+                        passed, detail = run_gap_test_filter(
+                            split_command_arg(args.cargo_cmd),
+                            Path(args.repo_root),
+                            f"gap_{norm_id}_",
+                        )
+                        if not passed:
+                            entry_errors.append(f"line {line_no} ({fid}): {detail}")
+
+        for reason in entry_errors:
+            errors.append({"line": line_no, "finding_id": fid, "reason": reason})
+        checked.append(
+            {
+                "line": line_no,
+                "finding_id": fid,
+                "answer": answer,
+                "ok": len(entry_errors) == 0,
+            }
+        )
+
+    ok = len(errors) == 0
+    return (0 if ok else 1), {
+        "ok": ok,
+        "mode": "gaps",
+        "file": str(gaps_path),
+        "total_findings": len(entries),
+        "checked": checked,
+        "errors": errors,
+    }
+
+
+def probe_version(cmd: list[str]) -> dict[str, Any]:
+    """Read-only version probe for a binary."""
+    resolved = shutil.which(cmd[0]) if len(cmd) == 1 else cmd[0]
+    code, out, err = run_cmd_capture([*cmd, "--version"], timeout=10)
+    if code == 0:
+        return {
+            "installed": True,
+            "path": resolved or cmd[0],
+            "version": (out.strip() or err.strip()).splitlines()[0] if (out.strip() or err.strip()) else "unknown",
+        }
+    return {"installed": False, "path": resolved, "version": None}
+
+
+def probe_web_service(host: str, port: int, services_json: str | None) -> dict[str, Any]:
+    """Read-only probe of the web service on `host:port` (or fixture services JSON)."""
+    if services_json:
+        try:
+            data = json.loads(Path(services_json).read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return data
+        except (OSError, json.JSONDecodeError) as exc:
+            return {"listening": False, "host": host, "port": port, "error": str(exc)}
+
+    listening = False
+    kind = "none"
+    healthz_status: int | None = None
+    try:
+        with socket.create_connection((host, port), timeout=0.5):
+            listening = True
+    except OSError:
+        listening = False
+
+    if listening:
+        url = f"http://{host}:{port}/api/v2/healthz"
+        try:
+            with urllib.request.urlopen(url, timeout=1.0) as resp:  # noqa: S310
+                healthz_status = resp.status
+                body = resp.read(512).decode("utf-8", errors="replace")
+                if resp.status == 200 and '"ok"' in body:
+                    kind = "anvil-rs"
+                else:
+                    kind = "python-anvil-or-other"
+        except (urllib.error.URLError, OSError):
+            kind = "python-anvil-or-other"
+
+    return {
+        "listening": listening,
+        "host": host,
+        "port": port,
+        "kind": kind,
+        "healthz_status": healthz_status,
+    }
+
+
+def inspect_agent_installations(home_dir: Path) -> list[dict[str, Any]]:
+    """Read-only scan of agent config/plugin directories under `home_dir`."""
+    results: list[dict[str, Any]] = []
+    for agent_name, rel_dirs in AGENT_DIRS:
+        python_hits: list[str] = []
+        rust_hits: list[str] = []
+        for rel in rel_dirs:
+            base = home_dir / rel
+            if not base.exists() or not base.is_dir():
+                continue
+            for root, _dirs, files in os.walk(base):
+                root_path = Path(root)
+                for fname in sorted(files):
+                    fpath = root_path / fname
+                    if fpath.is_symlink():
+                        continue
+                    rel_display = str(fpath.relative_to(home_dir))
+                    lower_name = fname.lower()
+                    if not (
+                        lower_name.endswith((".json", ".toml", ".yaml", ".yml", ".md"))
+                        or "anvil" in lower_name
+                    ):
+                        continue
+                    try:
+                        if fpath.stat().st_size > 256 * 1024:
+                            continue
+                        content = fpath.read_text(encoding="utf-8", errors="replace")
+                    except OSError:
+                        continue
+                    has_rust = "anvil-rs" in content or "anvil-rs" in rel_display
+                    has_python = (
+                        "anvil-mcp" in content
+                        or "anvil-state" in content
+                        or "anvil-continuous-delivery" in content
+                        or ("\"anvil\"" in content and not has_rust)
+                    )
+                    if has_rust:
+                        rust_hits.append(rel_display)
+                    if has_python:
+                        python_hits.append(rel_display)
+        results.append(
+            {
+                "agent": agent_name,
+                "python_anvil_present": bool(python_hits),
+                "rust_anvil_present": bool(rust_hits),
+                "python_hits": sorted(set(python_hits)),
+                "rust_hits": sorted(set(rust_hits)),
+            }
+        )
+    return results
+
+
+def read_sqlite_claims_and_tasks(db_path: Path) -> tuple[list[dict[str, Any]], list[dict[str, Any]], str | None]:
+    """Read active claims and open tasks from a SQLite state DB strictly read-only (`mode=ro`)."""
+    if not db_path.is_file():
+        return [], [], None
+    uri = f"file:{db_path.as_posix()}?mode=ro"
+    try:
+        conn = sqlite3.connect(uri, uri=True, timeout=2.0)
+    except sqlite3.Error as exc:
+        return [], [], f"cannot open {db_path}: {exc}"
+    try:
+        cur = conn.cursor()
+        tables = {
+            row[0]
+            for row in cur.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+        }
+        active_claims: list[dict[str, Any]] = []
+        open_tasks: list[dict[str, Any]] = []
+        if "claims" in tables:
+            cols = {row[1] for row in cur.execute("PRAGMA table_info(claims)").fetchall()}
+            claim_id_col = "claim_id" if "claim_id" in cols else "id"
+            holder_col = "holder" if "holder" in cols else ("actor" if "actor" in cols else "''")
+            if "status" in cols and "task_id" in cols:
+                rows = cur.execute(
+                    f"SELECT {claim_id_col}, task_id, {holder_col} FROM claims WHERE lower(status) = 'active'"
+                ).fetchall()
+                for cid, tid, holder in rows:
+                    active_claims.append(
+                        {"claim_id": str(cid), "task_id": str(tid), "holder": str(holder or "")}
+                    )
+        if "tasks" in tables:
+            cols = {row[1] for row in cur.execute("PRAGMA table_info(tasks)").fetchall()}
+            tid_col = "task_id" if "task_id" in cols else "id"
+            prd_col = "prd_id" if "prd_id" in cols else "''"
+            if "status" in cols:
+                rows = cur.execute(
+                    f"SELECT {tid_col}, {prd_col}, status FROM tasks"
+                ).fetchall()
+                for tid, prd, status in rows:
+                    if str(status).strip().lower() not in FINISHED_TASK_STATUSES:
+                        open_tasks.append(
+                            {"task_id": str(tid), "prd_id": str(prd or ""), "status": str(status)}
+                        )
+        return active_claims, open_tasks, None
+    except sqlite3.Error as exc:
+        return [], [], f"sqlite read error on {db_path}: {exc}"
+    finally:
+        conn.close()
+
+
+def is_dir_read_only(path: Path) -> bool:
+    """Return True if a directory has no user/group/other write bits set."""
+    try:
+        mode = path.stat().st_mode
+        return (mode & (stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH)) == 0
+    except OSError:
+        return False
+
+
+def has_move_note(legacy_dir: Path) -> bool:
+    """Return True if a moved-project note exists inside `legacy_dir`."""
+    return any((legacy_dir / name).is_file() for name in MOVE_NOTE_FILENAMES)
+
+
+def find_project_state_dirs(project_path: Path, home_dir: Path) -> tuple[Path | None, Path | None]:
+    """Locate legacy (`.anvil`) and Rust (`.anvil-rs`) state directories for `project_path`."""
+    legacy = project_path / ".anvil"
+    rust = project_path / ".anvil-rs"
+    legacy_dir = legacy if legacy.is_dir() else None
+    rust_dir = rust if rust.is_dir() else None
+
+    if legacy_dir is None:
+        ws_root = home_dir / ".anvil" / "workspaces"
+        if ws_root.is_dir():
+            for child in sorted(ws_root.iterdir()):
+                cand = child / ".anvil"
+                if cand.is_dir() and child.name.startswith(project_path.name):
+                    legacy_dir = cand
+                    break
+    if rust_dir is None:
+        ws_root = home_dir / ".anvil-rs" / "workspaces"
+        if ws_root.is_dir():
+            for child in sorted(ws_root.iterdir()):
+                cand = child / ".anvil-rs"
+                if cand.is_dir() and child.name.startswith(project_path.name):
+                    rust_dir = cand
+                    break
+    return legacy_dir, rust_dir
+
+
+def inspect_one_project(project_path: Path, home_dir: Path) -> dict[str, Any]:
+    """Inspect one project directory read-only and classify as `ready`, `moved`, or `incomplete`."""
+    legacy_dir, rust_dir = find_project_state_dirs(project_path, home_dir)
+    legacy_claims: list[dict[str, Any]] = []
+    legacy_open_tasks: list[dict[str, Any]] = []
+    rust_claims: list[dict[str, Any]] = []
+    rust_open_tasks: list[dict[str, Any]] = []
+    errors: list[str] = []
+
+    if legacy_dir is not None:
+        for db_name in ("state.db", "anvil.db"):
+            db_path = legacy_dir / db_name
+            if db_path.is_file():
+                c, t, err = read_sqlite_claims_and_tasks(db_path)
+                legacy_claims.extend(c)
+                legacy_open_tasks.extend(t)
+                if err:
+                    errors.append(err)
+                break
+
+    if rust_dir is not None:
+        db_path = rust_dir / "state.db"
+        if db_path.is_file():
+            c, t, err = read_sqlite_claims_and_tasks(db_path)
+            rust_claims.extend(c)
+            rust_open_tasks.extend(t)
+            if err:
+                errors.append(err)
+
+    all_active_claims = [*legacy_claims, *rust_claims]
+    legacy_locked = legacy_dir is not None and (is_dir_read_only(legacy_dir) or has_move_note(legacy_dir))
+
+    if errors or all_active_claims:
+        status = "incomplete"
+    elif rust_dir is not None and (legacy_dir is None or legacy_locked):
+        status = "moved"
+    elif legacy_dir is not None and rust_dir is None:
+        status = "ready"
+    elif legacy_dir is not None and rust_dir is not None and not legacy_locked:
+        status = "incomplete"
+    else:
+        status = "ready"
+
+    return {
+        "project": str(project_path),
+        "status": status,
+        "legacy_state_dir": str(legacy_dir) if legacy_dir else None,
+        "legacy_locked": legacy_locked,
+        "rust_state_dir": str(rust_dir) if rust_dir else None,
+        "active_claims": all_active_claims,
+        "legacy_open_tasks": legacy_open_tasks,
+        "rust_open_tasks": rust_open_tasks,
+        "errors": errors,
+    }
+
+
+def check_project(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
+    """Inspect a single project path and fail non-zero on active claims or incomplete state."""
+    project_path = Path(args.project).resolve()
+    home_dir = Path(args.home).expanduser()
+    if not project_path.is_dir():
+        return 1, {"ok": False, "mode": "project", "error": f"project directory not found: {project_path}"}
+    info = inspect_one_project(project_path, home_dir)
+    ok = len(info["active_claims"]) == 0 and len(info["errors"]) == 0
+    return (0 if ok else 1), {"ok": ok, "mode": "project", **info}
+
+
+def check_machine(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
+    """Produce a read-only machine readiness report."""
+    home_dir = Path(args.home).expanduser()
+    py_ver = probe_version(split_command_arg(args.tracker_cmd))
+    rs_ver = probe_version(split_command_arg(args.rust_cmd))
+    web = probe_web_service(args.web_host, args.web_port, args.services_json)
+    agents = inspect_agent_installations(home_dir)
+
+    projects: list[dict[str, Any]] = []
+    for raw_proj in args.project_dir or []:
+        p = Path(raw_proj).resolve()
+        if p.is_dir():
+            projects.append(inspect_one_project(p, home_dir))
+
+    projects_with_activity = [
+        p
+        for p in projects
+        if p["active_claims"] or p["legacy_open_tasks"] or p["rust_open_tasks"]
+    ]
+    return 0, {
+        "ok": True,
+        "mode": "machine",
+        "versions": {"python_anvil": py_ver, "anvil_rs": rs_ver},
+        "web_service": web,
+        "agents": agents,
+        "projects": projects,
+        "projects_with_claims_or_open_tasks": projects_with_activity,
+    }
+
+
+def check_retired(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
+    """Report any remaining Python Anvil binaries, plugins, MCP configs, or services."""
+    home_dir = Path(args.home).expanduser()
+    py_ver = probe_version(split_command_arg(args.tracker_cmd))
+    web = probe_web_service(args.web_host, args.web_port, args.services_json)
+    agents = inspect_agent_installations(home_dir)
+
+    remaining_binaries = [py_ver["path"]] if py_ver["installed"] else []
+    remaining_plugins = [
+        {"agent": a["agent"], "hits": a["python_hits"]}
+        for a in agents
+        if a["python_anvil_present"]
+    ]
+    remaining_services: list[dict[str, Any]] = []
+    if web.get("listening") and web.get("kind") != "anvil-rs":
+        remaining_services.append(web)
+
+    clean = not remaining_binaries and not remaining_plugins and not remaining_services
+    return (0 if clean else 1), {
+        "ok": clean,
+        "mode": "retired",
+        "remaining_binaries": remaining_binaries,
+        "remaining_plugins": remaining_plugins,
+        "remaining_services": remaining_services,
+    }
+
+
+def strip_finished_from_dep_list(raw_val: str, finished_ids: set[str], finished_bare: set[str]) -> list[str]:
+    """Filter finished task IDs out of a comma-separated dependency value."""
+    kept: list[str] = []
+    for token in raw_val.split(","):
+        cleaned = token.strip()
+        bare = cleaned.strip("`")
+        if not bare or bare.lower() == "none":
+            continue
+        bare_part = bare.split(":", 1)[-1]
+        if bare in finished_ids or bare_part in finished_bare:
+            continue
+        kept.append(cleaned)
+    return kept
+
+
+def rewrite_prd_carrying_unfinished(
+    markdown: str,
+    finished_ids: set[str],
+    finished_bare: set[str],
+) -> tuple[str, int, int]:
+    """Return `(new_markdown, kept_task_count, dropped_task_count)` without altering other text."""
+    lines = markdown.splitlines(keepends=True)
+    # Locate `## Tasks` section boundaries outside code fences.
+    in_fence: tuple[str, int] | None = None
+    tasks_start: int | None = None
+    tasks_end: int = len(lines)
+
+    for idx, line in enumerate(lines):
+        stripped = line.lstrip()
+        if in_fence is not None:
+            ch, flen = in_fence
+            run = len(stripped) - len(stripped.lstrip(ch))
+            if run >= flen and stripped[run:].strip() == "":
+                in_fence = None
+            continue
+        if stripped.startswith(("```", "~~~")):
+            ch = stripped[0]
+            run = len(stripped) - len(stripped.lstrip(ch))
+            if run >= 3:
+                in_fence = (ch, run)
+                continue
+        if stripped.startswith("## ") and not stripped.startswith("###"):
+            heading = stripped[3:].strip().lower()
+            if tasks_start is None and heading == "tasks":
+                tasks_start = idx
+            elif tasks_start is not None:
+                tasks_end = idx
+                break
+
+    if tasks_start is None:
+        return markdown, 0, 0
+
+    # Partition `lines[tasks_start+1 : tasks_end]` into preamble + `### <TaskId>` blocks.
+    in_fence = None
+    block_starts: list[tuple[int, str]] = []
+    for idx in range(tasks_start + 1, tasks_end):
+        stripped = lines[idx].lstrip()
+        if in_fence is not None:
+            ch, flen = in_fence
+            run = len(stripped) - len(stripped.lstrip(ch))
+            if run >= flen and stripped[run:].strip() == "":
+                in_fence = None
+            continue
+        if stripped.startswith(("```", "~~~")):
+            ch = stripped[0]
+            run = len(stripped) - len(stripped.lstrip(ch))
+            if run >= 3:
+                in_fence = (ch, run)
+                continue
+        m_task = TASK_HEADING_RE.match(stripped)
+        if m_task:
+            block_starts.append((idx, m_task.group(1)))
+
+    if not block_starts:
+        return markdown, 0, 0
+
+    out_lines: list[str] = list(lines[: block_starts[0][0]])
+    kept_count = 0
+    dropped_count = 0
+
+    for b_idx, (start_i, task_id) in enumerate(block_starts):
+        end_i = block_starts[b_idx + 1][0] if b_idx + 1 < len(block_starts) else tasks_end
+        bare_part = task_id.split(":", 1)[-1]
+        if task_id in finished_ids or bare_part in finished_bare:
+            dropped_count += 1
+            continue
+
+        kept_count += 1
+        block = lines[start_i:end_i]
+        filtered_block: list[str] = []
+        i = 0
+        block_fence: tuple[str, int] | None = None
+        while i < len(block):
+            line = block[i]
+            stripped = line.lstrip()
+            if block_fence is not None:
+                ch, flen = block_fence
+                run = len(stripped) - len(stripped.lstrip(ch))
+                if run >= flen and stripped[run:].strip() == "":
+                    block_fence = None
+                filtered_block.append(line)
+                i += 1
+                continue
+            if stripped.startswith(("```", "~~~")):
+                ch = stripped[0]
+                run = len(stripped) - len(stripped.lstrip(ch))
+                if run >= 3:
+                    block_fence = (ch, run)
+                filtered_block.append(line)
+                i += 1
+                continue
+
+            m_dep = BOLD_DEPS_RE.match(line.rstrip("\r\n"))
+            if m_dep:
+                indent = m_dep.group(1)
+                val = m_dep.group(2).strip()
+                newline = "\r\n" if line.endswith("\r\n") else ("\n" if line.endswith("\n") else "")
+                if val:
+                    kept_deps = strip_finished_from_dep_list(val, finished_ids, finished_bare)
+                    if kept_deps:
+                        filtered_block.append(
+                            f"{indent}**Dependencies:** {', '.join(kept_deps)}{newline}"
+                        )
+                    i += 1
+                    continue
+                # Multiline bullet list under `**Dependencies:**`
+                j = i + 1
+                kept_bullets: list[str] = []
+                while j < len(block):
+                    b_line = block[j]
+                    m_bul = BULLET_RE.match(b_line.rstrip("\r\n"))
+                    if not m_bul:
+                        break
+                    item_val = m_bul.group(2).strip().strip("`")
+                    item_bare = item_val.split(":", 1)[-1]
+                    if item_val not in finished_ids and item_bare not in finished_bare:
+                        kept_bullets.append(b_line)
+                    j += 1
+                if kept_bullets:
+                    filtered_block.append(line)
+                    filtered_block.extend(kept_bullets)
+                i = j
+                continue
+
+            filtered_block.append(line)
+            i += 1
+
+        out_lines.extend(filtered_block)
+
+    out_lines.extend(lines[tasks_end:])
+    return "".join(out_lines), kept_count, dropped_count
+
+
+def carry_prd(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
+    """Write a carried-over PRD Markdown file with unfinished tasks only into `--out`."""
+    source_path = Path(args.carry)
+    if not source_path.is_file():
+        return 1, {"ok": False, "mode": "carry", "error": f"source PRD not found: {source_path}"}
+    if not args.out:
+        return 1, {"ok": False, "mode": "carry", "error": "--out DIR is required with --carry"}
+
+    out_dir = Path(args.out)
+    dest_path = out_dir / source_path.name
+    if dest_path.exists() or dest_path.is_symlink():
+        return 1, {
+            "ok": False,
+            "mode": "carry",
+            "error": f"destination already exists and will not be overwritten: {dest_path}",
+        }
+
+    if args.tasks_json:
+        try:
+            raw_tasks = json.loads(Path(args.tasks_json).read_text(encoding="utf-8"))
+            tasks = raw_tasks if isinstance(raw_tasks, list) else raw_tasks.get("tasks", [])
+        except (OSError, json.JSONDecodeError) as exc:
+            return 1, {"ok": False, "mode": "carry", "error": f"failed reading --tasks-json: {exc}"}
+    else:
+        tasks, err = extract_tracker_tasks(
+            split_command_arg(args.tracker_cmd), cwd=Path(args.repo_root)
+        )
+        if err is not None:
+            return 1, {"ok": False, "mode": "carry", "error": err}
+
+    target_prd = normalize_prd_slug(args.prd) if args.prd else None
+    finished_ids: set[str] = set()
+    finished_bare: set[str] = set()
+    for task in tasks:
+        status = str(task.get("status") or "").strip().lower()
+        if status not in FINISHED_TASK_STATUSES:
+            continue
+        raw_tid = str(task.get("task_id") or task.get("id") or "").strip()
+        raw_prd = str(task.get("prd_id") or task.get("prd") or "").strip()
+        m_qual = PRD_QUALIFIED_TASK_RE.match(raw_tid)
+        if m_qual:
+            task_prd = normalize_prd_slug(m_qual.group(1))
+            bare = m_qual.group(2)
+        else:
+            task_prd = normalize_prd_slug(raw_prd) if raw_prd else ""
+            bare = raw_tid.split(":", 1)[-1]
+        if target_prd and task_prd and task_prd != target_prd:
+            continue
+        if raw_tid:
+            finished_ids.add(raw_tid)
+        if bare:
+            finished_bare.add(bare)
+            if task_prd:
+                finished_ids.add(f"{task_prd}:{bare}")
+                finished_ids.add(f"PRD-{task_prd}:{bare}")
+
+    source_text = source_path.read_text(encoding="utf-8")
+    carried_text, kept_count, dropped_count = rewrite_prd_carrying_unfinished(
+        source_text, finished_ids, finished_bare
+    )
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    # Double-check right before atomic write.
+    if dest_path.exists() or dest_path.is_symlink():
+        return 1, {
+            "ok": False,
+            "mode": "carry",
+            "error": f"destination already exists and will not be overwritten: {dest_path}",
+        }
+    fd, tmp_name = tempfile.mkstemp(prefix=".cutover-carry-", suffix=".tmp", dir=str(out_dir))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as handle:
+            handle.write(carried_text)
+        os.replace(tmp_name, dest_path)
+    except OSError as exc:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        return 1, {"ok": False, "mode": "carry", "error": f"failed writing {dest_path}: {exc}"}
+
+    return 0, {
+        "ok": True,
+        "mode": "carry",
+        "source": str(source_path),
+        "output": str(dest_path),
+        "kept_tasks": kept_count,
+        "dropped_tasks": dropped_count,
+    }
+
+
+def format_human_report(payload: dict[str, Any]) -> str:
+    """Format a concise human-readable report for any mode."""
+    mode = payload.get("mode", "unknown")
+    lines = [f"cutover_check [{mode}]: {'OK' if payload.get('ok') else 'FAILED'}"]
+    if mode == "gaps":
+        for err in payload.get("errors", []):
+            lines.append(f"  ERROR: {err['reason'] if isinstance(err, dict) else err}")
+        if payload.get("ok"):
+            lines.append(f"  Verified {payload.get('total_findings', 0)} gap findings.")
+    elif mode == "machine":
+        v = payload["versions"]
+        lines.append(f"  python anvil: {v['python_anvil']['version'] or 'not installed'}")
+        lines.append(f"  anvil-rs:     {v['anvil_rs']['version'] or 'not installed'}")
+        web = payload["web_service"]
+        lines.append(
+            f"  web service:  {web.get('host')}:{web.get('port')} listening={web.get('listening')} kind={web.get('kind')}"
+        )
+        for a in payload["agents"]:
+            lines.append(
+                f"  agent {a['agent']}: python={a['python_anvil_present']} rust={a['rust_anvil_present']}"
+            )
+        lines.append(
+            f"  projects with claims/open tasks: {len(payload['projects_with_claims_or_open_tasks'])}"
+        )
+    elif mode == "project":
+        if "error" in payload:
+            lines.append(f"  ERROR: {payload['error']}")
+        else:
+            lines.append(f"  project: {payload['project']}")
+            lines.append(f"  status:  {payload['status']}")
+            for claim in payload.get("active_claims", []):
+                lines.append(
+                    f"  ACTIVE CLAIM: {claim['claim_id']} on {claim['task_id']} (holder={claim['holder']})"
+                )
+    elif mode == "retired":
+        lines.append(f"  remaining binaries: {payload['remaining_binaries']}")
+        lines.append(f"  remaining plugins:  {payload['remaining_plugins']}")
+        lines.append(f"  remaining services: {payload['remaining_services']}")
+    elif mode == "carry":
+        if "error" in payload:
+            lines.append(f"  ERROR: {payload['error']}")
+        else:
+            lines.append(
+                f"  wrote {payload['output']} (kept {payload['kept_tasks']}, dropped {payload['dropped_tasks']})"
+            )
+    return "\n".join(lines)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Read-only Anvil -> Anvil-RS cutover verification and PRD carry-over helper."
+    )
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--gaps", metavar="FILE", help="Validate an R001 gap register checklist.")
+    mode.add_argument("--machine", action="store_true", help="Report machine readiness.")
+    mode.add_argument("--project", metavar="PATH", help="Classify one project (ready/moved/incomplete).")
+    mode.add_argument("--retired", action="store_true", help="Report remaining Python Anvil artifacts.")
+    mode.add_argument("--carry", metavar="PRD", help="Write carried-over PRD Markdown into --out.")
+
+    parser.add_argument("--out", metavar="DIR", help="Output directory for --carry.")
+    parser.add_argument("--prd", metavar="PRD_ID", help="Optional PRD ID filter for --carry.")
+    parser.add_argument("--tasks-json", metavar="FILE", help="Optional JSON task list override for --carry.")
+    parser.add_argument("--tracker-cmd", default=os.environ.get("ANVIL_TRACKER_CMD", "anvil"))
+    parser.add_argument("--rust-cmd", default=os.environ.get("ANVIL_RS_CMD", "anvil-rs"))
+    parser.add_argument("--cargo-cmd", default=os.environ.get("ANVIL_CARGO_CMD", "cargo"))
+    parser.add_argument("--repo-root", default=".", help="Repository root for cargo/tracker commands.")
+    parser.add_argument("--home", default=str(Path.home()), help="Home directory for agent/state inspection.")
+    parser.add_argument("--web-host", default="127.0.0.1", help="Web service loopback host.")
+    parser.add_argument("--web-port", type=int, default=8780, help="Web service port.")
+    parser.add_argument("--services-json", metavar="FILE", help="Optional fixture web-service JSON.")
+    parser.add_argument("--project-dir", action="append", default=[], help="Project path to include in --machine.")
+    parser.add_argument("--json", action="store_true", help="Emit JSON output.")
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    if args.gaps:
+        code, payload = check_gaps(args)
+    elif args.machine:
+        code, payload = check_machine(args)
+    elif args.project:
+        code, payload = check_project(args)
+    elif args.retired:
+        code, payload = check_retired(args)
+    elif args.carry:
+        code, payload = carry_prd(args)
+    else:
+        parser.error("select one mode")
+        return 2
+
+    if args.json:
+        print(json.dumps(payload, indent=2, sort_keys=True))
+    else:
+        print(format_human_report(payload))
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(main())
