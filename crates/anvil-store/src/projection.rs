@@ -2033,9 +2033,16 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
                         "closing_review_recorded review_id collides with a different PRD, revision, or result_key",
                     ));
                 }
-                if existing_status == "superseded" && data.status != ClosingReviewStatus::Superseded
-                {
-                    // A superseded review remains historical and cannot be un-superseded.
+                let existing_status_enum = ClosingReviewStatus::from_db_str(&existing_status)
+                    .ok_or_else(|| {
+                        projection_invariant(
+                            event.seq,
+                            format!("unknown closing_reviews status {existing_status:?}"),
+                        )
+                    })?;
+                if is_backward_closing_status_transition(existing_status_enum, data.status) {
+                    // Superseded reviews are unconditionally immutable, and Running/Completed
+                    // reviews never regress backward on restarted/concurrent retries.
                     skip_insert = true;
                 }
             }
@@ -2084,8 +2091,8 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
                             ELSE excluded.requirement_results_json
                         END,
                         superseded_by_event_seq = COALESCE(
-                            excluded.superseded_by_event_seq,
-                            closing_reviews.superseded_by_event_seq
+                            closing_reviews.superseded_by_event_seq,
+                            excluded.superseded_by_event_seq
                         ),
                         updated_at = excluded.updated_at,
                         event_seq = excluded.event_seq",
@@ -2145,6 +2152,7 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
                     linked_task_id, disputed_reason, recorded_by, created_at, updated_at, event_seq
                  ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?15, ?16)
                  ON CONFLICT(review_id, finding_id) DO UPDATE SET
+                    prd_id = excluded.prd_id,
                     title = excluded.title,
                     user_impact = excluded.user_impact,
                     test_command = excluded.test_command,
@@ -4436,6 +4444,26 @@ fn insert_claim_locks(
         )?;
     }
     Ok(())
+}
+
+/// Returns `true` when transitioning a closing review from `current` to `next` would either
+/// mutate an already-`Superseded` historical review or regress a `Running`/`Completed` review
+/// backward (e.g. a restarted caller retrying with the same deterministic `review_id`).
+pub(crate) fn is_backward_closing_status_transition(
+    current: ClosingReviewStatus,
+    next: ClosingReviewStatus,
+) -> bool {
+    matches!(
+        (current, next),
+        (ClosingReviewStatus::Superseded, _)
+            | (ClosingReviewStatus::Running, ClosingReviewStatus::Due)
+            | (
+                ClosingReviewStatus::Completed,
+                ClosingReviewStatus::Due
+                    | ClosingReviewStatus::Running
+                    | ClosingReviewStatus::NotReviewed,
+            )
+    )
 }
 
 fn supersede_closing_reviews_for_prd(

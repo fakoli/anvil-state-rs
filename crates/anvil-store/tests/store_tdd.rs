@@ -6669,6 +6669,40 @@ fn t101_closing_review_enforces_composite_finding_scope_identity_hygiene_and_prd
             .is_none()
     );
 
+    // R2-F1: backward transitions (Completed -> Running / Due) on the same deterministic review_id
+    // are idempotent no-ops and never regress status.
+    for regress_status in [ClosingReviewStatus::Due, ClosingReviewStatus::Running] {
+        assert!(
+            store
+                .record_closing_review(
+                    ClosingReviewRecordedData {
+                        review_id: rev_a.clone(),
+                        prd_id: prd_a.clone(),
+                        approved_revision: 1,
+                        result_key: key_a.clone(),
+                        task_commits: id_a.task_commits.clone(),
+                        integrated_commit: c1.clone(),
+                        status: regress_status,
+                        manual: false,
+                        reason: None,
+                        requirement_results: Vec::new(),
+                    },
+                    runner.clone(),
+                    t0.checked_add_secs(13).unwrap(),
+                )
+                .unwrap()
+                .is_none()
+        );
+    }
+    assert_eq!(
+        store
+            .current_closing_review(&prd_a)
+            .unwrap()
+            .unwrap()
+            .status,
+        ClosingReviewStatus::Completed
+    );
+
     // F2: reusing rev_a under PRD-B must fail closed instead of overwriting PRD-A's row.
     assert!(
         store
@@ -6835,9 +6869,35 @@ fn t101_closing_review_enforces_composite_finding_scope_identity_hygiene_and_prd
         )
         .unwrap();
     assert!(store.current_closing_review(&prd_a).unwrap().is_none());
+    let superseded_a = &store.list_closing_reviews(Some(&prd_a)).unwrap()[0];
+    assert_eq!(superseded_a.status, ClosingReviewStatus::Superseded);
+    let orig_superseded_seq = superseded_a.superseded_by_event_seq;
+    assert!(orig_superseded_seq.is_some());
+    // R2-F1: re-superseding an already-superseded review is a no-op preserving superseded_by_event_seq.
+    assert!(
+        store
+            .record_closing_review(
+                ClosingReviewRecordedData {
+                    review_id: rev_a.clone(),
+                    prd_id: prd_a.clone(),
+                    approved_revision: 1,
+                    result_key: key_a.clone(),
+                    task_commits: id_a.task_commits.clone(),
+                    integrated_commit: c1.clone(),
+                    status: ClosingReviewStatus::Superseded,
+                    manual: false,
+                    reason: Some("duplicate supersede".to_owned()),
+                    requirement_results: Vec::new(),
+                },
+                ActorId::new("anvil:closing-runner").unwrap(),
+                t0.checked_add_secs(21).unwrap(),
+            )
+            .unwrap()
+            .is_none()
+    );
     assert_eq!(
-        store.list_closing_reviews(Some(&prd_a)).unwrap()[0].status,
-        ClosingReviewStatus::Superseded
+        store.list_closing_reviews(Some(&prd_a)).unwrap()[0].superseded_by_event_seq,
+        orig_superseded_seq
     );
     assert_eq!(
         store

@@ -4108,9 +4108,10 @@ impl Store {
                                 .to_owned(),
                         });
                     }
-                    if existing_by_id.status == ClosingReviewStatus::Superseded
-                        && data.status != ClosingReviewStatus::Superseded
-                    {
+                    if projection::is_backward_closing_status_transition(
+                        existing_by_id.status,
+                        data.status,
+                    ) {
                         return Ok(None);
                     }
                 }
@@ -4123,7 +4124,8 @@ impl Store {
                     || (active.review_id == data.review_id
                         && active.status == data.status
                         && active.integrated_commit == data.integrated_commit
-                        && data.requirement_results.is_empty()
+                        && (data.requirement_results.is_empty()
+                            || active.requirement_results == data.requirement_results)
                         && (data.reason.is_none() || active.reason == data.reason)))
                 {
                     return Ok(None);
