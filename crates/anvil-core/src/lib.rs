@@ -108,14 +108,15 @@ pub use prd_parser::{
     ParsedRelease, ParsedRequirement, ParsedTask, PrdDecisionError, PrdDecisionItem,
     PrdDecisionKind, PrdDecisionResolution, PrdDecisionsReport, PrdErrorCode, PrdParseDiagnostic,
     PrdParseError, PrdParseNotice, PrdRichContext, Predicate, PredicateOp, RichBlock, RichSection,
-    RichSectionKind, TaskClaimKind, TaskClaimSpec, TaskPriority, TaskType,
+    RichSectionKind, TaskClaimKind, TaskClaimSpec, TaskPriority, TaskType, VerificationCheckSpec,
     apply_prd_decision_resolution, compute_material_sha256, extract_prd_decisions,
     extract_prd_decisions_from_parsed, parse_prd, parse_prd_for_id, parse_prd_prerequisite_id,
-    prd_json_encoded_len, validate_prd_prerequisites,
+    prd_json_encoded_len, split_verification_coverage_suffix, validate_prd_prerequisites,
 };
 pub use readiness::{
-    ReadinessFinding, ReadinessProfile, ReadinessProfileError, ReadinessReport, ReadinessSeverity,
-    assess_behavioral_readiness, assess_behavioral_readiness_with_profile,
+    PrdCoverageReport, ReadinessFinding, ReadinessProfile, ReadinessProfileError, ReadinessReport,
+    ReadinessSeverity, TaskCoverageReport, UncoveredCriterion, assess_behavioral_readiness,
+    assess_behavioral_readiness_with_profile, compute_prd_coverage, compute_task_coverage,
 };
 pub use redact::{
     DEFAULT_REDACT_MAX_DEPTH, MAX_SECRET_VALUE_BYTES, MAX_USERINFO_BYTES, REDACTED,
