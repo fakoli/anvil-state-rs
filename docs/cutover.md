@@ -21,13 +21,13 @@ python3 scripts/cutover_check.py --project /srv/projects/my-app
 
 Stop if `--gaps` exits non-zero (missing answer, unfinished "before cutover" task, or missing/failing `gap_` test) or if `--project` exits non-zero due to an active claim.
 
-The private gap-register checklist uses Markdown table rows (`| ID | Answer | Timing | Ref |`, or a 3-column `| ID | Answer | Ref |` variant) or bullet lines (`- ID: answer`). Rows whose answer/timing contains `before cutover` must reference a PRD-qualified task (`<prd>:Txxx`, never a bare task number) that is finished in that exact PRD; rows containing `fix`/`fixed` must have at least one passing Cargo test named `gap_<normalized_id>_*` (for example `PLAN-1` -> `gap_plan_1_*`):
+The private gap-register checklist supports 6-column tables (`| ID | Finding | Answer | Where | When | Note |`), 4-column tables (`| ID | Answer | Timing | Ref |`), 3-column tables (`| ID | Answer | Ref |`), or bullet lines (`- ID: answer`); summary/legend tables whose first header is `Answer` are skipped automatically. Rows marked `Before cutover` must reference a PRD-qualified task (`<prd>:Txxx` or `` `<prd>` Txxx ``, never a bare task number) that is finished in that exact PRD. Rows whose `Answer` is `Fix`/`Fixed` (excluding `Already fixed` and `After cutover` rows) must have at least one passing workspace Cargo test named `gap_<normalized_id>_*` (for example `PLAN-1` -> `gap_plan_1_*`):
 
 ```markdown
-| ID | Answer | Timing | Ref |
-| --- | --- | --- | --- |
-| PLAN-1 | fixed | before cutover | v0.5-plan-fidelity:T005 |
-| WEB-2 | kept as documented | after cutover | docs/web-setup.md |
+| ID | Finding | Answer | Where | When | Note |
+| --- | --- | --- | --- | --- | --- |
+| PLAN-1 | Wrapped bullets truncated | Fix | `v0.5-plan-fidelity` T001 | Before cutover | |
+| WEB-2 | Documented behavior | Kept | | | Covered in docs/web-setup.md |
 ```
 
 ## 2. Move One Project

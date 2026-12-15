@@ -9479,3 +9479,429 @@ async fn gap_new_18_t111_workbench_snapshot_preserves_topological_order_and_unme
     );
     assert_eq!(orphan_row["unmet_prerequisites"][0]["missing"], true);
 }
+
+#[tokio::test]
+async fn gap_trust_3_proof_projection_attests_checked_commit_and_commands() {
+    use anvil_core::{CheckCompletedData, CheckOutcomeKind, CheckReuseInputs};
+
+    let h = TestHarness::new();
+    let store = Store::open(&h.state_dir).unwrap();
+    let now = Timestamp::now();
+    let actor = ActorId::new("owner-trust-3").unwrap();
+    let t1 = TaskId::new("T001").unwrap();
+
+    let inputs = CheckReuseInputs {
+        tree: "3333333333333333333333333333333333333333".to_owned(),
+        command: "cargo test -p anvil-server".to_owned(),
+        working_dir_rel: ".".to_owned(),
+        os: "linux-x86_64".to_owned(),
+        program_version: "1.98.1".to_owned(),
+        setup_commands: Vec::new(),
+        check_env: std::collections::BTreeMap::new(),
+    };
+    let reuse_key = inputs.reuse_key().unwrap();
+    store
+        .record_check_completed(
+            CheckCompletedData {
+                result_id: "CHKRES-TRUST-3".to_owned(),
+                check_id: None,
+                task_id: t1,
+                claim_id: None,
+                commit_sha: Some("4444444444444444444444444444444444444444".to_owned()),
+                reuse_inputs: inputs,
+                reuse_key,
+                outcome: CheckOutcomeKind::Passed,
+                exit_code: Some(0),
+                attempt_count: 1,
+                test_count: Some(12),
+                output_extract: String::new(),
+                next_step: None,
+                reused_from_result_id: None,
+                duration_ms: 215,
+            },
+            actor,
+            now,
+        )
+        .unwrap();
+
+    let server = h.build_server(false);
+    let app = server.router();
+    let (status, insp): (_, TaskInspectionResponseV2) = read_json(
+        app.oneshot(get_req(&format!(
+            "/api/v2/repositories/{}/tasks/default/T001/inspection",
+            h.repo_id
+        )))
+        .await
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let proof = insp.proof.expect("proof summary must be present");
+    assert_eq!(
+        proof.checked_commit.as_deref(),
+        Some("4444444444444444444444444444444444444444")
+    );
+    assert_eq!(proof.checks.len(), 1);
+    assert_eq!(proof.checks[0].command, "cargo test -p anvil-server");
+    assert_eq!(proof.checks[0].test_count, Some(12));
+    assert!(proof.local_machine_statement.contains("local machine"));
+}
+
+#[tokio::test]
+async fn gap_trust_11_review_screen_surfaces_zero_code_change_state() {
+    use anvil_core::{CheckCompletedData, CheckOutcomeKind, CheckReuseInputs, ClaimId, DiffProof};
+
+    let h = TestHarness::new();
+    let run_git = |args: &[&str]| -> String {
+        let out = std::process::Command::new("git")
+            .current_dir(&h.repo_root)
+            .env("GIT_AUTHOR_NAME", "Trust11 Test")
+            .env("GIT_AUTHOR_EMAIL", "trust11@example.test")
+            .env("GIT_COMMITTER_NAME", "Trust11 Test")
+            .env("GIT_COMMITTER_EMAIL", "trust11@example.test")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .args(args)
+            .output()
+            .expect("run git");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    };
+    run_git(&["init", "-b", "main"]);
+    std::fs::write(h.repo_root.join("README.md"), "# Trust 11\n").unwrap();
+    run_git(&["add", "README.md"]);
+    run_git(&["-c", "commit.gpgsign=false", "commit", "-m", "initial"]);
+    let head_sha = run_git(&["rev-parse", "HEAD"]);
+    let tree_sha = run_git(&["rev-parse", "HEAD^{tree}"]);
+
+    let store = Store::open(&h.state_dir).unwrap();
+    let now = Timestamp::now();
+    let actor = ActorId::new("worker-trust-11").unwrap();
+    let t1 = TaskId::new("T001").unwrap();
+    for status in [TaskStatus::Reviewed, TaskStatus::Ready] {
+        store
+            .transition_task(&t1, status, None, actor.clone(), now)
+            .unwrap();
+    }
+    let claim_id = ClaimId::new("CLM-trust-11").unwrap();
+    store
+        .claim_task(ClaimTaskInput {
+            task_id: t1.clone(),
+            claim_id: claim_id.clone(),
+            holder: actor.clone(),
+            identity: ClaimIdentity::default(),
+            lease_ttl_secs: 600,
+            max_claim_age_secs: 2400,
+            now,
+        })
+        .unwrap();
+    let inputs = CheckReuseInputs {
+        tree: tree_sha,
+        command: "cargo test -p anvil-server".to_owned(),
+        working_dir_rel: ".".to_owned(),
+        os: "linux-x86_64".to_owned(),
+        program_version: "1.98.1".to_owned(),
+        setup_commands: Vec::new(),
+        check_env: std::collections::BTreeMap::new(),
+    };
+    let reuse_key = inputs.reuse_key().unwrap();
+    store
+        .record_check_completed(
+            CheckCompletedData {
+                result_id: "CHKRES-TRUST-11".to_owned(),
+                check_id: None,
+                task_id: t1.clone(),
+                claim_id: Some(claim_id.clone()),
+                commit_sha: Some(head_sha.clone()),
+                reuse_inputs: inputs,
+                reuse_key,
+                outcome: CheckOutcomeKind::Passed,
+                exit_code: Some(0),
+                attempt_count: 1,
+                test_count: Some(1),
+                output_extract: String::new(),
+                next_step: None,
+                reused_from_result_id: None,
+                duration_ms: 50,
+            },
+            actor.clone(),
+            now,
+        )
+        .unwrap();
+    store
+        .record_progress(RecordProgressInput {
+            claim_id: claim_id.clone(),
+            task_id: t1.clone(),
+            actor: actor.clone(),
+            expected_generation: None,
+            session_id: None,
+            phase: "verification".to_owned(),
+            summary: "Submitted with zero code changes".to_owned(),
+            files_touched: Vec::new(),
+            now,
+        })
+        .unwrap();
+    let bundle = EvidenceBundle {
+        command_proofs: vec![CommandProof {
+            id: ProofId::new("PRF-TRUST-11").unwrap(),
+            command: "cargo test -p anvil-server".to_owned(),
+            exit_code: 0,
+            stdout_sha256: sha256_hex(b"ok"),
+            stderr_sha256: sha256_hex(b""),
+            duration_ms: 50,
+            recorded_at: now,
+            working_dir_rel: None,
+        }],
+        diff_proofs: vec![DiffProof {
+            id: ProofId::new("PRF-DIFF-11").unwrap(),
+            base_commit: Some(head_sha.clone()),
+            head_commit: Some(head_sha.clone()),
+            files_changed: Vec::new(),
+            diff_sha256: sha256_hex(b""),
+            recorded_at: now,
+        }],
+        assertion_proofs: Vec::new(),
+    };
+    store
+        .submit_evidence(&t1, &claim_id, bundle, actor, now)
+        .unwrap();
+
+    let server = h.build_server(false);
+    let app = server.router();
+
+    let (status, insp): (_, TaskInspectionResponseV2) = read_json(
+        app.oneshot(get_req(&format!(
+            "/api/v2/repositories/{}/tasks/default/T001/inspection",
+            h.repo_id
+        )))
+        .await
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(insp.task["status"], "needs_review");
+    assert!(
+        insp.git_diff.available,
+        "git_diff must be computed against the real git repo: {:?}",
+        insp.git_diff
+    );
+    assert_eq!(
+        insp.git_diff.files_changed_count, 0,
+        "zero-code-change submission in needs_review must surface files_changed_count == 0"
+    );
+    assert!(
+        insp.git_diff.files.is_empty(),
+        "zero-code-change submission must surface an empty changed-files list"
+    );
+    let proof = insp
+        .proof
+        .expect("submitted task in needs_review must project proof");
+    assert_eq!(proof.checked_commit.as_deref(), Some(head_sha.as_str()));
+}
+
+#[tokio::test]
+async fn gap_surface_13_web_review_screen_exposes_complete_proof_on_one_page() {
+    use anvil_core::{
+        CheckCompletedData, CheckOutcomeKind, CheckReuseInputs, TaskLabelRecordedData,
+    };
+
+    let h = TestHarness::new();
+    let store = Store::open(&h.state_dir).unwrap();
+    let now = Timestamp::now();
+    let actor = ActorId::new("owner-surface-13").unwrap();
+    let t1 = TaskId::new("T001").unwrap();
+
+    let inputs = CheckReuseInputs {
+        tree: "5555555555555555555555555555555555555555".to_owned(),
+        command: "cargo test -p anvil-server".to_owned(),
+        working_dir_rel: ".".to_owned(),
+        os: "linux-x86_64".to_owned(),
+        program_version: "1.98.1".to_owned(),
+        setup_commands: Vec::new(),
+        check_env: std::collections::BTreeMap::new(),
+    };
+    let reuse_key = inputs.reuse_key().unwrap();
+    store
+        .record_check_completed(
+            CheckCompletedData {
+                result_id: "CHKRES-SURF-13".to_owned(),
+                check_id: None,
+                task_id: t1.clone(),
+                claim_id: None,
+                commit_sha: Some("6666666666666666666666666666666666666666".to_owned()),
+                reuse_inputs: inputs,
+                reuse_key,
+                outcome: CheckOutcomeKind::Passed,
+                exit_code: Some(0),
+                attempt_count: 1,
+                test_count: Some(25),
+                output_extract: String::new(),
+                next_step: None,
+                reused_from_result_id: None,
+                duration_ms: 340,
+            },
+            actor.clone(),
+            now,
+        )
+        .unwrap();
+    store
+        .record_task_label(
+            TaskLabelRecordedData {
+                task_id: t1,
+                label: "tests changed".to_owned(),
+                commit_sha: Some("6666666666666666666666666666666666666666".to_owned()),
+                detail: Some("modified: tests/example_tdd.rs".to_owned()),
+                replaced_check_old: None,
+                replaced_check_new: None,
+                review_command: None,
+            },
+            actor,
+            now,
+        )
+        .unwrap();
+
+    let server = h.build_server(true);
+    let app = server.router();
+    let (status, insp): (_, TaskInspectionResponseV2) = read_json(
+        app.oneshot(get_req(&format!(
+            "/api/v2/repositories/{}/tasks/default/T001/inspection",
+            h.repo_id
+        )))
+        .await
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(insp.stored_task_id, "T001");
+    let proof = insp.proof.expect("one-page inspection must include proof");
+    assert_eq!(
+        proof.checked_commit.as_deref(),
+        Some("6666666666666666666666666666666666666666")
+    );
+    assert_eq!(proof.checks.len(), 1);
+    assert_eq!(proof.changed_tests, vec!["tests/example_tdd.rs".to_owned()]);
+    assert_eq!(proof.labels.len(), 1);
+    assert!(proof.local_machine_statement.contains("local machine"));
+}
+
+#[tokio::test]
+async fn gap_chk_22_review_projection_reports_honest_check_proof_without_fake_panel() {
+    use anvil_core::{CheckCompletedData, CheckOutcomeKind, CheckReuseInputs};
+
+    let h = TestHarness::new();
+    let store = Store::open(&h.state_dir).unwrap();
+    let now = Timestamp::now();
+    let actor = ActorId::new("owner-chk-22").unwrap();
+    let t2 = TaskId::new("T002").unwrap();
+
+    let server = h.build_server(false);
+    let app = server.router();
+
+    // 1. Before any check runs, proof is None (never invents an "Evidence ready" badge).
+    let (st1, insp1): (_, TaskInspectionResponseV2) = read_json(
+        app.clone()
+            .oneshot(get_req(&format!(
+                "/api/v2/repositories/{}/tasks/default/T001/inspection",
+                h.repo_id
+            )))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st1, StatusCode::OK);
+    assert!(insp1.proof.is_none());
+    assert!(insp1.reviews.is_empty());
+
+    // 2. After a failing check on T002, projection honestly reports check_failed without a fake review panel.
+    let fail_inputs = CheckReuseInputs {
+        tree: "7777777777777777777777777777777777777777".to_owned(),
+        command: "cargo test --locked".to_owned(),
+        working_dir_rel: ".".to_owned(),
+        os: "linux-x86_64".to_owned(),
+        program_version: "1.98.1".to_owned(),
+        setup_commands: Vec::new(),
+        check_env: std::collections::BTreeMap::new(),
+    };
+    let fail_key = fail_inputs.reuse_key().unwrap();
+    store
+        .record_check_completed(
+            CheckCompletedData {
+                result_id: "CHKRES-CHK-22".to_owned(),
+                check_id: None,
+                task_id: t2,
+                claim_id: None,
+                commit_sha: Some("8888888888888888888888888888888888888888".to_owned()),
+                reuse_inputs: fail_inputs,
+                reuse_key: fail_key,
+                outcome: CheckOutcomeKind::CheckFailed,
+                exit_code: Some(1),
+                attempt_count: 1,
+                test_count: Some(5),
+                output_extract: "test failed: assertion mismatch".to_owned(),
+                next_step: Some("Fix failing test".to_owned()),
+                reused_from_result_id: None,
+                duration_ms: 190,
+            },
+            actor,
+            now,
+        )
+        .unwrap();
+
+    let (st2, insp2): (_, TaskInspectionResponseV2) = read_json(
+        app.oneshot(get_req(&format!(
+            "/api/v2/repositories/{}/tasks/default/T002/inspection",
+            h.repo_id
+        )))
+        .await
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(st2, StatusCode::OK);
+    let proof2 = insp2
+        .proof
+        .expect("failing check must still project honestly");
+    assert_eq!(proof2.checks.len(), 1);
+    assert_eq!(proof2.checks[0].outcome, "check_failed");
+    assert!(insp2.reviews.is_empty());
+}
+
+#[tokio::test]
+async fn gap_chk_21_blocked_tasks_surface_in_server_inbox() {
+    let h = TestHarness::new();
+    let store = Store::open(&h.state_dir).unwrap();
+    let now = Timestamp::now();
+    let actor = ActorId::new("worker-chk-21").unwrap();
+    let t2 = TaskId::new("T002").unwrap();
+
+    for status in [TaskStatus::Reviewed, TaskStatus::Ready] {
+        store
+            .transition_task(&t2, status, None, actor.clone(), now)
+            .unwrap();
+    }
+    store
+        .transition_task(
+            &t2,
+            TaskStatus::Blocked,
+            Some("waiting on upstream token".to_owned()),
+            actor,
+            now,
+        )
+        .unwrap();
+
+    let server = h.build_server(false);
+    let app = server.router();
+    let (st_inbox, inbox): (_, InboxResponseV2) =
+        read_json(app.oneshot(get_req("/api/v2/inbox")).await.unwrap()).await;
+    assert_eq!(st_inbox, StatusCode::OK);
+    assert_eq!(inbox.summary.blocked_count, 1);
+    let row = inbox
+        .tasks
+        .iter()
+        .find(|t| t.stored_task_id == "T002")
+        .expect("blocked T002 must appear in server inbox");
+    assert_eq!(row.inbox_kind.as_deref(), Some("blocked"));
+}

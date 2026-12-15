@@ -44,6 +44,9 @@ MOVE_NOTE_FILENAMES = ("MOVED.md", "MOVED_TO_ANVIL_RS.txt", "MOVED_TO_ANVIL_RS.m
 PRD_QUALIFIED_TASK_RE = re.compile(
     r"^(?:PRD-)?([A-Za-z0-9][A-Za-z0-9._-]{0,59}):(T[0-9]{3,9}(?:\.[0-9]{1,4}){0,4})$"
 )
+SPACE_QUALIFIED_TASK_RE = re.compile(
+    r"^`?(?:PRD-)?([A-Za-z0-9][A-Za-z0-9._-]{0,59})`?\s+`?(T[0-9]{3,9}(?:\.[0-9]{1,4}){0,4})`?$"
+)
 BARE_TASK_RE = re.compile(r"^(T[0-9]{3,9}(?:\.[0-9]{1,4}){0,4})$")
 TASK_HEADING_RE = re.compile(
     r"^###\s+((?:[A-Za-z0-9][A-Za-z0-9._-]{0,63}:)?T[0-9]{3,9}(?:\.[0-9]{1,4}){0,4})\b"
@@ -151,30 +154,102 @@ def build_qualified_task_map(tasks: list[dict[str, Any]]) -> dict[tuple[str, str
     return mapping
 
 
+def normalize_task_reference(raw_ref: str) -> str:
+    """Normalize `<prd>:Txxx` or space-separated `` `<prd>` Txxx `` references to `<prd>:Txxx`."""
+    cleaned = raw_ref.strip()
+    m_space = SPACE_QUALIFIED_TASK_RE.fullmatch(cleaned)
+    if m_space:
+        return f"{m_space.group(1)}:{m_space.group(2)}"
+    return cleaned.strip("`").strip()
+
+
+def _parse_gap_table_headers(parts: list[str]) -> tuple[dict[str, int] | None, bool]:
+    """Classify a Markdown table header row as `(column_map, skip_table)`."""
+    headers = [cell.lstrip("-* ").strip().strip("`").lower() for cell in parts]
+    if not headers:
+        return None, False
+    first = headers[0]
+    if first in {"answer", "status", "meaning"}:
+        return None, True
+    if first in {"id", "finding", "finding id", "gap", "gap id"}:
+        col_map: dict[str, int] = {"id": 0}
+        for idx, name in enumerate(headers[1:], start=1):
+            if name in {"answer", "answer/timing", "disposition", "decision"} and "answer" not in col_map:
+                col_map["answer"] = idx
+            elif name in {"where", "ref", "reference", "task"} and "where" not in col_map:
+                col_map["where"] = idx
+            elif name in {"when", "timing"} and "when" not in col_map:
+                col_map["when"] = idx
+        return col_map, False
+    return None, False
+
+
+def _classify_gap_entry(answer: str, timing: str) -> tuple[bool, bool]:
+    """Return `(is_before_cutover, is_fix)` strictly from answer & timing."""
+    answer_lower = answer.strip().lower()
+    timing_lower = timing.strip().lower()
+    combined = f"{answer_lower} {timing_lower}"
+    is_after_cutover = "after cutover" in combined or "after-cutover" in combined
+    is_before_cutover = (not is_after_cutover) and (
+        "before cutover" in combined or "before-cutover" in combined
+    )
+    is_already_fixed = "already fixed" in answer_lower
+    is_fix = (
+        (not is_already_fixed)
+        and (not is_after_cutover)
+        and bool(re.search(r"\bfix\b|\bfixed\b", answer_lower))
+    )
+    return is_before_cutover, is_fix
+
+
 def parse_gap_checklist(path: Path) -> list[dict[str, Any]]:
     """Parse a gap register checklist file into structured finding records."""
     entries: list[dict[str, Any]] = []
     lines = path.read_text(encoding="utf-8").splitlines()
+    active_columns: dict[str, int] | None = None
+    skip_table = False
+
     for line_no, raw_line in enumerate(lines, start=1):
         stripped = raw_line.strip()
         if not stripped or stripped.startswith("#") or stripped.startswith("<!--"):
+            active_columns = None
+            skip_table = False
             continue
         # Skip Markdown table separator rows like `| --- | --- |`
         if re.fullmatch(r"\|?[\s:|-]+\|?", stripped) and "-" in stripped:
             continue
         if "|" in stripped:
             parts = [cell.strip() for cell in stripped.strip("|").split("|")]
-            first = parts[0].lstrip("-* ").strip().strip("`")
-            if first.lower() in {"id", "finding", "finding id", "gap", "gap id"}:
+            header_map, is_summary_header = _parse_gap_table_headers(parts)
+            if is_summary_header:
+                active_columns = None
+                skip_table = True
                 continue
-            finding_id = first
-            answer = parts[1].strip("`") if len(parts) > 1 else ""
-            timing = parts[2].strip("`") if len(parts) > 2 else ""
-            ref = parts[3].strip("`") if len(parts) > 3 else ""
-            # Support 3-column rows: `ID | Answer/Timing | Ref`
-            if len(parts) == 3:
-                ref = timing
-                timing = ""
+            if header_map is not None:
+                active_columns = header_map
+                skip_table = False
+                continue
+            if skip_table:
+                continue
+
+            if active_columns is not None:
+                id_idx = active_columns["id"]
+                finding_id = parts[id_idx].lstrip("-* ").strip().strip("`") if id_idx < len(parts) else ""
+                ans_idx = active_columns.get("answer")
+                when_idx = active_columns.get("when")
+                where_idx = active_columns.get("where")
+                answer = parts[ans_idx].strip("`") if ans_idx is not None and ans_idx < len(parts) else ""
+                timing = parts[when_idx].strip("`") if when_idx is not None and when_idx < len(parts) else ""
+                ref = parts[where_idx] if where_idx is not None and where_idx < len(parts) else ""
+            else:
+                finding_id = parts[0].lstrip("-* ").strip().strip("`")
+                answer = parts[1].strip("`") if len(parts) > 1 else ""
+                timing = parts[2].strip("`") if len(parts) > 2 else ""
+                ref = parts[3] if len(parts) > 3 else ""
+                # Support headerless 3-column rows: `ID | Answer/Timing | Ref`
+                if len(parts) == 3:
+                    ref = timing
+                    timing = ""
             entries.append(
                 {
                     "line": line_no,
@@ -186,6 +261,10 @@ def parse_gap_checklist(path: Path) -> list[dict[str, Any]]:
                 }
             )
             continue
+
+        # Any non-table prose or bullet resets active table state.
+        active_columns = None
+        skip_table = False
         # Support simple bullet lines `- FINDING-ID: answer` (or missing answer `- FINDING-ID:`)
         m_bullet = re.match(r"^[-*]\s+([A-Za-z][A-Za-z0-9_-]*)\s*(?::\s*(.*))?$", stripped)
         if m_bullet:
@@ -203,10 +282,12 @@ def parse_gap_checklist(path: Path) -> list[dict[str, Any]]:
 
 
 def discover_cargo_tests(cargo_cmd: list[str], repo_root: Path) -> tuple[list[str], str | None]:
-    """Discover all test names via `<cargo> test -- --list`."""
-    code, out, err = run_cmd_capture([*cargo_cmd, "test", "--", "--list"], cwd=repo_root, timeout=180)
+    """Discover all workspace test names via `<cargo> test --workspace -- --list`."""
+    code, out, err = run_cmd_capture(
+        [*cargo_cmd, "test", "--workspace", "--", "--list"], cwd=repo_root, timeout=180
+    )
     if code != 0:
-        return [], f"cargo test -- --list exited {code}: {err.strip() or out.strip()}"
+        return [], f"cargo test --workspace -- --list exited {code}: {err.strip() or out.strip()}"
     tests: list[str] = []
     for line in out.splitlines():
         stripped = line.strip()
@@ -230,8 +311,10 @@ def matching_gap_tests(discovered_tests: list[str], finding_id: str) -> list[str
 
 
 def run_gap_test_filter(cargo_cmd: list[str], repo_root: Path, filter_prefix: str) -> tuple[bool, str]:
-    """Run matching gap tests via `<cargo> test <filter_prefix>` and require pass."""
-    code, out, err = run_cmd_capture([*cargo_cmd, "test", filter_prefix], cwd=repo_root, timeout=180)
+    """Run matching workspace gap tests via `<cargo> test --workspace <filter_prefix>` and require pass."""
+    code, out, err = run_cmd_capture(
+        [*cargo_cmd, "test", "--workspace", filter_prefix], cwd=repo_root, timeout=180
+    )
     if code != 0:
         detail = (err.strip() or out.strip()).splitlines()
         summary = detail[-1] if detail else f"exit {code}"
@@ -263,10 +346,14 @@ def check_gaps(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     needs_tracker = False
     needs_cargo = False
     for entry in entries:
-        combined = f"{entry['answer']} {entry['timing']}".lower()
-        if "before cutover" in combined or "before-cutover" in combined:
+        if entry["answer"].strip().lower() in OPEN_ANSWER_TOKENS:
+            continue
+        is_before_cutover, is_fix = _classify_gap_entry(
+            entry["answer"], entry["timing"]
+        )
+        if is_before_cutover:
             needs_tracker = True
-        if re.search(r"\bfix\b|\bfixed\b", combined):
+        if is_fix:
             needs_cargo = True
 
     tracker_map: dict[tuple[str, str], str] = {}
@@ -296,20 +383,18 @@ def check_gaps(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         answer = entry["answer"].strip()
         timing = entry["timing"].strip()
         ref = entry["reference"].strip()
-        combined = f"{answer} {timing}".lower()
         entry_errors: list[str] = []
 
         if answer.lower() in OPEN_ANSWER_TOKENS:
             entry_errors.append(f"line {line_no} ({fid}): answer is omitted or still open ({answer!r})")
         else:
-            is_before_cutover = "before cutover" in combined or "before-cutover" in combined
-            is_fix = bool(re.search(r"\bfix\b|\bfixed\b", combined))
+            is_before_cutover, is_fix = _classify_gap_entry(answer, timing)
 
             if is_before_cutover:
                 if tracker_err is not None:
                     entry_errors.append(f"line {line_no} ({fid}): {tracker_err}")
                 else:
-                    candidate_ref = ref or ""
+                    candidate_ref = normalize_task_reference(ref) if ref else ""
                     if not candidate_ref:
                         # Also allow task ID embedded in timing or answer
                         m_emb = re.search(
@@ -346,14 +431,14 @@ def check_gaps(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
                     entry_errors.append(f"line {line_no} ({fid}): {cargo_err}")
                 elif not all_gap_tests:
                     entry_errors.append(
-                        f"line {line_no} ({fid}): zero `gap_` tests discovered via `cargo test -- --list`"
+                        f"line {line_no} ({fid}): zero `gap_` tests discovered via `cargo test --workspace -- --list`"
                     )
                 else:
                     norm_id = normalize_finding_id(fid)
                     matches = matching_gap_tests(discovered_tests, fid)
                     if not matches:
                         entry_errors.append(
-                            f"line {line_no} ({fid}): missing matching `gap_{norm_id}_` test in `cargo test -- --list`"
+                            f"line {line_no} ({fid}): missing matching `gap_{norm_id}_` test in `cargo test --workspace -- --list`"
                         )
                     else:
                         passed, detail = run_gap_test_filter(

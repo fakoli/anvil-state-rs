@@ -2863,3 +2863,175 @@ Invalid prerequisites.
     );
     assert!(validate_prd_prerequisites(&PrdId::new("PRD-other").unwrap(), &expected).is_ok());
 }
+
+#[test]
+fn gap_plan_1_wrapped_and_nested_bullets_preserve_full_text() {
+    let md = "\
+# Project: Gap PLAN-1 Wrapped Bullets
+
+## Summary
+
+Preserve wrapped continuation lines and nested bullet points without truncation.
+
+## Goals
+
+- Keep the first line of a goal
+  together with its wrapped second line
+  - and preserve nested sub-bullets verbatim.
+
+## Requirements
+
+- R001: Preserve every continuation line of a requirement
+  including the second wrapped line
+  - plus nested acceptance detail underneath.
+
+## Features
+
+### F001: Wrapped Parser
+
+**Requirements:** R001
+
+## Tasks
+
+### T001: Parse wrapped acceptance criteria
+
+**Feature:** F001
+**Priority:** high
+**Acceptance criteria:**
+- First acceptance line
+  continues on the second line
+  - with a nested bullet item.
+**Verification:**
+- `cargo test`
+";
+    let parsed = parse_prd(md).expect("wrapped and nested bullets should parse cleanly");
+    assert_eq!(parsed.goals.len(), 1);
+    assert!(parsed.goals[0].contains("wrapped second line"));
+    assert!(parsed.goals[0].contains("nested sub-bullets verbatim"));
+
+    assert_eq!(parsed.requirements.len(), 1);
+    assert!(parsed.requirements[0].text.contains("second wrapped line"));
+    assert!(
+        parsed.requirements[0]
+            .text
+            .contains("nested acceptance detail underneath")
+    );
+
+    assert_eq!(parsed.tasks.len(), 1);
+    assert_eq!(parsed.tasks[0].acceptance_criteria.len(), 1);
+    assert!(parsed.tasks[0].acceptance_criteria[0].contains("continues on the second line"));
+    assert!(parsed.tasks[0].acceptance_criteria[0].contains("nested bullet item"));
+}
+
+#[test]
+fn gap_chk_6_malformed_ids_rejected_without_renumbering() {
+    let md = "\
+# Project: Gap CHK-6 Malformed IDs
+
+## Summary
+
+Reject malformed requirement, feature, and task IDs instead of silently renumbering them.
+
+## Goals
+
+- Fail closed with line-numbered diagnostics on malformed IDs.
+
+## Requirements
+
+- R001a: Suffixed requirement ID must be rejected.
+
+## Features
+
+### F01: Two-digit feature ID must be rejected
+
+**Requirements:** R001a
+
+## Tasks
+
+### T1: Single-digit task ID must be rejected
+
+**Feature:** F01
+**Priority:** high
+";
+    let err = parse_prd(md).expect_err("malformed IDs must be rejected without renumbering");
+    assert!(
+        !err.diagnostics.is_empty(),
+        "expected structured diagnostics for malformed IDs"
+    );
+    assert!(
+        err.diagnostics
+            .iter()
+            .any(|d| d.code == PrdErrorCode::InvalidId && d.line > 0),
+        "expected at least one line-numbered InvalidId diagnostic: {:?}",
+        err.diagnostics
+    );
+}
+
+#[test]
+fn gap_new_2_dotted_prd_ids_parse_and_preserve_dot_vs_dash() {
+    use anvil_core::PrdId;
+
+    let dotted = PrdId::new("PRD-v0.5-plan-fidelity").expect("dotted PRD ID must be accepted");
+    let dashed = PrdId::new("PRD-v0-5-plan-fidelity").expect("dashed PRD ID must be accepted");
+    let multi_dot = PrdId::new("PRD-v0.5.1-cutover").expect("multi-dot PRD ID must be accepted");
+
+    assert_ne!(
+        dotted, dashed,
+        "dotted and dashed PRD IDs must remain distinct"
+    );
+    assert_eq!(dotted.as_str(), "PRD-v0.5-plan-fidelity");
+    assert_eq!(dashed.as_str(), "PRD-v0-5-plan-fidelity");
+    assert_eq!(multi_dot.as_str(), "PRD-v0.5.1-cutover");
+
+    for bad in ["PRD-..", "PRD-.hidden", "PRD-v0..5-bad", "PRD-bad/id"] {
+        assert!(
+            PrdId::new(bad).is_err(),
+            "unsafe PRD ID {bad:?} must be rejected"
+        );
+    }
+}
+
+#[test]
+fn gap_new_3_prose_under_tasks_heading_does_not_block_prd_load() {
+    let md = "\
+# Project: Gap NEW-3 Prose Under Tasks Heading
+
+## Summary
+
+Allow introductory prose directly under `## Tasks` without blocking PRD loading.
+
+## Goals
+
+- Keep PRD loading resilient to narrative overview paragraphs under Tasks.
+
+## Requirements
+
+- R001: Introductory prose under `## Tasks` does not fail parsing.
+
+## Features
+
+### F001: Task Loader
+
+**Requirements:** R001
+
+## Tasks
+
+Tasks below execute in dependency order and cover the core milestone scope.
+
+### T001: First task after prose
+
+**Feature:** F001
+**Priority:** high
+**Acceptance criteria:**
+- Loads cleanly after prose paragraph.
+**Verification:**
+- `cargo test`
+";
+    let parsed = parse_prd(md).expect("prose under `## Tasks` must not block PRD load");
+    assert_eq!(parsed.tasks.len(), 1);
+    assert_eq!(parsed.tasks[0].id, TaskId::new("T001").unwrap());
+    assert!(
+        !parsed.notices.is_empty(),
+        "expected a non-blocking parse notice for prose under `## Tasks`"
+    );
+}

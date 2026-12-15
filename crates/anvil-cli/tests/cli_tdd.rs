@@ -10239,3 +10239,213 @@ Verify CLI approve preview and plan revision apply.
     let (ok_clm3, clm3) = run_json_in_dir(&repo, &home, &state, &["claim", "T003"]);
     assert!(!ok_clm3, "claiming withdrawn T003 must fail: {clm3}");
 }
+
+#[test]
+fn gap_plan_3_work_packet_includes_requirements_rationale_and_constraints() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    let home = dir.path().join("home");
+    let state = dir.path().join("state");
+    fs::create_dir_all(&repo).unwrap();
+    fs::create_dir_all(&home).unwrap();
+    init_disposable_git_repo(&repo, &home);
+
+    let (ok_i, init_val) = run_json_in_dir(&repo, &home, &state, &["init", "--name", "GapPlan3"]);
+    assert!(ok_i, "{init_val}");
+
+    let prd_md = "\
+# Project: Gap PLAN-3 Packet Context
+
+## Summary
+
+Ensure work packets carry requirements, rationale, and constraints.
+
+## Goals
+
+- Deliver full task context in every work packet.
+
+## Non-Goals
+
+- Never make network calls during offline validation.
+
+## Requirements
+
+- R001: Include requirement text and decision rationale in the task packet.
+
+## Decisions
+
+- D001: Keep all validation strictly offline and deterministic.
+
+## Assumptions
+
+### A001: Local repository files are UTF-8.
+
+**Rationale:** Offline determinism requires bounded UTF-8 inputs.
+
+**Requirements:** R001
+
+## Features
+
+### F001: Packet Delivery
+
+**Requirements:** R001
+
+## Tasks
+
+### T001: Verify packet carries requirements rationale and constraints
+
+**Feature:** F001
+**Priority:** high
+**Acceptance criteria:**
+- Packet includes requirements, rationale, and constraints.
+**Verification:**
+- `test -f README.md`
+";
+    let prd_file = repo.join("prd.md");
+    fs::write(&prd_file, prd_md).unwrap();
+    let (ok_p, p) = run_json_in_dir(
+        &repo,
+        &home,
+        &state,
+        &["prd", "parse", "--file", prd_file.to_str().unwrap()],
+    );
+    assert!(ok_p, "{p}");
+    let (ok_a, a) = run_json_in_dir(&repo, &home, &state, &["prd", "approve"]);
+    assert!(ok_a, "{a}");
+    let (ok_pl, pl) = run_json_in_dir(&repo, &home, &state, &["plan"]);
+    assert!(ok_pl, "{pl}");
+
+    let (ok_pkt, pkt) = run_json_in_dir(&repo, &home, &state, &["packet", "T001", "--full"]);
+    assert!(ok_pkt, "{pkt}");
+    let packet = &pkt["data"]["packet"];
+    let markdown = pkt["data"]["markdown"].as_str().unwrap_or("");
+
+    assert!(
+        !packet["constraints"].as_array().unwrap().is_empty(),
+        "packet constraints must be populated: {packet}"
+    );
+    assert!(
+        !packet["decisions"].as_array().unwrap().is_empty(),
+        "packet decisions must be populated: {packet}"
+    );
+    assert!(
+        !packet["assumptions"].as_array().unwrap().is_empty(),
+        "packet assumptions/rationale must be populated: {packet}"
+    );
+    assert!(
+        markdown.contains("R001")
+            && markdown.contains("Never make network calls")
+            && markdown.contains("Offline determinism"),
+        "packet markdown must include requirements, constraints, and rationale:\n{markdown}"
+    );
+}
+
+#[test]
+fn gap_plan_13_work_packet_carries_exact_commands_and_prior_review_findings() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    let home = dir.path().join("home");
+    let state = dir.path().join("state");
+    fs::create_dir_all(&repo).unwrap();
+    fs::create_dir_all(&home).unwrap();
+    init_disposable_git_repo(&repo, &home);
+    fs::write(repo.join("README.md"), "# Gap PLAN-13\n").unwrap();
+    isolated_git_cmd(&repo, &home, &["add", "README.md"]);
+    isolated_git_cmd(&repo, &home, &["commit", "-m", "add readme"]);
+
+    let (ok_i, init_val) = run_json_in_dir(&repo, &home, &state, &["init", "--name", "GapPlan13"]);
+    assert!(ok_i, "{init_val}");
+
+    let prd_md = "\
+# Project: Gap PLAN-13 Commands And Prior Findings
+
+## Summary
+
+Carry exact verification commands and prior review rejection findings into work packets.
+
+## Goals
+
+- Surface exact commands and prior rejection rationale in packets.
+
+## Requirements
+
+- R001: Preserve exact verification commands and prior rejection findings.
+
+## Features
+
+### F001: Packet Fidelity
+
+**Requirements:** R001
+
+## Tasks
+
+### T001: Implement check and handle review feedback
+
+**Feature:** F001
+**Priority:** high
+**Acceptance criteria:**
+- Exact command and prior review rationale appear in packet.
+**Verification:**
+- `test -f README.md && grep -q 'Gap PLAN-13' README.md`
+";
+    let prd_file = repo.join("prd.md");
+    fs::write(&prd_file, prd_md).unwrap();
+    assert!(
+        run_json_in_dir(
+            &repo,
+            &home,
+            &state,
+            &["prd", "parse", "--file", prd_file.to_str().unwrap()],
+        )
+        .0
+    );
+    assert!(run_json_in_dir(&repo, &home, &state, &["prd", "approve"]).0);
+    assert!(run_json_in_dir(&repo, &home, &state, &["plan"]).0);
+
+    // Claim, commit code that still fails the verification command, and run `submit --wait`
+    // so a real check failure is recorded on the task.
+    let (ok_c, clm) = run_json_in_dir(
+        &repo,
+        &home,
+        &state,
+        &["--actor", "worker", "claim", "T001"],
+    );
+    assert!(ok_c, "{clm}");
+    let wt = PathBuf::from(clm["data"]["worktree_path"].as_str().unwrap());
+    fs::write(wt.join("README.md"), "# wrong content\n").unwrap();
+    isolated_git_cmd(&wt, &home, &["add", "README.md"]);
+    isolated_git_cmd(
+        &wt,
+        &home,
+        &["commit", "-m", "attempt T001 with failing check"],
+    );
+    let (ok_s, _sub) = run_json_in_dir(
+        &wt,
+        &home,
+        &state,
+        &["--actor", "worker", "submit", "T001", "--wait"],
+    );
+    assert!(!ok_s, "failing check must be refused by submit --wait");
+
+    let (ok_pkt, pkt) = run_json_in_dir(&repo, &home, &state, &["packet", "T001", "--full"]);
+    assert!(ok_pkt, "{pkt}");
+    let packet = &pkt["data"]["packet"];
+    let markdown = pkt["data"]["markdown"].as_str().unwrap_or("");
+
+    assert_eq!(
+        packet["required_proofs"][0]["command"],
+        "test -f README.md && grep -q 'Gap PLAN-13' README.md"
+    );
+    let prior_refusals = packet["prior_refusals"]
+        .as_array()
+        .expect("prior_refusals must be present on packet after a failed check");
+    assert!(
+        !prior_refusals.is_empty(),
+        "packet must carry prior refusal findings:\npacket={packet}\nmd={markdown}"
+    );
+    assert!(
+        markdown.contains("grep -q 'Gap PLAN-13' README.md")
+            && (markdown.contains("Prior refusals") || markdown.contains("check_failed")),
+        "packet markdown must carry exact command and prior failure text:\n{markdown}"
+    );
+}

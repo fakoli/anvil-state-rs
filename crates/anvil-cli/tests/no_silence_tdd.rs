@@ -681,3 +681,49 @@ fn failure_11_12_blocked_tasks_hooks_and_clean_lifecycle_emits_zero_notices() {
         assert_eq!(notices_f["detail"]["open_count"], 0);
     }
 }
+
+#[test]
+fn gap_chk_21_blocked_tasks_visible_in_status_and_list() {
+    let (_tmp, home, repo, _state_dir) = setup_workspace();
+
+    let (ok_clm, clm, _, err_clm) =
+        run_cli(&repo, &home, &["--actor", "worker", "claim", "T001"], None);
+    assert!(ok_clm, "claim failed: {clm} / {err_clm}");
+    let claim_id = clm["data"]["claim"]["claim_id"]
+        .as_str()
+        .or_else(|| clm["data"]["claim_id"].as_str())
+        .unwrap_or_else(|| panic!("expected claim_id in claim response: {clm}"))
+        .to_owned();
+
+    let (ok_rel, rel, _, err_rel) = run_cli(
+        &repo,
+        &home,
+        &[
+            "--actor",
+            "worker",
+            "release",
+            &claim_id,
+            "--blocked",
+            "waiting on upstream credentials",
+        ],
+        None,
+    );
+    assert!(ok_rel, "release --blocked failed: {rel} / {err_rel}");
+
+    let (ok_st, status_json, _, err_st) = run_cli(&repo, &home, &["status"], None);
+    assert!(ok_st, "status failed: {status_json} / {err_st}");
+    assert_eq!(status_json["data"]["task_counts_by_status"]["blocked"], 1);
+
+    let out = anvil_bin()
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .args(["--cwd", repo.to_str().unwrap(), "list"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        text.to_lowercase().contains("blocked") && text.contains("T001"),
+        "human task list must visibly report blocked task T001:\n{text}"
+    );
+}
