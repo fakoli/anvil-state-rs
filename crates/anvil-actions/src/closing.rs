@@ -7,10 +7,11 @@
 //! checks or author commands (`R005`).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, File};
+use std::fs::{self, File, TryLockError};
 use std::io::{self, Read};
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use anvil_core::fs_safe::{
@@ -103,19 +104,6 @@ impl Default for ClosingWaiterConfig {
             unlanded_notice_secs: CLOSING_UNLANDED_NOTICE_SECS,
             max_wait_secs: CLOSING_MAX_WAIT_SECS,
             fetch_timeout_secs: CLOSING_FETCH_TIMEOUT_SECS,
-        }
-    }
-}
-
-impl ClosingWaiterConfig {
-    /// Construct a non-fetching local configuration checking `main_ref` (used after task checks).
-    #[must_use]
-    pub fn local_only(main_ref: impl Into<String>) -> Self {
-        Self {
-            remote: None,
-            remote_branch: "main".to_owned(),
-            main_ref: main_ref.into(),
-            ..Self::default()
         }
     }
 }
@@ -556,12 +544,10 @@ pub fn poll_closing_once(
     prds.sort_by(|a, b| a.prd_id.cmp(&b.prd_id));
 
     // Pass 1 (outside `closing-waiter.lock`): assess every approved PRD once and retain readiness.
-    let mut non_waiting_prds: Vec<PrdId> = Vec::new();
     let mut candidates: Vec<(PrdId, PrdClosingReadiness)> = Vec::new();
     let mut needs_fetch = false;
     for prd in &prds {
         if prd.status != PrdStatus::Approved {
-            non_waiting_prds.push(prd.prd_id.clone());
             continue;
         }
         let readiness = assess_prd_closing(store, repo_dir, &config.main_ref, &prd.prd_id)?;
@@ -575,25 +561,29 @@ pub fn poll_closing_once(
             }
             PrdClosingReadiness::Building
             | PrdClosingReadiness::NoFinishedTasks
-            | PrdClosingReadiness::AlreadyRecorded { .. } => {
-                non_waiting_prds.push(prd.prd_id.clone());
-            }
+            | PrdClosingReadiness::AlreadyRecorded { .. } => {}
         }
     }
 
-    // Network I/O runs WITHOUT holding `closing-waiter.lock` (`F002`), bounded by `fetch_timeout_secs`.
-    let mut fetch_attempted = false;
-    let mut fetch_outcome: Option<Result<(), String>> = None;
-    if needs_fetch && let Some(ref remote) = config.remote {
-        fetch_attempted = true;
-        fetch_outcome = Some(fetch_remote_branch(
-            repo_dir,
-            remote,
-            &config.remote_branch,
-            config.fetch_timeout_secs,
+    // Network I/O runs WITHOUT holding `closing-waiter.lock` (`F002`), serialized across
+    // concurrent pollers via a non-blocking `closing-fetch.lock` so Git ref locks never race.
+    let mut fetch_outcome: Option<(&str, Result<(), String>)> = None;
+    if needs_fetch
+        && let Some(ref remote) = config.remote
+        && let Some(_fetch_lock) = try_acquire_closing_fetch_lock(&paths)?
+    {
+        fetch_outcome = Some((
+            remote.as_str(),
+            fetch_remote_branch(
+                repo_dir,
+                remote,
+                &config.remote_branch,
+                config.fetch_timeout_secs,
+            ),
         ));
     }
-    let fetch_succeeded = fetch_outcome.as_ref().map(Result::is_ok);
+    let fetch_attempted = fetch_outcome.is_some();
+    let fetch_succeeded = fetch_outcome.as_ref().map(|(_, res)| res.is_ok());
 
     // Re-assess ONLY `WaitingToLand` PRDs when `git fetch` actually succeeded (`F006`).
     if fetch_succeeded == Some(true) {
@@ -614,12 +604,29 @@ pub fn poll_closing_once(
         state.expired_at = None;
     }
 
-    for prd_id in &non_waiting_prds {
-        clear_prd_wait_tracking(&mut state, prd_id);
+    // Prune stale wait tracking ONLY for PRDs currently tracked in `state.prd_wait_since`
+    // that are verified non-waiting right now under lock (never from a stale pre-fetch list).
+    let candidate_ids: BTreeSet<&str> = candidates.iter().map(|(id, _)| id.as_str()).collect();
+    let stale_tracked: Vec<PrdId> = state
+        .prd_wait_since
+        .keys()
+        .filter(|id| !candidate_ids.contains(id.as_str()))
+        .filter_map(|id| PrdId::new(id.clone()).ok())
+        .collect();
+    for tracked_id in stale_tracked {
+        let still_waiting = match store.get_prd(&tracked_id) {
+            Ok(prd) if prd.status == PrdStatus::Approved => matches!(
+                assess_prd_closing(store, repo_dir, &config.main_ref, &tracked_id)?,
+                PrdClosingReadiness::WaitingToLand { .. }
+            ),
+            _ => false,
+        };
+        if !still_waiting {
+            clear_prd_wait_tracking(&mut state, &tracked_id);
+        }
     }
 
-    if let Some(outcome) = fetch_outcome {
-        let remote = config.remote.as_deref().unwrap_or("origin");
+    if let Some((remote, outcome)) = fetch_outcome {
         state.last_fetch_at = Some(now);
         match outcome {
             Ok(()) => {
@@ -879,9 +886,26 @@ struct ClosingWaiterLockGuard {
     _file: File,
 }
 
-fn acquire_closing_waiter_lock(paths: &RunnerPaths) -> Result<ClosingWaiterLockGuard, Refusal> {
+fn try_acquire_closing_fetch_lock(
+    paths: &RunnerPaths,
+) -> Result<Option<ClosingWaiterLockGuard>, Refusal> {
+    ensure_runner_root(paths)?;
+    let fetch_lock_path = paths.root_dir.join("closing-fetch.lock");
+    let lock_file = open_private_nofollow_lock(&fetch_lock_path).map_err(|err| {
+        Refusal::new(RefusalKind::IoError)
+            .with_detail(format!("open {}: {err}", fetch_lock_path.display()))
+    })?;
+    match lock_file.try_lock() {
+        Ok(()) => Ok(Some(ClosingWaiterLockGuard { _file: lock_file })),
+        Err(TryLockError::WouldBlock) => Ok(None),
+        Err(TryLockError::Error(err)) => Err(Refusal::new(RefusalKind::IoError)
+            .with_detail(format!("try_lock {}: {err}", fetch_lock_path.display()))),
+    }
+}
+
+fn ensure_runner_root(paths: &RunnerPaths) -> Result<(), Refusal> {
     match create_private_dir(&paths.root_dir) {
-        Ok(()) => {}
+        Ok(()) => Ok(()),
         Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
             let meta = fs::symlink_metadata(&paths.root_dir).map_err(|meta_err| {
                 Refusal::new(RefusalKind::IoError)
@@ -893,12 +917,15 @@ fn acquire_closing_waiter_lock(paths: &RunnerPaths) -> Result<ClosingWaiterLockG
                     paths.root_dir.display()
                 )));
             }
+            Ok(())
         }
-        Err(err) => {
-            return Err(Refusal::new(RefusalKind::IoError)
-                .with_detail(format!("create {}: {err}", paths.root_dir.display())));
-        }
+        Err(err) => Err(Refusal::new(RefusalKind::IoError)
+            .with_detail(format!("create {}: {err}", paths.root_dir.display()))),
     }
+}
+
+fn acquire_closing_waiter_lock(paths: &RunnerPaths) -> Result<ClosingWaiterLockGuard, Refusal> {
+    ensure_runner_root(paths)?;
     ensure_not_symlink(&paths.closing_waiter_state_path).map_err(|err| {
         Refusal::new(RefusalKind::IoError).with_detail(format!(
             "closing-waiter state {}: {err}",
@@ -1172,6 +1199,35 @@ fn clear_prd_wait_tracking(state: &mut ClosingWaiterState, prd_id: &PrdId) {
         .retain(|key| !key.starts_with(&prefix));
 }
 
+fn terminate_fetch_child(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    {
+        let pid = child.id();
+        if pid > 0 {
+            #[allow(
+                clippy::let_underscore_must_use,
+                reason = "best-effort SIGKILL of isolated git fetch process group before direct child kill"
+            )]
+            let _ = Command::new("kill")
+                .args(["-KILL", &format!("-{pid}")])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+    }
+    #[allow(
+        clippy::let_underscore_must_use,
+        reason = "best-effort direct kill of git fetch child before reaping"
+    )]
+    let _ = child.kill();
+    #[allow(
+        clippy::let_underscore_must_use,
+        reason = "reap terminated git fetch child to avoid zombies"
+    )]
+    let _ = child.wait();
+}
+
 fn fetch_remote_branch(
     repo_dir: &Path,
     remote: &str,
@@ -1181,65 +1237,72 @@ fn fetch_remote_branch(
     if !is_safe_git_arg(remote) || !is_safe_git_arg(branch) {
         return Err("invalid remote or branch name".to_owned());
     }
-    let mut child = git_command(repo_dir)
-        .args(["fetch", "--no-tags", "--", remote, branch])
+    let clamped_timeout = timeout_secs.clamp(1, 3600);
+    let mut cmd = git_command(repo_dir);
+    cmd.args(["fetch", "--no-tags", "--", remote, branch])
         .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|err| {
-            sanitize_notice_fallback_field(
-                &format!("spawn git fetch failed: {err}"),
-                MAX_FETCH_ERROR_CHARS,
-            )
-        })?;
+        .stderr(Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    let mut child = cmd.spawn().map_err(|err| {
+        sanitize_notice_fallback_field(
+            &format!("spawn git fetch failed: {err}"),
+            MAX_FETCH_ERROR_CHARS,
+        )
+    })?;
     let mut stderr_pipe = child.stderr.take();
-    let stderr_handle = std::thread::spawn(move || -> String {
-        let mut buf = Vec::new();
+    let (stderr_tx, stderr_rx) = mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        let mut retained = Vec::new();
         if let Some(ref mut pipe) = stderr_pipe {
-            let mut limited = pipe.take(16 * 1024);
-            #[allow(
-                clippy::let_underscore_must_use,
-                reason = "best-effort stderr read for git fetch diagnostics; exit status determines failure"
-            )]
-            let _ = limited.read_to_end(&mut buf);
+            let mut chunk = [0u8; 4096];
+            loop {
+                match pipe.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        let remaining = (16 * 1024usize).saturating_sub(retained.len());
+                        if remaining > 0 {
+                            retained.extend_from_slice(&chunk[..n.min(remaining)]);
+                        }
+                    }
+                }
+            }
         }
-        String::from_utf8_lossy(&buf).into_owned()
+        #[allow(
+            clippy::let_underscore_must_use,
+            reason = "best-effort send of bounded stderr extract; receiver may have already timed out"
+        )]
+        let _ = stderr_tx.send(String::from_utf8_lossy(&retained).into_owned());
     });
 
-    let deadline = Instant::now() + Duration::from_secs(timeout_secs.max(1));
+    let deadline = Instant::now()
+        .checked_add(Duration::from_secs(clamped_timeout))
+        .unwrap_or_else(Instant::now);
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
             Ok(None) => {
                 if Instant::now() >= deadline {
+                    terminate_fetch_child(&mut child);
                     #[allow(
                         clippy::let_underscore_must_use,
-                        reason = "best-effort kill of timed-out git fetch child before reaping"
+                        reason = "bounded grace wait for stderr reader after killing timed-out fetch"
                     )]
-                    let _ = child.kill();
-                    #[allow(
-                        clippy::let_underscore_must_use,
-                        reason = "reap timed-out git fetch child to avoid zombies"
-                    )]
-                    let _ = child.wait();
-                    #[allow(
-                        clippy::let_underscore_must_use,
-                        reason = "reap stderr reader thread after killing timed-out git fetch"
-                    )]
-                    let _ = stderr_handle.join();
-                    return Err(format!(
-                        "git fetch timed out after {}s",
-                        timeout_secs.max(1)
-                    ));
+                    let _ = stderr_rx.recv_timeout(Duration::from_millis(200));
+                    return Err(format!("git fetch timed out after {clamped_timeout}s"));
                 }
                 std::thread::sleep(Duration::from_millis(25));
             }
             Err(err) => {
+                terminate_fetch_child(&mut child);
                 #[allow(
                     clippy::let_underscore_must_use,
-                    reason = "reap stderr reader thread after wait failure"
+                    reason = "bounded grace wait for stderr reader after wait failure"
                 )]
-                let _ = stderr_handle.join();
+                let _ = stderr_rx.recv_timeout(Duration::from_millis(200));
                 return Err(sanitize_notice_fallback_field(
                     &format!("wait git fetch failed: {err}"),
                     MAX_FETCH_ERROR_CHARS,
@@ -1247,7 +1310,9 @@ fn fetch_remote_branch(
             }
         }
     };
-    let stderr = stderr_handle.join().unwrap_or_default();
+    let stderr = stderr_rx
+        .recv_timeout(Duration::from_millis(200))
+        .unwrap_or_default();
     if status.success() {
         return Ok(());
     }
