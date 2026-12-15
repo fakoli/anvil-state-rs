@@ -33,7 +33,7 @@ pub use canonical::{
     CanonicalLimits, DOMAIN_ACCEPTANCE_PROOF, DOMAIN_EVENT_ID, DOMAIN_EVIDENCE_BUNDLE,
     DOMAIN_STATE_SNAPSHOT, DOMAIN_VERIFIED_PROOF, canonical_json_bytes,
     canonical_json_bytes_with_limits, canonical_json_value_bytes, domain_separated_sha256,
-    sha256_hex,
+    is_valid_json_object_with_max_depth, sha256_hex,
 };
 pub use config::{
     ALLOWED_CLOSING_REVIEWER_EFFORTS, ALLOWED_CLOSING_REVIEWER_PROGRAMS, AnvilConfig,

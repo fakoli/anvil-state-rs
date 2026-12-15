@@ -1015,27 +1015,18 @@ pub fn qualify_closing_reviewer_in_dir(
     }
 
     let clamped_timeout = timeout_secs.clamp(1, 300);
-    let deadline = Instant::now()
-        .checked_add(Duration::from_secs(clamped_timeout))
-        .unwrap_or_else(Instant::now);
     let mut timed_out = false;
     let mut wait_err: Option<String> = None;
-    let exit_code = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status.code(),
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    timed_out = true;
-                    terminate_qualification_child(&mut child);
-                    break None;
-                }
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            Err(err) => {
-                wait_err = Some(format!("wait failed: {err}"));
-                terminate_qualification_child(&mut child);
-                break None;
-            }
+    let exit_code = match wait_process_group_child(&mut child, Duration::from_secs(clamped_timeout))
+    {
+        Ok(Some(status)) => status.code(),
+        Ok(None) => {
+            timed_out = true;
+            None
+        }
+        Err(err) => {
+            wait_err = Some(format!("wait failed: {err}"));
+            None
         }
     };
 
@@ -1172,14 +1163,13 @@ fn is_nonempty_regular_file(path: &Path) -> bool {
         .is_ok_and(|meta| meta.is_file() && !meta.file_type().is_symlink() && meta.len() > 0)
 }
 
-fn terminate_qualification_child(child: &mut std::process::Child) {
+fn kill_process_group(pid: u32) {
     #[cfg(unix)]
     {
-        let pid = child.id();
         if pid > 1 && i32::try_from(pid).is_ok() {
             #[allow(
                 clippy::let_underscore_must_use,
-                reason = "best-effort SIGKILL of isolated qualification process group before direct child kill"
+                reason = "best-effort SIGKILL of isolated child process group"
             )]
             let _ = Command::new("kill")
                 .args(["-s", "KILL", "--", &format!("-{pid}")])
@@ -1189,14 +1179,55 @@ fn terminate_qualification_child(child: &mut std::process::Child) {
                 .status();
         }
     }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+    }
+}
+
+pub(crate) fn terminate_process_group_child(child: &mut std::process::Child) {
+    kill_process_group(child.id());
     #[allow(
         clippy::let_underscore_must_use,
-        reason = "best-effort direct kill of qualification child before reaping"
+        reason = "best-effort direct kill of process-group child before reaping"
     )]
     let _ = child.kill();
     #[allow(
         clippy::let_underscore_must_use,
-        reason = "reap terminated qualification child to avoid zombies"
+        reason = "reap terminated process-group child to avoid zombies"
     )]
     let _ = child.wait();
+}
+
+/// Wait for a process-group-isolated child up to `timeout`.
+///
+/// Returns `Ok(Some(status))` when the child exits before `timeout` (tearing down any lingering
+/// background descendants in its process group before returning), `Ok(None)` on timeout after
+/// terminating the process group, or `Err(err)` if waiting fails.
+pub(crate) fn wait_process_group_child(
+    child: &mut std::process::Child,
+    timeout: Duration,
+) -> std::io::Result<Option<std::process::ExitStatus>> {
+    let deadline = Instant::now()
+        .checked_add(timeout)
+        .unwrap_or_else(Instant::now);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                kill_process_group(child.id());
+                return Ok(Some(status));
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    terminate_process_group_child(child);
+                    return Ok(None);
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(err) => {
+                terminate_process_group_child(child);
+                return Err(err);
+            }
+        }
+    }
 }

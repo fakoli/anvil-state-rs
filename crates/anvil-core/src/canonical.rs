@@ -91,6 +91,42 @@ pub fn canonical_json_value_bytes(
     canonical_json_bytes_with_limits(value, limits)
 }
 
+/// Return `true` iff `raw` parses as a valid RFC 8259 JSON object whose container nesting depth
+/// does not exceed `max_depth`.
+#[must_use]
+pub fn is_valid_json_object_with_max_depth(raw: &str, max_depth: usize) -> bool {
+    let Ok(root) = serde_json::from_str::<Value>(raw) else {
+        return false;
+    };
+    if !root.is_object() {
+        return false;
+    }
+    let mut stack: Vec<(&Value, usize)> = vec![(&root, 1)];
+    while let Some((val, depth)) = stack.pop() {
+        if depth > max_depth {
+            return false;
+        }
+        match val {
+            Value::Object(map) => {
+                for v in map.values() {
+                    if v.is_object() || v.is_array() {
+                        stack.push((v, depth.saturating_add(1)));
+                    }
+                }
+            }
+            Value::Array(items) => {
+                for v in items {
+                    if v.is_object() || v.is_array() {
+                        stack.push((v, depth.saturating_add(1)));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    true
+}
+
 /// Compute lowercase hex SHA-256 over `domain || canonical_json_bytes(value)`.
 pub fn domain_separated_sha256<T: Serialize>(
     domain: &str,
