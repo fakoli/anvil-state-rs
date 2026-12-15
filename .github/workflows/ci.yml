@@ -121,7 +121,9 @@ jobs:
             --skip mcp_stdio_warm_round_trip_latency_stays_under_20ms_p95 \
             --skip server_tdd_plan_confirm_1000_tasks_batches_atomically_under_1000ms_with_replay_parity \
             --skip store_tdd_batched_writes_preserve_byte_identical_hash_chain_and_replay_equivalence_at_1000_tasks \
-            --skip thousand_task_snapshot_returns_complete_board_state_under_50ms_without_temp_dbs
+            --skip thousand_task_snapshot_returns_complete_board_state_under_50ms_without_temp_dbs \
+            --skip large_log_50k_events_cli_status_next_claim_under_250ms \
+            --skip large_log_50k_events_snapshot_returns_complete_board_state_under_50ms
 
       - name: Check batch replay and latency without competing store tests (debug)
         shell: bash
@@ -142,11 +144,13 @@ jobs:
         run: |
           set -euo pipefail
           cargo test --locked --release -p anvil-cli -p anvil-server -p anvil-store \
-            --test cli_tdd --test mcp_cli_tdd --test serve_cli_tdd \
+            --test cli_tdd --test large_log_tdd --test mcp_cli_tdd --test serve_cli_tdd \
             --test server_tdd --test snapshot_perf_tdd --test store_tdd -- \
             --exact --test-threads=1 --nocapture \
             cli_tdd_retained_commands_cold_start_and_end_to_end \
             cli_tdd_batched_plan_ready_1000_tasks_under_1000ms_and_replay_identical \
+            large_log_50k_events_cli_status_next_claim_under_250ms \
+            large_log_50k_events_snapshot_returns_complete_board_state_under_50ms \
             mcp_stdio_warm_round_trip_latency_stays_under_20ms_p95 \
             serve_cli_tdd_1000_task_snapshot_and_non_server_cli_hook_fast_path \
             server_tdd_plan_confirm_1000_tasks_batches_atomically_under_1000ms_with_replay_parity \
