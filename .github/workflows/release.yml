@@ -5,6 +5,16 @@ on:
     tags:
       - "v[0-9]+.[0-9]+.[0-9]+*"
   workflow_dispatch:
+    inputs:
+      platforms:
+        description: "Target platform group to build and smoke-test"
+        type: choice
+        default: linux
+        options:
+          - linux
+          - macos
+          - windows
+          - all
 
 permissions:
   contents: read
@@ -121,27 +131,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - os: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
-            manylinux: auto
-            native_smoke: "true"
-          - os: ubuntu-24.04-arm
-            target: aarch64-unknown-linux-gnu
-            manylinux: auto
-            native_smoke: "true"
-          - os: macos-14
-            target: aarch64-apple-darwin
-            manylinux: ""
-            native_smoke: "true"
-          - os: macos-14
-            target: x86_64-apple-darwin
-            manylinux: ""
-            native_smoke: "false"
-          - os: windows-latest
-            target: x86_64-pc-windows-msvc
-            manylinux: ""
-            native_smoke: "true"
+        include: ${{ fromJson((github.event_name != 'workflow_dispatch' || inputs.platforms == 'all') && '[{"os":"ubuntu-latest","target":"x86_64-unknown-linux-gnu","manylinux":"auto","native_smoke":"true"},{"os":"ubuntu-24.04-arm","target":"aarch64-unknown-linux-gnu","manylinux":"auto","native_smoke":"true"},{"os":"macos-14","target":"aarch64-apple-darwin","manylinux":"","native_smoke":"true"},{"os":"macos-14","target":"x86_64-apple-darwin","manylinux":"","native_smoke":"false"},{"os":"windows-latest","target":"x86_64-pc-windows-msvc","manylinux":"","native_smoke":"true"}]' || inputs.platforms == 'linux' && '[{"os":"ubuntu-latest","target":"x86_64-unknown-linux-gnu","manylinux":"auto","native_smoke":"true"},{"os":"ubuntu-24.04-arm","target":"aarch64-unknown-linux-gnu","manylinux":"auto","native_smoke":"true"}]' || inputs.platforms == 'macos' && '[{"os":"macos-14","target":"aarch64-apple-darwin","manylinux":"","native_smoke":"true"},{"os":"macos-14","target":"x86_64-apple-darwin","manylinux":"","native_smoke":"false"}]' || '[{"os":"windows-latest","target":"x86_64-pc-windows-msvc","manylinux":"","native_smoke":"true"}]') }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -177,6 +167,7 @@ jobs:
         run: |
           set -euo pipefail
           "$PYTHON_BIN" - <<'PY'
+          import json
           import os
           import pathlib
           import subprocess
@@ -202,7 +193,8 @@ jobs:
 
           if os.environ.get("NATIVE_SMOKE") == "true":
               with tempfile.TemporaryDirectory() as tmpdir:
-                  venv_dir = pathlib.Path(tmpdir) / "venv"
+                  tmp = pathlib.Path(tmpdir)
+                  venv_dir = tmp / "venv"
                   venv.create(venv_dir, with_pip=True)
                   bin_dir = venv_dir / ("Scripts" if os.name == "nt" else "bin")
                   pip_exe = bin_dir / ("pip.exe" if os.name == "nt" else "pip")
@@ -219,6 +211,92 @@ jobs:
                   )
                   assert res.stdout.strip().startswith("anvil-rs "), res.stdout
                   print(f"Wheel binary smoke passed: {res.stdout.strip()}")
+
+                  home_dir = tmp / "home"
+                  rust_home = tmp / "anvil-rs-home"
+                  repo_dir = tmp / "smoke-project"
+                  home_dir.mkdir()
+                  rust_home.mkdir()
+                  repo_dir.mkdir()
+
+                  env = os.environ.copy()
+                  env["HOME"] = str(home_dir)
+                  env["USERPROFILE"] = str(home_dir)
+                  env["ANVIL_RS_HOME"] = str(rust_home)
+                  for key in ("ANVIL_ROOT", "ANVIL_STATE_DIR", "ANVIL_RS_STATE_DIR"):
+                      env.pop(key, None)
+                  env["PATH"] = str(pathlib.Path(sys.executable).parent) + os.pathsep + env.get("PATH", "")
+
+                  def run_cmd(cmd, cwd=repo_dir):
+                      out = subprocess.run(cmd, cwd=cwd, env=env, capture_output=True, text=True)
+                      if out.returncode != 0:
+                          raise RuntimeError(
+                              f"cmd={cmd} rc={out.returncode}\nstdout={out.stdout}\nstderr={out.stderr}"
+                          )
+                      return out.stdout
+
+                  run_cmd(["git", "init", "-b", "main"])
+                  run_cmd(["git", "config", "user.email", "smoke@example.test"])
+                  run_cmd(["git", "config", "user.name", "Release Smoke"])
+                  (repo_dir / "README.md").write_text("# Smoke Project\n", encoding="utf-8")
+                  run_cmd(["git", "add", "README.md"])
+                  run_cmd(["git", "commit", "-m", "initial commit"])
+
+                  init_out = json.loads(run_cmd([str(anvil_exe), "--actor", "release-smoke", "--json", "init"]))
+                  assert init_out["ok"] is True, init_out
+                  prd_path = pathlib.Path(init_out["data"]["prd_path"])
+
+                  check_cmd = "python -m unittest test_smoke.py" if os.name == "nt" else "python3 -m unittest test_smoke.py"
+                  prd_path.write_text(
+                      f"# Smoke Release PRD\n\n"
+                      f"## Summary\n\nVerify an end-to-end task lifecycle in an empty project.\n\n"
+                      f"## Goals\n\n- Plan, claim, submit, and complete one small task.\n\n"
+                      f"## Requirements\n\n- R001: Commit smoke.txt and verify it through anvil-rs submit.\n\n"
+                      f"## Features\n\n### F001: Smoke Deliverable\n**Requirements:** R001\n\n"
+                      f"## Tasks\n\n### T001: Add smoke.txt\n**Feature:** F001\n**Priority:** high\n"
+                      f"**Acceptance criteria:**\n- Repository contains committed smoke.txt verified by test_smoke.py.\n"
+                      f"**Verification:**\n- `{check_cmd}`\n",
+                      encoding="utf-8",
+                  )
+
+                  assert json.loads(run_cmd([str(anvil_exe), "--actor", "release-smoke", "--json", "prd", "parse"]))["ok"] is True
+                  assert json.loads(run_cmd([str(anvil_exe), "--actor", "release-smoke", "--json", "prd", "approve"]))["ok"] is True
+                  plan_out = json.loads(run_cmd([str(anvil_exe), "--actor", "release-smoke", "--json", "plan"]))
+                  assert plan_out["ok"] is True, plan_out
+                  task_id = plan_out["data"]["created_tasks"][0]
+
+                  claim_out = json.loads(run_cmd([str(anvil_exe), "--actor", "release-smoke", "--json", "claim", task_id]))
+                  assert claim_out["ok"] is True, claim_out
+                  work_dir = pathlib.Path(claim_out["data"].get("worktree_path") or repo_dir)
+
+                  (work_dir / "smoke.txt").write_text("smoke ok\n", encoding="utf-8")
+                  (work_dir / "test_smoke.py").write_text(
+                      "import pathlib, unittest\n\n"
+                      "class SmokeTest(unittest.TestCase):\n"
+                      "    def test_smoke_file(self):\n"
+                      "        self.assertEqual(pathlib.Path('smoke.txt').read_text(encoding='utf-8').strip(), 'smoke ok')\n",
+                      encoding="utf-8",
+                  )
+                  run_cmd(["git", "add", "smoke.txt", "test_smoke.py"], cwd=work_dir)
+                  run_cmd(["git", "commit", "-m", "add smoke.txt and test_smoke.py"], cwd=work_dir)
+
+                  submit_out = json.loads(
+                      run_cmd([str(anvil_exe), "--actor", "release-smoke", "--json", "submit", task_id, "--wait"], cwd=work_dir)
+                  )
+                  assert submit_out["ok"] is True, submit_out
+
+                  status_text = run_cmd([str(anvil_exe), "--actor", "release-smoke", "status"])
+                  status_json = json.loads(run_cmd([str(anvil_exe), "--actor", "release-smoke", "--json", "status"]))
+                  assert status_json["ok"] is True, status_json
+                  counts = status_json["data"]["task_counts_by_status"]
+                  assert counts.get("done") == 1, status_json
+                  assert status_json["data"]["active_claim_count"] == 0, status_json
+                  open_count = sum(v for k, v in counts.items() if k not in ("done", "closed", "withdrawn"))
+                  assert open_count == 0, status_json
+
+                  print("=== Wheel Lifecycle Smoke Status ===")
+                  print(status_text.strip())
+                  print(json.dumps({"task_id": task_id, "task_counts_by_status": counts, "active_claim_count": status_json["data"]["active_claim_count"]}))
           PY
 
       - name: Upload wheel artifact
@@ -235,32 +313,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - os: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
-            archive: tar.gz
-            bin_ext: ""
-            native_smoke: "true"
-          - os: ubuntu-24.04-arm
-            target: aarch64-unknown-linux-gnu
-            archive: tar.gz
-            bin_ext: ""
-            native_smoke: "true"
-          - os: macos-14
-            target: aarch64-apple-darwin
-            archive: tar.gz
-            bin_ext: ""
-            native_smoke: "true"
-          - os: macos-14
-            target: x86_64-apple-darwin
-            archive: tar.gz
-            bin_ext: ""
-            native_smoke: "false"
-          - os: windows-latest
-            target: x86_64-pc-windows-msvc
-            archive: zip
-            bin_ext: ".exe"
-            native_smoke: "true"
+        include: ${{ fromJson((github.event_name != 'workflow_dispatch' || inputs.platforms == 'all') && '[{"os":"ubuntu-latest","target":"x86_64-unknown-linux-gnu","archive":"tar.gz","bin_ext":"","native_smoke":"true"},{"os":"ubuntu-24.04-arm","target":"aarch64-unknown-linux-gnu","archive":"tar.gz","bin_ext":"","native_smoke":"true"},{"os":"macos-14","target":"aarch64-apple-darwin","archive":"tar.gz","bin_ext":"","native_smoke":"true"},{"os":"macos-14","target":"x86_64-apple-darwin","archive":"tar.gz","bin_ext":"","native_smoke":"false"},{"os":"windows-latest","target":"x86_64-pc-windows-msvc","archive":"zip","bin_ext":".exe","native_smoke":"true"}]' || inputs.platforms == 'linux' && '[{"os":"ubuntu-latest","target":"x86_64-unknown-linux-gnu","archive":"tar.gz","bin_ext":"","native_smoke":"true"},{"os":"ubuntu-24.04-arm","target":"aarch64-unknown-linux-gnu","archive":"tar.gz","bin_ext":"","native_smoke":"true"}]' || inputs.platforms == 'macos' && '[{"os":"macos-14","target":"aarch64-apple-darwin","archive":"tar.gz","bin_ext":"","native_smoke":"true"},{"os":"macos-14","target":"x86_64-apple-darwin","archive":"tar.gz","bin_ext":"","native_smoke":"false"}]' || '[{"os":"windows-latest","target":"x86_64-pc-windows-msvc","archive":"zip","bin_ext":".exe","native_smoke":"true"}]') }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -283,15 +336,123 @@ jobs:
           set -euo pipefail
           cargo build --release --locked --target "$TARGET_TRIPLE" -p anvil-cli
 
+      - name: Set up Python for native binary smoke test
+        if: matrix.native_smoke == 'true'
+        id: setup-python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
       - name: Smoke-test native binary
         if: matrix.native_smoke == 'true'
         shell: bash
         env:
           TARGET_TRIPLE: ${{ matrix.target }}
           BIN_EXT: ${{ matrix.bin_ext }}
+          PYTHON_BIN: ${{ steps.setup-python.outputs.python-path }}
         run: |
           set -euo pipefail
           "target/$TARGET_TRIPLE/release/anvil-rs$BIN_EXT" --version
+          "$PYTHON_BIN" - <<'PY'
+          import json
+          import os
+          import pathlib
+          import subprocess
+          import sys
+          import tempfile
+
+          target = os.environ["TARGET_TRIPLE"]
+          bin_ext = os.environ["BIN_EXT"]
+          anvil_exe = str((pathlib.Path("target") / target / "release" / f"anvil-rs{bin_ext}").resolve())
+
+          with tempfile.TemporaryDirectory() as tmpdir:
+              tmp = pathlib.Path(tmpdir)
+              home_dir = tmp / "home"
+              rust_home = tmp / "anvil-rs-home"
+              repo_dir = tmp / "smoke-project"
+              home_dir.mkdir()
+              rust_home.mkdir()
+              repo_dir.mkdir()
+
+              env = os.environ.copy()
+              env["HOME"] = str(home_dir)
+              env["USERPROFILE"] = str(home_dir)
+              env["ANVIL_RS_HOME"] = str(rust_home)
+              for key in ("ANVIL_ROOT", "ANVIL_STATE_DIR", "ANVIL_RS_STATE_DIR"):
+                  env.pop(key, None)
+              env["PATH"] = str(pathlib.Path(sys.executable).parent) + os.pathsep + env.get("PATH", "")
+
+              def run_cmd(cmd, cwd=repo_dir):
+                  out = subprocess.run(cmd, cwd=cwd, env=env, capture_output=True, text=True)
+                  if out.returncode != 0:
+                      raise RuntimeError(
+                          f"cmd={cmd} rc={out.returncode}\nstdout={out.stdout}\nstderr={out.stderr}"
+                      )
+                  return out.stdout
+
+              run_cmd(["git", "init", "-b", "main"])
+              run_cmd(["git", "config", "user.email", "smoke@example.test"])
+              run_cmd(["git", "config", "user.name", "Release Smoke"])
+              (repo_dir / "README.md").write_text("# Smoke Project\n", encoding="utf-8")
+              run_cmd(["git", "add", "README.md"])
+              run_cmd(["git", "commit", "-m", "initial commit"])
+
+              init_out = json.loads(run_cmd([anvil_exe, "--actor", "release-smoke", "--json", "init"]))
+              assert init_out["ok"] is True, init_out
+              prd_path = pathlib.Path(init_out["data"]["prd_path"])
+
+              check_cmd = "python -m unittest test_smoke.py" if os.name == "nt" else "python3 -m unittest test_smoke.py"
+              prd_path.write_text(
+                  f"# Smoke Release PRD\n\n"
+                  f"## Summary\n\nVerify an end-to-end task lifecycle in an empty project.\n\n"
+                  f"## Goals\n\n- Plan, claim, submit, and complete one small task.\n\n"
+                  f"## Requirements\n\n- R001: Commit smoke.txt and verify it through anvil-rs submit.\n\n"
+                  f"## Features\n\n### F001: Smoke Deliverable\n**Requirements:** R001\n\n"
+                  f"## Tasks\n\n### T001: Add smoke.txt\n**Feature:** F001\n**Priority:** high\n"
+                  f"**Acceptance criteria:**\n- Repository contains committed smoke.txt verified by test_smoke.py.\n"
+                  f"**Verification:**\n- `{check_cmd}`\n",
+                  encoding="utf-8",
+              )
+
+              assert json.loads(run_cmd([anvil_exe, "--actor", "release-smoke", "--json", "prd", "parse"]))["ok"] is True
+              assert json.loads(run_cmd([anvil_exe, "--actor", "release-smoke", "--json", "prd", "approve"]))["ok"] is True
+              plan_out = json.loads(run_cmd([anvil_exe, "--actor", "release-smoke", "--json", "plan"]))
+              assert plan_out["ok"] is True, plan_out
+              task_id = plan_out["data"]["created_tasks"][0]
+
+              claim_out = json.loads(run_cmd([anvil_exe, "--actor", "release-smoke", "--json", "claim", task_id]))
+              assert claim_out["ok"] is True, claim_out
+              work_dir = pathlib.Path(claim_out["data"].get("worktree_path") or repo_dir)
+
+              (work_dir / "smoke.txt").write_text("smoke ok\n", encoding="utf-8")
+              (work_dir / "test_smoke.py").write_text(
+                  "import pathlib, unittest\n\n"
+                  "class SmokeTest(unittest.TestCase):\n"
+                  "    def test_smoke_file(self):\n"
+                  "        self.assertEqual(pathlib.Path('smoke.txt').read_text(encoding='utf-8').strip(), 'smoke ok')\n",
+                  encoding="utf-8",
+              )
+              run_cmd(["git", "add", "smoke.txt", "test_smoke.py"], cwd=work_dir)
+              run_cmd(["git", "commit", "-m", "add smoke.txt and test_smoke.py"], cwd=work_dir)
+
+              submit_out = json.loads(
+                  run_cmd([anvil_exe, "--actor", "release-smoke", "--json", "submit", task_id, "--wait"], cwd=work_dir)
+              )
+              assert submit_out["ok"] is True, submit_out
+
+              status_text = run_cmd([anvil_exe, "--actor", "release-smoke", "status"])
+              status_json = json.loads(run_cmd([anvil_exe, "--actor", "release-smoke", "--json", "status"]))
+              assert status_json["ok"] is True, status_json
+              counts = status_json["data"]["task_counts_by_status"]
+              assert counts.get("done") == 1, status_json
+              assert status_json["data"]["active_claim_count"] == 0, status_json
+              open_count = sum(v for k, v in counts.items() if k not in ("done", "closed", "withdrawn"))
+              assert open_count == 0, status_json
+
+              print("=== Native Binary Lifecycle Smoke Status ===")
+              print(status_text.strip())
+              print(json.dumps({"task_id": task_id, "task_counts_by_status": counts, "active_claim_count": status_json["data"]["active_claim_count"]}))
+          PY
 
       - name: macOS Developer ID codesign and notarization readiness hook
         if: runner.os == 'macOS'
@@ -577,6 +738,7 @@ jobs:
   container-qualify:
     name: Qualify Native Container Image (${{ matrix.platform }})
     needs: [preflight]
+    if: github.event_name != 'workflow_dispatch' || inputs.platforms == 'linux' || inputs.platforms == 'all'
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
