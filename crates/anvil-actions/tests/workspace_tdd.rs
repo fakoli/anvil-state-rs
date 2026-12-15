@@ -14,14 +14,15 @@ fn shared_resolver_explains_precedence_and_keeps_invalid_config_visible() {
     const CHILD: &str = "ANVIL_TEST_WORKSPACE_CHILD";
     if std::env::var_os(CHILD).is_none() {
         let directory = tempfile::tempdir().unwrap();
+        let canonical_dir = directory.path().canonicalize().unwrap();
         let result = Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
                 "shared_resolver_explains_precedence_and_keeps_invalid_config_visible",
             ])
-            .current_dir(directory.path())
+            .current_dir(&canonical_dir)
             .env(CHILD, "1")
-            .env("ANVIL_RS_HOME", directory.path().join("home"))
+            .env("ANVIL_RS_HOME", canonical_dir.join("home"))
             .env_remove("ANVIL_STATE_LAYOUT")
             .status()
             .unwrap();

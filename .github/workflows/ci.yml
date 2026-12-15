@@ -118,7 +118,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cargo test --workspace --locked -- \
+          cargo test --workspace --locked --no-fail-fast -- \
             --skip proof_cases_tdd_ \
             --skip cli_tdd_batched_plan_ready_1000_tasks_under_1000ms_and_replay_identical \
             --skip mcp_stdio_warm_round_trip_latency_stays_under_20ms_p95 \
@@ -196,7 +196,7 @@ jobs:
           - large_log_50k_events_snapshot_returns_complete_board_state_under_50ms : release SLO timing test; executed in "Verify release SLOs (macOS)" step below
           === Permanently skipped on macOS: NONE (0 tests) ===
           EOF
-          cargo test --workspace --locked -- \
+          cargo test --workspace --locked --no-fail-fast -- \
             --skip proof_cases_tdd_ \
             --skip cli_tdd_batched_plan_ready_1000_tasks_under_1000ms_and_replay_identical \
             --skip mcp_stdio_warm_round_trip_latency_stays_under_20ms_p95 \
