@@ -8,7 +8,9 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 pub use anvil_core::{
-    PrdCoverageReport, PrdParseNotice, PrdRevisionDiff, TaskPriority, VerificationCheckWarning,
+    ClosingFindingStatus, ClosingFindingTestPhase, ClosingOwnerDecisionKind,
+    ClosingRequirementResult, ClosingRequirementStatus, PrdCoverageReport, PrdParseNotice,
+    PrdRevisionDiff, TaskPriority, VerificationCheckWarning,
 };
 use anvil_core::{ReadinessFinding, prd_parser::PrdRichContext};
 use serde::de::{self, Deserializer};
@@ -28,10 +30,10 @@ pub const API_V2_MACHINE_KIND_LOCAL: &str = "local";
 pub const API_V2_REPOSITORY_CLOSED_ACTION: &str = "closed";
 
 /// Frozen count of API v2 DTO structs in `contracts/api-v2.openapi.json`.
-pub const API_V2_DTO_COUNT: usize = 67;
+pub const API_V2_DTO_COUNT: usize = 76;
 
 /// Frozen count of API v2 HTTP/SSE endpoint paths in `contracts/api-v2.openapi.json`.
-pub const API_V2_ENDPOINT_COUNT: usize = 26;
+pub const API_V2_ENDPOINT_COUNT: usize = 27;
 
 /// Maximum permitted claim renewal lease duration in minutes (`(0, 1440]`).
 pub const MAX_CLAIM_RENEW_LEASE_MINUTES: f64 = 1440.0;
@@ -49,6 +51,11 @@ pub const API_V2_DTO_NAMES: [&str; API_V2_DTO_COUNT] = [
     "ClaimRenewOutcomeV2",
     "ClaimRenewPreviewRequestV2",
     "ClaimTelemetryV2",
+    "ClosingFindingDecisionOutcomeV2",
+    "ClosingFindingDecisionRequestV2",
+    "ClosingFindingItemV2",
+    "ClosingFindingTestRunV2",
+    "ClosingOwnerDecisionRecordV2",
     "ConflictGroupItemV2",
     "ConflictsResponseV2",
     "FilesystemBrowseResponseV2",
@@ -63,6 +70,7 @@ pub const API_V2_DTO_NAMES: [&str; API_V2_DTO_COUNT] = [
     "HostDirectoryResponseV2",
     "HostLogEntryV2",
     "HostWritePolicyV2",
+    "InboxClosingFindingItemV2",
     "InboxDecisionItemV2",
     "InboxNoticeItemV2",
     "InboxRepoErrorV2",
@@ -86,6 +94,9 @@ pub const API_V2_DTO_NAMES: [&str; API_V2_DTO_COUNT] = [
     "PrdCreateConfirmRequestV2",
     "PrdCreatePreviewRequestV2",
     "PrdDecisionItemV2",
+    "PrdDeliveryCountsV2",
+    "PrdDeliveryProgressV2",
+    "PrdDeliveryStatusV2",
     "PrdDocumentResponseV2",
     "PrdReviseRequestV2",
     "PreviewResolutionV2",
@@ -125,6 +136,18 @@ fn default_repository_closed_action() -> String {
 
 fn default_true() -> bool {
     true
+}
+
+fn deserialize_non_blank_str<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = String::deserialize(deserializer)?;
+    if value.trim().is_empty() {
+        Err(de::Error::custom("required field must not be blank"))
+    } else {
+        Ok(value)
+    }
 }
 
 fn deserialize_const_str<'de, D>(
@@ -493,6 +516,43 @@ pub struct InboxDecisionItemV2 {
     pub prd_ref: String,
 }
 
+/// Classification of a closing finding waiting in the owner inbox (`R011`, `T106`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InboxClosingFindingKindV2 {
+    /// Confirmed high-impact finding outside the PRD's plan.
+    HighImpactOutOfPlan,
+    /// Confirmed finding whose corrective small task was blocked by an agent with a reason.
+    DisputedByAgent,
+}
+
+/// Owner inbox entry for a closing finding awaiting a `"fix_it"` or `"leave_it"` decision (`R011`, `T106`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InboxClosingFindingItemV2 {
+    pub repository_id: String,
+    pub repository_label: String,
+    pub project_id: String,
+    pub prd_id: String,
+    #[serde(deserialize_with = "deserialize_non_blank_str")]
+    pub review_id: String,
+    #[serde(deserialize_with = "deserialize_non_blank_str")]
+    pub finding_id: String,
+    pub kind: InboxClosingFindingKindV2,
+    pub title: String,
+    pub user_impact: String,
+    pub test_command: String,
+    #[serde(default)]
+    pub output_extract: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub test_commit_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linked_task_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disputed_reason: Option<String>,
+    pub recorded_at: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct InboxRepoErrorV2 {
@@ -516,6 +576,8 @@ pub struct InboxSummaryV2 {
     pub labelled_count: u64,
     #[serde(default)]
     pub notice_count: u64,
+    #[serde(default)]
+    pub closing_finding_count: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -531,6 +593,8 @@ pub struct InboxResponseV2 {
     pub decisions: Vec<InboxDecisionItemV2>,
     #[serde(default)]
     pub notices: Vec<InboxNoticeItemV2>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub closing_findings: Vec<InboxClosingFindingItemV2>,
     pub repository_errors: Vec<InboxRepoErrorV2>,
     pub summary: InboxSummaryV2,
 }
@@ -831,6 +895,175 @@ impl PrdRevisionPreviewV2 {
     }
 }
 
+/// PRD delivery lifecycle state separate from individual task statuses (`R012`, `T106`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PrdDeliveryStateV2 {
+    Building,
+    WaitingToLand,
+    InReview,
+    OpenFindings,
+    Delivered,
+    NotReviewed,
+}
+
+/// Progress telemetry for waiting or active closing review states (`R012`, `T106`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PrdDeliveryProgressV2 {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_fetch_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_fetch_error: Option<String>,
+    pub runner_running: bool,
+}
+
+/// Summary counts of closing review findings and requirement proof coverage (`R012`, `T106`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PrdDeliveryCountsV2 {
+    #[serde(default)]
+    pub confirmed_open_findings: u64,
+    #[serde(default)]
+    pub unconfirmed_findings: u64,
+    #[serde(default)]
+    pub awaiting_owner_findings: u64,
+    #[serde(default)]
+    pub resolved_findings: u64,
+    #[serde(default)]
+    pub left_by_owner_findings: u64,
+    #[serde(default)]
+    pub requirements_shown: u64,
+    #[serde(default)]
+    pub requirements_not_shown: u64,
+    #[serde(default)]
+    pub requirements_reported_not_met: u64,
+    #[serde(default)]
+    pub requirements_broken: u64,
+}
+
+/// Recorded confirmation or post-fix verification test run for a closing finding (`R008`, `R014`, `T106`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClosingFindingTestRunV2 {
+    pub phase: ClosingFindingTestPhase,
+    pub run_number: u64,
+    pub commit_sha: String,
+    pub command: String,
+    pub passed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub test_count: Option<u64>,
+    #[serde(default)]
+    pub output_extract: String,
+    pub recorded_at: String,
+}
+
+/// Recorded owner disposition for a disputed or high-impact closing finding (`R011`, `R014`, `T106`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClosingOwnerDecisionRecordV2 {
+    pub decision: ClosingOwnerDecisionKind,
+    pub actor: String,
+    #[serde(deserialize_with = "deserialize_non_blank_str")]
+    pub reason: String,
+    pub recorded_at: String,
+}
+
+/// Closing review finding bound to its review and finding identity (`R007`-`R014`, `T106`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClosingFindingItemV2 {
+    #[serde(deserialize_with = "deserialize_non_blank_str")]
+    pub review_id: String,
+    #[serde(deserialize_with = "deserialize_non_blank_str")]
+    pub finding_id: String,
+    pub title: String,
+    pub user_impact: String,
+    pub test_command: String,
+    pub status: ClosingFindingStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub broken_requirement_id: Option<String>,
+    #[serde(default)]
+    pub high_impact: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unconfirmed_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub test_commit_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linked_task_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disputed_reason: Option<String>,
+    #[serde(default)]
+    pub test_runs: Vec<ClosingFindingTestRunV2>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_decision: Option<ClosingOwnerDecisionRecordV2>,
+    pub recorded_at: String,
+}
+
+/// Delivery state, progress, counts, requirement proofs, and findings for one PRD (`R012`, `T106`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PrdDeliveryStatusV2 {
+    pub state: PrdDeliveryStateV2,
+    pub summary_label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approved_revision: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub integrated_commit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<PrdDeliveryProgressV2>,
+    pub counts: PrdDeliveryCountsV2,
+    #[serde(default)]
+    pub requirements: Vec<ClosingRequirementResult>,
+    #[serde(default)]
+    pub findings: Vec<ClosingFindingItemV2>,
+}
+
+/// Request payload binding an owner `"fix_it"` or `"leave_it"` decision to a specific closing review and finding (`R011`, `T106`, `T107`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClosingFindingDecisionRequestV2 {
+    #[serde(deserialize_with = "deserialize_non_blank_str")]
+    pub review_id: String,
+    #[serde(deserialize_with = "deserialize_non_blank_str")]
+    pub finding_id: String,
+    pub decision: ClosingOwnerDecisionKind,
+    #[serde(deserialize_with = "deserialize_non_blank_str")]
+    pub reason: String,
+}
+
+/// Response payload confirming an owner decision applied to a closing finding (`R011`, `R014`, `T106`, `T107`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClosingFindingDecisionOutcomeV2 {
+    #[serde(
+        default = "default_api_version",
+        deserialize_with = "deserialize_api_version"
+    )]
+    pub api_version: String,
+    pub repository_id: String,
+    pub prd_id: String,
+    #[serde(deserialize_with = "deserialize_non_blank_str")]
+    pub review_id: String,
+    #[serde(deserialize_with = "deserialize_non_blank_str")]
+    pub finding_id: String,
+    pub decision: ClosingOwnerDecisionKind,
+    pub status: ClosingFindingStatus,
+    #[serde(deserialize_with = "deserialize_non_blank_str")]
+    pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<String>,
+    pub recorded_at: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PrdDocumentResponseV2 {
@@ -871,6 +1104,9 @@ pub struct PrdDocumentResponseV2 {
     /// Advisory diagnostics for verification checks referencing missing test files or unavailable programs (`R008`, `T182`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub verification_warnings: Vec<VerificationCheckWarning>,
+    /// Shared PRD delivery state, progress, counts, requirement proofs, and closing findings (`R012`, `T106`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery: Option<PrdDeliveryStatusV2>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

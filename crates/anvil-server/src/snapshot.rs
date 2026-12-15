@@ -3499,6 +3499,7 @@ pub(crate) fn project_prd_document(
         parse_notices: Vec::new(),
         coverage: None,
         verification_warnings: Vec::new(),
+        delivery: None,
         parse_warnings: Vec::new(),
     };
 
@@ -4144,6 +4145,7 @@ pub async fn build_inbox(
         blocked_count: u64::try_from(blocked_count).unwrap_or(u64::MAX),
         labelled_count: u64::try_from(labelled_count).unwrap_or(u64::MAX),
         notice_count: u64::try_from(notices.len()).unwrap_or(u64::MAX),
+        closing_finding_count: 0,
     };
 
     InboxResponseV2 {
@@ -4152,6 +4154,7 @@ pub async fn build_inbox(
         tasks,
         decisions,
         notices,
+        closing_findings: Vec::new(),
         repository_errors: repo_errors,
         summary,
     }
