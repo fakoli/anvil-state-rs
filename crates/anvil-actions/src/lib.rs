@@ -4,6 +4,7 @@ mod refusal;
 pub use refusal::{COMMON_MISTAKES, Refusal, RefusalKind};
 
 pub mod add;
+pub mod agents;
 pub mod apply;
 pub mod changed_tests;
 pub mod checks;

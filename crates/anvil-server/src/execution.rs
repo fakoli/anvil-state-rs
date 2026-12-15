@@ -17,6 +17,15 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+pub use anvil_actions::agents::{
+    ALLOWED_INHERITED_ENV_VARS, SCRUBBED_EXECUTION_ENV_PREFIXES, SCRUBBED_EXECUTION_ENV_SUFFIXES,
+    SCRUBBED_EXECUTION_ENV_VARS, build_scrubbed_execution_env, is_scrubbed_execution_env_var,
+};
+use anvil_actions::agents::{
+    AgentHelperError, AllowlistedAgentCli, is_forbidden_extra_env_var, is_valid_posix_env_key,
+    validate_model_arg as actions_validate_model_arg,
+    validate_thinking_arg as actions_validate_thinking_arg,
+};
 use anvil_core::{Timestamp, contains_secret_literal, redact_text};
 use anvil_protocol::v2::{HostLogLevelV2, HostLogSourceV2};
 use axum::http::StatusCode;
@@ -54,318 +63,6 @@ pub const MAX_EXECUTION_PROMPT_BYTES: usize = 256 * 1024;
 const REDACT_LOOKAHEAD_BYTES: usize = 4_096;
 const HISTORY_EXCERPT_MAX_BYTES: usize = 512;
 
-/// Strict base environment variable allowlist inherited by spawned first-party harness CLIs.
-///
-/// Preserves only locale, terminal, temp directory, `PATH`, and user home/XDG config directories
-/// required by local first-party CLI subscription authentication stores.
-pub const ALLOWED_INHERITED_ENV_VARS: &[&str] = &[
-    "PATH",
-    "HOME",
-    "USER",
-    "LOGNAME",
-    "XDG_CONFIG_HOME",
-    "XDG_CACHE_HOME",
-    "XDG_DATA_HOME",
-    "XDG_STATE_HOME",
-    "XDG_RUNTIME_DIR",
-    "LANG",
-    "LC_ALL",
-    "LC_CTYPE",
-    "TERM",
-    "TZ",
-    "NO_COLOR",
-    "TMPDIR",
-    "TEMP",
-    "TMP",
-    "USERPROFILE",
-    "APPDATA",
-    "LOCALAPPDATA",
-    "SYSTEMROOT",
-    "PATHEXT",
-    "WINDIR",
-];
-
-/// Explicit provider API credentials, gateway overrides, test-runner overrides, dynamic-linker
-/// injection variables, and nested-session variables scrubbed fail-closed.
-pub const SCRUBBED_EXECUTION_ENV_VARS: &[&str] = &[
-    // OpenAI / Codex
-    "OPENAI_API_KEY",
-    "CODEX_API_KEY",
-    "OPENAI_BASE_URL",
-    "OPENAI_API_BASE",
-    "OPENAI_ORG_ID",
-    "OPENAI_ORGANIZATION",
-    "OPENAI_PROJECT",
-    // Anthropic / Claude
-    "ANTHROPIC_API_KEY",
-    "CLAUDE_API_KEY",
-    "ANTHROPIC_AUTH_TOKEN",
-    "ANTHROPIC_BASE_URL",
-    "ANTHROPIC_CUSTOM_HEADERS",
-    "CLAUDE_CODE_USE_BEDROCK",
-    "CLAUDE_CODE_USE_VERTEX",
-    "CLAUDE_CODE_USE_FOUNDRY",
-    "CLAUDE_CODE_API_KEY_HELPER_TTL_MS",
-    "CLAUDECODE",
-    "CLAUDE_CODE_ENTRYPOINT",
-    // Custom / OpenRouter / Azure / AWS Bedrock
-    "CUSTOM_LLM_API_KEY",
-    "CUSTOM_LLM_BASE_URL",
-    "OPENROUTER_API_KEY",
-    "AZURE_OPENAI_API_KEY",
-    "AZURE_OPENAI_ENDPOINT",
-    "AWS_ACCESS_KEY_ID",
-    "AWS_SECRET_ACCESS_KEY",
-    "AWS_SESSION_TOKEN",
-    "AWS_BEARER_TOKEN_BEDROCK",
-    // Gemini / Google / Antigravity
-    "GEMINI_API_KEY",
-    "GOOGLE_API_KEY",
-    "GOOGLE_GENAI_USE_VERTEXAI",
-    "GOOGLE_GENAI_USE_ENTERPRISE",
-    "ANTIGRAVITY_API_KEY",
-    "AGY_ADC_AUTH",
-    "GOOGLE_APPLICATION_CREDENTIALS",
-    "GOOGLE_CLOUD_PROJECT",
-    "GOOGLE_CLOUD_LOCATION",
-    "GOOGLE_CLOUD_QUOTA_PROJECT",
-    "GOOGLE_CLOUD_REGION",
-    "GOOGLE_GEMINI_BASE_URL",
-    "GEMINI_BASE_URL",
-    "GOOGLE_VERTEX_BASE_URL",
-    "VERTEX_BASE_URL",
-    "AGY_LLM_GATEWAY_URL",
-    "AGY_LLM_GATEWAY_PROXY_URL",
-    // Dynamic linker, shell startup, test-runner & credential overrides
-    "LD_PRELOAD",
-    "LD_LIBRARY_PATH",
-    "LD_AUDIT",
-    "DYLD_INSERT_LIBRARIES",
-    "DYLD_LIBRARY_PATH",
-    "DYLD_FRAMEWORK_PATH",
-    "NODE_OPTIONS",
-    "NODE_EXTRA_CA_CERTS",
-    "PYTHONSTARTUP",
-    "PYTHONPATH",
-    "PYTHONHOME",
-    "PIP_INDEX_URL",
-    "UV_INDEX_URL",
-    "PERL5OPT",
-    "RUBYOPT",
-    "BASH_ENV",
-    "ENV",
-    "CDPATH",
-    "IFS",
-    "PROMPT_COMMAND",
-    "ZDOTDIR",
-    "SHELL",
-    "COMSPEC",
-    "SHELLOPTS",
-    "BASHOPTS",
-    "PS4",
-    "GLIBC_TUNABLES",
-    "GCONV_PATH",
-    "HOSTALIASES",
-    "LOCALDOMAIN",
-    "RES_OPTIONS",
-    "JAVA_TOOL_OPTIONS",
-    "_JAVA_OPTIONS",
-    "HTTP_PROXY",
-    "HTTPS_PROXY",
-    "ALL_PROXY",
-    "NO_PROXY",
-    "SSL_CERT_FILE",
-    "SSL_CERT_DIR",
-    "CURL_CA_BUNDLE",
-    "REQUESTS_CA_BUNDLE",
-    "CARGO_TARGET_DIR",
-    "RUSTFLAGS",
-    "RUSTC_WRAPPER",
-    "GH_TOKEN",
-    "GITHUB_TOKEN",
-    "GIT_SSH_COMMAND",
-    "GIT_ASKPASS",
-    "GIT_CONFIG_PARAMETERS",
-    "GIT_CONFIG_COUNT",
-    "GIT_EXTERNAL_DIFF",
-    "ANVIL_ROOT",
-    "ANVIL_CLAIM_ID",
-    "ANVIL_ACTOR",
-    "ANVIL_SERVING_HOME",
-];
-
-/// Case-insensitive environment variable prefixes scrubbed fail-closed.
-pub const SCRUBBED_EXECUTION_ENV_PREFIXES: &[&str] = &[
-    "ANTHROPIC_",
-    "OPENAI_",
-    "GEMINI_",
-    "CLAUDE_",
-    "CODEX_",
-    "AGY_",
-    "PI_",
-    "CUSTOM_LLM_",
-    "OPENROUTER_",
-    "AZURE_",
-    "AWS_",
-    "GOOGLE_",
-    "VERTEX_",
-    "PYTEST_",
-    "NEXTEST_",
-    "LD_",
-    "DYLD_",
-    "OPENSSL_",
-    "SSL_",
-    "CURL_",
-    "REQUESTS_",
-    "PERL",
-    "RUBY",
-    "JAVA_",
-    "_JAVA_",
-    "BASH_",
-    "ZSH_",
-    "GIT_",
-    "SSH_",
-    "CARGO_",
-    "RUSTC_",
-    "PYTHON",
-    "NODE_",
-    "ANVIL_",
-];
-
-/// Case-insensitive environment variable suffixes scrubbed for defense-in-depth.
-pub const SCRUBBED_EXECUTION_ENV_SUFFIXES: &[&str] = &[
-    "_API_KEY",
-    "_AUTH_TOKEN",
-    "_API_BASE",
-    "_SECRET_KEY",
-    "_ACCESS_TOKEN",
-];
-
-/// Host-owned path, home, and runtime variables that may be inherited from the trusted parent process
-/// but must NEVER be overridden by caller-supplied `extra_env`.
-const FORBIDDEN_EXTRA_ENV_OVERRIDES: &[&str] = &[
-    "PATH",
-    "PATHEXT",
-    "HOME",
-    "USERPROFILE",
-    "APPDATA",
-    "LOCALAPPDATA",
-    "SYSTEMROOT",
-    "WINDIR",
-    "TMPDIR",
-    "TEMP",
-    "TMP",
-    "USER",
-    "LOGNAME",
-];
-
-const FORBIDDEN_MODEL_PREFIXES: &[&str] = &[
-    "gemini-api:",
-    "blade:",
-    "evergreen:",
-    "beyond-api:",
-    "http:",
-    "https:",
-];
-
-const ALLOWED_THINKING_LEVELS: &[&str] = &["off", "minimal", "low", "medium", "high", "xhigh"];
-
-/// Return `true` iff `name` is a scrubbed credential, override, test-runner, or linker variable.
-#[must_use]
-pub fn is_scrubbed_execution_env_var(name: &str) -> bool {
-    let upper = name.to_ascii_uppercase();
-    if SCRUBBED_EXECUTION_ENV_VARS.contains(&upper.as_str()) {
-        return true;
-    }
-    if SCRUBBED_EXECUTION_ENV_PREFIXES
-        .iter()
-        .any(|prefix| upper.starts_with(prefix))
-    {
-        return true;
-    }
-    SCRUBBED_EXECUTION_ENV_SUFFIXES
-        .iter()
-        .any(|suffix| upper.ends_with(suffix))
-}
-
-fn is_allowed_inherited_env_var(name: &str) -> bool {
-    let upper = name.to_ascii_uppercase();
-    ALLOWED_INHERITED_ENV_VARS.contains(&upper.as_str())
-}
-
-fn is_valid_posix_env_key(key: &str) -> bool {
-    let bytes = key.as_bytes();
-    if bytes.is_empty() || bytes.len() > 128 {
-        return false;
-    }
-    let first_ok = bytes[0].is_ascii_alphabetic() || bytes[0] == b'_';
-    first_ok
-        && bytes[1..]
-            .iter()
-            .all(|b| b.is_ascii_alphanumeric() || *b == b'_')
-}
-
-fn is_forbidden_extra_env_var(key: &str) -> bool {
-    let upper = key.to_ascii_uppercase();
-    is_scrubbed_execution_env_var(&upper)
-        || FORBIDDEN_EXTRA_ENV_OVERRIDES.contains(&upper.as_str())
-        || upper.starts_with("XDG_")
-}
-
-fn is_valid_extra_env_entry(key: &str, val: &str) -> bool {
-    is_valid_posix_env_key(key)
-        && !is_forbidden_extra_env_var(key)
-        && !val.chars().any(char::is_control)
-        && !contains_secret_literal(val)
-}
-
-/// Build a strict allowlisted & scrubbed child environment without mutating the parent process.
-///
-/// Only variables in [`ALLOWED_INHERITED_ENV_VARS`] (and never matching
-/// [`is_scrubbed_execution_env_var`]) are inherited from `parent_env`. Caller-supplied
-/// `extra_env` entries are filtered to strict POSIX keys (`[A-Za-z_][A-Za-z0-9_]*`) excluding all
-/// scrubbed and host-override keys, control characters, and secret literals. When `path_override`
-/// is supplied, `PATH` is explicitly pinned to that value.
-#[must_use]
-pub fn build_scrubbed_execution_env(
-    parent_env: &[(OsString, OsString)],
-    extra_env: &BTreeMap<String, String>,
-    path_override: Option<&OsStr>,
-) -> Vec<(OsString, OsString)> {
-    let mut filtered: BTreeMap<OsString, OsString> = BTreeMap::new();
-
-    for (key, val) in parent_env {
-        let Some(k) = key.to_str() else {
-            continue;
-        };
-        if !is_allowed_inherited_env_var(k) || is_scrubbed_execution_env_var(k) {
-            continue;
-        }
-        #[cfg(windows)]
-        let map_key = OsString::from(k.to_ascii_uppercase());
-        #[cfg(not(windows))]
-        let map_key = key.clone();
-        filtered.insert(map_key, val.clone());
-    }
-
-    for (key, val) in extra_env {
-        if !is_valid_extra_env_entry(key, val) {
-            continue;
-        }
-        #[cfg(windows)]
-        let map_key = OsString::from(key.to_ascii_uppercase());
-        #[cfg(not(windows))]
-        let map_key = OsString::from(key);
-        filtered.insert(map_key, OsString::from(val));
-    }
-
-    if let Some(path_val) = path_override {
-        filtered.insert(OsString::from("PATH"), path_val.to_os_string());
-    }
-
-    filtered.into_iter().collect()
-}
-
 /// Strictly closed allowlist of supported local first-party coding-agent CLI harnesses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -384,53 +81,46 @@ impl LocalHarnessCli {
     /// All allowlisted first-party local harness CLIs in canonical display order.
     pub const ALL: [Self; 4] = [Self::Claude, Self::Codex, Self::Agy, Self::Pi];
 
+    const fn to_allowlisted(self) -> AllowlistedAgentCli {
+        match self {
+            Self::Claude => AllowlistedAgentCli::Claude,
+            Self::Codex => AllowlistedAgentCli::Codex,
+            Self::Agy => AllowlistedAgentCli::Agy,
+            Self::Pi => AllowlistedAgentCli::Pi,
+        }
+    }
+
+    const fn from_allowlisted(cli: AllowlistedAgentCli) -> Self {
+        match cli {
+            AllowlistedAgentCli::Claude => Self::Claude,
+            AllowlistedAgentCli::Codex => Self::Codex,
+            AllowlistedAgentCli::Agy => Self::Agy,
+            AllowlistedAgentCli::Pi => Self::Pi,
+        }
+    }
+
     /// Parse a caller-provided harness or provider identifier strictly against the allowlist.
     ///
     /// Rejects non-allowlisted binaries, path separators, whitespace, control characters, and
     /// shell metacharacters fail-closed.
     pub fn parse(raw: &str) -> Result<Self, ExecutionError> {
-        let trimmed = raw.trim();
-        let valid_token = !trimmed.is_empty()
-            && trimmed.len() <= 64
-            && trimmed
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'));
-        if !valid_token {
-            return Err(ExecutionError::DisallowedHarness {
+        AllowlistedAgentCli::parse(raw)
+            .map(Self::from_allowlisted)
+            .map_err(|_| ExecutionError::DisallowedHarness {
                 requested: sanitize_message(raw, &[]),
-            });
-        }
-        match trimmed.to_ascii_lowercase().as_str() {
-            "claude" | "agent-sdk" | "claude-code" => Ok(Self::Claude),
-            "codex" => Ok(Self::Codex),
-            "agy" | "antigravity" => Ok(Self::Agy),
-            "pi" => Ok(Self::Pi),
-            _ => Err(ExecutionError::DisallowedHarness {
-                requested: sanitize_message(trimmed, &[]),
-            }),
-        }
+            })
     }
 
     /// Exact executable name resolved on `PATH`.
     #[must_use]
     pub const fn binary_name(self) -> &'static str {
-        match self {
-            Self::Claude => "claude",
-            Self::Codex => "codex",
-            Self::Agy => "agy",
-            Self::Pi => "pi",
-        }
+        self.to_allowlisted().binary_name()
     }
 
     /// Stable provider identifier matching API v2 settings/harness taxonomy.
     #[must_use]
     pub const fn provider_id(self) -> &'static str {
-        match self {
-            Self::Claude => "agent-sdk",
-            Self::Codex => "codex",
-            Self::Agy => "agy",
-            Self::Pi => "pi",
-        }
+        self.to_allowlisted().provider_id()
     }
 
     /// Build the fixed headless argv vector (prompt is ALWAYS delivered via `stdin`, never argv).
@@ -439,82 +129,9 @@ impl LocalHarnessCli {
         model: Option<&str>,
         thinking: Option<&str>,
     ) -> Result<Vec<String>, ExecutionError> {
-        let validated_model = match model {
-            Some(m) => Some(validate_model_arg(m)?),
-            None => None,
-        };
-        let validated_thinking = match thinking {
-            Some(t) => Some(validate_thinking_arg(t)?),
-            None => None,
-        };
-
-        let mut args = Vec::new();
-        match self {
-            Self::Claude => {
-                args.push("-p".to_owned());
-                args.push("--output-format".to_owned());
-                args.push("text".to_owned());
-                args.push("--setting-sources".to_owned());
-                args.push(String::new());
-                args.push("--no-session-persistence".to_owned());
-                args.push("--permission-mode".to_owned());
-                args.push("plan".to_owned());
-                args.push("--disable-slash-commands".to_owned());
-                if let Some(m) = validated_model {
-                    args.push("--model".to_owned());
-                    args.push(m);
-                }
-            }
-            Self::Codex => {
-                args.push("exec".to_owned());
-                args.push("--sandbox".to_owned());
-                args.push("read-only".to_owned());
-                if let Some(m) = validated_model {
-                    args.push("-m".to_owned());
-                    args.push(m);
-                }
-                if let Some(effort) = validated_thinking {
-                    args.push("-c".to_owned());
-                    args.push(format!("model_reasoning_effort=\"{effort}\""));
-                }
-                args.push("-".to_owned());
-            }
-            Self::Agy => {
-                args.push("--print".to_owned());
-                args.push("--output-format".to_owned());
-                args.push("text".to_owned());
-                args.push("--mode".to_owned());
-                args.push("plan".to_owned());
-                args.push("--sandbox".to_owned());
-                args.push("--disable-slash-commands".to_owned());
-                if let Some(m) = validated_model {
-                    args.push("--model".to_owned());
-                    args.push(m);
-                }
-                if let Some(effort) = validated_thinking
-                    && matches!(effort.as_str(), "low" | "medium" | "high" | "xhigh")
-                {
-                    args.push("--effort".to_owned());
-                    args.push(effort);
-                }
-            }
-            Self::Pi => {
-                args.push("--print".to_owned());
-                args.push("--no-session".to_owned());
-                args.push("--no-tools".to_owned());
-                args.push("--no-extensions".to_owned());
-                args.push("--no-skills".to_owned());
-                if let Some(m) = validated_model {
-                    args.push("--model".to_owned());
-                    args.push(m);
-                }
-                if let Some(effort) = validated_thinking {
-                    args.push("--thinking".to_owned());
-                    args.push(effort);
-                }
-            }
-        }
-        Ok(args)
+        self.to_allowlisted()
+            .build_headless_args(model, thinking)
+            .map_err(map_agent_helper_error)
     }
 }
 
@@ -1593,54 +1210,27 @@ fn truncate_utf8_clean(input: &str, max_bytes: usize) -> (String, bool) {
     (input[..cut].to_owned(), true)
 }
 
-fn validate_model_arg(raw: &str) -> Result<String, ExecutionError> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.len() > 256 {
-        return Err(ExecutionError::InvalidRequest {
-            reason: "model identifier must be 1..=256 characters".to_owned(),
-        });
+fn map_agent_helper_error(err: AgentHelperError) -> ExecutionError {
+    match err {
+        AgentHelperError::DisallowedProgram { requested } => {
+            ExecutionError::DisallowedHarness { requested }
+        }
+        AgentHelperError::InvalidModel { reason }
+        | AgentHelperError::InvalidThinking { reason } => ExecutionError::InvalidRequest { reason },
+        AgentHelperError::BinaryNotFound { program } => ExecutionError::InvalidRequest {
+            reason: format!("allowlisted CLI executable '{program}' was not found on PATH"),
+        },
     }
-    if trimmed.starts_with('-') {
-        return Err(ExecutionError::InvalidRequest {
-            reason: "model identifier must not start with '-' (CLI flag injection guard)"
-                .to_owned(),
-        });
-    }
-    let valid_chars = trimmed
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b':' | b'/' | b'@'));
-    if !valid_chars {
-        return Err(ExecutionError::InvalidRequest {
-            reason: "model identifier contains disallowed characters".to_owned(),
-        });
-    }
-    let lower = trimmed.to_ascii_lowercase();
-    if FORBIDDEN_MODEL_PREFIXES
-        .iter()
-        .any(|prefix| lower.starts_with(prefix))
-    {
-        return Err(ExecutionError::InvalidRequest {
-            reason: format!(
-                "model identifier '{}' uses a forbidden API/gateway prefix",
-                sanitize_message(trimmed, &[])
-            ),
-        });
-    }
-    Ok(trimmed.to_owned())
 }
 
+#[allow(dead_code)]
+fn validate_model_arg(raw: &str) -> Result<String, ExecutionError> {
+    actions_validate_model_arg(raw).map_err(map_agent_helper_error)
+}
+
+#[allow(dead_code)]
 fn validate_thinking_arg(raw: &str) -> Result<String, ExecutionError> {
-    let lower = raw.trim().to_ascii_lowercase();
-    if ALLOWED_THINKING_LEVELS.contains(&lower.as_str()) {
-        Ok(lower)
-    } else {
-        Err(ExecutionError::InvalidRequest {
-            reason: format!(
-                "unsupported thinking effort '{}': allowed values are off, minimal, low, medium, high, xhigh",
-                sanitize_message(raw, &[])
-            ),
-        })
-    }
+    actions_validate_thinking_arg(raw).map_err(map_agent_helper_error)
 }
 
 #[cfg(unix)]
