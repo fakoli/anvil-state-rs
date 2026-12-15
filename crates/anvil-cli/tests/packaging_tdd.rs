@@ -681,7 +681,7 @@ fn release_workflow_enforces_cross_os_packaging_audit_checksums_and_signing_hook
         .join("\n");
     for required in [
         "cargo fmt --all -- --check",
-        "cargo clippy --workspace --all-targets -- -D warnings",
+        "cargo clippy --locked --workspace --all-targets -- -D warnings",
         "cargo test --workspace",
         "cargo audit",
         "preserve_order",
@@ -696,6 +696,33 @@ fn release_workflow_enforces_cross_os_packaging_audit_checksums_and_signing_hook
         );
     }
 
+    // 1b. macOS preflight job: runs workspace test suite on macOS and gates release qualification.
+    let macos_preflight = jobs
+        .get("macos-preflight")
+        .expect("release.yml must define macos-preflight job");
+    assert!(
+        macos_preflight.get("permissions").is_none(),
+        "macos-preflight must inherit read-only top-level permissions"
+    );
+    let macos_runner = macos_preflight
+        .get("runs-on")
+        .and_then(Value::as_str)
+        .expect("macos-preflight must declare runs-on");
+    assert!(
+        macos_runner.starts_with("macos-"),
+        "macos-preflight must run on a macOS runner, got {macos_runner}"
+    );
+    let macos_preflight_runs: String = runs
+        .iter()
+        .filter(|(j, _, _)| j == "macos-preflight")
+        .map(|(_, _, s)| s.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        macos_preflight_runs.contains("cargo test --workspace --locked"),
+        "macos-preflight must run cargo test --workspace --locked"
+    );
+
     // 2. Cross-OS maturin py3-none-* wheels job.
     let wheels = jobs
         .get("wheels")
@@ -705,6 +732,7 @@ fn release_workflow_enforces_cross_os_packaging_audit_checksums_and_signing_hook
         "wheels job must inherit read-only permissions"
     );
     assert_needs_contains(wheels, "preflight", "wheels");
+    assert_needs_contains(wheels, "macos-preflight", "wheels");
     let wheel_matrix = serde_json::to_string(
         wheels
             .get("strategy")
@@ -775,6 +803,7 @@ fn release_workflow_enforces_cross_os_packaging_audit_checksums_and_signing_hook
         "binaries job must inherit read-only permissions"
     );
     assert_needs_contains(binaries, "preflight", "binaries");
+    assert_needs_contains(binaries, "macos-preflight", "binaries");
     let bin_matrix = serde_json::to_string(
         binaries
             .get("strategy")
@@ -2914,7 +2943,7 @@ fn validate_release_container_publish_policy(release_raw: &str) -> Result<(), St
         .get("needs")
         .and_then(Value::as_array)
         .ok_or_else(|| "`publish-container` must declare needs array".to_owned())?;
-    for req_need in ["preflight", "container-qualify"] {
+    for req_need in ["preflight", "macos-preflight", "container-qualify"] {
         if !pub_needs.iter().any(|v| v.as_str() == Some(req_need)) {
             return Err(format!("`publish-container` must depend on `{req_need}`"));
         }
@@ -3057,8 +3086,8 @@ fn packaging_tdd_release_container_publish_policy_and_gating_simulation() {
     );
 
     let ungated_publish = release_raw.replacen(
-        "  publish-container:\n    name: Publish Qualified Multi-Arch Container to GHCR\n    needs: [preflight, container-qualify]\n    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')",
-        "  publish-container:\n    name: Publish Qualified Multi-Arch Container to GHCR\n    needs: [preflight, container-qualify]\n    if: always()",
+        "  publish-container:\n    name: Publish Qualified Multi-Arch Container to GHCR\n    needs: [preflight, macos-preflight, container-qualify]\n    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')",
+        "  publish-container:\n    name: Publish Qualified Multi-Arch Container to GHCR\n    needs: [preflight, macos-preflight, container-qualify]\n    if: always()",
         1,
     );
     assert!(

@@ -2455,9 +2455,11 @@ fn gap_plan_9_install_wires_supported_hooks_preserves_siblings_avoids_duplicates
                 &["install", "claude-code", "--rollback"],
                 &[],
             );
+            let canonical_settings =
+                fs::canonicalize(&settings_path).unwrap_or_else(|_| settings_path.clone());
             assert!(
                 rb["restored"].as_array().unwrap().iter().any(|a| {
-                    a["path"].as_str() == Some(settings_path.to_str().unwrap())
+                    a["path"].as_str() == Some(canonical_settings.to_str().unwrap())
                         && a["action"] == "restored"
                 }),
                 "unmodified rollback for `{empty_hooks_bytes}` must take restored branch: {rb}"
@@ -2737,9 +2739,11 @@ fn gap_plan_9_install_wires_supported_hooks_preserves_siblings_avoids_duplicates
                 &["install", "antigravity", "--rollback"],
                 &[],
             );
+            let canonical_hooks =
+                fs::canonicalize(&hooks_path).unwrap_or_else(|_| hooks_path.clone());
             assert!(
                 rb["restored"].as_array().unwrap().iter().any(|a| {
-                    a["path"].as_str() == Some(hooks_path.to_str().unwrap())
+                    a["path"].as_str() == Some(canonical_hooks.to_str().unwrap())
                         && a["action"] == "restored"
                 }),
                 "unmodified Antigravity rollback for `{empty_hooks_bytes}` must take restored branch: {rb}"

@@ -506,8 +506,9 @@ impl LiveMcpClient {
 
 fn make_repo_and_home() -> (TempDir, PathBuf, PathBuf, BTreeMap<String, String>) {
     let tmp = TempDir::new().expect("tempdir");
-    let home = tmp.path().join("home");
-    let repo = tmp.path().join("repo");
+    let root = fs::canonicalize(tmp.path()).expect("canonicalize tempdir");
+    let home = root.join("home");
+    let repo = root.join("repo");
     fs::create_dir_all(&home).expect("create fake home");
     fs::create_dir_all(&repo).expect("create fixture root");
     fs::write(repo.join("README.md"), "# fixture\n").expect("create fixture readme");
@@ -3493,11 +3494,17 @@ async fn task_and_prd_reads_preserve_historical_v2_schema_and_report_invalid_cla
 #[cfg(unix)]
 #[tokio::test]
 async fn native_rust_home_never_redirects_catalog_enrollment_to_user_home() {
+    #[cfg(not(target_os = "macos"))]
     use std::os::unix::ffi::OsStrExt;
 
     let scratch = non_temp_mcp_scratch();
     let repo = scratch.path().join("project");
     let home = scratch.path().join("home");
+    // macOS APFS rejects invalid UTF-8 filenames (EILSEQ); use a non-ASCII UTF-8
+    // directory name on macOS while keeping raw non-UTF-8 bytes on other Unixes.
+    #[cfg(target_os = "macos")]
+    let rust_home = scratch.path().join("native-home-\u{00e9}");
+    #[cfg(not(target_os = "macos"))]
     let rust_home = scratch
         .path()
         .join(std::ffi::OsStr::from_bytes(b"native-\xff"));

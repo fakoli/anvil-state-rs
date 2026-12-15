@@ -1665,6 +1665,10 @@ fn verify_local_command_runner_scrubs_poisoned_parent_env_in_real_subprocess() {
         ("CDPATH", "/tmp"),
         ("SHELLOPTS", "xtrace"),
         ("LD_LIBRARY_PATH", "/tmp/anvil-nonexistent-ld-lib"),
+        // On macOS, dyld aborts child startup before main() if DYLD_INSERT_LIBRARIES
+        // points to a nonexistent dylib; DYLD_INSERT_LIBRARIES scrubbing is also
+        // covered directly in unit tests while DYLD_LIBRARY_PATH tests DYLD_* in-process.
+        #[cfg(not(target_os = "macos"))]
         ("DYLD_INSERT_LIBRARIES", "/tmp/anvil-nonexistent.dylib"),
         ("DYLD_LIBRARY_PATH", "/tmp/anvil-nonexistent-dyld"),
         ("GIT_CONFIG", "/tmp/anvil-evil-gitconfig"),
