@@ -162,6 +162,7 @@ pub fn submit(
     request: Submission<'_>,
     now: Timestamp,
 ) -> Result<Submitted, Refusal> {
+    crate::require_not_closing_process("submit")?;
     let Submission {
         task_id,
         claim: explicit_claim,
@@ -435,6 +436,9 @@ impl From<CheckError> for Refusal {
             CheckError::Git(msg) => Self::new(RefusalKind::GitError).with_detail(msg),
             CheckError::Core(msg) => Self::new(RefusalKind::CoreError).with_detail(msg),
             CheckError::Io(msg) => Self::new(RefusalKind::IoError).with_detail(msg),
+            CheckError::ClosingReviewReadOnly(msg) => {
+                Self::new(RefusalKind::ClosingReviewReadOnly).with_detail(msg)
+            }
         }
     }
 }
@@ -758,6 +762,7 @@ pub fn submit_automatic_sync(
     request: AutoSubmitRequest<'_>,
     now: Timestamp,
 ) -> Result<AutoSubmitOutcome, Refusal> {
+    crate::require_not_closing_process("submit")?;
     validate_added_checks(&request.add_checks, request.replace_check.as_deref())?;
     let task = store.get_task(request.task_id)?;
 
@@ -823,6 +828,7 @@ pub fn submit_automatic(
     worker_binary: Option<&Path>,
     now: Timestamp,
 ) -> Result<AutoSubmitOutcome, Refusal> {
+    crate::require_not_closing_process("submit")?;
     validate_added_checks(&request.add_checks, request.replace_check.as_deref())?;
     let task = store.get_task(request.task_id)?;
 
@@ -1005,6 +1011,7 @@ pub fn run_queued_check_worker(
     session_id: Option<&str>,
     now: Timestamp,
 ) -> Result<(), Refusal> {
+    crate::require_not_closing_process("run_queued_check_worker")?;
     // Validate runner config and acquire `runner.lock` BEFORE inspecting or transitioning any
     // `Queued -> Running` rows (`F01`, `@rev-security` #1).
     validate_runner_config(runner_cfg)?;

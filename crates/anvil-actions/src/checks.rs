@@ -78,6 +78,8 @@ pub enum CheckError {
     Store(StoreError),
     /// Invalid caller input.
     InvalidInput(String),
+    /// State-mutating check runner disabled inside a closing-review process (`T109`).
+    ClosingReviewReadOnly(String),
 }
 
 impl fmt::Display for CheckError {
@@ -88,8 +90,14 @@ impl fmt::Display for CheckError {
             Self::Core(msg) => write!(f, "check runner core error: {msg}"),
             Self::Store(err) => write!(f, "check runner store error: {err}"),
             Self::InvalidInput(msg) => write!(f, "invalid check input: {msg}"),
+            Self::ClosingReviewReadOnly(msg) => write!(f, "{msg}"),
         }
     }
+}
+
+fn require_not_closing_check(action: &str) -> Result<(), CheckError> {
+    crate::require_not_closing_process(action)
+        .map_err(|refusal| CheckError::ClosingReviewReadOnly(refusal.to_string()))
 }
 
 impl std::error::Error for CheckError {}
@@ -376,6 +384,7 @@ pub fn probe_program_version(command: &str) -> String {
 /// Per `T002`, any older `Queued` pending check for the same task is automatically marked
 /// `Superseded` by the store projection, while queued checks for other tasks remain untouched.
 pub fn enqueue_check(store: &Store, req: &CheckRequest, fresh: bool) -> Result<String, CheckError> {
+    require_not_closing_check("checks:enqueue")?;
     validate_request(req)?;
     let check_id = next_id("chk", &req.task_id, &req.commit_sha);
     let data = CheckQueuedData {
@@ -635,6 +644,7 @@ pub fn run_check(
     req: &CheckRequest,
     config: &CheckRunnerConfig,
 ) -> Result<CheckRunOutcome, CheckError> {
+    require_not_closing_check("checks:run")?;
     validate_request(req)?;
     validate_runner_config(config)?;
     let paths = RunnerPaths::for_state_dir(store.state_dir());
@@ -653,6 +663,7 @@ pub fn drain_queued_checks(
     actor: &ActorId,
     now: Timestamp,
 ) -> Result<Vec<CheckRunOutcome>, CheckError> {
+    require_not_closing_check("checks:drain")?;
     // Validate runner configuration before acquiring locks or transitioning any row to `Running`.
     validate_runner_config(config)?;
     let paths = RunnerPaths::for_state_dir(store.state_dir());
@@ -747,6 +758,7 @@ pub fn recover_interrupted_checks_with_liveness<F>(
 where
     F: Fn(u32) -> bool,
 {
+    require_not_closing_check("checks:recover")?;
     validate_runner_config(config)?;
     let paths = RunnerPaths::for_state_dir(store.state_dir());
     let _lock = acquire_runner_lock(&paths)?;

@@ -97,6 +97,20 @@ pub fn handle_hook(
     let stdin_state = read_bounded_stdin_json();
     let empty_map = Map::new();
     let payload = stdin_state.payload_map().unwrap_or(&empty_map);
+    let antigravity = is_antigravity_payload(payload);
+    if anvil_actions::is_closing_process() {
+        // T109: Hooks inside a closing-review process must exit cleanly without opening
+        // or mutating Anvil state, recording notices, renewing leases, or starting a nested
+        // closing review. Allow edits in the isolated review copy so the reviewer can write
+        // tests and its findings report unimpeded.
+        return Ok(match args.action {
+            HookCommand::PreEdit => pre_edit_allow(antigravity, None),
+            HookCommand::PostEdit | HookCommand::Heartbeat | HookCommand::SessionStart => {
+                hook_ack(antigravity, None)
+            }
+            HookCommand::StopGate | HookCommand::Smoke => CommandOutput::silent(0),
+        });
+    }
     if matches!(args.action, HookCommand::StopGate)
         && payload.get("stop_hook_active").and_then(Value::as_bool) == Some(true)
     {
@@ -119,7 +133,6 @@ pub fn handle_hook(
     if let Some(error) = config_error {
         return Err(error.into());
     }
-    let antigravity = is_antigravity_payload(payload);
     match args.action {
         HookCommand::Smoke => handle_smoke(global),
         HookCommand::SessionStart => Ok(handle_session_start(&ws, payload, antigravity)),

@@ -24,6 +24,7 @@ pub enum RefusalKind {
     MaxClaimAgeExceeded,
     ClaimPreparationChanged,
     ClaimRollbackFailed,
+    ClosingReviewReadOnly,
     GateRejected,
     InvalidInput,
     NotFound,
@@ -117,6 +118,10 @@ impl RefusalKind {
             Self::ClaimRollbackFailed => (
                 "claim_rollback_failed",
                 "The worktree could not be safely removed.",
+            ),
+            Self::ClosingReviewReadOnly => (
+                "closing_review_read_only",
+                "State-changing Anvil commands are disabled during a closing review.",
             ),
             Self::GateRejected => (
                 "evidence_gate_failed",

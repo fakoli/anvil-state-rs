@@ -134,6 +134,9 @@ fn try_run_internal_check_worker() -> Option<ExitCode> {
     if first.to_str() != Some("__run-check-worker") {
         return None;
     }
+    if anvil_actions::is_closing_process() {
+        return Some(ExitCode::FAILURE);
+    }
 
     let mut state_dir: Option<std::path::PathBuf> = None;
     let mut cwd: Option<std::path::PathBuf> = None;

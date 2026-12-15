@@ -462,7 +462,7 @@ pub(crate) fn action_error(refusal: Refusal) -> ApiError {
     use RefusalKind::*;
     let status = match refusal.kind {
         NotFound => StatusCode::NOT_FOUND,
-        ApprovalRequired => StatusCode::FORBIDDEN,
+        ApprovalRequired | ClosingReviewReadOnly => StatusCode::FORBIDDEN,
         InvalidInput | CoreError | ForceReasonRequired => StatusCode::BAD_REQUEST,
         StoreError => std::error::Error::source(&refusal)
             .and_then(|cause| cause.downcast_ref::<anvil_store::StoreError>())

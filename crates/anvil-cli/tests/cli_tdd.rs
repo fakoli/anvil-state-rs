@@ -10755,3 +10755,172 @@ Warn in prd show when a check names a missing test file or unavailable program.
         "expected exactly 2 warnings (missing test file + unavailable program), got: {warnings:?}"
     );
 }
+
+#[test]
+fn t109_closing_marker_refuses_state_mutations_and_keeps_reads_and_author_commands_working() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path();
+    let home = repo.to_str().unwrap();
+
+    // Set up an initialized workspace with an approved PRD and planned task via ordinary author commands.
+    let call = |args: &[&str]| lease_command(repo, "author", args, true)["data"].clone();
+    let init_data = call(&["init"]);
+    let state_dir = PathBuf::from(init_data["state_dir"].as_str().unwrap());
+    fs::write(repo.join("prd.md"), sample_prd_markdown("Closing Guard")).unwrap();
+    call(&["prd", "parse", "--file", "prd.md"]);
+    call(&["prd", "approve"]);
+    call(&["plan"]);
+
+    let events_path = state_dir.join("events.jsonl");
+    let before_events = fs::read_to_string(&events_path).unwrap().lines().count();
+    assert!(before_events > 0);
+
+    let closing_env = [("HOME", home), ("ANVIL_RS_CLOSING", "1")];
+
+    // Every state-changing command must fail closed with `closing_review_read_only`.
+    let blocked_commands: &[&[&str]] = &[
+        &["--json", "--actor", "reviewer", "claim", "T001"],
+        &[
+            "--json",
+            "--actor",
+            "reviewer",
+            "add",
+            "Disallowed small task",
+            "--check",
+            "cargo test",
+        ],
+        &["--json", "--actor", "reviewer", "release", "CLM-none"],
+        &[
+            "--json",
+            "--actor",
+            "reviewer",
+            "submit",
+            "T001",
+            "--cmd",
+            "cargo test",
+        ],
+        &[
+            "--json",
+            "--actor",
+            "reviewer",
+            "apply",
+            "T001",
+            "--decision",
+            "rejected",
+            "--rationale",
+            "should fail",
+        ],
+        &["--json", "--actor", "reviewer", "plan"],
+        &["--json", "--actor", "reviewer", "prd", "approve"],
+        &[
+            "--json", "--actor", "reviewer", "prd", "parse", "--file", "prd.md",
+        ],
+        &["--json", "--actor", "reviewer", "init"],
+        &[
+            "--json", "--actor", "reviewer", "doctor", "--repair", "--yes",
+        ],
+        &[
+            "--json",
+            "--actor",
+            "reviewer",
+            "packet",
+            "T001",
+            "--write-to-packets-dir",
+        ],
+        &["--json", "--actor", "reviewer", "snapshot", "create"],
+    ];
+
+    for args in blocked_commands {
+        let (ok, parsed, stdout, stderr) = run_cli_with_env(Some(repo), &closing_env, args);
+        assert!(
+            !ok,
+            "{args:?} must fail under ANVIL_RS_CLOSING: stdout={stdout} stderr={stderr}"
+        );
+        assert_eq!(parsed["ok"], false, "{args:?}: {parsed}");
+        assert_eq!(
+            parsed["error"]["code"],
+            RefusalKind::ClosingReviewReadOnly.code(),
+            "{args:?}: {parsed}"
+        );
+    }
+
+    // Stored event count must be completely unchanged after all blocked mutation attempts.
+    assert_eq!(
+        fs::read_to_string(&events_path).unwrap().lines().count(),
+        before_events,
+        "blocked commands under ANVIL_RS_CLOSING must not mutate events.jsonl"
+    );
+
+    // Read-only inspection commands remain available under ANVIL_RS_CLOSING and do not mutate state.
+    for args in [
+        &["--json", "status"][..],
+        &["--json", "list"],
+        &["--json", "show", "T001"],
+        &["--json", "next"],
+        &["--json", "prd", "list"],
+        &["--json", "prd", "show"],
+        &["--json", "doctor"],
+    ] {
+        let (ok, _, stdout, stderr) = run_cli_with_env(Some(repo), &closing_env, args);
+        assert!(
+            ok,
+            "read-only {args:?} must succeed under ANVIL_RS_CLOSING: stdout={stdout} stderr={stderr}"
+        );
+    }
+    assert_eq!(
+        fs::read_to_string(&events_path).unwrap().lines().count(),
+        before_events
+    );
+
+    // Ordinary author commands without ANVIL_RS_CLOSING remain available and advance state.
+    let claimed = call(&["claim", "T001"]);
+    assert_eq!(claimed["claim"]["task_id"], "T001");
+    assert!(
+        fs::read_to_string(&events_path).unwrap().lines().count() > before_events,
+        "ordinary author claim must record an event"
+    );
+
+    // F001 regression: `anvil-rs status` under ANVIL_RS_CLOSING=1 with a dead `Running` pending
+    // check row must NOT trigger check recovery, create runner.lock, or mutate events.jsonl.
+    let claim_id =
+        anvil_core::ClaimId::new(claimed["claim"]["claim_id"].as_str().unwrap()).unwrap();
+    let store = anvil_store::Store::open(&state_dir).unwrap();
+    store
+        .record_check_queued(
+            anvil_core::CheckQueuedData {
+                check_id: "chk-dead-closing-probe".to_owned(),
+                task_id: anvil_core::TaskId::new("T001").unwrap(),
+                claim_id: Some(claim_id),
+                commands: vec!["cargo test".to_owned()],
+                commit_sha: "0123456789abcdef0123456789abcdef01234567".to_owned(),
+                tree_sha: "fedcba9876543210fedcba9876543210fedcba98".to_owned(),
+                status: anvil_core::PendingCheckStatus::Running,
+                worker_attempts: 1,
+                worker_pid: Some(999_999_999),
+                fresh: false,
+            },
+            anvil_core::ActorId::new("author").unwrap(),
+            anvil_core::Timestamp::now(),
+        )
+        .unwrap();
+    let before_dead_status_events = fs::read_to_string(&events_path).unwrap().lines().count();
+    let runner_lock = state_dir.join("check-runner").join("runner.lock");
+    assert!(!runner_lock.exists());
+
+    let (ok, status_val, stdout, stderr) =
+        run_cli_with_env(Some(repo), &closing_env, &["--json", "status"]);
+    assert!(
+        ok,
+        "status with dead pending check under ANVIL_RS_CLOSING must succeed read-only: {stdout} {stderr}"
+    );
+    assert_eq!(status_val["ok"], true);
+    assert_eq!(
+        fs::read_to_string(&events_path).unwrap().lines().count(),
+        before_dead_status_events,
+        "status under ANVIL_RS_CLOSING must not recover dead checks or mutate events.jsonl"
+    );
+    assert!(
+        !runner_lock.exists(),
+        "status under ANVIL_RS_CLOSING must not acquire check-runner/runner.lock"
+    );
+}
