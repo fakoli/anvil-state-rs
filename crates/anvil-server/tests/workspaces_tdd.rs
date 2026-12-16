@@ -2117,14 +2117,18 @@ async fn workspaces_tdd_v04_t003_explicit_mapping_fresh_init_worktree_reuse_and_
     );
 
     // E. Ambiguous equal-specificity mappings fail closed with HTTP 409 `ambiguous_path_mapping`.
+    #[cfg(windows)]
+    let (host_a, host_b) = (r"C:\host\a", r"C:\host\b");
+    #[cfg(not(windows))]
+    let (host_a, host_b) = ("/host/a", "/host/b");
     let (st_ambig, ambig_err): (_, ApiV2ErrorEnvelope) = read_json(
         router
             .clone()
             .oneshot(post_open(json!({
                 "root": mounted_repo.to_string_lossy(),
                 "path_mappings": [
-                    { "host_prefix": "/host/a", "container_prefix": canon_ws.to_string_lossy() },
-                    { "host_prefix": "/host/b", "container_prefix": canon_ws.to_string_lossy() }
+                    { "host_prefix": host_a, "container_prefix": canon_ws.to_string_lossy() },
+                    { "host_prefix": host_b, "container_prefix": canon_ws.to_string_lossy() }
                 ]
             })))
             .await
