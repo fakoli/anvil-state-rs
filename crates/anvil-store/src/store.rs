@@ -6462,11 +6462,47 @@ pub(crate) fn sqlite_sidecar_path(db_path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(os)
 }
 
+/// Query `symlink_metadata` for a SQLite `-wal`/`-shm` sidecar file, retrying briefly on Windows
+/// if SQLite is concurrently unlinking the sidecar (`STATUS_DELETE_PENDING` -> `ERROR_ACCESS_DENIED`
+/// / `os error 5` or `ERROR_SHARING_VIOLATION` / `os error 32`). Genuine permanent permission errors
+/// still fail closed once retries are exhausted.
+pub(crate) fn inspect_sqlite_sidecar_metadata(
+    sidecar: &Path,
+) -> std::io::Result<Option<fs::Metadata>> {
+    #[cfg(windows)]
+    {
+        const MAX_ATTEMPTS: usize = 20;
+        for attempt in 0..MAX_ATTEMPTS {
+            match fs::symlink_metadata(sidecar) {
+                Ok(meta) => return Ok(Some(meta)),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(err)
+                    if attempt + 1 < MAX_ATTEMPTS && matches!(err.raw_os_error(), Some(5 | 32)) =>
+                {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(None)
+    }
+    #[cfg(not(windows))]
+    {
+        match fs::symlink_metadata(sidecar) {
+            Ok(meta) => Ok(Some(meta)),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+}
+
 pub(crate) fn inspect_sqlite_files(db_path: &Path) -> Result<bool, StoreError> {
     let main_exists = inspect_regular_file(db_path)?;
     for suffix in ["-wal", "-shm"] {
         let sidecar = sqlite_sidecar_path(db_path, suffix);
-        let _ = inspect_regular_file(&sidecar)?;
+        if let Some(meta) = inspect_sqlite_sidecar_metadata(&sidecar)? {
+            ensure_regular_metadata(&sidecar, &meta)?;
+        }
     }
     Ok(main_exists)
 }

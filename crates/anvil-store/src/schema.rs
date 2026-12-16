@@ -693,20 +693,16 @@ fn ensure_regular_sqlite_files_readonly(db_path: &Path) -> Result<(), StoreError
         let mut os = db_path.as_os_str().to_os_string();
         os.push(suffix);
         let sidecar = std::path::PathBuf::from(os);
-        match std::fs::symlink_metadata(&sidecar) {
-            Ok(smeta) => {
-                if smeta.file_type().is_symlink() || !smeta.is_file() {
-                    return Err(StoreError::Io(std::io::Error::new(
-                        std::io::ErrorKind::InvalidInput,
-                        format!(
-                            "refusing to open symlink or non-regular SQLite sidecar at {}",
-                            sidecar.display()
-                        ),
-                    )));
-                }
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(err) => return Err(StoreError::Io(err)),
+        if let Some(smeta) = crate::store::inspect_sqlite_sidecar_metadata(&sidecar)?
+            && (smeta.file_type().is_symlink() || !smeta.is_file())
+        {
+            return Err(StoreError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "refusing to open symlink or non-regular SQLite sidecar at {}",
+                    sidecar.display()
+                ),
+            )));
         }
     }
     Ok(())
