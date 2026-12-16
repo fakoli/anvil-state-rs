@@ -3,7 +3,9 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{Duration, Instant};
+#[cfg(unix)]
+use std::time::Duration;
+use std::time::Instant;
 
 use anvil_core::{ActorId, TaskId, WorktreeKind};
 use anvil_git::{
@@ -11,12 +13,13 @@ use anvil_git::{
     ClaimIsolationPlan, ClaimWorktreeRequest, GitCommandConfig, GitError, GitMountDiagnosticKind,
     GitRepo, IsolationAction, MergeCheckReport, MergeCheckStatus, OperatorForceConfirmation,
     OrphanWorktreeStatus, PreparedClaimWorktree, PriorClaimWorktree, RemovalBlockReason,
-    check_shared_tree_clean, diagnose_git_mount, format_agent_branch_name,
-    format_worktree_dir_name, inspect_git_mount_health, inspect_orphan_worktrees, merge_check,
-    plan_claim_isolation, prepare_claim_worktree, reconcile_orphan_worktrees,
-    redact_git_diagnostic_text, remove_orphan_worktree, resolve_claim_base,
+    check_shared_tree_clean, format_agent_branch_name, format_worktree_dir_name,
+    inspect_git_mount_health, inspect_orphan_worktrees, merge_check, plan_claim_isolation,
+    prepare_claim_worktree, reconcile_orphan_worktrees, remove_orphan_worktree, resolve_claim_base,
     rollback_created_claim_worktree, slugify_title,
 };
+#[cfg(unix)]
+use anvil_git::{diagnose_git_mount, redact_git_diagnostic_text};
 
 fn git_fixture(dir: &Path, args: &[&str]) -> String {
     let mut command = Command::new("git");

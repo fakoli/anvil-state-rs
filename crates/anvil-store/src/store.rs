@@ -7689,13 +7689,7 @@ fn create_repair_backup_locked(
             }
         }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            let mut builder = fs::DirBuilder::new();
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::DirBuilderExt;
-                builder.mode(0o700);
-            }
-            builder.create(&backups_root).map_err(|e| {
+            anvil_core::fs_safe::create_private_dir(&backups_root).map_err(|e| {
                 StoreError::Io(std::io::Error::new(
                     e.kind(),
                     format!(
@@ -7745,13 +7739,7 @@ fn create_repair_backup_locked(
             format!("repair-{ts_tag}-{attempt}")
         };
         let candidate = backups_root.join(name);
-        let mut builder = fs::DirBuilder::new();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            builder.mode(0o700);
-        }
-        match builder.create(&candidate) {
+        match anvil_core::fs_safe::create_private_dir(&candidate) {
             Ok(()) => {
                 #[cfg(unix)]
                 {
