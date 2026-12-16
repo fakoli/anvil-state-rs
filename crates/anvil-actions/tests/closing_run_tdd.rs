@@ -10,15 +10,21 @@
 //! `NotReviewed` recording + single example notice.
 
 use std::collections::BTreeMap;
+#[cfg(unix)]
 use std::ffi::OsString;
+#[cfg(unix)]
 use std::fs;
+#[cfg(unix)]
 use std::path::Path;
 
+#[cfg(unix)]
 use anvil_actions::agents::{
-    AgentHelperError, AllowlistedAgentCli, CLOSING_GUARD_ENV_VAR, NOT_REVIEWED_NO_REVIEWER_REASON,
-    NOTICE_CLOSING_NO_REVIEWER_SET, prepare_closing_review_command,
-    qualify_closing_reviewer_in_dir, record_missing_closing_reviewer,
-    validate_closing_reviewer_setting,
+    AgentHelperError, CLOSING_GUARD_ENV_VAR, prepare_closing_review_command,
+    qualify_closing_reviewer_in_dir,
+};
+use anvil_actions::agents::{
+    AllowlistedAgentCli, NOT_REVIEWED_NO_REVIEWER_REASON, NOTICE_CLOSING_NO_REVIEWER_SET,
+    record_missing_closing_reviewer, validate_closing_reviewer_setting,
 };
 use anvil_core::{
     ActorId, ApprovalAuthority, CLOSING_REVIEWER_EXAMPLE, ClosingResultIdentity,
