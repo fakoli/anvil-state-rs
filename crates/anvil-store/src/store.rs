@@ -6479,7 +6479,7 @@ pub(crate) fn inspect_sqlite_sidecar_metadata(
                 Err(err)
                     if attempt + 1 < MAX_ATTEMPTS && matches!(err.raw_os_error(), Some(5 | 32)) =>
                 {
-                    std::thread::sleep(Duration::from_millis(10));
+                    std::thread::sleep(std::time::Duration::from_millis(10));
                 }
                 Err(err) => return Err(err),
             }
