@@ -141,27 +141,40 @@ pub fn strip_windows_verbatim_drive_str(raw: &str) -> &str {
     raw
 }
 
-/// Return `true` when `raw` represents a Windows network UNC path (`\\?\UNC\...` or `\\server\...`).
+/// Return `true` when `raw` represents a Windows network UNC path (`\\?\UNC\...`,
+/// `\\.\UNC\...`, `\\server\...`, or slash-variant equivalents such as `//?/UNC/...`,
+/// `//./UNC/...`, `\/server\...`, and `/\server\...`).
 ///
 /// Local drive paths (`\\?\X:\...`, `X:\...`), volume-GUID paths (`\\?\Volume{...}\`),
-/// device namespace paths (`\\.\...`), and POSIX paths return `false`.
+/// non-UNC device paths (`\\.\pipe\...`), and POSIX paths return `false`.
 #[must_use]
 pub fn is_windows_unc_str(raw: &str) -> bool {
-    if let Some(rest) = raw.strip_prefix(r"\\?\") {
-        return rest
+    let bytes = raw.as_bytes();
+    if bytes.len() < 3 {
+        return false;
+    }
+    let is_sep = |b: u8| b == b'\\' || b == b'/';
+    if !is_sep(bytes[0]) || !is_sep(bytes[1]) {
+        return false;
+    }
+    let rest = &raw[2..];
+    if let Some(after_ns) = rest
+        .strip_prefix("?\\")
+        .or_else(|| rest.strip_prefix("?/"))
+        .or_else(|| rest.strip_prefix(".\\"))
+        .or_else(|| rest.strip_prefix("./"))
+    {
+        return after_ns
             .as_bytes()
             .get(..4)
-            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(br"UNC\"));
+            .is_some_and(|prefix| prefix[..3].eq_ignore_ascii_case(b"UNC") && is_sep(prefix[3]));
     }
-    if let Some(rest) = raw.strip_prefix(r"\\") {
-        return !rest.is_empty() && !rest.starts_with('?') && !rest.starts_with('.');
-    }
-    #[cfg(windows)]
-    if let Some(rest) = raw.strip_prefix("//") {
-        return !rest.is_empty()
+    let has_backslash_prefix = bytes[0] == b'\\' || bytes[1] == b'\\';
+    if has_backslash_prefix || cfg!(windows) {
+        return !rest.starts_with('?')
+            && !rest.starts_with('.')
             && !rest.starts_with('/')
-            && !rest.starts_with('?')
-            && !rest.starts_with('.');
+            && !rest.starts_with('\\');
     }
     false
 }

@@ -2486,6 +2486,12 @@ fn windows_verbatim_drive_normalization_and_unc_detection_preserve_boundaries() 
     assert!(is_windows_unc_str(r"\\fileserver\share\wt"));
     assert!(is_windows_unc_str(r"\\?\UNC\fileserver\share\wt"));
     assert!(is_windows_unc_str(r"\\?\unc\fileserver\share\wt"));
+    assert!(is_windows_unc_str(r"\\.\UNC\fileserver\share\wt"));
+    assert!(is_windows_unc_str(r"\\.\UNC/fileserver/share/wt"));
+    assert!(is_windows_unc_str("//?/UNC/fileserver/share/wt"));
+    assert!(is_windows_unc_str("//./UNC/fileserver/share/wt"));
+    assert!(is_windows_unc_str(r"\/fileserver\share\wt"));
+    assert!(is_windows_unc_str(r"/\fileserver\share\wt"));
     assert!(!is_windows_unc_str(r"\\?\C:\Users\runner\repo"));
     assert!(!is_windows_unc_str(r"\\?\Volume{1234}\repo"));
     assert!(!is_windows_unc_str(r"\\.\pipe\anvil"));

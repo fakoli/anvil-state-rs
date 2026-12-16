@@ -2272,19 +2272,20 @@ fn validate_branch_for_creation(repo: &GitRepo, branch: &str) -> Result<(), GitE
 }
 
 fn anchor_worktree_target_path(custom: &Path, siblings: &Path) -> Result<PathBuf, GitError> {
-    if custom.file_name().is_none()
-        || custom
+    let normalized = strip_windows_verbatim_drive_prefix(custom);
+    if normalized.file_name().is_none()
+        || normalized
             .components()
             .any(|part| matches!(part, Component::ParentDir))
-        || (!custom.is_absolute()
-            && (custom.has_root()
-                || matches!(custom.components().next(), Some(Component::Prefix(_)))))
+        || (!normalized.is_absolute()
+            && (normalized.has_root()
+                || matches!(normalized.components().next(), Some(Component::Prefix(_)))))
     {
         return Err(GitError::InvalidInput(
             "choose a worktree directory without parent traversal".to_owned(),
         ));
     }
-    let target: PathBuf = strip_windows_verbatim_drive_prefix(custom)
+    let target: PathBuf = normalized
         .components()
         .filter(|part| !matches!(part, Component::CurDir))
         .collect();
@@ -2348,8 +2349,8 @@ fn validate_target_path_for_creation(
                 Err(error) => return Err(error.into()),
             },
             Err(error) if error.kind() == ErrorKind::NotFound => {
-                // Resolve the existing parent before creating anything. Windows
-                // canonical paths carry a verbatim prefix, and case can differ.
+                // Resolve the existing parent before creating anything; `canonicalize_local_path`
+                // normalizes drive case and strips local Windows verbatim prefixes.
                 let ancestor = cursor.parent().ok_or_else(|| {
                     GitError::InvalidInput(
                         "worktree target must have an existing ancestor".to_owned(),
