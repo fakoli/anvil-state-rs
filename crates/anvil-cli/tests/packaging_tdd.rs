@@ -4462,3 +4462,238 @@ pub fn demo() -> Result<(), &'static str> {
         String::from_utf8_lossy(&reasoned_ok.stderr)
     );
 }
+
+fn reject_closing_or_known_problem_bleed(surface: &str, text: &str) -> Result<(), String> {
+    let lower = text.to_ascii_lowercase();
+    for forbidden in [
+        "prd close",
+        "closing review",
+        "closing_reviewer",
+        "anvil_rs_closing",
+        "known_problems",
+        "known problems",
+        "deferred_faults",
+        "deferred faults",
+        "follow_up_issues",
+        "leave_for_later",
+    ] {
+        if lower.contains(forbidden) {
+            return Err(format!(
+                "{surface} must not contain closing instruction or known-problems field `{forbidden}`"
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn t005_guide_packet_and_submit_exclude_closing_instructions_and_known_problems() {
+    // Negative self-checks: prove the boundary scanner rejects closing/known-problem bleed.
+    assert!(reject_closing_or_known_problem_bleed("fixture", "Run `anvil-rs prd close`").is_err());
+    assert!(reject_closing_or_known_problem_bleed("fixture", "{\"known_problems\": []}").is_err());
+    assert!(
+        reject_closing_or_known_problem_bleed("fixture", "Report known problems for later")
+            .is_err()
+    );
+    assert!(reject_closing_or_known_problem_bleed("fixture", "closing_reviewer: claude").is_err());
+
+    // 1) Agent guide (`skills/anvil/SKILL.md`) must stay free of closing instructions & known problems.
+    let guide = fs::read_to_string(repo_root().join(AGENT_GUIDE)).expect(AGENT_GUIDE);
+    reject_closing_or_known_problem_bleed(AGENT_GUIDE, &guide).unwrap();
+
+    // 2) `anvil-rs submit --help` must stay free of closing instructions & known-problem flags.
+    let sandbox = guide_sandbox();
+    let submit_help = sandbox_command(&sandbox)
+        .args(["submit", "--help"])
+        .output()
+        .expect("run anvil-rs submit --help");
+    assert!(submit_help.status.success());
+    let submit_help_text = String::from_utf8_lossy(&submit_help.stdout);
+    reject_closing_or_known_problem_bleed("submit --help", &submit_help_text).unwrap();
+
+    // 3) Real `anvil-rs packet` (text + JSON) and `anvil-rs submit` (JSON) must stay silent about closing.
+    let repo = sandbox.path().join("repo");
+    let git_ok = Command::new("git")
+        .current_dir(&repo)
+        .args(["init", "-q", "-b", "main"])
+        .status()
+        .expect("git init");
+    assert!(git_ok.success());
+    fs::write(repo.join("README.md"), "# Packaging T005\n").unwrap();
+    assert!(
+        Command::new("git")
+            .current_dir(&repo)
+            .env("GIT_AUTHOR_NAME", "Anvil Test")
+            .env("GIT_AUTHOR_EMAIL", "anvil@example.test")
+            .env("GIT_COMMITTER_NAME", "Anvil Test")
+            .env("GIT_COMMITTER_EMAIL", "anvil@example.test")
+            .args(["add", "README.md"])
+            .status()
+            .expect("git add")
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .current_dir(&repo)
+            .env("GIT_AUTHOR_NAME", "Anvil Test")
+            .env("GIT_AUTHOR_EMAIL", "anvil@example.test")
+            .env("GIT_COMMITTER_NAME", "Anvil Test")
+            .env("GIT_COMMITTER_EMAIL", "anvil@example.test")
+            .args(["commit", "-q", "-m", "init"])
+            .status()
+            .expect("git commit")
+            .success()
+    );
+
+    let prd_path = repo.join("prd.md");
+    fs::write(
+        &prd_path,
+        "# Packaging Boundary PRD\n\n\
+## Summary\n\
+Check packet and submit boundary.\n\n\
+## Goals\n\
+- Keep ordinary work quiet about closing.\n\n\
+## Requirements\n\
+- R001: Ordinary task workflow.\n\n\
+## Features\n\
+### F001: Core\n\
+Core.\n\n\
+**Requirements:** R001\n\n\
+## Tasks\n\
+### T001: Core work\n\
+**Feature:** F001\n\
+**Likely files:** README.md\n\n\
+**Acceptance criteria:**\n\
+- Works.\n\n\
+**Verification:**\n\
+- `git diff --check && echo ok`\n",
+    )
+    .unwrap();
+
+    assert!(
+        sandbox_command(&sandbox)
+            .args(["init"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        sandbox_command(&sandbox)
+            .args(["prd", "parse", "--file", prd_path.to_str().unwrap()])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        sandbox_command(&sandbox)
+            .args(["prd", "approve"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        sandbox_command(&sandbox)
+            .args(["plan"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let sandbox_git_cmd = |dir: &Path| {
+        let mut cmd = sandbox_command(&sandbox);
+        cmd.current_dir(dir);
+        for key in ["PATH", "SystemRoot", "COMSPEC", "PATHEXT", "TEMP", "TMP"] {
+            if let Some(val) = std::env::var_os(key) {
+                cmd.env(key, val);
+            }
+        }
+        cmd
+    };
+
+    let claim_out = sandbox_git_cmd(&repo)
+        .args(["--json", "--actor", "builder", "claim", "T001"])
+        .output()
+        .unwrap();
+    assert!(
+        claim_out.status.success(),
+        "claim failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&claim_out.stdout),
+        String::from_utf8_lossy(&claim_out.stderr)
+    );
+    let claim_val: Value = serde_json::from_slice(&claim_out.stdout).expect("valid claim JSON");
+    let wt_path = claim_val["data"]["worktree_path"]
+        .as_str()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| repo.clone());
+
+    let packet_text_out = sandbox_git_cmd(&wt_path)
+        .args(["packet", "T001"])
+        .output()
+        .unwrap();
+    assert!(packet_text_out.status.success());
+    reject_closing_or_known_problem_bleed(
+        "packet text",
+        &String::from_utf8_lossy(&packet_text_out.stdout),
+    )
+    .unwrap();
+
+    let packet_json_out = sandbox_git_cmd(&wt_path)
+        .args(["--json", "packet", "T001"])
+        .output()
+        .unwrap();
+    assert!(packet_json_out.status.success());
+    reject_closing_or_known_problem_bleed(
+        "packet --json",
+        &String::from_utf8_lossy(&packet_json_out.stdout),
+    )
+    .unwrap();
+
+    // Commit a clean change in the claimed worktree so `submit --wait` runs real checks and produces a real `ok: true` submit payload.
+    fs::write(wt_path.join("README.md"), "# Packaging T005 updated\n").unwrap();
+    assert!(
+        Command::new("git")
+            .current_dir(&wt_path)
+            .env("GIT_AUTHOR_NAME", "Anvil Test")
+            .env("GIT_AUTHOR_EMAIL", "anvil@example.test")
+            .env("GIT_COMMITTER_NAME", "Anvil Test")
+            .env("GIT_COMMITTER_EMAIL", "anvil@example.test")
+            .args(["add", "README.md"])
+            .status()
+            .expect("git add updated README")
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .current_dir(&wt_path)
+            .env("GIT_AUTHOR_NAME", "Anvil Test")
+            .env("GIT_AUTHOR_EMAIL", "anvil@example.test")
+            .env("GIT_COMMITTER_NAME", "Anvil Test")
+            .env("GIT_COMMITTER_EMAIL", "anvil@example.test")
+            .args(["commit", "-q", "-m", "implement T001"])
+            .status()
+            .expect("git commit updated README")
+            .success()
+    );
+
+    let submit_json_out = sandbox_git_cmd(&wt_path)
+        .args(["--json", "--actor", "builder", "submit", "T001", "--wait"])
+        .output()
+        .unwrap();
+    let submit_stdout = String::from_utf8_lossy(&submit_json_out.stdout);
+    let submit_stderr = String::from_utf8_lossy(&submit_json_out.stderr);
+    assert!(
+        submit_json_out.status.success(),
+        "real submit --wait must succeed; stdout={submit_stdout} stderr={submit_stderr}"
+    );
+    let submit_val: Value = serde_json::from_str(&submit_stdout).expect("valid submit JSON");
+    assert_eq!(submit_val["ok"], true);
+    assert!(submit_val["data"]["checks"].is_array());
+    reject_closing_or_known_problem_bleed("submit --json", &submit_stdout).unwrap();
+
+    // 4) MCP inventory still has exactly 11 tools (zero new tools).
+    let server = anvil_mcp::AnvilMcpServer::new_with_env(Default::default(), |_| None);
+    let visible_tools = server.visible_tool_names();
+    assert_eq!(visible_tools.len(), 11);
+    for tool_name in &visible_tools {
+        reject_closing_or_known_problem_bleed("MCP tool name", tool_name).unwrap();
+    }
+}

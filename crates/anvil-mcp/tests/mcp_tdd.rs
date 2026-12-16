@@ -5453,3 +5453,534 @@ async fn gap_new_18_t111_mcp_status_and_show_prd_match_topological_order_and_unm
     let _ = home;
     client.shutdown().await;
 }
+
+#[tokio::test]
+async fn t005_mcp_status_and_show_prd_expose_all_delivery_states_and_zero_new_tools() {
+    use std::collections::BTreeMap;
+
+    use anvil_core::{
+        CheckCompletedData, CheckOutcomeKind, CheckReuseInputs, ClaimId,
+        ClosingFindingRecordedData, ClosingFindingStatus, ClosingFindingTestPhase,
+        ClosingFindingTestRecordedData, ClosingOwnerDecisionKind, ClosingOwnerDecisionRecordedData,
+        ClosingRequirementResult, ClosingRequirementStatus, ClosingResultIdentity,
+        ClosingReviewRecordedData, ClosingReviewStatus, PrdId, TaskId,
+    };
+    use anvil_store::ClaimTaskInput;
+
+    let temp = tempfile::tempdir().unwrap();
+    let repo_dir = temp.path().join("repo");
+    let home = temp.path().join("home");
+    fs::create_dir_all(&repo_dir).unwrap();
+    fs::create_dir_all(&home).unwrap();
+    git(&repo_dir, &["init", "-q", "-b", "main"]);
+    git(&repo_dir, &["config", "user.name", "Anvil Test"]);
+    git(&repo_dir, &["config", "user.email", "anvil@example.test"]);
+    fs::write(repo_dir.join("README.md"), "# MCP delivery test\n").unwrap();
+    git(&repo_dir, &["add", "README.md"]);
+    git(&repo_dir, &["commit", "-q", "-m", "initial commit"]);
+
+    let state_dir = init_fixture(&repo_dir, &home);
+    let mut env_map = BTreeMap::new();
+    env_map.insert("HOME".to_owned(), home.to_string_lossy().into_owned());
+    env_map.insert(
+        "ANVIL_RS_STATE_DIR".to_owned(),
+        state_dir.to_string_lossy().into_owned(),
+    );
+    let mut client = LiveMcpClient::spawn(
+        McpServerConfig {
+            project_root: Some(repo_dir.clone()),
+            ..Default::default()
+        },
+        env_map.clone(),
+    )
+    .await;
+
+    // AC2: MCP tool inventory reports zero new tools (still 11), and `submit` schema has no closing/known-problem fields.
+    let tools = client.list_tools().await;
+    assert_eq!(
+        tools.len(),
+        anvil_mcp::TOTAL_TOOL_COUNT,
+        "MCP tool count must remain {} (zero new closing tools)",
+        anvil_mcp::TOTAL_TOOL_COUNT
+    );
+    let submit_tool = tools
+        .iter()
+        .find(|t| t["name"] == "submit")
+        .expect("submit tool present");
+    let submit_schema_lower = submit_tool.to_string().to_ascii_lowercase();
+    for forbidden in [
+        "closing_review",
+        "closing_reviewer",
+        "known_problems",
+        "deferred_faults",
+    ] {
+        assert!(
+            !submit_schema_lower.contains(forbidden),
+            "MCP submit schema must not expose `{forbidden}`"
+        );
+    }
+
+    let prd_md = "# Delivery MCP PRD\n\n\
+## Summary\n\
+Verify MCP delivery projection.\n\n\
+## Goals\n\
+- Expose shared R012 delivery state.\n\n\
+## Requirements\n\
+- R001: Primary flow.\n\
+- R002: Secondary flow.\n\
+- R003: Third flow.\n\
+- R004: Fourth flow.\n\n\
+## Features\n\
+### F001: Core\n\
+Core feature.\n\n\
+**Requirements:** R001, R002, R003, R004\n\n\
+## Tasks\n\
+### T001: Implement feature\n\
+**Feature:** F001\n\
+**Likely files:** README.md\n\n\
+**Acceptance criteria:**\n\
+- Works.\n\n\
+**Verification:**\n\
+- `cargo test --locked -p demo`\n";
+    let prd_file = repo_dir.join("PRD-default.md");
+    fs::write(&prd_file, prd_md).unwrap();
+    client
+        .call_ok(
+            "parse_prd",
+            json!({"id": "PRD-default", "file": prd_file.to_str().unwrap()}),
+        )
+        .await;
+
+    let store = Store::open(&state_dir).unwrap();
+    let actor = ActorId::new("human:owner").unwrap();
+    let now = Timestamp::now();
+    let prd_id = PrdId::new("PRD-default").unwrap();
+    let auth = ApprovalAuthority::human_confirmed(actor.clone());
+    store
+        .transition_prd(
+            &prd_id,
+            anvil_core::PrdStatus::Reviewed,
+            None,
+            None,
+            actor.clone(),
+            now,
+        )
+        .unwrap();
+    store
+        .transition_prd(
+            &prd_id,
+            anvil_core::PrdStatus::Approved,
+            None,
+            Some(&auth),
+            actor.clone(),
+            now.checked_add_secs(1).unwrap(),
+        )
+        .unwrap();
+    anvil_actions::plan::plan_approved(
+        &store,
+        &prd_id,
+        false,
+        actor.clone(),
+        now.checked_add_secs(2).unwrap(),
+    )
+    .unwrap();
+
+    // 1) BUILDING
+    let st = client.call_ok("status", json!({})).await;
+    let shown = client
+        .call_ok("show_prd", json!({"prd": "PRD-default"}))
+        .await;
+    assert_eq!(st["prds"][0]["delivery"]["state"], "building");
+    assert_eq!(shown["delivery"]["state"], "building");
+    assert!(st["prds"][0]["delivery"].get("findings").is_none());
+
+    // 2) WAITING_TO_LAND with waiter progress telemetry
+    git(&repo_dir, &["checkout", "-q", "-b", "feat/t001"]);
+    fs::write(repo_dir.join("README.md"), "# Updated feature\n").unwrap();
+    git(&repo_dir, &["add", "README.md"]);
+    git(&repo_dir, &["commit", "-q", "-m", "implement T001"]);
+    let unlanded_sha = git(&repo_dir, &["rev-parse", "HEAD"]);
+    let unlanded_tree = git(&repo_dir, &["rev-parse", "HEAD^{tree}"]);
+    git(&repo_dir, &["checkout", "-q", "main"]);
+
+    let t001 = TaskId::new("T001").unwrap();
+    let claim_id = ClaimId::new("CLM-t005-t001").unwrap();
+    store
+        .claim_task(ClaimTaskInput {
+            claim_id: claim_id.clone(),
+            task_id: t001.clone(),
+            holder: actor.clone(),
+            lease_ttl_secs: 3600,
+            max_claim_age_secs: 7200,
+            identity: Default::default(),
+            now: now.checked_add_secs(3).unwrap(),
+        })
+        .unwrap();
+    let reuse_inputs = CheckReuseInputs {
+        tree: unlanded_tree.clone(),
+        command: "cargo test --locked -p demo".to_owned(),
+        working_dir_rel: ".".to_owned(),
+        os: format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH),
+        program_version: "test".to_owned(),
+        setup_commands: Vec::new(),
+        check_env: BTreeMap::new(),
+    };
+    let reuse_key = reuse_inputs.reuse_key().unwrap();
+    let _ = store
+        .commit_automatic_submit_pass(
+            &t001,
+            Some(&claim_id),
+            vec![CheckCompletedData {
+                result_id: "CHKRES-t005-1".to_owned(),
+                check_id: None,
+                task_id: t001.clone(),
+                claim_id: Some(claim_id.clone()),
+                commit_sha: Some(unlanded_sha.clone()),
+                reuse_inputs,
+                reuse_key,
+                outcome: CheckOutcomeKind::Passed,
+                exit_code: Some(0),
+                test_count: Some(1),
+                duration_ms: 5,
+                output_extract: "ok".to_owned(),
+                next_step: None,
+                reused_from_result_id: None,
+                attempt_count: 1,
+            }],
+            actor.clone(),
+            now.checked_add_secs(4).unwrap(),
+        )
+        .unwrap();
+
+    let runner_dir = state_dir.join("check-runner");
+    fs::create_dir_all(&runner_dir).unwrap();
+    fs::write(
+        runner_dir.join("closing-waiter.state"),
+        format!(
+            "version=1\npid=999999\nrunning=false\nlast_fetch_at={}\nlast_fetch_ok=false\nlast_fetch_error=fetch timed out\nconsecutive_fetch_failures=1\nfetch_failure_notice_emitted=false\nprd_wait_since=PRD-default={}\n",
+            now.to_rfc3339_z(),
+            now.to_rfc3339_z()
+        ),
+    )
+    .unwrap();
+
+    let st = client.call_ok("status", json!({})).await;
+    let shown = client
+        .call_ok("show_prd", json!({"prd": "PRD-default"}))
+        .await;
+    assert_eq!(st["prds"][0]["delivery"]["state"], "waiting_to_land");
+    assert_eq!(shown["delivery"]["state"], "waiting_to_land");
+    assert_eq!(
+        st["prds"][0]["delivery"]["progress"]["last_fetch_error"],
+        "fetch timed out"
+    );
+    assert_eq!(
+        shown["delivery"]["progress"]["last_fetch_error"],
+        "fetch timed out"
+    );
+    assert_eq!(
+        st["prds"][0]["delivery"]["progress"]["runner_running"],
+        false
+    );
+    assert!(st["prds"][0]["delivery"]["progress"]["pending_age_secs"].is_u64());
+
+    // 3a) NOT_REVIEWED: merge feat/t001 onto main before any closing review is recorded.
+    git(&repo_dir, &["merge", "-q", "--ff-only", "feat/t001"]);
+    let landed_sha = git(&repo_dir, &["rev-parse", "HEAD"]);
+    let st_norev = client.call_ok("status", json!({})).await;
+    let shown_norev = client
+        .call_ok("show_prd", json!({"prd": "PRD-default"}))
+        .await;
+    assert_eq!(st_norev["prds"][0]["delivery"]["state"], "not_reviewed");
+    assert_eq!(shown_norev["delivery"]["state"], "not_reviewed");
+
+    // 3b) IN_REVIEW: record Due closing review.
+    let mut task_commits = BTreeMap::new();
+    task_commits.insert(t001.clone(), landed_sha.clone());
+    let ident = ClosingResultIdentity {
+        prd_id: prd_id.clone(),
+        approved_revision: 1,
+        task_commits: task_commits.clone(),
+    };
+    let review_id = ident.review_id().unwrap();
+    let result_key = ident.result_key().unwrap();
+    let _ = store
+        .record_closing_review(
+            ClosingReviewRecordedData {
+                review_id: review_id.clone(),
+                prd_id: prd_id.clone(),
+                approved_revision: 1,
+                result_key: result_key.clone(),
+                task_commits: task_commits.clone(),
+                integrated_commit: landed_sha.clone(),
+                status: ClosingReviewStatus::Due,
+                manual: false,
+                reason: None,
+                requirement_results: Vec::new(),
+            },
+            actor.clone(),
+            now.checked_add_secs(5).unwrap(),
+        )
+        .unwrap();
+
+    let st = client.call_ok("status", json!({})).await;
+    let shown = client
+        .call_ok("show_prd", json!({"prd": "PRD-default"}))
+        .await;
+    assert_eq!(st["prds"][0]["delivery"]["state"], "in_review");
+    assert_eq!(shown["delivery"]["state"], "in_review");
+    assert_eq!(shown["delivery"]["review_id"], review_id);
+
+    // 4) OPEN_FINDINGS with test command, test run, linked task, and counts
+    let _ = store
+        .record_closing_review(
+            ClosingReviewRecordedData {
+                review_id: review_id.clone(),
+                prd_id: prd_id.clone(),
+                approved_revision: 1,
+                result_key,
+                task_commits,
+                integrated_commit: landed_sha.clone(),
+                status: ClosingReviewStatus::Completed,
+                manual: false,
+                reason: None,
+                requirement_results: vec![
+                    ClosingRequirementResult {
+                        requirement_id: "R001".to_owned(),
+                        status: ClosingRequirementStatus::Shown,
+                        test_command: Some("cargo test --locked r001".to_owned()),
+                        reason: None,
+                    },
+                    ClosingRequirementResult {
+                        requirement_id: "R002".to_owned(),
+                        status: ClosingRequirementStatus::NotShown,
+                        test_command: None,
+                        reason: None,
+                    },
+                    ClosingRequirementResult {
+                        requirement_id: "R003".to_owned(),
+                        status: ClosingRequirementStatus::ReportedNotMet,
+                        test_command: None,
+                        reason: Some("no failing test".to_owned()),
+                    },
+                    ClosingRequirementResult {
+                        requirement_id: "R004".to_owned(),
+                        status: ClosingRequirementStatus::Broken,
+                        test_command: Some("cargo test --locked r004_fail".to_owned()),
+                        reason: None,
+                    },
+                ],
+            },
+            actor.clone(),
+            now.checked_add_secs(6).unwrap(),
+        )
+        .unwrap();
+
+    let linked_task = TaskId::new("T002").unwrap();
+    let _ = store
+        .record_closing_finding(
+            ClosingFindingRecordedData {
+                review_id: review_id.clone(),
+                finding_id: "F001".to_owned(),
+                prd_id: prd_id.clone(),
+                requirement_id: Some("R004".to_owned()),
+                title: "Missing flush on close".to_owned(),
+                user_impact: "Trailing record lost.".to_owned(),
+                test_command: "cargo test --locked r004_fail".to_owned(),
+                status: ClosingFindingStatus::Linked,
+                high_impact: false,
+                status_reason: None,
+                test_commit_ref: Some(landed_sha.clone()),
+                linked_task_id: Some(linked_task.clone()),
+                disputed_reason: None,
+            },
+            actor.clone(),
+            now.checked_add_secs(7).unwrap(),
+        )
+        .unwrap();
+    let _ = store
+        .record_closing_finding_test(
+            ClosingFindingTestRecordedData {
+                review_id: review_id.clone(),
+                finding_id: "F001".to_owned(),
+                prd_id: prd_id.clone(),
+                phase: ClosingFindingTestPhase::Confirmation,
+                run_number: 1,
+                commit_sha: landed_sha.clone(),
+                command: "cargo test --locked r004_fail".to_owned(),
+                outcome: CheckOutcomeKind::CheckFailed,
+                exit_code: Some(101),
+                test_count: Some(1),
+                output_extract: "assertion failed: trailing record missing".to_owned(),
+                duration_ms: 15,
+            },
+            actor.clone(),
+            now.checked_add_secs(8).unwrap(),
+        )
+        .unwrap();
+    let _ = store
+        .record_closing_finding(
+            ClosingFindingRecordedData {
+                review_id: review_id.clone(),
+                finding_id: "F002".to_owned(),
+                prd_id: prd_id.clone(),
+                requirement_id: None,
+                title: "Outside-PRD warning".to_owned(),
+                user_impact: "Cosmetic only.".to_owned(),
+                test_command: "cargo test --locked outside_warn".to_owned(),
+                status: ClosingFindingStatus::AwaitingOwner,
+                high_impact: true,
+                status_reason: None,
+                test_commit_ref: Some(landed_sha.clone()),
+                linked_task_id: None,
+                disputed_reason: None,
+            },
+            actor.clone(),
+            now.checked_add_secs(9).unwrap(),
+        )
+        .unwrap();
+
+    let st = client.call_ok("status", json!({})).await;
+    let shown = client
+        .call_ok("show_prd", json!({"prd": "PRD-default"}))
+        .await;
+    assert_eq!(st["prds"][0]["delivery"]["state"], "open_findings");
+    assert_eq!(shown["delivery"]["state"], "open_findings");
+    assert_eq!(
+        st["prds"][0]["delivery"]["counts"],
+        shown["delivery"]["counts"]
+    );
+    assert_eq!(shown["delivery"]["counts"]["confirmed_open_findings"], 2);
+    assert_eq!(shown["delivery"]["counts"]["requirements_shown"], 1);
+    assert_eq!(shown["delivery"]["counts"]["requirements_not_shown"], 1);
+    assert_eq!(
+        shown["delivery"]["counts"]["requirements_reported_not_met"],
+        1
+    );
+    assert_eq!(shown["delivery"]["counts"]["requirements_broken"], 1);
+    assert!(st["prds"][0]["delivery"].get("findings").is_none());
+    let f001 = shown["delivery"]["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["finding_id"] == "F001")
+        .unwrap();
+    assert_eq!(f001["test_command"], "cargo test --locked r004_fail");
+    assert_eq!(f001["linked_task_id"], "T002");
+    assert_eq!(f001["test_runs"][0]["outcome"], "check_failed");
+
+    // 5) DELIVERED (resolve F001, leave F002 by owner, keep outside-PRD F003 Confirmed -> still delivered)
+    let _ = store
+        .record_closing_finding(
+            ClosingFindingRecordedData {
+                review_id: review_id.clone(),
+                finding_id: "F001".to_owned(),
+                prd_id: prd_id.clone(),
+                requirement_id: Some("R004".to_owned()),
+                title: "Missing flush on close".to_owned(),
+                user_impact: "Trailing record lost.".to_owned(),
+                test_command: "cargo test --locked r004_fail".to_owned(),
+                status: ClosingFindingStatus::Resolved,
+                high_impact: false,
+                status_reason: Some("verified".to_owned()),
+                test_commit_ref: Some(landed_sha.clone()),
+                linked_task_id: Some(linked_task),
+                disputed_reason: None,
+            },
+            actor.clone(),
+            now.checked_add_secs(10).unwrap(),
+        )
+        .unwrap();
+    let _ = store
+        .record_closing_owner_decision(
+            ClosingOwnerDecisionRecordedData {
+                review_id: review_id.clone(),
+                finding_id: "F002".to_owned(),
+                prd_id: prd_id.clone(),
+                decision: ClosingOwnerDecisionKind::LeaveIt,
+                reason: "Accepted legacy behavior".to_owned(),
+                created_task_id: None,
+            },
+            actor.clone(),
+            now.checked_add_secs(11).unwrap(),
+        )
+        .unwrap();
+    let _ = store
+        .record_closing_finding(
+            ClosingFindingRecordedData {
+                review_id: review_id.clone(),
+                finding_id: "F002".to_owned(),
+                prd_id: prd_id.clone(),
+                requirement_id: None,
+                title: "Outside-PRD warning".to_owned(),
+                user_impact: "Cosmetic only.".to_owned(),
+                test_command: "cargo test --locked outside_warn".to_owned(),
+                status: ClosingFindingStatus::LeftByOwner,
+                high_impact: true,
+                status_reason: Some("left by owner".to_owned()),
+                test_commit_ref: Some(landed_sha.clone()),
+                linked_task_id: None,
+                disputed_reason: None,
+            },
+            actor.clone(),
+            now.checked_add_secs(12).unwrap(),
+        )
+        .unwrap();
+    let _ = store
+        .record_closing_finding(
+            ClosingFindingRecordedData {
+                review_id,
+                finding_id: "F003".to_owned(),
+                prd_id,
+                requirement_id: None,
+                title: "Unrelated outside-PRD fault".to_owned(),
+                user_impact: "Outside PRD.".to_owned(),
+                test_command: "cargo test --locked outside_fault".to_owned(),
+                status: ClosingFindingStatus::Confirmed,
+                high_impact: false,
+                status_reason: None,
+                test_commit_ref: Some(landed_sha.clone()),
+                linked_task_id: None,
+                disputed_reason: None,
+            },
+            actor.clone(),
+            now.checked_add_secs(13).unwrap(),
+        )
+        .unwrap();
+
+    let st = client.call_ok("status", json!({})).await;
+    let shown = client
+        .call_ok("show_prd", json!({"prd": "PRD-default"}))
+        .await;
+    assert_eq!(st["prds"][0]["delivery"]["state"], "delivered");
+    assert_eq!(shown["delivery"]["state"], "delivered");
+    let f002 = shown["delivery"]["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["finding_id"] == "F002")
+        .unwrap();
+    assert_eq!(f002["owner_decision"]["decision"], "leave_it");
+    assert_eq!(f002["owner_decision"]["reason"], "Accepted legacy behavior");
+
+    // 6) ANVIL_RS_CLOSING=1 read-only inspection still returns identical delivery state.
+    let mut closing_env = env_map;
+    closing_env.insert("ANVIL_RS_CLOSING".to_owned(), "1".to_owned());
+    let mut closing_client = LiveMcpClient::spawn(
+        McpServerConfig {
+            project_root: Some(repo_dir.clone()),
+            ..Default::default()
+        },
+        closing_env,
+    )
+    .await;
+    let ro_status = closing_client.call_ok("status", json!({})).await;
+    let ro_show = closing_client
+        .call_ok("show_prd", json!({"prd": "PRD-default"}))
+        .await;
+    assert_eq!(ro_status["prds"][0]["delivery"]["state"], "delivered");
+    assert_eq!(ro_show["delivery"]["state"], "delivered");
+
+    closing_client.shutdown().await;
+    client.shutdown().await;
+}
