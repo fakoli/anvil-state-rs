@@ -10111,7 +10111,7 @@ async fn t107_closing_delivery_projection_inbox_and_authenticated_owner_decision
                 high_impact: true,
                 test_commit_ref: None,
                 status: ClosingFindingStatus::AwaitingOwner,
-                status_reason: None,
+                status_reason: Some("routed to owner inbox as high-impact".to_owned()),
                 linked_task_id: None,
                 disputed_reason: None,
             },
@@ -10224,7 +10224,7 @@ async fn t107_closing_delivery_projection_inbox_and_authenticated_owner_decision
                 high_impact: true,
                 test_commit_ref: Some("refs/anvil/closing/CR-active-002/F001".to_owned()),
                 status: ClosingFindingStatus::AwaitingOwner,
-                status_reason: None,
+                status_reason: Some("routed to owner inbox as high-impact".to_owned()),
                 linked_task_id: None,
                 disputed_reason: None,
             },
@@ -10338,7 +10338,17 @@ async fn t107_closing_delivery_projection_inbox_and_authenticated_owner_decision
         .find(|f| f.finding_id == "F001")
         .expect("F001 in PRD delivery");
     assert_eq!(f1_doc.test_runs.len(), 1);
+    assert!(f1_doc.unconfirmed_reason.is_none());
     assert!(!f1_doc.test_runs[0].passed);
+    let f3_doc = delivery_open
+        .findings
+        .iter()
+        .find(|f| f.finding_id == "F003")
+        .expect("F003 in PRD delivery");
+    assert_eq!(
+        f3_doc.unconfirmed_reason.as_deref(),
+        Some("failed only once")
+    );
     assert!(
         !f1_doc.test_runs[0]
             .output_extract
@@ -10520,11 +10530,15 @@ async fn t107_closing_delivery_projection_inbox_and_authenticated_owner_decision
         .list_closing_finding_tests(Some(active_review_id), Some("F002"))
         .unwrap()
         .len();
+    let long_multiline_reason = format!(
+        "Disputed test targets deprecated behavior.\nAccepted as-is with full context: {}",
+        "a".repeat(600)
+    );
     let leave_body = json!({
         "review_id": active_review_id,
         "finding_id": "F002",
         "decision": "leave_it",
-        "reason": "Disputed test targets deprecated behavior; accepted as-is."
+        "reason": long_multiline_reason
     });
     let (st_leave, outcome_leave): (_, ClosingFindingDecisionOutcomeV2) = read_json(
         server
@@ -10580,6 +10594,13 @@ async fn t107_closing_delivery_projection_inbox_and_authenticated_owner_decision
         f2_done.owner_decision.as_ref().map(|d| d.decision),
         Some(ClosingOwnerDecisionKind::LeaveIt)
     );
+    assert_eq!(
+        f2_done.owner_decision.as_ref().map(|d| d.reason.as_str()),
+        Some(outcome_leave.reason.as_str())
+    );
+    assert!(outcome_leave.reason.len() > 600);
+    assert!(!outcome_leave.reason.contains('\n'));
+    assert!(!outcome_leave.reason.ends_with("..."));
 
     // 9. Repeating a decision on an already-decided finding -> 409 Conflict (`stale_closing_finding`)
     //    and leaves the recorded decision untouched.

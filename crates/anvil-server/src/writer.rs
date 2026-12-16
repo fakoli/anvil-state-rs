@@ -11,9 +11,9 @@ use std::thread;
 
 use anvil_actions::{Refusal, RefusalKind, apply, claims, findings, plan};
 use anvil_core::{
-    AcceptanceDecision, ActorId, ApprovalAuthority, ClaimId, ClosingFindingStatus,
-    ClosingOwnerDecisionKind, ClosingReviewStatus, ClosureResolution, ConfigError, ConfigLayer,
-    EventPayload, PrdId, PrdStatus, TaskId, TaskStatus, Timestamp, YamlLimits, parse_prd,
+    AcceptanceDecision, ActorId, ApprovalAuthority, ClaimId, ClosingOwnerDecisionKind,
+    ClosureResolution, ConfigError, ConfigLayer, EventPayload, PrdId, PrdStatus, TaskId,
+    TaskStatus, Timestamp, YamlLimits, parse_prd,
 };
 use anvil_protocol::v2::{
     API_V2_VERSION, ActionOutcomeV2, ClaimRenewOutcomeV2, CloseResolution,
@@ -33,8 +33,8 @@ use crate::security::HostLogRing;
 use crate::settings::{ensure_no_symlink_under, reject_secret_or_control};
 use crate::snapshot::{
     apply_prd_decision_resolution, compute_task_version, normalize_prd_id, project_prd_document,
-    read_managed_prd_markdown, resolve_stored_task_id_in_conn, snapshot_stamp, task_revision_sql,
-    validate_task_id_param,
+    read_managed_prd_markdown, resolve_stored_task_id_in_conn, scrub_untruncated, snapshot_stamp,
+    task_revision_sql, validate_task_id_param,
 };
 use crate::{EnrolledRepository, FrontierNotification};
 
@@ -530,39 +530,23 @@ fn exec_decide_closing_finding(
     let reviews = store
         .list_closing_reviews(Some(prd_id))
         .map_err(|e| map_store_error(&e, &forbidden))?;
-    let Some(review) = reviews.into_iter().find(|r| r.review_id == review_id) else {
+    if !reviews.iter().any(|r| r.review_id == review_id) {
         return Err(ApiError::not_found(
             "closing_review_not_found",
             "Closing review does not exist for this PRD.",
         ));
-    };
+    }
 
     let review_findings = store
         .list_closing_findings(Some(review_id))
         .map_err(|e| map_store_error(&e, &forbidden))?;
-    let Some(finding) = review_findings
-        .into_iter()
-        .find(|f| f.finding_id == finding_id && f.prd_id == *prd_id)
-    else {
+    if !review_findings
+        .iter()
+        .any(|f| f.finding_id == finding_id && f.prd_id == *prd_id)
+    {
         return Err(ApiError::not_found(
             "closing_finding_not_found",
             "Closing finding does not exist for this closing review.",
-        ));
-    };
-
-    if review.status == ClosingReviewStatus::Superseded {
-        return Err(ApiError::conflict(
-            "stale_closing_finding",
-            "Closing review has been superseded; owner decision refused.",
-        ));
-    }
-    if finding.status != ClosingFindingStatus::AwaitingOwner {
-        return Err(ApiError::conflict(
-            "stale_closing_finding",
-            format!(
-                "Closing finding is `{}` and is no longer awaiting an owner decision.",
-                finding.status.as_str()
-            ),
         ));
     }
 
@@ -591,6 +575,15 @@ fn exec_decide_closing_finding(
         action_error(refusal)
     })?;
 
+    let persisted_reason = store
+        .list_closing_owner_decisions(Some(&outcome.review_id))
+        .map_err(|e| map_store_error(&e, &forbidden))?
+        .into_iter()
+        .rev()
+        .find(|d| d.finding_id == outcome.finding_id)
+        .map(|d| d.reason)
+        .unwrap_or_else(|| trimmed_reason.to_owned());
+
     Ok(ClosingFindingDecisionOutcomeV2 {
         api_version: API_V2_VERSION.to_owned(),
         repository_id: repo.id.clone(),
@@ -599,7 +592,7 @@ fn exec_decide_closing_finding(
         finding_id: outcome.finding_id,
         decision: outcome.decision,
         status: outcome.status,
-        reason: sanitize_message(trimmed_reason, &forbidden),
+        reason: scrub_untruncated(&persisted_reason, &forbidden),
         task_id: outcome.task_id.map(|id| id.to_string()),
         recorded_at: now.to_rfc3339_z(),
     })

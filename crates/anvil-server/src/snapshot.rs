@@ -893,7 +893,7 @@ fn load_task_proof_summary(
     }))
 }
 
-fn scrub_untruncated(raw: &str, forbidden_paths: &[&Path]) -> String {
+pub(crate) fn scrub_untruncated(raw: &str, forbidden_paths: &[&Path]) -> String {
     let cleaned = redact_text(raw);
     scrub_paths_only(cleaned, forbidden_paths)
 }
@@ -3883,19 +3883,15 @@ fn build_prd_delivery_status(
     let waiter_last_fetch_error = waiter
         .as_ref()
         .and_then(|w| w.last_fetch_error.as_deref())
-        .map(|err| sanitize_message(err, forbidden));
+        .map(|err| scrub_untruncated(err, forbidden));
     let runner_running = waiter.as_ref().is_some_and(|w| w.running);
 
-    let active_review = ro
-        .current_closing_review(prd_id)
-        .map_err(|e| crate::error::map_store_error(&e, forbidden))?;
-
-    let Some(review) = active_review else {
+    let make_waiting_to_land = || {
         let since = waiter
             .as_ref()
             .and_then(|w| w.prd_wait_since.get(prd_id.as_str()))
             .map(Timestamp::to_rfc3339_z);
-        return Ok(PrdDeliveryStatusV2 {
+        PrdDeliveryStatusV2 {
             state: PrdDeliveryStateV2::WaitingToLand,
             summary_label: "waiting to land".to_owned(),
             reason: None,
@@ -3904,15 +3900,26 @@ fn build_prd_delivery_status(
             integrated_commit: None,
             progress: Some(PrdDeliveryProgressV2 {
                 since,
-                last_fetch_at: waiter_last_fetch_at,
-                last_fetch_error: waiter_last_fetch_error,
+                last_fetch_at: waiter_last_fetch_at.clone(),
+                last_fetch_error: waiter_last_fetch_error.clone(),
                 runner_running,
             }),
             counts: PrdDeliveryCountsV2::default(),
             requirements: Vec::new(),
             findings: Vec::new(),
-        });
+        }
     };
+
+    let active_review = ro
+        .current_closing_review(prd_id)
+        .map_err(|e| crate::error::map_store_error(&e, forbidden))?;
+
+    let Some(review) = active_review else {
+        return Ok(make_waiting_to_land());
+    };
+    if review.status == ClosingReviewStatus::Superseded {
+        return Ok(make_waiting_to_land());
+    }
 
     let raw_findings = ro
         .list_closing_findings(Some(&review.review_id))
@@ -3933,11 +3940,11 @@ fn build_prd_delivery_status(
                 phase: t.phase,
                 run_number: u64::from(t.run_number),
                 commit_sha: t.commit_sha,
-                command: sanitize_message(&t.command, forbidden),
+                command: scrub_untruncated(&t.command, forbidden),
                 passed: t.outcome == CheckOutcomeKind::Passed,
                 exit_code: t.exit_code,
                 test_count: t.test_count,
-                output_extract: sanitize_message(&t.output_extract, forbidden),
+                output_extract: scrub_untruncated(&t.output_extract, forbidden),
                 recorded_at: t.recorded_at.to_rfc3339_z(),
             });
     }
@@ -3949,7 +3956,7 @@ fn build_prd_delivery_status(
             ClosingOwnerDecisionRecordV2 {
                 decision: d.decision,
                 actor: d.decided_by.to_string(),
-                reason: sanitize_message(&d.reason, forbidden),
+                reason: scrub_untruncated(&d.reason, forbidden),
                 recorded_at: d.decided_at.to_rfc3339_z(),
             },
         );
@@ -3990,25 +3997,29 @@ fn build_prd_delivery_status(
         }
         let test_runs = tests_by_finding.remove(&f.finding_id).unwrap_or_default();
         let owner_decision = decision_by_finding.remove(&f.finding_id);
+        let unconfirmed_reason = (f.status == ClosingFindingStatus::Unconfirmed)
+            .then(|| {
+                f.status_reason
+                    .as_deref()
+                    .map(|s| scrub_untruncated(s, forbidden))
+            })
+            .flatten();
         findings.push(ClosingFindingItemV2 {
             review_id: f.review_id,
             finding_id: f.finding_id,
-            title: sanitize_message(&f.title, forbidden),
-            user_impact: sanitize_message(&f.user_impact, forbidden),
-            test_command: sanitize_message(&f.test_command, forbidden),
+            title: scrub_untruncated(&f.title, forbidden),
+            user_impact: scrub_untruncated(&f.user_impact, forbidden),
+            test_command: scrub_untruncated(&f.test_command, forbidden),
             status: f.status,
             broken_requirement_id: f.requirement_id,
             high_impact: f.high_impact,
-            unconfirmed_reason: f
-                .status_reason
-                .as_deref()
-                .map(|s| sanitize_message(s, forbidden)),
+            unconfirmed_reason,
             test_commit_ref: f.test_commit_ref,
             linked_task_id: f.linked_task_id.map(|id| id.to_string()),
             disputed_reason: f
                 .disputed_reason
                 .as_deref()
-                .map(|s| sanitize_message(s, forbidden)),
+                .map(|s| scrub_untruncated(s, forbidden)),
             test_runs,
             owner_decision,
             recorded_at: f.created_at.to_rfc3339_z(),
@@ -4029,8 +4040,8 @@ fn build_prd_delivery_status(
             test_command: r
                 .test_command
                 .as_deref()
-                .map(|s| sanitize_message(s, forbidden)),
-            reason: r.reason.as_deref().map(|s| sanitize_message(s, forbidden)),
+                .map(|s| scrub_untruncated(s, forbidden)),
+            reason: r.reason.as_deref().map(|s| scrub_untruncated(s, forbidden)),
         });
     }
 
@@ -4050,7 +4061,7 @@ fn build_prd_delivery_status(
             let clean_reason = review
                 .reason
                 .as_deref()
-                .map(|r| sanitize_message(r, forbidden));
+                .map(|r| scrub_untruncated(r, forbidden));
             let label = match clean_reason.as_deref() {
                 Some(r) if !r.is_empty() => format!("not reviewed: {r}"),
                 _ => "not reviewed".to_owned(),
@@ -4074,20 +4085,7 @@ fn build_prd_delivery_status(
                 )
             }
         }
-        ClosingReviewStatus::Superseded => (
-            PrdDeliveryStateV2::WaitingToLand,
-            "waiting to land".to_owned(),
-            None,
-            Some(PrdDeliveryProgressV2 {
-                since: waiter
-                    .as_ref()
-                    .and_then(|w| w.prd_wait_since.get(prd_id.as_str()))
-                    .map(Timestamp::to_rfc3339_z),
-                last_fetch_at: waiter_last_fetch_at,
-                last_fetch_error: waiter_last_fetch_error,
-                runner_running,
-            }),
-        ),
+        ClosingReviewStatus::Superseded => return Ok(make_waiting_to_land()),
     };
 
     Ok(PrdDeliveryStatusV2 {
@@ -4104,43 +4102,119 @@ fn build_prd_delivery_status(
     })
 }
 
-/// Strictly read-only projection of owner-inbox closing findings (`R011`, `T107`).
+fn sqlite_table_exists(
+    conn: &Connection,
+    name: &str,
+    forbidden: &[&Path],
+) -> Result<bool, ApiError> {
+    conn.query_row(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1 LIMIT 1",
+        params![name],
+        |_| Ok(()),
+    )
+    .optional()
+    .map(|row| row.is_some())
+    .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), forbidden))
+}
+
+/// Strictly read-only projection of owner-inbox closing findings (`R011`, `T107`) running on the
+/// caller's pooled read transaction so `tasks` and `closing_findings` share one consistent snapshot.
 fn build_repo_closing_inbox_items(
+    conn: &Connection,
     repo: &EnrolledRepository,
     forbidden: &[&Path],
 ) -> Result<Vec<InboxClosingFindingItemV2>, ApiError> {
-    let ro = anvil_store::ReadOnlyStore::open_consistent_read(&repo.state_dir)
-        .map_err(|e| crate::error::map_store_error(&e, forbidden))?;
-    let active_reviews: HashSet<String> = ro
-        .list_closing_reviews(None)
-        .map_err(|e| crate::error::map_store_error(&e, forbidden))?
-        .into_iter()
-        .filter(|r| r.status != ClosingReviewStatus::Superseded)
-        .map(|r| r.review_id)
-        .collect();
-    if active_reviews.is_empty() {
+    if !sqlite_table_exists(conn, "closing_reviews", forbidden)?
+        || !sqlite_table_exists(conn, "closing_findings", forbidden)?
+    {
         return Ok(Vec::new());
     }
-    let findings = ro
-        .list_closing_findings(None)
-        .map_err(|e| crate::error::map_store_error(&e, forbidden))?;
-    let awaiting: Vec<_> = findings
-        .into_iter()
-        .filter(|f| {
-            f.status == ClosingFindingStatus::AwaitingOwner && active_reviews.contains(&f.review_id)
-        })
-        .collect();
+
+    struct RawInboxFinding {
+        review_id: String,
+        finding_id: String,
+        prd_id: String,
+        title: String,
+        user_impact: String,
+        test_command: String,
+        test_commit_ref: Option<String>,
+        linked_task_id: Option<String>,
+        disputed_reason: Option<String>,
+        created_at: String,
+    }
+
+    let mut awaiting = Vec::new();
+    {
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT f.review_id, f.finding_id, f.prd_id, f.title, f.user_impact,
+                        f.test_command, f.test_commit_ref, f.linked_task_id, f.disputed_reason,
+                        f.created_at
+                 FROM closing_findings f
+                 JOIN closing_reviews r
+                   ON r.review_id = f.review_id AND r.prd_id = f.prd_id
+                 WHERE f.status = 'awaiting_owner' AND r.status != 'superseded'
+                 ORDER BY f.event_seq ASC, f.finding_id ASC",
+            )
+            .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), forbidden))?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(RawInboxFinding {
+                    review_id: r.get(0)?,
+                    finding_id: r.get(1)?,
+                    prd_id: r.get(2)?,
+                    title: r.get(3)?,
+                    user_impact: r.get(4)?,
+                    test_command: r.get(5)?,
+                    test_commit_ref: r.get(6)?,
+                    linked_task_id: r.get(7)?,
+                    disputed_reason: r.get(8)?,
+                    created_at: r.get(9)?,
+                })
+            })
+            .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), forbidden))?;
+        for row in rows {
+            awaiting.push(
+                row.map_err(|e| {
+                    ApiError::bad_gateway("db_query_failed", e.to_string(), forbidden)
+                })?,
+            );
+        }
+    }
+
     if awaiting.is_empty() {
         return Ok(Vec::new());
     }
 
-    let raw_tests = ro
-        .list_closing_finding_tests(None, None)
-        .map_err(|e| crate::error::map_store_error(&e, forbidden))?;
     let mut latest_output: HashMap<(String, String), String> = HashMap::new();
-    for t in raw_tests {
-        if !t.output_extract.trim().is_empty() {
-            latest_output.insert((t.review_id, t.finding_id), t.output_extract);
+    if sqlite_table_exists(conn, "closing_finding_tests", forbidden)? {
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT t.review_id, t.finding_id, t.output_extract
+                 FROM closing_finding_tests t
+                 JOIN closing_findings f
+                   ON f.review_id = t.review_id AND f.finding_id = t.finding_id
+                 JOIN closing_reviews r
+                   ON r.review_id = f.review_id AND r.prd_id = f.prd_id
+                 WHERE f.status = 'awaiting_owner' AND r.status != 'superseded'
+                 ORDER BY t.seq ASC",
+            )
+            .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), forbidden))?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })
+            .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), forbidden))?;
+        for row in rows {
+            let (review_id, finding_id, output) = row
+                .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), forbidden))?;
+            if !output.trim().is_empty() {
+                latest_output.insert((review_id, finding_id), output);
+            }
         }
     }
 
@@ -4153,27 +4227,27 @@ fn build_repo_closing_inbox_items(
         };
         let output_extract = latest_output
             .remove(&(f.review_id.clone(), f.finding_id.clone()))
-            .map(|s| sanitize_message(&s, forbidden))
+            .map(|s| scrub_untruncated(&s, forbidden))
             .unwrap_or_default();
         items.push(InboxClosingFindingItemV2 {
             repository_id: repo.id.clone(),
             repository_label: repo.label.clone(),
             project_id: repo.project_id.clone(),
-            prd_id: f.prd_id.to_string(),
+            prd_id: f.prd_id,
             review_id: f.review_id,
             finding_id: f.finding_id,
             kind,
-            title: sanitize_message(&f.title, forbidden),
-            user_impact: sanitize_message(&f.user_impact, forbidden),
-            test_command: sanitize_message(&f.test_command, forbidden),
+            title: scrub_untruncated(&f.title, forbidden),
+            user_impact: scrub_untruncated(&f.user_impact, forbidden),
+            test_command: scrub_untruncated(&f.test_command, forbidden),
             output_extract,
             test_commit_ref: f.test_commit_ref,
-            linked_task_id: f.linked_task_id.map(|id| id.to_string()),
+            linked_task_id: f.linked_task_id,
             disputed_reason: f
                 .disputed_reason
                 .as_deref()
-                .map(|s| sanitize_message(s, forbidden)),
-            recorded_at: f.created_at.to_rfc3339_z(),
+                .map(|s| scrub_untruncated(s, forbidden)),
+            recorded_at: f.created_at,
         });
     }
     Ok(items)
@@ -4480,7 +4554,8 @@ pub async fn build_inbox(
                     }
                 }
 
-                let repo_closing_findings = build_repo_closing_inbox_items(&repo_clone, &forbidden)?;
+                let repo_closing_findings =
+                    build_repo_closing_inbox_items(conn, &repo_clone, &forbidden)?;
 
                 Ok((repo_tasks, repo_decisions, repo_closing_findings))
             })
