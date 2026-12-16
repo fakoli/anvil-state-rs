@@ -479,8 +479,14 @@ impl GitRepo {
         };
 
         let mut perms = gix::open::Permissions::isolated();
-        // Preserve user global ignore/attribute files while strictly denying all
+        // Preserve host system/user global ignore/attribute/line-ending config (such as
+        // `core.autocrlf = true` in Windows `etc/gitconfig`) while strictly denying all
         // `GIT_*` redirecting and config-injection environment overrides.
+        perms.config.system = true;
+        #[cfg(windows)]
+        {
+            perms.config.git_binary = true;
+        }
         perms.config.user = true;
         perms.config.git = true;
         perms.attributes.git = true;
