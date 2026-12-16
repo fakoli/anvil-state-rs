@@ -6546,18 +6546,6 @@ pub(crate) fn open_regular_file(
                 }
                 #[cfg(unix)]
                 opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-                #[cfg(windows)]
-                let mut file = match opts.open(path) {
-                    Ok(f) => f,
-                    Err(e)
-                        if e.kind() == std::io::ErrorKind::NotFound
-                            && mode != RegularOpenMode::ReadOnly =>
-                    {
-                        continue;
-                    }
-                    Err(e) => return Err(map_symlink_open_err(path, e)),
-                };
-                #[cfg(not(windows))]
                 let file = match opts.open(path) {
                     Ok(f) => f,
                     Err(e)
@@ -6587,7 +6575,9 @@ pub(crate) fn open_regular_file(
                 }
                 #[cfg(windows)]
                 if mode == RegularOpenMode::AppendOrCreate {
+                    let mut file = file;
                     file.seek(SeekFrom::End(0))?;
+                    return Ok((file, false));
                 }
                 return Ok((file, false));
             }

@@ -265,7 +265,11 @@ jobs:
           key: windows-t106
 
       - name: Run Clippy on Windows-qualified crates
-        run: cargo clippy --locked -p anvil-core -p anvil-git -p anvil-store -p anvil-server -p anvil-mcp --all-targets -- -D warnings
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo clippy --locked -p anvil-core -p anvil-git -p anvil-store -p anvil-server -p anvil-mcp --all-targets -- -D warnings
+          cargo clippy --locked -p anvil-cli --bin anvil-rs --test verify_env_scrub_tdd --test install_tdd --test packaging_tdd --test serve_cli_tdd -- -D warnings
 
       - name: Run anvil-core, anvil-git, anvil-store, anvil-server, and anvil-mcp test suites (Windows)
         shell: bash

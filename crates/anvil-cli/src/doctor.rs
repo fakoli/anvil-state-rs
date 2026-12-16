@@ -35,6 +35,9 @@ use crate::workspace::{
 const PROC_MOUNTINFO_PATH: &str = "/proc/self/mountinfo";
 pub(crate) const MOUNTINFO_PATH_ENV: &str = "ANVIL_RS_MOUNTINFO_PATH";
 const MAX_MOUNTINFO_BYTES: usize = 1024 * 1024;
+#[cfg(windows)]
+const UNSAFE_WAL_MOUNT_REMEDIATION: &str = "Move Anvil state to a local fixed drive (such as NTFS on C:\\). To override for a single writable web invocation only without persisting the exemption, pass --allow-unsafe-wal-mount.";
+#[cfg(not(windows))]
 const UNSAFE_WAL_MOUNT_REMEDIATION: &str = "Move Anvil state to a local POSIX filesystem or container-owned named volume (for example ANVIL_RS_HOME=/var/lib/anvil on a Docker named volume). To override for a single writable web invocation only without persisting the exemption, pass --allow-unsafe-wal-mount.";
 #[cfg(target_os = "macos")]
 const UNKNOWN_WAL_MOUNT_REMEDIATION: &str = "Ensure macOS /sbin/mount inspection is available and host Anvil state on a local POSIX filesystem (such as APFS), or pass --allow-unsafe-wal-mount for this single writable web invocation only.";
@@ -124,13 +127,13 @@ struct MountInfoEntry {
 /// mount inspection returns [`WalMountSafety::Unknown`] so writable startup fails closed without
 /// an explicit override.
 pub(crate) fn inspect_state_wal_mount(state_dir: &Path) -> WalMountReport {
-    #[cfg(windows)]
-    if std::env::var_os(MOUNTINFO_PATH_ENV)
+    let mountinfo_override = std::env::var_os(MOUNTINFO_PATH_ENV)
         .filter(|v| !v.is_empty())
-        .is_none()
-    {
+        .map(PathBuf::from);
+    #[cfg(windows)]
+    let Some(override_path) = mountinfo_override else {
         return inspect_windows_state_wal_mount(state_dir);
-    }
+    };
 
     let canonical_target = match resolve_canonical_mount_target(state_dir) {
         Ok(path) => path,
@@ -147,7 +150,15 @@ pub(crate) fn inspect_state_wal_mount(state_dir: &Path) -> WalMountReport {
         }
     };
 
-    let entries = match read_mount_entries() {
+    #[cfg(windows)]
+    let entries_result = read_mountinfo_override(&override_path);
+    #[cfg(not(windows))]
+    let entries_result = match mountinfo_override.as_deref() {
+        Some(path) => read_mountinfo_override(path),
+        None => read_native_mount_entries(),
+    };
+
+    let entries = match entries_result {
         Ok(entries) => entries,
         Err(reason) => {
             return WalMountReport {
@@ -252,15 +263,112 @@ fn resolve_canonical_mount_target(state_dir: &Path) -> Result<PathBuf, String> {
     }
 }
 
-#[cfg(windows)]
-fn resolve_fsutil_binary() -> PathBuf {
-    if let Some(root) = std::env::var_os("SystemRoot").or_else(|| std::env::var_os("WINDIR")) {
-        let candidate = PathBuf::from(root).join("System32").join("fsutil.exe");
-        if candidate.is_file() {
-            return candidate;
+#[cfg(any(windows, test))]
+fn resolve_windows_system32_binary_in<F>(rel_parts: &[&str], env_lookup: F) -> Option<PathBuf>
+where
+    F: Fn(&str) -> Option<std::ffi::OsString>,
+{
+    for var in ["SystemRoot", "WINDIR"] {
+        let Some(root_os) = env_lookup(var).filter(|v| !v.is_empty()) else {
+            continue;
+        };
+        let root = PathBuf::from(&root_os);
+        if !root.is_absolute() {
+            continue;
+        }
+        let mut candidate = root.join("System32");
+        for part in rel_parts {
+            candidate.push(part);
+        }
+        if let Ok(meta) = fs::symlink_metadata(&candidate)
+            && !meta.file_type().is_symlink()
+            && meta.is_file()
+        {
+            return Some(candidate);
         }
     }
-    PathBuf::from("fsutil.exe")
+    None
+}
+
+#[cfg(windows)]
+fn resolve_fsutil_binary() -> Option<PathBuf> {
+    resolve_windows_system32_binary_in(&["fsutil.exe"], |k| std::env::var_os(k))
+}
+
+#[cfg(windows)]
+fn resolve_powershell_binary() -> Option<PathBuf> {
+    resolve_windows_system32_binary_in(&["WindowsPowerShell", "v1.0", "powershell.exe"], |k| {
+        std::env::var_os(k)
+    })
+}
+
+#[cfg(any(windows, test))]
+fn parse_windows_dotnet_drive_type(
+    drive_root: &str,
+    raw: &str,
+) -> Result<(WalMountSafety, String), String> {
+    let code = raw
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .ok_or_else(|| format!("empty PowerShell DriveType output for '{drive_root}'"))?;
+    match code {
+        "3" => Ok((WalMountSafety::Local, "windows-fixed".to_owned())),
+        "4" => Ok((WalMountSafety::Unsafe, "windows-network".to_owned())),
+        "0" => Ok((WalMountSafety::Unknown, "windows-unknown".to_owned())),
+        "1" => Ok((
+            WalMountSafety::Unknown,
+            "windows-no-root-directory".to_owned(),
+        )),
+        "2" => Ok((WalMountSafety::Unknown, "windows-removable".to_owned())),
+        "5" => Ok((WalMountSafety::Unknown, "windows-cdrom".to_owned())),
+        "6" => Ok((WalMountSafety::Unknown, "windows-ram".to_owned())),
+        _ => Err(format!(
+            "unparseable PowerShell DriveType output for '{drive_root}'"
+        )),
+    }
+}
+
+#[cfg(windows)]
+fn query_windows_drive_type_via_powershell(
+    drive_root: &str,
+) -> Result<(WalMountSafety, String), String> {
+    let ps_bin = resolve_powershell_binary().ok_or_else(|| {
+        "Windows PowerShell binary unavailable under verified SystemRoot\\System32".to_owned()
+    })?;
+    let mut cmd = std::process::Command::new(ps_bin);
+    cmd.args([
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        &format!("[int][System.IO.DriveInfo]::new('{drive_root}').DriveType"),
+    ])
+    .env_clear()
+    .stdin(std::process::Stdio::null());
+    for var in ["SystemRoot", "WINDIR"] {
+        if let Some(val) = std::env::var_os(var).filter(|v| !v.is_empty()) {
+            cmd.env(var, val);
+        }
+    }
+    let output = cmd.output().map_err(|err| {
+        format!(
+            "Windows drive inspection unavailable (powershell.exe): {}",
+            err.kind()
+        )
+    })?;
+    if !output.status.success() {
+        return Err(format!(
+            "Windows drive inspection failed (powershell.exe exited with {})",
+            output.status
+        ));
+    }
+    if output.stdout.len() > MAX_MOUNTINFO_BYTES {
+        return Err(format!(
+            "Windows drive inspection output exceeded {MAX_MOUNTINFO_BYTES} bytes"
+        ));
+    }
+    let raw = String::from_utf8_lossy(&output.stdout);
+    parse_windows_dotnet_drive_type(drive_root, &raw)
 }
 
 #[cfg(any(windows, test))]
@@ -360,73 +468,63 @@ fn inspect_windows_state_wal_mount(state_dir: &Path) -> WalMountReport {
         };
     };
 
-    let output = match std::process::Command::new(resolve_fsutil_binary())
-        .args(["fsinfo", "drivetype", &drive_root])
-        .env_clear()
-        .stdin(std::process::Stdio::null())
-        .output()
-    {
-        Ok(out) => out,
-        Err(err) => {
-            return WalMountReport {
-                state_dir: state_dir.to_path_buf(),
-                canonical_target: Some(canonical_target),
-                mount_point: Some(format!("{drive_root}\\")),
-                fs_type: None,
-                status: WalMountSafety::Unknown,
-                reason: format!(
-                    "Windows drive inspection unavailable (fsutil.exe): {}",
-                    err.kind()
-                ),
-                remediation: Some(UNKNOWN_WAL_MOUNT_REMEDIATION.to_owned()),
-            };
-        }
-    };
-
-    if !output.status.success() {
-        return WalMountReport {
-            state_dir: state_dir.to_path_buf(),
-            canonical_target: Some(canonical_target),
-            mount_point: Some(format!("{drive_root}\\")),
-            fs_type: None,
-            status: WalMountSafety::Unknown,
-            reason: format!(
-                "Windows drive inspection failed (fsutil.exe exited with {})",
-                output.status
-            ),
-            remediation: Some(UNKNOWN_WAL_MOUNT_REMEDIATION.to_owned()),
-        };
-    }
-
-    if output.stdout.len() > MAX_MOUNTINFO_BYTES {
-        return WalMountReport {
-            state_dir: state_dir.to_path_buf(),
-            canonical_target: Some(canonical_target),
-            mount_point: Some(format!("{drive_root}\\")),
-            fs_type: None,
-            status: WalMountSafety::Unknown,
-            reason: format!("Windows drive inspection output exceeded {MAX_MOUNTINFO_BYTES} bytes"),
-            remediation: Some(UNKNOWN_WAL_MOUNT_REMEDIATION.to_owned()),
-        };
-    }
-
-    let raw = String::from_utf8_lossy(&output.stdout);
-    let (status, fs_type) = match parse_windows_drive_type_output(&drive_root, &raw) {
-        Ok(parsed) => parsed,
-        Err(reason) => {
-            return WalMountReport {
-                state_dir: state_dir.to_path_buf(),
-                canonical_target: Some(canonical_target),
-                mount_point: Some(format!("{drive_root}\\")),
-                fs_type: None,
-                status: WalMountSafety::Unknown,
-                reason,
-                remediation: Some(UNKNOWN_WAL_MOUNT_REMEDIATION.to_owned()),
-            };
-        }
-    };
-
     let mount_point = format!("{drive_root}\\");
+    let fsutil_result = match resolve_fsutil_binary() {
+        Some(fsutil_bin) => match std::process::Command::new(fsutil_bin)
+            .args(["fsinfo", "drivetype", &drive_root])
+            .env_clear()
+            .stdin(std::process::Stdio::null())
+            .output()
+        {
+            Ok(out) if out.status.success() && out.stdout.len() <= MAX_MOUNTINFO_BYTES => {
+                let raw = String::from_utf8_lossy(&out.stdout);
+                parse_windows_drive_type_output(&drive_root, &raw)
+            }
+            Ok(out) if out.stdout.len() > MAX_MOUNTINFO_BYTES => Err(format!(
+                "Windows drive inspection output exceeded {MAX_MOUNTINFO_BYTES} bytes"
+            )),
+            Ok(out) => Err(format!(
+                "Windows drive inspection failed (fsutil.exe exited with {})",
+                out.status
+            )),
+            Err(err) => Err(format!(
+                "Windows drive inspection unavailable (fsutil.exe): {}",
+                err.kind()
+            )),
+        },
+        None => Err(
+            "Windows drive inspection unavailable (fsutil.exe not found under verified SystemRoot\\System32)"
+                .to_owned(),
+        ),
+    };
+
+    // fsutil.exe localizes drive-type prose on non-English Windows hosts; fall back to
+    // locale-independent .NET DriveType integer inspection via verified System32 PowerShell
+    // whenever fsutil is unavailable or returns an unrecognized localized string.
+    let (status, fs_type) = match fsutil_result {
+        Ok((WalMountSafety::Unknown, ref label)) if label.starts_with("windows-unknown(") => {
+            match query_windows_drive_type_via_powershell(&drive_root) {
+                Ok(parsed) => parsed,
+                Err(_) => (WalMountSafety::Unknown, label.clone()),
+            }
+        }
+        Ok(parsed) => parsed,
+        Err(fsutil_err) => match query_windows_drive_type_via_powershell(&drive_root) {
+            Ok(parsed) => parsed,
+            Err(_) => {
+                return WalMountReport {
+                    state_dir: state_dir.to_path_buf(),
+                    canonical_target: Some(canonical_target),
+                    mount_point: Some(mount_point),
+                    fs_type: None,
+                    status: WalMountSafety::Unknown,
+                    reason: fsutil_err,
+                    remediation: Some(UNKNOWN_WAL_MOUNT_REMEDIATION.to_owned()),
+                };
+            }
+        },
+    };
+
     let (reason, remediation) = match status {
         WalMountSafety::Local => (
             format!("local Windows fixed drive '{mount_point}' ({fs_type})"),
@@ -457,23 +555,20 @@ fn inspect_windows_state_wal_mount(state_dir: &Path) -> WalMountReport {
     }
 }
 
-fn read_mount_entries() -> Result<Vec<MountInfoEntry>, String> {
-    if let Some(raw_override) = std::env::var_os(MOUNTINFO_PATH_ENV).filter(|v| !v.is_empty()) {
-        let path = PathBuf::from(raw_override);
-        validate_mountinfo_override_path(&path)?;
-        let raw = read_bounded_utf8_with_limit(&path, MAX_MOUNTINFO_BYTES)
-            .map_err(|err| format!("mountinfo override could not be read safely: {err}"))?;
-        return Ok(parse_mountinfo(&raw));
-    }
+fn read_mountinfo_override(path: &Path) -> Result<Vec<MountInfoEntry>, String> {
+    validate_mountinfo_override_path(path)?;
+    let raw = read_bounded_utf8_with_limit(path, MAX_MOUNTINFO_BYTES)
+        .map_err(|err| format!("mountinfo override could not be read safely: {err}"))?;
+    Ok(parse_mountinfo(&raw))
+}
+
+#[cfg(not(windows))]
+fn read_native_mount_entries() -> Result<Vec<MountInfoEntry>, String> {
     #[cfg(target_os = "macos")]
     {
         read_macos_mount_entries()
     }
-    #[cfg(windows)]
-    {
-        Err("Windows mount inspection uses fsutil.exe directly unless ANVIL_RS_MOUNTINFO_PATH is set".to_owned())
-    }
-    #[cfg(not(any(target_os = "macos", windows)))]
+    #[cfg(not(target_os = "macos"))]
     {
         let raw = read_bounded_utf8_with_limit(Path::new(PROC_MOUNTINFO_PATH), MAX_MOUNTINFO_BYTES)
             .map_err(|err| {
@@ -2204,6 +2299,59 @@ map auto_home on /System/Volumes/Data/home (autofs, automounted, nobrowse)
         }
         assert!(parse_windows_drive_type_output("C:", "").is_err());
         assert!(parse_windows_drive_type_output("C:", "malformed output").is_err());
+
+        // Locale-independent .NET DriveType integer parser (F2 fallback for non-English Windows).
+        assert_eq!(
+            parse_windows_dotnet_drive_type("C:", "3\r\n").expect("Fixed=3"),
+            (WalMountSafety::Local, "windows-fixed".to_owned())
+        );
+        assert_eq!(
+            parse_windows_dotnet_drive_type("Z:", "4\r\n").expect("Network=4"),
+            (WalMountSafety::Unsafe, "windows-network".to_owned())
+        );
+        for (code, expected_label) in [
+            ("0", "windows-unknown"),
+            ("1", "windows-no-root-directory"),
+            ("2", "windows-removable"),
+            ("5", "windows-cdrom"),
+            ("6", "windows-ram"),
+        ] {
+            assert_eq!(
+                parse_windows_dotnet_drive_type("X:", code).expect("known DriveType code"),
+                (WalMountSafety::Unknown, expected_label.to_owned())
+            );
+        }
+        assert!(parse_windows_dotnet_drive_type("C:", "").is_err());
+        assert!(parse_windows_dotnet_drive_type("C:", "not-an-int").is_err());
+
+        // Verified System32 binary resolution rejects empty/relative roots and missing binaries (F1).
+        let fake_win = tempfile::tempdir().expect("create fake windows root");
+        let fake_sys32 = fake_win.path().join("System32");
+        fs::create_dir_all(&fake_sys32).expect("mkdir System32");
+        let fake_fsutil = fake_sys32.join("fsutil.exe");
+        fs::write(&fake_fsutil, b"stub").expect("write fake fsutil");
+        assert_eq!(
+            resolve_windows_system32_binary_in(&["fsutil.exe"], |_| None),
+            None
+        );
+        assert_eq!(
+            resolve_windows_system32_binary_in(&["fsutil.exe"], |k| (k == "SystemRoot")
+                .then(|| std::ffi::OsString::from(""))),
+            None
+        );
+        assert_eq!(
+            resolve_windows_system32_binary_in(&["fsutil.exe"], |k| (k == "SystemRoot")
+                .then(|| std::ffi::OsString::from("relative/windows"))),
+            None
+        );
+        assert_eq!(
+            resolve_windows_system32_binary_in(&["fsutil.exe"], |k| match k {
+                "SystemRoot" => Some(std::ffi::OsString::from("")),
+                "WINDIR" => Some(fake_win.path().as_os_str().to_os_string()),
+                _ => None,
+            }),
+            Some(fake_fsutil)
+        );
 
         #[cfg(windows)]
         {
