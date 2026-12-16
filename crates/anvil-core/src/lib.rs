@@ -58,6 +58,10 @@ pub use error::{
     CanonicalJsonError, ConfigError, CoreError, TransitionError, VerifyError,
     WorkspaceLabelViolation, YamlReferenceKind,
 };
+pub use fs_safe::{
+    canonicalize_local_path, is_windows_unc_path, is_windows_unc_str,
+    strip_windows_verbatim_drive_prefix, strip_windows_verbatim_drive_str,
+};
 pub use gates::{
     ClaimBoundProofRequirement, ClaimVerdict, ClaimVerdictStatus, DoubleSubmitOutcome,
     EvidenceCategory, EvidenceCompletenessReport, EvidenceGateReport, EvidenceGateSubmission,

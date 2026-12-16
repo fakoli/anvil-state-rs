@@ -111,7 +111,7 @@ pub fn canonicalize_repo_root(repo_path: impl AsRef<Path>) -> Result<PathBuf, St
         )));
     }
     reject_legacy_root(raw)?;
-    let canonical = fs::canonicalize(raw)?;
+    let canonical = anvil_core::canonicalize_local_path(raw)?;
     reject_legacy_root(&canonical)?;
     if !canonical.is_dir() {
         return Err(StoreError::Io(std::io::Error::new(

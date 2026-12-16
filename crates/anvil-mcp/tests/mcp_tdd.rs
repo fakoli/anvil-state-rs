@@ -506,7 +506,7 @@ impl LiveMcpClient {
 
 fn make_repo_and_home() -> (TempDir, PathBuf, PathBuf, BTreeMap<String, String>) {
     let tmp = TempDir::new().expect("tempdir");
-    let root = fs::canonicalize(tmp.path()).expect("canonicalize tempdir");
+    let root = anvil_core::canonicalize_local_path(tmp.path()).expect("canonicalize tempdir");
     let home = root.join("home");
     let repo = root.join("repo");
     fs::create_dir_all(&home).expect("create fake home");
@@ -2515,7 +2515,8 @@ fn non_temp_mcp_scratch() -> TempDir {
         .join("target")
         .join("anvil-t004-2-mcp-scratch");
     fs::create_dir_all(&base).expect("create non-temp scratch base");
-    let canonical_base = fs::canonicalize(&base).expect("canonicalize non-temp scratch base");
+    let canonical_base =
+        anvil_core::canonicalize_local_path(&base).expect("canonicalize non-temp scratch base");
     tempfile::Builder::new()
         .prefix("mcp-t004-2-")
         .tempdir_in(&canonical_base)
@@ -2960,7 +2961,7 @@ async fn rust_namespace_isolation_ignores_legacy_env_and_preserves_legacy_hashes
     assert_eq!(status_local["layout"], "local");
     assert_eq!(
         PathBuf::from(status_local["state_dir"].as_str().expect("state_dir")),
-        fs::canonicalize(&repo)
+        anvil_core::canonicalize_local_path(&repo)
             .expect("canon repo")
             .join(".anvil-rs")
     );

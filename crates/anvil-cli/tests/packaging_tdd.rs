@@ -2738,7 +2738,8 @@ fn validate_ci_container_smoke_policy(ci_raw: &str) -> Result<(), String> {
 fn packaging_tdd_ci_container_smoke_policy_and_negative_mutations() {
     let root = repo_root();
     let ci_raw = fs::read_to_string(root.join(".github/workflows/ci.yml"))
-        .expect(".github/workflows/ci.yml must exist");
+        .expect(".github/workflows/ci.yml must exist")
+        .replace("\r\n", "\n");
 
     // Live `.github/workflows/ci.yml` must pass all container-smoke, least-privilege, and isolation guards.
     validate_ci_container_smoke_policy(&ci_raw)
@@ -3068,7 +3069,8 @@ fn synthetic_qualify_report(
 fn packaging_tdd_release_container_publish_policy_and_gating_simulation() {
     let root = repo_root();
     let release_raw = fs::read_to_string(root.join(".github/workflows/release.yml"))
-        .expect(".github/workflows/release.yml must exist");
+        .expect(".github/workflows/release.yml must exist")
+        .replace("\r\n", "\n");
 
     // 1. Live release.yml must satisfy all release-only multi-arch container publishing guards.
     validate_release_container_publish_policy(&release_raw)

@@ -1050,7 +1050,8 @@ pub fn detect_worktree_kind(working_dir: &Path) -> WorktreeKind {
                     return WorktreeKind::AnvilManaged;
                 }
 
-                let canonical_wt = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+                let canonical_wt =
+                    anvil_core::canonicalize_local_path(dir).unwrap_or_else(|_| dir.to_path_buf());
                 let canonical_repo =
                     canonicalize_repo_root(dir).unwrap_or_else(|_| canonical_wt.clone());
 
@@ -2605,10 +2606,10 @@ fn paths_refer_to_same_file(a: &Path, b: &Path) -> bool {
         return true;
     }
     let norm = |p: &Path| -> Option<PathBuf> {
-        fs::canonicalize(p).ok().or_else(|| {
+        anvil_core::canonicalize_local_path(p).ok().or_else(|| {
             let parent = p.parent().filter(|d| !d.as_os_str().is_empty())?;
             let name = p.file_name()?;
-            Some(fs::canonicalize(parent).ok()?.join(name))
+            Some(anvil_core::canonicalize_local_path(parent).ok()?.join(name))
         })
     };
     matches!((norm(a), norm(b)), (Some(ca), Some(cb)) if ca == cb)

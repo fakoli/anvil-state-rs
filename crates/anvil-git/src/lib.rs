@@ -21,7 +21,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use anvil_core::{WorktreeKind, domain_separated_sha256, redact_text};
+use anvil_core::{WorktreeKind, canonicalize_local_path, domain_separated_sha256, redact_text};
 use gix::bstr::ByteSlice;
 use gix::diff::index::Change as TreeIndexChange;
 use gix::dir::entry::Status as DirwalkEntryStatus;
@@ -460,10 +460,11 @@ impl GitRepo {
         let raw = path.as_ref();
         validate_path_input(raw)?;
 
-        let canonical_input = fs::canonicalize(raw).map_err(|err| GitError::NotARepository {
-            path: raw.to_path_buf(),
-            reason: redact_text(&err.to_string()),
-        })?;
+        let canonical_input =
+            canonicalize_local_path(raw).map_err(|err| GitError::NotARepository {
+                path: raw.to_path_buf(),
+                reason: redact_text(&err.to_string()),
+            })?;
         reject_state_components(&canonical_input)?;
         let search_start = if canonical_input.is_file() {
             canonical_input
@@ -512,11 +513,11 @@ impl GitRepo {
         let raw_workdir = repo
             .workdir()
             .ok_or_else(|| GitError::BareRepositoryUnsupported {
-                path: fs::canonicalize(repo.git_dir())
+                path: canonicalize_local_path(repo.git_dir())
                     .unwrap_or_else(|_| repo.git_dir().to_path_buf()),
             })?;
 
-        let worktree_root = fs::canonicalize(raw_workdir)?;
+        let worktree_root = canonicalize_local_path(raw_workdir)?;
         // Discovery may skip a corrupt inner checkout and select its parent.
         // Never create a claim in that unrelated parent repository.
         if has_checkout_metadata(
@@ -526,8 +527,8 @@ impl GitRepo {
         )? {
             return Err(GitError::Gix("unreadable nested Git checkout".to_owned()));
         }
-        let git_dir = fs::canonicalize(repo.git_dir())?;
-        let git_common_dir = fs::canonicalize(repo.common_dir())?;
+        let git_dir = canonicalize_local_path(repo.git_dir())?;
+        let git_common_dir = canonicalize_local_path(repo.common_dir())?;
 
         let is_linked_worktree =
             repo.kind() == RepoKind::LinkedWorkTree || git_dir != git_common_dir;
@@ -812,7 +813,7 @@ impl GitRepo {
             }
             let exists_on_disk = raw_base.is_dir();
             let worktree_root = if exists_on_disk {
-                fs::canonicalize(&raw_base).unwrap_or(raw_base)
+                canonicalize_local_path(&raw_base).unwrap_or(raw_base)
             } else {
                 raw_base
             };
@@ -820,7 +821,7 @@ impl GitRepo {
                 continue;
             }
             let raw_git_dir = proxy.git_dir().to_path_buf();
-            let git_dir = fs::canonicalize(&raw_git_dir).unwrap_or(raw_git_dir);
+            let git_dir = canonicalize_local_path(&raw_git_dir).unwrap_or(raw_git_dir);
             let is_locked = proxy.is_locked();
             let is_prunable = proxy.is_prunable();
             let worktree_kind = classify_worktree_kind(
@@ -961,7 +962,7 @@ fn resolve_canonical_repo_root(
     if canonical_common_dir.file_name().and_then(|n| n.to_str()) == Some(".git")
         && let Some(parent) = canonical_common_dir.parent()
     {
-        return Ok(fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf()));
+        return Ok(canonicalize_local_path(parent).unwrap_or_else(|_| parent.to_path_buf()));
     }
     // Linked worktree attached to a bare repository (`<bare>.git` without a `.git` subdir):
     // use the canonical shared common dir as the shared repository anchor so all linked

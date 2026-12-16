@@ -66,7 +66,8 @@ fn git_worktree_kind_and_shared_canonical_identity_across_primary_harness_and_an
     assert_eq!(primary.repository_id().len(), 64);
 
     let raw_common_dir = git_fixture(&primary_dir, &["rev-parse", "--git-common-dir"]);
-    let expected_common_dir = fs::canonicalize(primary_dir.join(raw_common_dir)).unwrap();
+    let expected_common_dir =
+        anvil_core::canonicalize_local_path(&primary_dir.join(raw_common_dir)).unwrap();
     assert_eq!(primary.git_common_dir(), expected_common_dir.as_path());
 
     // Subdirectory and file discovery match primary identity identically

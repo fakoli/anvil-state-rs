@@ -22,6 +22,18 @@ fn write_stub(fake_bin: &Path, name: &str, body: &str) {
     fs::set_permissions(&p, perms).unwrap();
 }
 
+#[cfg(not(unix))]
+fn write_stub(fake_bin: &Path, name: &str, _body: &str) {
+    // Write both the literal name (for `--binary` regular-file existence checks) and a `.cmd`
+    // shim (for Windows `PATH` command invocation).
+    fs::write(fake_bin.join(name), "@echo off\r\nexit /b 0\r\n").unwrap();
+    fs::write(
+        fake_bin.join(format!("{name}.cmd")),
+        "@echo off\r\nexit /b 0\r\n",
+    )
+    .unwrap();
+}
+
 fn bin_path() -> PathBuf {
     let raw = PathBuf::from(env!("CARGO_BIN_EXE_anvil-rs"));
     fs::canonicalize(&raw).unwrap_or(raw)
