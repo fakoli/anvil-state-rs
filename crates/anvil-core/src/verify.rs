@@ -6,10 +6,15 @@
 use std::ffi::{OsStr, OsString};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+#[cfg(not(windows))]
+use std::process::Child;
+use std::process::{ChildStderr, ChildStdout, Command, ExitStatus, Stdio};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
+
+#[cfg(windows)]
+use process_wrap::std::{ChildWrapper, CommandWrap, JobObject, KillOnDrop};
 
 use crate::error::VerifyError;
 use crate::redact::redact_text;
@@ -186,9 +191,9 @@ pub trait CommandRunner {
 
 /// Bounded local OS subprocess runner using `/bin/sh -c` (Unix) / `cmd /C` (Windows)
 /// with scrubbed child environments (removing inherited test-runner, interpreter,
-/// shell-startup, dynamic-linker, and unsafe git overrides), isolated process groups
-/// (`process_group(0)` on Unix), hard wall-clock timeouts, bounded output capture, and
-/// leak-free process-tree termination.
+/// shell-startup, dynamic-linker, and unsafe git overrides), isolated process trees
+/// (`process_group(0)` on Unix; Windows Job Objects with `KILL_ON_JOB_CLOSE` on Windows),
+/// hard wall-clock timeouts, bounded output capture, and leak-free process-tree termination.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct LocalCommandRunner;
 
@@ -244,7 +249,7 @@ impl LocalCommandRunner {
             cmd.process_group(0);
         }
 
-        let mut child = cmd.spawn().map_err(|source| VerifyError::CommandIo {
+        let mut child = ManagedChild::spawn(cmd).map_err(|source| VerifyError::CommandIo {
             command: redact_text(&spec.command),
             source,
         })?;
@@ -252,12 +257,10 @@ impl LocalCommandRunner {
 
         let max_bytes = spec.max_output_bytes.min(MAX_OUTPUT_BYTES);
         let mut stdout_reader = child
-            .stdout
-            .take()
+            .take_stdout()
             .map(|reader| spawn_bounded_reader(reader, max_bytes));
         let mut stderr_reader = child
-            .stderr
-            .take()
+            .take_stderr()
             .map(|reader| spawn_bounded_reader(reader, max_bytes));
 
         let mut timed_out = false;
@@ -304,7 +307,6 @@ impl LocalCommandRunner {
                     ReaderWait::TimedOut(pending) => {
                         stdout_reader = Some(pending);
                         timed_out = true;
-                        terminate_process_group(pgid);
                     }
                 }
             }
@@ -314,8 +316,18 @@ impl LocalCommandRunner {
                     ReaderWait::TimedOut(pending) => {
                         stderr_reader = Some(pending);
                         timed_out = true;
-                        terminate_process_group(pgid);
                     }
+                }
+            }
+            if timed_out {
+                terminate_process_tree(&mut child, pgid);
+                #[cfg(windows)]
+                {
+                    #[allow(
+                        clippy::let_underscore_must_use,
+                        reason = "best-effort job-object reap after reader-timeout termination"
+                    )]
+                    let _ = child.wait();
                 }
             }
         }
@@ -478,15 +490,94 @@ fn reader_panic_error(command: &str) -> VerifyError {
     }
 }
 
-fn terminate_process_tree(child: &mut Child, pgid: u32) {
-    // Signal the entire process group BEFORE `child.wait()` reaps the leader so `pgid`
-    // is guaranteed unrecycled by the OS.
-    terminate_process_group(pgid);
-    #[allow(
-        clippy::let_underscore_must_use,
-        reason = "child may already have exited after process-group SIGKILL"
-    )]
-    let _ = child.kill();
+#[cfg(windows)]
+struct ManagedChild(Box<dyn ChildWrapper>);
+
+#[cfg(not(windows))]
+struct ManagedChild(Child);
+
+impl ManagedChild {
+    fn spawn(cmd: Command) -> std::io::Result<Self> {
+        #[cfg(windows)]
+        {
+            let mut wrapped = CommandWrap::from(cmd);
+            wrapped.wrap(JobObject);
+            wrapped.wrap(KillOnDrop);
+            wrapped.spawn().map(Self)
+        }
+        #[cfg(not(windows))]
+        {
+            let mut cmd = cmd;
+            cmd.spawn().map(Self)
+        }
+    }
+
+    fn id(&self) -> u32 {
+        self.0.id()
+    }
+
+    fn take_stdout(&mut self) -> Option<ChildStdout> {
+        #[cfg(windows)]
+        {
+            self.0.stdout().take()
+        }
+        #[cfg(not(windows))]
+        {
+            self.0.stdout.take()
+        }
+    }
+
+    fn take_stderr(&mut self) -> Option<ChildStderr> {
+        #[cfg(windows)]
+        {
+            self.0.stderr().take()
+        }
+        #[cfg(not(windows))]
+        {
+            self.0.stderr.take()
+        }
+    }
+
+    fn try_wait(&mut self) -> std::io::Result<Option<ExitStatus>> {
+        self.0.try_wait()
+    }
+
+    fn wait(&mut self) -> std::io::Result<ExitStatus> {
+        self.0.wait()
+    }
+
+    #[cfg(windows)]
+    fn start_kill(&mut self) -> std::io::Result<()> {
+        self.0.start_kill()
+    }
+
+    #[cfg(not(windows))]
+    fn kill(&mut self) -> std::io::Result<()> {
+        self.0.kill()
+    }
+}
+
+fn terminate_process_tree(child: &mut ManagedChild, pgid: u32) {
+    #[cfg(windows)]
+    {
+        // Terminate the entire Windows Job Object (leader + all descendants, even if the
+        // direct child already exited). Fall back to `%SystemRoot%\System32\taskkill.exe`
+        // only if `TerminateJobObject` fails while the leader handle is still open.
+        if child.start_kill().is_err() {
+            terminate_process_group(pgid);
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        // Signal the entire process group BEFORE `child.wait()` reaps the leader so `pgid`
+        // is guaranteed unrecycled by the OS.
+        terminate_process_group(pgid);
+        #[allow(
+            clippy::let_underscore_must_use,
+            reason = "child may already have exited after process-group SIGKILL"
+        )]
+        let _ = child.kill();
+    }
 }
 
 #[cfg(unix)]
@@ -518,6 +609,17 @@ fn signal_process_group(pgid: u32, signal: &str) -> Option<bool> {
     Some(status.success())
 }
 
+#[cfg(windows)]
+fn resolve_taskkill_binary() -> PathBuf {
+    if let Some(root) = std::env::var_os("SystemRoot").or_else(|| std::env::var_os("WINDIR")) {
+        let candidate = PathBuf::from(root).join("System32").join("taskkill.exe");
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    PathBuf::from("taskkill.exe")
+}
+
 fn terminate_process_group(pgid: u32) {
     #[cfg(unix)]
     {
@@ -531,7 +633,7 @@ fn terminate_process_group(pgid: u32) {
                 clippy::let_underscore_must_use,
                 reason = "best-effort Windows process-tree kill; process may already have exited"
             )]
-            let _ = Command::new("taskkill")
+            let _ = Command::new(resolve_taskkill_binary())
                 .args(["/PID", &pid_str, "/T", "/F"])
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())

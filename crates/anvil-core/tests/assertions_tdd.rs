@@ -466,6 +466,7 @@ fn assertions_path_escape_symlinks_oversized_and_missing_artifacts_fail_loudly()
     huge_bytes[last] = b'}';
     fs::write(&huge_json, &huge_bytes).unwrap();
 
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut cases = vec![
         ArtifactAssertion {
             artifact: "evidence/ok.json".to_owned(),

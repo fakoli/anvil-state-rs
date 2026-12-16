@@ -918,6 +918,12 @@ fn read_config_text(
             path: path.display().to_string(),
         });
     }
+    #[cfg(windows)]
+    if !no_follow && fs::metadata(path).is_ok_and(|meta| !meta.is_file()) {
+        return Err(ConfigError::NotRegularFile {
+            path: path.display().to_string(),
+        });
+    }
     let mut open_opts = fs::OpenOptions::new();
     open_opts.read(true);
     #[cfg(unix)]
@@ -1251,16 +1257,41 @@ fn path_to_posix(rel: &Path) -> String {
     parts.join("/")
 }
 
-fn is_tracked_in_work_tree(root: &Path, relative_posix: &str) -> bool {
-    let pathspec = format!(":(icase,literal){relative_posix}");
-    let dot_git = root.join(".git");
+fn strip_windows_verbatim_prefix(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let raw = path.to_string_lossy();
+        if let Some(rest) = raw.strip_prefix(r"\\?\") {
+            let bytes = rest.as_bytes();
+            if bytes
+                .get(..4)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(br"UNC\"))
+            {
+                return PathBuf::from(format!(r"\\{}", &rest[4..]));
+            }
+            if bytes.len() >= 3
+                && bytes[0].is_ascii_alphabetic()
+                && bytes[1] == b':'
+                && (bytes[2] == b'\\' || bytes[2] == b'/')
+            {
+                return PathBuf::from(rest);
+            }
+        }
+    }
+    path.to_path_buf()
+}
 
-    let mut ls_cmd = sanitized_git_command(root);
+fn is_tracked_in_work_tree(root: &Path, relative_posix: &str) -> bool {
+    let clean_root = strip_windows_verbatim_prefix(root);
+    let pathspec = format!(":(icase,literal){relative_posix}");
+    let dot_git = clean_root.join(".git");
+
+    let mut ls_cmd = sanitized_git_command(&clean_root);
     ls_cmd
         .arg("-c")
         .arg("core.fsmonitor=false")
         .arg(format!("--git-dir={}", dot_git.display()))
-        .arg(format!("--work-tree={}", root.display()))
+        .arg(format!("--work-tree={}", clean_root.display()))
         .arg("ls-files")
         .arg("--error-unmatch")
         .arg("--")
@@ -1279,7 +1310,7 @@ fn is_tracked_in_work_tree(root: &Path, relative_posix: &str) -> bool {
 
     // Ownership probe without `--git-dir`/`--work-tree`: ensures foreign-owned
     // checkouts (rejected by Git's `safe.directory` guard) also fail closed.
-    let mut own_cmd = sanitized_git_command(root);
+    let mut own_cmd = sanitized_git_command(&clean_root);
     own_cmd
         .arg("-c")
         .arg("core.fsmonitor=false")

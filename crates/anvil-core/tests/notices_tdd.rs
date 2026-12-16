@@ -3,9 +3,11 @@
 
 use std::fs;
 
+#[cfg(unix)]
+use anvil_core::NoticeError;
 use anvil_core::{
-    MAX_NOTICE_FILE_BYTES, NOTICE_HISTORY_RETENTION_SECS, NoticeError, NoticeInput, NoticeKind,
-    Timestamp, clear_lasting_notices_at, consume_notices_for_actor, inspect_doctor_notices,
+    MAX_NOTICE_FILE_BYTES, NOTICE_HISTORY_RETENTION_SECS, NoticeInput, NoticeKind, Timestamp,
+    clear_lasting_notices_at, consume_notices_for_actor, inspect_doctor_notices,
     inspect_open_notices, notices_file_path, record_notice,
 };
 
