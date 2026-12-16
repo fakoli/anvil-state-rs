@@ -31,14 +31,16 @@ use crate::workspace::{
     safe_task_filename,
 };
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", windows)))]
 const PROC_MOUNTINFO_PATH: &str = "/proc/self/mountinfo";
 pub(crate) const MOUNTINFO_PATH_ENV: &str = "ANVIL_RS_MOUNTINFO_PATH";
 const MAX_MOUNTINFO_BYTES: usize = 1024 * 1024;
 const UNSAFE_WAL_MOUNT_REMEDIATION: &str = "Move Anvil state to a local POSIX filesystem or container-owned named volume (for example ANVIL_RS_HOME=/var/lib/anvil on a Docker named volume). To override for a single writable web invocation only without persisting the exemption, pass --allow-unsafe-wal-mount.";
 #[cfg(target_os = "macos")]
 const UNKNOWN_WAL_MOUNT_REMEDIATION: &str = "Ensure macOS /sbin/mount inspection is available and host Anvil state on a local POSIX filesystem (such as APFS), or pass --allow-unsafe-wal-mount for this single writable web invocation only.";
-#[cfg(not(target_os = "macos"))]
+#[cfg(windows)]
+const UNKNOWN_WAL_MOUNT_REMEDIATION: &str = "Ensure Windows drive inspection (fsutil.exe) is available and host Anvil state on a local fixed drive (such as NTFS on C:\\), or pass --allow-unsafe-wal-mount for this single writable web invocation only.";
+#[cfg(not(any(target_os = "macos", windows)))]
 const UNKNOWN_WAL_MOUNT_REMEDIATION: &str = "Ensure Linux /proc/self/mountinfo inspection is available and host Anvil state on a local POSIX filesystem or container-owned named volume, or pass --allow-unsafe-wal-mount for this single writable web invocation only.";
 
 /// Classification of the filesystem mount backing a SQLite WAL state directory.
@@ -122,6 +124,14 @@ struct MountInfoEntry {
 /// mount inspection returns [`WalMountSafety::Unknown`] so writable startup fails closed without
 /// an explicit override.
 pub(crate) fn inspect_state_wal_mount(state_dir: &Path) -> WalMountReport {
+    #[cfg(windows)]
+    if std::env::var_os(MOUNTINFO_PATH_ENV)
+        .filter(|v| !v.is_empty())
+        .is_none()
+    {
+        return inspect_windows_state_wal_mount(state_dir);
+    }
+
     let canonical_target = match resolve_canonical_mount_target(state_dir) {
         Ok(path) => path,
         Err(reason) => {
@@ -208,7 +218,7 @@ fn resolve_canonical_mount_target(state_dir: &Path) -> Result<PathBuf, String> {
             .map_err(|e| format!("unable to resolve current working directory: {}", e.kind()))?
             .join(state_dir)
     };
-    if let Ok(canonical) = fs::canonicalize(&abs) {
+    if let Ok(canonical) = anvil_core::canonicalize_local_path(&abs) {
         return Ok(canonical);
     }
 
@@ -232,13 +242,218 @@ fn resolve_canonical_mount_target(state_dir: &Path) -> Result<PathBuf, String> {
                 state_dir.display()
             ));
         };
-        if let Ok(mut canonical_parent) = fs::canonicalize(parent) {
+        if let Ok(mut canonical_parent) = anvil_core::canonicalize_local_path(parent) {
             for seg in missing_segments.into_iter().rev() {
                 canonical_parent.push(seg);
             }
             return Ok(canonical_parent);
         }
         cursor = parent;
+    }
+}
+
+#[cfg(windows)]
+fn resolve_fsutil_binary() -> PathBuf {
+    if let Some(root) = std::env::var_os("SystemRoot").or_else(|| std::env::var_os("WINDIR")) {
+        let candidate = PathBuf::from(root).join("System32").join("fsutil.exe");
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    PathBuf::from("fsutil.exe")
+}
+
+#[cfg(any(windows, test))]
+fn extract_windows_drive_root(path: &Path) -> Option<String> {
+    let raw = path.to_string_lossy();
+    let normalized = anvil_core::strip_windows_verbatim_drive_str(&raw);
+    let bytes = normalized.as_bytes();
+    if bytes.len() >= 2
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes.len() == 2 || bytes[2] == b'\\' || bytes[2] == b'/')
+    {
+        let drive = (bytes[0] as char).to_ascii_uppercase();
+        return Some(format!("{drive}:"));
+    }
+    None
+}
+
+#[cfg(any(windows, test))]
+fn parse_windows_drive_type_output(
+    drive_root: &str,
+    raw: &str,
+) -> Result<(WalMountSafety, String), String> {
+    let line = raw
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .ok_or_else(|| format!("empty fsutil drivetype output for '{drive_root}'"))?;
+    let Some((_, kind_raw)) = line.split_once(" - ") else {
+        return Err(format!(
+            "unparseable fsutil drivetype output for '{drive_root}'"
+        ));
+    };
+    let kind = kind_raw.trim().to_ascii_lowercase();
+    match kind.as_str() {
+        "fixed drive" => Ok((WalMountSafety::Local, "windows-fixed".to_owned())),
+        "remote/network drive" => Ok((WalMountSafety::Unsafe, "windows-network".to_owned())),
+        "ram disk"
+        | "removable drive"
+        | "cd-rom drive"
+        | "no such root directory"
+        | "unknown drive" => Ok((WalMountSafety::Unknown, format!("windows-{kind}"))),
+        _ => Ok((WalMountSafety::Unknown, format!("windows-unknown({kind})"))),
+    }
+}
+
+#[cfg(windows)]
+fn inspect_windows_state_wal_mount(state_dir: &Path) -> WalMountReport {
+    if anvil_core::is_windows_unc_path(state_dir) {
+        return WalMountReport {
+            state_dir: state_dir.to_path_buf(),
+            canonical_target: None,
+            mount_point: None,
+            fs_type: Some("windows-unc".to_owned()),
+            status: WalMountSafety::Unsafe,
+            reason: "unsafe Windows UNC network share does not guarantee single-kernel SQLite WAL -shm/lock coherence".to_owned(),
+            remediation: Some(UNSAFE_WAL_MOUNT_REMEDIATION.to_owned()),
+        };
+    }
+
+    let canonical_target = match resolve_canonical_mount_target(state_dir) {
+        Ok(path) => path,
+        Err(reason) => {
+            return WalMountReport {
+                state_dir: state_dir.to_path_buf(),
+                canonical_target: None,
+                mount_point: None,
+                fs_type: None,
+                status: WalMountSafety::Unknown,
+                reason,
+                remediation: Some(UNKNOWN_WAL_MOUNT_REMEDIATION.to_owned()),
+            };
+        }
+    };
+
+    if anvil_core::is_windows_unc_path(&canonical_target) {
+        return WalMountReport {
+            state_dir: state_dir.to_path_buf(),
+            canonical_target: Some(canonical_target),
+            mount_point: None,
+            fs_type: Some("windows-unc".to_owned()),
+            status: WalMountSafety::Unsafe,
+            reason: "resolved state path targets an unsafe Windows UNC network share".to_owned(),
+            remediation: Some(UNSAFE_WAL_MOUNT_REMEDIATION.to_owned()),
+        };
+    }
+
+    let Some(drive_root) = extract_windows_drive_root(&canonical_target) else {
+        return WalMountReport {
+            state_dir: state_dir.to_path_buf(),
+            canonical_target: Some(canonical_target),
+            mount_point: None,
+            fs_type: None,
+            status: WalMountSafety::Unknown,
+            reason: "state path does not resolve to a local Windows drive letter".to_owned(),
+            remediation: Some(UNKNOWN_WAL_MOUNT_REMEDIATION.to_owned()),
+        };
+    };
+
+    let output = match std::process::Command::new(resolve_fsutil_binary())
+        .args(["fsinfo", "drivetype", &drive_root])
+        .env_clear()
+        .stdin(std::process::Stdio::null())
+        .output()
+    {
+        Ok(out) => out,
+        Err(err) => {
+            return WalMountReport {
+                state_dir: state_dir.to_path_buf(),
+                canonical_target: Some(canonical_target),
+                mount_point: Some(format!("{drive_root}\\")),
+                fs_type: None,
+                status: WalMountSafety::Unknown,
+                reason: format!(
+                    "Windows drive inspection unavailable (fsutil.exe): {}",
+                    err.kind()
+                ),
+                remediation: Some(UNKNOWN_WAL_MOUNT_REMEDIATION.to_owned()),
+            };
+        }
+    };
+
+    if !output.status.success() {
+        return WalMountReport {
+            state_dir: state_dir.to_path_buf(),
+            canonical_target: Some(canonical_target),
+            mount_point: Some(format!("{drive_root}\\")),
+            fs_type: None,
+            status: WalMountSafety::Unknown,
+            reason: format!(
+                "Windows drive inspection failed (fsutil.exe exited with {})",
+                output.status
+            ),
+            remediation: Some(UNKNOWN_WAL_MOUNT_REMEDIATION.to_owned()),
+        };
+    }
+
+    if output.stdout.len() > MAX_MOUNTINFO_BYTES {
+        return WalMountReport {
+            state_dir: state_dir.to_path_buf(),
+            canonical_target: Some(canonical_target),
+            mount_point: Some(format!("{drive_root}\\")),
+            fs_type: None,
+            status: WalMountSafety::Unknown,
+            reason: format!("Windows drive inspection output exceeded {MAX_MOUNTINFO_BYTES} bytes"),
+            remediation: Some(UNKNOWN_WAL_MOUNT_REMEDIATION.to_owned()),
+        };
+    }
+
+    let raw = String::from_utf8_lossy(&output.stdout);
+    let (status, fs_type) = match parse_windows_drive_type_output(&drive_root, &raw) {
+        Ok(parsed) => parsed,
+        Err(reason) => {
+            return WalMountReport {
+                state_dir: state_dir.to_path_buf(),
+                canonical_target: Some(canonical_target),
+                mount_point: Some(format!("{drive_root}\\")),
+                fs_type: None,
+                status: WalMountSafety::Unknown,
+                reason,
+                remediation: Some(UNKNOWN_WAL_MOUNT_REMEDIATION.to_owned()),
+            };
+        }
+    };
+
+    let mount_point = format!("{drive_root}\\");
+    let (reason, remediation) = match status {
+        WalMountSafety::Local => (
+            format!("local Windows fixed drive '{mount_point}' ({fs_type})"),
+            None,
+        ),
+        WalMountSafety::Unsafe => (
+            format!(
+                "unsafe Windows network drive '{mount_point}' ({fs_type}) does not guarantee single-kernel SQLite WAL -shm/lock coherence"
+            ),
+            Some(UNSAFE_WAL_MOUNT_REMEDIATION.to_owned()),
+        ),
+        WalMountSafety::Unknown => (
+            format!(
+                "unverified Windows drive '{mount_point}' ({fs_type}) cannot be confirmed as a local fixed WAL mount"
+            ),
+            Some(UNKNOWN_WAL_MOUNT_REMEDIATION.to_owned()),
+        ),
+    };
+
+    WalMountReport {
+        state_dir: state_dir.to_path_buf(),
+        canonical_target: Some(canonical_target),
+        mount_point: Some(mount_point),
+        fs_type: Some(fs_type),
+        status,
+        reason,
+        remediation,
     }
 }
 
@@ -254,7 +469,11 @@ fn read_mount_entries() -> Result<Vec<MountInfoEntry>, String> {
     {
         read_macos_mount_entries()
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
+    {
+        Err("Windows mount inspection uses fsutil.exe directly unless ANVIL_RS_MOUNTINFO_PATH is set".to_owned())
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
     {
         let raw = read_bounded_utf8_with_limit(Path::new(PROC_MOUNTINFO_PATH), MAX_MOUNTINFO_BYTES)
             .map_err(|err| {
@@ -1936,5 +2155,76 @@ map auto_home on /System/Volumes/Data/home (autofs, automounted, nobrowse)
         assert!(parse_macos_mount_output("malformed line without parens\n").is_err());
         assert!(parse_macos_mount_output("/dev/bad on relative/path (apfs, local)\n").is_err());
         assert!(parse_macos_mount_output("/dev/bad on /mnt/x (, local)\n").is_err());
+    }
+
+    #[test]
+    fn windows_wal_mount_drive_extraction_and_fsutil_parsing_fail_closed() {
+        assert_eq!(
+            extract_windows_drive_root(Path::new(r"C:\Users\dev\.anvil-rs")),
+            Some("C:".to_owned())
+        );
+        assert_eq!(
+            extract_windows_drive_root(Path::new(r"\\?\d:\work\state")),
+            Some("D:".to_owned())
+        );
+        assert_eq!(
+            extract_windows_drive_root(Path::new(r"\\fileserver\share\state")),
+            None
+        );
+        assert_eq!(
+            extract_windows_drive_root(Path::new(r"\\?\UNC\fileserver\share\state")),
+            None
+        );
+        assert_eq!(
+            extract_windows_drive_root(Path::new(r"\\?\Volume{01234567}\state")),
+            None
+        );
+        assert_eq!(extract_windows_drive_root(Path::new("/tmp/state")), None);
+
+        assert_eq!(
+            parse_windows_drive_type_output("C:", "C: - Fixed Drive\r\n")
+                .expect("fixed drive output must parse"),
+            (WalMountSafety::Local, "windows-fixed".to_owned())
+        );
+        assert_eq!(
+            parse_windows_drive_type_output("Z:", "Z: - Remote/Network Drive\r\n")
+                .expect("network drive output must parse"),
+            (WalMountSafety::Unsafe, "windows-network".to_owned())
+        );
+        for unverified in [
+            "E: - Removable Drive\r\n",
+            "R: - Ram Disk\r\n",
+            "D: - CD-ROM Drive\r\n",
+            "Q: - No such Root Directory\r\n",
+            "X: - Unknown Drive\r\n",
+        ] {
+            let (safety, _) = parse_windows_drive_type_output("X:", unverified)
+                .expect("unverified drive output must parse");
+            assert_eq!(safety, WalMountSafety::Unknown, "input={unverified:?}");
+        }
+        assert!(parse_windows_drive_type_output("C:", "").is_err());
+        assert!(parse_windows_drive_type_output("C:", "malformed output").is_err());
+
+        #[cfg(windows)]
+        {
+            for unc in [
+                r"\\fileserver\share\anvil-state",
+                r"\\?\UNC\fileserver\share\anvil-state",
+            ] {
+                let report = inspect_windows_state_wal_mount(Path::new(unc));
+                assert_eq!(
+                    report.status,
+                    WalMountSafety::Unsafe,
+                    "UNC path `{unc}` must classify as Unsafe"
+                );
+            }
+            let tmp = tempfile::tempdir().expect("create windows tempdir");
+            let local_report = inspect_windows_state_wal_mount(tmp.path());
+            assert_eq!(
+                local_report.status,
+                WalMountSafety::Local,
+                "local Windows tempdir must classify as Local: {local_report:?}"
+            );
+        }
     }
 }

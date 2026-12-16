@@ -6530,11 +6530,34 @@ pub(crate) fn open_regular_file(
                         opts.read(true).write(true);
                     }
                     RegularOpenMode::AppendOrCreate => {
-                        opts.write(true).append(true);
+                        #[cfg(windows)]
+                        {
+                            // On Windows, `OpenOptions::append(true)` sets `FILE_APPEND_DATA`
+                            // without `FILE_WRITE_DATA`, causing `File::set_len()` rollback
+                            // truncation to fail with `ERROR_ACCESS_DENIED`. Open read+write
+                            // and seek to EOF while holding the exclusive sidecar lock.
+                            opts.read(true).write(true);
+                        }
+                        #[cfg(not(windows))]
+                        {
+                            opts.write(true).append(true);
+                        }
                     }
                 }
                 #[cfg(unix)]
                 opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+                #[cfg(windows)]
+                let mut file = match opts.open(path) {
+                    Ok(f) => f,
+                    Err(e)
+                        if e.kind() == std::io::ErrorKind::NotFound
+                            && mode != RegularOpenMode::ReadOnly =>
+                    {
+                        continue;
+                    }
+                    Err(e) => return Err(map_symlink_open_err(path, e)),
+                };
+                #[cfg(not(windows))]
                 let file = match opts.open(path) {
                     Ok(f) => f,
                     Err(e)
@@ -6562,6 +6585,10 @@ pub(crate) fn open_regular_file(
                         ),
                     )));
                 }
+                #[cfg(windows)]
+                if mode == RegularOpenMode::AppendOrCreate {
+                    file.seek(SeekFrom::End(0))?;
+                }
                 return Ok((file, false));
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -6572,7 +6599,14 @@ pub(crate) fn open_regular_file(
                         opts.read(true).write(true).create_new(true);
                     }
                     RegularOpenMode::AppendOrCreate => {
-                        opts.write(true).append(true).create_new(true);
+                        #[cfg(windows)]
+                        {
+                            opts.read(true).write(true).create_new(true);
+                        }
+                        #[cfg(not(windows))]
+                        {
+                            opts.write(true).append(true).create_new(true);
+                        }
                     }
                 }
                 #[cfg(unix)]
