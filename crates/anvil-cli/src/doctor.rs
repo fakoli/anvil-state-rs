@@ -609,7 +609,7 @@ fn parse_mountinfo(raw: &str) -> Vec<MountInfoEntry> {
         }
         let mount_point_str = unescape_mountinfo_field(tokens[4]);
         let mount_point = PathBuf::from(&mount_point_str);
-        if !mount_point.is_absolute() {
+        if !mount_point_str.starts_with('/') && !mount_point.is_absolute() {
             continue;
         }
         let fs_type = unescape_mountinfo_field(tokens[sep_idx + 1]);
