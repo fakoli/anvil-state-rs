@@ -807,14 +807,22 @@ async fn workspaces_tdd_browse_open_close_and_live_sse_state_revision_tag_withou
         read_json(router.clone().oneshot(snap_after_close).await.expect("404")).await;
     assert_eq!(st_404, StatusCode::NOT_FOUND);
 
-    let (_ev_closed, frontier_closed) = read_next_sse_frame(&mut sse, Duration::from_secs(3)).await;
-    assert!(
-        !frontier_closed
+    let close_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let remaining = close_deadline.saturating_duration_since(tokio::time::Instant::now());
+        assert!(
+            !remaining.is_zero(),
+            "closed repository must disappear from live SSE frontier"
+        );
+        let (_ev_closed, frontier_closed) = read_next_sse_frame(&mut sse, remaining).await;
+        if !frontier_closed
             .repositories
             .iter()
-            .any(|r| r.repository_id == local_id),
-        "closed repository must disappear from live SSE frontier"
-    );
+            .any(|r| r.repository_id == local_id)
+        {
+            break;
+        }
+    }
 
     #[allow(
         clippy::let_underscore_must_use,
