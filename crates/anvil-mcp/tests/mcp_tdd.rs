@@ -1839,6 +1839,7 @@ async fn submit_returns_structured_advisory_gate_verdicts_and_enforces_guards() 
 
 #[tokio::test]
 async fn security_fail_closed_invariants_multi_prd_delegation_redaction_and_symlinks() {
+    #[cfg_attr(not(unix), allow(unused_variables))]
     let (tmp, home, repo, mut env) = make_repo_and_home();
     env.insert("ANVIL_ACTOR".to_owned(), "builder-sec".to_owned());
 
@@ -2344,6 +2345,7 @@ async fn review_regressions_worktree_precedence_anchor_scoping_and_preexec_guard
 
 #[tokio::test]
 async fn security_regressions_managed_prd_fail_closed_harness_override() {
+    #[cfg_attr(not(unix), allow(unused_variables))]
     let (tmp, home, repo, mut env) = make_repo_and_home();
     env.insert("ANVIL_ACTOR".to_owned(), "builder-sec2".to_owned());
     // Ambient Claude Code session is present in env, but explicit invalid `harness_override`
@@ -3111,6 +3113,7 @@ async fn rust_namespace_overrides_fail_closed_without_mutating_legacy_state_hash
     .await;
 
     let secret = "ghp_0123456789abcdefghijklmnopqrstuvwxyz";
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut bad_overrides: Vec<String> = vec![
         legacy_dot_anvil.display().to_string(),
         legacy_dot_anvil.join("sub").display().to_string(),
