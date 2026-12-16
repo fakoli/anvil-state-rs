@@ -980,6 +980,7 @@ fn hooks_stop_gate_is_strictly_readonly_and_enforces_shared_evidence_gate() {
     assert_eq!(code, Some(0));
 
     let events_path = Path::new(&state_dir).join("events.jsonl");
+    #[cfg(unix)]
     let db_path = Path::new(&state_dir).join("state.db");
     let events_before = fs::read(&events_path).unwrap();
 
