@@ -87,13 +87,13 @@ anvil-rs status
 anvil-rs prd show
 ```
 
-One shared read-only state model in [closing.rs](../crates/anvil-actions/src/closing.rs) exposes six delivery states consistently across CLI (`anvil-rs status`, `anvil-rs prd show`), MCP (`status`, `show_prd` — still 11 MCP tools with zero new tools), and Web Workbench (`GET /api/v2/repositories/{id}/prds/{prd_id}`, `GET /api/v2/inbox`, `POST /api/v2/repositories/{id}/prds/{prd_id}/closing-findings/{finding_id}/decision`):
+One shared read-only state model in [closing.rs](../crates/anvil-actions/src/closing.rs) exposes six delivery states consistently across CLI (`anvil-rs status`, `anvil-rs prd show`), MCP (`status`, `show_prd` — still 11 MCP tools with zero new tools), and Web Workbench (`GET /api/v2/repositories/{repository_id}/prds/{prd_id}`, `GET /api/v2/inbox`, `POST /api/v2/repositories/{repository_id}/prds/{prd_id}/closing-findings/{finding_id}/decision`):
 
 - `building` — Planned tasks are still in progress.
 - `waiting_to_land` — All planned tasks are `done`, waiting for their commits to merge onto `main`.
 - `in_review` — All planned tasks have landed on `main` and the closing review is due or running.
-- `open_findings` — Closing review completed with open corrective requirement work or a pending owner decision.
-- `delivered` — Closing review passed cleanly or every open finding has been verified resolved on `main` (or decided `leave_it` by the owner).
+- `open_findings` — Closing review completed with one or more open PRD requirement findings (`requirement_id` set).
+- `delivered` — Closing review passed cleanly or every open PRD requirement finding has been verified resolved on `main` (outside-plan D006 small tasks and outside-plan owner inbox items are tracked independently without holding back `delivered`).
 - `not_reviewed` — No reviewer is configured (`not reviewed: no reviewer set`), the configured program is unavailable/unqualified, or the review failed after its single automatic retry.
 
 ## Double-Run Confirmation, D006 Routing, and Landed Verification (`R008`, `D006`, `R014`)
@@ -104,7 +104,7 @@ Confirmed findings follow **D006** routing:
 
 1. **Broken PRD requirement** -> High-priority corrective task (`open_findings`); never deferrable.
 2. **Confirmed low-impact fault outside the PRD plan** -> Automatic low-priority small task backed by the failing test without waiting for owner approval.
-3. **Confirmed high-impact or disputed outside-plan fault** -> Waits in the Workbench owner inbox for a single explicit decision (`fix_now`, `make_task`, or `leave_it`).
+3. **Confirmed high-impact or disputed outside-plan fault** -> Waits in the Workbench owner inbox for a single explicit decision (`fix_it` or `leave_it`).
 
 When a corrective task is fixed, submitted (`anvil-rs submit <task> --wait`), and merged to `main`, Anvil re-runs the preserved test from `refs/anvil/closing/` against the landed commit (`R014`) before marking the finding `resolved`.
 

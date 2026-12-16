@@ -4713,6 +4713,7 @@ fn t007_closing_docs_describe_shipped_behavior_valid_commands_and_worked_example
             "not yet shipped",
             "not shipped in the current",
             "proposed-closing-procedure",
+            "proposed [closing review]",
         ] {
             if lower.contains(forbidden) {
                 return Err(format!(
@@ -4738,19 +4739,12 @@ fn t007_closing_docs_describe_shipped_behavior_valid_commands_and_worked_example
                 return;
             }
             let mut path = vec![first.to_string()];
-            if let Some(second) = tokens.next() {
-                let is_nested = matches!(
-                    (first, second),
-                    (
-                        "prd",
-                        "approve" | "close" | "show" | "parse" | "review" | "list"
-                    ) | ("web", "healthcheck")
-                        | ("hook", "stop-gate" | "dispatch" | "capture-evidence")
-                        | ("install", "codex" | "claude-code" | "pi" | "antigravity")
-                );
-                if is_nested {
-                    path.push(second.to_string());
-                }
+            if matches!(first, "prd" | "web" | "serve" | "hook" | "snapshot")
+                && let Some(second) = tokens.next()
+                && !second.starts_with('-')
+                && !second.starts_with('<')
+            {
+                path.push(second.to_string());
             }
             out.insert(path);
         }
@@ -4780,7 +4774,8 @@ fn t007_closing_docs_describe_shipped_behavior_valid_commands_and_worked_example
         paths
     }
 
-    // 1. Negative self-checks: proposal-era wording is caught, and a fake CLI subcommand fails `--help`.
+    // 1. Negative self-checks: proposal-era wording is caught, and a fake nested CLI subcommand
+    //    routed through `extract_anvil_cli_paths` fails `--help`.
     assert!(
         reject_proposal_era_closing_wording(
             "synthetic",
@@ -4795,40 +4790,63 @@ fn t007_closing_docs_describe_shipped_behavior_valid_commands_and_worked_example
         )
         .is_err()
     );
+    assert!(
+        reject_proposal_era_closing_wording(
+            "synthetic",
+            "and the proposed [closing review](architecture.md#closing-review)."
+        )
+        .is_err()
+    );
 
     let root = repo_root();
     let temp = tempfile::tempdir().unwrap();
     fs::create_dir_all(temp.path().join("repo")).unwrap();
     fs::create_dir_all(temp.path().join("home")).unwrap();
-    let bogus_help = sandbox_command(&temp)
-        .args(["prd", "bogus-nonexistent-subcmd", "--help"])
-        .output()
-        .expect("run anvil-rs bogus --help");
+    let bogus_paths = extract_anvil_cli_paths("Run `anvil-rs prd bogus-nonexistent-subcmd` now.");
     assert!(
-        !bogus_help.status.success(),
-        "negative check: nonexistent subcommand must fail `--help`"
+        bogus_paths.contains(&vec![
+            "prd".to_string(),
+            "bogus-nonexistent-subcmd".to_string()
+        ]),
+        "negative check: extractor must preserve invalid nested subcommands, got: {bogus_paths:?}"
     );
-
-    // 2. Real docs reject proposal-era wording and describe shipped closing behavior.
-    let arch_md = fs::read_to_string(root.join("docs/architecture.md")).unwrap();
-    let closing_md = fs::read_to_string(root.join("docs/closing-review.md")).unwrap();
-    let readme_md = fs::read_to_string(root.join("README.md")).unwrap();
-
-    for (name, content) in [
-        ("docs/architecture.md", &arch_md),
-        ("docs/closing-review.md", &closing_md),
-        ("README.md", &readme_md),
-    ] {
-        reject_proposal_era_closing_wording(name, content).unwrap();
+    for bogus_path in &bogus_paths {
+        let mut args = bogus_path.clone();
+        args.push("--help".to_string());
+        let bogus_help = sandbox_command(&temp)
+            .args(&args)
+            .output()
+            .expect("run anvil-rs bogus --help");
+        assert!(
+            !bogus_help.status.success(),
+            "negative check: nonexistent subcommand `anvil-rs {}` must fail `--help`",
+            bogus_path.join(" ")
+        );
     }
 
-    // `docs/architecture.md` documents all 6 R012 delivery states, D006, and closing settings/guards.
+    // 2. All six entry-point docs reject proposal-era wording and describe shipped closing behavior.
+    let arch_md = fs::read_to_string(root.join("docs/architecture.md")).unwrap();
+    let closing_md = fs::read_to_string(root.join("docs/closing-review.md")).unwrap();
+    for entry in [
+        "README.md",
+        "docs/architecture.md",
+        "docs/closing-review.md",
+        "docs/prd-template.md",
+        "docs/web-setup.md",
+        "docs/container-deployment.md",
+    ] {
+        let content = fs::read_to_string(root.join(entry)).unwrap();
+        reject_proposal_era_closing_wording(entry, &content).unwrap();
+    }
+
+    // `docs/architecture.md` documents all 6 R012 delivery states, D006, real wire values, and guards.
     for required in [
         "## Closing procedure",
         "closing_reviewer",
         "anvil-rs prd close",
         "ANVIL_RS_CLOSING=1",
         "closing_review_read_only",
+        "closing_review_recorded",
         "refs/anvil/closing/",
         "D006",
         "11 MCP tools",
@@ -4838,13 +4856,21 @@ fn t007_closing_docs_describe_shipped_behavior_valid_commands_and_worked_example
         "`open_findings`",
         "`delivered`",
         "`not_reviewed`",
-        "GET /api/v2/repositories/{id}/prds/{prd_id}",
+        "`fix_it`",
+        "`leave_it`",
+        "GET /api/v2/repositories/{repository_id}/prds/{prd_id}",
         "GET /api/v2/inbox",
-        "POST /api/v2/repositories/{id}/prds/{prd_id}/closing-findings/{finding_id}/decision",
+        "POST /api/v2/repositories/{repository_id}/prds/{prd_id}/closing-findings/{finding_id}/decision",
     ] {
         assert!(
             arch_md.contains(required),
             "docs/architecture.md missing required shipped closing detail: {required}"
+        );
+    }
+    for nonexistent_decision in ["fix_now", "make_task"] {
+        assert!(
+            !arch_md.contains(nonexistent_decision) && !closing_md.contains(nonexistent_decision),
+            "closing docs must not cite nonexistent owner decision `{nonexistent_decision}`"
         );
     }
 

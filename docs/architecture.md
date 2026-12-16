@@ -58,7 +58,7 @@ Each term below has one canonical definition describing **who acts next**, **wha
 
 - **Status:** Shipped.
 - **Actor:** Anvil's closing-finding router after independent double-run test confirmation (authors have no deferral option).
-- **Action:** Under **D006**, confirmed low-impact faults outside the approved PRD plan automatically become low-priority small tasks backed by the failing test without waiting for owner approval. High-impact or disputed outside-plan findings wait in the owner inbox for a single explicit decision (`fix_now`, `make_task`, or `leave_it`). Broken PRD requirements always become high-priority corrective tasks and can never be deferred.
+- **Action:** Under **D006**, confirmed low-impact faults outside the approved PRD plan automatically become low-priority small tasks backed by the failing test without waiting for owner approval. High-impact or disputed outside-plan findings wait in the owner inbox for a single explicit decision (`fix_it` or `leave_it`). Broken PRD requirements always become high-priority corrective tasks and can never be deferred.
 - **Evidence:** Confirmed closing finding, preserved test commit under `refs/anvil/closing/`, and linked task ID or owner decision in [findings.rs](../crates/anvil-actions/src/findings.rs) and [writer.rs](../crates/anvil-server/src/writer.rs).
 
 ### Verified resolution
@@ -164,21 +164,21 @@ Anvil's delivery closing procedure is **shipped** across the CLI, MCP server, an
 
 ### Start once after the last task lands
 
-When every planned task for an approved PRD revision is `done` and its commit has landed on `main`, Anvil automatically records `closing_due` and schedules one independent closing review of the combined landed commit without an owner prompt. An operator can also trigger the check explicitly with `anvil-rs prd close`. If `closing_reviewer` is unset, Anvil records `not reviewed: no reviewer set` and emits a single setup notice.
+When every planned task for an approved PRD revision is `done` and its commit has landed on `main`, Anvil automatically records a due closing review (`closing_review_recorded` with `status: "due"`) and schedules one independent closing review of the combined landed commit without an owner prompt. An operator can also trigger the check explicitly with `anvil-rs prd close`. If `closing_reviewer` is unset, Anvil records `not reviewed: no reviewer set` and emits a single setup notice.
 
 The review binds to `(PRD revision, integrated commit)` and runs inside `<state_dir>/closing-review/` with `ANVIL_RS_CLOSING=1` (causing state-mutating `anvil-rs` commands and hooks to fail closed with `closing_review_read_only`). It holds no task claim, never acquires `<state_dir>/check-runner/runner.lock`, and leaves unrelated builds free to proceed. Authors have **no deferral option**: known failures remain actionable during execution and broken requirements always become high-priority corrective tasks.
 
 ### Six shared delivery states across CLI, MCP, and Web
 
-One shared read-only state model in [closing.rs](../crates/anvil-actions/src/closing.rs) computes the delivery state for every approved PRD and exposes it consistently in `anvil-rs status`, `anvil-rs prd show`, MCP `status` and `show_prd` ([tools.rs](../crates/anvil-mcp/src/tools.rs)), and the Workbench Web API (`GET /api/v2/repositories/{id}/prds/{prd_id}`, `GET /api/v2/inbox`, `POST /api/v2/repositories/{id}/prds/{prd_id}/closing-findings/{finding_id}/decision`):
+One shared read-only state model in [closing.rs](../crates/anvil-actions/src/closing.rs) computes the delivery state for every approved PRD and exposes it consistently in `anvil-rs status`, `anvil-rs prd show`, MCP `status` and `show_prd` ([tools.rs](../crates/anvil-mcp/src/tools.rs)), and the Workbench Web API (`GET /api/v2/repositories/{repository_id}/prds/{prd_id}`, `GET /api/v2/inbox`, `POST /api/v2/repositories/{repository_id}/prds/{prd_id}/closing-findings/{finding_id}/decision`):
 
 | State | Meaning |
 | --- | --- |
 | `building` | Planned tasks are still in progress or not yet `done`. |
 | `waiting_to_land` | All planned tasks are `done`, waiting for their commits to land on `main`. |
 | `in_review` | All planned tasks landed on `main` and the closing review is due or running. |
-| `open_findings` | Closing review completed with open corrective requirement work or an unresolved owner decision. |
-| `delivered` | Closing review passed with zero open findings, or every open finding has been verified resolved on `main` (or explicitly decided `leave_it` by the owner). |
+| `open_findings` | Closing review completed with one or more open PRD requirement findings (`requirement_id` set). |
+| `delivered` | Closing review passed with zero open PRD requirement findings, or every open PRD requirement finding has been verified resolved on `main` (outside-plan D006 small tasks and outside-plan owner inbox items are tracked independently without holding back `delivered`). |
 | `not_reviewed` | Closing review could not run (`not reviewed: no reviewer set`, missing/unqualified reviewer, or failed after retry). |
 
 ### Confirm every finding with a double-run test
@@ -193,10 +193,10 @@ Confirmed findings are routed deterministically in [findings.rs](../crates/anvil
 | --- | --- | --- |
 | **A required PRD outcome fails** | Creates a **high-priority corrective task** (`open_findings`). Cannot be deferred by an author or routed around; fixing it sends the change through normal `anvil-rs claim` and `anvil-rs submit <task> --wait`. | Double-run failing test preserved under `refs/anvil/closing/`, then passing landed verification on `main`. |
 | **Confirmed low-impact fault outside the PRD plan (D006)** | Automatically creates a **low-priority small task** backed by the failing test without waiting for owner approval. Does not block unrelated work. | Double-run failing test preserved under `refs/anvil/closing/` and attached as the small task's required check. |
-| **Confirmed high-impact or disputed fault outside the PRD plan** | Waits in the Workbench **owner inbox** for one explicit owner decision (`fix_now`, `make_task`, or `leave_it`). | Double-run failing test and concise user-impact summary in `GET /api/v2/inbox`. |
+| **Confirmed high-impact or disputed fault outside the PRD plan** | Waits in the Workbench **owner inbox** for one explicit owner decision (`fix_it` or `leave_it`). | Double-run failing test and concise user-impact summary in `GET /api/v2/inbox`. |
 | **Wrong or unconfirmed finding** | Marked `unconfirmed`. Creates no task and sends no owner notification. | Passing or zero-test verification run recorded in the closing review log. |
 
-Once a corrective task is fixed, submitted, and merged to `main`, Anvil re-runs the preserved test from `refs/anvil/closing/` against the landed commit in an isolated clean copy. Only a passing landed run marks the finding `resolved`; once no open requirement findings or pending owner decisions remain, the PRD moves to `delivered`.
+Once a corrective task is fixed, submitted, and merged to `main`, Anvil re-runs the preserved test from `refs/anvil/closing/` against the landed commit in an isolated clean copy. Only a passing landed run marks the finding `resolved`; once no open PRD requirement findings remain, the PRD moves to `delivered` (while outside-plan D006 tasks and outside-plan owner inbox items continue tracking independently).
 
 ### Worked example: mixed closing review
 

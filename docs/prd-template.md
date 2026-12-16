@@ -85,7 +85,7 @@ criterion. See the canonical [delivery terms](architecture.md#delivery-terms)
 in the [architecture guide](architecture.md) — [readiness](architecture.md#readiness),
 [claim](architecture.md#claim), [proof](architecture.md#proof),
 [task completion](architecture.md#task-completion), [integration](architecture.md#integration),
-and the proposed [closing review](architecture.md#closing-review),
+[closing review](architecture.md#closing-review),
 [follow-up](architecture.md#follow-up), and [verified resolution](architecture.md#verified-resolution)
 — for how independent work continues while an affected task needs attention.
 
