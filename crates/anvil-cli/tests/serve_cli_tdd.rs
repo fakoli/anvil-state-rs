@@ -63,6 +63,7 @@ fn run_cli(
         cmd.env_remove(key);
     }
     cmd.env("HOME", home);
+    cmd.env("USERPROFILE", home);
     for (k, v) in extra_env {
         cmd.env(k, v);
     }
@@ -99,6 +100,7 @@ impl ServerGuard {
             cmd.env_remove(key);
         }
         cmd.env("HOME", home);
+        cmd.env("USERPROFILE", home);
         for (k, v) in extra_env {
             cmd.env(k, v);
         }
@@ -5309,6 +5311,7 @@ fn implicit_web_workspace_reports_retired_settings_before_binding() {
         child: cmd
             .current_dir(repo)
             .env("HOME", repo)
+            .env("USERPROFILE", repo)
             .args(["--json", "web", "--port", "0"])
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())

@@ -1580,12 +1580,20 @@ async fn workspaces_tdd_v04_t003_browse_root_confinement_and_non_loopback_startu
     // 3. Browsing AND opening `/etc`, `<workspaces>/../etc`, `<outside_repo>`, and symlink escape
     //    MUST all return HTTP 403 (`browse_root_violation`)!
     let traversal_etc = format!("{}/../etc", workspaces_root.display());
+    #[cfg(windows)]
+    let (system_outside, nonexistent_outside) = (
+        r"C:\Windows".to_owned(),
+        r"C:\nonexistent-outside-oracle".to_owned(),
+    );
+    #[cfg(not(windows))]
+    let (system_outside, nonexistent_outside) =
+        ("/etc".to_owned(), "/nonexistent-outside-oracle".to_owned());
     #[cfg_attr(not(unix), allow(unused_mut))]
     let mut forbidden_paths: Vec<String> = vec![
-        "/etc".to_owned(),
+        system_outside,
         traversal_etc,
         outside_repo.display().to_string(),
-        "/nonexistent-outside-oracle".to_owned(),
+        nonexistent_outside,
     ];
     #[cfg(unix)]
     {
@@ -1825,13 +1833,17 @@ async fn workspaces_tdd_v04_t003_explicit_mapping_fresh_init_worktree_reuse_and_
     fs::create_dir_all(&workspaces_root).expect("mkdir workspaces");
     fs::create_dir_all(&outside_dir).expect("mkdir outside");
 
-    let canon_ws = fs::canonicalize(&workspaces_root).expect("canon workspaces");
+    let canon_ws = anvil_core::canonicalize_local_path(&workspaces_root).expect("canon workspaces");
     let rust_home = home.join(ANVIL_STATE_DIRNAME);
 
-    // 1. Repository initialized on host at `/host/projects/mapped-app`, mounted at `<workspaces>/mapped-app`.
+    // 1. Repository initialized on host at `<host_prefix>/mapped-app`, mounted at `<workspaces>/mapped-app`.
+    #[cfg(windows)]
+    let host_prefix = r"C:\host\projects";
+    #[cfg(not(windows))]
+    let host_prefix = "/host/projects";
     let mounted_repo = workspaces_root.join("mapped-app");
     fs::create_dir_all(mounted_repo.join(".git")).expect("mkdir mounted .git");
-    let host_repo_path = PathBuf::from("/host/projects/mapped-app");
+    let host_repo_path = PathBuf::from(host_prefix).join("mapped-app");
     let mapped_key = anvil_store::workspace_key_for_root(&host_repo_path);
     let mapped_state_dir = rust_home
         .join("workspaces")
@@ -1871,7 +1883,7 @@ async fn workspaces_tdd_v04_t003_explicit_mapping_fresh_init_worktree_reuse_and_
     let wt_primary = workspaces_root.join("git-primary");
     let wt_linked = workspaces_root.join("git-linked-wt");
     init_real_git_repo_and_worktree(&wt_primary, &wt_linked);
-    let canon_wt_primary = fs::canonicalize(&wt_primary).expect("canon primary");
+    let canon_wt_primary = anvil_core::canonicalize_local_path(&wt_primary).expect("canon primary");
     let wt_primary_paths =
         resolve_workspace_paths(&canon_wt_primary, &home, StateLayout::Home).expect("wt paths");
     let wt_store = Store::init(
@@ -1885,12 +1897,13 @@ async fn workspaces_tdd_v04_t003_explicit_mapping_fresh_init_worktree_reuse_and_
     .expect("init wt primary store");
     drop(wt_store);
 
-    // 4. Bind-mounted linked worktree whose `.git` file points at `/host/projects/mapped-app/.git/worktrees/wt-1`.
+    // 4. Bind-mounted linked worktree whose `.git` file points at `<host_prefix>/mapped-app/.git/worktrees/wt-1`.
     let host_ptr_wt = workspaces_root.join("host-ptr-wt");
     fs::create_dir_all(&host_ptr_wt).expect("mkdir host_ptr_wt");
+    let host_gitdir = host_repo_path.join(".git").join("worktrees").join("wt-1");
     fs::write(
         host_ptr_wt.join(".git"),
-        "gitdir: /host/projects/mapped-app/.git/worktrees/wt-1\n",
+        format!("gitdir: {}\n", host_gitdir.display()),
     )
     .expect("write host gitdir");
 
@@ -1937,8 +1950,8 @@ async fn workspaces_tdd_v04_t003_explicit_mapping_fresh_init_worktree_reuse_and_
             .expect("open req")
     };
 
-    // A. Browse with `?map_path=/host/projects=<workspaces>` detects `mapped-app`!
-    let map_param = format!("/host/projects={}", canon_ws.display());
+    // A. Browse with `?map_path=<host_prefix>=<workspaces>` detects `mapped-app`!
+    let map_param = format!("{host_prefix}={}", canon_ws.display());
     let enc_map = percent_encode_str(&map_param);
     let (st_mb, browse_mapped): (_, FilesystemBrowseResponseV2) = read_json(
         router
@@ -1975,7 +1988,7 @@ async fn workspaces_tdd_v04_t003_explicit_mapping_fresh_init_worktree_reuse_and_
             .oneshot(post_open(json!({
                 "root": mounted_repo.to_string_lossy(),
                 "path_mappings": [{
-                    "host_prefix": "/host/projects",
+                    "host_prefix": host_prefix,
                     "container_prefix": canon_ws.to_string_lossy()
                 }]
             })))
@@ -2005,7 +2018,7 @@ async fn workspaces_tdd_v04_t003_explicit_mapping_fresh_init_worktree_reuse_and_
             .oneshot(post_open(json!({
                 "root": host_ptr_wt.to_string_lossy(),
                 "path_mappings": [{
-                    "host_prefix": "/host/projects",
+                    "host_prefix": host_prefix,
                     "container_prefix": canon_ws.to_string_lossy()
                 }]
             })))
