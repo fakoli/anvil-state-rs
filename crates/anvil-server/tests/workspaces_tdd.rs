@@ -101,8 +101,8 @@ fn seed_local_repo(
             Timestamp::parse_rfc3339_z("2026-12-08T12:01:00Z").expect("ts"),
         )
         .expect("create T001");
-    let canonical_root = fs::canonicalize(&repo_root).expect("canon repo");
-    let canonical_state = fs::canonicalize(&state_dir).expect("canon state");
+    let canonical_root = anvil_core::canonicalize_local_path(&repo_root).expect("canon repo");
+    let canonical_state = anvil_core::canonicalize_local_path(&state_dir).expect("canon state");
     let repo_id = EnrolledRepository::repository_id_for_root(&canonical_root);
     (canonical_root, canonical_state, repo_id)
 }
@@ -130,8 +130,9 @@ fn seed_home_layout_repo(
         EvidenceGatePolicy::default(),
     )
     .expect("init home store");
-    let canonical_root = fs::canonicalize(&repo_root).expect("canon repo");
-    let canonical_state = fs::canonicalize(&ws_paths.state_dir).expect("canon state");
+    let canonical_root = anvil_core::canonicalize_local_path(&repo_root).expect("canon repo");
+    let canonical_state =
+        anvil_core::canonicalize_local_path(&ws_paths.state_dir).expect("canon state");
     let repo_id = EnrolledRepository::repository_id_for_root(&canonical_root);
     (canonical_root, canonical_state, repo_id)
 }
@@ -1521,7 +1522,7 @@ async fn workspaces_tdd_v04_t003_browse_root_confinement_and_non_loopback_startu
     )
     .await;
     assert_eq!(st_default, StatusCode::OK);
-    let canon_ws = fs::canonicalize(&workspaces_root).expect("canon workspaces");
+    let canon_ws = anvil_core::canonicalize_local_path(&workspaces_root).expect("canon workspaces");
     assert_eq!(browse_default.current_path, canon_ws.to_string_lossy());
     assert_eq!(browse_default.parent_path, None);
     assert_eq!(browse_default.roots.len(), 1);
@@ -1750,7 +1751,7 @@ fn legacy_namespace_excludes_linked_primary_and_mapped_host_candidates() {
     use anvil_server::workspaces::HostContainerPathMapping;
 
     let tmp = TempDir::new().unwrap();
-    let root = tmp.path().canonicalize().unwrap();
+    let root = anvil_core::canonicalize_local_path(tmp.path()).unwrap();
     let (registry, nested) = nested_legacy_fixture(&root);
     let linked = root.join("linked");
     fs::create_dir(&linked).unwrap();
@@ -1807,7 +1808,7 @@ fn registration_ignores_python_home_when_rust_home_is_missing() {
     let legacy_workspace = home
         .join(".anvil/workspaces")
         .join(anvil_store::workspace_key_for_root(
-            &repo.canonicalize().unwrap(),
+            &anvil_core::canonicalize_local_path(&repo).unwrap(),
         ))
         .join(".anvil");
     fs::create_dir_all(&legacy_workspace).unwrap();
@@ -2057,7 +2058,7 @@ async fn workspaces_tdd_v04_t003_explicit_mapping_fresh_init_worktree_reuse_and_
     let legacy_home_rust_state = rust_home
         .join("workspaces")
         .join(anvil_store::workspace_key_for_root(
-            &fs::canonicalize(&legacy_repo).expect("canon legacy"),
+            &anvil_core::canonicalize_local_path(&legacy_repo).expect("canon legacy"),
         ))
         .join(ANVIL_STATE_DIRNAME);
     assert!(
@@ -2201,7 +2202,8 @@ fn workspaces_tdd_v04_t003_security_regressions_rust_home_symlink_state_main_roo
     //    MUST resolve & write under `custom_rust_home`, NOT `<home>/.anvil-rs`!
     let custom_repo = workspaces_root.join("container-app");
     fs::create_dir_all(custom_repo.join(".git")).expect("mkdir container-app .git");
-    let canon_custom_repo = fs::canonicalize(&custom_repo).expect("canon custom_repo");
+    let canon_custom_repo =
+        anvil_core::canonicalize_local_path(&custom_repo).expect("canon custom_repo");
     let expected_custom_state = anvil_store::resolve_workspace_paths_in_rust_home(
         &canon_custom_repo,
         &custom_rust_home,
@@ -2357,7 +2359,8 @@ fn workspaces_tdd_v04_t003_security_regressions_rust_home_symlink_state_main_roo
     assert_eq!(wt_insp_confined.project_id, None);
 
     // Now seed trusted `$ANVIL_RS_HOME` workspace for `outside_primary` -> worktree reuses it cleanly!
-    let canon_outside_primary = fs::canonicalize(&outside_primary).expect("canon outside primary");
+    let canon_outside_primary =
+        anvil_core::canonicalize_local_path(&outside_primary).expect("canon outside primary");
     let trusted_home_state = anvil_store::resolve_workspace_paths_in_rust_home(
         &canon_outside_primary,
         &custom_rust_home,
