@@ -3,15 +3,19 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::net::{Ipv4Addr, SocketAddr};
-use std::path::{Path, PathBuf};
+#[cfg(unix)]
+use std::path::Path;
+use std::path::PathBuf;
 
 use anvil_core::{
     ActorId, ApprovalAuthority, EvidenceGatePolicy, PrdId, PrdStatus, ProjectId, TaskId, Timestamp,
     VerificationContract, parse_prd,
 };
+use anvil_protocol::v2::HostDiagnosticsResponseV2;
+#[cfg(unix)]
 use anvil_protocol::v2::{
-    ApiV2ErrorEnvelope, HostDiagnosticsResponseV2, PlanConfirmRequestV2, PlanOutcomeV2,
-    PlanPreviewRequestV2, PreviewResponseV2,
+    ApiV2ErrorEnvelope, PlanConfirmRequestV2, PlanOutcomeV2, PlanPreviewRequestV2,
+    PreviewResponseV2,
 };
 use anvil_server::{AnvilServer, EnrolledRepository, ServerConfig};
 use anvil_store::{CreateTaskInput, ParsedPrdSyncMetadata, Store};
@@ -194,6 +198,7 @@ fn http_get(uri: &str) -> Request<Body> {
         .expect("build get")
 }
 
+#[cfg(unix)]
 fn http_post_json(uri: &str, csrf: Option<&str>, body: &impl serde::Serialize) -> Request<Body> {
     let bytes = serde_json::to_vec(body).expect("serialize body");
     let mut b = Request::builder()
@@ -409,7 +414,9 @@ async fn t132_retired_launch_model_plan_and_score_requests_are_rejected_with_zer
 async fn t013_snapshot_git_mount_diagnostics_report_ownership_and_unreachable_worktree_pointers_without_leaking_host_paths()
  {
     use anvil_protocol::v2::{MergeCheckResponseV2, TaskInspectionResponseV2};
+    #[cfg(unix)]
     use anvil_server::read_pool::ReadOnlyPool;
+    #[cfg(unix)]
     use anvil_server::snapshot::{
         build_bounded_git_diff_with_git_bin, build_merge_check_with_git_bin,
         diagnose_snapshot_git_mount_with_bin,

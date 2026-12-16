@@ -1580,6 +1580,7 @@ async fn workspaces_tdd_v04_t003_browse_root_confinement_and_non_loopback_startu
     // 3. Browsing AND opening `/etc`, `<workspaces>/../etc`, `<outside_repo>`, and symlink escape
     //    MUST all return HTTP 403 (`browse_root_violation`)!
     let traversal_etc = format!("{}/../etc", workspaces_root.display());
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut forbidden_paths: Vec<String> = vec![
         "/etc".to_owned(),
         traversal_etc,
@@ -1707,6 +1708,7 @@ fn legacy_namespace_rejects_catalog_and_static_paths_including_symlink_ancestors
         ..ServeCatalogFile::default()
     };
     validate_serve_catalog(&catalog).expect("safe catalog");
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut paths = vec![nested, root.join(".ANVIL/missing")];
     #[cfg(unix)]
     {

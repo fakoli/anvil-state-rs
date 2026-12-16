@@ -75,6 +75,7 @@ fn sample_prd_markdown(name: &str) -> String {
 
 struct SeededRepo {
     _tmp: TempDir,
+    #[cfg_attr(not(unix), allow(dead_code))]
     repo_root: PathBuf,
     state_dir: PathBuf,
     enrolled: EnrolledRepository,
@@ -4219,9 +4220,9 @@ async fn server_tdd_v04_t002_container_bind_opt_in_public_port_host_origin_and_a
 
 #[tokio::test]
 async fn server_tdd_v04_t009_bearer_api_key_auth_protected_file_sse_writes_and_zero_leak() {
-    use anvil_server::{
-        ApiKeySecret, ServerError, WebAuthMode, load_api_key_from_file, parse_bind_addr,
-    };
+    #[cfg(unix)]
+    use anvil_server::ServerError;
+    use anvil_server::{ApiKeySecret, WebAuthMode, load_api_key_from_file, parse_bind_addr};
     use std::net::Ipv4Addr;
 
     let tmp = TempDir::new().expect("tempdir");
