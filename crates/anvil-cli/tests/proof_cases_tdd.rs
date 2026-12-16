@@ -284,7 +284,8 @@ struct StdioMcpClient {
 impl StdioMcpClient {
     fn spawn(cwd: &Path, home: &Path) -> Self {
         let mut cmd = isolated_command(anvil_bin());
-        cmd.args(["--cwd", cwd.to_str().unwrap(), "mcp"])
+        cmd.current_dir(cwd)
+            .args(["--cwd", cwd.to_str().unwrap(), "mcp"])
             .env("HOME", home)
             .env("USERPROFILE", home)
             .env("XDG_CONFIG_HOME", home.join(".config"))
