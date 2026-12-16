@@ -1735,54 +1735,57 @@ pub(crate) fn handle_get_project_status(
             &p.prd_id,
         )
     });
-    let closing_main_ref = anvil_actions::closing::resolve_default_closing_main_ref(&ws.repo_root);
     let mut managed_prds: Vec<Value> = Vec::with_capacity(ordered_prds.len());
-    for p in ordered_prds {
-        let eligibility = prereq_graph.prds.get(&p.prd_id);
-        let prerequisites = eligibility
-            .map(|e| e.prerequisites.clone())
-            .unwrap_or_default();
-        let unmet_prerequisites = eligibility
-            .map(|e| e.unmet_prerequisites.clone())
-            .unwrap_or_default();
-        let eligible = eligibility.is_none_or(|e| e.eligible);
-        let managed_path = ws.managed_prd_path(&p.prd_id);
-        let editable_missing = matches!(
-            fs::symlink_metadata(&managed_path),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound
-        );
-        let editable_diverged = if p.material_sha256.is_none() {
-            false
-        } else {
-            store
-                .read_verified_prd_source(&p.prd_id)
-                .map_or(true, |v| v.editable_diverged)
-        };
-        let has_unapproved_draft = p.approved_revision.is_some_and(|app_rev| {
-            app_rev != p.revision || p.status != anvil_core::PrdStatus::Approved
-        });
-        let delivery = anvil_actions::closing::compute_prd_delivery_status(
-            &store,
-            &ws.repo_root,
-            &closing_main_ref,
-            &p.prd_id,
-            now,
-        )?;
-        managed_prds.push(json!({
-            "prd_id": p.prd_id,
-            "title": p.title,
-            "status": p.status,
-            "revision": p.revision,
-            "approved_revision": p.approved_revision,
-            "has_unapproved_draft": has_unapproved_draft,
-            "editable_diverged": editable_diverged,
-            "editable_missing": editable_missing,
-            "prerequisites": prerequisites,
-            "unmet_prerequisites": unmet_prerequisites,
-            "eligible": eligible,
-            "managed_prd_path": managed_path.display().to_string(),
-            "delivery": delivery_status_to_json(&delivery, false),
-        }));
+    if !ordered_prds.is_empty() {
+        let closing_main_ref =
+            anvil_actions::closing::resolve_default_closing_main_ref(&ws.repo_root);
+        for p in ordered_prds {
+            let eligibility = prereq_graph.prds.get(&p.prd_id);
+            let prerequisites = eligibility
+                .map(|e| e.prerequisites.clone())
+                .unwrap_or_default();
+            let unmet_prerequisites = eligibility
+                .map(|e| e.unmet_prerequisites.clone())
+                .unwrap_or_default();
+            let eligible = eligibility.is_none_or(|e| e.eligible);
+            let managed_path = ws.managed_prd_path(&p.prd_id);
+            let editable_missing = matches!(
+                fs::symlink_metadata(&managed_path),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound
+            );
+            let editable_diverged = if p.material_sha256.is_none() {
+                false
+            } else {
+                store
+                    .read_verified_prd_source(&p.prd_id)
+                    .map_or(true, |v| v.editable_diverged)
+            };
+            let has_unapproved_draft = p.approved_revision.is_some_and(|app_rev| {
+                app_rev != p.revision || p.status != anvil_core::PrdStatus::Approved
+            });
+            let delivery = anvil_actions::closing::compute_prd_delivery_status(
+                &store,
+                &ws.repo_root,
+                &closing_main_ref,
+                &p.prd_id,
+                now,
+            )?;
+            managed_prds.push(json!({
+                "prd_id": p.prd_id,
+                "title": p.title,
+                "status": p.status,
+                "revision": p.revision,
+                "approved_revision": p.approved_revision,
+                "has_unapproved_draft": has_unapproved_draft,
+                "editable_diverged": editable_diverged,
+                "editable_missing": editable_missing,
+                "prerequisites": prerequisites,
+                "unmet_prerequisites": unmet_prerequisites,
+                "eligible": eligible,
+                "managed_prd_path": managed_path.display().to_string(),
+                "delivery": delivery_status_to_json(&delivery, false),
+            }));
+        }
     }
 
     // Only inspect/consume notices after all parameter validation and fallible queries succeed

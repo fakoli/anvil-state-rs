@@ -4520,24 +4520,30 @@ fn t005_guide_packet_and_submit_exclude_closing_instructions_and_known_problems(
         .expect("git init");
     assert!(git_ok.success());
     fs::write(repo.join("README.md"), "# Packaging T005\n").unwrap();
-    let _ = Command::new("git")
-        .current_dir(&repo)
-        .env("GIT_AUTHOR_NAME", "Anvil Test")
-        .env("GIT_AUTHOR_EMAIL", "anvil@example.test")
-        .env("GIT_COMMITTER_NAME", "Anvil Test")
-        .env("GIT_COMMITTER_EMAIL", "anvil@example.test")
-        .args(["add", "README.md"])
-        .status()
-        .expect("git add");
-    let _ = Command::new("git")
-        .current_dir(&repo)
-        .env("GIT_AUTHOR_NAME", "Anvil Test")
-        .env("GIT_AUTHOR_EMAIL", "anvil@example.test")
-        .env("GIT_COMMITTER_NAME", "Anvil Test")
-        .env("GIT_COMMITTER_EMAIL", "anvil@example.test")
-        .args(["commit", "-q", "-m", "init"])
-        .status()
-        .expect("git commit");
+    assert!(
+        Command::new("git")
+            .current_dir(&repo)
+            .env("GIT_AUTHOR_NAME", "Anvil Test")
+            .env("GIT_AUTHOR_EMAIL", "anvil@example.test")
+            .env("GIT_COMMITTER_NAME", "Anvil Test")
+            .env("GIT_COMMITTER_EMAIL", "anvil@example.test")
+            .args(["add", "README.md"])
+            .status()
+            .expect("git add")
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .current_dir(&repo)
+            .env("GIT_AUTHOR_NAME", "Anvil Test")
+            .env("GIT_AUTHOR_EMAIL", "anvil@example.test")
+            .env("GIT_COMMITTER_NAME", "Anvil Test")
+            .env("GIT_COMMITTER_EMAIL", "anvil@example.test")
+            .args(["commit", "-q", "-m", "init"])
+            .status()
+            .expect("git commit")
+            .success()
+    );
 
     let prd_path = repo.join("prd.md");
     fs::write(
@@ -4560,7 +4566,7 @@ Core.\n\n\
 **Acceptance criteria:**\n\
 - Works.\n\n\
 **Verification:**\n\
-- `cargo test --locked -p demo`\n",
+- `git diff --check && echo ok`\n",
     )
     .unwrap();
 
@@ -4592,8 +4598,19 @@ Core.\n\n\
             .unwrap()
             .success()
     );
+    let claim_out = sandbox_command(&sandbox)
+        .args(["--json", "--actor", "builder", "claim", "T001"])
+        .output()
+        .unwrap();
+    assert!(claim_out.status.success());
+    let claim_val: Value = serde_json::from_slice(&claim_out.stdout).expect("valid claim JSON");
+    let wt_path = claim_val["data"]["worktree_path"]
+        .as_str()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| repo.clone());
 
     let packet_text_out = sandbox_command(&sandbox)
+        .current_dir(&wt_path)
         .args(["packet", "T001"])
         .output()
         .unwrap();
@@ -4605,6 +4622,7 @@ Core.\n\n\
     .unwrap();
 
     let packet_json_out = sandbox_command(&sandbox)
+        .current_dir(&wt_path)
         .args(["--json", "packet", "T001"])
         .output()
         .unwrap();
@@ -4615,16 +4633,48 @@ Core.\n\n\
     )
     .unwrap();
 
+    // Commit a clean change in the claimed worktree so `submit --wait` runs real checks and produces a real `ok: true` submit payload.
+    fs::write(wt_path.join("README.md"), "# Packaging T005 updated\n").unwrap();
+    assert!(
+        Command::new("git")
+            .current_dir(&wt_path)
+            .env("GIT_AUTHOR_NAME", "Anvil Test")
+            .env("GIT_AUTHOR_EMAIL", "anvil@example.test")
+            .env("GIT_COMMITTER_NAME", "Anvil Test")
+            .env("GIT_COMMITTER_EMAIL", "anvil@example.test")
+            .args(["add", "README.md"])
+            .status()
+            .expect("git add updated README")
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .current_dir(&wt_path)
+            .env("GIT_AUTHOR_NAME", "Anvil Test")
+            .env("GIT_AUTHOR_EMAIL", "anvil@example.test")
+            .env("GIT_COMMITTER_NAME", "Anvil Test")
+            .env("GIT_COMMITTER_EMAIL", "anvil@example.test")
+            .args(["commit", "-q", "-m", "implement T001"])
+            .status()
+            .expect("git commit updated README")
+            .success()
+    );
+
     let submit_json_out = sandbox_command(&sandbox)
-        .args(["--json", "submit", "T001"])
+        .current_dir(&wt_path)
+        .args(["--json", "--actor", "builder", "submit", "T001", "--wait"])
         .output()
         .unwrap();
-    let submit_combined = format!(
-        "{}\n{}",
-        String::from_utf8_lossy(&submit_json_out.stdout),
-        String::from_utf8_lossy(&submit_json_out.stderr)
+    let submit_stdout = String::from_utf8_lossy(&submit_json_out.stdout);
+    let submit_stderr = String::from_utf8_lossy(&submit_json_out.stderr);
+    assert!(
+        submit_json_out.status.success(),
+        "real submit --wait must succeed; stdout={submit_stdout} stderr={submit_stderr}"
     );
-    reject_closing_or_known_problem_bleed("submit --json", &submit_combined).unwrap();
+    let submit_val: Value = serde_json::from_str(&submit_stdout).expect("valid submit JSON");
+    assert_eq!(submit_val["ok"], true);
+    assert!(submit_val["data"]["checks"].is_array());
+    reject_closing_or_known_problem_bleed("submit --json", &submit_stdout).unwrap();
 
     // 4) MCP inventory still has exactly 11 tools (zero new tools).
     let server = anvil_mcp::AnvilMcpServer::new_with_env(Default::default(), |_| None);

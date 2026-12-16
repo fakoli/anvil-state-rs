@@ -5684,9 +5684,17 @@ Core feature.\n\n\
     );
     assert!(st["prds"][0]["delivery"]["progress"]["pending_age_secs"].is_u64());
 
-    // 3) IN_REVIEW
+    // 3a) NOT_REVIEWED: merge feat/t001 onto main before any closing review is recorded.
     git(&repo_dir, &["merge", "-q", "--ff-only", "feat/t001"]);
     let landed_sha = git(&repo_dir, &["rev-parse", "HEAD"]);
+    let st_norev = client.call_ok("status", json!({})).await;
+    let shown_norev = client
+        .call_ok("show_prd", json!({"prd": "PRD-default"}))
+        .await;
+    assert_eq!(st_norev["prds"][0]["delivery"]["state"], "not_reviewed");
+    assert_eq!(shown_norev["delivery"]["state"], "not_reviewed");
+
+    // 3b) IN_REVIEW: record Due closing review.
     let mut task_commits = BTreeMap::new();
     task_commits.insert(t001.clone(), landed_sha.clone());
     let ident = ClosingResultIdentity {
