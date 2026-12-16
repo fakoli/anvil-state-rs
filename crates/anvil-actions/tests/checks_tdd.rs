@@ -192,7 +192,7 @@ fn t102_uncommitted_file_fails_in_clean_copy_and_setup_preserves_ignored_folder_
     fs::write(repo.join("local_only.txt"), "secret-uncommitted\n").unwrap();
 
     let setup_cmd = if cfg!(windows) {
-        "if not exist vendor_cache mkdir vendor_cache && echo setup-run >> vendor_cache\\runs.log"
+        "(if not exist vendor_cache mkdir vendor_cache) && echo setup-run >> vendor_cache\\runs.log"
     } else {
         "mkdir -p vendor_cache && echo setup-run >> vendor_cache/runs.log"
     };
