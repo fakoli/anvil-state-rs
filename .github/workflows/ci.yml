@@ -244,10 +244,10 @@ jobs:
             store_tdd_batched_writes_preserve_byte_identical_hash_chain_and_replay_equivalence_at_1000_tasks \
             thousand_task_snapshot_returns_complete_board_state_under_50ms_without_temp_dbs
 
-  windows-t105:
-    name: Windows Core, Git, MCP & Packaging (T105)
+  windows-t106:
+    name: Windows Core, Git, Store, Server & MCP (T106)
     runs-on: windows-latest
-    timeout-minutes: 20
+    timeout-minutes: 25
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -262,22 +262,35 @@ jobs:
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
         with:
-          key: windows-t105
+          key: windows-t106
 
       - name: Run Clippy on Windows-qualified crates
-        run: cargo clippy --locked -p anvil-core -p anvil-git -p anvil-mcp --all-targets -- -D warnings
-
-      - name: Run anvil-core, anvil-git, and anvil-mcp test suites (Windows)
-        run: cargo test --locked -p anvil-core -p anvil-git -p anvil-mcp
-
-      - name: Run CLI env-scrub, install, and packaging tests (Windows)
         shell: bash
         run: |
           set -euo pipefail
+          cargo clippy --locked -p anvil-core -p anvil-git -p anvil-store -p anvil-server -p anvil-mcp --all-targets -- -D warnings
+          cargo clippy --locked -p anvil-cli --bin anvil-rs --test verify_env_scrub_tdd --test install_tdd --test packaging_tdd --test serve_cli_tdd -- -D warnings
+
+      - name: Run anvil-core, anvil-git, anvil-store, anvil-server, and anvil-mcp test suites (Windows)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked -p anvil-core -p anvil-git -p anvil-mcp
+          cargo test --locked -p anvil-store -p anvil-server --no-fail-fast -- \
+            --skip server_tdd_plan_confirm_1000_tasks_batches_atomically_under_1000ms_with_replay_parity \
+            --skip store_tdd_batched_writes_preserve_byte_identical_hash_chain_and_replay_equivalence_at_1000_tasks \
+            --skip thousand_task_snapshot_returns_complete_board_state_under_50ms_without_temp_dbs \
+            --skip large_log_50k_events_snapshot_returns_complete_board_state_under_50ms
+
+      - name: Run CLI bin, env-scrub, install, packaging, and serve tests (Windows)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked -p anvil-cli --bin anvil-rs
           cargo test --locked -p anvil-cli --test verify_env_scrub_tdd --color never \
             | tee "$RUNNER_TEMP/windows-verify-env-scrub.log"
           grep -Fq 'test result: ok. 2 passed; 0 failed;' "$RUNNER_TEMP/windows-verify-env-scrub.log"
-          cargo test --locked -p anvil-cli --test install_tdd --test packaging_tdd
+          cargo test --locked -p anvil-cli --test install_tdd --test packaging_tdd --test serve_cli_tdd --no-fail-fast
 
   web-workbench:
     name: Web Workbench (Typecheck, Build, Vitest & Playwright E2E)

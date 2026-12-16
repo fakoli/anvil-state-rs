@@ -75,6 +75,7 @@ fn sample_prd_markdown(name: &str) -> String {
 
 struct SeededRepo {
     _tmp: TempDir,
+    #[cfg_attr(not(unix), allow(dead_code))]
     repo_root: PathBuf,
     state_dir: PathBuf,
     enrolled: EnrolledRepository,
@@ -903,12 +904,14 @@ async fn server_tdd_sse_busy_repo_preserves_last_sample_and_recovers_by_polling(
     let lock = std::fs::File::open(busy.state_dir.join("state.lock")).expect("lock");
     lock.lock().expect("lock busy repo");
     let events = busy.state_dir.join(EVENTS_LOG_FILENAME);
-    let log = std::fs::OpenOptions::new()
-        .append(true)
+    let mut log = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
         .open(&events)
         .expect("log");
     let metadata = log.metadata().expect("log metadata");
-    std::io::Write::write_all(&mut &log, b"{}\n").expect("unfinished write");
+    std::io::Seek::seek(&mut log, std::io::SeekFrom::End(0)).expect("seek eof");
+    std::io::Write::write_all(&mut log, b"{}\n").expect("unfinished write");
 
     // Keep the lock until the server responds. A timeout must not turn
     // into either a partial hello or a spurious "unavailable" baseline.
@@ -3304,10 +3307,9 @@ async fn server_tdd_task_revise_optimistic_cas_live_sse_frontier_and_typed_close
     );
 
     let live_snap = store.canonical_snapshot().expect("live canonical snapshot");
-    let (_, replay_report) =
-        Store::replay_from_empty(&seeded.state_dir).expect("replay_from_empty");
-    assert_eq!(replay_report.state_sha256, live_snap.state_sha256);
-
+    drop(sse);
+    drop(router);
+    drop(store);
     #[allow(
         clippy::let_underscore_must_use,
         reason = "best-effort test server shutdown signal"
@@ -3318,6 +3320,10 @@ async fn server_tdd_task_revise_optimistic_cas_live_sse_frontier_and_typed_close
         reason = "best-effort test server join during teardown"
     )]
     let _ = task_handle.await;
+
+    let (_, replay_report) =
+        Store::replay_from_empty(&seeded.state_dir).expect("replay_from_empty");
+    assert_eq!(replay_report.state_sha256, live_snap.state_sha256);
 }
 
 #[tokio::test]
@@ -4219,9 +4225,9 @@ async fn server_tdd_v04_t002_container_bind_opt_in_public_port_host_origin_and_a
 
 #[tokio::test]
 async fn server_tdd_v04_t009_bearer_api_key_auth_protected_file_sse_writes_and_zero_leak() {
-    use anvil_server::{
-        ApiKeySecret, ServerError, WebAuthMode, load_api_key_from_file, parse_bind_addr,
-    };
+    #[cfg(unix)]
+    use anvil_server::ServerError;
+    use anvil_server::{ApiKeySecret, WebAuthMode, load_api_key_from_file, parse_bind_addr};
     use std::net::Ipv4Addr;
 
     let tmp = TempDir::new().expect("tempdir");

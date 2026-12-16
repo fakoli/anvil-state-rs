@@ -1105,7 +1105,7 @@ impl WorkspaceRegistry {
                         "browse_root must be an existing non-symlink directory".to_owned(),
                     ));
                 }
-                let canonical = fs::canonicalize(&raw).map_err(|err| {
+                let canonical = anvil_core::canonicalize_local_path(&raw).map_err(|err| {
                     ServerError::InvalidConfig(format!(
                         "browse_root directory could not be canonicalized: {err}"
                     ))
@@ -1373,7 +1373,7 @@ impl WorkspaceRegistry {
                             "Default browse path is not a valid directory.",
                         ));
                     }
-                    fs::canonicalize(&default_raw).map_err(|err| {
+                    anvil_core::canonicalize_local_path(&default_raw).map_err(|err| {
                         ApiError::bad_gateway("browse_failed", err.to_string(), &[&default_raw])
                     })?
                 }
@@ -1440,7 +1440,7 @@ impl WorkspaceRegistry {
                 entries_truncated = true;
                 break;
             }
-            let canonical_entry = match fs::canonicalize(&entry_path) {
+            let canonical_entry = match anvil_core::canonicalize_local_path(&entry_path) {
                 Ok(c) => c,
                 Err(_) => continue,
             };
@@ -1845,7 +1845,7 @@ impl WorkspaceRegistry {
                 "Path is not a directory.",
             ));
         }
-        let canonical = fs::canonicalize(&expanded).map_err(|err| {
+        let canonical = anvil_core::canonicalize_local_path(&expanded).map_err(|err| {
             if err.kind() == ErrorKind::NotFound {
                 ApiError::not_found("path_not_found", "Directory does not exist.")
             } else {
@@ -2095,7 +2095,7 @@ fn collect_browse_roots(
 
     let mut push_root = |label: String, path: &Path| {
         if ensure_no_symlink_target(path).is_ok()
-            && let Ok(canon) = fs::canonicalize(path)
+            && let Ok(canon) = anvil_core::canonicalize_local_path(path)
             && !path_has_legacy_dot_anvil_component(&canon)
             && canon.is_dir()
         {
@@ -2231,7 +2231,8 @@ fn validate_path_mappings(
         } else {
             ensure_no_symlink_target(&container_raw)?;
         }
-        let container_prefix = fs::canonicalize(&container_raw).unwrap_or(container_raw);
+        let container_prefix =
+            anvil_core::canonicalize_local_path(&container_raw).unwrap_or(container_raw);
         reject_legacy_workspace_path(&container_prefix)?;
         if let Some(canon_root) = browse_root_canon
             && !container_prefix.starts_with(canon_root)
@@ -2530,7 +2531,8 @@ fn initialize_fresh_rust_workspace(
             &[canonical_root, &ws_paths.state_dir],
         )
     })?;
-    let canonical_state = fs::canonicalize(&ws_paths.state_dir).unwrap_or(ws_paths.state_dir);
+    let canonical_state =
+        anvil_core::canonicalize_local_path(&ws_paths.state_dir).unwrap_or(ws_paths.state_dir);
     Ok(StrictProbe {
         state_dir: canonical_state,
         project_id: project_id.to_string(),
@@ -2628,11 +2630,11 @@ fn probe_workspace_state(
         if read_sqlite_user_version_header_readonly(&db_path) != Some(SCHEMA_VERSION) {
             continue;
         }
-        let Ok(canon_cand) = fs::canonicalize(&cand) else {
+        let Ok(canon_cand) = anvil_core::canonicalize_local_path(&cand) else {
             continue;
         };
         let is_in_rust_home = rust_home
-            .and_then(|rh| fs::canonicalize(rh).ok())
+            .and_then(|rh| anvil_core::canonicalize_local_path(rh).ok())
             .is_some_and(|canon_rh| canon_cand.starts_with(&canon_rh));
         if let Some(br) = browse_root
             && !is_in_rust_home
@@ -2812,9 +2814,10 @@ fn inspect_workspace_registration_readonly(
             continue 'candidates;
         }
 
-        let canonical_state = fs::canonicalize(cand).unwrap_or_else(|_| cand.clone());
+        let canonical_state =
+            anvil_core::canonicalize_local_path(cand).unwrap_or_else(|_| cand.clone());
         let is_in_rust_home = rust_home
-            .and_then(|rh| fs::canonicalize(rh).ok())
+            .and_then(|rh| anvil_core::canonicalize_local_path(rh).ok())
             .is_some_and(|canon_rh| canonical_state.starts_with(&canon_rh));
         if let Some(br) = browse_root
             && !is_in_rust_home

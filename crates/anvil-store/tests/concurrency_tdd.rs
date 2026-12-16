@@ -2284,7 +2284,11 @@ fn t003_concurrent_kill_worker_helper() {
     let base_time = ts("2026-12-08T15:00:00Z");
 
     fs::write(coord_dir.join(format!("ready-w{worker_idx}")), b"ready").unwrap();
-    wait_for_file(&coord_dir.join("go"), Duration::from_secs(30));
+    #[cfg(windows)]
+    let ready_timeout = Duration::from_secs(60);
+    #[cfg(not(windows))]
+    let ready_timeout = Duration::from_secs(30);
+    wait_for_file(&coord_dir.join("go"), ready_timeout);
 
     let confirmed_path = coord_dir.join(format!("confirmed-w{worker_idx}.jsonl"));
     let mut confirmed_file = fs::OpenOptions::new()
@@ -2356,11 +2360,33 @@ fn t003_twenty_four_concurrent_writers_with_half_killed_preserve_monotonic_log_a
         children.push((w, child));
     }
 
-    for w in 0..WORKERS {
-        wait_for_file(
-            &coord_dir.path().join(format!("ready-w{w}")),
-            Duration::from_secs(30),
-        );
+    #[cfg(windows)]
+    let ready_timeout = Duration::from_secs(60);
+    #[cfg(not(windows))]
+    let ready_timeout = Duration::from_secs(30);
+    for (w, child) in &mut children {
+        let ready_path = coord_dir.path().join(format!("ready-w{w}"));
+        let start = Instant::now();
+        while !ready_path.exists() {
+            if let Some(status) = child.try_wait().unwrap() {
+                let mut err = String::new();
+                if let Some(mut stderr) = child.stderr.take()
+                    && let Err(read_err) = std::io::Read::read_to_string(&mut stderr, &mut err)
+                {
+                    err.push_str(&format!("<stderr read error: {read_err}>"));
+                }
+                panic!(
+                    "worker {w} exited before writing {} (status={status}): {err}",
+                    ready_path.display()
+                );
+            }
+            assert!(
+                start.elapsed() < ready_timeout,
+                "timed out waiting for coordination file {}",
+                ready_path.display()
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
     }
 
     // Release all 24 concurrent writer processes simultaneously.

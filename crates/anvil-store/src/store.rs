@@ -6530,7 +6530,18 @@ pub(crate) fn open_regular_file(
                         opts.read(true).write(true);
                     }
                     RegularOpenMode::AppendOrCreate => {
-                        opts.write(true).append(true);
+                        #[cfg(windows)]
+                        {
+                            // On Windows, `OpenOptions::append(true)` sets `FILE_APPEND_DATA`
+                            // without `FILE_WRITE_DATA`, causing `File::set_len()` rollback
+                            // truncation to fail with `ERROR_ACCESS_DENIED`. Open read+write
+                            // and seek to EOF while holding the exclusive sidecar lock.
+                            opts.read(true).write(true);
+                        }
+                        #[cfg(not(windows))]
+                        {
+                            opts.write(true).append(true);
+                        }
                     }
                 }
                 #[cfg(unix)]
@@ -6562,6 +6573,12 @@ pub(crate) fn open_regular_file(
                         ),
                     )));
                 }
+                #[cfg(windows)]
+                if mode == RegularOpenMode::AppendOrCreate {
+                    let mut file = file;
+                    file.seek(SeekFrom::End(0))?;
+                    return Ok((file, false));
+                }
                 return Ok((file, false));
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -6572,7 +6589,14 @@ pub(crate) fn open_regular_file(
                         opts.read(true).write(true).create_new(true);
                     }
                     RegularOpenMode::AppendOrCreate => {
-                        opts.write(true).append(true).create_new(true);
+                        #[cfg(windows)]
+                        {
+                            opts.read(true).write(true).create_new(true);
+                        }
+                        #[cfg(not(windows))]
+                        {
+                            opts.write(true).append(true).create_new(true);
+                        }
                     }
                 }
                 #[cfg(unix)]

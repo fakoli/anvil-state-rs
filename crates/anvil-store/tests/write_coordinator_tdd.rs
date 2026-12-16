@@ -16,9 +16,11 @@ use anvil_core::{
     TaskId, Timestamp, VerificationContract, canonical_json_bytes, sha256_hex,
 };
 use anvil_store::{
-    AUDIT_LOG_FILENAME, AuditKind, AuditRecord, CreateTaskInput, EVENTS_LOG_FILENAME,
-    STATE_DB_FILENAME, STATE_LOCK_FILENAME, Store, StoreError,
+    AUDIT_LOG_FILENAME, AuditKind, AuditRecord, CreateTaskInput, EVENTS_LOG_FILENAME, Store,
+    StoreError,
 };
+#[cfg(unix)]
+use anvil_store::{STATE_DB_FILENAME, STATE_LOCK_FILENAME};
 use rusqlite::Connection;
 use tempfile::TempDir;
 

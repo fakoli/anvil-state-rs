@@ -6684,6 +6684,9 @@ async fn gap_new_16_plan_confirm_rejects_committed_prd_revision_after_preview() 
     assert!(outcome.ok);
     assert!(!outcome.created_tasks.is_empty());
 
+    drop(store);
+    drop(router);
+    drop(server);
     let (replayed, _) = Store::replay_from_empty(&h.state_dir).unwrap();
     let replayed_tasks = replayed.list_tasks_for_prd(&prd_id).unwrap();
     assert_eq!(replayed_tasks.len(), outcome.created_tasks.len());
@@ -8470,6 +8473,8 @@ async fn t003_competing_create_save_and_decision_resolution_return_409_and_prese
         events_after_v4
     );
 
+    drop(competing_store);
+    drop(server);
     let (replayed, _) = Store::replay_from_empty(&h.state_dir).unwrap();
     let replayed_prd = replayed.get_prd(&pid).unwrap();
     assert_eq!(replayed_prd.revision, 4);

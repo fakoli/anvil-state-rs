@@ -1353,9 +1353,9 @@ const GRANDCHILD_KILL_LIMIT_MS: u64 = 3200;
 /// Lets a loaded Windows CI runner start PowerShell, spawn a grandchild `ping.exe`, and
 /// record PIDs before the timeout fires, while staying far below the 30 s grandchild sleep.
 #[cfg(windows)]
-const WINDOWS_GRANDCHILD_TIMEOUT: Duration = Duration::from_secs(3);
+const WINDOWS_GRANDCHILD_TIMEOUT: Duration = Duration::from_secs(5);
 #[cfg(windows)]
-const WINDOWS_GRANDCHILD_KILL_LIMIT_MS: u64 = 8000;
+const WINDOWS_GRANDCHILD_KILL_LIMIT_MS: u64 = 12_000;
 
 #[cfg(windows)]
 fn assert_windows_process_terminated(pid: &str) {
