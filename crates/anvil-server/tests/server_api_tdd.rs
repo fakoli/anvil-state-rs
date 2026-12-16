@@ -9923,3 +9923,712 @@ Loose unused paragraph under Tasks that should surface as a parse notice.
     assert!(p_unavail.unavailable_reason.is_some());
     assert!(!p_unavail.is_verified_empty());
 }
+
+#[tokio::test]
+async fn t107_closing_delivery_projection_inbox_and_authenticated_owner_decisions() {
+    use anvil_core::{
+        ClosingFindingRecordedData, ClosingFindingStatus, ClosingFindingTestPhase,
+        ClosingFindingTestRecordedData, ClosingOwnerDecisionKind, ClosingRequirementResult,
+        ClosingRequirementStatus, ClosingReviewRecordedData, ClosingReviewStatus,
+    };
+    use anvil_protocol::v2::{
+        ClosingFindingDecisionOutcomeV2, InboxClosingFindingKindV2, PrdDeliveryStateV2,
+    };
+    use serde_json::json;
+
+    let h = TestHarness::new();
+    let store = Store::open(&h.state_dir).unwrap();
+    let prd_id = PrdId::new("PRD-default").unwrap();
+    let now = Timestamp::now();
+
+    // 1. While planned tasks are still open, GET /api/v2/repositories/{id}/prds/default reports `building`.
+    let server = h.build_server(true);
+    let csrf = server.csrf_token().unwrap().to_owned();
+    let prd_url = format!("/api/v2/repositories/{}/prds/default", h.repo_id);
+    let doc_building = request_prd_document(&server, get_req(&prd_url)).await;
+    let delivery_building = doc_building
+        .delivery
+        .as_ref()
+        .expect("delivery status present for PRD");
+    assert_eq!(delivery_building.state, PrdDeliveryStateV2::Building);
+    assert_eq!(delivery_building.summary_label, "building");
+
+    // 2. Complete all planned tasks -> without an active closing review, state becomes `waiting_to_land`.
+    for (idx, task) in store.list_tasks().unwrap().into_iter().enumerate() {
+        if task.prd_id == prd_id && !task.unplanned && !task.closing_review {
+            match task.status {
+                TaskStatus::Drafted => {
+                    store
+                        .transition_task(
+                            &task.task_id,
+                            TaskStatus::Reviewed,
+                            None,
+                            h.actor.clone(),
+                            now,
+                        )
+                        .unwrap();
+                    store
+                        .transition_task(
+                            &task.task_id,
+                            TaskStatus::Ready,
+                            None,
+                            h.actor.clone(),
+                            now,
+                        )
+                        .unwrap();
+                }
+                TaskStatus::Reviewed => {
+                    store
+                        .transition_task(
+                            &task.task_id,
+                            TaskStatus::Ready,
+                            None,
+                            h.actor.clone(),
+                            now,
+                        )
+                        .unwrap();
+                }
+                _ => {}
+            }
+            if !matches!(task.status, TaskStatus::Done | TaskStatus::Withdrawn) {
+                let claim_id = anvil_core::ClaimId::new(format!("CLM-T107-{idx:03}")).unwrap();
+                store
+                    .claim_task(ClaimTaskInput {
+                        task_id: task.task_id.clone(),
+                        holder: h.actor.clone(),
+                        claim_id: claim_id.clone(),
+                        identity: ClaimIdentity::default(),
+                        lease_ttl_secs: 300,
+                        max_claim_age_secs: 600,
+                        now,
+                    })
+                    .unwrap();
+                let required_cmds = if task.verification_contract.required_commands.is_empty() {
+                    vec!["cargo test --locked -p anvil-server".to_owned()]
+                } else {
+                    task.verification_contract.required_commands.clone()
+                };
+                let results: Vec<CheckCompletedData> = required_cmds
+                    .into_iter()
+                    .enumerate()
+                    .map(|(cidx, command)| {
+                        let reuse = CheckReuseInputs {
+                            tree: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_owned(),
+                            command,
+                            working_dir_rel: ".".to_owned(),
+                            os: "linux-x86_64".to_owned(),
+                            program_version: "unknown".to_owned(),
+                            setup_commands: Vec::new(),
+                            check_env: BTreeMap::new(),
+                        };
+                        let reuse_key = reuse.reuse_key().unwrap();
+                        CheckCompletedData {
+                            result_id: format!("CHK-T107-{idx:03}-{cidx:02}"),
+                            check_id: None,
+                            task_id: task.task_id.clone(),
+                            claim_id: Some(claim_id.clone()),
+                            commit_sha: Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned()),
+                            reuse_inputs: reuse,
+                            reuse_key,
+                            outcome: CheckOutcomeKind::Passed,
+                            exit_code: Some(0),
+                            attempt_count: 1,
+                            test_count: Some(1),
+                            output_extract: "ok".to_owned(),
+                            next_step: None,
+                            reused_from_result_id: None,
+                            duration_ms: 10,
+                        }
+                    })
+                    .collect();
+                store
+                    .commit_automatic_submit_pass_with_labels(
+                        &task.task_id,
+                        Some(&claim_id),
+                        None,
+                        results,
+                        Vec::new(),
+                        h.actor.clone(),
+                        now,
+                    )
+                    .unwrap();
+            }
+        }
+    }
+    let doc_waiting = request_prd_document(&server, get_req(&prd_url)).await;
+    let delivery_waiting = doc_waiting
+        .delivery
+        .as_ref()
+        .expect("delivery status present when waiting to land");
+    assert_eq!(delivery_waiting.state, PrdDeliveryStateV2::WaitingToLand);
+    assert_eq!(delivery_waiting.summary_label, "waiting to land");
+    assert!(delivery_waiting.progress.is_some());
+
+    // 3. Record a superseded closing review (history) plus an active completed review with:
+    //    - F001: high-impact out-of-plan finding awaiting owner
+    //    - F002: disputed requirement-breaking finding awaiting owner (linked to a blocked task)
+    //    - F003: unconfirmed finding (stays visible, never enters owner inbox)
+    let mut task_commits = BTreeMap::new();
+    task_commits.insert(
+        TaskId::new("T001").unwrap(),
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
+    );
+    let identity_old = anvil_core::ClosingResultIdentity {
+        prd_id: prd_id.clone(),
+        approved_revision: 1,
+        task_commits: task_commits.clone(),
+    };
+    let old_result_key = identity_old.result_key().unwrap();
+    let superseded_review_id = "CR-superseded-001";
+    store
+        .record_closing_review(
+            ClosingReviewRecordedData {
+                review_id: superseded_review_id.to_owned(),
+                prd_id: prd_id.clone(),
+                approved_revision: 1,
+                result_key: old_result_key.clone(),
+                task_commits: task_commits.clone(),
+                integrated_commit: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_owned(),
+                status: ClosingReviewStatus::Completed,
+                manual: false,
+                reason: None,
+                requirement_results: Vec::new(),
+            },
+            h.actor.clone(),
+            now,
+        )
+        .unwrap();
+    store
+        .record_closing_finding(
+            ClosingFindingRecordedData {
+                finding_id: "F-OLD".to_owned(),
+                review_id: superseded_review_id.to_owned(),
+                prd_id: prd_id.clone(),
+                title: "Stale finding from superseded review".to_owned(),
+                user_impact: "Old review impact".to_owned(),
+                test_command: "cargo test --locked old_test".to_owned(),
+                requirement_id: None,
+                high_impact: true,
+                test_commit_ref: None,
+                status: ClosingFindingStatus::AwaitingOwner,
+                status_reason: Some("routed to owner inbox as high-impact".to_owned()),
+                linked_task_id: None,
+                disputed_reason: None,
+            },
+            h.actor.clone(),
+            now,
+        )
+        .unwrap();
+    store
+        .record_closing_review(
+            ClosingReviewRecordedData {
+                review_id: superseded_review_id.to_owned(),
+                prd_id: prd_id.clone(),
+                approved_revision: 1,
+                result_key: old_result_key,
+                task_commits: task_commits.clone(),
+                integrated_commit: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_owned(),
+                status: ClosingReviewStatus::Superseded,
+                manual: false,
+                reason: Some("contributing task revised".to_owned()),
+                requirement_results: Vec::new(),
+            },
+            h.actor.clone(),
+            now,
+        )
+        .unwrap();
+
+    let mut active_commits = task_commits;
+    active_commits.insert(
+        TaskId::new("T001").unwrap(),
+        "dddddddddddddddddddddddddddddddddddddddd".to_owned(),
+    );
+    let active_result_key = anvil_core::ClosingResultIdentity {
+        prd_id: prd_id.clone(),
+        approved_revision: 1,
+        task_commits: active_commits.clone(),
+    }
+    .result_key()
+    .unwrap();
+    let active_review_id = "CR-active-002";
+    store
+        .record_closing_review(
+            ClosingReviewRecordedData {
+                review_id: active_review_id.to_owned(),
+                prd_id: prd_id.clone(),
+                approved_revision: 1,
+                result_key: active_result_key,
+                task_commits: active_commits,
+                integrated_commit: "cccccccccccccccccccccccccccccccccccccccc".to_owned(),
+                status: ClosingReviewStatus::Completed,
+                manual: false,
+                reason: None,
+                requirement_results: vec![
+                    ClosingRequirementResult {
+                        requirement_id: "R001".to_owned(),
+                        status: ClosingRequirementStatus::Broken,
+                        test_command: Some("cargo test --locked broken_r001".to_owned()),
+                        reason: Some("Fails on concurrent write".to_owned()),
+                    },
+                    ClosingRequirementResult {
+                        requirement_id: "R002".to_owned(),
+                        status: ClosingRequirementStatus::NotShown,
+                        test_command: None,
+                        reason: Some("No counted test provided".to_owned()),
+                    },
+                ],
+            },
+            h.actor.clone(),
+            now,
+        )
+        .unwrap();
+
+    // Create a blocked corrective task to represent a disputed finding (F002).
+    let added_disputed = anvil_actions::add::add_closing_task(
+        &store,
+        anvil_actions::add::ClosingTaskRequest {
+            prd_id: prd_id.clone(),
+            title: "Disputed closing finding task".to_owned(),
+            description: format!(
+                "<!-- anvil-closing-finding: {active_review_id}/F002 -->\nFix R001 regression"
+            ),
+            priority: anvil_core::TaskPriority::High,
+            checks: vec!["cargo test --locked broken_r001".to_owned()],
+            files: Vec::new(),
+            actor: h.actor.clone(),
+            now,
+        },
+    )
+    .unwrap();
+    let disputed_task_id = added_disputed.task_id;
+    store
+        .transition_task(
+            &disputed_task_id,
+            TaskStatus::Blocked,
+            Some("Test assumes stale fixture format".to_owned()),
+            h.actor.clone(),
+            now,
+        )
+        .unwrap();
+
+    store
+        .record_closing_finding(
+            ClosingFindingRecordedData {
+                finding_id: "F001".to_owned(),
+                review_id: active_review_id.to_owned(),
+                prd_id: prd_id.clone(),
+                title: "Silent data loss on crash".to_owned(),
+                user_impact: "Buffered writes can vanish on power loss.".to_owned(),
+                test_command: "cargo test --locked crash_loss_test".to_owned(),
+                requirement_id: None,
+                high_impact: true,
+                test_commit_ref: Some("refs/anvil/closing/CR-active-002/F001".to_owned()),
+                status: ClosingFindingStatus::AwaitingOwner,
+                status_reason: Some("routed to owner inbox as high-impact".to_owned()),
+                linked_task_id: None,
+                disputed_reason: None,
+            },
+            h.actor.clone(),
+            now,
+        )
+        .unwrap();
+    store
+        .record_closing_finding_test(
+            ClosingFindingTestRecordedData {
+                review_id: active_review_id.to_owned(),
+                finding_id: "F001".to_owned(),
+                prd_id: prd_id.clone(),
+                phase: ClosingFindingTestPhase::Confirmation,
+                run_number: 1,
+                commit_sha: "cccccccccccccccccccccccccccccccccccccccc".to_owned(),
+                command: "cargo test --locked crash_loss_test".to_owned(),
+                outcome: CheckOutcomeKind::CheckFailed,
+                exit_code: Some(101),
+                test_count: Some(1),
+                output_extract: format!(
+                    "assertion failed at {}/src/lib.rs:42",
+                    h.repo_root.display()
+                ),
+                duration_ms: 120,
+            },
+            h.actor.clone(),
+            now,
+        )
+        .unwrap();
+
+    store
+        .record_closing_finding(
+            ClosingFindingRecordedData {
+                finding_id: "F002".to_owned(),
+                review_id: active_review_id.to_owned(),
+                prd_id: prd_id.clone(),
+                title: "Concurrent write race breaks R001".to_owned(),
+                user_impact: "Second save overwrites first.".to_owned(),
+                test_command: "cargo test --locked broken_r001".to_owned(),
+                requirement_id: Some("R001".to_owned()),
+                high_impact: false,
+                test_commit_ref: None,
+                status: ClosingFindingStatus::AwaitingOwner,
+                status_reason: None,
+                linked_task_id: Some(disputed_task_id.clone()),
+                disputed_reason: Some("Test assumes stale fixture format".to_owned()),
+            },
+            h.actor.clone(),
+            now,
+        )
+        .unwrap();
+    store
+        .record_closing_finding_test(
+            ClosingFindingTestRecordedData {
+                review_id: active_review_id.to_owned(),
+                finding_id: "F002".to_owned(),
+                prd_id: prd_id.clone(),
+                phase: ClosingFindingTestPhase::Confirmation,
+                run_number: 1,
+                commit_sha: "cccccccccccccccccccccccccccccccccccccccc".to_owned(),
+                command: "cargo test --locked broken_r001".to_owned(),
+                outcome: CheckOutcomeKind::CheckFailed,
+                exit_code: Some(101),
+                test_count: Some(1),
+                output_extract: "test broken_r001 ... FAILED".to_owned(),
+                duration_ms: 95,
+            },
+            h.actor.clone(),
+            now,
+        )
+        .unwrap();
+
+    store
+        .record_closing_finding(
+            ClosingFindingRecordedData {
+                finding_id: "F003".to_owned(),
+                review_id: active_review_id.to_owned(),
+                prd_id: prd_id.clone(),
+                title: "Flaky timing observation".to_owned(),
+                user_impact: "Could not reproduce twice.".to_owned(),
+                test_command: "cargo test --locked flaky_test".to_owned(),
+                requirement_id: None,
+                high_impact: false,
+                test_commit_ref: None,
+                status: ClosingFindingStatus::Unconfirmed,
+                status_reason: Some("failed only once".to_owned()),
+                linked_task_id: None,
+                disputed_reason: None,
+            },
+            h.actor.clone(),
+            now,
+        )
+        .unwrap();
+
+    // 4. Verify GET /api/v2/repositories/{id}/prds/default exposes `open_findings`, counts, and sanitized findings.
+    let doc_open = request_prd_document(&server, get_req(&prd_url)).await;
+    let delivery_open = doc_open.delivery.as_ref().expect("delivery status");
+    assert_eq!(delivery_open.state, PrdDeliveryStateV2::OpenFindings);
+    assert_eq!(delivery_open.review_id.as_deref(), Some(active_review_id));
+    assert_eq!(delivery_open.counts.confirmed_open_findings, 2);
+    assert_eq!(delivery_open.counts.awaiting_owner_findings, 2);
+    assert_eq!(delivery_open.counts.unconfirmed_findings, 1);
+    assert_eq!(delivery_open.counts.requirements_broken, 1);
+    assert_eq!(delivery_open.counts.requirements_not_shown, 1);
+    assert_eq!(delivery_open.findings.len(), 3);
+    // Ensure local repo_root was scrubbed from test output_extract!
+    let f1_doc = delivery_open
+        .findings
+        .iter()
+        .find(|f| f.finding_id == "F001")
+        .expect("F001 in PRD delivery");
+    assert_eq!(f1_doc.test_runs.len(), 1);
+    assert!(f1_doc.unconfirmed_reason.is_none());
+    assert!(!f1_doc.test_runs[0].passed);
+    let f3_doc = delivery_open
+        .findings
+        .iter()
+        .find(|f| f.finding_id == "F003")
+        .expect("F003 in PRD delivery");
+    assert_eq!(
+        f3_doc.unconfirmed_reason.as_deref(),
+        Some("failed only once")
+    );
+    assert!(
+        !f1_doc.test_runs[0]
+            .output_extract
+            .contains(&h.repo_root.to_string_lossy().to_string())
+    );
+
+    // 5. Verify GET /api/v2/inbox lists ONLY active awaiting_owner findings (F001 + F002; excludes F-OLD & F003).
+    let (st_inbox, inbox_before): (_, InboxResponseV2) = read_json(
+        server
+            .router()
+            .oneshot(get_req("/api/v2/inbox"))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st_inbox, StatusCode::OK);
+    assert_eq!(inbox_before.summary.closing_finding_count, 2);
+    assert_eq!(inbox_before.closing_findings.len(), 2);
+    let inbox_f1 = inbox_before
+        .closing_findings
+        .iter()
+        .find(|f| f.finding_id == "F001")
+        .expect("F001 in inbox");
+    assert_eq!(
+        inbox_f1.kind,
+        InboxClosingFindingKindV2::HighImpactOutOfPlan
+    );
+    assert!(
+        !inbox_f1
+            .output_extract
+            .contains(&h.repo_root.to_string_lossy().to_string())
+    );
+    let inbox_f2 = inbox_before
+        .closing_findings
+        .iter()
+        .find(|f| f.finding_id == "F002")
+        .expect("F002 in inbox");
+    assert_eq!(inbox_f2.kind, InboxClosingFindingKindV2::DisputedByAgent);
+    assert_eq!(
+        inbox_f2.linked_task_id.as_deref(),
+        Some(disputed_task_id.as_str())
+    );
+
+    // 6. Security & validation refusals on POST .../closing-findings/{finding_id}/decision:
+    let f1_url = format!(
+        "/api/v2/repositories/{}/prds/default/closing-findings/F001/decision",
+        h.repo_id
+    );
+    let f2_url = format!(
+        "/api/v2/repositories/{}/prds/default/closing-findings/F002/decision",
+        h.repo_id
+    );
+    let valid_f1_body = json!({
+        "review_id": active_review_id,
+        "finding_id": "F001",
+        "decision": "fix_it",
+        "reason": "Must protect durability before next release."
+    });
+
+    // 6a. Missing CSRF -> 403 Forbidden.
+    let no_csrf_req = Request::builder()
+        .method(Method::POST)
+        .uri(&f1_url)
+        .header(header::HOST, "127.0.0.1:8787")
+        .header(header::ORIGIN, "http://127.0.0.1:8787")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(valid_f1_body.to_string()))
+        .unwrap();
+    let no_csrf_resp = server.router().oneshot(no_csrf_req).await.unwrap();
+    assert_eq!(no_csrf_resp.status(), StatusCode::FORBIDDEN);
+
+    // 6b. Read-only server -> 403 Forbidden (writes disabled).
+    let ro_server = h.build_server(false);
+    let ro_resp = ro_server
+        .router()
+        .oneshot(post_json_req(&f1_url, &csrf, &valid_f1_body))
+        .await
+        .unwrap();
+    assert_eq!(ro_resp.status(), StatusCode::FORBIDDEN);
+
+    // 6c. Blank reason -> 400 Bad Request.
+    let blank_reason = json!({
+        "review_id": active_review_id,
+        "finding_id": "F001",
+        "decision": "leave_it",
+        "reason": "   "
+    });
+    let (st_blank, _err_blank): (_, ApiV2ErrorEnvelope) = read_json(
+        server
+            .router()
+            .oneshot(post_json_req(&f1_url, &csrf, &blank_reason))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st_blank, StatusCode::BAD_REQUEST);
+
+    // 6d. Mismatched finding_id in body vs URL -> 400 Bad Request.
+    let mismatch_body = json!({
+        "review_id": active_review_id,
+        "finding_id": "F002",
+        "decision": "fix_it",
+        "reason": "Mismatch check."
+    });
+    let (st_mismatch, err_mismatch): (_, ApiV2ErrorEnvelope) = read_json(
+        server
+            .router()
+            .oneshot(post_json_req(&f1_url, &csrf, &mismatch_body))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st_mismatch, StatusCode::BAD_REQUEST);
+    assert_eq!(err_mismatch.error.code, "finding_id_mismatch");
+
+    // 6e. Superseded review -> 409 Conflict (`stale_closing_finding`).
+    let stale_url = format!(
+        "/api/v2/repositories/{}/prds/default/closing-findings/F-OLD/decision",
+        h.repo_id
+    );
+    let stale_body = json!({
+        "review_id": superseded_review_id,
+        "finding_id": "F-OLD",
+        "decision": "leave_it",
+        "reason": "Trying to answer superseded review."
+    });
+    let (st_stale, err_stale): (_, ApiV2ErrorEnvelope) = read_json(
+        server
+            .router()
+            .oneshot(post_json_req(&stale_url, &csrf, &stale_body))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st_stale, StatusCode::CONFLICT);
+    assert_eq!(err_stale.error.code, "stale_closing_finding");
+
+    // 7. Authenticated "fix_it" with reason on F001 -> returns ready small task & removes pending decision.
+    let (st_fix, outcome_fix): (_, ClosingFindingDecisionOutcomeV2) = read_json(
+        server
+            .router()
+            .oneshot(post_json_req(&f1_url, &csrf, &valid_f1_body))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st_fix, StatusCode::OK);
+    assert_eq!(outcome_fix.decision, ClosingOwnerDecisionKind::FixIt);
+    assert_eq!(outcome_fix.status, ClosingFindingStatus::Linked);
+    let created_tid = outcome_fix
+        .task_id
+        .as_deref()
+        .expect("fix_it must return ready small task id");
+    let created_task = store
+        .get_task(&TaskId::new(created_tid).unwrap())
+        .expect("created corrective small task exists in store");
+    assert_eq!(created_task.status, TaskStatus::Ready);
+    assert!(created_task.closing_review);
+
+    let (_, inbox_after_fix): (_, InboxResponseV2) = read_json(
+        server
+            .router()
+            .oneshot(get_req("/api/v2/inbox"))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(inbox_after_fix.summary.closing_finding_count, 1);
+    assert!(
+        inbox_after_fix
+            .closing_findings
+            .iter()
+            .all(|f| f.finding_id != "F001")
+    );
+
+    // 8. Authenticated "leave_it" with reason on F002 -> records decision WITHOUT recording a passing test,
+    //    clears inbox, and transitions PRD delivery state from `open_findings` to `delivered`!
+    let tests_before_leave = store
+        .list_closing_finding_tests(Some(active_review_id), Some("F002"))
+        .unwrap()
+        .len();
+    let long_multiline_reason = format!(
+        "Disputed test targets deprecated behavior.\nAccepted as-is with full context: {}",
+        "a".repeat(600)
+    );
+    let leave_body = json!({
+        "review_id": active_review_id,
+        "finding_id": "F002",
+        "decision": "leave_it",
+        "reason": long_multiline_reason
+    });
+    let (st_leave, outcome_leave): (_, ClosingFindingDecisionOutcomeV2) = read_json(
+        server
+            .router()
+            .oneshot(post_json_req(&f2_url, &csrf, &leave_body))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st_leave, StatusCode::OK);
+    assert_eq!(outcome_leave.decision, ClosingOwnerDecisionKind::LeaveIt);
+    assert_eq!(outcome_leave.status, ClosingFindingStatus::LeftByOwner);
+    assert!(outcome_leave.task_id.is_none());
+
+    let tests_after_leave = store
+        .list_closing_finding_tests(Some(active_review_id), Some("F002"))
+        .unwrap();
+    assert_eq!(
+        tests_after_leave.len(),
+        tests_before_leave,
+        "leave_it must not record a passing test"
+    );
+    assert!(
+        tests_after_leave
+            .iter()
+            .all(|t| t.outcome != CheckOutcomeKind::Passed)
+    );
+
+    let (_, inbox_after_leave): (_, InboxResponseV2) = read_json(
+        server
+            .router()
+            .oneshot(get_req("/api/v2/inbox"))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(inbox_after_leave.summary.closing_finding_count, 0);
+    assert!(inbox_after_leave.closing_findings.is_empty());
+
+    let doc_delivered = request_prd_document(&server, get_req(&prd_url)).await;
+    let delivery_done = doc_delivered.delivery.as_ref().expect("delivery status");
+    assert_eq!(delivery_done.state, PrdDeliveryStateV2::Delivered);
+    assert!(delivery_done.summary_label.starts_with("delivered"));
+    assert_eq!(delivery_done.counts.left_by_owner_findings, 1);
+    assert_eq!(delivery_done.counts.awaiting_owner_findings, 0);
+    let f2_done = delivery_done
+        .findings
+        .iter()
+        .find(|f| f.finding_id == "F002")
+        .expect("F002 present");
+    assert_eq!(f2_done.status, ClosingFindingStatus::LeftByOwner);
+    assert_eq!(
+        f2_done.owner_decision.as_ref().map(|d| d.decision),
+        Some(ClosingOwnerDecisionKind::LeaveIt)
+    );
+    assert_eq!(
+        f2_done.owner_decision.as_ref().map(|d| d.reason.as_str()),
+        Some(outcome_leave.reason.as_str())
+    );
+    assert!(outcome_leave.reason.len() > 600);
+    assert!(!outcome_leave.reason.contains('\n'));
+    assert!(!outcome_leave.reason.ends_with("..."));
+
+    // 9. Repeating a decision on an already-decided finding -> 409 Conflict (`stale_closing_finding`)
+    //    and leaves the recorded decision untouched.
+    let decisions_before_dup = store
+        .list_closing_owner_decisions(Some(active_review_id))
+        .unwrap()
+        .len();
+    let dup_body = json!({
+        "review_id": active_review_id,
+        "finding_id": "F002",
+        "decision": "fix_it",
+        "reason": "Late conflicting decision."
+    });
+    let (st_dup, err_dup): (_, ApiV2ErrorEnvelope) = read_json(
+        server
+            .router()
+            .oneshot(post_json_req(&f2_url, &csrf, &dup_body))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st_dup, StatusCode::CONFLICT);
+    assert_eq!(err_dup.error.code, "stale_closing_finding");
+    assert_eq!(
+        store
+            .list_closing_owner_decisions(Some(active_review_id))
+            .unwrap()
+            .len(),
+        decisions_before_dup
+    );
+}
