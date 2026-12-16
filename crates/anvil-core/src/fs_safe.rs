@@ -4,7 +4,7 @@ use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, Read, Write};
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Create a brand-new owner-private directory (`0o700` on Unix), failing if it already exists.
 pub fn create_private_dir(path: &Path) -> io::Result<()> {
@@ -120,4 +120,92 @@ pub fn read_nofollow_regular_file_bounded(path: &Path, max_bytes: u64) -> io::Re
         ));
     }
     Ok(raw)
+}
+
+/// Strip a Windows verbatim local-drive prefix (`\\?\X:\...` or `\\?\X:/...`) from a string.
+///
+/// Network UNC paths (`\\?\UNC\...`, `\\server\share`), volume-GUID paths (`\\?\Volume{...}\`),
+/// and POSIX paths are returned unchanged.
+#[must_use]
+pub fn strip_windows_verbatim_drive_str(raw: &str) -> &str {
+    if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        let bytes = rest.as_bytes();
+        if bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && (bytes[2] == b'\\' || bytes[2] == b'/')
+        {
+            return rest;
+        }
+    }
+    raw
+}
+
+/// Return `true` when `raw` represents a Windows network UNC path (`\\?\UNC\...`,
+/// `\\.\UNC\...`, `\\server\...`, or slash-variant equivalents such as `//?/UNC/...`,
+/// `//./UNC/...`, `\/server\...`, and `/\server\...`).
+///
+/// Local drive paths (`\\?\X:\...`, `X:\...`), volume-GUID paths (`\\?\Volume{...}\`),
+/// non-UNC device paths (`\\.\pipe\...`), and POSIX paths return `false`.
+#[must_use]
+pub fn is_windows_unc_str(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    if bytes.len() < 3 {
+        return false;
+    }
+    let is_sep = |b: u8| b == b'\\' || b == b'/';
+    if !is_sep(bytes[0]) || !is_sep(bytes[1]) {
+        return false;
+    }
+    let rest = &raw[2..];
+    if let Some(after_ns) = rest
+        .strip_prefix("?\\")
+        .or_else(|| rest.strip_prefix("?/"))
+        .or_else(|| rest.strip_prefix(".\\"))
+        .or_else(|| rest.strip_prefix("./"))
+    {
+        return after_ns
+            .as_bytes()
+            .get(..4)
+            .is_some_and(|prefix| prefix[..3].eq_ignore_ascii_case(b"UNC") && is_sep(prefix[3]));
+    }
+    let has_backslash_prefix = bytes[0] == b'\\' || bytes[1] == b'\\';
+    if has_backslash_prefix || cfg!(windows) {
+        return !rest.starts_with('?')
+            && !rest.starts_with('.')
+            && !rest.starts_with('/')
+            && !rest.starts_with('\\');
+    }
+    false
+}
+
+/// Normalize a Windows verbatim local-drive path (`\\?\X:\...` -> `X:\...`) on Windows.
+///
+/// Leaves `\\?\UNC\...`, `\\?\Volume{...}\`, and non-Windows paths untouched.
+#[must_use]
+pub fn strip_windows_verbatim_drive_prefix(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Some(raw) = path.to_str() {
+            let stripped = strip_windows_verbatim_drive_str(raw);
+            if stripped.len() != raw.len() {
+                return PathBuf::from(stripped);
+            }
+        }
+    }
+    path.to_path_buf()
+}
+
+/// Return `true` when `path` is a Windows network UNC path (`\\?\UNC\...` or `\\server\...`).
+#[must_use]
+pub fn is_windows_unc_path(path: &Path) -> bool {
+    is_windows_unc_str(&path.to_string_lossy())
+}
+
+/// Canonicalize `path` via [`fs::canonicalize`] and normalize local Windows drive verbatim
+/// prefixes (`\\?\X:\...` -> `X:\...`) so downstream tools such as `git worktree add` accept
+/// local drive paths while network UNC (`\\?\UNC\...`) and volume-GUID paths stay untouched.
+pub fn canonicalize_local_path(path: impl AsRef<Path>) -> io::Result<PathBuf> {
+    let canon = fs::canonicalize(path)?;
+    Ok(strip_windows_verbatim_drive_prefix(&canon))
 }

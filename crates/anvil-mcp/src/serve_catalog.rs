@@ -241,7 +241,8 @@ impl Drop for TempFileGuard {
 /// Matches `anvil_server::EnrolledRepository::repository_id_for_root` identically.
 #[must_use]
 pub fn repository_id_for_root(repo_root: &Path) -> String {
-    let canonical = fs::canonicalize(repo_root).unwrap_or_else(|_| repo_root.to_path_buf());
+    let canonical =
+        anvil_core::canonicalize_local_path(repo_root).unwrap_or_else(|_| repo_root.to_path_buf());
     let digest = sha256_hex(canonical.to_string_lossy().as_bytes());
     digest.chars().take(24).collect()
 }
@@ -950,7 +951,7 @@ fn push_unique_temp_root(roots: &mut Vec<PathBuf>, candidate: PathBuf) {
     if !roots.contains(&candidate) {
         roots.push(candidate.clone());
     }
-    if let Ok(canon) = fs::canonicalize(&candidate)
+    if let Ok(canon) = anvil_core::canonicalize_local_path(&candidate)
         && !roots.contains(&canon)
     {
         roots.push(canon);
@@ -992,7 +993,7 @@ pub fn is_under_temp_roots(path: &Path, temp_roots: &[PathBuf]) -> bool {
     if temp_roots.iter().any(|root| path.starts_with(root)) {
         return true;
     }
-    if let Ok(canon) = fs::canonicalize(path)
+    if let Ok(canon) = anvil_core::canonicalize_local_path(path)
         && temp_roots.iter().any(|root| canon.starts_with(root))
     {
         return true;
@@ -1055,7 +1056,10 @@ fn is_path_inside_home(path: &Path, home: &Path) -> bool {
     if path.starts_with(home) {
         return true;
     }
-    if let (Ok(canon_path), Ok(canon_home)) = (fs::canonicalize(path), fs::canonicalize(home)) {
+    if let (Ok(canon_path), Ok(canon_home)) = (
+        anvil_core::canonicalize_local_path(path),
+        anvil_core::canonicalize_local_path(home),
+    ) {
         return canon_path.starts_with(&canon_home);
     }
     false
@@ -1105,8 +1109,8 @@ where
         return Ok(AutoEnrollOutcome::SkippedTempPath);
     }
 
-    let canonical_root = fs::canonicalize(repo_root)?;
-    let canonical_state = fs::canonicalize(state_dir)?;
+    let canonical_root = anvil_core::canonicalize_local_path(repo_root)?;
+    let canonical_state = anvil_core::canonicalize_local_path(state_dir)?;
     if is_under_temp_roots(&canonical_root, &temp_roots) {
         return Ok(AutoEnrollOutcome::SkippedTempPath);
     }
@@ -1204,7 +1208,7 @@ mod tests {
             .join("target")
             .join("anvil-t004-2-unit-scratch");
         fs::create_dir_all(&base).unwrap();
-        let canonical_base = fs::canonicalize(&base).unwrap();
+        let canonical_base = anvil_core::canonicalize_local_path(&base).unwrap();
         tempfile::Builder::new()
             .prefix("serve-cat-")
             .tempdir_in(&canonical_base)
@@ -1271,8 +1275,8 @@ mod tests {
                     "id": id_a,
                     "label": "Pinned V1 Config",
                     "project_id": "proj-a",
-                    "repo_root": fs::canonicalize(&repo_a).unwrap(),
-                    "state_dir": fs::canonicalize(&state_a).unwrap(),
+                    "repo_root": anvil_core::canonicalize_local_path(&repo_a).unwrap(),
+                    "state_dir": anvil_core::canonicalize_local_path(&state_a).unwrap(),
                     "native_writer": false
                 }
             ],

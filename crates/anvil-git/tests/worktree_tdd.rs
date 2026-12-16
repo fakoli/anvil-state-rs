@@ -3,6 +3,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+#[cfg(unix)]
 use std::time::{Duration, Instant};
 
 use anvil_core::{ActorId, TaskId, WorktreeKind};
@@ -11,12 +12,13 @@ use anvil_git::{
     ClaimIsolationPlan, ClaimWorktreeRequest, GitCommandConfig, GitError, GitMountDiagnosticKind,
     GitRepo, IsolationAction, MergeCheckReport, MergeCheckStatus, OperatorForceConfirmation,
     OrphanWorktreeStatus, PreparedClaimWorktree, PriorClaimWorktree, RemovalBlockReason,
-    check_shared_tree_clean, diagnose_git_mount, format_agent_branch_name,
-    format_worktree_dir_name, inspect_git_mount_health, inspect_orphan_worktrees, merge_check,
-    plan_claim_isolation, prepare_claim_worktree, reconcile_orphan_worktrees,
-    redact_git_diagnostic_text, remove_orphan_worktree, resolve_claim_base,
+    check_shared_tree_clean, format_agent_branch_name, format_worktree_dir_name,
+    inspect_git_mount_health, inspect_orphan_worktrees, merge_check, plan_claim_isolation,
+    prepare_claim_worktree, reconcile_orphan_worktrees, remove_orphan_worktree, resolve_claim_base,
     rollback_created_claim_worktree, slugify_title,
 };
+#[cfg(unix)]
+use anvil_git::{diagnose_git_mount, redact_git_diagnostic_text};
 
 fn git_fixture(dir: &Path, args: &[&str]) -> String {
     let mut command = Command::new("git");
@@ -823,7 +825,9 @@ fn claim_fix_absolute_target_refuses_primary_and_accepts_external_path() {
         Err(GitError::InvalidInput(_))
     ));
     assert!(!checkout.join("src/inner").exists());
-    let outside = root.path().canonicalize().unwrap().join("external/copy");
+    let outside = anvil_core::canonicalize_local_path(root.path())
+        .unwrap()
+        .join("external/copy");
     request.isolation.custom_worktree_path = Some(outside.clone());
     let claim = prepare_claim_worktree(&repo, &request).unwrap();
     assert_eq!(claim.worktree_root, outside);
@@ -851,7 +855,9 @@ fn claim_fix_external_alias_to_existing_nested_parent_refused() {
     let checkout = root.path().join("repo");
     init_repo(&checkout);
     let repo = GitRepo::discover(&checkout).unwrap();
-    let alias = root.path().canonicalize().unwrap().join("alias");
+    let alias = anvil_core::canonicalize_local_path(root.path())
+        .unwrap()
+        .join("alias");
     std::os::unix::fs::symlink(&checkout, &alias).unwrap();
     let mut request = ordinary_claim("T001");
     request.isolation.custom_worktree_path = Some(alias.join("src/inner"));
@@ -2423,7 +2429,7 @@ fn disjoint_claims_do_not_confuse_a_task_like_title_with_a_prd_prefix() {
 #[test]
 fn claim_target_excludes_reserved_state_and_unrelated_checkouts_before_creation() {
     let root = tempfile::tempdir().unwrap();
-    let base = root.path().canonicalize().unwrap();
+    let base = anvil_core::canonicalize_local_path(root.path()).unwrap();
     let checkout = base.join("project");
     init_repo(&checkout);
     let repo = GitRepo::discover(&checkout).unwrap();
@@ -2529,7 +2535,61 @@ fn claim_accepts_normal_windows_paths_but_never_creates_a_parent_in_the_reposito
     let outside = root.path().join("outside/copy");
     request.isolation.custom_worktree_path = Some(outside.clone());
     let created = prepare_claim_worktree(&repo, &request).unwrap();
-    assert_eq!(created.worktree_root, outside.canonicalize().unwrap());
+    assert_eq!(
+        created.worktree_root,
+        anvil_core::canonicalize_local_path(&outside).unwrap()
+    );
+}
+
+#[test]
+fn claim_refuses_windows_unc_network_paths_without_mutating_targets() {
+    let root = tempfile::tempdir().unwrap();
+    let checkout = root.path().join("project");
+    init_repo(&checkout);
+    let repo = GitRepo::discover(&checkout).unwrap();
+
+    for unc in [
+        r"\\fileserver\share\anvil-wt",
+        r"\\?\UNC\fileserver\share\anvil-wt",
+        r"\\?\unc\fileserver\share\anvil-wt",
+    ] {
+        let mut request = ordinary_claim("T001");
+        request.isolation.custom_worktree_path = Some(PathBuf::from(unc));
+        assert!(
+            matches!(
+                prepare_claim_worktree(&repo, &request),
+                Err(GitError::InvalidInput(_))
+            ),
+            "network UNC path `{unc}` must be refused cleanly"
+        );
+    }
+
+    #[cfg(windows)]
+    {
+        // NTFS directory junction pointing inside the repository must be refused without mutating targets.
+        let junction = root.path().join("repo-junction");
+        let status = std::process::Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &junction.display().to_string(),
+                &checkout.display().to_string(),
+            ])
+            .status()
+            .expect("create NTFS directory junction");
+        assert!(status.success(), "mklink /J must succeed in test tempdir");
+        let mut request = ordinary_claim("T002");
+        request.isolation.custom_worktree_path = Some(junction.join("new/inner"));
+        assert!(
+            matches!(
+                prepare_claim_worktree(&repo, &request),
+                Err(GitError::InvalidInput(_))
+            ),
+            "NTFS junction redirecting into repository must be refused cleanly"
+        );
+        assert!(!checkout.join("new").exists());
+    }
 }
 
 #[test]

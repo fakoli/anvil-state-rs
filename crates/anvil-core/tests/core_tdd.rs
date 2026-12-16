@@ -2456,3 +2456,45 @@ Placeholder prompt check.
         }
     }
 }
+
+#[test]
+fn windows_verbatim_drive_normalization_and_unc_detection_preserve_boundaries() {
+    use anvil_core::{is_windows_unc_str, strip_windows_verbatim_drive_str};
+
+    assert_eq!(
+        strip_windows_verbatim_drive_str(r"\\?\C:\Users\runner\repo"),
+        r"C:\Users\runner\repo"
+    );
+    assert_eq!(
+        strip_windows_verbatim_drive_str(r"\\?\d:/work/repo"),
+        r"d:/work/repo"
+    );
+    // Network UNC and volume-GUID paths must NEVER be stripped to drive paths.
+    assert_eq!(
+        strip_windows_verbatim_drive_str(r"\\?\UNC\fileserver\share\repo"),
+        r"\\?\UNC\fileserver\share\repo"
+    );
+    assert_eq!(
+        strip_windows_verbatim_drive_str(r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\repo"),
+        r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\repo"
+    );
+    assert_eq!(
+        strip_windows_verbatim_drive_str("/tmp/anvil-repo"),
+        "/tmp/anvil-repo"
+    );
+
+    assert!(is_windows_unc_str(r"\\fileserver\share\wt"));
+    assert!(is_windows_unc_str(r"\\?\UNC\fileserver\share\wt"));
+    assert!(is_windows_unc_str(r"\\?\unc\fileserver\share\wt"));
+    assert!(is_windows_unc_str(r"\\.\UNC\fileserver\share\wt"));
+    assert!(is_windows_unc_str(r"\\.\UNC/fileserver/share/wt"));
+    assert!(is_windows_unc_str("//?/UNC/fileserver/share/wt"));
+    assert!(is_windows_unc_str("//./UNC/fileserver/share/wt"));
+    assert!(is_windows_unc_str(r"\/fileserver\share\wt"));
+    assert!(is_windows_unc_str(r"/\fileserver\share\wt"));
+    assert!(!is_windows_unc_str(r"\\?\C:\Users\runner\repo"));
+    assert!(!is_windows_unc_str(r"\\?\Volume{1234}\repo"));
+    assert!(!is_windows_unc_str(r"\\.\pipe\anvil"));
+    assert!(!is_windows_unc_str(r"C:\Users\runner\repo"));
+    assert!(!is_windows_unc_str("/tmp/anvil-repo"));
+}

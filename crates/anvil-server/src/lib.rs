@@ -167,8 +167,8 @@ impl EnrolledRepository {
     /// Derive a deterministic 24-character lowercase hex repository ID from a root path.
     #[must_use]
     pub fn repository_id_for_root(repo_root: &Path) -> String {
-        let canonical =
-            std::fs::canonicalize(repo_root).unwrap_or_else(|_| repo_root.to_path_buf());
+        let canonical = anvil_core::canonicalize_local_path(repo_root)
+            .unwrap_or_else(|_| repo_root.to_path_buf());
         let digest = sha256_hex(canonical.to_string_lossy().as_bytes());
         digest.chars().take(24).collect()
     }

@@ -25,7 +25,10 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use anvil_core::{ActorId, TaskId, WorktreeKind, contains_secret_literal, redact_text};
+use anvil_core::{
+    ActorId, TaskId, WorktreeKind, canonicalize_local_path, contains_secret_literal,
+    is_windows_unc_path, redact_text, strip_windows_verbatim_drive_prefix,
+};
 use gix::remote::Direction;
 use serde::{Deserialize, Serialize};
 
@@ -632,6 +635,12 @@ pub fn redact_git_diagnostic_text(raw: &str, forbidden_paths: &[&Path]) -> Strin
             let cs = canon.to_string_lossy().into_owned();
             if !cs.is_empty() {
                 needles.push(cs);
+            }
+            let normalized = strip_windows_verbatim_drive_prefix(&canon)
+                .to_string_lossy()
+                .into_owned();
+            if !normalized.is_empty() {
+                needles.push(normalized);
             }
         }
     }
@@ -1585,6 +1594,11 @@ fn check_requested_base(
 
 fn claim_path(path: &Path) -> Result<&str, GitError> {
     reject_state_components(path)?;
+    if is_windows_unc_path(path) {
+        return Err(GitError::InvalidInput(
+            "worktree path must be on a local drive, not a network UNC share".to_owned(),
+        ));
+    }
     path.to_str()
         .filter(|text| text.trim() == *text && !text.chars().any(char::is_control))
         .ok_or_else(|| {
@@ -1634,8 +1648,8 @@ fn verify_linked_checkout(repo: &GitRepo, linked: &GitRepo, path: &Path) -> Resu
     reject_state_components(&registered_path)?;
     if registration.is_locked()
         || registration.is_prunable()
-        || fs::canonicalize(registration.git_dir())? != linked.git_dir()
-        || fs::canonicalize(&registered_path)? != path
+        || canonicalize_local_path(registration.git_dir())? != linked.git_dir()
+        || canonicalize_local_path(&registered_path)? != path
         || !path.is_dir()
     {
         return Err(custody_error());
@@ -1677,7 +1691,7 @@ pub fn verified_claim_checkout(
     claim_path(path)?;
     if previous.repository_id != repo.repository_id()
         || !path.is_absolute()
-        || fs::canonicalize(path).as_ref().ok() != Some(path)
+        || canonicalize_local_path(path).as_ref().ok() != Some(path)
     {
         return Err(custody_error());
     }
@@ -1857,7 +1871,7 @@ pub fn inspect_orphan_worktrees(
     let base_sha = repo.rev_parse_commit(base_ref)?;
     let active_canonical: BTreeSet<PathBuf> = active_worktree_paths
         .iter()
-        .map(|p| fs::canonicalize(p).unwrap_or_else(|_| p.clone()))
+        .map(|p| canonicalize_local_path(p).unwrap_or_else(|_| p.clone()))
         .collect();
 
     let linked = repo.list_linked_worktrees()?;
@@ -1996,9 +2010,9 @@ pub fn remove_orphan_worktree(
 
     let statuses = inspect_orphan_worktrees(repo, active_worktree_paths, base_ref)?;
     let target_path = Path::new(trimmed);
-    let target_canonical = fs::canonicalize(target_path).ok().or_else(|| {
+    let target_canonical = canonicalize_local_path(target_path).ok().or_else(|| {
         if !target_path.is_absolute() && !target_path.has_root() {
-            fs::canonicalize(repo.canonical_repo_root().join(target_path)).ok()
+            canonicalize_local_path(repo.canonical_repo_root().join(target_path)).ok()
         } else {
             None
         }
@@ -2258,19 +2272,20 @@ fn validate_branch_for_creation(repo: &GitRepo, branch: &str) -> Result<(), GitE
 }
 
 fn anchor_worktree_target_path(custom: &Path, siblings: &Path) -> Result<PathBuf, GitError> {
-    if custom.file_name().is_none()
-        || custom
+    let normalized = strip_windows_verbatim_drive_prefix(custom);
+    if normalized.file_name().is_none()
+        || normalized
             .components()
             .any(|part| matches!(part, Component::ParentDir))
-        || (!custom.is_absolute()
-            && (custom.has_root()
-                || matches!(custom.components().next(), Some(Component::Prefix(_)))))
+        || (!normalized.is_absolute()
+            && (normalized.has_root()
+                || matches!(normalized.components().next(), Some(Component::Prefix(_)))))
     {
         return Err(GitError::InvalidInput(
             "choose a worktree directory without parent traversal".to_owned(),
         ));
     }
-    let target: PathBuf = custom
+    let target: PathBuf = normalized
         .components()
         .filter(|part| !matches!(part, Component::CurDir))
         .collect();
@@ -2334,8 +2349,8 @@ fn validate_target_path_for_creation(
                 Err(error) => return Err(error.into()),
             },
             Err(error) if error.kind() == ErrorKind::NotFound => {
-                // Resolve the existing parent before creating anything. Windows
-                // canonical paths carry a verbatim prefix, and case can differ.
+                // Resolve the existing parent before creating anything; `canonicalize_local_path`
+                // normalizes drive case and strips local Windows verbatim prefixes.
                 let ancestor = cursor.parent().ok_or_else(|| {
                     GitError::InvalidInput(
                         "worktree target must have an existing ancestor".to_owned(),
@@ -2344,7 +2359,7 @@ fn validate_target_path_for_creation(
                 let tail = target_path
                     .strip_prefix(ancestor)
                     .map_err(custody_error_with_cause)?;
-                let resolved = fs::canonicalize(ancestor)?.join(tail);
+                let resolved = canonicalize_local_path(ancestor)?.join(tail);
                 claim_path(&resolved)?;
                 if protected(&resolved) {
                     return Err(GitError::InvalidInput(
@@ -2366,7 +2381,7 @@ fn ensure_worktree_parent_dir(target: &Path) -> Result<(), GitError> {
         .parent()
         .ok_or_else(|| GitError::InvalidInput("worktree target must have a parent".to_owned()))?;
     fs::create_dir_all(parent)?;
-    if fs::canonicalize(parent)? != parent {
+    if canonicalize_local_path(parent)? != parent {
         return Err(GitError::InvalidInput(
             "worktree parent changed during preparation".to_owned(),
         ));

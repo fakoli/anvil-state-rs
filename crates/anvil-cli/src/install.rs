@@ -2854,7 +2854,7 @@ fn resolve_anvil_binary_path(override_bin: Option<&Path>) -> Result<PathBuf, Cli
                             raw.display()
                         )));
                     }
-                    Ok(fs::canonicalize(raw)?)
+                    Ok(anvil_core::canonicalize_local_path(raw)?)
                 }
                 Err(err) if err.kind() == ErrorKind::NotFound => Err(CliError::InvalidInput(
                     format!("binary path is a dangling symlink: {}", raw.display()),
@@ -2871,7 +2871,7 @@ fn resolve_anvil_binary_path(override_bin: Option<&Path>) -> Result<PathBuf, Cli
             "unable to resolve current anvil-rs executable path: {err}"
         ))
     })?;
-    let resolved = fs::canonicalize(&current).unwrap_or(current);
+    let resolved = anvil_core::canonicalize_local_path(&current).unwrap_or(current);
     if !resolved.is_absolute() {
         return Err(CliError::InvalidInput(format!(
             "resolved anvil-rs executable path is not absolute: {}",
@@ -2892,7 +2892,7 @@ fn resolve_project_root(raw: &Path) -> Result<PathBuf, CliError> {
             "invalid project root path".to_owned(),
         ));
     }
-    let canon = fs::canonicalize(raw).map_err(|err| {
+    let canon = anvil_core::canonicalize_local_path(raw).map_err(|err| {
         CliError::InvalidInput(format!(
             "project root {} does not exist or cannot be resolved: {err}",
             raw.display()
@@ -2919,7 +2919,7 @@ fn resolve_home_dir() -> Result<PathBuf, CliError> {
         })?;
     let home_path = PathBuf::from(home);
     reject_python_state(&home_path)?;
-    let canon = fs::canonicalize(&home_path).map_err(|err| {
+    let canon = anvil_core::canonicalize_local_path(&home_path).map_err(|err| {
         CliError::InvalidInput(format!(
             "HOME directory {} does not exist or cannot be resolved: {err}",
             home_path.display()
@@ -2982,7 +2982,7 @@ fn resolve_plugin_dir(raw: &Path, project_root: &Path) -> Result<PathBuf, CliErr
             abs.display()
         )));
     }
-    let canon = fs::canonicalize(&abs)?;
+    let canon = anvil_core::canonicalize_local_path(&abs)?;
     if canon.to_string_lossy().starts_with('-') {
         return Err(CliError::InvalidInput(
             "Antigravity plugin path cannot start with '-'".to_owned(),
@@ -3155,7 +3155,7 @@ fn is_allowed_anvil_install_target(
 }
 
 fn validate_recorded_native_cwd(raw_cwd: &str, project_root: &Path) -> Result<(), CliError> {
-    let canon = fs::canonicalize(raw_cwd).map_err(|err| {
+    let canon = anvil_core::canonicalize_local_path(raw_cwd).map_err(|err| {
         CliError::InvalidInput(format!(
             "recorded native_cwd {} cannot be resolved: {err}",
             redact_text(raw_cwd)
@@ -3360,8 +3360,8 @@ fn write_atomic_file_under(
         }
     }
 
-    let canon_parent = fs::canonicalize(&parent)?;
-    if !canon_parent.starts_with(fs::canonicalize(scope_root)?) {
+    let canon_parent = anvil_core::canonicalize_local_path(&parent)?;
+    if !canon_parent.starts_with(anvil_core::canonicalize_local_path(scope_root)?) {
         return Err(CliError::InvalidInput(format!(
             "parent directory {} escapes allowed scope {}",
             canon_parent.display(),
@@ -3674,7 +3674,7 @@ fn find_executable_on_path(program: &str) -> Option<PathBuf> {
 
 fn is_executable_file(path: &Path) -> bool {
     if anvil_store::path_has_legacy_dot_anvil_component(path)
-        || !fs::canonicalize(path)
+        || !anvil_core::canonicalize_local_path(path)
             .is_ok_and(|p| !anvil_store::path_has_legacy_dot_anvil_component(&p))
     {
         return false;
@@ -3682,16 +3682,13 @@ fn is_executable_file(path: &Path) -> bool {
     let Ok(meta) = fs::metadata(path) else {
         return false;
     };
-    if !meta.is_file() {
-        return false;
-    }
     #[cfg(unix)]
     {
-        meta.permissions().mode() & 0o111 != 0
+        meta.is_file() && meta.permissions().mode() & 0o111 != 0
     }
     #[cfg(not(unix))]
     {
-        true
+        meta.is_file()
     }
 }
 
@@ -4076,7 +4073,7 @@ mod tests {
     fn refuse_a_stale_install_plan_if_python_wrote_the_config() -> Result<(), CliError> {
         for existed in [false, true] {
             let dir = tempfile::tempdir()?;
-            let project = fs::canonicalize(dir.path())?;
+            let project = anvil_core::canonicalize_local_path(dir.path())?;
             let home = project.join("rust");
             let lock = acquire_install_lock(&home)?;
             let config = project.join(".mcp.json");

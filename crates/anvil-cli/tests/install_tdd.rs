@@ -22,9 +22,20 @@ fn write_stub(fake_bin: &Path, name: &str, body: &str) {
     fs::set_permissions(&p, perms).unwrap();
 }
 
+#[cfg(not(unix))]
+fn write_stub(fake_bin: &Path, name: &str, _body: &str) {
+    // On Windows, create `<name>.cmd` so `Command::new(name)` executes it via `PATHEXT`
+    // without colliding with an extensionless non-PE file (`os error 193`).
+    fs::write(
+        fake_bin.join(format!("{name}.cmd")),
+        "@echo off\r\nexit /b 0\r\n",
+    )
+    .unwrap();
+}
+
 fn bin_path() -> PathBuf {
     let raw = PathBuf::from(env!("CARGO_BIN_EXE_anvil-rs"));
-    fs::canonicalize(&raw).unwrap_or(raw)
+    anvil_core::canonicalize_local_path(&raw).unwrap_or(raw)
 }
 
 fn run_cli(home: &Path, cwd: &Path, args: &[&str], extra_env: &[(&str, &str)]) -> Output {
@@ -283,7 +294,7 @@ fn install_pins_explicit_or_process_cwd_despite_legacy_root() {
         let mut args = vec!["install", "pi", "--pin-root", "--write"];
         args.extend_from_slice(extra_args);
         let installed = run_json_ok(&home, &project, &args, &inherited);
-        let canonical_root = fs::canonicalize(expected).unwrap();
+        let canonical_root = anvil_core::canonicalize_local_path(expected).unwrap();
         assert_eq!(installed["project_root"], json!(canonical_root));
         let config: Value =
             serde_json::from_slice(&fs::read(expected.join(".pi/mcp.json")).unwrap()).unwrap();
@@ -351,7 +362,7 @@ fn install_generated_configs_launch_live_stdio_mcp_with_expected_tools() {
                 "--harness",
                 target,
                 "--cwd",
-                fs::canonicalize(&proj).unwrap()
+                anvil_core::canonicalize_local_path(&proj).unwrap()
             ])
         );
         assert!(spec.get("env").is_none());
@@ -661,7 +672,7 @@ fn install_dry_run_default_direct_json_merge_and_surgical_rollback_preserve_user
             "--harness",
             "pi",
             "--cwd",
-            fs::canonicalize(&proj).unwrap()
+            anvil_core::canonicalize_local_path(&proj).unwrap()
         ])
     );
     let _ = run_json_ok(&home, &proj, &["install", "pi", "--rollback"], &[]);
@@ -1075,7 +1086,9 @@ fn install_native_delegation_never_hand_edits_externally_owned_configs_and_refco
             "agy",
             format!(
                 "plugin install {}",
-                fs::canonicalize(plugin_dir).unwrap().display()
+                anvil_core::canonicalize_local_path(plugin_dir)
+                    .unwrap()
+                    .display()
             ),
         ),
         ("agy", "plugin uninstall anvil-rs".to_owned()),
@@ -1509,8 +1522,8 @@ fn install_rollback_skips_unmergeable_table_and_rejects_tampered_manifest_and_ed
     }
 
     // 3. Tampered `install-log.json` defenses:
-    let canon_proj = fs::canonicalize(&proj).unwrap();
-    let canon_other = fs::canonicalize(&other_dir).unwrap();
+    let canon_proj = anvil_core::canonicalize_local_path(&proj).unwrap();
+    let canon_other = anvil_core::canonicalize_local_path(&other_dir).unwrap();
     let log_path = home.join(".anvil-rs/install-log.json");
     fs::create_dir_all(log_path.parent().unwrap()).unwrap();
     fs::create_dir_all(proj.join("src")).unwrap();
@@ -1736,9 +1749,11 @@ fn install_concurrent_writes_serialize_cleanly_under_install_lock() {
         serde_json::from_str(&fs::read_to_string(home.join(".anvil-rs/install-log.json")).unwrap())
             .unwrap();
     assert_eq!(manifest["installs"].as_object().unwrap().len(), 4);
-    let agy_cfg = fs::canonicalize(&home)
+    let agy_cfg = anvil_core::canonicalize_local_path(&home)
         .unwrap()
-        .join(".gemini/config/mcp_config.json");
+        .join(".gemini")
+        .join("config")
+        .join("mcp_config.json");
     assert_eq!(
         manifest["paths"][agy_cfg.display().to_string()]["refs"]
             .as_array()
@@ -2455,8 +2470,8 @@ fn gap_plan_9_install_wires_supported_hooks_preserves_siblings_avoids_duplicates
                 &["install", "claude-code", "--rollback"],
                 &[],
             );
-            let canonical_settings =
-                fs::canonicalize(&settings_path).unwrap_or_else(|_| settings_path.clone());
+            let canonical_settings = anvil_core::canonicalize_local_path(&settings_path)
+                .unwrap_or_else(|_| settings_path.clone());
             assert!(
                 rb["restored"].as_array().unwrap().iter().any(|a| {
                     a["path"].as_str() == Some(canonical_settings.to_str().unwrap())
@@ -2582,8 +2597,17 @@ fn gap_plan_9_install_wires_supported_hooks_preserves_siblings_avoids_duplicates
         // Re-running with a different binary path updates `"anvil-rs"` commands in place with 0 duplicates.
         let alt_bin_dir = tmp.path().join("alt-bin");
         fs::create_dir_all(&alt_bin_dir).unwrap();
-        write_stub(&alt_bin_dir, "anvil-rs", "#!/bin/sh\nexit 0\n");
-        let alt_bin = alt_bin_dir.join("anvil-rs");
+        #[cfg(unix)]
+        let alt_bin = {
+            write_stub(&alt_bin_dir, "anvil-rs", "#!/bin/sh\nexit 0\n");
+            alt_bin_dir.join("anvil-rs")
+        };
+        #[cfg(not(unix))]
+        let alt_bin = {
+            let p = alt_bin_dir.join("anvil-rs.exe");
+            fs::write(&p, b"").unwrap();
+            p
+        };
         let third = run_json_ok(
             &home,
             &project,
@@ -2607,12 +2631,18 @@ fn gap_plan_9_install_wires_supported_hooks_preserves_siblings_avoids_duplicates
             updated["anvil-rs"]["PostToolUse"].as_array().unwrap().len(),
             1
         );
+        let expected_alt_bin = anvil_core::canonicalize_local_path(&alt_bin)
+            .unwrap()
+            .display()
+            .to_string();
+        let pre_cmd = updated["anvil-rs"]["PreToolUse"][0]["hooks"][0]["command"]
+            .as_str()
+            .unwrap();
         assert!(
-            updated["anvil-rs"]["PreToolUse"][0]["hooks"][0]["command"]
-                .as_str()
-                .unwrap()
-                .contains("alt-bin/anvil-rs hook pre-edit"),
-            "expected updated binary path in PreToolUse: {updated}"
+            !pre_cmd.contains(r"\\?\")
+                && pre_cmd.contains(&expected_alt_bin)
+                && pre_cmd.ends_with(" hook pre-edit"),
+            "expected normalized updated binary path ({expected_alt_bin}) in PreToolUse: {updated}"
         );
 
         // Rollback restores original bytes identically!
@@ -2739,8 +2769,8 @@ fn gap_plan_9_install_wires_supported_hooks_preserves_siblings_avoids_duplicates
                 &["install", "antigravity", "--rollback"],
                 &[],
             );
-            let canonical_hooks =
-                fs::canonicalize(&hooks_path).unwrap_or_else(|_| hooks_path.clone());
+            let canonical_hooks = anvil_core::canonicalize_local_path(&hooks_path)
+                .unwrap_or_else(|_| hooks_path.clone());
             assert!(
                 rb["restored"].as_array().unwrap().iter().any(|a| {
                     a["path"].as_str() == Some(canonical_hooks.to_str().unwrap())
