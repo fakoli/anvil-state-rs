@@ -430,6 +430,8 @@ fn serve_cli_tdd_loopback_server_catalog_snapshot_embedded_ui_sse_and_graceful_s
         exit.success(),
         "anvil-rs serve must exit 0 cleanly on SIGTERM, got: {exit:?}"
     );
+    #[cfg(not(unix))]
+    let _ = exit;
     // Confirm stdout emitted no stray duplicate JSON lines on shutdown.
     let mut trailing = String::new();
     let trailing_bytes = stdout_reader.read_to_string(&mut trailing).unwrap();
@@ -1475,8 +1477,14 @@ fn serve_cli_tdd_prd_parse_auto_enroll_non_temp_opt_out_temp_skip_and_config_pre
     )
     .unwrap();
 
-    let (ok_tmp_parse, tmp_j, _, err_tmp) =
-        run_cli(&repo_tmp, &home_tmp, &[], &["--json", "prd", "parse"]);
+    let sys_tmp_root = std::env::temp_dir();
+    let sys_tmp_env = sys_tmp_root.to_string_lossy().into_owned();
+    let (ok_tmp_parse, tmp_j, _, err_tmp) = run_cli(
+        &repo_tmp,
+        &home_tmp,
+        &[("TEMP", &sys_tmp_env), ("TMP", &sys_tmp_env)],
+        &["--json", "prd", "parse"],
+    );
     assert!(
         ok_tmp_parse,
         "prd parse in temp dir must exit 0: {tmp_j} / {err_tmp}"
@@ -2265,6 +2273,8 @@ fn serve_cli_tdd_live_two_instance_gateway_proxy_json_csrf_write_and_sse() {
         gw_exit.success(),
         "gateway server must exit 0 cleanly on SIGTERM: {gw_exit:?}"
     );
+    #[cfg(not(unix))]
+    let _ = gw_exit;
 
     let (ok_rm, rm_j, _, err_rm) = run_cli(
         &neutral_gw,
@@ -2281,6 +2291,8 @@ fn serve_cli_tdd_live_two_instance_gateway_proxy_json_csrf_write_and_sse() {
         remote_exit.success(),
         "remote server must exit 0 cleanly on SIGTERM: {remote_exit:?}"
     );
+    #[cfg(not(unix))]
+    let _ = remote_exit;
     assert!(!home_gw.join(".anvil").join("web").exists());
     assert!(!home_remote.join(".anvil").join("web").exists());
 }
@@ -5527,7 +5539,6 @@ fn gap_new_15_cli_doctor_reports_quarantined_catalog_entry_and_serve_add_rejects
         vec!["111111111111111111111111", "333333333333333333333333"]
     );
     let mut stderr_pipe = guard.child.stderr.take().expect("piped stderr");
-    #[cfg(unix)]
     let _ = guard.terminate_gracefully();
     let mut stderr_text = String::new();
     #[allow(
