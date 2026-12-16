@@ -5,6 +5,9 @@ import type {
   CatalogResponseV2,
   ConflictsResponseV2,
   FrontierEventV2,
+  ClosingFindingDecisionOutcomeV2,
+  ClosingFindingDecisionRequestV2,
+  InboxClosingFindingItemV2,
   InboxResponseV2,
   MergeCheckResponseV2,
   PrdActionPreviewRequestV2,
@@ -779,7 +782,9 @@ export function App({ client: providedClient, createEventSource }: AppProps) {
     [repositories],
   );
   const pendingCount =
-    (inbox?.summary.needs_review_count ?? 0) + (inbox?.summary.decision_count ?? 0);
+    (inbox?.summary.needs_review_count ?? 0) +
+    (inbox?.summary.decision_count ?? 0) +
+    (inbox?.summary.closing_finding_count ?? 0);
 
   const resetHostContext = useCallback(() => {
     hostEpochRef.current += 1;
@@ -1154,6 +1159,30 @@ export function App({ client: providedClient, createEventSource }: AppProps) {
       setActiveLens("workbench");
     },
     [selectedRepoId, resetRepoContext],
+  );
+
+  const handleDecideClosingFinding = useCallback(
+    async (
+      item: InboxClosingFindingItemV2,
+      decision: ClosingFindingDecisionRequestV2["decision"],
+      reason: string,
+    ): Promise<ClosingFindingDecisionOutcomeV2> => {
+      const outcome = await client.decideClosingFinding(
+        item.repository_id,
+        normalizePrdTargetKey(item.prd_id),
+        item.finding_id,
+        {
+          review_id: item.review_id,
+          finding_id: item.finding_id,
+          decision,
+          reason,
+        },
+      );
+      await refreshInbox();
+      setRefreshTick((t) => t + 1);
+      return outcome;
+    },
+    [client, refreshInbox],
   );
 
   const handleInboxOpenDecision = useCallback(
@@ -2107,6 +2136,7 @@ export function App({ client: providedClient, createEventSource }: AppProps) {
         }}
         onOpenTask={handleInboxOpenTask}
         onOpenDecision={handleInboxOpenDecision}
+        onDecideClosingFinding={handleDecideClosingFinding}
       />
     ) : activeLens === "claims" ? (
       <ClaimsLens

@@ -82,7 +82,12 @@ function attachStrictGuards(page: Page): StrictGuards {
     const status = res.status();
     if (status < 400) return;
     const url = res.url();
-    if (guards.allowExpected409 && status === 409 && url.includes("/prds/") && url.includes("/revise")) {
+    if (
+      guards.allowExpected409 &&
+      status === 409 &&
+      url.includes("/prds/") &&
+      (url.includes("/revise") || url.includes("/closing-findings/"))
+    ) {
       guards.observedExpected409 += 1;
       return;
     }
@@ -1515,6 +1520,227 @@ test.describe.serial("Anvil Workbench v2 Live Rust E2E Journeys (J01–J14)", ()
       [otherDraftKey],
     );
     expect(otherStillPresent).toBe(true);
+    guards.assertClean();
+  });
+
+  test("J17: Closing delivery status on PRD page & owner inbox decisions (blank refusal, Fix it, stale 409)", async ({
+    page,
+  }) => {
+    const guards = attachStrictGuards(page);
+    const catalogRes = await page.request.get("/api/v2/catalog");
+    expect(catalogRes.status()).toBe(200);
+    const catalog = (await catalogRes.json()) as {
+      repositories: Array<{ id: string; label: string; project_id: string }>;
+    };
+    const alphaRepo = catalog.repositories.find((r) => r.label === "Alpha App")!;
+
+    let stalePostCount = 0;
+    let pendingFindings = [
+      {
+        repository_id: alphaRepo.id,
+        repository_label: alphaRepo.label,
+        project_id: alphaRepo.project_id,
+        prd_id: "PRD-default",
+        review_id: "CR-e2e-001",
+        finding_id: "F001",
+        kind: "high_impact_out_of_plan",
+        title: "Crash drops buffered save",
+        user_impact: "Buffered writes can vanish on power loss.",
+        test_command: "cargo test --locked crash_loss_test",
+        output_extract: "assertion failed: persisted_count == 1",
+        test_commit_ref: "refs/anvil/closing/CR-e2e-001/F001",
+        linked_task_id: null,
+        disputed_reason: null,
+        recorded_at: "2026-12-16T00:05:00Z",
+      },
+      {
+        repository_id: alphaRepo.id,
+        repository_label: alphaRepo.label,
+        project_id: alphaRepo.project_id,
+        prd_id: "PRD-default",
+        review_id: "CR-e2e-001",
+        finding_id: "F002",
+        kind: "disputed_by_agent",
+        title: "Disputed timeout cleanup",
+        user_impact: "Grandchild process survives timeout.",
+        test_command: "cargo test --locked timeout_orphan",
+        output_extract: "expected 0 survivors, found 1",
+        test_commit_ref: null,
+        linked_task_id: "T9001",
+        disputed_reason: "Test assumes Unix sleep behavior.",
+        recorded_at: "2026-12-16T00:06:00Z",
+      },
+    ];
+
+    // Intercept inbox and PRD delivery payloads on the live workbench to test all 4 T006 UI flows.
+    await page.route("**/api/v2/inbox", async (route) => {
+      const upstream = await route.fetch();
+      const body = (await upstream.json()) as Record<string, unknown>;
+      const summary = (body.summary as Record<string, unknown>) ?? {};
+      body.closing_findings = pendingFindings;
+      body.summary = { ...summary, closing_finding_count: pendingFindings.length };
+      await route.fulfill({ response: upstream, json: body });
+    });
+
+    await page.route(`**/api/v2/repositories/${alphaRepo.id}/prds/default`, async (route) => {
+      const upstream = await route.fetch();
+      const body = (await upstream.json()) as Record<string, unknown>;
+      body.delivery = {
+        state: "open_findings",
+        summary_label: "open findings, 1 unconfirmed finding",
+        review_id: "CR-e2e-001",
+        approved_revision: 1,
+        integrated_commit: "a".repeat(40),
+        counts: {
+          confirmed_open_findings: pendingFindings.length,
+          unconfirmed_findings: 1,
+          awaiting_owner_findings: pendingFindings.length,
+          resolved_findings: 0,
+          left_by_owner_findings: 0,
+          requirements_shown: 1,
+          requirements_not_shown: 0,
+          requirements_reported_not_met: 0,
+          requirements_broken: 1,
+        },
+        requirements: [
+          {
+            requirement_id: "R001",
+            status: "broken",
+            test_command: "cargo test --locked timeout_orphan",
+            reason: "Fails on orphan process",
+          },
+        ],
+        findings: [
+          {
+            review_id: "CR-e2e-001",
+            finding_id: "F001",
+            title: "Crash drops buffered save",
+            user_impact: "Buffered writes can vanish on power loss.",
+            test_command: "cargo test --locked crash_loss_test",
+            status: "awaiting_owner",
+            broken_requirement_id: null,
+            high_impact: true,
+            unconfirmed_reason: null,
+            test_commit_ref: "refs/anvil/closing/CR-e2e-001/F001",
+            linked_task_id: null,
+            disputed_reason: null,
+            test_runs: [
+              {
+                phase: "confirmation",
+                run_number: 1,
+                commit_sha: "a".repeat(40),
+                command: "cargo test --locked crash_loss_test",
+                passed: false,
+                exit_code: 101,
+                test_count: 1,
+                output_extract: "assertion failed: persisted_count == 1",
+                recorded_at: "2026-12-16T00:05:00Z",
+              },
+            ],
+            owner_decision: null,
+            recorded_at: "2026-12-16T00:05:00Z",
+          },
+        ],
+      };
+      await route.fulfill({ response: upstream, json: body });
+    });
+
+    await page.route(
+      `**/api/v2/repositories/${alphaRepo.id}/prds/default/closing-findings/*/decision`,
+      async (route) => {
+        const url = route.request().url();
+        const reqBody = route.request().postDataJSON() as {
+          review_id: string;
+          finding_id: string;
+          decision: "fix_it" | "leave_it";
+          reason: string;
+        };
+        if (url.includes("/F001/decision")) {
+          pendingFindings = pendingFindings.filter((f) => f.finding_id !== "F001");
+          await route.fulfill({
+            status: 200,
+            contentType: "application/json",
+            json: {
+              api_version: "2.0",
+              repository_id: alphaRepo.id,
+              prd_id: "PRD-default",
+              review_id: reqBody.review_id,
+              finding_id: "F001",
+              decision: reqBody.decision,
+              status: "linked",
+              reason: reqBody.reason,
+              task_id: "T9002",
+              recorded_at: "2026-12-16T00:15:00Z",
+            },
+          });
+          return;
+        }
+        // F002 simulates a late answer to an already-resolved finding -> 409 stale error.
+        stalePostCount += 1;
+        await route.fulfill({
+          status: 409,
+          contentType: "application/json",
+          json: {
+            ok: false,
+            error: {
+              code: "stale_closing_finding",
+              message: "Closing finding F002 is resolved and no longer awaiting an owner decision.",
+            },
+          },
+        });
+      },
+    );
+
+    await waitForConnectedWorkbench(page);
+    await selectRepository(page, "Alpha App");
+
+    // 1. Open PRD page -> verify Delivery Status, requirement checks, and findings render.
+    await page.getByRole("button", { name: "Edit PRD" }).click();
+    const deliveryRegion = page.getByRole("region", { name: "PRD Delivery Status" });
+    await expect(deliveryRegion).toBeVisible({ timeout: 10_000 });
+    await expect(deliveryRegion).toContainText("open findings, 1 unconfirmed finding");
+    await expect(deliveryRegion).toContainText("Crash drops buffered save");
+    await expect(deliveryRegion).toContainText("assertion failed: persisted_count == 1");
+
+    // 2. Open Review Inbox -> verify both high-impact & disputed findings display with actions.
+    await page.getByRole("button", { name: /Review Inbox/i }).click();
+    const closingSection = page.getByLabel("Closing Findings Awaiting Owner");
+    await expect(closingSection).toBeVisible({ timeout: 10_000 });
+    await expect(closingSection).toContainText("High impact (outside plan)");
+    await expect(closingSection).toContainText("Disputed by agent");
+    await expect(closingSection).toContainText("Buffered writes can vanish on power loss.");
+    await expect(closingSection).toContainText("Test assumes Unix sleep behavior.");
+
+    // 3. Submit "Leave it" without a reason -> reports refusal and retains entry.
+    await closingSection.getByRole("button", { name: "Leave it" }).first().click();
+    await expect(closingSection.getByRole("alert")).toContainText(/reason is required/i);
+    await expect(closingSection).toContainText("Crash drops buffered save");
+
+    // 4. Select "Fix it" with a reason on F001 -> displays ready small task T9002 and removes F001.
+    await closingSection
+      .getByLabel("Owner decision reason (required)")
+      .first()
+      .fill("Fix crash durability immediately.");
+    await closingSection.getByRole("button", { name: "Fix it" }).first().click();
+    await expect(page.getByText("Ready small task T9002 created for F001")).toBeVisible({
+      timeout: 10_000,
+    });
+    await expect(closingSection).not.toContainText("Crash drops buffered save");
+
+    // 5. Late answer targeting already resolved F002 -> displays stale 409 error and retains entry.
+    guards.allowExpected409 = true;
+    await closingSection
+      .getByLabel("Owner decision reason (required)")
+      .first()
+      .fill("Late decision.");
+    await closingSection.getByRole("button", { name: "Leave it" }).first().click();
+    await expect(closingSection.getByRole("alert")).toContainText(/Stale finding:.*resolved/i, {
+      timeout: 10_000,
+    });
+    guards.allowExpected409 = false;
+    expect(stalePostCount).toBe(1);
+    await expect(closingSection).toContainText("Disputed timeout cleanup");
+
     guards.assertClean();
   });
 });
