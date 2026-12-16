@@ -2172,7 +2172,7 @@ async fn workspaces_tdd_v04_t003_explicit_mapping_fresh_init_worktree_reuse_and_
             .oneshot(post_open(json!({
                 "root": mounted_repo.to_string_lossy(),
                 "path_mappings": [{
-                    "host_prefix": "/host/projects",
+                    "host_prefix": host_prefix,
                     "container_prefix": outside_dir.to_string_lossy()
                 }]
             })))

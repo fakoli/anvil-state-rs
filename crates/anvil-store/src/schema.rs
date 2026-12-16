@@ -666,15 +666,16 @@ pub fn open_connection(db_path: &Path, create_if_missing: bool) -> Result<Connec
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX
     };
 
-    let mut conn = Connection::open_with_flags(db_path, flags)?;
-    configure_connection_local_pragmas(&conn)?;
-
     // SQLite can return immediate SQLITE_BUSY (bypassing busy_timeout) when concurrent
-    // connections simultaneously upgrade a fresh DB from rollback journal mode to WAL.
-    // Retry the version/WAL initialization check up to BUSY_TIMEOUT_MS.
-    retry_on_busy(|| init_or_verify_connection(&mut conn, create_if_missing))?;
-
-    Ok(conn)
+    // processes open a WAL DB simultaneously on Windows or simultaneously upgrade a
+    // fresh DB from rollback journal mode to WAL. Retry open + pragma + schema setup
+    // up to BUSY_TIMEOUT_MS.
+    retry_on_busy(|| {
+        let mut conn = Connection::open_with_flags(db_path, flags)?;
+        configure_connection_local_pragmas(&conn)?;
+        init_or_verify_connection(&mut conn, create_if_missing)?;
+        Ok(conn)
+    })
 }
 
 fn ensure_regular_sqlite_files_readonly(db_path: &Path) -> Result<(), StoreError> {
