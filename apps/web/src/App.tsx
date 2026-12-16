@@ -1178,11 +1178,10 @@ export function App({ client: providedClient, createEventSource }: AppProps) {
           reason,
         },
       );
-      await refreshInbox();
       setRefreshTick((t) => t + 1);
       return outcome;
     },
-    [client, refreshInbox],
+    [client],
   );
 
   const handleInboxOpenDecision = useCallback(
@@ -2126,6 +2125,18 @@ export function App({ client: providedClient, createEventSource }: AppProps) {
     return keys;
   }, [parsedSnapshot]);
 
+  const writableRepoIds = useMemo(() => {
+    const ids = new Set<string>();
+    if (catalog?.workflow.enabled) {
+      for (const repo of repositories) {
+        if (repo.writable && repo.native_writer) {
+          ids.add(repo.id);
+        }
+      }
+    }
+    return ids;
+  }, [catalog?.workflow.enabled, repositories]);
+
   const leftPane =
     activeLens === "inbox" ? (
       <ReviewInbox
@@ -2136,7 +2147,10 @@ export function App({ client: providedClient, createEventSource }: AppProps) {
         }}
         onOpenTask={handleInboxOpenTask}
         onOpenDecision={handleInboxOpenDecision}
-        onDecideClosingFinding={handleDecideClosingFinding}
+        writableRepoIds={writableRepoIds}
+        onDecideClosingFinding={
+          catalog?.workflow.enabled ? handleDecideClosingFinding : undefined
+        }
       />
     ) : activeLens === "claims" ? (
       <ClaimsLens

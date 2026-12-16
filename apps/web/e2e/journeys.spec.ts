@@ -1669,7 +1669,7 @@ test.describe.serial("Anvil Workbench v2 Live Rust E2E Journeys (J01–J14)", ()
               decision: reqBody.decision,
               status: "linked",
               reason: reqBody.reason,
-              task_id: "T9002",
+              task_id: "default:T9002",
               recorded_at: "2026-12-16T00:15:00Z",
             },
           });
@@ -1686,6 +1686,41 @@ test.describe.serial("Anvil Workbench v2 Live Rust E2E Journeys (J01–J14)", ()
               code: "stale_closing_finding",
               message: "Closing finding F002 is resolved and no longer awaiting an owner decision.",
             },
+          },
+        });
+      },
+    );
+
+    let openedTaskInspectionPath: string | null = null;
+    await page.route(
+      `**/api/v2/repositories/${alphaRepo.id}/tasks/default/T9002/inspection`,
+      async (route) => {
+        openedTaskInspectionPath = new URL(route.request().url()).pathname;
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          json: {
+            api_version: "2.0",
+            repository_id: alphaRepo.id,
+            prd_id: "PRD-default",
+            task_id: "T9002",
+            stored_task_id: "default:T9002",
+            revision: 1,
+            editable: true,
+            task: {
+              id: "default:T9002",
+              title: "Crash drops buffered save",
+              status: "ready",
+              description: "Fix crash durability.",
+              unplanned: false,
+            },
+            actions: [],
+            execution: {},
+            evidence: null,
+            attempt_view: {},
+            evidence_preflight: {},
+            reviews: [],
+            git_diff: { available: false, files_changed_count: 0 },
           },
         });
       },
@@ -1740,6 +1775,12 @@ test.describe.serial("Anvil Workbench v2 Live Rust E2E Journeys (J01–J14)", ()
     guards.allowExpected409 = false;
     expect(stalePostCount).toBe(1);
     await expect(closingSection).toContainText("Disputed timeout cleanup");
+
+    // 6. Click "Open T9002" on the ready small-task banner -> navigates to bare task_id without 400 invalid_identifier.
+    await page.getByRole("button", { name: "Open T9002" }).click();
+    await expect.poll(() => openedTaskInspectionPath).toBe(
+      `/api/v2/repositories/${alphaRepo.id}/tasks/default/T9002/inspection`,
+    );
 
     guards.assertClean();
   });

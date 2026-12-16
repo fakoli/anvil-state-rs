@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { ApiV2ClientError } from "../api/client";
 import { normalizePrdTargetKey } from "../api/snapshotTypes";
 import type {
@@ -11,12 +11,18 @@ import type {
 
 type ClosingDecisionKind = ClosingFindingDecisionRequestV2["decision"];
 
+function bareTaskId(raw: string): string {
+  const idx = raw.lastIndexOf(":");
+  return idx >= 0 ? raw.slice(idx + 1) : raw;
+}
+
 export interface ReviewInboxProps {
   inbox: InboxResponseV2 | null;
   loading?: boolean;
   onRefresh: () => void;
   onOpenTask: (repositoryId: string, prdId: string, taskId: string) => void;
   onOpenDecision: (repositoryId: string, prdId: string) => void;
+  writableRepoIds?: ReadonlySet<string>;
   onDecideClosingFinding?: (
     item: InboxClosingFindingItemV2,
     decision: ClosingDecisionKind,
@@ -49,16 +55,19 @@ export function ReviewInbox({
   onRefresh,
   onOpenTask,
   onOpenDecision,
+  writableRepoIds,
   onDecideClosingFinding,
 }: ReviewInboxProps) {
   const [reasonByKey, setReasonByKey] = useState<Record<string, string>>({});
   const [errorByKey, setErrorByKey] = useState<Record<string, string>>({});
-  const [submittingKey, setSubmittingKey] = useState<string | null>(null);
+  const [submittingByKey, setSubmittingByKey] = useState<Record<string, boolean>>({});
+  const inFlightKeysRef = useRef<Set<string>>(new Set());
   const [resolvedBanner, setResolvedBanner] = useState<{
     findingId: string;
     title: string;
     decision: ClosingDecisionKind;
     taskId: string | null;
+    storedTaskId: string | null;
     repositoryId: string;
     prdId: string;
   } | null>(null);
@@ -117,6 +126,9 @@ export function ReviewInbox({
     decision: ClosingDecisionKind,
   ) {
     const key = `${item.repository_id}:${item.review_id}:${item.finding_id}`;
+    if (inFlightKeysRef.current.has(key)) {
+      return;
+    }
     const trimmed = (reasonByKey[key] ?? "").trim();
     if (!trimmed) {
       setErrorByKey((prev) => ({
@@ -125,14 +137,18 @@ export function ReviewInbox({
       }));
       return;
     }
-    if (!onDecideClosingFinding) {
+    if (
+      !onDecideClosingFinding ||
+      (writableRepoIds !== undefined && !writableRepoIds.has(item.repository_id))
+    ) {
       setErrorByKey((prev) => ({
         ...prev,
         [key]: "Closing finding decisions are unavailable in read-only mode.",
       }));
       return;
     }
-    setSubmittingKey(key);
+    inFlightKeysRef.current.add(key);
+    setSubmittingByKey((prev) => ({ ...prev, [key]: true }));
     setErrorByKey((prev) => {
       const next = { ...prev };
       delete next[key];
@@ -145,11 +161,13 @@ export function ReviewInbox({
         delete next[key];
         return next;
       });
+      const storedTaskId = outcome.task_id ?? null;
       setResolvedBanner({
         findingId: item.finding_id,
         title: item.title,
         decision: outcome.decision,
-        taskId: outcome.task_id ?? null,
+        taskId: storedTaskId ? bareTaskId(storedTaskId) : null,
+        storedTaskId,
         repositoryId: item.repository_id,
         prdId: normalizePrdTargetKey(item.prd_id),
       });
@@ -167,7 +185,13 @@ export function ReviewInbox({
       }
       setErrorByKey((prev) => ({ ...prev, [key]: msg }));
     } finally {
-      setSubmittingKey((current) => (current === key ? null : current));
+      inFlightKeysRef.current.delete(key);
+      setSubmittingByKey((prev) => {
+        if (!prev[key]) return prev;
+        const next = { ...prev };
+        delete next[key];
+        return next;
+      });
     }
   }
 
@@ -239,7 +263,10 @@ export function ReviewInbox({
               const key = `${item.repository_id}:${item.review_id}:${item.finding_id}`;
               const reasonValue = reasonByKey[key] ?? "";
               const errorMessage = errorByKey[key];
-              const isSubmitting = submittingKey === key;
+              const isSubmitting = Boolean(submittingByKey[key]);
+              const canDecide =
+                Boolean(onDecideClosingFinding) &&
+                (writableRepoIds === undefined || writableRepoIds.has(item.repository_id));
               return (
                 <article key={key} className="cockpit-card closing-finding-card">
                   <div className="inbox-item-top">
@@ -273,53 +300,59 @@ export function ReviewInbox({
                       <code>{item.output_extract}</code>
                     </pre>
                   )}
-                  <div className="closing-decision-controls">
-                    <label className="closing-reason-label" htmlFor={`closing-reason-${key}`}>
-                      Owner decision reason (required)
-                    </label>
-                    <textarea
-                      id={`closing-reason-${key}`}
-                      className="modal-input closing-reason-input"
-                      rows={2}
-                      placeholder="Explain why to fix or leave this finding..."
-                      value={reasonValue}
-                      disabled={isSubmitting}
-                      onChange={(e) => {
-                        const nextVal = e.target.value;
-                        setReasonByKey((prev) => ({ ...prev, [key]: nextVal }));
-                        if (errorByKey[key]) {
-                          setErrorByKey((prev) => {
-                            const next = { ...prev };
-                            delete next[key];
-                            return next;
-                          });
-                        }
-                      }}
-                    />
-                    {errorMessage && (
-                      <div className="inbox-error-card" role="alert">
-                        {errorMessage}
+                  {canDecide ? (
+                    <div className="closing-decision-controls">
+                      <label className="closing-reason-label" htmlFor={`closing-reason-${key}`}>
+                        Owner decision reason (required)
+                      </label>
+                      <textarea
+                        id={`closing-reason-${key}`}
+                        className="modal-input closing-reason-input"
+                        rows={2}
+                        placeholder="Explain why to fix or leave this finding..."
+                        value={reasonValue}
+                        disabled={isSubmitting}
+                        onChange={(e) => {
+                          const nextVal = e.target.value;
+                          setReasonByKey((prev) => ({ ...prev, [key]: nextVal }));
+                          if (errorByKey[key]) {
+                            setErrorByKey((prev) => {
+                              const next = { ...prev };
+                              delete next[key];
+                              return next;
+                            });
+                          }
+                        }}
+                      />
+                      {errorMessage && (
+                        <div className="inbox-error-card" role="alert">
+                          {errorMessage}
+                        </div>
+                      )}
+                      <div className="cockpit-action-row">
+                        <button
+                          type="button"
+                          className="btn-primary"
+                          disabled={isSubmitting}
+                          onClick={() => void submitClosingDecision(item, "fix_it")}
+                        >
+                          {isSubmitting ? "Submitting..." : "Fix it"}
+                        </button>
+                        <button
+                          type="button"
+                          className="btn-secondary"
+                          disabled={isSubmitting}
+                          onClick={() => void submitClosingDecision(item, "leave_it")}
+                        >
+                          Leave it
+                        </button>
                       </div>
-                    )}
-                    <div className="cockpit-action-row">
-                      <button
-                        type="button"
-                        className="btn-primary"
-                        disabled={isSubmitting}
-                        onClick={() => void submitClosingDecision(item, "fix_it")}
-                      >
-                        {isSubmitting ? "Submitting..." : "Fix it"}
-                      </button>
-                      <button
-                        type="button"
-                        className="btn-secondary"
-                        disabled={isSubmitting}
-                        onClick={() => void submitClosingDecision(item, "leave_it")}
-                      >
-                        Leave it
-                      </button>
                     </div>
-                  </div>
+                  ) : (
+                    <p className="pane-muted" role="status">
+                      Read-only mode: owner decisions are disabled for this repository.
+                    </p>
+                  )}
                 </article>
               );
             })}

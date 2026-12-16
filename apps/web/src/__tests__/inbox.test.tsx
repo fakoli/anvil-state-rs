@@ -666,7 +666,8 @@ describe("ReviewInbox cross-repo navigation", () => {
     expect(onDecide).not.toHaveBeenCalled();
     expect(screen.getByText("Unbuffered crash loses saved state")).toBeTruthy();
 
-    // 3. Selecting "Fix it" with a reason calls API and displays ready small task.
+    // 3. Selecting "Fix it" with a reason calls API (live Rust returns PRD-qualified "default:T9002")
+    //    and normalizes it to bare "T9002" when opening the task.
     onDecide.mockResolvedValueOnce({
       api_version: "2.0",
       repository_id: REPO_A,
@@ -676,7 +677,7 @@ describe("ReviewInbox cross-repo navigation", () => {
       decision: "fix_it",
       status: "linked",
       reason: "Protect durability before release.",
-      task_id: "T9002",
+      task_id: "default:T9002",
       recorded_at: "2026-12-16T00:11:00Z",
     });
     const reasonInputs = screen.getAllByLabelText(/Owner decision reason/i);
@@ -724,5 +725,21 @@ describe("ReviewInbox cross-repo navigation", () => {
     fireEvent.click(screen.getByRole("button", { name: "Leave it" }));
     expect(await screen.findByText(/Stale finding:.*resolved/i)).toBeTruthy();
     expect(screen.getByText("Disputed pagination boundary")).toBeTruthy();
+
+    // 5. Read-only mode hides write controls and shows explicit read-only indicator.
+    rerender(
+      <ReviewInbox
+        inbox={inboxData}
+        onRefresh={vi.fn()}
+        onOpenTask={onOpenTask}
+        onOpenDecision={vi.fn()}
+        writableRepoIds={new Set()}
+        onDecideClosingFinding={undefined}
+      />,
+    );
+    expect(screen.queryByRole("button", { name: "Fix it" })).toBeNull();
+    expect(
+      screen.getAllByText(/Read-only mode: owner decisions are disabled/i).length,
+    ).toBe(2);
   });
 });
