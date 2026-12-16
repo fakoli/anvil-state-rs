@@ -576,4 +576,170 @@ describe("ReviewInbox cross-repo navigation", () => {
     expect(screen.getByText("tests changed")).toBeTruthy();
     expect(screen.getByText(/test_review_gate failed/)).toBeTruthy();
   });
+
+  it("t006_closing_findings_inbox_enforces_reason_handles_fix_it_and_stale_409", async () => {
+    const onOpenTask = vi.fn();
+    const onDecide = vi.fn();
+    const { ApiV2ClientError } = await import("../api/client");
+
+    const inboxData = {
+      api_version: "2.0" as const,
+      observed_at: "2026-12-16T00:10:00Z",
+      summary: {
+        repositories_total: 1,
+        repositories_ok: 1,
+        repositories_failed: 0,
+        needs_review_count: 0,
+        blocked_count: 0,
+        labelled_count: 0,
+        notice_count: 0,
+        decision_count: 0,
+        closing_finding_count: 2,
+      },
+      notices: [],
+      tasks: [],
+      decisions: [],
+      closing_findings: [
+        {
+          repository_id: REPO_A,
+          repository_label: "repo-a",
+          project_id: "proj-a",
+          prd_id: "PRD-default",
+          review_id: "CR-101",
+          finding_id: "F001",
+          kind: "high_impact_out_of_plan" as const,
+          title: "Unbuffered crash loses saved state",
+          user_impact: "Restarting immediately after save drops the last write.",
+          test_command: "cargo test --locked crash_durability",
+          output_extract: "assertion failed: recovered_events == 1",
+          test_commit_ref: "refs/anvil/closing/CR-101/F001",
+          linked_task_id: null,
+          disputed_reason: null,
+          recorded_at: "2026-12-16T00:05:00Z",
+        },
+        {
+          repository_id: REPO_A,
+          repository_label: "repo-a",
+          project_id: "proj-a",
+          prd_id: "PRD-default",
+          review_id: "CR-101",
+          finding_id: "F002",
+          kind: "disputed_by_agent" as const,
+          title: "Disputed pagination boundary",
+          user_impact: "Empty page returned when cursor hits end.",
+          test_command: "cargo test --locked pagination_edge",
+          output_extract: "expected 0 items, got error",
+          test_commit_ref: null,
+          linked_task_id: "T9001",
+          disputed_reason: "Test checks legacy v1 cursor format.",
+          recorded_at: "2026-12-16T00:06:00Z",
+        },
+      ],
+      repository_errors: [],
+    };
+
+    const { rerender } = render(
+      <ReviewInbox
+        inbox={inboxData}
+        onRefresh={vi.fn()}
+        onOpenTask={onOpenTask}
+        onOpenDecision={vi.fn()}
+        onDecideClosingFinding={onDecide}
+      />,
+    );
+
+    // 1. Both high-impact and disputed entries render observed effect, test, output, and actions.
+    expect(screen.getByText("Closing Findings Awaiting Owner (2)")).toBeTruthy();
+    expect(screen.getByText("High impact (outside plan)")).toBeTruthy();
+    expect(screen.getByText("Disputed by agent")).toBeTruthy();
+    expect(screen.getByText(/Restarting immediately after save/)).toBeTruthy();
+    expect(screen.getByText(/cargo test --locked crash_durability/)).toBeTruthy();
+    expect(screen.getByText(/assertion failed: recovered_events == 1/)).toBeTruthy();
+    expect(screen.getByText(/Test checks legacy v1 cursor format/)).toBeTruthy();
+
+    // 2. Submitting "Leave it" without a reason reports refusal and retains the entry.
+    const leaveButtons = screen.getAllByRole("button", { name: "Leave it" });
+    fireEvent.click(leaveButtons[0]!);
+    expect(
+      await screen.findByText(/A reason is required before recording a closing finding decision/i),
+    ).toBeTruthy();
+    expect(onDecide).not.toHaveBeenCalled();
+    expect(screen.getByText("Unbuffered crash loses saved state")).toBeTruthy();
+
+    // 3. Selecting "Fix it" with a reason calls API (live Rust returns PRD-qualified "default:T9002")
+    //    and normalizes it to bare "T9002" when opening the task.
+    onDecide.mockResolvedValueOnce({
+      api_version: "2.0",
+      repository_id: REPO_A,
+      prd_id: "PRD-default",
+      review_id: "CR-101",
+      finding_id: "F001",
+      decision: "fix_it",
+      status: "linked",
+      reason: "Protect durability before release.",
+      task_id: "default:T9002",
+      recorded_at: "2026-12-16T00:11:00Z",
+    });
+    const reasonInputs = screen.getAllByLabelText(/Owner decision reason/i);
+    fireEvent.change(reasonInputs[0]!, {
+      target: { value: "Protect durability before release." },
+    });
+    const fixButtons = screen.getAllByRole("button", { name: "Fix it" });
+    fireEvent.click(fixButtons[0]!);
+
+    await waitFor(() => {
+      expect(onDecide).toHaveBeenCalledWith(
+        inboxData.closing_findings[0],
+        "fix_it",
+        "Protect durability before release.",
+      );
+      expect(screen.getByText(/Ready small task T9002 created for F001/)).toBeTruthy();
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Open T9002" }));
+    expect(onOpenTask).toHaveBeenCalledWith(REPO_A, "default", "T9002");
+
+    // 4. Late answer targeting already resolved finding -> displays stale 409 error and retains entry.
+    rerender(
+      <ReviewInbox
+        inbox={{
+          ...inboxData,
+          closing_findings: [inboxData.closing_findings[1]!],
+          summary: { ...inboxData.summary, closing_finding_count: 1 },
+        }}
+        onRefresh={vi.fn()}
+        onOpenTask={onOpenTask}
+        onOpenDecision={vi.fn()}
+        onDecideClosingFinding={onDecide}
+      />,
+    );
+    onDecide.mockRejectedValueOnce(
+      new ApiV2ClientError(
+        409,
+        "stale_closing_finding",
+        "closing finding `F002` is `resolved` (expected `awaiting_owner`); owner decision refused",
+      ),
+    );
+    fireEvent.change(screen.getByLabelText(/Owner decision reason/i), {
+      target: { value: "Accepting late." },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Leave it" }));
+    expect(await screen.findByText(/Stale finding:.*resolved/i)).toBeTruthy();
+    expect(screen.getByText("Disputed pagination boundary")).toBeTruthy();
+
+    // 5. Read-only mode hides write controls and shows explicit read-only indicator.
+    rerender(
+      <ReviewInbox
+        inbox={inboxData}
+        onRefresh={vi.fn()}
+        onOpenTask={onOpenTask}
+        onOpenDecision={vi.fn()}
+        writableRepoIds={new Set()}
+        onDecideClosingFinding={undefined}
+      />,
+    );
+    expect(screen.queryByRole("button", { name: "Fix it" })).toBeNull();
+    expect(
+      screen.getAllByText(/Read-only mode: owner decisions are disabled/i).length,
+    ).toBe(2);
+  });
 });

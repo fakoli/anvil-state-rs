@@ -652,4 +652,47 @@ describe("AnvilApiClient", () => {
     >;
     expect("Authorization" in tsHeaders).toBe(false);
   });
+
+  it("t006_decideClosingFinding_posts_with_csrf_and_validates_outcome", async () => {
+    const fetchMock = mockJsonResponses({
+      api_version: "2.0",
+      repository_id: REPO_ID,
+      prd_id: "PRD-default",
+      review_id: "CR-101",
+      finding_id: "F001",
+      decision: "fix_it",
+      status: "linked",
+      reason: "Must fix before ship.",
+      task_id: "T9001",
+      recorded_at: "2026-12-16T00:20:00Z",
+    });
+    const client = new AnvilApiClient({
+      baseUrl: "http://127.0.0.1:8780",
+      fetchImpl: fetchMock,
+      csrfToken: "tok-closing",
+    });
+
+    const outcome = await client.decideClosingFinding(REPO_ID, "default", "F001", {
+      review_id: "CR-101",
+      finding_id: "F001",
+      decision: "fix_it",
+      reason: "Must fix before ship.",
+    });
+    expect(outcome.task_id).toBe("T9001");
+    expect(outcome.status).toBe("linked");
+    expect(fetchMock.mock.calls[0]?.[0]).toBe(
+      `http://127.0.0.1:8780/api/v2/repositories/${REPO_ID}/prds/default/closing-findings/F001/decision`,
+    );
+    const headers = (fetchMock.mock.calls[0]?.[1] as RequestInit).headers as Record<string, string>;
+    expect(headers["X-Anvil-CSRF"]).toBe("tok-closing");
+
+    await expect(
+      client.decideClosingFinding(REPO_ID, "default", "../bad", {
+        review_id: "CR-101",
+        finding_id: "../bad",
+        decision: "leave_it",
+        reason: "Bad id",
+      }),
+    ).rejects.toMatchObject({ code: "invalid_identifier" });
+  });
 });

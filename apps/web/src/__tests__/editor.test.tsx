@@ -1333,4 +1333,123 @@ describe("Task & PRD inline word processor, localStorage drafts, and CAS 409 rec
       screen.getByText("3 acceptance criteria across 1 task have no (covers ...) marks."),
     ).toBeTruthy();
   });
+
+  it("t006_prd_editor_renders_delivery_state_requirement_checks_and_closing_findings", () => {
+    render(
+      <PrdEditor
+        repositoryId={REPO_ID}
+        workflowEnabled={true}
+        saving={false}
+        onSavePrd={vi.fn()}
+        onRequestPrdAction={vi.fn()}
+        onRegisterCasHandlers={vi.fn()}
+        prd={{
+          api_version: "2.0",
+          repository_id: REPO_ID,
+          prd_id: "PRD-default",
+          title: "Delivery Status PRD",
+          status: "approved",
+          revision: 2,
+          is_default: true,
+          content_available: true,
+          source_digest: "b".repeat(64),
+          content_digest: "b".repeat(64),
+          markdown: "# Delivery Status PRD\n",
+          decisions: [],
+          counts_by_kind: {},
+          delivery: {
+            state: "open_findings",
+            summary_label: "open findings, 1 requirement not shown, 1 unconfirmed finding",
+            review_id: "CR-202",
+            approved_revision: 2,
+            integrated_commit: "a".repeat(40),
+            counts: {
+              confirmed_open_findings: 1,
+              unconfirmed_findings: 1,
+              awaiting_owner_findings: 1,
+              resolved_findings: 0,
+              left_by_owner_findings: 0,
+              requirements_shown: 1,
+              requirements_not_shown: 1,
+              requirements_reported_not_met: 0,
+              requirements_broken: 1,
+            },
+            requirements: [
+              {
+                requirement_id: "R001",
+                status: "broken",
+                test_command: "cargo test --locked r001_regression",
+                reason: "Concurrent write lost",
+              },
+              {
+                requirement_id: "R002",
+                status: "not_shown",
+                test_command: null,
+                reason: "No counted test",
+              },
+            ],
+            findings: [
+              {
+                review_id: "CR-202",
+                finding_id: "F001",
+                title: "Concurrent write lost",
+                user_impact: "Second save overwrites first.",
+                test_command: "cargo test --locked r001_regression",
+                status: "awaiting_owner",
+                broken_requirement_id: "R001",
+                high_impact: true,
+                unconfirmed_reason: null,
+                test_commit_ref: null,
+                linked_task_id: "T9001",
+                disputed_reason: "Fixture outdated",
+                test_runs: [
+                  {
+                    phase: "confirmation",
+                    run_number: 1,
+                    commit_sha: "a".repeat(40),
+                    command: "cargo test --locked r001_regression",
+                    passed: false,
+                    exit_code: 101,
+                    test_count: 1,
+                    output_extract: "test r001_regression ... FAILED",
+                    recorded_at: "2026-12-16T00:00:00Z",
+                  },
+                ],
+                owner_decision: null,
+                recorded_at: "2026-12-16T00:00:00Z",
+              },
+              {
+                review_id: "CR-202",
+                finding_id: "F002",
+                title: "Flaky timing observation",
+                user_impact: "Failed once on slow machine.",
+                test_command: "cargo test --locked flaky_case",
+                status: "unconfirmed",
+                broken_requirement_id: null,
+                high_impact: false,
+                unconfirmed_reason: "failed only once",
+                test_commit_ref: null,
+                linked_task_id: null,
+                disputed_reason: null,
+                test_runs: [],
+                owner_decision: null,
+                recorded_at: "2026-12-16T00:01:00Z",
+              },
+            ],
+          },
+        }}
+      />,
+    );
+
+    expect(screen.getByRole("region", { name: "PRD Delivery Status" })).toBeTruthy();
+    expect(
+      screen.getByText("open findings, 1 requirement not shown, 1 unconfirmed finding"),
+    ).toBeTruthy();
+    expect(screen.getByText("Requirement Checks (2)")).toBeTruthy();
+    expect(screen.getByText("Closing Findings (2)")).toBeTruthy();
+    expect(screen.getByText("Breaks R001")).toBeTruthy();
+    expect(screen.getByText("Task T9001")).toBeTruthy();
+    expect(screen.getByText(/Unconfirmed: failed only once/)).toBeTruthy();
+    expect(screen.getByText(/test r001_regression ... FAILED/)).toBeTruthy();
+  });
 });

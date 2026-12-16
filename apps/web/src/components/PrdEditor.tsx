@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useLayoutEffect, useState } from "react";
 import type {
+  ClosingFindingItemV2,
   PrdActionPreviewRequestV2,
+  PrdDeliveryStatusV2,
   PrdDocumentResponseV2,
   PrdReviseRequestV2,
 } from "../api/schema.generated";
@@ -277,6 +279,179 @@ function PrdPreApprovalReview({
           <button type="button" className="btn-primary" onClick={onApprove}>
             Approve PRD
           </button>
+        </div>
+      )}
+    </section>
+  );
+}
+
+function deliveryStateClass(state: PrdDeliveryStatusV2["state"]): string {
+  switch (state) {
+    case "delivered":
+      return "verdict-pill is-pass";
+    case "open_findings":
+      return "verdict-pill is-danger";
+    case "not_reviewed":
+    case "waiting_to_land":
+    case "in_review":
+      return "verdict-pill is-warn";
+    default:
+      return "prd-status-pill";
+  }
+}
+
+function findingStatusClass(status: ClosingFindingItemV2["status"]): string {
+  switch (status) {
+    case "resolved":
+    case "left_by_owner":
+      return "verdict-pill is-pass";
+    case "confirmed":
+    case "awaiting_owner":
+    case "linked":
+      return "verdict-pill is-danger";
+    case "unconfirmed":
+      return "prd-status-pill";
+  }
+}
+
+function findingStatusLabel(status: ClosingFindingItemV2["status"]): string {
+  switch (status) {
+    case "awaiting_owner":
+      return "awaiting owner";
+    case "left_by_owner":
+      return "left by owner";
+    default:
+      return status;
+  }
+}
+
+function PrdDeliverySection({ delivery }: { delivery: PrdDeliveryStatusV2 }) {
+  const { counts, progress } = delivery;
+  const requirements = delivery.requirements ?? [];
+  const findings = delivery.findings ?? [];
+  return (
+    <section className="cockpit-section" aria-label="PRD Delivery Status">
+      <div className="cockpit-card-top">
+        <h3 className="inbox-section-title">Delivery Status</h3>
+        <span className={deliveryStateClass(delivery.state)}>{delivery.summary_label}</span>
+      </div>
+
+      {delivery.reason && (
+        <p className="pane-muted" role="status">
+          Reason: {delivery.reason}
+        </p>
+      )}
+
+      {progress && (
+        <p className="pane-muted">
+          {progress.runner_running ? "Runner active" : "Runner idle"}
+          {progress.since ? ` · waiting since ${progress.since}` : ""}
+          {progress.last_fetch_at ? ` · last fetch ${progress.last_fetch_at}` : ""}
+          {progress.last_fetch_error ? ` · fetch error: ${progress.last_fetch_error}` : ""}
+        </p>
+      )}
+
+      {delivery.review_id && (
+        <div className="closing-delivery-counts pane-muted">
+          <span>
+            Findings: {counts.confirmed_open_findings} open ({counts.awaiting_owner_findings}{" "}
+            awaiting owner), {counts.resolved_findings} resolved, {counts.left_by_owner_findings}{" "}
+            left by owner, {counts.unconfirmed_findings} unconfirmed
+          </span>
+          <span>
+            Requirements: {counts.requirements_shown} shown, {counts.requirements_not_shown} not
+            shown, {counts.requirements_reported_not_met} reported not met,{" "}
+            {counts.requirements_broken} broken
+          </span>
+        </div>
+      )}
+
+      {requirements.length > 0 && (
+        <div className="cockpit-list">
+          <h4 className="inbox-section-title">Requirement Checks ({requirements.length})</h4>
+          {requirements.map((req) => (
+            <div key={req.requirement_id} className="cockpit-card">
+              <div className="cockpit-card-top">
+                <strong>{req.requirement_id}</strong>
+                <span
+                  className={
+                    req.status === "shown"
+                      ? "verdict-pill is-pass"
+                      : req.status === "broken"
+                        ? "verdict-pill is-danger"
+                        : "verdict-pill is-warn"
+                  }
+                >
+                  {req.status.replace(/_/g, " ")}
+                </span>
+              </div>
+              {req.test_command && (
+                <div className="inbox-item-meta">
+                  <span>
+                    Test: <code>{req.test_command}</code>
+                  </span>
+                </div>
+              )}
+              {req.reason && <p className="pane-muted">{req.reason}</p>}
+            </div>
+          ))}
+        </div>
+      )}
+
+      {findings.length > 0 && (
+        <div className="cockpit-list">
+          <h4 className="inbox-section-title">Closing Findings ({findings.length})</h4>
+          {findings.map((finding) => {
+            const testRuns = finding.test_runs ?? [];
+            const latestRun =
+              testRuns.length > 0 ? testRuns[testRuns.length - 1] : null;
+            return (
+              <div key={`${finding.review_id}:${finding.finding_id}`} className="cockpit-card">
+                <div className="cockpit-card-top">
+                  <span>
+                    <strong>{finding.finding_id}</strong> · {finding.title}
+                  </span>
+                  <span className={findingStatusClass(finding.status)}>
+                    {findingStatusLabel(finding.status)}
+                  </span>
+                </div>
+                <p className="cockpit-card-body">{finding.user_impact}</p>
+                <div className="inbox-item-meta">
+                  <span>
+                    Test: <code>{finding.test_command}</code>
+                  </span>
+                  {finding.broken_requirement_id && (
+                    <span className="verdict-pill is-danger">
+                      Breaks {finding.broken_requirement_id}
+                    </span>
+                  )}
+                  {finding.high_impact && (
+                    <span className="verdict-pill is-warn">High impact</span>
+                  )}
+                  {finding.linked_task_id && (
+                    <span className="task-id-pill">Task {finding.linked_task_id}</span>
+                  )}
+                </div>
+                {finding.unconfirmed_reason && (
+                  <p className="pane-muted">Unconfirmed: {finding.unconfirmed_reason}</p>
+                )}
+                {finding.disputed_reason && (
+                  <p className="pane-muted">Disputed: {finding.disputed_reason}</p>
+                )}
+                {latestRun && latestRun.output_extract && (
+                  <pre className="closing-output-extract">
+                    <code>{latestRun.output_extract}</code>
+                  </pre>
+                )}
+                {finding.owner_decision && (
+                  <p className="pane-muted">
+                    Owner decision ({finding.owner_decision.decision.replace("_", " ")} by{" "}
+                    {finding.owner_decision.actor}): {finding.owner_decision.reason}
+                  </p>
+                )}
+              </div>
+            );
+          })}
         </div>
       )}
     </section>
@@ -612,6 +787,7 @@ export function PrdEditor({
           {!dirty && markdown === prd.markdown && (
             <PrdInspection key={storageKey} prd={prd} />
           )}
+          {prd.delivery && <PrdDeliverySection delivery={prd.delivery} />}
 
           <section className="cockpit-section" aria-label="Unresolved PRD Decisions">
             <h3 className="inbox-section-title">

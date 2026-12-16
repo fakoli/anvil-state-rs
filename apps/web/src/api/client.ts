@@ -8,6 +8,8 @@ import type {
   ClaimRenewConfirmRequestV2,
   ClaimRenewOutcomeV2,
   ClaimRenewPreviewRequestV2,
+  ClosingFindingDecisionOutcomeV2,
+  ClosingFindingDecisionRequestV2,
   ConfirmTaskActionOutcomeV2,
   ConflictsResponseV2,
   FilesystemBrowseResponseV2,
@@ -70,7 +72,10 @@ export function assertValidRepoId(repositoryId: string): string {
   return repositoryId;
 }
 
-export function assertValidPrdOrTaskId(value: string, field: "prd_id" | "task_id"): string {
+export function assertValidPrdOrTaskId(
+  value: string,
+  field: "prd_id" | "task_id" | "finding_id",
+): string {
   if (!SAFE_PRD_TASK_ID_RE.test(value) || value.includes("..")) {
     throw new ApiV2ClientError(400, "invalid_identifier", `Invalid ${field} identifier.`);
   }
@@ -582,6 +587,25 @@ export class AnvilApiClient {
       "PrdDocumentResponseV2",
       "POST",
       `/api/v2/repositories/${repo}/prds/${prd}/actions/confirm`,
+      body,
+      options,
+    );
+  }
+
+  async decideClosingFinding(
+    repositoryId: string,
+    prdId: string,
+    findingId: string,
+    body: ClosingFindingDecisionRequestV2,
+    options?: RequestOptions,
+  ): Promise<ClosingFindingDecisionOutcomeV2> {
+    const repo = assertValidRepoId(repositoryId);
+    const prd = encodeURIComponent(assertValidPrdOrTaskId(prdId, "prd_id"));
+    const finding = encodeURIComponent(assertValidPrdOrTaskId(findingId, "finding_id"));
+    return this.requestJson(
+      "ClosingFindingDecisionOutcomeV2",
+      "POST",
+      `/api/v2/repositories/${repo}/prds/${prd}/closing-findings/${finding}/decision`,
       body,
       options,
     );

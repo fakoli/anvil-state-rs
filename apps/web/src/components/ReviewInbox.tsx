@@ -1,5 +1,20 @@
+import { useRef, useState } from "react";
+import { ApiV2ClientError } from "../api/client";
 import { normalizePrdTargetKey } from "../api/snapshotTypes";
-import type { InboxNoticeItemV2, InboxResponseV2 } from "../api/schema.generated";
+import type {
+  ClosingFindingDecisionOutcomeV2,
+  ClosingFindingDecisionRequestV2,
+  InboxClosingFindingItemV2,
+  InboxNoticeItemV2,
+  InboxResponseV2,
+} from "../api/schema.generated";
+
+type ClosingDecisionKind = ClosingFindingDecisionRequestV2["decision"];
+
+function bareTaskId(raw: string): string {
+  const idx = raw.lastIndexOf(":");
+  return idx >= 0 ? raw.slice(idx + 1) : raw;
+}
 
 export interface ReviewInboxProps {
   inbox: InboxResponseV2 | null;
@@ -7,6 +22,12 @@ export interface ReviewInboxProps {
   onRefresh: () => void;
   onOpenTask: (repositoryId: string, prdId: string, taskId: string) => void;
   onOpenDecision: (repositoryId: string, prdId: string) => void;
+  writableRepoIds?: ReadonlySet<string>;
+  onDecideClosingFinding?: (
+    item: InboxClosingFindingItemV2,
+    decision: ClosingDecisionKind,
+    reason: string,
+  ) => Promise<ClosingFindingDecisionOutcomeV2>;
 }
 
 function deduplicateNotices(notices: InboxNoticeItemV2[]): InboxNoticeItemV2[] {
@@ -34,7 +55,23 @@ export function ReviewInbox({
   onRefresh,
   onOpenTask,
   onOpenDecision,
+  writableRepoIds,
+  onDecideClosingFinding,
 }: ReviewInboxProps) {
+  const [reasonByKey, setReasonByKey] = useState<Record<string, string>>({});
+  const [errorByKey, setErrorByKey] = useState<Record<string, string>>({});
+  const [submittingByKey, setSubmittingByKey] = useState<Record<string, boolean>>({});
+  const inFlightKeysRef = useRef<Set<string>>(new Set());
+  const [resolvedBanner, setResolvedBanner] = useState<{
+    findingId: string;
+    title: string;
+    decision: ClosingDecisionKind;
+    taskId: string | null;
+    storedTaskId: string | null;
+    repositoryId: string;
+    prdId: string;
+  } | null>(null);
+
   if (loading && !inbox) {
     return (
       <div className="pane-card">
@@ -74,10 +111,89 @@ export function ReviewInbox({
       (task.inbox_kind === "labelled" || (task.labels && task.labels.length > 0)),
   );
   const openNotices = deduplicateNotices(inbox.notices ?? []);
+  const closingFindings = inbox.closing_findings ?? [];
   const blockedCount = inbox.summary.blocked_count ?? blockedTasks.length;
   const labelledCount =
     inbox.tasks.length > 0 ? labelledTasks.length : (inbox.summary.labelled_count ?? 0);
   const noticeCount = inbox.notices !== undefined ? openNotices.length : (inbox.summary.notice_count ?? 0);
+  const closingFindingCount =
+    inbox.closing_findings !== undefined
+      ? closingFindings.length
+      : (inbox.summary.closing_finding_count ?? 0);
+
+  async function submitClosingDecision(
+    item: InboxClosingFindingItemV2,
+    decision: ClosingDecisionKind,
+  ) {
+    const key = `${item.repository_id}:${item.review_id}:${item.finding_id}`;
+    if (inFlightKeysRef.current.has(key)) {
+      return;
+    }
+    const trimmed = (reasonByKey[key] ?? "").trim();
+    if (!trimmed) {
+      setErrorByKey((prev) => ({
+        ...prev,
+        [key]: "A reason is required before recording a closing finding decision.",
+      }));
+      return;
+    }
+    if (
+      !onDecideClosingFinding ||
+      (writableRepoIds !== undefined && !writableRepoIds.has(item.repository_id))
+    ) {
+      setErrorByKey((prev) => ({
+        ...prev,
+        [key]: "Closing finding decisions are unavailable in read-only mode.",
+      }));
+      return;
+    }
+    inFlightKeysRef.current.add(key);
+    setSubmittingByKey((prev) => ({ ...prev, [key]: true }));
+    setErrorByKey((prev) => {
+      const next = { ...prev };
+      delete next[key];
+      return next;
+    });
+    try {
+      const outcome = await onDecideClosingFinding(item, decision, trimmed);
+      setReasonByKey((prev) => {
+        const next = { ...prev };
+        delete next[key];
+        return next;
+      });
+      const storedTaskId = outcome.task_id ?? null;
+      setResolvedBanner({
+        findingId: item.finding_id,
+        title: item.title,
+        decision: outcome.decision,
+        taskId: storedTaskId ? bareTaskId(storedTaskId) : null,
+        storedTaskId,
+        repositoryId: item.repository_id,
+        prdId: normalizePrdTargetKey(item.prd_id),
+      });
+    } catch (err) {
+      let msg: string;
+      if (err instanceof ApiV2ClientError) {
+        msg =
+          err.status === 409 || err.code === "stale_closing_finding"
+            ? `Stale finding: ${err.message}`
+            : err.message;
+      } else if (err instanceof Error) {
+        msg = err.message;
+      } else {
+        msg = "Failed to record closing finding decision.";
+      }
+      setErrorByKey((prev) => ({ ...prev, [key]: msg }));
+    } finally {
+      inFlightKeysRef.current.delete(key);
+      setSubmittingByKey((prev) => {
+        if (!prev[key]) return prev;
+        const next = { ...prev };
+        delete next[key];
+        return next;
+      });
+    }
+  }
 
   return (
     <div className="inbox-lens" role="region" aria-label="Cross-repository Review Inbox">
@@ -85,6 +201,7 @@ export function ReviewInbox({
         <div>
           <h2 className="pane-heading">Review Inbox</h2>
           <p className="pane-muted">
+            {closingFindingCount} closing finding(s) &middot;{" "}
             {blockedCount} blocked &middot; {labelledCount} labelled &middot;{" "}
             {noticeCount} open notice(s) &middot;{" "}
             {inbox.summary.needs_review_count} task(s) awaiting review &middot;{" "}
@@ -96,6 +213,152 @@ export function ReviewInbox({
           Refresh
         </button>
       </div>
+
+      {resolvedBanner && (
+        <div className="inbox-section" role="status" aria-live="polite">
+          <div className="cockpit-card closing-outcome-banner">
+            <div className="inbox-item-top">
+              <strong>
+                {resolvedBanner.decision === "fix_it" && resolvedBanner.taskId
+                  ? `Ready small task ${resolvedBanner.taskId} created for ${resolvedBanner.findingId}`
+                  : `Decision recorded: left ${resolvedBanner.findingId} as-is`}
+              </strong>
+              <button
+                type="button"
+                className="btn-secondary"
+                onClick={() => setResolvedBanner(null)}
+              >
+                Dismiss
+              </button>
+            </div>
+            <p className="pane-muted">{resolvedBanner.title}</p>
+            {resolvedBanner.decision === "fix_it" && resolvedBanner.taskId && (
+              <div className="cockpit-action-row">
+                <button
+                  type="button"
+                  className="btn-primary"
+                  onClick={() =>
+                    onOpenTask(
+                      resolvedBanner.repositoryId,
+                      resolvedBanner.prdId,
+                      resolvedBanner.taskId!,
+                    )
+                  }
+                >
+                  Open {resolvedBanner.taskId}
+                </button>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {closingFindings.length > 0 && (
+        <div className="inbox-section" aria-label="Closing Findings Awaiting Owner">
+          <h3 className="inbox-section-title">
+            Closing Findings Awaiting Owner ({closingFindings.length})
+          </h3>
+          <div className="inbox-cards">
+            {closingFindings.map((item) => {
+              const key = `${item.repository_id}:${item.review_id}:${item.finding_id}`;
+              const reasonValue = reasonByKey[key] ?? "";
+              const errorMessage = errorByKey[key];
+              const isSubmitting = Boolean(submittingByKey[key]);
+              const canDecide =
+                Boolean(onDecideClosingFinding) &&
+                (writableRepoIds === undefined || writableRepoIds.has(item.repository_id));
+              return (
+                <article key={key} className="cockpit-card closing-finding-card">
+                  <div className="inbox-item-top">
+                    <span className="task-id-pill">
+                      {item.repository_label} / {item.prd_id} / {item.finding_id}
+                    </span>
+                    <span className="verdict-pill is-warn">
+                      {item.kind === "disputed_by_agent"
+                        ? "Disputed by agent"
+                        : "High impact (outside plan)"}
+                    </span>
+                  </div>
+                  <div className="inbox-item-title">{item.title}</div>
+                  <p className="closing-finding-effect">
+                    <strong>Observed effect:</strong> {item.user_impact}
+                  </p>
+                  {item.disputed_reason && (
+                    <p className="closing-finding-dispute">
+                      <strong>Dispute reason</strong>
+                      {item.linked_task_id ? ` (${item.linked_task_id})` : ""}:{" "}
+                      {item.disputed_reason}
+                    </p>
+                  )}
+                  <div className="inbox-item-meta">
+                    <span>
+                      Test: <code>{item.test_command}</code>
+                    </span>
+                  </div>
+                  {item.output_extract && (
+                    <pre className="closing-output-extract">
+                      <code>{item.output_extract}</code>
+                    </pre>
+                  )}
+                  {canDecide ? (
+                    <div className="closing-decision-controls">
+                      <label className="closing-reason-label" htmlFor={`closing-reason-${key}`}>
+                        Owner decision reason (required)
+                      </label>
+                      <textarea
+                        id={`closing-reason-${key}`}
+                        className="modal-input closing-reason-input"
+                        rows={2}
+                        placeholder="Explain why to fix or leave this finding..."
+                        value={reasonValue}
+                        disabled={isSubmitting}
+                        onChange={(e) => {
+                          const nextVal = e.target.value;
+                          setReasonByKey((prev) => ({ ...prev, [key]: nextVal }));
+                          if (errorByKey[key]) {
+                            setErrorByKey((prev) => {
+                              const next = { ...prev };
+                              delete next[key];
+                              return next;
+                            });
+                          }
+                        }}
+                      />
+                      {errorMessage && (
+                        <div className="inbox-error-card" role="alert">
+                          {errorMessage}
+                        </div>
+                      )}
+                      <div className="cockpit-action-row">
+                        <button
+                          type="button"
+                          className="btn-primary"
+                          disabled={isSubmitting}
+                          onClick={() => void submitClosingDecision(item, "fix_it")}
+                        >
+                          {isSubmitting ? "Submitting..." : "Fix it"}
+                        </button>
+                        <button
+                          type="button"
+                          className="btn-secondary"
+                          disabled={isSubmitting}
+                          onClick={() => void submitClosingDecision(item, "leave_it")}
+                        >
+                          Leave it
+                        </button>
+                      </div>
+                    </div>
+                  ) : (
+                    <p className="pane-muted" role="status">
+                      Read-only mode: owner decisions are disabled for this repository.
+                    </p>
+                  )}
+                </article>
+              );
+            })}
+          </div>
+        </div>
+      )}
 
       {inbox.repository_errors.length > 0 && (
         <div className="inbox-section">
