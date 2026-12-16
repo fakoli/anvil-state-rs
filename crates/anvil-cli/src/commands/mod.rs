@@ -468,6 +468,7 @@ fn closing_guard_for_command(command: &Commands) -> Result<(), CliError> {
         Commands::Prd(args) => match &args.action {
             PrdAction::Managed(prd::PrdCommand::Parse { compare: false, .. }) => Some("prd parse"),
             PrdAction::Managed(prd::PrdCommand::Approve { .. }) => Some("prd approve"),
+            PrdAction::Managed(prd::PrdCommand::Close { .. }) => Some("prd close"),
             _ => None,
         },
         Commands::Packet(args) if args.write_to_packets_dir => {
@@ -812,7 +813,9 @@ fn handle_status(
         .prds
         .values()
         .any(|entry| !entry.prerequisites.is_empty());
+    let closing_main_ref = anvil_actions::closing::resolve_default_closing_main_ref(&ws.repo_root);
     let mut prd_divergence_notes: Vec<String> = Vec::new();
+    let mut prd_delivery_lines: Vec<String> = Vec::new();
     let prd_entries: Vec<Value> = ordered_prds
         .iter()
         .map(|p| {
@@ -868,6 +871,24 @@ fn handle_status(
                     .join(", ");
                 prd_divergence_notes.push(format!("{}: waiting on {unmet_str}", p.prd_id));
             }
+            let delivery = anvil_actions::closing::compute_prd_delivery_status(
+                &store,
+                &ws.repo_root,
+                &closing_main_ref,
+                &p.prd_id,
+                now,
+            )
+            .ok();
+            if let Some(ref d) = delivery {
+                prd_delivery_lines.push(format!(
+                    "  - {}: {}",
+                    p.prd_id,
+                    format_delivery_status_summary(d)
+                ));
+            }
+            let delivery_json = delivery
+                .as_ref()
+                .map(|d| delivery_status_to_json(d, false));
             json!({
                 "prd_id": p.prd_id,
                 "title": p.title,
@@ -881,6 +902,7 @@ fn handle_status(
                 "unmet_prerequisites": unmet_prerequisites,
                 "eligible": eligible,
                 "managed_prd_path": managed_path.display().to_string(),
+                "delivery": delivery_json,
             })
         })
         .collect();
@@ -919,6 +941,13 @@ fn handle_status(
     }
     for note in &prd_divergence_notes {
         text.push_str(&format!("\nPRD note: {note}"));
+    }
+    if !prd_delivery_lines.is_empty() {
+        text.push_str("\nPRD delivery:");
+        for line in &prd_delivery_lines {
+            text.push('\n');
+            text.push_str(line);
+        }
     }
     if !open_notices.is_empty() {
         text.push_str(&format!("\nOpen notices ({}):", open_notices.len()));
@@ -1078,4 +1107,384 @@ fn slugify_project_id(name: &str) -> String {
     } else {
         out.chars().take(64).collect()
     }
+}
+
+fn sanitize_delivery_text(raw: &str) -> String {
+    redact_text(raw)
+        .chars()
+        .map(|c| {
+            if c.is_control() || anvil_core::is_bidi_control(c) {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect::<String>()
+        .trim()
+        .to_owned()
+}
+
+pub(crate) fn format_duration_short(secs: u64) -> String {
+    if secs < 60 {
+        format!("{secs}s")
+    } else if secs < 3600 {
+        let mins = secs / 60;
+        let rem = secs % 60;
+        if rem == 0 {
+            format!("{mins}m")
+        } else {
+            format!("{mins}m {rem}s")
+        }
+    } else if secs < 86_400 {
+        let hours = secs / 3600;
+        let mins = (secs % 3600) / 60;
+        if mins == 0 {
+            format!("{hours}h")
+        } else {
+            format!("{hours}h {mins}m")
+        }
+    } else {
+        let days = secs / 86_400;
+        let hours = (secs % 86_400) / 3600;
+        if hours == 0 {
+            format!("{days}d")
+        } else {
+            format!("{days}d {hours}h")
+        }
+    }
+}
+
+fn format_delivery_progress_parts(
+    progress: &anvil_actions::closing::PrdDeliveryProgress,
+) -> Vec<String> {
+    let mut parts = Vec::new();
+    if let Some(age) = progress.pending_age_secs {
+        parts.push(format!("pending_age={}", format_duration_short(age)));
+    }
+    if let Some(last_fetch_at) = progress.last_fetch_at {
+        let fetch_status = match progress.last_fetch_ok {
+            Some(true) => format!("fetch=ok@{last_fetch_at}"),
+            Some(false) => {
+                if let Some(ref err) = progress.last_fetch_error {
+                    let safe = sanitize_delivery_text(err);
+                    format!("fetch=error@{last_fetch_at} ({safe})")
+                } else {
+                    format!("fetch=error@{last_fetch_at}")
+                }
+            }
+            None => format!("fetch=recorded@{last_fetch_at}"),
+        };
+        parts.push(fetch_status);
+    }
+    if progress.runner_running {
+        parts.push("runner=running".to_owned());
+    } else if progress.since.is_some() {
+        parts.push("runner=idle".to_owned());
+    }
+    parts
+}
+
+fn format_delivery_counts_parts(counts: &anvil_actions::closing::PrdDeliveryCounts) -> Vec<String> {
+    let mut parts = Vec::new();
+    if counts.confirmed_open_findings > 0 {
+        parts.push(format!("confirmed_open={}", counts.confirmed_open_findings));
+    }
+    if counts.unconfirmed_findings > 0 {
+        parts.push(format!("unconfirmed={}", counts.unconfirmed_findings));
+    }
+    if counts.awaiting_owner_findings > 0 {
+        parts.push(format!("awaiting_owner={}", counts.awaiting_owner_findings));
+    }
+    if counts.resolved_findings > 0 {
+        parts.push(format!("resolved={}", counts.resolved_findings));
+    }
+    if counts.left_by_owner_findings > 0 {
+        parts.push(format!("left_by_owner={}", counts.left_by_owner_findings));
+    }
+    let req_total = counts.requirements_shown
+        + counts.requirements_not_shown
+        + counts.requirements_reported_not_met
+        + counts.requirements_broken;
+    if req_total > 0 {
+        parts.push(format!(
+            "reqs=shown:{}/not_shown:{}/reported_not_met:{}/broken:{}",
+            counts.requirements_shown,
+            counts.requirements_not_shown,
+            counts.requirements_reported_not_met,
+            counts.requirements_broken
+        ));
+    }
+    parts
+}
+
+/// Serialize shared `PrdDeliveryStatus` into the R012 JSON shape (`T105`).
+/// When `include_findings` is `false` (`anvil-rs status`), omits detailed finding test extracts.
+pub(crate) fn delivery_status_to_json(
+    status: &anvil_actions::closing::PrdDeliveryStatus,
+    include_findings: bool,
+) -> Value {
+    let progress = status.progress.as_ref().map(|p| {
+        let mut obj = serde_json::Map::new();
+        if let Some(since) = p.since {
+            obj.insert("since".to_owned(), json!(since));
+        }
+        if let Some(age) = p.pending_age_secs {
+            obj.insert("pending_age_secs".to_owned(), json!(age));
+        }
+        if let Some(last_fetch_at) = p.last_fetch_at {
+            obj.insert("last_fetch_at".to_owned(), json!(last_fetch_at));
+        }
+        if let Some(last_fetch_ok) = p.last_fetch_ok {
+            obj.insert("last_fetch_ok".to_owned(), json!(last_fetch_ok));
+        }
+        if let Some(ref err) = p.last_fetch_error {
+            obj.insert("last_fetch_error".to_owned(), json!(redact_text(err)));
+        }
+        obj.insert("runner_running".to_owned(), json!(p.runner_running));
+        Value::Object(obj)
+    });
+    let counts = json!({
+        "confirmed_open_findings": status.counts.confirmed_open_findings,
+        "unconfirmed_findings": status.counts.unconfirmed_findings,
+        "awaiting_owner_findings": status.counts.awaiting_owner_findings,
+        "resolved_findings": status.counts.resolved_findings,
+        "left_by_owner_findings": status.counts.left_by_owner_findings,
+        "requirements_shown": status.counts.requirements_shown,
+        "requirements_not_shown": status.counts.requirements_not_shown,
+        "requirements_reported_not_met": status.counts.requirements_reported_not_met,
+        "requirements_broken": status.counts.requirements_broken,
+    });
+    let mut obj = serde_json::Map::new();
+    obj.insert("prd_id".to_owned(), json!(status.prd_id));
+    obj.insert("state".to_owned(), json!(status.state.as_str()));
+    obj.insert("summary_label".to_owned(), json!(status.summary_label));
+    if let Some(ref reason) = status.reason {
+        obj.insert("reason".to_owned(), json!(redact_text(reason)));
+    }
+    if let Some(ref review_id) = status.review_id {
+        obj.insert("review_id".to_owned(), json!(review_id));
+    }
+    if let Some(approved_revision) = status.approved_revision {
+        obj.insert("approved_revision".to_owned(), json!(approved_revision));
+    }
+    if let Some(ref commit) = status.integrated_commit {
+        obj.insert("integrated_commit".to_owned(), json!(commit));
+    }
+    if let Some(progress_val) = progress {
+        obj.insert("progress".to_owned(), progress_val);
+    }
+    obj.insert("counts".to_owned(), counts);
+    if include_findings {
+        obj.insert("requirements".to_owned(), json!(status.requirements));
+        let findings: Vec<Value> = status
+            .findings
+            .iter()
+            .map(|f| {
+                let test_runs: Vec<Value> = f
+                    .test_runs
+                    .iter()
+                    .map(|t| {
+                        let mut tobj = serde_json::Map::new();
+                        tobj.insert("phase".to_owned(), json!(t.phase));
+                        tobj.insert("run_number".to_owned(), json!(t.run_number));
+                        tobj.insert("commit_sha".to_owned(), json!(t.commit_sha));
+                        tobj.insert("command".to_owned(), json!(redact_text(&t.command)));
+                        tobj.insert("outcome".to_owned(), json!(t.outcome));
+                        tobj.insert("passed".to_owned(), json!(t.passed));
+                        if let Some(code) = t.exit_code {
+                            tobj.insert("exit_code".to_owned(), json!(code));
+                        }
+                        if let Some(cnt) = t.test_count {
+                            tobj.insert("test_count".to_owned(), json!(cnt));
+                        }
+                        tobj.insert(
+                            "output_extract".to_owned(),
+                            json!(redact_text(&t.output_extract)),
+                        );
+                        tobj.insert("recorded_at".to_owned(), json!(t.recorded_at));
+                        Value::Object(tobj)
+                    })
+                    .collect();
+                let owner_decision = f.owner_decision.as_ref().map(|d| {
+                    let mut dobj = serde_json::Map::new();
+                    dobj.insert("decision".to_owned(), json!(d.decision));
+                    dobj.insert("actor".to_owned(), json!(d.actor));
+                    dobj.insert("reason".to_owned(), json!(redact_text(&d.reason)));
+                    if let Some(ref tid) = d.created_task_id {
+                        dobj.insert("created_task_id".to_owned(), json!(tid));
+                    }
+                    dobj.insert("recorded_at".to_owned(), json!(d.recorded_at));
+                    Value::Object(dobj)
+                });
+                let mut fobj = serde_json::Map::new();
+                fobj.insert("review_id".to_owned(), json!(f.review_id));
+                fobj.insert("finding_id".to_owned(), json!(f.finding_id));
+                fobj.insert("title".to_owned(), json!(redact_text(&f.title)));
+                fobj.insert("user_impact".to_owned(), json!(redact_text(&f.user_impact)));
+                fobj.insert(
+                    "test_command".to_owned(),
+                    json!(redact_text(&f.test_command)),
+                );
+                fobj.insert("status".to_owned(), json!(f.status));
+                if let Some(ref req_id) = f.broken_requirement_id {
+                    fobj.insert("broken_requirement_id".to_owned(), json!(req_id));
+                }
+                fobj.insert("high_impact".to_owned(), json!(f.high_impact));
+                if let Some(ref sr) = f.status_reason {
+                    fobj.insert("status_reason".to_owned(), json!(redact_text(sr)));
+                }
+                if let Some(ref tcr) = f.test_commit_ref {
+                    fobj.insert("test_commit_ref".to_owned(), json!(tcr));
+                }
+                if let Some(ref ltid) = f.linked_task_id {
+                    fobj.insert("linked_task_id".to_owned(), json!(ltid));
+                }
+                if let Some(ref dr) = f.disputed_reason {
+                    fobj.insert("disputed_reason".to_owned(), json!(redact_text(dr)));
+                }
+                fobj.insert("test_runs".to_owned(), Value::Array(test_runs));
+                if let Some(dec) = owner_decision {
+                    fobj.insert("owner_decision".to_owned(), dec);
+                }
+                fobj.insert("recorded_at".to_owned(), json!(f.recorded_at));
+                Value::Object(fobj)
+            })
+            .collect();
+        obj.insert("findings".to_owned(), Value::Array(findings));
+    }
+    Value::Object(obj)
+}
+
+/// Concise one-line delivery summary for `anvil-rs status` (never includes finding test extracts).
+pub(crate) fn format_delivery_status_summary(
+    status: &anvil_actions::closing::PrdDeliveryStatus,
+) -> String {
+    let mut parts = vec![format!("{} ({})", status.state, status.summary_label)];
+    if let Some(ref reason) = status.reason {
+        let safe = sanitize_delivery_text(reason);
+        if !safe.is_empty() {
+            parts.push(format!("reason={safe}"));
+        }
+    }
+    if let Some(ref progress) = status.progress {
+        parts.extend(format_delivery_progress_parts(progress));
+    }
+    parts.extend(format_delivery_counts_parts(&status.counts));
+    parts.join(" | ")
+}
+
+/// Detailed multi-line delivery view for `anvil-rs prd show` (includes finding tests, linked work, and owner decisions).
+pub(crate) fn format_delivery_detail_block(
+    status: &anvil_actions::closing::PrdDeliveryStatus,
+) -> String {
+    let mut lines = vec![format!(
+        "Delivery: {} ({})",
+        status.state, status.summary_label
+    )];
+    if let Some(ref reason) = status.reason {
+        let safe = sanitize_delivery_text(reason);
+        if !safe.is_empty() {
+            lines.push(format!("  Reason: {safe}"));
+        }
+    }
+    if let Some(ref review_id) = status.review_id {
+        let rev_part = status
+            .approved_revision
+            .map(|r| format!(" rev={r}"))
+            .unwrap_or_default();
+        let commit_part = status
+            .integrated_commit
+            .as_deref()
+            .map(|c| format!(" commit={c}"))
+            .unwrap_or_default();
+        lines.push(format!("  Review: {review_id}{rev_part}{commit_part}"));
+    }
+    if let Some(ref progress) = status.progress {
+        let progress_parts = format_delivery_progress_parts(progress);
+        if !progress_parts.is_empty() {
+            let since_prefix = progress
+                .since
+                .map(|s| format!("since={s} | "))
+                .unwrap_or_default();
+            lines.push(format!(
+                "  Progress: {since_prefix}{}",
+                progress_parts.join(" | ")
+            ));
+        }
+    }
+    let counts_parts = format_delivery_counts_parts(&status.counts);
+    if !counts_parts.is_empty() {
+        lines.push(format!("  Counts: {}", counts_parts.join(" | ")));
+    }
+    if !status.findings.is_empty() {
+        lines.push(format!("  Findings ({}):", status.findings.len()));
+        for finding in &status.findings {
+            let safe_title = sanitize_delivery_text(&finding.title);
+            let safe_impact = sanitize_delivery_text(&finding.user_impact);
+            let scope_tag = match finding.broken_requirement_id.as_deref() {
+                Some(req_id) => format!("req:{req_id}"),
+                None => "outside_prd".to_owned(),
+            };
+            lines.push(format!(
+                "    - {} [{} | {}] {}",
+                finding.finding_id,
+                scope_tag,
+                finding.status.as_str(),
+                safe_title
+            ));
+            if !safe_impact.is_empty() {
+                lines.push(format!("      Impact: {safe_impact}"));
+            }
+            if !finding.test_command.trim().is_empty() {
+                let safe_cmd = sanitize_delivery_text(&finding.test_command);
+                lines.push(format!("      Test command: {safe_cmd}"));
+            }
+            if let Some(latest_test) = finding.test_runs.last() {
+                let safe_extract = sanitize_delivery_text(&latest_test.output_extract);
+                let exit_part = latest_test
+                    .exit_code
+                    .map(|c| format!(" exit={c}"))
+                    .unwrap_or_default();
+                let count_part = latest_test
+                    .test_count
+                    .map(|n| format!(" tests={n}"))
+                    .unwrap_or_default();
+                let extract_part = if safe_extract.is_empty() {
+                    String::new()
+                } else {
+                    format!(" — {safe_extract}")
+                };
+                lines.push(format!(
+                    "      Test result: {} ({}, run #{}{exit_part}{count_part}) at {}{extract_part}",
+                    latest_test.outcome.as_str(),
+                    latest_test.phase.as_str(),
+                    latest_test.run_number,
+                    latest_test.recorded_at
+                ));
+            }
+            if let Some(ref task_id) = finding.linked_task_id {
+                lines.push(format!("      Linked work: {task_id}"));
+            }
+            if let Some(ref decision) = finding.owner_decision {
+                let safe_reason = sanitize_delivery_text(&decision.reason);
+                let reason_part = if safe_reason.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({safe_reason})")
+                };
+                let task_part = decision
+                    .created_task_id
+                    .as_ref()
+                    .map(|tid| format!(" -> {tid}"))
+                    .unwrap_or_default();
+                lines.push(format!(
+                    "      Owner decision: {} by {} at {}{task_part}{reason_part}",
+                    decision.decision.as_str(),
+                    decision.actor,
+                    decision.recorded_at
+                ));
+            }
+        }
+    }
+    lines.join("\n")
 }
