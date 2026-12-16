@@ -139,7 +139,7 @@ pub enum PrdCommand {
         /// PRD ID flag alternative to the positional argument.
         #[arg(long = "id", conflicts_with = "id")]
         id_flag: Option<String>,
-        /// Mainline ref to inspect for landed commits (defaults to `main` or `HEAD`).
+        /// Mainline ref to inspect for landed commits (defaults to `refs/remotes/origin/main`, `main`, `refs/remotes/origin/master`, or `master`, falling back to `main`).
         #[arg(long)]
         main_ref: Option<String>,
     },
@@ -1077,12 +1077,9 @@ pub fn handle_prd(
                 &closing_main_ref,
                 &prd_id,
                 now,
-            )
-            .ok();
-            if let Some(ref delivery_status) = delivery {
-                text.push('\n');
-                text.push_str(&super::format_delivery_detail_block(delivery_status));
-            }
+            )?;
+            text.push('\n');
+            text.push_str(&super::format_delivery_detail_block(&delivery));
             let (
                 readiness,
                 open_decisions,
@@ -1180,7 +1177,7 @@ pub fn handle_prd(
                 "eligible": eligible,
                 "build_order": prereq_graph.topological_order,
                 "eligible_prds": prereq_graph.eligible_prds,
-                "delivery": delivery.as_ref().map(|d| super::delivery_status_to_json(d, true)),
+                "delivery": super::delivery_status_to_json(&delivery, true),
                 "lineage": lineage,
             });
             if let Some(ref draft_str) = exported_draft_path {

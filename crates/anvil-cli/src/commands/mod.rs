@@ -816,96 +816,89 @@ fn handle_status(
     let closing_main_ref = anvil_actions::closing::resolve_default_closing_main_ref(&ws.repo_root);
     let mut prd_divergence_notes: Vec<String> = Vec::new();
     let mut prd_delivery_lines: Vec<String> = Vec::new();
-    let prd_entries: Vec<Value> = ordered_prds
-        .iter()
-        .map(|p| {
-            let eligibility = prereq_graph.prds.get(&p.prd_id);
-            let prerequisites = eligibility
-                .map(|e| e.prerequisites.clone())
-                .unwrap_or_default();
-            let unmet_prerequisites = eligibility
-                .map(|e| e.unmet_prerequisites.clone())
-                .unwrap_or_default();
-            let eligible = eligibility.is_none_or(|e| e.eligible);
-            let managed_path = ws.managed_prd_path(&p.prd_id);
-            let editable_missing = matches!(
-                fs::symlink_metadata(&managed_path),
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound
-            );
-            let editable_diverged = if p.material_sha256.is_none() {
-                false
-            } else {
-                store
-                    .read_verified_prd_source(&p.prd_id)
-                    .map_or(true, |v| v.editable_diverged)
-            };
-            let has_unapproved_draft = p.approved_revision.is_some_and(|app_rev| {
-                app_rev != p.revision || p.status != anvil_core::PrdStatus::Approved
-            });
-            if p.material_sha256.is_some() {
-                if let Some(app_rev) = p.approved_revision
-                    && has_unapproved_draft
-                {
-                    prd_divergence_notes.push(format!(
-                        "{}: rev {} is an unapproved draft (approved rev {app_rev} remains active)",
-                        p.prd_id, p.revision
-                    ));
-                }
-                if editable_missing {
-                    prd_divergence_notes.push(format!(
-                        "{}: editable PRD file is missing (stored verified/approved copy remains intact)",
-                        p.prd_id
-                    ));
-                } else if editable_diverged {
-                    prd_divergence_notes.push(format!(
-                        "{}: unsubmitted local edits in editable PRD file (submitted rev {} unchanged)",
-                        p.prd_id, p.revision
-                    ));
-                }
-            }
-            if !unmet_prerequisites.is_empty() {
-                let unmet_str = unmet_prerequisites
-                    .iter()
-                    .map(prd::format_unmet_prerequisite)
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                prd_divergence_notes.push(format!("{}: waiting on {unmet_str}", p.prd_id));
-            }
-            let delivery = anvil_actions::closing::compute_prd_delivery_status(
-                &store,
-                &ws.repo_root,
-                &closing_main_ref,
-                &p.prd_id,
-                now,
-            )
-            .ok();
-            if let Some(ref d) = delivery {
-                prd_delivery_lines.push(format!(
-                    "  - {}: {}",
-                    p.prd_id,
-                    format_delivery_status_summary(d)
+    let mut prd_entries: Vec<Value> = Vec::with_capacity(ordered_prds.len());
+    for p in &ordered_prds {
+        let eligibility = prereq_graph.prds.get(&p.prd_id);
+        let prerequisites = eligibility
+            .map(|e| e.prerequisites.clone())
+            .unwrap_or_default();
+        let unmet_prerequisites = eligibility
+            .map(|e| e.unmet_prerequisites.clone())
+            .unwrap_or_default();
+        let eligible = eligibility.is_none_or(|e| e.eligible);
+        let managed_path = ws.managed_prd_path(&p.prd_id);
+        let editable_missing = matches!(
+            fs::symlink_metadata(&managed_path),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound
+        );
+        let editable_diverged = if p.material_sha256.is_none() {
+            false
+        } else {
+            store
+                .read_verified_prd_source(&p.prd_id)
+                .map_or(true, |v| v.editable_diverged)
+        };
+        let has_unapproved_draft = p.approved_revision.is_some_and(|app_rev| {
+            app_rev != p.revision || p.status != anvil_core::PrdStatus::Approved
+        });
+        if p.material_sha256.is_some() {
+            if let Some(app_rev) = p.approved_revision
+                && has_unapproved_draft
+            {
+                prd_divergence_notes.push(format!(
+                    "{}: rev {} is an unapproved draft (approved rev {app_rev} remains active)",
+                    p.prd_id, p.revision
                 ));
             }
-            let delivery_json = delivery
-                .as_ref()
-                .map(|d| delivery_status_to_json(d, false));
-            json!({
-                "prd_id": p.prd_id,
-                "title": p.title,
-                "status": p.status,
-                "revision": p.revision,
-                "approved_revision": p.approved_revision,
-                "has_unapproved_draft": has_unapproved_draft,
-                "editable_diverged": editable_diverged,
-                "editable_missing": editable_missing,
-                "prerequisites": prerequisites,
-                "unmet_prerequisites": unmet_prerequisites,
-                "eligible": eligible,
-                "managed_prd_path": managed_path.display().to_string(),
-                "delivery": delivery_json,
-            })
-        })
-        .collect();
+            if editable_missing {
+                prd_divergence_notes.push(format!(
+                    "{}: editable PRD file is missing (stored verified/approved copy remains intact)",
+                    p.prd_id
+                ));
+            } else if editable_diverged {
+                prd_divergence_notes.push(format!(
+                    "{}: unsubmitted local edits in editable PRD file (submitted rev {} unchanged)",
+                    p.prd_id, p.revision
+                ));
+            }
+        }
+        if !unmet_prerequisites.is_empty() {
+            let unmet_str = unmet_prerequisites
+                .iter()
+                .map(prd::format_unmet_prerequisite)
+                .collect::<Vec<_>>()
+                .join(", ");
+            prd_divergence_notes.push(format!("{}: waiting on {unmet_str}", p.prd_id));
+        }
+        let delivery = anvil_actions::closing::compute_prd_delivery_status(
+            &store,
+            &ws.repo_root,
+            &closing_main_ref,
+            &p.prd_id,
+            now,
+        )?;
+        prd_delivery_lines.push(format!(
+            "  - {}: {}",
+            p.prd_id,
+            format_delivery_status_summary(&delivery)
+        ));
+        let delivery_json = delivery_status_to_json(&delivery, false);
+        prd_entries.push(json!({
+            "prd_id": p.prd_id,
+            "title": p.title,
+            "status": p.status,
+            "revision": p.revision,
+            "approved_revision": p.approved_revision,
+            "has_unapproved_draft": has_unapproved_draft,
+            "editable_diverged": editable_diverged,
+            "editable_missing": editable_missing,
+            "prerequisites": prerequisites,
+            "unmet_prerequisites": unmet_prerequisites,
+            "eligible": eligible,
+            "managed_prd_path": managed_path.display().to_string(),
+            "delivery": delivery_json,
+        }));
+    }
 
     let default_prd_path = ws.default_prd_path();
     let mut text = format!(
@@ -1257,7 +1250,10 @@ pub(crate) fn delivery_status_to_json(
     let mut obj = serde_json::Map::new();
     obj.insert("prd_id".to_owned(), json!(status.prd_id));
     obj.insert("state".to_owned(), json!(status.state.as_str()));
-    obj.insert("summary_label".to_owned(), json!(status.summary_label));
+    obj.insert(
+        "summary_label".to_owned(),
+        json!(redact_text(&status.summary_label)),
+    );
     if let Some(ref reason) = status.reason {
         obj.insert("reason".to_owned(), json!(redact_text(reason)));
     }
@@ -1359,8 +1355,11 @@ pub(crate) fn delivery_status_to_json(
 pub(crate) fn format_delivery_status_summary(
     status: &anvil_actions::closing::PrdDeliveryStatus,
 ) -> String {
-    let mut parts = vec![format!("{} ({})", status.state, status.summary_label)];
-    if let Some(ref reason) = status.reason {
+    let safe_label = sanitize_delivery_text(&status.summary_label);
+    let mut parts = vec![format!("{} ({safe_label})", status.state)];
+    if status.state != anvil_actions::closing::PrdDeliveryState::NotReviewed
+        && let Some(ref reason) = status.reason
+    {
         let safe = sanitize_delivery_text(reason);
         if !safe.is_empty() {
             parts.push(format!("reason={safe}"));
@@ -1377,11 +1376,11 @@ pub(crate) fn format_delivery_status_summary(
 pub(crate) fn format_delivery_detail_block(
     status: &anvil_actions::closing::PrdDeliveryStatus,
 ) -> String {
-    let mut lines = vec![format!(
-        "Delivery: {} ({})",
-        status.state, status.summary_label
-    )];
-    if let Some(ref reason) = status.reason {
+    let safe_label = sanitize_delivery_text(&status.summary_label);
+    let mut lines = vec![format!("Delivery: {} ({safe_label})", status.state)];
+    if status.state != anvil_actions::closing::PrdDeliveryState::NotReviewed
+        && let Some(ref reason) = status.reason
+    {
         let safe = sanitize_delivery_text(reason);
         if !safe.is_empty() {
             lines.push(format!("  Reason: {safe}"));

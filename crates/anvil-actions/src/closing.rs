@@ -3355,7 +3355,7 @@ where
         .filter(|t| &t.prd_id == prd_id && !t.unplanned && !t.closing_review)
         .collect();
 
-    if prd.approved_revision.is_none() {
+    if prd.status != PrdStatus::Approved || prd.approved_revision.is_none() {
         return Ok(PrdDeliveryStatus {
             prd_id: prd_id.clone(),
             state: PrdDeliveryState::Building,
@@ -3428,6 +3428,25 @@ where
         }
 
         let all_owner_decisions = ro.list_closing_owner_decisions(Some(&review.review_id))?;
+        let mut tests_by_finding: BTreeMap<String, Vec<ClosingFindingTestSummary>> =
+            BTreeMap::new();
+        for t in ro.list_closing_finding_tests(Some(&review.review_id), None)? {
+            tests_by_finding
+                .entry(t.finding_id)
+                .or_default()
+                .push(ClosingFindingTestSummary {
+                    phase: t.phase,
+                    run_number: t.run_number,
+                    commit_sha: t.commit_sha,
+                    command: t.command,
+                    outcome: t.outcome,
+                    passed: t.outcome == CheckOutcomeKind::Passed,
+                    exit_code: t.exit_code,
+                    test_count: t.test_count,
+                    output_extract: t.output_extract,
+                    recorded_at: t.recorded_at,
+                });
+        }
         let mut open_prd_requirement_findings: u64 = 0;
         let mut findings = Vec::with_capacity(raw_findings.len());
         for f in raw_findings {
@@ -3450,22 +3469,7 @@ where
                 ClosingFindingStatus::LeftByOwner => counts.left_by_owner_findings += 1,
             }
 
-            let test_runs = ro
-                .list_closing_finding_tests(Some(&review.review_id), Some(&f.finding_id))?
-                .into_iter()
-                .map(|t| ClosingFindingTestSummary {
-                    phase: t.phase,
-                    run_number: t.run_number,
-                    commit_sha: t.commit_sha,
-                    command: t.command,
-                    outcome: t.outcome,
-                    passed: t.outcome == CheckOutcomeKind::Passed,
-                    exit_code: t.exit_code,
-                    test_count: t.test_count,
-                    output_extract: t.output_extract,
-                    recorded_at: t.recorded_at,
-                })
-                .collect();
+            let test_runs = tests_by_finding.remove(&f.finding_id).unwrap_or_default();
             let owner_decision = all_owner_decisions
                 .iter()
                 .rfind(|d| d.finding_id == f.finding_id)
@@ -3544,31 +3548,18 @@ where
         });
     }
 
-    // No active closing review yet: determine whether finished tasks are still waiting to land.
+    // No active closing review yet: determine whether finished tasks are still waiting to land,
+    // mirroring `assess_prd_closing` / `inspect_task_landing` (direct ancestry + squash/rebase patch-id).
     let mut unlanded_tasks = Vec::new();
     let main_ref_oid = resolve_ref_oid(repo_dir, main_ref);
     for task in &done_tasks {
-        let manual_landing = ro
-            .list_task_landings(Some(&task.task_id))?
-            .into_iter()
-            .next();
-        if manual_landing.is_some() {
-            continue;
-        }
-        let checked_commit = ro
-            .list_check_results(Some(&task.task_id))?
-            .into_iter()
-            .rev()
-            .find(|r| r.outcome.is_reusable_pass())
-            .and_then(|r| r.commit_sha);
-        let Some(ref oid) = checked_commit else {
-            unlanded_tasks.push(task.task_id.clone());
-            continue;
-        };
-        let landed = main_ref_oid
-            .as_deref()
-            .is_some_and(|main_oid| is_git_ancestor(repo_dir, oid, main_oid));
-        if !landed {
+        if !is_done_task_landed_readonly(
+            ro,
+            repo_dir,
+            main_ref,
+            main_ref_oid.as_deref(),
+            &task.task_id,
+        )? {
             unlanded_tasks.push(task.task_id.clone());
         }
     }
@@ -3648,6 +3639,55 @@ fn build_delivery_progress(
     }
 }
 
+fn is_done_task_landed_readonly(
+    ro: &ReadOnlyStore,
+    repo_dir: &Path,
+    main_ref: &str,
+    main_ref_oid: Option<&str>,
+    task_id: &TaskId,
+) -> Result<bool, Refusal> {
+    let checked_commit = ro
+        .list_check_results(Some(task_id))?
+        .into_iter()
+        .rev()
+        .find(|r| r.outcome.is_reusable_pass())
+        .and_then(|r| r.commit_sha);
+    if let Some(recorded) = ro.list_task_landings(Some(task_id))?.into_iter().next() {
+        return Ok(checked_commit.or(recorded.commit_sha).is_some());
+    }
+    let Some(ref oid) = checked_commit else {
+        return Ok(false);
+    };
+    if main_ref_oid.is_none() || !commit_exists_in_repo(repo_dir, oid) {
+        return Ok(false);
+    }
+    let latest_claim = ro.latest_git_claim_for_task(task_id)?;
+    let claim_start = latest_claim
+        .as_ref()
+        .and_then(|c| c.git_context.as_ref())
+        .map(|g| g.start_sha.as_str());
+    let branch_head = latest_claim
+        .as_ref()
+        .and_then(|c| c.branch.as_deref())
+        .and_then(|branch| resolve_ref_oid(repo_dir, &format!("refs/heads/{branch}")));
+    let detected = anvil_git::detect_task_landing(
+        repo_dir,
+        &anvil_git::LandingCheckRequest {
+            main_ref,
+            checked_commit: oid,
+            claim_start_commit: claim_start,
+            branch_head_commit: branch_head.as_deref(),
+            max_main_commits: anvil_git::DEFAULT_MAX_LANDING_SCAN_COMMITS,
+        },
+    )
+    .map_err(|err| Refusal::new(RefusalKind::GitError).with_detail(err.to_string()))?;
+    Ok(matches!(
+        detected,
+        anvil_git::LandingStatus::Landed { .. }
+            | anvil_git::LandingStatus::LandedWithUncheckedCommits { .. }
+    ))
+}
+
 fn format_delivery_summary_label(
     state: PrdDeliveryState,
     reason: Option<&str>,
@@ -3655,7 +3695,14 @@ fn format_delivery_summary_label(
 ) -> String {
     if state == PrdDeliveryState::NotReviewed {
         if let Some(r) = reason.map(str::trim).filter(|s| !s.is_empty()) {
-            return format!("not reviewed: {r}");
+            let detail = r
+                .get(..13)
+                .filter(|prefix| prefix.eq_ignore_ascii_case("not reviewed:"))
+                .map_or(r, |_| r[13..].trim());
+            if detail.is_empty() {
+                return "not reviewed".to_owned();
+            }
+            return format!("not reviewed: {detail}");
         }
         return "not reviewed".to_owned();
     }

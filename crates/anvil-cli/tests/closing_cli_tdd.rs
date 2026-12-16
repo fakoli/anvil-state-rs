@@ -921,3 +921,169 @@ fn closing_cli_t105_packet_stays_silent_about_closing() {
     assert!(ok);
     assert!(packet_json["data"].get("delivery").is_none());
 }
+
+#[test]
+fn closing_cli_t105_r1_review_regressions_squash_draft_and_not_reviewed_label() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo_dir = tmp.path().join("repo");
+    let home = tmp.path().join("home");
+    let state_dir = tmp.path().join("state");
+    let _base_sha = init_git_repo(&repo_dir, &home);
+
+    let (ok, _) = run_cli_json(
+        &repo_dir,
+        &home,
+        &state_dir,
+        &[],
+        &["init", "--name", "r1-regressions-test"],
+    );
+    assert!(ok);
+
+    // 1) F001: Squash-merged commit on `main` (distinct SHA, matching patch-id) is recognized as landed.
+    setup_planned_prd(
+        &repo_dir,
+        &home,
+        &state_dir,
+        "PRD-squash",
+        "Squash Merge PRD",
+    );
+    git_cmd(&repo_dir, &home, &["checkout", "-q", "-b", "feat/squash"]);
+    fs::write(repo_dir.join("README.md"), "# Squashed delivery change\n").unwrap();
+    git_cmd(&repo_dir, &home, &["add", "README.md"]);
+    git_cmd(&repo_dir, &home, &["commit", "-q", "-m", "branch commit"]);
+    let branch_sha = git_cmd(&repo_dir, &home, &["rev-parse", "HEAD"]);
+    let branch_tree = git_cmd(&repo_dir, &home, &["rev-parse", "HEAD^{tree}"]);
+    git_cmd(&repo_dir, &home, &["checkout", "-q", "main"]);
+
+    let store = Store::open(&state_dir).unwrap();
+    let now = Timestamp::now();
+    let squash_task = TaskId::new("squash:T001").unwrap();
+    mark_task_done_with_check(&store, &squash_task, &branch_sha, &branch_tree, now);
+
+    // Before squash merge, state is waiting_to_land.
+    let (ok, before_squash) = run_cli_json(
+        &repo_dir,
+        &home,
+        &state_dir,
+        &[],
+        &["prd", "show", "--id", "PRD-squash"],
+    );
+    assert!(ok);
+    assert_eq!(
+        before_squash["data"]["delivery"]["state"],
+        "waiting_to_land"
+    );
+
+    // Squash-merge onto `main` (new SHA, not an ancestor of branch_sha).
+    git_cmd(
+        &repo_dir,
+        &home,
+        &["merge", "-q", "--squash", "feat/squash"],
+    );
+    git_cmd(
+        &repo_dir,
+        &home,
+        &["commit", "-q", "-m", "squash feat/squash"],
+    );
+    let main_sha = git_cmd(&repo_dir, &home, &["rev-parse", "HEAD"]);
+    assert_ne!(main_sha, branch_sha);
+
+    let (ok, after_squash) = run_cli_json(
+        &repo_dir,
+        &home,
+        &state_dir,
+        &[],
+        &["prd", "show", "--id", "PRD-squash"],
+    );
+    assert!(ok);
+    assert_eq!(after_squash["data"]["delivery"]["state"], "not_reviewed");
+
+    // 2) F003: Canonical `not reviewed: no reviewer set` is NOT double-prefixed.
+    let squash_prd = PrdId::new("PRD-squash").unwrap();
+    let mut task_commits = BTreeMap::new();
+    task_commits.insert(squash_task, branch_sha);
+    let identity = ClosingResultIdentity {
+        prd_id: squash_prd.clone(),
+        approved_revision: 1,
+        task_commits: task_commits.clone(),
+    };
+    store
+        .record_closing_review(
+            ClosingReviewRecordedData {
+                review_id: identity.review_id().unwrap(),
+                prd_id: squash_prd,
+                approved_revision: 1,
+                result_key: identity.result_key().unwrap(),
+                task_commits,
+                integrated_commit: main_sha,
+                status: ClosingReviewStatus::NotReviewed,
+                manual: false,
+                reason: Some("not reviewed: no reviewer set".to_owned()),
+                requirement_results: Vec::new(),
+            },
+            ActorId::new("tester").unwrap(),
+            now.checked_add_secs(5).unwrap(),
+        )
+        .unwrap();
+
+    let (ok, norev_show) = run_cli_json(
+        &repo_dir,
+        &home,
+        &state_dir,
+        &[],
+        &["prd", "show", "--id", "PRD-squash"],
+    );
+    assert!(ok);
+    assert_eq!(
+        norev_show["data"]["delivery"]["summary_label"],
+        "not reviewed: no reviewer set"
+    );
+    let (ok, norev_text, _) = run_cli_raw(
+        &repo_dir,
+        &home,
+        &state_dir,
+        &[],
+        &["prd", "show", "--id", "PRD-squash"],
+    );
+    assert!(ok);
+    assert!(norev_text.contains("Delivery: not_reviewed (not reviewed: no reviewer set)"));
+    assert!(!norev_text.contains("not reviewed: not reviewed:"));
+
+    // 3) F002: Parsing a new unapproved draft rev 2 returns delivery state to `building` (matching `prd close`).
+    let base_digest = norev_show["data"]["source_sha256"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let updated_prd = repo_dir.join("PRD-squash.md");
+    let mut revised = sample_prd_markdown("Squash Merge PRD v2");
+    revised.push_str("\n<!-- rev 2 draft -->\n");
+    fs::write(&updated_prd, revised).unwrap();
+    let (ok, parse_rev2) = run_cli_json(
+        &repo_dir,
+        &home,
+        &state_dir,
+        &[],
+        &[
+            "prd",
+            "parse",
+            "--id",
+            "PRD-squash",
+            "--file",
+            updated_prd.to_str().unwrap(),
+            "--base-revision",
+            "1",
+            "--base-digest",
+            &base_digest,
+        ],
+    );
+    assert!(ok, "parse rev 2 failed: {parse_rev2}");
+    let (ok, draft_show) = run_cli_json(
+        &repo_dir,
+        &home,
+        &state_dir,
+        &[],
+        &["prd", "show", "--id", "PRD-squash"],
+    );
+    assert!(ok);
+    assert_eq!(draft_show["data"]["delivery"]["state"], "building");
+}
