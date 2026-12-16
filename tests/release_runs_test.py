@@ -534,6 +534,12 @@ class ReleaseRunsTest(unittest.TestCase):
             ),
             (
                 "missing windows target",
+                lambda p: p["platforms"]["windows"]["systems"][0].__setitem__(
+                    "system", "aarch64-pc-windows-msvc"
+                ),
+            ),
+            (
+                "empty windows systems",
                 lambda p: p["platforms"]["windows"]["systems"].pop(),
             ),
             (
@@ -549,6 +555,11 @@ class ReleaseRunsTest(unittest.TestCase):
                 mutate(candidate)
                 errors = validate_release_runs(candidate, repo)
                 self.assertTrue(errors, f"expected validation error for {label}")
+                if label == "missing windows target":
+                    self.assertTrue(
+                        any("missing required Windows target" in e for e in errors),
+                        f"expected missing required Windows target error, got: {errors}",
+                    )
 
 
 if __name__ == "__main__":
