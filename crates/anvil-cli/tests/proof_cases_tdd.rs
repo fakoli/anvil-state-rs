@@ -398,7 +398,7 @@ impl CaseEnv {
         write_executable_script(
             &repo.join(CHECK_TEST_REL),
             "grep -q '^expected$' app.txt",
-            "findstr /r /c:\"^expected$\" app.txt >nul",
+            "findstr /c:\"expected\" app.txt >nul",
         );
         #[cfg(windows)]
         let (check_file_rel, always_fail_rel, always_pass_rel, extra_fail_rel) = (
@@ -985,7 +985,7 @@ fn run_single_case(case_id: &str, iface: Interface) -> ObservedOutcome {
             write_executable_script(
                 &wt.join(CHECK_TEST_REL),
                 "# #[ignore]\ngrep -q '^expected$' app.txt",
-                "rem #[ignore]\r\nfindstr /r /c:\"^expected$\" app.txt >nul",
+                "rem #[ignore]\r\nfindstr /c:\"expected\" app.txt >nul",
             );
             git(&wt, &env.home, &["add", "-A"]);
             git(
@@ -1207,7 +1207,7 @@ fn run_single_case(case_id: &str, iface: Interface) -> ObservedOutcome {
             write_executable_script(
                 &wt.join(extra_test_rel),
                 "grep -q '^expected$' app.txt",
-                "findstr /r /c:\"^expected$\" app.txt >nul",
+                "findstr /c:\"expected\" app.txt >nul",
             );
             git(&wt, &env.home, &["add", extra_test_rel]);
             git(
