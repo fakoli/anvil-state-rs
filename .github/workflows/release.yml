@@ -847,6 +847,7 @@ jobs:
   package-and-attest:
     name: Generate Checksums & Build Provenance Attestations
     needs: [preflight, wheels, binaries]
+    if: ${{ !failure() && !cancelled() && needs.preflight.result == 'success' && needs.wheels.result == 'success' && needs.binaries.result == 'success' }}
     runs-on: ubuntu-latest
     permissions:
       contents: read

@@ -880,6 +880,22 @@ fn release_workflow_enforces_cross_os_packaging_audit_checksums_and_signing_hook
     assert_needs_contains(attest, "preflight", "package-and-attest");
     assert_needs_contains(attest, "wheels", "package-and-attest");
     assert_needs_contains(attest, "binaries", "package-and-attest");
+    let attest_if = attest
+        .get("if")
+        .and_then(Value::as_str)
+        .expect("package-and-attest must declare an explicit skip-tolerant if guard");
+    for token in [
+        "!failure()",
+        "!cancelled()",
+        "needs.preflight.result == 'success'",
+        "needs.wheels.result == 'success'",
+        "needs.binaries.result == 'success'",
+    ] {
+        assert!(
+            attest_if.contains(token),
+            "package-and-attest if guard must require `{token}` so single-platform dispatches still attest without bypassing failures: {attest_if}"
+        );
+    }
     let attest_perms = attest
         .get("permissions")
         .and_then(Value::as_object)
