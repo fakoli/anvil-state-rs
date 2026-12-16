@@ -24,9 +24,8 @@ fn write_stub(fake_bin: &Path, name: &str, body: &str) {
 
 #[cfg(not(unix))]
 fn write_stub(fake_bin: &Path, name: &str, _body: &str) {
-    // Write both the literal name (for `--binary` regular-file existence checks) and a `.cmd`
-    // shim (for Windows `PATH` command invocation).
-    fs::write(fake_bin.join(name), "@echo off\r\nexit /b 0\r\n").unwrap();
+    // On Windows, create `<name>.cmd` so `Command::new(name)` executes it via `PATHEXT`
+    // without colliding with an extensionless non-PE file (`os error 193`).
     fs::write(
         fake_bin.join(format!("{name}.cmd")),
         "@echo off\r\nexit /b 0\r\n",
@@ -1752,7 +1751,9 @@ fn install_concurrent_writes_serialize_cleanly_under_install_lock() {
     assert_eq!(manifest["installs"].as_object().unwrap().len(), 4);
     let agy_cfg = anvil_core::canonicalize_local_path(&home)
         .unwrap()
-        .join(".gemini/config/mcp_config.json");
+        .join(".gemini")
+        .join("config")
+        .join("mcp_config.json");
     assert_eq!(
         manifest["paths"][agy_cfg.display().to_string()]["refs"]
             .as_array()
@@ -2596,8 +2597,17 @@ fn gap_plan_9_install_wires_supported_hooks_preserves_siblings_avoids_duplicates
         // Re-running with a different binary path updates `"anvil-rs"` commands in place with 0 duplicates.
         let alt_bin_dir = tmp.path().join("alt-bin");
         fs::create_dir_all(&alt_bin_dir).unwrap();
-        write_stub(&alt_bin_dir, "anvil-rs", "#!/bin/sh\nexit 0\n");
-        let alt_bin = alt_bin_dir.join("anvil-rs");
+        #[cfg(unix)]
+        let alt_bin = {
+            write_stub(&alt_bin_dir, "anvil-rs", "#!/bin/sh\nexit 0\n");
+            alt_bin_dir.join("anvil-rs")
+        };
+        #[cfg(not(unix))]
+        let alt_bin = {
+            let p = alt_bin_dir.join("anvil-rs.exe");
+            fs::write(&p, b"").unwrap();
+            p
+        };
         let third = run_json_ok(
             &home,
             &project,
