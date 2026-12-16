@@ -1735,48 +1735,55 @@ pub(crate) fn handle_get_project_status(
             &p.prd_id,
         )
     });
-    let managed_prds: Vec<Value> = ordered_prds
-        .into_iter()
-        .map(|p| {
-            let eligibility = prereq_graph.prds.get(&p.prd_id);
-            let prerequisites = eligibility
-                .map(|e| e.prerequisites.clone())
-                .unwrap_or_default();
-            let unmet_prerequisites = eligibility
-                .map(|e| e.unmet_prerequisites.clone())
-                .unwrap_or_default();
-            let eligible = eligibility.is_none_or(|e| e.eligible);
-            let managed_path = ws.managed_prd_path(&p.prd_id);
-            let editable_missing = matches!(
-                fs::symlink_metadata(&managed_path),
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound
-            );
-            let editable_diverged = if p.material_sha256.is_none() {
-                false
-            } else {
-                store
-                    .read_verified_prd_source(&p.prd_id)
-                    .map_or(true, |v| v.editable_diverged)
-            };
-            let has_unapproved_draft = p.approved_revision.is_some_and(|app_rev| {
-                app_rev != p.revision || p.status != anvil_core::PrdStatus::Approved
-            });
-            json!({
-                "prd_id": p.prd_id,
-                "title": p.title,
-                "status": p.status,
-                "revision": p.revision,
-                "approved_revision": p.approved_revision,
-                "has_unapproved_draft": has_unapproved_draft,
-                "editable_diverged": editable_diverged,
-                "editable_missing": editable_missing,
-                "prerequisites": prerequisites,
-                "unmet_prerequisites": unmet_prerequisites,
-                "eligible": eligible,
-                "managed_prd_path": managed_path.display().to_string(),
-            })
-        })
-        .collect();
+    let closing_main_ref = anvil_actions::closing::resolve_default_closing_main_ref(&ws.repo_root);
+    let mut managed_prds: Vec<Value> = Vec::with_capacity(ordered_prds.len());
+    for p in ordered_prds {
+        let eligibility = prereq_graph.prds.get(&p.prd_id);
+        let prerequisites = eligibility
+            .map(|e| e.prerequisites.clone())
+            .unwrap_or_default();
+        let unmet_prerequisites = eligibility
+            .map(|e| e.unmet_prerequisites.clone())
+            .unwrap_or_default();
+        let eligible = eligibility.is_none_or(|e| e.eligible);
+        let managed_path = ws.managed_prd_path(&p.prd_id);
+        let editable_missing = matches!(
+            fs::symlink_metadata(&managed_path),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound
+        );
+        let editable_diverged = if p.material_sha256.is_none() {
+            false
+        } else {
+            store
+                .read_verified_prd_source(&p.prd_id)
+                .map_or(true, |v| v.editable_diverged)
+        };
+        let has_unapproved_draft = p.approved_revision.is_some_and(|app_rev| {
+            app_rev != p.revision || p.status != anvil_core::PrdStatus::Approved
+        });
+        let delivery = anvil_actions::closing::compute_prd_delivery_status(
+            &store,
+            &ws.repo_root,
+            &closing_main_ref,
+            &p.prd_id,
+            now,
+        )?;
+        managed_prds.push(json!({
+            "prd_id": p.prd_id,
+            "title": p.title,
+            "status": p.status,
+            "revision": p.revision,
+            "approved_revision": p.approved_revision,
+            "has_unapproved_draft": has_unapproved_draft,
+            "editable_diverged": editable_diverged,
+            "editable_missing": editable_missing,
+            "prerequisites": prerequisites,
+            "unmet_prerequisites": unmet_prerequisites,
+            "eligible": eligible,
+            "managed_prd_path": managed_path.display().to_string(),
+            "delivery": delivery_status_to_json(&delivery, false),
+        }));
+    }
 
     // Only inspect/consume notices after all parameter validation and fallible queries succeed
     // so a failing `status` call never swallows pending one-time notices (`F11`).
@@ -2888,6 +2895,14 @@ pub(crate) fn handle_show_prd(
         .map(|e| e.unmet_prerequisites.clone())
         .unwrap_or_default();
     let eligible = eligibility.is_none_or(|e| e.eligible);
+    let closing_main_ref = anvil_actions::closing::resolve_default_closing_main_ref(&ws.repo_root);
+    let delivery = anvil_actions::closing::compute_prd_delivery_status(
+        &store,
+        &ws.repo_root,
+        &closing_main_ref,
+        &prd_id,
+        now,
+    )?;
     let mut payload = json!({
         "workspace_key": ws.workspace_key,
         "prd_id": prd_id,
@@ -2924,6 +2939,7 @@ pub(crate) fn handle_show_prd(
         "eligible": eligible,
         "build_order": prereq_graph.topological_order,
         "eligible_prds": prereq_graph.eligible_prds,
+        "delivery": delivery_status_to_json(&delivery, true),
         "lineage": lineage,
     });
     attach_mcp_notices(
@@ -3213,6 +3229,150 @@ fn apply_single_task(
         "review_event_id": result.review_event_id,
         "completed_event_id": result.completion_event_id,
     }))
+}
+
+/// Serialize shared [`anvil_actions::closing::PrdDeliveryStatus`] into the canonical `R012` JSON
+/// shape used identically by CLI (`status`, `prd show`) and MCP (`status`, `show_prd`).
+///
+/// When `include_findings` is `false` (`status`), omits detailed finding test extracts.
+#[must_use]
+pub fn delivery_status_to_json(
+    status: &anvil_actions::closing::PrdDeliveryStatus,
+    include_findings: bool,
+) -> Value {
+    let progress = status.progress.as_ref().map(|p| {
+        let mut obj = serde_json::Map::new();
+        if let Some(since) = p.since {
+            obj.insert("since".to_owned(), json!(since));
+        }
+        if let Some(age) = p.pending_age_secs {
+            obj.insert("pending_age_secs".to_owned(), json!(age));
+        }
+        if let Some(last_fetch_at) = p.last_fetch_at {
+            obj.insert("last_fetch_at".to_owned(), json!(last_fetch_at));
+        }
+        if let Some(last_fetch_ok) = p.last_fetch_ok {
+            obj.insert("last_fetch_ok".to_owned(), json!(last_fetch_ok));
+        }
+        if let Some(ref err) = p.last_fetch_error {
+            obj.insert("last_fetch_error".to_owned(), json!(redact_text(err)));
+        }
+        obj.insert("runner_running".to_owned(), json!(p.runner_running));
+        Value::Object(obj)
+    });
+    let counts = json!({
+        "confirmed_open_findings": status.counts.confirmed_open_findings,
+        "unconfirmed_findings": status.counts.unconfirmed_findings,
+        "awaiting_owner_findings": status.counts.awaiting_owner_findings,
+        "resolved_findings": status.counts.resolved_findings,
+        "left_by_owner_findings": status.counts.left_by_owner_findings,
+        "requirements_shown": status.counts.requirements_shown,
+        "requirements_not_shown": status.counts.requirements_not_shown,
+        "requirements_reported_not_met": status.counts.requirements_reported_not_met,
+        "requirements_broken": status.counts.requirements_broken,
+    });
+    let mut obj = serde_json::Map::new();
+    obj.insert("prd_id".to_owned(), json!(status.prd_id));
+    obj.insert("state".to_owned(), json!(status.state.as_str()));
+    obj.insert(
+        "summary_label".to_owned(),
+        json!(redact_text(&status.summary_label)),
+    );
+    if let Some(ref reason) = status.reason {
+        obj.insert("reason".to_owned(), json!(redact_text(reason)));
+    }
+    if let Some(ref review_id) = status.review_id {
+        obj.insert("review_id".to_owned(), json!(review_id));
+    }
+    if let Some(approved_revision) = status.approved_revision {
+        obj.insert("approved_revision".to_owned(), json!(approved_revision));
+    }
+    if let Some(ref commit) = status.integrated_commit {
+        obj.insert("integrated_commit".to_owned(), json!(commit));
+    }
+    if let Some(progress_val) = progress {
+        obj.insert("progress".to_owned(), progress_val);
+    }
+    obj.insert("counts".to_owned(), counts);
+    if include_findings {
+        obj.insert("requirements".to_owned(), json!(status.requirements));
+        let findings: Vec<Value> = status
+            .findings
+            .iter()
+            .map(|f| {
+                let test_runs: Vec<Value> = f
+                    .test_runs
+                    .iter()
+                    .map(|t| {
+                        let mut tobj = serde_json::Map::new();
+                        tobj.insert("phase".to_owned(), json!(t.phase));
+                        tobj.insert("run_number".to_owned(), json!(t.run_number));
+                        tobj.insert("commit_sha".to_owned(), json!(t.commit_sha));
+                        tobj.insert("command".to_owned(), json!(redact_text(&t.command)));
+                        tobj.insert("outcome".to_owned(), json!(t.outcome));
+                        tobj.insert("passed".to_owned(), json!(t.passed));
+                        if let Some(code) = t.exit_code {
+                            tobj.insert("exit_code".to_owned(), json!(code));
+                        }
+                        if let Some(cnt) = t.test_count {
+                            tobj.insert("test_count".to_owned(), json!(cnt));
+                        }
+                        tobj.insert(
+                            "output_extract".to_owned(),
+                            json!(redact_text(&t.output_extract)),
+                        );
+                        tobj.insert("recorded_at".to_owned(), json!(t.recorded_at));
+                        Value::Object(tobj)
+                    })
+                    .collect();
+                let owner_decision = f.owner_decision.as_ref().map(|d| {
+                    let mut dobj = serde_json::Map::new();
+                    dobj.insert("decision".to_owned(), json!(d.decision));
+                    dobj.insert("actor".to_owned(), json!(d.actor));
+                    dobj.insert("reason".to_owned(), json!(redact_text(&d.reason)));
+                    if let Some(ref tid) = d.created_task_id {
+                        dobj.insert("created_task_id".to_owned(), json!(tid));
+                    }
+                    dobj.insert("recorded_at".to_owned(), json!(d.recorded_at));
+                    Value::Object(dobj)
+                });
+                let mut fobj = serde_json::Map::new();
+                fobj.insert("review_id".to_owned(), json!(f.review_id));
+                fobj.insert("finding_id".to_owned(), json!(f.finding_id));
+                fobj.insert("title".to_owned(), json!(redact_text(&f.title)));
+                fobj.insert("user_impact".to_owned(), json!(redact_text(&f.user_impact)));
+                fobj.insert(
+                    "test_command".to_owned(),
+                    json!(redact_text(&f.test_command)),
+                );
+                fobj.insert("status".to_owned(), json!(f.status));
+                if let Some(ref req_id) = f.broken_requirement_id {
+                    fobj.insert("broken_requirement_id".to_owned(), json!(req_id));
+                }
+                fobj.insert("high_impact".to_owned(), json!(f.high_impact));
+                if let Some(ref sr) = f.status_reason {
+                    fobj.insert("status_reason".to_owned(), json!(redact_text(sr)));
+                }
+                if let Some(ref tcr) = f.test_commit_ref {
+                    fobj.insert("test_commit_ref".to_owned(), json!(tcr));
+                }
+                if let Some(ref ltid) = f.linked_task_id {
+                    fobj.insert("linked_task_id".to_owned(), json!(ltid));
+                }
+                if let Some(ref dr) = f.disputed_reason {
+                    fobj.insert("disputed_reason".to_owned(), json!(redact_text(dr)));
+                }
+                fobj.insert("test_runs".to_owned(), Value::Array(test_runs));
+                if let Some(dec) = owner_decision {
+                    fobj.insert("owner_decision".to_owned(), dec);
+                }
+                fobj.insert("recorded_at".to_owned(), json!(f.recorded_at));
+                Value::Object(fobj)
+            })
+            .collect();
+        obj.insert("findings".to_owned(), Value::Array(findings));
+    }
+    Value::Object(obj)
 }
 
 #[cfg(test)]
