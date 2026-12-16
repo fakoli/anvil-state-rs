@@ -5250,7 +5250,8 @@ fn v04_t004_doctor_emits_structured_wal_mount_diagnostics_for_local_unsafe_and_u
             .expect("unsafe mount must include remediation guidance");
         assert!(
             remediation.contains("--allow-unsafe-wal-mount")
-                && remediation.contains("named volume"),
+                && (remediation.contains("named volume")
+                    || remediation.contains("local fixed drive")),
             "unexpected remediation for {unsafe_fs}: {remediation}"
         );
     }

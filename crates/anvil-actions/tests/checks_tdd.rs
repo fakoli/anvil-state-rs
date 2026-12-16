@@ -104,12 +104,19 @@ fn gap_trust_5_alternating_broken_and_working_checkouts_five_rounds_and_ignores_
         // Broken commit
         fs::write(repo.join("status.txt"), format!("broken-{round}\n")).unwrap();
         let (broken_commit, broken_tree) = commit_all(&repo, &format!("broken round {round}"));
+        let broken_cmd = if cfg!(windows) {
+            format!(
+                "if \"%CARGO_TARGET_DIR%\"==\"{expected_build_dir}\" (findstr /c:\"ok-\" status.txt >nul) else (exit /b 1)"
+            )
+        } else {
+            format!(
+                "test \"$CARGO_TARGET_DIR\" = \"{expected_build_dir}\" && grep -q '^ok-' status.txt"
+            )
+        };
         let broken_req = CheckRequest {
             task_id: t1_id.clone(),
             claim_id: None,
-            command: format!(
-                "test \"$CARGO_TARGET_DIR\" = \"{expected_build_dir}\" && grep -q '^ok-' status.txt"
-            ),
+            command: broken_cmd,
             commit_sha: broken_commit,
             tree_sha: broken_tree,
             source_repo_dir: repo.clone(),
@@ -124,12 +131,19 @@ fn gap_trust_5_alternating_broken_and_working_checkouts_five_rounds_and_ignores_
         // Working commit
         fs::write(repo.join("status.txt"), format!("ok-{round}\n")).unwrap();
         let (ok_commit, ok_tree) = commit_all(&repo, &format!("ok round {round}"));
+        let ok_cmd = if cfg!(windows) {
+            format!(
+                "if \"%CARGO_TARGET_DIR%\"==\"{expected_build_dir}\" (findstr /c:\"ok-{round}\" status.txt >nul) else (exit /b 1)"
+            )
+        } else {
+            format!(
+                "test \"$CARGO_TARGET_DIR\" = \"{expected_build_dir}\" && grep -q '^ok-{round}$' status.txt"
+            )
+        };
         let ok_req = CheckRequest {
             task_id: t1_id.clone(),
             claim_id: None,
-            command: format!(
-                "test \"$CARGO_TARGET_DIR\" = \"{expected_build_dir}\" && grep -q '^ok-{round}$' status.txt"
-            ),
+            command: ok_cmd,
             commit_sha: ok_commit,
             tree_sha: ok_tree,
             source_repo_dir: repo.clone(),
@@ -188,12 +202,12 @@ fn t102_uncommitted_file_fails_in_clean_copy_and_setup_preserves_ignored_folder_
         "test -f local_only.txt"
     };
     let check_runs_1 = if cfg!(windows) {
-        "find /c \"setup-run\" vendor_cache\\runs.log | findstr /c:\": 1\""
+        "findstr /n \"setup-run\" vendor_cache\\runs.log | findstr /b \"1:\" >nul && (findstr /n \"setup-run\" vendor_cache\\runs.log | findstr /b \"2:\" >nul && exit /b 1 || exit /b 0)"
     } else {
         "test \"$(wc -l < vendor_cache/runs.log | tr -d ' ')\" = \"1\""
     };
     let check_runs_2 = if cfg!(windows) {
-        "find /c \"setup-run\" vendor_cache\\runs.log | findstr /c:\": 2\""
+        "findstr /n \"setup-run\" vendor_cache\\runs.log | findstr /b \"2:\" >nul && (findstr /n \"setup-run\" vendor_cache\\runs.log | findstr /b \"3:\" >nul && exit /b 1 || exit /b 0)"
     } else {
         "test \"$(wc -l < vendor_cache/runs.log | tr -d ' ')\" = \"2\""
     };
