@@ -4393,43 +4393,82 @@ async fn t104_t003_mcp_automatic_submit_background_check_only_add_check_and_unch
 
     git(&repo, &["init", "-q", "-b", "main"]);
     fs::write(repo.join("marker.txt"), "pass\n").unwrap();
-    let check_script = repo.join("scripts/check");
-    fs::write(
-        &check_script,
-        "#!/bin/sh\nset -e\ngrep -q pass marker.txt\n",
-    )
-    .unwrap();
-    let extra_script = repo.join("scripts/extra");
-    fs::write(
-        &extra_script,
-        "#!/bin/sh\nset -e\ngrep -q extra extra.txt\n",
-    )
-    .unwrap();
-    let slow_script = repo.join("scripts/slow");
-    fs::write(
-        &slow_script,
-        "#!/bin/sh\nset -e\nsleep 1\ngrep -q pass marker.txt\n",
-    )
-    .unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        for p in [&check_script, &extra_script, &slow_script] {
-            let mut perms = fs::metadata(p).unwrap().permissions();
-            perms.set_mode(0o755);
-            fs::set_permissions(p, perms).unwrap();
-        }
-    }
-    git(
-        &repo,
-        &[
-            "add",
-            "marker.txt",
-            "scripts/check",
-            "scripts/extra",
-            "scripts/slow",
-        ],
+    #[cfg(windows)]
+    let (check_cmd, extra_cmd, slow_cmd) = (
+        r"scripts\check.cmd",
+        r"scripts\extra.cmd",
+        r"scripts\slow.cmd",
     );
+    #[cfg(not(windows))]
+    let (check_cmd, extra_cmd, slow_cmd) = ("./scripts/check", "./scripts/extra", "./scripts/slow");
+    #[cfg(windows)]
+    {
+        fs::write(
+            repo.join("scripts/check.cmd"),
+            "@echo off\r\nfindstr /C:\"pass\" marker.txt >nul\r\n",
+        )
+        .unwrap();
+        fs::write(
+            repo.join("scripts/extra.cmd"),
+            "@echo off\r\nfindstr /C:\"extra\" extra.txt >nul\r\n",
+        )
+        .unwrap();
+        fs::write(
+            repo.join("scripts/slow.cmd"),
+            "@echo off\r\nping -n 2 127.0.0.1 >nul\r\nfindstr /C:\"pass\" marker.txt >nul\r\n",
+        )
+        .unwrap();
+        git(
+            &repo,
+            &[
+                "add",
+                "marker.txt",
+                "scripts/check.cmd",
+                "scripts/extra.cmd",
+                "scripts/slow.cmd",
+            ],
+        );
+    }
+    #[cfg(not(windows))]
+    {
+        let check_script = repo.join("scripts/check");
+        fs::write(
+            &check_script,
+            "#!/bin/sh\nset -e\ngrep -q pass marker.txt\n",
+        )
+        .unwrap();
+        let extra_script = repo.join("scripts/extra");
+        fs::write(
+            &extra_script,
+            "#!/bin/sh\nset -e\ngrep -q extra extra.txt\n",
+        )
+        .unwrap();
+        let slow_script = repo.join("scripts/slow");
+        fs::write(
+            &slow_script,
+            "#!/bin/sh\nset -e\nsleep 1\ngrep -q pass marker.txt\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for p in [&check_script, &extra_script, &slow_script] {
+                let mut perms = fs::metadata(p).unwrap().permissions();
+                perms.set_mode(0o755);
+                fs::set_permissions(p, perms).unwrap();
+            }
+        }
+        git(
+            &repo,
+            &[
+                "add",
+                "marker.txt",
+                "scripts/check",
+                "scripts/extra",
+                "scripts/slow",
+            ],
+        );
+    }
     git(&repo, &["commit", "-q", "-m", "init"]);
 
     Store::init(
@@ -4464,7 +4503,7 @@ async fn t104_t003_mcp_automatic_submit_background_check_only_add_check_and_unch
             "add_task",
             json!({
                 "title": "MCP auto submit",
-                "check": "./scripts/check",
+                "check": check_cmd,
                 "files": ["marker.txt"],
                 "claim": true,
             }),
@@ -4514,7 +4553,7 @@ async fn t104_t003_mcp_automatic_submit_background_check_only_add_check_and_unch
             json!({
                 "task_id": &task_id,
                 "cwd": wt.display().to_string(),
-                "add_check": ["./scripts/extra"],
+                "add_check": [extra_cmd],
                 "wait": true,
             }),
         )
@@ -4528,7 +4567,7 @@ async fn t104_t003_mcp_automatic_submit_background_check_only_add_check_and_unch
             json!({ "task_id": &task_id, "cwd": wt.display().to_string() }),
         )
         .await;
-    assert_eq!(shown["added_checks"], json!(["./scripts/extra"]));
+    assert_eq!(shown["added_checks"], json!([extra_cmd]));
 
     // 3. R2-F01: Legacy `category: "diagnostic"` or `files_changed` without `commands` must route
     // to legacy validation (`missing_evidence`), NEVER triggering automatic submit / `done`.
@@ -4606,7 +4645,7 @@ async fn t104_t003_mcp_automatic_submit_background_check_only_add_check_and_unch
             json!({
                 "task_id": &task_id,
                 "cwd": wt.display().to_string(),
-                "commands": ["./scripts/check"],
+                "commands": [check_cmd],
                 "wait": true,
             }),
         )
@@ -4632,7 +4671,7 @@ async fn t104_t003_mcp_automatic_submit_background_check_only_add_check_and_unch
             "add_task",
             json!({
                 "title": "MCP slow check",
-                "check": "./scripts/slow",
+                "check": slow_cmd,
                 "files": ["other.txt"],
                 "claim": true,
             }),
@@ -4693,13 +4732,27 @@ async fn gap_trust_4_mcp_release_blocked_apply_reject_reopen_landed_and_refuse_f
         );
     }
     fs::create_dir_all(repo.join("scripts")).unwrap();
-    let script_path = repo.join("scripts/check");
-    fs::write(&script_path, "#!/bin/sh\ngrep -q '^ok$' check.txt\n").unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&script_path, fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    #[cfg(windows)]
+    let check_cmd = {
+        let script_path = repo.join("scripts/check.cmd");
+        fs::write(
+            &script_path,
+            "@echo off\r\nfindstr /X \"ok\" check.txt >nul\r\n",
+        )
+        .unwrap();
+        r"scripts\check.cmd"
+    };
+    #[cfg(not(windows))]
+    let check_cmd = {
+        let script_path = repo.join("scripts/check");
+        fs::write(&script_path, "#!/bin/sh\ngrep -q '^ok$' check.txt\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&script_path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        "./scripts/check"
+    };
     fs::write(repo.join("check.txt"), "fail\n").unwrap();
     for args in [&["add", "-A"][..], &["commit", "-m", "initial"][..]] {
         assert!(
@@ -4718,7 +4771,7 @@ async fn gap_trust_4_mcp_release_blocked_apply_reject_reopen_landed_and_refuse_f
     let ts = Timestamp::parse_rfc3339_z("2026-12-14T00:00:00Z").unwrap();
     let actor = ActorId::new("alice").unwrap();
     let tid = store
-        .add_small_task("MCP exit path", "./scripts/check", &[], actor, ts)
+        .add_small_task("MCP exit path", check_cmd, &[], actor, ts)
         .unwrap();
     drop(store);
 

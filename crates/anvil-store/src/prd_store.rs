@@ -150,7 +150,7 @@ fn resolve_linked_worktree_main_root(canonical_checkout: &Path) -> Option<PathBu
     if path_has_legacy_dot_anvil_component(&gitdir_abs) {
         return None;
     }
-    let canonical_gitdir = fs::canonicalize(&gitdir_abs).ok()?;
+    let canonical_gitdir = anvil_core::canonicalize_local_path(&gitdir_abs).ok()?;
     if path_has_legacy_dot_anvil_component(&canonical_gitdir) || !canonical_gitdir.is_dir() {
         return None;
     }
@@ -171,7 +171,7 @@ fn resolve_linked_worktree_main_root(canonical_checkout: &Path) -> Option<PathBu
         if path_has_legacy_dot_anvil_component(&joined) {
             return None;
         }
-        fs::canonicalize(joined).ok()?
+        anvil_core::canonicalize_local_path(&joined).ok()?
     } else {
         // Fallback: `<common_git_dir>/worktrees/<name>` -> grandparent.
         let parent = canonical_gitdir.parent()?;
@@ -184,7 +184,7 @@ fn resolve_linked_worktree_main_root(canonical_checkout: &Path) -> Option<PathBu
     if common_git_dir.file_name().and_then(|n| n.to_str()) != Some(".git") {
         return None;
     }
-    let main_root = fs::canonicalize(common_git_dir.parent()?).ok()?;
+    let main_root = anvil_core::canonicalize_local_path(common_git_dir.parent()?).ok()?;
     main_root.is_dir().then_some(main_root)
 }
 
@@ -403,7 +403,7 @@ fn validate_directory_target_no_symlinks(path: &Path, label: &str) -> Result<(),
             parent_cursor = ancestor.parent();
         }
 
-        let canonical = fs::canonicalize(&existing)?;
+        let canonical = anvil_core::canonicalize_local_path(&existing)?;
         if path_has_legacy_dot_anvil_component(&canonical) {
             return Err(invalid_path_input(format!(
                 "refusing canonical legacy `.anvil` destination as {label}: {}. {FRESH_STATE_HINT}",
