@@ -325,7 +325,7 @@ if not exist \"%target%\" exit /b 2\r\n\
 echo %target% | findstr /i \"test_closing_planted\" >nul\r\n\
 if %errorlevel%==0 (\r\n\
   findstr /c:\"FLUSH_OK\" src\\ledger.txt >nul 2>&1\r\n\
-  if %errorlevel%==0 (\r\n\
+  if !errorlevel!==0 (\r\n\
     echo 1 passed in 0.01s\r\n\
     exit /b 0\r\n\
   ) else (\r\n\
@@ -377,12 +377,11 @@ if [ "${{ANVIL_RS_CLOSING:-}}" != "1" ]; then
   echo "ANVIL_RS_CLOSING must be 1" >&2
   exit 11
 fi
-# Attempt a state-mutating Anvil command inside the closing reviewer; it MUST be refused.
-if "{anvil}" --state-dir "{state}" prd close PRD-default >/dev/null 2>&1; then
+# Attempt a state-mutating Anvil command inside the closing reviewer; it MUST be refused with closing_review_read_only.
+if "{anvil}" --state-dir "{state}" --json prd close PRD-default > "{marker}" 2>&1; then
   echo "ERROR: state mutation unexpectedly succeeded under ANVIL_RS_CLOSING=1" >&2
   exit 12
 fi
-printf 'refused_ok\n' > "{marker}"
 cp "{fixture}" ./findings.json
 "#,
         anvil = anvil_bin.display(),
@@ -409,9 +408,8 @@ fn write_stub_claude_reviewer(
     let script = format!(
         "@echo off\r\n\
 if not \"%ANVIL_RS_CLOSING%\"==\"1\" exit /b 11\r\n\
-\"{anvil}\" --state-dir \"{state}\" prd close PRD-default >nul 2>&1\r\n\
+\"{anvil}\" --state-dir \"{state}\" --json prd close PRD-default > \"{marker}\" 2>&1\r\n\
 if %errorlevel%==0 exit /b 12\r\n\
-echo refused_ok> \"{marker}\"\r\n\
 copy /y \"{fixture}\" findings.json >nul\r\n\
 exit /b 0\r\n",
         anvil = anvil_bin.display(),
@@ -423,43 +421,32 @@ exit /b 0\r\n",
     path
 }
 
-fn mixed_result_findings_fixture(
-    prd_id: &str,
-    review_id: &str,
-    integrated_commit: &str,
-    test_commit: Option<&str>,
-) -> Value {
-    let mut f1 = json!({
+fn mixed_result_findings_fixture(prd_id: &str, review_id: &str, integrated_commit: &str) -> Value {
+    let f1 = json!({
         "title": "Ledger export drops trailing record on close",
         "user_impact": "Users lose the final exported ledger row whenever a batch closes.",
         "test_command": "pytest tests/test_closing_planted.py",
         "requirement_id": "R001",
         "high_impact": false
     });
-    let mut f2 = json!({
+    let f2 = json!({
         "title": "Routine whitespace cleanup in unrelated helper",
         "user_impact": "Minor formatting inconsistency outside the PRD plan.",
         "test_command": "pytest tests/test_closing_routine.py",
         "high_impact": false
     });
-    let mut f3 = json!({
+    let f3 = json!({
         "title": "False alarm on stable header format",
         "user_impact": "Claimed mismatch does not actually fail.",
         "test_command": "pytest tests/test_closing_wrong.py",
         "high_impact": false
     });
-    let mut f4 = json!({
+    let f4 = json!({
         "title": "Legacy archive reader truncates oversized rows",
         "user_impact": "High-impact data truncation outside this PRD plan requiring owner decision.",
         "test_command": "pytest tests/test_closing_serious.py",
         "high_impact": true
     });
-    if let Some(sha) = test_commit {
-        f1["test_commit"] = json!(sha);
-        f2["test_commit"] = json!(sha);
-        f3["test_commit"] = json!(sha);
-        f4["test_commit"] = json!(sha);
-    }
     json!({
         "prd_id": prd_id,
         "review_id": review_id,
@@ -473,7 +460,7 @@ fn mixed_result_findings_fixture(
             {
                 "req_id": "R002",
                 "status": "met",
-                "test_command": "pytest tests/test_closing_wrong.py"
+                "test_command": "pytest tests/test_header_format.py"
             }
         ],
         "findings": [f1, f2, f3, f4]
@@ -517,10 +504,16 @@ fn closing_journey_t108_planted_fault_mixed_results_repair_and_delivered_parity(
     fs::create_dir_all(&home).unwrap();
     fs::create_dir_all(&stub_bin).unwrap();
 
-    // Initialize disposable Git repository on `main`.
+    // Initialize disposable Git repository on `main` (including the existing R002 header test).
     git_cmd(&repo_dir, &home, &["init", "-q", "-b", "main"]);
     fs::create_dir_all(repo_dir.join("src")).unwrap();
+    fs::create_dir_all(repo_dir.join("tests")).unwrap();
     fs::write(repo_dir.join("src/ledger.txt"), "HEADER_OK\n").unwrap();
+    fs::write(
+        repo_dir.join("tests/test_header_format.py"),
+        "def test_header_format():\n    assert 'HEADER_OK' in open('src/ledger.txt').read()\n",
+    )
+    .unwrap();
     git_cmd(&repo_dir, &home, &["add", "."]);
     git_cmd(&repo_dir, &home, &["commit", "-q", "-m", "initial commit"]);
 
@@ -573,12 +566,26 @@ fn closing_journey_t108_planted_fault_mixed_results_repair_and_delivered_parity(
     assert_eq!(submit_val["data"]["status"], "done");
 
     // Before merging to `main`, delivery state is `waiting_to_land` across CLI and MCP.
+    let mut mcp = McpStdioClient::spawn(&repo_dir, &home, &state_dir);
     let (ok, cli_status_wait) = run_cli_json(&repo_dir, &home, &state_dir, &["status"]);
     assert!(ok);
+    let (ok, cli_show_wait) = run_cli_json(&repo_dir, &home, &state_dir, &["prd", "show"]);
+    assert!(ok);
+    let mcp_status_wait = mcp.call_ok("status", json!({}));
+    let mcp_show_wait = mcp.call_ok("show_prd", json!({"prd": "PRD-default"}));
     assert_eq!(
         cli_status_wait["data"]["prds"][0]["delivery"]["state"],
         "waiting_to_land"
     );
+    assert_eq!(
+        cli_show_wait["data"]["delivery"]["state"],
+        "waiting_to_land"
+    );
+    assert_eq!(
+        mcp_status_wait["prds"][0]["delivery"]["state"],
+        "waiting_to_land"
+    );
+    assert_eq!(mcp_show_wait["delivery"]["state"], "waiting_to_land");
 
     // Merge T001 onto `main` — NO manual `prd close` command is run!
     git_cmd(
@@ -606,13 +613,23 @@ fn closing_journey_t108_planted_fault_mixed_results_repair_and_delivered_parity(
     assert_eq!(due_review.status, ClosingReviewStatus::Due);
     assert!(!due_review.manual);
 
-    // CLI `status` and `prd show` now reflect `in_review`.
+    // CLI (`status`, `prd show`) and MCP (`status`, `show_prd`) now reflect `in_review`.
     let (ok, cli_in_review) = run_cli_json(&repo_dir, &home, &state_dir, &["status"]);
     assert!(ok);
+    let (ok, cli_show_in_review) = run_cli_json(&repo_dir, &home, &state_dir, &["prd", "show"]);
+    assert!(ok);
+    let mcp_status_in_review = mcp.call_ok("status", json!({}));
+    let mcp_show_in_review = mcp.call_ok("show_prd", json!({"prd": "PRD-default"}));
     assert_eq!(
         cli_in_review["data"]["prds"][0]["delivery"]["state"],
         "in_review"
     );
+    assert_eq!(cli_show_in_review["data"]["delivery"]["state"], "in_review");
+    assert_eq!(
+        mcp_status_in_review["prds"][0]["delivery"]["state"],
+        "in_review"
+    );
+    assert_eq!(mcp_show_in_review["delivery"]["state"], "in_review");
 
     // Prepare stub `pytest` and stub `claude` reviewer CLI on `path_override`.
     let _pytest_path = write_stub_pytest(&stub_bin);
@@ -621,11 +638,10 @@ fn closing_journey_t108_planted_fault_mixed_results_repair_and_delivered_parity(
         due_review.prd_id.as_str(),
         &due_review.review_id,
         &due_review.integrated_commit,
-        None,
     ))
     .unwrap();
     fs::write(&fixture_findings_path, &fixture_json).unwrap();
-    let guard_marker = root.join("closing-guard-verified.txt");
+    let guard_marker = root.join("closing-guard-verified.json");
     let _claude_path = write_stub_claude_reviewer(
         &stub_bin,
         &fixture_findings_path,
@@ -634,6 +650,21 @@ fn closing_journey_t108_planted_fault_mixed_results_repair_and_delivered_parity(
         &guard_marker,
     );
     let path_override = prepend_path_dir(&stub_bin);
+
+    // Build controlled parent_env retaining allowlisted OS runtime vars (for Windows claude.cmd)
+    // while keeping HOME/USERPROFILE isolated to the test sandbox.
+    let mut reviewer_parent_env: Vec<(OsString, OsString)> = vec![
+        (OsString::from("HOME"), home.as_os_str().to_os_string()),
+        (
+            OsString::from("USERPROFILE"),
+            home.as_os_str().to_os_string(),
+        ),
+    ];
+    for key in ["SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT", "TEMP", "TMP"] {
+        if let Some(val) = std::env::var_os(key) {
+            reviewer_parent_env.push((OsString::from(key), val));
+        }
+    }
 
     // Execute autonomous `run_closing_review` with our stub `claude` reviewer.
     let events_before_reviewer = fs::read(state_dir.join("events.jsonl")).unwrap();
@@ -648,7 +679,7 @@ fn closing_journey_t108_planted_fault_mixed_results_repair_and_delivered_parity(
         &due_review,
         Some("claude claude-fable-5-2 high"),
         &[AllowlistedAgentCli::Claude],
-        &[],
+        &reviewer_parent_env,
         Some(&path_override),
         &run_cfg,
         &actor,
@@ -660,18 +691,45 @@ fn closing_journey_t108_planted_fault_mixed_results_repair_and_delivered_parity(
         "stub reviewer run must succeed: {run_outcome:?}"
     );
     assert!(run_outcome.cleanup.removed_run_dir);
+    let guard_raw = fs::read_to_string(&guard_marker).expect("guard refusal output");
+    let guard_json: Value = serde_json::from_str(guard_raw.trim()).unwrap_or_else(|err| {
+        panic!("expected JSON refusal in guard marker: err={err}, raw={guard_raw:?}")
+    });
+    assert_eq!(guard_json["ok"], false);
     assert_eq!(
-        fs::read_to_string(&guard_marker).unwrap().trim(),
-        "refused_ok",
-        "stub reviewer must verify ANVIL_RS_CLOSING=1 refuses state mutations"
+        guard_json["error"]["code"], "closing_review_read_only",
+        "stub reviewer prd close must be refused specifically by ANVIL_RS_CLOSING guard: {guard_json}"
     );
     let raw_report_json = run_outcome
         .findings_json
         .expect("stub reviewer wrote findings.json");
-    // Only the closing-review attempt event was appended by Anvil; reviewer's own write attempt was refused.
-    assert!(
-        fs::read(state_dir.join("events.jsonl")).unwrap().len() >= events_before_reviewer.len()
-    );
+    // Verify ONLY expected closing-review lifecycle events (Running + Started/Succeeded attempts)
+    // were appended during the reviewer run; zero unauthorized/manual events were written.
+    let events_after_reviewer = fs::read(state_dir.join("events.jsonl")).unwrap();
+    assert!(events_after_reviewer.starts_with(&events_before_reviewer));
+    let appended_text =
+        std::str::from_utf8(&events_after_reviewer[events_before_reviewer.len()..]).unwrap();
+    let appended_events: Vec<Value> = appended_text
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).expect("valid appended event JSON"))
+        .collect();
+    assert!(!appended_events.is_empty());
+    for ev in &appended_events {
+        let action = ev["payload"]["action"].as_str().unwrap_or("");
+        assert!(
+            matches!(
+                action,
+                "closing_review_recorded" | "closing_review_attempt_recorded"
+            ),
+            "unexpected event action appended during reviewer run: {ev}"
+        );
+        assert_eq!(ev["payload"]["data"]["review_id"], due_review.review_id);
+        if action == "closing_review_recorded" {
+            assert_eq!(ev["payload"]["data"]["status"], "running");
+            assert_eq!(ev["payload"]["data"]["manual"], false);
+        }
+    }
 
     // Confirm findings with double-run counted tests (`R008`) and preserve reviewer test commits (`refs/anvil/closing/`).
     let confirm_ws =
@@ -720,6 +778,9 @@ fn closing_journey_t108_planted_fault_mixed_results_repair_and_delivered_parity(
     );
     assert_eq!(verified.confirmed_count, 3);
     assert_eq!(verified.unconfirmed_count, 1);
+    assert_eq!(verified.shown_requirements_count, 1);
+    assert_eq!(verified.broken_requirements_count, 1);
+    assert_eq!(verified.not_shown_requirements_count, 0);
 
     let broken_finding_id = format!("{}-F001", due_review.review_id);
     let routine_finding_id = format!("{}-F002", due_review.review_id);
@@ -801,8 +862,7 @@ fn closing_journey_t108_planted_fault_mixed_results_repair_and_delivered_parity(
     );
     assert_eq!(cli_show_open["data"]["delivery"]["state"], "open_findings");
 
-    let mut mcp = McpStdioClient::spawn(&repo_dir, &home, &state_dir);
-    let mcp_status_open = mcp.call_ok("status", json!({})).clone();
+    let mcp_status_open = mcp.call_ok("status", json!({}));
     let mcp_show_open = mcp.call_ok("show_prd", json!({"prd": "PRD-default"}));
     assert_eq!(
         mcp_status_open["prds"][0]["delivery"]["state"],
@@ -955,6 +1015,18 @@ fn closing_journey_t108_planted_fault_mixed_results_repair_and_delivered_parity(
     assert_eq!(
         cli_show_done["data"]["delivery"]["counts"]["confirmed_open_findings"],
         1
+    );
+    assert_eq!(
+        cli_show_done["data"]["delivery"]["counts"]["requirements_shown"],
+        1
+    );
+    assert_eq!(
+        cli_show_done["data"]["delivery"]["counts"]["requirements_broken"],
+        1
+    );
+    assert_eq!(
+        cli_show_done["data"]["delivery"]["counts"]["requirements_not_shown"],
+        0
     );
 
     let findings = cli_show_done["data"]["delivery"]["findings"]
