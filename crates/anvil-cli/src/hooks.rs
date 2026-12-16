@@ -1091,8 +1091,8 @@ fn normalize_file_within_checkout(
     } else {
         base_dir.join(raw_path)
     };
-    let canonical_checkout =
-        fs::canonicalize(checkout_root).unwrap_or_else(|_err| checkout_root.to_path_buf());
+    let canonical_checkout = anvil_core::canonicalize_local_path(checkout_root)
+        .unwrap_or_else(|_err| checkout_root.to_path_buf());
     if let Ok(meta) = fs::symlink_metadata(&abs_path)
         && meta.file_type().is_symlink()
         && !abs_path.exists()
@@ -1100,7 +1100,7 @@ fn normalize_file_within_checkout(
         return None;
     }
     let resolved = if abs_path.exists() {
-        fs::canonicalize(&abs_path).ok()?
+        anvil_core::canonicalize_local_path(&abs_path).ok()?
     } else {
         // Canonicalize nearest existing parent directory and re-attach remaining tail components.
         let mut tail = Vec::new();
@@ -1110,15 +1110,23 @@ fn normalize_file_within_checkout(
             tail.push(name);
             cur = cur.parent()?;
         }
-        let mut out = fs::canonicalize(cur).ok()?;
+        let mut out = anvil_core::canonicalize_local_path(cur).ok()?;
         for comp in tail.into_iter().rev() {
             out.push(comp);
         }
         out
     };
     let rel = resolved.strip_prefix(&canonical_checkout).ok()?;
-    let rel_str = rel.to_str()?;
-    normalize_conflict_path(rel_str).ok()
+    let mut parts = Vec::new();
+    for comp in rel.components() {
+        match comp {
+            std::path::Component::Normal(seg) => parts.push(seg.to_str()?),
+            std::path::Component::CurDir => {}
+            _ => return None,
+        }
+    }
+    let rel_str = parts.join("/");
+    normalize_conflict_path(&rel_str).ok()
 }
 
 /// Detect the primary language of a target repository checkout root (`R017`).

@@ -177,11 +177,30 @@ fn t102_uncommitted_file_fails_in_clean_copy_and_setup_preserves_ignored_folder_
     // Uncommitted file exists ONLY in caller's repo.
     fs::write(repo.join("local_only.txt"), "secret-uncommitted\n").unwrap();
 
+    let setup_cmd = if cfg!(windows) {
+        "if not exist vendor_cache mkdir vendor_cache && echo setup-run >> vendor_cache\\runs.log"
+    } else {
+        "mkdir -p vendor_cache && echo setup-run >> vendor_cache/runs.log"
+    };
+    let check_uncommitted = if cfg!(windows) {
+        "if exist local_only.txt (exit /b 0) else (exit /b 1)"
+    } else {
+        "test -f local_only.txt"
+    };
+    let check_runs_1 = if cfg!(windows) {
+        "find /c \"setup-run\" vendor_cache\\runs.log | findstr /c:\": 1\""
+    } else {
+        "test \"$(wc -l < vendor_cache/runs.log | tr -d ' ')\" = \"1\""
+    };
+    let check_runs_2 = if cfg!(windows) {
+        "find /c \"setup-run\" vendor_cache\\runs.log | findstr /c:\": 2\""
+    } else {
+        "test \"$(wc -l < vendor_cache/runs.log | tr -d ' ')\" = \"2\""
+    };
+
     let cfg = CheckRunnerConfig {
         program_version_override: Some("sh-test-1.0".to_owned()),
-        setup_commands: vec![
-            "mkdir -p vendor_cache && echo setup-run >> vendor_cache/runs.log".to_owned(),
-        ],
+        setup_commands: vec![setup_cmd.to_owned()],
         ..Default::default()
     };
 
@@ -189,7 +208,7 @@ fn t102_uncommitted_file_fails_in_clean_copy_and_setup_preserves_ignored_folder_
     let fail_req = CheckRequest {
         task_id: t1_id.clone(),
         claim_id: None,
-        command: "test -f local_only.txt".to_owned(),
+        command: check_uncommitted.to_owned(),
         commit_sha: c1.clone(),
         tree_sha: t1.clone(),
         source_repo_dir: repo.clone(),
@@ -209,7 +228,7 @@ fn t102_uncommitted_file_fails_in_clean_copy_and_setup_preserves_ignored_folder_
     let read_ignored_req = CheckRequest {
         task_id: t1_id.clone(),
         claim_id: None,
-        command: "test \"$(wc -l < vendor_cache/runs.log | tr -d ' ')\" = \"1\"".to_owned(),
+        command: check_runs_1.to_owned(),
         commit_sha: c2,
         tree_sha: t2,
         source_repo_dir: repo.clone(),
@@ -229,7 +248,7 @@ fn t102_uncommitted_file_fails_in_clean_copy_and_setup_preserves_ignored_folder_
     let lock_change_req = CheckRequest {
         task_id: t1_id.clone(),
         claim_id: None,
-        command: "test \"$(wc -l < vendor_cache/runs.log | tr -d ' ')\" = \"2\"".to_owned(),
+        command: check_runs_2.to_owned(),
         commit_sha: c3,
         tree_sha: t3,
         source_repo_dir: repo.clone(),
