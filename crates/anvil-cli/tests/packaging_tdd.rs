@@ -4598,19 +4598,34 @@ Core.\n\n\
             .unwrap()
             .success()
     );
-    let claim_out = sandbox_command(&sandbox)
+    let sandbox_git_cmd = |dir: &Path| {
+        let mut cmd = sandbox_command(&sandbox);
+        cmd.current_dir(dir);
+        for key in ["PATH", "SystemRoot", "COMSPEC", "PATHEXT", "TEMP", "TMP"] {
+            if let Some(val) = std::env::var_os(key) {
+                cmd.env(key, val);
+            }
+        }
+        cmd
+    };
+
+    let claim_out = sandbox_git_cmd(&repo)
         .args(["--json", "--actor", "builder", "claim", "T001"])
         .output()
         .unwrap();
-    assert!(claim_out.status.success());
+    assert!(
+        claim_out.status.success(),
+        "claim failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&claim_out.stdout),
+        String::from_utf8_lossy(&claim_out.stderr)
+    );
     let claim_val: Value = serde_json::from_slice(&claim_out.stdout).expect("valid claim JSON");
     let wt_path = claim_val["data"]["worktree_path"]
         .as_str()
         .map(PathBuf::from)
         .unwrap_or_else(|| repo.clone());
 
-    let packet_text_out = sandbox_command(&sandbox)
-        .current_dir(&wt_path)
+    let packet_text_out = sandbox_git_cmd(&wt_path)
         .args(["packet", "T001"])
         .output()
         .unwrap();
@@ -4621,8 +4636,7 @@ Core.\n\n\
     )
     .unwrap();
 
-    let packet_json_out = sandbox_command(&sandbox)
-        .current_dir(&wt_path)
+    let packet_json_out = sandbox_git_cmd(&wt_path)
         .args(["--json", "packet", "T001"])
         .output()
         .unwrap();
@@ -4660,8 +4674,7 @@ Core.\n\n\
             .success()
     );
 
-    let submit_json_out = sandbox_command(&sandbox)
-        .current_dir(&wt_path)
+    let submit_json_out = sandbox_git_cmd(&wt_path)
         .args(["--json", "--actor", "builder", "submit", "T001", "--wait"])
         .output()
         .unwrap();
