@@ -723,6 +723,33 @@ fn release_workflow_enforces_cross_os_packaging_audit_checksums_and_signing_hook
         "macos-preflight must run cargo test --workspace --locked"
     );
 
+    // 1c. Windows preflight job: runs workspace test suite on Windows and gates release qualification.
+    let windows_preflight = jobs
+        .get("windows-preflight")
+        .expect("release.yml must define windows-preflight job");
+    assert!(
+        windows_preflight.get("permissions").is_none(),
+        "windows-preflight must inherit read-only top-level permissions"
+    );
+    let windows_runner = windows_preflight
+        .get("runs-on")
+        .and_then(Value::as_str)
+        .expect("windows-preflight must declare runs-on");
+    assert!(
+        windows_runner.starts_with("windows-"),
+        "windows-preflight must run on a Windows runner, got {windows_runner}"
+    );
+    let windows_preflight_runs: String = runs
+        .iter()
+        .filter(|(j, _, _)| j == "windows-preflight")
+        .map(|(_, _, s)| s.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        windows_preflight_runs.contains("cargo test --workspace --locked"),
+        "windows-preflight must run cargo test --workspace --locked"
+    );
+
     // 2. Cross-OS maturin py3-none-* wheels job.
     let wheels = jobs
         .get("wheels")
@@ -733,6 +760,7 @@ fn release_workflow_enforces_cross_os_packaging_audit_checksums_and_signing_hook
     );
     assert_needs_contains(wheels, "preflight", "wheels");
     assert_needs_contains(wheels, "macos-preflight", "wheels");
+    assert_needs_contains(wheels, "windows-preflight", "wheels");
     let wheel_matrix = serde_json::to_string(
         wheels
             .get("strategy")
@@ -804,6 +832,7 @@ fn release_workflow_enforces_cross_os_packaging_audit_checksums_and_signing_hook
     );
     assert_needs_contains(binaries, "preflight", "binaries");
     assert_needs_contains(binaries, "macos-preflight", "binaries");
+    assert_needs_contains(binaries, "windows-preflight", "binaries");
     let bin_matrix = serde_json::to_string(
         binaries
             .get("strategy")
@@ -2944,7 +2973,12 @@ fn validate_release_container_publish_policy(release_raw: &str) -> Result<(), St
         .get("needs")
         .and_then(Value::as_array)
         .ok_or_else(|| "`publish-container` must declare needs array".to_owned())?;
-    for req_need in ["preflight", "macos-preflight", "container-qualify"] {
+    for req_need in [
+        "preflight",
+        "macos-preflight",
+        "windows-preflight",
+        "container-qualify",
+    ] {
         if !pub_needs.iter().any(|v| v.as_str() == Some(req_need)) {
             return Err(format!("`publish-container` must depend on `{req_need}`"));
         }
@@ -3088,8 +3122,8 @@ fn packaging_tdd_release_container_publish_policy_and_gating_simulation() {
     );
 
     let ungated_publish = release_raw.replacen(
-        "  publish-container:\n    name: Publish Qualified Multi-Arch Container to GHCR\n    needs: [preflight, macos-preflight, container-qualify]\n    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')",
-        "  publish-container:\n    name: Publish Qualified Multi-Arch Container to GHCR\n    needs: [preflight, macos-preflight, container-qualify]\n    if: always()",
+        "  publish-container:\n    name: Publish Qualified Multi-Arch Container to GHCR\n    needs: [preflight, macos-preflight, windows-preflight, container-qualify]\n    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')",
+        "  publish-container:\n    name: Publish Qualified Multi-Arch Container to GHCR\n    needs: [preflight, macos-preflight, windows-preflight, container-qualify]\n    if: always()",
         1,
     );
     assert!(
