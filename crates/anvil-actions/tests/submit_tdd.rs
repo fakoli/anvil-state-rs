@@ -38,6 +38,18 @@ fn git(dir: &Path, args: &[&str]) -> String {
     String::from_utf8_lossy(&out.stdout).trim().to_owned()
 }
 
+const CHECK_CMD: &str = if cfg!(windows) {
+    "scripts\\check.cmd"
+} else {
+    "./scripts/check"
+};
+
+const EXTRA_FAIL_CMD: &str = if cfg!(windows) {
+    "scripts\\extra_fail.cmd"
+} else {
+    "./scripts/extra_fail"
+};
+
 fn setup_repo_and_claimed_task(script_body: &str) -> (TempDir, Store, TaskId, std::path::PathBuf) {
     let tmp = TempDir::new().expect("tempdir");
     let repo_dir = tmp.path().join("repo");
@@ -46,8 +58,26 @@ fn setup_repo_and_claimed_task(script_body: &str) -> (TempDir, Store, TaskId, st
 
     git(&repo_dir, &["init", "-q", "-b", "main"]);
     fs::write(repo_dir.join("marker.txt"), "pass\n").expect("write marker");
-    let script_path = repo_dir.join("scripts/check");
-    fs::write(&script_path, format!("#!/bin/sh\nset -e\n{script_body}\n")).expect("write script");
+    let (script_rel, script_contents) = if cfg!(windows) {
+        let win_body = match script_body {
+            "grep -q pass marker.txt" => "findstr /c:\"pass\" marker.txt >nul\r\n",
+            "test -f uncommitted.txt && grep -q ok uncommitted.txt" => {
+                "if not exist uncommitted.txt exit /b 1\r\nfindstr /c:\"ok\" uncommitted.txt >nul\r\n"
+            }
+            "sleep 1\ngrep -q pass marker.txt" => {
+                "ping -n 2 127.0.0.1 >nul\r\nfindstr /c:\"pass\" marker.txt >nul\r\n"
+            }
+            other => panic!("unsupported Windows script body in submit_tdd: {other}"),
+        };
+        ("scripts/check.cmd", format!("@echo off\r\n{win_body}"))
+    } else {
+        (
+            "scripts/check",
+            format!("#!/bin/sh\nset -e\n{script_body}\n"),
+        )
+    };
+    let script_path = repo_dir.join(script_rel);
+    fs::write(&script_path, script_contents).expect("write script");
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -55,7 +85,7 @@ fn setup_repo_and_claimed_task(script_body: &str) -> (TempDir, Store, TaskId, st
         perms.set_mode(0o755);
         fs::set_permissions(&script_path, perms).expect("chmod +x");
     }
-    git(&repo_dir, &["add", "marker.txt", "scripts/check"]);
+    git(&repo_dir, &["add", "marker.txt", script_rel]);
     git(&repo_dir, &["commit", "-q", "-m", "initial commit"]);
 
     let store = Store::init(
@@ -73,7 +103,7 @@ fn setup_repo_and_claimed_task(script_body: &str) -> (TempDir, Store, TaskId, st
         &store,
         AddRequest {
             title: "Verify automatic submit".to_owned(),
-            check: "./scripts/check".to_owned(),
+            check: CHECK_CMD.to_owned(),
             files: vec!["marker.txt".to_owned()],
             actor: ActorId::new("builder-1").expect("actor"),
             now: Timestamp::now(),
@@ -156,58 +186,61 @@ fn t103_write_failure_publishes_neither_proof_nor_done() {
     let (_tmp, store, task_id, wt) = setup_repo_and_claimed_task("grep -q pass marker.txt");
     let config = AnvilConfig::default();
 
-    // Passing a bogus explicit claim_id? Wait: we want the check to run and then the atomic
-    // write to fail. Simulate a write failure by making `events.jsonl` read-only on Unix.
+    // Simulate a write failure by making `events.jsonl` read-only.
+    let events_path = store.state_dir().join("events.jsonl");
+    let orig_perms = fs::metadata(&events_path).expect("meta").permissions();
+    let mut ro = orig_perms.clone();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let events_path = store.state_dir().join("events.jsonl");
-        let orig_perms = fs::metadata(&events_path).expect("meta").permissions();
-        let mut ro = orig_perms.clone();
         ro.set_mode(0o400);
-        fs::set_permissions(&events_path, ro).expect("set read-only");
-
-        let err = submit_automatic_sync(
-            &store,
-            AutoSubmitRequest {
-                task_id: &task_id,
-                claim: None,
-                actor: ActorId::new("builder-1").expect("actor"),
-                session_id: None,
-                add_checks: Vec::new(),
-                replace_check: None,
-                check_only: false,
-                wait: true,
-                fresh: false,
-                timeout_secs: 30,
-                wait_budget: Duration::from_secs(60),
-                working_dir: &wt,
-                config: &config,
-                program_version_override: Some("sh-test".to_owned()),
-            },
-            Timestamp::now(),
-        )
-        .expect_err("write failure must fail submission");
-        assert!(
-            matches!(err.kind, RefusalKind::StoreError | RefusalKind::IoError),
-            "unexpected refusal kind: {:?}",
-            err.kind
-        );
-
-        fs::set_permissions(&events_path, orig_perms).expect("restore perms");
-
-        // Neither proof nor done status was published.
-        let task = store.get_task(&task_id).expect("get task");
-        assert_eq!(task.status, TaskStatus::Claimed);
-        assert!(task.active_claim_id.is_some());
-        let results = store
-            .list_check_results(Some(&task_id))
-            .expect("list check results");
-        assert!(
-            results.is_empty(),
-            "write failure must not publish check proof, found {results:?}"
-        );
     }
+    #[cfg(not(unix))]
+    {
+        ro.set_readonly(true);
+    }
+    fs::set_permissions(&events_path, ro).expect("set read-only");
+
+    let err = submit_automatic_sync(
+        &store,
+        AutoSubmitRequest {
+            task_id: &task_id,
+            claim: None,
+            actor: ActorId::new("builder-1").expect("actor"),
+            session_id: None,
+            add_checks: Vec::new(),
+            replace_check: None,
+            check_only: false,
+            wait: true,
+            fresh: false,
+            timeout_secs: 30,
+            wait_budget: Duration::from_secs(60),
+            working_dir: &wt,
+            config: &config,
+            program_version_override: Some("sh-test".to_owned()),
+        },
+        Timestamp::now(),
+    )
+    .expect_err("write failure must fail submission");
+    assert!(
+        matches!(err.kind, RefusalKind::StoreError | RefusalKind::IoError),
+        "unexpected refusal kind: {:?}",
+        err.kind
+    );
+
+    fs::set_permissions(&events_path, orig_perms).expect("restore perms");
+
+    // Neither proof nor done status was published.
+    let task = store.get_task(&task_id).expect("get task");
+    assert_eq!(task.status, TaskStatus::Claimed);
+    assert!(task.active_claim_id.is_some());
+    let results = store
+        .list_check_results(Some(&task_id))
+        .expect("list check results");
+    assert!(
+        results.is_empty(),
+        "write failure must not publish check proof, found {results:?}"
+    );
 }
 
 #[test]
@@ -460,8 +493,19 @@ fn t103_added_check_persists_blocks_completion_and_replays_cleanly() {
     let config = AnvilConfig::default();
 
     // Commit a failing extra script.
-    let extra = wt.join("scripts/extra_fail");
-    fs::write(&extra, "#!/bin/sh\necho extra-failed >&2\nexit 1\n").expect("write extra");
+    let (extra_rel, extra_contents) = if cfg!(windows) {
+        (
+            "scripts/extra_fail.cmd",
+            "@echo off\r\necho extra-failed 1>&2\r\nexit /b 1\r\n",
+        )
+    } else {
+        (
+            "scripts/extra_fail",
+            "#!/bin/sh\necho extra-failed >&2\nexit 1\n",
+        )
+    };
+    let extra = wt.join(extra_rel);
+    fs::write(&extra, extra_contents).expect("write extra");
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -469,7 +513,7 @@ fn t103_added_check_persists_blocks_completion_and_replays_cleanly() {
         perms.set_mode(0o755);
         fs::set_permissions(&extra, perms).expect("chmod +x");
     }
-    git(&wt, &["add", "scripts/extra_fail"]);
+    git(&wt, &["add", extra_rel]);
     git(&wt, &["commit", "-q", "-m", "add extra failing check"]);
 
     let outcome = submit_automatic_sync(
@@ -479,7 +523,7 @@ fn t103_added_check_persists_blocks_completion_and_replays_cleanly() {
             claim: None,
             actor: ActorId::new("builder-1").expect("actor"),
             session_id: None,
-            add_checks: vec!["./scripts/extra_fail".to_owned()],
+            add_checks: vec![EXTRA_FAIL_CMD.to_owned()],
             replace_check: None,
             check_only: false,
             wait: true,
@@ -503,20 +547,20 @@ fn t103_added_check_persists_blocks_completion_and_replays_cleanly() {
         } => {
             assert_eq!(status, TaskStatus::Claimed);
             assert!(!returned_to_claimed);
-            assert!(reason.contains("./scripts/extra_fail"));
+            assert!(reason.contains(EXTRA_FAIL_CMD));
         }
         other => panic!("expected Failed, got {other:?}"),
     }
 
     // Added check is persisted and visible in both list_added_checks and verification_contract.
     let added = store.list_added_checks(&task_id).expect("list added");
-    assert_eq!(added, vec!["./scripts/extra_fail".to_owned()]);
+    assert_eq!(added, vec![EXTRA_FAIL_CMD.to_owned()]);
     let task = store.get_task(&task_id).expect("get task");
     assert_eq!(task.status, TaskStatus::Claimed);
     assert!(
         task.verification_contract
             .required_commands
-            .contains(&"./scripts/extra_fail".to_owned())
+            .contains(&EXTRA_FAIL_CMD.to_owned())
     );
 
     // Replay equivalence holds across all events including task_check_added and check_completed.
@@ -571,7 +615,7 @@ fn r1_f12_add_check_rejects_control_and_bidi_chars_and_is_idempotent() {
     let noop = store
         .add_task_check(
             &task_id,
-            "./scripts/check",
+            CHECK_CMD,
             ActorId::new("builder-1").expect("actor"),
             Timestamp::now(),
         )
@@ -590,7 +634,7 @@ fn r1_f03_f04_fresh_retry_returns_done_and_partial_multi_check_not_checked() {
     let tree = git(&wt, &["rev-parse", "HEAD^{tree}"]);
     let (reuse_inputs, reuse_key) = anvil_actions::checks::build_reuse_inputs(
         &tree,
-        "./scripts/check",
+        CHECK_CMD,
         &anvil_actions::checks::CheckRunnerConfig {
             program_version_override: Some("sh-test".to_owned()),
             ..Default::default()
@@ -692,7 +736,7 @@ fn r1_f02_f08_worker_custody_and_mid_run_add_check_cancel_pending_row() {
                 check_id: check_id.clone(),
                 task_id: task_id.clone(),
                 claim_id: Some(cid.clone()),
-                commands: vec!["./scripts/check".to_owned()],
+                commands: vec![CHECK_CMD.to_owned()],
                 commit_sha: head.clone(),
                 tree_sha: tree.clone(),
                 status: anvil_core::PendingCheckStatus::Queued,
@@ -759,7 +803,7 @@ fn r1_f02_f08_worker_custody_and_mid_run_add_check_cancel_pending_row() {
                 check_id: check_id2.clone(),
                 task_id: task_id.clone(),
                 claim_id: Some(cid),
-                commands: vec!["./scripts/check".to_owned()],
+                commands: vec![CHECK_CMD.to_owned()],
                 commit_sha: head,
                 tree_sha: tree,
                 status: anvil_core::PendingCheckStatus::Queued,
@@ -855,7 +899,7 @@ fn r1_f05_f06_done_wrong_branch_refused_and_reopen_contention_falls_back_to_read
         &store,
         AddRequest {
             title: "Overlapping task".to_owned(),
-            check: "./scripts/check".to_owned(),
+            check: CHECK_CMD.to_owned(),
             files: vec!["marker.txt".to_owned()],
             actor: ActorId::new("builder-2").expect("actor"),
             now: Timestamp::now(),
@@ -951,7 +995,7 @@ fn r2_f02_stale_claim_id_rejected_on_done_pass_and_displaced_failure() {
 
     let (reuse_inputs, reuse_key) = anvil_actions::checks::build_reuse_inputs(
         &tree,
-        "./scripts/check",
+        CHECK_CMD,
         &anvil_actions::checks::CheckRunnerConfig {
             program_version_override: Some("sh-test".to_owned()),
             ..Default::default()

@@ -104,12 +104,19 @@ fn gap_trust_5_alternating_broken_and_working_checkouts_five_rounds_and_ignores_
         // Broken commit
         fs::write(repo.join("status.txt"), format!("broken-{round}\n")).unwrap();
         let (broken_commit, broken_tree) = commit_all(&repo, &format!("broken round {round}"));
+        let broken_cmd = if cfg!(windows) {
+            format!(
+                "if \"%CARGO_TARGET_DIR%\"==\"{expected_build_dir}\" (findstr /c:\"ok-\" status.txt >nul) else (exit /b 1)"
+            )
+        } else {
+            format!(
+                "test \"$CARGO_TARGET_DIR\" = \"{expected_build_dir}\" && grep -q '^ok-' status.txt"
+            )
+        };
         let broken_req = CheckRequest {
             task_id: t1_id.clone(),
             claim_id: None,
-            command: format!(
-                "test \"$CARGO_TARGET_DIR\" = \"{expected_build_dir}\" && grep -q '^ok-' status.txt"
-            ),
+            command: broken_cmd,
             commit_sha: broken_commit,
             tree_sha: broken_tree,
             source_repo_dir: repo.clone(),
@@ -124,12 +131,19 @@ fn gap_trust_5_alternating_broken_and_working_checkouts_five_rounds_and_ignores_
         // Working commit
         fs::write(repo.join("status.txt"), format!("ok-{round}\n")).unwrap();
         let (ok_commit, ok_tree) = commit_all(&repo, &format!("ok round {round}"));
+        let ok_cmd = if cfg!(windows) {
+            format!(
+                "if \"%CARGO_TARGET_DIR%\"==\"{expected_build_dir}\" (findstr /c:\"ok-{round}\" status.txt >nul) else (exit /b 1)"
+            )
+        } else {
+            format!(
+                "test \"$CARGO_TARGET_DIR\" = \"{expected_build_dir}\" && grep -q '^ok-{round}$' status.txt"
+            )
+        };
         let ok_req = CheckRequest {
             task_id: t1_id.clone(),
             claim_id: None,
-            command: format!(
-                "test \"$CARGO_TARGET_DIR\" = \"{expected_build_dir}\" && grep -q '^ok-{round}$' status.txt"
-            ),
+            command: ok_cmd,
             commit_sha: ok_commit,
             tree_sha: ok_tree,
             source_repo_dir: repo.clone(),
@@ -177,11 +191,30 @@ fn t102_uncommitted_file_fails_in_clean_copy_and_setup_preserves_ignored_folder_
     // Uncommitted file exists ONLY in caller's repo.
     fs::write(repo.join("local_only.txt"), "secret-uncommitted\n").unwrap();
 
+    let setup_cmd = if cfg!(windows) {
+        "(if not exist vendor_cache mkdir vendor_cache) && echo setup-run >> vendor_cache\\runs.log"
+    } else {
+        "mkdir -p vendor_cache && echo setup-run >> vendor_cache/runs.log"
+    };
+    let check_uncommitted = if cfg!(windows) {
+        "if exist local_only.txt (exit /b 0) else (exit /b 1)"
+    } else {
+        "test -f local_only.txt"
+    };
+    let check_runs_1 = if cfg!(windows) {
+        "findstr /n \"setup-run\" vendor_cache\\runs.log | findstr /b \"1:\" >nul && (findstr /n \"setup-run\" vendor_cache\\runs.log | findstr /b \"2:\" >nul && exit /b 1 || exit /b 0)"
+    } else {
+        "test \"$(wc -l < vendor_cache/runs.log | tr -d ' ')\" = \"1\""
+    };
+    let check_runs_2 = if cfg!(windows) {
+        "findstr /n \"setup-run\" vendor_cache\\runs.log | findstr /b \"2:\" >nul && (findstr /n \"setup-run\" vendor_cache\\runs.log | findstr /b \"3:\" >nul && exit /b 1 || exit /b 0)"
+    } else {
+        "test \"$(wc -l < vendor_cache/runs.log | tr -d ' ')\" = \"2\""
+    };
+
     let cfg = CheckRunnerConfig {
         program_version_override: Some("sh-test-1.0".to_owned()),
-        setup_commands: vec![
-            "mkdir -p vendor_cache && echo setup-run >> vendor_cache/runs.log".to_owned(),
-        ],
+        setup_commands: vec![setup_cmd.to_owned()],
         ..Default::default()
     };
 
@@ -189,7 +222,7 @@ fn t102_uncommitted_file_fails_in_clean_copy_and_setup_preserves_ignored_folder_
     let fail_req = CheckRequest {
         task_id: t1_id.clone(),
         claim_id: None,
-        command: "test -f local_only.txt".to_owned(),
+        command: check_uncommitted.to_owned(),
         commit_sha: c1.clone(),
         tree_sha: t1.clone(),
         source_repo_dir: repo.clone(),
@@ -209,7 +242,7 @@ fn t102_uncommitted_file_fails_in_clean_copy_and_setup_preserves_ignored_folder_
     let read_ignored_req = CheckRequest {
         task_id: t1_id.clone(),
         claim_id: None,
-        command: "test \"$(wc -l < vendor_cache/runs.log | tr -d ' ')\" = \"1\"".to_owned(),
+        command: check_runs_1.to_owned(),
         commit_sha: c2,
         tree_sha: t2,
         source_repo_dir: repo.clone(),
@@ -229,7 +262,7 @@ fn t102_uncommitted_file_fails_in_clean_copy_and_setup_preserves_ignored_folder_
     let lock_change_req = CheckRequest {
         task_id: t1_id.clone(),
         claim_id: None,
-        command: "test \"$(wc -l < vendor_cache/runs.log | tr -d ' ')\" = \"2\"".to_owned(),
+        command: check_runs_2.to_owned(),
         commit_sha: c3,
         tree_sha: t3,
         source_repo_dir: repo.clone(),

@@ -2,6 +2,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::collections::BTreeMap;
+#[cfg(unix)]
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -15,10 +16,12 @@ use anvil_actions::findings::{
     ClosingVerificationConfig, parse_counted_test_command, verify_closing_report,
 };
 use anvil_core::{
-    ActorId, ApprovalAuthority, CheckOutcomeKind, ClosingFindingStatus, ClosingRequirementStatus,
-    ClosingResultIdentity, ClosingReviewRecordedData, ClosingReviewStatus, EvidenceGatePolicy,
-    PrdId, PrdStatus, ProjectId, TaskId, Timestamp, inspect_doctor_notices, parse_prd,
+    ActorId, ApprovalAuthority, ClosingFindingStatus, ClosingResultIdentity,
+    ClosingReviewRecordedData, ClosingReviewStatus, EvidenceGatePolicy, PrdId, PrdStatus,
+    ProjectId, TaskId, Timestamp, inspect_doctor_notices, parse_prd,
 };
+#[cfg(unix)]
+use anvil_core::{CheckOutcomeKind, ClosingRequirementStatus};
 use anvil_store::{ClosingReviewView, ParsedPrdSyncMetadata, Store};
 
 fn git(repo: &Path, args: &[&str]) -> String {
@@ -200,6 +203,7 @@ Core feature.
 - `cargo test --locked -p demo`
 ";
 
+#[cfg(unix)]
 const FOUR_REQ_PRD: &str = "\
 # PRD-closing-t003 — Requirement Statuses
 

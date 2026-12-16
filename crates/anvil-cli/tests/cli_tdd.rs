@@ -3548,6 +3548,7 @@ fn cli_security_hardening_deep_error_redaction_and_symlink_config_guards() {
         &["--cwd", repo_s, "--json", "--actor", "lead", "init"],
     );
     assert!(ok);
+    #[cfg_attr(not(unix), allow(unused_variables))]
     let state_dir = std::path::PathBuf::from(init_json["data"]["state_dir"].as_str().unwrap());
 
     fs::write(repo.join("prd.md"), sample_prd_markdown("Security Gate")).unwrap();
@@ -4255,6 +4256,11 @@ fn cli_tdd_retained_commands_cold_start_and_end_to_end() {
     let hook_median = measure_median_ms(&uninit_dir, &["hook", "post-edit"]);
     let budget = if cfg!(debug_assertions) {
         Duration::from_millis(250)
+    } else if cfg!(windows) {
+        // Windows CreateProcess + Defender scanning adds ~3-8ms per process on shared CI runners
+        // (`--version` ~6.7ms, `hook post-edit` ~10.9ms on windows-latest) while still proving
+        // zero async runtime initialization and fast cold start.
+        Duration::from_millis(25)
     } else {
         Duration::from_millis(10)
     };
@@ -4925,7 +4931,9 @@ fn cli_tdd_v04_t001_isolated_rust_home_local_and_direct_state_guards_preserve_le
         ],
     );
     assert!(ok_loc, "local layout init failed: {loc_j} / {err_loc}");
-    let expected_local_state = fs::canonicalize(&repo).unwrap().join(".anvil-rs");
+    let expected_local_state = anvil_core::canonicalize_local_path(&repo)
+        .unwrap()
+        .join(".anvil-rs");
     assert_eq!(
         loc_j["data"]["state_dir"],
         expected_local_state.display().to_string()
@@ -5155,7 +5163,7 @@ fn v04_t004_doctor_emits_structured_wal_mount_diagnostics_for_local_unsafe_and_u
     );
     assert!(ok_init, "init failed: {init_j} / {err_init}");
     let state_dir = std::path::PathBuf::from(init_j["data"]["state_dir"].as_str().unwrap());
-    let canonical_rust_home = fs::canonicalize(&rust_home).unwrap();
+    let canonical_rust_home = anvil_core::canonicalize_local_path(&rust_home).unwrap();
     let escaped_rust_home = escape_mountinfo_path(&canonical_rust_home);
 
     let db_sha_before = anvil_core::sha256_hex(&fs::read(state_dir.join("state.db")).unwrap());
@@ -5247,7 +5255,8 @@ fn v04_t004_doctor_emits_structured_wal_mount_diagnostics_for_local_unsafe_and_u
             .expect("unsafe mount must include remediation guidance");
         assert!(
             remediation.contains("--allow-unsafe-wal-mount")
-                && remediation.contains("named volume"),
+                && (remediation.contains("named volume")
+                    || remediation.contains("local fixed drive")),
             "unexpected remediation for {unsafe_fs}: {remediation}"
         );
     }
@@ -5256,6 +5265,7 @@ fn v04_t004_doctor_emits_structured_wal_mount_diagnostics_for_local_unsafe_and_u
     let missing_mi = tmp.path().join("does-not-exist-mountinfo");
     let empty_mi = tmp.path().join("empty-mountinfo");
     fs::write(&empty_mi, "not a valid mountinfo line\n").unwrap();
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut unknown_cases: Vec<(&str, String)> = vec![
         ("missing", missing_mi.to_string_lossy().into_owned()),
         ("empty", empty_mi.to_string_lossy().into_owned()),
@@ -5925,8 +5935,17 @@ fn unplanned_gate_ignores_unrelated_markdown_with_the_same_local_id() {
     let dir = tempfile::tempdir().unwrap();
     let repo = dir.path();
     fs::create_dir_all(repo.join("scripts")).unwrap();
-    let script = repo.join("scripts/ok");
-    fs::write(&script, "#!/bin/sh\nexit 0\n").unwrap();
+    let (script_rel, check_cmd, script_body) = if cfg!(windows) {
+        (
+            "scripts/ok.cmd",
+            "scripts\\ok.cmd",
+            "@echo off\r\nexit /b 0\r\n",
+        )
+    } else {
+        ("scripts/ok", "./scripts/ok", "#!/bin/sh\nexit 0\n")
+    };
+    let script = repo.join(script_rel);
+    fs::write(&script, script_body).unwrap();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -5936,7 +5955,7 @@ fn unplanned_gate_ignores_unrelated_markdown_with_the_same_local_id() {
     }
     let call = |args: &[&str]| lease_command(repo, "worker", args, true)["data"].clone();
     let state = call(&["init"]);
-    let added = call(&["add", "Standalone", "--check", "./scripts/ok", "--claim"]);
+    let added = call(&["add", "Standalone", "--check", check_cmd, "--claim"]);
     let id = added["task_id"].as_str().unwrap();
     let task = call(&["show", id]);
     let path = Path::new(state["state_dir"].as_str().unwrap()).join("prds");
@@ -5965,7 +5984,7 @@ fn unplanned_gate_ignores_unrelated_markdown_with_the_same_local_id() {
         source,
     )
     .unwrap();
-    let submitted = call(&["submit", id, "--cmd", "./scripts/ok"]);
+    let submitted = call(&["submit", id, "--cmd", check_cmd]);
     assert_eq!(submitted["status"], "needs_review");
     assert_eq!(submitted["evidence_gate_preview"]["passed"], true);
     assert_eq!(
@@ -7416,18 +7435,29 @@ fn t104_t003_cli_automatic_submit_check_only_add_check_and_unchecked_resubmissio
 
     git(&repo, &["init", "-q", "-b", "main"]);
     fs::write(repo.join("marker.txt"), "pass\n").unwrap();
-    let check_script = repo.join("scripts/check");
-    fs::write(
-        &check_script,
-        "#!/bin/sh\nset -e\ngrep -q pass marker.txt\n",
-    )
-    .unwrap();
-    let extra_script = repo.join("scripts/extra");
-    fs::write(
-        &extra_script,
-        "#!/bin/sh\nset -e\ngrep -q extra extra.txt\n",
-    )
-    .unwrap();
+    let (check_rel, check_cmd, check_body, extra_rel, extra_cmd, extra_body) = if cfg!(windows) {
+        (
+            "scripts/check.cmd",
+            "scripts\\check.cmd",
+            "@echo off\r\nfindstr /c:\"pass\" marker.txt >nul\r\n",
+            "scripts/extra.cmd",
+            "scripts\\extra.cmd",
+            "@echo off\r\nif not exist extra.txt exit /b 1\r\nfindstr /c:\"extra\" extra.txt >nul\r\n",
+        )
+    } else {
+        (
+            "scripts/check",
+            "./scripts/check",
+            "#!/bin/sh\nset -e\ngrep -q pass marker.txt\n",
+            "scripts/extra",
+            "./scripts/extra",
+            "#!/bin/sh\nset -e\ngrep -q extra extra.txt\n",
+        )
+    };
+    let check_script = repo.join(check_rel);
+    fs::write(&check_script, check_body).unwrap();
+    let extra_script = repo.join(extra_rel);
+    fs::write(&extra_script, extra_body).unwrap();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -7437,10 +7467,7 @@ fn t104_t003_cli_automatic_submit_check_only_add_check_and_unchecked_resubmissio
             fs::set_permissions(p, perms).unwrap();
         }
     }
-    git(
-        &repo,
-        &["add", "marker.txt", "scripts/check", "scripts/extra"],
-    );
+    git(&repo, &["add", "marker.txt", check_rel, extra_rel]);
     git(&repo, &["commit", "-q", "-m", "init"]);
 
     let (ok_init, j_init, _, err_init) = run_cli_with_env(
@@ -7458,7 +7485,7 @@ fn t104_t003_cli_automatic_submit_check_only_add_check_and_unchecked_resubmissio
             "add",
             "Automatic submit task",
             "--check",
-            "./scripts/check",
+            check_cmd,
             "--file",
             "marker.txt",
             "--claim",
@@ -7505,7 +7532,7 @@ fn t104_t003_cli_automatic_submit_check_only_add_check_and_unchecked_resubmissio
             "submit",
             &task_id,
             "--add-check",
-            "./scripts/extra",
+            extra_cmd,
             "--wait",
         ],
     );
@@ -7523,7 +7550,7 @@ fn t104_t003_cli_automatic_submit_check_only_add_check_and_unchecked_resubmissio
     assert!(ok_show_added, "show failed: {j_show_added} / {err_sa}");
     assert_eq!(
         j_show_added["data"]["added_checks"],
-        serde_json::json!(["./scripts/extra"])
+        serde_json::json!([extra_cmd])
     );
     // Text output also marks it `[added]`.
     let (ok_show_txt, _, txt_show, _) = run_cli_with_env(
@@ -7533,7 +7560,7 @@ fn t104_t003_cli_automatic_submit_check_only_add_check_and_unchecked_resubmissio
     );
     assert!(ok_show_txt);
     assert!(
-        txt_show.contains("./scripts/extra [added]"),
+        txt_show.contains(&format!("{extra_cmd} [added]")),
         "show text must display added check: {txt_show}"
     );
 
@@ -7613,14 +7640,7 @@ fn t104_t003_cli_automatic_submit_check_only_add_check_and_unchecked_resubmissio
     let (ok_mix, j_mix, _, _) = run_cli_with_env(
         Some(&wt),
         &[("HOME", home_s), ("ANVIL_ACTOR", "alice")],
-        &[
-            "--json",
-            "submit",
-            &task_id,
-            "--cmd",
-            "./scripts/check",
-            "--wait",
-        ],
+        &["--json", "submit", &task_id, "--cmd", check_cmd, "--wait"],
     );
     assert!(!ok_mix, "mixed legacy+auto flags must fail: {j_mix}");
     assert_eq!(j_mix["error"]["code"], "invalid_input");
@@ -7676,12 +7696,21 @@ fn t104_cli_detached_worker_survives_exit_and_wait_returns_final_result() {
 
     git(&repo, &["init", "-q", "-b", "main"]);
     fs::write(repo.join("marker.txt"), "pass\n").unwrap();
-    let slow_script = repo.join("scripts/slow_check");
-    fs::write(
-        &slow_script,
-        "#!/bin/sh\nset -e\nsleep 2\ngrep -q pass marker.txt\n",
-    )
-    .unwrap();
+    let (slow_rel, slow_cmd, slow_body) = if cfg!(windows) {
+        (
+            "scripts/slow_check.cmd",
+            "scripts\\slow_check.cmd",
+            "@echo off\r\nping -n 3 127.0.0.1 >nul\r\nfindstr /c:\"pass\" marker.txt >nul\r\n",
+        )
+    } else {
+        (
+            "scripts/slow_check",
+            "./scripts/slow_check",
+            "#!/bin/sh\nset -e\nsleep 2\ngrep -q pass marker.txt\n",
+        )
+    };
+    let slow_script = repo.join(slow_rel);
+    fs::write(&slow_script, slow_body).unwrap();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -7689,7 +7718,7 @@ fn t104_cli_detached_worker_survives_exit_and_wait_returns_final_result() {
         perms.set_mode(0o755);
         fs::set_permissions(&slow_script, perms).unwrap();
     }
-    git(&repo, &["add", "marker.txt", "scripts/slow_check"]);
+    git(&repo, &["add", "marker.txt", slow_rel]);
     git(&repo, &["commit", "-q", "-m", "init slow check"]);
 
     let (ok_init, _, _, _) = run_cli_with_env(
@@ -7709,7 +7738,7 @@ fn t104_cli_detached_worker_survives_exit_and_wait_returns_final_result() {
             "add",
             "Slow background task",
             "--check",
-            "./scripts/slow_check",
+            slow_cmd,
             "--file",
             "marker.txt",
             "--claim",
@@ -7760,7 +7789,7 @@ fn t104_cli_detached_worker_survives_exit_and_wait_returns_final_result() {
             "add",
             "Slow wait task",
             "--check",
-            "./scripts/slow_check",
+            slow_cmd,
             "--file",
             "other.txt",
             "--claim",
@@ -7808,8 +7837,21 @@ fn gap_trust_4_cli_release_blocked_apply_reject_reopen_landed_and_refuse_failed_
         );
     }
     fs::create_dir_all(repo.join("scripts")).unwrap();
-    let script_path = repo.join("scripts/check");
-    fs::write(&script_path, "#!/bin/sh\ngrep -q '^ok$' check.txt\n").unwrap();
+    let (script_rel, check_cmd, script_body) = if cfg!(windows) {
+        (
+            "scripts/check.cmd",
+            "scripts\\check.cmd",
+            "@echo off\r\nfindstr /c:\"ok\" check.txt >nul\r\n",
+        )
+    } else {
+        (
+            "scripts/check",
+            "./scripts/check",
+            "#!/bin/sh\ngrep -q '^ok$' check.txt\n",
+        )
+    };
+    let script_path = repo.join(script_rel);
+    fs::write(&script_path, script_body).unwrap();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -7840,7 +7882,7 @@ fn gap_trust_4_cli_release_blocked_apply_reject_reopen_landed_and_refuse_failed_
     let ts = anvil_core::Timestamp::parse_rfc3339_z("2026-12-14T00:00:00Z").unwrap();
     let actor = anvil_core::ActorId::new("alice").unwrap();
     let tid = store
-        .add_small_task("Exit path test", "./scripts/check", &[], actor, ts)
+        .add_small_task("Exit path test", check_cmd, &[], actor, ts)
         .unwrap();
     drop(store);
 
@@ -7999,7 +8041,7 @@ fn gap_trust_4_cli_release_blocked_apply_reject_reopen_landed_and_refuse_failed_
             tid.as_str(),
             "--check-only",
             "--replace-check",
-            "./scripts/check",
+            check_cmd,
         ],
     );
     let _ = ok_co;
@@ -8035,6 +8077,7 @@ fn t110_cli_show_projects_full_r015_proof_details_text_and_json() {
     let (ok_init, init_json, _, _) =
         run_cli_with_env(Some(&repo), &[("HOME", home_s)], &["--json", "init"]);
     assert!(ok_init, "{init_json}");
+    #[cfg_attr(not(unix), allow(unused_variables))]
     let state_dir = std::path::PathBuf::from(init_json["data"]["state_dir"].as_str().unwrap());
     let (ok_add, add_json, _, add_err) = run_cli_with_env(
         Some(&repo),

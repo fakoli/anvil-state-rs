@@ -686,7 +686,14 @@ fn build_shell_command(command: &str) -> Command {
         cmd.arg("-c").arg(command);
         cmd
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let mut cmd = Command::new("cmd");
+        cmd.arg("/S").arg("/C").raw_arg(format!("\"{command}\""));
+        cmd
+    }
+    #[cfg(all(not(unix), not(windows)))]
     {
         let mut cmd = Command::new("cmd");
         cmd.arg("/C").arg(command);

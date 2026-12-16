@@ -14,7 +14,7 @@ fn shared_resolver_explains_precedence_and_keeps_invalid_config_visible() {
     const CHILD: &str = "ANVIL_TEST_WORKSPACE_CHILD";
     if std::env::var_os(CHILD).is_none() {
         let directory = tempfile::tempdir().unwrap();
-        let canonical_dir = directory.path().canonicalize().unwrap();
+        let canonical_dir = anvil_core::canonicalize_local_path(directory.path()).unwrap();
         let result = Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
@@ -62,7 +62,7 @@ fn shared_resolver_explains_precedence_and_keeps_invalid_config_visible() {
 fn injected_workspace_inputs_are_isolated_from_the_process() {
     use anvil_actions::workspace::resolve_workspace_with_env;
     let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path().canonicalize().unwrap();
+    let root = anvil_core::canonicalize_local_path(tmp.path()).unwrap();
     let repo = root.join("repo");
     fs::create_dir_all(repo.join(".git")).unwrap();
     let cwd = Some(repo.as_path());

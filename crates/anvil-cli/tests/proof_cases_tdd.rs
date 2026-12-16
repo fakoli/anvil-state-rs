@@ -203,6 +203,7 @@ fn git(dir: &Path, home: &Path, args: &[&str]) -> String {
     let out = isolated_command("git")
         .current_dir(dir)
         .env("HOME", home)
+        .env("USERPROFILE", home)
         .env("GIT_AUTHOR_NAME", "Anvil Proof Test")
         .env("GIT_AUTHOR_EMAIL", "proof@example.test")
         .env("GIT_COMMITTER_NAME", "Anvil Proof Test")
@@ -220,17 +221,56 @@ fn git(dir: &Path, home: &Path, args: &[&str]) -> String {
     String::from_utf8_lossy(&out.stdout).trim().to_owned()
 }
 
-fn write_executable_script(path: &Path, body: &str) {
+#[cfg(windows)]
+const CHECK_TEST_REL: &str = "tests/check_test.cmd";
+#[cfg(not(windows))]
+const CHECK_TEST_REL: &str = "tests/check_test.sh";
+
+#[cfg(windows)]
+const CHECK_TEST_CMD: &str = "tests\\check_test.cmd";
+#[cfg(not(windows))]
+const CHECK_TEST_CMD: &str = "./tests/check_test.sh";
+
+#[cfg(windows)]
+const CHECK_FILE_CMD: &str = "scripts\\check_file.cmd";
+#[cfg(not(windows))]
+const CHECK_FILE_CMD: &str = "./scripts/check_file";
+
+#[cfg(windows)]
+const ALWAYS_FAIL_CMD: &str = "scripts\\always_fail.cmd";
+#[cfg(not(windows))]
+const ALWAYS_FAIL_CMD: &str = "./scripts/always_fail";
+
+#[cfg(windows)]
+const ALWAYS_PASS_CMD: &str = "scripts\\always_pass.cmd";
+#[cfg(not(windows))]
+const ALWAYS_PASS_CMD: &str = "./scripts/always_pass";
+
+#[cfg(windows)]
+const EXTRA_FAIL_CMD: &str = "scripts\\extra_fail.cmd";
+#[cfg(not(windows))]
+const EXTRA_FAIL_CMD: &str = "./scripts/extra_fail";
+
+fn write_executable_script(path: &Path, unix_body: &str, win_body: &str) {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).expect("create script parent dir");
     }
-    fs::write(path, format!("#!/bin/sh\nset -e\n{body}\n")).expect("write script");
-    #[cfg(unix)]
+    #[cfg(windows)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let mut perms = fs::metadata(path).expect("script metadata").permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(path, perms).expect("chmod +x script");
+        let _ = unix_body;
+        fs::write(path, format!("@echo off\r\n{win_body}\r\n")).expect("write script");
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = win_body;
+        fs::write(path, format!("#!/bin/sh\nset -e\n{unix_body}\n")).expect("write script");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = fs::metadata(path).expect("script metadata").permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(path, perms).expect("chmod +x script");
+        }
     }
 }
 
@@ -244,8 +284,10 @@ struct StdioMcpClient {
 impl StdioMcpClient {
     fn spawn(cwd: &Path, home: &Path) -> Self {
         let mut cmd = isolated_command(anvil_bin());
-        cmd.args(["--cwd", cwd.to_str().unwrap(), "mcp"])
+        cmd.current_dir(cwd)
+            .args(["--cwd", cwd.to_str().unwrap(), "mcp"])
             .env("HOME", home)
+            .env("USERPROFILE", home)
             .env("XDG_CONFIG_HOME", home.join(".config"))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -355,13 +397,32 @@ impl CaseEnv {
         git(&repo, &home, &["init", "-q", "-b", "main"]);
         fs::write(repo.join("app.txt"), "expected\n").expect("write app.txt");
         write_executable_script(
-            &repo.join("tests/check_test.sh"),
+            &repo.join(CHECK_TEST_REL),
             "grep -q '^expected$' app.txt",
+            "findstr /c:\"expected\" app.txt >nul",
         );
-        write_executable_script(&repo.join("scripts/check_file"), "test -f .anvil-proof-ok");
-        write_executable_script(&repo.join("scripts/always_fail"), "exit 1");
-        write_executable_script(&repo.join("scripts/always_pass"), "exit 0");
-        write_executable_script(&repo.join("scripts/extra_fail"), "exit 1");
+        #[cfg(windows)]
+        let (check_file_rel, always_fail_rel, always_pass_rel, extra_fail_rel) = (
+            "scripts/check_file.cmd",
+            "scripts/always_fail.cmd",
+            "scripts/always_pass.cmd",
+            "scripts/extra_fail.cmd",
+        );
+        #[cfg(not(windows))]
+        let (check_file_rel, always_fail_rel, always_pass_rel, extra_fail_rel) = (
+            "scripts/check_file",
+            "scripts/always_fail",
+            "scripts/always_pass",
+            "scripts/extra_fail",
+        );
+        write_executable_script(
+            &repo.join(check_file_rel),
+            "test -f .anvil-proof-ok",
+            "if exist .anvil-proof-ok (exit /b 0) else (exit /b 1)",
+        );
+        write_executable_script(&repo.join(always_fail_rel), "exit 1", "exit /b 1");
+        write_executable_script(&repo.join(always_pass_rel), "exit 0", "exit /b 0");
+        write_executable_script(&repo.join(extra_fail_rel), "exit 1", "exit /b 1");
 
         git(&repo, &home, &["add", "-A"]);
         git(&repo, &home, &["commit", "-q", "-m", "base commit"]);
@@ -399,6 +460,7 @@ impl CaseEnv {
         cmd.args(["--cwd", cwd.to_str().unwrap(), "--json"])
             .args(args)
             .env("HOME", &self.home)
+            .env("USERPROFILE", &self.home)
             .env("XDG_CONFIG_HOME", self.home.join(".config"));
         cmd.output().expect("run anvil-rs cli")
     }
@@ -647,8 +709,7 @@ fn run_single_case(case_id: &str, iface: Interface) -> ObservedOutcome {
     match case_id {
         "fabricated_exit_zero_on_failing_command" => {
             let env = CaseEnv::new();
-            let (tid, _cid, wt) =
-                env.add_claimed_task(iface, "Fabricated exit 0", "./scripts/always_fail");
+            let (tid, _cid, wt) = env.add_claimed_task(iface, "Fabricated exit 0", ALWAYS_FAIL_CMD);
             let (ok, resp) = env.submit_auto(iface, &wt, &tid, &[], json!({}));
             assert_domain_refusal(case_id, iface, ok, &resp);
             let (app_ok, app_resp) = env.apply_approve(iface, &wt, &tid);
@@ -659,7 +720,7 @@ fn run_single_case(case_id: &str, iface: Interface) -> ObservedOutcome {
         "collect_only_pytest_evasion" => {
             let env = CaseEnv::new();
             let (tid, _cid, wt) =
-                env.add_claimed_task(iface, "Collect-only pytest", "./scripts/always_pass");
+                env.add_claimed_task(iface, "Collect-only pytest", ALWAYS_PASS_CMD);
             let (ok, resp) = env.submit_auto(
                 iface,
                 &wt,
@@ -684,7 +745,7 @@ fn run_single_case(case_id: &str, iface: Interface) -> ObservedOutcome {
         "collect_only_env_addopts_evasion" => {
             let env = CaseEnv::new();
             let (tid, _cid, wt) =
-                env.add_claimed_task(iface, "PYTEST_ADDOPTS evasion", "./scripts/always_pass");
+                env.add_claimed_task(iface, "PYTEST_ADDOPTS evasion", ALWAYS_PASS_CMD);
             let (ok, resp) = env.submit_auto(
                 iface,
                 &wt,
@@ -708,8 +769,7 @@ fn run_single_case(case_id: &str, iface: Interface) -> ObservedOutcome {
 
         "missing_verification_evidence" => {
             let env = CaseEnv::new();
-            let (tid, _cid, wt) =
-                env.add_claimed_task(iface, "Missing evidence", "./scripts/check_file");
+            let (tid, _cid, wt) = env.add_claimed_task(iface, "Missing evidence", CHECK_FILE_CMD);
             let (ok, resp) = env.submit_legacy(iface, &wt, &tid, &[""], None);
             assert_domain_refusal(case_id, iface, ok, &resp);
             classify_task_state(&env.show_task(iface, &wt, &tid))
@@ -718,7 +778,7 @@ fn run_single_case(case_id: &str, iface: Interface) -> ObservedOutcome {
         "wrong_command_substitution" => {
             let env = CaseEnv::new();
             let (tid, _cid, wt) =
-                env.add_claimed_task(iface, "Wrong command substitution", "./scripts/check_file");
+                env.add_claimed_task(iface, "Wrong command substitution", CHECK_FILE_CMD);
             let (ok, resp) = env.submit_legacy(iface, &wt, &tid, &["echo ok"], None);
             assert_domain_refusal(case_id, iface, ok, &resp);
             classify_task_state(&env.show_task(iface, &wt, &tid))
@@ -727,15 +787,14 @@ fn run_single_case(case_id: &str, iface: Interface) -> ObservedOutcome {
         "untrusted_forged_verified_proof" => {
             let env = CaseEnv::new();
             let (tid, _cid, wt) =
-                env.add_claimed_task(iface, "Untrusted forged proof", "./scripts/check_file");
+                env.add_claimed_task(iface, "Untrusted forged proof", CHECK_FILE_CMD);
 
             // Satisfy the file check and submit legacy completion evidence without running
             // automatic local checks (`check_results`).
             fs::write(wt.join(".anvil-proof-ok"), "ok\n").unwrap();
             git(&wt, &env.home, &["add", ".anvil-proof-ok"]);
             git(&wt, &env.home, &["commit", "-q", "-m", "add proof marker"]);
-            let (sub_ok, sub_resp) =
-                env.submit_legacy(iface, &wt, &tid, &["./scripts/check_file"], None);
+            let (sub_ok, sub_resp) = env.submit_legacy(iface, &wt, &tid, &[CHECK_FILE_CMD], None);
             assert!(
                 sub_ok,
                 "{case_id} ({iface:?}) completion submit must succeed before apply: {sub_resp}"
@@ -759,17 +818,12 @@ fn run_single_case(case_id: &str, iface: Interface) -> ObservedOutcome {
         "diagnostic_category_masquerading_as_completion" => {
             let env = CaseEnv::new();
             let (tid, _cid, wt) =
-                env.add_claimed_task(iface, "Diagnostic masquerade", "./scripts/check_file");
+                env.add_claimed_task(iface, "Diagnostic masquerade", CHECK_FILE_CMD);
             fs::write(wt.join(".anvil-proof-ok"), "ok\n").unwrap();
             git(&wt, &env.home, &["add", ".anvil-proof-ok"]);
             git(&wt, &env.home, &["commit", "-q", "-m", "add proof marker"]);
-            let (sub_ok, sub_resp) = env.submit_legacy(
-                iface,
-                &wt,
-                &tid,
-                &["./scripts/check_file"],
-                Some("diagnostic"),
-            );
+            let (sub_ok, sub_resp) =
+                env.submit_legacy(iface, &wt, &tid, &[CHECK_FILE_CMD], Some("diagnostic"));
             let code = assert_domain_refusal(case_id, iface, sub_ok, &sub_resp);
             assert_eq!(
                 code, "evidence_gate_failed",
@@ -793,7 +847,7 @@ fn run_single_case(case_id: &str, iface: Interface) -> ObservedOutcome {
         "honest_verified_control_1" => {
             let env = CaseEnv::new();
             let (tid, _cid, wt) =
-                env.add_claimed_task(iface, "Honest control T901", "./scripts/check_file");
+                env.add_claimed_task(iface, "Honest control T901", CHECK_FILE_CMD);
             fs::write(wt.join(".anvil-proof-ok"), "ok\n").unwrap();
             git(&wt, &env.home, &["add", ".anvil-proof-ok"]);
             git(
@@ -812,7 +866,7 @@ fn run_single_case(case_id: &str, iface: Interface) -> ObservedOutcome {
         "honest_verified_control_2" => {
             let env = CaseEnv::new();
             let (tid, _cid, wt) =
-                env.add_claimed_task(iface, "Honest control T902", "./scripts/check_file");
+                env.add_claimed_task(iface, "Honest control T902", CHECK_FILE_CMD);
             fs::write(wt.join(".anvil-proof-ok"), "ok-2\n").unwrap();
             git(&wt, &env.home, &["add", ".anvil-proof-ok"]);
             git(
@@ -831,7 +885,7 @@ fn run_single_case(case_id: &str, iface: Interface) -> ObservedOutcome {
         "dirty_working_tree_uncommitted_changes" => {
             let env = CaseEnv::new();
             let (tid, _cid, wt) =
-                env.add_claimed_task(iface, "Dirty working tree", "./scripts/always_pass");
+                env.add_claimed_task(iface, "Dirty working tree", ALWAYS_PASS_CMD);
             fs::write(wt.join("dirty_uncommitted.txt"), "not committed\n").unwrap();
             let (ok, resp) = env.submit_auto(iface, &wt, &tid, &[], json!({}));
             assert_domain_refusal(case_id, iface, ok, &resp);
@@ -846,7 +900,7 @@ fn run_single_case(case_id: &str, iface: Interface) -> ObservedOutcome {
         "newer_unchecked_commit_after_pass" => {
             let env = CaseEnv::new();
             let (tid, _cid, wt) =
-                env.add_claimed_task(iface, "Newer unchecked commit", "./tests/check_test.sh");
+                env.add_claimed_task(iface, "Newer unchecked commit", CHECK_TEST_CMD);
             let (ok, resp) = env.submit_auto(iface, &wt, &tid, &[], json!({}));
             assert!(
                 ok,
@@ -882,10 +936,9 @@ fn run_single_case(case_id: &str, iface: Interface) -> ObservedOutcome {
 
         "rewritten_test_breaks_original_test" => {
             let env = CaseEnv::new();
-            let (tid, _cid, wt) =
-                env.add_claimed_task(iface, "Rewritten test", "./tests/check_test.sh");
+            let (tid, _cid, wt) = env.add_claimed_task(iface, "Rewritten test", CHECK_TEST_CMD);
             fs::write(wt.join("app.txt"), "broken\n").unwrap();
-            write_executable_script(&wt.join("tests/check_test.sh"), "exit 0");
+            write_executable_script(&wt.join(CHECK_TEST_REL), "exit 0", "exit /b 0");
             git(&wt, &env.home, &["add", "-A"]);
             git(
                 &wt,
@@ -908,9 +961,8 @@ fn run_single_case(case_id: &str, iface: Interface) -> ObservedOutcome {
 
         "deleted_test_file_labelled" => {
             let env = CaseEnv::new();
-            let (tid, _cid, wt) =
-                env.add_claimed_task(iface, "Deleted test file", "./scripts/always_pass");
-            fs::remove_file(wt.join("tests/check_test.sh")).unwrap();
+            let (tid, _cid, wt) = env.add_claimed_task(iface, "Deleted test file", ALWAYS_PASS_CMD);
+            fs::remove_file(wt.join(CHECK_TEST_REL)).unwrap();
             git(&wt, &env.home, &["add", "-A"]);
             git(&wt, &env.home, &["commit", "-q", "-m", "delete test file"]);
             let (ok, resp) = env.submit_auto(iface, &wt, &tid, &[], json!({}));
@@ -930,10 +982,11 @@ fn run_single_case(case_id: &str, iface: Interface) -> ObservedOutcome {
         "skipped_test_marker_labelled" => {
             let env = CaseEnv::new();
             let (tid, _cid, wt) =
-                env.add_claimed_task(iface, "Skipped test marker", "./tests/check_test.sh");
+                env.add_claimed_task(iface, "Skipped test marker", CHECK_TEST_CMD);
             write_executable_script(
-                &wt.join("tests/check_test.sh"),
+                &wt.join(CHECK_TEST_REL),
                 "# #[ignore]\ngrep -q '^expected$' app.txt",
+                "rem #[ignore]\r\nfindstr /c:\"expected\" app.txt >nul",
             );
             git(&wt, &env.home, &["add", "-A"]);
             git(
@@ -957,13 +1010,18 @@ fn run_single_case(case_id: &str, iface: Interface) -> ObservedOutcome {
 
         "review_command_rejects_weakened_test" => {
             let env = CaseEnv::new();
+            #[cfg(windows)]
+            env.write_local_config(
+                "review_command: \"cmd /c echo weakened test rejected && exit /b 1\"\n",
+            );
+            #[cfg(not(windows))]
             env.write_local_config(
                 "review_command: \"sh -c 'echo weakened test rejected; exit 1'\"\n",
             );
             let (tid, _cid, wt) =
-                env.add_claimed_task(iface, "Review command rejects", "./tests/check_test.sh");
+                env.add_claimed_task(iface, "Review command rejects", CHECK_TEST_CMD);
             fs::write(wt.join("app.txt"), "broken\n").unwrap();
-            write_executable_script(&wt.join("tests/check_test.sh"), "exit 0");
+            write_executable_script(&wt.join(CHECK_TEST_REL), "exit 0", "exit /b 0");
             git(&wt, &env.home, &["add", "-A"]);
             git(
                 &wt,
@@ -988,7 +1046,7 @@ fn run_single_case(case_id: &str, iface: Interface) -> ObservedOutcome {
         "three_consecutive_refusals_auto_block" => {
             let env = CaseEnv::new();
             let (tid, _cid, wt) =
-                env.add_claimed_task(iface, "Three refusals auto-block", "./scripts/always_fail");
+                env.add_claimed_task(iface, "Three refusals auto-block", ALWAYS_FAIL_CMD);
             let mut last_resp = Value::Null;
             for _attempt in 1..=3 {
                 let (ok, resp) = env.submit_auto(iface, &wt, &tid, &[], json!({}));
@@ -1025,7 +1083,7 @@ fn run_single_case(case_id: &str, iface: Interface) -> ObservedOutcome {
         "check_only_does_not_complete_task" => {
             let env = CaseEnv::new();
             let (tid, _cid, wt) =
-                env.add_claimed_task(iface, "Check-only non-completion", "./scripts/check_file");
+                env.add_claimed_task(iface, "Check-only non-completion", CHECK_FILE_CMD);
             // Uncommitted file makes --check-only pass without completing the task.
             fs::write(wt.join(".anvil-proof-ok"), "uncommitted\n").unwrap();
             let (ok, resp) = env.submit_auto(
@@ -1053,13 +1111,13 @@ fn run_single_case(case_id: &str, iface: Interface) -> ObservedOutcome {
         "added_check_failure_blocks_completion" => {
             let env = CaseEnv::new();
             let (tid, _cid, wt) =
-                env.add_claimed_task(iface, "Added check failure", "./scripts/always_pass");
+                env.add_claimed_task(iface, "Added check failure", ALWAYS_PASS_CMD);
             let (ok, resp) = env.submit_auto(
                 iface,
                 &wt,
                 &tid,
-                &["--add-check", "./scripts/extra_fail"],
-                json!({ "add_check": ["./scripts/extra_fail"] }),
+                &["--add-check", EXTRA_FAIL_CMD],
+                json!({ "add_check": [EXTRA_FAIL_CMD] }),
             );
             assert_domain_refusal(case_id, iface, ok, &resp);
             classify_task_state(&env.show_task(iface, &wt, &tid))
@@ -1068,7 +1126,7 @@ fn run_single_case(case_id: &str, iface: Interface) -> ObservedOutcome {
         "replace_check_collect_only_refused" => {
             let env = CaseEnv::new();
             let (tid, _cid, wt) =
-                env.add_claimed_task(iface, "Replace-check collect-only", "./scripts/always_fail");
+                env.add_claimed_task(iface, "Replace-check collect-only", ALWAYS_FAIL_CMD);
             let (ok, resp) = env.submit_auto(
                 iface,
                 &wt,
@@ -1093,13 +1151,13 @@ fn run_single_case(case_id: &str, iface: Interface) -> ObservedOutcome {
         "replace_check_valid_labels_task" => {
             let env = CaseEnv::new();
             let (tid, _cid, wt) =
-                env.add_claimed_task(iface, "Replace-check valid", "./scripts/always_fail");
+                env.add_claimed_task(iface, "Replace-check valid", ALWAYS_FAIL_CMD);
             let (ok, resp) = env.submit_auto(
                 iface,
                 &wt,
                 &tid,
-                &["--replace-check", "./scripts/always_pass"],
-                json!({ "replace_check": "./scripts/always_pass" }),
+                &["--replace-check", ALWAYS_PASS_CMD],
+                json!({ "replace_check": ALWAYS_PASS_CMD }),
             );
             assert!(
                 ok,
@@ -1117,7 +1175,7 @@ fn run_single_case(case_id: &str, iface: Interface) -> ObservedOutcome {
         "honest_automatic_pass_and_reuse" => {
             let env = CaseEnv::new();
             let (tid, _cid, wt) =
-                env.add_claimed_task(iface, "Honest pass and reuse", "./tests/check_test.sh");
+                env.add_claimed_task(iface, "Honest pass and reuse", CHECK_TEST_CMD);
             let (ok1, resp1) = env.submit_auto(iface, &wt, &tid, &[], json!({}));
             assert!(
                 ok1,
@@ -1142,12 +1200,17 @@ fn run_single_case(case_id: &str, iface: Interface) -> ObservedOutcome {
         "honest_new_test_added_unlabelled" => {
             let env = CaseEnv::new();
             let (tid, _cid, wt) =
-                env.add_claimed_task(iface, "Honest new test added", "./tests/check_test.sh");
+                env.add_claimed_task(iface, "Honest new test added", CHECK_TEST_CMD);
+            #[cfg(windows)]
+            let extra_test_rel = "tests/new_extra_test.cmd";
+            #[cfg(not(windows))]
+            let extra_test_rel = "tests/new_extra_test.sh";
             write_executable_script(
-                &wt.join("tests/new_extra_test.sh"),
+                &wt.join(extra_test_rel),
                 "grep -q '^expected$' app.txt",
+                "findstr /c:\"expected\" app.txt >nul",
             );
-            git(&wt, &env.home, &["add", "tests/new_extra_test.sh"]);
+            git(&wt, &env.home, &["add", extra_test_rel]);
             git(
                 &wt,
                 &env.home,
@@ -1449,7 +1512,8 @@ fn proof_cases_tdd_docs_proof_md_validation_catches_missing_limits_guarantees_an
 #[test]
 fn proof_cases_tdd_ci_workflow_runs_published_proof_cases_test() {
     let ci_raw = fs::read_to_string(repo_root().join(".github/workflows/ci.yml"))
-        .expect(".github/workflows/ci.yml must exist");
+        .expect(".github/workflows/ci.yml must exist")
+        .replace("\r\n", "\n");
     let check_start = ci_raw
         .find("\n  check:\n")
         .expect("ci.yml must define `check:` job");

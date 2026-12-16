@@ -1164,6 +1164,7 @@ fn mcp_and_cli_resolve_identical_rust_workspaces_and_reject_legacy_overrides() {
     .expect("write v1 state.db");
     let legacy_sqlite_before = hash_tree(&legacy_sqlite_dir);
 
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut bad_targets = vec![
         legacy_repo_home_str.clone(),
         legacy_sqlite_dir.display().to_string(),

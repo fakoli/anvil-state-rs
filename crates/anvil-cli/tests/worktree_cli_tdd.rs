@@ -151,7 +151,7 @@ fn bootstrap_ready_tasks(repo: &Path, home: &Path, tasks: &[(&str, &str, &str)])
 }
 
 fn managed_worktree(repo: &Path, name: &str) -> PathBuf {
-    let checkout = repo.canonicalize().unwrap();
+    let checkout = anvil_core::canonicalize_local_path(repo).unwrap();
     let directory = format!(
         "{}.anvil-rs-worktrees",
         checkout.file_name().unwrap().to_str().unwrap()
@@ -433,7 +433,7 @@ fn worktree_cli_tdd_reuses_precreated_linked_harness_worktree_without_nesting() 
     assert_eq!(c2["data"]["branch"], "harness/session-x");
     assert_eq!(
         PathBuf::from(c2["data"]["worktree_path"].as_str().unwrap()),
-        fs::canonicalize(&harness_wt).unwrap()
+        anvil_core::canonicalize_local_path(&harness_wt).unwrap()
     );
 
     assert_eq!(c2["data"]["claim"]["branch"], "harness/session-x");

@@ -1877,7 +1877,7 @@ pub(crate) fn materialize_isolated_commit_copy(
     copy_dir: &Path,
     integrated_commit: &str,
 ) -> Result<(), Refusal> {
-    let canonical_source = fs::canonicalize(source_repo_dir).map_err(|err| {
+    let canonical_source = anvil_core::canonicalize_local_path(source_repo_dir).map_err(|err| {
         Refusal::new(RefusalKind::IoError).with_detail(format!(
             "canonicalize source repo {}: {err}",
             source_repo_dir.display()

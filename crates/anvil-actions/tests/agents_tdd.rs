@@ -167,6 +167,12 @@ fn allowlisted_cli_lookup_rejects_unsafe_names_and_non_executable_files() {
     let exec_path = create_test_executable(bin_dir.path(), "pi", "#!/bin/sh\nexit 0\n");
     let (cli, resolved) = resolve_allowlisted_binary("pi", Some(path_var)).unwrap();
     assert_eq!(cli, AllowlistedAgentCli::Pi);
+    #[cfg(windows)]
+    assert_eq!(
+        resolved.to_string_lossy().to_ascii_lowercase(),
+        exec_path.to_string_lossy().to_ascii_lowercase()
+    );
+    #[cfg(not(windows))]
     assert_eq!(resolved, exec_path);
 
     // Missing allowlisted binary fails with BinaryNotFound.

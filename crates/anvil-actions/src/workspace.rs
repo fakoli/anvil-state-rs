@@ -327,7 +327,7 @@ fn resolve(
         validate_path_chars(&candidate, "state_dir")?;
         let state_dir = validate_direct_rust_state_dir(&candidate)
             .map_err(|err| invalid_state(err.to_string()))?;
-        let checkout_root = fs::canonicalize(&working_dir)?;
+        let checkout_root = anvil_core::canonicalize_local_path(&working_dir)?;
         let repo_root =
             canonicalize_repo_root(&checkout_root).map_err(|err| invalid_state(err.to_string()))?;
         let workspace_key = workspace_key_for_root(&repo_root);
@@ -360,7 +360,7 @@ fn resolve(
         )));
     }
     let anchor = project_anchor(&working_dir, rust_home);
-    let checkout_root = fs::canonicalize(&anchor)?;
+    let checkout_root = anvil_core::canonicalize_local_path(&anchor)?;
     let canonical_repo_root =
         canonicalize_repo_root(&anchor).map_err(|err| invalid_state(err.to_string()))?;
     let local_state_dir = anvil_store::local_rust_state_dir(&canonical_repo_root)
