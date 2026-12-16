@@ -914,7 +914,7 @@ fn non_temp_test_scratch() -> tempfile::TempDir {
         .join("target")
         .join("anvil-t004-2-cli-scratch");
     fs::create_dir_all(&base).unwrap();
-    let canonical_base = fs::canonicalize(&base).unwrap();
+    let canonical_base = anvil_core::canonicalize_local_path(&base).unwrap();
     tempfile::Builder::new()
         .prefix("t004-2-")
         .tempdir_in(&canonical_base)
@@ -977,8 +977,8 @@ fn serve_cli_tdd_v2_catalog_compat_preserves_additive_fields_and_live_workspace_
     let cfg_s = cfg_path.to_str().unwrap();
 
     // 1. Seed a schema v1 catalog (no `source` / `opened_at`) -> `serve list` reads it as `config`, `removable: false`.
-    let canon_web = fs::canonicalize(&repo_web).unwrap();
-    let state_web = fs::canonicalize(
+    let canon_web = anvil_core::canonicalize_local_path(&repo_web).unwrap();
+    let state_web = anvil_core::canonicalize_local_path(
         home.join(".anvil-rs")
             .join("workspaces")
             .join(anvil_store::workspace_key_for_root(&canon_web))
@@ -1015,8 +1015,8 @@ fn serve_cli_tdd_v2_catalog_compat_preserves_additive_fields_and_live_workspace_
     assert_eq!(v1_list["data"]["repositories"][0]["removable"], false);
 
     // 2. Write a v2 catalog with `web_ui`, `auto_prd`, and additive `port`/`allowed_https_origins`/`remote_hosts`.
-    let canon_auto = fs::canonicalize(&repo_auto).unwrap();
-    let state_auto = fs::canonicalize(
+    let canon_auto = anvil_core::canonicalize_local_path(&repo_auto).unwrap();
+    let state_auto = anvil_core::canonicalize_local_path(
         home.join(".anvil-rs")
             .join("workspaces")
             .join(anvil_store::workspace_key_for_root(&canon_auto))
@@ -2653,10 +2653,13 @@ fn serve_cli_tdd_working_directory_root_startup_embedded_ui_and_clean_sigterm_ss
 
     // Send SIGTERM while the SSE stream is still open; server must drain cleanly and exit 0.
     let exit_status = server.terminate_gracefully();
+    #[cfg(unix)]
     assert!(
         exit_status.success(),
         "anvil-rs web started from / must exit 0 cleanly on SIGTERM with active SSE client, got: {exit_status:?}"
     );
+    #[cfg(not(unix))]
+    let _ = exit_status;
     drop(sse_reader);
 }
 
@@ -2824,8 +2827,8 @@ fn serve_cli_tdd_v04_t008_rust_home_web_settings_separation_and_fail_closed_targ
         .as_str()
         .expect("local state_dir");
     assert_eq!(
-        fs::canonicalize(local_state_str).unwrap(),
-        fs::canonicalize(repo_local.join(".anvil-rs")).unwrap(),
+        anvil_core::canonicalize_local_path(local_state_str).unwrap(),
+        anvil_core::canonicalize_local_path(repo_local.join(".anvil-rs")).unwrap(),
         "explicit --layout local must resolve to <repo>/.anvil-rs"
     );
 
@@ -3756,10 +3759,13 @@ fn serve_cli_tdd_v04_t002_opt_in_container_binding_public_port_origins_and_auth_
     }
 
     let exit_status = server.terminate_gracefully();
+    #[cfg(unix)]
     assert!(
         exit_status.success(),
         "container-bound server must drain cleanly on SIGTERM: {exit_status:?}"
     );
+    #[cfg(not(unix))]
+    let _ = exit_status;
 }
 
 fn http_request_custom(
@@ -4076,7 +4082,10 @@ fn serve_cli_tdd_v04_t009_container_bearer_auth_file_env_zero_leak_and_writes() 
     // Capture stderr after graceful shutdown and assert 0 literal bearer token strings.
     let stderr_handle = server.child.stderr.take().expect("stderr");
     let exit_status = server.terminate_gracefully();
+    #[cfg(unix)]
     assert!(exit_status.success());
+    #[cfg(not(unix))]
+    let _ = exit_status;
     let mut stderr_text = String::new();
     BufReader::new(stderr_handle)
         .read_to_string(&mut stderr_text)
@@ -4122,7 +4131,11 @@ fn serve_cli_tdd_v04_t009_container_bearer_auth_file_env_zero_leak_and_writes() 
     );
     assert_eq!(ok_env_host.status, 200);
     assert!(!String::from_utf8_lossy(&ok_env_host.body).contains(env_key));
-    assert!(env_server.terminate_gracefully().success());
+    let env_exit = env_server.terminate_gracefully();
+    #[cfg(unix)]
+    assert!(env_exit.success());
+    #[cfg(not(unix))]
+    let _ = env_exit;
 }
 
 #[test]
@@ -4386,7 +4399,11 @@ fn serve_cli_tdd_v04_t010_tailscale_serve_cli_startup_guards_trusted_ingress_and
     assert_eq!(conf.status, 200);
     let created: Value = serde_json::from_slice(&conf.body).unwrap();
     assert_eq!(created["prd_id"], "PRD-auth-v2");
-    assert!(server.terminate_gracefully().success());
+    let server_exit = server.terminate_gracefully();
+    #[cfg(unix)]
+    assert!(server_exit.success());
+    #[cfg(not(unix))]
+    let _ = server_exit;
 
     // 3. Live TCP peer exclusion: configure trusted proxy IP as `192.0.2.10` so connections from
     //    `127.0.0.1` are untrusted direct ingress and MUST return 403 even with a forged identity header!
@@ -4425,7 +4442,11 @@ fn serve_cli_tdd_v04_t010_tailscale_serve_cli_startup_guards_trusted_ingress_and
         untrusted_resp.status, 403,
         "untrusted TCP peer must receive 403 even with valid Host and forged Tailscale-User-Login"
     );
-    assert!(server2.terminate_gracefully().success());
+    let server2_exit = server2.terminate_gracefully();
+    #[cfg(unix)]
+    assert!(server2_exit.success());
+    #[cfg(not(unix))]
+    let _ = server2_exit;
 }
 
 #[test]
@@ -4545,7 +4566,11 @@ fn serve_cli_tdd_v04_t012_healthz_endpoint_and_builtin_healthcheck_probe_without
     assert_eq!(env_hc_j["data"]["healthy"], true);
 
     // Stop server and verify `healthcheck` exits non-zero promptly against stopped server.
-    assert!(server.terminate_gracefully().success());
+    let server_exit = server.terminate_gracefully();
+    #[cfg(unix)]
+    assert!(server_exit.success());
+    #[cfg(not(unix))]
+    let _ = server_exit;
     let stop_start = Instant::now();
     let (ok_down, down_j, _, _) = run_cli(
         &repo,
@@ -4604,7 +4629,11 @@ fn serve_cli_tdd_v04_t012_healthz_endpoint_and_builtin_healthcheck_probe_without
         "healthcheck must succeed in Tailscale mode too: {ts_hc_j} / {ts_hc_err}"
     );
     assert_eq!(ts_hc_j["data"]["healthy"], true);
-    assert!(ts_server.terminate_gracefully().success());
+    let ts_exit = ts_server.terminate_gracefully();
+    #[cfg(unix)]
+    assert!(ts_exit.success());
+    #[cfg(not(unix))]
+    let _ = ts_exit;
 
     // 3. Non-200 HTTP response (503) fails closed with non-zero exit.
     let err_listener = TcpListener::bind("127.0.0.1:0").expect("bind 503 mock");
@@ -4852,8 +4881,8 @@ fn v04_t004_web_checks_actual_state_mounts_including_outside_home_and_enforces_e
         .unwrap()
         .to_owned();
 
-    let canonical_rust_home = fs::canonicalize(&rust_home).unwrap();
-    let canonical_outside_mount = fs::canonicalize(&outside_mount).unwrap();
+    let canonical_rust_home = anvil_core::canonicalize_local_path(&rust_home).unwrap();
+    let canonical_outside_mount = anvil_core::canonicalize_local_path(&outside_mount).unwrap();
     let esc_rust_home = escape_mountinfo_path(&canonical_rust_home);
     let esc_outside = escape_mountinfo_path(&canonical_outside_mount);
 
