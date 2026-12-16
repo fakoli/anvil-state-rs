@@ -1,4 +1,4 @@
-"""Offline validation tests for `docs/release-runs.json` (`v0.5-cutover:T002`, `T004`)."""
+"""Offline validation tests for `docs/release-runs.json` (`v0.5-cutover:T002`, `T004`, `T005`)."""
 
 from __future__ import annotations
 
@@ -27,6 +27,7 @@ MACOS_REQUIRED_SYSTEMS = (
     "aarch64-apple-darwin",
     "x86_64-apple-darwin",
 )
+WINDOWS_REQUIRED_SYSTEMS = ("x86_64-pc-windows-msvc",)
 CROSS_COMPILED_SMOKE_EXEMPT_SYSTEMS = frozenset({"x86_64-apple-darwin"})
 
 COMMIT_SHA_RE = re.compile(r"[0-9a-f]{40}")
@@ -92,7 +93,7 @@ def _is_valid_iso_utc(value: Any) -> bool:
 def validate_release_runs(
     payload: dict[str, Any],
     repo_root: Path,
-    required_platforms: tuple[str, ...] = ("linux", "macos"),
+    required_platforms: tuple[str, ...] = ("linux", "macos", "windows"),
 ) -> list[str]:
     """Validate a `docs/release-runs.json` structure and return a list of errors (empty == valid)."""
     errors: list[str] = []
@@ -155,8 +156,8 @@ def validate_release_runs(
         elif not _is_git_ancestor(repo_root, commit):
             errors.append(f"{prefix}.commit {commit} is not an ancestor of HEAD in {repo_root}")
 
-        if platform_name == "macos" and "suite_commit" not in entry:
-            errors.append(f"{prefix}.suite_commit is required for macos")
+        if platform_name in ("macos", "windows") and "suite_commit" not in entry:
+            errors.append(f"{prefix}.suite_commit is required for {platform_name}")
         elif "suite_commit" in entry and entry["suite_commit"] != commit:
             errors.append(
                 f"{prefix}.suite_commit ({entry['suite_commit']!r}) must match commit ({commit!r})"
@@ -276,6 +277,12 @@ def validate_release_runs(
                 for required_sys in MACOS_REQUIRED_SYSTEMS:
                     if required_sys not in seen_systems:
                         errors.append(f"{prefix}.systems missing required macOS target {required_sys!r}")
+            elif platform_name == "windows":
+                for required_sys in WINDOWS_REQUIRED_SYSTEMS:
+                    if required_sys not in seen_systems:
+                        errors.append(
+                            f"{prefix}.systems missing required Windows target {required_sys!r}"
+                        )
 
         provenance = entry.get("provenance")
         if not isinstance(provenance, dict):
@@ -507,6 +514,32 @@ class ReleaseRunsTest(unittest.TestCase):
                 "skipped smoke without reason on cross x86_64-apple-darwin",
                 lambda p: p["platforms"]["macos"]["systems"][1].__setitem__(
                     "smoke", {"result": "skipped", "reason": "   "}
+                ),
+            ),
+            (
+                "missing windows platform",
+                lambda p: p["platforms"].pop("windows"),
+            ),
+            (
+                "failed windows status",
+                lambda p: p["platforms"]["windows"].__setitem__("status", "failed"),
+            ),
+            (
+                "missing windows suite_commit",
+                lambda p: p["platforms"]["windows"].pop("suite_commit"),
+            ),
+            (
+                "mismatched windows suite_commit",
+                lambda p: p["platforms"]["windows"].__setitem__("suite_commit", orphan_sha),
+            ),
+            (
+                "missing windows target",
+                lambda p: p["platforms"]["windows"]["systems"].pop(),
+            ),
+            (
+                "skipped smoke on native windows x86_64 target",
+                lambda p: p["platforms"]["windows"]["systems"][0].__setitem__(
+                    "smoke", {"result": "skipped", "reason": "not allowed on native Windows target"}
                 ),
             ),
         ]

@@ -103,6 +103,36 @@
         "release_bundle_sha256": "28e4b65ea716a9e33b47b54bb0614535f0c896a8baa1f3534645932bb109600b",
         "rekor_log_url": "https://search.sigstore.dev?logIndex=4425694594"
       }
+    },
+    "windows": {
+      "status": "passed",
+      "run_id": 49774464170,
+      "run_number": 6,
+      "run_url": "https://github.com/fakoli/anvil-state-rs/actions/runs/49774464170",
+      "commit": "a91ea4f6314adeb10fd2cd5dc20a81e8f77a0440",
+      "suite_commit": "a91ea4f6314adeb10fd2cd5dc20a81e8f77a0440",
+      "recorded_at": "2026-12-16T11:09:55Z",
+      "systems": [
+        {
+          "system": "x86_64-pc-windows-msvc",
+          "result": "passed",
+          "binary_archive": "anvil-rs-0.1.0-x86_64-pc-windows-msvc.zip",
+          "sha256": "bab0e9fa05b368f5815e5ba1285e694937ef414a9467074f4ebd3ed35b11263e",
+          "wheel_file": "anvil_state_rs-0.1.0-py3-none-win_amd64.whl",
+          "wheel_sha256": "df23ba0e0454cec2fed8a8c44494805657e3759aef732aaf588d3d0e89add133",
+          "smoke": {
+            "result": "passed",
+            "task_id": "T001",
+            "completed_tasks": 1,
+            "active_claim_count": 0
+          }
+        }
+      ],
+      "provenance": {
+        "release_bundle_artifact_id": 16993340895,
+        "release_bundle_sha256": "869a257d1177d881543e9c1399f6d3c73eb59ea8dbcf5c5024d197d3a1b8085e",
+        "rekor_log_url": "https://search.sigstore.dev?logIndex=4434520349"
+      }
     }
   }
 }
