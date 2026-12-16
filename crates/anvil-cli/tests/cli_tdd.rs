@@ -3548,6 +3548,7 @@ fn cli_security_hardening_deep_error_redaction_and_symlink_config_guards() {
         &["--cwd", repo_s, "--json", "--actor", "lead", "init"],
     );
     assert!(ok);
+    #[cfg_attr(not(unix), allow(unused_variables))]
     let state_dir = std::path::PathBuf::from(init_json["data"]["state_dir"].as_str().unwrap());
 
     fs::write(repo.join("prd.md"), sample_prd_markdown("Security Gate")).unwrap();
@@ -5256,6 +5257,7 @@ fn v04_t004_doctor_emits_structured_wal_mount_diagnostics_for_local_unsafe_and_u
     let missing_mi = tmp.path().join("does-not-exist-mountinfo");
     let empty_mi = tmp.path().join("empty-mountinfo");
     fs::write(&empty_mi, "not a valid mountinfo line\n").unwrap();
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut unknown_cases: Vec<(&str, String)> = vec![
         ("missing", missing_mi.to_string_lossy().into_owned()),
         ("empty", empty_mi.to_string_lossy().into_owned()),
@@ -8035,6 +8037,7 @@ fn t110_cli_show_projects_full_r015_proof_details_text_and_json() {
     let (ok_init, init_json, _, _) =
         run_cli_with_env(Some(&repo), &[("HOME", home_s)], &["--json", "init"]);
     assert!(ok_init, "{init_json}");
+    #[cfg_attr(not(unix), allow(unused_variables))]
     let state_dir = std::path::PathBuf::from(init_json["data"]["state_dir"].as_str().unwrap());
     let (ok_add, add_json, _, add_err) = run_cli_with_env(
         Some(&repo),
