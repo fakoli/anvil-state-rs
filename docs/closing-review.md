@@ -76,3 +76,45 @@ closing_reviewer: "agy gemini-4-neon xhigh"
 # Pi CLI (Fable 5.2 at high effort)
 closing_reviewer: "pi claude-fable-5-2 high"
 ```
+
+## Triggering, Delivery States, and Client Surfaces (`R012`)
+
+Anvil starts the closing review automatically once every planned task of an approved PRD revision is `done` and its commit has landed on `main`. You can also check or start a due closing review manually:
+
+```bash
+anvil-rs prd close
+anvil-rs status
+anvil-rs prd show
+```
+
+One shared read-only state model in [closing.rs](../crates/anvil-actions/src/closing.rs) exposes six delivery states consistently across CLI (`anvil-rs status`, `anvil-rs prd show`), MCP (`status`, `show_prd` — still 11 MCP tools with zero new tools), and Web Workbench (`GET /api/v2/repositories/{repository_id}/prds/{prd_id}`, `GET /api/v2/inbox`, `POST /api/v2/repositories/{repository_id}/prds/{prd_id}/closing-findings/{finding_id}/decision`):
+
+- `building` — Planned tasks are still in progress.
+- `waiting_to_land` — All planned tasks are `done`, waiting for their commits to merge onto `main`.
+- `in_review` — All planned tasks have landed on `main` and the closing review is due or running.
+- `open_findings` — Closing review completed with one or more open PRD requirement findings (`requirement_id` set).
+- `delivered` — Closing review passed cleanly or every open PRD requirement finding has been verified resolved on `main` (outside-plan D006 small tasks and outside-plan owner inbox items are tracked independently without holding back `delivered`).
+- `not_reviewed` — No reviewer is configured (`not reviewed: no reviewer set`), the configured program is unavailable/unqualified, or the review failed after its single automatic retry.
+
+## Double-Run Confirmation, D006 Routing, and Landed Verification (`R008`, `D006`, `R014`)
+
+Before Anvil creates any task or owner inbox item, it executes each reported finding's test command **twice** against the isolated landed copy (`R008`), verifies that at least one real test ran and failed both times, and preserves confirmed tests under `refs/anvil/closing/`. Findings whose tests pass or run zero tests are marked `unconfirmed` and create no task and no owner prompt.
+
+Confirmed findings follow **D006** routing:
+
+1. **Broken PRD requirement** -> High-priority corrective task (`open_findings`); never deferrable.
+2. **Confirmed low-impact fault outside the PRD plan** -> Automatic low-priority small task backed by the failing test without waiting for owner approval.
+3. **Confirmed high-impact or disputed outside-plan fault** -> Waits in the Workbench owner inbox for a single explicit decision (`fix_it` or `leave_it`).
+
+When a corrective task is fixed, submitted (`anvil-rs submit <task> --wait`), and merged to `main`, Anvil re-runs the preserved test from `refs/anvil/closing/` against the landed commit (`R014`) before marking the finding `resolved`.
+
+## Worked Mixed-Result Example
+
+The end-to-end journey in [closing_journey_tdd.rs](../crates/anvil-cli/tests/closing_journey_tdd.rs) (see also [Closing procedure](architecture.md#closing-procedure)) runs one mixed closing review on an approved PRD (`R001` flush trailing record on close; `R002` stable header format) and produces all four outcomes from a single review:
+
+1. **High-priority corrective task (`R001`):** *Ledger export drops trailing record on close* (`pytest tests/test_closing_planted.py` fails twice -> preserved under `refs/anvil/closing/`, corrective task created).
+2. **Low-priority small task (outside plan, D006):** *Routine whitespace cleanup in unrelated helper* (`pytest tests/test_closing_routine.py` fails twice -> automatic low-priority small task, no owner interruption).
+3. **Unconfirmed finding (wrong finding):** *False alarm on stable header format* (`pytest tests/test_closing_wrong.py` passes -> marked `unconfirmed`, zero tasks created, zero owner prompts).
+4. **Single owner decision (high-impact outside plan):** *Legacy archive reader truncates oversized rows* (`pytest tests/test_closing_serious.py` fails twice, `high_impact: true` -> waits in owner inbox; owner records `leave_it`).
+
+After an author fixes and lands the `R001` corrective task on `main`, Anvil re-runs the preserved `R001` test on the landed commit, marks `R001` `resolved`, and transitions the PRD from `open_findings` to `delivered`.
