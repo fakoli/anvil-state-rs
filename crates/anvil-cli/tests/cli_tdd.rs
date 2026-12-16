@@ -6392,7 +6392,10 @@ fn gap_surface_5_help_lists_everyday_commands_first_and_keeps_a_bounded_surface(
     // Expand the top-level groups that advertise several operations in a single row.
     let mut count = main.len() + secondary.len();
     for (group, commands) in [
-        ("prd", &["parse", "show", "list", "approve", "template"][..]),
+        (
+            "prd",
+            &["parse", "show", "list", "approve", "close", "template"][..],
+        ),
         ("snapshot", &["create", "restore"][..]),
         (
             "web",

@@ -20,7 +20,9 @@ use anvil_core::fs_safe::{
     read_nofollow_regular_file_bounded, write_private_nofollow_file,
 };
 use anvil_core::{
-    ActorId, ClosingAttemptOutcome, ClosingResultIdentity, ClosingReviewAttemptRecordedData,
+    ActorId, CheckOutcomeKind, ClosingAttemptOutcome, ClosingFindingStatus,
+    ClosingFindingTestPhase, ClosingOwnerDecisionKind, ClosingRequirementResult,
+    ClosingRequirementStatus, ClosingResultIdentity, ClosingReviewAttemptRecordedData,
     ClosingReviewRecordedData, ClosingReviewStatus, NoticeInput, NoticeKind, PrdId, PrdStatus,
     TaskId, TaskStatus, Timestamp, is_valid_json_object_with_max_depth, parse_prd, redact_text,
 };
@@ -474,28 +476,39 @@ pub fn record_due_reviews_if_landed(
     Ok(recorded_reviews)
 }
 
-/// Manually record a `Due` closing review for `prd_id` (`prd close ID`, `R002`).
-///
-/// Uses the same `ClosingResultIdentity` and `(prd_id, result_key)` idempotency as the automatic
-/// path, so invoking it twice for the same landed result never creates a second active review.
-pub fn record_manual_closing_due(
+/// Outcome of [`record_manual_closing_due_outcome`] (`prd close ID`, `T105`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManualClosingDueOutcome {
+    /// Active closing review view for this PRD result.
+    pub review: ClosingReviewView,
+    /// `true` when this invocation newly recorded a `Due` review; `false` when an active review
+    /// already existed for the same `(prd_id, result_key)`.
+    pub created: bool,
+}
+
+/// Manually record a `Due` closing review for `prd_id` (`prd close ID`, `R002`, `T105`),
+/// returning whether a new review was recorded or an existing active review was reused.
+pub fn record_manual_closing_due_outcome(
     store: &Store,
     repo_dir: &Path,
     main_ref: &str,
     prd_id: &PrdId,
     actor: &ActorId,
     now: Timestamp,
-) -> Result<ClosingReviewView, Refusal> {
+) -> Result<ManualClosingDueOutcome, Refusal> {
     crate::require_not_closing_process("closing:manual_due")?;
     match assess_prd_closing(store, repo_dir, main_ref, prd_id)? {
-        PrdClosingReadiness::AlreadyRecorded { review } => Ok(review),
+        PrdClosingReadiness::AlreadyRecorded { review } => Ok(ManualClosingDueOutcome {
+            review,
+            created: false,
+        }),
         PrdClosingReadiness::ReadyToRecordDue {
             identity,
             result_key,
             review_id,
             integrated_commit,
         } => {
-            let _ = store.record_closing_review(
+            let recorded = store.record_closing_review(
                 ClosingReviewRecordedData {
                     review_id: review_id.clone(),
                     prd_id: identity.prd_id.clone(),
@@ -511,10 +524,14 @@ pub fn record_manual_closing_due(
                 actor.clone(),
                 now,
             )?;
-            store.current_closing_review(prd_id)?.ok_or_else(|| {
+            let review = store.current_closing_review(prd_id)?.ok_or_else(|| {
                 Refusal::new(RefusalKind::StoreError).with_detail(format!(
                     "closing review {review_id} was not visible after recording"
                 ))
+            })?;
+            Ok(ManualClosingDueOutcome {
+                review,
+                created: recorded.is_some(),
             })
         }
         PrdClosingReadiness::Building => Err(Refusal::new(RefusalKind::InvalidInput).with_detail(
@@ -532,6 +549,22 @@ pub fn record_manual_closing_due(
             )))
         }
     }
+}
+
+/// Manually record a `Due` closing review for `prd_id` (`prd close ID`, `R002`).
+///
+/// Uses the same `ClosingResultIdentity` and `(prd_id, result_key)` idempotency as the automatic
+/// path, so invoking it twice for the same landed result never creates a second active review.
+pub fn record_manual_closing_due(
+    store: &Store,
+    repo_dir: &Path,
+    main_ref: &str,
+    prd_id: &PrdId,
+    actor: &ActorId,
+    now: Timestamp,
+) -> Result<ClosingReviewView, Refusal> {
+    record_manual_closing_due_outcome(store, repo_dir, main_ref, prd_id, actor, now)
+        .map(|outcome| outcome.review)
 }
 
 /// Run a single deterministic poll tick:
@@ -3123,4 +3156,589 @@ fn read_bounded_pipe<R: Read>(pipe: Option<R>, max_bytes: usize) -> String {
         }
     }
     redact_text(&String::from_utf8_lossy(&retained))
+}
+
+/// Shared R012 PRD delivery state (`status`, `prd show`, MCP, and Web parity; `T105`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrdDeliveryState {
+    Building,
+    WaitingToLand,
+    InReview,
+    OpenFindings,
+    Delivered,
+    NotReviewed,
+}
+
+impl PrdDeliveryState {
+    /// Machine-readable snake_case state name (`R012`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Building => "building",
+            Self::WaitingToLand => "waiting_to_land",
+            Self::InReview => "in_review",
+            Self::OpenFindings => "open_findings",
+            Self::Delivered => "delivered",
+            Self::NotReviewed => "not_reviewed",
+        }
+    }
+
+    /// Human-readable label for CLI and summary output.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Building => "building",
+            Self::WaitingToLand => "waiting to land",
+            Self::InReview => "in review",
+            Self::OpenFindings => "open findings",
+            Self::Delivered => "delivered",
+            Self::NotReviewed => "not reviewed",
+        }
+    }
+}
+
+impl std::fmt::Display for PrdDeliveryState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Waiting/review progress telemetry for a PRD delivery state (`R012`, `T105`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrdDeliveryProgress {
+    pub since: Option<Timestamp>,
+    pub pending_age_secs: Option<u64>,
+    pub last_fetch_at: Option<Timestamp>,
+    pub last_fetch_ok: Option<bool>,
+    pub last_fetch_error: Option<String>,
+    pub runner_running: bool,
+}
+
+/// Summary counts of closing review findings and requirement proof coverage (`R012`, `T105`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PrdDeliveryCounts {
+    pub confirmed_open_findings: u64,
+    pub unconfirmed_findings: u64,
+    pub awaiting_owner_findings: u64,
+    pub resolved_findings: u64,
+    pub left_by_owner_findings: u64,
+    pub requirements_shown: u64,
+    pub requirements_not_shown: u64,
+    pub requirements_reported_not_met: u64,
+    pub requirements_broken: u64,
+}
+
+/// Recorded confirmation or post-fix verification test run summary (`R008`, `R014`, `T105`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClosingFindingTestSummary {
+    pub phase: ClosingFindingTestPhase,
+    pub run_number: u32,
+    pub commit_sha: String,
+    pub command: String,
+    pub outcome: CheckOutcomeKind,
+    pub passed: bool,
+    pub exit_code: Option<i32>,
+    pub test_count: Option<u64>,
+    pub output_extract: String,
+    pub recorded_at: Timestamp,
+}
+
+/// Recorded owner decision summary for a closing finding (`R011`, `R014`, `T105`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClosingOwnerDecisionSummary {
+    pub decision: ClosingOwnerDecisionKind,
+    pub actor: String,
+    pub reason: String,
+    pub created_task_id: Option<TaskId>,
+    pub recorded_at: Timestamp,
+}
+
+/// Detailed view of one closing review finding (`prd show`, `R007`-`R014`, `T105`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClosingFindingDetail {
+    pub review_id: String,
+    pub finding_id: String,
+    pub title: String,
+    pub user_impact: String,
+    pub test_command: String,
+    pub status: ClosingFindingStatus,
+    pub broken_requirement_id: Option<String>,
+    pub high_impact: bool,
+    pub status_reason: Option<String>,
+    pub test_commit_ref: Option<String>,
+    pub linked_task_id: Option<TaskId>,
+    pub disputed_reason: Option<String>,
+    pub test_runs: Vec<ClosingFindingTestSummary>,
+    pub owner_decision: Option<ClosingOwnerDecisionSummary>,
+    pub recorded_at: Timestamp,
+}
+
+/// Shared R012 delivery state, progress, counts, requirement proofs, and findings for one PRD (`T105`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrdDeliveryStatus {
+    pub prd_id: PrdId,
+    pub state: PrdDeliveryState,
+    pub summary_label: String,
+    pub reason: Option<String>,
+    pub review_id: Option<String>,
+    pub approved_revision: Option<u64>,
+    pub integrated_commit: Option<String>,
+    pub progress: Option<PrdDeliveryProgress>,
+    pub counts: PrdDeliveryCounts,
+    pub requirements: Vec<ClosingRequirementResult>,
+    pub findings: Vec<ClosingFindingDetail>,
+}
+
+/// Resolve the default main Git ref for closing landing checks in `repo_dir` (`T105`).
+#[must_use]
+pub fn resolve_default_closing_main_ref(repo_dir: &Path) -> String {
+    for candidate in [
+        "refs/remotes/origin/main",
+        "refs/heads/main",
+        "refs/remotes/origin/master",
+        "refs/heads/master",
+    ] {
+        if resolve_ref_oid(repo_dir, candidate).is_some() {
+            return match candidate {
+                "refs/heads/main" => "main".to_owned(),
+                "refs/heads/master" => "master".to_owned(),
+                other => other.to_owned(),
+            };
+        }
+    }
+    "main".to_owned()
+}
+
+/// Compute the shared R012 delivery state for `prd_id` strictly read-only (`status`, `prd show`,
+/// MCP, Web; `T105`).
+pub fn compute_prd_delivery_status(
+    ro: &ReadOnlyStore,
+    repo_dir: &Path,
+    main_ref: &str,
+    prd_id: &PrdId,
+    now: Timestamp,
+) -> Result<PrdDeliveryStatus, Refusal> {
+    compute_prd_delivery_status_with_pid_check(
+        ro,
+        repo_dir,
+        main_ref,
+        prd_id,
+        now,
+        crate::checks::default_is_pid_alive,
+    )
+}
+
+/// Same as [`compute_prd_delivery_status`] with an injectable PID-liveness predicate for tests.
+pub fn compute_prd_delivery_status_with_pid_check<F>(
+    ro: &ReadOnlyStore,
+    repo_dir: &Path,
+    main_ref: &str,
+    prd_id: &PrdId,
+    now: Timestamp,
+    is_pid_alive: F,
+) -> Result<PrdDeliveryStatus, Refusal>
+where
+    F: Fn(u32) -> bool,
+{
+    let prd = ro
+        .list_prds()?
+        .into_iter()
+        .find(|p| &p.prd_id == prd_id)
+        .ok_or_else(|| {
+            Refusal::new(RefusalKind::NotFound).with_detail(format!("PRD `{prd_id}` not found"))
+        })?;
+
+    let waiter = inspect_closing_waiter(ro.state_dir(), is_pid_alive)?;
+    let planned_tasks: Vec<_> = ro
+        .list_tasks()?
+        .into_iter()
+        .filter(|t| &t.prd_id == prd_id && !t.unplanned && !t.closing_review)
+        .collect();
+
+    if prd.status != PrdStatus::Approved || prd.approved_revision.is_none() {
+        return Ok(PrdDeliveryStatus {
+            prd_id: prd_id.clone(),
+            state: PrdDeliveryState::Building,
+            summary_label: PrdDeliveryState::Building.label().to_owned(),
+            reason: None,
+            review_id: None,
+            approved_revision: prd.approved_revision,
+            integrated_commit: None,
+            progress: None,
+            counts: PrdDeliveryCounts::default(),
+            requirements: Vec::new(),
+            findings: Vec::new(),
+        });
+    }
+
+    let mut done_tasks = Vec::new();
+    for task in planned_tasks {
+        match task.status {
+            TaskStatus::Withdrawn => continue,
+            TaskStatus::Done => done_tasks.push(task),
+            _ => {
+                return Ok(PrdDeliveryStatus {
+                    prd_id: prd_id.clone(),
+                    state: PrdDeliveryState::Building,
+                    summary_label: PrdDeliveryState::Building.label().to_owned(),
+                    reason: None,
+                    review_id: None,
+                    approved_revision: prd.approved_revision,
+                    integrated_commit: None,
+                    progress: None,
+                    counts: PrdDeliveryCounts::default(),
+                    requirements: Vec::new(),
+                    findings: Vec::new(),
+                });
+            }
+        }
+    }
+
+    if done_tasks.is_empty() {
+        return Ok(PrdDeliveryStatus {
+            prd_id: prd_id.clone(),
+            state: PrdDeliveryState::Building,
+            summary_label: PrdDeliveryState::Building.label().to_owned(),
+            reason: Some("no finished planned tasks".to_owned()),
+            review_id: None,
+            approved_revision: prd.approved_revision,
+            integrated_commit: None,
+            progress: None,
+            counts: PrdDeliveryCounts::default(),
+            requirements: Vec::new(),
+            findings: Vec::new(),
+        });
+    }
+
+    if let Some(review) = ro
+        .current_closing_review(prd_id)?
+        .filter(|r| prd.approved_revision == Some(r.approved_revision))
+    {
+        let raw_findings = ro.list_closing_findings(Some(&review.review_id))?;
+        let mut counts = PrdDeliveryCounts::default();
+        for req in &review.requirement_results {
+            match req.status {
+                ClosingRequirementStatus::Shown => counts.requirements_shown += 1,
+                ClosingRequirementStatus::NotShown => counts.requirements_not_shown += 1,
+                ClosingRequirementStatus::ReportedNotMet => {
+                    counts.requirements_reported_not_met += 1;
+                }
+                ClosingRequirementStatus::Broken => counts.requirements_broken += 1,
+            }
+        }
+
+        let all_owner_decisions = ro.list_closing_owner_decisions(Some(&review.review_id))?;
+        let mut tests_by_finding: BTreeMap<String, Vec<ClosingFindingTestSummary>> =
+            BTreeMap::new();
+        for t in ro.list_closing_finding_tests(Some(&review.review_id), None)? {
+            tests_by_finding
+                .entry(t.finding_id)
+                .or_default()
+                .push(ClosingFindingTestSummary {
+                    phase: t.phase,
+                    run_number: t.run_number,
+                    commit_sha: t.commit_sha,
+                    command: t.command,
+                    outcome: t.outcome,
+                    passed: t.outcome == CheckOutcomeKind::Passed,
+                    exit_code: t.exit_code,
+                    test_count: t.test_count,
+                    output_extract: t.output_extract,
+                    recorded_at: t.recorded_at,
+                });
+        }
+        let mut open_prd_requirement_findings: u64 = 0;
+        let mut findings = Vec::with_capacity(raw_findings.len());
+        for f in raw_findings {
+            match f.status {
+                ClosingFindingStatus::Confirmed | ClosingFindingStatus::Linked => {
+                    counts.confirmed_open_findings += 1;
+                    if f.requirement_id.is_some() {
+                        open_prd_requirement_findings += 1;
+                    }
+                }
+                ClosingFindingStatus::AwaitingOwner => {
+                    counts.confirmed_open_findings += 1;
+                    counts.awaiting_owner_findings += 1;
+                    if f.requirement_id.is_some() {
+                        open_prd_requirement_findings += 1;
+                    }
+                }
+                ClosingFindingStatus::Unconfirmed => counts.unconfirmed_findings += 1,
+                ClosingFindingStatus::Resolved => counts.resolved_findings += 1,
+                ClosingFindingStatus::LeftByOwner => counts.left_by_owner_findings += 1,
+            }
+
+            let test_runs = tests_by_finding.remove(&f.finding_id).unwrap_or_default();
+            let owner_decision = all_owner_decisions
+                .iter()
+                .rfind(|d| d.finding_id == f.finding_id)
+                .map(|d| ClosingOwnerDecisionSummary {
+                    decision: d.decision,
+                    actor: d.decided_by.to_string(),
+                    reason: d.reason.clone(),
+                    created_task_id: d.created_task_id.clone(),
+                    recorded_at: d.decided_at,
+                });
+
+            findings.push(ClosingFindingDetail {
+                review_id: f.review_id,
+                finding_id: f.finding_id,
+                title: f.title,
+                user_impact: f.user_impact,
+                test_command: f.test_command,
+                status: f.status,
+                broken_requirement_id: f.requirement_id,
+                high_impact: f.high_impact,
+                status_reason: f.status_reason,
+                test_commit_ref: f.test_commit_ref,
+                linked_task_id: f.linked_task_id,
+                disputed_reason: f.disputed_reason,
+                test_runs,
+                owner_decision,
+                recorded_at: f.created_at,
+            });
+        }
+
+        let (state, reason, progress) = match review.status {
+            ClosingReviewStatus::Due | ClosingReviewStatus::Running => {
+                let since = Some(review.created_at);
+                let progress = build_delivery_progress(&waiter, since, now);
+                (
+                    PrdDeliveryState::InReview,
+                    review.reason.clone(),
+                    Some(progress),
+                )
+            }
+            ClosingReviewStatus::NotReviewed => {
+                (PrdDeliveryState::NotReviewed, review.reason.clone(), None)
+            }
+            ClosingReviewStatus::Completed => {
+                if open_prd_requirement_findings > 0 {
+                    let progress = build_delivery_progress(&waiter, Some(review.updated_at), now);
+                    (
+                        PrdDeliveryState::OpenFindings,
+                        Some(format!(
+                            "{open_prd_requirement_findings} open PRD requirement finding(s)"
+                        )),
+                        Some(progress),
+                    )
+                } else {
+                    (PrdDeliveryState::Delivered, None, None)
+                }
+            }
+            ClosingReviewStatus::Superseded => {
+                (PrdDeliveryState::Building, review.reason.clone(), None)
+            }
+        };
+
+        let summary_label = format_delivery_summary_label(state, reason.as_deref(), &counts);
+        return Ok(PrdDeliveryStatus {
+            prd_id: prd_id.clone(),
+            state,
+            summary_label,
+            reason,
+            review_id: Some(review.review_id),
+            approved_revision: Some(review.approved_revision),
+            integrated_commit: Some(review.integrated_commit),
+            progress,
+            counts,
+            requirements: review.requirement_results,
+            findings,
+        });
+    }
+
+    // No active closing review yet: determine whether finished tasks are still waiting to land,
+    // mirroring `assess_prd_closing` / `inspect_task_landing` (direct ancestry + squash/rebase patch-id).
+    let mut unlanded_tasks = Vec::new();
+    let main_ref_oid = resolve_ref_oid(repo_dir, main_ref);
+    for task in &done_tasks {
+        if !is_done_task_landed_readonly(
+            ro,
+            repo_dir,
+            main_ref,
+            main_ref_oid.as_deref(),
+            &task.task_id,
+        )? {
+            unlanded_tasks.push(task.task_id.clone());
+        }
+    }
+
+    let fallback_since = done_tasks.iter().map(|t| t.updated_at).max();
+    let wait_since = waiter
+        .prd_wait_since
+        .get(prd_id.as_str())
+        .copied()
+        .or(fallback_since);
+
+    if !unlanded_tasks.is_empty() {
+        let names: Vec<&str> = unlanded_tasks.iter().map(TaskId::as_str).collect();
+        let reason = Some(format!("waiting for tasks to land: {}", names.join(", ")));
+        let progress = build_delivery_progress(&waiter, wait_since, now);
+        return Ok(PrdDeliveryStatus {
+            prd_id: prd_id.clone(),
+            state: PrdDeliveryState::WaitingToLand,
+            summary_label: PrdDeliveryState::WaitingToLand.label().to_owned(),
+            reason,
+            review_id: None,
+            approved_revision: prd.approved_revision,
+            integrated_commit: None,
+            progress: Some(progress),
+            counts: PrdDeliveryCounts::default(),
+            requirements: Vec::new(),
+            findings: Vec::new(),
+        });
+    }
+
+    // All finished tasks have landed on `main_ref`, and no active closing review has been recorded yet.
+    let reason = Some("no closing review recorded yet".to_owned());
+    let summary_label = format_delivery_summary_label(
+        PrdDeliveryState::NotReviewed,
+        reason.as_deref(),
+        &PrdDeliveryCounts::default(),
+    );
+    let progress = if waiter.running || waiter.last_fetch_at.is_some() {
+        Some(build_delivery_progress(&waiter, wait_since, now))
+    } else {
+        None
+    };
+    Ok(PrdDeliveryStatus {
+        prd_id: prd_id.clone(),
+        state: PrdDeliveryState::NotReviewed,
+        summary_label,
+        reason,
+        review_id: None,
+        approved_revision: prd.approved_revision,
+        integrated_commit: main_ref_oid,
+        progress,
+        counts: PrdDeliveryCounts::default(),
+        requirements: Vec::new(),
+        findings: Vec::new(),
+    })
+}
+
+fn build_delivery_progress(
+    waiter: &ClosingWaiterStatus,
+    since: Option<Timestamp>,
+    now: Timestamp,
+) -> PrdDeliveryProgress {
+    let pending_age_secs = since.map(|ts| {
+        let diff = now
+            .as_datetime()
+            .timestamp()
+            .saturating_sub(ts.as_datetime().timestamp());
+        u64::try_from(diff).unwrap_or(0)
+    });
+    PrdDeliveryProgress {
+        since,
+        pending_age_secs,
+        last_fetch_at: waiter.last_fetch_at,
+        last_fetch_ok: waiter.last_fetch_ok,
+        last_fetch_error: waiter.last_fetch_error.clone(),
+        runner_running: waiter.running,
+    }
+}
+
+fn is_done_task_landed_readonly(
+    ro: &ReadOnlyStore,
+    repo_dir: &Path,
+    main_ref: &str,
+    main_ref_oid: Option<&str>,
+    task_id: &TaskId,
+) -> Result<bool, Refusal> {
+    let checked_commit = ro
+        .list_check_results(Some(task_id))?
+        .into_iter()
+        .rev()
+        .find(|r| r.outcome.is_reusable_pass())
+        .and_then(|r| r.commit_sha);
+    if let Some(recorded) = ro.list_task_landings(Some(task_id))?.into_iter().next() {
+        return Ok(checked_commit.or(recorded.commit_sha).is_some());
+    }
+    let Some(ref oid) = checked_commit else {
+        return Ok(false);
+    };
+    if main_ref_oid.is_none() || !commit_exists_in_repo(repo_dir, oid) {
+        return Ok(false);
+    }
+    let latest_claim = ro.latest_git_claim_for_task(task_id)?;
+    let claim_start = latest_claim
+        .as_ref()
+        .and_then(|c| c.git_context.as_ref())
+        .map(|g| g.start_sha.as_str());
+    let branch_head = latest_claim
+        .as_ref()
+        .and_then(|c| c.branch.as_deref())
+        .and_then(|branch| resolve_ref_oid(repo_dir, &format!("refs/heads/{branch}")));
+    let detected = anvil_git::detect_task_landing(
+        repo_dir,
+        &anvil_git::LandingCheckRequest {
+            main_ref,
+            checked_commit: oid,
+            claim_start_commit: claim_start,
+            branch_head_commit: branch_head.as_deref(),
+            max_main_commits: anvil_git::DEFAULT_MAX_LANDING_SCAN_COMMITS,
+        },
+    )
+    .map_err(|err| Refusal::new(RefusalKind::GitError).with_detail(err.to_string()))?;
+    Ok(matches!(
+        detected,
+        anvil_git::LandingStatus::Landed { .. }
+            | anvil_git::LandingStatus::LandedWithUncheckedCommits { .. }
+    ))
+}
+
+fn format_delivery_summary_label(
+    state: PrdDeliveryState,
+    reason: Option<&str>,
+    counts: &PrdDeliveryCounts,
+) -> String {
+    if state == PrdDeliveryState::NotReviewed {
+        if let Some(r) = reason.map(str::trim).filter(|s| !s.is_empty()) {
+            let detail = r
+                .get(..13)
+                .filter(|prefix| prefix.eq_ignore_ascii_case("not reviewed:"))
+                .map_or(r, |_| r[13..].trim());
+            if detail.is_empty() {
+                return "not reviewed".to_owned();
+            }
+            return format!("not reviewed: {detail}");
+        }
+        return "not reviewed".to_owned();
+    }
+    let mut parts = vec![state.label().to_owned()];
+    if state == PrdDeliveryState::OpenFindings && counts.confirmed_open_findings > 0 {
+        parts.push(format!("{} open", counts.confirmed_open_findings));
+    }
+    if matches!(
+        state,
+        PrdDeliveryState::Delivered | PrdDeliveryState::OpenFindings
+    ) {
+        if counts.requirements_not_shown > 0 {
+            let noun = if counts.requirements_not_shown == 1 {
+                "requirement"
+            } else {
+                "requirements"
+            };
+            parts.push(format!(
+                "{} {noun} not shown",
+                counts.requirements_not_shown
+            ));
+        }
+        if counts.requirements_reported_not_met > 0 {
+            parts.push(format!(
+                "{} reported not met",
+                counts.requirements_reported_not_met
+            ));
+        }
+        if counts.unconfirmed_findings > 0 {
+            let noun = if counts.unconfirmed_findings == 1 {
+                "unconfirmed finding"
+            } else {
+                "unconfirmed findings"
+            };
+            parts.push(format!("{} {noun}", counts.unconfirmed_findings));
+        }
+    }
+    parts.join(", ")
 }

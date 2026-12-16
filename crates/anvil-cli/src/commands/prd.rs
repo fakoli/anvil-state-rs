@@ -132,6 +132,17 @@ pub enum PrdCommand {
         #[arg(long)]
         force: bool,
     },
+    /// Record or inspect a manual closing review for a finished PRD whose work has landed.
+    Close {
+        /// PRD ID (defaults to `--id`, `--prd`, single PRD, or `PRD-default`).
+        id: Option<String>,
+        /// PRD ID flag alternative to the positional argument.
+        #[arg(long = "id", conflicts_with = "id")]
+        id_flag: Option<String>,
+        /// Mainline ref to inspect for landed commits (defaults to `refs/remotes/origin/main`, `main`, `refs/remotes/origin/master`, or `master`, falling back to `main`).
+        #[arg(long)]
+        main_ref: Option<String>,
+    },
 }
 
 #[derive(Debug, Args)]
@@ -1058,6 +1069,17 @@ pub fn handle_prd(
                     text.push_str(&format!("\nNext eligible: {next_str}"));
                 }
             }
+            let closing_main_ref =
+                anvil_actions::closing::resolve_default_closing_main_ref(&ws.repo_root);
+            let delivery = anvil_actions::closing::compute_prd_delivery_status(
+                &store,
+                &ws.repo_root,
+                &closing_main_ref,
+                &prd_id,
+                now,
+            )?;
+            text.push('\n');
+            text.push_str(&super::format_delivery_detail_block(&delivery));
             let (
                 readiness,
                 open_decisions,
@@ -1155,6 +1177,7 @@ pub fn handle_prd(
                 "eligible": eligible,
                 "build_order": prereq_graph.topological_order,
                 "eligible_prds": prereq_graph.eligible_prds,
+                "delivery": super::delivery_status_to_json(&delivery, true),
                 "lineage": lineage,
             });
             if let Some(ref draft_str) = exported_draft_path {
@@ -1330,6 +1353,62 @@ pub fn handle_prd(
                     redact_json_value_preserving_d001_fields(&raw_diff, |_| true);
             }
             Ok((display_text, data))
+        }
+        PrdCommand::Close {
+            id,
+            id_flag,
+            main_ref,
+        } => {
+            let store = Store::open(&ws.state_dir)?;
+            let raw_id = id
+                .as_deref()
+                .or(id_flag.as_deref())
+                .or(global.prd.as_deref());
+            let prd_id = resolve_target_prd(&store, raw_id)?;
+            let actor = resolve_actor(global.actor.as_deref(), "cli:prd")?;
+            let resolved_main_ref = main_ref.unwrap_or_else(|| {
+                anvil_actions::closing::resolve_default_closing_main_ref(&ws.repo_root)
+            });
+            let outcome = anvil_actions::closing::record_manual_closing_due_outcome(
+                &store,
+                &ws.repo_root,
+                &resolved_main_ref,
+                &prd_id,
+                &actor,
+                now,
+            )?;
+            let review = outcome.review;
+            let text = if outcome.created {
+                format!(
+                    "Closing review {} recorded for {} (status={}, rev={}, commit={})",
+                    review.review_id,
+                    review.prd_id,
+                    review.status,
+                    review.approved_revision,
+                    review.integrated_commit
+                )
+            } else {
+                format!(
+                    "Closing review {} already active for {} (status={}, rev={}, commit={})",
+                    review.review_id,
+                    review.prd_id,
+                    review.status,
+                    review.approved_revision,
+                    review.integrated_commit
+                )
+            };
+            let data = json!({
+                "prd_id": review.prd_id,
+                "review_id": review.review_id,
+                "status": review.status,
+                "manual": review.manual,
+                "created": outcome.created,
+                "approved_revision": review.approved_revision,
+                "integrated_commit": review.integrated_commit,
+                "result_key": review.result_key,
+                "main_ref": resolved_main_ref,
+            });
+            Ok((text, data))
         }
     }
 }
