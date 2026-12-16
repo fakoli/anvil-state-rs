@@ -156,58 +156,61 @@ fn t103_write_failure_publishes_neither_proof_nor_done() {
     let (_tmp, store, task_id, wt) = setup_repo_and_claimed_task("grep -q pass marker.txt");
     let config = AnvilConfig::default();
 
-    // Passing a bogus explicit claim_id? Wait: we want the check to run and then the atomic
-    // write to fail. Simulate a write failure by making `events.jsonl` read-only on Unix.
+    // Simulate a write failure by making `events.jsonl` read-only.
+    let events_path = store.state_dir().join("events.jsonl");
+    let orig_perms = fs::metadata(&events_path).expect("meta").permissions();
+    let mut ro = orig_perms.clone();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let events_path = store.state_dir().join("events.jsonl");
-        let orig_perms = fs::metadata(&events_path).expect("meta").permissions();
-        let mut ro = orig_perms.clone();
         ro.set_mode(0o400);
-        fs::set_permissions(&events_path, ro).expect("set read-only");
-
-        let err = submit_automatic_sync(
-            &store,
-            AutoSubmitRequest {
-                task_id: &task_id,
-                claim: None,
-                actor: ActorId::new("builder-1").expect("actor"),
-                session_id: None,
-                add_checks: Vec::new(),
-                replace_check: None,
-                check_only: false,
-                wait: true,
-                fresh: false,
-                timeout_secs: 30,
-                wait_budget: Duration::from_secs(60),
-                working_dir: &wt,
-                config: &config,
-                program_version_override: Some("sh-test".to_owned()),
-            },
-            Timestamp::now(),
-        )
-        .expect_err("write failure must fail submission");
-        assert!(
-            matches!(err.kind, RefusalKind::StoreError | RefusalKind::IoError),
-            "unexpected refusal kind: {:?}",
-            err.kind
-        );
-
-        fs::set_permissions(&events_path, orig_perms).expect("restore perms");
-
-        // Neither proof nor done status was published.
-        let task = store.get_task(&task_id).expect("get task");
-        assert_eq!(task.status, TaskStatus::Claimed);
-        assert!(task.active_claim_id.is_some());
-        let results = store
-            .list_check_results(Some(&task_id))
-            .expect("list check results");
-        assert!(
-            results.is_empty(),
-            "write failure must not publish check proof, found {results:?}"
-        );
     }
+    #[cfg(not(unix))]
+    {
+        ro.set_readonly(true);
+    }
+    fs::set_permissions(&events_path, ro).expect("set read-only");
+
+    let err = submit_automatic_sync(
+        &store,
+        AutoSubmitRequest {
+            task_id: &task_id,
+            claim: None,
+            actor: ActorId::new("builder-1").expect("actor"),
+            session_id: None,
+            add_checks: Vec::new(),
+            replace_check: None,
+            check_only: false,
+            wait: true,
+            fresh: false,
+            timeout_secs: 30,
+            wait_budget: Duration::from_secs(60),
+            working_dir: &wt,
+            config: &config,
+            program_version_override: Some("sh-test".to_owned()),
+        },
+        Timestamp::now(),
+    )
+    .expect_err("write failure must fail submission");
+    assert!(
+        matches!(err.kind, RefusalKind::StoreError | RefusalKind::IoError),
+        "unexpected refusal kind: {:?}",
+        err.kind
+    );
+
+    fs::set_permissions(&events_path, orig_perms).expect("restore perms");
+
+    // Neither proof nor done status was published.
+    let task = store.get_task(&task_id).expect("get task");
+    assert_eq!(task.status, TaskStatus::Claimed);
+    assert!(task.active_claim_id.is_some());
+    let results = store
+        .list_check_results(Some(&task_id))
+        .expect("list check results");
+    assert!(
+        results.is_empty(),
+        "write failure must not publish check proof, found {results:?}"
+    );
 }
 
 #[test]
