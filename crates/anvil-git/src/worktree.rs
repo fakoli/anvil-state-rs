@@ -2012,7 +2012,7 @@ pub fn remove_orphan_worktree(
     let target_path = Path::new(trimmed);
     let target_canonical = canonicalize_local_path(target_path).ok().or_else(|| {
         if !target_path.is_absolute() && !target_path.has_root() {
-            canonicalize_local_path(&repo.canonical_repo_root().join(target_path)).ok()
+            canonicalize_local_path(repo.canonical_repo_root().join(target_path)).ok()
         } else {
             None
         }

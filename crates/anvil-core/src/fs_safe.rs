@@ -192,7 +192,7 @@ pub fn is_windows_unc_path(path: &Path) -> bool {
 /// Canonicalize `path` via [`fs::canonicalize`] and normalize local Windows drive verbatim
 /// prefixes (`\\?\X:\...` -> `X:\...`) so downstream tools such as `git worktree add` accept
 /// local drive paths while network UNC (`\\?\UNC\...`) and volume-GUID paths stay untouched.
-pub fn canonicalize_local_path(path: &Path) -> io::Result<PathBuf> {
+pub fn canonicalize_local_path(path: impl AsRef<Path>) -> io::Result<PathBuf> {
     let canon = fs::canonicalize(path)?;
     Ok(strip_windows_verbatim_drive_prefix(&canon))
 }
