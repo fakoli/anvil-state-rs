@@ -43,6 +43,22 @@ class RunnerTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 runner.parity(actual, changed)
 
+    def test_workspace_child_needs_a_distinct_successful_harness(self):
+        binary, name, _ = runner.RESOLVER
+        marker = f"test {name} ... ok"
+        inner = "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out;"
+        outer = "test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;"
+        nested = f"running 1 test\n{marker}\n{inner}\n{marker}\n"
+        cargo = ("Running tests/workspace_tdd.rs (target/debug/deps/workspace_tdd-0123)\n"
+                 f"running 2 tests\ntest other ... ok\n{nested}{outer}\n")
+        nextest = f"PASS [ 0.04s] {binary} {name}\n  stdout ───\n  running 1 test\n{nested}{inner}\n"
+        for lane, output in (("cargo", cargo), ("nextest", nextest)):
+            runner.verify_child(output, lane)
+            for invalid in (output.replace(marker, "", 1), output + "\n" + marker,
+                            output.replace(inner, ""), output.replace(marker, "test other ... ok")):
+                with self.assertRaises(ValueError):
+                    runner.verify_child(invalid, lane)
+
     def test_cargo_failure_is_not_a_passing_case(self):
         with self.assertRaisesRegex(ValueError, "failed Cargo test"):
             runner.cargo_cases(CARGO.replace(" ... ok", " ... FAILED"), {"cases": "example::cases"})

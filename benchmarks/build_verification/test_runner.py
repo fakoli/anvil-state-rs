@@ -6,6 +6,7 @@ only report.json is portable. Timings cover warm debug workspace tests,
 including doctests. Proof and serial gates qualify both lanes separately.
 """
 import argparse
+from collections import Counter
 from datetime import datetime, timezone
 import hashlib
 import io
@@ -67,10 +68,14 @@ def parity(expected, actual):
     if not expected or len(set(expected)) != len(expected):
         raise TrialError("empty or duplicate control")
     if sorted(expected) != sorted(actual):
-        missing = len(set(expected) - set(actual))
-        extra = len(set(actual) - set(expected))
+        missing = Counter(expected) - Counter(actual)
+        extra = Counter(actual) - Counter(expected)
+        # Only report identifiers from the known inventory, never raw output.
+        affected = [case for case in expected if case in missing or case in extra]
+        labels = [f"{case[0]}::{case[1]}" for case in affected if isinstance(case, tuple)
+                  and re.fullmatch(r"[\w:-]+", case[0]) and re.fullmatch(r"[\w:]+", case[1])]
         raise TrialError(f"inventory mismatch: expected={len(expected)} actual={len(actual)} "
-                         f"missing={missing} extra={extra}")
+                         f"missing={missing.total()} extra={extra.total()} cases={labels[:3]}")
 
 
 def nextest_inventory(suites):
@@ -124,6 +129,40 @@ def nextest_cases(output, discovery, skips):
             seen.append((match[2], match[3], match[1]))
     parity(expected, seen)
     return active
+
+
+# This test re-execs its own binary under --exact with a disposable Rust home.
+# T001 includes both result lines. Distinguish the child from the outer case.
+RESOLVER = ("anvil-actions::workspace_tdd",
+            "shared_resolver_explains_precedence_and_keeps_invalid_config_visible", "ok")
+CHILD = ("child:" + RESOLVER[0], *RESOLVER[1:])
+
+
+def verify_child(output, lane):
+    binary, name, _ = RESOLVER
+    lines = [line.strip() for line in output.replace("\\", "/").splitlines()]
+    inner = "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out;"
+    if lane == "cargo":
+        header = r"Running (?:.*/)?tests/workspace_tdd\.rs .*"
+        boundary = r"Running |Doc-tests "
+        outer = "test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;"
+    else:
+        header = rf"PASS \[[^]]+\]\s+{binary} {name}"
+        boundary = r"(?:PASS|SKIP|FAIL) \["
+        outer = inner
+    headers = [i for i, line in enumerate(lines) if re.fullmatch(header, line)]
+    if len(headers) != 1:
+        raise TrialError("missing or duplicate resolver harness")
+    block = lines[headers[0] + 1:]
+    block = block[:next((i for i, line in enumerate(block) if re.match(boundary, line)), len(block))]
+    if lane == "cargo":
+        if block.count("running 2 tests") != 1:
+            raise TrialError("missing or duplicate resolver outer suite")
+        block = block[block.index("running 2 tests"):]
+    events = [line.split(" finished")[0] for line in block
+              if line == f"test {name} ... ok" or line.startswith("test result:")]
+    if events != [f"test {name} ... ok", inner, f"test {name} ... ok", outer]:
+        raise TrialError("missing, duplicate or unsuccessful resolver child")
 
 
 def download(directory, system):
@@ -180,7 +219,7 @@ def trial(directory, report):
     executable = download(directory, system)
     nextest = [executable, "nextest"]
     candidate = nextest + ["run", "--status-level", "skip", "--show-progress", "none",
-                           "--final-status-level", "none"]
+                           "--final-status-level", "none", "--success-output", "immediate"]
     # Separate every writable target, including the deliberate failure.
     base = {k: v for k, v in os.environ.items()
             if not k.upper().startswith(("NEXTEST_", "CARGO_PROFILE_"))
@@ -233,6 +272,9 @@ def trial(directory, report):
                                         for binary, _, status in active))
     if not report["debug"]["runnable"]:
         raise TrialError("empty debug suite")
+    if RESOLVER not in active:
+        raise TrialError("missing resolver test")
+    active.append(CHILD)
     names_by_profile = ["debug:" + name for _, name, _ in active if name]
 
     def workspace(lane, label):
@@ -240,10 +282,15 @@ def trial(directory, report):
         environment = environments[lane]
         if lane == "cargo":
             output, elapsed = run(directory, label, debug, environment)
+            verify_child(output, lane)
             actual = cargo_cases(output, binaries)
+            if actual.count(RESOLVER) != 2:
+                raise TrialError("expected parent and child Cargo results")
+            actual[actual.index(RESOLVER)] = CHILD
         else:
             output, elapsed = run(directory, label, candidate + debug[2:], environment)
-            actual = nextest_cases(output, discovery, skips)
+            verify_child(output, lane)
+            actual = nextest_cases(output, discovery, skips) + [CHILD]
             output, docs_ms = run(directory, label + "-docs",
                                   ["cargo", "test", "--locked", "--workspace", "--doc",
                                    "--no-fail-fast", "--"] + filters, environment)
