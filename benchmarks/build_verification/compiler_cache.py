@@ -4,6 +4,9 @@ Put the official sccache v0.21.0 x86_64-unknown-linux-musl binary on PATH.
 Archive SHA256 178e37c0b0d48f8f95f72b6ea9e1f2c1327be93822dc98de36d25c851dc65c80.
 Use a short new private path for Unix sockets. Keep logs and local.json local.
 Only this process's temporary cache is eligible. Never import cache artifacts.
+Use a config-free CARGO_HOME with the offline registry and no ancestor Cargo
+config. Set CARGO_HOME explicitly if a custom launcher normally supplies it.
+Collection runs Cargo from the Rust toolchain to avoid launcher overrides.
 
 Run T002's focused binary directly with Cargo timings in fresh targets. No
 doctests, ignored cases, serial gates, proof reuse or workspace closing checks
@@ -88,6 +91,29 @@ def check_inventory(log, expected):
         raise ValueError("Expected exactly the pinned focused tests")
 
 
+def isolate_cargo(tree, env, *other_trees):
+    # Cargo [env] with force=true can override a private socket or cache even
+    # when the invoking process explicitly supplies those variables.
+    tree = tree.resolve()
+    home = (tree / env["CARGO_HOME"]).resolve()
+    directories = {home}
+    for checkout in (tree, *other_trees):
+        checkout = checkout.resolve()
+        directories.update(parent / ".cargo" for parent in (checkout, *checkout.parents))
+    for directory in directories:
+        for name in ("config", "config.toml"):
+            try:
+                (directory / name).lstat()
+            except FileNotFoundError:
+                continue
+            raise ValueError("Ambient Cargo config could redirect the trial")
+    tools = Path(worktrees.output(tree, env, "rustc", "--print", "sysroot")) / "bin"
+    if (not tools.is_absolute() or os.pathsep in str(tools)
+            or not (tools / "cargo").is_file() or not os.access(tools / "cargo", os.X_OK)):
+        raise ValueError("Expected toolchain Cargo")
+    env.update(CARGO_HOME=str(home), PATH=str(tools) + os.pathsep + env["PATH"])
+
+
 def settings_for(tree, env):
     rustc = worktrees.output(tree, env, "rustc", "-vV").splitlines()
     target, = [line.removeprefix("host: ") for line in rustc if line.startswith("host: ")]
@@ -138,7 +164,8 @@ def trial(logs, root, manifests, row, tree, env, settings, expected, binary):
     target = tree.parent / (label + "-build")
     if target.exists():
         raise ValueError("Expected an empty target")
-    env.update(CARGO_INCREMENTAL=settings["incremental"], RUSTFLAGS=settings["rustflags"],
+    env.update(RUSTC_WRAPPER="", RUSTC_WORKSPACE_WRAPPER="",
+               CARGO_INCREMENTAL=settings["incremental"], RUSTFLAGS=settings["rustflags"],
                RUSTC=str(Path(worktrees.output(tree, env, "rustc", "--print", "sysroot")) / "bin/rustc"))
     row.update(target=label, namespace=None, stats=None, outage=None)
     if label.endswith("-control"):
@@ -193,6 +220,7 @@ def collect(logs):
             with tempfile.TemporaryDirectory(dir=private) as scratch:
                 env = worktrees.environment(Path(scratch))
                 edited, fault, _, _ = worktrees.prepare(Path(scratch), env)
+                isolate_cargo(edited, env, fault)
                 settings = settings_for(edited, env)
                 if (any(settings[key] != pinned[key] for key in settings.keys() & pinned.keys())
                         or evidence.setdefault("settings", settings) != settings):

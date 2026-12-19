@@ -1,6 +1,7 @@
 """Offline validation of the isolated compiler cache experiment."""
 import copy
 import json
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -50,13 +51,15 @@ class CacheTests(unittest.TestCase):
                         {}, settings, {}, "sccache")
             command.assert_called_once()
             measure.assert_called_once()
-            self.assertNotIn("RUSTC_WRAPPER", measure.call_args.args[3])
+            self.assertEqual(measure.call_args.args[3]["RUSTC_WRAPPER"], "")
+            self.assertEqual(measure.call_args.args[3]["RUSTC_WORKSPACE_WRAPPER"], "")
             self.assertEqual(row["outage"], trial.OUTAGE)
             self.assertIsNone(row["namespace"])
 
     def test_failed_start_runs_unwrapped_cargo_and_preserves_its_status(self):
         def failed_control(logs, row, tree, env, target, expected):
-            self.assertNotIn("RUSTC_WRAPPER", env)
+            self.assertEqual(env["RUSTC_WRAPPER"], "")
+            self.assertEqual(env["RUSTC_WORKSPACE_WRAPPER"], "")
             self.assertNotIn("SCCACHE_DIR", env)
             self.assertFalse(target.exists())
             row.update(exit_code=101, failed=["fixture"])
@@ -72,6 +75,46 @@ class CacheTests(unittest.TestCase):
             self.assertEqual(row["exit_code"], 101)
             self.assertEqual(row["outage"], "private server failed to start")
             self.assertIsNone(row["namespace"])
+
+    def test_only_candidate_can_wrap_rustc(self):
+        with (tempfile.TemporaryDirectory() as temporary,
+              patch.object(trial.worktrees, "output", return_value="sysroot"),
+              patch.object(Path, "is_socket", return_value=True),
+              patch.object(trial, "statistics"), patch.object(trial, "measure") as measure):
+            directory = Path(temporary)
+            settings = {"incremental": "1", "allow_incremental": "1", "rustflags": ""}
+            for label, wrapper in (("1-control", ""), ("1-cached", "sccache")):
+                env = {"RUSTC_WRAPPER": "other", "RUSTC_WORKSPACE_WRAPPER": "nested"}
+                trial.trial(directory, directory, {}, {"id": label}, directory / "tree",
+                            env, settings, {}, "sccache")
+                measured = measure.call_args.args[3]
+                self.assertEqual(measured["RUSTC_WRAPPER"], wrapper)
+                self.assertEqual(measured["RUSTC_WORKSPACE_WRAPPER"], "")
+
+    def test_cargo_home_and_ancestor_redirects_block_collection_before_cargo_or_sccache(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            tree = root / "source"
+            home = root / "cargo-home"
+            env = {"CARGO_HOME": str(home), "PATH": str(root / "launcher")}
+            for directory in (home, tree / ".cargo", root / ".cargo"):
+                directory.mkdir(parents=True)
+                for name in ("config", "config.toml"):
+                    config = directory / name
+                    config.write_text('[env]\nSCCACHE_DIR = { value = "shared", force = true }\n'
+                                      'SCCACHE_SERVER_UDS = { value = "shared.sock", force = true }\n')
+                    with (self.subTest(path=config), patch.object(trial.worktrees, "output") as command,
+                          self.assertRaisesRegex(ValueError, "Cargo config")):
+                        trial.isolate_cargo(tree, env)
+                    command.assert_not_called()
+                    config.unlink()
+            binary = root / "toolchain/bin/cargo"
+            binary.parent.mkdir(parents=True)
+            binary.touch(mode=0o755)
+            with patch.object(trial.worktrees, "output", return_value=str(root / "toolchain")):
+                trial.isolate_cargo(tree, env)
+            self.assertEqual(env["PATH"].split(os.pathsep)[0], str(binary.parent))
+            self.assertEqual(env["CARGO_HOME"], str(home))
 
     def test_ignored_missing_duplicate_and_extra_tests_are_rejected(self):
         names = ["a", "b"]
