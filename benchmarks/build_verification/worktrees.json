@@ -1,0 +1,712 @@
+{
+  "evidence_id": "bc398fe8c7329462cdf6f125181c94ea09b46d4b0d783e0854800825b92bace1",
+  "summary": {
+    "setup": {
+      "count": 5,
+      "median_ms": 1158,
+      "min_ms": 1109,
+      "max_ms": 1170
+    },
+    "cleanup": {
+      "count": 5,
+      "median_ms": 1148,
+      "min_ms": 1025,
+      "max_ms": 1193
+    },
+    "focused": {
+      "count": 5,
+      "median_ms": 21407,
+      "min_ms": 21346,
+      "max_ms": 21748
+    },
+    "workspace": {
+      "count": 0,
+      "median_ms": null,
+      "min_ms": null,
+      "max_ms": null
+    },
+    "fresh": {
+      "count": 5,
+      "median_ms": 3546,
+      "min_ms": 3497,
+      "max_ms": 3588
+    },
+    "reuse": {
+      "count": 5,
+      "median_ms": 44,
+      "min_ms": 39,
+      "max_ms": 52
+    },
+    "repeat_minus_focused_ms": [
+      -17758,
+      -17815,
+      -17962,
+      -17836,
+      -18237
+    ],
+    "workspace_attempts": {
+      "count": 5,
+      "median_ms": 140725,
+      "min_ms": 137535,
+      "max_ms": 142489
+    },
+    "workspace_minus_focused_ms": {},
+    "runner_minutes": 22.514,
+    "cache_hit_rate": null,
+    "transferred_bytes": 0,
+    "failures": 6,
+    "interrupted": 2,
+    "excluded": {
+      "preflight-1": "Fail-fast workspace stopped before full inventory, fault and repeats",
+      "preflight-2": "Collector rejected dirty worktree after workspace run before fault and repeats",
+      "preflight-3": "Collector rejected dirty worktree after workspace run before fault and repeats",
+      "1-workspace": [
+        "mcp_stdio_warm_round_trip_latency_stays_under_20ms_p95"
+      ],
+      "2-workspace": [
+        "mcp_stdio_warm_round_trip_latency_stays_under_20ms_p95"
+      ],
+      "3-workspace": [
+        "large_log_50k_events_cli_status_next_claim_under_250ms",
+        "mcp_stdio_warm_round_trip_latency_stays_under_20ms_p95"
+      ],
+      "4-workspace": [
+        "mcp_stdio_warm_round_trip_latency_stays_under_20ms_p95"
+      ],
+      "5-workspace": [
+        "large_log_50k_events_cli_status_next_claim_under_250ms",
+        "mcp_stdio_warm_round_trip_latency_stays_under_20ms_p95"
+      ]
+    },
+    "retries": 0,
+    "workspace_comparison_complete": false,
+    "proof_reuses": 5,
+    "detected_faults": 5
+  },
+  "evidence": {
+    "settings": {
+      "sha": "ac5c93d8c0fc02972d1fd643b3a11e618f3ab7a0",
+      "source": "crates/anvil-cli/src/main.rs",
+      "edit_sha256": "0d254fefdb75ced401d8c17ed4a1c616cb14f7086adf6dbab44ff0417d513255",
+      "lockfiles": {
+        "Cargo.lock": "9fb741b4fb2fd35b51769dfe47b0463960854ce8822167c263decba28c26eea4",
+        "apps/web/package-lock.json": "2e2204ebd071a3ff4eec24ba82cbb8d1bdf8c389c722d3962be36898a4ea1c2f"
+      },
+      "platform": "Linux",
+      "architecture": "x86_64",
+      "logical_cpus": 36,
+      "rustc": [
+        "rustc 1.98.1 (48a229cea 2026-09-01)",
+        "binary: rustc",
+        "commit-hash: 48a229ceaefd4985c50990b14116b6d856af0985",
+        "commit-date: 2026-09-01",
+        "host: x86_64-unknown-linux-gnu",
+        "release: 1.98.1",
+        "LLVM version: 22.1.8"
+      ],
+      "cargo": "cargo 1.98.1 (797e8a9bc 2026-08-05)",
+      "anvil": "anvil-rs 0.1.0",
+      "anvil_sha256": "ae60b590f7c50453e1d3f168dfda92197ce55d3ffa7b4de19ada9c9c80e95fd5",
+      "profile": "test",
+      "jobs": 16,
+      "python_bytecode": false,
+      "cache": "empty targets per sample, offline registry",
+      "focused": "cargo test --locked -p anvil-cli --bin anvil-rs",
+      "workspace": "cargo test --locked --workspace --no-fail-fast --timings",
+      "fault": "cargo test --locked -p anvil-cli --bin anvil-rs --timings"
+    },
+    "samples": [
+      {
+        "started_at": "2026-12-19T09:15:32.426315Z",
+        "completed_at": "2026-12-19T09:18:43.400977Z",
+        "setup_ms": 1151,
+        "cleanup_ms": 1168,
+        "checks": [
+          {
+            "id": "1-focused",
+            "kind": "focused",
+            "started_at": "2026-12-19T09:15:33.654858Z",
+            "completed_at": "2026-12-19T09:15:55.000901Z",
+            "elapsed_ms": 21346,
+            "log_sha256": "3d1e4a037c5957adac75ad52d3d5c34191234b46e6bf0a81efc9c6830e952f5b",
+            "exit_code": 0,
+            "reused": false,
+            "attempts": 1,
+            "commit": "1876a30cf63229385ad8cb98537a77ff95d31493",
+            "tree": "f7415d26821eaace6b6ab08005bb19521b37fe8c",
+            "inventory": "a4dd20b50beed912347726bbff93280988359ac13a3d0fc3869d14be4e7e8985",
+            "discovered": 14,
+            "executed": 14,
+            "failed": [],
+            "target": "1/task"
+          },
+          {
+            "id": "1-workspace",
+            "kind": "workspace",
+            "started_at": "2026-12-19T09:15:55.035811Z",
+            "completed_at": "2026-12-19T09:18:17.524882Z",
+            "elapsed_ms": 142489,
+            "log_sha256": "6e2099a175b1c3d033e28a2b191d4b9d53dc2d90a899c1ee73f961cf516c7a37",
+            "exit_code": 101,
+            "reused": false,
+            "attempts": 1,
+            "commit": "1876a30cf63229385ad8cb98537a77ff95d31493",
+            "tree": "f7415d26821eaace6b6ab08005bb19521b37fe8c",
+            "timing_sha256": "235b6a7557b81d565027b0c5d2cbefd2d2fb171443dc2f30c827d56e4cf4bcca",
+            "inventory": "084333a7f84a912852a27789ba0417b97251425614c30e12dc10ccfe6556d4ea",
+            "discovered": 946,
+            "executed": 945,
+            "failed": [
+              "mcp_stdio_warm_round_trip_latency_stays_under_20ms_p95"
+            ],
+            "target": "1/closing"
+          },
+          {
+            "id": "1-fault",
+            "kind": "fault",
+            "started_at": "2026-12-19T09:18:17.554956Z",
+            "completed_at": "2026-12-19T09:18:38.578517Z",
+            "elapsed_ms": 21024,
+            "log_sha256": "26097bc9feed4a7966397ba751218149ab1c65122c05785abbf3150d150ae831",
+            "exit_code": 101,
+            "reused": false,
+            "attempts": 1,
+            "commit": "18eb9a55b8972a13d95544d2ed2e0d70687631e0",
+            "tree": "8a152957b9e5cdf0a086fffd9ede5c5a57c13e7d",
+            "timing_sha256": "860dd3c228d112073e700cf60beb1d6351057aa5b3a1a53aaa1ee2e839905ce9",
+            "inventory": "a4dd20b50beed912347726bbff93280988359ac13a3d0fc3869d14be4e7e8985",
+            "discovered": 14,
+            "executed": 14,
+            "failed": [
+              "tests::registered_commands_match_the_help_groups"
+            ],
+            "target": "1/changed-test"
+          },
+          {
+            "id": "1-fresh",
+            "kind": "fresh",
+            "started_at": "2026-12-19T09:18:38.585455Z",
+            "completed_at": "2026-12-19T09:18:42.173627Z",
+            "elapsed_ms": 3588,
+            "log_sha256": "38fbfdd56c8c6b33ffec17c8afaaa10373907a1d013040298c27ce4ad3d14495",
+            "exit_code": 0,
+            "reused": false,
+            "attempts": 1,
+            "commit": "1876a30cf63229385ad8cb98537a77ff95d31493",
+            "tree": "f7415d26821eaace6b6ab08005bb19521b37fe8c",
+            "inventory": "a4dd20b50beed912347726bbff93280988359ac13a3d0fc3869d14be4e7e8985",
+            "discovered": 14,
+            "executed": 14,
+            "failed": [],
+            "target": "1/task"
+          },
+          {
+            "id": "1-reuse",
+            "kind": "reuse",
+            "started_at": "2026-12-19T09:18:42.182515Z",
+            "completed_at": "2026-12-19T09:18:42.226755Z",
+            "elapsed_ms": 44,
+            "log_sha256": "858acf98516a664de5d648c54a73eaffd28d042234941fbc101aa2b8e805e77e",
+            "exit_code": 0,
+            "reused": true,
+            "attempts": 1,
+            "commit": "1876a30cf63229385ad8cb98537a77ff95d31493",
+            "tree": "f7415d26821eaace6b6ab08005bb19521b37fe8c",
+            "inventory": "a4dd20b50beed912347726bbff93280988359ac13a3d0fc3869d14be4e7e8985",
+            "discovered": 14,
+            "executed": 0,
+            "failed": [],
+            "target": "1/task"
+          }
+        ]
+      },
+      {
+        "started_at": "2026-12-19T09:18:43.401227Z",
+        "completed_at": "2026-12-19T09:21:53.978023Z",
+        "setup_ms": 1167,
+        "cleanup_ms": 1025,
+        "checks": [
+          {
+            "id": "2-workspace",
+            "kind": "workspace",
+            "started_at": "2026-12-19T09:18:44.644624Z",
+            "completed_at": "2026-12-19T09:21:06.997341Z",
+            "elapsed_ms": 142353,
+            "log_sha256": "34822bcb06f25563dba21df339d88dea05768ee7c341a0c15e005468fadf1466",
+            "exit_code": 101,
+            "reused": false,
+            "attempts": 1,
+            "commit": "1876a30cf63229385ad8cb98537a77ff95d31493",
+            "tree": "f7415d26821eaace6b6ab08005bb19521b37fe8c",
+            "timing_sha256": "66cf33bf8140a2155ce1c609e5d6f739856f233fa2d0ff71ba1999024360832c",
+            "inventory": "084333a7f84a912852a27789ba0417b97251425614c30e12dc10ccfe6556d4ea",
+            "discovered": 946,
+            "executed": 945,
+            "failed": [
+              "mcp_stdio_warm_round_trip_latency_stays_under_20ms_p95"
+            ],
+            "target": "2/closing"
+          },
+          {
+            "id": "2-focused",
+            "kind": "focused",
+            "started_at": "2026-12-19T09:21:07.042375Z",
+            "completed_at": "2026-12-19T09:21:28.403198Z",
+            "elapsed_ms": 21361,
+            "log_sha256": "c2adb32aec8a8281e37b48909c73b1828d3405a8301ddafd1fcc7372c176ec97",
+            "exit_code": 0,
+            "reused": false,
+            "attempts": 1,
+            "commit": "1876a30cf63229385ad8cb98537a77ff95d31493",
+            "tree": "f7415d26821eaace6b6ab08005bb19521b37fe8c",
+            "inventory": "a4dd20b50beed912347726bbff93280988359ac13a3d0fc3869d14be4e7e8985",
+            "discovered": 14,
+            "executed": 14,
+            "failed": [],
+            "target": "2/task"
+          },
+          {
+            "id": "2-fault",
+            "kind": "fault",
+            "started_at": "2026-12-19T09:21:28.438599Z",
+            "completed_at": "2026-12-19T09:21:49.345162Z",
+            "elapsed_ms": 20907,
+            "log_sha256": "25977d0d0497b71b2bfda69837baca0591b95051f234ad0aea84d85718769643",
+            "exit_code": 101,
+            "reused": false,
+            "attempts": 1,
+            "commit": "18eb9a55b8972a13d95544d2ed2e0d70687631e0",
+            "tree": "8a152957b9e5cdf0a086fffd9ede5c5a57c13e7d",
+            "timing_sha256": "8241137b1fc367970e3cb14c7b2a637c777c9a03f6968e74e317710aa19c5cf9",
+            "inventory": "a4dd20b50beed912347726bbff93280988359ac13a3d0fc3869d14be4e7e8985",
+            "discovered": 14,
+            "executed": 14,
+            "failed": [
+              "tests::registered_commands_match_the_help_groups"
+            ],
+            "target": "2/changed-test"
+          },
+          {
+            "id": "2-reuse",
+            "kind": "reuse",
+            "started_at": "2026-12-19T09:21:49.351975Z",
+            "completed_at": "2026-12-19T09:21:49.391007Z",
+            "elapsed_ms": 39,
+            "log_sha256": "48155c49910da65bad3df1aba696be10525b2ff3c76b21f22a129bf883a918d1",
+            "exit_code": 0,
+            "reused": true,
+            "attempts": 1,
+            "commit": "1876a30cf63229385ad8cb98537a77ff95d31493",
+            "tree": "f7415d26821eaace6b6ab08005bb19521b37fe8c",
+            "inventory": "a4dd20b50beed912347726bbff93280988359ac13a3d0fc3869d14be4e7e8985",
+            "discovered": 14,
+            "executed": 0,
+            "failed": [],
+            "target": "2/task"
+          },
+          {
+            "id": "2-fresh",
+            "kind": "fresh",
+            "started_at": "2026-12-19T09:21:49.397430Z",
+            "completed_at": "2026-12-19T09:21:52.943807Z",
+            "elapsed_ms": 3546,
+            "log_sha256": "79af257bd4d72c0a66c45f6629ad8a50b1944d97f7b8c7e6305681afd6338ae7",
+            "exit_code": 0,
+            "reused": false,
+            "attempts": 1,
+            "commit": "1876a30cf63229385ad8cb98537a77ff95d31493",
+            "tree": "f7415d26821eaace6b6ab08005bb19521b37fe8c",
+            "inventory": "a4dd20b50beed912347726bbff93280988359ac13a3d0fc3869d14be4e7e8985",
+            "discovered": 14,
+            "executed": 14,
+            "failed": [],
+            "target": "2/task"
+          }
+        ]
+      },
+      {
+        "started_at": "2026-12-19T09:21:53.978235Z",
+        "completed_at": "2026-12-19T09:25:03.449403Z",
+        "setup_ms": 1170,
+        "cleanup_ms": 1193,
+        "checks": [
+          {
+            "id": "3-focused",
+            "kind": "focused",
+            "started_at": "2026-12-19T09:21:55.219390Z",
+            "completed_at": "2026-12-19T09:22:16.678158Z",
+            "elapsed_ms": 21459,
+            "log_sha256": "bef3ebefdf5c84dbd5c0a3a90b0fa10a3e77ff1fde06dafb19eec9de54005d67",
+            "exit_code": 0,
+            "reused": false,
+            "attempts": 1,
+            "commit": "1876a30cf63229385ad8cb98537a77ff95d31493",
+            "tree": "f7415d26821eaace6b6ab08005bb19521b37fe8c",
+            "inventory": "a4dd20b50beed912347726bbff93280988359ac13a3d0fc3869d14be4e7e8985",
+            "discovered": 14,
+            "executed": 14,
+            "failed": [],
+            "target": "3/task"
+          },
+          {
+            "id": "3-workspace",
+            "kind": "workspace",
+            "started_at": "2026-12-19T09:22:16.698202Z",
+            "completed_at": "2026-12-19T09:24:37.423547Z",
+            "elapsed_ms": 140725,
+            "log_sha256": "be644debecf2f50b00265e00b4932f0d7e1cf10e5c36a2fed9783f1c40ed227f",
+            "exit_code": 101,
+            "reused": false,
+            "attempts": 1,
+            "commit": "1876a30cf63229385ad8cb98537a77ff95d31493",
+            "tree": "f7415d26821eaace6b6ab08005bb19521b37fe8c",
+            "timing_sha256": "c032eb3ef0b2864566addf8fea8cd0dac59f33e575b9b7dbe4e12c279d53acc6",
+            "inventory": "084333a7f84a912852a27789ba0417b97251425614c30e12dc10ccfe6556d4ea",
+            "discovered": 946,
+            "executed": 945,
+            "failed": [
+              "large_log_50k_events_cli_status_next_claim_under_250ms",
+              "mcp_stdio_warm_round_trip_latency_stays_under_20ms_p95"
+            ],
+            "target": "3/closing"
+          },
+          {
+            "id": "3-fault",
+            "kind": "fault",
+            "started_at": "2026-12-19T09:24:37.458710Z",
+            "completed_at": "2026-12-19T09:24:58.683637Z",
+            "elapsed_ms": 21225,
+            "log_sha256": "19d97bd069d6d42e964d5a3a4ca67854df1a52b42484353644a4a61eb681ce4c",
+            "exit_code": 101,
+            "reused": false,
+            "attempts": 1,
+            "commit": "18eb9a55b8972a13d95544d2ed2e0d70687631e0",
+            "tree": "8a152957b9e5cdf0a086fffd9ede5c5a57c13e7d",
+            "timing_sha256": "fb60bc193faf31a4ace2eb46dc2137ff6bb549a922d0e411d2d9c59c94e60144",
+            "inventory": "a4dd20b50beed912347726bbff93280988359ac13a3d0fc3869d14be4e7e8985",
+            "discovered": 14,
+            "executed": 14,
+            "failed": [
+              "tests::registered_commands_match_the_help_groups"
+            ],
+            "target": "3/changed-test"
+          },
+          {
+            "id": "3-fresh",
+            "kind": "fresh",
+            "started_at": "2026-12-19T09:24:58.691166Z",
+            "completed_at": "2026-12-19T09:25:02.187826Z",
+            "elapsed_ms": 3497,
+            "log_sha256": "f126691ad7dea7ad50c7d3a066234e48880c71eb5ac44ccf57b33a6462af15cb",
+            "exit_code": 0,
+            "reused": false,
+            "attempts": 1,
+            "commit": "1876a30cf63229385ad8cb98537a77ff95d31493",
+            "tree": "f7415d26821eaace6b6ab08005bb19521b37fe8c",
+            "inventory": "a4dd20b50beed912347726bbff93280988359ac13a3d0fc3869d14be4e7e8985",
+            "discovered": 14,
+            "executed": 14,
+            "failed": [],
+            "target": "3/task"
+          },
+          {
+            "id": "3-reuse",
+            "kind": "reuse",
+            "started_at": "2026-12-19T09:25:02.197489Z",
+            "completed_at": "2026-12-19T09:25:02.249875Z",
+            "elapsed_ms": 52,
+            "log_sha256": "8e0a2f3fb3100c96470ffe3613937c0a73abc5899cc41f5c7865d8223f636ea6",
+            "exit_code": 0,
+            "reused": true,
+            "attempts": 1,
+            "commit": "1876a30cf63229385ad8cb98537a77ff95d31493",
+            "tree": "f7415d26821eaace6b6ab08005bb19521b37fe8c",
+            "inventory": "a4dd20b50beed912347726bbff93280988359ac13a3d0fc3869d14be4e7e8985",
+            "discovered": 14,
+            "executed": 0,
+            "failed": [],
+            "target": "3/task"
+          }
+        ]
+      },
+      {
+        "started_at": "2026-12-19T09:25:03.449854Z",
+        "completed_at": "2026-12-19T09:28:11.429599Z",
+        "setup_ms": 1109,
+        "cleanup_ms": 1148,
+        "checks": [
+          {
+            "id": "4-workspace",
+            "kind": "workspace",
+            "started_at": "2026-12-19T09:25:04.623874Z",
+            "completed_at": "2026-12-19T09:27:24.111114Z",
+            "elapsed_ms": 139487,
+            "log_sha256": "f7bebd0b709257639acd2dfc2bc2fcdcc6340eb48ddd172888edec93941daa2a",
+            "exit_code": 101,
+            "reused": false,
+            "attempts": 1,
+            "commit": "1876a30cf63229385ad8cb98537a77ff95d31493",
+            "tree": "f7415d26821eaace6b6ab08005bb19521b37fe8c",
+            "timing_sha256": "475b9461c7d03e5db26d4971edbf335fa8b96370562b783a3746710b25418ed5",
+            "inventory": "084333a7f84a912852a27789ba0417b97251425614c30e12dc10ccfe6556d4ea",
+            "discovered": 946,
+            "executed": 945,
+            "failed": [
+              "mcp_stdio_warm_round_trip_latency_stays_under_20ms_p95"
+            ],
+            "target": "4/closing"
+          },
+          {
+            "id": "4-focused",
+            "kind": "focused",
+            "started_at": "2026-12-19T09:27:24.148625Z",
+            "completed_at": "2026-12-19T09:27:45.555441Z",
+            "elapsed_ms": 21407,
+            "log_sha256": "94e49f3b293cbe7caa62aa5902d2d9084ea558a30abc6b579d8742a2e73ca228",
+            "exit_code": 0,
+            "reused": false,
+            "attempts": 1,
+            "commit": "1876a30cf63229385ad8cb98537a77ff95d31493",
+            "tree": "f7415d26821eaace6b6ab08005bb19521b37fe8c",
+            "inventory": "a4dd20b50beed912347726bbff93280988359ac13a3d0fc3869d14be4e7e8985",
+            "discovered": 14,
+            "executed": 14,
+            "failed": [],
+            "target": "4/task"
+          },
+          {
+            "id": "4-fault",
+            "kind": "fault",
+            "started_at": "2026-12-19T09:27:45.583329Z",
+            "completed_at": "2026-12-19T09:28:06.647133Z",
+            "elapsed_ms": 21064,
+            "log_sha256": "654b7dda857f047f6f9372628584a953ed22784fdfdcad4dd581e5e70cf67232",
+            "exit_code": 101,
+            "reused": false,
+            "attempts": 1,
+            "commit": "18eb9a55b8972a13d95544d2ed2e0d70687631e0",
+            "tree": "8a152957b9e5cdf0a086fffd9ede5c5a57c13e7d",
+            "timing_sha256": "454edac805e483ec764e33854e62e3642615352591bbb7068460d6ab2c9976d1",
+            "inventory": "a4dd20b50beed912347726bbff93280988359ac13a3d0fc3869d14be4e7e8985",
+            "discovered": 14,
+            "executed": 14,
+            "failed": [
+              "tests::registered_commands_match_the_help_groups"
+            ],
+            "target": "4/changed-test"
+          },
+          {
+            "id": "4-reuse",
+            "kind": "reuse",
+            "started_at": "2026-12-19T09:28:06.654224Z",
+            "completed_at": "2026-12-19T09:28:06.694588Z",
+            "elapsed_ms": 40,
+            "log_sha256": "ce07e9cbb3cb582a221818bbfc58e581ad2dbd77ca54cdef71b65dd2b6dcc23e",
+            "exit_code": 0,
+            "reused": true,
+            "attempts": 1,
+            "commit": "1876a30cf63229385ad8cb98537a77ff95d31493",
+            "tree": "f7415d26821eaace6b6ab08005bb19521b37fe8c",
+            "inventory": "a4dd20b50beed912347726bbff93280988359ac13a3d0fc3869d14be4e7e8985",
+            "discovered": 14,
+            "executed": 0,
+            "failed": [],
+            "target": "4/task"
+          },
+          {
+            "id": "4-fresh",
+            "kind": "fresh",
+            "started_at": "2026-12-19T09:28:06.706252Z",
+            "completed_at": "2026-12-19T09:28:10.276800Z",
+            "elapsed_ms": 3571,
+            "log_sha256": "9ccc383107215b470746a76215271a701c47a2a51bc9b804feb7a2974859beb9",
+            "exit_code": 0,
+            "reused": false,
+            "attempts": 1,
+            "commit": "1876a30cf63229385ad8cb98537a77ff95d31493",
+            "tree": "f7415d26821eaace6b6ab08005bb19521b37fe8c",
+            "inventory": "a4dd20b50beed912347726bbff93280988359ac13a3d0fc3869d14be4e7e8985",
+            "discovered": 14,
+            "executed": 14,
+            "failed": [],
+            "target": "4/task"
+          }
+        ]
+      },
+      {
+        "started_at": "2026-12-19T09:28:11.429829Z",
+        "completed_at": "2026-12-19T09:31:17.966078Z",
+        "setup_ms": 1158,
+        "cleanup_ms": 1129,
+        "checks": [
+          {
+            "id": "5-focused",
+            "kind": "focused",
+            "started_at": "2026-12-19T09:28:12.654207Z",
+            "completed_at": "2026-12-19T09:28:34.401799Z",
+            "elapsed_ms": 21748,
+            "log_sha256": "7b7b4bb0fd564cd6d40a0b523cd8667b1b78386cdb607266c32b41ce4d54eb1b",
+            "exit_code": 0,
+            "reused": false,
+            "attempts": 1,
+            "commit": "1876a30cf63229385ad8cb98537a77ff95d31493",
+            "tree": "f7415d26821eaace6b6ab08005bb19521b37fe8c",
+            "inventory": "a4dd20b50beed912347726bbff93280988359ac13a3d0fc3869d14be4e7e8985",
+            "discovered": 14,
+            "executed": 14,
+            "failed": [],
+            "target": "5/task"
+          },
+          {
+            "id": "5-workspace",
+            "kind": "workspace",
+            "started_at": "2026-12-19T09:28:34.432034Z",
+            "completed_at": "2026-12-19T09:30:51.967106Z",
+            "elapsed_ms": 137535,
+            "log_sha256": "4e985cfde6fb5dbc5f88da410c853534e408ca7df78c2d9d7b7eb6811fd7ae71",
+            "exit_code": 101,
+            "reused": false,
+            "attempts": 1,
+            "commit": "1876a30cf63229385ad8cb98537a77ff95d31493",
+            "tree": "f7415d26821eaace6b6ab08005bb19521b37fe8c",
+            "timing_sha256": "432746f01cf71169d6564853fe416095028b9180c006d9fb3c4f3caf5630bab9",
+            "inventory": "084333a7f84a912852a27789ba0417b97251425614c30e12dc10ccfe6556d4ea",
+            "discovered": 946,
+            "executed": 945,
+            "failed": [
+              "large_log_50k_events_cli_status_next_claim_under_250ms",
+              "mcp_stdio_warm_round_trip_latency_stays_under_20ms_p95"
+            ],
+            "target": "5/closing"
+          },
+          {
+            "id": "5-fault",
+            "kind": "fault",
+            "started_at": "2026-12-19T09:30:52.010488Z",
+            "completed_at": "2026-12-19T09:31:13.252340Z",
+            "elapsed_ms": 21242,
+            "log_sha256": "6a86337b10f9a6a97e7b9067462fba8c7df0dffadc1c489e3465ad4e05fa0225",
+            "exit_code": 101,
+            "reused": false,
+            "attempts": 1,
+            "commit": "18eb9a55b8972a13d95544d2ed2e0d70687631e0",
+            "tree": "8a152957b9e5cdf0a086fffd9ede5c5a57c13e7d",
+            "timing_sha256": "f6f70fbcb19fd5ed11d3833571abca00e1a313d39d9345ae2a6305923b64a953",
+            "inventory": "a4dd20b50beed912347726bbff93280988359ac13a3d0fc3869d14be4e7e8985",
+            "discovered": 14,
+            "executed": 14,
+            "failed": [
+              "tests::registered_commands_match_the_help_groups"
+            ],
+            "target": "5/changed-test"
+          },
+          {
+            "id": "5-fresh",
+            "kind": "fresh",
+            "started_at": "2026-12-19T09:31:13.258917Z",
+            "completed_at": "2026-12-19T09:31:16.770173Z",
+            "elapsed_ms": 3511,
+            "log_sha256": "75ebcac193d3d2ad33631c63f900919f321de4b2d0c7ef91afb01855146843be",
+            "exit_code": 0,
+            "reused": false,
+            "attempts": 1,
+            "commit": "1876a30cf63229385ad8cb98537a77ff95d31493",
+            "tree": "f7415d26821eaace6b6ab08005bb19521b37fe8c",
+            "inventory": "a4dd20b50beed912347726bbff93280988359ac13a3d0fc3869d14be4e7e8985",
+            "discovered": 14,
+            "executed": 14,
+            "failed": [],
+            "target": "5/task"
+          },
+          {
+            "id": "5-reuse",
+            "kind": "reuse",
+            "started_at": "2026-12-19T09:31:16.780975Z",
+            "completed_at": "2026-12-19T09:31:16.827657Z",
+            "elapsed_ms": 47,
+            "log_sha256": "068649585e07174e58b3695158b849e50fb792e96fe37d8cf01441dd4ec190f8",
+            "exit_code": 0,
+            "reused": true,
+            "attempts": 1,
+            "commit": "1876a30cf63229385ad8cb98537a77ff95d31493",
+            "tree": "f7415d26821eaace6b6ab08005bb19521b37fe8c",
+            "inventory": "a4dd20b50beed912347726bbff93280988359ac13a3d0fc3869d14be4e7e8985",
+            "discovered": 14,
+            "executed": 0,
+            "failed": [],
+            "target": "5/task"
+          }
+        ]
+      }
+    ],
+    "preflights": [
+      {
+        "id": "preflight-1",
+        "started_at": "2026-12-19T09:07:56.876Z",
+        "completed_at": "2026-12-19T09:09:13.302Z",
+        "source": "trial1.log",
+        "log_sha256": "bf1221bc2e46f8822e3c47304af9543508becbc50718b342373409de2b39782a",
+        "clock": "Private log birth to last modification UTC, rounded down to milliseconds",
+        "commit": "1876a30cf63229385ad8cb98537a77ff95d31493",
+        "tree": "f7415d26821eaace6b6ab08005bb19521b37fe8c",
+        "focused_exit_code": 0,
+        "focused_test_count": 14,
+        "focused_log_sha256": "e69182671482e4c75b7a123768d3a28168c490df1e605b228933bf89161b028b",
+        "workspace": "cargo test --locked --workspace --timings",
+        "workspace_started_at": "2026-12-19T09:08:19.553Z",
+        "workspace_completed_at": "2026-12-19T09:09:12.337Z",
+        "workspace_log_sha256": "5a091675d795a1697debeb1b0de3a03b1fabf0af66c921b4b914f328df3c9cf6",
+        "workspace_exit_code": 101,
+        "failed": [
+          "large_log_50k_events_cli_status_next_claim_under_250ms"
+        ],
+        "workspace_executed": 314,
+        "exclusion": "Fail-fast workspace stopped before full inventory, fault and repeats",
+        "latency_ms": 293.668162,
+        "budget_ms": 250
+      },
+      {
+        "id": "preflight-2",
+        "started_at": "2026-12-19T09:09:37.796Z",
+        "completed_at": "2026-12-19T09:12:22.695Z",
+        "source": "trial2.log",
+        "log_sha256": "988d818440b59a408cce8a4ae20e2a3fa275cc8c0ff7d68cbab658ef8ce0e173",
+        "clock": "Private log birth to last modification UTC, rounded down to milliseconds",
+        "commit": "1876a30cf63229385ad8cb98537a77ff95d31493",
+        "tree": "f7415d26821eaace6b6ab08005bb19521b37fe8c",
+        "focused_exit_code": 0,
+        "focused_test_count": 14,
+        "focused_log_sha256": "449839f522412594666b9f911ee6373826e744673ff6dcc89487f28a42dc5343",
+        "workspace": "cargo test --locked --workspace --no-fail-fast --timings",
+        "workspace_started_at": "2026-12-19T09:10:00.593Z",
+        "workspace_completed_at": "2026-12-19T09:12:21.593Z",
+        "workspace_log_sha256": "2986d873333b33763dae796a3fd268d1cb85dae789ab93f374d483ac56bfc1c9",
+        "workspace_exit_code": 0,
+        "failed": [],
+        "workspace_executed": 945,
+        "exclusion": "Collector rejected dirty worktree after workspace run before fault and repeats"
+      },
+      {
+        "id": "preflight-3",
+        "started_at": "2026-12-19T09:12:39.550Z",
+        "completed_at": "2026-12-19T09:15:23.505Z",
+        "source": "trial3.log",
+        "log_sha256": "4991330b8f40397338496f2eeb55c13f98aacac63ed28a25cab595b78722d817",
+        "clock": "Private log birth to last modification UTC, rounded down to milliseconds",
+        "commit": "1876a30cf63229385ad8cb98537a77ff95d31493",
+        "tree": "f7415d26821eaace6b6ab08005bb19521b37fe8c",
+        "focused_exit_code": 0,
+        "focused_test_count": 14,
+        "focused_log_sha256": "a32d835cc744e621f2a7fc7676ce470999518e8c83e3e15a9f4ce54d5e06198b",
+        "workspace": "cargo test --locked --workspace --no-fail-fast --timings",
+        "workspace_started_at": "2026-12-19T09:13:02.349Z",
+        "workspace_completed_at": "2026-12-19T09:15:22.434Z",
+        "workspace_log_sha256": "c6675f44b7169fa837a029a7f5ace4e9769c4c5e748a77683ba4c5dffad78cc2",
+        "workspace_exit_code": 0,
+        "failed": [],
+        "workspace_executed": 945,
+        "exclusion": "Collector rejected dirty worktree after workspace run before fault and repeats"
+      }
+    ]
+  }
+}
