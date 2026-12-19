@@ -1,13 +1,40 @@
-# Anvil With/Without Comparison (`v0.6-daily-use:T101`)
+# Anvil With/Without Comparison (`v0.6-daily-use`)
 
 This directory defines the controlled before/after benchmark that measures whether working **with Anvil** (work packet + `skills/anvil/SKILL.md` guide) improves or slows down coding-agent outcomes compared to working **without Anvil** (plain-text goal and acceptance criteria) on real merged tasks from this repository.
 
-## Subscription pilot
+## Measured T102 pilot · 19 December 2026
+
+[The pilot report](results.json) records eight fresh ChatGPT subscription sessions using `gpt-6-astra` at medium effort, plus three earlier setup failures listed separately. The matched sessions used **4,237,881 tokens** and **38 min 38 s** including scoring. They incurred **$0 in API charges**. The subscription still consumed quota.
+
+| Condition | Hidden suites passed | Median seconds including scoring | Median tokens | Workspace commands |
+| --- | ---: | ---: | ---: | ---: |
+| With packet and guide | 3 of 4 | 284.74 | 566,039 | 62 |
+| Plain task | 4 of 4 | 305.94 | 501,332 | 62 |
+
+All four small-task candidates passed. The second guided medium candidate lacked `PartialEq` on `AgentHelperError`. The evaluator reported Rust error `E0369` while compiling the held-back suite, so no tests ran for that candidate. The interface clarification did not specify this trait. The failure measures incompatibility with that suite and does not establish a defect in process execution. This two-task pilot cannot establish that either prompt works better. It supports a budget estimate only. No packet or guide change follows from it.
+
+| Scope | Sessions | Agent time | Sequential time including scoring | Total tokens | API charges |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Measured matched pilot | 8 | 37 min 00 s | 38 min 38 s | 4,237,881 | $0 |
+| Forecast for the minimum comparison | 40 | 3 h 05 min | 3 h 13 min | 21,189,405 | $0 |
+| Forecast for the full manifest | 48 | 3 h 42 min | 3 h 52 min | 25,427,286 | $0 |
+
+The matched total includes 3,855,850 cached input tokens. Across all 11 authorized sessions, usage was 4,301,024 tokens and 2,247.260 active agent seconds. Only the eight matched sessions contribute to the table. The full comparison requires a separate budget decision.
+
+View the matched outcomes and recomputed budget offline with zero new model calls.
+
+```bash
+python3 benchmarks/with_without/run.py --fixture benchmarks/with_without/results.json
+```
+
+The measured runner came from checkpoint `d097ed66f25086390b926b825d647f97a25174d2` with SHA-256 `549bcf06216d4617494b64c25688ea180ad2c358362c4056dc605d499087c385`. The source pin predates the offline report viewer update. The report records the source pin, baseline, session order, hashes of both input prompts for each task, and the dated rule. Raw command logs and trial workspaces stay private.
+
+## Running a separately approved pilot
 
 The T102 command consumes one approved eight-attempt budget. Run it only with the owner's approval of quota and elapsed time. Choose a new private directory outside the checkout. The runner never retries a turn or reuses a prior directory.
 
 ```bash
-python3 benchmarks/with_without/run.py --live --pilot --owner-approved-budget --pilot-dir ../private-pilot --out-json benchmarks/with_without/results.json
+python3 benchmarks/with_without/run.py --live --pilot --owner-approved-budget --pilot-dir ../private-pilot --out-json ../private-pilot/results.json
 ```
 
 The full comparison is disabled. This command requires Python 3.11+ on Linux x86_64, 36 logical CPUs, Bubblewrap, Rustup with Rust/Cargo 1.98.1, a populated offline crates.io cache, a full Git history and Codex CLI 0.153.4 signed into ChatGPT. It accepts no API keys. The CLI's read-only login mount is confined to a fresh controller, separate from every shell and scorer. If an infrastructure or accounting failure stops the pilot, preserve the private directory and review the consumed attempts before any further authorization. Keep command logs, prompts and workspaces private.

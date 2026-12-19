@@ -971,7 +971,7 @@ def _normalize_run_entry(
         output_tokens=out_tok if _is_strict_int(out_tok) and out_tok >= 0 else None,
         total_tokens=int(tot_tok),
         command_count=int(cmds),
-        failure_reason=None,
+        failure_reason=raw["failure_reason"] if not passed and isinstance(raw.get("failure_reason"), str) else None,
         recorded_at=recorded_at,
     )
 
@@ -1883,11 +1883,15 @@ def pilot_report(evidence: dict, runs: list) -> tuple[int, dict]:
         row.update(result)
     if report["completed_total_runs"] != 8:
         return 2, report
+    report["budget"] = matched_budget(runs)
+    return 0, report
+
+
+def matched_budget(runs: list[dict]) -> dict:
     measured = dict(attempts=8, api_usd=0, total_tokens=sum(run["total_tokens"] for run in runs),
                     wall_seconds=round(sum(run["wall_seconds"] for run in runs), 3))
-    report["budget"] = {name: {k: round(v * factor, 3) for k, v in measured.items()}
-                        for name, factor in [("measured", 1), ("forecast_40", 5), ("forecast_48", 6)]}
-    return 0, report
+    return {name: {k: round(v * factor, 3) for k, v in measured.items()}
+            for name, factor in [("measured", 1), ("forecast_40", 5), ("forecast_48", 6)]}
 
 
 def run_comparison(
@@ -1923,7 +1927,9 @@ def run_comparison(
         fixture = json.loads(raw_text)
         if not isinstance(fixture, dict):
             raise ValueError("Fixture JSON root must be an object.")
-        mode = str(fixture.get("mode", "recorded_fixture"))
+        mode = "recorded_fixture"
+        fixture["model_calls"] = 0
+        pilot = pilot or fixture.get("pilot_only") is True or fixture.get("mode") == "live_pilot"
     elif fake:
         fixture = generate_fake_fixture(select_tasks(pilot=pilot))
         mode = "fake_fixture"
@@ -1931,6 +1937,12 @@ def run_comparison(
         raise ValueError("Specify --fake or --fixture <path>.")
 
     report = build_report(fixture, pilot=pilot, mode=mode)
+    if (fixture_path is not None and pilot and fixture.get("mode") == "live_pilot"
+            and report["completed_total_runs"] == 8):
+        report.pop("pilot_cost_estimate")
+        report["budget"] = matched_budget(report["runs"])
+        report["r002_evaluation"].update(verdict="pilot_only",
+            summary="Offline replay of eight recorded pilot sessions. No new calls or recommendations.")
     exit_code = 2 if (fail_on_missing and report["has_gaps"]) else 0
     return exit_code, report
 
