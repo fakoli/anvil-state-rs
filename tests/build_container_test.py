@@ -8,7 +8,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, call, patch
 
 BASE = Path(__file__).resolve().parents[1] / "benchmarks" / "build_verification"
 sys.dont_write_bytecode = True
@@ -56,6 +56,66 @@ class Collector(unittest.TestCase):
                 removed = [call.args[-1] for call in output.call_args_list if "rm" in call.args]
                 self.assertEqual(removed, ["anvil-rs:trial-6-stock-cold"] if current == digest else [])
                 self.assertTrue((directory / "6-cold-stock.json").is_file())
+
+    def test_measurement_cleanup_errors_stop_and_keep_the_report(self):
+        for location in ("native", "smoke", "checks"):
+            for value in (None, 1, False, "missing", "error"):
+                with self.subTest(location=location, value=value):
+                    report = trial.load()["evidence"]["qualification"]["1-warm-control"]
+                    target = dict(native=report, smoke=report["smoke"], checks=report["smoke"]["checks"])[location]
+                    if value == "missing":
+                        del target["lingering_containers"]
+                    elif value == "error":
+                        target["error"] = "volume cleanup failed"
+                    else:
+                        target["lingering_containers"] = value
+                    self.exercise_measurement(report)
+
+    def test_measurement_exception_still_checks_all_labels(self):
+        self.exercise_measurement(RuntimeError("native measurement interrupted"))
+
+    def test_unknown_label_and_lingering_volume_are_not_clean(self):
+        docker = Mock()
+        docker.list_containers_by_label.side_effect = [RuntimeError(), None, ["remaining"]]
+        with patch.object(trial, "output", return_value="") as output, self.assertRaisesRegex(ValueError, "cleanup"):
+            trial.verify_cleanup(docker, "trial", True)
+        self.assertEqual(docker.list_containers_by_label.call_count, 3)
+        output.assert_called_once()
+        docker.list_containers_by_label.side_effect = [[], [], []]
+        with patch.object(trial, "output", return_value="leftover"), self.assertRaisesRegex(ValueError, "cleanup"):
+            trial.verify_cleanup(docker, "trial", True)
+
+    def exercise_measurement(self, measurement):
+        evidence = trial.load()["evidence"]
+        runtime = evidence["qualification"]["1-warm-candidate"]["smoke"]
+        digest = "sha256:" + "c" * 64
+        metadata = f"linux/amd64 10001:10001 {digest}"
+        docker = Mock()
+        docker.list_containers_by_label.return_value = []
+        docker.measure_compressed_layers_bytes.return_value = 1
+        run_id = "trial-1-control-warm"
+
+        def build(argv, **options):
+            options["stdout"].write(f"#18 exporting manifest list {digest} done".encode())
+            return subprocess.CompletedProcess(argv, 0)
+
+        with (tempfile.TemporaryDirectory() as temp, redirect_stderr(io.StringIO()),
+              patch.object(trial, "output", side_effect=["", metadata, "tag", digest, "", ""]),
+              patch.object(subprocess, "run", side_effect=build),
+              patch.object(trial, "build_stats", return_value=dict(compiled=0, downloaded=0, layer_hit=True)),
+              patch.object(trial.smoke, "DockerClient", return_value=docker),
+              patch.object(trial.smoke, "run_smoke_suite", return_value=runtime),
+              patch.object(trial.smoke, "run_measure_suite", side_effect=[measurement]),
+              patch.object(trial, "inspect_binary", return_value=" ".join(evidence["samples"][0]["markers"]).encode()),
+              patch.object(trial, "check_sample")):
+            directory = Path(temp)
+            (directory / "Cargo.lock").write_bytes(b"fixture")
+            with self.assertRaisesRegex((ValueError, RuntimeError), "cleanup|interrupted"):
+                trial.sample(directory, (trial.ROOT, directory, {}), evidence["settings"], "trial", 1, "warm", "control")
+            if isinstance(measurement, dict):
+                self.assertEqual(json.loads((directory / "1-warm-control.measure.json").read_text()), measurement)
+            self.assertEqual(docker.list_containers_by_label.call_args_list, [
+                call("anvil.acceptance.run=" + run_id + suffix) for suffix in ("", "-measure", "-measure-smoke")])
 
     def test_replay_aggregates_original_rows_separately_without_hiding_native_failure(self):
         original = trial.load()

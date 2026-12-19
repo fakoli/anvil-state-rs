@@ -22,6 +22,7 @@ A qualification failure leaves a report and exits nonzero. A failed build
 or smoke stops collection and retains only the available evidence.
 """
 import argparse
+from contextlib import ExitStack
 import io
 import json
 import os
@@ -106,6 +107,19 @@ def check_build(row, settings):
         raise ValueError(f"Unexpected layer or toolchain for {row['id']}")
 
 
+def check_cleanup_report(runtime, measurement=None):
+    # A performance miss is evidence. A harness or cleanup error invalidates the run.
+    records = [runtime, runtime.get("checks", {})]
+    if measurement is not None:
+        records.append(measurement)
+    for record in records:
+        count = record.get("lingering_containers")
+        if type(count) is not int or count != 0 or record.get("error"):
+            raise ValueError("Unresolved cleanup or harness error. See the saved report.")
+    if runtime.get("passed") is not True:
+        raise ValueError("Runtime smoke failed")
+
+
 def summarize(evidence):
     settings = evidence["settings"]
     binaries, keys, recipes = {}, {}, {}
@@ -149,6 +163,7 @@ def summarize(evidence):
         sample = rows[index]
         label = sample["id"]
         report = evidence["qualification"][label]
+        check_cleanup_report(report["smoke"], report)
         qualifications[label] = smoke.evaluate_arch_report(
             report, expected_fixture_digest=smoke.CANONICAL_FIXTURE_DIGEST,
             expected_git_sha=settings["sha"], expected_image_digest=sample["image"])
@@ -307,6 +322,30 @@ def inspect_binary(image, label):
     ], timeout=90)
 
 
+def remove_trial_tag(tag, row):
+    if output("docker", "image", "ls", "-q", tag):
+        if output("docker", "image", "inspect", "--format", "{{.Id}}", tag) != row.get("image"):
+            raise ValueError(f"Unverified tag {tag} left intact")
+        output("docker", "image", "rm", tag)
+
+
+def verify_cleanup(docker, run_id, native):
+    unresolved = []
+    for suffix in ("", "-measure", "-measure-smoke"):
+        label = "anvil.acceptance.run=" + run_id + suffix
+        try:
+            if docker.list_containers_by_label(label) != []:
+                unresolved.append(label)
+        except (OSError, RuntimeError, subprocess.SubprocessError):
+            unresolved.append(label)
+    if native:
+        names = f"name=^anvil-acc-(state|ws)-{run_id}-measure$"
+        if output("docker", "volume", "ls", "-q", "--filter", names):
+            unresolved.append(names)
+    if unresolved:
+        raise ValueError(f"Unresolved cleanup for {unresolved}")
+
+
 def sample(directory, prepared, settings, prefix, pair, state, arm):
     source, context, inputs = prepared
     label = f"{pair}-{state}-{arm}"
@@ -325,8 +364,12 @@ def sample(directory, prepared, settings, prefix, pair, state, arm):
                lock_sha256=lock, dockerfile_sha256=baseline.sha(dockerfile))
     docker = smoke.DockerClient()
     report = None
+    native = arm != "stock" and pair in (1, 6) and state in ("cold", "warm")
     print(label, file=sys.stderr, flush=True)
-    try:
+    with ExitStack() as cleanup:
+        cleanup.callback(verify_cleanup, docker, run_id, native)
+        cleanup.callback(write, directory / f"{label}.json", row)
+        cleanup.callback(remove_trial_tag, tag, row)
         with log_path.open("xb") as stream:
             row["started_at"] = baseline.utc()
             start = time.monotonic_ns()
@@ -359,30 +402,22 @@ def sample(directory, prepared, settings, prefix, pair, state, arm):
                 raise ValueError("Accepted stale lockfile image")
         runtime = smoke.run_smoke_suite(docker, image_ref=image, run_id=run_id)
         write(directory / f"{label}.smoke.json", runtime)
+        check_cleanup_report(runtime)
         row.update(checks=sorted(k for k, v in runtime["checks"].items() if v is True),
                    smoke_passed=runtime["passed"], lingering=runtime["lingering_containers"],
                    compressed_bytes=docker.measure_compressed_layers_bytes(image),
                    wall_ms=round((time.monotonic_ns() - start) / 1e6), completed_at=baseline.utc())
         check_sample(row, settings)
-        if arm != "stock" and pair in (1, 6) and state in ("cold", "warm"):
+        if native:
             started = baseline.utc()
             report = smoke.run_measure_suite(
                 docker, image_ref=image, run_id=run_id + "-measure", architecture=platform_name, native=True,
                 starts=20, snapshot_reads=100, rss_duration_secs=30, repo_root=source)
             report.update(started_at=started, completed_at=baseline.utc())
             write(directory / f"{label}.measure.json", report)
+            check_cleanup_report(report["smoke"], report)
             print(report["evaluation"], file=sys.stderr)
         return row, report
-    finally:
-        try:
-            if output("docker", "image", "ls", "-q", tag):
-                if output("docker", "image", "inspect", "--format", "{{.Id}}", tag) != row.get("image"):
-                    raise ValueError(f"Unverified tag {tag} left intact")
-                output("docker", "image", "rm", tag)
-            if docker.list_containers_by_label("anvil.acceptance.run=" + run_id):
-                raise ValueError(f"Unresolved container cleanup for {label}")
-        finally:
-            write(directory / f"{label}.json", row)
 
 
 def collect(directory):
