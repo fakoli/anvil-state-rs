@@ -46,6 +46,8 @@ ARCHIVES = {
 }
 LANES = ("cargo", "nextest")
 PAIRS = 5
+# The T001 workflow pins profiles, selectors, argument order and gate settings.
+WORKFLOW_SHA256 = "19b59280afc639e80a9aa090e5ec98c8ae30c58622249fa70e65017ea1344d34"
 
 # Independent of the live checkout. T001's name-only baseline cannot detect
 # a case moved to another binary or marked ignored in both live inventories.
@@ -80,7 +82,10 @@ def fingerprint(cases):
 def ci_commands(system):
     """Read only the known Cargo test command lines, never evaluate workflow shell."""
     job = {"Linux": "check", "Darwin": "macos-test", "Windows": "windows-test"}[system]
-    workflow = WORKFLOW.read_text(encoding="utf-8").replace("\\\n", " ")
+    workflow = WORKFLOW.read_text(encoding="utf-8")
+    if sha(workflow.encode()) != WORKFLOW_SHA256:
+        raise TrialError("CI workflow differs from the pinned trial")
+    workflow = workflow.replace("\\\n", " ")
     body = workflow.split(f"\n  {job}:\n", 1)[1]
     body = re.split(r"\n  [\w-]+:\n", body)[0]
     commands = [line.split("|")[0].split() for line in
@@ -123,10 +128,21 @@ def cargo_binary_ids(metadata):
     return binaries
 
 
+def observed_binary(path, profile):
+    # Support Cargo's deps layout and the newer per-unit build directory.
+    match = re.search(r"(?:^|/)(debug|release)/(?:deps|build/[^/]+/[^/]+/out)/"
+                      r"([\w-]+)-[0-9a-f]+(?:\.exe)?$", path.replace("\\", "/"))
+    if not match or match[1] != profile:
+        raise TrialError("unexpected test executable profile")
+    return match[2].replace("-", "_")
+
+
 def nextest_inventory(suites):
     binaries, cases = {}, []
     for binary, suite in suites.items():
         stem = suite["binary-name"].replace("-", "_")
+        if observed_binary(suite["binary-path"], "debug") != stem:
+            raise TrialError("nextest executable identity mismatch")
         if stem in binaries or suite["status"] != "listed":
             raise TrialError("ambiguous or unlisted binary")
         binaries[stem] = binary
@@ -135,14 +151,14 @@ def nextest_inventory(suites):
     return cases, binaries
 
 
-def cargo_cases(output, binaries, listing=False):
+def cargo_cases(output, binaries, listing=False, *, profile="debug"):
     """Parse merged stdout/stderr so each result retains its binary identity."""
     binary, cases = None, []
     pattern = r"(.+): test" if listing else r"test (.+?) \.\.\. (.*)"
     for line in output.replace("\\", "/").splitlines():
-        header = re.fullmatch(r"\s*Running .+ \(.*/([\w-]+)-[0-9a-f]+(?:\.exe)?\)", line)
+        header = re.fullmatch(r"\s*Running .+ \((.+)\)", line)
         if header:
-            binary = binaries[header[1].replace("-", "_")]
+            binary = binaries[observed_binary(header[1], profile)]
         elif line.strip().startswith("Running "):
             raise TrialError("unrecognized test binary")
         elif line.strip().startswith("Doc-tests "):
@@ -403,7 +419,7 @@ def trial(directory, report):
                     output, elapsed = run(directory, label, command, environment)
             else:
                 output, elapsed = run(directory, label, command, environment)
-            actual = cargo_cases(output, binaries)
+            actual = cargo_cases(output, binaries, profile=profile)
             parity(required, actual)
             report["gates"][label] = dict(count=len(actual), sha256=fingerprint(actual), elapsed_ms=elapsed)
 

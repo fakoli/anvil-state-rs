@@ -24,7 +24,7 @@ NEXTEST = """
      SKIP [         ] example::cases two
      SKIP [         ] example::cases deferred
 """
-SUITES = {"example::cases": {"binary-name": "cases", "status": "listed",
+SUITES = {"example::cases": {"binary-path": "target/debug/deps/cases-0123", "binary-name": "cases", "status": "listed",
           "testcases": {"example::one": {"ignored": False}, "two": {"ignored": True},
                         "deferred": {"ignored": False}}}}
 
@@ -66,7 +66,8 @@ class RunnerTests(unittest.TestCase):
         for binary, ignored, deleted in (("cases", True, False), ("other", False, False),
                                          ("cases", False, True)):
             names = ["ordinary"] if deleted else ["ordinary", name]
-            suites = {"example::" + binary: {"binary-name": binary, "status": "listed",
+            suites = {"example::" + binary: {"binary-path": f"target/debug/deps/{binary}-0123",
+                      "binary-name": binary, "status": "listed",
                       "testcases": {test: {"ignored": ignored and test == name} for test in names}}}
             metadata = {"packages": [{"name": "example", "targets": [{"name": binary, "kind": ["test"]}]}]}
             header = f"Running tests/{binary}.rs (target/debug/deps/{binary}-0123)\n"
@@ -126,6 +127,42 @@ class RunnerTests(unittest.TestCase):
             runner.parity([("lib", "one", "ok")] * 2, [("lib", "one", "ok")] * 2)
         with self.assertRaises(ValueError):
             runner.nextest_inventory({**SUITES, "other::cases": SUITES["example::cases"]})
+
+    def test_workflow_profile_selectors_order_and_serial_flags_cannot_drift(self):
+        workflow = runner.WORKFLOW.read_text(encoding="utf-8")
+        changes = (("--release", ""), ("--release", "--profile dev"), ("--release", "-r"),
+                   ("--workspace --locked", "--workspace --locked -r"),
+                   ("--test-threads=1", ""), ("--exact", ""), ("--locked", ""),
+                   ("--test proof_cases_tdd", "--test cli_tdd"),
+                   ("--skip proof_cases_tdd_", "--skip unrelated_"),
+                   ("-p anvil-cli -p anvil-server", "-p anvil-server -p anvil-cli"),
+                   ('CARGO_PROFILE_RELEASE_LTO: "false"', 'CARGO_PROFILE_RELEASE_LTO: "true"'))
+        with TemporaryDirectory() as tmp:
+            fixture = Path(tmp) / "ci.yml"
+            with patch.dict(runner.ci_commands.__globals__, WORKFLOW=fixture):
+                fixture.write_bytes(workflow.replace("\n", "\r\n").encode())
+                self.assertIn("--release", runner.ci_commands("Windows")["release"])
+                for old, new in changes:
+                    self.assertIn(old, workflow)
+                    fixture.write_bytes(workflow.replace(old, new).encode())
+                    for system in ("Linux", "Darwin", "Windows"):
+                        with self.subTest(change=(old, new), system=system):
+                            with self.assertRaisesRegex(ValueError, "workflow"):
+                                runner.ci_commands(system)
+
+    def test_result_profile_is_observed_from_the_executable(self):
+        binaries = {"cases": "example::cases"}
+        debug = "Running tests/cases.rs (release/target/debug/deps/cases-0123)\ntest case ... ok"
+        release = debug.replace("debug/deps", "release/build/example/1234/out")
+        self.assertEqual(runner.cargo_cases(debug, binaries),
+                         runner.cargo_cases(release, binaries, profile="release"))
+        with self.assertRaisesRegex(ValueError, "profile"):
+            runner.cargo_cases(debug, binaries, profile="release")
+        with self.assertRaisesRegex(ValueError, "profile"):
+            runner.cargo_cases(release, binaries)
+        with self.assertRaisesRegex(ValueError, "profile"):
+            suite = {**SUITES["example::cases"], "binary-path": "target/release/deps/cases-0123"}
+            runner.nextest_inventory({"example::cases": suite})
 
     def test_platform_ci_commands_keep_serial_performance_and_proof_gates(self):
         for system in ("Linux", "Windows", "Darwin"):
