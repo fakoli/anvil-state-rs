@@ -5,6 +5,9 @@ Each sample creates an independent Git and Anvil project. The task runner
 owns its target. A second worktree gets a changed-test target. The closing
 workload runs the full Cargo suite directly in a third empty target.
 Only repeated submits share the task's build directory and proof store.
+Cargo metadata must resolve final outputs and intermediate artifacts to
+the same per-role directory before any check. A proof lookup does not
+repeat the original attempts or their retries.
 Times include process startup. No candidate is enabled by this control.
 Within a sample N, N/task is Anvil's check-runner/build-dir, N/changed-test
 is changed-build and N/closing is closing-build. Each row references
@@ -116,18 +119,32 @@ def elapsed(start):
     return round((time.perf_counter_ns() - start) / 1_000_000)
 
 
+def checked_environment(tree, env, target):
+    # Cargo can redirect intermediates via build.build-dir even with CARGO_TARGET_DIR.
+    isolated = dict(env, CARGO_TARGET_DIR=str(target))
+    metadata = json.loads(output(tree, isolated, "cargo", "metadata", "--locked",
+                                 "--offline", "--no-deps", "--format-version=1"))
+    if any(metadata.get(key) != str(target) for key in ("target_directory", "build_directory")):
+        raise ValueError("Unexpected Cargo target or build directory")
+    return isolated
+
+
 def measure(logs, label, kind, tree, env, target, task_id, *, observation=None):
     """Gather actual proof metadata, or direct Cargo results, with a private raw log."""
     print(label, flush=True, file=sys.stderr)
     head = identity(tree, env)
+    env = checked_environment(tree, env, target)
     direct = kind in ("workspace", "fault")
     command = ["anvil-rs", "submit", task_id, "--actor", "tester", "--wait", "--json"]
     if direct:
         command = (WORKSPACE if kind == "workspace" else FOCUSED + " --timings").split()
-        env = dict(env, CARGO_TARGET_DIR=str(target))
         del env["ANVIL_RS_HOME"]
-    elif kind != "reuse":
-        command.append("--fresh")
+    else:
+        # Anvil replaces CARGO_TARGET_DIR when checking its clean copy.
+        # Pin the separate Cargo intermediate setting there as well.
+        env["CARGO_BUILD_BUILD_DIR"] = str(target)
+        if kind != "reuse":
+            command.append("--fresh")
     log = logs / f"{label}.log"
     # Preserve the result even on interruption or a later proof/artifact error.
     row = {} if observation is None else observation
@@ -309,7 +326,8 @@ def summarize(evidence):
             if (row["reused"] != (kind == "reuse") or row["attempts"] < 1
                     or row["executed"] != (0 if kind == "reuse" else expected)):
                 raise ValueError(f"Wrong test execution or reuse: {label}")
-            retries += row["attempts"] - 1
+            if not row["reused"]:
+                retries += row["attempts"] - 1
             if kind == "fault":
                 if row["exit_code"] != 101 or row["failed"] != [FAULT]:
                     raise ValueError("Expected exactly the planted Cargo failure")

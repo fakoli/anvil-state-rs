@@ -1,5 +1,6 @@
 """Offline checks for the isolated verification control and fault experiment."""
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -35,6 +36,12 @@ class WorktreeTests(unittest.TestCase):
         for name in ("focused", "fresh", "reuse", "setup", "cleanup"):
             self.assertEqual(report[name]["count"], 5)
         self.assertEqual(len(report["repeat_minus_focused_ms"]), 5)
+
+    def test_reusing_a_proof_does_not_recount_the_original_retry(self):
+        for row in self.rows:
+            if row["kind"] in ("fresh", "reuse"):
+                row["attempts"] = 2
+        self.assertEqual(worktrees.summarize(self.evidence)["retries"], 1)
 
     def test_different_commits_and_private_targets(self):
         for sample in self.evidence["samples"]:
@@ -96,6 +103,7 @@ class InterruptedCollection(unittest.TestCase):
 
         def invoke(command, *, cwd, env, stdout, stderr):
             if command[0] == "anvil-rs":
+                self.assertEqual(env["CARGO_BUILD_BUILD_DIR"], env["CARGO_TARGET_DIR"])
                 stdout.write(b"failed submit")
                 return subprocess.CompletedProcess(command, 23)
             timings = Path(env["CARGO_TARGET_DIR"]) / "cargo-timings"
@@ -110,6 +118,8 @@ class InterruptedCollection(unittest.TestCase):
                   patch.object(worktrees, "order", return_value=order),
                   patch.object(worktrees, "identity", return_value={"commit": "fixture", "tree": "fixture"}),
                   patch.object(worktrees, "output", return_value="fixture"),
+                  patch.object(worktrees, "checked_environment",
+                               side_effect=lambda tree, env, target: dict(env, CARGO_TARGET_DIR=str(target))),
                   patch.object(worktrees.shutil, "which", return_value=__file__),
                   patch.object(worktrees.subprocess, "run", invoke)):
                 logs = Path(temp) / "logs"
@@ -153,6 +163,17 @@ class IsolationFixture(unittest.TestCase):
             worktrees.output(clean, env, "git", "worktree", "add", "-qd", str(broken), "HEAD")
             worktrees.commit_source(broken, env, source.read_bytes().replace(b"1, 1", b"1, 2"))
             closing, changed = logs / "closing", logs / "changed"
+            # Use toolchain Cargo directly. A launcher may reset CARGO_HOME.
+            tools = Path(worktrees.output(clean, env, "rustc", "--print", "sysroot")) / "bin"
+            cargo_home, shared = logs / "cargo-home", logs / "shared"
+            cargo_home.mkdir()
+            (cargo_home / "config.toml").write_text(f'[build]\nbuild-dir = "{shared}"\n')
+            redirected = dict(env, PATH=str(tools) + os.pathsep + env["PATH"], CARGO_HOME=str(cargo_home))
+            for kind, tree, target in (("workspace", clean, closing), ("fault", broken, changed),
+                                       ("focused", clean, logs / "task")):
+                with self.subTest(kind=kind), self.assertRaisesRegex(ValueError, "Cargo.*director"):
+                    worktrees.measure(logs, "redirect", kind, tree, redirected, target, "fixture")
+                self.assertFalse(shared.exists())
             before = worktrees.measure(logs, "before", "workspace", clean, env, closing, None)
             failure = worktrees.measure(logs, "broken", "fault", broken, env, changed, None)
             after = worktrees.measure(logs, "after", "workspace", clean, env, closing, None)
