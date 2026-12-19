@@ -2,7 +2,33 @@
 
 This directory defines the controlled before/after benchmark that measures whether working **with Anvil** (work packet + `skills/anvil/SKILL.md` guide) improves or slows down coding-agent outcomes compared to working **without Anvil** (plain-text goal and acceptance criteria) on real merged tasks from this repository.
 
-> **Status (`T101` — Offline Validation Only):** Zero live model calls have been run. `T102` (2-task / 8-run pilot) and `T001` (full comparison) remain gated on explicit owner budget approval under **D003**.
+## Subscription pilot
+
+The T102 command consumes one approved eight-attempt budget. Run it only with the owner's approval of quota and elapsed time. Choose a new private directory outside the checkout. The runner never retries a turn or reuses a prior directory.
+
+```bash
+python3 benchmarks/with_without/run.py --live --pilot --owner-approved-budget --pilot-dir ../private-pilot --out-json benchmarks/with_without/results.json
+```
+
+The full comparison is disabled. This command requires Python 3.11+ on Linux x86_64, 36 logical CPUs, Bubblewrap, Rustup with Rust/Cargo 1.98.1, a populated offline crates.io cache, a full Git history and Codex CLI 0.153.4 signed into ChatGPT. It accepts no API keys. The CLI's read-only login mount is confined to a fresh controller, separate from every shell and scorer. If an infrastructure or accounting failure stops the pilot, preserve the private directory and review the consumed attempts before any further authorization. Keep command logs, prompts and workspaces private.
+
+Before the first turn the runner checks the pinned Build & Verification Performance baseline, toolchain, both merged positive controls, offline dependencies, all eight independent empty targets and the ChatGPT model catalog. It records the baseline digest, prompt hashes, cache policy and approval in `preflight.json`. Each ephemeral session requests `gpt-6-astra` at medium effort with provider fallback disabled and no loaded instructions, MCP servers or native workspace access. Only the benchmark's offline Bash tool can access candidate files. Each slot gets a fresh Cargo home, a read-only snapshot of public lockfile dependencies and 16 build jobs. Order within each task is guided, plain, plain, guided.
+
+### Pilot preparation and excluded attempts
+
+After inspecting the public interfaces required by the historical changes, we added the same API clarifications to both prompts. These specify public names, coverage syntax, diagnostic and summary formats, and argument rules. No implementation or held-back tests are included. The original goals and acceptance criteria stay unchanged.
+
+Three early sessions were excluded for controller setup errors. The first lacked the model's required code-mode host. The next two received read-only instructions and inspected files without editing them. These sessions consumed **63,143 tokens** and **27.042 seconds of active agent time** with **$0 API charges**. Scoring was interrupted, so a complete wall-time total is unavailable. They provide no comparison evidence and do not enter the forecast.
+
+The revised runner verifies the prewarmed code-mode helper and the CLI's workspace-write policy for `/work`, with network access disabled for commands. Before inference, each offline workspace must create, modify, read back and delete a probe in each crate source directory. If a turn ends without a command or source change, the runner stops for inspection.
+
+The public coverage notice template was clarified after those excluded sessions. SHA-256 prefixes for the small task changed from `b7e0a093a395` to `84d2b431b333` (guided) and from `843d43773a82` to `acb136005400` (plain). The medium prompts remained `8285197b9769` (guided) and `9a4b85fb33eb` (plain).
+
+Both conditions receive the same constraints. Only guided prompts receive the structured task packet and the guide from the historical base. The guide file is blank in both working trees to keep the compile-time include valid. Git archives omit history, and the runner removes automatic project instructions and the held-back test files. Separate sessions and filesystems matter because the small task's base already contains the medium change.
+
+The evaluator copies only Rust files from crate source directories into a fresh base, restores the original merged test files and runs the pinned commands with `--no-fail-fast` in another offline sandbox. A pass requires the same test names and counts as the merged controls (63 small, 4 medium). A compile failure counts as a failed attempt and can indicate an API mismatch. A pass measures compatibility with the held-back suites. In particular, the medium suite alone cannot establish timeout behavior or server delegation.
+
+Each recorded model call denotes a fresh coding session, which may use multiple inference requests. `agent_seconds` measures the session alone. Command count is the number of workspace tool invocations, including failures. Token totals come from the final cumulative session usage. Cached inputs are included once. Time spans the individual session through independent scoring, excluding shared preflight. The forecast multiplies the measured eight-session totals by five for the 40-attempt minimum and by six for the 48-attempt manifest. The sample omits large tasks, so actual time and quota could be higher. Neither forecast approves the full comparison. Pilot data stay outside its totals and do not trigger R002.
 
 ## Decision Rule (`R002` — Recorded Before Any Model Run)
 
@@ -18,7 +44,7 @@ This directory defines the controlled before/after benchmark that measures wheth
 - **Task set:** 12 real merged tasks from this repository's `main` history spanning **4 small**, **4 medium**, and **4 large** changes across `anvil-core`, `anvil-store`, `anvil-actions`, `anvil-cli`, `anvil-mcp`, and `anvil-server`.
 - **Repeats per task:** Each task runs **twice with Anvil** (`with_anvil`, repeats 1–2) and **twice without Anvil** (`without_anvil`, repeats 1–2) — 4 runs per task (8 runs for the 2-task `T102` pilot; 48 runs for the full 12-task comparison).
 - **Condition parity:**
-  - Both conditions start from a clean detached checkout at the exact same pre-task commit (`base_sha`, the first parent of `merged_sha`).
+  - Both conditions start from a clean Git archive at the exact same pre-task commit (`base_sha`, the first parent of `merged_sha`).
   - Held-back test files introduced or updated in `merged_sha` are withheld during the agent run and restored only during hidden-test evaluation.
   - `with_anvil` receives the Anvil work packet generated from the pinned task metadata plus `skills/anvil/SKILL.md`.
   - `without_anvil` receives the plain-text task goal and acceptance criteria without Anvil packet scaffolding or the Anvil guide.
@@ -49,7 +75,7 @@ Full 40-character SHAs, plain-text goals, acceptance criteria, and exact `cargo 
 
 ## `T102` Pilot Cost Estimate (`D003` — Owner Sign-Off Gate)
 
-Before launching `T102` (2 pilot tasks × 2 conditions × 2 repeats = **8 live runs** on `T-SMALL-01` and `T-MED-01`), the owner reviews and approves the expected budget:
+The original T101 planning estimates below predate subscription-only execution. The USD figures are historical estimates. The pilot incurs $0 in API billing and consumes subscription quota and elapsed time.
 
 | Scenario | Tokens / Run | Pilot Total Tokens (8 runs) | Sequential Wall Time (8 runs) | Effective Cost / Run | Pilot Estimate (8 runs) | Full Extrapolation (48 runs) |
 | --- | --- | --- | --- | --- | --- | --- |

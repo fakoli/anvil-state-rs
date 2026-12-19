@@ -6,9 +6,8 @@ repository spanning small, medium, and large changes), the dated R002 decision
 rule recorded before any live model run, the T102 2-task / 8-run pilot cost
 estimate, and the comparison runner/reporter.
 
-In T101 this runner operates strictly offline using `--fake` or recorded JSON
-fixtures (zero live model or network calls). Live execution requires explicit
-owner budget approval and a configured live adapter in T102/T001.
+Recorded fixtures run offline. Only the explicitly authorized T102 pilot
+can launch real sessions. The full comparison remains disabled.
 """
 
 from __future__ import annotations
@@ -16,13 +15,21 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import datetime
+import hashlib
+import io
 import json
 import math
 import os
+import platform
 import re
+import runpy
+import shutil
+import signal
 import statistics
 import subprocess
 import sys
+import tarfile
+import time
 from pathlib import Path
 from typing import Any
 
@@ -1219,10 +1226,11 @@ def format_markdown_report(report: dict[str, Any]) -> str:
         else f"{report['task_count']}-task comparison ({report['expected_total_runs']} runs)"
     )
 
+    count_label = "agent sessions" if report["mode"] == "live_pilot" else "model calls"
     lines: list[str] = [
         "# Anvil With/Without Comparison Report",
         "",
-        f"- **Mode:** `{report['mode']}` (model calls: `{report['model_calls']}`)",
+        f"- **Mode:** `{report['mode']}` ({count_label}: `{report['model_calls']}`)",
         f"- **Scope:** {scope_label}",
         f"- **Completed runs:** {report['completed_total_runs']} / {report['expected_total_runs']} "
         f"(excluded infra failures: {report['excluded_infra_failure_count']}, missing gaps: {report['missing_run_count']})",
@@ -1297,8 +1305,545 @@ def format_markdown_report(report: dict[str, Any]) -> str:
                 f"`{run['condition']}` | {run['repeat']} | {_md_cell(run['failure_reason'])} |"
             )
 
+    if "budget" in report:
+        lines.extend(["", "## Subscription budget", ""])
+        for label, row in report["budget"].items():
+            lines.append(f"- {label} ({row['attempts']} attempts) {row['total_tokens']:,} tokens, "
+                         f"{row['wall_seconds'] / 60:.1f} sequential minutes, $0 API charges")
     lines.append("")
     return "\n".join(lines)
+
+
+# T102 is deliberately separate from recorded fixtures and from the future full study.
+ROOT = Path(__file__).resolve().parents[2]
+BASELINE = ROOT / "benchmarks/build_verification/baseline.json"
+BASELINE_SHA = "1db9344d56213576d891452b84efd28f82e9b535045a0843ca8271bc3125df41"
+MODEL = "gpt-6-astra"
+EFFORT = "medium"
+CLIENT = "codex-cli 0.153.4"
+TEST_COUNTS = {"T-SMALL-01": 63, "T-MED-01": 4}
+HOST_ENV = {key: os.environ[key] for key in ("PATH", "HOME", "CARGO_HOME", "RUSTUP_HOME") if key in os.environ}
+ISOLATION = [
+    "/usr/bin/bwrap", "--die-with-parent", "--new-session", "--unshare-all",
+    "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp", "--dir", "/home",
+    "--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin",
+    "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64", "--symlink", "/usr/bin/gcc", "/etc/alternatives/cc",
+]
+
+
+def host(*args: str, cwd: Path = ROOT) -> bytes:
+    return subprocess.check_output(args, cwd=cwd, env=HOST_ENV, timeout=60)
+
+
+def git(*args: str) -> bytes:
+    return host("git", "--no-replace-objects", *args)
+
+
+def study_environment() -> dict:
+    return dict(platform=platform.system(), architecture=platform.machine(), logical_cpus=os.cpu_count(),
+                rustc=host("rustc", "-vV").decode().splitlines(), cargo=host("cargo", "-V").decode().strip(),
+                model=MODEL, effort=EFFORT, codex=host("codex", "--version").decode().strip())
+
+
+def check_environment() -> dict:
+    raw = BASELINE.read_bytes()
+    if hashlib.sha256(raw).hexdigest() != BASELINE_SHA:
+        raise ValueError("Unexpected performance baseline digest")
+    verifier = runpy.run_path(str(ROOT / "benchmarks/build_verification/run.py"))
+    document = json.loads(raw, object_pairs_hook=verifier["unique_fields"])
+    verifier["verify"](document)
+    settings = document["evidence"]["local"]["settings"]
+    expected = {key: settings[key] for key in ("platform", "architecture", "logical_cpus", "rustc", "cargo")}
+    expected.update(model=MODEL, effort=EFFORT, codex=CLIENT)
+    if study_environment() != expected:
+        raise ValueError("Study environment drift")
+    return dict(**expected, baseline_id=document["baseline_id"], baseline_sha256=BASELINE_SHA,
+                runner="Linux CPU, bwrap, Codex CLI app-server, ChatGPT", cargo_jobs=16,
+                cache="offline registry snapshot, independent cold Cargo homes and empty targets")
+
+
+def checkout(slot: Path, revision: str) -> None:
+    for folder in ("work", "target", "cargo/registry/cache", "cargo/registry/index"):
+        (slot / folder).mkdir(parents=True)
+    with tarfile.open(fileobj=io.BytesIO(git("archive", revision))) as archive:
+        archive.extractall(slot / "work", filter="data")
+
+
+def workspace(slot: Path, command: list[str], log, timeout=180) -> int:
+    toolchain = Path(host("rustup", "which", "cargo").decode().strip()).parents[1]
+    mounts = ["--ro-bind", toolchain, "/rust", "--bind", slot / "work", "/work",
+              "--bind", slot / "target", "/target", "--bind", slot / "cargo", "/cargo"]
+    for part in ("cache", "index"):
+        mounts.extend(["--ro-bind", slot.parent / part, "/cargo/registry/" + part])
+    env = dict(HOME="/home", PATH="/rust/bin:/usr/bin:/bin", CARGO_HOME="/cargo",
+               CARGO_TARGET_DIR="/target", CARGO_NET_OFFLINE="true", CARGO_BUILD_JOBS="16")
+    return subprocess.run([*ISOLATION, *mounts, "--chdir", "/work", *command], env=env,
+                          stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+                          timeout=timeout).returncode
+
+
+def hidden_outcome(code: int, output: str, suites: int) -> str:
+    counts = re.findall(r"^test result: ok\. (\d+) passed; 0 failed; 0 ignored; 0 measured; 0 filtered out", output, re.M)
+    if code == 0 and len(counts) == suites and all(map(int, counts)):
+        return "pass"
+    if code == 101 and "error[E" in output:
+        return "compile_failure"
+    if code == 101 and "test result: FAILED." in output:
+        return "test_failure"
+    raise ValueError("Unverified hidden test execution")
+
+
+def score(slot: Path, task: BenchmarkTask) -> str:
+    log = slot / "score.log"
+    with log.open("wb") as stream:
+        code = workspace(slot, task.hidden_test_command.split() + ["--no-fail-fast"], stream)
+    output = log.read_text(errors="replace")
+    outcome = hidden_outcome(code, output, len(task.held_back_tests))
+    if outcome == "pass":
+        reference = slot.parent / task.task_id / "score.log"
+        pattern = r"^test (.+) \.\.\. ok$"
+        names = sorted(re.findall(pattern, output, re.M))
+        expected = sorted(re.findall(pattern, reference.read_text(), re.M))
+        if names != expected or len(names) != TEST_COUNTS[task.task_id]:
+            raise ValueError("Hidden test inventory mismatch")
+    return outcome
+
+
+TOOL = dict(type="function", name="workspace_command",
+            description="Execute one Bash command in /work. Use it for all inspection, edits and tests. "
+                        "Offline Rust, Python and shell tools are installed. Files in /work persist.",
+            inputSchema=dict(type="object", properties=dict(command=dict(type="string")),
+                             required=["command"], additionalProperties=False))
+
+
+def codex_command() -> list:
+    # The CLI alone gets a read-only login mount. It has no task files, user configuration
+    # or local tool environment. The dynamic tool uses an unrelated, offline namespace.
+    binary = Path(shutil.which("codex")).resolve()
+    disabled = ("shell_tool shell_snapshot apps plugins memories multi_agent browser_use computer_use "
+                "view_image unified_exec in_app_browser in_app_local_automation remote_plugin "
+                "workspace_dependencies skill_mcp_dependency_install tool_suggest")
+    command = [*ISOLATION, "--share-net", "--dir", "/work", "--chdir", "/work", "--dir", "/control",
+               "--ro-bind", Path.home() / ".codex/auth.json", "/control/auth.json",
+               "--ro-bind", binary, "/client/codex",
+               "--ro-bind", binary.with_name("codex-code-mode-host"), "/client/codex-code-mode-host"]
+    for path in ("/etc/ssl/certs", "/etc/resolv.conf", "/etc/hosts"):
+        command.extend(["--ro-bind", path, path])
+    command.extend(["/client/codex", "-c", "forced_login_method=chatgpt", "-c", "model_reasoning_effort=" + EFFORT,
+                    "-c", "project_doc_max_bytes=0", "-c", "web_search=disabled", "-c", "approval_policy=never"])
+    for name in disabled.split():
+        command.extend(["--disable", name])
+    return command + ["--enable", "code_mode_host", "--enable", "code_mode_prewarm", "app-server", "--stdio"]
+
+
+def require_code_mode_host(pid: int) -> None:
+    # This model routes even dynamic tools through Codex's code-mode host.
+    # Thread creation succeeds without it, so verify the prewarmed helper itself.
+    for _ in range(50):
+        pending = [str(pid)]
+        while pending:
+            process = Path("/proc") / pending.pop()
+            try:
+                if (process / "comm").read_text().strip() == "codex-code-mode":
+                    return
+                for children in (process / "task").glob("*/children"):
+                    pending.extend(children.read_text().split())
+            except FileNotFoundError:
+                continue
+        time.sleep(0.1)
+    raise ValueError("Required code-mode host did not start")
+
+
+def send(client, **message):
+    client.stdin.write(json.dumps(message) + "\n")
+    client.stdin.flush()
+
+
+def request(client, number, method, **params):
+    send(client, id=number, method=method, params=params)
+    for line in client.stdout:
+        message = json.loads(line)
+        if message.get("id") == number and "result" in message:
+            return message["result"]
+        if "id" in message or message.get("method") == "model/rerouted":
+            break
+    raise ValueError("Codex rejected " + method)
+
+
+def start_session(client) -> str:
+    request(client, 1, "initialize", clientInfo=dict(name="pilot", version="1"),
+            capabilities=dict(experimentalApi=True))
+    send(client, method="initialized")
+    account = request(client, 2, "account/read")["account"]
+    if not account or account["type"] != "chatgpt":
+        raise PermissionError("ChatGPT subscription login required")
+    catalog = request(client, 3, "model/list", includeHidden=True, limit=500)["data"]
+    if not any(model["model"] == MODEL and any(level["reasoningEffort"] == EFFORT for level in
+               model["supportedReasoningEfforts"]) for model in catalog):
+        raise ValueError("Pinned model unavailable")
+    if request(client, 4, "mcpServerStatus/list")["data"]:
+        raise ValueError("Unexpected MCP servers")
+    thread = request(client, 5, "thread/start", environments=[], dynamicTools=[TOOL],
+                     allowProviderModelFallback=False, ephemeral=True, model=MODEL, modelProvider="openai",
+                     approvalPolicy="never", sandbox="workspace-write", cwd="/work",
+                     config={"sandbox_workspace_write": dict(writable_roots=["/work"], network_access=False,
+                                                              exclude_slash_tmp=True, exclude_tmpdir_env_var=True)})
+    expected = dict(cwd="/work", model=MODEL, modelProvider="openai", reasoningEffort=EFFORT, instructionSources=[],
+                    approvalPolicy="never", sandbox=dict(type="workspaceWrite", networkAccess=False,
+                                                        writableRoots=[], excludeTmpdirEnvVar=True, excludeSlashTmp=True))
+    if any(thread.get(key) != value for key, value in expected.items()):
+        raise ValueError("Codex session settings drifted")
+    return thread["thread"]["id"]
+
+
+def record_event(slot: Path, event: str, **fields):
+    # Keep bounded accounting evidence. Never archive RPC envelopes or account data.
+    with (slot / "events.jsonl").open("a") as stream:
+        print(json.dumps(dict(event=event, at=utc_now(), **fields)), file=stream)
+
+
+def redact_diagnostic(text: str) -> str:
+    # Keep short words relevant to tool availability, never verbatim replies or identifiers.
+    allowed = set("i cannot can't could not unable to read only read-only write writable writing edit edits "
+                  "modify changes files workspace sandbox permissions permission denied tools tool disabled "
+                  "failed error blocked no available access command ran tests passed implemented completed".split())
+    return " ".join(word if word.lower().strip(".,") in allowed else "[...]" for word in text.split()[:100])
+
+
+def probe_workspace(slot: Path) -> None:
+    script = """
+        set -eu
+        test "$PWD" = /work
+        test ! -e /control && test ! -e /data && test ! -e .git || exit 1
+        for source in crates/*/src; do
+            probe=$(mktemp "$source/.probe-XXXXXX")
+            echo original > "$probe"
+            echo changed > "$probe"
+            test "$(cat "$probe")" = changed
+            rm "$probe"
+            test ! -e "$probe"
+        done
+    """
+    with (slot / "probe.log").open("wb") as output:
+        if workspace(slot, ["/bin/bash", "-c", script], output):
+            raise ValueError("Offline workspace write probe failed")
+
+
+def run_turn(client, thread, slot: Path) -> dict:
+    prompt = (slot / "prompt").read_text()
+    record_event(slot, "turn_requested", model=MODEL, effort=EFFORT, provider="openai",
+                 login="chatgpt", allow_provider_model_fallback=False, instruction_sources=0,
+                 sandbox="workspaceWrite", network_access=False)
+    turn = request(client, 6, "turn/start", threadId=thread, environments=[], model=MODEL, effort=EFFORT,
+                   input=[dict(type="text", text=prompt)])["turn"]["id"]
+    usage, count = {}, 0
+    for line in client.stdout:
+        message = json.loads(line)
+        method = message.get("method")
+        params = message.get("params", {})
+        if method == "model/rerouted" or params.get("threadId", thread) != thread:
+            break
+        if method == "item/tool/call" and params["tool"] == TOOL["name"] and params["turnId"] == turn:
+            count += 1
+            record_event(slot, "workspace_command", sequence=count)
+            log = slot / f"command-{count}.log"
+            with log.open("wb") as output:
+                code = workspace(slot, ["/bin/bash", "-c", params["arguments"]["command"]], output)
+            with log.open("rb") as output:
+                text = output.read(24000).decode(errors="replace")
+            send(client, id=message["id"], result=dict(success=code == 0, contentItems=[
+                dict(type="inputText", text=f"Exit {code}\n{text}")]))
+        elif "id" in message:
+            break
+        elif method == "item/completed" and params.get("item", {}).get("type") == "agentMessage":
+            record_event(slot, "diagnostic", text=redact_diagnostic(params["item"]["text"]))
+        elif method == "thread/tokenUsage/updated" and params["turnId"] == turn:
+            raw_usage = params["tokenUsage"]["total"]
+            usage = {name: raw_usage[name] for name in ("inputTokens", "outputTokens", "cachedInputTokens", "totalTokens")}
+            if not all(_is_strict_int(value) and value >= 0 for value in usage.values()):
+                raise ValueError("Invalid usage")
+            record_event(slot, "usage", **usage)
+        elif method == "turn/completed":
+            if params["turn"]["id"] != turn or params["turn"]["status"] != "completed":
+                break
+            if not usage or usage["inputTokens"] + usage["outputTokens"] != usage["totalTokens"] or usage["totalTokens"] <= 0:
+                raise ValueError("Missing or inconsistent usage")
+            record_event(slot, "turn_completed", command_count=count)
+            if not count:
+                raise ValueError("No workspace command executed. Check the controller before any further attempts.")
+            return dict(command_count=count, input_tokens=usage["inputTokens"], output_tokens=usage["outputTokens"],
+                        cached_input_tokens=usage["cachedInputTokens"], total_tokens=usage["totalTokens"])
+    raise ValueError("Codex turn failed or unexpected tool or model")
+
+
+def codex_session(private: Path, slot: Path | None = None) -> dict:
+    def expired(*_):
+        raise TimeoutError("Codex session timeout")
+
+    previous = signal.signal(signal.SIGALRM, expired)
+    signal.alarm(1200 if slot else 60)
+    try:
+        with (private / "controller.log").open("ab") as log, subprocess.Popen(
+            codex_command(), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log, text=True,
+            env=dict(HOME="/home", PATH="/client:/usr/bin:/bin", CODEX_HOME="/control")
+        ) as client:
+            try:
+                thread = start_session(client)
+                require_code_mode_host(client.pid)
+                if slot:
+                    record_event(slot, "code_mode_host_ready")
+                return run_turn(client, thread, slot) if slot else {}
+            finally:
+                client.kill()
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, previous)
+
+
+# Public interface clarifications frozen before the pilot. No hidden test source is
+# consulted when constructing prompts. Each pair shares the same contract verbatim.
+CONTRACTS = {
+    "T-SMALL-01": """Expose these public names from anvil_core:
+split_verification_coverage_suffix(&str) -> (String, Vec<usize>) trims the command,
+unwraps outer backticks and recognizes a trailing case-insensitive (covers 1, 3-5)
+or (covers: ...) list. Preserve malformed or oversized suffixes as command text.
+Limit expansion to 1024 indices. Do not disturb other shell parentheses.
+ParsedTask.verification_checks: Vec<VerificationCheckSpec> alongside stripped
+verification_commands. Each check has command:String, covers:Vec<usize>, line:usize.
+Use one-based lines and criterion indices. Retain valid sorted unique indices and
+give a nonblocking tasks notice on the check line in this public format:
+Task '{task_id}': coverage annotation references out-of-range criterion index ({bad_list}); task defines {criteria_len} acceptance criteria.
+List sorted unique invalid indices separated by a comma and a space.
+compute_task_coverage(&ParsedTask) -> TaskCoverageReport with task_id:TaskId,
+total_criteria:usize, covered_indices:Vec<usize>, uncovered:Vec<UncoveredCriterion>
+(index:usize, text:String), has_coverage_marks:bool. Preserve document order.
+compute_prd_coverage(&ParsedPrd) -> PrdCoverageReport with total_criteria,
+covered_criteria and uncovered_criteria counts, has_any_coverage_marks:bool,
+tasks:Vec<TaskCoverageReport> and summary_line:Option<String>. Only for unmarked
+PRDs with criteria, summarize using this pluralized public output format:
+No coverage marks declared: {n} acceptance criteria across {t} tasks have no `(covers ...)` check mapping.
+Count tasks with criteria only. Use criterion, task and has as appropriate.""",
+    "T-MED-01": """Expose these public names from anvil_actions::agents.
+Fallible calls use Result<_, AgentHelperError>. Error variants: DisallowedProgram
+{requested:String}, InvalidModel and InvalidThinking {reason:String}, BinaryNotFound
+{program:&'static str}. AllowlistedAgentCli (Claude, Codex, Agy, Pi) has fallible
+parse(&str) -> Self, resolve_binary(self, Option<&OsStr>) -> PathBuf and
+build_headless_args(self, Option<&str>, Option<&str>) -> Vec<String>, plus
+binary_name(self) and provider_id(self) -> &'static str. Accept case-insensitive
+binary names and agent-sdk, claude-code and antigravity aliases, never arbitrary paths.
+find_executable_in_path(&str, Option<&OsStr>) -> Option<PathBuf> (not Result).
+resolve_allowlisted_binary(&str, Option<&OsStr>) -> fallible (AllowlistedAgentCli, PathBuf).
+validate_model_arg and validate_thinking_arg take &str and return fallible String.
+Trim models, allow 1-256 ASCII alphanumeric or ._-:/@, reject leading dash and
+gemini-api:, blade:, evergreen:, beyond-api:, http:, https: prefixes. Normalize
+effort to off, minimal, low, medium, high or xhigh. Reject invalid inputs before launch.
+Expose ALLOWED_INHERITED_ENV_VARS and ALLOWED_THINKING_LEVELS as public &[&str] constants.
+is_scrubbed_execution_env_var, is_valid_posix_env_key and is_forbidden_extra_env_var
+take &str and return bool. Preserve only trusted basic runtime and user config
+variables. Scrub credentials, provider and test overrides, nested session and linker
+variables. Disallow extra overrides of host paths or identity and unsafe keys or values.
+build_scrubbed_execution_env(parent: &[(OsString, OsString)], extra: &BTreeMap<String, String>,
+path_override: Option<&OsStr>) -> Vec<(OsString, OsString)>.
+prepare_bounded_command(program:&str, model:Option<&str>, thinking:Option<&str>,
+parent, extra, path_override) -> fallible PreparedAgentCommand using those same last
+three argument types. Fields cli:AllowlistedAgentCli, binary_path:PathBuf, args:Vec<String>,
+env:Vec<(OsString, OsString)>. to_command(&self) -> std::process::Command.""",
+}
+SANDBOX_NOTE = (
+    "This is an isolated coding exercise. Use workspace_command to edit the Rust sources "
+    "in /work/crates/*/src and test locally. No Git history, network, task tracker, commits, "
+    "submissions or external actions. The runner handles workflow and scoring."
+)
+
+
+def pilot_prompt(task: BenchmarkTask, condition: str, guide: str) -> str:
+    prompt = build_prompt_pair(task)[condition]["prompt"]
+    if condition == "with_anvil":
+        prompt = (f"# Work packet {task.task_id}\nRevision {task.base_sha}\n"
+                  f"Size {task.size}\n\n{prompt}\n\n{guide}")
+    return f"{prompt}\n\nPublic interface\n{CONTRACTS[task.task_id]}\n\n{SANDBOX_NOTE}"
+
+
+def prepare_pilot(private: Path, plan: list) -> dict:
+    controls = {}
+    for task in select_tasks(pilot=True):
+        if git("rev-parse", task.merged_sha + "^1").decode().strip() != task.base_sha:
+            raise ValueError("Unexpected task parent")
+        slot = private / task.task_id
+        checkout(slot, task.merged_sha)
+        if not controls:
+            metadata = json.loads(host("cargo", "metadata", "--locked", "--offline", "--format-version", "1",
+                                       "--filter-platform", "x86_64-unknown-linux-gnu", cwd=slot / "work"))
+            registry = next(Path(package["manifest_path"]).parents[3] for package in metadata["packages"]
+                            if (package["source"] or "").startswith("registry+"))
+            copy_registry(private, registry, slot / "work/Cargo.lock")
+        if score(slot, task) != "pass":
+            raise ValueError("Merged control did not pass")
+        controls[task.task_id] = dict(revision=task.merged_sha, tests=task.held_back_tests, passed=True,
+                                      passed_count=TEST_COUNTS[task.task_id])
+    for index, (task, condition, _) in enumerate(plan):
+        slot = private / str(index)
+        checkout(slot, task.base_sha)
+        work = slot / "work"
+        (work / "AGENTS.md").unlink()
+        for test in task.held_back_tests:
+            (work / test).unlink(missing_ok=True)
+        guide = work / "skills/anvil/SKILL.md"
+        prompt = pilot_prompt(task, condition, guide.read_text())
+        guide.write_text("")  # install.rs includes this path at compile time.
+        (slot / "prompt").write_text(prompt)
+        with (slot / "offline.log").open("wb") as log:
+            if workspace(slot, ["cargo", "metadata", "--locked", "--offline", "--format-version", "1",
+                                "--filter-platform", "x86_64-unknown-linux-gnu"], log):
+                raise ValueError("Offline workspace preparation failed")
+        (slot / "target/.rustc_info.json").unlink(missing_ok=True)
+        probe_workspace(slot)
+    codex_session(private)
+    return controls
+
+
+def copy_registry(private: Path, registry: Path, lock: Path) -> None:
+    import tomllib
+
+    # Both historical tasks have the same Cargo.lock. Only stage their public dependencies.
+    origin = "index.crates.io-1949cf8c6b5b557f"
+    for folder in ("cache", "index"):
+        (private / folder / origin).mkdir(parents=True)
+    shutil.copyfile(registry / "index" / origin / "config.json", private / "index" / origin / "config.json")
+    for package in tomllib.loads(lock.read_text())["package"]:
+        if "source" not in package:
+            continue
+        if package["source"] != "registry+https://github.com/rust-lang/crates.io-index":
+            raise ValueError("Non-public dependency")
+        name = package["name"]
+        prefix = ("", "1", "2", "3/" + name[0])[len(name)] if len(name) <= 3 else name[:2] + "/" + name[2:4]
+        index = Path("index") / origin / ".cache" / prefix / name
+        (private / index).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(registry / index, private / index)
+        archive = Path("cache") / origin / f"{name}-{package['version']}.crate"
+        if (registry / archive).exists():
+            data = (registry / archive).read_bytes()
+            if hashlib.sha256(data).hexdigest() != package["checksum"]:
+                raise ValueError("Dependency checksum mismatch")
+            (private / archive).write_bytes(data)
+
+
+def measure_attempt(slot: Path, task: BenchmarkTask, condition: str, repeat: int) -> dict:
+    start = time.monotonic()
+    recorded = utc_now()
+    usage = codex_session(slot, slot)
+    agent_seconds = time.monotonic() - start
+    record_event(slot, "timing", agent_seconds=round(agent_seconds, 3))
+    assessment = slot.with_name(slot.name + "-assessment")
+    checkout(assessment, task.base_sha)
+    changed = False
+    # Only the candidate's Rust sources cross into the clean evaluator. Never follow
+    # workspace links or reuse agent-controlled manifests, tests, caches or executables.
+    work = assessment / "work"
+    for source in (work / "crates").glob("*/src"):
+        candidate = slot / "work" / source.relative_to(work)
+        if candidate.resolve() != candidate:
+            raise ValueError("Unsafe candidate source path")
+        original = {f.relative_to(source): f.read_bytes() for f in source.rglob("*.rs")}
+        shutil.rmtree(source)
+        for file in candidate.rglob("*"):
+            if file.is_symlink() or not (file.is_file() or file.is_dir()):
+                raise ValueError("Unsupported candidate file")
+            if file.is_file() and file.suffix == ".rs":
+                destination = source / file.relative_to(candidate)
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(file, destination)
+                if original.pop(file.relative_to(candidate), None) != destination.read_bytes():
+                    changed = True
+        changed = changed or bool(original)
+    for test in task.held_back_tests:
+        (work / test).write_bytes(git("show", task.merged_sha + ":" + test))
+    outcome = score(assessment, task)
+    record_event(slot, "assessment", outcome=outcome)
+    return dict(task_id=task.task_id, task_rev=task.base_sha, condition=condition, repeat=repeat,
+                recorded_at=recorded, status="completed", hidden_tests_passed=outcome == "pass",
+                outcome=outcome, changed_rust_sources=changed, agent_seconds=round(agent_seconds, 3),
+                wall_seconds=round(time.monotonic() - start, 3), **usage)
+
+
+def utc_now() -> str:
+    return datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def preflight(private: Path) -> tuple[list, dict]:
+    environment = check_environment()
+    if utc_now()[:10] <= DECISION_RULE_DATE:
+        raise ValueError("Rule must precede pilot")
+    if private == ROOT or ROOT in private.parents:
+        raise ValueError("Use a new private directory outside this repository")
+    private.mkdir(mode=0o700)  # Existing output, including a partial pilot, is never reused.
+    print(f"Private pilot directory: {private}", file=sys.stderr, flush=True)
+    plan = [(task, condition, repeat) for task in select_tasks(pilot=True) for repeat in (1, 2)
+            for condition in (CONDITIONS if repeat == 1 else CONDITIONS[::-1])]
+    if len(plan) != 8 or {task.task_id for task, _, _ in plan} != set(TEST_COUNTS):
+        raise ValueError("Pilot requires exactly eight attempts")
+    controls = prepare_pilot(private, plan)
+    targets = [private / str(i) / "target" for i in range(8)]
+    if (len({target.stat().st_ino for target in targets}) != 8
+            or any(target.resolve() != target or any(target.iterdir()) for target in targets)):
+        raise ValueError("Pilot requires eight independent empty targets")
+    evidence = dict(environment=environment, controls=controls, verified_cold_targets=8,
+                    controller=dict(sandbox="workspaceWrite", cwd="/work", native_environments=[],
+                                    network_access=False, code_mode_host_prewarmed=True,
+                                    write_read_delete_probes=8, provider_fallback=False),
+                    order=[dict(task_id=task.task_id, condition=condition, repeat=repeat,
+                                prompt_sha256=hashlib.sha256((private / str(i) / "prompt").read_bytes()).hexdigest())
+                           for i, (task, condition, repeat) in enumerate(plan)],
+                    approval=dict(scope="T102 only", owner_approved_budget=True, api_usd=0,
+                                  acknowledged_at=utc_now(), subscription="ChatGPT", attempts=8),
+                    decision_rule=dict(date=DECISION_RULE_DATE, text=DECISION_RULE_TEXT))
+    (private / "preflight.json").write_text(json.dumps(evidence, indent=2))
+    return plan, evidence
+
+
+def live_pilot(private: Path) -> tuple[int, dict]:
+    plan, evidence = preflight(private)
+    runs = []
+    for index in range(len(plan)):
+        runs.append(run_slot(private, plan, evidence, index))
+    return pilot_report(evidence, runs)
+
+
+def run_slot(private: Path, plan: list, evidence: dict, index: int) -> dict:
+    task, condition, repeat = plan[index]
+    slot = private / str(index)
+    if (check_environment() != evidence["environment"] or any((slot / "target").iterdir())
+            or hashlib.sha256((slot / "prompt").read_bytes()).hexdigest() != evidence["order"][index]["prompt_sha256"]):
+        raise ValueError("Pilot preparation drift")
+    (slot / "started").touch(exist_ok=False)
+    print(f"Attempt {index+1}/8 {task.task_id} {condition} r{repeat}", file=sys.stderr, flush=True)
+    try:
+        result = measure_attempt(slot, task, condition, repeat)
+    except (ValueError, OSError, KeyError, TypeError, subprocess.SubprocessError) as error:
+        record_event(slot, "infra_failure", kind=type(error).__name__)
+        raise
+    (slot / "result.json").write_text(json.dumps(result, indent=2))
+    if result.get("changed_rust_sources") is False:
+        raise ValueError("No Rust edits. Inspect the completed attempt before proceeding.")
+    return result
+
+
+def pilot_report(evidence: dict, runs: list) -> tuple[int, dict]:
+    report = build_report(dict(runs=runs, model_calls=8), pilot=True, mode="live_pilot")
+    report["r002_evaluation"] = dict(verdict="pilot_only", cut_recommended=False,
+                                    summary="Pilot measures budget only. No change to the packet or guide.")
+    report.pop("pilot_cost_estimate")
+    report["preflight"] = evidence
+    for attempt, result in zip(evidence["order"], runs, strict=True):
+        row = next(row for row in report["runs"] if all(row[k] == attempt[k] for k in ("task_id", "condition", "repeat")))
+        row.update(result)
+    if report["completed_total_runs"] != 8:
+        return 2, report
+    measured = dict(attempts=8, api_usd=0, total_tokens=sum(run["total_tokens"] for run in runs),
+                    wall_seconds=round(sum(run["wall_seconds"] for run in runs), 3))
+    report["budget"] = {name: {k: round(v * factor, 3) for k, v in measured.items()}
+                        for name, factor in [("measured", 1), ("forecast_40", 5), ("forecast_48", 6)]}
+    return 0, report
 
 
 def run_comparison(
@@ -1307,14 +1852,13 @@ def run_comparison(
     fixture_path: Path | None = None,
     pilot: bool = False,
     live: bool = False,
+    pilot_dir: Path | None = None,
     owner_approved_budget: bool = False,
     fail_on_missing: bool = False,
 ) -> tuple[int, dict[str, Any]]:
     """Execute the comparison harness.
 
-    In T101, only offline `--fake` and recorded `--fixture` modes are permitted.
-    Attempting `--live` without explicit owner approval (or in T101 before live
-    adapter wiring) fails closed with zero model calls.
+    Only the explicitly approved eight-attempt pilot can start live sessions.
     """
     if live:
         if not owner_approved_budget:
@@ -1322,10 +1866,13 @@ def run_comparison(
                 "Refusing live model runs: explicit owner budget approval "
                 "(--owner-approved-budget) is required under D003 before T102/T001."
             )
-        raise NotImplementedError(
-            "Live model adapter is intentionally disabled in T101 (offline validation only). "
-            "Use --fake or --fixture <path> for offline runs."
-        )
+        if not pilot:
+            raise NotImplementedError("Full live comparison disabled")
+        if fake or fixture_path is not None:
+            raise ValueError("Live pilot cannot accept fixtures")
+        if pilot_dir is None:
+            raise ValueError("Supply --pilot-dir with a new private directory for this approval")
+        return live_pilot(pilot_dir.resolve())
 
     if fixture_path is not None:
         raw_text = fixture_path.read_text(encoding="utf-8")
@@ -1337,7 +1884,7 @@ def run_comparison(
         fixture = generate_fake_fixture(select_tasks(pilot=pilot))
         mode = "fake_fixture"
     else:
-        raise ValueError("Specify --fake or --fixture <path> (live runs are disabled in T101).")
+        raise ValueError("Specify --fake or --fixture <path>.")
 
     report = build_report(fixture, pilot=pilot, mode=mode)
     exit_code = 2 if (fail_on_missing and report["has_gaps"]) else 0
@@ -1346,6 +1893,7 @@ def run_comparison(
 
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
+        allow_abbrev=False,
         description=(
             "Offline-first Anvil with/without comparison runner (v0.6-daily-use:T101). "
             "Use --fake or --fixture <path> to validate reporting with zero model calls."
@@ -1370,12 +1918,13 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--live",
         action="store_true",
-        help="Request live model runs (fails closed in T101 without owner approval + live adapter).",
+        help="Requires --pilot and explicit owner budget approval.",
     )
+    parser.add_argument("--pilot-dir", type=Path, help="New private directory for one approved pilot.")
     parser.add_argument(
         "--owner-approved-budget",
         action="store_true",
-        help="Acknowledge explicit owner budget approval for T102/T001 live runs.",
+        help="Acknowledge explicit owner budget approval for the eight-attempt T102 pilot.",
     )
     parser.add_argument(
         "--fail-on-missing",
@@ -1438,10 +1987,11 @@ def main(argv: list[str] | None = None) -> int:
             fixture_path=args.fixture,
             pilot=args.pilot,
             live=args.live,
+            pilot_dir=args.pilot_dir,
             owner_approved_budget=args.owner_approved_budget,
             fail_on_missing=args.fail_on_missing,
         )
-    except (PermissionError, NotImplementedError, ValueError, OSError, json.JSONDecodeError) as exc:
+    except (NotImplementedError, ValueError, OSError, subprocess.SubprocessError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
 

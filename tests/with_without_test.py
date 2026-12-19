@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 from typing import Any
 
@@ -372,6 +373,172 @@ class CliSubprocessTest(unittest.TestCase):
         )
         self.assertNotEqual(proc.returncode, 0)
         self.assertIn("owner budget approval", proc.stderr)
+
+
+class PilotTest(unittest.TestCase):
+    def setUp(self):
+        self.private = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.pilot = self.private / "pilot"
+        self.baseline = self.private / "baseline.json"
+        self.baseline.write_bytes((BENCH_DIR.parent / "build_verification/baseline.json").read_bytes())
+        self.launch = self.enterContext(mock.patch.object(RUNNER, "measure_attempt"))
+        self.enterContext(mock.patch.object(RUNNER, "BASELINE", self.baseline))
+
+    def test_bad_evidence_never_launches(self):
+        document = json.loads(self.baseline.read_bytes())
+        document["evidence"]["local"]["samples"].pop()
+        for evidence in (None, b"invalid", b"{}", json.dumps(document).encode()):
+            with self.subTest(evidence_missing=evidence is None):
+                if evidence is None:
+                    self.baseline.unlink()
+                else:
+                    self.baseline.write_bytes(evidence)
+                with self.assertRaises((ValueError, OSError)):
+                    RUNNER.run_comparison(live=True, pilot=True, pilot_dir=self.pilot, owner_approved_budget=True)
+                self.launch.assert_not_called()
+
+    def test_approval_and_scope(self):
+        for options in (dict(), dict(fake=True), dict(fixture_path=self.baseline)):
+            with self.assertRaises((ValueError, PermissionError)):
+                RUNNER.run_comparison(live=True, pilot=True, pilot_dir=self.pilot, owner_approved_budget=bool(options), **options)
+        self.launch.assert_not_called()
+
+    def test_pilot_validates_every_cache_and_pins_before_launch(self):
+        settings = json.loads(self.baseline.read_bytes())["evidence"]["local"]["settings"]
+        environment = {k: settings[k] for k in ("platform", "architecture", "logical_cpus", "rustc", "cargo")}
+        environment.update(model="gpt-6-astra", effort="medium", codex="codex-cli 0.153.4")
+        self.enterContext(mock.patch.object(RUNNER, "study_environment", return_value=environment))
+        warm = True
+        def prepare(private, plan):
+            for i in range(len(plan)):
+                (private / str(i) / "target").mkdir(parents=True)
+                (private / str(i) / "prompt").write_text("fixture")
+            if warm:
+                (private / "7/target/output").touch()
+            return {}
+        self.enterContext(mock.patch.object(RUNNER, "prepare_pilot", side_effect=prepare))
+        def run():
+            return RUNNER.run_comparison(live=True, pilot=True, pilot_dir=self.pilot, owner_approved_budget=True)
+        for field in ("rustc", "model", "effort", "codex", "platform"):
+            with self.subTest(field=field), mock.patch.dict(environment, {field: "drift"}):
+                with self.assertRaises(ValueError):
+                    run()
+        with self.assertRaises(ValueError):
+            run()
+        warm = False
+        self.pilot = self.private / "cold"
+        self.launch.assert_not_called()
+        def measured(slot, task, condition, repeat):
+            self.assertTrue((self.pilot / "preflight.json").exists())
+            return dict(task_id=task.task_id, task_rev=task.base_sha, condition=condition,
+                        repeat=repeat, recorded_at="2026-12-19T21:00:00Z", status="completed",
+                        hidden_tests_passed=False, input_tokens=11, output_tokens=3, total_tokens=14,
+                        command_count=1, wall_seconds=2)
+        self.launch.side_effect = measured
+        code, report = run()
+        self.assertEqual(code, 0)
+        with self.assertRaises(FileExistsError):
+            run()
+        self.assertEqual(self.launch.call_count, 8)
+        self.assertEqual(report["completed_total_runs"], 8)
+        self.assertEqual(report["budget"]["forecast_48"]["total_tokens"], 672)
+        self.assertEqual(report["budget"]["measured"]["api_usd"], 0)
+        self.assertFalse(report["r002_evaluation"]["cut_recommended"])
+
+    def test_same_public_interface_and_constraints_in_both_prompts(self):
+        for task in RUNNER.select_tasks(pilot=True):
+            guided, plain = (RUNNER.pilot_prompt(task, condition, "unique guide marker")
+                             for condition in RUNNER.CONDITIONS)
+            self.assertIn("unique guide marker", guided)
+            self.assertNotIn("unique guide marker", plain)
+            self.assertEqual(guided.split("Public interface")[-1], plain.split("Public interface")[-1])
+            for text in (task.goal, *task.acceptance_criteria, RUNNER.CONTRACTS[task.task_id]):
+                self.assertIn(text, guided)
+                self.assertIn(text, plain)
+            for excluded in (task.merged_sha, *task.held_back_tests):
+                self.assertNotIn(excluded, guided + plain)
+
+    def test_session_requires_subscription_and_exact_model_without_fallback(self):
+        thread = dict(cwd="/work", model=RUNNER.MODEL, modelProvider="openai", reasoningEffort="medium",
+                      instructionSources=[], approvalPolicy="never", thread=dict(id="synthetic"),
+                      sandbox=dict(type="workspaceWrite", networkAccess=False, writableRoots=[],
+                                   excludeTmpdirEnvVar=True, excludeSlashTmp=True))
+        model = dict(model=RUNNER.MODEL, supportedReasoningEfforts=[dict(reasoningEffort="medium")])
+        def handshake(login="chatgpt", models=None, **changes):
+            results = [{}, {"account": {"type": login}}, {"data": [model] if models is None else models},
+                       {"data": []}, {**thread, **changes}]
+            with mock.patch.object(RUNNER, "request", side_effect=results) as request:
+                result = RUNNER.start_session(mock.Mock())
+                self.assertIs(request.call_args.kwargs["allowProviderModelFallback"], False)
+                self.assertEqual(request.call_args.kwargs["environments"], [])
+                self.assertEqual(request.call_args.kwargs["sandbox"], "workspace-write")
+                policy = request.call_args.kwargs["config"]["sandbox_workspace_write"]
+                self.assertEqual(policy["writable_roots"], ["/work"])
+                self.assertIs(policy["network_access"], False)
+                return result
+        self.assertEqual(handshake(), "synthetic")
+        for change in (dict(login="apiKey"), dict(models=[]), dict(cwd="/other"), dict(model="other"), dict(reasoningEffort="high"),
+                       dict(instructionSources=["unexpected"]), dict(sandbox={"type": "readOnly", "networkAccess": False})):
+            with self.subTest(change=change), self.assertRaises((ValueError, PermissionError)):
+                handshake(**change)
+
+    def test_turn_uses_final_totals_only_and_stops_on_reroute(self):
+        def usage(count):
+            total = dict(inputTokens=count, outputTokens=2, totalTokens=count + 2, cachedInputTokens=1)
+            return dict(method="thread/tokenUsage/updated", params=dict(turnId="turn", tokenUsage=dict(total=total)))
+        def turn(*events):
+            client = mock.Mock()
+            client.stdout = iter(map(json.dumps, [dict(id=6, result=dict(turn=dict(id="turn"))), *events]))
+            return RUNNER.run_turn(client, "thread", self.private)
+        (self.private / "prompt").write_text("fixture")
+        completed = dict(method="turn/completed", params=dict(turn=dict(id="turn", status="completed")))
+        command = dict(id=7, method="item/tool/call", params=dict(tool="workspace_command", turnId="turn",
+                                                                  arguments=dict(command="true")))
+        with mock.patch.object(RUNNER, "workspace", return_value=0):
+            result = turn(usage(10), command, usage(25), completed)
+        self.assertEqual(result["total_tokens"], 27)
+        self.assertEqual(result["command_count"], 1)
+        self.assertNotIn("thread", (self.private / "events.jsonl").read_text())
+        with self.assertRaises(ValueError):
+            turn(usage(10), dict(method="model/rerouted"), completed)
+        with self.assertRaises(ValueError):
+            turn(completed)
+        with self.assertRaisesRegex(ValueError, "workspace command"):
+            turn(usage(10), completed)
+
+    def test_controller_stages_code_mode_host(self):
+        with mock.patch.object(RUNNER.shutil, "which", return_value="/usr/bin/codex"):
+            command = RUNNER.codex_command()
+        self.assertIn("/client/codex-code-mode-host", command)
+        self.assertEqual(command[command.index("code_mode_host") - 1], "--enable")
+        self.assertEqual(command[command.index("code_mode_prewarm") - 1], "--enable")
+
+    def test_no_edit_result_is_preserved_and_halts_without_retry(self):
+        task = RUNNER.select_tasks(pilot=True)[0]
+        slot = self.private / "0"
+        (slot / "target").mkdir(parents=True)
+        (slot / "prompt").write_bytes(b"")
+        self.launch.return_value = dict(changed_rust_sources=False, status="completed")
+        evidence = dict(environment={}, order=[dict(prompt_sha256=RUNNER.hashlib.sha256(b"").hexdigest())])
+        with mock.patch.object(RUNNER, "check_environment", return_value={}):
+            with self.assertRaisesRegex(ValueError, "No Rust edits"):
+                RUNNER.run_slot(self.private, [(task, "with_anvil", 1)], evidence, 0)
+            self.assertEqual(json.loads((slot / "result.json").read_bytes()), self.launch.return_value)
+            with self.assertRaises(FileExistsError):
+                RUNNER.run_slot(self.private, [(task, "with_anvil", 1)], evidence, 0)
+            self.launch.assert_called_once()
+
+    def test_workspace_probe_fails_closed_and_diagnostics_are_redacted(self):
+        with mock.patch.object(RUNNER, "workspace", return_value=1), self.assertRaises(ValueError):
+            RUNNER.probe_workspace(self.private)
+        redacted = RUNNER.redact_diagnostic("Read only abc@example.test /private/value abc123456789 hello")
+        self.assertIn("Read only", redacted)
+        for secret in ("example", "private", "abc123456789"):
+            self.assertNotIn(secret, redacted)
+
+    def test_hidden_zero_tests_cannot_pass(self):
+        with self.assertRaises(ValueError):
+            RUNNER.hidden_outcome(0, "running 0 tests\ntest result: ok. 0 passed", 1)
 
 
 if __name__ == "__main__":
