@@ -4,14 +4,21 @@ Opt in with --collect target/runner-trial in a clean checkout. This downloads
 the pinned nextest executable and builds twice. Keep the directory private:
 only report.json is portable. Timings cover warm debug workspace tests,
 including doctests. Proof and serial gates qualify both lanes separately.
-The default command never downloads or runs a test tool.
+The default command never downloads or runs a test tool. Fresh collections
+check the toolchain and checkout before and after each command. Those probes
+are outside elapsed_ms. The historical trials recorded tool versions once.
 
 The evidence uses one report per platform. Earlier attempts stay in excluded.
 The first hosted collector rejected the nested resolver result as a duplicate.
 The corrected collector checks both harness summaries. A failed or incomplete
 trial never contributes to paired times, even when debug preflights matched.
-Hosted reports come from T004_REPORT in the linked job logs. Local reports
-include raw log digests, summed nextest PASS durations and Summary wall time.
+Hosted reports come from T004_REPORT in the linked job logs. For offline
+review the Linux rows were augmented separately after --collect. In each
+warm row set logs to the SHA-256 hex digest of the raw <id>.log bytes keyed
+by filename. Include <id>-docs.log for nextest. In the nextest log multiply
+each bracketed PASS duration by 1000, round to milliseconds and sum into
+summed_case_ms. Require exactly debug.runnable PASS lines. Convert the
+single bracketed Summary duration likewise into nextest_exec_ms.
 Their ratio estimates concurrent tests, including wait time. Process startup
 is included in the timed commands and cannot be isolated from execution.
 No shared cache is restored or saved. The trials do not time complete CI jobs.
@@ -19,6 +26,7 @@ No shared cache is restored or saved. The trials do not time complete CI jobs.
 import argparse
 from collections import Counter
 from datetime import datetime, timezone
+from functools import partial
 import hashlib
 import io
 import json
@@ -288,22 +296,62 @@ def verify_target(environment, project):
     return metadata
 
 
+def trial_environment():
+    # Pin Cargo's effective compiler and rustdoc to the tools we probe.
+    base = {k: v for k, v in os.environ.items()
+            if not k.upper().startswith(("NEXTEST_", "CARGO_PROFILE_", "CARGO_BUILD_RUST"))
+            and not k.upper().endswith("_API_KEY")}
+    for key in ("RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "CARGO_BUILD_BUILD_DIR",
+                "CARGO_BUILD_TARGET_DIR", "RUST_TEST_THREADS"):
+        base.pop(key, None)
+    base.update(CARGO_TERM_COLOR="never", CARGO_INCREMENTAL="0", PYTHONDONTWRITEBYTECODE="1",
+                CARGO="cargo", RUSTC="rustc", RUSTDOC="rustdoc",
+                RUSTC_WRAPPER="", RUSTC_WORKSPACE_WRAPPER="")
+    return base
+
+
+def require_clean_checkout(environment):
+    if subprocess.check_output(["git", "status", "--porcelain"], cwd=ROOT, env=environment):
+        raise TrialError("trial needs an unchanged clean checkout")
+
+
+def trial_inputs(environment, executable):
+    def read(*args):
+        return subprocess.check_output(args, env=environment, cwd=ROOT, text=True).strip()
+
+    require_clean_checkout(environment)
+    return dict(sha=read("git", "rev-parse", "HEAD"), rustc=read("rustc", "-V"),
+                cargo=read("cargo", "-V"), rustdoc=read("rustdoc", "-V"),
+                lock=sha((ROOT / "Cargo.lock").read_bytes()), workflow=sha(WORKFLOW.read_bytes()),
+                nextest_sha256=sha(Path(executable).read_bytes()), system=platform.system(),
+                arch=platform.machine(), cpus=os.cpu_count())
+
+
+def checked_run(directory, report, executable, label, command, environment, *, fault=False):
+    # Neither identity probe contributes to the subprocess elapsed time.
+    def check():
+        for key, value in trial_inputs(environment, executable).items():
+            if report[key] != value:
+                raise TrialError(f"trial input changed: {key}")
+
+    check()
+    result = run(directory, label, command, environment, fault=fault)
+    check()
+    return result
+
+
 def trial(directory, report):
     system = report["system"]
     commands = ci_commands(system)
+    base = trial_environment()
+    require_clean_checkout(base)
     executable = download(directory, system)
+    report.update(trial_inputs(base, executable))
     nextest = [executable, "nextest"]
     candidate = nextest + ["run", "--status-level", "skip", "--show-progress", "none",
                            "--final-status-level", "none", "--success-output", "immediate"]
+    execute = partial(checked_run, directory, report, executable)
     # Separate every writable target, including the deliberate failure.
-    base = {k: v for k, v in os.environ.items()
-            if not k.upper().startswith(("NEXTEST_", "CARGO_PROFILE_"))
-            and not k.upper().endswith("_API_KEY")}
-    for key in ("RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS",
-                "CARGO_BUILD_BUILD_DIR", "CARGO_BUILD_TARGET_DIR", "RUST_TEST_THREADS"):
-        base.pop(key, None)
-    base.update(CARGO_TERM_COLOR="never", CARGO_INCREMENTAL="0", PYTHONDONTWRITEBYTECODE="1",
-                RUSTC_WRAPPER="", RUSTC_WORKSPACE_WRAPPER="")
     report["incremental"] = False
     environments = {lane: dict(base, CARGO_TARGET_DIR=str(directory / lane)) for lane in LANES}
     binaries = cargo_binary_ids(verify_target(environments["cargo"], ROOT))
@@ -316,11 +364,11 @@ def trial(directory, report):
     for lane, command in zip(LANES, [["cargo", "test"], candidate]):
         env = dict(base, CARGO_TARGET_DIR=str(fault / lane))
         verify_target(env, fault)
-        report["fault"][lane] = run(directory, f"fault-{lane}", command + ["--offline"], env, fault=True)
+        report["fault"][lane] = execute(f"fault-{lane}", command + ["--offline"], env, fault=True)
 
     report["phase"] = "discovery"
-    output, _ = run(directory, "nextest-list", nextest + ["list", "--locked", "--workspace",
-                    "--message-format", "json"], environments["nextest"])
+    list_command = nextest + ["list", "--locked", "--workspace", "--message-format", "json"]
+    output, _ = execute("nextest-list", list_command, environments["nextest"])
     listing = next(line for line in output.splitlines() if line.startswith('{"rust-build-meta"'))
     suites = json.loads(listing, object_pairs_hook=unique_fields)["rust-suites"]
     discovery, observed_binaries = nextest_inventory(suites)
@@ -329,8 +377,8 @@ def trial(directory, report):
     listed = []
     for flag in ([], ["--ignored"]):
         label = "cargo-ignored" if flag else "cargo-list"
-        output, _ = run(directory, label, ["cargo", "test", "--locked", "--workspace", "--", "--list"] + flag,
-                        environments["cargo"])
+        command = ["cargo", "test", "--locked", "--workspace", "--", "--list"] + flag
+        output, _ = execute(label, command, environments["cargo"])
         listed.append(cargo_cases(output, binaries, listing=True))
     all_cases, ignored = listed
     ignored_cases = {(binary, name) for binary, name, _ in ignored if name}
@@ -370,19 +418,18 @@ def trial(directory, report):
         report["phase"] = label
         environment = environments[lane]
         if lane == "cargo":
-            output, elapsed = run(directory, label, debug, environment)
+            output, elapsed = execute(label, debug, environment)
             verify_child(output, lane)
             actual = cargo_cases(output, binaries)
             if actual.count(RESOLVER) != 2:
                 raise TrialError("expected parent and child Cargo results")
             actual[actual.index(RESOLVER)] = CHILD
         else:
-            output, elapsed = run(directory, label, candidate + debug[2:], environment)
+            output, elapsed = execute(label, candidate + debug[2:], environment)
             verify_child(output, lane)
             actual = nextest_cases(output, discovery, skips) + [CHILD]
-            output, docs_ms = run(directory, label + "-docs",
-                                  ["cargo", "test", "--locked", "--workspace", "--doc",
-                                   "--no-fail-fast", "--"] + filters, environment)
+            docs = ["cargo", "test", "--locked", "--workspace", "--doc", "--no-fail-fast", "--"]
+            output, docs_ms = execute(label + "-docs", docs + filters, environment)
             elapsed += docs_ms
             actual += cargo_cases(output, binaries)
         parity(active, actual)
@@ -416,9 +463,9 @@ def trial(directory, report):
                     environment.update(CARGO_PROFILE_RELEASE_LTO="false",
                                        CARGO_PROFILE_RELEASE_CODEGEN_UNITS="16", CARGO_TARGET_DIR=target)
                     verify_target(environment, ROOT)
-                    output, elapsed = run(directory, label, command, environment)
+                    output, elapsed = execute(label, command, environment)
             else:
-                output, elapsed = run(directory, label, command, environment)
+                output, elapsed = execute(label, command, environment)
             actual = cargo_cases(output, binaries, profile=profile)
             parity(required, actual)
             report["gates"][label] = dict(count=len(actual), sha256=fingerprint(actual), elapsed_ms=elapsed)
@@ -441,18 +488,8 @@ def collect(directory):
                   nextest=VERSION, started_at=utc(), phase="setup", fault={}, gates={},
                   preflight=[], samples=[])
     try:
-        def read(*args):
-            return subprocess.check_output(args, cwd=ROOT, text=True).strip()
-
-        if read("git", "status", "--porcelain"):
-            raise TrialError("use a clean checkout")
-        report.update(sha=read("git", "rev-parse", "HEAD"), rustc=read("rustc", "-V"),
-                      cargo=read("cargo", "-V"), lock=sha((ROOT / "Cargo.lock").read_bytes()),
-                      workflow=sha(WORKFLOW.read_bytes()),
-                      run=os.getenv("GITHUB_RUN_ID"), attempt=os.getenv("GITHUB_RUN_ATTEMPT"))
+        report.update(run=os.getenv("GITHUB_RUN_ID"), attempt=os.getenv("GITHUB_RUN_ATTEMPT"))
         trial(directory.resolve(), report)
-        if read("git", "status", "--porcelain") or read("git", "rev-parse", "HEAD") != report["sha"]:
-            raise TrialError("tree changed")
     except Exception as error:
         (directory / "error.log").write_text(traceback.format_exc(), encoding="utf-8")
         report["error"] = str(error) if isinstance(error, TrialError) else type(error).__name__

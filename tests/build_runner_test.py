@@ -6,7 +6,7 @@ import subprocess
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 BASE = Path(__file__).resolve().parents[1] / "benchmarks" / "build_verification"
 runner = SimpleNamespace(**runpy.run_path(str(BASE / "test_runner.py")))
@@ -77,10 +77,12 @@ class RunnerTests(unittest.TestCase):
             def fixture_run(directory, label, command, environment, *, fault=False):
                 return 101 if fault else (outputs[label], 1)
 
-            stubs = dict(download=lambda *_: "fixture", verify_target=lambda *_: metadata, run=fixture_run,
+            stubs = dict(download=lambda *_: "fixture", trial_inputs=lambda *_: {},
+                         verify_target=lambda *_: metadata, run=fixture_run,
                          DISCOVERY_SHA256={"Linux": runner.fingerprint(original)})
             with self.subTest(binary=binary, ignored=ignored, deleted=deleted), TemporaryDirectory() as tmp:
-                with patch.dict(runner.trial.__globals__, stubs):
+                with patch.dict(runner.trial.__globals__, stubs), patch.object(
+                        subprocess, "check_output", return_value=b""):
                     with self.assertRaisesRegex(ValueError, "platform discovery"):
                         runner.trial(Path(tmp), {"system": "Linux", "fault": {}})
 
@@ -180,6 +182,48 @@ class RunnerTests(unittest.TestCase):
     def test_removed_from_both_runners_still_fails_the_baseline(self):
         with self.assertRaisesRegex(ValueError, "T001 inventory mismatch"):
             runner.check_baseline("Linux", ["debug:example"])
+
+    def test_toolchain_change_before_or_after_a_sample_invalidates_it(self):
+        versions = {"cargo": "cargo 1.98", "rustc": "rustc 1.98", "rustdoc": "rustdoc 1.98"}
+
+        def probe(args, **kwargs):
+            if args[0] == "git":
+                return "" if "status" in args else "a" * 40
+            return versions[args[0]]
+
+        with patch.object(subprocess, "check_output", side_effect=probe):
+            environment = runner.trial_environment()
+            executable = runner.REPORT
+            original = runner.trial_inputs(environment, executable)
+            for tool in versions:
+                with self.subTest(tool=tool), patch.dict(versions, {tool: "changed"}):
+                    sample = Mock()
+                    with patch.dict(runner.checked_run.__globals__, run=sample):
+                        with self.assertRaisesRegex(ValueError, tool):
+                            runner.checked_run(BASE, original, executable, "warm", [], environment)
+                        sample.assert_not_called()
+
+            for key in ("sha", "workflow", "lock", "nextest_sha256"):
+                with self.subTest(key=key), self.assertRaisesRegex(ValueError, key):
+                    runner.checked_run(BASE, {**original, key: "changed"}, executable, "warm", [], environment)
+
+            def change_toolchain(*args, **kwargs):
+                versions["rustc"] = "changed"
+                return "ok", 42
+
+            with patch.dict(runner.checked_run.__globals__, run=change_toolchain):
+                with self.assertRaisesRegex(ValueError, "rustc"):
+                    runner.checked_run(BASE, original, executable, "warm", [], environment)
+
+    def test_cargo_uses_the_probed_tools_even_with_overrides(self):
+        overrides = ("RUSTC", "CARGO_BUILD_RUSTC", "RUSTDOC", "CARGO_BUILD_RUSTDOC",
+                     "RUSTC_WRAPPER", "CARGO_BUILD_RUSTC_WRAPPER")
+        with patch.dict("os.environ", {key: "different-tool" for key in overrides}):
+            env = runner.trial_environment()
+            for key in overrides:
+                self.assertNotEqual(env.get(key), "different-tool")
+            self.assertEqual(env["RUSTC"], "rustc")
+            self.assertEqual(env["RUSTDOC"], "rustdoc")
 
     def test_shared_build_directory_is_rejected(self):
         target = BASE / "target"
