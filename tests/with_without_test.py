@@ -406,6 +406,15 @@ class CliSubprocessTest(unittest.TestCase):
 
 
 class PublishedPilotTest(unittest.TestCase):
+    def test_direct_render_separates_setup_sessions_and_unknown_wall_time(self):
+        report = json.loads((BENCH_DIR / "results.json").read_text())
+        text = RUNNER.format_markdown_report(report)
+        self.assertIn("3 excluded setup sessions", text)
+        self.assertIn("63,143 tokens", text)
+        self.assertIn("4,237,881 tokens, 38.6 sequential minutes", text)
+        self.assertIn("All sessions including setup (11 attempts) 4,301,024 tokens, wall time unavailable", text)
+        self.assertIsNone(report["budget"]["all_sessions"]["wall_seconds"])
+
     def test_offline_replay_of_published_pilot_has_zero_new_calls(self):
         source = BENCH_DIR / "results.json"
         for explicit in (False, True):

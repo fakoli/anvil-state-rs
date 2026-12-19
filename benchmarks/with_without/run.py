@@ -1302,8 +1302,9 @@ def format_markdown_report(report: dict[str, Any]) -> str:
         )
 
     lines.extend(["", "## Excluded Infrastructure Failures", ""])
+    setup = report.get("excluded_setup_sessions")
     if not report["excluded_runs"]:
-        lines.append("None.")
+        lines.append("None among the matched runs." if setup else "None.")
     else:
         lines.extend(
             [
@@ -1316,6 +1317,10 @@ def format_markdown_report(report: dict[str, Any]) -> str:
                 f"| `{run['task_id']}` | `{str(run['task_rev'])[:12]}` | "
                 f"`{run['condition']}` | {run['repeat']} | {_md_cell(run['failure_reason'])} |"
             )
+
+    if setup:
+        lines.extend(["", f"The {len(setup['attempts'])} excluded setup sessions used "
+                      f"{setup['total_tokens']:,} tokens. They do not enter the pilot or forecast."])
 
     lines.extend(["", "## Missing Results (Gaps)", ""])
     if not report["missing_runs"]:
@@ -1336,8 +1341,12 @@ def format_markdown_report(report: dict[str, Any]) -> str:
     if "budget" in report:
         lines.extend(["", "## Subscription budget", ""])
         for label, row in report["budget"].items():
+            if label == "all_sessions":
+                label = "All sessions including setup"
+            seconds = row["wall_seconds"]
+            duration = "wall time unavailable" if seconds is None else f"{seconds / 60:.1f} sequential minutes"
             lines.append(f"- {label} ({row['attempts']} attempts) {row['total_tokens']:,} tokens, "
-                         f"{row['wall_seconds'] / 60:.1f} sequential minutes, $0 API charges")
+                         f"{duration}, $0 API charges")
     lines.append("")
     return "\n".join(lines)
 
