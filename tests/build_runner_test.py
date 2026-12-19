@@ -3,6 +3,7 @@ import json
 from pathlib import Path
 import runpy
 import subprocess
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -56,6 +57,42 @@ class RunnerTests(unittest.TestCase):
         metadata["packages"].append({"name": "other", "targets": [{"name": "cases", "kind": ["test"]}]})
         with self.assertRaisesRegex(ValueError, "ambiguous"):
             runner.cargo_binary_ids(metadata)
+
+    def test_both_runners_ignoring_moving_or_deleting_a_case_stop_at_discovery(self):
+        name = "tests::closing_process_guard_env_parser_is_fail_closed"
+        original = [("example::cases", "ordinary", "ok"), ("example::cases", name, "ok"),
+                    ("doc:example", "", "suite")]
+        # Both live inventories agree in each fixture. The frozen inventory must still win.
+        for binary, ignored, deleted in (("cases", True, False), ("other", False, False),
+                                         ("cases", False, True)):
+            names = ["ordinary"] if deleted else ["ordinary", name]
+            suites = {"example::" + binary: {"binary-name": binary, "status": "listed",
+                      "testcases": {test: {"ignored": ignored and test == name} for test in names}}}
+            metadata = {"packages": [{"name": "example", "targets": [{"name": binary, "kind": ["test"]}]}]}
+            header = f"Running tests/{binary}.rs (target/debug/deps/{binary}-0123)\n"
+            outputs = {"nextest-list": json.dumps({"rust-build-meta": {}, "rust-suites": suites}),
+                       "cargo-list": header + "".join(f"{test}: test\n" for test in names) + "Doc-tests example\n",
+                       "cargo-ignored": header + (f"{name}: test\n" if ignored else "")}
+            def fixture_run(directory, label, command, environment, *, fault=False):
+                return 101 if fault else (outputs[label], 1)
+
+            stubs = dict(download=lambda *_: "fixture", verify_target=lambda *_: metadata, run=fixture_run,
+                         DISCOVERY_SHA256={"Linux": runner.fingerprint(original)})
+            with self.subTest(binary=binary, ignored=ignored, deleted=deleted), TemporaryDirectory() as tmp:
+                with patch.dict(runner.trial.__globals__, stubs):
+                    with self.assertRaisesRegex(ValueError, "platform discovery"):
+                        runner.trial(Path(tmp), {"system": "Linux", "fault": {}})
+
+    def test_replay_rejects_joint_changes_to_execution_and_discovery(self):
+        evidence = json.loads((BASE / "test_runner.json").read_text())["evidence"]
+        trial = next(row for row in evidence if row["system"] == "Windows")
+        for row in trial["preflight"] + trial["samples"]:
+            row["sha256"] = "0" * 64
+        with self.assertRaisesRegex(ValueError, "preflight"):
+            runner.summarize(trial)
+        evidence[0]["discovery"]["sha256"] = "0" * 64
+        with self.assertRaisesRegex(ValueError, "platform discovery"):
+            runner.summaries(evidence)
 
     def test_workspace_child_needs_a_distinct_successful_harness(self):
         binary, name, _ = runner.RESOLVER

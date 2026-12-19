@@ -47,6 +47,19 @@ ARCHIVES = {
 LANES = ("cargo", "nextest")
 PAIRS = 5
 
+# Independent of the live checkout. T001's name-only baseline cannot detect
+# a case moved to another binary or marked ignored in both live inventories.
+DISCOVERY_SHA256 = {
+    "Linux": "f2c1bcebe982ddf827c1d2ba41d4c9d51bff75a9db5163476fb3e394c990ed31",
+    "Darwin": "c3bb1f713f7fbd385f6c42116f697ed87a946ad62063ef05b4f3e3b7d59800b5",
+    "Windows": "ac87f0d369c6dbbbbfc407ece2271c1fff728998f6212ac566e60994379d631e",
+}
+DEBUG_SHA256 = {
+    "Linux": "2a329f94f1eb59f7b4cb1f550f55be394ee6443197091615d606878fc1b8abcd",
+    "Darwin": "3150edb52e5c770f9b94e9c677a9098884fb3569930100d6ffd4b38b289fc0f4",
+    "Windows": "5e1f91836850c868caf5bb27ffd7e6319c7afcce538f553a00d1e28c574d5dae",
+}
+
 
 class TrialError(ValueError):
     """A diagnostic with no untrusted output or path data."""
@@ -305,6 +318,8 @@ def trial(directory, report):
         listed.append(cargo_cases(output, binaries, listing=True))
     all_cases, ignored = listed
     ignored_cases = {(binary, name) for binary, name, _ in ignored if name}
+    if len(set(ignored)) != len(ignored) or not set(ignored).issubset(all_cases):
+        raise TrialError("duplicate or unexpected ignored listing")
     expected = [(binary, name, "ignored" if (binary, name) in ignored_cases else status)
                 for binary, name, status in all_cases]
     parity([case for case in expected if not case[0].startswith("doc:")], discovery)
@@ -317,6 +332,10 @@ def trial(directory, report):
                                             for binary, name, _ in expected),
                                doc_suites=sum(status == "suite" for _, _, status in expected),
                                sha256=fingerprint(expected))
+    # Compare before executing any gates or collecting timing samples. The
+    # unfiltered list includes ignored, deferred, platform-only and doc cases.
+    if report["discovery"]["sha256"] != DISCOVERY_SHA256[system]:
+        raise TrialError("platform discovery differs from the recorded inventory")
     # Cargo starts one harness per binary, nextest one per runnable case.
     # Process startup and test execution overlap. No isolated CPU time is inferred.
     report["debug"] = dict(harnesses=len(binaries),
@@ -327,6 +346,8 @@ def trial(directory, report):
     if RESOLVER not in active:
         raise TrialError("missing resolver test")
     active.append(CHILD)
+    if fingerprint(active) != DEBUG_SHA256[system]:
+        raise TrialError("debug execution selection differs from the recorded inventory")
     names_by_profile = ["debug:" + name for _, name, _ in active if name]
 
     def workspace(lane, label):
@@ -443,7 +464,7 @@ def metrics(durations):
 def matching_debug(record):
     preflight = record["preflight"]
     return ([row["lane"] for row in preflight] == list(LANES)
-            and preflight[0]["sha256"] == preflight[1]["sha256"])
+            and preflight[0]["sha256"] == preflight[1]["sha256"] == DEBUG_SHA256[record["system"]])
 
 
 def summarize(record):
@@ -518,6 +539,8 @@ def summaries(evidence):
         if any("error" not in attempt or attempt["system"] != system for attempt in previous):
             raise ValueError("a retry cannot supersede a success")
         attempts = previous + [record]
+        if any(trial["discovery"]["sha256"] != DISCOVERY_SHA256[system] for trial in attempts):
+            raise ValueError("platform discovery differs from the recorded inventory")
         result["matched_debug_preflights"] = sum(matching_debug(trial) for trial in attempts)
         result["excluded_samples"] += sum(len(trial["samples"]) for trial in previous)
         result["total_failures"] = len(previous) + result["failures"]
