@@ -1,6 +1,7 @@
 """Verify and summarize the scoped, read-only CI cache comparison offline."""
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import runpy
@@ -217,6 +218,13 @@ def required_jobs():
             for name, body in zip(sections[1::2], sections[2::2], strict=True)}
 
 
+def web_binary_digest(binary):
+    if (binary.is_symlink() or not binary.is_file() or not binary.stat().st_size
+            or not os.access(binary, os.X_OK)):
+        raise ValueError("Missing or invalid web binary")
+    return hashlib.sha256(binary.read_bytes()).digest()
+
+
 def replay_bypass(jobs, root, shared, dispatch, *, trusted, restore):
     """Dispatch clean jobs. Prior restore metadata is diagnostic only."""
     if not trusted:
@@ -233,12 +241,17 @@ def replay_bypass(jobs, root, shared, dispatch, *, trusted, restore):
     for job, steps in jobs.items():
         with tempfile.TemporaryDirectory(dir=root) as scratch:
             paths = {}
-            for key in ("CARGO_HOME", "CARGO_TARGET_DIR", "npm_config_cache"):
+            directories = ["CARGO_HOME", "CARGO_TARGET_DIR"]
+            if job == "web-workbench":
+                directories.extend(["npm_config_cache", "PLAYWRIGHT_BROWSERS_PATH"])
+            for key in directories:
                 path = Path(scratch) / key
                 if path.is_relative_to(shared):
                     raise ValueError("Scratch directory must be outside the shared cache")
                 path.mkdir()
                 paths[key] = path
+            binary = paths["CARGO_TARGET_DIR"] / "debug/anvil-rs"
+            built_digest = None
             status = 0
             for step in steps:
                 if "uses: Swatinem/rust-cache@v2" in step:
@@ -248,7 +261,17 @@ def replay_bypass(jobs, root, shared, dispatch, *, trusted, restore):
                                       if not line.startswith("          cache"))
                 if "if: always()" not in step and bool(status) != ("if: failure()" in step):
                     continue
-                result = dispatch(job, step, paths)
+                build = "run: cargo build --locked -p anvil-cli" in step
+                if build and (binary.exists() or binary.is_symlink()):
+                    raise ValueError("Stale web binary before build")
+                environment = paths.copy()
+                if "run: npx --prefix apps/web playwright test" in step:
+                    if built_digest != web_binary_digest(binary):
+                        raise ValueError("Changed web binary before Playwright")
+                    environment["ANVIL_E2E_BIN"] = binary
+                result = dispatch(job, step, environment)
+                if build and not result:
+                    built_digest = web_binary_digest(binary)
                 status = status or result
             failure = failure or status
     return reason, failure
@@ -256,6 +279,42 @@ def replay_bypass(jobs, root, shared, dispatch, *, trusted, restore):
 
 class FallbackFixture(unittest.TestCase):
     """Offline dispatch only. Never evaluate shell text or contact a cache service."""
+
+    def simulate_web_build(self, job, step, paths):
+        if job != "web-workbench":
+            return
+        binary = paths["CARGO_TARGET_DIR"] / "debug/anvil-rs"
+        if "run: cargo build --locked -p anvil-cli" in step:
+            binary.parent.mkdir(exist_ok=True)
+            binary.write_bytes(b"fresh fixture output")
+            binary.chmod(0o700)
+        if "run: npx --prefix apps/web playwright test" in step:
+            self.assertEqual(paths["ANVIL_E2E_BIN"], binary)
+            self.assertEqual(binary.read_bytes(), b"fresh fixture output")
+
+    def test_missing_or_stale_binary_prevents_playwright(self):
+        jobs = {"web-workbench": required_jobs()["web-workbench"]}
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for fault in ("missing", "preexisting", "replaced", "removed"):
+                with self.subTest(fault=fault):
+                    def simulate(job, step, paths):
+                        if "run: npx --prefix apps/web playwright test" in step:
+                            self.fail("Playwright started without the fresh web build")
+                        if fault != "missing":
+                            self.simulate_web_build(job, step, paths)
+                        if fault == "removed" and step.startswith("Install Playwright"):
+                            (paths["CARGO_TARGET_DIR"] / "debug/anvil-rs").unlink()
+                        if ((fault == "preexisting" and step.startswith("Checkout")) or
+                                (fault == "replaced" and step.startswith("Install Playwright"))):
+                            binary = paths["CARGO_TARGET_DIR"] / "debug/anvil-rs"
+                            binary.parent.mkdir(exist_ok=True)
+                            binary.write_bytes(b"stale binary")
+                        return 0
+
+                    with self.assertRaisesRegex(ValueError, "web binary"):
+                        replay_bypass(jobs, root, root / "shared", simulate,
+                                      trusted=False, restore=None)
 
     def test_untrusted_or_invalid_never_reuses_state_or_omits_a_gate(self):
         jobs = required_jobs()
@@ -266,6 +325,9 @@ class FallbackFixture(unittest.TestCase):
         })
         expected = [(job, step) for job, steps in jobs.items() for step in steps
                     if "        run:" in step]
+        setup = [(job, line.strip()) for job, steps in jobs.items() for step in steps
+                 if "if: failure()" not in step for line in step.splitlines()
+                 if line.startswith("        uses:") and "rust-cache" not in line]
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             sessions = set()
@@ -282,21 +344,29 @@ class FallbackFixture(unittest.TestCase):
                     shared.mkdir()
                     (shared / "artifact").write_bytes(b"invalid or incomplete")
                     calls = []
+                    actions = []
                     active = {}
 
                     def record(job, step, paths):
                         self.assertNotIn("cache", step.lower())
-                        self.assertEqual(set(paths), {"CARGO_HOME", "CARGO_TARGET_DIR", "npm_config_cache"})
+                        actions.extend((job, line.strip()) for line in step.splitlines()
+                                       if line.startswith("        uses:"))
+                        directories = {k: v for k, v in paths.items() if k != "ANVIL_E2E_BIN"}
+                        keys = {"CARGO_HOME", "CARGO_TARGET_DIR"}
+                        if job == "web-workbench":
+                            keys |= {"npm_config_cache", "PLAYWRIGHT_BROWSERS_PATH"}
+                        self.assertEqual(set(directories), keys)
                         if job not in active:
-                            active[job] = paths
-                            for path in paths.values():
+                            active[job] = directories
+                            for path in directories.values():
                                 self.assertTrue(path.is_relative_to(root))
                                 self.assertFalse(path.is_relative_to(shared))
                                 self.assertNotIn(path, sessions)
                                 sessions.add(path)
                                 self.assertFalse(list(path.iterdir()))
                                 (path / "output").touch()
-                        self.assertEqual(paths, active[job])
+                        self.assertEqual(directories, active[job])
+                        self.simulate_web_build(job, step, paths)
                         if "        run:" in step:
                             calls.append((job, step))
                         return 0
@@ -304,6 +374,7 @@ class FallbackFixture(unittest.TestCase):
                     result = replay_bypass(jobs, root, shared, record, trusted=trusted, restore=restore)
                     self.assertEqual(result, (fault, 0))
                     self.assertEqual(calls, expected)
+                    self.assertEqual(actions, setup)
                     self.assertEqual(list(shared.iterdir()), [shared / "artifact"])
                     self.assertEqual((shared / "artifact").read_bytes(), b"invalid or incomplete")
 
@@ -316,6 +387,7 @@ class FallbackFixture(unittest.TestCase):
                     seen = []
 
                     def fail_step(job, step, paths):
+                        self.simulate_web_build(job, step, paths)
                         seen.append(step.splitlines()[0])
                         return 41 if seen[-1] == broken else 0
 
