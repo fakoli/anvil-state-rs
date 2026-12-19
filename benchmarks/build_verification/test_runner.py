@@ -524,16 +524,17 @@ def summaries(evidence):
         result["retries"] = len(previous)
         result["failure_phases"] = [trial["phase"] for trial in attempts if "error" in trial]
         if record["run"]:
-            duration = 0
             for attempt in attempts:
                 job = attempt["job"]
                 if str(job["run_id"]) != attempt["run"] or str(job["run_attempt"]) != attempt["attempt"]:
                     raise ValueError("job and trial sources disagree")
                 if (job["conclusion"] == "success") != ("error" not in attempt):
                     raise ValueError("job and trial disagree")
-                duration += (datetime.fromisoformat(job["completed_at"]) -
-                             datetime.fromisoformat(job["started_at"])).total_seconds()
-            result["total_runner_minutes"] = round(duration / 60, 3)
+        clocks = [attempt["job"] for attempt in attempts] if record["run"] else attempts
+        seconds = sum((datetime.fromisoformat(clock["completed_at"]) -
+                       datetime.fromisoformat(clock["started_at"])).total_seconds() for clock in clocks)
+        cost = "total_runner_minutes" if record["run"] else "total_local_minutes"
+        result[cost] = round(seconds / 60, 3)
         results[system] = result
     if set(results) != set(ARCHIVES):
         raise ValueError("missing platform")

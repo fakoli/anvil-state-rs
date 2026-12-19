@@ -148,6 +148,14 @@ class RunnerTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "duplicate"):
             json.loads('{"passed":false,"passed":true}', object_pairs_hook=runner.unique_fields)
 
+    def test_local_cost_includes_failed_trial_without_hosted_minutes(self):
+        document = json.loads((BASE / "test_runner.json").read_text())
+        summary = runner.verify(document)
+        linux = summary["Linux"]
+        self.assertGreater(linux["total_local_minutes"], linux["trial_minutes"])
+        self.assertNotIn("total_runner_minutes", linux)
+        self.assertNotIn("total_local_minutes", summary["Windows"])
+
     def test_interrupted_macos_execution_is_never_pooled_with_another_attempt(self):
         document = json.loads((BASE / "test_runner.json").read_text())
         summary = runner.verify(document)

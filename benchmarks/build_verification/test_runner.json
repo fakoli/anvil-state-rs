@@ -946,7 +946,8 @@
       "retries": 1,
       "failure_phases": [
         "warm-1-cargo"
-      ]
+      ],
+      "total_local_minutes": 21.521
     },
     "Darwin": {
       "parity": false,
