@@ -1,9 +1,11 @@
 """Offline checks for the isolated verification control and fault experiment."""
 import json
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 BASE = Path(__file__).resolve().parents[1] / "benchmarks" / "build_verification"
 sys.path.insert(0, str(BASE))
@@ -82,6 +84,51 @@ class WorktreeTests(unittest.TestCase):
     def test_inventory_preserves_failures_and_ignored(self):
         log = "test one ... ok\ntest two ... ignored, slow\ntest three ... FAILED\n"
         self.assertEqual(worktrees.results(log), (["one", "three", "two"], ["three"], 2))
+
+
+class InterruptedCollection(unittest.TestCase):
+    def test_failed_submit_saved_before_propagating_even_on_first_check(self):
+        def prepare_fixture(directory, env):
+            for name in (worktrees.run.SOURCE, "Cargo.lock", "apps/web/package-lock.json"):
+                (directory / name).parent.mkdir(parents=True, exist_ok=True)
+                (directory / name).write_bytes(b"fixture")
+            return directory, directory, "fixture", {"closing": directory / "closing", "task": directory / "task"}
+
+        def invoke(command, *, cwd, env, stdout, stderr):
+            if command[0] == "anvil-rs":
+                stdout.write(b"failed submit")
+                return subprocess.CompletedProcess(command, 23)
+            timings = Path(env["CARGO_TARGET_DIR"]) / "cargo-timings"
+            timings.mkdir(parents=True)
+            (timings / "cargo-timing.html").write_bytes(b"fixture")
+            stdout.write(b"test fixture ... ok\n")
+            return subprocess.CompletedProcess(command, 0)
+
+        for order in (["focused"], ["workspace", "focused"]):
+            with (self.subTest(order=order), tempfile.TemporaryDirectory() as temp,
+                  patch.object(worktrees, "prepare", prepare_fixture),
+                  patch.object(worktrees, "order", return_value=order),
+                  patch.object(worktrees, "identity", return_value={"commit": "fixture", "tree": "fixture"}),
+                  patch.object(worktrees, "output", return_value="fixture"),
+                  patch.object(worktrees.shutil, "which", return_value=__file__),
+                  patch.object(worktrees.subprocess, "run", invoke)):
+                logs = Path(temp) / "logs"
+                with self.assertRaises(subprocess.CalledProcessError) as failure:
+                    worktrees.collect(logs)
+                self.assertEqual(failure.exception.returncode, 23)
+                saved = json.loads((logs / "local.json").read_text())
+                self.assertEqual(saved["samples"], [])
+                rows = saved["partial"]["checks"]
+                self.assertEqual([row["kind"] for row in rows], order)
+                if len(rows) > 1:
+                    self.assertEqual(rows[0]["executed"], 1)
+                self.assertEqual(rows[-1]["exit_code"], 23)
+                self.assertEqual(rows[-1]["target"], "1/task")
+                self.assertGreaterEqual(rows[-1]["elapsed_ms"], 0)
+                self.assertLessEqual(rows[-1]["started_at"], rows[-1]["completed_at"])
+                self.assertEqual(rows[-1]["log_sha256"], worktrees.run.sha(b"failed submit"))
+                with self.assertRaisesRegex(ValueError, "Incomplete sample"):
+                    worktrees.summarize(saved)
 
 
 class IsolationFixture(unittest.TestCase):

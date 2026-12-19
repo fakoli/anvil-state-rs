@@ -21,7 +21,9 @@ retains those costs using the private logs' creation/modification clocks.
 All five repetitions count toward cost. A failed workspace cannot supply
 a workspace delta. Independent successful focused/repeated executions
 still form a pair. Collection exits nonzero on any failed verification.
-The independent evidence digest detects changes, not source authenticity.
+An interrupted sample stays in local.json under partial. Only completed
+samples enter the summary. The evidence digest detects changes to the
+reviewed data, not source authenticity.
 """
 import argparse
 import json
@@ -114,7 +116,7 @@ def elapsed(start):
     return round((time.perf_counter_ns() - start) / 1_000_000)
 
 
-def measure(logs, label, kind, tree, env, target, task_id):
+def measure(logs, label, kind, tree, env, target, task_id, *, observation=None):
     """Gather actual proof metadata, or direct Cargo results, with a private raw log."""
     print(label, flush=True, file=sys.stderr)
     head = identity(tree, env)
@@ -127,23 +129,25 @@ def measure(logs, label, kind, tree, env, target, task_id):
     elif kind != "reuse":
         command.append("--fresh")
     log = logs / f"{label}.log"
+    # Preserve the result even on interruption or a later proof/artifact error.
+    row = {} if observation is None else observation
     with log.open("wb") as stream:
-        started_at = run.utc()
+        row.update(id=label, kind=kind, started_at=run.utc(), exit_code=None, **head)
         start = time.perf_counter_ns()
-        process = subprocess.run(command, cwd=tree, env=env, stdout=stream, stderr=subprocess.STDOUT)
-        duration = elapsed(start)
-        completed_at = run.utc()
-    row = dict(id=label, kind=kind, started_at=started_at, completed_at=completed_at,
-               elapsed_ms=duration, log_sha256=run.sha(log.read_bytes()), exit_code=process.returncode,
-               reused=False, attempts=1, **head)
-    if not direct:
-        process.check_returncode()
+        try:
+            process = subprocess.run(command, cwd=tree, env=env, stdout=stream, stderr=subprocess.STDOUT)
+            row["exit_code"] = process.returncode
+        finally:
+            row.update(elapsed_ms=elapsed(start), completed_at=run.utc())
+            stream.flush()
+            row["log_sha256"] = run.sha(log.read_bytes())
     if direct:
         cases, failed, executed = results(log.read_text())
         html = target / "cargo-timings/cargo-timing.html"
         shutil.copyfile(html, logs / f"{label}.html")
-        row["timing_sha256"] = run.sha(html.read_bytes())
+        row.update(timing_sha256=run.sha(html.read_bytes()), reused=False, attempts=1)
     else:
+        process.check_returncode()
         data = json.loads(log.read_text())["data"]
         check, = data["checks"]
         if (data["commit_sha"] != head["commit"] or data["tree_sha"] != head["tree"]
@@ -160,7 +164,8 @@ def measure(logs, label, kind, tree, env, target, task_id):
         executed, failed = (0 if check["reused"] else len(cases)), []
     if identity(tree, env) != head:
         raise ValueError("Trial checkout changed during verification")
-    return dict(row, inventory=run.fingerprint(cases), discovered=len(cases), executed=executed, failed=failed)
+    row.update(inventory=run.fingerprint(cases), discovered=len(cases), executed=executed, failed=failed)
+    return row
 
 
 def order(index):
@@ -175,6 +180,12 @@ def order(index):
 def workspace_check(sample):
     workspace, = [row for row in sample["checks"] if row["kind"] == "workspace"]
     return workspace
+
+
+def save_progress(logs, evidence):
+    temporary = logs / "local.json.tmp"
+    temporary.write_text(json.dumps(evidence, indent=2) + "\n")
+    temporary.replace(logs / "local.json")
 
 
 def collect(logs):
@@ -201,25 +212,31 @@ def collect(logs):
             if evidence.setdefault("settings", settings) != settings:
                 raise ValueError("Mixed environments")
             checks = []
+            evidence["partial"] = dict(started_at=started_at, setup_ms=setup, checks=checks)
             for kind in order(index):
                 role = {"workspace": "closing", "fault": "changed-test"}.get(kind, "task")
                 target = targets[role]
                 if kind not in ("fresh", "reuse") and target.exists():
                     raise ValueError("Expected an empty target")
-                row = measure(logs, f"{index}-{kind}", kind, fault if kind == "fault" else edited,
-                              env, target, task_id)
-                checks.append(dict(row, target=f"{index}/{role}"))
+                row = dict(id=f"{index}-{kind}", kind=kind, target=f"{index}/{role}")
+                checks.append(row)
+                try:
+                    measure(logs, row["id"], kind, fault if kind == "fault" else edited,
+                            env, target, task_id, observation=row)
+                finally:
+                    save_progress(logs, evidence)
                 if kind == "fault" and (row["failed"] != [FAULT] or not row["exit_code"]):
                     raise ValueError("Missing planted failure")
             cleanup_start = time.perf_counter_ns()
-        samples.append(dict(started_at=started_at, completed_at=run.utc(), setup_ms=setup,
-                            cleanup_ms=elapsed(cleanup_start), checks=checks))
-        (logs / "local.json").write_text(json.dumps(evidence, indent=2) + "\n")
+        samples.append(dict(evidence.pop("partial"), completed_at=run.utc(), cleanup_ms=elapsed(cleanup_start)))
+        save_progress(logs, evidence)
     return evidence
 
 
 def summarize(evidence):
     """Never pool proof lookups, fault injections and actual passing executions."""
+    if "partial" in evidence:
+        raise ValueError("Incomplete sample retained in local.json")
     settings = evidence["settings"]
     baseline = json.loads(run.BASELINE.read_text(), object_pairs_hook=run.unique_fields)
     run.verify(baseline)
