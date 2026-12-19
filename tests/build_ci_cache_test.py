@@ -2,7 +2,9 @@
 import hashlib
 import json
 from pathlib import Path
+import re
 import runpy
+import tempfile
 from types import SimpleNamespace
 import unittest
 
@@ -201,6 +203,126 @@ class Trial(unittest.TestCase):
         self.job["steps"].pop()
         with self.assertRaisesRegex(ValueError, "Missing"):
             summarize(self.evidence)
+
+
+def required_jobs():
+    """Split only the exact T001 workflow. Keep every multiline command opaque."""
+    workflow = (BASE.parents[1] / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+    if hashlib.sha256(workflow.encode()).hexdigest() != (
+        "19b59280afc639e80a9aa090e5ec98c8ae30c58622249fa70e65017ea1344d34"
+    ):
+        raise ValueError("Recheck the fallback inventory against the changed workflow")
+    sections = re.split(r"(?m)^  ([a-z-]+):$", workflow.split("\njobs:\n")[1])
+    return {name: body.split("\n      - name: ")[1:]
+            for name, body in zip(sections[1::2], sections[2::2], strict=True)}
+
+
+def replay_bypass(jobs, root, shared, dispatch, *, trusted, restore):
+    """Dispatch clean jobs. Prior restore metadata is diagnostic only."""
+    if not trusted:
+        reason = "untrusted-pr"
+    elif isinstance(restore, OSError):
+        reason = "restore-error"
+    elif not restore["complete"]:
+        reason = "partial-restore"
+    elif restore["exact"] and not restore["verified"]:
+        reason = "invalid-exact-hit"
+    else:
+        reason = "bypass"
+    failure = 0
+    for job, steps in jobs.items():
+        with tempfile.TemporaryDirectory(dir=root) as scratch:
+            paths = {}
+            for key in ("CARGO_HOME", "CARGO_TARGET_DIR", "npm_config_cache"):
+                path = Path(scratch) / key
+                if path.is_relative_to(shared):
+                    raise ValueError("Scratch directory must be outside the shared cache")
+                path.mkdir()
+                paths[key] = path
+            status = 0
+            for step in steps:
+                if "uses: Swatinem/rust-cache@v2" in step:
+                    continue
+                if "uses: actions/setup-node@v4" in step:
+                    step = "\n".join(line for line in step.splitlines()
+                                      if not line.startswith("          cache"))
+                if "if: always()" not in step and bool(status) != ("if: failure()" in step):
+                    continue
+                result = dispatch(job, step, paths)
+                status = status or result
+            failure = failure or status
+    return reason, failure
+
+
+class FallbackFixture(unittest.TestCase):
+    """Offline dispatch only. Never evaluate shell text or contact a cache service."""
+
+    def test_untrusted_or_invalid_never_reuses_state_or_omits_a_gate(self):
+        jobs = required_jobs()
+        self.assertEqual({job: sum("        run:" in step for step in steps)
+                          for job, steps in jobs.items()}, {
+            "check": 8, "macos-test": 5, "windows-test": 5, "web-workbench": 6,
+            "audit": 1, "container-smoke": 4,
+        })
+        expected = [(job, step) for job, steps in jobs.items() for step in steps
+                    if "        run:" in step]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            sessions = set()
+            cases = {
+                "untrusted-pr": (False, None),
+                "invalid-exact-hit": (True, dict(complete=True, exact=True, verified=False)),
+                "partial-restore": (True, dict(complete=False)),
+                "restore-error": (True, OSError("cache unavailable")),
+                "bypass": (True, dict(complete=True, exact=True, verified=True)),
+            }
+            for fault, (trusted, restore) in cases.items():
+                with self.subTest(fault=fault):
+                    shared = root / fault
+                    shared.mkdir()
+                    (shared / "artifact").write_bytes(b"invalid or incomplete")
+                    calls = []
+                    active = {}
+
+                    def record(job, step, paths):
+                        self.assertNotIn("cache", step.lower())
+                        self.assertEqual(set(paths), {"CARGO_HOME", "CARGO_TARGET_DIR", "npm_config_cache"})
+                        if job not in active:
+                            active[job] = paths
+                            for path in paths.values():
+                                self.assertTrue(path.is_relative_to(root))
+                                self.assertFalse(path.is_relative_to(shared))
+                                self.assertNotIn(path, sessions)
+                                sessions.add(path)
+                                self.assertFalse(list(path.iterdir()))
+                                (path / "output").touch()
+                        self.assertEqual(paths, active[job])
+                        if "        run:" in step:
+                            calls.append((job, step))
+                        return 0
+
+                    result = replay_bypass(jobs, root, shared, record, trusted=trusted, restore=restore)
+                    self.assertEqual(result, (fault, 0))
+                    self.assertEqual(calls, expected)
+                    self.assertEqual(list(shared.iterdir()), [shared / "artifact"])
+                    self.assertEqual((shared / "artifact").read_bytes(), b"invalid or incomplete")
+
+    def test_failure_survives_cleanup_and_other_jobs(self):
+        jobs = required_jobs()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for broken in ("Run Clippy", "Run hardened container smoke acceptance"):
+                with self.subTest(broken=broken):
+                    seen = []
+
+                    def fail_step(job, step, paths):
+                        seen.append(step.splitlines()[0])
+                        return 41 if seen[-1] == broken else 0
+
+                    reason, status = replay_bypass(jobs, root, root / "shared", fail_step,
+                                                   trusted=True, restore=OSError("outage"))
+                    self.assertEqual((reason, status), ("restore-error", 41))
+                    self.assertEqual(seen[-1], "Verify zero lingering acceptance containers")
 
 
 if __name__ == "__main__":
