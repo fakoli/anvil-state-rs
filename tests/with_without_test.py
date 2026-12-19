@@ -397,6 +397,39 @@ class PilotTest(unittest.TestCase):
                     RUNNER.run_comparison(live=True, pilot=True, pilot_dir=self.pilot, owner_approved_budget=True)
                 self.launch.assert_not_called()
 
+    def test_preflight_cannot_authorize_a_live_slot_or_turn(self):
+        def prepare(private, plan):
+            for i in range(len(plan)):
+                (private / str(i) / "target").mkdir(parents=True)
+                (private / str(i) / "prompt").write_text("fixture")
+            return {}
+        with mock.patch.object(RUNNER, "check_environment", return_value={}), \
+             mock.patch.object(RUNNER, "prepare_pilot", side_effect=prepare):
+            plan, evidence = RUNNER.preflight(self.pilot)
+            saved = json.loads((self.pilot / "preflight.json").read_text())
+            self.assertEqual(saved, evidence)
+            self.assertIs(saved["approval"]["owner_approved_budget"], False)
+            self.assertEqual(saved["approval"]["attempts"], 0)
+            self.assertIsNone(saved["approval"]["acknowledged_at"])
+            self.assertEqual(saved["mode"], "preflight_only")
+            for approval in (None, False, "true", True):
+                with self.subTest(approval=approval), self.assertRaises(PermissionError):
+                    changed = copy.deepcopy(evidence)
+                    changed["approval"]["owner_approved_budget"] = approval
+                    RUNNER.run_slot(self.pilot, plan, changed, 0)
+            with self.assertRaises(PermissionError):
+                forged = {**evidence, **self.approved_fixture()}
+                RUNNER.run_slot(self.pilot, plan, forged, 0)
+            self.assertFalse((self.pilot / "0/started").exists())
+            self.launch.assert_not_called()
+            client = mock.Mock()
+            with self.assertRaises(PermissionError):
+                RUNNER.run_turn(client, "thread", self.pilot / "0")
+            client.stdin.write.assert_not_called()
+            with self.assertRaises(PermissionError):
+                RUNNER.live_pilot(self.private / "unauthorized")
+            self.assertFalse((self.private / "unauthorized").exists())
+
     def test_approval_and_scope(self):
         for options in (dict(), dict(fake=True), dict(fixture_path=self.baseline)):
             with self.assertRaises((ValueError, PermissionError)):
@@ -440,6 +473,8 @@ class PilotTest(unittest.TestCase):
         with self.assertRaises(FileExistsError):
             run()
         self.assertEqual(self.launch.call_count, 8)
+        self.assertEqual(report["preflight"]["mode"], "live_pilot")
+        self.assertIs(report["preflight"]["approval"]["owner_approved_budget"], True)
         self.assertEqual(report["completed_total_runs"], 8)
         self.assertEqual(report["budget"]["forecast_48"]["total_tokens"], 672)
         self.assertEqual(report["budget"]["measured"]["api_usd"], 0)
@@ -482,6 +517,11 @@ class PilotTest(unittest.TestCase):
             with self.subTest(change=change), self.assertRaises((ValueError, PermissionError)):
                 handshake(**change)
 
+    @staticmethod
+    def approved_fixture():
+        return dict(mode="live_pilot", approval=dict(scope="T102 only", owner_approved_budget=True,
+                    attempts=8, acknowledged_at="2026-12-19T21:00:00Z"))
+
     def test_turn_uses_final_totals_only_and_stops_on_reroute(self):
         def usage(count):
             total = dict(inputTokens=count, outputTokens=2, totalTokens=count + 2, cachedInputTokens=1)
@@ -489,8 +529,10 @@ class PilotTest(unittest.TestCase):
         def turn(*events):
             client = mock.Mock()
             client.stdout = iter(map(json.dumps, [dict(id=6, result=dict(turn=dict(id="turn"))), *events]))
-            return RUNNER.run_turn(client, "thread", self.private)
-        (self.private / "prompt").write_text("fixture")
+            return RUNNER.run_turn(client, "thread", self.pilot)
+        self.pilot.mkdir()
+        (self.private / "preflight.json").write_text(json.dumps(self.approved_fixture()))
+        (self.pilot / "prompt").write_text("fixture")
         completed = dict(method="turn/completed", params=dict(turn=dict(id="turn", status="completed")))
         command = dict(id=7, method="item/tool/call", params=dict(tool="workspace_command", turnId="turn",
                                                                   arguments=dict(command="true")))
@@ -498,7 +540,7 @@ class PilotTest(unittest.TestCase):
             result = turn(usage(10), command, usage(25), completed)
         self.assertEqual(result["total_tokens"], 27)
         self.assertEqual(result["command_count"], 1)
-        self.assertNotIn("thread", (self.private / "events.jsonl").read_text())
+        self.assertNotIn("thread", (self.pilot / "events.jsonl").read_text())
         with self.assertRaises(ValueError):
             turn(usage(10), dict(method="model/rerouted"), completed)
         with self.assertRaises(ValueError):
@@ -519,7 +561,9 @@ class PilotTest(unittest.TestCase):
         (slot / "target").mkdir(parents=True)
         (slot / "prompt").write_bytes(b"")
         self.launch.return_value = dict(changed_rust_sources=False, status="completed")
-        evidence = dict(environment={}, order=[dict(prompt_sha256=RUNNER.hashlib.sha256(b"").hexdigest())])
+        evidence = dict(**self.approved_fixture(), environment={},
+                        order=[dict(prompt_sha256=RUNNER.hashlib.sha256(b"").hexdigest())])
+        (self.private / "preflight.json").write_text(json.dumps(evidence))
         with mock.patch.object(RUNNER, "check_environment", return_value={}):
             with self.assertRaisesRegex(ValueError, "No Rust edits"):
                 RUNNER.run_slot(self.private, [(task, "with_anvil", 1)], evidence, 0)

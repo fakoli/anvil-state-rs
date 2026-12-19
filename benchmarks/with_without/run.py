@@ -1529,7 +1529,16 @@ def probe_workspace(slot: Path) -> None:
             raise ValueError("Offline workspace write probe failed")
 
 
+def require_live_approval(evidence: dict) -> None:
+    approval = evidence.get("approval")
+    if (evidence.get("mode") != "live_pilot" or not isinstance(approval, dict)
+            or approval.get("owner_approved_budget") is not True or approval.get("scope") != "T102 only"
+            or approval.get("attempts") != 8 or not approval.get("acknowledged_at")):
+        raise PermissionError("Explicit owner budget approval for this pilot is required")
+
+
 def run_turn(client, thread, slot: Path) -> dict:
+    require_live_approval(json.loads((slot.parent / "preflight.json").read_bytes()))
     prompt = (slot / "prompt").read_text()
     record_event(slot, "turn_requested", model=MODEL, effort=EFFORT, provider="openai",
                  login="chatgpt", allow_provider_model_fallback=False, instruction_sources=0,
@@ -1770,7 +1779,7 @@ def utc_now() -> str:
     return datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z")
 
 
-def preflight(private: Path) -> tuple[list, dict]:
+def preflight(private: Path, *, owner_approved_budget: bool = False) -> tuple[list, dict]:
     environment = check_environment()
     if utc_now()[:10] <= DECISION_RULE_DATE:
         raise ValueError("Rule must precede pilot")
@@ -1787,22 +1796,27 @@ def preflight(private: Path) -> tuple[list, dict]:
     if (len({target.stat().st_ino for target in targets}) != 8
             or any(target.resolve() != target or any(target.iterdir()) for target in targets)):
         raise ValueError("Pilot requires eight independent empty targets")
-    evidence = dict(environment=environment, controls=controls, verified_cold_targets=8,
+    approved = owner_approved_budget is True
+    evidence = dict(mode="live_pilot" if approved else "preflight_only",
+                    environment=environment, controls=controls, verified_cold_targets=8,
                     controller=dict(sandbox="workspaceWrite", cwd="/work", native_environments=[],
                                     network_access=False, code_mode_host_prewarmed=True,
                                     write_read_delete_probes=8, provider_fallback=False),
                     order=[dict(task_id=task.task_id, condition=condition, repeat=repeat,
                                 prompt_sha256=hashlib.sha256((private / str(i) / "prompt").read_bytes()).hexdigest())
                            for i, (task, condition, repeat) in enumerate(plan)],
-                    approval=dict(scope="T102 only", owner_approved_budget=True, api_usd=0,
-                                  acknowledged_at=utc_now(), subscription="ChatGPT", attempts=8),
+                    approval=dict(scope="T102 only", owner_approved_budget=approved, api_usd=0,
+                                  acknowledged_at=utc_now() if approved else None,
+                                  subscription="ChatGPT", attempts=8 if approved else 0),
                     decision_rule=dict(date=DECISION_RULE_DATE, text=DECISION_RULE_TEXT))
     (private / "preflight.json").write_text(json.dumps(evidence, indent=2))
     return plan, evidence
 
 
-def live_pilot(private: Path) -> tuple[int, dict]:
-    plan, evidence = preflight(private)
+def live_pilot(private: Path, *, owner_approved_budget: bool = False) -> tuple[int, dict]:
+    if owner_approved_budget is not True:
+        raise PermissionError("Explicit owner budget approval required")
+    plan, evidence = preflight(private, owner_approved_budget=owner_approved_budget)
     runs = []
     for index in range(len(plan)):
         runs.append(run_slot(private, plan, evidence, index))
@@ -1810,6 +1824,8 @@ def live_pilot(private: Path) -> tuple[int, dict]:
 
 
 def run_slot(private: Path, plan: list, evidence: dict, index: int) -> dict:
+    require_live_approval(evidence)
+    require_live_approval(json.loads((private / "preflight.json").read_bytes()))
     task, condition, repeat = plan[index]
     slot = private / str(index)
     if (check_environment() != evidence["environment"] or any((slot / "target").iterdir())
@@ -1861,7 +1877,7 @@ def run_comparison(
     Only the explicitly approved eight-attempt pilot can start live sessions.
     """
     if live:
-        if not owner_approved_budget:
+        if owner_approved_budget is not True:
             raise PermissionError(
                 "Refusing live model runs: explicit owner budget approval "
                 "(--owner-approved-budget) is required under D003 before T102/T001."
@@ -1872,7 +1888,7 @@ def run_comparison(
             raise ValueError("Live pilot cannot accept fixtures")
         if pilot_dir is None:
             raise ValueError("Supply --pilot-dir with a new private directory for this approval")
-        return live_pilot(pilot_dir.resolve())
+        return live_pilot(pilot_dir.resolve(), owner_approved_budget=owner_approved_budget)
 
     if fixture_path is not None:
         raw_text = fixture_path.read_text(encoding="utf-8")
