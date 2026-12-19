@@ -1600,5 +1600,134 @@
         "exact_hit_rate": 0.0
       }
     }
+  },
+  "fallback_qualification": {
+    "scope": "Unpaired clean qualification, excluded from the timing comparison. Trial jobs for test runners are separate.",
+    "run_id": 50487248140,
+    "head_sha": "31968fa17af66c39b053f6ff379639c28375fc07",
+    "checkout_sha": "0d3ec3896584db6c63c85b4bbd0443cb21a6f1bb",
+    "workflow_blob": "43f723ed0a7765f91039d638d3e085c063ee539e",
+    "control_workflow_blob": "6b56b90f924e51b8fbebc34a8605a0b256ef1c95",
+    "policy": "Fresh hosted runners, no Rust cache actions or npm cache restore. The four formerly cached jobs used fresh Cargo directories. Web also isolated the npm cache and Chromium installation and validated ANVIL_E2E_BIN against the new build before Playwright.",
+    "audit": "Use Actions job IDs and attempt steps. Verify the merge SHA in checkout logs. Rust result lines follow the T001 normalization. Optional Playwright artifact upload runs only on failure.",
+    "jobs": [
+      {
+        "job": "check",
+        "job_id": 155781860971,
+        "attempt": 1,
+        "started_at": "2026-12-19T12:27:03Z",
+        "completed_at": "2026-12-19T12:39:13Z",
+        "conclusion": "success",
+        "steps": {
+          "Checkout repository": "success",
+          "Install Rust toolchain": "success",
+          "Use empty runner-local build directories": "success",
+          "Check formatting": "success",
+          "Run Clippy": "success",
+          "Enforce dependency and feature policies": "success",
+          "Validate pyproject.toml maturin metadata": "success",
+          "Run published proof cases (CLI and MCP)": "success",
+          "Run workspace tests (debug)": "success",
+          "Check batch replay and latency without competing store tests (debug)": "success",
+          "Verify release SLOs (<10ms cold start, <20ms MCP p95, <50ms 1k snapshot, <1s 1k plan and store batches)": "success"
+        },
+        "result_lines": 952,
+        "result_sha256": "8c44e94fa083bd0f3bb25f227cf28ae92f3e3b2884a9a8bfe3dc83dd11d7c851"
+      },
+      {
+        "job": "macos-test",
+        "job_id": 155781861262,
+        "attempt": 1,
+        "started_at": "2026-12-19T12:26:58Z",
+        "completed_at": "2026-12-19T12:40:15Z",
+        "conclusion": "success",
+        "steps": {
+          "Checkout repository": "success",
+          "Install Rust toolchain": "success",
+          "Use empty runner-local build directories": "success",
+          "Run Clippy (macOS)": "success",
+          "Run published proof cases (CLI and MCP)": "success",
+          "Run workspace tests (debug)": "success",
+          "Check batch replay and latency without competing store tests (debug)": "success",
+          "Verify release SLOs (macOS)": "success"
+        },
+        "result_lines": 949,
+        "result_sha256": "28c1e30068b5f576732ca4b484a01c123cc109dbf0749cfe5dad670e915b0360"
+      },
+      {
+        "job": "windows-test",
+        "job_id": 155781861160,
+        "attempt": 1,
+        "started_at": "2026-12-19T12:26:57Z",
+        "completed_at": "2026-12-19T12:52:54Z",
+        "conclusion": "success",
+        "steps": {
+          "Checkout repository": "success",
+          "Install Rust toolchain": "success",
+          "Use empty runner-local build directories": "success",
+          "Run Clippy (Windows)": "success",
+          "Run published proof cases (CLI and MCP)": "success",
+          "Run workspace tests (debug)": "success",
+          "Check batch replay and latency without competing store tests (debug)": "success",
+          "Verify release SLOs (Windows)": "success"
+        },
+        "result_lines": 891,
+        "result_sha256": "3652153efb8ab6d127581850bcfc472c33fd5f7b887dbe2525ea15c2cd957f82"
+      },
+      {
+        "job": "web-workbench",
+        "job_id": 155781861217,
+        "attempt": 1,
+        "started_at": "2026-12-19T12:27:02Z",
+        "completed_at": "2026-12-19T12:29:45Z",
+        "conclusion": "success",
+        "steps": {
+          "Checkout repository": "success",
+          "Install Node.js": "success",
+          "Install Rust toolchain": "success",
+          "Use empty runner-local build directories": "success",
+          "Install frontend dependencies": "success",
+          "Verify codegen, typecheck, build, and committed dist parity": "success",
+          "Run frontend Vitest and codegen script tests": "success",
+          "Reject pre-existing web binaries": "success",
+          "Build anvil-rs binary with embedded web assets": "success",
+          "Record the fresh binary for the fixture server": "success",
+          "Install Playwright Chromium": "success",
+          "Verify the binary handoff": "success",
+          "Run Playwright E2E journeys (J01-J12)": "success",
+          "Upload Playwright failure artifacts": "skipped"
+        },
+        "binary_checksum_matched": true,
+        "playwright_passed": 17
+      },
+      {
+        "job": "audit",
+        "job_id": 155781861147,
+        "attempt": 1,
+        "started_at": "2026-12-19T12:27:01Z",
+        "completed_at": "2026-12-19T12:27:10Z",
+        "conclusion": "success",
+        "steps": {
+          "Checkout repository": "success",
+          "Install cargo-audit": "success",
+          "Run cargo audit": "success"
+        }
+      },
+      {
+        "job": "container-smoke",
+        "job_id": 155781861198,
+        "attempt": 1,
+        "started_at": "2026-12-19T12:27:10Z",
+        "completed_at": "2026-12-19T12:31:40Z",
+        "conclusion": "success",
+        "steps": {
+          "Checkout repository": "success",
+          "Validate Compose templates": "success",
+          "Run container qualification unit tests": "success",
+          "Run hardened container smoke acceptance": "success",
+          "Verify zero lingering acceptance containers": "success"
+        }
+      }
+    ]
   }
 }

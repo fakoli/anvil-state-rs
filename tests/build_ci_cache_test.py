@@ -280,6 +280,44 @@ def replay_bypass(jobs, root, shared, dispatch, *, trusted, restore):
 class FallbackFixture(unittest.TestCase):
     """Offline dispatch only. Never evaluate shell text or contact a cache service."""
 
+    def test_hosted_fallback_preserves_all_required_steps(self):
+        report = json.loads((BASE / "ci_cache.json").read_text(encoding="utf-8"),
+                            object_pairs_hook=baseline.unique_fields)
+        fallback = report["fallback_qualification"]
+        self.assertEqual(baseline.fingerprint(fallback),
+                         "0c0179afa6277756e96b9df11bcddabde439705fe3b0908aeeb1bb93c7107e8d")
+        self.assertEqual(fallback["control_workflow_blob"], report["evidence"]["control_workflow_blob"])
+        jobs = required_jobs()
+        original = json.loads((BASE / "baseline.json").read_text(encoding="utf-8"),
+                              object_pairs_hook=baseline.unique_fields)
+        baseline.verify(original)
+        platforms = {"check": "linux", "macos-test": "macos", "windows-test": "windows"}
+        passed = set()
+        for row in fallback["jobs"]:
+            job, steps = row["job"], row["steps"]
+            if row["conclusion"] != "success":
+                continue
+            required = [step.splitlines()[0] for step in jobs[job]
+                        if "rust-cache@" not in step and "if: failure()" not in step]
+            self.assertEqual([name for name in steps if name in required], required)
+            if job not in ("audit", "container-smoke"):
+                required.append("Use empty runner-local build directories")
+            if job in platforms:
+                reference = next(item for item in original["evidence"]["jobs"]
+                                 if item["platform"] == platforms[job] and item["conclusion"] == "success")
+                self.assertEqual(row["result_lines"], reference["inventory_count"])
+                self.assertEqual(row["result_sha256"], reference["inventory"])
+            if job == "web-workbench":
+                self.assertTrue(row["binary_checksum_matched"])
+                self.assertEqual(row["playwright_passed"], 17)
+                required.extend(["Reject pre-existing web binaries",
+                                 "Record the fresh binary for the fixture server",
+                                 "Verify the binary handoff"])
+            for name in required:
+                self.assertEqual(steps[name], "success")
+            passed.add(job)
+        self.assertEqual(passed, set(jobs))
+
     def simulate_web_build(self, job, step, paths):
         if job != "web-workbench":
             return
