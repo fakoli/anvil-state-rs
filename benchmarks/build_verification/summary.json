@@ -1,0 +1,1288 @@
+{
+  "rollback": {
+    "control": {
+      "run_id": 50523087027,
+      "head_sha": "8ffd77e10c00067f25eafde77f9cced20c04e6a4",
+      "attempt": 1,
+      "event": "pull_request",
+      "created_at": "2026-12-19T18:22:44Z",
+      "conclusion": "success",
+      "workflow_blob": "6b56b90f924e51b8fbebc34a8605a0b256ef1c95",
+      "lock_blob": "ae6172b4536014fd7504341c34a59f03b119515a",
+      "web_lock_blob": "e3cda9023a549b7ffa8527554907227ff9c91fd4",
+      "dockerfile_blob": "d91affa0c16784b8a53eacd8f77bee287b2e37b7",
+      "jobs": {
+        "check": {
+          "id": 155892570965,
+          "run_id": 50523087027,
+          "created_at": "2026-12-19T18:22:44Z",
+          "started_at": "2026-12-19T18:22:51Z",
+          "completed_at": "2026-12-19T18:30:36Z",
+          "conclusion": "success",
+          "attempt": 1,
+          "runner": "ubuntu-latest",
+          "checkout": "bf8cb1134b8848e1166f0477c83cd94ece32df1b",
+          "steps": {
+            "Checkout repository": "success",
+            "Install Rust toolchain": "success",
+            "Cache Cargo artifacts": "success",
+            "Check formatting": "success",
+            "Run Clippy": "success",
+            "Enforce dependency and feature policies": "success",
+            "Validate pyproject.toml maturin metadata": "success",
+            "Run published proof cases (CLI and MCP)": "success",
+            "Run workspace tests (debug)": "success",
+            "Check batch replay and latency without competing store tests (debug)": "success",
+            "Verify release SLOs (<10ms cold start, <20ms MCP p95, <50ms 1k snapshot, <1s 1k plan and store batches)": "success"
+          },
+          "log_sha256": "5aba278a2b8e7b839eb3f9cb055ffa9fb3f5feaafdae1dea63ebf87e80ce47fe",
+          "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+          "restored_bytes": [
+            1048947753
+          ],
+          "sent_bytes": [],
+          "result_lines": 952,
+          "result_sha256": "8c44e94fa083bd0f3bb25f227cf28ae92f3e3b2884a9a8bfe3dc83dd11d7c851"
+        },
+        "macos-test": {
+          "id": 155892570955,
+          "run_id": 50523087027,
+          "created_at": "2026-12-19T18:22:44Z",
+          "started_at": "2026-12-19T18:22:47Z",
+          "completed_at": "2026-12-19T18:31:22Z",
+          "conclusion": "success",
+          "attempt": 1,
+          "runner": "macos-15",
+          "checkout": "bf8cb1134b8848e1166f0477c83cd94ece32df1b",
+          "steps": {
+            "Checkout repository": "success",
+            "Install Rust toolchain": "success",
+            "Cache Cargo artifacts": "success",
+            "Run Clippy (macOS)": "success",
+            "Run published proof cases (CLI and MCP)": "success",
+            "Run workspace tests (debug)": "success",
+            "Check batch replay and latency without competing store tests (debug)": "success",
+            "Verify release SLOs (macOS)": "success"
+          },
+          "log_sha256": "d9a56db47303f3a8c0863b696bfb7cba81d6fce12b7b8a4538ecf97f10fa182c",
+          "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+          "restored_bytes": [
+            676351963
+          ],
+          "sent_bytes": [],
+          "result_lines": 949,
+          "result_sha256": "28c1e30068b5f576732ca4b484a01c123cc109dbf0749cfe5dad670e915b0360"
+        },
+        "windows-test": {
+          "id": 155892570877,
+          "run_id": 50523087027,
+          "created_at": "2026-12-19T18:22:44Z",
+          "started_at": "2026-12-19T18:22:46Z",
+          "completed_at": "2026-12-19T18:50:04Z",
+          "conclusion": "success",
+          "attempt": 1,
+          "runner": "windows-latest",
+          "checkout": "bf8cb1134b8848e1166f0477c83cd94ece32df1b",
+          "steps": {
+            "Checkout repository": "success",
+            "Install Rust toolchain": "success",
+            "Cache Cargo artifacts": "success",
+            "Run Clippy (Windows)": "success",
+            "Run published proof cases (CLI and MCP)": "success",
+            "Run workspace tests (debug)": "success",
+            "Check batch replay and latency without competing store tests (debug)": "success",
+            "Verify release SLOs (Windows)": "success"
+          },
+          "log_sha256": "59a7df13b53de50fb8330f1f7cef517f6ef8b759179f92a1eea1b4f29388811d",
+          "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+          "restored_bytes": [
+            746028790
+          ],
+          "sent_bytes": [],
+          "result_lines": 891,
+          "result_sha256": "3652153efb8ab6d127581850bcfc472c33fd5f7b887dbe2525ea15c2cd957f82"
+        },
+        "web-workbench": {
+          "id": 155892570690,
+          "run_id": 50523087027,
+          "created_at": "2026-12-19T18:22:44Z",
+          "started_at": "2026-12-19T18:22:49Z",
+          "completed_at": "2026-12-19T18:24:17Z",
+          "conclusion": "success",
+          "attempt": 1,
+          "runner": "ubuntu-latest",
+          "checkout": "bf8cb1134b8848e1166f0477c83cd94ece32df1b",
+          "steps": {
+            "Checkout repository": "success",
+            "Install Node.js": "success",
+            "Install Rust toolchain": "success",
+            "Cache Cargo artifacts": "success",
+            "Install frontend dependencies": "success",
+            "Verify codegen, typecheck, build, and committed dist parity": "success",
+            "Run frontend Vitest and codegen script tests": "success",
+            "Build anvil-rs binary with embedded web assets": "success",
+            "Install Playwright Chromium": "success",
+            "Run Playwright E2E journeys (J01-J12)": "success",
+            "Upload Playwright failure artifacts": "skipped"
+          },
+          "log_sha256": "beaf438241b5e310d4c47bb71ec907600842773025040dbc4de5b531b2c67448",
+          "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+          "restored_bytes": [
+            23940316,
+            406234005
+          ],
+          "sent_bytes": [],
+          "vitest_passed": 83,
+          "scripts_passed": 3,
+          "playwright_passed": 17
+        },
+        "audit": {
+          "id": 155892570913,
+          "run_id": 50523087027,
+          "created_at": "2026-12-19T18:22:44Z",
+          "started_at": "2026-12-19T18:22:50Z",
+          "completed_at": "2026-12-19T18:23:01Z",
+          "conclusion": "success",
+          "attempt": 1,
+          "runner": "ubuntu-latest",
+          "checkout": "bf8cb1134b8848e1166f0477c83cd94ece32df1b",
+          "steps": {
+            "Checkout repository": "success",
+            "Install cargo-audit": "success",
+            "Run cargo audit": "success"
+          },
+          "log_sha256": "8faccb255da0e4eb69d8a271dec91b07652a571136c2a63bd7f29d728b8f0729"
+        },
+        "container-smoke": {
+          "id": 155892570995,
+          "run_id": 50523087027,
+          "created_at": "2026-12-19T18:22:44Z",
+          "started_at": "2026-12-19T18:22:50Z",
+          "completed_at": "2026-12-19T18:27:21Z",
+          "conclusion": "success",
+          "attempt": 1,
+          "runner": "ubuntu-latest",
+          "checkout": "bf8cb1134b8848e1166f0477c83cd94ece32df1b",
+          "steps": {
+            "Checkout repository": "success",
+            "Validate Compose templates": "success",
+            "Run container qualification unit tests": "success",
+            "Run hardened container smoke acceptance": "success",
+            "Verify zero lingering acceptance containers": "success"
+          },
+          "log_sha256": "54ccec331f738d2de322bdfa11a3e6eec9383e3a5ce0cf880d311d61be949b77",
+          "unit_tests": 16,
+          "smoke_passed": true,
+          "lingering": 0
+        }
+      },
+      "tree": "c3b2ecd83c55ac101836020897db9425406832f4"
+    },
+    "main": {
+      "run_id": 50526133769,
+      "head_sha": "5dd37c6b828330fb7468df1065e10e6b34b1cb78",
+      "attempt": 2,
+      "event": "push",
+      "created_at": "2026-12-19T18:51:55Z",
+      "conclusion": "success",
+      "workflow_blob": "6b56b90f924e51b8fbebc34a8605a0b256ef1c95",
+      "lock_blob": "ae6172b4536014fd7504341c34a59f03b119515a",
+      "web_lock_blob": "e3cda9023a549b7ffa8527554907227ff9c91fd4",
+      "dockerfile_blob": "d91affa0c16784b8a53eacd8f77bee287b2e37b7",
+      "jobs": {
+        "check": {
+          "id": 155902081232,
+          "run_id": 50526133769,
+          "created_at": "2026-12-19T18:51:55Z",
+          "started_at": "2026-12-19T18:52:16Z",
+          "completed_at": "2026-12-19T18:58:24Z",
+          "conclusion": "success",
+          "attempt": 1,
+          "runner": "ubuntu-latest",
+          "checkout": "5dd37c6b828330fb7468df1065e10e6b34b1cb78",
+          "steps": {
+            "Checkout repository": "success",
+            "Install Rust toolchain": "success",
+            "Cache Cargo artifacts": "success",
+            "Check formatting": "success",
+            "Run Clippy": "success",
+            "Enforce dependency and feature policies": "success",
+            "Validate pyproject.toml maturin metadata": "success",
+            "Run published proof cases (CLI and MCP)": "success",
+            "Run workspace tests (debug)": "success",
+            "Check batch replay and latency without competing store tests (debug)": "success",
+            "Verify release SLOs (<10ms cold start, <20ms MCP p95, <50ms 1k snapshot, <1s 1k plan and store batches)": "success"
+          },
+          "log_sha256": "c07d5dd00b503e6a5334d52419c642296e357d5cb77d9296dc8e20d7d0c6c3c2",
+          "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+          "restored_bytes": [
+            1048947753
+          ],
+          "sent_bytes": [],
+          "result_lines": 952,
+          "result_sha256": "8c44e94fa083bd0f3bb25f227cf28ae92f3e3b2884a9a8bfe3dc83dd11d7c851"
+        },
+        "macos-test": {
+          "id": 155902081523,
+          "run_id": 50526133769,
+          "created_at": "2026-12-19T18:51:55Z",
+          "started_at": "2026-12-19T18:51:57Z",
+          "completed_at": "2026-12-19T18:58:05Z",
+          "conclusion": "failure",
+          "attempt": 1,
+          "runner": "macos-15",
+          "checkout": "5dd37c6b828330fb7468df1065e10e6b34b1cb78",
+          "steps": {
+            "Checkout repository": "success",
+            "Install Rust toolchain": "success",
+            "Cache Cargo artifacts": "success",
+            "Run Clippy (macOS)": "success",
+            "Run published proof cases (CLI and MCP)": "success",
+            "Run workspace tests (debug)": "failure",
+            "Check batch replay and latency without competing store tests (debug)": "skipped",
+            "Verify release SLOs (macOS)": "skipped"
+          },
+          "log_sha256": "741c70c489ceca53e452af2d05c6131b02c9eb46546ff7489e89f5f6fdf70c51",
+          "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+          "restored_bytes": [
+            676351963
+          ],
+          "sent_bytes": [],
+          "failed_cases": [
+            "server_tdd_sse_busy_repo_preserves_last_sample_and_recovers_by_polling"
+          ],
+          "result_lines": 941,
+          "result_sha256": "2823c8b26cf4bbaabe8f3887c485384e2007aa522f1f0940cfdf578398b10b1e"
+        },
+        "windows-test": {
+          "id": 155902081457,
+          "run_id": 50526133769,
+          "created_at": "2026-12-19T18:51:55Z",
+          "started_at": "2026-12-19T18:51:59Z",
+          "completed_at": "2026-12-19T19:16:54Z",
+          "conclusion": "success",
+          "attempt": 1,
+          "runner": "windows-latest",
+          "checkout": "5dd37c6b828330fb7468df1065e10e6b34b1cb78",
+          "steps": {
+            "Checkout repository": "success",
+            "Install Rust toolchain": "success",
+            "Cache Cargo artifacts": "success",
+            "Run Clippy (Windows)": "success",
+            "Run published proof cases (CLI and MCP)": "success",
+            "Run workspace tests (debug)": "success",
+            "Check batch replay and latency without competing store tests (debug)": "success",
+            "Verify release SLOs (Windows)": "success"
+          },
+          "log_sha256": "efc557340da730b324c4d90bf87d376ea9211ccf0f65dd6b84f415042b298bda",
+          "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+          "restored_bytes": [
+            746028790
+          ],
+          "sent_bytes": [],
+          "result_lines": 891,
+          "result_sha256": "3652153efb8ab6d127581850bcfc472c33fd5f7b887dbe2525ea15c2cd957f82"
+        },
+        "web-workbench": {
+          "id": 155902081431,
+          "run_id": 50526133769,
+          "created_at": "2026-12-19T18:51:55Z",
+          "started_at": "2026-12-19T18:52:00Z",
+          "completed_at": "2026-12-19T18:53:15Z",
+          "conclusion": "success",
+          "attempt": 1,
+          "runner": "ubuntu-latest",
+          "checkout": "5dd37c6b828330fb7468df1065e10e6b34b1cb78",
+          "steps": {
+            "Checkout repository": "success",
+            "Install Node.js": "success",
+            "Install Rust toolchain": "success",
+            "Cache Cargo artifacts": "success",
+            "Install frontend dependencies": "success",
+            "Verify codegen, typecheck, build, and committed dist parity": "success",
+            "Run frontend Vitest and codegen script tests": "success",
+            "Build anvil-rs binary with embedded web assets": "success",
+            "Install Playwright Chromium": "success",
+            "Run Playwright E2E journeys (J01-J12)": "success",
+            "Upload Playwright failure artifacts": "skipped"
+          },
+          "log_sha256": "2e23e397b5082b8062ffb9e2be195a8535d0b3e492c5152ba445448dbe74c405",
+          "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+          "restored_bytes": [
+            23940316,
+            406234005
+          ],
+          "sent_bytes": [],
+          "vitest_passed": 83,
+          "scripts_passed": 3,
+          "playwright_passed": 17
+        },
+        "audit": {
+          "id": 155902081574,
+          "run_id": 50526133769,
+          "created_at": "2026-12-19T18:51:55Z",
+          "started_at": "2026-12-19T18:52:02Z",
+          "completed_at": "2026-12-19T18:52:10Z",
+          "conclusion": "success",
+          "attempt": 1,
+          "runner": "ubuntu-latest",
+          "checkout": "5dd37c6b828330fb7468df1065e10e6b34b1cb78",
+          "steps": {
+            "Checkout repository": "success",
+            "Install cargo-audit": "success",
+            "Run cargo audit": "success"
+          },
+          "log_sha256": "e2e648c5c5bd0d637935a4b8385356ade615cc36199622f5e87dedaa53fe05ec"
+        },
+        "container-smoke": {
+          "id": 155902081447,
+          "run_id": 50526133769,
+          "created_at": "2026-12-19T18:51:55Z",
+          "started_at": "2026-12-19T18:52:01Z",
+          "completed_at": "2026-12-19T18:56:32Z",
+          "conclusion": "success",
+          "attempt": 1,
+          "runner": "ubuntu-latest",
+          "checkout": "5dd37c6b828330fb7468df1065e10e6b34b1cb78",
+          "steps": {
+            "Checkout repository": "success",
+            "Validate Compose templates": "success",
+            "Run container qualification unit tests": "success",
+            "Run hardened container smoke acceptance": "success",
+            "Verify zero lingering acceptance containers": "success"
+          },
+          "log_sha256": "8fc3c1d6571ae8ee060450cbcab7cd9f134cf5b85f19e903a8ff80af59d9a15b",
+          "unit_tests": 16,
+          "smoke_passed": true,
+          "lingering": 0
+        }
+      },
+      "tree": "c3b2ecd83c55ac101836020897db9425406832f4",
+      "retries": [
+        {
+          "macos-test": {
+            "id": 155910523388,
+            "run_id": 50526133769,
+            "created_at": "2026-12-19T19:18:17Z",
+            "started_at": "2026-12-19T19:18:20Z",
+            "completed_at": "2026-12-19T19:26:38Z",
+            "conclusion": "success",
+            "attempt": 2,
+            "runner": "macos-15",
+            "checkout": "5dd37c6b828330fb7468df1065e10e6b34b1cb78",
+            "steps": {
+              "Checkout repository": "success",
+              "Install Rust toolchain": "success",
+              "Cache Cargo artifacts": "success",
+              "Run Clippy (macOS)": "success",
+              "Run published proof cases (CLI and MCP)": "success",
+              "Run workspace tests (debug)": "success",
+              "Check batch replay and latency without competing store tests (debug)": "success",
+              "Verify release SLOs (macOS)": "success"
+            },
+            "log_sha256": "9084ad31b2992161b0310caf0be7b3833e4691105fbfd13607ba180d487d7f86",
+            "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+            "restored_bytes": [
+              676351963
+            ],
+            "sent_bytes": [],
+            "result_lines": 949,
+            "result_sha256": "28c1e30068b5f576732ca4b484a01c123cc109dbf0749cfe5dad670e915b0360"
+          }
+        }
+      ]
+    }
+  },
+  "summary": {
+    "source_sha256": {
+      "baseline.json": "7b74de9add69fe1aecc9689de9605456d4f6b5ca4ade4ff8af1f2059229a9615",
+      "worktrees.json": "47ca3e1d0d4e057ff0c9d0ba110a7ac5198efc26daa01db08201021e66bf9a8a",
+      "compiler_cache.json": "96131c28830f97f8a3062e652ad395db931fd34829e35a7712c57be15985fa0e",
+      "test_runner.json": "6c84f155d79e771c9dd975b12d6563a459db52815ff1ac4653ee891388c0f363",
+      "ci_cache.json": "d1bfc2a185032669a78bc02d8dd099cd770dd1176491fc6f1342d0f2c5b31dc9",
+      "windows.json": "d6a94d1763dc9738f97ef0ad76e5e51caba66b168334b23a52028025eed9c30b",
+      "container.json": "388bbcd6d5be185adb128832bec736949149a38bd5eb6f41099e1de5a2b81d56"
+    },
+    "control": {
+      "through_last_ms": 1640000,
+      "attempt": 1,
+      "failed": [],
+      "runner_ms": 2988000,
+      "runner_minutes": 49.8
+    },
+    "main": {
+      "attempts": [
+        {
+          "attempt": 1,
+          "failed": [
+            "macos-test"
+          ],
+          "runner_ms": 2585000,
+          "runner_minutes": 43.083
+        },
+        {
+          "attempt": 2,
+          "failed": [],
+          "runner_ms": 498000,
+          "runner_minutes": 8.3
+        }
+      ]
+    },
+    "targets": {
+      "linux": {
+        "warm": {
+          "count": 5,
+          "median_ms": 468000,
+          "min_ms": 397000,
+          "max_ms": 489000
+        },
+        "target_ms": 300000,
+        "gap_ms": 168000
+      },
+      "macos": {
+        "warm": {
+          "count": 6,
+          "median_ms": 567500.0,
+          "min_ms": 461000,
+          "max_ms": 724000
+        },
+        "target_ms": 420000,
+        "gap_ms": 147500.0
+      },
+      "windows": {
+        "warm": {
+          "count": 2,
+          "median_ms": 1059500.0,
+          "min_ms": 1010000,
+          "max_ms": 1109000
+        },
+        "target_ms": 600000,
+        "gap_ms": 459500.0
+      },
+      "repeated": {
+        "control": {
+          "count": 5,
+          "median_ms": 3546,
+          "min_ms": 3497,
+          "max_ms": 3588
+        },
+        "target_ms": 2127.6,
+        "gap_ms": null,
+        "reason": "no paired repeated verification candidate"
+      }
+    },
+    "accounting": {
+      "baseline": {
+        "failures": 4,
+        "cancellations": 1,
+        "retries": 1,
+        "excluded": {
+          "153341290517": [
+            "failure",
+            "failure Verify release SLOs (<10ms cold start, <20ms MCP p95, <50ms 1k snapshot, <1s 1k plan and store batches)",
+            "skipped Post Cache Cargo artifacts"
+          ],
+          "153264920311": [
+            "failure",
+            "failure Verify release SLOs (<10ms cold start, <20ms MCP p95, <50ms 1k snapshot, <1s 1k plan and store batches)",
+            "skipped Post Cache Cargo artifacts"
+          ],
+          "153388531046": [
+            "failure",
+            "failure Verify release SLOs (macOS)",
+            "skipped Post Cache Cargo artifacts"
+          ],
+          "153370673368": [
+            "cancelled",
+            "cancelled Run workspace tests (debug)",
+            "skipped Check batch replay and latency without competing store tests (debug)",
+            "skipped Verify release SLOs (Windows)",
+            "skipped Post Cache Cargo artifacts"
+          ],
+          "153288639175": [
+            "failure",
+            "failure Run workspace tests (debug)",
+            "skipped Check batch replay and latency without competing store tests (debug)",
+            "skipped Verify release SLOs (Windows)",
+            "skipped Post Cache Cargo artifacts"
+          ]
+        }
+      },
+      "worktrees": {
+        "failures": 6,
+        "retries": 0,
+        "interrupted": 2,
+        "excluded": {
+          "preflight-1": "Fail-fast workspace stopped before full inventory, fault and repeats",
+          "preflight-2": "Collector rejected dirty worktree after workspace run before fault and repeats",
+          "preflight-3": "Collector rejected dirty worktree after workspace run before fault and repeats",
+          "1-workspace": [
+            "mcp_stdio_warm_round_trip_latency_stays_under_20ms_p95"
+          ],
+          "2-workspace": [
+            "mcp_stdio_warm_round_trip_latency_stays_under_20ms_p95"
+          ],
+          "3-workspace": [
+            "large_log_50k_events_cli_status_next_claim_under_250ms",
+            "mcp_stdio_warm_round_trip_latency_stays_under_20ms_p95"
+          ],
+          "4-workspace": [
+            "mcp_stdio_warm_round_trip_latency_stays_under_20ms_p95"
+          ],
+          "5-workspace": [
+            "large_log_50k_events_cli_status_next_claim_under_250ms",
+            "mcp_stdio_warm_round_trip_latency_stays_under_20ms_p95"
+          ]
+        },
+        "runner_minutes": 22.514,
+        "proof_reuses": 5,
+        "detected_faults": 5
+      },
+      "compiler_cache": {
+        "failures": 1,
+        "retries": 1,
+        "excluded": {
+          "preflight-cold": "sccache refused explicit CARGO_INCREMENTAL=1 without SCCACHE_ALLOW_INCREMENTAL"
+        },
+        "runner_minutes": 5.1339,
+        "cache_hit_rate": 0.9578125,
+        "remote_transfer_bytes": 0,
+        "detected_faults": 2
+      },
+      "test_runner": {
+        "Linux": {
+          "missing_pairs": 0,
+          "excluded_samples": 0,
+          "total_failures": 1,
+          "failure_phases": [
+            "warm-1-cargo"
+          ],
+          "retries": 1,
+          "total_local_minutes": 21.521
+        },
+        "Darwin": {
+          "missing_pairs": 5,
+          "excluded_samples": 3,
+          "total_failures": 4,
+          "failure_phases": [
+            "preflight-cargo",
+            "release-nextest",
+            "warm-2-cargo",
+            "preflight-cargo"
+          ],
+          "retries": 3,
+          "total_runner_minutes": 79.067
+        },
+        "Windows": {
+          "missing_pairs": 0,
+          "excluded_samples": 0,
+          "total_failures": 2,
+          "failure_phases": [
+            "preflight-cargo",
+            "preflight-cargo"
+          ],
+          "retries": 2,
+          "total_runner_minutes": 188.483
+        }
+      },
+      "ci_cache": {
+        "linux": {
+          "failures": 0,
+          "cancellations": 0,
+          "retries": 0,
+          "missing_pairs": [],
+          "excluded": {},
+          "runner_minutes": 9.133,
+          "restored_bytes": 5244738765
+        },
+        "macos": {
+          "failures": 0,
+          "cancellations": 0,
+          "retries": 0,
+          "missing_pairs": [],
+          "excluded": {},
+          "runner_minutes": 10.967,
+          "restored_bytes": 3381759815
+        },
+        "windows": {
+          "failures": 0,
+          "cancellations": 0,
+          "retries": 0,
+          "missing_pairs": [],
+          "excluded": {},
+          "runner_minutes": 16.133,
+          "restored_bytes": 3730143950
+        },
+        "npm": {
+          "failures": 0,
+          "cancellations": 0,
+          "retries": 0,
+          "missing_pairs": [],
+          "excluded": {},
+          "runner_minutes": 1.883,
+          "restored_bytes": 119701580
+        }
+      },
+      "windows": {
+        "failures": 1,
+        "retries": 1,
+        "excluded_runner_minutes": 33.0,
+        "total_runner_minutes": 169.333,
+        "artifact_upload_bytes": 339689747
+      },
+      "container": {
+        "qualification_failures": 1,
+        "paired_retries": 1,
+        "unmatched": [],
+        "paired_runner_minutes": 79.4087,
+        "qualification_minutes": 5.8672,
+        "fallback_ms": 120750,
+        "excluded": {
+          "cold": [],
+          "warm": [
+            1
+          ],
+          "source": [],
+          "asset": [],
+          "lockfile": []
+        }
+      }
+    },
+    "trials": {
+      "compiler_cache": {
+        "decision": "reject",
+        "failures": [
+          "median reduction below 10%"
+        ],
+        "gaps": [
+          "focused binary only",
+          "no matched runner cost",
+          "other affected medians unknown"
+        ],
+        "wins": 5,
+        "reduction_pct": 8.978,
+        "control": {
+          "count": 5,
+          "median_ms": 21240,
+          "min_ms": 21108,
+          "max_ms": 21465
+        },
+        "candidate": {
+          "count": 5,
+          "median_ms": 19333,
+          "min_ms": 19075,
+          "max_ms": 19687
+        },
+        "paired_ms": [
+          -2033,
+          -1553,
+          -2225,
+          -1980,
+          -1668
+        ],
+        "median_runner_ms": null
+      },
+      "test_runner": {
+        "decision": "inconclusive",
+        "failures": [],
+        "gaps": [
+          "no complete macOS parity or matched workflow runs",
+          "qualification incomplete",
+          "fewer than five pairs",
+          "no matched runner cost",
+          "other affected medians unknown"
+        ],
+        "wins": 0,
+        "reduction_pct": null,
+        "cases": {
+          "Linux": {
+            "decision": "inconclusive",
+            "failures": [],
+            "gaps": [
+              "warm debug only",
+              "no matched runner cost",
+              "other affected medians unknown"
+            ],
+            "wins": 5,
+            "reduction_pct": 80.251,
+            "control": {
+              "count": 5,
+              "median_ms": 82628,
+              "min_ms": 81608,
+              "max_ms": 82732
+            },
+            "candidate": {
+              "count": 5,
+              "median_ms": 16318,
+              "min_ms": 14732,
+              "max_ms": 16836
+            },
+            "paired_ms": [
+              -66032,
+              -64772,
+              -66414,
+              -65874,
+              -67988
+            ],
+            "median_runner_ms": null
+          },
+          "Darwin": {
+            "decision": "inconclusive",
+            "failures": [],
+            "gaps": [
+              "parity incomplete",
+              "fewer than five pairs",
+              "no matched runner cost",
+              "other affected medians unknown"
+            ],
+            "wins": 0,
+            "reduction_pct": null,
+            "control": {
+              "count": 0,
+              "median_ms": null,
+              "min_ms": null,
+              "max_ms": null
+            },
+            "candidate": {
+              "count": 0,
+              "median_ms": null,
+              "min_ms": null,
+              "max_ms": null
+            },
+            "paired_ms": [],
+            "median_runner_ms": null
+          },
+          "Windows": {
+            "decision": "inconclusive",
+            "failures": [],
+            "gaps": [
+              "warm debug only",
+              "no matched runner cost",
+              "other affected medians unknown"
+            ],
+            "wins": 5,
+            "reduction_pct": 14.423,
+            "control": {
+              "count": 5,
+              "median_ms": 550234,
+              "min_ms": 544370,
+              "max_ms": 556468
+            },
+            "candidate": {
+              "count": 5,
+              "median_ms": 470871,
+              "min_ms": 469050,
+              "max_ms": 493574
+            },
+            "paired_ms": [
+              -82923,
+              -76659,
+              -81184,
+              -50796,
+              -87248
+            ],
+            "median_runner_ms": null
+          }
+        }
+      },
+      "ci_cache": {
+        "decision": "inconclusive",
+        "failures": [],
+        "gaps": [
+          "no matched full jobs with setup and saves",
+          "qualification incomplete",
+          "fewer than five pairs",
+          "no matched runner cost",
+          "other affected medians unknown"
+        ],
+        "wins": 0,
+        "reduction_pct": null,
+        "cases": {
+          "linux-warm": {
+            "decision": "inconclusive",
+            "failures": [],
+            "gaps": [
+              "focused restore versus bypass only",
+              "no matched runner cost"
+            ],
+            "wins": 4,
+            "reduction_pct": 57.143,
+            "control": {
+              "count": 5,
+              "median_ms": 42000,
+              "min_ms": 29000,
+              "max_ms": 52000
+            },
+            "candidate": {
+              "count": 5,
+              "median_ms": 18000,
+              "min_ms": 15000,
+              "max_ms": 32000
+            },
+            "paired_ms": [
+              -23000,
+              3000,
+              -36000,
+              -20000,
+              -35000
+            ],
+            "median_runner_ms": null
+          },
+          "linux-cold": {
+            "decision": "reject",
+            "failures": [
+              "median reduction below 10%",
+              "fewer than 80% wins"
+            ],
+            "gaps": [
+              "focused restore versus bypass only",
+              "no matched runner cost"
+            ],
+            "wins": 3,
+            "reduction_pct": 0.0,
+            "control": {
+              "count": 5,
+              "median_ms": 18000,
+              "min_ms": 16000,
+              "max_ms": 24000
+            },
+            "candidate": {
+              "count": 5,
+              "median_ms": 18000,
+              "min_ms": 15000,
+              "max_ms": 22000
+            },
+            "paired_ms": [
+              -1000,
+              -2000,
+              -1000,
+              0,
+              0
+            ],
+            "median_runner_ms": null
+          },
+          "macos-warm": {
+            "decision": "reject",
+            "failures": [
+              "median reduction below 10%",
+              "fewer than 80% wins"
+            ],
+            "gaps": [
+              "focused restore versus bypass only",
+              "no matched runner cost"
+            ],
+            "wins": 3,
+            "reduction_pct": 6.25,
+            "control": {
+              "count": 5,
+              "median_ms": 32000,
+              "min_ms": 26000,
+              "max_ms": 41000
+            },
+            "candidate": {
+              "count": 5,
+              "median_ms": 30000,
+              "min_ms": 18000,
+              "max_ms": 45000
+            },
+            "paired_ms": [
+              -14000,
+              9000,
+              -8000,
+              3000,
+              -1000
+            ],
+            "median_runner_ms": null
+          },
+          "macos-cold": {
+            "decision": "reject",
+            "failures": [
+              "median reduction below 10%",
+              "fewer than 80% wins"
+            ],
+            "gaps": [
+              "focused restore versus bypass only",
+              "no matched runner cost"
+            ],
+            "wins": 3,
+            "reduction_pct": 3.333,
+            "control": {
+              "count": 5,
+              "median_ms": 30000,
+              "min_ms": 20000,
+              "max_ms": 33000
+            },
+            "candidate": {
+              "count": 5,
+              "median_ms": 29000,
+              "min_ms": 18000,
+              "max_ms": 33000
+            },
+            "paired_ms": [
+              -1000,
+              1000,
+              -2000,
+              -12000,
+              4000
+            ],
+            "median_runner_ms": null
+          },
+          "windows-warm": {
+            "decision": "reject",
+            "failures": [
+              "fewer than 80% wins"
+            ],
+            "gaps": [
+              "focused restore versus bypass only",
+              "no matched runner cost"
+            ],
+            "wins": 3,
+            "reduction_pct": 10.638,
+            "control": {
+              "count": 5,
+              "median_ms": 47000,
+              "min_ms": 45000,
+              "max_ms": 70000
+            },
+            "candidate": {
+              "count": 5,
+              "median_ms": 42000,
+              "min_ms": 25000,
+              "max_ms": 58000
+            },
+            "paired_ms": [
+              -22000,
+              3000,
+              -18000,
+              12000,
+              -32000
+            ],
+            "median_runner_ms": null
+          },
+          "windows-cold": {
+            "decision": "reject",
+            "failures": [
+              "median reduction below 10%"
+            ],
+            "gaps": [
+              "focused restore versus bypass only",
+              "no matched runner cost"
+            ],
+            "wins": 5,
+            "reduction_pct": 5.556,
+            "control": {
+              "count": 5,
+              "median_ms": 36000,
+              "min_ms": 27000,
+              "max_ms": 45000
+            },
+            "candidate": {
+              "count": 5,
+              "median_ms": 34000,
+              "min_ms": 24000,
+              "max_ms": 42000
+            },
+            "paired_ms": [
+              -3000,
+              -2000,
+              -2000,
+              -3000,
+              -2000
+            ],
+            "median_runner_ms": null
+          },
+          "npm-warm": {
+            "decision": "reject",
+            "failures": [
+              "fewer than 80% wins"
+            ],
+            "gaps": [
+              "focused restore versus bypass only",
+              "no matched runner cost"
+            ],
+            "wins": 3,
+            "reduction_pct": 20.0,
+            "control": {
+              "count": 5,
+              "median_ms": 5000,
+              "min_ms": 3000,
+              "max_ms": 6000
+            },
+            "candidate": {
+              "count": 5,
+              "median_ms": 4000,
+              "min_ms": 3000,
+              "max_ms": 4000
+            },
+            "paired_ms": [
+              -2000,
+              0,
+              -2000,
+              1000,
+              -2000
+            ],
+            "median_runner_ms": null
+          },
+          "npm-cold": {
+            "decision": "reject",
+            "failures": [
+              "median reduction below 10%",
+              "fewer than 80% wins"
+            ],
+            "gaps": [
+              "focused restore versus bypass only",
+              "no matched runner cost"
+            ],
+            "wins": 3,
+            "reduction_pct": 0.0,
+            "control": {
+              "count": 5,
+              "median_ms": 3000,
+              "min_ms": 3000,
+              "max_ms": 5000
+            },
+            "candidate": {
+              "count": 5,
+              "median_ms": 3000,
+              "min_ms": 2000,
+              "max_ms": 4000
+            },
+            "paired_ms": [
+              -1000,
+              0,
+              -1000,
+              0,
+              -1000
+            ],
+            "median_runner_ms": null
+          }
+        }
+      },
+      "windows": {
+        "decision": "reject",
+        "failures": [
+          "runner cost increased"
+        ],
+        "gaps": [
+          "nextest consumer waves only",
+          "other affected medians unknown"
+        ],
+        "wins": 5,
+        "reduction_pct": 37.17,
+        "control": {
+          "count": 5,
+          "median_ms": 643000,
+          "min_ms": 517000,
+          "max_ms": 723000
+        },
+        "candidate": {
+          "count": 5,
+          "median_ms": 404000,
+          "min_ms": 355000,
+          "max_ms": 593000
+        },
+        "paired_ms": [
+          -288000,
+          -315000,
+          -113000,
+          -175000,
+          -130000
+        ],
+        "median_runner_ms": [
+          640000,
+          690000
+        ]
+      },
+      "container": {
+        "decision": "inconclusive",
+        "failures": [],
+        "gaps": [
+          "no arm64 qualification or matched full CI",
+          "qualification incomplete",
+          "fewer than five pairs",
+          "no matched runner cost",
+          "other affected medians unknown"
+        ],
+        "wins": 0,
+        "reduction_pct": null,
+        "cases": {
+          "cold": {
+            "decision": "reject",
+            "failures": [
+              "median reduction below 10%",
+              "fewer than 80% wins"
+            ],
+            "gaps": [
+              "local amd64 through smoke only",
+              "no matched runner cost"
+            ],
+            "wins": 3,
+            "reduction_pct": 0.083,
+            "control": {
+              "count": 6,
+              "median_ms": 121669.0,
+              "min_ms": 120389,
+              "max_ms": 125019
+            },
+            "candidate": {
+              "count": 6,
+              "median_ms": 121568.5,
+              "min_ms": 120351,
+              "max_ms": 122146
+            },
+            "paired_ms": [
+              -2873,
+              55,
+              351,
+              795,
+              -415,
+              -744
+            ],
+            "median_runner_ms": null
+          },
+          "warm": {
+            "decision": "reject",
+            "failures": [
+              "median reduction below 10%",
+              "fewer than 80% wins"
+            ],
+            "gaps": [
+              "local amd64 through smoke only",
+              "no matched runner cost"
+            ],
+            "wins": 2,
+            "reduction_pct": -3.194,
+            "control": {
+              "count": 5,
+              "median_ms": 5009,
+              "min_ms": 3881,
+              "max_ms": 5251
+            },
+            "candidate": {
+              "count": 5,
+              "median_ms": 5169,
+              "min_ms": 4872,
+              "max_ms": 5349
+            },
+            "paired_ms": [
+              991,
+              -99,
+              1230,
+              -82,
+              251
+            ],
+            "median_runner_ms": null
+          },
+          "source": {
+            "decision": "inconclusive",
+            "failures": [],
+            "gaps": [
+              "local amd64 through smoke only",
+              "no matched runner cost"
+            ],
+            "wins": 5,
+            "reduction_pct": 32.891,
+            "control": {
+              "count": 5,
+              "median_ms": 121809,
+              "min_ms": 121089,
+              "max_ms": 124213
+            },
+            "candidate": {
+              "count": 5,
+              "median_ms": 81745,
+              "min_ms": 79883,
+              "max_ms": 82128
+            },
+            "paired_ms": [
+              -42378,
+              -39967,
+              -40064,
+              -40409,
+              -41250
+            ],
+            "median_runner_ms": null
+          },
+          "asset": {
+            "decision": "inconclusive",
+            "failures": [],
+            "gaps": [
+              "local amd64 through smoke only",
+              "no matched runner cost"
+            ],
+            "wins": 5,
+            "reduction_pct": 32.698,
+            "control": {
+              "count": 5,
+              "median_ms": 121027,
+              "min_ms": 120718,
+              "max_ms": 124618
+            },
+            "candidate": {
+              "count": 5,
+              "median_ms": 81454,
+              "min_ms": 80999,
+              "max_ms": 81659
+            },
+            "paired_ms": [
+              -43047,
+              -40318,
+              -40028,
+              -39206,
+              -39564
+            ],
+            "median_runner_ms": null
+          },
+          "lockfile": {
+            "decision": "reject",
+            "failures": [
+              "median reduction below 10%",
+              "fewer than 80% wins"
+            ],
+            "gaps": [
+              "local amd64 through smoke only",
+              "no matched runner cost"
+            ],
+            "wins": 3,
+            "reduction_pct": 0.267,
+            "control": {
+              "count": 5,
+              "median_ms": 121159,
+              "min_ms": 121063,
+              "max_ms": 121705
+            },
+            "candidate": {
+              "count": 5,
+              "median_ms": 120835,
+              "min_ms": 120001,
+              "max_ms": 122418
+            },
+            "paired_ms": [
+              1259,
+              554,
+              -1062,
+              -1669,
+              -313
+            ],
+            "median_runner_ms": null
+          }
+        }
+      },
+      "interactions": {
+        "decision": "inconclusive",
+        "failures": [],
+        "gaps": [
+          "no matched combined rerun against stock Cargo for any set",
+          "qualification incomplete",
+          "fewer than five pairs",
+          "no matched runner cost",
+          "other affected medians unknown"
+        ],
+        "wins": 0,
+        "reduction_pct": null,
+        "cases": {}
+      }
+    },
+    "default_changed": false
+  }
+}
