@@ -1,0 +1,1604 @@
+{
+  "decision": "inconclusive",
+  "evidence": {
+    "run_id": 50469376188,
+    "head_sha": "6ebb7c5f61439ba8ed9e728f8664d93f1aae0eea",
+    "source_sha": "41bf81e85e893a5b67c8f82fd047c589c1b0a6d1",
+    "actions": {
+      "actions/checkout@v4": "11d5960a326750d5838078e36cf38b85af677262",
+      "actions/setup-python@v5": "a26af69be951a213d495a4c3e4e4022e16d87065",
+      "dtolnay/rust-toolchain@stable": "e3de266d830a87de7ef0d2a8fd0427848d6e58f1",
+      "actions/setup-node@v4": "49933ea5288caeca8642d1e84afbd3f7d6820020",
+      "Swatinem/rust-cache@v2": "d1527c8f67ef9af357290475d4af4b0fab8f12e0",
+      "actions/cache@v4": "0057852bfaa89a56745cba8c7296529d2fc39830"
+    },
+    "profiles": {
+      "linux": {
+        "runner": "ubuntu-latest",
+        "toolchain": "1.100.1 x86_64-unknown-linux-gnu 20ddd01716a87c0fcf06ae4752d85a4abc15bcdf",
+        "warm_key": "v0-rust-check-Linux-x64-0c0b627b-3f300bbf",
+        "restored_bytes": 1048947753,
+        "inventory": [
+          "ids_conflict_path_normalization_handles_edge_cases_and_bypasses",
+          "ids_conflict_path_normalization_is_globally_idempotent_over_arbitrary_inputs",
+          "ids_conflict_path_normalization_is_idempotent_and_canonical",
+          "ids_have_zero_cost_transparent_layout_and_borrow_str",
+          "ids_never_accept_control_chars_or_traversal",
+          "ids_serde_roundtrip_and_typed_error_variants",
+          "ids_validate_bounds_prefixes_control_chars_and_traversal",
+          "t103_dotted_prd_ids_and_qualified_task_ids_preserve_dot_vs_dash_and_reject_path_like_inputs",
+          "t104_shared_bidi_and_workspace_label_policy_enforces_unicode_controls_and_secrets"
+        ]
+      },
+      "npm": {
+        "runner": "ubuntu-latest",
+        "toolchain": "v22.24.0 npm 10.9.9",
+        "warm_key": "node-cache-Linux-x64-npm-d63d9d08423347f396d0dbcf3abc3a7c59f15355276155f8fb669db9e62a612e",
+        "restored_bytes": 23940316,
+        "inventory": [
+          "apps/web config enforces loopback proxy, no sync-embedded/_data/web/CDNs, and tracked dist/",
+          "codegen scripts detect missing/stale outputs and refuse symlink targets fail-closed",
+          "committed tokens.css and schema.generated.ts match contracts byte-for-byte"
+        ]
+      },
+      "macos": {
+        "runner": "macos-15",
+        "toolchain": "1.100.1 aarch64-apple-darwin 20ddd01716a87c0fcf06ae4752d85a4abc15bcdf",
+        "warm_key": "v0-rust-macos-test-macos-test-Darwin-arm64-5711143c-3f300bbf",
+        "restored_bytes": 676351963,
+        "inventory": [
+          "ids_conflict_path_normalization_handles_edge_cases_and_bypasses",
+          "ids_conflict_path_normalization_is_globally_idempotent_over_arbitrary_inputs",
+          "ids_conflict_path_normalization_is_idempotent_and_canonical",
+          "ids_have_zero_cost_transparent_layout_and_borrow_str",
+          "ids_never_accept_control_chars_or_traversal",
+          "ids_serde_roundtrip_and_typed_error_variants",
+          "ids_validate_bounds_prefixes_control_chars_and_traversal",
+          "t103_dotted_prd_ids_and_qualified_task_ids_preserve_dot_vs_dash_and_reject_path_like_inputs",
+          "t104_shared_bidi_and_workspace_label_policy_enforces_unicode_controls_and_secrets"
+        ]
+      },
+      "windows": {
+        "runner": "windows-latest",
+        "toolchain": "1.100.1 x86_64-pc-windows-msvc 20ddd01716a87c0fcf06ae4752d85a4abc15bcdf",
+        "warm_key": "v0-rust-windows-test-windows-test-Windows_NT-x64-40524fec-3f300bbf",
+        "restored_bytes": 746028790,
+        "inventory": [
+          "ids_conflict_path_normalization_handles_edge_cases_and_bypasses",
+          "ids_conflict_path_normalization_is_globally_idempotent_over_arbitrary_inputs",
+          "ids_conflict_path_normalization_is_idempotent_and_canonical",
+          "ids_have_zero_cost_transparent_layout_and_borrow_str",
+          "ids_never_accept_control_chars_or_traversal",
+          "ids_serde_roundtrip_and_typed_error_variants",
+          "ids_validate_bounds_prefixes_control_chars_and_traversal",
+          "t103_dotted_prd_ids_and_qualified_task_ids_preserve_dot_vs_dash_and_reject_path_like_inputs",
+          "t104_shared_bidi_and_workspace_label_policy_enforces_unicode_controls_and_secrets"
+        ]
+      }
+    },
+    "jobs": [
+      {
+        "job_id": 155726668374,
+        "lane": "linux",
+        "pair": 1,
+        "attempt": 1,
+        "queued_at": "2026-12-19T09:12:39Z",
+        "started_at": "2026-12-19T09:12:45Z",
+        "completed_at": "2026-12-19T09:14:34Z",
+        "conclusion": "success",
+        "image_version": "20261214.36.1",
+        "restored_bytes": 1048947753,
+        "steps": [
+          {
+            "name": "warm-restore",
+            "start_s": 5,
+            "end_s": 36,
+            "cache": "hit"
+          },
+          {
+            "name": "warm-control",
+            "start_s": 36,
+            "end_s": 47,
+            "inventory_sha256": "8e8f9a419b0234352746feca8509a9210bacac5368e3b9d17738aef90190fd4d",
+            "reuse": true
+          },
+          {
+            "name": "warm-bypass",
+            "start_s": 47,
+            "end_s": 66,
+            "inventory_sha256": "8e8f9a419b0234352746feca8509a9210bacac5368e3b9d17738aef90190fd4d",
+            "reuse": false
+          },
+          {
+            "name": "cold-restore",
+            "start_s": 66,
+            "end_s": 67,
+            "cache": "miss"
+          },
+          {
+            "name": "cold-control",
+            "start_s": 67,
+            "end_s": 86,
+            "inventory_sha256": "8e8f9a419b0234352746feca8509a9210bacac5368e3b9d17738aef90190fd4d",
+            "reuse": false
+          },
+          {
+            "name": "cold-bypass",
+            "start_s": 86,
+            "end_s": 105,
+            "inventory_sha256": "8e8f9a419b0234352746feca8509a9210bacac5368e3b9d17738aef90190fd4d",
+            "reuse": false
+          }
+        ],
+        "post_s": 0
+      },
+      {
+        "job_id": 155726668104,
+        "lane": "linux",
+        "pair": 2,
+        "attempt": 1,
+        "queued_at": "2026-12-19T09:12:39Z",
+        "started_at": "2026-12-19T09:12:46Z",
+        "completed_at": "2026-12-19T09:14:43Z",
+        "conclusion": "success",
+        "image_version": "20261214.36.1",
+        "restored_bytes": 1048947753,
+        "steps": [
+          {
+            "name": "warm-bypass",
+            "start_s": 6,
+            "end_s": 38,
+            "inventory_sha256": "8e8f9a419b0234352746feca8509a9210bacac5368e3b9d17738aef90190fd4d",
+            "reuse": false
+          },
+          {
+            "name": "warm-restore",
+            "start_s": 38,
+            "end_s": 56,
+            "cache": "hit"
+          },
+          {
+            "name": "warm-control",
+            "start_s": 56,
+            "end_s": 67,
+            "inventory_sha256": "8e8f9a419b0234352746feca8509a9210bacac5368e3b9d17738aef90190fd4d",
+            "reuse": true
+          },
+          {
+            "name": "cold-bypass",
+            "start_s": 67,
+            "end_s": 89,
+            "inventory_sha256": "8e8f9a419b0234352746feca8509a9210bacac5368e3b9d17738aef90190fd4d",
+            "reuse": false
+          },
+          {
+            "name": "cold-restore",
+            "start_s": 89,
+            "end_s": 91,
+            "cache": "miss"
+          },
+          {
+            "name": "cold-control",
+            "start_s": 91,
+            "end_s": 113,
+            "inventory_sha256": "8e8f9a419b0234352746feca8509a9210bacac5368e3b9d17738aef90190fd4d",
+            "reuse": false
+          }
+        ],
+        "post_s": 0
+      },
+      {
+        "job_id": 155726668552,
+        "lane": "linux",
+        "pair": 3,
+        "attempt": 1,
+        "queued_at": "2026-12-19T09:12:39Z",
+        "started_at": "2026-12-19T09:13:15Z",
+        "completed_at": "2026-12-19T09:15:04Z",
+        "conclusion": "success",
+        "image_version": "20261214.36.1",
+        "restored_bytes": 1048947753,
+        "steps": [
+          {
+            "name": "warm-restore",
+            "start_s": 8,
+            "end_s": 45,
+            "cache": "hit"
+          },
+          {
+            "name": "warm-control",
+            "start_s": 45,
+            "end_s": 59,
+            "inventory_sha256": "8e8f9a419b0234352746feca8509a9210bacac5368e3b9d17738aef90190fd4d",
+            "reuse": true
+          },
+          {
+            "name": "warm-bypass",
+            "start_s": 59,
+            "end_s": 74,
+            "inventory_sha256": "8e8f9a419b0234352746feca8509a9210bacac5368e3b9d17738aef90190fd4d",
+            "reuse": false
+          },
+          {
+            "name": "cold-restore",
+            "start_s": 74,
+            "end_s": 75,
+            "cache": "miss"
+          },
+          {
+            "name": "cold-control",
+            "start_s": 75,
+            "end_s": 90,
+            "inventory_sha256": "8e8f9a419b0234352746feca8509a9210bacac5368e3b9d17738aef90190fd4d",
+            "reuse": false
+          },
+          {
+            "name": "cold-bypass",
+            "start_s": 90,
+            "end_s": 105,
+            "inventory_sha256": "8e8f9a419b0234352746feca8509a9210bacac5368e3b9d17738aef90190fd4d",
+            "reuse": false
+          }
+        ],
+        "post_s": 0
+      },
+      {
+        "job_id": 155726668408,
+        "lane": "linux",
+        "pair": 4,
+        "attempt": 1,
+        "queued_at": "2026-12-19T09:12:39Z",
+        "started_at": "2026-12-19T09:15:09Z",
+        "completed_at": "2026-12-19T09:16:45Z",
+        "conclusion": "success",
+        "image_version": "20261214.36.1",
+        "restored_bytes": 1048947753,
+        "steps": [
+          {
+            "name": "warm-bypass",
+            "start_s": 4,
+            "end_s": 22,
+            "inventory_sha256": "8e8f9a419b0234352746feca8509a9210bacac5368e3b9d17738aef90190fd4d",
+            "reuse": false
+          },
+          {
+            "name": "warm-restore",
+            "start_s": 22,
+            "end_s": 52,
+            "cache": "hit"
+          },
+          {
+            "name": "warm-control",
+            "start_s": 52,
+            "end_s": 60,
+            "inventory_sha256": "8e8f9a419b0234352746feca8509a9210bacac5368e3b9d17738aef90190fd4d",
+            "reuse": true
+          },
+          {
+            "name": "cold-bypass",
+            "start_s": 60,
+            "end_s": 76,
+            "inventory_sha256": "8e8f9a419b0234352746feca8509a9210bacac5368e3b9d17738aef90190fd4d",
+            "reuse": false
+          },
+          {
+            "name": "cold-restore",
+            "start_s": 76,
+            "end_s": 77,
+            "cache": "miss"
+          },
+          {
+            "name": "cold-control",
+            "start_s": 77,
+            "end_s": 92,
+            "inventory_sha256": "8e8f9a419b0234352746feca8509a9210bacac5368e3b9d17738aef90190fd4d",
+            "reuse": false
+          }
+        ],
+        "post_s": 0
+      },
+      {
+        "job_id": 155726668444,
+        "lane": "linux",
+        "pair": 5,
+        "attempt": 1,
+        "queued_at": "2026-12-19T09:12:39Z",
+        "started_at": "2026-12-19T09:15:27Z",
+        "completed_at": "2026-12-19T09:17:24Z",
+        "conclusion": "success",
+        "image_version": "20261214.36.1",
+        "restored_bytes": 1048947753,
+        "steps": [
+          {
+            "name": "warm-restore",
+            "start_s": 8,
+            "end_s": 43,
+            "cache": "hit"
+          },
+          {
+            "name": "warm-control",
+            "start_s": 43,
+            "end_s": 60,
+            "inventory_sha256": "8e8f9a419b0234352746feca8509a9210bacac5368e3b9d17738aef90190fd4d",
+            "reuse": true
+          },
+          {
+            "name": "warm-bypass",
+            "start_s": 60,
+            "end_s": 77,
+            "inventory_sha256": "8e8f9a419b0234352746feca8509a9210bacac5368e3b9d17738aef90190fd4d",
+            "reuse": false
+          },
+          {
+            "name": "cold-restore",
+            "start_s": 77,
+            "end_s": 78,
+            "cache": "miss"
+          },
+          {
+            "name": "cold-control",
+            "start_s": 78,
+            "end_s": 95,
+            "inventory_sha256": "8e8f9a419b0234352746feca8509a9210bacac5368e3b9d17738aef90190fd4d",
+            "reuse": false
+          },
+          {
+            "name": "cold-bypass",
+            "start_s": 95,
+            "end_s": 113,
+            "inventory_sha256": "8e8f9a419b0234352746feca8509a9210bacac5368e3b9d17738aef90190fd4d",
+            "reuse": false
+          }
+        ],
+        "post_s": 0
+      },
+      {
+        "job_id": 155726668439,
+        "lane": "macos",
+        "pair": 1,
+        "attempt": 1,
+        "queued_at": "2026-12-19T09:12:39Z",
+        "started_at": "2026-12-19T09:12:42Z",
+        "completed_at": "2026-12-19T09:15:05Z",
+        "conclusion": "success",
+        "image_version": "20261215.0602.1",
+        "restored_bytes": 676351963,
+        "steps": [
+          {
+            "name": "warm-restore",
+            "start_s": 9,
+            "end_s": 32,
+            "cache": "hit"
+          },
+          {
+            "name": "warm-control",
+            "start_s": 32,
+            "end_s": 50,
+            "inventory_sha256": "8e8f9a419b0234352746feca8509a9210bacac5368e3b9d17738aef90190fd4d",
+            "reuse": true
+          },
+          {
+            "name": "warm-bypass",
+            "start_s": 50,
+            "end_s": 77,
+            "inventory_sha256": "8e8f9a419b0234352746feca8509a9210bacac5368e3b9d17738aef90190fd4d",
+            "reuse": false
+          },
+          {
+            "name": "cold-restore",
+            "start_s": 77,
+            "end_s": 80,
+            "cache": "miss"
+          },
+          {
+            "name": "cold-control",
+            "start_s": 80,
+            "end_s": 107,
+            "inventory_sha256": "8e8f9a419b0234352746feca8509a9210bacac5368e3b9d17738aef90190fd4d",
+            "reuse": false
+          },
+          {
+            "name": "cold-bypass",
+            "start_s": 107,
+            "end_s": 136,
+            "inventory_sha256": "8e8f9a419b0234352746feca8509a9210bacac5368e3b9d17738aef90190fd4d",
+            "reuse": false
+          }
+        ],
+        "post_s": 0
+      },
+      {
+        "job_id": 155726668407,
+        "lane": "macos",
+        "pair": 2,
+        "attempt": 1,
+        "queued_at": "2026-12-19T09:12:39Z",
+        "started_at": "2026-12-19T09:12:41Z",
+        "completed_at": "2026-12-19T09:15:21Z",
+        "conclusion": "success",
+        "image_version": "20261215.0602.1",
+        "restored_bytes": 676351963,
+        "steps": [
+          {
+            "name": "warm-bypass",
+            "start_s": 8,
+            "end_s": 53,
+            "inventory_sha256": "8e8f9a419b0234352746feca8509a9210bacac5368e3b9d17738aef90190fd4d",
+            "reuse": false
+          },
+          {
+            "name": "warm-restore",
+            "start_s": 53,
+            "end_s": 72,
+            "cache": "hit"
+          },
+          {
+            "name": "warm-control",
+            "start_s": 72,
+            "end_s": 89,
+            "inventory_sha256": "8e8f9a419b0234352746feca8509a9210bacac5368e3b9d17738aef90190fd4d",
+            "reuse": true
+          },
+          {
+            "name": "cold-bypass",
+            "start_s": 89,
+            "end_s": 122,
+            "inventory_sha256": "8e8f9a419b0234352746feca8509a9210bacac5368e3b9d17738aef90190fd4d",
+            "reuse": false
+          },
+          {
+            "name": "cold-restore",
+            "start_s": 122,
+            "end_s": 125,
+            "cache": "miss"
+          },
+          {
+            "name": "cold-control",
+            "start_s": 125,
+            "end_s": 154,
+            "inventory_sha256": "8e8f9a419b0234352746feca8509a9210bacac5368e3b9d17738aef90190fd4d",
+            "reuse": false
+          }
+        ],
+        "post_s": 1
+      },
+      {
+        "job_id": 155726668352,
+        "lane": "macos",
+        "pair": 3,
+        "attempt": 1,
+        "queued_at": "2026-12-19T09:12:39Z",
+        "started_at": "2026-12-19T09:13:41Z",
+        "completed_at": "2026-12-19T09:15:15Z",
+        "conclusion": "success",
+        "image_version": "20261215.0602.1",
+        "restored_bytes": 676351963,
+        "steps": [
+          {
+            "name": "warm-restore",
+            "start_s": 7,
+            "end_s": 22,
+            "cache": "hit"
+          },
+          {
+            "name": "warm-control",
+            "start_s": 22,
+            "end_s": 33,
+            "inventory_sha256": "8e8f9a419b0234352746feca8509a9210bacac5368e3b9d17738aef90190fd4d",
+            "reuse": true
+          },
+          {
+            "name": "warm-bypass",
+            "start_s": 33,
+            "end_s": 51,
+            "inventory_sha256": "8e8f9a419b0234352746feca8509a9210bacac5368e3b9d17738aef90190fd4d",
+            "reuse": false
+          },
+          {
+            "name": "cold-restore",
+            "start_s": 51,
+            "end_s": 52,
+            "cache": "miss"
+          },
+          {
+            "name": "cold-control",
+            "start_s": 52,
+            "end_s": 71,
+            "inventory_sha256": "8e8f9a419b0234352746feca8509a9210bacac5368e3b9d17738aef90190fd4d",
+            "reuse": false
+          },
+          {
+            "name": "cold-bypass",
+            "start_s": 71,
+            "end_s": 89,
+            "inventory_sha256": "8e8f9a419b0234352746feca8509a9210bacac5368e3b9d17738aef90190fd4d",
+            "reuse": false
+          }
+        ],
+        "post_s": 1
+      },
+      {
+        "job_id": 155726668430,
+        "lane": "macos",
+        "pair": 4,
+        "attempt": 1,
+        "queued_at": "2026-12-19T09:12:39Z",
+        "started_at": "2026-12-19T09:15:07Z",
+        "completed_at": "2026-12-19T09:17:22Z",
+        "conclusion": "success",
+        "image_version": "20261215.0602.1",
+        "restored_bytes": 676351963,
+        "steps": [
+          {
+            "name": "warm-bypass",
+            "start_s": 8,
+            "end_s": 43,
+            "inventory_sha256": "8e8f9a419b0234352746feca8509a9210bacac5368e3b9d17738aef90190fd4d",
+            "reuse": false
+          },
+          {
+            "name": "warm-restore",
+            "start_s": 43,
+            "end_s": 65,
+            "cache": "hit"
+          },
+          {
+            "name": "warm-control",
+            "start_s": 65,
+            "end_s": 75,
+            "inventory_sha256": "8e8f9a419b0234352746feca8509a9210bacac5368e3b9d17738aef90190fd4d",
+            "reuse": true
+          },
+          {
+            "name": "cold-bypass",
+            "start_s": 75,
+            "end_s": 96,
+            "inventory_sha256": "8e8f9a419b0234352746feca8509a9210bacac5368e3b9d17738aef90190fd4d",
+            "reuse": false
+          },
+          {
+            "name": "cold-restore",
+            "start_s": 96,
+            "end_s": 98,
+            "cache": "miss"
+          },
+          {
+            "name": "cold-control",
+            "start_s": 98,
+            "end_s": 129,
+            "inventory_sha256": "8e8f9a419b0234352746feca8509a9210bacac5368e3b9d17738aef90190fd4d",
+            "reuse": false
+          }
+        ],
+        "post_s": 0
+      },
+      {
+        "job_id": 155726668337,
+        "lane": "macos",
+        "pair": 5,
+        "attempt": 1,
+        "queued_at": "2026-12-19T09:12:39Z",
+        "started_at": "2026-12-19T09:15:25Z",
+        "completed_at": "2026-12-19T09:17:31Z",
+        "conclusion": "success",
+        "image_version": "20261215.0602.1",
+        "restored_bytes": 676351963,
+        "steps": [
+          {
+            "name": "warm-restore",
+            "start_s": 5,
+            "end_s": 23,
+            "cache": "hit"
+          },
+          {
+            "name": "warm-control",
+            "start_s": 23,
+            "end_s": 36,
+            "inventory_sha256": "8e8f9a419b0234352746feca8509a9210bacac5368e3b9d17738aef90190fd4d",
+            "reuse": true
+          },
+          {
+            "name": "warm-bypass",
+            "start_s": 36,
+            "end_s": 66,
+            "inventory_sha256": "8e8f9a419b0234352746feca8509a9210bacac5368e3b9d17738aef90190fd4d",
+            "reuse": false
+          },
+          {
+            "name": "cold-restore",
+            "start_s": 66,
+            "end_s": 67,
+            "cache": "miss"
+          },
+          {
+            "name": "cold-control",
+            "start_s": 67,
+            "end_s": 91,
+            "inventory_sha256": "8e8f9a419b0234352746feca8509a9210bacac5368e3b9d17738aef90190fd4d",
+            "reuse": false
+          },
+          {
+            "name": "cold-bypass",
+            "start_s": 91,
+            "end_s": 120,
+            "inventory_sha256": "8e8f9a419b0234352746feca8509a9210bacac5368e3b9d17738aef90190fd4d",
+            "reuse": false
+          }
+        ],
+        "post_s": 1
+      },
+      {
+        "job_id": 155726668450,
+        "lane": "npm",
+        "pair": 1,
+        "attempt": 1,
+        "queued_at": "2026-12-19T09:12:39Z",
+        "started_at": "2026-12-19T09:12:45Z",
+        "completed_at": "2026-12-19T09:13:10Z",
+        "conclusion": "success",
+        "image_version": "20261214.36.1",
+        "restored_bytes": 23940316,
+        "steps": [
+          {
+            "name": "warm-restore",
+            "start_s": 4,
+            "end_s": 6,
+            "cache": "hit"
+          },
+          {
+            "name": "warm-control",
+            "start_s": 6,
+            "end_s": 10,
+            "inventory_sha256": "87734090a3ca47f494114b8d8e90217a620f21db36e74167d43bfa827d5d01dd",
+            "reuse": true
+          },
+          {
+            "name": "warm-bypass",
+            "start_s": 10,
+            "end_s": 14,
+            "inventory_sha256": "87734090a3ca47f494114b8d8e90217a620f21db36e74167d43bfa827d5d01dd",
+            "reuse": false
+          },
+          {
+            "name": "cold-restore",
+            "start_s": 14,
+            "end_s": 14,
+            "cache": "miss"
+          },
+          {
+            "name": "cold-control",
+            "start_s": 14,
+            "end_s": 18,
+            "inventory_sha256": "87734090a3ca47f494114b8d8e90217a620f21db36e74167d43bfa827d5d01dd",
+            "reuse": false
+          },
+          {
+            "name": "cold-bypass",
+            "start_s": 18,
+            "end_s": 21,
+            "inventory_sha256": "87734090a3ca47f494114b8d8e90217a620f21db36e74167d43bfa827d5d01dd",
+            "reuse": false
+          }
+        ],
+        "post_s": 0
+      },
+      {
+        "job_id": 155726668451,
+        "lane": "npm",
+        "pair": 2,
+        "attempt": 1,
+        "queued_at": "2026-12-19T09:12:39Z",
+        "started_at": "2026-12-19T09:12:44Z",
+        "completed_at": "2026-12-19T09:13:02Z",
+        "conclusion": "success",
+        "image_version": "20261214.36.1",
+        "restored_bytes": 23940316,
+        "steps": [
+          {
+            "name": "warm-bypass",
+            "start_s": 4,
+            "end_s": 7,
+            "inventory_sha256": "87734090a3ca47f494114b8d8e90217a620f21db36e74167d43bfa827d5d01dd",
+            "reuse": false
+          },
+          {
+            "name": "warm-restore",
+            "start_s": 7,
+            "end_s": 8,
+            "cache": "hit"
+          },
+          {
+            "name": "warm-control",
+            "start_s": 8,
+            "end_s": 10,
+            "inventory_sha256": "87734090a3ca47f494114b8d8e90217a620f21db36e74167d43bfa827d5d01dd",
+            "reuse": true
+          },
+          {
+            "name": "cold-bypass",
+            "start_s": 10,
+            "end_s": 13,
+            "inventory_sha256": "87734090a3ca47f494114b8d8e90217a620f21db36e74167d43bfa827d5d01dd",
+            "reuse": false
+          },
+          {
+            "name": "cold-restore",
+            "start_s": 13,
+            "end_s": 13,
+            "cache": "miss"
+          },
+          {
+            "name": "cold-control",
+            "start_s": 13,
+            "end_s": 16,
+            "inventory_sha256": "87734090a3ca47f494114b8d8e90217a620f21db36e74167d43bfa827d5d01dd",
+            "reuse": false
+          }
+        ],
+        "post_s": 0
+      },
+      {
+        "job_id": 155726668318,
+        "lane": "npm",
+        "pair": 3,
+        "attempt": 1,
+        "queued_at": "2026-12-19T09:12:39Z",
+        "started_at": "2026-12-19T09:14:50Z",
+        "completed_at": "2026-12-19T09:15:17Z",
+        "conclusion": "success",
+        "image_version": "20261214.36.1",
+        "restored_bytes": 23940316,
+        "steps": [
+          {
+            "name": "warm-restore",
+            "start_s": 6,
+            "end_s": 7,
+            "cache": "hit"
+          },
+          {
+            "name": "warm-control",
+            "start_s": 7,
+            "end_s": 12,
+            "inventory_sha256": "87734090a3ca47f494114b8d8e90217a620f21db36e74167d43bfa827d5d01dd",
+            "reuse": true
+          },
+          {
+            "name": "warm-bypass",
+            "start_s": 12,
+            "end_s": 16,
+            "inventory_sha256": "87734090a3ca47f494114b8d8e90217a620f21db36e74167d43bfa827d5d01dd",
+            "reuse": false
+          },
+          {
+            "name": "cold-restore",
+            "start_s": 16,
+            "end_s": 17,
+            "cache": "miss"
+          },
+          {
+            "name": "cold-control",
+            "start_s": 17,
+            "end_s": 21,
+            "inventory_sha256": "87734090a3ca47f494114b8d8e90217a620f21db36e74167d43bfa827d5d01dd",
+            "reuse": false
+          },
+          {
+            "name": "cold-bypass",
+            "start_s": 21,
+            "end_s": 25,
+            "inventory_sha256": "87734090a3ca47f494114b8d8e90217a620f21db36e74167d43bfa827d5d01dd",
+            "reuse": false
+          }
+        ],
+        "post_s": 0
+      },
+      {
+        "job_id": 155726668494,
+        "lane": "npm",
+        "pair": 4,
+        "attempt": 1,
+        "queued_at": "2026-12-19T09:12:39Z",
+        "started_at": "2026-12-19T09:15:22Z",
+        "completed_at": "2026-12-19T09:15:42Z",
+        "conclusion": "success",
+        "image_version": "20261214.36.1",
+        "restored_bytes": 23940316,
+        "steps": [
+          {
+            "name": "warm-bypass",
+            "start_s": 4,
+            "end_s": 8,
+            "inventory_sha256": "87734090a3ca47f494114b8d8e90217a620f21db36e74167d43bfa827d5d01dd",
+            "reuse": false
+          },
+          {
+            "name": "warm-restore",
+            "start_s": 8,
+            "end_s": 9,
+            "cache": "hit"
+          },
+          {
+            "name": "warm-control",
+            "start_s": 9,
+            "end_s": 11,
+            "inventory_sha256": "87734090a3ca47f494114b8d8e90217a620f21db36e74167d43bfa827d5d01dd",
+            "reuse": true
+          },
+          {
+            "name": "cold-bypass",
+            "start_s": 11,
+            "end_s": 14,
+            "inventory_sha256": "87734090a3ca47f494114b8d8e90217a620f21db36e74167d43bfa827d5d01dd",
+            "reuse": false
+          },
+          {
+            "name": "cold-restore",
+            "start_s": 14,
+            "end_s": 15,
+            "cache": "miss"
+          },
+          {
+            "name": "cold-control",
+            "start_s": 15,
+            "end_s": 17,
+            "inventory_sha256": "87734090a3ca47f494114b8d8e90217a620f21db36e74167d43bfa827d5d01dd",
+            "reuse": false
+          }
+        ],
+        "post_s": 0
+      },
+      {
+        "job_id": 155726669960,
+        "lane": "npm",
+        "pair": 5,
+        "attempt": 1,
+        "queued_at": "2026-12-19T09:12:39Z",
+        "started_at": "2026-12-19T09:16:04Z",
+        "completed_at": "2026-12-19T09:16:27Z",
+        "conclusion": "success",
+        "image_version": "20261214.36.1",
+        "restored_bytes": 23940316,
+        "steps": [
+          {
+            "name": "warm-restore",
+            "start_s": 8,
+            "end_s": 9,
+            "cache": "hit"
+          },
+          {
+            "name": "warm-control",
+            "start_s": 9,
+            "end_s": 13,
+            "inventory_sha256": "87734090a3ca47f494114b8d8e90217a620f21db36e74167d43bfa827d5d01dd",
+            "reuse": true
+          },
+          {
+            "name": "warm-bypass",
+            "start_s": 13,
+            "end_s": 16,
+            "inventory_sha256": "87734090a3ca47f494114b8d8e90217a620f21db36e74167d43bfa827d5d01dd",
+            "reuse": false
+          },
+          {
+            "name": "cold-restore",
+            "start_s": 16,
+            "end_s": 16,
+            "cache": "miss"
+          },
+          {
+            "name": "cold-control",
+            "start_s": 16,
+            "end_s": 19,
+            "inventory_sha256": "87734090a3ca47f494114b8d8e90217a620f21db36e74167d43bfa827d5d01dd",
+            "reuse": false
+          },
+          {
+            "name": "cold-bypass",
+            "start_s": 19,
+            "end_s": 21,
+            "inventory_sha256": "87734090a3ca47f494114b8d8e90217a620f21db36e74167d43bfa827d5d01dd",
+            "reuse": false
+          }
+        ],
+        "post_s": 0
+      },
+      {
+        "job_id": 155726668429,
+        "lane": "windows",
+        "pair": 1,
+        "attempt": 1,
+        "queued_at": "2026-12-19T09:12:39Z",
+        "started_at": "2026-12-19T09:12:43Z",
+        "completed_at": "2026-12-19T09:15:23Z",
+        "conclusion": "success",
+        "image_version": "20261213.340.1",
+        "restored_bytes": 746028790,
+        "steps": [
+          {
+            "name": "warm-restore",
+            "start_s": 33,
+            "end_s": 52,
+            "cache": "hit"
+          },
+          {
+            "name": "warm-control",
+            "start_s": 52,
+            "end_s": 80,
+            "inventory_sha256": "8e8f9a419b0234352746feca8509a9210bacac5368e3b9d17738aef90190fd4d",
+            "reuse": true
+          },
+          {
+            "name": "warm-bypass",
+            "start_s": 80,
+            "end_s": 105,
+            "inventory_sha256": "8e8f9a419b0234352746feca8509a9210bacac5368e3b9d17738aef90190fd4d",
+            "reuse": false
+          },
+          {
+            "name": "cold-restore",
+            "start_s": 105,
+            "end_s": 107,
+            "cache": "miss"
+          },
+          {
+            "name": "cold-control",
+            "start_s": 107,
+            "end_s": 132,
+            "inventory_sha256": "8e8f9a419b0234352746feca8509a9210bacac5368e3b9d17738aef90190fd4d",
+            "reuse": false
+          },
+          {
+            "name": "cold-bypass",
+            "start_s": 132,
+            "end_s": 156,
+            "inventory_sha256": "8e8f9a419b0234352746feca8509a9210bacac5368e3b9d17738aef90190fd4d",
+            "reuse": false
+          }
+        ],
+        "post_s": 1
+      },
+      {
+        "job_id": 155726668435,
+        "lane": "windows",
+        "pair": 2,
+        "attempt": 1,
+        "queued_at": "2026-12-19T09:12:39Z",
+        "started_at": "2026-12-19T09:12:41Z",
+        "completed_at": "2026-12-19T09:15:45Z",
+        "conclusion": "success",
+        "image_version": "20261213.340.1",
+        "restored_bytes": 746028790,
+        "steps": [
+          {
+            "name": "warm-bypass",
+            "start_s": 15,
+            "end_s": 63,
+            "inventory_sha256": "8e8f9a419b0234352746feca8509a9210bacac5368e3b9d17738aef90190fd4d",
+            "reuse": false
+          },
+          {
+            "name": "warm-restore",
+            "start_s": 63,
+            "end_s": 88,
+            "cache": "hit"
+          },
+          {
+            "name": "warm-control",
+            "start_s": 88,
+            "end_s": 108,
+            "inventory_sha256": "8e8f9a419b0234352746feca8509a9210bacac5368e3b9d17738aef90190fd4d",
+            "reuse": true
+          },
+          {
+            "name": "cold-bypass",
+            "start_s": 108,
+            "end_s": 142,
+            "inventory_sha256": "8e8f9a419b0234352746feca8509a9210bacac5368e3b9d17738aef90190fd4d",
+            "reuse": false
+          },
+          {
+            "name": "cold-restore",
+            "start_s": 142,
+            "end_s": 144,
+            "cache": "miss"
+          },
+          {
+            "name": "cold-control",
+            "start_s": 144,
+            "end_s": 178,
+            "inventory_sha256": "8e8f9a419b0234352746feca8509a9210bacac5368e3b9d17738aef90190fd4d",
+            "reuse": false
+          }
+        ],
+        "post_s": 1
+      },
+      {
+        "job_id": 155726668445,
+        "lane": "windows",
+        "pair": 3,
+        "attempt": 1,
+        "queued_at": "2026-12-19T09:12:39Z",
+        "started_at": "2026-12-19T09:14:36Z",
+        "completed_at": "2026-12-19T09:18:05Z",
+        "conclusion": "success",
+        "image_version": "20261213.340.1",
+        "restored_bytes": 746028790,
+        "steps": [
+          {
+            "name": "warm-restore",
+            "start_s": 15,
+            "end_s": 41,
+            "cache": "hit"
+          },
+          {
+            "name": "warm-control",
+            "start_s": 41,
+            "end_s": 75,
+            "inventory_sha256": "8e8f9a419b0234352746feca8509a9210bacac5368e3b9d17738aef90190fd4d",
+            "reuse": true
+          },
+          {
+            "name": "warm-bypass",
+            "start_s": 75,
+            "end_s": 117,
+            "inventory_sha256": "8e8f9a419b0234352746feca8509a9210bacac5368e3b9d17738aef90190fd4d",
+            "reuse": false
+          },
+          {
+            "name": "cold-restore",
+            "start_s": 117,
+            "end_s": 120,
+            "cache": "miss"
+          },
+          {
+            "name": "cold-control",
+            "start_s": 120,
+            "end_s": 161,
+            "inventory_sha256": "8e8f9a419b0234352746feca8509a9210bacac5368e3b9d17738aef90190fd4d",
+            "reuse": false
+          },
+          {
+            "name": "cold-bypass",
+            "start_s": 161,
+            "end_s": 203,
+            "inventory_sha256": "8e8f9a419b0234352746feca8509a9210bacac5368e3b9d17738aef90190fd4d",
+            "reuse": false
+          }
+        ],
+        "post_s": 0
+      },
+      {
+        "job_id": 155726668357,
+        "lane": "windows",
+        "pair": 4,
+        "attempt": 1,
+        "queued_at": "2026-12-19T09:12:39Z",
+        "started_at": "2026-12-19T09:15:16Z",
+        "completed_at": "2026-12-19T09:18:50Z",
+        "conclusion": "success",
+        "image_version": "20261213.340.1",
+        "restored_bytes": 746028790,
+        "steps": [
+          {
+            "name": "warm-bypass",
+            "start_s": 18,
+            "end_s": 76,
+            "inventory_sha256": "8e8f9a419b0234352746feca8509a9210bacac5368e3b9d17738aef90190fd4d",
+            "reuse": false
+          },
+          {
+            "name": "warm-restore",
+            "start_s": 76,
+            "end_s": 98,
+            "cache": "hit"
+          },
+          {
+            "name": "warm-control",
+            "start_s": 98,
+            "end_s": 122,
+            "inventory_sha256": "8e8f9a419b0234352746feca8509a9210bacac5368e3b9d17738aef90190fd4d",
+            "reuse": true
+          },
+          {
+            "name": "cold-bypass",
+            "start_s": 122,
+            "end_s": 164,
+            "inventory_sha256": "8e8f9a419b0234352746feca8509a9210bacac5368e3b9d17738aef90190fd4d",
+            "reuse": false
+          },
+          {
+            "name": "cold-restore",
+            "start_s": 164,
+            "end_s": 167,
+            "cache": "miss"
+          },
+          {
+            "name": "cold-control",
+            "start_s": 167,
+            "end_s": 209,
+            "inventory_sha256": "8e8f9a419b0234352746feca8509a9210bacac5368e3b9d17738aef90190fd4d",
+            "reuse": false
+          }
+        ],
+        "post_s": 0
+      },
+      {
+        "job_id": 155726669953,
+        "lane": "windows",
+        "pair": 5,
+        "attempt": 1,
+        "queued_at": "2026-12-19T09:12:39Z",
+        "started_at": "2026-12-19T09:15:44Z",
+        "completed_at": "2026-12-19T09:19:05Z",
+        "conclusion": "success",
+        "image_version": "20261213.340.1",
+        "restored_bytes": 746028790,
+        "steps": [
+          {
+            "name": "warm-restore",
+            "start_s": 21,
+            "end_s": 53,
+            "cache": "hit"
+          },
+          {
+            "name": "warm-control",
+            "start_s": 53,
+            "end_s": 91,
+            "inventory_sha256": "8e8f9a419b0234352746feca8509a9210bacac5368e3b9d17738aef90190fd4d",
+            "reuse": true
+          },
+          {
+            "name": "warm-bypass",
+            "start_s": 91,
+            "end_s": 129,
+            "inventory_sha256": "8e8f9a419b0234352746feca8509a9210bacac5368e3b9d17738aef90190fd4d",
+            "reuse": false
+          },
+          {
+            "name": "cold-restore",
+            "start_s": 129,
+            "end_s": 131,
+            "cache": "miss"
+          },
+          {
+            "name": "cold-control",
+            "start_s": 131,
+            "end_s": 163,
+            "inventory_sha256": "8e8f9a419b0234352746feca8509a9210bacac5368e3b9d17738aef90190fd4d",
+            "reuse": false
+          },
+          {
+            "name": "cold-bypass",
+            "start_s": 163,
+            "end_s": 195,
+            "inventory_sha256": "8e8f9a419b0234352746feca8509a9210bacac5368e3b9d17738aef90190fd4d",
+            "reuse": false
+          }
+        ],
+        "post_s": 1
+      }
+    ],
+    "main_cache_saves": {
+      "linux": {
+        "cache_id": 12201982435,
+        "key": "v0-rust-check-Linux-x64-0c0b627b-3f300bbf",
+        "created_at": "2026-12-16T00:15:39.537801Z",
+        "bytes": 1048947753,
+        "run_id": 49680495499,
+        "job_id": 153028166546,
+        "sha": "086d365e19e586b09cfa4a75fda4e78c1f465e03",
+        "started_at": "2026-12-16T00:15:27Z",
+        "completed_at": "2026-12-16T00:15:39Z"
+      },
+      "macos": {
+        "cache_id": 12204495343,
+        "key": "v0-rust-macos-test-macos-test-Darwin-arm64-5711143c-3f300bbf",
+        "created_at": "2026-12-16T01:22:56.833693Z",
+        "bytes": 676351963,
+        "run_id": 49690508467,
+        "job_id": 153062720249,
+        "sha": "7026ac830dcf23c9333aa65b5e003378524954d2",
+        "started_at": "2026-12-16T01:22:16Z",
+        "completed_at": "2026-12-16T01:22:55Z"
+      },
+      "windows": {
+        "cache_id": 12227015222,
+        "key": "v0-rust-windows-test-windows-test-Windows_NT-x64-40524fec-3f300bbf",
+        "created_at": "2026-12-16T10:51:49.149274Z",
+        "bytes": 746028790,
+        "run_id": 49774459985,
+        "job_id": 153341290775,
+        "sha": "a91ea4f6314adeb10fd2cd5dc20a81e8f77a0440",
+        "started_at": "2026-12-16T10:50:56Z",
+        "completed_at": "2026-12-16T10:51:49Z"
+      },
+      "npm": {
+        "cache_id": 11825635579,
+        "key": "node-cache-Linux-x64-npm-d63d9d08423347f396d0dbcf3abc3a7c59f15355276155f8fb669db9e62a612e",
+        "created_at": "2026-12-09T08:02:35.889050Z",
+        "bytes": 23940316,
+        "run_id": 48256691260,
+        "job_id": 148140093935,
+        "sha": "a16e8beab1fd37303368a81dfdd5afe7d6681478",
+        "started_at": "2026-12-09T08:02:34Z",
+        "completed_at": "2026-12-09T08:02:35Z"
+      }
+    },
+    "workflow_blob": "d6c1d00a50b607062b33c522ac99548bd6f7f44d",
+    "control_workflow_blob": "6b56b90f924e51b8fbebc34a8605a0b256ef1c95",
+    "locks_sha256": {
+      "Cargo.lock": "9fb741b4fb2fd35b51769dfe47b0463960854ce8822167c263decba28c26eea4",
+      "apps/web/package-lock.json": "2e2204ebd071a3ff4eec24ba82cbb8d1bdf8c389c722d3962be36898a4ea1c2f"
+    },
+    "fixture": {
+      "source": "cache-trial job workload alias in the trial workflow",
+      "workload_sha256": "88f1fad06fa3006187327bd4ef9f93cf17da1acd76023b90b22f818065220e7b",
+      "kind": "Local stubs, excluded from measurements",
+      "method": "Run each of four sample names for Rust and npm with EXACT_HIT true, false, empty and unknown. Substitute commands that report selected cache directories and either succeed or exit 41. Require a fresh scratch directory except on warm-control true. Require the step to fail on command failure.",
+      "passed": 64
+    },
+    "protocol": {
+      "scope": "Read-only restore versus bypass on a fixed focused workload. No default change. No incremental edit or claim about whole-job speed.",
+      "source": "https://github.com/fakoli/anvil-state-rs/actions/runs/50469376188",
+      "decision_basis": "Of the four warm comparisons only Linux recorded four or more bypass wins. Shared setup, save costs on misses and the rest of each required job lack a matched end-to-end comparison. Retain the existing defaults.",
+      "audit": "For each job_id use the run attempt jobs API and the actions/jobs/{job_id}/logs endpoint. Step start_s and end_s are whole seconds after started_at, excluding skipped steps. Sample IDs combine job_id and step name.",
+      "rust": "cargo test --locked -p anvil-core --test ids_tdd (test profile, native target, CARGO_INCREMENTAL=0, no custom flags)",
+      "npm": "npm --prefix apps/web ci then npm --prefix apps/web run test:scripts. Move node_modules out of the working tree after each sample.",
+      "inventory": "For each Sample marker, strip timestamps and ANSI escapes, extract passing Rust test names or TAP ok names, sort with duplicates, join with LF, then SHA-256 the UTF-8 bytes without a final newline. No ignored tests, doctests or filters in either focused suite.",
+      "keys": "Swatinem shared-key reproduces the production job prefix plus OS, architecture, compiler, target, environment and dependency hashes. The npm restore reproduces the setup-node Linux x64 package-lock key.",
+      "cold": "The unique cold prefix contains run ID, attempt and pair. Both workloads run with fresh private cache and output paths. No save on miss.",
+      "warm": "Only an exact restore uses default paths. Match the key and received bytes to main_cache_saves. Reject partial transfers and changed test inventories. An exact key alone cannot detect corrupted contents.",
+      "bypass": "Use new runner-temp Cargo home and target or npm cache on every invocation, without restoring a cache. Even pairs run bypass first. Each pair shares a single hosted runner and can inherit OS and network effects.",
+      "timing": "Control spans restore start through test completion. Bypass spans its test step including the build or install. Job runner minutes include shared setup and post steps exactly once, before billing multipliers. Queue time is separate. A zero-second step is below the API clock resolution.",
+      "save": "Trial writes zero bytes. post_s sums Rust post actions. For context only, main_cache_saves uses successful main jobs from other commits. Match by key, completed Sent bytes and cache creation time. Their save intervals include packaging and compression. They do not enter paired timings.",
+      "trust": "The experiment ran only on a same-repository task PR at fixed source commits. Rust save-if was false and npm used restore only. The existing CI jobs kept their own ref-scoped caches. The trial establishes no trust in arbitrary restored binaries.",
+      "rollback": "Remove the two temporary jobs to restore the original CI workflow. All six original jobs remained present in the trial. No shared cache configuration was changed."
+    }
+  },
+  "summary": {
+    "linux": {
+      "runner_minutes": 9.133,
+      "queue_ms": 367000,
+      "restored_bytes": 5244738765,
+      "post_action_ms": 0,
+      "historical_save_ms": 12000,
+      "excluded": {},
+      "missing_pairs": [],
+      "failures": 0,
+      "cancellations": 0,
+      "retries": 0,
+      "warm": {
+        "control": {
+          "count": 5,
+          "median_ms": 42000,
+          "min_ms": 29000,
+          "max_ms": 52000
+        },
+        "bypass": {
+          "count": 5,
+          "median_ms": 18000,
+          "min_ms": 15000,
+          "max_ms": 32000
+        },
+        "bypass_minus_control_ms": [
+          -23000,
+          3000,
+          -36000,
+          -20000,
+          -35000
+        ],
+        "paired_delta": {
+          "count": 5,
+          "median_ms": -23000,
+          "min_ms": -36000,
+          "max_ms": 3000
+        },
+        "bypass_wins": 4,
+        "control_runner_minutes": 3.533,
+        "bypass_runner_minutes": 1.683,
+        "restore": {
+          "count": 5,
+          "median_ms": 31000,
+          "min_ms": 18000,
+          "max_ms": 37000
+        },
+        "exact_hit_rate": 1.0
+      },
+      "cold": {
+        "control": {
+          "count": 5,
+          "median_ms": 18000,
+          "min_ms": 16000,
+          "max_ms": 24000
+        },
+        "bypass": {
+          "count": 5,
+          "median_ms": 18000,
+          "min_ms": 15000,
+          "max_ms": 22000
+        },
+        "bypass_minus_control_ms": [
+          -1000,
+          -2000,
+          -1000,
+          0,
+          0
+        ],
+        "paired_delta": {
+          "count": 5,
+          "median_ms": -1000,
+          "min_ms": -2000,
+          "max_ms": 0
+        },
+        "bypass_wins": 3,
+        "control_runner_minutes": 1.567,
+        "bypass_runner_minutes": 1.5,
+        "restore": {
+          "count": 5,
+          "median_ms": 1000,
+          "min_ms": 1000,
+          "max_ms": 2000
+        },
+        "exact_hit_rate": 0.0
+      }
+    },
+    "macos": {
+      "runner_minutes": 10.967,
+      "queue_ms": 381000,
+      "restored_bytes": 3381759815,
+      "post_action_ms": 3000,
+      "historical_save_ms": 39000,
+      "excluded": {},
+      "missing_pairs": [],
+      "failures": 0,
+      "cancellations": 0,
+      "retries": 0,
+      "warm": {
+        "control": {
+          "count": 5,
+          "median_ms": 32000,
+          "min_ms": 26000,
+          "max_ms": 41000
+        },
+        "bypass": {
+          "count": 5,
+          "median_ms": 30000,
+          "min_ms": 18000,
+          "max_ms": 45000
+        },
+        "bypass_minus_control_ms": [
+          -14000,
+          9000,
+          -8000,
+          3000,
+          -1000
+        ],
+        "paired_delta": {
+          "count": 5,
+          "median_ms": -1000,
+          "min_ms": -14000,
+          "max_ms": 9000
+        },
+        "bypass_wins": 3,
+        "control_runner_minutes": 2.767,
+        "bypass_runner_minutes": 2.583,
+        "restore": {
+          "count": 5,
+          "median_ms": 19000,
+          "min_ms": 15000,
+          "max_ms": 23000
+        },
+        "exact_hit_rate": 1.0
+      },
+      "cold": {
+        "control": {
+          "count": 5,
+          "median_ms": 30000,
+          "min_ms": 20000,
+          "max_ms": 33000
+        },
+        "bypass": {
+          "count": 5,
+          "median_ms": 29000,
+          "min_ms": 18000,
+          "max_ms": 33000
+        },
+        "bypass_minus_control_ms": [
+          -1000,
+          1000,
+          -2000,
+          -12000,
+          4000
+        ],
+        "paired_delta": {
+          "count": 5,
+          "median_ms": -1000,
+          "min_ms": -12000,
+          "max_ms": 4000
+        },
+        "bypass_wins": 3,
+        "control_runner_minutes": 2.333,
+        "bypass_runner_minutes": 2.167,
+        "restore": {
+          "count": 5,
+          "median_ms": 2000,
+          "min_ms": 1000,
+          "max_ms": 3000
+        },
+        "exact_hit_rate": 0.0
+      }
+    },
+    "windows": {
+      "runner_minutes": 16.133,
+      "queue_ms": 465000,
+      "restored_bytes": 3730143950,
+      "post_action_ms": 3000,
+      "historical_save_ms": 53000,
+      "excluded": {},
+      "missing_pairs": [],
+      "failures": 0,
+      "cancellations": 0,
+      "retries": 0,
+      "warm": {
+        "control": {
+          "count": 5,
+          "median_ms": 47000,
+          "min_ms": 45000,
+          "max_ms": 70000
+        },
+        "bypass": {
+          "count": 5,
+          "median_ms": 42000,
+          "min_ms": 25000,
+          "max_ms": 58000
+        },
+        "bypass_minus_control_ms": [
+          -22000,
+          3000,
+          -18000,
+          12000,
+          -32000
+        ],
+        "paired_delta": {
+          "count": 5,
+          "median_ms": -18000,
+          "min_ms": -32000,
+          "max_ms": 12000
+        },
+        "bypass_wins": 3,
+        "control_runner_minutes": 4.467,
+        "bypass_runner_minutes": 3.517,
+        "restore": {
+          "count": 5,
+          "median_ms": 25000,
+          "min_ms": 19000,
+          "max_ms": 32000
+        },
+        "exact_hit_rate": 1.0
+      },
+      "cold": {
+        "control": {
+          "count": 5,
+          "median_ms": 36000,
+          "min_ms": 27000,
+          "max_ms": 45000
+        },
+        "bypass": {
+          "count": 5,
+          "median_ms": 34000,
+          "min_ms": 24000,
+          "max_ms": 42000
+        },
+        "bypass_minus_control_ms": [
+          -3000,
+          -2000,
+          -2000,
+          -3000,
+          -2000
+        ],
+        "paired_delta": {
+          "count": 5,
+          "median_ms": -2000,
+          "min_ms": -3000,
+          "max_ms": -2000
+        },
+        "bypass_wins": 5,
+        "control_runner_minutes": 3.1,
+        "bypass_runner_minutes": 2.9,
+        "restore": {
+          "count": 5,
+          "median_ms": 2000,
+          "min_ms": 2000,
+          "max_ms": 3000
+        },
+        "exact_hit_rate": 0.0
+      }
+    },
+    "npm": {
+      "runner_minutes": 1.883,
+      "queue_ms": 510000,
+      "restored_bytes": 119701580,
+      "post_action_ms": 0,
+      "historical_save_ms": 1000,
+      "excluded": {},
+      "missing_pairs": [],
+      "failures": 0,
+      "cancellations": 0,
+      "retries": 0,
+      "warm": {
+        "control": {
+          "count": 5,
+          "median_ms": 5000,
+          "min_ms": 3000,
+          "max_ms": 6000
+        },
+        "bypass": {
+          "count": 5,
+          "median_ms": 4000,
+          "min_ms": 3000,
+          "max_ms": 4000
+        },
+        "bypass_minus_control_ms": [
+          -2000,
+          0,
+          -2000,
+          1000,
+          -2000
+        ],
+        "paired_delta": {
+          "count": 5,
+          "median_ms": -2000,
+          "min_ms": -2000,
+          "max_ms": 1000
+        },
+        "bypass_wins": 3,
+        "control_runner_minutes": 0.383,
+        "bypass_runner_minutes": 0.3,
+        "restore": {
+          "count": 5,
+          "median_ms": 1000,
+          "min_ms": 1000,
+          "max_ms": 2000
+        },
+        "exact_hit_rate": 1.0
+      },
+      "cold": {
+        "control": {
+          "count": 5,
+          "median_ms": 3000,
+          "min_ms": 3000,
+          "max_ms": 5000
+        },
+        "bypass": {
+          "count": 5,
+          "median_ms": 3000,
+          "min_ms": 2000,
+          "max_ms": 4000
+        },
+        "bypass_minus_control_ms": [
+          -1000,
+          0,
+          -1000,
+          0,
+          -1000
+        ],
+        "paired_delta": {
+          "count": 5,
+          "median_ms": -1000,
+          "min_ms": -1000,
+          "max_ms": 0
+        },
+        "bypass_wins": 3,
+        "control_runner_minutes": 0.3,
+        "bypass_runner_minutes": 0.25,
+        "restore": {
+          "count": 5,
+          "median_ms": 0,
+          "min_ms": 0,
+          "max_ms": 1000
+        },
+        "exact_hit_rate": 0.0
+      }
+    }
+  }
+}
