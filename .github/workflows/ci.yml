@@ -32,8 +32,26 @@ jobs:
         with:
           components: rustfmt, clippy
 
-      - name: Cache Cargo artifacts
-        uses: Swatinem/rust-cache@v2
+      - &fresh
+        name: Use empty runner-local build directories
+        shell: bash
+        run: |
+          set -euo pipefail
+          interpreter=python3
+          if [ "$RUNNER_OS" = Windows ]; then interpreter=python; fi
+          "$interpreter" - <<'PYTHON'
+          import os, pathlib, tempfile
+          root = pathlib.Path(tempfile.mkdtemp(dir=os.environ["RUNNER_TEMP"]))
+          paths = {"CARGO_HOME": "c", "CARGO_TARGET_DIR": "t"}
+          if os.environ["GITHUB_JOB"] == "web-workbench":
+              paths.update(npm_config_cache="npm", PLAYWRIGHT_BROWSERS_PATH="browsers")
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env:
+              for key, name in paths.items():
+                  path = root / name
+                  path.mkdir()
+                  print(f"{key}={path}", file=env)
+              print("CARGO_INCREMENTAL=0", file=env)
+          PYTHON
 
       - name: Check formatting
         run: cargo fmt --all -- --check
@@ -174,10 +192,7 @@ jobs:
         with:
           components: clippy
 
-      - name: Cache Cargo artifacts
-        uses: Swatinem/rust-cache@v2
-        with:
-          key: macos-test
+      - *fresh
 
       - name: Run Clippy (macOS)
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
@@ -259,10 +274,7 @@ jobs:
         with:
           components: clippy
 
-      - name: Cache Cargo artifacts
-        uses: Swatinem/rust-cache@v2
-        with:
-          key: windows-test
+      - *fresh
 
       - name: Run Clippy (Windows)
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
@@ -342,16 +354,11 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: "22"
-          cache: "npm"
-          cache-dependency-path: apps/web/package-lock.json
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Cache Cargo artifacts
-        uses: Swatinem/rust-cache@v2
-        with:
-          key: web-workbench
+      - *fresh
 
       - name: Install frontend dependencies
         run: npm --prefix apps/web ci
@@ -377,11 +384,38 @@ jobs:
           npm --prefix apps/web test -- --run
           npm --prefix apps/web run test:scripts
 
+      - name: Reject pre-existing web binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          test ! -e "$CARGO_TARGET_DIR/debug/anvil-rs"
+          test ! -L "$CARGO_TARGET_DIR/debug/anvil-rs"
+
       - name: Build anvil-rs binary with embedded web assets
         run: cargo build --locked -p anvil-cli
 
+      - name: Record the fresh binary for the fixture server
+        shell: bash
+        run: |
+          set -euo pipefail
+          binary="$CARGO_TARGET_DIR/debug/anvil-rs"
+          test -f "$binary"
+          test -x "$binary"
+          test ! -L "$binary"
+          sha256sum "$binary" > "$RUNNER_TEMP/web-binary.sha256"
+          echo "ANVIL_E2E_BIN=$binary" >> "$GITHUB_ENV"
+
       - name: Install Playwright Chromium
         run: npx --prefix apps/web playwright install --with-deps chromium
+
+      - name: Verify the binary handoff
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$ANVIL_E2E_BIN" = "$CARGO_TARGET_DIR/debug/anvil-rs"
+          test -x "$ANVIL_E2E_BIN"
+          test ! -L "$ANVIL_E2E_BIN"
+          sha256sum --check "$RUNNER_TEMP/web-binary.sha256"
 
       - name: Run Playwright E2E journeys (J01-J12)
         run: npx --prefix apps/web playwright test
@@ -443,3 +477,29 @@ jobs:
             docker ps -a --filter 'label=anvil.acceptance.run' >&2
             exit 1
           fi
+
+  runner-trial:
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.head_ref == 'agent/v0.6-build-verification-performance-t005--evaluate-github-actions-cache-keys-and-t'
+    name: Test runner trial ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-15]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: 6a0be536ba1cb3ce26d612d667eed4164e9c83a3
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - name: Compare Cargo and nextest
+        run: python benchmarks/build_verification/test_runner.py --collect target/runner-trial
