@@ -1412,9 +1412,14 @@ def workspace(slot: Path, command: list[str], log, timeout=180) -> int:
 
 def hidden_outcome(code: int, output: str, suites: int) -> str:
     counts = re.findall(r"^test result: ok\. (\d+) passed; 0 failed; 0 ignored; 0 measured; 0 filtered out", output, re.M)
-    if code == 0 and len(counts) == suites and all(map(int, counts)):
+    if code == 0 and suites > 0 and len(counts) == suites and all(map(int, counts)):
         return "pass"
-    if code == 101 and "error[E" in output:
+    # Cargo also exits 101 for tool and environment failures. Unnumbered
+    # rustc diagnostics identify the Rust source in the next line's primary span.
+    if code == 101 and re.search(
+        r"^error(?:\[E[0-9]{4}\]:|: [^\n]+\n[ \t]*--> [^\n]+\.rs:[0-9]+:[0-9]+[ \t]*$)",
+        output, re.MULTILINE,
+    ):
         return "compile_failure"
     if code == 101 and "test result: FAILED." in output:
         return "test_failure"

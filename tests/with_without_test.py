@@ -707,7 +707,37 @@ class PilotTest(unittest.TestCase):
         for secret in ("example", "private", "abc123456789"):
             self.assertNotIn(secret, redacted)
 
+    def test_unnumbered_rust_source_error_is_a_candidate_failure(self):
+        diagnostic = """error: this file contains an unclosed delimiter
+ --> src/lib.rs:1:20
+  |
+1 | pub fn example() {
+  |                  -^
+  |                  |
+  |                  unclosed delimiter
+
+error: could not compile `fixture` (lib) due to 1 previous error
+"""
+        self.assertEqual(RUNNER.hidden_outcome(101, diagnostic, 1), "compile_failure")
+        self.assertEqual(RUNNER.hidden_outcome(101, "error[E0369]: cannot compare values\n"
+                                              "   --> crates/example/tests/suite.rs:174:5", 1),
+                         "compile_failure")
+        with self.assertRaises(ValueError):
+            RUNNER.hidden_outcome(124, diagnostic, 1)
+
+    def test_cargo_and_tool_failures_cannot_count_as_candidate_results(self):
+        for diagnostic in ("error: no matching package named `fixture` found",
+                           "error: could not execute process `rustc -vV`",
+                           "error: linker `cc` not found",
+                           "error: linking with `cc` failed: exit status: 1",
+                           "error: no test target named `fixture`",
+                           "error: could not compile `fixture` (lib) due to 1 previous error"):
+            with self.subTest(diagnostic=diagnostic), self.assertRaises(ValueError):
+                RUNNER.hidden_outcome(101, diagnostic, 1)
+
     def test_hidden_zero_tests_cannot_pass(self):
+        with self.assertRaises(ValueError):
+            RUNNER.hidden_outcome(0, "", 0)
         with self.assertRaises(ValueError):
             RUNNER.hidden_outcome(0, "running 0 tests\ntest result: ok. 0 passed", 1)
 
