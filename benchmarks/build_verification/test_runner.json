@@ -1,0 +1,1024 @@
+{
+  "evidence": [
+    {
+      "system": "Linux",
+      "arch": "x86_64",
+      "cpus": 36,
+      "nextest": "cargo-nextest-0.9.154",
+      "started_at": "2026-12-19T09:48:42.696088Z",
+      "phase": "complete",
+      "fault": {
+        "cargo": 101,
+        "nextest": 100
+      },
+      "gates": {
+        "policy-cargo": {
+          "count": 1,
+          "sha256": "f77fc4c6348d1fb6f97b1a050e0bc26cb071febbf38e4e08dc9ece4f307d6458",
+          "elapsed_ms": 14108
+        },
+        "policy-nextest": {
+          "count": 1,
+          "sha256": "f77fc4c6348d1fb6f97b1a050e0bc26cb071febbf38e4e08dc9ece4f307d6458",
+          "elapsed_ms": 14214
+        },
+        "proof-cargo": {
+          "count": 5,
+          "sha256": "66099d7e69f81d62166d3e97bc6ad67de402cae1604e8ba3ccca6166842808b5",
+          "elapsed_ms": 9724
+        },
+        "proof-nextest": {
+          "count": 5,
+          "sha256": "66099d7e69f81d62166d3e97bc6ad67de402cae1604e8ba3ccca6166842808b5",
+          "elapsed_ms": 10128
+        },
+        "batch-cargo": {
+          "count": 1,
+          "sha256": "c5ff43b178f54427497968df2a772b9448e3ed66e982c006cb968705b985f15a",
+          "elapsed_ms": 11367
+        },
+        "batch-nextest": {
+          "count": 1,
+          "sha256": "c5ff43b178f54427497968df2a772b9448e3ed66e982c006cb968705b985f15a",
+          "elapsed_ms": 11348
+        },
+        "release-cargo": {
+          "count": 9,
+          "sha256": "3fa3152f2d7564953522e7c78bcb7025942fd65a6f8859d05dd7457005035ad4",
+          "elapsed_ms": 65602
+        },
+        "release-nextest": {
+          "count": 9,
+          "sha256": "3fa3152f2d7564953522e7c78bcb7025942fd65a6f8859d05dd7457005035ad4",
+          "elapsed_ms": 66067
+        }
+      },
+      "preflight": [
+        {
+          "lane": "cargo",
+          "elapsed_ms": 83842,
+          "sha256": "2a329f94f1eb59f7b4cb1f550f55be394ee6443197091615d606878fc1b8abcd",
+          "separate_doc_ms": null
+        },
+        {
+          "lane": "nextest",
+          "elapsed_ms": 22017,
+          "sha256": "2a329f94f1eb59f7b4cb1f550f55be394ee6443197091615d606878fc1b8abcd",
+          "separate_doc_ms": 9165
+        }
+      ],
+      "samples": [
+        {
+          "id": "warm-1-cargo",
+          "started_at": "2026-12-19T09:54:39.465939Z",
+          "lane": "cargo",
+          "elapsed_ms": 82628,
+          "sha256": "2a329f94f1eb59f7b4cb1f550f55be394ee6443197091615d606878fc1b8abcd",
+          "separate_doc_ms": null,
+          "completed_at": "2026-12-19T09:56:02.098072Z",
+          "logs": {
+            "warm-1-cargo.log": "a7763bf4b1f9ce82edfc1befc58a2f5e570cfa8365a7a8ad9a9ccb09eaae613a"
+          }
+        },
+        {
+          "id": "warm-1-nextest",
+          "started_at": "2026-12-19T09:56:02.098092Z",
+          "lane": "nextest",
+          "elapsed_ms": 16596,
+          "sha256": "2a329f94f1eb59f7b4cb1f550f55be394ee6443197091615d606878fc1b8abcd",
+          "separate_doc_ms": 1729,
+          "completed_at": "2026-12-19T09:56:18.711282Z",
+          "nextest_exec_ms": 14404,
+          "summed_case_ms": 155436,
+          "logs": {
+            "warm-1-nextest.log": "fa2612788709c0d1e96dac9d9ea696ec2bfb0d8f1346e197df3700c40e41a31e",
+            "warm-1-nextest-docs.log": "cc44fbfd8e701c3b684feeff1eadd581cade626d832c9077913cf211bb192ede"
+          }
+        },
+        {
+          "id": "warm-2-nextest",
+          "started_at": "2026-12-19T09:56:18.711320Z",
+          "lane": "nextest",
+          "elapsed_ms": 16836,
+          "sha256": "2a329f94f1eb59f7b4cb1f550f55be394ee6443197091615d606878fc1b8abcd",
+          "separate_doc_ms": 1772,
+          "completed_at": "2026-12-19T09:56:35.563206Z",
+          "nextest_exec_ms": 14617,
+          "summed_case_ms": 157487,
+          "logs": {
+            "warm-2-nextest.log": "b69cb5c16b1270a85f5ed80eb08de5a6969719b9fd9d73e5eecf83fced2a0a1b",
+            "warm-2-nextest-docs.log": "d5ff9b1b6a009fb80e8544492b7a187cce8adfd9c718457bef0083cd67b3670e"
+          }
+        },
+        {
+          "id": "warm-2-cargo",
+          "started_at": "2026-12-19T09:56:35.563248Z",
+          "lane": "cargo",
+          "elapsed_ms": 81608,
+          "sha256": "2a329f94f1eb59f7b4cb1f550f55be394ee6443197091615d606878fc1b8abcd",
+          "separate_doc_ms": null,
+          "completed_at": "2026-12-19T09:57:57.180452Z",
+          "logs": {
+            "warm-2-cargo.log": "59e354318ad3c7b10aa6be5670446c34a95d307b6a6a2c798524414b073cb410"
+          }
+        },
+        {
+          "id": "warm-3-cargo",
+          "started_at": "2026-12-19T09:57:57.180472Z",
+          "lane": "cargo",
+          "elapsed_ms": 82732,
+          "sha256": "2a329f94f1eb59f7b4cb1f550f55be394ee6443197091615d606878fc1b8abcd",
+          "separate_doc_ms": null,
+          "completed_at": "2026-12-19T09:59:19.915446Z",
+          "logs": {
+            "warm-3-cargo.log": "e87e6ea284969043f1ea1759734dfb581f84707c5ba1a8f13c8579175d5486cf"
+          }
+        },
+        {
+          "id": "warm-3-nextest",
+          "started_at": "2026-12-19T09:59:19.915460Z",
+          "lane": "nextest",
+          "elapsed_ms": 16318,
+          "sha256": "2a329f94f1eb59f7b4cb1f550f55be394ee6443197091615d606878fc1b8abcd",
+          "separate_doc_ms": 1715,
+          "completed_at": "2026-12-19T09:59:36.242789Z",
+          "nextest_exec_ms": 14166,
+          "summed_case_ms": 154294,
+          "logs": {
+            "warm-3-nextest.log": "e56e475a1a714efcd0fd1dc3596abdf1ed43e4f9ff17c5def1321dbee72defc1",
+            "warm-3-nextest-docs.log": "d5ff9b1b6a009fb80e8544492b7a187cce8adfd9c718457bef0083cd67b3670e"
+          }
+        },
+        {
+          "id": "warm-4-nextest",
+          "started_at": "2026-12-19T09:59:36.242816Z",
+          "lane": "nextest",
+          "elapsed_ms": 16256,
+          "sha256": "2a329f94f1eb59f7b4cb1f550f55be394ee6443197091615d606878fc1b8abcd",
+          "separate_doc_ms": 1772,
+          "completed_at": "2026-12-19T09:59:52.516445Z",
+          "nextest_exec_ms": 14038,
+          "summed_case_ms": 154611,
+          "logs": {
+            "warm-4-nextest.log": "d8da85a53e85c33cae413e4fd50cd0e8ec711676e02a591e2b5465ad37babb48",
+            "warm-4-nextest-docs.log": "d5ff9b1b6a009fb80e8544492b7a187cce8adfd9c718457bef0083cd67b3670e"
+          }
+        },
+        {
+          "id": "warm-4-cargo",
+          "started_at": "2026-12-19T09:59:52.516487Z",
+          "lane": "cargo",
+          "elapsed_ms": 82130,
+          "sha256": "2a329f94f1eb59f7b4cb1f550f55be394ee6443197091615d606878fc1b8abcd",
+          "separate_doc_ms": null,
+          "completed_at": "2026-12-19T10:01:14.654462Z",
+          "logs": {
+            "warm-4-cargo.log": "ac1f20c4e0d7ce4de97469528a90c86b19dec0392e01954a94747746f0fe6384"
+          }
+        },
+        {
+          "id": "warm-5-cargo",
+          "started_at": "2026-12-19T10:01:14.654482Z",
+          "lane": "cargo",
+          "elapsed_ms": 82720,
+          "sha256": "2a329f94f1eb59f7b4cb1f550f55be394ee6443197091615d606878fc1b8abcd",
+          "separate_doc_ms": null,
+          "completed_at": "2026-12-19T10:02:37.376804Z",
+          "logs": {
+            "warm-5-cargo.log": "a18effd3ba0fc5a3a82bef1abbcab8841399123e91782a1f5efd631d465416b8"
+          }
+        },
+        {
+          "id": "warm-5-nextest",
+          "started_at": "2026-12-19T10:02:37.376818Z",
+          "lane": "nextest",
+          "elapsed_ms": 14732,
+          "sha256": "2a329f94f1eb59f7b4cb1f550f55be394ee6443197091615d606878fc1b8abcd",
+          "separate_doc_ms": 1696,
+          "completed_at": "2026-12-19T10:02:52.118888Z",
+          "nextest_exec_ms": 12616,
+          "summed_case_ms": 160581,
+          "logs": {
+            "warm-5-nextest.log": "7ffb8a2ecee23f2df30edbbfbe0185cc4143138afd64eac8b898209741fdfd71",
+            "warm-5-nextest-docs.log": "cc44fbfd8e701c3b684feeff1eadd581cade626d832c9077913cf211bb192ede"
+          }
+        }
+      ],
+      "sha": "6a0be536ba1cb3ce26d612d667eed4164e9c83a3",
+      "rustc": "rustc 1.98.1 (48a229cea 2026-09-01)",
+      "cargo": "cargo 1.98.1 (797e8a9bc 2026-08-05)",
+      "lock": "9fb741b4fb2fd35b51769dfe47b0463960854ce8822167c263decba28c26eea4",
+      "workflow": "19b59280afc639e80a9aa090e5ec98c8ae30c58622249fa70e65017ea1344d34",
+      "run": null,
+      "attempt": null,
+      "incremental": false,
+      "discovery": {
+        "total": 945,
+        "ignored": 1,
+        "doctests": 0,
+        "doc_suites": 7,
+        "sha256": "f2c1bcebe982ddf827c1d2ba41d4c9d51bff75a9db5163476fb3e394c990ed31"
+      },
+      "debug": {
+        "harnesses": 69,
+        "runnable": 934
+      },
+      "baseline": "8c44e94fa083bd0f3bb25f227cf28ae92f3e3b2884a9a8bfe3dc83dd11d7c851",
+      "completed_at": "2026-12-19T10:02:52.125535Z",
+      "excluded": [
+        {
+          "system": "Linux",
+          "arch": "x86_64",
+          "cpus": 36,
+          "nextest": "cargo-nextest-0.9.154",
+          "started_at": "2026-12-19T09:40:31.590217Z",
+          "phase": "warm-1-cargo",
+          "fault": {
+            "cargo": 101,
+            "nextest": 100
+          },
+          "gates": {
+            "policy-cargo": {
+              "count": 1,
+              "sha256": "f77fc4c6348d1fb6f97b1a050e0bc26cb071febbf38e4e08dc9ece4f307d6458",
+              "elapsed_ms": 14275
+            },
+            "policy-nextest": {
+              "count": 1,
+              "sha256": "f77fc4c6348d1fb6f97b1a050e0bc26cb071febbf38e4e08dc9ece4f307d6458",
+              "elapsed_ms": 14313
+            },
+            "proof-cargo": {
+              "count": 5,
+              "sha256": "66099d7e69f81d62166d3e97bc6ad67de402cae1604e8ba3ccca6166842808b5",
+              "elapsed_ms": 9803
+            },
+            "proof-nextest": {
+              "count": 5,
+              "sha256": "66099d7e69f81d62166d3e97bc6ad67de402cae1604e8ba3ccca6166842808b5",
+              "elapsed_ms": 10433
+            },
+            "batch-cargo": {
+              "count": 1,
+              "sha256": "c5ff43b178f54427497968df2a772b9448e3ed66e982c006cb968705b985f15a",
+              "elapsed_ms": 11385
+            },
+            "batch-nextest": {
+              "count": 1,
+              "sha256": "c5ff43b178f54427497968df2a772b9448e3ed66e982c006cb968705b985f15a",
+              "elapsed_ms": 11225
+            },
+            "release-cargo": {
+              "count": 9,
+              "sha256": "3fa3152f2d7564953522e7c78bcb7025942fd65a6f8859d05dd7457005035ad4",
+              "elapsed_ms": 66159
+            },
+            "release-nextest": {
+              "count": 9,
+              "sha256": "3fa3152f2d7564953522e7c78bcb7025942fd65a6f8859d05dd7457005035ad4",
+              "elapsed_ms": 66673
+            }
+          },
+          "preflight": [
+            {
+              "lane": "cargo",
+              "elapsed_ms": 84956,
+              "sha256": "2a329f94f1eb59f7b4cb1f550f55be394ee6443197091615d606878fc1b8abcd",
+              "separate_doc_ms": null
+            },
+            {
+              "lane": "nextest",
+              "elapsed_ms": 22089,
+              "sha256": "2a329f94f1eb59f7b4cb1f550f55be394ee6443197091615d606878fc1b8abcd",
+              "separate_doc_ms": 9096
+            }
+          ],
+          "samples": [],
+          "sha": "6a0be536ba1cb3ce26d612d667eed4164e9c83a3",
+          "rustc": "rustc 1.98.1 (48a229cea 2026-09-01)",
+          "cargo": "cargo 1.98.1 (797e8a9bc 2026-08-05)",
+          "lock": "9fb741b4fb2fd35b51769dfe47b0463960854ce8822167c263decba28c26eea4",
+          "workflow": "19b59280afc639e80a9aa090e5ec98c8ae30c58622249fa70e65017ea1344d34",
+          "run": null,
+          "attempt": null,
+          "incremental": false,
+          "discovery": {
+            "total": 945,
+            "ignored": 1,
+            "doctests": 0,
+            "doc_suites": 7,
+            "sha256": "f2c1bcebe982ddf827c1d2ba41d4c9d51bff75a9db5163476fb3e394c990ed31"
+          },
+          "debug": {
+            "harnesses": 69,
+            "runnable": 934
+          },
+          "baseline": "8c44e94fa083bd0f3bb25f227cf28ae92f3e3b2884a9a8bfe3dc83dd11d7c851",
+          "error": "CalledProcessError",
+          "exit": 101,
+          "failed_cases": [
+            "claim_base_reports_a_failed_or_timed_out_fetch_after_the_default_is_renamed"
+          ],
+          "completed_at": "2026-12-19T09:47:53.441050Z"
+        }
+      ]
+    },
+    {
+      "system": "Darwin",
+      "arch": "arm64",
+      "cpus": 3,
+      "nextest": "cargo-nextest-0.9.154",
+      "started_at": "2026-12-19T12:27:05.551887Z",
+      "phase": "preflight-cargo",
+      "fault": {
+        "cargo": 101,
+        "nextest": 100
+      },
+      "gates": {},
+      "preflight": [],
+      "samples": [],
+      "sha": "6a0be536ba1cb3ce26d612d667eed4164e9c83a3",
+      "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+      "cargo": "cargo 1.100.1 (3acc79c0c 2026-11-05)",
+      "lock": "9fb741b4fb2fd35b51769dfe47b0463960854ce8822167c263decba28c26eea4",
+      "workflow": "19b59280afc639e80a9aa090e5ec98c8ae30c58622249fa70e65017ea1344d34",
+      "run": "50487248140",
+      "attempt": "1",
+      "incremental": false,
+      "discovery": {
+        "total": 945,
+        "ignored": 1,
+        "doctests": 0,
+        "doc_suites": 7,
+        "sha256": "c3bb1f713f7fbd385f6c42116f697ed87a946ad62063ef05b4f3e3b7d59800b5"
+      },
+      "debug": {
+        "harnesses": 69,
+        "runnable": 934
+      },
+      "error": "CalledProcessError",
+      "exit": 101,
+      "failed_cases": [
+        "refuses_symlinked_settings_file_cross_origin_get_and_sse_saturation"
+      ],
+      "completed_at": "2026-12-19T12:37:16.352128Z",
+      "job": {
+        "id": 155781861180,
+        "name": "Test runner trial macos-15",
+        "run_id": 50487248140,
+        "run_attempt": 1,
+        "head_sha": "31968fa17af66c39b053f6ff379639c28375fc07",
+        "started_at": "2026-12-19T12:26:58Z",
+        "completed_at": "2026-12-19T12:37:23Z",
+        "conclusion": "failure"
+      },
+      "excluded": [
+        {
+          "system": "Darwin",
+          "arch": "arm64",
+          "cpus": 3,
+          "nextest": "cargo-nextest-0.9.154",
+          "started_at": "2026-12-19T09:12:47.183124Z",
+          "phase": "preflight-cargo",
+          "fault": {
+            "cargo": 101,
+            "nextest": 100
+          },
+          "gates": {},
+          "preflight": [],
+          "samples": [],
+          "sha": "c8d0acef42554b1d83e125c537f716bbbc0f7561",
+          "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+          "cargo": "cargo 1.100.1 (3acc79c0c 2026-11-05)",
+          "lock": "9fb741b4fb2fd35b51769dfe47b0463960854ce8822167c263decba28c26eea4",
+          "workflow": "19b59280afc639e80a9aa090e5ec98c8ae30c58622249fa70e65017ea1344d34",
+          "run": "50469376188",
+          "attempt": "1",
+          "incremental": false,
+          "discovery": {
+            "total": 945,
+            "ignored": 1,
+            "doctests": 0,
+            "doc_suites": 7,
+            "sha256": "c3bb1f713f7fbd385f6c42116f697ed87a946ad62063ef05b4f3e3b7d59800b5"
+          },
+          "debug": {
+            "harnesses": 69,
+            "runnable": 934
+          },
+          "error": "inventory mismatch: expected=942 actual=943 missing=0 extra=0",
+          "completed_at": "2026-12-19T09:21:34.596511Z",
+          "job": {
+            "id": 155726668076,
+            "name": "Test runner trial macos-15",
+            "run_id": 50469376188,
+            "run_attempt": 1,
+            "head_sha": "6ebb7c5f61439ba8ed9e728f8664d93f1aae0eea",
+            "started_at": "2026-12-19T09:12:41Z",
+            "completed_at": "2026-12-19T09:21:39Z",
+            "conclusion": "failure"
+          }
+        },
+        {
+          "system": "Darwin",
+          "arch": "arm64",
+          "cpus": 3,
+          "nextest": "cargo-nextest-0.9.154",
+          "started_at": "2026-12-19T09:39:04.582520Z",
+          "phase": "release-nextest",
+          "fault": {
+            "cargo": 101,
+            "nextest": 100
+          },
+          "gates": {
+            "proof-cargo": {
+              "count": 5,
+              "sha256": "66099d7e69f81d62166d3e97bc6ad67de402cae1604e8ba3ccca6166842808b5",
+              "elapsed_ms": 65631
+            },
+            "proof-nextest": {
+              "count": 5,
+              "sha256": "66099d7e69f81d62166d3e97bc6ad67de402cae1604e8ba3ccca6166842808b5",
+              "elapsed_ms": 61962
+            },
+            "batch-cargo": {
+              "count": 1,
+              "sha256": "c5ff43b178f54427497968df2a772b9448e3ed66e982c006cb968705b985f15a",
+              "elapsed_ms": 21815
+            },
+            "batch-nextest": {
+              "count": 1,
+              "sha256": "c5ff43b178f54427497968df2a772b9448e3ed66e982c006cb968705b985f15a",
+              "elapsed_ms": 22515
+            },
+            "release-cargo": {
+              "count": 7,
+              "sha256": "d2658496a15251f13f0a750145eefb9e2245e1d472ef2042f1db4fff8fd66aee",
+              "elapsed_ms": 288254
+            }
+          },
+          "preflight": [
+            {
+              "lane": "cargo",
+              "elapsed_ms": 185459,
+              "sha256": "3150edb52e5c770f9b94e9c677a9098884fb3569930100d6ffd4b38b289fc0f4",
+              "separate_doc_ms": null
+            },
+            {
+              "lane": "nextest",
+              "elapsed_ms": 138588,
+              "sha256": "3150edb52e5c770f9b94e9c677a9098884fb3569930100d6ffd4b38b289fc0f4",
+              "separate_doc_ms": 21148
+            }
+          ],
+          "samples": [],
+          "sha": "6a0be536ba1cb3ce26d612d667eed4164e9c83a3",
+          "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+          "cargo": "cargo 1.100.1 (3acc79c0c 2026-11-05)",
+          "lock": "9fb741b4fb2fd35b51769dfe47b0463960854ce8822167c263decba28c26eea4",
+          "workflow": "19b59280afc639e80a9aa090e5ec98c8ae30c58622249fa70e65017ea1344d34",
+          "run": "50471796987",
+          "attempt": "1",
+          "incremental": false,
+          "discovery": {
+            "total": 945,
+            "ignored": 1,
+            "doctests": 0,
+            "doc_suites": 7,
+            "sha256": "c3bb1f713f7fbd385f6c42116f697ed87a946ad62063ef05b4f3e3b7d59800b5"
+          },
+          "debug": {
+            "harnesses": 69,
+            "runnable": 934
+          },
+          "error": "CalledProcessError",
+          "exit": 101,
+          "failed_cases": [],
+          "completed_at": "2026-12-19T10:02:41.834430Z",
+          "job": {
+            "id": 155734343118,
+            "name": "Test runner trial macos-15",
+            "run_id": 50471796987,
+            "run_attempt": 1,
+            "head_sha": "ed53b84445ddb5ff2700ba01ec8dd8740054014f",
+            "started_at": "2026-12-19T09:38:58Z",
+            "completed_at": "2026-12-19T10:02:46Z",
+            "conclusion": "failure"
+          }
+        },
+        {
+          "system": "Darwin",
+          "arch": "arm64",
+          "cpus": 3,
+          "nextest": "cargo-nextest-0.9.154",
+          "started_at": "2026-12-19T10:03:31.785135Z",
+          "phase": "warm-2-cargo",
+          "fault": {
+            "cargo": 101,
+            "nextest": 100
+          },
+          "gates": {
+            "proof-cargo": {
+              "count": 5,
+              "sha256": "66099d7e69f81d62166d3e97bc6ad67de402cae1604e8ba3ccca6166842808b5",
+              "elapsed_ms": 69902
+            },
+            "proof-nextest": {
+              "count": 5,
+              "sha256": "66099d7e69f81d62166d3e97bc6ad67de402cae1604e8ba3ccca6166842808b5",
+              "elapsed_ms": 70098
+            },
+            "batch-cargo": {
+              "count": 1,
+              "sha256": "c5ff43b178f54427497968df2a772b9448e3ed66e982c006cb968705b985f15a",
+              "elapsed_ms": 27166
+            },
+            "batch-nextest": {
+              "count": 1,
+              "sha256": "c5ff43b178f54427497968df2a772b9448e3ed66e982c006cb968705b985f15a",
+              "elapsed_ms": 26183
+            },
+            "release-cargo": {
+              "count": 7,
+              "sha256": "d2658496a15251f13f0a750145eefb9e2245e1d472ef2042f1db4fff8fd66aee",
+              "elapsed_ms": 330964
+            },
+            "release-nextest": {
+              "count": 7,
+              "sha256": "d2658496a15251f13f0a750145eefb9e2245e1d472ef2042f1db4fff8fd66aee",
+              "elapsed_ms": 306913
+            }
+          },
+          "preflight": [
+            {
+              "lane": "cargo",
+              "elapsed_ms": 193125,
+              "sha256": "3150edb52e5c770f9b94e9c677a9098884fb3569930100d6ffd4b38b289fc0f4",
+              "separate_doc_ms": null
+            },
+            {
+              "lane": "nextest",
+              "elapsed_ms": 155463,
+              "sha256": "3150edb52e5c770f9b94e9c677a9098884fb3569930100d6ffd4b38b289fc0f4",
+              "separate_doc_ms": 20841
+            }
+          ],
+          "samples": [
+            {
+              "id": "warm-1-cargo",
+              "started_at": "2026-12-19T10:29:36.050180Z",
+              "lane": "cargo",
+              "elapsed_ms": 175040,
+              "sha256": "3150edb52e5c770f9b94e9c677a9098884fb3569930100d6ffd4b38b289fc0f4",
+              "separate_doc_ms": null,
+              "completed_at": "2026-12-19T10:32:31.096206Z"
+            },
+            {
+              "id": "warm-1-nextest",
+              "started_at": "2026-12-19T10:32:31.096319Z",
+              "lane": "nextest",
+              "elapsed_ms": 122779,
+              "sha256": "3150edb52e5c770f9b94e9c677a9098884fb3569930100d6ffd4b38b289fc0f4",
+              "separate_doc_ms": 4356,
+              "completed_at": "2026-12-19T10:34:33.898985Z"
+            },
+            {
+              "id": "warm-2-nextest",
+              "started_at": "2026-12-19T10:34:33.899053Z",
+              "lane": "nextest",
+              "elapsed_ms": 111919,
+              "sha256": "3150edb52e5c770f9b94e9c677a9098884fb3569930100d6ffd4b38b289fc0f4",
+              "separate_doc_ms": 3186,
+              "completed_at": "2026-12-19T10:36:25.830838Z"
+            }
+          ],
+          "sha": "6a0be536ba1cb3ce26d612d667eed4164e9c83a3",
+          "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+          "cargo": "cargo 1.100.1 (3acc79c0c 2026-11-05)",
+          "lock": "9fb741b4fb2fd35b51769dfe47b0463960854ce8822167c263decba28c26eea4",
+          "workflow": "19b59280afc639e80a9aa090e5ec98c8ae30c58622249fa70e65017ea1344d34",
+          "run": "50471796987",
+          "attempt": "2",
+          "incremental": false,
+          "discovery": {
+            "total": 945,
+            "ignored": 1,
+            "doctests": 0,
+            "doc_suites": 7,
+            "sha256": "c3bb1f713f7fbd385f6c42116f697ed87a946ad62063ef05b4f3e3b7d59800b5"
+          },
+          "debug": {
+            "harnesses": 69,
+            "runnable": 934
+          },
+          "baseline": "28c1e30068b5f576732ca4b484a01c123cc109dbf0749cfe5dad670e915b0360",
+          "error": "CalledProcessError",
+          "exit": 101,
+          "failed_cases": [
+            "server_tdd_sse_reports_a_slow_write_once_after_it_finishes"
+          ],
+          "completed_at": "2026-12-19T10:39:12.978286Z",
+          "job": {
+            "id": 155741194225,
+            "name": "Test runner trial macos-15",
+            "run_id": 50471796987,
+            "run_attempt": 2,
+            "head_sha": "ed53b84445ddb5ff2700ba01ec8dd8740054014f",
+            "started_at": "2026-12-19T10:03:25Z",
+            "completed_at": "2026-12-19T10:39:18Z",
+            "conclusion": "failure"
+          }
+        }
+      ]
+    },
+    {
+      "system": "Windows",
+      "arch": "AMD64",
+      "cpus": 4,
+      "nextest": "cargo-nextest-0.9.154",
+      "started_at": "2026-12-19T10:03:45.026368Z",
+      "phase": "complete",
+      "fault": {
+        "cargo": 101,
+        "nextest": 100
+      },
+      "gates": {
+        "proof-cargo": {
+          "count": 5,
+          "sha256": "66099d7e69f81d62166d3e97bc6ad67de402cae1604e8ba3ccca6166842808b5",
+          "elapsed_ms": 137637
+        },
+        "proof-nextest": {
+          "count": 5,
+          "sha256": "66099d7e69f81d62166d3e97bc6ad67de402cae1604e8ba3ccca6166842808b5",
+          "elapsed_ms": 137561
+        },
+        "batch-cargo": {
+          "count": 1,
+          "sha256": "c5ff43b178f54427497968df2a772b9448e3ed66e982c006cb968705b985f15a",
+          "elapsed_ms": 42865
+        },
+        "batch-nextest": {
+          "count": 1,
+          "sha256": "c5ff43b178f54427497968df2a772b9448e3ed66e982c006cb968705b985f15a",
+          "elapsed_ms": 43406
+        },
+        "release-cargo": {
+          "count": 7,
+          "sha256": "d2658496a15251f13f0a750145eefb9e2245e1d472ef2042f1db4fff8fd66aee",
+          "elapsed_ms": 611360
+        },
+        "release-nextest": {
+          "count": 7,
+          "sha256": "d2658496a15251f13f0a750145eefb9e2245e1d472ef2042f1db4fff8fd66aee",
+          "elapsed_ms": 626700
+        }
+      },
+      "preflight": [
+        {
+          "lane": "cargo",
+          "elapsed_ms": 560000,
+          "sha256": "5e1f91836850c868caf5bb27ffd7e6319c7afcce538f553a00d1e28c574d5dae",
+          "separate_doc_ms": null
+        },
+        {
+          "lane": "nextest",
+          "elapsed_ms": 497522,
+          "sha256": "5e1f91836850c868caf5bb27ffd7e6319c7afcce538f553a00d1e28c574d5dae",
+          "separate_doc_ms": 24823
+        }
+      ],
+      "samples": [
+        {
+          "id": "warm-1-cargo",
+          "started_at": "2026-12-19T11:00:51.572846Z",
+          "lane": "cargo",
+          "elapsed_ms": 553948,
+          "sha256": "5e1f91836850c868caf5bb27ffd7e6319c7afcce538f553a00d1e28c574d5dae",
+          "separate_doc_ms": null,
+          "completed_at": "2026-12-19T11:10:05.525358Z"
+        },
+        {
+          "id": "warm-1-nextest",
+          "started_at": "2026-12-19T11:10:05.525358Z",
+          "lane": "nextest",
+          "elapsed_ms": 471025,
+          "sha256": "5e1f91836850c868caf5bb27ffd7e6319c7afcce538f553a00d1e28c574d5dae",
+          "separate_doc_ms": 4330,
+          "completed_at": "2026-12-19T11:17:56.565036Z"
+        },
+        {
+          "id": "warm-2-nextest",
+          "started_at": "2026-12-19T11:17:56.565036Z",
+          "lane": "nextest",
+          "elapsed_ms": 470871,
+          "sha256": "5e1f91836850c868caf5bb27ffd7e6319c7afcce538f553a00d1e28c574d5dae",
+          "separate_doc_ms": 4215,
+          "completed_at": "2026-12-19T11:25:47.448917Z"
+        },
+        {
+          "id": "warm-2-cargo",
+          "started_at": "2026-12-19T11:25:47.448917Z",
+          "lane": "cargo",
+          "elapsed_ms": 547530,
+          "sha256": "5e1f91836850c868caf5bb27ffd7e6319c7afcce538f553a00d1e28c574d5dae",
+          "separate_doc_ms": null,
+          "completed_at": "2026-12-19T11:34:54.983906Z"
+        },
+        {
+          "id": "warm-3-cargo",
+          "started_at": "2026-12-19T11:34:54.983906Z",
+          "lane": "cargo",
+          "elapsed_ms": 550234,
+          "sha256": "5e1f91836850c868caf5bb27ffd7e6319c7afcce538f553a00d1e28c574d5dae",
+          "separate_doc_ms": null,
+          "completed_at": "2026-12-19T11:44:05.221933Z"
+        },
+        {
+          "id": "warm-3-nextest",
+          "started_at": "2026-12-19T11:44:05.221933Z",
+          "lane": "nextest",
+          "elapsed_ms": 469050,
+          "sha256": "5e1f91836850c868caf5bb27ffd7e6319c7afcce538f553a00d1e28c574d5dae",
+          "separate_doc_ms": 4027,
+          "completed_at": "2026-12-19T11:51:54.285399Z"
+        },
+        {
+          "id": "warm-4-nextest",
+          "started_at": "2026-12-19T11:51:54.285399Z",
+          "lane": "nextest",
+          "elapsed_ms": 493574,
+          "sha256": "5e1f91836850c868caf5bb27ffd7e6319c7afcce538f553a00d1e28c574d5dae",
+          "separate_doc_ms": 4192,
+          "completed_at": "2026-12-19T12:00:07.872277Z"
+        },
+        {
+          "id": "warm-4-cargo",
+          "started_at": "2026-12-19T12:00:07.872277Z",
+          "lane": "cargo",
+          "elapsed_ms": 544370,
+          "sha256": "5e1f91836850c868caf5bb27ffd7e6319c7afcce538f553a00d1e28c574d5dae",
+          "separate_doc_ms": null,
+          "completed_at": "2026-12-19T12:09:12.245729Z"
+        },
+        {
+          "id": "warm-5-cargo",
+          "started_at": "2026-12-19T12:09:12.245729Z",
+          "lane": "cargo",
+          "elapsed_ms": 556468,
+          "sha256": "5e1f91836850c868caf5bb27ffd7e6319c7afcce538f553a00d1e28c574d5dae",
+          "separate_doc_ms": null,
+          "completed_at": "2026-12-19T12:18:28.718555Z"
+        },
+        {
+          "id": "warm-5-nextest",
+          "started_at": "2026-12-19T12:18:28.718555Z",
+          "lane": "nextest",
+          "elapsed_ms": 469220,
+          "sha256": "5e1f91836850c868caf5bb27ffd7e6319c7afcce538f553a00d1e28c574d5dae",
+          "separate_doc_ms": 4613,
+          "completed_at": "2026-12-19T12:26:17.951954Z"
+        }
+      ],
+      "sha": "6a0be536ba1cb3ce26d612d667eed4164e9c83a3",
+      "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+      "cargo": "cargo 1.100.1 (3acc79c0c 2026-11-05)",
+      "lock": "c02b4ece0e5a3454a86b233f92008abc784b413660d45c322d56b72ec5068e68",
+      "workflow": "2e26ffd27242db11a3b42112f8b714966a0f9f2e3685fd8c22da0ac0cc07c0ed",
+      "run": "50471796987",
+      "attempt": "2",
+      "incremental": false,
+      "discovery": {
+        "total": 887,
+        "ignored": 1,
+        "doctests": 0,
+        "doc_suites": 7,
+        "sha256": "ac87f0d369c6dbbbbfc407ece2271c1fff728998f6212ac566e60994379d631e"
+      },
+      "debug": {
+        "harnesses": 69,
+        "runnable": 876
+      },
+      "baseline": "3652153efb8ab6d127581850bcfc472c33fd5f7b887dbe2525ea15c2cd957f82",
+      "completed_at": "2026-12-19T12:26:18.039327Z",
+      "job": {
+        "id": 155741194261,
+        "name": "Test runner trial windows-latest",
+        "run_id": 50471796987,
+        "run_attempt": 2,
+        "head_sha": "ed53b84445ddb5ff2700ba01ec8dd8740054014f",
+        "started_at": "2026-12-19T10:03:25Z",
+        "completed_at": "2026-12-19T12:26:23Z",
+        "conclusion": "success"
+      },
+      "excluded": [
+        {
+          "system": "Windows",
+          "arch": "AMD64",
+          "cpus": 4,
+          "nextest": "cargo-nextest-0.9.154",
+          "started_at": "2026-12-19T09:13:02.832846Z",
+          "phase": "preflight-cargo",
+          "fault": {
+            "cargo": 101,
+            "nextest": 100
+          },
+          "gates": {},
+          "preflight": [],
+          "samples": [],
+          "sha": "c8d0acef42554b1d83e125c537f716bbbc0f7561",
+          "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+          "cargo": "cargo 1.100.1 (3acc79c0c 2026-11-05)",
+          "lock": "c02b4ece0e5a3454a86b233f92008abc784b413660d45c322d56b72ec5068e68",
+          "workflow": "2e26ffd27242db11a3b42112f8b714966a0f9f2e3685fd8c22da0ac0cc07c0ed",
+          "run": "50469376188",
+          "attempt": "1",
+          "incremental": false,
+          "discovery": {
+            "total": 887,
+            "ignored": 1,
+            "doctests": 0,
+            "doc_suites": 7,
+            "sha256": "ac87f0d369c6dbbbbfc407ece2271c1fff728998f6212ac566e60994379d631e"
+          },
+          "debug": {
+            "harnesses": 69,
+            "runnable": 876
+          },
+          "error": "inventory mismatch: expected=884 actual=885 missing=0 extra=0",
+          "completed_at": "2026-12-19T09:35:36.070772Z",
+          "job": {
+            "id": 155726668268,
+            "name": "Test runner trial windows-latest",
+            "run_id": 50469376188,
+            "run_attempt": 1,
+            "head_sha": "6ebb7c5f61439ba8ed9e728f8664d93f1aae0eea",
+            "started_at": "2026-12-19T09:12:42Z",
+            "completed_at": "2026-12-19T09:35:41Z",
+            "conclusion": "failure"
+          }
+        },
+        {
+          "system": "Windows",
+          "arch": "AMD64",
+          "cpus": 4,
+          "nextest": "cargo-nextest-0.9.154",
+          "started_at": "2026-12-19T09:39:15.658941Z",
+          "phase": "preflight-cargo",
+          "fault": {
+            "cargo": 101,
+            "nextest": 100
+          },
+          "gates": {},
+          "preflight": [],
+          "samples": [],
+          "sha": "6a0be536ba1cb3ce26d612d667eed4164e9c83a3",
+          "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+          "cargo": "cargo 1.100.1 (3acc79c0c 2026-11-05)",
+          "lock": "c02b4ece0e5a3454a86b233f92008abc784b413660d45c322d56b72ec5068e68",
+          "workflow": "2e26ffd27242db11a3b42112f8b714966a0f9f2e3685fd8c22da0ac0cc07c0ed",
+          "run": "50471796987",
+          "attempt": "1",
+          "incremental": false,
+          "discovery": {
+            "total": 887,
+            "ignored": 1,
+            "doctests": 0,
+            "doc_suites": 7,
+            "sha256": "ac87f0d369c6dbbbbfc407ece2271c1fff728998f6212ac566e60994379d631e"
+          },
+          "debug": {
+            "harnesses": 69,
+            "runnable": 876
+          },
+          "error": "CalledProcessError",
+          "exit": 101,
+          "failed_cases": [
+            "windows_tests::cli_submit_timeout_terminates_windows_process_tree_without_survivors"
+          ],
+          "completed_at": "2026-12-19T10:01:23.474230Z",
+          "job": {
+            "id": 155734343110,
+            "name": "Test runner trial windows-latest",
+            "run_id": 50471796987,
+            "run_attempt": 1,
+            "head_sha": "ed53b84445ddb5ff2700ba01ec8dd8740054014f",
+            "started_at": "2026-12-19T09:38:57Z",
+            "completed_at": "2026-12-19T10:01:29Z",
+            "conclusion": "failure"
+          }
+        }
+      ]
+    }
+  ],
+  "summary": {
+    "Linux": {
+      "parity": true,
+      "median_change_pct": -80.25,
+      "median_nextest_concurrency": 10.89,
+      "eligible_pairs": 5,
+      "missing_pairs": 0,
+      "failures": 0,
+      "excluded_samples": 0,
+      "trial_minutes": 14.157,
+      "cargo": {
+        "count": 5,
+        "median_ms": 82628,
+        "min_ms": 81608,
+        "max_ms": 82732
+      },
+      "nextest": {
+        "count": 5,
+        "median_ms": 16318,
+        "min_ms": 14732,
+        "max_ms": 16836
+      },
+      "candidate_minus_control_ms": [
+        -66032,
+        -64772,
+        -66414,
+        -65874,
+        -67988
+      ],
+      "wins": 5,
+      "matched_debug_preflights": 2,
+      "total_failures": 1,
+      "retries": 1,
+      "failure_phases": [
+        "warm-1-cargo"
+      ]
+    },
+    "Darwin": {
+      "parity": false,
+      "median_change_pct": null,
+      "median_nextest_concurrency": null,
+      "eligible_pairs": 0,
+      "missing_pairs": 5,
+      "failures": 1,
+      "excluded_samples": 3,
+      "trial_minutes": 10.18,
+      "cargo": {
+        "count": 0,
+        "median_ms": null,
+        "min_ms": null,
+        "max_ms": null
+      },
+      "nextest": {
+        "count": 0,
+        "median_ms": null,
+        "min_ms": null,
+        "max_ms": null
+      },
+      "candidate_minus_control_ms": [],
+      "wins": 0,
+      "matched_debug_preflights": 2,
+      "total_failures": 4,
+      "retries": 3,
+      "failure_phases": [
+        "preflight-cargo",
+        "release-nextest",
+        "warm-2-cargo",
+        "preflight-cargo"
+      ],
+      "total_runner_minutes": 79.067
+    },
+    "Windows": {
+      "parity": true,
+      "median_change_pct": -14.42,
+      "median_nextest_concurrency": null,
+      "eligible_pairs": 5,
+      "missing_pairs": 0,
+      "failures": 0,
+      "excluded_samples": 0,
+      "trial_minutes": 142.55,
+      "cargo": {
+        "count": 5,
+        "median_ms": 550234,
+        "min_ms": 544370,
+        "max_ms": 556468
+      },
+      "nextest": {
+        "count": 5,
+        "median_ms": 470871,
+        "min_ms": 469050,
+        "max_ms": 493574
+      },
+      "candidate_minus_control_ms": [
+        -82923,
+        -76659,
+        -81184,
+        -50796,
+        -87248
+      ],
+      "wins": 5,
+      "matched_debug_preflights": 1,
+      "total_failures": 2,
+      "retries": 2,
+      "failure_phases": [
+        "preflight-cargo",
+        "preflight-cargo"
+      ],
+      "total_runner_minutes": 188.483
+    }
+  }
+}

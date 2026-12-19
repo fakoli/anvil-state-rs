@@ -1,9 +1,20 @@
-"""T004. Cargo vs nextest runner trial.
+"""T004. Run with Python 3.11+ for offline replay of test_runner.json.
 
 Opt in with --collect target/runner-trial in a clean checkout. This downloads
 the pinned nextest executable and builds twice. Keep the directory private:
 only report.json is portable. Timings cover warm debug workspace tests,
 including doctests. Proof and serial gates qualify both lanes separately.
+The default command never downloads or runs a test tool.
+
+The evidence uses one report per platform. Earlier attempts stay in excluded.
+The first hosted collector rejected the nested resolver result as a duplicate.
+The corrected collector checks both harness summaries. A failed or incomplete
+trial never contributes to paired times, even when debug preflights matched.
+Hosted reports come from T004_REPORT in the linked job logs. Local reports
+include raw log digests, summed nextest PASS durations and Summary wall time.
+Their ratio estimates concurrent tests, including wait time. Process startup
+is included in the timed commands and cannot be isolated from execution.
+No shared cache is restored or saved. The trials do not time complete CI jobs.
 """
 import argparse
 from collections import Counter
@@ -15,6 +26,7 @@ import os
 from pathlib import Path
 import platform
 import re
+import statistics
 import subprocess
 import sys
 import tarfile
@@ -61,7 +73,13 @@ def ci_commands(system):
     commands = [line.split("|")[0].split() for line in
                 re.findall(r"^ +(?:run: )?(cargo test .*)$", body, re.MULTILINE)]
     gates = (["policy"] if system == "Linux" else []) + ["proof", "debug", "batch", "release"]
-    return dict(zip(gates, commands, strict=True))
+    plan = dict(zip(gates, commands, strict=True))
+    for name in ("batch", "release"):
+        if not {"--exact", "--test-threads=1"}.issubset(plan[name]):
+            raise TrialError("missing serial Cargo gate")
+    if any("--locked" not in command for command in commands):
+        raise TrialError("unlocked Cargo command")
+    return plan
 
 
 def parity(expected, actual):
@@ -78,8 +96,21 @@ def parity(expected, actual):
                          f"missing={missing.total()} extra={extra.total()} cases={labels[:3]}")
 
 
+def cargo_binary_ids(metadata):
+    """Determine expected executable identities from Cargo independently."""
+    binaries = {}
+    for package in metadata["packages"]:
+        for target in package["targets"]:
+            name = target["name"]
+            stem = name.replace("-", "_")
+            if stem in binaries:
+                raise TrialError("ambiguous Cargo executable stem")
+            suffix = {"lib": "", "bin": "::bin/" + name, "test": "::" + name}
+            binaries[stem] = package["name"] + suffix[target["kind"][0]]
+    return binaries
+
+
 def nextest_inventory(suites):
-    """Map Cargo's executable stems to package-qualified nextest binary IDs."""
     binaries, cases = {}, []
     for binary, suite in suites.items():
         stem = suite["binary-name"].replace("-", "_")
@@ -201,16 +232,31 @@ def run(directory, label, command, environment, *, fault=False):
     return output, elapsed
 
 
-def check_baseline(system, names):
-    """Reject a case removed from both runners, even if their current lists agree."""
+def baseline_inventory(system):
     platform_name = {"Linux": "linux", "Darwin": "macos", "Windows": "windows"}[system]
     baseline = json.loads(REPORT.with_name("baseline.json").read_text(encoding="utf-8"))
-    expected = next(job["inventory"] for job in baseline["evidence"]["jobs"]
-                    if job["platform"] == platform_name and job["conclusion"] == "success")
+    return next(job["inventory"] for job in baseline["evidence"]["jobs"]
+                if job["platform"] == platform_name and job["conclusion"] == "success")
+
+
+def check_baseline(system, names):
+    """Reject a case removed from both runners, even if their current lists agree."""
     digest = sha("\n".join(sorted(names)).encode())
-    if digest != expected:
+    if digest != baseline_inventory(system):
         raise TrialError(f"T001 inventory mismatch: {len(names)} cases")
     return digest
+
+
+def verify_target(environment, project):
+    """Cargo configuration may direct intermediates to a shared build directory."""
+    target = Path(environment["CARGO_TARGET_DIR"]).resolve()
+    command = ["cargo", "metadata", "--offline", "--no-deps", "--format-version=1"]
+    if project == ROOT:
+        command.append("--locked")
+    metadata = json.loads(subprocess.check_output(command, cwd=project, env=environment, stderr=subprocess.PIPE))
+    if any(Path(metadata[key]).resolve() != target for key in ("target_directory", "build_directory")):
+        raise TrialError("Cargo outputs are not isolated")
+    return metadata
 
 
 def trial(directory, report):
@@ -224,12 +270,15 @@ def trial(directory, report):
     base = {k: v for k, v in os.environ.items()
             if not k.upper().startswith(("NEXTEST_", "CARGO_PROFILE_"))
             and not k.upper().endswith("_API_KEY")}
-    for key in ("RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER", "RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS",
+    for key in ("RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS",
                 "CARGO_BUILD_BUILD_DIR", "CARGO_BUILD_TARGET_DIR", "RUST_TEST_THREADS"):
         base.pop(key, None)
-    base.update(CARGO_TERM_COLOR="never", CARGO_INCREMENTAL="0", PYTHONDONTWRITEBYTECODE="1")
+    base.update(CARGO_TERM_COLOR="never", CARGO_INCREMENTAL="0", PYTHONDONTWRITEBYTECODE="1",
+                RUSTC_WRAPPER="", RUSTC_WORKSPACE_WRAPPER="")
     report["incremental"] = False
     environments = {lane: dict(base, CARGO_TARGET_DIR=str(directory / lane)) for lane in LANES}
+    binaries = cargo_binary_ids(verify_target(environments["cargo"], ROOT))
+    verify_target(environments["nextest"], ROOT)
     fault = directory / "fault"
     (fault / "src").mkdir(parents=True)
     (fault / "Cargo.toml").write_text('[package]\nname="fault"\nversion="0.1.0"\nedition="2024"\n[workspace]\n')
@@ -237,14 +286,17 @@ def trial(directory, report):
     report["phase"] = "fault"
     for lane, command in zip(LANES, [["cargo", "test"], candidate]):
         env = dict(base, CARGO_TARGET_DIR=str(fault / lane))
+        verify_target(env, fault)
         report["fault"][lane] = run(directory, f"fault-{lane}", command + ["--offline"], env, fault=True)
 
     report["phase"] = "discovery"
     output, _ = run(directory, "nextest-list", nextest + ["list", "--locked", "--workspace",
                     "--message-format", "json"], environments["nextest"])
-    suites = json.loads(next(line for line in output.splitlines()
-                             if line.startswith('{"rust-build-meta"')))["rust-suites"]
-    discovery, binaries = nextest_inventory(suites)
+    listing = next(line for line in output.splitlines() if line.startswith('{"rust-build-meta"'))
+    suites = json.loads(listing, object_pairs_hook=unique_fields)["rust-suites"]
+    discovery, observed_binaries = nextest_inventory(suites)
+    if observed_binaries != binaries:
+        raise TrialError("Cargo and nextest binary identities differ")
     listed = []
     for flag in ([], ["--ignored"]):
         label = "cargo-ignored" if flag else "cargo-list"
@@ -270,7 +322,7 @@ def trial(directory, report):
     report["debug"] = dict(harnesses=len(binaries),
                            runnable=sum(status == "ok" and not binary.startswith("doc:")
                                         for binary, _, status in active))
-    if not report["debug"]["runnable"]:
+    if not report["debug"]["runnable"] or not report["discovery"]["doc_suites"]:
         raise TrialError("empty debug suite")
     if RESOLVER not in active:
         raise TrialError("missing resolver test")
@@ -326,6 +378,7 @@ def trial(directory, report):
                 with tempfile.TemporaryDirectory(dir=directory) as target:
                     environment.update(CARGO_PROFILE_RELEASE_LTO="false",
                                        CARGO_PROFILE_RELEASE_CODEGEN_UNITS="16", CARGO_TARGET_DIR=target)
+                    verify_target(environment, ROOT)
                     output, elapsed = run(directory, label, command, environment)
             else:
                 output, elapsed = run(directory, label, command, environment)
@@ -376,7 +429,141 @@ def collect(directory):
         print("T004_REPORT=" + json.dumps(report, separators=(",", ":")), flush=True)
 
 
+# Detect edits to the reviewed source records independently of the summaries.
+# These digests do not authenticate the origin of the measurements.
+EVIDENCE_SHA256 = "d938750a2d63e6108cf0dc2d4a277b6b5a4fa50d06bcdab140c57a177e0019de"
+TRIAL_SHA = "6a0be536ba1cb3ce26d612d667eed4164e9c83a3"
+
+
+def metrics(durations):
+    return dict(count=len(durations), median_ms=statistics.median(durations) if durations else None,
+                min_ms=min(durations, default=None), max_ms=max(durations, default=None))
+
+
+def matching_debug(record):
+    preflight = record["preflight"]
+    return ([row["lane"] for row in preflight] == list(LANES)
+            and preflight[0]["sha256"] == preflight[1]["sha256"])
+
+
+def summarize(record):
+    """Recompute one platform. A failed trial cannot claim any speed wins."""
+    system, samples = record["system"], record["samples"]
+    failed = "error" in record
+    start = datetime.fromisoformat(record["started_at"])
+    end = datetime.fromisoformat(record["completed_at"])
+    if (end <= start or record["sha"] != TRIAL_SHA or record["nextest"] != VERSION
+            or record["incremental"] is not False or failed != (record["phase"] != "complete")):
+        raise ValueError("invalid trial identity or status")
+    if not failed:
+        if record["baseline"] != baseline_inventory(system):
+            raise ValueError("unrecognized platform inventory")
+        if any(record["fault"].get(lane, 0) <= 0 for lane in LANES):
+            raise ValueError("lost planted failure")
+        if not matching_debug(record):
+            raise ValueError("missing or inconsistent preflight")
+        inventory = record["preflight"][0]["sha256"]
+        if any(row["sha256"] != inventory for row in samples):
+            raise ValueError("mixed execution inventories")
+        for gate in ci_commands(system):
+            if gate == "debug":
+                continue
+            control = record["gates"][gate + "-cargo"]
+            candidate = record["gates"][gate + "-nextest"]
+            if control["count"] < 1 or any(control[k] != candidate[k] for k in ("count", "sha256")):
+                raise ValueError("mismatched dedicated gates")
+        if len(samples) != 2 * PAIRS:
+            raise ValueError("incomplete trial")
+
+    durations = {lane: [] for lane in LANES}
+    previous = start
+    for index, row in enumerate(samples):
+        pair, position = divmod(index, 2)
+        lane = LANES[(position + pair) % 2]
+        begun = datetime.fromisoformat(row["started_at"])
+        finished = datetime.fromisoformat(row["completed_at"])
+        elapsed = row["elapsed_ms"]
+        if (row["id"] != f"warm-{pair + 1}-{lane}" or row["lane"] != lane or elapsed <= 0
+                or not previous <= begun < finished <= end
+                or elapsed > (finished - begun).total_seconds() * 1000 + 2):
+            raise ValueError("out-of-order or invalid measurement")
+        previous = finished
+        if not failed:
+            durations[lane].append(elapsed)
+    differences = [candidate - control for control, candidate in
+                   zip(durations["cargo"], durations["nextest"], strict=True)]
+    delta = None
+    if differences:
+        delta = round(100 * (statistics.median(durations["nextest"]) /
+                             statistics.median(durations["cargo"]) - 1), 2)
+    overlaps = [row["summed_case_ms"] / row["nextest_exec_ms"] for row in samples
+                if not failed and "summed_case_ms" in row]
+    return dict(parity=not failed, median_change_pct=delta,
+                median_nextest_concurrency=round(statistics.median(overlaps), 2) if overlaps else None,
+                eligible_pairs=len(differences), missing_pairs=PAIRS - len(differences),
+                failures=int(failed), excluded_samples=len(samples) if failed else 0,
+                trial_minutes=round((end - start).total_seconds() / 60, 3),
+                cargo=metrics(durations["cargo"]), nextest=metrics(durations["nextest"]),
+                candidate_minus_control_ms=differences, wins=sum(delta < 0 for delta in differences))
+
+
+def summaries(evidence):
+    results = {}
+    for record in evidence:
+        system = record["system"]
+        if system in results:
+            raise ValueError("duplicate platform")
+        result = summarize(record)
+        previous = record["excluded"]
+        if any("error" not in attempt or attempt["system"] != system for attempt in previous):
+            raise ValueError("a retry cannot supersede a success")
+        attempts = previous + [record]
+        result["matched_debug_preflights"] = sum(matching_debug(trial) for trial in attempts)
+        result["excluded_samples"] += sum(len(trial["samples"]) for trial in previous)
+        result["total_failures"] = len(previous) + result["failures"]
+        result["retries"] = len(previous)
+        result["failure_phases"] = [trial["phase"] for trial in attempts if "error" in trial]
+        if record["run"]:
+            duration = 0
+            for attempt in attempts:
+                job = attempt["job"]
+                if str(job["run_id"]) != attempt["run"] or str(job["run_attempt"]) != attempt["attempt"]:
+                    raise ValueError("job and trial sources disagree")
+                if (job["conclusion"] == "success") != ("error" not in attempt):
+                    raise ValueError("job and trial disagree")
+                duration += (datetime.fromisoformat(job["completed_at"]) -
+                             datetime.fromisoformat(job["started_at"])).total_seconds()
+            result["total_runner_minutes"] = round(duration / 60, 3)
+        results[system] = result
+    if set(results) != set(ARCHIVES):
+        raise ValueError("missing platform")
+    return results
+
+
+def verify(document):
+    evidence = document["evidence"]
+    digest = sha(json.dumps(evidence, sort_keys=True, separators=(",", ":"), allow_nan=False).encode())
+    if digest != EVIDENCE_SHA256:
+        raise ValueError("modified trial evidence")
+    summary = summaries(evidence)
+    if set(document) != {"evidence", "summary"} or summary != document["summary"]:
+        raise ValueError("inconsistent platform summary")
+    return summary
+
+
+def unique_fields(pairs):
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("duplicate JSON field")
+    return fields
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--collect", type=Path, metavar="PRIVATE_DIRECTORY", required=True)
-    collect(parser.parse_args().collect)
+    parser.add_argument("--collect", type=Path, metavar="PRIVATE_DIRECTORY")
+    args = parser.parse_args()
+    if args.collect:
+        collect(args.collect)
+    else:
+        document = json.loads(REPORT.read_text(encoding="utf-8"), object_pairs_hook=unique_fields)
+        print(json.dumps(verify(document), indent=2))

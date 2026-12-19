@@ -1,8 +1,11 @@
 """Offline T004 replay and negative fixtures. No compiler, nextest or network needed."""
+import json
 from pathlib import Path
 import runpy
+import subprocess
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 BASE = Path(__file__).resolve().parents[1] / "benchmarks" / "build_verification"
 runner = SimpleNamespace(**runpy.run_path(str(BASE / "test_runner.py")))
@@ -42,6 +45,17 @@ class RunnerTests(unittest.TestCase):
                         candidate[:-2], [("other", name, status) for _, name, status in candidate]):
             with self.assertRaises(ValueError):
                 runner.parity(actual, changed)
+
+    def test_nextest_does_not_define_the_control_binary_identity(self):
+        metadata = {"packages": [{"name": "example", "targets": [
+            {"name": "example", "kind": ["lib"]}, {"name": "cli", "kind": ["bin"]},
+            {"name": "cases", "kind": ["test"]}]}]}
+        identities = runner.cargo_binary_ids(metadata)
+        self.assertEqual(identities, {"example": "example", "cli": "example::bin/cli",
+                                      "cases": "example::cases"})
+        metadata["packages"].append({"name": "other", "targets": [{"name": "cases", "kind": ["test"]}]})
+        with self.assertRaisesRegex(ValueError, "ambiguous"):
+            runner.cargo_binary_ids(metadata)
 
     def test_workspace_child_needs_a_distinct_successful_harness(self):
         binary, name, _ = runner.RESOLVER
@@ -86,12 +100,79 @@ class RunnerTests(unittest.TestCase):
                 self.assertIn("--test-threads=1", commands[gate])
             self.assertEqual("mcp_cli_tdd" in commands["release"], system == "Linux")
             self.assertEqual("policy" in commands, system == "Linux")
-            self.assertEqual(len(commands["release"][commands["release"].index("--nocapture")+1:]),
+            self.assertEqual(len(commands["release"][commands["release"].index("--nocapture") + 1:]),
                              9 if system == "Linux" else 7)
 
     def test_removed_from_both_runners_still_fails_the_baseline(self):
         with self.assertRaisesRegex(ValueError, "T001 inventory mismatch"):
             runner.check_baseline("Linux", ["debug:example"])
+
+    def test_shared_build_directory_is_rejected(self):
+        target = BASE / "target"
+        env = {"CARGO_TARGET_DIR": str(target)}
+        for key in ("target_directory", "build_directory"):
+            metadata = dict(target_directory=str(target), build_directory=str(target))
+            with patch.object(subprocess, "check_output", return_value=json.dumps(metadata)):
+                runner.verify_target(env, BASE)
+            metadata[key] = str(BASE / "shared")
+            with patch.object(subprocess, "check_output", return_value=json.dumps(metadata)):
+                with self.assertRaisesRegex(ValueError, "not isolated"):
+                    runner.verify_target(env, BASE)
+
+    def test_report_is_recomputed_and_rejects_unreviewed_measurements(self):
+        report = json.loads((BASE / "test_runner.json").read_text())
+        summary = runner.verify(report)
+        self.assertEqual(set(summary), {"Linux", "Darwin", "Windows"})
+        for platform in summary.values():
+            if platform["parity"]:
+                self.assertEqual(platform["eligible_pairs"], runner.PAIRS)
+            else:
+                self.assertEqual(platform["wins"], 0)
+        report["summary"] = {}
+        with self.assertRaisesRegex(ValueError, "summary"):
+            runner.verify(report)
+        report["evidence"][0]["sha"] = "0" * 40
+        with self.assertRaisesRegex(ValueError, "modified"):
+            runner.verify(report)
+
+    def test_replay_requires_the_dedicated_gates_and_original_platform(self):
+        document = json.loads((BASE / "test_runner.json").read_text())
+        trial = next(record for record in document["evidence"] if record["phase"] == "complete")
+        for gate in ("proof-nextest", "batch-nextest", "release-nextest"):
+            gates = dict(trial["gates"])
+            gates[gate] = dict(gates[gate], count=0)
+            with self.assertRaisesRegex(ValueError, "gates"):
+                runner.summarize(dict(trial, gates=gates))
+        with self.assertRaisesRegex(ValueError, "platform inventory"):
+            runner.summarize(dict(trial, baseline="0" * 64))
+        with self.assertRaisesRegex(ValueError, "duplicate"):
+            json.loads('{"passed":false,"passed":true}', object_pairs_hook=runner.unique_fields)
+
+    def test_interrupted_macos_execution_is_never_pooled_with_another_attempt(self):
+        document = json.loads((BASE / "test_runner.json").read_text())
+        summary = runner.verify(document)
+        self.assertEqual(summary["Darwin"]["matched_debug_preflights"], 2)
+        self.assertFalse(summary["Darwin"]["parity"])
+        self.assertEqual(summary["Darwin"]["excluded_samples"], 3)
+        self.assertEqual(summary["Darwin"]["wins"], 0)
+        self.assertEqual(summary["Darwin"]["missing_pairs"], 5)
+        self.assertTrue(summary["Windows"]["parity"])
+        self.assertEqual(summary["Windows"]["eligible_pairs"], 5)
+        self.assertEqual(summary["Windows"]["total_failures"], 2)
+
+    def test_attempt_cannot_hide_a_failure_or_mix_inventories(self):
+        report = json.loads((BASE / "test_runner.json").read_text())
+        trial = next(record for record in report["evidence"] if record["phase"] == "complete")
+        self.assertFalse(runner.summarize(dict(trial, phase="warm-5-cargo", error="failed"))["parity"])
+        with self.assertRaisesRegex(ValueError, "planted"):
+            runner.summarize(dict(trial, fault={"cargo": 101, "nextest": 0}))
+        with self.assertRaisesRegex(ValueError, "incomplete"):
+            runner.summarize(dict(trial, samples=trial["samples"][:-1]))
+        with self.assertRaisesRegex(ValueError, "out-of-order"):
+            runner.summarize(dict(trial, samples=list(reversed(trial["samples"]))))
+        trial["samples"][0]["sha256"] = "0" * 64
+        with self.assertRaisesRegex(ValueError, "mixed"):
+            runner.summarize(trial)
 
 
 if __name__ == "__main__":
