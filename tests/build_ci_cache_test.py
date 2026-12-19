@@ -24,6 +24,17 @@ class Trial(unittest.TestCase):
         self.assertNotIn("restore-keys:", trial)
         self.assertNotIn("continue-on-error", trial)
 
+    def test_runner_trial_is_separate_and_pinned(self):
+        trial = WORKFLOW.read_text().split("\n  runner-trial:\n")[1]
+        self.assertIn("github.event.pull_request.head.repo.full_name == github.repository", trial)
+        self.assertIn("github.head_ref == 'agent/v0.6-build-verification-performance-t005--evaluate-github-actions-cache-keys-and-t'", trial)
+        self.assertIn("fail-fast: false", trial)
+        self.assertIn("runner: [windows-latest, macos-15]", trial)
+        self.assertIn("persist-credentials: false", trial)
+        self.assertRegex(trial, "ref: [0-9a-f]{40}\n")
+        self.assertNotIn("uses: actions/cache", trial)
+        self.assertIn("python benchmarks/build_verification/test_runner.py --collect target/runner-trial", trial)
+
     def test_exact_or_clean(self):
         workflow = WORKFLOW.read_text()
         self.assertIn('os.environ.get("EXACT_HIT") == "true"', workflow)
