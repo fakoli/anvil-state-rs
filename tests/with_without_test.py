@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import importlib.util
 import json
+import os
 import re
 import subprocess
 import sys
@@ -41,6 +42,34 @@ class ManifestAndDocsTest(unittest.TestCase):
         self.assertEqual(sizes, {"small", "medium", "large"})
         pilot_tasks = RUNNER.select_tasks(pilot=True)
         self.assertEqual(len(pilot_tasks), 2)
+
+    def test_only_parentless_anvil_snapshot_can_use_its_source_history(self):
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        source, snapshot, unrelated = (directory / name for name in ("source", "snapshot", "other"))
+        identity = {"GIT_AUTHOR_NAME": "Anvil Check", "GIT_AUTHOR_EMAIL": "anvil@example.test",
+                    "GIT_COMMITTER_NAME": "Anvil Check", "GIT_COMMITTER_EMAIL": "anvil@example.test"}
+        def git(repo, *args):
+            return subprocess.check_output(["git", "-C", repo, *args], text=True,
+                                           env={**RUNNER._clean_git_env(), **identity}).strip()
+        for repo in (source, snapshot, unrelated):
+            repo.mkdir()
+            git(repo, "init", "-q")
+        tree = git(source, "write-tree")
+        message = "anvil check-only snapshot"
+        commit = git(source, "commit-tree", tree, "-m", message)
+        git(snapshot, "fetch", "-q", str(source), commit)
+        git(snapshot, "update-ref", "HEAD", commit)
+        with mock.patch.dict(os.environ, {"ANVIL_MAIN_REPO_DIR": str(source)}):
+            self.assertEqual(RUNNER._manifest_history_root(snapshot), source)
+            # Even the correct source must contain the actual historical task commits.
+            self.assertTrue(RUNNER.validate_task_manifest(snapshot))
+            for invalid in ("", str(unrelated), str(directory / "absent")):
+                os.environ["ANVIL_MAIN_REPO_DIR"] = invalid
+                self.assertIn("snapshot history", RUNNER.validate_task_manifest(snapshot)[0])
+            child = git(snapshot, "commit-tree", tree, "-p", commit, "-m", message)
+            git(snapshot, "update-ref", "HEAD", child)
+            os.environ["ANVIL_MAIN_REPO_DIR"] = str(source)
+            self.assertEqual(RUNNER._manifest_history_root(snapshot), snapshot)
 
     def test_readme_records_dated_r002_rule_tasks_and_pilot_cost(self) -> None:
         text = README_PATH.read_text(encoding="utf-8")

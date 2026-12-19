@@ -607,12 +607,40 @@ def estimate_pilot_cost() -> dict[str, Any]:
     }
 
 
+def _manifest_history_root(repo_root: Path) -> Path:
+    """Anvil check-only copies contain a synthetic commit without its source history."""
+    def inspect(root: Path, *args: str):
+        return subprocess.run(["git", "--no-replace-objects", "-C", root, *args],
+                              env=_clean_git_env(), capture_output=True, timeout=15)
+
+    head = inspect(repo_root, "rev-parse", "--verify", "HEAD")
+    if head.returncode:
+        return repo_root
+    oid = head.stdout.strip().decode("ascii")
+    commit = inspect(repo_root, "cat-file", "commit", oid)
+    headers, _, message = commit.stdout.partition(b"\n\n")
+    if (commit.returncode or message.strip() != b"anvil check-only snapshot"
+            or b"\nparent " in headers or b"\nauthor Anvil Check <anvil@example.test> " not in headers):
+        return repo_root
+
+    source = Path(os.environ.get("ANVIL_MAIN_REPO_DIR", ""))
+    if (not source.is_absolute() or not (source / ".git").exists()
+            or inspect(source, "cat-file", "-e", oid).returncode):
+        raise ValueError("Anvil snapshot history is missing or does not contain this snapshot")
+    return source
+
+
 def validate_task_manifest(
     repo_root: Path | None = None,
     tasks: tuple[BenchmarkTask, ...] = TASKS,
 ) -> list[str]:
     """Validate task manifest invariants and (if repo_root is provided) git history."""
     errors: list[str] = []
+    if repo_root is not None:
+        try:
+            repo_root = _manifest_history_root(repo_root)
+        except ValueError as error:
+            return [str(error)]
     if len(tasks) < 10:
         errors.append(f"Expected at least 10 tasks, found {len(tasks)}.")
 
