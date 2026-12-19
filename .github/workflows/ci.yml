@@ -443,29 +443,3 @@ jobs:
             docker ps -a --filter 'label=anvil.acceptance.run' >&2
             exit 1
           fi
-
-  runner-trial:
-    if: >-
-      github.event_name == 'pull_request' &&
-      github.event.pull_request.head.repo.full_name == github.repository &&
-      github.head_ref == 'agent/v0.6-build-verification-performance-t005--evaluate-github-actions-cache-keys-and-t'
-    name: Test runner trial ${{ matrix.runner }}
-    strategy:
-      fail-fast: false
-      matrix:
-        runner: [windows-latest, macos-15]
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 180
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-          ref: 6a0be536ba1cb3ce26d612d667eed4164e9c83a3
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
-      - name: Compare Cargo and nextest
-        run: python benchmarks/build_verification/test_runner.py --collect target/runner-trial
