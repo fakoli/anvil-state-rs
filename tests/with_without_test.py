@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import importlib.util
 import json
+import os
 import re
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 from typing import Any
 
@@ -40,6 +43,34 @@ class ManifestAndDocsTest(unittest.TestCase):
         self.assertEqual(sizes, {"small", "medium", "large"})
         pilot_tasks = RUNNER.select_tasks(pilot=True)
         self.assertEqual(len(pilot_tasks), 2)
+
+    def test_only_parentless_anvil_snapshot_can_use_its_source_history(self):
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        source, snapshot, unrelated = (directory / name for name in ("source", "snapshot", "other"))
+        identity = {"GIT_AUTHOR_NAME": "Anvil Check", "GIT_AUTHOR_EMAIL": "anvil@example.test",
+                    "GIT_COMMITTER_NAME": "Anvil Check", "GIT_COMMITTER_EMAIL": "anvil@example.test"}
+        def git(repo, *args):
+            return subprocess.check_output(["git", "-C", repo, *args], text=True,
+                                           env={**RUNNER._clean_git_env(), **identity}).strip()
+        for repo in (source, snapshot, unrelated):
+            repo.mkdir()
+            git(repo, "init", "-q")
+        tree = git(source, "write-tree")
+        message = "anvil check-only snapshot"
+        commit = git(source, "commit-tree", tree, "-m", message)
+        git(snapshot, "fetch", "-q", str(source), commit)
+        git(snapshot, "update-ref", "HEAD", commit)
+        with mock.patch.dict(os.environ, {"ANVIL_MAIN_REPO_DIR": str(source)}):
+            self.assertEqual(RUNNER._manifest_history_root(snapshot), source)
+            # Even the correct source must contain the actual historical task commits.
+            self.assertTrue(RUNNER.validate_task_manifest(snapshot))
+            for invalid in ("", str(unrelated), str(directory / "absent")):
+                os.environ["ANVIL_MAIN_REPO_DIR"] = invalid
+                self.assertIn("snapshot history", RUNNER.validate_task_manifest(snapshot)[0])
+            child = git(snapshot, "commit-tree", tree, "-p", commit, "-m", message)
+            git(snapshot, "update-ref", "HEAD", child)
+            os.environ["ANVIL_MAIN_REPO_DIR"] = str(source)
+            self.assertEqual(RUNNER._manifest_history_root(snapshot), snapshot)
 
     def test_readme_records_dated_r002_rule_tasks_and_pilot_cost(self) -> None:
         text = README_PATH.read_text(encoding="utf-8")
@@ -72,7 +103,7 @@ class ManifestAndDocsTest(unittest.TestCase):
             re.compile(r"/data/workspaces/"),
             re.compile(r"\blocalhost:\d+"),
         )
-        for path in (RUN_PY_PATH, README_PATH):
+        for path in (RUN_PY_PATH, README_PATH, BENCH_DIR / "results.json"):
             content = path.read_text(encoding="utf-8")
             for pattern in forbidden_patterns:
                 self.assertIsNone(
@@ -372,6 +403,352 @@ class CliSubprocessTest(unittest.TestCase):
         )
         self.assertNotEqual(proc.returncode, 0)
         self.assertIn("owner budget approval", proc.stderr)
+
+
+class PublishedPilotTest(unittest.TestCase):
+    def test_direct_render_separates_setup_sessions_and_unknown_wall_time(self):
+        report = json.loads((BENCH_DIR / "results.json").read_text())
+        text = RUNNER.format_markdown_report(report)
+        self.assertIn("3 excluded setup sessions", text)
+        self.assertIn("63,143 tokens", text)
+        self.assertIn("4,237,881 tokens, 38.6 sequential minutes", text)
+        self.assertIn("All sessions including setup (11 attempts) 4,301,024 tokens, wall time unavailable", text)
+        self.assertIsNone(report["budget"]["all_sessions"]["wall_seconds"])
+
+    def test_offline_replay_of_published_pilot_has_zero_new_calls(self):
+        source = BENCH_DIR / "results.json"
+        for explicit in (False, True):
+            code, replay = RUNNER.run_comparison(fixture_path=source, pilot=explicit)
+            self.assertEqual(code, 0)
+            self.assertTrue(replay["pilot_only"])
+            self.assertEqual(replay["mode"], "recorded_fixture")
+            self.assertEqual(replay["model_calls"], 0)
+            self.assertEqual(replay["budget"]["measured"]["total_tokens"], 4237881)
+            self.assertFalse(replay["r002_evaluation"]["cut_recommended"])
+            text = RUNNER.format_markdown_report(replay)
+            self.assertIn("4,237,881", text)
+            self.assertIn("E0369", text)
+            self.assertIn("PartialEq", text)
+
+    def test_matched_report_reconciles_and_excludes_setup_sessions(self):
+        report = json.loads((BENCH_DIR / "results.json").read_bytes())
+        preflight = report["preflight"]
+        RUNNER.require_live_approval(preflight)
+        self.assertEqual(report["mode"], "live_pilot")
+        self.assertTrue(report["pilot_only"])
+        self.assertEqual(report["completed_total_runs"], 8)
+        self.assertEqual(report["model_calls"], 8)
+        self.assertEqual(report["missing_runs"], [])
+        self.assertEqual(report["excluded_runs"], [])
+        self.assertEqual(preflight["verified_cold_targets"], 8)
+        self.assertEqual(report["preflight"]["decision_rule"]["date"], RUNNER.DECISION_RULE_DATE)
+        self.assertEqual(report["preflight"]["decision_rule"]["text"], RUNNER.DECISION_RULE_TEXT)
+        self.assertEqual(preflight["controller"]["sandbox"], "workspaceWrite")
+        self.assertFalse(preflight["controller"]["network_access"])
+        self.assertEqual(preflight["controller"]["write_read_delete_probes"], 8)
+        self.assertFalse(preflight["controller"]["provider_fallback"])
+        self.assertEqual(preflight["environment"]["model"], RUNNER.MODEL)
+        self.assertEqual(preflight["environment"]["effort"], RUNNER.EFFORT)
+        self.assertEqual(preflight["environment"]["baseline_sha256"], hashlib.sha256(
+            (BENCH_DIR.parent / "build_verification/baseline.json").read_bytes()).hexdigest())
+        history = RUNNER._manifest_history_root(REPO_ROOT)
+        def historical_bytes(revision, path):
+            return subprocess.check_output(["git", "--no-replace-objects", "show", f"{revision}:{path}"],
+                                           cwd=history, env=RUNNER._clean_git_env())
+        self.assertRegex(preflight["source_commit"], RUNNER.COMMIT_SHA_RE)
+        # The measured source predates the offline replay and report edits in this PR.
+        self.assertRegex(preflight["runner_sha256"], "^[0-9a-f]{64}$")
+        for field in ("source_commit", "runner_sha256"):
+            self.assertIn(preflight[field], README_PATH.read_text())
+        self.assertEqual(report["decision_rule"]["date"], RUNNER.DECISION_RULE_DATE)
+        self.assertEqual(report["decision_rule"]["text"], RUNNER.DECISION_RULE_TEXT)
+        self.assertTrue(report["decision_rule"]["preceded_all_runs"])
+        self.assertFalse(report["r002_evaluation"]["cut_recommended"])
+
+        rows = report["runs"]
+        order = preflight["order"]
+        self.assertEqual(len(rows), 8)
+        self.assertEqual(len(order), 8)
+        tasks = {task.task_id: task for task in RUNNER.select_tasks(pilot=True)}
+        expected = {(task, condition, repeat) for task in tasks for condition in RUNNER.CONDITIONS
+                    for repeat in (1, 2)}
+        def key(record):
+            return record["task_id"], record["condition"], record["repeat"]
+        self.assertEqual({key(row) for row in rows}, expected)
+        self.assertEqual({key(row) for row in order}, expected)
+        for entry in order:
+            task = tasks[entry["task_id"]]
+            guide = historical_bytes(task.base_sha, "skills/anvil/SKILL.md").decode()
+            prompt = RUNNER.pilot_prompt(task, entry["condition"], guide)
+            self.assertEqual(hashlib.sha256(prompt.encode()).hexdigest(), entry["prompt_sha256"])
+            row = next(row for row in rows if key(row) == key(entry))
+            self.assertEqual(row["task_rev"], task.base_sha)
+            self.assertLess(preflight["approval"]["acknowledged_at"], row["recorded_at"])
+            self.assertEqual(row["status"], "completed")
+            self.assertTrue(row["changed_rust_sources"])
+            self.assertGreater(row["command_count"], 0)
+            self.assertLess(row["agent_seconds"], row["wall_seconds"])
+            self.assertEqual(row["total_tokens"], row["input_tokens"] + row["output_tokens"])
+            self.assertLessEqual(row["cached_input_tokens"], row["input_tokens"])
+            self.assertIn(row["outcome"], ("pass", "test_failure", "compile_failure"))
+            self.assertIs(row["hidden_tests_passed"], row["outcome"] == "pass")
+        self.assertEqual(report["summaries"], RUNNER.build_report({"runs": rows}, pilot=True)["summaries"])
+
+        budget = report["budget"]
+        for label, factor in (("measured", 1), ("forecast_40", 5), ("forecast_48", 6)):
+            self.assertEqual(budget[label]["attempts"], 8 * factor)
+            self.assertEqual(budget[label]["api_usd"], 0)
+            for field in ("agent_seconds", "wall_seconds", "command_count", "input_tokens",
+                          "cached_input_tokens", "output_tokens", "total_tokens"):
+                self.assertEqual(budget[label][field], round(factor * sum(row[field] for row in rows), 3))
+        excluded = report["excluded_setup_sessions"]
+        self.assertEqual(len(excluded["attempts"]), 3)
+        self.assertTrue(all(row["status"] == "infra_failure" for row in excluded["attempts"]))
+        self.assertEqual(budget["all_sessions"]["attempts"], 11)
+        self.assertIsNone(budget["all_sessions"]["wall_seconds"])
+        for field in ("agent_seconds", "total_tokens"):
+            self.assertEqual(excluded[field], round(sum(row[field] for row in excluded["attempts"]), 3))
+            self.assertEqual(budget["all_sessions"][field], round(budget["measured"][field] + excluded[field], 3))
+
+
+class PilotTest(unittest.TestCase):
+    def setUp(self):
+        self.private = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.pilot = self.private / "pilot"
+        self.baseline = self.private / "baseline.json"
+        self.baseline.write_bytes((BENCH_DIR.parent / "build_verification/baseline.json").read_bytes())
+        self.launch = self.enterContext(mock.patch.object(RUNNER, "measure_attempt"))
+        self.enterContext(mock.patch.object(RUNNER, "BASELINE", self.baseline))
+
+    def test_bad_evidence_never_launches(self):
+        document = json.loads(self.baseline.read_bytes())
+        document["evidence"]["local"]["samples"].pop()
+        for evidence in (None, b"invalid", b"{}", json.dumps(document).encode()):
+            with self.subTest(evidence_missing=evidence is None):
+                if evidence is None:
+                    self.baseline.unlink()
+                else:
+                    self.baseline.write_bytes(evidence)
+                with self.assertRaises((ValueError, OSError)):
+                    RUNNER.run_comparison(live=True, pilot=True, pilot_dir=self.pilot, owner_approved_budget=True)
+                self.launch.assert_not_called()
+
+    def test_preflight_cannot_authorize_a_live_slot_or_turn(self):
+        def prepare(private, plan):
+            for i in range(len(plan)):
+                (private / str(i) / "target").mkdir(parents=True)
+                (private / str(i) / "prompt").write_text("fixture")
+            return {}
+        with mock.patch.object(RUNNER, "check_environment", return_value={}), \
+             mock.patch.object(RUNNER, "prepare_pilot", side_effect=prepare):
+            plan, evidence = RUNNER.preflight(self.pilot)
+            saved = json.loads((self.pilot / "preflight.json").read_text())
+            self.assertEqual(saved, evidence)
+            self.assertIs(saved["approval"]["owner_approved_budget"], False)
+            self.assertEqual(saved["approval"]["attempts"], 0)
+            self.assertIsNone(saved["approval"]["acknowledged_at"])
+            self.assertEqual(saved["mode"], "preflight_only")
+            for approval in (None, False, "true", True):
+                with self.subTest(approval=approval), self.assertRaises(PermissionError):
+                    changed = copy.deepcopy(evidence)
+                    changed["approval"]["owner_approved_budget"] = approval
+                    RUNNER.run_slot(self.pilot, plan, changed, 0)
+            with self.assertRaises(PermissionError):
+                forged = {**evidence, **self.approved_fixture()}
+                RUNNER.run_slot(self.pilot, plan, forged, 0)
+            self.assertFalse((self.pilot / "0/started").exists())
+            self.launch.assert_not_called()
+            client = mock.Mock()
+            with self.assertRaises(PermissionError):
+                RUNNER.run_turn(client, "thread", self.pilot / "0")
+            client.stdin.write.assert_not_called()
+            with self.assertRaises(PermissionError):
+                RUNNER.live_pilot(self.private / "unauthorized")
+            self.assertFalse((self.private / "unauthorized").exists())
+
+    def test_approval_and_scope(self):
+        for options in (dict(), dict(fake=True), dict(fixture_path=self.baseline)):
+            with self.assertRaises((ValueError, PermissionError)):
+                RUNNER.run_comparison(live=True, pilot=True, pilot_dir=self.pilot, owner_approved_budget=bool(options), **options)
+        self.launch.assert_not_called()
+
+    def test_pilot_validates_every_cache_and_pins_before_launch(self):
+        settings = json.loads(self.baseline.read_bytes())["evidence"]["local"]["settings"]
+        environment = {k: settings[k] for k in ("platform", "architecture", "logical_cpus", "rustc", "cargo")}
+        environment.update(model="gpt-6-astra", effort="medium", codex="codex-cli 0.153.4")
+        self.enterContext(mock.patch.object(RUNNER, "study_environment", return_value=environment))
+        warm = True
+        def prepare(private, plan):
+            for i in range(len(plan)):
+                (private / str(i) / "target").mkdir(parents=True)
+                (private / str(i) / "prompt").write_text("fixture")
+            if warm:
+                (private / "7/target/output").touch()
+            return {}
+        self.enterContext(mock.patch.object(RUNNER, "prepare_pilot", side_effect=prepare))
+        def run():
+            return RUNNER.run_comparison(live=True, pilot=True, pilot_dir=self.pilot, owner_approved_budget=True)
+        for field in ("rustc", "model", "effort", "codex", "platform"):
+            with self.subTest(field=field), mock.patch.dict(environment, {field: "drift"}):
+                with self.assertRaises(ValueError):
+                    run()
+        with self.assertRaises(ValueError):
+            run()
+        warm = False
+        self.pilot = self.private / "cold"
+        self.launch.assert_not_called()
+        def measured(slot, task, condition, repeat):
+            self.assertTrue((self.pilot / "preflight.json").exists())
+            return dict(task_id=task.task_id, task_rev=task.base_sha, condition=condition,
+                        repeat=repeat, recorded_at="2026-12-19T21:00:00Z", status="completed",
+                        hidden_tests_passed=False, input_tokens=11, output_tokens=3, total_tokens=14,
+                        command_count=1, wall_seconds=2)
+        self.launch.side_effect = measured
+        code, report = run()
+        self.assertEqual(code, 0)
+        with self.assertRaises(FileExistsError):
+            run()
+        self.assertEqual(self.launch.call_count, 8)
+        self.assertEqual(report["preflight"]["mode"], "live_pilot")
+        self.assertIs(report["preflight"]["approval"]["owner_approved_budget"], True)
+        self.assertEqual(report["completed_total_runs"], 8)
+        self.assertEqual(report["budget"]["forecast_48"]["total_tokens"], 672)
+        self.assertEqual(report["budget"]["measured"]["api_usd"], 0)
+        self.assertFalse(report["r002_evaluation"]["cut_recommended"])
+
+    def test_same_public_interface_and_constraints_in_both_prompts(self):
+        for task in RUNNER.select_tasks(pilot=True):
+            guided, plain = (RUNNER.pilot_prompt(task, condition, "unique guide marker")
+                             for condition in RUNNER.CONDITIONS)
+            self.assertIn("unique guide marker", guided)
+            self.assertNotIn("unique guide marker", plain)
+            self.assertEqual(guided.split("Public interface")[-1], plain.split("Public interface")[-1])
+            for text in (task.goal, *task.acceptance_criteria, RUNNER.CONTRACTS[task.task_id]):
+                self.assertIn(text, guided)
+                self.assertIn(text, plain)
+            for excluded in (task.merged_sha, *task.held_back_tests):
+                self.assertNotIn(excluded, guided + plain)
+
+    def test_session_requires_subscription_and_exact_model_without_fallback(self):
+        thread = dict(cwd="/work", model=RUNNER.MODEL, modelProvider="openai", reasoningEffort="medium",
+                      instructionSources=[], approvalPolicy="never", thread=dict(id="synthetic"),
+                      sandbox=dict(type="workspaceWrite", networkAccess=False, writableRoots=[],
+                                   excludeTmpdirEnvVar=True, excludeSlashTmp=True))
+        model = dict(model=RUNNER.MODEL, supportedReasoningEfforts=[dict(reasoningEffort="medium")])
+        def handshake(login="chatgpt", models=None, **changes):
+            results = [{}, {"account": {"type": login}}, {"data": [model] if models is None else models},
+                       {"data": []}, {**thread, **changes}]
+            with mock.patch.object(RUNNER, "request", side_effect=results) as request:
+                result = RUNNER.start_session(mock.Mock())
+                self.assertIs(request.call_args.kwargs["allowProviderModelFallback"], False)
+                self.assertEqual(request.call_args.kwargs["environments"], [])
+                self.assertEqual(request.call_args.kwargs["sandbox"], "workspace-write")
+                policy = request.call_args.kwargs["config"]["sandbox_workspace_write"]
+                self.assertEqual(policy["writable_roots"], ["/work"])
+                self.assertIs(policy["network_access"], False)
+                return result
+        self.assertEqual(handshake(), "synthetic")
+        for change in (dict(login="apiKey"), dict(models=[]), dict(cwd="/other"), dict(model="other"), dict(reasoningEffort="high"),
+                       dict(instructionSources=["unexpected"]), dict(sandbox={"type": "readOnly", "networkAccess": False})):
+            with self.subTest(change=change), self.assertRaises((ValueError, PermissionError)):
+                handshake(**change)
+
+    @staticmethod
+    def approved_fixture():
+        return dict(mode="live_pilot", approval=dict(scope="T102 only", owner_approved_budget=True,
+                    attempts=8, acknowledged_at="2026-12-19T21:00:00Z"))
+
+    def test_turn_uses_final_totals_only_and_stops_on_reroute(self):
+        def usage(count):
+            total = dict(inputTokens=count, outputTokens=2, totalTokens=count + 2, cachedInputTokens=1)
+            return dict(method="thread/tokenUsage/updated", params=dict(turnId="turn", tokenUsage=dict(total=total)))
+        def turn(*events):
+            client = mock.Mock()
+            client.stdout = iter(map(json.dumps, [dict(id=6, result=dict(turn=dict(id="turn"))), *events]))
+            return RUNNER.run_turn(client, "thread", self.pilot)
+        self.pilot.mkdir()
+        (self.private / "preflight.json").write_text(json.dumps(self.approved_fixture()))
+        (self.pilot / "prompt").write_text("fixture")
+        completed = dict(method="turn/completed", params=dict(turn=dict(id="turn", status="completed")))
+        command = dict(id=7, method="item/tool/call", params=dict(tool="workspace_command", turnId="turn",
+                                                                  arguments=dict(command="true")))
+        with mock.patch.object(RUNNER, "workspace", return_value=0):
+            result = turn(usage(10), command, usage(25), completed)
+        self.assertEqual(result["total_tokens"], 27)
+        self.assertEqual(result["command_count"], 1)
+        self.assertNotIn("thread", (self.pilot / "events.jsonl").read_text())
+        with self.assertRaises(ValueError):
+            turn(usage(10), dict(method="model/rerouted"), completed)
+        with self.assertRaises(ValueError):
+            turn(completed)
+        with self.assertRaisesRegex(ValueError, "workspace command"):
+            turn(usage(10), completed)
+
+    def test_controller_stages_code_mode_host(self):
+        with mock.patch.object(RUNNER.shutil, "which", return_value="/usr/bin/codex"):
+            command = RUNNER.codex_command()
+        self.assertIn("/client/codex-code-mode-host", command)
+        self.assertEqual(command[command.index("code_mode_host") - 1], "--enable")
+        self.assertEqual(command[command.index("code_mode_prewarm") - 1], "--enable")
+
+    def test_no_edit_result_is_preserved_and_halts_without_retry(self):
+        task = RUNNER.select_tasks(pilot=True)[0]
+        slot = self.private / "0"
+        (slot / "target").mkdir(parents=True)
+        (slot / "prompt").write_bytes(b"")
+        self.launch.return_value = dict(changed_rust_sources=False, status="completed")
+        evidence = dict(**self.approved_fixture(), environment={},
+                        order=[dict(prompt_sha256=hashlib.sha256(b"").hexdigest())])
+        (self.private / "preflight.json").write_text(json.dumps(evidence))
+        with mock.patch.object(RUNNER, "check_environment", return_value={}):
+            with self.assertRaisesRegex(ValueError, "No Rust edits"):
+                RUNNER.run_slot(self.private, [(task, "with_anvil", 1)], evidence, 0)
+            self.assertEqual(json.loads((slot / "result.json").read_bytes()), self.launch.return_value)
+            with self.assertRaises(FileExistsError):
+                RUNNER.run_slot(self.private, [(task, "with_anvil", 1)], evidence, 0)
+            self.launch.assert_called_once()
+
+    def test_workspace_probe_fails_closed_and_diagnostics_are_redacted(self):
+        with mock.patch.object(RUNNER, "workspace", return_value=1), self.assertRaises(ValueError):
+            RUNNER.probe_workspace(self.private)
+        redacted = RUNNER.redact_diagnostic("Read only abc@example.test /private/value abc123456789 hello")
+        self.assertIn("Read only", redacted)
+        for secret in ("example", "private", "abc123456789"):
+            self.assertNotIn(secret, redacted)
+
+    def test_unnumbered_rust_source_error_is_a_candidate_failure(self):
+        diagnostic = """error: this file contains an unclosed delimiter
+ --> src/lib.rs:1:20
+  |
+1 | pub fn example() {
+  |                  -^
+  |                  |
+  |                  unclosed delimiter
+
+error: could not compile `fixture` (lib) due to 1 previous error
+"""
+        self.assertEqual(RUNNER.hidden_outcome(101, diagnostic, 1), "compile_failure")
+        self.assertEqual(RUNNER.hidden_outcome(101, "error[E0369]: cannot compare values\n"
+                                              "   --> crates/example/tests/suite.rs:174:5", 1),
+                         "compile_failure")
+        with self.assertRaises(ValueError):
+            RUNNER.hidden_outcome(124, diagnostic, 1)
+
+    def test_cargo_and_tool_failures_cannot_count_as_candidate_results(self):
+        for diagnostic in ("error: no matching package named `fixture` found",
+                           "error: could not execute process `rustc -vV`",
+                           "error: linker `cc` not found",
+                           "error: linking with `cc` failed: exit status: 1",
+                           "error: no test target named `fixture`",
+                           "error: could not compile `fixture` (lib) due to 1 previous error"):
+            with self.subTest(diagnostic=diagnostic), self.assertRaises(ValueError):
+                RUNNER.hidden_outcome(101, diagnostic, 1)
+
+    def test_hidden_zero_tests_cannot_pass(self):
+        with self.assertRaises(ValueError):
+            RUNNER.hidden_outcome(0, "", 0)
+        with self.assertRaises(ValueError):
+            RUNNER.hidden_outcome(0, "running 0 tests\ntest result: ok. 0 passed", 1)
 
 
 if __name__ == "__main__":
