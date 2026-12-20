@@ -59,17 +59,41 @@ fn init_repo_with_bare_remote(base: &Path) -> (PathBuf, PathBuf) {
     (repo, remote)
 }
 
+const CHECK_CMD: &str = if cfg!(windows) {
+    "scripts\\check.cmd"
+} else {
+    "./scripts/check"
+};
+
+const CHECK2_CMD: &str = if cfg!(windows) {
+    "scripts\\check2.cmd"
+} else {
+    "./scripts/check2"
+};
+
+const PASS_CMD: &str = "exit 0";
+
 fn write_check_script(repo: &Path, name: &str, body: &str) {
     let dir = repo.join("scripts");
     fs::create_dir_all(&dir).unwrap();
-    let script = dir.join(name);
-    fs::write(&script, format!("#!/bin/sh\n{body}\n")).unwrap();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
+        let script = dir.join(name);
+        fs::write(&script, format!("#!/bin/sh\n{body}\n")).unwrap();
         let mut perms = fs::metadata(&script).unwrap().permissions();
         perms.set_mode(0o755);
         fs::set_permissions(&script, perms).unwrap();
+    }
+    #[cfg(windows)]
+    {
+        let script = dir.join(format!("{name}.cmd"));
+        let win_body = if body.trim() == "exit 0" {
+            "exit /b 0"
+        } else {
+            body
+        };
+        fs::write(&script, format!("@echo off\r\n{win_body}\r\n")).unwrap();
     }
 }
 
@@ -95,7 +119,7 @@ fn setup_store(state_dir: &Path) -> (Store, TaskId, ActorId, Timestamp) {
     )
     .expect("init store");
     let task_id = store
-        .add_small_task("Ship PR status", "./scripts/check", &[], actor.clone(), ts)
+        .add_small_task("Ship PR status", CHECK_CMD, &[], actor.clone(), ts)
         .expect("add small task");
     (store, task_id, actor, ts)
 }
@@ -118,10 +142,16 @@ fn write_fake_gh(dir: &Path, log_path: &Path, exit_code: i32, stderr_msg: &str) 
         fs::set_permissions(&script, perms).unwrap();
         script
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
-        let _ = (dir, log_path, exit_code, stderr_msg);
-        panic!("fake gh test helper currently requires unix");
+        let script = dir.join("gh.cmd");
+        let mut body = format!("@echo off\r\n>> \"{}\" echo %*\r\n", log_path.display());
+        if !stderr_msg.is_empty() {
+            body.push_str(&format!("1>&2 echo {stderr_msg}\r\n"));
+        }
+        body.push_str(&format!("exit /b {exit_code}\r\n"));
+        fs::write(&script, body).unwrap();
+        script
     }
 }
 
@@ -195,7 +225,7 @@ fn passed_pushed_commit_posts_one_minimal_status_call() {
     let req = CheckRequest {
         task_id: task_id.clone(),
         claim_id: None,
-        command: "true".to_owned(),
+        command: PASS_CMD.to_owned(),
         commit_sha: commit.clone(),
         tree_sha: tree,
         source_repo_dir: repo.clone(),
@@ -283,7 +313,7 @@ fn missing_or_failing_gh_records_one_notice_and_leaves_task_state_unchanged() {
     let req_m = CheckRequest {
         task_id: task_m.clone(),
         claim_id: None,
-        command: "true".to_owned(),
+        command: PASS_CMD.to_owned(),
         commit_sha: commit.clone(),
         tree_sha: tree.clone(),
         source_repo_dir: repo.clone(),
@@ -353,7 +383,7 @@ fn unset_pr_status_records_zero_calls_and_no_pending_file() {
     let req = CheckRequest {
         task_id,
         claim_id: None,
-        command: "true".to_owned(),
+        command: PASS_CMD.to_owned(),
         commit_sha: commit,
         tree_sha: tree,
         source_repo_dir: repo,
@@ -469,7 +499,7 @@ fn unpushed_commit_is_deferred_until_first_anvil_run_after_push() {
     let req3 = CheckRequest {
         task_id,
         claim_id: None,
-        command: "true".to_owned(),
+        command: PASS_CMD.to_owned(),
         commit_sha: commit3.clone(),
         tree_sha: tree3,
         source_repo_dir: repo,
@@ -492,7 +522,7 @@ fn approved_batch_and_queued_drain_post_one_status_per_batch_with_check_count() 
     let fake_gh = write_fake_gh(tmp.path(), &log, 0, "");
     let (store, task_id, actor, ts) = setup_store(&state);
     let _ = store
-        .add_task_check(&task_id, "./scripts/check2", actor.clone(), ts)
+        .add_task_check(&task_id, CHECK2_CMD, actor.clone(), ts)
         .expect("add second check");
 
     write_check_script(&repo, "check", "exit 0");
@@ -536,7 +566,7 @@ fn approved_batch_and_queued_drain_post_one_status_per_batch_with_check_count() 
         &CheckRequest {
             task_id: task_id.clone(),
             claim_id: None,
-            command: "true".to_owned(),
+            command: PASS_CMD.to_owned(),
             commit_sha: commit2.clone(),
             tree_sha: tree2,
             source_repo_dir: repo.clone(),
@@ -613,7 +643,7 @@ fn f001_submit_worker_path_posts_pr_status_after_persistence() {
         &CheckRequest {
             task_id: task_id.clone(),
             claim_id: task.active_claim_id.clone(),
-            command: "./scripts/check".to_owned(),
+            command: CHECK_CMD.to_owned(),
             commit_sha: commit.clone(),
             tree_sha: tree,
             source_repo_dir: repo.clone(),
@@ -681,9 +711,10 @@ fn f001_submit_automatic_sync_and_reused_fast_path_post_pr_status() {
     }
     let current_exe = std::env::current_exe().expect("current_exe");
     let existing_path = std::env::var_os("PATH").unwrap_or_default();
-    let mut joined_path = std::ffi::OsString::from(&bin_dir);
-    joined_path.push(":");
-    joined_path.push(existing_path);
+    let joined_path = std::env::join_paths(
+        std::iter::once(bin_dir.clone()).chain(std::env::split_paths(&existing_path)),
+    )
+    .expect("join PATH");
 
     let child_out = Command::new(current_exe)
         .args([
@@ -961,7 +992,7 @@ fn f004_superseded_older_event_seq_is_skipped_under_lock() {
     let req_pass = CheckRequest {
         task_id: task_id.clone(),
         claim_id: None,
-        command: "./scripts/check".to_owned(),
+        command: CHECK_CMD.to_owned(),
         commit_sha: commit.clone(),
         tree_sha: tree.clone(),
         source_repo_dir: repo.clone(),
@@ -1094,7 +1125,7 @@ fn f004_reused_older_pass_does_not_overwrite_newer_failure() {
     let req_pass = CheckRequest {
         task_id: task_id.clone(),
         claim_id: None,
-        command: "./scripts/check".to_owned(),
+        command: CHECK_CMD.to_owned(),
         commit_sha: commit.clone(),
         tree_sha: tree.clone(),
         source_repo_dir: repo.clone(),

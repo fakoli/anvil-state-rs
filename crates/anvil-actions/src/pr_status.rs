@@ -537,12 +537,50 @@ pub fn is_commit_pushed(repo_dir: &Path, commit_sha: &str) -> bool {
     })
 }
 
+fn resolve_gh_program(gh_program: Option<&Path>) -> PathBuf {
+    if let Some(explicit) = gh_program {
+        return explicit.to_path_buf();
+    }
+    #[cfg(windows)]
+    {
+        if let Some(path_os) = std::env::var_os("PATH") {
+            let pathext =
+                std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".to_owned());
+            let exts: Vec<String> = pathext
+                .split(';')
+                .filter_map(|ext| {
+                    let trimmed = ext.trim();
+                    if trimmed.is_empty() {
+                        None
+                    } else if trimmed.starts_with('.') {
+                        Some(trimmed.to_owned())
+                    } else {
+                        Some(format!(".{trimmed}"))
+                    }
+                })
+                .collect();
+            for dir in std::env::split_paths(&path_os) {
+                if dir.as_os_str().is_empty() {
+                    continue;
+                }
+                for ext in &exts {
+                    let candidate = dir.join(format!("gh{ext}"));
+                    if candidate.is_file() {
+                        return candidate;
+                    }
+                }
+            }
+        }
+    }
+    PathBuf::from("gh")
+}
+
 fn invoke_gh_commit_status(
     repo_dir: &Path,
     gh_program: Option<&Path>,
     payload: &CommitStatusPayload,
 ) -> Result<(), (String, &'static str)> {
-    let program = gh_program.unwrap_or_else(|| Path::new("gh"));
+    let program = resolve_gh_program(gh_program);
     let endpoint = format!("repos/{{owner}}/{{repo}}/statuses/{}", payload.commit_sha);
     let state_field = format!("state={}", payload.state);
     let context_field = format!("context={}", payload.context);
