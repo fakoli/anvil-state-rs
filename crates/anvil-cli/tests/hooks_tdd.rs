@@ -2239,6 +2239,27 @@ fn t006_concurrent_stop_gate_and_inactive_pruning_preserve_active_reminders() {
         "backdated active CLM-C1:1 must stay suppressed: {stdout} / {stderr}"
     );
     assert!(stdout.is_empty() && stderr.is_empty());
+
+    // 3. Uninitialized directory must emit zero bytes even for Antigravity continuationActive=true.
+    let uninit = temp.path().join("uninit-stop-cont");
+    fs::create_dir_all(&uninit).unwrap();
+    let agy_uninit_cont = json!({
+        "conversationId": "agy-uninit",
+        "workspacePaths": [uninit.to_str().unwrap()],
+        "continuationActive": true
+    })
+    .to_string();
+    let (code, _, stdout, stderr) = run_cli_with_env_and_stdin(
+        Some(&uninit),
+        &[("HOME", home)],
+        &["hook", "stop-gate"],
+        Some(&agy_uninit_cont),
+    );
+    assert_eq!(code, Some(0));
+    assert!(
+        stdout.is_empty() && stderr.is_empty(),
+        "uninitialized Antigravity continuation must emit 0 bytes: stdout={stdout:?} stderr={stderr:?}"
+    );
 }
 
 #[test]

@@ -120,10 +120,6 @@ pub fn handle_hook(
             HookCommand::StopGate | HookCommand::Smoke => CommandOutput::silent(0),
         });
     }
-    if matches!(args.action, HookCommand::StopGate) && is_stop_continuation(payload) {
-        // Never re-block a continuation triggered by the gate itself.
-        return Ok(hook_ack(antigravity, None));
-    }
     let target_file = extract_file_path(payload);
     let target = match args.action {
         HookCommand::PreEdit | HookCommand::PostEdit => {
@@ -136,6 +132,10 @@ pub fn handle_hook(
     };
     if !is_initialized_state_dir(&ws.state_dir) {
         return Ok(CommandOutput::silent(0));
+    }
+    if matches!(args.action, HookCommand::StopGate) && is_stop_continuation(payload) {
+        // Never re-block a continuation triggered by the gate itself.
+        return Ok(hook_ack(antigravity, None));
     }
     if let Some(error) = config_error {
         return Err(error.into());
@@ -728,9 +728,14 @@ const fn libc_o_nofollow() -> i32 {
     }
 }
 
-struct GateEvaluation {
-    incomplete: Vec<IncompleteClaim>,
-    active_claim_keys: BTreeSet<String>,
+fn list_active_claim_keys_readonly(state_dir: &Path) -> Result<BTreeSet<String>, CliError> {
+    let ro = ReadOnlyStore::open(state_dir)?;
+    let keys = ro
+        .list_active_claims()?
+        .into_iter()
+        .map(|c| format!("{}:{}", c.claim_id, c.generation))
+        .collect();
+    Ok(keys)
 }
 
 fn acquire_stop_reminders_lock(state_dir: &Path) -> Result<fs::File, String> {
@@ -766,6 +771,9 @@ fn save_stop_reminders(
         return Err("non-regular file".to_owned());
     }
     let payload = serde_json::to_vec(reminders).map_err(|err| err.to_string())?;
+    if u64::try_from(payload.len()).unwrap_or(u64::MAX) > MAX_STOP_REMINDERS_BYTES {
+        return Err("serialized reminder state exceeds size limit".to_owned());
+    }
     let pid = std::process::id();
     let seq = REMINDER_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp_path = state_dir.join(format!(".{STOP_REMINDERS_FILENAME}.{pid}.{seq}.tmp"));
@@ -842,8 +850,8 @@ fn handle_stop_gate(
     };
 
     // Allow on read failure and record a notice so the stop hook cannot brick a session.
-    let evaluation = match evaluate_actor_gate_readonly(ws, &actor, prd_filter.as_ref()) {
-        Ok(eval) => eval,
+    let incomplete = match evaluate_actor_gate_readonly(ws, &actor, prd_filter.as_ref()) {
+        Ok(list) => list,
         Err(err) => {
             let warn = record_hook_notice(
                 ws,
@@ -859,7 +867,7 @@ fn handle_stop_gate(
             return hook_ack(antigravity, warn);
         }
     };
-    if evaluation.incomplete.is_empty() {
+    if incomplete.is_empty() {
         return hook_ack(antigravity, None);
     }
 
@@ -899,8 +907,7 @@ fn handle_stop_gate(
             return hook_ack(antigravity, warn);
         }
     };
-    let unreminded: Vec<&IncompleteClaim> = evaluation
-        .incomplete
+    let unreminded: Vec<&IncompleteClaim> = incomplete
         .iter()
         .filter(|item| !reminders.contains_key(&item.reminder_key()))
         .collect();
@@ -908,9 +915,26 @@ fn handle_stop_gate(
         return hook_ack(antigravity, None);
     }
 
-    // Reclaim inactive/released/completed claims before persisting, and never evict
-    // suppression entries for claims that are still active.
-    reminders.retain(|key, _| evaluation.active_claim_keys.contains(key));
+    // Refresh active claims inside the reminder lock so a claim created and reminded
+    // between the initial evaluation and lock acquisition is never pruned.
+    let active_claim_keys = match list_active_claim_keys_readonly(&ws.state_dir) {
+        Ok(keys) => keys,
+        Err(err) => {
+            let warn = record_hook_notice(
+                ws,
+                "stop-gate",
+                &agent,
+                Some(&actor),
+                "hook_store_unavailable",
+                format!(
+                    "Skipped stop-gate reminder for {agent}: failed to refresh active claims ({err})."
+                ),
+                now,
+            );
+            return hook_ack(antigravity, warn);
+        }
+    };
+    reminders.retain(|key, _| active_claim_keys.contains(key));
     let now_str = now.to_string();
     for item in &unreminded {
         reminders.insert(item.reminder_key(), now_str.clone());
@@ -990,15 +1014,11 @@ fn evaluate_actor_gate_readonly(
     ws: &ResolvedWorkspace,
     actor: &ActorId,
     prd_filter: Option<&PrdId>,
-) -> Result<GateEvaluation, CliError> {
+) -> Result<Vec<IncompleteClaim>, CliError> {
     let ro = ReadOnlyStore::open(&ws.state_dir)?;
     let status = ro.status()?;
-    let all_active_claims = ro.list_active_claims()?;
-    let active_claim_keys: BTreeSet<String> = all_active_claims
-        .iter()
-        .map(|c| format!("{}:{}", c.claim_id, c.generation))
-        .collect();
-    let active_claims: Vec<ClaimView> = all_active_claims
+    let active_claims: Vec<ClaimView> = ro
+        .list_active_claims()?
         .into_iter()
         .filter(|c| c.holder == *actor)
         .filter(|c| prd_filter.is_none_or(|pid| &c.prd_id == pid))
@@ -1085,10 +1105,7 @@ fn evaluate_actor_gate_readonly(
     }
 
     incomplete.sort_by(|a, b| a.task_id.cmp(&b.task_id).then(a.claim_id.cmp(&b.claim_id)));
-    Ok(GateEvaluation {
-        incomplete,
-        active_claim_keys,
-    })
+    Ok(incomplete)
 }
 
 fn matching_hook_claims(
