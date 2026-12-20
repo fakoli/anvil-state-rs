@@ -10728,7 +10728,10 @@ async fn t107_questions_inbox_and_authenticated_answer_api() {
     )
     .unwrap();
     assert!(q_blocked.blocked_task);
-    assert_eq!(store.get_task(t_blocked).unwrap().status, TaskStatus::Blocked);
+    assert_eq!(
+        store.get_task(t_blocked).unwrap().status,
+        TaskStatus::Blocked
+    );
 
     // 3. Server actor asks Q-3 on task[2] (if present) to verify self-answer rejection.
     let server_q = if let Some(t2) = tasks.get(2) {
@@ -10987,6 +10990,7 @@ async fn t107_questions_inbox_and_authenticated_answer_api() {
         inbox_after
             .questions
             .iter()
-            .all(|q| q.question_id != q_assumed.question_id && q.question_id != q_blocked.question_id)
+            .all(|q| q.question_id != q_assumed.question_id
+                && q.question_id != q_blocked.question_id)
     );
 }

@@ -6,10 +6,36 @@ import type {
   ClosingFindingDecisionRequestV2,
   InboxClosingFindingItemV2,
   InboxNoticeItemV2,
+  InboxQuestionItemV2,
   InboxResponseV2,
+  QuestionAnswerOutcomeV2,
+  QuestionAnswerRequestV2,
 } from "../api/schema.generated";
 
 type ClosingDecisionKind = ClosingFindingDecisionRequestV2["decision"];
+type QuestionAnswerDecision = QuestionAnswerRequestV2["decision"];
+
+function formatQuestionAge(askedAt: string, observedAt: string): string {
+  const askedMs = Date.parse(askedAt);
+  const nowMs = Date.parse(observedAt);
+  if (!Number.isFinite(askedMs) || !Number.isFinite(nowMs)) {
+    return askedAt;
+  }
+  const diffSecs = Math.max(0, Math.floor((nowMs - askedMs) / 1000));
+  if (diffSecs < 60) {
+    return "just now";
+  }
+  const diffMins = Math.floor(diffSecs / 60);
+  if (diffMins < 60) {
+    return `${diffMins}m ago`;
+  }
+  const diffHours = Math.floor(diffMins / 60);
+  if (diffHours < 48) {
+    return `${diffHours}h ago`;
+  }
+  const diffDays = Math.floor(diffHours / 24);
+  return `${diffDays}d ago`;
+}
 
 function bareTaskId(raw: string): string {
   const idx = raw.lastIndexOf(":");
@@ -28,6 +54,11 @@ export interface ReviewInboxProps {
     decision: ClosingDecisionKind,
     reason: string,
   ) => Promise<ClosingFindingDecisionOutcomeV2>;
+  onAnswerQuestion?: (
+    item: InboxQuestionItemV2,
+    decision: QuestionAnswerDecision,
+    answer: string,
+  ) => Promise<QuestionAnswerOutcomeV2>;
 }
 
 function deduplicateNotices(notices: InboxNoticeItemV2[]): InboxNoticeItemV2[] {
@@ -57,11 +88,26 @@ export function ReviewInbox({
   onOpenDecision,
   writableRepoIds,
   onDecideClosingFinding,
+  onAnswerQuestion,
 }: ReviewInboxProps) {
   const [reasonByKey, setReasonByKey] = useState<Record<string, string>>({});
   const [errorByKey, setErrorByKey] = useState<Record<string, string>>({});
   const [submittingByKey, setSubmittingByKey] = useState<Record<string, boolean>>({});
   const inFlightKeysRef = useRef<Set<string>>(new Set());
+  const [answerByQuestionKey, setAnswerByQuestionKey] = useState<Record<string, string>>({});
+  const [questionErrorByKey, setQuestionErrorByKey] = useState<Record<string, string>>({});
+  const [questionSubmittingByKey, setQuestionSubmittingByKey] = useState<Record<string, boolean>>({});
+  const [answeredQuestionKeys, setAnsweredQuestionKeys] = useState<Record<string, boolean>>({});
+  const questionInFlightRef = useRef<Set<string>>(new Set());
+  const [answeredBanner, setAnsweredBanner] = useState<{
+    questionId: string;
+    taskId: string;
+    repositoryId: string;
+    prdId: string;
+    decision: QuestionAnswerDecision;
+    reopenedToReady: boolean;
+    followUpTaskId: string | null;
+  } | null>(null);
   const [resolvedBanner, setResolvedBanner] = useState<{
     findingId: string;
     title: string;
@@ -111,7 +157,14 @@ export function ReviewInbox({
       (task.inbox_kind === "labelled" || (task.labels && task.labels.length > 0)),
   );
   const openNotices = deduplicateNotices(inbox.notices ?? []);
+  const openQuestions = (inbox.questions ?? []).filter(
+    (q) => !answeredQuestionKeys[`${q.repository_id}:${q.question_id}`],
+  );
   const closingFindings = inbox.closing_findings ?? [];
+  const questionCount =
+    inbox.questions !== undefined
+      ? openQuestions.length
+      : (inbox.summary.question_count ?? 0);
   const blockedCount = inbox.summary.blocked_count ?? blockedTasks.length;
   const labelledCount =
     inbox.tasks.length > 0 ? labelledTasks.length : (inbox.summary.labelled_count ?? 0);
@@ -195,12 +248,91 @@ export function ReviewInbox({
     }
   }
 
+  async function submitQuestionAnswer(
+    item: InboxQuestionItemV2,
+    decision: QuestionAnswerDecision,
+    overrideAnswer?: string,
+  ) {
+    const key = `${item.repository_id}:${item.question_id}`;
+    if (questionInFlightRef.current.has(key)) {
+      return;
+    }
+    const rawAnswer = overrideAnswer ?? answerByQuestionKey[key] ?? "";
+    const trimmed = rawAnswer.trim();
+    if (!trimmed) {
+      setQuestionErrorByKey((prev) => ({
+        ...prev,
+        [key]: item.assumption
+          ? "Enter a different answer before sending."
+          : "Enter an answer before sending.",
+      }));
+      return;
+    }
+    if (
+      !onAnswerQuestion ||
+      (writableRepoIds !== undefined && !writableRepoIds.has(item.repository_id))
+    ) {
+      setQuestionErrorByKey((prev) => ({
+        ...prev,
+        [key]: "Answering questions is unavailable in read-only mode.",
+      }));
+      return;
+    }
+    questionInFlightRef.current.add(key);
+    setQuestionSubmittingByKey((prev) => ({ ...prev, [key]: true }));
+    setQuestionErrorByKey((prev) => {
+      const next = { ...prev };
+      delete next[key];
+      return next;
+    });
+    try {
+      const outcome = await onAnswerQuestion(item, decision, trimmed);
+      setAnsweredQuestionKeys((prev) => ({ ...prev, [key]: true }));
+      setAnswerByQuestionKey((prev) => {
+        const next = { ...prev };
+        delete next[key];
+        return next;
+      });
+      setAnsweredBanner({
+        questionId: outcome.question_id,
+        taskId: outcome.task_id,
+        repositoryId: item.repository_id,
+        prdId: normalizePrdTargetKey(item.prd_id),
+        decision: outcome.decision,
+        reopenedToReady: outcome.reopened_to_ready,
+        followUpTaskId: outcome.follow_up_task_id ?? null,
+      });
+    } catch (err) {
+      let msg: string;
+      if (err instanceof ApiV2ClientError) {
+        msg =
+          err.status === 409 || err.code === "question_already_answered"
+            ? `Already answered: ${err.message}`
+            : err.message;
+      } else if (err instanceof Error) {
+        msg = err.message;
+      } else {
+        msg = "Failed to record answer.";
+      }
+      setQuestionErrorByKey((prev) => ({ ...prev, [key]: msg }));
+    } finally {
+      questionInFlightRef.current.delete(key);
+      setQuestionSubmittingByKey((prev) => {
+        if (!prev[key]) return prev;
+        const next = { ...prev };
+        delete next[key];
+        return next;
+      });
+    }
+  }
+
   return (
     <div className="inbox-lens" role="region" aria-label="Cross-repository Review Inbox">
       <div className="lens-header">
         <div>
           <h2 className="pane-heading">Review Inbox</h2>
           <p className="pane-muted">
+            {questionCount} open question(s) &middot;{" "}
             {closingFindingCount} closing finding(s) &middot;{" "}
             {blockedCount} blocked &middot; {labelledCount} labelled &middot;{" "}
             {noticeCount} open notice(s) &middot;{" "}
@@ -213,6 +345,152 @@ export function ReviewInbox({
           Refresh
         </button>
       </div>
+
+      {answeredBanner && (
+        <div className="inbox-section" role="status" aria-live="polite">
+          <div className="cockpit-card closing-outcome-banner">
+            <div className="inbox-item-top">
+              <strong>
+                {answeredBanner.decision === "disagree"
+                  ? `Different answer recorded for ${answeredBanner.questionId} (${answeredBanner.taskId})`
+                  : `Answer recorded for ${answeredBanner.questionId} (${answeredBanner.taskId})`}
+              </strong>
+              <button
+                type="button"
+                className="btn-secondary"
+                onClick={() => setAnsweredBanner(null)}
+              >
+                Dismiss
+              </button>
+            </div>
+            {answeredBanner.reopenedToReady && (
+              <p className="pane-muted">Task reopened to ready.</p>
+            )}
+            {answeredBanner.followUpTaskId && (
+              <p className="pane-muted">
+                Follow-up small task <code>{answeredBanner.followUpTaskId}</code> created.
+              </p>
+            )}
+          </div>
+        </div>
+      )}
+
+      {openQuestions.length > 0 && (
+        <div className="inbox-section" aria-label="Open Questions">
+          <h3 className="inbox-section-title">Open Questions ({openQuestions.length})</h3>
+          <div className="inbox-cards">
+            {openQuestions.map((item) => {
+              const key = `${item.repository_id}:${item.question_id}`;
+              const answerValue = answerByQuestionKey[key] ?? "";
+              const errorMessage = questionErrorByKey[key];
+              const isSubmitting = Boolean(questionSubmittingByKey[key]);
+              const canAnswer =
+                Boolean(onAnswerQuestion) &&
+                (writableRepoIds === undefined || writableRepoIds.has(item.repository_id));
+              const hasAssumption = Boolean(item.assumption);
+              const ageLabel = formatQuestionAge(item.asked_at, inbox.observed_at);
+              return (
+                <article key={key} className="cockpit-card inbox-question-card">
+                  <div className="inbox-item-top">
+                    <span className="task-id-pill">
+                      {item.repository_label} / {item.task_id} / {item.question_id}
+                    </span>
+                    <span className={item.blocked_task ? "verdict-pill is-warn" : "prd-status-pill"}>
+                      {item.blocked_task ? "Blocked" : "Open question"}
+                    </span>
+                  </div>
+                  <div className="inbox-item-title">{item.question}</div>
+                  <div className="inbox-item-meta">
+                    <span title={item.asked_at}>Asked {ageLabel}</span>
+                    <span>by {item.asked_by}</span>
+                  </div>
+                  {item.assumption ? (
+                    <p className="inbox-question-assumption">
+                      <strong>Assumed answer:</strong> {item.assumption}
+                    </p>
+                  ) : (
+                    <p className="pane-muted">
+                      No assumption provided &mdash; task is blocked until answered.
+                    </p>
+                  )}
+                  {canAnswer ? (
+                    <div className="inbox-question-controls">
+                      {hasAssumption && (
+                        <div className="cockpit-action-row">
+                          <button
+                            type="button"
+                            className="btn-primary"
+                            disabled={isSubmitting}
+                            onClick={() =>
+                              void submitQuestionAnswer(item, "agree", item.assumption ?? "")
+                            }
+                          >
+                            {isSubmitting ? "Submitting..." : "Agree"}
+                          </button>
+                        </div>
+                      )}
+                      <label className="closing-reason-label" htmlFor={`question-answer-${key}`}>
+                        {hasAssumption ? "Different answer" : "Answer to unblock task"}
+                      </label>
+                      <textarea
+                        id={`question-answer-${key}`}
+                        className="modal-input closing-reason-input"
+                        rows={2}
+                        placeholder={
+                          hasAssumption
+                            ? "Enter a different answer..."
+                            : "Enter an answer for the agent..."
+                        }
+                        value={answerValue}
+                        disabled={isSubmitting}
+                        onChange={(e) => {
+                          const nextVal = e.target.value;
+                          setAnswerByQuestionKey((prev) => ({ ...prev, [key]: nextVal }));
+                          if (questionErrorByKey[key]) {
+                            setQuestionErrorByKey((prev) => {
+                              const next = { ...prev };
+                              delete next[key];
+                              return next;
+                            });
+                          }
+                        }}
+                      />
+                      {errorMessage && (
+                        <div className="inbox-error-card" role="alert">
+                          {errorMessage}
+                        </div>
+                      )}
+                      <div className="cockpit-action-row">
+                        <button
+                          type="button"
+                          className={hasAssumption ? "btn-secondary" : "btn-primary"}
+                          disabled={isSubmitting}
+                          onClick={() =>
+                            void submitQuestionAnswer(
+                              item,
+                              hasAssumption ? "disagree" : "agree",
+                            )
+                          }
+                        >
+                          {isSubmitting
+                            ? "Submitting..."
+                            : hasAssumption
+                              ? "Send different answer"
+                              : "Send answer"}
+                        </button>
+                      </div>
+                    </div>
+                  ) : (
+                    <p className="pane-muted" role="status">
+                      Read-only mode: answering questions is disabled for this repository.
+                    </p>
+                  )}
+                </article>
+              );
+            })}
+          </div>
+        </div>
+      )}
 
       {resolvedBanner && (
         <div className="inbox-section" role="status" aria-live="polite">

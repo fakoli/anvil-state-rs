@@ -8,12 +8,15 @@ import type {
   ClosingFindingDecisionOutcomeV2,
   ClosingFindingDecisionRequestV2,
   InboxClosingFindingItemV2,
+  InboxQuestionItemV2,
   InboxResponseV2,
   MergeCheckResponseV2,
   PrdActionPreviewRequestV2,
   PrdCreatePreviewRequestV2,
   PrdDocumentResponseV2,
   PrdReviseRequestV2,
+  QuestionAnswerOutcomeV2,
+  QuestionAnswerRequestV2,
   RepositoryOpenResponseV2,
   RepositorySnapshotResponseV2,
   RepositorySummaryV2,
@@ -1184,6 +1187,22 @@ export function App({ client: providedClient, createEventSource }: AppProps) {
     [client],
   );
 
+  const handleAnswerQuestion = useCallback(
+    async (
+      item: InboxQuestionItemV2,
+      decision: QuestionAnswerRequestV2["decision"],
+      answer: string,
+    ): Promise<QuestionAnswerOutcomeV2> => {
+      const outcome = await client.answerQuestion(item.repository_id, item.question_id, {
+        decision,
+        answer,
+      });
+      setRefreshTick((t) => t + 1);
+      return outcome;
+    },
+    [client],
+  );
+
   const handleInboxOpenDecision = useCallback(
     (repoId: string, prdId: string) => {
       setNoticeBanner(null);
@@ -2150,6 +2169,9 @@ export function App({ client: providedClient, createEventSource }: AppProps) {
         writableRepoIds={writableRepoIds}
         onDecideClosingFinding={
           catalog?.workflow.enabled ? handleDecideClosingFinding : undefined
+        }
+        onAnswerQuestion={
+          catalog?.workflow.enabled ? handleAnswerQuestion : undefined
         }
       />
     ) : activeLens === "claims" ? (

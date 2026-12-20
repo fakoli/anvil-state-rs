@@ -36,8 +36,7 @@ use anvil_protocol::v2::{
     HostDiagnosticsResponseV2, HostLogEntryV2, HostLogLevelV2, HostLogSourceV2, HostWriteModeV2,
     HostWritePolicyV2, InboxClosingFindingItemV2, InboxClosingFindingKindV2, InboxDecisionItemV2,
     InboxNoticeItemV2, InboxQuestionItemV2, InboxRepoErrorV2, InboxResponseV2, InboxSummaryV2,
-    InboxTaskItemV2,
-    MachineIdentityV2, MergeCheckResponseV2, MergeCheckSharedSurfaceHitV2,
+    InboxTaskItemV2, MachineIdentityV2, MergeCheckResponseV2, MergeCheckSharedSurfaceHitV2,
     MergeCheckSiblingConflictV2, MergeCheckSiblingHolderV2, MergeCheckSiblingSkippedV2,
     MergeCheckSiblingSurfaceV2, MergeCheckSiblingsV2, MergeCheckSurfaceSkippedV2,
     PrdDecisionItemV2, PrdDeliveryCountsV2, PrdDeliveryProgressV2, PrdDeliveryStateV2,
@@ -4311,7 +4310,9 @@ fn build_repo_question_inbox_items(
             asked_by: scrub_untruncated(&asked_by, forbidden),
             asked_at,
             question: scrub_untruncated(&question, forbidden),
-            assumption: assumption.as_deref().map(|s| scrub_untruncated(s, forbidden)),
+            assumption: assumption
+                .as_deref()
+                .map(|s| scrub_untruncated(s, forbidden)),
             blocked_task,
             branch: branch.as_deref().map(|s| scrub_untruncated(s, forbidden)),
         });
