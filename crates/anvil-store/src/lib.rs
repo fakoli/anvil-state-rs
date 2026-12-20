@@ -55,8 +55,10 @@ pub use snapshot::{
     UNCHECKED_OVERLAP_WARNING, UnmetPrdPrerequisite,
 };
 pub use store::{
-    AUDIT_LOG_FILENAME, AuditKind, AuditRecord, BatchMutation, ClaimPreparation, ClaimTaskInput,
-    CreateTaskInput, EVENTS_LOG_FILENAME, ExpectedPrdRevision, MAX_TASK_ACCEPTANCE_CRITERIA,
+    AUDIT_LOG_FILENAME, AnswerTaskQuestionInput, AnswerTaskQuestionOutcome,
+    AnswerTaskQuestionResult, AskTaskQuestionInput, AskTaskQuestionOutcome, AskTaskQuestionResult,
+    AuditKind, AuditRecord, BatchMutation, ClaimPreparation, ClaimTaskInput, CreateTaskInput,
+    EVENTS_LOG_FILENAME, ExpectedPrdRevision, MAX_TASK_ACCEPTANCE_CRITERIA,
     MAX_TASK_CONFLICT_FILES, MAX_TASK_CRITERION_BYTES, MAX_TASK_DESCRIPTION_BYTES,
     MAX_TASK_REVISION_NOTE_BYTES, ReadOnlyStore, RecordProgressInput, RenewClaimInput,
     ReopenClaimInput, RepairReport, ReplayEquivalenceReport, ReviseTaskInput, STATE_DB_FILENAME,

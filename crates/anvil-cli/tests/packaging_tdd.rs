@@ -2162,7 +2162,7 @@ fn packaging_tdd_agent_guide_rejects_excess_words_and_unknown_commands() {
 fn gap_plan_7_agent_and_product_docs_match_the_mcp_router_and_exclude_the_importer() {
     let server = anvil_mcp::AnvilMcpServer::new_with_env(Default::default(), |_| None);
     let tools = server.visible_tool_names();
-    assert_eq!(tools.len(), 11);
+    assert_eq!(tools.len(), 12);
     for path in [
         "README.md",
         "docs/architecture.md",
@@ -2173,7 +2173,7 @@ fn gap_plan_7_agent_and_product_docs_match_the_mcp_router_and_exclude_the_import
         reject_legacy_setup(&text).unwrap_or_else(|error| panic!("{path}: {error}"));
         for required in [
             "No Python state migration",
-            "11 MCP tools",
+            "12 MCP tools",
             "anvil-rs claim",
             "commit",
             "anvil-rs submit",
@@ -2189,7 +2189,7 @@ fn gap_plan_7_agent_and_product_docs_match_the_mcp_router_and_exclude_the_import
                 "{path} missing MCP tool {name}"
             );
         }
-        println!("{path}: 11 MCP tools, no importer");
+        println!("{path}: 12 MCP tools, no importer");
     }
 }
 
@@ -4740,10 +4740,10 @@ Core.\n\n\
     assert!(submit_val["data"]["checks"].is_array());
     reject_closing_or_known_problem_bleed("submit --json", &submit_stdout).unwrap();
 
-    // 4) MCP inventory still has exactly 11 tools (zero new tools).
+    // 4) MCP inventory has exactly 12 tools (includes `ask`, zero closing tools).
     let server = anvil_mcp::AnvilMcpServer::new_with_env(Default::default(), |_| None);
     let visible_tools = server.visible_tool_names();
-    assert_eq!(visible_tools.len(), 11);
+    assert_eq!(visible_tools.len(), 12);
     for tool_name in &visible_tools {
         reject_closing_or_known_problem_bleed("MCP tool name", tool_name).unwrap();
     }
@@ -4899,7 +4899,7 @@ fn t007_closing_docs_describe_shipped_behavior_valid_commands_and_worked_example
         "closing_review_recorded",
         "refs/anvil/closing/",
         "D006",
-        "11 MCP tools",
+        "12 MCP tools",
         "`building`",
         "`waiting_to_land`",
         "`in_review`",

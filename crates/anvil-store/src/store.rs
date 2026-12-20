@@ -1091,62 +1091,7 @@ impl Store {
             TaskId::SMALL_LIST,
             now,
             |lock, conn| {
-                let prd_id = small_task_owner(conn)?;
-                // Tasks are never deleted. Older user PRDs can already own IDs
-                // under the small: prefix; skip such rows without changing them.
-                let mut ordinal: i64 = conn.query_row(
-                    "SELECT COUNT(*) + 1 FROM tasks WHERE prd_id = ?1",
-                    params![prd_id.as_str()],
-                    |row| row.get(0),
-                )?;
-                let task_id = loop {
-                    let candidate = TaskId::qualify(TaskId::SMALL_LIST, &format!("T{ordinal:03}"))?;
-                    if !task_exists_in_db(conn, &candidate)? {
-                        break candidate;
-                    }
-                    ordinal += 1;
-                };
-                let title =
-                    validate_single_line_task_text(&task_id, "title", title, MAX_TITLE_BYTES)?;
-                let check =
-                    validate_single_line_task_text(&task_id, "check", check, MAX_COMMAND_BYTES)?;
-                if !anvil_core::gates::is_effective_small_check(&check) {
-                    return Err(StoreError::InvalidTaskRevision {
-                        task_id: task_id.to_string(),
-                        reason: SMALL_CHECK_HINT.into(),
-                    });
-                }
-                if files.len() > MAX_TASK_CONFLICT_FILES
-                    || files
-                        .iter()
-                        .any(|file| contains_disallowed_secret_input(file))
-                {
-                    return Err(StoreError::InvalidTaskRevision {
-                        task_id: task_id.to_string(),
-                        reason: "Too many file paths or a path contains a secret literal.".into(),
-                    });
-                }
-                let files = files
-                    .iter()
-                    .map(|path| path.trim_end_matches('/').to_owned())
-                    .collect::<Vec<_>>();
-                let payload = EventPayload::TaskCreated(TaskCreatedData {
-                    origin: Some(anvil_core::TaskOrigin::Unplanned),
-                    task_id: task_id.clone(),
-                    prd_id,
-                    acceptance_criteria: vec![title.clone()],
-                    title,
-                    description: String::new(),
-                    priority: None,
-                    conflict_files: projection::normalize_unique_paths(&files)?,
-                    conflict_groups: Vec::new(),
-                    depends_on: Vec::new(),
-                    verification_contract: VerificationContract {
-                        required_commands: vec![check],
-                        ..VerificationContract::default()
-                    },
-                    approved_prd_revision: None,
-                });
+                let (task_id, payload) = build_small_task_payload(conn, title, check, files)?;
                 self.append_and_project_locked(lock, conn, actor, now, payload)?;
                 Ok(task_id)
             },
@@ -4258,6 +4203,257 @@ impl Store {
         )
     }
 
+    /// Atomically validate, allocate the next monotonic question ID, optionally cancel pending
+    /// checks / release the claim / block the task, and record `TaskQuestionAsked` under one
+    /// `state.lock` critical section (`v0.6-daily-use:T104`, `R004`).
+    pub fn ask_task_question(
+        &self,
+        input: AskTaskQuestionInput<'_>,
+    ) -> Result<AskTaskQuestionOutcome, StoreError> {
+        let question = input.question.trim();
+        validate_safe_text_field("question", question, 1, 4096)?;
+        let assumption = match input.assumption.map(str::trim) {
+            None => None,
+            Some(a) => {
+                validate_safe_text_field("assumption", a, 1, 4096)?;
+                Some(a.to_owned())
+            }
+        };
+        let blocked_task = assumption.is_none();
+        let target_id = input.task_id.to_string();
+        let actor_ref = input.actor.clone();
+        self.run_locked_mutation(
+            &actor_ref,
+            "task_question_asked",
+            &target_id,
+            input.now,
+            |lock, conn| {
+                let task = projection::load_task(conn, input.task_id)?;
+                let Some(claim_id) = task.active_claim_id.clone() else {
+                    return Ok(AskTaskQuestionOutcome::NoActiveClaim);
+                };
+                let claim = projection::load_claim(conn, &claim_id)?;
+                if claim.holder != input.actor {
+                    return Ok(AskTaskQuestionOutcome::NotHolder {
+                        holder: claim.holder,
+                    });
+                }
+                claims::verify_claim_discriminator(
+                    &claim,
+                    None,
+                    input.session_id.filter(|_| claim.session_id.is_some()),
+                )?;
+                if blocked_task
+                    && !matches!(task.status, TaskStatus::Claimed | TaskStatus::InProgress)
+                {
+                    return Err(StoreError::Transition(
+                        TransitionError::InvalidTaskTransition {
+                            from: task.status.to_string(),
+                            to: TaskStatus::Blocked.to_string(),
+                        },
+                    ));
+                }
+
+                let branch = claim.branch.clone();
+                if let Some(ref branch_name) = branch {
+                    validate_safe_text_field("branch", branch_name, 1, 512)?;
+                }
+                let question_id = next_question_id_on_conn(conn)?;
+                let mut payloads = Vec::new();
+                let released_claim_id = if blocked_task {
+                    for row in projection::list_pending_checks(conn, Some(input.task_id))? {
+                        if matches!(
+                            row.status,
+                            PendingCheckStatus::Queued | PendingCheckStatus::Running
+                        ) {
+                            payloads.push(EventPayload::CheckQueued(CheckQueuedData {
+                                check_id: row.check_id,
+                                task_id: row.task_id,
+                                claim_id: row.claim_id,
+                                commit_sha: row.commit_sha,
+                                tree_sha: row.tree_sha,
+                                commands: row.commands,
+                                status: PendingCheckStatus::Cancelled,
+                                worker_attempts: row.worker_attempts,
+                                worker_pid: row.worker_pid,
+                                fresh: row.fresh,
+                            }));
+                        }
+                    }
+                    let block_reason = truncate_utf8_bytes(
+                        &format!("Waiting on question {question_id}: {question}"),
+                        2048,
+                    );
+                    payloads.push(EventPayload::ClaimReleased(ClaimReleasedData {
+                        claim_id: claim_id.clone(),
+                        task_id: input.task_id.clone(),
+                        reason: block_reason.clone(),
+                        forced: false,
+                    }));
+                    payloads.push(EventPayload::TaskStatusChanged(TaskStatusChangedData {
+                        task_id: input.task_id.clone(),
+                        from: TaskStatus::Ready,
+                        to: TaskStatus::Blocked,
+                        reason: Some(block_reason),
+                        closure_resolution: None,
+                    }));
+                    Some(claim_id.clone())
+                } else {
+                    None
+                };
+
+                payloads.push(EventPayload::TaskQuestionAsked(TaskQuestionAskedData {
+                    question_id: question_id.clone(),
+                    task_id: input.task_id.clone(),
+                    claim_id: Some(claim_id.clone()),
+                    question: question.to_owned(),
+                    assumption: assumption.clone(),
+                    blocked_task,
+                    branch: branch.clone(),
+                }));
+
+                self.append_and_project_batch_locked(lock, conn, input.actor, input.now, payloads)?;
+
+                Ok(AskTaskQuestionOutcome::Asked(AskTaskQuestionResult {
+                    question_id,
+                    task_id: input.task_id.clone(),
+                    claim_id,
+                    assumption,
+                    blocked_task,
+                    branch,
+                    released_claim_id,
+                }))
+            },
+        )
+    }
+
+    /// Atomically validate the owner's reply, optionally reopen a blocked task or create one
+    /// small follow-up task on disagreement, and record `TaskQuestionAnswered` under one
+    /// `state.lock` critical section (`v0.6-daily-use:T104`, `R005`, `R006`).
+    pub fn answer_task_question(
+        &self,
+        input: AnswerTaskQuestionInput<'_>,
+    ) -> Result<AnswerTaskQuestionOutcome, StoreError> {
+        let question_id = input.question_id.trim();
+        validate_safe_text_field("question_id", question_id, 1, 64)?;
+        let reply = input.answer.trim();
+        validate_safe_text_field("answer", reply, 1, 4096)?;
+        let actor_ref = input.actor.clone();
+        self.run_locked_mutation(
+            &actor_ref,
+            "task_question_answered",
+            question_id,
+            input.now,
+            |lock, conn| {
+                let Some(existing) = projection::get_task_question(conn, question_id)? else {
+                    return Ok(AnswerTaskQuestionOutcome::NotFound);
+                };
+                if existing.answer.is_some() {
+                    return Ok(AnswerTaskQuestionOutcome::AlreadyAnswered {
+                        task_id: existing.task_id,
+                    });
+                }
+                if existing.asked_by == input.actor {
+                    return Ok(AnswerTaskQuestionOutcome::SelfAnswer {
+                        task_id: existing.task_id,
+                    });
+                }
+                if input.disagrees && existing.assumption.is_none() {
+                    return Ok(AnswerTaskQuestionOutcome::NoAssumption {
+                        task_id: existing.task_id,
+                    });
+                }
+
+                let task = projection::load_task(conn, &existing.task_id)?;
+                let mut payloads = Vec::new();
+
+                let reopened_to_ready =
+                    if existing.blocked_task && task.status == TaskStatus::Blocked {
+                        let reopen_reason = truncate_utf8_bytes(
+                            &format!("Answered question {question_id}: {reply}"),
+                            2048,
+                        );
+                        payloads.push(EventPayload::TaskStatusChanged(TaskStatusChangedData {
+                            task_id: existing.task_id.clone(),
+                            from: TaskStatus::Blocked,
+                            to: TaskStatus::Ready,
+                            reason: Some(reopen_reason),
+                            closure_resolution: None,
+                        }));
+                        true
+                    } else {
+                        false
+                    };
+
+                let is_finished = matches!(
+                    task.status,
+                    TaskStatus::Done | TaskStatus::Accepted | TaskStatus::Closed
+                );
+                let follow_up_task_id = if input.disagrees && is_finished {
+                    let single_line_reply: String = reply
+                        .lines()
+                        .map(str::trim)
+                        .find(|line| !line.is_empty())
+                        .unwrap_or("")
+                        .chars()
+                        .filter(|&c| !c.is_control() && !is_bidi_control(c))
+                        .collect();
+                    let redacted_reply = redact_text(&single_line_reply);
+                    let safe_reply: String = redacted_reply.chars().take(72).collect();
+                    let title = format!(
+                        "Follow up {} {}: {}",
+                        existing.task_id, existing.question_id, safe_reply
+                    );
+                    let check = task
+                        .verification_contract
+                        .required_commands
+                        .first()
+                        .map(String::as_str)
+                        .filter(|cmd| !cmd.trim().is_empty())
+                        .unwrap_or("cargo test");
+                    let (follow_up_id, task_payload) =
+                        build_small_task_payload(conn, &title, check, &task.conflict_files)?;
+                    payloads.push(task_payload);
+                    Some(follow_up_id)
+                } else {
+                    None
+                };
+
+                let notify_holder = if input.disagrees && !is_finished {
+                    match task.active_claim_id.as_ref() {
+                        Some(cid) => Some(projection::load_claim(conn, cid)?.holder),
+                        None => None,
+                    }
+                } else {
+                    None
+                };
+
+                payloads.push(EventPayload::TaskQuestionAnswered(
+                    TaskQuestionAnsweredData {
+                        question_id: existing.question_id.clone(),
+                        task_id: existing.task_id.clone(),
+                        answer: reply.to_owned(),
+                        disagrees: input.disagrees,
+                        follow_up_task_id: follow_up_task_id.clone(),
+                    },
+                ));
+
+                self.append_and_project_batch_locked(lock, conn, input.actor, input.now, payloads)?;
+
+                Ok(AnswerTaskQuestionOutcome::Answered(
+                    AnswerTaskQuestionResult {
+                        question_id: existing.question_id,
+                        task_id: existing.task_id,
+                        reopened_to_ready,
+                        disagrees: input.disagrees,
+                        notify_holder,
+                        follow_up_task_id,
+                    },
+                ))
+            },
+        )
+    }
+
     /// Look up a single task question by `question_id`.
     pub fn get_task_question(
         &self,
@@ -6850,6 +7046,196 @@ fn payload_target_id(payload: &EventPayload) -> String {
         EventPayload::ClosingFindingTestRecorded(d) => d.finding_id.clone(),
         EventPayload::ClosingOwnerDecisionRecorded(d) => d.finding_id.clone(),
     }
+}
+
+/// Input for atomic [`Store::ask_task_question`].
+#[derive(Debug, Clone)]
+pub struct AskTaskQuestionInput<'a> {
+    /// Target task ID.
+    pub task_id: &'a TaskId,
+    /// Question text (validated to `1..=4096` UTF-8 bytes).
+    pub question: &'a str,
+    /// Optional working assumption (`1..=4096` UTF-8 bytes when present).
+    pub assumption: Option<&'a str>,
+    /// Optional session identifier for session-bound claim verification.
+    pub session_id: Option<&'a str>,
+    /// Asking actor (must match active claim holder).
+    pub actor: ActorId,
+    /// Timestamp recorded on committed events.
+    pub now: Timestamp,
+}
+
+/// Committed result of [`Store::ask_task_question`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AskTaskQuestionResult {
+    /// Monotonic question identifier allocated under `state.lock`.
+    pub question_id: String,
+    /// Task ID owning the question.
+    pub task_id: TaskId,
+    /// Active claim ID held when asking.
+    pub claim_id: ClaimId,
+    /// Optional assumption recorded.
+    pub assumption: Option<String>,
+    /// True when the question blocked the task and released the claim.
+    pub blocked_task: bool,
+    /// Optional Git branch retained on the claim.
+    pub branch: Option<String>,
+    /// Released claim ID when `blocked_task == true`.
+    pub released_claim_id: Option<ClaimId>,
+}
+
+/// Typed outcome returned by [`Store::ask_task_question`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AskTaskQuestionOutcome {
+    /// Question (and any block/release) committed atomically.
+    Asked(AskTaskQuestionResult),
+    /// Task has no active claim.
+    NoActiveClaim,
+    /// Another actor holds the task's active claim.
+    NotHolder {
+        /// Current claim holder actor ID.
+        holder: ActorId,
+    },
+}
+
+/// Input for atomic [`Store::answer_task_question`].
+#[derive(Debug, Clone)]
+pub struct AnswerTaskQuestionInput<'a> {
+    /// Target question ID (validated to `1..=64` UTF-8 bytes).
+    pub question_id: &'a str,
+    /// Owner's answer text (validated to `1..=4096` UTF-8 bytes).
+    pub answer: &'a str,
+    /// True when owner marks answer as differing from the assumption.
+    pub disagrees: bool,
+    /// Answering owner actor.
+    pub actor: ActorId,
+    /// Timestamp recorded on committed events.
+    pub now: Timestamp,
+}
+
+/// Committed result of [`Store::answer_task_question`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AnswerTaskQuestionResult {
+    /// Answered question identifier.
+    pub question_id: String,
+    /// Task ID owning the question.
+    pub task_id: TaskId,
+    /// True when a blocked task was returned to `ready`.
+    pub reopened_to_ready: bool,
+    /// True when owner marked disagreement.
+    pub disagrees: bool,
+    /// Current claim holder to notify post-commit when `disagrees` on a held task.
+    pub notify_holder: Option<ActorId>,
+    /// Follow-up small task ID created atomically when `disagrees` on a finished task.
+    pub follow_up_task_id: Option<TaskId>,
+}
+
+/// Typed outcome returned by [`Store::answer_task_question`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AnswerTaskQuestionOutcome {
+    /// Answer (and any reopen / follow-up task) committed atomically.
+    Answered(AnswerTaskQuestionResult),
+    /// Question ID does not exist.
+    NotFound,
+    /// Question was already answered.
+    AlreadyAnswered {
+        /// Task ID owning the question.
+        task_id: TaskId,
+    },
+    /// Asking actor attempted to answer their own question.
+    SelfAnswer {
+        /// Task ID owning the question.
+        task_id: TaskId,
+    },
+    /// Disagreement flagged on a question that had no assumption.
+    NoAssumption {
+        /// Task ID owning the question.
+        task_id: TaskId,
+    },
+}
+
+fn truncate_utf8_bytes(input: &str, max_bytes: usize) -> String {
+    if input.len() <= max_bytes {
+        return input.to_owned();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !input.is_char_boundary(end) {
+        end -= 1;
+    }
+    input[..end].to_owned()
+}
+
+fn next_question_id_on_conn(conn: &Connection) -> Result<String, StoreError> {
+    let existing = projection::list_task_questions(conn, None)?;
+    let max_num = existing
+        .iter()
+        .filter_map(|q| q.question_id.strip_prefix("Q-")?.parse::<u64>().ok())
+        .max()
+        .unwrap_or(0);
+    Ok(format!("Q-{}", max_num.saturating_add(1)))
+}
+
+fn build_small_task_payload(
+    conn: &Connection,
+    title: &str,
+    check: &str,
+    files: &[String],
+) -> Result<(TaskId, EventPayload), StoreError> {
+    let prd_id = small_task_owner(conn)?;
+    // Tasks are never deleted. Older user PRDs can already own IDs
+    // under the small: prefix; skip such rows without changing them.
+    let mut ordinal: i64 = conn.query_row(
+        "SELECT COUNT(*) + 1 FROM tasks WHERE prd_id = ?1",
+        params![prd_id.as_str()],
+        |row| row.get(0),
+    )?;
+    let task_id = loop {
+        let candidate = TaskId::qualify(TaskId::SMALL_LIST, &format!("T{ordinal:03}"))?;
+        if !task_exists_in_db(conn, &candidate)? {
+            break candidate;
+        }
+        ordinal += 1;
+    };
+    let title = validate_single_line_task_text(&task_id, "title", title, MAX_TITLE_BYTES)?;
+    let check = validate_single_line_task_text(&task_id, "check", check, MAX_COMMAND_BYTES)?;
+    if !anvil_core::gates::is_effective_small_check(&check) {
+        return Err(StoreError::InvalidTaskRevision {
+            task_id: task_id.to_string(),
+            reason: SMALL_CHECK_HINT.into(),
+        });
+    }
+    if files.len() > MAX_TASK_CONFLICT_FILES
+        || files
+            .iter()
+            .any(|file| contains_disallowed_secret_input(file))
+    {
+        return Err(StoreError::InvalidTaskRevision {
+            task_id: task_id.to_string(),
+            reason: "Too many file paths or a path contains a secret literal.".into(),
+        });
+    }
+    let files = files
+        .iter()
+        .map(|path| path.trim_end_matches('/').to_owned())
+        .collect::<Vec<_>>();
+    let payload = EventPayload::TaskCreated(TaskCreatedData {
+        origin: Some(anvil_core::TaskOrigin::Unplanned),
+        task_id: task_id.clone(),
+        prd_id,
+        acceptance_criteria: vec![title.clone()],
+        title,
+        description: String::new(),
+        priority: None,
+        conflict_files: projection::normalize_unique_paths(&files)?,
+        conflict_groups: Vec::new(),
+        depends_on: Vec::new(),
+        verification_contract: VerificationContract {
+            required_commands: vec![check],
+            ..VerificationContract::default()
+        },
+        approved_prd_revision: None,
+    });
+    Ok((task_id, payload))
 }
 
 fn sanitize_audit_text(raw: &str, max_bytes: usize) -> String {

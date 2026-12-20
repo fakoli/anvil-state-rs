@@ -46,11 +46,11 @@ Anvil marks these tasks as unplanned. Omit `--claim` to leave the task ready. If
 
 ## MCP clients
 
-Run `anvil-rs mcp` over stdio. All clients get the same 11 MCP tools.
+Run `anvil-rs mcp` over stdio. All clients get the same 12 MCP tools.
 
 - Use `add_task` for a small task with a required check and an optional immediate claim.
 - Inspect work with `status`, `list_tasks`, `get_task` and `get_packet`.
-- Use `claim`, `submit`, `apply` and `release` to deliver a task. Run checks from the checkout returned by `claim`. Submission records its Git commit.
+- Use `claim`, `submit`, `apply`, `ask` and `release` to deliver a task. Run checks from the checkout returned by `claim`. Submission records its Git commit.
 - Use `parse_prd` and `show_prd` to register and inspect a PRD. Approve and plan through the CLI.
 
 To request a lease renewal with a packet, pass the task ID and a nested `renew` object containing the claim ID. For example, use `{"task_id":"T001","renew":{"claim_id":"CLM-A"}}`. An ordinary packet request leaves the lease unchanged.

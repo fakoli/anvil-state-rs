@@ -116,7 +116,7 @@ A [PRD](prd-template.md) defines the user outcome and the checks that make it ob
 
 [Shared actions](../crates/anvil-actions/src/lib.rs) enforce planning, approval, claims, submission and review rules. Clients translate requests and display results. The CLI lists 16 everyday commands first. Use the CLI or MCP to submit checks from the claimed checkout. The Workbench displays evidence and accepts authorized decisions.
 
-The `anvil-rs` stdio server exposes 11 MCP tools. Use `status`, `list_tasks`, `get_task` and `get_packet` to inspect work, `add_task`, `claim`, `submit`, `apply` and `release` to manage it, and `parse_prd` and `show_prd` for requirements.
+The `anvil-rs` stdio server exposes 12 MCP tools. Use `status`, `list_tasks`, `get_task` and `get_packet` to inspect work, `add_task`, `claim`, `submit`, `apply`, `ask` and `release` to manage it, and `parse_prd` and `show_prd` for requirements.
 
 ### Client installation and state
 
@@ -160,7 +160,7 @@ Run `anvil-rs hook stop-gate --actor worker` for an explicit claim holder. The h
 
 ## Closing procedure
 
-Anvil's delivery closing procedure is **shipped** across the CLI, MCP server, and Web Workbench. It runs after execution, adds zero new MCP tools (the server remains at 11 MCP tools), adds zero new author-facing submission fields, and requires only one owner-local setting (`closing_reviewer`) in `~/.anvil-rs/config.yaml` (or `$ANVIL_RS_HOME/config.yaml`). See the [closing review guide](closing-review.md) for reviewer setup, CLI launch flags, and qualification details.
+Anvil's delivery closing procedure is **shipped** across the CLI, MCP server, and Web Workbench. It runs after execution, adds zero new MCP tools (the server remains at 12 MCP tools), adds zero new author-facing submission fields, and requires only one owner-local setting (`closing_reviewer`) in `~/.anvil-rs/config.yaml` (or `$ANVIL_RS_HOME/config.yaml`). See the [closing review guide](closing-review.md) for reviewer setup, CLI launch flags, and qualification details.
 
 ### Start once after the last task lands
 

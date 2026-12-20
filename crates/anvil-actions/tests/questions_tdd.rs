@@ -382,3 +382,220 @@ fn t104_disagree_notifies_held_agent_on_next_command_and_creates_one_followup_fo
     assert_eq!(dup.kind, RefusalKind::InvalidInput);
     assert_eq!(store.list_tasks().unwrap().len(), tasks_before + 1);
 }
+
+#[test]
+fn t104_f001_f002_f003_f004_f005_atomicity_session_utf8_and_concurrent_ids() {
+    use std::sync::Arc;
+    use std::thread;
+
+    let (dir, store) = fixture();
+    let t0 = Timestamp::parse_rfc3339_z("2026-12-20T12:00:00Z").unwrap();
+
+    // F001: Oversized question (>4096 bytes) without --assume leaves task Claimed and claim Active.
+    let t_atomic = add_small_with_file(&store, "Atomic ask guard", "src/atomic.rs", t0);
+    let c_atomic = claim_task(&store, &t_atomic, "CLM-qa-atomic", "agent:alice", t0);
+    let too_long_q = "x".repeat(4097);
+    let err = ask(
+        &store,
+        AskRequest {
+            task_id: t_atomic.clone(),
+            question: too_long_q,
+            assumption: None,
+            actor: actor("agent:alice"),
+            session_id: None,
+            now: t0.checked_add_secs(1).unwrap(),
+        },
+    )
+    .unwrap_err();
+    assert_eq!(err.kind, RefusalKind::InvalidInput);
+    assert_eq!(
+        store.get_task(&t_atomic).unwrap().status,
+        TaskStatus::Claimed
+    );
+    assert_eq!(
+        store.get_claim(&c_atomic).unwrap().status,
+        ClaimStatus::Active
+    );
+    assert!(list_for_task(&store, &t_atomic).unwrap().is_empty());
+
+    // F004: 1000 3-byte UTF-8 chars (3000 bytes > 2048 reason cap, <= 4096 question cap)
+    // succeeds cleanly on BOTH blocking ask and reopen answer with UTF-8 safe truncation.
+    let utf8_q = "€".repeat(1000);
+    assert_eq!(utf8_q.len(), 3000);
+    let asked_utf8 = ask(
+        &store,
+        AskRequest {
+            task_id: t_atomic.clone(),
+            question: utf8_q.clone(),
+            assumption: None,
+            actor: actor("agent:alice"),
+            session_id: None,
+            now: t0.checked_add_secs(2).unwrap(),
+        },
+    )
+    .unwrap();
+    assert!(asked_utf8.blocked_task);
+    let blocked_task = store.get_task(&t_atomic).unwrap();
+    assert_eq!(blocked_task.status, TaskStatus::Blocked);
+    assert!(blocked_task.block_reason.unwrap().len() <= 2048);
+
+    // F005: Oversized answer (>4096 bytes) leaves blocked task Blocked and question unanswered.
+    let too_long_a = "y".repeat(4097);
+    let err_a = answer(
+        &store,
+        AnswerRequest {
+            question_id: asked_utf8.question_id.clone(),
+            answer: too_long_a,
+            disagrees: false,
+            actor: actor("human:owner"),
+            now: t0.checked_add_secs(3).unwrap(),
+        },
+    )
+    .unwrap_err();
+    assert_eq!(err_a.kind, RefusalKind::InvalidInput);
+    assert_eq!(
+        store.get_task(&t_atomic).unwrap().status,
+        TaskStatus::Blocked
+    );
+    assert!(
+        store
+            .get_task_question(&asked_utf8.question_id)
+            .unwrap()
+            .unwrap()
+            .answer
+            .is_none()
+    );
+
+    // Now valid 3000-byte UTF-8 answer reopens task cleanly.
+    let ok_a = answer(
+        &store,
+        AnswerRequest {
+            question_id: asked_utf8.question_id.clone(),
+            answer: "€".repeat(1000),
+            disagrees: false,
+            actor: actor("human:owner"),
+            now: t0.checked_add_secs(4).unwrap(),
+        },
+    )
+    .unwrap();
+    assert!(ok_a.reopened_to_ready);
+    assert_eq!(store.get_task(&t_atomic).unwrap().status, TaskStatus::Ready);
+
+    // F003: Session-bound claim rejects missing/wrong session_id on BOTH --assume and blocking ask.
+    let t_sess = add_small_with_file(&store, "Session guard", "src/session.rs", t0);
+    let c_sess = ClaimId::new("CLM-qa-sess").unwrap();
+    store
+        .claim_task(ClaimTaskInput {
+            claim_id: c_sess.clone(),
+            task_id: t_sess.clone(),
+            holder: actor("agent:alice"),
+            now: t0.checked_add_secs(5).unwrap(),
+            lease_ttl_secs: 3600,
+            max_claim_age_secs: 7200,
+            identity: ClaimIdentity {
+                session_id: Some("sess-expected".to_owned()),
+                ..ClaimIdentity::default()
+            },
+        })
+        .unwrap();
+
+    // Missing session_id on --assume refused.
+    assert!(
+        ask(
+            &store,
+            AskRequest {
+                task_id: t_sess.clone(),
+                question: "Assume without session?".to_owned(),
+                assumption: Some("No".to_owned()),
+                actor: actor("agent:alice"),
+                session_id: None,
+                now: t0.checked_add_secs(6).unwrap(),
+            },
+        )
+        .is_err()
+    );
+    // Wrong session_id on --assume refused.
+    assert!(
+        ask(
+            &store,
+            AskRequest {
+                task_id: t_sess.clone(),
+                question: "Wrong session?".to_owned(),
+                assumption: Some("No".to_owned()),
+                actor: actor("agent:alice"),
+                session_id: Some("sess-wrong".to_owned()),
+                now: t0.checked_add_secs(6).unwrap(),
+            },
+        )
+        .is_err()
+    );
+    // Matching session_id on --assume succeeds.
+    assert!(
+        ask(
+            &store,
+            AskRequest {
+                task_id: t_sess.clone(),
+                question: "Correct session?".to_owned(),
+                assumption: Some("Yes".to_owned()),
+                actor: actor("agent:alice"),
+                session_id: Some("sess-expected".to_owned()),
+                now: t0.checked_add_secs(7).unwrap(),
+            },
+        )
+        .is_ok()
+    );
+    // Wrong session_id on blocking ask refused & claim stays Active.
+    assert!(
+        ask(
+            &store,
+            AskRequest {
+                task_id: t_sess.clone(),
+                question: "Block with wrong session?".to_owned(),
+                assumption: None,
+                actor: actor("agent:alice"),
+                session_id: Some("sess-wrong".to_owned()),
+                now: t0.checked_add_secs(8).unwrap(),
+            },
+        )
+        .is_err()
+    );
+    assert_eq!(
+        store.get_claim(&c_sess).unwrap().status,
+        ClaimStatus::Active
+    );
+
+    // F002: Concurrent asks allocate distinct monotonic question IDs under state.lock.
+    let store_arc = Arc::new(store);
+    let mut handles = Vec::new();
+    for i in 0..4 {
+        let s = Arc::clone(&store_arc);
+        let tid = t_sess.clone();
+        handles.push(thread::spawn(move || {
+            ask(
+                &s,
+                AskRequest {
+                    task_id: tid,
+                    question: format!("Concurrent question {i}?"),
+                    assumption: Some("Proceed".to_owned()),
+                    actor: actor("agent:alice"),
+                    session_id: Some("sess-expected".to_owned()),
+                    now: t0.checked_add_secs(10 + i).unwrap(),
+                },
+            )
+            .unwrap()
+            .question_id
+        }));
+    }
+    let mut ids: Vec<String> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+    ids.sort();
+    ids.dedup();
+    assert_eq!(ids.len(), 4, "concurrent asks must allocate distinct IDs");
+
+    // Full replay parity across all atomic question mutations.
+    let live_sha = store_arc.canonical_snapshot().unwrap().state_sha256;
+    let (replayed, _) = Store::replay_from_empty(dir.path()).unwrap();
+    assert_eq!(
+        replayed.canonical_snapshot().unwrap().state_sha256,
+        live_sha
+    );
+}

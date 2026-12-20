@@ -32,7 +32,7 @@ Require independent verification and review. For authorized delivery, open a pul
 | `anvil-server` | Axum, 250 ms read pool acquisition limit, SSE, embedded assets, proxy, authentication and confined execution |
 | `anvil-cli` | Thin command handlers and agent installation |
 
-The `anvil-rs` server publishes 11 MCP tools. Keep `status`, `list_tasks`, `get_task`, `add_task`, `claim`, `get_packet`, `submit`, `apply`, `release`, `parse_prd` and `show_prd` synchronized with the [agent guide](skills/anvil/SKILL.md).
+The `anvil-rs` server publishes 12 MCP tools. Keep `status`, `list_tasks`, `get_task`, `add_task`, `claim`, `get_packet`, `submit`, `apply`, `ask`, `release`, `parse_prd` and `show_prd` synchronized with the [agent guide](skills/anvil/SKILL.md).
 
 Install the same guide in the project's `CLAUDE.md` for Claude Code or `AGENTS.md` for Codex, Pi and Antigravity. Respect `--no-instructions`. Keep the install record and lock in the Rust home and use `.anvil-rs-bak` for backups.
 
