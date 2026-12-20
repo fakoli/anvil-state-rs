@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -196,6 +198,93 @@ class RunGuideTest(unittest.TestCase):
             )
             self.assertNotEqual(proc.returncode, 0)
             self.assertIn(f"{guide}:{target_line_no}:", proc.stderr)
+
+    def test_explicit_anvil_bin_fails_closed_when_missing_or_not_executable(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            missing = Path(tmp) / "does-not-exist"
+            with self.assertRaises(run_guide.GuideError) as ctx:
+                run_guide.resolve_anvil_binary(str(missing))
+            self.assertIn("missing or not executable", ctx.exception.message)
+
+            non_exec = Path(tmp) / "anvil-rs-not-exec"
+            non_exec.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            non_exec.chmod(0o644)
+            with self.assertRaises(run_guide.GuideError) as ctx:
+                run_guide.resolve_anvil_binary(str(non_exec))
+            self.assertIn("missing or not executable", ctx.exception.message)
+
+            with self.assertRaises(run_guide.GuideError) as ctx:
+                run_guide.resolve_anvil_binary("")
+            self.assertIn("must not be empty", ctx.exception.message)
+
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(SCRIPTS_DIR / "run_guide.py"),
+                    str(GUIDE_PATH),
+                    "--anvil-bin",
+                    str(missing),
+                ],
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("missing or not executable", proc.stderr)
+
+    def test_verify_tests_rejects_check_without_test_execution_evidence(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            env = {
+                "PATH": os.environ.get("PATH", ""),
+                "GIT_CONFIG_NOSYSTEM": "1",
+                "GIT_AUTHOR_NAME": "Guide User",
+                "GIT_AUTHOR_EMAIL": "guide@example.test",
+                "GIT_COMMITTER_NAME": "Guide User",
+                "GIT_COMMITTER_EMAIL": "guide@example.test",
+            }
+            subprocess.run(["git", "init", "-b", "main"], cwd=repo, env=env, check=True, capture_output=True)
+            (repo / "hello.txt").write_text("hello\n", encoding="utf-8")
+            subprocess.run(["git", "add", "hello.txt"], cwd=repo, env=env, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "Add hello"], cwd=repo, env=env, check=True, capture_output=True)
+            head = subprocess.run(
+                ["git", "rev-parse", "HEAD"],
+                cwd=repo,
+                env=env,
+                check=True,
+                text=True,
+                capture_output=True,
+            ).stdout.strip()
+
+            verified = [
+                {
+                    "task_id": "small:T001",
+                    "checked_commit": head,
+                    "checks": [{"command": "echo ok"}],
+                }
+            ]
+            with self.assertRaises(run_guide.GuideError) as ctx:
+                run_guide._verify_tests_in_committed_trees(
+                    verified_tasks=verified,
+                    proj_dir=repo,
+                    env=env,
+                )
+            self.assertIn("no recognized positive test-execution evidence", ctx.exception.message)
+
+    def test_custom_named_anvil_bin_is_shimmed_as_anvil_rs(self) -> None:
+        real_bin = run_guide.resolve_anvil_binary()
+        with tempfile.TemporaryDirectory() as tmp:
+            custom_bin = Path(tmp) / "anvil-rs-custom-name"
+            try:
+                os.symlink(real_bin, custom_bin)
+            except OSError:
+                shutil.copy2(real_bin, custom_bin)
+                custom_bin.chmod(0o755)
+
+            report = run_guide.run_guide(GUIDE_PATH, anvil_bin=custom_bin)
+            self.assertTrue(report["ok"])
+            self.assertEqual(report["anvil_bin"], str(custom_bin.resolve()))
 
 
 if __name__ == "__main__":

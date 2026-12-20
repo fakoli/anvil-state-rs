@@ -138,9 +138,17 @@ def validate_required_commands(blocks: list[CommandBlock]) -> None:
 
 def resolve_anvil_binary(explicit: str | None = None) -> Path:
     """Locate the anvil-rs binary to test against."""
+    if explicit is not None:
+        if not explicit.strip():
+            raise GuideError("explicit `--anvil-bin` path must not be empty")
+        resolved = Path(explicit).expanduser()
+        if not resolved.is_file() or not os.access(resolved, os.X_OK):
+            raise GuideError(
+                f"explicit `--anvil-bin` is missing or not executable: {explicit}"
+            )
+        return resolved.resolve()
+
     candidates: list[Path] = []
-    if explicit:
-        candidates.append(Path(explicit))
     env_bin = os.environ.get("ANVIL_RS_BIN")
     if env_bin:
         candidates.append(Path(env_bin))
@@ -378,8 +386,10 @@ def _verify_tests_in_committed_trees(
                                 f"check `{cmd}` for `{task_id}` executed 0 tests"
                             )
                         executed_count += n_tests
-                    else:
-                        executed_count += 1
+                if executed_count < 1:
+                    raise GuideError(
+                        f"task `{task_id}` produced no recognized positive test-execution evidence"
+                    )
                 item["executed_tests"] = executed_count
             finally:
                 subprocess.run(
@@ -395,7 +405,7 @@ def _verify_tests_in_committed_trees(
 def run_guide(
     guide_path: Path,
     *,
-    anvil_bin: Path | None = None,
+    anvil_bin: Path | str | None = None,
     max_commands: int = DEFAULT_MAX_COMMANDS,
     timeout_secs: int = DEFAULT_TIMEOUT_SECS,
 ) -> dict[str, Any]:
@@ -427,7 +437,8 @@ def run_guide(
         shim_dir.mkdir()
         proj_dir.mkdir()
 
-        shim_path = shim_dir / resolved_bin.name
+        shim_name = "anvil-rs.exe" if os.name == "nt" else "anvil-rs"
+        shim_path = shim_dir / shim_name
         try:
             os.symlink(resolved_bin, shim_path)
         except OSError:
@@ -575,7 +586,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         report = run_guide(
             guide_path,
-            anvil_bin=Path(args.anvil_bin) if args.anvil_bin else None,
+            anvil_bin=args.anvil_bin,
             max_commands=args.max_commands,
             timeout_secs=args.timeout_secs,
         )
