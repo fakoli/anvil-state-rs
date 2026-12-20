@@ -1648,6 +1648,11 @@ def require_live_approval(evidence: dict) -> None:
         raise PermissionError("Explicit owner budget approval for this pilot is required")
 
 
+TURN_SETTINGS = dict(model=MODEL, effort=EFFORT, provider="openai", login="chatgpt",
+                     allow_provider_model_fallback=False, instruction_sources=0,
+                     sandbox="workspaceWrite", network_access=False)
+
+
 def run_turn(client, thread, slot: Path) -> dict:
     evidence = json.loads((slot.parent / "preflight.json").read_bytes())
     require_live_approval(evidence)
@@ -1656,9 +1661,7 @@ def run_turn(client, thread, slot: Path) -> dict:
             raise ValueError("Unprepared study turn")
         (slot / "requested").touch(exist_ok=False)
     prompt = (slot / "prompt").read_text()
-    record_event(slot, "turn_requested", model=MODEL, effort=EFFORT, provider="openai",
-                 login="chatgpt", allow_provider_model_fallback=False, instruction_sources=0,
-                 sandbox="workspaceWrite", network_access=False)
+    record_event(slot, "turn_requested", **TURN_SETTINGS)
     turn = request(client, 6, "turn/start", threadId=thread, environments=[], model=MODEL, effort=EFFORT,
                    input=[dict(type="text", text=prompt)])["turn"]["id"]
     usage, count = {}, 0
@@ -2251,6 +2254,116 @@ def freeze_preflight(private, plan, environment, rule, controls, pilot, owner_ap
     return evidence
 
 
+def study_time(timestamp: str) -> datetime.datetime:
+    if not isinstance(timestamp, str) or not timestamp.endswith("Z"):
+        raise ValueError("Expected UTC timestamp")
+    return datetime.datetime.fromisoformat(timestamp)
+
+
+def verified_session(slot: Path, task: BenchmarkTask, condition: str, repeat: int,
+                     previous: datetime.datetime) -> tuple[dict, datetime.datetime]:
+    for marker in ("started", "requested"):
+        path = slot / marker
+        if path.is_symlink() or not path.is_file() or path.stat().st_size:
+            raise ValueError("Missing or invalid turn marker")
+    result = json.loads((slot / "result.json").read_bytes())
+    receipt = json.loads((slot / "session.json").read_bytes())
+    events = [json.loads(line) for line in (slot / "events.jsonl").read_text().splitlines()]
+    kinds = [event["event"] for event in events]
+    if (kinds[:2] != ["code_mode_host_ready", "turn_requested"]
+            or kinds[-3:] != ["turn_completed", "timing", "assessment"]
+            or set(kinds[2:-3]) - {"usage", "workspace_command", "diagnostic"}
+            or "usage" not in kinds):
+        raise ValueError("Incomplete or unexpected session events")
+    request = events[1]
+    if request != dict(event="turn_requested", at=request["at"], **TURN_SETTINGS):
+        raise ValueError("Recorded subscription or model settings changed")
+
+    started = study_time(receipt["recorded_at"])
+    times = [study_time(event["at"]) for event in events]
+    if (not previous < started <= times[0] or times != sorted(times)
+            or times[-1] > datetime.datetime.now(datetime.timezone.utc)):
+        raise ValueError("Session outside approved chronology")
+    commands = [event["sequence"] for event in events if event["event"] == "workspace_command"]
+    if (not commands or not all(map(_is_strict_int, commands)) or commands != list(range(1, len(commands) + 1))
+            or events[-3]["command_count"] != len(commands)
+            or not all((slot / f"command-{i}.log").is_file() for i in commands)):
+        raise ValueError("Workspace command count mismatch")
+    usage = None
+    for event in events[2:-3]:
+        if event["event"] == "workspace_command":
+            usage = None
+        if event["event"] == "usage":
+            if (any(not _is_strict_int(event[key]) or event[key] < 0
+                    for key in ("inputTokens", "outputTokens", "cachedInputTokens", "totalTokens"))
+                    or event["inputTokens"] + event["outputTokens"] != event["totalTokens"]
+                    or event["cachedInputTokens"] > event["inputTokens"]):
+                raise ValueError("Invalid usage event")
+            usage = event
+    if not usage or not usage["totalTokens"]:
+        raise ValueError("Missing final usage")
+    expected = dict(recorded_at=receipt["recorded_at"], command_count=len(commands),
+                    input_tokens=usage["inputTokens"], output_tokens=usage["outputTokens"],
+                    cached_input_tokens=usage["cachedInputTokens"], total_tokens=usage["totalTokens"])
+    if (receipt != expected or any(result[key] != value for key, value in expected.items())
+            or any(not _is_strict_int(row[key]) or row[key] < 0
+                   for row in (receipt, result) for key in expected if key != "recorded_at")):
+        raise ValueError("Missing or inconsistent session receipt")
+    outcome = events[-1]["outcome"]
+    if (result["task_id"] != task.task_id or result["task_rev"] != task.base_sha
+            or result["condition"] != condition or not _is_strict_int(result["repeat"]) or result["repeat"] != repeat
+            or result["status"] != "completed" or result["changed_rust_sources"] is not True
+            or outcome not in ("pass", "compile_failure", "test_failure") or result["outcome"] != outcome
+            or result["hidden_tests_passed"] is not (outcome == "pass")
+            or task.task_id in LINT_PACKAGES and type(result["supplemental_lints_passed"]) is not bool):
+        raise ValueError("Saved result differs from plan or assessment")
+    for key, end in (("agent_seconds", times[-2]), ("wall_seconds", times[-1])):
+        seconds = result[key]
+        if (not _is_strict_finite_number(seconds) or seconds <= 0
+                or abs((end - started).total_seconds() - seconds) > 0.1):
+            raise ValueError("Elapsed time differs from session events")
+    if result["agent_seconds"] != events[-2]["agent_seconds"] or result["agent_seconds"] >= result["wall_seconds"]:
+        raise ValueError("Inconsistent agent timing")
+    return result, times[-1]
+
+
+def read_study_progress(private: Path, plan: list, evidence: dict) -> list:
+    # Inspect every slot before launching anything. A later marker after an
+    # unused slot means the directory cannot be resumed as a sequential study.
+    previous = study_time(evidence["approval"]["acknowledged_at"])
+    if previous.date().isoformat() <= DECISION_RULE_DATE or previous > datetime.datetime.now(datetime.timezone.utc):
+        raise ValueError("Invalid approval date")
+    runs = []
+    for index, ((task, condition, repeat), entry) in enumerate(zip(plan, evidence["order"], strict=True)):
+        slot = private / str(index)
+        guide = git("show", task.base_sha + ":skills/anvil/SKILL.md").decode()
+        prompt = session_prompt(task, condition, guide).encode()
+        if (entry != dict(task_id=task.task_id, condition=condition, repeat=repeat,
+                          prompt_sha256=hashlib.sha256(prompt).hexdigest())
+                or (slot / "prompt").read_bytes() != prompt):
+            raise ValueError("Study order or prompts differ from plan")
+        if not (slot / "started").exists():
+            artifacts = ("requested", "session.json", "result.json", "events.jsonl", "controller.log")
+            if (any((slot / name).exists() for name in artifacts) or any(slot.glob("command-*.log"))
+                    or slot.with_name(slot.name + "-assessment").exists()):
+                raise ValueError(f"Slot {index} has orphaned session evidence")
+            target = slot / "target"
+            if (not target.is_dir() or target.resolve() != target or any(target.iterdir())
+                    or workspace_digest(slot, task) != evidence["workspace_sha256"][task.task_id]):
+                raise ValueError(f"Slot {index} no longer matches the cold workspace")
+            continue
+        if index != len(runs):
+            raise ValueError("Gap in study history")
+        if not (slot / "result.json").is_file():
+            raise ValueError(f"Slot {index} started without a verified result. Inspect before continuing.")
+        try:
+            result, previous = verified_session(slot, task, condition, repeat, previous)
+        except (KeyError, TypeError, OSError, ValueError) as error:
+            raise ValueError(f"Invalid saved evidence for slot {index}: {error}") from error
+        runs.append(result)
+    return runs
+
+
 def live_study(private: Path, *, owner_approved_budget: bool, resume: bool = False) -> tuple[int, dict]:
     if owner_approved_budget is not True:
         raise PermissionError("Explicit T001 budget approval required")
@@ -2262,25 +2375,12 @@ def live_study(private: Path, *, owner_approved_budget: bool, resume: bool = Fal
         require_live_approval(evidence)
     else:
         plan, evidence = preflight(private, owner_approved_budget=True, pilot=False)
-    runs = []
-    for index, (task, condition, repeat) in enumerate(plan):
-        slot = private / str(index)
-        if (slot / "started").exists():
-            # Never retry a consumed session, even on interrupted measurement.
-            if not (slot / "result.json").is_file():
-                raise ValueError(f"Slot {index} started without a verified result. Inspect before continuing.")
-            result = json.loads((slot / "result.json").read_bytes())
-            receipt = json.loads((slot / "session.json").read_bytes())
-            if ((result["task_id"], result["condition"], result["repeat"]) != (task.task_id, condition, repeat)
-                    or not (slot / "requested").is_file()
-                    or not receipt or any(result[k] != v for k, v in receipt.items())
-                    or result["task_rev"] != task.base_sha or result["status"] != "completed"):
-                raise ValueError("Saved result differs from plan")
-        else:
-            result = run_slot(private, plan, evidence, index)
-            # Only disposable compiler output is removed, after durable measurement.
-            for finished in (slot, slot.with_name(slot.name + "-assessment")):
-                shutil.rmtree(finished / "target")
+    runs = read_study_progress(private, plan, evidence) if resume else []
+    for index in range(len(runs), len(plan)):
+        result = run_slot(private, plan, evidence, index)
+        # Only disposable compiler output is removed, after durable measurement.
+        for finished in (private / str(index), private / f"{index}-assessment"):
+            shutil.rmtree(finished / "target")
         runs.append(result)
     return study_report(evidence, runs)
 

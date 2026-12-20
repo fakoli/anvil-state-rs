@@ -24,8 +24,10 @@ python3 benchmarks/with_without/run.py --live --owner-approved-budget --study-di
 ```
 
 If interrupted, preserve the private directory. Inspect the session receipts
-and setup failures first. The same command with `--resume` skips completed
-slots and refuses to repeat a started slot with no verified result.
+and setup failures first. The same command with `--resume` checks the full
+slot order, receipts, session events, timing and assessments against the
+approved plan before continuing. Gaps, partial records and changed inputs
+stop the run. Keep the original runner and private files intact.
 
 ## Measured T102 pilot · 19 December 2026
 

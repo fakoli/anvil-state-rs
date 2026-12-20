@@ -832,7 +832,8 @@ class FullStudyTest(unittest.TestCase):
         self.enterContext(mock.patch.object(RUNNER, "prepare_controls", return_value=controls))
         self.enterContext(mock.patch.object(RUNNER, "prepare_slots", side_effect=stage))
         self.enterContext(mock.patch.object(RUNNER.shutil, "disk_usage", return_value=mock.Mock(free=100 * 2**30)))
-        return RUNNER.preflight(self.private, pilot=False, owner_approved_budget=True)
+        with mock.patch.object(RUNNER, "utc_now", return_value="2026-12-16T12:00:00Z"):
+            return RUNNER.preflight(self.private, pilot=False, owner_approved_budget=True)
 
     def test_untrusted_preflight_and_workspace_drift_block_first_launch(self):
         plan, evidence = self.prepare()
@@ -844,6 +845,78 @@ class FullStudyTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "inputs"):
             RUNNER.run_slot(self.private, plan, evidence, 0)
         self.assertFalse((self.private / "0/started").exists())
+        self.launch.assert_not_called()
+
+    def saved_slot(self, plan):
+        slot = self.private / "0"
+        task, condition, repeat = plan[0]
+        for name in ("started", "requested", "command-1.log"):
+            (slot / name).touch()
+        receipt = dict(recorded_at="2026-12-17T00:00:00Z", command_count=1, input_tokens=10,
+                       output_tokens=5, cached_input_tokens=8, total_tokens=15)
+        result = dict(receipt, task_id=task.task_id, task_rev=task.base_sha, condition=condition,
+                      repeat=repeat, status="completed", outcome="pass", hidden_tests_passed=True,
+                      changed_rust_sources=True, agent_seconds=6.0, wall_seconds=7.0)
+        events = [
+            dict(event="code_mode_host_ready"),
+            dict(event="turn_requested", model=RUNNER.MODEL, effort=RUNNER.EFFORT, provider="openai",
+                 login="chatgpt", allow_provider_model_fallback=False, instruction_sources=0,
+                 sandbox="workspaceWrite", network_access=False),
+            dict(event="workspace_command", sequence=1),
+            dict(event="usage", inputTokens=10, outputTokens=5, cachedInputTokens=8, totalTokens=15),
+            dict(event="turn_completed", command_count=1),
+            dict(event="timing", agent_seconds=6.0),
+            dict(event="assessment", outcome="pass"),
+        ]
+        for i, event in enumerate(events, 1):
+            event["at"] = f"2026-12-17T00:00:0{i}Z"
+        (slot / "session.json").write_text(json.dumps(receipt))
+        (slot / "result.json").write_text(json.dumps(result))
+        (slot / "events.jsonl").write_text("".join(json.dumps(e) + "\n" for e in events))
+        return receipt, result, events
+
+    def test_resume_rejects_incomplete_or_contradictory_history_before_any_turn(self):
+        plan, evidence = self.prepare()
+        slot = self.private / "0"
+        receipt, result, events = self.saved_slot(plan)
+        self.launch.side_effect = AssertionError("launched after invalid history")
+        for name, data in (
+            ("session.json", dict(total_tokens=15)),
+            ("session.json", dict(receipt, extra=0)),
+            ("result.json", dict(result, hidden_tests_passed=False)),
+            ("result.json", dict(result, status="missing")),
+            ("result.json", dict(result, outcome="test_failure", hidden_tests_passed=False)),
+            ("result.json", dict(result, wall_seconds=999)),
+            ("events.jsonl", []),
+            ("events.jsonl", events[:-1]),
+            ("events.jsonl", [events[0], dict(events[1], login="api"), *events[2:]]),
+            ("events.jsonl", [*events[:3], dict(events[3], totalTokens=16), *events[4:]]),
+            ("events.jsonl", [*events[:2], dict(events[2], at=events[0]["at"]), *events[3:]]),
+            ("events.jsonl", [*events[:4], *events[5:]]),
+            ("events.jsonl", [*events[:5], dict(events[5], agent_seconds=4), events[6]]),
+        ):
+            with self.subTest(file=name, data=data):
+                self.saved_slot(plan)
+                (slot / name).write_text("".join(json.dumps(e) + "\n" for e in data)
+                                         if name == "events.jsonl" else json.dumps(data))
+                with self.assertRaises(ValueError):
+                    RUNNER.live_study(self.private, owner_approved_budget=True, resume=True)
+        for path in ("requested", "started", "events.jsonl", "command-1.log"):
+            self.saved_slot(plan)
+            (slot / path).unlink()
+            with self.subTest(path=path), self.assertRaises(ValueError):
+                RUNNER.live_study(self.private, owner_approved_budget=True, resume=True)
+        self.saved_slot(plan)
+        for path in ("3/started", "4/requested", "5/session.json", "47/target/object"):
+            (self.private / path).touch()
+            with self.subTest(path=path), self.assertRaises(ValueError):
+                RUNNER.live_study(self.private, owner_approved_budget=True, resume=True)
+            (self.private / path).unlink()
+        for changed in (dict(evidence, order=evidence["order"][::-1]),
+                        dict(evidence, approval=dict(evidence["approval"], acknowledged_at=result["recorded_at"]))):
+            (self.private / "preflight.json").write_text(json.dumps(changed))
+            with self.assertRaises(ValueError):
+                RUNNER.live_study(self.private, owner_approved_budget=True, resume=True)
         self.launch.assert_not_called()
 
     def test_matching_pins_and_resume_never_repeat_a_consumed_slot(self):
@@ -862,10 +935,8 @@ class FullStudyTest(unittest.TestCase):
             return next(row for row in rows if row["task_id"] == task.task_id
                         and row["condition"] == condition and row["repeat"] == repeat)
 
-        first = measure(self.private / "0", *plan[0])
-        (self.private / "0/result.json").write_text(json.dumps(first))
-        (self.private / "0/requested").touch()
-        (self.private / "0/session.json").write_text(json.dumps(dict(total_tokens=first["total_tokens"])))
+        _, first, _ = self.saved_slot(plan)
+        rows[0] = first
         self.launch.side_effect = measure
         code, report = RUNNER.live_study(self.private, owner_approved_budget=True, resume=True)
         self.assertEqual(self.launch.call_count, 47)
