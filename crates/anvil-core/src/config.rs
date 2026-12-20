@@ -183,6 +183,9 @@ pub struct ConfigLayer {
     /// Owner-only closing reviewer (`"<program> <model> <effort>"`, `R003`, `T102`).
     #[serde(default)]
     pub closing_reviewer: Option<String>,
+    /// Whether to post commit status via the installed `gh` CLI (`R007`, `T005`; default `false`).
+    #[serde(default)]
+    pub pr_status: Option<bool>,
     /// Environment variable names whose values participate in `R004` check reuse keys.
     #[serde(default)]
     pub check_env: Option<Vec<String>>,
@@ -205,6 +208,9 @@ impl ConfigLayer {
         }
         if self.closing_reviewer.is_some() {
             keys.push("closing_reviewer".to_owned());
+        }
+        if self.pr_status.is_some() {
+            keys.push("pr_status".to_owned());
         }
         keys.sort();
         keys
@@ -244,6 +250,7 @@ impl ConfigLayer {
                 .closing_reviewer
                 .clone()
                 .or_else(|| self.closing_reviewer.clone()),
+            pr_status: higher.pr_status.or(self.pr_status),
             check_env: higher.check_env.clone().or_else(|| self.check_env.clone()),
         }
     }
@@ -415,6 +422,8 @@ pub struct AnvilConfig {
     pub review_scope: String,
     /// Owner-only closing reviewer (`"<program> <model> <effort>"`, `R003`, `T102`).
     pub closing_reviewer: Option<String>,
+    /// Whether to post commit status via the installed `gh` CLI (`R007`, `T005`; default `false`).
+    pub pr_status: bool,
     /// Environment variable names included in `R004` check reuse keys.
     pub check_env: Vec<String>,
 }
@@ -432,6 +441,7 @@ impl Default for AnvilConfig {
             review_command: None,
             review_scope: "labelled".to_owned(),
             closing_reviewer: None,
+            pr_status: false,
             check_env: Vec::new(),
         }
     }
@@ -1029,6 +1039,7 @@ pub fn merge_config_layers(
         review_command: merged.review_command,
         review_scope: merged.review_scope.unwrap_or(defaults.review_scope),
         closing_reviewer: merged.closing_reviewer,
+        pr_status: merged.pr_status.unwrap_or(defaults.pr_status),
         check_env: merged.check_env.unwrap_or(defaults.check_env),
     };
 

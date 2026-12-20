@@ -816,6 +816,8 @@ pub fn submit_automatic_sync(
         request.session_id,
         request.config,
         false,
+        None,
+        None,
         now,
     )
 }
@@ -895,6 +897,8 @@ pub fn submit_automatic(
                 request.session_id,
                 request.config,
                 false,
+                None,
+                None,
                 now,
             );
         }
@@ -1030,6 +1034,7 @@ pub fn run_queued_check_worker(
             .then(a.check_id.cmp(&b.check_id))
     });
 
+    let mut pr_updates: Vec<crate::checks::PrStatusUpdate> = Vec::new();
     for row in rows {
         let latest = store
             .list_pending_checks(Some(&row.task_id))?
@@ -1117,6 +1122,7 @@ pub fn run_queued_check_worker(
             config,
             actor,
             session_id,
+            &mut pr_updates,
             now,
         );
         if run_result.is_err() {
@@ -1143,6 +1149,15 @@ pub fn run_queued_check_worker(
         }
     }
     drop(lock);
+    if config.pr_status || runner_cfg.pr_status {
+        crate::checks::publish_pr_status_and_flush(
+            store,
+            &source_repo_root,
+            runner_cfg,
+            &pr_updates,
+            Timestamp::now().max(now),
+        );
+    }
     // Reuse the existing runner after draining task checks (`v0.6-delivery-closing:T001`, `R001`):
     // perform a non-blocking local landing check without holding `runner.lock` or any task claim.
     if let Err(err) = crate::closing::record_due_reviews_if_landed(
@@ -1169,6 +1184,7 @@ fn execute_and_finalize_worker_row(
     config: &AnvilConfig,
     actor: &ActorId,
     session_id: Option<&str>,
+    pr_updates: &mut Vec<crate::checks::PrStatusUpdate>,
     now: Timestamp,
 ) -> Result<(), Refusal> {
     let active_claim = current
@@ -1278,6 +1294,8 @@ fn execute_and_finalize_worker_row(
         session_id,
         config,
         true,
+        runner_cfg.gh_program_override.as_deref(),
+        Some(pr_updates),
         Timestamp::now().max(now),
     )?;
     Ok(())
@@ -1460,6 +1478,36 @@ fn prepare_automatic_submit(
     Ok((updated_task, active_claim, snapshot))
 }
 
+fn committed_result_seq(
+    events: &[anvil_core::Event],
+    task_id: &TaskId,
+    commit_sha: &str,
+) -> Option<u64> {
+    let target_sha = commit_sha.trim();
+    events
+        .iter()
+        .filter(|event| match &event.payload {
+            anvil_core::EventPayload::CheckCompleted(data) => {
+                data.task_id == *task_id
+                    && data
+                        .commit_sha
+                        .as_deref()
+                        .is_some_and(|sha| sha.trim().eq_ignore_ascii_case(target_sha))
+            }
+            anvil_core::EventPayload::TaskLabelRecorded(data) => {
+                data.task_id == *task_id
+                    && data.label == "review rejected"
+                    && data
+                        .commit_sha
+                        .as_deref()
+                        .is_some_and(|sha| sha.trim().eq_ignore_ascii_case(target_sha))
+            }
+            _ => false,
+        })
+        .map(|event| event.seq)
+        .max()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn finalize_prepared_results(
     store: &Store,
@@ -1476,8 +1524,41 @@ fn finalize_prepared_results(
     session_id: Option<&str>,
     config: &AnvilConfig,
     holds_runner_lock: bool,
+    gh_program_override: Option<&Path>,
+    pr_updates: Option<&mut Vec<crate::checks::PrStatusUpdate>>,
     now: Timestamp,
 ) -> Result<AutoSubmitOutcome, Refusal> {
+    let record_pr_outcome =
+        |passed: bool,
+         check_count: usize,
+         persisted_seq: Option<u64>,
+         updates: Option<&mut Vec<crate::checks::PrStatusUpdate>>| {
+            if let Some(list) = updates {
+                list.push((
+                    task.task_id.clone(),
+                    commit_sha.to_owned(),
+                    passed,
+                    check_count,
+                    persisted_seq,
+                ));
+            } else if config.pr_status && !holds_runner_lock {
+                let mut pr_cfg = CheckRunnerConfig::from_anvil_config(config);
+                pr_cfg.gh_program_override = gh_program_override.map(Path::to_path_buf);
+                crate::checks::publish_pr_status_and_flush(
+                    store,
+                    source_repo_dir,
+                    &pr_cfg,
+                    &[(
+                        task.task_id.clone(),
+                        commit_sha.to_owned(),
+                        passed,
+                        check_count,
+                        persisted_seq,
+                    )],
+                    now,
+                );
+            }
+        };
     let summaries: Vec<AutoCheckSummary> = prepared_results
         .iter()
         .map(|p| AutoCheckSummary::from_completed(&p.completed, p.reused))
@@ -1561,7 +1642,7 @@ fn finalize_prepared_results(
                 if task.status == TaskStatus::Done {
                     let lease_ttl = i64::try_from(config.default_lease_secs).unwrap_or(1800);
                     let max_age = DEFAULT_MAX_CLAIM_AGE_SECS.max(lease_ttl);
-                    let (new_claim_id, _) = store
+                    let (new_claim_id, events) = store
                         .commit_automatic_submit_reopen_on_failure_with_labels(
                             &task.task_id,
                             Some(task.revision),
@@ -1582,6 +1663,8 @@ fn finalize_prepared_results(
                     for notice in deferred.pending_notices {
                         crate::record_notice_or_warn(store.state_dir(), notice, now);
                     }
+                    let seq = committed_result_seq(&events, &task.task_id, commit_sha);
+                    record_pr_outcome(false, summaries.len(), seq, pr_updates);
                     let (status, returned_to_claimed) = if new_claim_id.is_some() {
                         (TaskStatus::Claimed, true)
                     } else {
@@ -1599,7 +1682,7 @@ fn finalize_prepared_results(
                     });
                 }
 
-                store.commit_automatic_submit_failure_with_labels(
+                let events = store.commit_automatic_submit_failure_with_labels(
                     &task.task_id,
                     active_claim.map(|c| &c.claim_id),
                     Some(task.revision),
@@ -1612,6 +1695,8 @@ fn finalize_prepared_results(
                 for notice in deferred.pending_notices {
                     crate::record_notice_or_warn(store.state_dir(), notice, now);
                 }
+                let seq = committed_result_seq(&events, &task.task_id, commit_sha);
+                record_pr_outcome(false, summaries.len(), seq, pr_updates);
                 return Ok(AutoSubmitOutcome::Failed {
                     task_id: task.task_id.clone(),
                     claim_id: active_claim.map(|c| c.claim_id.clone()),
@@ -1627,7 +1712,7 @@ fn finalize_prepared_results(
             pending_notices = deferred.pending_notices;
         }
 
-        store.commit_automatic_submit_pass_with_labels(
+        let events = store.commit_automatic_submit_pass_with_labels(
             &task.task_id,
             active_claim.map(|c| &c.claim_id),
             Some(task.revision),
@@ -1639,6 +1724,8 @@ fn finalize_prepared_results(
         for notice in pending_notices {
             crate::record_notice_or_warn(store.state_dir(), notice, now);
         }
+        let seq = committed_result_seq(&events, &task.task_id, commit_sha);
+        record_pr_outcome(true, summaries.len(), seq, pr_updates);
         let added_checks = store.list_added_checks(&task.task_id)?;
         return Ok(AutoSubmitOutcome::Done {
             task_id: task.task_id.clone(),
@@ -1654,7 +1741,7 @@ fn finalize_prepared_results(
     if task.status == TaskStatus::Done {
         let lease_ttl = i64::try_from(config.default_lease_secs).unwrap_or(1800);
         let max_age = DEFAULT_MAX_CLAIM_AGE_SECS.max(lease_ttl);
-        let (new_claim_id, _) = store.commit_automatic_submit_reopen_on_failure_with_labels(
+        let (new_claim_id, events) = store.commit_automatic_submit_reopen_on_failure_with_labels(
             &task.task_id,
             Some(task.revision),
             completed_payloads,
@@ -1671,6 +1758,8 @@ fn finalize_prepared_results(
             actor.clone(),
             now,
         )?;
+        let seq = committed_result_seq(&events, &task.task_id, commit_sha);
+        record_pr_outcome(false, summaries.len(), seq, pr_updates);
         let (status, returned_to_claimed) = if new_claim_id.is_some() {
             (TaskStatus::Claimed, true)
         } else {
@@ -1688,7 +1777,7 @@ fn finalize_prepared_results(
         });
     }
 
-    store.commit_automatic_submit_failure_with_labels(
+    let events = store.commit_automatic_submit_failure_with_labels(
         &task.task_id,
         active_claim.map(|c| &c.claim_id),
         Some(task.revision),
@@ -1698,6 +1787,8 @@ fn finalize_prepared_results(
         actor.clone(),
         now,
     )?;
+    let seq = committed_result_seq(&events, &task.task_id, commit_sha);
+    record_pr_outcome(false, summaries.len(), seq, pr_updates);
 
     // `commit_automatic_submit_failure` atomically applies the R009 3-refusal auto-blocking rule
     // inside `state.lock` before marking `pending_checks` as `Completed` (`F07`).

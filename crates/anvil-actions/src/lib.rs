@@ -14,6 +14,7 @@ pub mod closing;
 pub mod findings;
 pub mod judge;
 pub mod plan;
+pub mod pr_status;
 pub mod questions;
 pub mod release;
 pub mod submit;

@@ -775,6 +775,14 @@ fn handle_status(
             }
         }
     }
+    if !anvil_actions::is_closing_process() {
+        let _ = anvil_actions::pr_status::maybe_flush_deferred_pr_statuses(
+            &ws.state_dir,
+            &ws.repo_root,
+            &ws.config,
+            now,
+        );
+    }
 
     let store = if recovery_attempted {
         open_lookup(ws)?
