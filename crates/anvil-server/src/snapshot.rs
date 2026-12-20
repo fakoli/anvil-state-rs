@@ -3852,9 +3852,12 @@ fn build_prd_delivery_status(
         .filter(|t| t.prd_id == *prd_id && !t.unplanned && !t.closing_review)
         .collect();
     let has_done = planned_tasks.iter().any(|t| t.status == TaskStatus::Done);
-    let all_finished = planned_tasks
-        .iter()
-        .all(|t| matches!(t.status, TaskStatus::Done | TaskStatus::Withdrawn));
+    let all_finished = planned_tasks.iter().all(|t| {
+        matches!(
+            t.status,
+            TaskStatus::Done | TaskStatus::Withdrawn | TaskStatus::Closed
+        )
+    });
 
     if prd_status != "approved" || !has_done || !all_finished {
         return Ok(PrdDeliveryStatusV2 {
