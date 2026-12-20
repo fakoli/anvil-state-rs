@@ -10637,3 +10637,356 @@ async fn t107_closing_delivery_projection_inbox_and_authenticated_owner_decision
         decisions_before_dup
     );
 }
+
+#[tokio::test]
+async fn t107_questions_inbox_and_authenticated_answer_api() {
+    use anvil_actions::questions::{self, AskRequest};
+    use anvil_core::{ClaimId, Event, EventPayload};
+    use anvil_protocol::v2::{QuestionAnswerDecisionV2, QuestionAnswerOutcomeV2};
+    use anvil_store::{ClaimIdentity, ClaimTaskInput};
+    use serde_json::json;
+
+    let h = TestHarness::new();
+    let store = Store::open(&h.state_dir).unwrap();
+    let now = Timestamp::now();
+    let agent = ActorId::new("agent:builder").unwrap();
+
+    // Pick 3 ready tasks from the test harness (or transition drafted/reviewed to ready).
+    let tasks: Vec<_> = store.list_tasks().unwrap().into_iter().take(3).collect();
+    assert!(tasks.len() >= 2, "harness must provide at least 2 tasks");
+    for t in &tasks {
+        match t.status {
+            TaskStatus::Drafted => {
+                store
+                    .transition_task(&t.task_id, TaskStatus::Reviewed, None, h.actor.clone(), now)
+                    .unwrap();
+                store
+                    .transition_task(&t.task_id, TaskStatus::Ready, None, h.actor.clone(), now)
+                    .unwrap();
+            }
+            TaskStatus::Reviewed => {
+                store
+                    .transition_task(&t.task_id, TaskStatus::Ready, None, h.actor.clone(), now)
+                    .unwrap();
+            }
+            _ => {}
+        }
+    }
+
+    // 1. Agent claims task[0] and asks WITH assumption (Q-1).
+    let t_assumed = &tasks[0].task_id;
+    let claim0 = ClaimId::new("CLM-q00000000001").unwrap();
+    store
+        .claim_task(ClaimTaskInput {
+            task_id: t_assumed.clone(),
+            claim_id: claim0,
+            holder: agent.clone(),
+            lease_ttl_secs: 3600,
+            max_claim_age_secs: 14400,
+            identity: ClaimIdentity::default(),
+            now,
+        })
+        .unwrap();
+    let q_assumed = questions::ask(
+        &store,
+        AskRequest {
+            task_id: t_assumed.clone(),
+            question: "Should open questions show before blocked tasks?".to_owned(),
+            assumption: Some("Yes, list questions first.".to_owned()),
+            actor: agent.clone(),
+            session_id: None,
+            now,
+        },
+    )
+    .unwrap();
+    assert!(!q_assumed.blocked_task);
+
+    // 2. Agent claims task[1] and asks WITHOUT assumption (Q-2) -> blocks task and releases claim.
+    let t_blocked = &tasks[1].task_id;
+    let claim1 = ClaimId::new("CLM-q00000000002").unwrap();
+    store
+        .claim_task(ClaimTaskInput {
+            task_id: t_blocked.clone(),
+            claim_id: claim1,
+            holder: agent.clone(),
+            lease_ttl_secs: 3600,
+            max_claim_age_secs: 14400,
+            identity: ClaimIdentity::default(),
+            now,
+        })
+        .unwrap();
+    let q_blocked = questions::ask(
+        &store,
+        AskRequest {
+            task_id: t_blocked.clone(),
+            question: "Which default timeout should the client use?".to_owned(),
+            assumption: None,
+            actor: agent.clone(),
+            session_id: None,
+            now,
+        },
+    )
+    .unwrap();
+    assert!(q_blocked.blocked_task);
+    assert_eq!(store.get_task(t_blocked).unwrap().status, TaskStatus::Blocked);
+
+    // 3. Server actor asks Q-3 on task[2] (if present) to verify self-answer rejection.
+    let server_q = if let Some(t2) = tasks.get(2) {
+        let claim2 = ClaimId::new("CLM-q00000000003").unwrap();
+        store
+            .claim_task(ClaimTaskInput {
+                task_id: t2.task_id.clone(),
+                claim_id: claim2,
+                holder: h.actor.clone(),
+                lease_ttl_secs: 3600,
+                max_claim_age_secs: 14400,
+                identity: ClaimIdentity::default(),
+                now,
+            })
+            .unwrap();
+        Some(
+            questions::ask(
+                &store,
+                AskRequest {
+                    task_id: t2.task_id.clone(),
+                    question: "Self-asked question check?".to_owned(),
+                    assumption: Some("Should fail self-answer.".to_owned()),
+                    actor: h.actor.clone(),
+                    session_id: None,
+                    now,
+                },
+            )
+            .unwrap(),
+        )
+    } else {
+        None
+    };
+
+    let server = h.build_server(true);
+    let csrf = server.csrf_token().unwrap().to_owned();
+
+    // 4. GET /api/v2/inbox exposes unanswered questions & count.
+    let (st_inbox, inbox): (_, InboxResponseV2) = read_json(
+        server
+            .router()
+            .oneshot(get_req("/api/v2/inbox"))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st_inbox, StatusCode::OK);
+    let expected_open = if server_q.is_some() { 3 } else { 2 };
+    assert_eq!(inbox.summary.question_count, expected_open as u64);
+    assert_eq!(inbox.questions.len(), expected_open);
+    assert!(
+        inbox
+            .questions
+            .iter()
+            .any(|q| q.question_id == q_assumed.question_id
+                && q.assumption.as_deref() == Some("Yes, list questions first.")
+                && !q.blocked_task)
+    );
+    assert!(
+        inbox
+            .questions
+            .iter()
+            .any(|q| q.question_id == q_blocked.question_id
+                && q.assumption.is_none()
+                && q.blocked_task)
+    );
+
+    // 5. Security & validation refusals before recording any event.
+    let q1_url = format!(
+        "/api/v2/repositories/{}/questions/{}/answer",
+        h.repo_id, q_assumed.question_id
+    );
+    let q2_url = format!(
+        "/api/v2/repositories/{}/questions/{}/answer",
+        h.repo_id, q_blocked.question_id
+    );
+    let valid_q1 = json!({
+        "decision": "agree",
+        "answer": "Yes, list questions first."
+    });
+
+    // 5a. Missing CSRF -> 403 Forbidden.
+    let no_csrf_req = Request::builder()
+        .method(Method::POST)
+        .uri(&q1_url)
+        .header(header::HOST, "127.0.0.1:8787")
+        .header(header::ORIGIN, "http://127.0.0.1:8787")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(valid_q1.to_string()))
+        .unwrap();
+    let no_csrf_resp = server.router().oneshot(no_csrf_req).await.unwrap();
+    assert_eq!(no_csrf_resp.status(), StatusCode::FORBIDDEN);
+
+    // 5b. Read-only server -> 403 Forbidden.
+    let ro_server = h.build_server(false);
+    let ro_resp = ro_server
+        .router()
+        .oneshot(post_json_req(&q1_url, &csrf, &valid_q1))
+        .await
+        .unwrap();
+    assert_eq!(ro_resp.status(), StatusCode::FORBIDDEN);
+
+    // 5c. Invalid decision / blank answer / unknown field -> 400 Bad Request.
+    for bad_body in [
+        json!({ "decision": "maybe", "answer": "Unclear" }),
+        json!({ "decision": "agree", "answer": "   " }),
+        json!({ "decision": "agree", "answer": "Ok", "extra": true }),
+    ] {
+        let (st_bad, _): (_, ApiV2ErrorEnvelope) = read_json(
+            server
+                .router()
+                .oneshot(post_json_req(&q1_url, &csrf, &bad_body))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert!(
+            st_bad == StatusCode::BAD_REQUEST || st_bad == StatusCode::UNPROCESSABLE_ENTITY,
+            "expected 400/422 for {bad_body}, got {st_bad}"
+        );
+    }
+
+    // 5d. Disagree on a question without an assumption -> 400 Bad Request.
+    let (st_no_assume, _): (_, ApiV2ErrorEnvelope) = read_json(
+        server
+            .router()
+            .oneshot(post_json_req(
+                &q2_url,
+                &csrf,
+                &json!({ "decision": "disagree", "answer": "Use 30s." }),
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st_no_assume, StatusCode::BAD_REQUEST);
+
+    // 5e. Self-answer rejected -> 400 Bad Request.
+    if let Some(sq) = &server_q {
+        let sq_url = format!(
+            "/api/v2/repositories/{}/questions/{}/answer",
+            h.repo_id, sq.question_id
+        );
+        let (st_self, _): (_, ApiV2ErrorEnvelope) = read_json(
+            server
+                .router()
+                .oneshot(post_json_req(
+                    &sq_url,
+                    &csrf,
+                    &json!({ "decision": "agree", "answer": "Self reply." }),
+                ))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_self, StatusCode::BAD_REQUEST);
+    }
+
+    // 5f. Unknown question -> 404 Not Found.
+    let missing_url = format!("/api/v2/repositories/{}/questions/Q-999/answer", h.repo_id);
+    let (st_404, _): (_, ApiV2ErrorEnvelope) = read_json(
+        server
+            .router()
+            .oneshot(post_json_req(&missing_url, &csrf, &valid_q1))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st_404, StatusCode::NOT_FOUND);
+
+    // 6. Owner disagrees on Q-1 (held task) -> 200 OK, notifies holder, writes TaskQuestionAnswered.
+    let (st_q1, out_q1): (_, QuestionAnswerOutcomeV2) = read_json(
+        server
+            .router()
+            .oneshot(post_json_req(
+                &q1_url,
+                &csrf,
+                &json!({
+                    "decision": "disagree",
+                    "answer": "Show blocked tasks first."
+                }),
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st_q1, StatusCode::OK);
+    assert_eq!(out_q1.question_id, q_assumed.question_id);
+    assert_eq!(out_q1.task_id, t_assumed.to_string());
+    assert_eq!(out_q1.decision, QuestionAnswerDecisionV2::Disagree);
+    assert!(out_q1.disagrees);
+    assert!(out_q1.notified_holder);
+    assert!(!out_q1.reopened_to_ready);
+    assert!(out_q1.follow_up_task_id.is_none());
+
+    // Confirm same event schema as CLI is persisted.
+    let read_answered_for = |qid: &str| {
+        std::fs::read_to_string(store.events_log_path())
+            .unwrap()
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Event>(line).ok())
+            .filter_map(|e| match e.payload {
+                EventPayload::TaskQuestionAnswered(data) if data.question_id == qid => Some(data),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let answered_events = read_answered_for(&q_assumed.question_id);
+    assert_eq!(answered_events.len(), 1);
+    assert_eq!(answered_events[0].answer, "Show blocked tasks first.");
+    assert!(answered_events[0].disagrees);
+
+    // 7. Repeating answer on Q-1 -> 409 Conflict without recording a second event.
+    let (st_dup, err_dup): (_, ApiV2ErrorEnvelope) = read_json(
+        server
+            .router()
+            .oneshot(post_json_req(&q1_url, &csrf, &valid_q1))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st_dup, StatusCode::CONFLICT);
+    assert_eq!(err_dup.error.code, "question_already_answered");
+    assert_eq!(read_answered_for(&q_assumed.question_id).len(), 1);
+
+    // 8. Owner answers blocked Q-2 with agree -> 200 OK, task reopens to Ready, removed from inbox.
+    let (st_q2, out_q2): (_, QuestionAnswerOutcomeV2) = read_json(
+        server
+            .router()
+            .oneshot(post_json_req(
+                &q2_url,
+                &csrf,
+                &json!({
+                    "decision": "agree",
+                    "answer": "Use 30 seconds."
+                }),
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st_q2, StatusCode::OK);
+    assert_eq!(out_q2.question_id, q_blocked.question_id);
+    assert!(!out_q2.disagrees);
+    assert!(out_q2.reopened_to_ready);
+    assert_eq!(store.get_task(t_blocked).unwrap().status, TaskStatus::Ready);
+
+    let (_, inbox_after): (_, InboxResponseV2) = read_json(
+        server
+            .router()
+            .oneshot(get_req("/api/v2/inbox"))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert!(
+        inbox_after
+            .questions
+            .iter()
+            .all(|q| q.question_id != q_assumed.question_id && q.question_id != q_blocked.question_id)
+    );
+}
