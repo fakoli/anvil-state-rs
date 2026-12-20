@@ -2320,6 +2320,16 @@ fn gap_plan_9_install_wires_supported_hooks_preserves_siblings_avoids_duplicates
           }
         ]
       }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "custom-notify --done"
+          }
+        ]
+      }
     ]
   }
 }
@@ -2330,9 +2340,10 @@ fn gap_plan_9_install_wires_supported_hooks_preserves_siblings_avoids_duplicates
         assert_eq!(first["hooks"]["status"], "supported");
         assert_eq!(first["hooks"]["action"], "merged");
         let lines = first["hooks"]["installed_lines"].as_array().unwrap();
-        assert_eq!(lines.len(), 2);
+        assert_eq!(lines.len(), 3);
         assert!(lines[0].as_str().unwrap().ends_with(" hook pre-edit"));
         assert!(lines[1].as_str().unwrap().ends_with(" hook post-edit"));
+        assert!(lines[2].as_str().unwrap().ends_with(" hook stop-gate"));
 
         let live: Value =
             serde_json::from_str(&fs::read_to_string(&settings_path).unwrap()).unwrap();
@@ -2349,6 +2360,25 @@ fn gap_plan_9_install_wires_supported_hooks_preserves_siblings_avoids_duplicates
             "/usr/local/bin/other-tool hook pre-edit"
         );
         assert_eq!(live["hooks"]["PostToolUse"].as_array().unwrap().len(), 1);
+        let stops = live["hooks"]["Stop"].as_array().unwrap();
+        assert_eq!(
+            stops.len(),
+            2,
+            "must preserve sibling Stop hook + add Anvil: {live}"
+        );
+        assert_eq!(stops[0]["hooks"][0]["command"], "custom-notify --done");
+        assert!(
+            stops[1].get("matcher").is_none(),
+            "Claude Code Stop hook must omit matcher: {live}"
+        );
+        assert_eq!(stops[1]["hooks"][0]["type"], "command");
+        assert!(
+            stops[1]["hooks"][0]["command"]
+                .as_str()
+                .unwrap()
+                .ends_with(" hook stop-gate"),
+            "unexpected Claude Code Stop command: {live}"
+        );
 
         // Second run: 0 duplicates, 0 changes!
         let second = run_json_ok(&home, &project, &["install", "claude-code", "--write"], &[]);
@@ -2358,6 +2388,7 @@ fn gap_plan_9_install_wires_supported_hooks_preserves_siblings_avoids_duplicates
             serde_json::from_str(&fs::read_to_string(&settings_path).unwrap()).unwrap();
         assert_eq!(live2["hooks"]["PreToolUse"].as_array().unwrap().len(), 2);
         assert_eq!(live2["hooks"]["PostToolUse"].as_array().unwrap().len(), 1);
+        assert_eq!(live2["hooks"]["Stop"].as_array().unwrap().len(), 2);
 
         // Rollback restores original bytes identically!
         run_json_ok(
@@ -2414,7 +2445,8 @@ fn gap_plan_9_install_wires_supported_hooks_preserves_siblings_avoids_duplicates
         );
         assert!(
             !after_str.contains("anvil-rs hook pre-edit")
-                && !after_str.contains("anvil-rs hook post-edit"),
+                && !after_str.contains("anvil-rs hook post-edit")
+                && !after_str.contains("anvil-rs hook stop-gate"),
             "Anvil hooks must be removed on --rollback: {after_str}"
         );
 
@@ -2459,9 +2491,13 @@ fn gap_plan_9_install_wires_supported_hooks_preserves_siblings_avoids_duplicates
             "empty/whitespace settings.json must restore byte-identically on rollback"
         );
 
-        // Pre-existing empty `"hooks": {}` and empty managed `"PreToolUse": []` restore
+        // Pre-existing empty `"hooks": {}` and empty managed arrays restore
         // byte-identically on unmodified rollback (R2 F1).
-        for empty_hooks_bytes in ["{\"hooks\": {}}\n", "{\"hooks\": {\"PreToolUse\": []}}\n"] {
+        for empty_hooks_bytes in [
+            "{\"hooks\": {}}\n",
+            "{\"hooks\": {\"PreToolUse\": []}}\n",
+            "{\"hooks\": {\"Stop\": []}}\n",
+        ] {
             fs::write(&settings_path, empty_hooks_bytes).unwrap();
             run_json_ok(&home, &project, &["install", "claude-code", "--write"], &[]);
             let rb = run_json_ok(
@@ -2531,6 +2567,19 @@ fn gap_plan_9_install_wires_supported_hooks_preserves_siblings_avoids_duplicates
                 "unexpected {event} command: {live}"
             );
         }
+        // Antigravity Stop hook MUST be a flat handler array (no matcher/hooks wrapper).
+        let agy_stops = live["anvil-rs"]["Stop"].as_array().unwrap();
+        assert_eq!(agy_stops.len(), 1, "expected 1 flat Stop handler: {live}");
+        assert!(agy_stops[0].get("matcher").is_none());
+        assert!(agy_stops[0].get("hooks").is_none());
+        assert_eq!(agy_stops[0]["type"], "command");
+        assert!(
+            agy_stops[0]["command"]
+                .as_str()
+                .unwrap()
+                .ends_with(" hook stop-gate"),
+            "unexpected Antigravity Stop command: {live}"
+        );
         run_json_ok(
             &home,
             &project,
@@ -2546,6 +2595,14 @@ fn gap_plan_9_install_wires_supported_hooks_preserves_siblings_avoids_duplicates
         // binary paths in place with zero duplicates, and restores byte-identically on rollback.
         fs::create_dir_all(home.join(".gemini/config")).unwrap();
         let original_bytes = r#"{
+  "anvil-rs": {
+    "Stop": [
+      {
+        "type": "command",
+        "command": "custom-stop-notify --done"
+      }
+    ]
+  },
   "lint-checker": {
     "PostToolUse": [
       {
@@ -2575,7 +2632,7 @@ fn gap_plan_9_install_wires_supported_hooks_preserves_siblings_avoids_duplicates
         assert_eq!(first["hooks"]["action"], "merged");
         assert_eq!(
             first["hooks"]["installed_lines"].as_array().unwrap().len(),
-            2
+            3
         );
 
         let live: Value = serde_json::from_str(&fs::read_to_string(&hooks_path).unwrap()).unwrap();
@@ -2588,6 +2645,20 @@ fn gap_plan_9_install_wires_supported_hooks_preserves_siblings_avoids_duplicates
         assert_eq!(legacy_pre[0]["command"], "user-guard --strict");
         assert_eq!(live["anvil-rs"]["PreToolUse"].as_array().unwrap().len(), 1);
         assert_eq!(live["anvil-rs"]["PostToolUse"].as_array().unwrap().len(), 1);
+        let agy_stops_2b = live["anvil-rs"]["Stop"].as_array().unwrap();
+        assert_eq!(
+            agy_stops_2b.len(),
+            2,
+            "must preserve sibling Stop hook + add Anvil: {live}"
+        );
+        assert_eq!(agy_stops_2b[0]["command"], "custom-stop-notify --done");
+        assert!(
+            agy_stops_2b[1]["command"]
+                .as_str()
+                .unwrap()
+                .ends_with(" hook stop-gate"),
+            "unexpected Antigravity Stop command: {live}"
+        );
 
         // Second run: 0 duplicates, 0 changes!
         let second = run_json_ok(&home, &project, &["install", "antigravity", "--write"], &[]);
@@ -2643,6 +2714,12 @@ fn gap_plan_9_install_wires_supported_hooks_preserves_siblings_avoids_duplicates
                 && pre_cmd.contains(&expected_alt_bin)
                 && pre_cmd.ends_with(" hook pre-edit"),
             "expected normalized updated binary path ({expected_alt_bin}) in PreToolUse: {updated}"
+        );
+        assert_eq!(updated["anvil-rs"]["Stop"].as_array().unwrap().len(), 2);
+        let stop_cmd = updated["anvil-rs"]["Stop"][1]["command"].as_str().unwrap();
+        assert!(
+            stop_cmd.contains(&expected_alt_bin) && stop_cmd.ends_with(" hook stop-gate"),
+            "expected updated binary path ({expected_alt_bin}) in Stop: {updated}"
         );
 
         // Rollback restores original bytes identically!
@@ -2760,6 +2837,7 @@ fn gap_plan_9_install_wires_supported_hooks_preserves_siblings_avoids_duplicates
             "{\"hooks\": {\"pre_write_code\": []}}\n",
             "{\"anvil-rs\": {}}\n",
             "{\"anvil-rs\": {\"PreToolUse\": []}}\n",
+            "{\"anvil-rs\": {\"Stop\": []}}\n",
         ] {
             fs::write(&hooks_path, empty_hooks_bytes).unwrap();
             run_json_ok(&home, &project, &["install", "antigravity", "--write"], &[]);
@@ -2799,9 +2877,16 @@ fn gap_plan_9_install_wires_supported_hooks_preserves_siblings_avoids_duplicates
         let env = [("PATH", stubs.to_str().unwrap())];
         let res = run_json_ok(&home, &project, &["install", target, "--write"], &env);
         assert_eq!(res["hooks"]["status"], "unsupported", "{target}: {res}");
+        let limitations = res["hooks"]["limitations"].as_array().unwrap();
         assert!(
-            !res["hooks"]["limitations"].as_array().unwrap().is_empty(),
+            !limitations.is_empty(),
             "{target} must report explicit hook limitations: {res}"
+        );
+        assert!(
+            limitations
+                .iter()
+                .any(|l| l.as_str().unwrap_or("").contains("Stop")),
+            "{target} limitations must explicitly mention Stop hook: {res}"
         );
         assert!(!project.join(".claude/settings.json").exists());
         assert!(!home.join(".gemini/config/hooks.json").exists());

@@ -1,5 +1,5 @@
 //! Honest `<10 ms` native hooks (`session-start`, `pre-edit`, `post-edit`,
-//! `heartbeat`, `smoke`) and opt-in strictly read-only `stop-gate` (`R004`, `T002`).
+//! `heartbeat`, `smoke`) and strictly read-only `stop-gate` (`R004`, `T002`, `R009`, `T006`).
 //!
 //! Contract invariants:
 //! - Hook-based test-result capture is retired; use `anvil-rs submit`.
@@ -11,20 +11,24 @@
 //!   file cannot be written) instead of returning silent `Ok(())`.
 //! - Outside an initialized workspace, hooks emit **zero bytes** on stdout and stderr.
 //! - `hook stop-gate` opens SQLite strictly read-only (`SQLITE_OPEN_READ_ONLY` +
-//!   `PRAGMA query_only = ON`).
+//!   `PRAGMA query_only = ON`), reminds at most once per claim (tracked in `stop-reminders.json`),
+//!   skips claims with a queued or running check, and records a notice on missing/unreadable state.
 
-use std::collections::BTreeSet;
-use std::fs;
-use std::io::{IsTerminal, Read};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, OpenOptions};
+use std::io::{IsTerminal, Read, Write};
+#[cfg(unix)]
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use anvil_actions::claims;
 use anvil_actions::submit::build_task_evidence_contract;
 use anvil_core::{
-    ActorId, ClaimId, EvidenceCategory, EvidenceGateSubmission, NoticeInput, NoticeKind, PrdId,
-    Timestamp, WorktreeKind, claim_paths_overlap, normalize_conflict_path, preview_evidence_gate,
-    record_notice, redact_json_value, redact_text,
+    ActorId, ClaimId, EvidenceCategory, EvidenceGateSubmission, NoticeInput, NoticeKind,
+    PendingCheckStatus, PrdId, Timestamp, WorktreeKind, claim_paths_overlap,
+    normalize_conflict_path, preview_evidence_gate, record_notice, redact_json_value, redact_text,
 };
 use anvil_store::{
     ClaimView, ReadOnlyStore, RecordProgressInput, RenewClaimInput, STATE_DB_FILENAME, Store,
@@ -42,6 +46,11 @@ use crate::workspace::{
 
 const MAX_HOOK_STDIN_BYTES: usize = 1024 * 1024;
 const MAX_SUMMARY_CHARS: usize = 200;
+const STOP_REMINDERS_FILENAME: &str = "stop-reminders.json";
+const STOP_REMINDERS_LOCK_FILENAME: &str = "stop-reminders.lock";
+const MAX_STOP_REMINDERS_BYTES: u64 = 256 * 1024;
+
+static REMINDER_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Args)]
 pub struct HookArgs {
@@ -57,7 +66,7 @@ pub enum HookCommand {
     PreEdit,
     /// Coalesced single-invocation post-edit hook (file-change progress + lease renewal).
     PostEdit,
-    /// Strictly opt-in read-only stop hook (exits 0 continue / 2 block).
+    /// Strictly read-only stop reminder hook (reminds once per claim; allows on second stop or running check).
     StopGate,
     /// Standalone silent progress-gated lease heartbeat.
     Heartbeat,
@@ -111,12 +120,6 @@ pub fn handle_hook(
             HookCommand::StopGate | HookCommand::Smoke => CommandOutput::silent(0),
         });
     }
-    if matches!(args.action, HookCommand::StopGate)
-        && payload.get("stop_hook_active").and_then(Value::as_bool) == Some(true)
-    {
-        // Never re-block a continuation triggered by the gate itself.
-        return Ok(CommandOutput::silent(0));
-    }
     let target_file = extract_file_path(payload);
     let target = match args.action {
         HookCommand::PreEdit | HookCommand::PostEdit => {
@@ -129,6 +132,10 @@ pub fn handle_hook(
     };
     if !is_initialized_state_dir(&ws.state_dir) {
         return Ok(CommandOutput::silent(0));
+    }
+    if matches!(args.action, HookCommand::StopGate) && is_stop_continuation(payload) {
+        // Never re-block a continuation triggered by the gate itself.
+        return Ok(hook_ack(antigravity, None));
     }
     if let Some(error) = config_error {
         return Err(error.into());
@@ -158,7 +165,14 @@ pub fn handle_hook(
             handle_heartbeat(&ws, global, payload, now);
             Ok(hook_ack(antigravity, None))
         }
-        HookCommand::StopGate => Ok(handle_stop_gate(&ws, global, payload)),
+        HookCommand::StopGate => Ok(handle_stop_gate(
+            &ws,
+            global,
+            &stdin_state,
+            payload,
+            antigravity,
+            now,
+        )),
     }
 }
 
@@ -643,13 +657,183 @@ fn handle_heartbeat(
     }
 }
 
+struct IncompleteClaim {
+    task_id: String,
+    claim_id: String,
+    generation: u64,
+    missing: Vec<String>,
+}
+
+impl IncompleteClaim {
+    fn reminder_key(&self) -> String {
+        format!("{}:{}", self.claim_id, self.generation)
+    }
+}
+
+fn is_stop_continuation(payload: &Map<String, Value>) -> bool {
+    payload.get("stop_hook_active").and_then(Value::as_bool) == Some(true)
+        || payload.get("continuationActive").and_then(Value::as_bool) == Some(true)
+}
+
+fn is_non_normal_stop_termination(payload: &Map<String, Value>) -> bool {
+    payload
+        .get("terminationReason")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_some_and(|reason| reason != "NO_TOOL_CALL")
+}
+
+fn load_stop_reminders(state_dir: &Path) -> Result<BTreeMap<String, String>, String> {
+    let path = state_dir.join(STOP_REMINDERS_FILENAME);
+    let meta = match fs::symlink_metadata(&path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+        Err(err) => return Err(err.to_string()),
+    };
+    if !meta.is_file() {
+        return Err("non-regular file".to_owned());
+    }
+    if meta.len() > MAX_STOP_REMINDERS_BYTES {
+        return Err("file exceeds size limit".to_owned());
+    }
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    opts.custom_flags(libc_o_nofollow());
+    let file = opts.open(&path).map_err(|err| err.to_string())?;
+    let mut buf = Vec::new();
+    file.take(MAX_STOP_REMINDERS_BYTES.saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|err| err.to_string())?;
+    if u64::try_from(buf.len()).unwrap_or(u64::MAX) > MAX_STOP_REMINDERS_BYTES {
+        return Err("file exceeds size limit".to_owned());
+    }
+    if buf.iter().all(|b| b.is_ascii_whitespace()) {
+        return Ok(BTreeMap::new());
+    }
+    serde_json::from_slice(&buf).map_err(|err| err.to_string())
+}
+
+#[cfg(unix)]
+const fn libc_o_nofollow() -> i32 {
+    // O_NOFOLLOW is 0x20000 on Linux x86_64/aarch64 and 0x100 on macOS/BSD.
+    #[cfg(target_os = "macos")]
+    {
+        0x0100
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        0x0002_0000
+    }
+}
+
+fn list_active_claim_keys_readonly(state_dir: &Path) -> Result<BTreeSet<String>, CliError> {
+    let ro = ReadOnlyStore::open(state_dir)?;
+    let keys = ro
+        .list_active_claims()?
+        .into_iter()
+        .map(|c| format!("{}:{}", c.claim_id, c.generation))
+        .collect();
+    Ok(keys)
+}
+
+fn acquire_stop_reminders_lock(state_dir: &Path) -> Result<fs::File, String> {
+    let lock_path = state_dir.join(STOP_REMINDERS_LOCK_FILENAME);
+    if let Ok(meta) = fs::symlink_metadata(&lock_path)
+        && !meta.is_file()
+    {
+        return Err("lockfile is not a regular file".to_owned());
+    }
+    let mut opts = OpenOptions::new();
+    opts.create(true).read(true).write(true);
+    #[cfg(unix)]
+    {
+        opts.mode(0o600);
+        opts.custom_flags(libc_o_nofollow());
+    }
+    let file = opts.open(&lock_path).map_err(|err| err.to_string())?;
+    if !file.metadata().map_err(|err| err.to_string())?.is_file() {
+        return Err("lockfile is not a regular file".to_owned());
+    }
+    file.lock().map_err(|err| err.to_string())?;
+    Ok(file)
+}
+
+fn save_stop_reminders(
+    state_dir: &Path,
+    reminders: &BTreeMap<String, String>,
+) -> Result<(), String> {
+    let path = state_dir.join(STOP_REMINDERS_FILENAME);
+    if let Ok(meta) = fs::symlink_metadata(&path)
+        && !meta.is_file()
+    {
+        return Err("non-regular file".to_owned());
+    }
+    let payload = serde_json::to_vec(reminders).map_err(|err| err.to_string())?;
+    if u64::try_from(payload.len()).unwrap_or(u64::MAX) > MAX_STOP_REMINDERS_BYTES {
+        return Err("serialized reminder state exceeds size limit".to_owned());
+    }
+    let pid = std::process::id();
+    let seq = REMINDER_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = state_dir.join(format!(".{STOP_REMINDERS_FILENAME}.{pid}.{seq}.tmp"));
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    opts.mode(0o600);
+    let write_res = opts.open(&tmp_path).and_then(|mut f| {
+        f.write_all(&payload)?;
+        f.sync_all()
+    });
+    if let Err(err) = write_res {
+        drop(fs::remove_file(&tmp_path));
+        return Err(err.to_string());
+    }
+    #[cfg(unix)]
+    if let Ok(meta) = fs::metadata(&tmp_path) {
+        let mut perms = meta.permissions();
+        perms.set_mode(0o600);
+        drop(fs::set_permissions(&tmp_path, perms));
+    }
+    if let Err(err) = fs::rename(&tmp_path, &path) {
+        drop(fs::remove_file(&tmp_path));
+        return Err(err.to_string());
+    }
+    Ok(())
+}
+
 fn handle_stop_gate(
     ws: &ResolvedWorkspace,
     global: &GlobalOpts,
+    stdin_state: &HookStdin,
     payload: &Map<String, Value>,
+    antigravity: bool,
+    now: Timestamp,
 ) -> CommandOutput {
-    let Some(actor) = resolve_hook_actor(global, payload) else {
-        return CommandOutput::silent(0);
+    if antigravity && is_non_normal_stop_termination(payload) {
+        return hook_ack(true, None);
+    }
+
+    let agent = detect_hook_harness(payload, antigravity);
+    let actor = resolve_hook_actor(global, payload);
+
+    if stdin_state.is_malformed() {
+        let warn = record_hook_notice(
+            ws,
+            "stop-gate",
+            &agent,
+            actor.as_ref(),
+            "hook_malformed_payload",
+            format!(
+                "Skipped stop-gate check for {agent}: malformed or oversize stdin JSON payload."
+            ),
+            now,
+        );
+        return hook_ack(antigravity, warn);
+    }
+
+    let Some(actor) = actor else {
+        return hook_ack(antigravity, None);
     };
 
     let prd_filter = match global
@@ -660,32 +844,168 @@ fn handle_stop_gate(
     {
         Some(raw) => match normalize_prd_input(raw) {
             Ok(pid) => Some(pid),
-            Err(_err) => return CommandOutput::silent(0),
+            Err(_err) => return hook_ack(antigravity, None),
         },
         None => None,
     };
 
-    // Allow on read failure so the stop hook cannot brick a session.
-    let Ok(Some(instruction)) = evaluate_actor_gate_readonly(ws, &actor, prd_filter.as_ref())
-    else {
-        return CommandOutput::silent(0);
+    // Allow on read failure and record a notice so the stop hook cannot brick a session.
+    let incomplete = match evaluate_actor_gate_readonly(ws, &actor, prd_filter.as_ref()) {
+        Ok(list) => list,
+        Err(err) => {
+            let warn = record_hook_notice(
+                ws,
+                "stop-gate",
+                &agent,
+                Some(&actor),
+                "hook_store_unavailable",
+                format!(
+                    "Skipped stop-gate check for {agent}: state store missing or unreadable ({err})."
+                ),
+                now,
+            );
+            return hook_ack(antigravity, warn);
+        }
     };
-    let reason = redact_text(&instruction);
-    let stdout_json = redact_json_value(&json!({
-        "decision": "block",
-        "reason": reason,
-    }));
-    let text = serde_json::to_string(&stdout_json).unwrap_or_else(|_err| {
-        r#"{"decision":"block","reason":"Submit verification evidence before finishing."}"#
-            .to_owned()
-    });
-    CommandOutput {
-        text,
-        data: stdout_json,
-        exit_code: 2,
-        silent: false,
-        raw_stdout: true,
-        raw_stderr: Some(reason),
+    if incomplete.is_empty() {
+        return hook_ack(antigravity, None);
+    }
+
+    // Serialize load/check/prune/save under an exclusive lock so concurrent stop hooks
+    // never lose each other's suppression entries or double-remind on the same claim.
+    let _lock = match acquire_stop_reminders_lock(&ws.state_dir) {
+        Ok(file) => file,
+        Err(err) => {
+            let warn = record_hook_notice(
+                ws,
+                "stop-gate",
+                &agent,
+                Some(&actor),
+                "hook_stop_reminder_persist_failed",
+                format!(
+                    "Skipped stop-gate reminder for {agent}: could not lock reminder state ({err})."
+                ),
+                now,
+            );
+            return hook_ack(antigravity, warn);
+        }
+    };
+    let mut reminders = match load_stop_reminders(&ws.state_dir) {
+        Ok(map) => map,
+        Err(err) => {
+            let warn = record_hook_notice(
+                ws,
+                "stop-gate",
+                &agent,
+                Some(&actor),
+                "hook_stop_reminder_state_unreadable",
+                format!(
+                    "Skipped stop-gate reminder for {agent}: {STOP_REMINDERS_FILENAME} unreadable ({err})."
+                ),
+                now,
+            );
+            return hook_ack(antigravity, warn);
+        }
+    };
+    let unreminded: Vec<&IncompleteClaim> = incomplete
+        .iter()
+        .filter(|item| !reminders.contains_key(&item.reminder_key()))
+        .collect();
+    if unreminded.is_empty() {
+        return hook_ack(antigravity, None);
+    }
+
+    // Refresh active claims inside the reminder lock so a claim created and reminded
+    // between the initial evaluation and lock acquisition is never pruned.
+    let active_claim_keys = match list_active_claim_keys_readonly(&ws.state_dir) {
+        Ok(keys) => keys,
+        Err(err) => {
+            let warn = record_hook_notice(
+                ws,
+                "stop-gate",
+                &agent,
+                Some(&actor),
+                "hook_store_unavailable",
+                format!(
+                    "Skipped stop-gate reminder for {agent}: failed to refresh active claims ({err})."
+                ),
+                now,
+            );
+            return hook_ack(antigravity, warn);
+        }
+    };
+    reminders.retain(|key, _| active_claim_keys.contains(key));
+    let now_str = now.to_string();
+    for item in &unreminded {
+        reminders.insert(item.reminder_key(), now_str.clone());
+    }
+    if let Err(err) = save_stop_reminders(&ws.state_dir, &reminders) {
+        let warn = record_hook_notice(
+            ws,
+            "stop-gate",
+            &agent,
+            Some(&actor),
+            "hook_stop_reminder_persist_failed",
+            format!(
+                "Skipped stop-gate reminder for {agent}: could not persist reminder state ({err})."
+            ),
+            now,
+        );
+        return hook_ack(antigravity, warn);
+    }
+    drop(_lock);
+
+    let first = unreminded[0];
+    let others = unreminded.len().saturating_sub(1);
+    let missing_summary = if first.missing.is_empty() {
+        "verification evidence".to_owned()
+    } else {
+        first.missing.join(", ")
+    };
+    let extra = if others > 0 {
+        format!(" (and {others} other claimed task(s) also need evidence)")
+    } else {
+        String::new()
+    };
+    let reason = redact_text(&format!(
+        "Task {} (claim {}) is claimed by {} with incomplete verification evidence (missing: {}){extra}. Next: run `anvil-rs submit {}` (or `anvil-rs release {}` if stopping without work) before finishing.",
+        first.task_id, first.claim_id, actor, missing_summary, first.task_id, first.claim_id
+    ));
+
+    if antigravity {
+        let stdout_json = redact_json_value(&json!({
+            "decision": "continue",
+            "reason": reason,
+        }));
+        let text = serde_json::to_string(&stdout_json).unwrap_or_else(|_err| {
+            r#"{"decision":"continue","reason":"Submit verification evidence before finishing."}"#
+                .to_owned()
+        });
+        CommandOutput {
+            text,
+            data: stdout_json,
+            exit_code: 0,
+            silent: false,
+            raw_stdout: true,
+            raw_stderr: None,
+        }
+    } else {
+        let stdout_json = redact_json_value(&json!({
+            "decision": "block",
+            "reason": reason,
+        }));
+        let text = serde_json::to_string(&stdout_json).unwrap_or_else(|_err| {
+            r#"{"decision":"block","reason":"Submit verification evidence before finishing."}"#
+                .to_owned()
+        });
+        CommandOutput {
+            text,
+            data: stdout_json,
+            exit_code: 2,
+            silent: false,
+            raw_stdout: true,
+            raw_stderr: Some(reason),
+        }
     }
 }
 
@@ -694,7 +1014,7 @@ fn evaluate_actor_gate_readonly(
     ws: &ResolvedWorkspace,
     actor: &ActorId,
     prd_filter: Option<&PrdId>,
-) -> Result<Option<String>, CliError> {
+) -> Result<Vec<IncompleteClaim>, CliError> {
     let ro = ReadOnlyStore::open(&ws.state_dir)?;
     let status = ro.status()?;
     let active_claims: Vec<ClaimView> = ro
@@ -704,18 +1024,28 @@ fn evaluate_actor_gate_readonly(
         .filter(|c| prd_filter.is_none_or(|pid| &c.prd_id == pid))
         .collect();
 
-    struct IncompleteClaim {
-        task_id: String,
-        claim_id: String,
-        missing: Vec<String>,
-    }
-
     let mut incomplete = Vec::new();
 
     for claim in active_claims {
         let Ok(task) = ro.get_task(&claim.task_id) else {
             continue;
         };
+        // Do not remind when an automatic check for this claim is queued or actively running.
+        let check_in_flight = ro
+            .list_pending_checks(Some(&task.task_id))?
+            .into_iter()
+            .any(|pc| {
+                matches!(
+                    pc.status,
+                    PendingCheckStatus::Queued | PendingCheckStatus::Running
+                ) && pc
+                    .claim_id
+                    .as_ref()
+                    .is_none_or(|cid| cid == &claim.claim_id)
+            });
+        if check_in_flight {
+            continue;
+        }
         let parsed_prd = if task.unplanned {
             None
         } else {
@@ -768,34 +1098,14 @@ fn evaluate_actor_gate_readonly(
             incomplete.push(IncompleteClaim {
                 task_id: task.task_id.to_string(),
                 claim_id: claim.claim_id.to_string(),
+                generation: claim.generation,
                 missing: missing_set.into_iter().collect(),
             });
         }
     }
 
-    if incomplete.is_empty() {
-        return Ok(None);
-    }
-
     incomplete.sort_by(|a, b| a.task_id.cmp(&b.task_id).then(a.claim_id.cmp(&b.claim_id)));
-    let others = incomplete.len().saturating_sub(1);
-    let first = &incomplete[0];
-    let missing_summary = if first.missing.is_empty() {
-        "verification evidence".to_owned()
-    } else {
-        first.missing.join(", ")
-    };
-    let extra = if others > 0 {
-        format!(" (and {others} other claimed task(s) also need evidence)")
-    } else {
-        String::new()
-    };
-    let instruction = redact_text(&format!(
-        "Task {} (claim {}) is claimed by {} with incomplete verification evidence (missing: {}){extra}. Run required verification commands, submit evidence, and verify before finishing.",
-        first.task_id, first.claim_id, actor, missing_summary
-    ));
-
-    Ok(Some(instruction))
+    Ok(incomplete)
 }
 
 fn matching_hook_claims(
@@ -913,6 +1223,8 @@ fn is_antigravity_payload(payload: &Map<String, Value>) -> bool {
     payload.contains_key("conversationId")
         || payload.contains_key("toolCall")
         || payload.contains_key("workspacePaths")
+        || payload.contains_key("continuationActive")
+        || payload.contains_key("terminationReason")
 }
 
 fn payload_tool_input(payload: &Map<String, Value>) -> Option<&Map<String, Value>> {

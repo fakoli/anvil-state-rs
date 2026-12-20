@@ -991,7 +991,7 @@ fn hooks_stop_gate_is_strictly_readonly_and_enforces_shared_evidence_gate() {
         fs::set_permissions(&db_path, fs::Permissions::from_mode(0o444)).unwrap();
     }
 
-    // Opt-in `hook stop-gate` blocks with exit 2 + JSON stdout + stderr reason!
+    // Opt-in `hook stop-gate` blocks with exit 2 + JSON stdout + stderr reason naming task and next command!
     let (code, sg_json, _, sg_err) = run_cli_with_env_and_stdin(
         None,
         &[("HOME", home)],
@@ -1000,6 +1000,11 @@ fn hooks_stop_gate_is_strictly_readonly_and_enforces_shared_evidence_gate() {
     );
     assert_eq!(code, Some(2), "stop-gate must exit 2: {sg_json}");
     assert_eq!(sg_json["decision"], "block");
+    let reason = sg_json["reason"].as_str().unwrap_or("");
+    assert!(
+        reason.contains("T001") && reason.contains("anvil-rs submit T001"),
+        "expected task and next command in reminder: {reason}"
+    );
     assert!(!sg_err.trim().is_empty());
 
     // Loop guard: `stop_hook_active: true` MUST immediately allow (exit 0, 0 bytes)!
@@ -1709,7 +1714,552 @@ fn hooks_stop_gate_redacts_output_and_ignores_unreadable_state() {
         );
         assert!(sg_c_out.is_empty());
         assert!(sg_c_err.is_empty());
+
+        // Missing/unreadable state must record a hook_store_unavailable notice.
+        let notices =
+            anvil_core::inspect_open_notices(Path::new(&state_dir), Some("worker-sec"), false)
+                .unwrap();
+        assert!(
+            notices
+                .iter()
+                .any(|n| n.code == "hook_store_unavailable"
+                    && n.source.starts_with("hook:stop-gate:")),
+            "expected hook_store_unavailable notice for unreadable state: {notices:?}"
+        );
     }
+}
+
+#[test]
+fn t006_stop_gate_reminds_once_per_claim_allows_running_check_and_handles_agent_payloads() {
+    let temp = tempfile::tempdir().unwrap();
+    let fake_home = temp.path().join("home");
+    let repo = temp.path().join("repo-t006");
+    fs::create_dir_all(&fake_home).unwrap();
+    fs::create_dir_all(&repo).unwrap();
+    let home = fake_home.to_str().unwrap();
+    let repo_s = repo.to_str().unwrap();
+    let state_dir = init_project_with_ready_task(home, &repo, "T006 Stop Gate");
+
+    // Helper to claim T001 with a fresh claim ID after releasing any prior claim.
+    let claim_task = |actor: &str, claim_id: &str| {
+        let (code, _, out, err) = run_cli_with_env_and_stdin(
+            None,
+            &[("HOME", home)],
+            &[
+                "--cwd",
+                repo_s,
+                "--json",
+                "--actor",
+                actor,
+                "claim",
+                "T001",
+                "--claim-id",
+                claim_id,
+            ],
+            None,
+        );
+        assert_eq!(code, Some(0), "claim {claim_id} failed: {out} / {err}");
+    };
+    let release_claim = |actor: &str, claim_id: &str| {
+        let (code, _, out, err) = run_cli_with_env_and_stdin(
+            None,
+            &[("HOME", home)],
+            &[
+                "--cwd", repo_s, "--json", "--actor", actor, "release", claim_id, "--reason",
+                "handoff",
+            ],
+            None,
+        );
+        assert_eq!(code, Some(0), "release {claim_id} failed: {out} / {err}");
+    };
+
+    // 1. Claude Code recorded Stop message: reminds once (exit 2, decision=block), allows second stop
+    //    on the same claim EVEN WITHOUT stop_hook_active: true!
+    claim_task("claude-worker", "CLM-CC1");
+    let claude_stop = json!({
+        "hook_event_name": "Stop",
+        "session_id": "claude-sess-t006",
+        "cwd": repo_s,
+        "stop_hook_active": false
+    })
+    .to_string();
+
+    let (code, parsed, stdout, stderr) = run_cli_with_env_and_stdin(
+        Some(&repo),
+        &[("HOME", home), ("ANVIL_ACTOR", "claude-worker")],
+        &["hook", "stop-gate"],
+        Some(&claude_stop),
+    );
+    assert_eq!(
+        code,
+        Some(2),
+        "first Claude stop must remind: {stdout} / {stderr}"
+    );
+    assert_eq!(parsed["decision"], "block");
+    let cc_reason = parsed["reason"].as_str().unwrap_or("");
+    assert!(
+        cc_reason.contains("T001")
+            && cc_reason.contains("CLM-CC1")
+            && cc_reason.contains("anvil-rs submit T001"),
+        "Claude reminder must name task, claim, and next command: {cc_reason}"
+    );
+    assert_eq!(stderr.trim(), cc_reason);
+
+    // Second stop (same claim, stop_hook_active still false) -> allowed silently!
+    let (code, _, stdout, stderr) = run_cli_with_env_and_stdin(
+        Some(&repo),
+        &[("HOME", home), ("ANVIL_ACTOR", "claude-worker")],
+        &["hook", "stop-gate"],
+        Some(&claude_stop),
+    );
+    assert_eq!(
+        code,
+        Some(0),
+        "second Claude stop must allow: {stdout} / {stderr}"
+    );
+    assert!(stdout.is_empty() && stderr.is_empty());
+
+    // Continuation stop (stop_hook_active: true) -> allowed silently!
+    let claude_cont = json!({
+        "hook_event_name": "Stop",
+        "session_id": "claude-sess-t006",
+        "cwd": repo_s,
+        "stop_hook_active": true
+    })
+    .to_string();
+    let (code, _, stdout, stderr) = run_cli_with_env_and_stdin(
+        Some(&repo),
+        &[("HOME", home), ("ANVIL_ACTOR", "claude-worker")],
+        &["hook", "stop-gate"],
+        Some(&claude_cont),
+    );
+    assert_eq!(code, Some(0));
+    assert!(stdout.is_empty() && stderr.is_empty());
+
+    release_claim("claude-worker", "CLM-CC1");
+
+    // 2. Antigravity recorded Stop message: non-normal termination reasons allow without consuming
+    //    the reminder; normal NO_TOOL_CALL reminds once (exit 0, decision=continue); second stop allows ({}).
+    claim_task("agy-worker", "CLM-AGY1");
+    for term_reason in ["USER_CANCELED", "ERROR", "MAX_INVOCATIONS"] {
+        let agy_abort = json!({
+            "conversationId": "agy-conv-t006",
+            "workspacePaths": [repo_s],
+            "executionNum": 0,
+            "terminationReason": term_reason,
+            "fullyIdle": true,
+            "continuationActive": false
+        })
+        .to_string();
+        let (code, parsed, stdout, stderr) = run_cli_with_env_and_stdin(
+            Some(&repo),
+            &[("HOME", home), ("ANVIL_ACTOR", "agy-worker")],
+            &["hook", "stop-gate"],
+            Some(&agy_abort),
+        );
+        assert_eq!(code, Some(0), "{term_reason}: {stdout} / {stderr}");
+        assert_eq!(parsed, json!({}), "{term_reason} must allow stop");
+        assert!(stderr.is_empty());
+    }
+
+    let agy_stop = json!({
+        "conversationId": "agy-conv-t006",
+        "workspacePaths": [repo_s],
+        "executionNum": 0,
+        "terminationReason": "NO_TOOL_CALL",
+        "fullyIdle": true,
+        "continuationActive": false
+    })
+    .to_string();
+    let (code, parsed, stdout, stderr) = run_cli_with_env_and_stdin(
+        Some(&repo),
+        &[("HOME", home), ("ANVIL_ACTOR", "agy-worker")],
+        &["hook", "stop-gate"],
+        Some(&agy_stop),
+    );
+    assert_eq!(
+        code,
+        Some(0),
+        "Antigravity Stop must exit 0 with decision=continue: {stdout} / {stderr}"
+    );
+    assert_eq!(parsed["decision"], "continue");
+    let agy_reason = parsed["reason"].as_str().unwrap_or("");
+    assert!(
+        agy_reason.contains("T001")
+            && agy_reason.contains("CLM-AGY1")
+            && agy_reason.contains("anvil-rs submit T001"),
+        "Antigravity reminder must name task, claim, and next command: {agy_reason}"
+    );
+    assert!(stderr.is_empty());
+
+    // Second Antigravity stop (same claim, continuationActive still false) -> allows with {}.
+    let (code, parsed, _, stderr) = run_cli_with_env_and_stdin(
+        Some(&repo),
+        &[("HOME", home), ("ANVIL_ACTOR", "agy-worker")],
+        &["hook", "stop-gate"],
+        Some(&agy_stop),
+    );
+    assert_eq!(code, Some(0));
+    assert_eq!(parsed, json!({}));
+    assert!(stderr.is_empty());
+
+    // Antigravity continuationActive: true -> allows with {}.
+    let agy_cont = json!({
+        "conversationId": "agy-conv-t006",
+        "workspacePaths": [repo_s],
+        "executionNum": 1,
+        "terminationReason": "NO_TOOL_CALL",
+        "fullyIdle": true,
+        "continuationActive": true
+    })
+    .to_string();
+    let (code, parsed, _, stderr) = run_cli_with_env_and_stdin(
+        Some(&repo),
+        &[("HOME", home), ("ANVIL_ACTOR", "agy-worker")],
+        &["hook", "stop-gate"],
+        Some(&agy_cont),
+    );
+    assert_eq!(code, Some(0));
+    assert_eq!(parsed, json!({}));
+    assert!(stderr.is_empty());
+
+    release_claim("agy-worker", "CLM-AGY1");
+
+    // 3. Queued or running check for the claim allows the stop without reminding!
+    claim_task("check-worker", "CLM-CHK1");
+    let store = Store::open(&state_dir).unwrap();
+    let dummy_sha = "1".repeat(40);
+    let dummy_tree = "2".repeat(40);
+    store
+        .record_check_queued(
+            anvil_core::CheckQueuedData {
+                check_id: "CHK-Q1".to_owned(),
+                task_id: TaskId::new("T001").unwrap(),
+                claim_id: Some(ClaimId::new("CLM-CHK1").unwrap()),
+                commit_sha: dummy_sha.clone(),
+                tree_sha: dummy_tree.clone(),
+                commands: vec!["test -f prd.md && printf 'core-ok'".to_owned()],
+                status: anvil_core::PendingCheckStatus::Queued,
+                worker_attempts: 0,
+                worker_pid: None,
+                fresh: false,
+            },
+            ActorId::new("check-worker").unwrap(),
+            Timestamp::now(),
+        )
+        .unwrap();
+    drop(store);
+
+    let (code, _, stdout, stderr) = run_cli_with_env_and_stdin(
+        Some(&repo),
+        &[("HOME", home), ("ANVIL_ACTOR", "check-worker")],
+        &["hook", "stop-gate"],
+        Some(&claude_stop),
+    );
+    assert_eq!(
+        code,
+        Some(0),
+        "queued check must allow stop: {stdout} / {stderr}"
+    );
+    assert!(stdout.is_empty() && stderr.is_empty());
+
+    let store = Store::open(&state_dir).unwrap();
+    store
+        .record_check_queued(
+            anvil_core::CheckQueuedData {
+                check_id: "CHK-Q1".to_owned(),
+                task_id: TaskId::new("T001").unwrap(),
+                claim_id: Some(ClaimId::new("CLM-CHK1").unwrap()),
+                commit_sha: dummy_sha,
+                tree_sha: dummy_tree,
+                commands: vec!["test -f prd.md && printf 'core-ok'".to_owned()],
+                status: anvil_core::PendingCheckStatus::Running,
+                worker_attempts: 1,
+                worker_pid: None,
+                fresh: false,
+            },
+            ActorId::new("check-worker").unwrap(),
+            Timestamp::now(),
+        )
+        .unwrap();
+    drop(store);
+
+    let (code, _, stdout, stderr) = run_cli_with_env_and_stdin(
+        Some(&repo),
+        &[("HOME", home), ("ANVIL_ACTOR", "check-worker")],
+        &["hook", "stop-gate"],
+        Some(&claude_stop),
+    );
+    assert_eq!(
+        code,
+        Some(0),
+        "running check must allow stop: {stdout} / {stderr}"
+    );
+    assert!(stdout.is_empty() && stderr.is_empty());
+
+    release_claim("check-worker", "CLM-CHK1");
+
+    // 4. Symlinked stop-reminders.json allows stop and records notice without following symlink.
+    claim_task("sym-worker", "CLM-SYM1");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let reminder_path = Path::new(&state_dir).join("stop-reminders.json");
+        let outside = temp.path().join("outside.json");
+        fs::write(&outside, "{}").unwrap();
+        if reminder_path.exists() {
+            fs::remove_file(&reminder_path).unwrap();
+        }
+        symlink(&outside, &reminder_path).unwrap();
+
+        let (code, _, stdout, stderr) = run_cli_with_env_and_stdin(
+            Some(&repo),
+            &[("HOME", home), ("ANVIL_ACTOR", "sym-worker")],
+            &["hook", "stop-gate"],
+            Some(&claude_stop),
+        );
+        assert_eq!(code, Some(0), "symlinked reminder state must fail open");
+        assert!(stdout.is_empty() && stderr.is_empty());
+        assert_eq!(fs::read_to_string(&outside).unwrap(), "{}");
+        let notices =
+            anvil_core::inspect_open_notices(Path::new(&state_dir), Some("sym-worker"), false)
+                .unwrap();
+        assert!(
+            notices
+                .iter()
+                .any(|n| n.code == "hook_stop_reminder_state_unreadable"),
+            "expected symlink reminder notice: {notices:?}"
+        );
+        fs::remove_file(&reminder_path).unwrap();
+    }
+
+    // 5. Missing state.db (events.jsonl present) allows stop and records hook_store_unavailable notice.
+    let db_path = Path::new(&state_dir).join("state.db");
+    fs::remove_file(&db_path).unwrap();
+    for (payload, expect_agy) in [(&claude_stop, false), (&agy_stop, true)] {
+        let (code, parsed, stdout, stderr) = run_cli_with_env_and_stdin(
+            Some(&repo),
+            &[("HOME", home), ("ANVIL_ACTOR", "missing-db-worker")],
+            &["hook", "stop-gate"],
+            Some(payload),
+        );
+        assert_eq!(
+            code,
+            Some(0),
+            "missing state.db must allow stop: {stdout} / {stderr}"
+        );
+        if expect_agy {
+            assert_eq!(parsed, json!({}));
+        } else {
+            assert!(stdout.is_empty());
+        }
+        assert!(stderr.is_empty());
+    }
+    let notices =
+        anvil_core::inspect_open_notices(Path::new(&state_dir), Some("missing-db-worker"), false)
+            .unwrap();
+    assert!(
+        notices
+            .iter()
+            .any(|n| n.code == "hook_store_unavailable" && n.source.starts_with("hook:stop-gate:")),
+        "expected hook_store_unavailable notice for missing state.db: {notices:?}"
+    );
+}
+
+#[test]
+fn t006_concurrent_stop_gate_and_inactive_pruning_preserve_active_reminders() {
+    use anvil_core::{PrdId, TaskStatus, VerificationContract};
+    use std::collections::BTreeMap;
+    use std::sync::{Arc, Barrier};
+
+    let temp = tempfile::tempdir().unwrap();
+    let fake_home = temp.path().join("home");
+    let repo = temp.path().join("repo-t006-race");
+    fs::create_dir_all(&fake_home).unwrap();
+    fs::create_dir_all(&repo).unwrap();
+    let home = fake_home.to_str().unwrap();
+    let repo_s = repo.to_str().unwrap();
+    let state_dir = init_project_with_ready_task(home, &repo, "T006 Race & Pruning");
+
+    // Seed T002 and T003 as ready tasks alongside T001.
+    let store = Store::open(&state_dir).unwrap();
+    let lead = ActorId::new("lead").unwrap();
+    for tid in ["T002", "T003"] {
+        let task = TaskId::new(tid).unwrap();
+        store
+            .create_task(
+                anvil_store::CreateTaskInput {
+                    task_id: task.clone(),
+                    prd_id: PrdId::new("PRD-default").unwrap(),
+                    title: format!("Task {tid}"),
+                    acceptance_criteria: vec!["Done".into()],
+                    conflict_files: vec![],
+                    conflict_groups: vec![],
+                    depends_on: vec![],
+                    verification_contract: VerificationContract {
+                        required_commands: vec!["test -f prd.md".into()],
+                        require_independent_verification: true,
+                        ..VerificationContract::default()
+                    },
+                },
+                lead.clone(),
+                Timestamp::now(),
+            )
+            .unwrap();
+        for status in [TaskStatus::Reviewed, TaskStatus::Ready] {
+            store
+                .transition_task(&task, status, None, lead.clone(), Timestamp::now())
+                .unwrap();
+        }
+    }
+    drop(store);
+
+    for (actor, task_id, claim_id) in [
+        ("worker-a", "T001", "CLM-C1"),
+        ("worker-b", "T002", "CLM-C2"),
+        ("worker-c", "T003", "CLM-C3"),
+    ] {
+        let (code, _, out, err) = run_cli_with_env_and_stdin(
+            None,
+            &[("HOME", home)],
+            &[
+                "--cwd",
+                repo_s,
+                "--json",
+                "--actor",
+                actor,
+                "claim",
+                task_id,
+                "--claim-id",
+                claim_id,
+            ],
+            None,
+        );
+        assert_eq!(code, Some(0), "claim {claim_id} failed: {out} / {err}");
+    }
+
+    // 1. Concurrent stop-gate calls on worker-a and worker-b (4 threads each):
+    //    exactly 1 reminder per claim and neither suppression entry is lost.
+    let barrier = Arc::new(Barrier::new(8));
+    let payload = Arc::new(
+        json!({
+            "hook_event_name": "Stop",
+            "cwd": repo_s,
+            "stop_hook_active": false
+        })
+        .to_string(),
+    );
+    let mut handles = Vec::new();
+    for actor in ["worker-a", "worker-b"] {
+        for _ in 0..4 {
+            let b = Arc::clone(&barrier);
+            let p = Arc::clone(&payload);
+            let h = home.to_owned();
+            let r = repo.clone();
+            let a = actor.to_owned();
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                let (code, _, _, _) = run_cli_with_env_and_stdin(
+                    Some(&r),
+                    &[("HOME", &h), ("ANVIL_ACTOR", &a)],
+                    &["hook", "stop-gate"],
+                    Some(&p),
+                );
+                (a, code)
+            }));
+        }
+    }
+    let mut reminded_a = 0usize;
+    let mut reminded_b = 0usize;
+    for handle in handles {
+        let (actor, code) = handle.join().unwrap();
+        match (actor.as_str(), code) {
+            ("worker-a", Some(2)) => reminded_a += 1,
+            ("worker-b", Some(2)) => reminded_b += 1,
+            (_, Some(0)) => {}
+            other => panic!("unexpected concurrent stop-gate outcome: {other:?}"),
+        }
+    }
+    assert_eq!(reminded_a, 1, "worker-a must receive exactly 1 reminder");
+    assert_eq!(reminded_b, 1, "worker-b must receive exactly 1 reminder");
+
+    let reminder_path = Path::new(&state_dir).join("stop-reminders.json");
+    let mut saved: BTreeMap<String, String> =
+        serde_json::from_slice(&fs::read(&reminder_path).unwrap()).unwrap();
+    assert!(saved.contains_key("CLM-C1:1"));
+    assert!(saved.contains_key("CLM-C2:1"));
+
+    // 2. Inactive pruning: add 300 stale inactive claims + backdate active CLM-C1:1.
+    //    Triggering a save via worker-c (CLM-C3) must prune inactive claims while
+    //    preserving ALL already-reminded active claims (including backdated CLM-C1:1).
+    for i in 0..300 {
+        saved.insert(
+            format!("CLM-OLD-{i:03}:1"),
+            "2020-01-01T00:00:00Z".to_owned(),
+        );
+    }
+    saved.insert("CLM-C1:1".to_owned(), "2020-01-01T00:00:00Z".to_owned());
+    fs::write(&reminder_path, serde_json::to_vec(&saved).unwrap()).unwrap();
+
+    let (code, _, stdout, stderr) = run_cli_with_env_and_stdin(
+        Some(&repo),
+        &[("HOME", home), ("ANVIL_ACTOR", "worker-c")],
+        &["hook", "stop-gate"],
+        Some(&payload),
+    );
+    assert_eq!(code, Some(2), "worker-c must remind: {stdout} / {stderr}");
+
+    let after: BTreeMap<String, String> =
+        serde_json::from_slice(&fs::read(&reminder_path).unwrap()).unwrap();
+    assert_eq!(
+        after.len(),
+        3,
+        "expected only the 3 active claims after pruning 300 inactive entries: {after:?}"
+    );
+    assert!(
+        after.contains_key("CLM-C1:1"),
+        "active CLM-C1:1 must not be evicted"
+    );
+    assert!(
+        after.contains_key("CLM-C2:1"),
+        "active CLM-C2:1 must not be evicted"
+    );
+    assert!(after.contains_key("CLM-C3:1"), "new CLM-C3:1 must be saved");
+
+    // Confirm worker-a remains suppressed!
+    let (code, _, stdout, stderr) = run_cli_with_env_and_stdin(
+        Some(&repo),
+        &[("HOME", home), ("ANVIL_ACTOR", "worker-a")],
+        &["hook", "stop-gate"],
+        Some(&payload),
+    );
+    assert_eq!(
+        code,
+        Some(0),
+        "backdated active CLM-C1:1 must stay suppressed: {stdout} / {stderr}"
+    );
+    assert!(stdout.is_empty() && stderr.is_empty());
+
+    // 3. Uninitialized directory must emit zero bytes even for Antigravity continuationActive=true.
+    let uninit = temp.path().join("uninit-stop-cont");
+    fs::create_dir_all(&uninit).unwrap();
+    let agy_uninit_cont = json!({
+        "conversationId": "agy-uninit",
+        "workspacePaths": [uninit.to_str().unwrap()],
+        "continuationActive": true
+    })
+    .to_string();
+    let (code, _, stdout, stderr) = run_cli_with_env_and_stdin(
+        Some(&uninit),
+        &[("HOME", home)],
+        &["hook", "stop-gate"],
+        Some(&agy_uninit_cont),
+    );
+    assert_eq!(code, Some(0));
+    assert!(
+        stdout.is_empty() && stderr.is_empty(),
+        "uninitialized Antigravity continuation must emit 0 bytes: stdout={stdout:?} stderr={stderr:?}"
+    );
 }
 
 #[test]
