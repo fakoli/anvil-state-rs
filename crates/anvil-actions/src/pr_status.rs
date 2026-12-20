@@ -1130,11 +1130,10 @@ fn parse_json_string(raw: &str) -> Option<String> {
     Some(out)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 
-    #[cfg(unix)]
     #[test]
     fn run_command_bounded_times_out_when_descendant_holds_pipe_open() {
         let mut cmd = Command::new("sh");
@@ -1154,7 +1153,6 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
     #[test]
     fn run_command_bounded_returns_output_when_child_exits_cleanly() {
         let mut cmd = Command::new("sh");
