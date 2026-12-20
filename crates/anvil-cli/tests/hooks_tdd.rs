@@ -2067,6 +2067,181 @@ fn t006_stop_gate_reminds_once_per_claim_allows_running_check_and_handles_agent_
 }
 
 #[test]
+fn t006_concurrent_stop_gate_and_inactive_pruning_preserve_active_reminders() {
+    use anvil_core::{PrdId, TaskStatus, VerificationContract};
+    use std::collections::BTreeMap;
+    use std::sync::{Arc, Barrier};
+
+    let temp = tempfile::tempdir().unwrap();
+    let fake_home = temp.path().join("home");
+    let repo = temp.path().join("repo-t006-race");
+    fs::create_dir_all(&fake_home).unwrap();
+    fs::create_dir_all(&repo).unwrap();
+    let home = fake_home.to_str().unwrap();
+    let repo_s = repo.to_str().unwrap();
+    let state_dir = init_project_with_ready_task(home, &repo, "T006 Race & Pruning");
+
+    // Seed T002 and T003 as ready tasks alongside T001.
+    let store = Store::open(&state_dir).unwrap();
+    let lead = ActorId::new("lead").unwrap();
+    for tid in ["T002", "T003"] {
+        let task = TaskId::new(tid).unwrap();
+        store
+            .create_task(
+                anvil_store::CreateTaskInput {
+                    task_id: task.clone(),
+                    prd_id: PrdId::new("PRD-default").unwrap(),
+                    title: format!("Task {tid}"),
+                    acceptance_criteria: vec!["Done".into()],
+                    conflict_files: vec![],
+                    conflict_groups: vec![],
+                    depends_on: vec![],
+                    verification_contract: VerificationContract {
+                        required_commands: vec!["test -f prd.md".into()],
+                        require_independent_verification: true,
+                        ..VerificationContract::default()
+                    },
+                },
+                lead.clone(),
+                Timestamp::now(),
+            )
+            .unwrap();
+        for status in [TaskStatus::Reviewed, TaskStatus::Ready] {
+            store
+                .transition_task(&task, status, None, lead.clone(), Timestamp::now())
+                .unwrap();
+        }
+    }
+    drop(store);
+
+    for (actor, task_id, claim_id) in [
+        ("worker-a", "T001", "CLM-C1"),
+        ("worker-b", "T002", "CLM-C2"),
+        ("worker-c", "T003", "CLM-C3"),
+    ] {
+        let (code, _, out, err) = run_cli_with_env_and_stdin(
+            None,
+            &[("HOME", home)],
+            &[
+                "--cwd",
+                repo_s,
+                "--json",
+                "--actor",
+                actor,
+                "claim",
+                task_id,
+                "--claim-id",
+                claim_id,
+            ],
+            None,
+        );
+        assert_eq!(code, Some(0), "claim {claim_id} failed: {out} / {err}");
+    }
+
+    // 1. Concurrent stop-gate calls on worker-a and worker-b (4 threads each):
+    //    exactly 1 reminder per claim and neither suppression entry is lost.
+    let barrier = Arc::new(Barrier::new(8));
+    let payload = Arc::new(
+        json!({
+            "hook_event_name": "Stop",
+            "cwd": repo_s,
+            "stop_hook_active": false
+        })
+        .to_string(),
+    );
+    let mut handles = Vec::new();
+    for actor in ["worker-a", "worker-b"] {
+        for _ in 0..4 {
+            let b = Arc::clone(&barrier);
+            let p = Arc::clone(&payload);
+            let h = home.to_owned();
+            let r = repo.clone();
+            let a = actor.to_owned();
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                let (code, _, _, _) = run_cli_with_env_and_stdin(
+                    Some(&r),
+                    &[("HOME", &h), ("ANVIL_ACTOR", &a)],
+                    &["hook", "stop-gate"],
+                    Some(&p),
+                );
+                (a, code)
+            }));
+        }
+    }
+    let mut reminded_a = 0usize;
+    let mut reminded_b = 0usize;
+    for handle in handles {
+        let (actor, code) = handle.join().unwrap();
+        match (actor.as_str(), code) {
+            ("worker-a", Some(2)) => reminded_a += 1,
+            ("worker-b", Some(2)) => reminded_b += 1,
+            (_, Some(0)) => {}
+            other => panic!("unexpected concurrent stop-gate outcome: {other:?}"),
+        }
+    }
+    assert_eq!(reminded_a, 1, "worker-a must receive exactly 1 reminder");
+    assert_eq!(reminded_b, 1, "worker-b must receive exactly 1 reminder");
+
+    let reminder_path = Path::new(&state_dir).join("stop-reminders.json");
+    let mut saved: BTreeMap<String, String> =
+        serde_json::from_slice(&fs::read(&reminder_path).unwrap()).unwrap();
+    assert!(saved.contains_key("CLM-C1:1"));
+    assert!(saved.contains_key("CLM-C2:1"));
+
+    // 2. Inactive pruning: add 300 stale inactive claims + backdate active CLM-C1:1.
+    //    Triggering a save via worker-c (CLM-C3) must prune inactive claims while
+    //    preserving ALL already-reminded active claims (including backdated CLM-C1:1).
+    for i in 0..300 {
+        saved.insert(
+            format!("CLM-OLD-{i:03}:1"),
+            "2020-01-01T00:00:00Z".to_owned(),
+        );
+    }
+    saved.insert("CLM-C1:1".to_owned(), "2020-01-01T00:00:00Z".to_owned());
+    fs::write(&reminder_path, serde_json::to_vec(&saved).unwrap()).unwrap();
+
+    let (code, _, stdout, stderr) = run_cli_with_env_and_stdin(
+        Some(&repo),
+        &[("HOME", home), ("ANVIL_ACTOR", "worker-c")],
+        &["hook", "stop-gate"],
+        Some(&payload),
+    );
+    assert_eq!(code, Some(2), "worker-c must remind: {stdout} / {stderr}");
+
+    let after: BTreeMap<String, String> =
+        serde_json::from_slice(&fs::read(&reminder_path).unwrap()).unwrap();
+    assert_eq!(
+        after.len(),
+        3,
+        "expected only the 3 active claims after pruning 300 inactive entries: {after:?}"
+    );
+    assert!(
+        after.contains_key("CLM-C1:1"),
+        "active CLM-C1:1 must not be evicted"
+    );
+    assert!(
+        after.contains_key("CLM-C2:1"),
+        "active CLM-C2:1 must not be evicted"
+    );
+    assert!(after.contains_key("CLM-C3:1"), "new CLM-C3:1 must be saved");
+
+    // Confirm worker-a remains suppressed!
+    let (code, _, stdout, stderr) = run_cli_with_env_and_stdin(
+        Some(&repo),
+        &[("HOME", home), ("ANVIL_ACTOR", "worker-a")],
+        &["hook", "stop-gate"],
+        Some(&payload),
+    );
+    assert_eq!(
+        code,
+        Some(0),
+        "backdated active CLM-C1:1 must stay suppressed: {stdout} / {stderr}"
+    );
+    assert!(stdout.is_empty() && stderr.is_empty());
+}
+
+#[test]
 fn t109_closing_marker_hooks_exit_cleanly_without_state_change_or_nested_review() {
     let (temp, store, claim) = expired_hook_lease(900, false);
     let state_dir = store.state_dir().to_path_buf();
