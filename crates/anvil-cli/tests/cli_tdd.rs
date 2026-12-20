@@ -10970,3 +10970,143 @@ fn t109_closing_marker_refuses_state_mutations_and_keeps_reads_and_author_comman
         "status under ANVIL_RS_CLOSING must not acquire check-runner/runner.lock"
     );
 }
+
+#[test]
+fn list_waves_groups_parallel_waves_and_stacked_pr_slices() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path();
+    let (ok, _, stdout, stderr) =
+        run_cli_with_env(Some(repo), &[], &["init", "--layout", "local", "--json"]);
+    assert!(ok, "init failed: {stdout} {stderr}");
+
+    let prd_path = repo.join("prd-waves.md");
+    fs::write(
+        &prd_path,
+        r#"# Project: Waves Test
+
+## Summary
+
+Verify deterministic wave and stacked PR slice grouping.
+
+## Goals
+
+- Group conflict-free waves and stacked PR slices.
+
+## Requirements
+
+- R001: First task.
+- R002: Second task depends on first.
+- R003: Third independent docs task.
+
+## Features
+
+### F001: Waves
+
+**Requirements:** R001, R002, R003
+
+## Tasks
+
+### T001: Core change
+
+**Feature:** F001
+**Priority:** medium
+**Likely files:** crates/anvil-core/src/a.rs
+
+**Acceptance criteria:**
+
+- When `a` runs, it passes.
+
+**Verification:**
+
+- `cargo test --locked -p anvil-core`
+
+### T002: Follow-up core change
+
+**Feature:** F001
+**Priority:** medium
+**Likely files:** crates/anvil-core/src/b.rs
+**Dependencies:** T001
+
+**Acceptance criteria:**
+
+- When `b` runs, it passes.
+
+**Verification:**
+
+- `cargo test --locked -p anvil-core`
+
+### T003: Independent docs update
+
+**Feature:** F001
+**Priority:** medium
+**Likely files:** docs/guide.md
+
+**Acceptance criteria:**
+
+- When docs update, they render.
+
+**Verification:**
+
+- `python3 -m unittest`
+"#,
+    )
+    .unwrap();
+
+    let (ok, _, stdout, stderr) = run_cli_with_env(
+        Some(repo),
+        &[],
+        &[
+            "--json",
+            "prd",
+            "parse",
+            "--id",
+            "waves-test",
+            "--file",
+            prd_path.to_str().unwrap(),
+        ],
+    );
+    assert!(ok, "prd parse failed: {stdout} {stderr}");
+
+    let (ok, _, stdout, stderr) = run_cli_with_env(
+        Some(repo),
+        &[],
+        &["--json", "prd", "approve", "--id", "waves-test", "--force"],
+    );
+    assert!(ok, "prd approve failed: {stdout} {stderr}");
+
+    let (ok, _, stdout, stderr) =
+        run_cli_with_env(Some(repo), &[], &["--json", "plan", "--prd", "waves-test"]);
+    assert!(ok, "plan failed: {stdout} {stderr}");
+
+    let (ok, val, stdout, stderr) = run_cli_with_env(
+        Some(repo),
+        &[],
+        &["--json", "list", "--prd", "waves-test", "--waves"],
+    );
+    assert!(ok, "list --waves --json failed: {stdout} {stderr}");
+    let data = &val["data"];
+    assert_eq!(data["waves_mode"], true);
+    assert_eq!(data["open_task_count"], 3);
+    assert_eq!(data["waves"].as_array().unwrap().len(), 2);
+    let w1: Vec<&str> = data["waves"][0]["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["task_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(w1, vec!["waves-test:T001", "waves-test:T003"]);
+    let slices = data["slices"].as_array().unwrap();
+    assert!(
+        slices.iter().any(|s| s["stacked"] == true
+            && s["tasks"] == serde_json::json!(["waves-test:T001", "waves-test:T002"])),
+        "expected stacked slice T001->T002, got: {slices:?}"
+    );
+
+    let text = lookup_text(repo, &["list", "--prd", "waves-test", "--waves"]);
+    assert!(text.contains("Parallel waves (3 open tasks):"), "{text}");
+    assert!(text.contains("Recommended PR slices:"), "{text}");
+    assert!(
+        text.contains("waves-test:T001 -> waves-test:T002"),
+        "{text}"
+    );
+}
