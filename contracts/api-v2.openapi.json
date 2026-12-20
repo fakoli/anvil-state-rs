@@ -1866,6 +1866,81 @@
         "title": "InboxNoticeItemV2",
         "type": "object"
       },
+      "InboxQuestionItemV2": {
+        "additionalProperties": false,
+        "description": "Owner inbox entry for an unanswered agent question (R004-R006).",
+        "properties": {
+          "asked_at": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "asked_by": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "assumption": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "blocked_task": {
+            "default": false,
+            "type": "boolean"
+          },
+          "branch": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "prd_id": {
+            "type": "string"
+          },
+          "project_id": {
+            "type": "string"
+          },
+          "question": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "question_id": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "repository_id": {
+            "type": "string"
+          },
+          "repository_label": {
+            "type": "string"
+          },
+          "task_id": {
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "repository_id",
+          "repository_label",
+          "project_id",
+          "prd_id",
+          "task_id",
+          "question_id",
+          "asked_by",
+          "asked_at",
+          "question"
+        ],
+        "title": "InboxQuestionItemV2",
+        "type": "object"
+      },
       "InboxRepoErrorV2": {
         "additionalProperties": false,
         "properties": {
@@ -1952,6 +2027,14 @@
               "$ref": "#/components/schemas/InboxClosingFindingItemV2"
             },
             "type": "array"
+          },
+          "questions": {
+            "default": [],
+            "description": "Unanswered agent questions awaiting an owner reply (R004-R006).",
+            "items": {
+              "$ref": "#/components/schemas/InboxQuestionItemV2"
+            },
+            "type": "array"
           }
         },
         "required": [
@@ -2014,6 +2097,12 @@
             "default": 0,
             "minimum": 0,
             "title": "Closing Finding Count",
+            "type": "integer"
+          },
+          "question_count": {
+            "default": 0,
+            "minimum": 0,
+            "title": "Question Count",
             "type": "integer"
           }
         },
@@ -3960,6 +4049,93 @@
           "preview_id"
         ],
         "title": "PreviewResponseV2",
+        "type": "object"
+      },
+      "QuestionAnswerOutcomeV2": {
+        "additionalProperties": false,
+        "description": "Response payload confirming an owner reply recorded on a task question (R005, R006).",
+        "properties": {
+          "answered_at": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "api_version": {
+            "const": "2.0",
+            "default": "2.0",
+            "type": "string"
+          },
+          "decision": {
+            "enum": [
+              "agree",
+              "disagree"
+            ],
+            "type": "string"
+          },
+          "disagrees": {
+            "type": "boolean"
+          },
+          "follow_up_task_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "notified_holder": {
+            "type": "boolean"
+          },
+          "question_id": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "reopened_to_ready": {
+            "type": "boolean"
+          },
+          "repository_id": {
+            "type": "string"
+          },
+          "task_id": {
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "repository_id",
+          "task_id",
+          "question_id",
+          "decision",
+          "disagrees",
+          "reopened_to_ready",
+          "notified_holder",
+          "answered_at"
+        ],
+        "title": "QuestionAnswerOutcomeV2",
+        "type": "object"
+      },
+      "QuestionAnswerRequestV2": {
+        "additionalProperties": false,
+        "description": "Request payload for an owner reply to an open task question (R005, R006).",
+        "properties": {
+          "answer": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "decision": {
+            "enum": [
+              "agree",
+              "disagree"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "decision",
+          "answer"
+        ],
+        "title": "QuestionAnswerRequestV2",
         "type": "object"
       },
       "RemoteHostSummaryV2": {
@@ -7053,6 +7229,164 @@
           }
         ],
         "summary": "Save a direct CAS-checked PRD markdown revision with atomic disk/DB sync."
+      }
+    },
+    "/api/v2/repositories/{repository_id}/questions/{question_id}/answer": {
+      "post": {
+        "operationId": "answerTaskQuestion",
+        "parameters": [
+          {
+            "description": "24-character lowercase hexadecimal catalog repository identifier.",
+            "in": "path",
+            "name": "repository_id",
+            "required": true,
+            "schema": {
+              "pattern": "^[0-9a-f]{24}$",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Task question identifier (for example `Q-1`).",
+            "in": "path",
+            "name": "question_id",
+            "required": true,
+            "schema": {
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/QuestionAnswerRequestV2"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/QuestionAnswerOutcomeV2"
+                }
+              }
+            },
+            "description": "Owner reply recorded on the task question."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiV2ErrorEnvelope"
+                }
+              },
+              "text/html": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Invalid reply payload, blank answer, self-answer, or invalid identifier."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiV2ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Authentication required."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiV2ErrorEnvelope"
+                }
+              },
+              "text/html": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Origin, CSRF, or write-access guard refused request."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiV2ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Repository or question not found."
+          },
+          "405": {
+            "content": {
+              "text/html": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Writes disabled on read-only server (pre-dispatch HTTP error page)."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiV2ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Question has already been answered."
+          },
+          "413": {
+            "content": {
+              "text/html": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Request body exceeds configured limit (pre-dispatch HTTP error page)."
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiV2ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Repository state unavailable."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiV2ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Concurrency limit or stream capacity exceeded."
+          }
+        },
+        "security": [
+          {
+            "AnvilCsrfHeader": []
+          }
+        ],
+        "summary": "Record an authenticated owner reply to an open task question.",
+        "tags": [
+          "questions"
+        ]
       }
     },
     "/api/v2/repositories/{repository_id}/snapshot": {

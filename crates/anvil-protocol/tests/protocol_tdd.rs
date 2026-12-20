@@ -19,16 +19,17 @@ use anvil_protocol::{
     FrontierRepoStateV2, GitDiffFileStatV2, GitDiffSummaryV2, GlobalSettingsResponseV2,
     HostDiagnosticsResponseV2, HostDirectoryResponseV2, HostLogEntryV2, HostLogLevelV2,
     HostLogSourceV2, HostWriteModeV2, HostWritePolicyV2, InboxClosingFindingItemV2,
-    InboxClosingFindingKindV2, InboxDecisionItemV2, InboxNoticeItemV2, InboxRepoErrorV2,
-    InboxResponseV2, InboxSummaryV2, InboxTaskItemV2, MachineIdentityV2, MergeCheckResponseV2,
-    MergeCheckSharedSurfaceHitV2, MergeCheckSiblingConflictV2, MergeCheckSiblingHolderV2,
-    MergeCheckSiblingSkippedV2, MergeCheckSiblingSurfaceV2, MergeCheckSiblingsV2,
-    MergeCheckSurfaceSkippedV2, PlanConfirmRequestV2, PlanOutcomeV2, PlanPreviewRequestV2,
-    PrdActionConfirmRequestV2, PrdActionKind, PrdActionPreviewRequestV2, PrdCreateConfirmRequestV2,
-    PrdCreatePreviewRequestV2, PrdDecisionItemV2, PrdDeliveryCountsV2, PrdDeliveryProgressV2,
-    PrdDeliveryStateV2, PrdDeliveryStatusV2, PrdDocumentResponseV2, PrdReviseRequestV2,
-    PrdRevisionPreviewStatusV2, PrdRevisionPreviewV2, PrdStatus, PrdStatusFilter,
-    PreviewResolutionV2, PreviewResponseV2, ProofKind, RemoteHostSummaryV2,
+    InboxClosingFindingKindV2, InboxDecisionItemV2, InboxNoticeItemV2, InboxQuestionItemV2,
+    InboxRepoErrorV2, InboxResponseV2, InboxSummaryV2, InboxTaskItemV2, MachineIdentityV2,
+    MergeCheckResponseV2, MergeCheckSharedSurfaceHitV2, MergeCheckSiblingConflictV2,
+    MergeCheckSiblingHolderV2, MergeCheckSiblingSkippedV2, MergeCheckSiblingSurfaceV2,
+    MergeCheckSiblingsV2, MergeCheckSurfaceSkippedV2, PlanConfirmRequestV2, PlanOutcomeV2,
+    PlanPreviewRequestV2, PrdActionConfirmRequestV2, PrdActionKind, PrdActionPreviewRequestV2,
+    PrdCreateConfirmRequestV2, PrdCreatePreviewRequestV2, PrdDecisionItemV2, PrdDeliveryCountsV2,
+    PrdDeliveryProgressV2, PrdDeliveryStateV2, PrdDeliveryStatusV2, PrdDocumentResponseV2,
+    PrdReviseRequestV2, PrdRevisionPreviewStatusV2, PrdRevisionPreviewV2, PrdStatus,
+    PrdStatusFilter, PreviewResolutionV2, PreviewResponseV2, ProofKind, QuestionAnswerDecisionV2,
+    QuestionAnswerOutcomeV2, QuestionAnswerRequestV2, RemoteHostSummaryV2,
     RepositoryCloseResponseV2, RepositoryOpenActionV2, RepositoryOpenRequestV2,
     RepositoryOpenResponseV2, RepositorySnapshotResponseV2, RepositorySourceV2,
     RepositorySummaryV2, TaskActionKind, TaskActionPreviewRequestV2, TaskEditabilityV2,
@@ -503,7 +504,8 @@ fn all_api_v2_dtos_roundtrip_golden_fixtures_deny_unknown_fields_and_match_opena
         "blocked_count": 0,
         "labelled_count": 0,
         "notice_count": 1,
-        "closing_finding_count": 1
+        "closing_finding_count": 1,
+        "question_count": 1
     });
 
     // All frozen API v2 DTOs in alphabetical order matching API_V2_DTO_NAMES:
@@ -875,6 +877,26 @@ fn all_api_v2_dtos_roundtrip_golden_fixtures_deny_unknown_fields_and_match_opena
         schemas,
         &mut seen,
     );
+    let inbox_question = json!({
+        "repository_id": REPO_ID,
+        "repository_label": "anvil",
+        "project_id": "anvil-rs",
+        "prd_id": "v0.6-daily-use",
+        "task_id": "v0.6-daily-use:T004",
+        "question_id": "Q-1",
+        "asked_by": "lane-s6-web",
+        "asked_at": "2026-12-20T18:00:00Z",
+        "question": "Should open questions appear above blocked tasks?",
+        "assumption": "Yes, list open questions first.",
+        "blocked_task": false,
+        "branch": "agent/v0.6-daily-use-t004"
+    });
+    assert_dto_contract::<InboxQuestionItemV2>(
+        "InboxQuestionItemV2",
+        inbox_question.clone(),
+        schemas,
+        &mut seen,
+    );
     assert_dto_contract::<InboxRepoErrorV2>(
         "InboxRepoErrorV2",
         inbox_repo_error.clone(),
@@ -890,6 +912,7 @@ fn all_api_v2_dtos_roundtrip_golden_fixtures_deny_unknown_fields_and_match_opena
             "decisions": [inbox_decision],
             "notices": [inbox_notice],
             "closing_findings": [inbox_closing_finding],
+            "questions": [inbox_question],
             "repository_errors": [inbox_repo_error],
             "summary": inbox_summary
         }),
@@ -1194,6 +1217,32 @@ fn all_api_v2_dtos_roundtrip_golden_fixtures_deny_unknown_fields_and_match_opena
             "requires_confirmation": true,
             "requires_reason": true,
             "resolutions": [preview_resolution]
+        }),
+        schemas,
+        &mut seen,
+    );
+    assert_dto_contract::<QuestionAnswerOutcomeV2>(
+        "QuestionAnswerOutcomeV2",
+        json!({
+            "api_version": "2.0",
+            "repository_id": REPO_ID,
+            "task_id": "v0.6-daily-use:T004",
+            "question_id": "Q-1",
+            "decision": "disagree",
+            "disagrees": true,
+            "reopened_to_ready": false,
+            "notified_holder": true,
+            "follow_up_task_id": "small:T001",
+            "answered_at": "2026-12-20T18:10:00Z"
+        }),
+        schemas,
+        &mut seen,
+    );
+    assert_dto_contract::<QuestionAnswerRequestV2>(
+        "QuestionAnswerRequestV2",
+        json!({
+            "decision": "disagree",
+            "answer": "Put blocked tasks first instead."
         }),
         schemas,
         &mut seen,
@@ -2660,4 +2709,106 @@ fn t106_delivery_status_findings_and_owner_decisions_contract() {
         }))
         .is_err()
     );
+}
+
+#[test]
+fn t106_inbox_question_and_reply_contract() {
+    let doc = load_openapi_doc();
+    let paths = doc["paths"].as_object().expect("paths");
+    assert!(
+        paths.contains_key("/api/v2/repositories/{repository_id}/questions/{question_id}/answer"),
+        "OpenAPI must expose question answer endpoint"
+    );
+
+    let ts_path = repo_root().join("apps/web/src/api/schema.generated.ts");
+    let ts_raw = std::fs::read_to_string(&ts_path).expect("read schema.generated.ts");
+    for symbol in [
+        "InboxQuestionItemV2",
+        "QuestionAnswerRequestV2",
+        "QuestionAnswerOutcomeV2",
+    ] {
+        assert!(
+            ts_raw.contains(&format!("export interface {symbol} {{")),
+            "schema.generated.ts must export interface {symbol}"
+        );
+    }
+
+    let question: InboxQuestionItemV2 = serde_json::from_value(json!({
+        "repository_id": REPO_ID,
+        "repository_label": "anvil",
+        "project_id": "anvil-rs",
+        "prd_id": "v0.6-daily-use",
+        "task_id": "v0.6-daily-use:T004",
+        "question_id": "Q-1",
+        "asked_by": "lane-s6-web",
+        "asked_at": "2026-12-20T18:00:00Z",
+        "question": "Should open questions appear first?",
+        "assumption": "Yes, first.",
+        "blocked_task": false
+    }))
+    .expect("valid inbox question");
+    assert_eq!(question.task_id, "v0.6-daily-use:T004");
+    assert_eq!(question.asked_at, "2026-12-20T18:00:00Z");
+    assert_eq!(question.assumption.as_deref(), Some("Yes, first."));
+
+    let agree_req: QuestionAnswerRequestV2 = serde_json::from_value(json!({
+        "decision": "agree",
+        "answer": "Yes, first."
+    }))
+    .expect("valid agree request");
+    assert_eq!(agree_req.decision, QuestionAnswerDecisionV2::Agree);
+
+    let disagree_req: QuestionAnswerRequestV2 = serde_json::from_value(json!({
+        "decision": "disagree",
+        "answer": "No, show them after blocked tasks."
+    }))
+    .expect("valid disagree request");
+    assert_eq!(disagree_req.decision, QuestionAnswerDecisionV2::Disagree);
+
+    let outcome: QuestionAnswerOutcomeV2 = serde_json::from_value(json!({
+        "repository_id": REPO_ID,
+        "task_id": "v0.6-daily-use:T004",
+        "question_id": "Q-1",
+        "decision": "disagree",
+        "disagrees": true,
+        "reopened_to_ready": false,
+        "notified_holder": true,
+        "answered_at": "2026-12-20T18:10:00Z"
+    }))
+    .expect("valid answer outcome");
+    assert_eq!(outcome.api_version, API_V2_VERSION);
+    assert!(outcome.disagrees);
+
+    // Invalid decisions, blank answers, missing fields, and unknown fields fail closed.
+    for bad_req in [
+        json!({ "decision": "maybe", "answer": "Unclear" }),
+        json!({ "decision": "different", "answer": "Use the other value" }),
+        json!({ "decision": "agree", "answer": "   " }),
+        json!({ "decision": "agree" }),
+        json!({ "answer": "Missing decision" }),
+        json!({ "decision": "agree", "answer": "Ok", "extra": true }),
+    ] {
+        assert!(
+            serde_json::from_value::<QuestionAnswerRequestV2>(bad_req.clone()).is_err(),
+            "QuestionAnswerRequestV2 must reject invalid fixture: {bad_req}"
+        );
+    }
+
+    // Legacy InboxResponseV2 without questions / question_count still deserializes.
+    let legacy_inbox: InboxResponseV2 = serde_json::from_value(json!({
+        "observed_at": "2026-12-07T15:00:00Z",
+        "tasks": [],
+        "decisions": [],
+        "repository_errors": [],
+        "summary": {
+            "repositories_total": 1,
+            "repositories_ok": 1,
+            "repositories_failed": 0,
+            "needs_review_count": 0,
+            "decision_count": 0
+        }
+    }))
+    .expect("legacy inbox must remain compatible");
+    assert!(legacy_inbox.questions.is_empty());
+    assert_eq!(legacy_inbox.summary.question_count, 0);
 }

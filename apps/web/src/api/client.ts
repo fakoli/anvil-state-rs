@@ -28,6 +28,8 @@ import type {
   PrdDocumentResponseV2,
   PrdReviseRequestV2,
   PreviewResponseV2,
+  QuestionAnswerOutcomeV2,
+  QuestionAnswerRequestV2,
   RepositoryCloseResponseV2,
   RepositoryOpenRequestV2,
   RepositoryOpenResponseV2,
@@ -74,7 +76,7 @@ export function assertValidRepoId(repositoryId: string): string {
 
 export function assertValidPrdOrTaskId(
   value: string,
-  field: "prd_id" | "task_id" | "finding_id",
+  field: "prd_id" | "task_id" | "finding_id" | "question_id",
 ): string {
   if (!SAFE_PRD_TASK_ID_RE.test(value) || value.includes("..")) {
     throw new ApiV2ClientError(400, "invalid_identifier", `Invalid ${field} identifier.`);
@@ -606,6 +608,23 @@ export class AnvilApiClient {
       "ClosingFindingDecisionOutcomeV2",
       "POST",
       `/api/v2/repositories/${repo}/prds/${prd}/closing-findings/${finding}/decision`,
+      body,
+      options,
+    );
+  }
+
+  async answerQuestion(
+    repositoryId: string,
+    questionId: string,
+    body: QuestionAnswerRequestV2,
+    options?: RequestOptions,
+  ): Promise<QuestionAnswerOutcomeV2> {
+    const repo = assertValidRepoId(repositoryId);
+    const qid = encodeURIComponent(assertValidPrdOrTaskId(questionId, "question_id"));
+    return this.requestJson(
+      "QuestionAnswerOutcomeV2",
+      "POST",
+      `/api/v2/repositories/${repo}/questions/${qid}/answer`,
       body,
       options,
     );

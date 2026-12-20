@@ -9,7 +9,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::thread;
 
-use anvil_actions::{Refusal, RefusalKind, apply, claims, findings, plan};
+use anvil_actions::{Refusal, RefusalKind, apply, claims, findings, plan, questions};
 use anvil_core::{
     AcceptanceDecision, ActorId, ApprovalAuthority, ClaimId, ClosingOwnerDecisionKind,
     ClosureResolution, ConfigError, ConfigLayer, EventPayload, PrdId, PrdStatus, TaskId,
@@ -18,8 +18,9 @@ use anvil_core::{
 use anvil_protocol::v2::{
     API_V2_VERSION, ActionOutcomeV2, ClaimRenewOutcomeV2, CloseResolution,
     ClosingFindingDecisionOutcomeV2, ConfirmTaskActionOutcomeV2, HostLogLevelV2, HostLogSourceV2,
-    PlanOutcomeV2, PrdActionKind, PrdDocumentResponseV2, TaskActionKind, TaskLockActionKind,
-    TaskLockOutcomeV2, TaskReviseRequestV2,
+    PlanOutcomeV2, PrdActionKind, PrdDocumentResponseV2, QuestionAnswerDecisionV2,
+    QuestionAnswerOutcomeV2, TaskActionKind, TaskLockActionKind, TaskLockOutcomeV2,
+    TaskReviseRequestV2,
 };
 use anvil_store::{
     ClaimIdentity, ParsedPrdSyncMetadata, PrdView, RecordProgressInput, RenewClaimInput,
@@ -120,6 +121,14 @@ pub enum WriteCommand {
         decision: ClosingOwnerDecisionKind,
         reason: String,
         reply: oneshot::Sender<Result<ClosingFindingDecisionOutcomeV2, ApiError>>,
+    },
+    AnswerQuestion {
+        repo: EnrolledRepository,
+        actor: ActorId,
+        question_id: String,
+        decision: QuestionAnswerDecisionV2,
+        answer: String,
+        reply: oneshot::Sender<Result<QuestionAnswerOutcomeV2, ApiError>>,
     },
 }
 
@@ -499,7 +508,99 @@ fn handle_command(
             }
             send_reply(reply, res);
         }
+        WriteCommand::AnswerQuestion {
+            repo,
+            actor,
+            question_id,
+            decision,
+            answer,
+            reply,
+        } => {
+            let res = exec_answer_question(&repo, actor.clone(), &question_id, decision, &answer);
+            if let Ok(ref outcome) = res {
+                let decision_label = match outcome.decision {
+                    QuestionAnswerDecisionV2::Agree => "agree",
+                    QuestionAnswerDecisionV2::Disagree => "disagree",
+                };
+                host_logs.record(
+                    HostLogSourceV2::Controller,
+                    HostLogLevelV2::Info,
+                    format!("question.answer.{decision_label}"),
+                    Some(repo.id.clone()),
+                    Some(repo.label.clone()),
+                    Some(actor.to_string()),
+                    Some(outcome.question_id.clone()),
+                    "Task question owner reply recorded.",
+                );
+                emit_frontier(frontier_tx, Some(&repo.id), "question_answered");
+            }
+            send_reply(reply, res);
+        }
     }
+}
+
+fn exec_answer_question(
+    repo: &EnrolledRepository,
+    actor: ActorId,
+    question_id: &str,
+    decision: QuestionAnswerDecisionV2,
+    answer: &str,
+) -> Result<QuestionAnswerOutcomeV2, ApiError> {
+    let forbidden = [repo.repo_root.as_path(), repo.state_dir.as_path()];
+    let store = Store::open(&repo.state_dir).map_err(|e| map_store_error(&e, &forbidden))?;
+    let now = Timestamp::now();
+    let disagrees = matches!(decision, QuestionAnswerDecisionV2::Disagree);
+    // Resolve `agree` replies against the unredacted stored assumption so display
+    // redaction (`[path]`) from `snapshot.rs` is never persisted back into the log.
+    let effective_answer = if !disagrees {
+        store
+            .list_unanswered_questions()
+            .map_err(|e| map_store_error(&e, &forbidden))?
+            .into_iter()
+            .find(|q| q.question_id == question_id)
+            .and_then(|q| q.assumption)
+            .unwrap_or_else(|| answer.to_owned())
+    } else {
+        answer.to_owned()
+    };
+
+    let outcome = questions::answer(
+        &store,
+        questions::AnswerRequest {
+            question_id: question_id.to_owned(),
+            answer: effective_answer,
+            disagrees,
+            actor,
+            now,
+        },
+    )
+    .map_err(|refusal| {
+        if refusal.kind == RefusalKind::InvalidInput {
+            let detail = refusal.detail().unwrap_or("");
+            if detail.contains("already been answered") {
+                return ApiError::with_forbidden_paths(
+                    StatusCode::CONFLICT,
+                    "question_already_answered",
+                    detail,
+                    &forbidden,
+                );
+            }
+        }
+        action_error(refusal)
+    })?;
+
+    Ok(QuestionAnswerOutcomeV2 {
+        api_version: API_V2_VERSION.to_owned(),
+        repository_id: repo.id.clone(),
+        task_id: outcome.task_id.to_string(),
+        question_id: outcome.question_id,
+        decision,
+        disagrees: outcome.disagrees,
+        reopened_to_ready: outcome.reopened_to_ready,
+        notified_holder: outcome.notified_holder,
+        follow_up_task_id: outcome.follow_up_task_id.map(|id| id.to_string()),
+        answered_at: now.to_rfc3339_z(),
+    })
 }
 
 fn exec_decide_closing_finding(

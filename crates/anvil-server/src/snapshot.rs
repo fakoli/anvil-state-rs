@@ -35,8 +35,8 @@ use anvil_protocol::v2::{
     FrontierEventV2, FrontierRepoStateV2, GitDiffFileStatV2, GitDiffSummaryV2,
     HostDiagnosticsResponseV2, HostLogEntryV2, HostLogLevelV2, HostLogSourceV2, HostWriteModeV2,
     HostWritePolicyV2, InboxClosingFindingItemV2, InboxClosingFindingKindV2, InboxDecisionItemV2,
-    InboxNoticeItemV2, InboxRepoErrorV2, InboxResponseV2, InboxSummaryV2, InboxTaskItemV2,
-    MachineIdentityV2, MergeCheckResponseV2, MergeCheckSharedSurfaceHitV2,
+    InboxNoticeItemV2, InboxQuestionItemV2, InboxRepoErrorV2, InboxResponseV2, InboxSummaryV2,
+    InboxTaskItemV2, MachineIdentityV2, MergeCheckResponseV2, MergeCheckSharedSurfaceHitV2,
     MergeCheckSiblingConflictV2, MergeCheckSiblingHolderV2, MergeCheckSiblingSkippedV2,
     MergeCheckSiblingSurfaceV2, MergeCheckSiblingsV2, MergeCheckSurfaceSkippedV2,
     PrdDecisionItemV2, PrdDeliveryCountsV2, PrdDeliveryProgressV2, PrdDeliveryStateV2,
@@ -4256,6 +4256,70 @@ fn build_repo_closing_inbox_items(
     Ok(items)
 }
 
+/// Strictly read-only projection of unanswered task questions (`R004`-`R006`, `T107`) running on
+/// the caller's pooled read transaction so `tasks`, `closing_findings`, and `questions` share one
+/// consistent snapshot.
+fn build_repo_question_inbox_items(
+    conn: &Connection,
+    repo: &EnrolledRepository,
+    forbidden: &[&Path],
+) -> Result<Vec<InboxQuestionItemV2>, ApiError> {
+    if !sqlite_table_exists(conn, "task_questions", forbidden)? {
+        return Ok(Vec::new());
+    }
+
+    let mut stmt = conn
+        .prepare_cached(
+            "SELECT question_id, task_id, asked_by, asked_at, question, assumption,
+                    blocked_task, branch
+             FROM task_questions
+             WHERE answer IS NULL
+             ORDER BY asked_at ASC, event_seq ASC, question_id ASC",
+        )
+        .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), forbidden))?;
+    let rows = stmt
+        .query_map([], |r| {
+            let blocked_int: i64 = r.get(6)?;
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, Option<String>>(5)?,
+                blocked_int != 0,
+                r.get::<_, Option<String>>(7)?,
+            ))
+        })
+        .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), forbidden))?;
+
+    let mut items = Vec::new();
+    for row in rows {
+        let (question_id, task_id, asked_by, asked_at, question, assumption, blocked_task, branch) =
+            row.map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), forbidden))?;
+        let prd_id = task_id
+            .split_once(':')
+            .map_or_else(|| "default".to_owned(), |(prd, _)| prd.to_owned());
+        items.push(InboxQuestionItemV2 {
+            repository_id: repo.id.clone(),
+            repository_label: repo.label.clone(),
+            project_id: repo.project_id.clone(),
+            prd_id,
+            task_id,
+            question_id,
+            asked_by: scrub_untruncated(&asked_by, forbidden),
+            asked_at,
+            question: scrub_untruncated(&question, forbidden),
+            assumption: assumption
+                .as_deref()
+                .map(|s| scrub_untruncated(s, forbidden)),
+            blocked_task,
+            branch: branch.as_deref().map(|s| scrub_untruncated(s, forbidden)),
+        });
+    }
+    Ok(items)
+}
+
 /// Build [`InboxResponseV2`] across all enrolled repositories, isolating any per-repository errors.
 pub async fn build_inbox(
     pool: &ReadOnlyPool,
@@ -4267,6 +4331,7 @@ pub async fn build_inbox(
     let mut decisions = Vec::new();
     let mut notices = Vec::new();
     let mut closing_findings = Vec::new();
+    let mut questions = Vec::new();
     let mut repo_errors = Vec::new();
     let mut repos_ok: u64 = 0;
 
@@ -4559,17 +4624,20 @@ pub async fn build_inbox(
 
                 let repo_closing_findings =
                     build_repo_closing_inbox_items(conn, &repo_clone, &forbidden)?;
+                let repo_questions =
+                    build_repo_question_inbox_items(conn, &repo_clone, &forbidden)?;
 
-                Ok((repo_tasks, repo_decisions, repo_closing_findings))
+                Ok((repo_tasks, repo_decisions, repo_closing_findings, repo_questions))
             })
             .await;
 
         match res {
-            Ok((rt, rd, rcf)) => {
+            Ok((rt, rd, rcf, rq)) => {
                 repos_ok += 1;
                 tasks.extend(rt);
                 decisions.extend(rd);
                 closing_findings.extend(rcf);
+                questions.extend(rq);
             }
             Err(err) => {
                 repo_errors.push(InboxRepoErrorV2 {
@@ -4609,6 +4677,12 @@ pub async fn build_inbox(
             .then_with(|| a.review_id.cmp(&b.review_id))
             .then_with(|| a.finding_id.cmp(&b.finding_id))
     });
+    questions.sort_by(|a, b| {
+        a.asked_at
+            .cmp(&b.asked_at)
+            .then_with(|| a.repository_id.cmp(&b.repository_id))
+            .then_with(|| a.question_id.cmp(&b.question_id))
+    });
 
     let blocked_count = tasks
         .iter()
@@ -4633,6 +4707,7 @@ pub async fn build_inbox(
         labelled_count: u64::try_from(labelled_count).unwrap_or(u64::MAX),
         notice_count: u64::try_from(notices.len()).unwrap_or(u64::MAX),
         closing_finding_count: u64::try_from(closing_findings.len()).unwrap_or(u64::MAX),
+        question_count: u64::try_from(questions.len()).unwrap_or(u64::MAX),
     };
 
     InboxResponseV2 {
@@ -4642,6 +4717,7 @@ pub async fn build_inbox(
         decisions,
         notices,
         closing_findings,
+        questions,
         repository_errors: repo_errors,
         summary,
     }

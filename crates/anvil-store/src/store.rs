@@ -4337,7 +4337,12 @@ impl Store {
         let question_id = input.question_id.trim();
         validate_safe_text_field("question_id", question_id, 1, 64)?;
         let reply = input.answer.trim();
-        validate_safe_text_field("answer", reply, 1, 4096)?;
+        if reply.is_empty() {
+            return Err(StoreError::InvalidCheckResult {
+                reason: "answer must be non-empty".to_owned(),
+            });
+        }
+        validate_safe_multiline_text_field("answer", reply, 4096, true)?;
         let actor_ref = input.actor.clone();
         self.run_locked_mutation(
             &actor_ref,

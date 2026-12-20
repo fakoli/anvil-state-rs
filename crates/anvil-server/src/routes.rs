@@ -15,9 +15,10 @@ use anvil_protocol::v2::{
     InboxResponseV2, MachineIdentityV2, MergeCheckResponseV2, PlanConfirmRequestV2, PlanOutcomeV2,
     PlanPreviewRequestV2, PrdActionConfirmRequestV2, PrdActionKind, PrdActionPreviewRequestV2,
     PrdCreateConfirmRequestV2, PrdCreatePreviewRequestV2, PrdDocumentResponseV2,
-    PrdReviseRequestV2, PreviewResolutionV2, PreviewResponseV2, RemoteHostSummaryV2,
-    RepositoryCloseResponseV2, RepositoryOpenActionV2, RepositoryOpenResponseV2, TaskActionKind,
-    TaskActionPreviewRequestV2, TaskInspectionResponseV2, TaskReviseRequestV2,
+    PrdReviseRequestV2, PreviewResolutionV2, PreviewResponseV2, QuestionAnswerOutcomeV2,
+    QuestionAnswerRequestV2, RemoteHostSummaryV2, RepositoryCloseResponseV2,
+    RepositoryOpenActionV2, RepositoryOpenResponseV2, TaskActionKind, TaskActionPreviewRequestV2,
+    TaskInspectionResponseV2, TaskReviseRequestV2,
 };
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, FromRequest, Path as AxumPath, Request, State};
@@ -321,6 +322,11 @@ pub fn build_api_v2_router(state: Arc<AppState>) -> Router {
         .route(
             "/api/v2/repositories/{repository_id}/prds/{prd_id}/closing-findings/{finding_id}/decision",
             post(decide_closing_finding),
+        )
+        // Questions
+        .route(
+            "/api/v2/repositories/{repository_id}/questions/{question_id}/answer",
+            post(answer_question),
         )
         // Snapshot
         .route(
@@ -1459,6 +1465,38 @@ async fn decide_closing_finding(
             finding_id,
             decision: req.decision,
             reason: req.reason,
+            reply,
+        })
+        .await?;
+    Ok(Json(outcome))
+}
+
+async fn answer_question(
+    State(state): State<Arc<AppState>>,
+    AxumPath((repository_id, question_id)): AxumPath<(String, String)>,
+    uri: Uri,
+    StrictJson(req): StrictJson<QuestionAnswerRequestV2>,
+) -> Result<Json<QuestionAnswerOutcomeV2>, ApiError> {
+    reject_any_query(&uri)?;
+    let (repo, actor) = state.lookup_writable_repo(&repository_id)?;
+    validate_entity_id(&question_id, "question_id")?;
+    let trimmed_answer = req.answer.trim();
+    if trimmed_answer.is_empty() || trimmed_answer.len() > 4096 {
+        return Err(ApiError::bad_request(
+            "invalid_request",
+            "Answer text must be non-empty and at most 4096 bytes.",
+        ));
+    }
+    reject_secret_or_control_multiline(&req.answer, "answer")?;
+
+    let outcome = state
+        .writer
+        .execute(|reply| WriteCommand::AnswerQuestion {
+            repo,
+            actor,
+            question_id,
+            decision: req.decision,
+            answer: req.answer,
             reply,
         })
         .await?;

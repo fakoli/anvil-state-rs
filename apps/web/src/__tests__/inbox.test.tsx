@@ -1,7 +1,7 @@
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import { App } from "../App";
-import { AnvilApiClient } from "../api/client";
+import { AnvilApiClient, ApiV2ClientError } from "../api/client";
 import type { FrontierEventSourceLike } from "../api/useFrontierEvents";
 import { ReviewInbox } from "../components/ReviewInbox";
 
@@ -741,5 +741,171 @@ describe("ReviewInbox cross-repo navigation", () => {
     expect(
       screen.getAllByText(/Read-only mode: owner decisions are disabled/i).length,
     ).toBe(2);
+  });
+
+  it("t004_open_questions_render_first_support_agree_disagree_and_preserve_on_error", async () => {
+    const onAnswer = vi.fn();
+    const inboxData = {
+      api_version: "2.0" as const,
+      observed_at: "2026-12-20T20:00:00Z",
+      summary: {
+        repositories_total: 1,
+        repositories_ok: 1,
+        repositories_failed: 0,
+        needs_review_count: 0,
+        decision_count: 0,
+        blocked_count: 1,
+        question_count: 2,
+      },
+      tasks: [
+        {
+          repository_id: REPO_A,
+          repository_label: "repo-a",
+          project_id: "proj-a",
+          prd_id: "PRD-default",
+          task_id: "T009",
+          stored_task_id: "default:T009",
+          title: "Blocked task beneath questions",
+          priority: "high",
+          revision: 1,
+          updated_at: "2026-12-20T19:00:00Z",
+          unplanned: false,
+          has_evidence: false,
+          status: "blocked",
+          inbox_kind: "blocked",
+          actions: [],
+        },
+      ],
+      decisions: [],
+      notices: [],
+      questions: [
+        {
+          repository_id: REPO_A,
+          repository_label: "repo-a",
+          project_id: "proj-a",
+          prd_id: "v0.6-daily-use",
+          task_id: "v0.6-daily-use:T004",
+          question_id: "Q-1",
+          asked_by: "lane-s6-web",
+          asked_at: "2026-12-20T18:00:00Z",
+          question: "Should open questions render first?",
+          assumption: "Yes, show questions first.",
+          blocked_task: false,
+        },
+        {
+          repository_id: REPO_A,
+          repository_label: "repo-a",
+          project_id: "proj-a",
+          prd_id: "v0.6-daily-use",
+          task_id: "v0.6-daily-use:T005",
+          question_id: "Q-2",
+          asked_by: "lane-s6-web",
+          asked_at: "2026-12-20T19:45:00Z",
+          question: "Which default timeout should apply?",
+          assumption: null,
+          blocked_task: true,
+        },
+      ],
+      repository_errors: [],
+    };
+
+    const { rerender } = render(
+      <ReviewInbox
+        inbox={inboxData}
+        onRefresh={vi.fn()}
+        onOpenTask={vi.fn()}
+        onOpenDecision={vi.fn()}
+        writableRepoIds={new Set([REPO_A])}
+        onAnswerQuestion={onAnswer}
+      />,
+    );
+
+    // 1. Open Questions section appears FIRST before Blocked Tasks / Needs Review.
+    const headings = screen.getAllByRole("heading", { level: 3 }).map((h) => h.textContent ?? "");
+    expect(headings[0]).toBe("Open Questions (2)");
+    expect(screen.getByText(/v0\.6-daily-use:T004 \/ Q-1/)).toBeTruthy();
+    expect(screen.getByText("Yes, show questions first.")).toBeTruthy();
+    expect(screen.getByText("Asked 2h ago")).toBeTruthy();
+    expect(screen.getByText("Asked 15m ago")).toBeTruthy();
+
+    // 2. Server rejection preserves the question and typed answer and shows error.
+    onAnswer.mockRejectedValueOnce(
+      new ApiV2ClientError(409, "question_already_answered", "Question Q-1 already answered."),
+    );
+    const diffInput = screen.getByPlaceholderText("Enter a different answer...");
+    fireEvent.change(diffInput, { target: { value: "Show blocked first." } });
+    fireEvent.click(screen.getByRole("button", { name: "Send different answer" }));
+    expect(await screen.findByText(/Already answered:.*Q-1/i)).toBeTruthy();
+    expect(screen.getByText("Should open questions render first?")).toBeTruthy();
+    expect((diffInput as HTMLTextAreaElement).value).toBe("Show blocked first.");
+
+    // 3. Successful Agree removes Q-1 and displays confirmation banner.
+    onAnswer.mockResolvedValueOnce({
+      api_version: "2.0",
+      repository_id: REPO_A,
+      task_id: "v0.6-daily-use:T004",
+      question_id: "Q-1",
+      decision: "agree",
+      disagrees: false,
+      reopened_to_ready: false,
+      notified_holder: false,
+      follow_up_task_id: null,
+      answered_at: "2026-12-20T20:01:00Z",
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Agree" }));
+    await waitFor(() => {
+      expect(onAnswer).toHaveBeenLastCalledWith(
+        inboxData.questions[0],
+        "agree",
+        "Yes, show questions first.",
+      );
+      expect(screen.queryByText("Should open questions render first?")).toBeNull();
+      expect(screen.getByText(/Answer recorded for Q-1/)).toBeTruthy();
+    });
+
+    // 4. Blocked question Q-2 accepts typed answer and shows reopened status.
+    onAnswer.mockResolvedValueOnce({
+      api_version: "2.0",
+      repository_id: REPO_A,
+      task_id: "v0.6-daily-use:T005",
+      question_id: "Q-2",
+      decision: "agree",
+      disagrees: false,
+      reopened_to_ready: true,
+      notified_holder: false,
+      follow_up_task_id: null,
+      answered_at: "2026-12-20T20:02:00Z",
+    });
+    fireEvent.change(screen.getByPlaceholderText("Enter an answer for the agent..."), {
+      target: { value: "30 seconds." },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Send answer" }));
+    await waitFor(() => {
+      expect(onAnswer).toHaveBeenLastCalledWith(inboxData.questions[1], "agree", "30 seconds.");
+      expect(screen.queryByText("Which default timeout should apply?")).toBeNull();
+      expect(screen.getByText("Task reopened to ready.")).toBeTruthy();
+    });
+
+    // 5. Read-only mode hides answer buttons and displays read-only message.
+    rerender(
+      <ReviewInbox
+        inbox={{
+          ...inboxData,
+          questions: [
+            {
+              ...inboxData.questions[0]!,
+              question_id: "Q-3",
+            },
+          ],
+        }}
+        onRefresh={vi.fn()}
+        onOpenTask={vi.fn()}
+        onOpenDecision={vi.fn()}
+        writableRepoIds={new Set()}
+        onAnswerQuestion={undefined}
+      />,
+    );
+    expect(screen.queryByRole("button", { name: "Agree" })).toBeNull();
+    expect(screen.getByText(/Read-only mode: answering questions is disabled/i)).toBeTruthy();
   });
 });
