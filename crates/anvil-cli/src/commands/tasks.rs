@@ -92,15 +92,15 @@ pub struct ShowArgs {
 #[derive(Debug, Args)]
 pub struct ListArgs {
     /// Filter by task lifecycle status (e.g., `ready`, `in_progress`, `done`).
-    #[arg(long)]
+    #[arg(long, conflicts_with = "waves")]
     pub status: Option<String>,
 
     /// Exclude terminal tasks (`done`, `closed`).
-    #[arg(long)]
+    #[arg(long, conflicts_with = "waves")]
     pub open: bool,
 
     /// Maximum rows returned. Compact JSON defaults to 50. Text and full JSON default to all.
-    #[arg(long)]
+    #[arg(long, conflicts_with = "waves")]
     pub limit: Option<usize>,
 
     /// Group open tasks into conflict-free parallel execution waves and stacked PR slices.
@@ -816,6 +816,7 @@ pub fn handle_list(
                 status: t.status,
                 depends_on: t.depends_on.clone(),
                 target_files: t.conflict_files.clone(),
+                conflict_groups: t.conflict_groups.clone(),
             })
             .collect();
         let defaults = anvil_core::WaveConfig::default();

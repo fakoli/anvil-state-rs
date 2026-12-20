@@ -79,6 +79,9 @@ pub struct WaveInputTask {
     pub depends_on: Vec<TaskId>,
     /// Declared target files for conflict detection and layer grouping.
     pub target_files: Vec<String>,
+    /// Normalized cross-PRD conflict-group identifiers.
+    #[serde(default)]
+    pub conflict_groups: Vec<String>,
 }
 
 /// Summary of one task scheduled in an [`ExecutionWave`].
@@ -243,6 +246,14 @@ fn tasks_overlap(a: &[String], b: &[String]) -> bool {
     false
 }
 
+fn groups_overlap(reserved: &BTreeSet<String>, candidate: &[String]) -> bool {
+    candidate
+        .iter()
+        .map(|g| g.trim())
+        .filter(|g| !g.is_empty())
+        .any(|g| reserved.contains(g))
+}
+
 fn layers_compatible_for_slice(slice_layer: TaskLayer, next_layer: TaskLayer) -> bool {
     match (slice_layer, next_layer) {
         (a, b) if a == b => true,
@@ -379,11 +390,19 @@ pub fn compute_waves(tasks: &[WaveInputTask], config: WaveConfig) -> WavePlan {
         // Greedily pick a conflict-free parallel set for this wave.
         let mut wave_tasks = Vec::new();
         let mut wave_files: Vec<String> = Vec::new();
+        let mut wave_groups: BTreeSet<String> = BTreeSet::new();
         for id in ready {
             if let Some(task) = open_map.get(&id)
                 && !tasks_overlap(&wave_files, &task.target_files)
+                && !groups_overlap(&wave_groups, &task.conflict_groups)
             {
                 wave_files.extend(task.target_files.iter().cloned());
+                for g in &task.conflict_groups {
+                    let trimmed = g.trim();
+                    if !trimmed.is_empty() {
+                        wave_groups.insert(trimmed.to_owned());
+                    }
+                }
                 wave_tasks.push(WaveTaskSummary {
                     task_id: task.task_id.clone(),
                     title: task.title.clone(),

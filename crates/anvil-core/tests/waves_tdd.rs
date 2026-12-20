@@ -16,6 +16,7 @@ fn task(id: &str, status: TaskStatus, deps: &[&str], files: &[&str]) -> WaveInpu
         status,
         depends_on: deps.iter().map(|d| tid(d)).collect(),
         target_files: files.iter().map(|f| (*f).to_owned()).collect(),
+        conflict_groups: Vec::new(),
     }
 }
 
@@ -139,6 +140,7 @@ fn emits_size_warnings_for_oversized_or_wide_scope_tasks() {
             status: TaskStatus::Ready,
             depends_on: vec![],
             target_files: many_files,
+            conflict_groups: vec![],
         },
         task(
             "T002",
@@ -338,4 +340,28 @@ fn handles_exact_daily_use_dag() {
     assert!(chains.contains(&vec!["T002"]), "chains={chains:?}");
     assert!(chains.contains(&vec!["T005"]), "chains={chains:?}");
     assert!(chains.contains(&vec!["T006"]), "chains={chains:?}");
+}
+
+#[test]
+fn defers_tasks_sharing_a_conflict_group_even_with_disjoint_files() {
+    let mut t1 = task("T001", TaskStatus::Ready, &[], &["crates/a/src/one.rs"]);
+    t1.conflict_groups = vec!["schema".to_owned()];
+    let mut t2 = task("T002", TaskStatus::Ready, &[], &["crates/b/src/two.rs"]);
+    t2.conflict_groups = vec!["schema".to_owned()];
+    let t3 = task("T003", TaskStatus::Ready, &[], &["docs/notes.md"]);
+
+    let plan = compute_waves(&[t1, t2, t3], WaveConfig::default());
+    assert_eq!(plan.waves.len(), 2);
+    let w1: Vec<_> = plan.waves[0]
+        .tasks
+        .iter()
+        .map(|t| t.task_id.as_str())
+        .collect();
+    let w2: Vec<_> = plan.waves[1]
+        .tasks
+        .iter()
+        .map(|t| t.task_id.as_str())
+        .collect();
+    assert_eq!(w1, vec!["T001", "T003"]);
+    assert_eq!(w2, vec!["T002"]);
 }
