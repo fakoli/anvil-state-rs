@@ -6,8 +6,8 @@ repository spanning small, medium, and large changes), the dated R002 decision
 rule recorded before any live model run, the T102 2-task / 8-run pilot cost
 estimate, and the comparison runner/reporter.
 
-Recorded fixtures run offline. Only the explicitly authorized T102 pilot
-can launch real sessions. The full comparison remains disabled.
+Recorded fixtures run offline. Live T102 and T001 sessions require separate
+explicit owner approvals and private directories.
 """
 
 from __future__ import annotations
@@ -21,6 +21,7 @@ import json
 import math
 import os
 import platform
+import random
 import re
 import runpy
 import shutil
@@ -319,11 +320,11 @@ TASKS: tuple[BenchmarkTask, ...] = (
         merged_sha="031e4136f80cc51ae2764cce95f8f6d17b7ea8e3",
         goal=(
             "Reject PRD approval in core, store, and actions when a task defines only "
-            "vacuous or missing verification checks that cannot fail."
+            "vacuous verification checks. Leave absent lists to the existing planning gate."
         ),
         acceptance_criteria=(
-            "Approval gate rejects PRDs containing tasks without real failing-capable checks.",
-            "Store and server return typed refusal codes explaining which task lacks checks.",
+            "Approval rejects nonempty lists with no failing-capable checks.",
+            "Store and server return typed refusal codes identifying the task with vacuous checks.",
             "Valid PRDs with executable test commands continue to approve normally.",
         ),
         held_back_tests=(
@@ -1254,7 +1255,7 @@ def format_markdown_report(report: dict[str, Any]) -> str:
         else f"{report['task_count']}-task comparison ({report['expected_total_runs']} runs)"
     )
 
-    count_label = "agent sessions" if report["mode"] == "live_pilot" else "model calls"
+    count_label = "agent sessions" if report["mode"] in {"live_pilot", "live"} else "model calls"
     lines: list[str] = [
         "# Anvil With/Without Comparison Report",
         "",
@@ -1338,6 +1339,12 @@ def format_markdown_report(report: dict[str, Any]) -> str:
                 f"`{run['condition']}` | {run['repeat']} | {_md_cell(run['failure_reason'])} |"
             )
 
+    if "uncertainty" in report:
+        uncertainty = report["uncertainty"]
+        lines.extend(["", "## Uncertainty", "", uncertainty["method"],
+                      "Small, selected sample. Only large differences are informative.", ""])
+        for label, metrics in uncertainty["intervals"].items():
+            lines.append(f"- {label} " + ", ".join(f"{k} [{low}, {high}]" for k, (low, high) in metrics.items()))
     if "budget" in report:
         lines.extend(["", "## Subscription budget", ""])
         for label, row in report["budget"].items():
@@ -1351,14 +1358,18 @@ def format_markdown_report(report: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
-# T102 is deliberately separate from recorded fixtures and from the future full study.
+# Pilot and study share the subscription controller but have independent approvals.
 ROOT = Path(__file__).resolve().parents[2]
 BASELINE = ROOT / "benchmarks/build_verification/baseline.json"
 BASELINE_SHA = "1db9344d56213576d891452b84efd28f82e9b535045a0843ca8271bc3125df41"
 MODEL = "gpt-6-astra"
 EFFORT = "medium"
 CLIENT = "codex-cli 0.153.4"
-TEST_COUNTS = {"T-SMALL-01": 63, "T-MED-01": 4}
+TEST_COUNTS = {
+    "T-SMALL-01": 63, "T-SMALL-02": 51, "T-SMALL-03": 52, "T-SMALL-04": 50,
+    "T-MED-01": 4, "T-MED-02": 112, "T-MED-03": 125, "T-MED-04": 93,
+    "T-LARGE-01": 117, "T-LARGE-02": 77, "T-LARGE-03": 123, "T-LARGE-04": 149,
+}
 HOST_ENV = {key: os.environ[key] for key in ("PATH", "HOME", "CARGO_HOME", "RUSTUP_HOME") if key in os.environ}
 ISOLATION = [
     "/usr/bin/bwrap", "--die-with-parent", "--new-session", "--unshare-all",
@@ -1406,9 +1417,11 @@ def checkout(slot: Path, revision: str) -> None:
         archive.extractall(slot / "work", filter="data")
 
 
-def workspace(slot: Path, command: list[str], log, timeout=180) -> int:
+def workspace(slot: Path, command: list[str], log, timeout=600) -> int:
     toolchain = Path(host("rustup", "which", "cargo").decode().strip()).parents[1]
-    mounts = ["--ro-bind", toolchain, "/rust", "--bind", slot / "work", "/work",
+    # A public root lets the historical TLS mismatch test initialize rustls offline.
+    mounts = ["--ro-bind", "/usr/share/ca-certificates/mozilla/ISRG_Root_X1.crt", "/etc/ssl/certs/ca-certificates.crt",
+              "--ro-bind", toolchain, "/rust", "--bind", slot / "work", "/work",
               "--bind", slot / "target", "/target", "--bind", slot / "cargo", "/cargo"]
     for part in ("cache", "index"):
         mounts.extend(["--ro-bind", slot.parent / part, "/cargo/registry/" + part])
@@ -1419,9 +1432,10 @@ def workspace(slot: Path, command: list[str], log, timeout=180) -> int:
                           timeout=timeout).returncode
 
 
-def hidden_outcome(code: int, output: str, suites: int) -> str:
-    counts = re.findall(r"^test result: ok\. (\d+) passed; 0 failed; 0 ignored; 0 measured; 0 filtered out", output, re.M)
-    if code == 0 and suites > 0 and len(counts) == suites and all(map(int, counts)):
+def hidden_outcome(code: int, output: str, suites: int, ignored: int = 0) -> str:
+    counts = re.findall(r"^test result: ok\. (\d+) passed; 0 failed; (\d+) ignored; 0 measured; 0 filtered out", output, re.M)
+    if (code == 0 and suites > 0 and len(counts) == suites and all(int(n) for n, _ in counts)
+            and sum(int(n) for _, n in counts) == ignored):
         return "pass"
     # Cargo also exits 101 for tool and environment failures. Unnumbered
     # rustc diagnostics identify the Rust source in the next line's primary span.
@@ -1436,19 +1450,48 @@ def hidden_outcome(code: int, output: str, suites: int) -> str:
 
 
 def score(slot: Path, task: BenchmarkTask) -> str:
-    log = slot / "score.log"
-    with log.open("wb") as stream:
-        code = workspace(slot, task.hidden_test_command.split() + ["--no-fail-fast"], stream)
-    output = log.read_text(errors="replace")
-    outcome = hidden_outcome(code, output, len(task.held_back_tests))
-    if outcome == "pass":
-        reference = slot.parent / task.task_id / "score.log"
+    # Preserve the manifest's && semantics and check each suite against its own control.
+    count = 0
+    for index, command in enumerate(task.hidden_test_command.split(" && ")):
+        args = command.split()
+        log = slot / f"score-{index}.log"
+        with log.open("wb") as stream:
+            code = workspace(slot, [*args, "--no-fail-fast"], stream, timeout=600)
+        output = log.read_text(errors="replace")
+        expected_ignored = ["cli_pinned_v03_checkpoint_recovery"] if "cli_tdd" in args else []
+        outcome = hidden_outcome(code, output, args.count("--test"), len(expected_ignored))
+        if outcome != "pass":
+            return outcome
+        ignored = re.findall(r"^test (.+) \.\.\. ignored(?:, .*)?$", output, re.M)
         pattern = r"^test (.+) \.\.\. ok$"
         names = sorted(re.findall(pattern, output, re.M))
-        expected = sorted(re.findall(pattern, reference.read_text(), re.M))
-        if names != expected or len(names) != TEST_COUNTS[task.task_id]:
+        reference = slot.parent / task.task_id / log.name
+        if ignored != expected_ignored or names != sorted(re.findall(pattern, reference.read_text(), re.M)):
             raise ValueError("Hidden test inventory mismatch")
-    return outcome
+        count += len(names)
+    if count != TEST_COUNTS[task.task_id]:
+        raise ValueError(f"Unexpected {task.task_id} passed test count: {count}")
+    return "pass"
+
+
+LINT_PACKAGES = {"T-SMALL-02": ["anvil-store"], "T-MED-03": ["anvil-server", "anvil-mcp"]}
+
+
+def supplemental_lints(slot: Path, task: BenchmarkTask) -> bool:
+    # These two historical suites only changed lint annotations. Keep diagnostics
+    # separate from the frozen hidden-test outcome and measured study duration.
+    command = ["cargo", "clippy", "--offline", "--locked", "--lib", "--no-deps"]
+    for package in LINT_PACKAGES[task.task_id]:
+        command.extend(["-p", package])
+    command.extend(["--", "-D", "clippy::let_underscore_must_use", "-D", "clippy::map_err_ignore"])
+    log = slot / "lints.log"
+    with log.open("wb") as stream:
+        code = workspace(slot, command, stream, timeout=600)
+    if code == 0:
+        return True
+    if code == 101 and re.search(r"^error(?:\[E\d+\])?: .*\n +--> .*\.rs:", log.read_text(errors="replace"), re.M):
+        return False
+    raise ValueError("Unverified supplemental lint run")
 
 
 TOOL = dict(type="function", name="workspace_command",
@@ -1573,6 +1616,26 @@ def probe_workspace(slot: Path) -> None:
 
 def require_live_approval(evidence: dict) -> None:
     approval = evidence.get("approval")
+    if evidence.get("mode") == "live":
+        if (not isinstance(approval, dict) or approval.get("owner_approved_budget") is not True
+                or approval.get("scope") != "T001 only" or approval.get("attempts") != 48
+                or approval.get("subscription") != "ChatGPT" or approval.get("api_usd") != 0
+                or not _parse_utc_date(approval.get("acknowledged_at"))):
+            raise PermissionError("Explicit owner budget approval for T001 required")
+        rule = dict(date=DECISION_RULE_DATE, text=DECISION_RULE_TEXT)
+        forecast = accepted_pilot(evidence.get("environment"), evidence.get("decision_rule"))
+        if (evidence["decision_rule"] != rule or evidence.get("pilot_sha256") != PILOT_SHA
+                or evidence.get("forecast") != forecast or evidence.get("verified_cold_targets") != 48
+                or evidence.get("runner_sha256") != hashlib.sha256(Path(__file__).read_bytes()).hexdigest()):
+            raise ValueError("T001 preflight mismatch")
+        for task in TASKS:
+            control = evidence["controls"][task.task_id]
+            if (control["revision"] != task.merged_sha or control["passed"] is not True
+                    or control["passed_count"] != TEST_COUNTS[task.task_id]
+                    or tuple(control["tests"]) != task.held_back_tests
+                    or task.task_id in LINT_PACKAGES and control.get("supplemental_lints_passed") is not True):
+                raise ValueError("Invalid historical control")
+        return
     if (evidence.get("mode") != "live_pilot" or not isinstance(approval, dict)
             or approval.get("owner_approved_budget") is not True or approval.get("scope") != "T102 only"
             or approval.get("attempts") != 8 or not approval.get("acknowledged_at")):
@@ -1580,7 +1643,12 @@ def require_live_approval(evidence: dict) -> None:
 
 
 def run_turn(client, thread, slot: Path) -> dict:
-    require_live_approval(json.loads((slot.parent / "preflight.json").read_bytes()))
+    evidence = json.loads((slot.parent / "preflight.json").read_bytes())
+    require_live_approval(evidence)
+    if evidence["mode"] == "live":
+        if not (slot / "started").is_file() or check_environment() != evidence["environment"]:
+            raise ValueError("Unprepared study turn")
+        (slot / "requested").touch(exist_ok=False)
     prompt = (slot / "prompt").read_text()
     record_event(slot, "turn_requested", model=MODEL, effort=EFFORT, provider="openai",
                  login="chatgpt", allow_provider_model_fallback=False, instruction_sources=0,
@@ -1592,7 +1660,7 @@ def run_turn(client, thread, slot: Path) -> dict:
         message = json.loads(line)
         method = message.get("method")
         params = message.get("params", {})
-        if method == "model/rerouted" or params.get("threadId", thread) != thread:
+        if method in ("model/rerouted", "error") or params.get("threadId", thread) != thread:
             break
         if method == "item/tool/call" and params["tool"] == TOOL["name"] and params["turnId"] == turn:
             count += 1
@@ -1617,7 +1685,8 @@ def run_turn(client, thread, slot: Path) -> dict:
         elif method == "turn/completed":
             if params["turn"]["id"] != turn or params["turn"]["status"] != "completed":
                 break
-            if not usage or usage["inputTokens"] + usage["outputTokens"] != usage["totalTokens"] or usage["totalTokens"] <= 0:
+            if (not usage or usage["inputTokens"] + usage["outputTokens"] != usage["totalTokens"]
+                    or usage["totalTokens"] <= 0 or usage["cachedInputTokens"] > usage["inputTokens"]):
                 raise ValueError("Missing or inconsistent usage")
             record_event(slot, "turn_completed", command_count=count)
             if not count:
@@ -1632,7 +1701,7 @@ def codex_session(private: Path, slot: Path | None = None) -> dict:
         raise TimeoutError("Codex session timeout")
 
     previous = signal.signal(signal.SIGALRM, expired)
-    signal.alarm(1200 if slot else 60)
+    signal.alarm(3600 if slot else 60)
     try:
         with (private / "controller.log").open("ab") as log, subprocess.Popen(
             codex_command(), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log, text=True,
@@ -1700,6 +1769,237 @@ parent, extra, path_override) -> fallible PreparedAgentCommand using those same 
 three argument types. Fields cli:AllowlistedAgentCli, binary_path:PathBuf, args:Vec<String>,
 env:Vec<(OsString, OsString)>. to_command(&self) -> std::process::Command.""",
 }
+# T001 uses the same public interface in both arms. Preserve the two original
+# pilot contracts separately so their historical prompt hashes remain reproducible.
+STUDY_CONTRACTS = {
+    "T-SMALL-01": """Expose these public names from anvil_core:
+split_verification_coverage_suffix(&str) -> (String, Vec<usize>) trims the command,
+unwraps outer backticks and recognizes a trailing case-insensitive (covers 1, 3-5)
+or (covers: ...) list. Preserve malformed or oversized suffixes as command text.
+Preserve index order and duplicates in the splitter. Limit total expansion to 1024 indices. Do not disturb other shell parentheses.
+ParsedTask.verification_checks: Vec<VerificationCheckSpec> alongside stripped
+verification_commands. Each check has command:String, covers:Vec<usize>, line:usize.
+Use one-based lines and criterion indices. Retain valid sorted unique indices and
+give a nonblocking tasks notice on the check line in this public format:
+Task '{task_id}': coverage annotation references out-of-range criterion index ({bad_list}); task defines {criteria_len} acceptance criteria.
+List up to 16 sorted unique invalid indices separated by a comma and a space.
+For more, append ", ... (+{overflow} more)". Missing verification_checks defaults to empty.
+compute_task_coverage(&ParsedTask) -> TaskCoverageReport with task_id:TaskId,
+total_criteria:usize, covered_indices:Vec<usize>, uncovered:Vec<UncoveredCriterion>
+(index:usize, text:String), has_coverage_marks:bool. Preserve document order.
+Use nonempty covers lists to identify marks. Reports support Debug and equality.
+compute_prd_coverage(&ParsedPrd) -> PrdCoverageReport with total_criteria,
+covered_criteria and uncovered_criteria counts, has_any_coverage_marks:bool,
+tasks:Vec<TaskCoverageReport> and summary_line:Option<String>. Only for unmarked
+PRDs with criteria, summarize using this pluralized public output format:
+No coverage marks declared: {n} acceptance criteria across {t} tasks have no `(covers ...)` check mapping.
+Count tasks with criteria only. Use criterion, task and has as appropriate.""",
+    "T-SMALL-02": """Keep anvil-store's public API, error variants and recovery behavior compatible.
+For failed conversions, retain the underlying error and relevant operation context.
+Propagate failures where possible. Best-effort cleanup and secondary audit failures
+must preserve the primary failure. Explicitly justify any unavoidable discard at
+its individual site. Preserve both named Clippy lints across the library.
+Check cargo clippy --locked --no-deps -p anvil-store --lib -- -D clippy::let_underscore_must_use -D clippy::map_err_ignore""",
+    "T-SMALL-03": """Use the existing API v2 PrdDocumentResponseV2 for PRD reads and write responses.
+From verified current content, publish parse_notices with section and one-based line,
+coverage with per-task details, and advisory verification_warnings for missing
+files or programs. Populate revision_preview using the last verified approval,
+the current revision and current task statuses. Use no_approved_revision before
+first approval, available with the full core diff for a verified comparison
+(including an empty one), and unavailable with the known approved revision,
+a safe reason and no diff if a comparison cannot be verified. Preserve redaction
+and response size limits. Retain full field and criterion text within that budget.""",
+    "T-SMALL-04": """In Antigravity's hooks.json the top-level key is "anvil-rs". Its PreToolUse and
+PostToolUse arrays each contain a group with matcher
+"edit_file|write_file|replace_file_content|multi_replace_file_content|write_to_file"
+and a hooks array containing a command of type "command" invoking the configured
+binary with hook pre-edit or hook post-edit respectively. Reinstall updates
+managed commands without duplication. Migrate owned legacy hooks.pre_write_code
+and hooks.post_write_code entries, removing emptied containers and preserving
+user entries. Preserve rollback, including restoration of the original file
+or removal of a newly created one. Antigravity pre-edit conflict warnings return
+decision "allow" with the warning in reason and no injectSteps. Preserve other clients.""",
+    "T-MED-01": """Expose these public names from anvil_actions::agents.
+Fallible calls use Result<_, AgentHelperError>. AgentHelperError implements
+Debug, Clone, PartialEq, Eq, Display and std::error::Error. Its variants are
+DisallowedProgram {requested:String}, InvalidModel {reason:String},
+InvalidThinking {reason:String} and BinaryNotFound
+{program:&'static str}. AllowlistedAgentCli (Claude, Codex, Agy, Pi) has fallible
+parse(&str) -> Self, resolve_binary(self, Option<&OsStr>) -> PathBuf and
+build_headless_args(self, Option<&str>, Option<&str>) -> Vec<String>, plus
+binary_name(self) and provider_id(self) -> &'static str. Accept case-insensitive
+binary names and agent-sdk, claude-code and antigravity aliases, never arbitrary paths.
+AllowlistedAgentCli supports Debug, Clone, Copy, PartialEq, Eq, Hash and ALL:[Self;4].
+Preserve the existing server provider IDs and fixed headless arguments with prompts on stdin.
+find_executable_in_path(&str, Option<&OsStr>) -> Option<PathBuf> (not Result).
+resolve_allowlisted_binary(&str, Option<&OsStr>) -> fallible (AllowlistedAgentCli, PathBuf).
+validate_model_arg and validate_thinking_arg take &str and return fallible String.
+Trim models, allow 1-256 ASCII alphanumeric or ._-:/@, reject leading dash and
+gemini-api:, blade:, evergreen:, beyond-api:, http:, https: prefixes. Normalize
+effort to off, minimal, low, medium, high or xhigh. Reject invalid inputs before launch.
+Expose public &[&str] constants ALLOWED_INHERITED_ENV_VARS, ALLOWED_THINKING_LEVELS,
+SCRUBBED_EXECUTION_ENV_VARS, SCRUBBED_EXECUTION_ENV_PREFIXES and SCRUBBED_EXECUTION_ENV_SUFFIXES.
+is_scrubbed_execution_env_var, is_valid_posix_env_key and is_forbidden_extra_env_var
+take &str and return bool. Preserve only trusted basic runtime and user config
+variables, including NO_COLOR. Scrub credentials, provider and test overrides,
+nested session and linker variables case-insensitively. Keep safe extras only
+(POSIX keys up to 128 bytes, no control characters or secret literals in values,
+no host path, identity or XDG_ overrides). Preserve the server's environment policy.
+build_scrubbed_execution_env(parent: &[(OsString, OsString)], extra: &BTreeMap<String, String>,
+path_override: Option<&OsStr>) -> Vec<(OsString, OsString)>.
+prepare_bounded_command(program:&str, model:Option<&str>, thinking:Option<&str>,
+parent, extra, path_override) -> fallible PreparedAgentCommand using those same last
+three argument types. Fields cli:AllowlistedAgentCli, binary_path:PathBuf, args:Vec<String>,
+env:Vec<(OsString, OsString)>. to_command(&self) -> std::process::Command.
+PreparedAgentCommand supports Debug, Clone, PartialEq and Eq. Use only the prepared
+environment, with path_override taking priority for both lookup and child PATH.
+Lookup requires an executable file on the supplied PATH. Preserve the public server
+execution API, process limits, cancellation and teardown semantics.""",
+    "T-MED-02": """Coverage is advisory. Use the existing PrdCoverageReport for CLI prd show and
+prd approve (data.coverage), MCP show_prd (coverage) and anvil_actions::plan::PrdDisplay.coverage.
+Use verified source for display and the approved revision for planned tasks.
+For PRDs with coverage marks, show gaps in criterion order using one-based indices.
+Use 'Uncovered criteria ({task_id}):' in PRD text and 'Uncovered criteria:' in
+task show. Use '## Uncovered acceptance criteria' in packet Markdown, with
+'- [criterion {index}] {text}' entries. Preserve frozen verification commands.
+Expose WorkPacketJson.uncovered_criteria: Vec<UncoveredCriterion> (index, text)
+and task show data.uncovered_criteria. Match qualified and bare task IDs. Omit
+empty gap lists from JSON and text. For unmarked PRDs use only the report's
+summary_line in PRD text and leave packet and task gap lists empty. Preserve redaction.
+CLI prd show and MCP show_prd also report advisory verification_warnings as an
+array (data.verification_warnings in CLI JSON) of
+anvil_core::VerificationCheckWarning {line:usize, task_id:String,
+kind:String, command:String, cause:String}. Text format is 'Warning [line {line}, {kind}]: {cause}'.
+Use one-based source lines and name the program or path in the cause. Warn on
+unavailable_program or missing_test_file without executing checks. Account for
+shell builtins, assignments, quoting, redirections, relative working directories,
+patterns and option arguments. Recognize Cargo test targets across workspace
+packages, including directory targets. Exempt existing files and files declared
+in any task's likely files.""",
+    "T-MED-03": """Preserve the public server and MCP interfaces, status codes, error codes, and
+existing redaction. Include safe cause and operation context in diagnostics.
+Keep expected shutdown, disconnected subscriber and best-effort cleanup behavior.
+Any unavoidable ignored result needs a narrow, documented justification. Do not
+suppress lints across a crate or module. Both production libraries must pass
+cargo clippy --locked --no-deps -p anvil-server -p anvil-mcp --lib -- -D clippy::let_underscore_must_use -D clippy::map_err_ignore""",
+    "T-MED-04": """Approval scope clarification: apply the new gate to nonempty verification
+command lists. A task with no declared commands retains the existing readiness
+and planning checks and may be approved. A task with at least one effective
+command may also include ineffective commands. Follow the existing
+is_effective_small_check policy, including support for Node, Bun and Deno test runners.
+Expose anvil_core::tasks_without_effective_checks(&ParsedPrd) -> Vec<TaskId>
+in document order. Approval of verified managed Markdown must refuse atomically
+with StoreError::IneffectivePrdChecks {prd_id:String, task_ids:Vec<TaskId>,
+task_ids_display:String, hint:&'static str}. Separate displayed IDs with comma
+and space. Name the PRD and offending tasks, explain that no verification
+command can fail and include the existing small-check hint. Map to actions
+RefusalKind::InvalidInput and HTTP 400 invalid_request. Preserve status and
+event history on refusal. Forcing prerequisites does not bypass this gate.""",
+    "T-LARGE-01": """In anvil_core extend PrdStatusChangedData with approved_markdown:Option<String>,
+approved_revision:Option<u64> and approved_source_sha256:Option<String>.
+For parsed material revisions capture exact UTF-8 and lowercase SHA-256 from
+the verified submitted copy only, rejecting unavailable or mismatched sources.
+Keep legacy approvals readable. Omit absent fields to preserve old hashes.
+Reject inconsistent snapshot metadata and snapshot fields on other transitions.
+Expose prd_json_encoded_len(&str) -> usize for canonical JSON including quotes,
+and MAX_PRD_ENCODED_JSON_BYTES:usize = 5 MiB minus 64 KiB. Enforce this limit
+at parse (InputTooLarge) and sync in addition to raw limits. Allow 5 MiB event lines.
+In anvil_store add nullable prds.approved_markdown and PrdView.approved_markdown:
+Option<String>, with compatible reads and upgrades. Export ApprovedPrdRevision
+with prd_id:PrdId, revision:u64, source_sha256:String, material_sha256:Option<String>,
+markdown:String and parsed:ParsedPrd. Store and ReadOnlyStore expose
+load_approved_prd(&self, &PrdId) -> Result<ApprovedPrdRevision, StoreError>.
+Use only the stored approval and return PrdSourceUnavailable for absent,
+corrupt or unparseable snapshots. Retain the prior approval across draft edits.""",
+    "T-LARGE-02": """Expose these anvil_actions APIs. In plan, plan_approved(&Store, &PrdId, bool,
+ActorId, Timestamp) -> Result<PlanOutcome, Refusal>. plan_approved_with_extras
+adds Vec<ExtraTask> before actor and returns Result<ExtendedPlanOutcome, Refusal>.
+plan_approved_with_expected_revision additionally takes &ExpectedPrdRevision
+after store. Recheck the approved snapshot under lock. Store exposes
+create_prioritized_plan_from_approved_revision with the
+create_prioritized_plan_for_revision signature. Retain legacy APIs.
+In checks, resolve_approved_check_commands(&Store, &TaskId) and its _readonly
+variant (&ReadOnlyStore) return Result<Vec<String>, CheckError>.
+ApprovedChecksRequest has CheckRequest fields except command.
+run_approved_checks_for_task(&Store, &ApprovedChecksRequest, &CheckRunnerConfig)
+-> Result<Vec<CheckRunOutcome>, CheckError>. Require a valid stored approval for
+planned tasks. Preserve nonempty persisted task-local checks, otherwise use
+approved commands by bare task ID. Unplanned tasks use their own contract.
+In claims, build_approved_work_packet(&Store, &TaskId, PacketVariant) and its
+_readonly variant (&mut ReadOnlyStore) return Result<WorkPacket, Refusal>.
+collect_task_prior_refusals(&[EvidenceRecordView], &[CheckResultView], &TaskId)
+-> Vec<PacketRefusalRef> pairs review rejections with failing checks by claim,
+retains standalone failures and orders them chronologically.
+In anvil_core add requirements:Vec<PacketRequirementRef> (id,text:String) and
+prior_refusals:Vec<PacketRefusalRef> (reason:String, failing_output:Option<String>,
+recorded_at:Option<Timestamp>) to WorkPacketInput and WorkPacketJson.
+Render full linked requirements from the approved PRD and sanitized fenced
+failure excerpts bounded to MAX_REFUSAL_OUTPUT_BYTES:usize = 1024 per refusal.
+Use Markdown sections Goal, Requirements, Acceptance criteria, Earlier refusals,
+Constraints / non-goals and Verification when applicable. Include the approved
+revision and digest in the rendered packet without adding required input fields.""",
+    "T-LARGE-03": """In anvil_core parse comma-separated **Depends on PRDs:** (also singular)
+in the preamble or Summary and one ID per bullet under ## Prerequisites.
+Accept PRD-<slug> or bare slugs with optional backticks. Deduplicate in order,
+recognize none, n/a and - as empty lists, ignore fenced examples and diagnose
+InvalidId or SelfDependency. Export parse_prd_prerequisite_id(&str) ->
+Result<PrdId, CoreError>, validate_prd_prerequisites(&PrdId, &[PrdId]) ->
+Result<(), PrdParseError> and parse_prd_for_id(&PrdId, &str) -> Result<ParsedPrd, PrdParseError>.
+Add prerequisites:Vec<PrdId> to ParsedPrd, PrdParsedData, PrdRevisedData,
+ParsedPrdSyncMetadata and PrdView. Omit empty vectors for compatibility.
+Persist prds.prerequisites_json. PrdSyncOutcome variants carry warnings:Vec<String>
+with warnings(&self) -> &[String] for missing references. Reject cycles on sync
+with StoreError::PrdPrerequisiteCycle {prd_id:String, cycle:String, cycle_nodes:Vec<PrdId>}
+including the closing ID. Surface warnings through CLI and MCP.
+Expose Store and ReadOnlyStore prd_prerequisite_graph() and prd_eligibility(&PrdId)
+returning Result<_, StoreError>. PrdPrerequisiteGraph has topological_order and
+eligible_prds:Vec<PrdId> (lexical ties), prds:BTreeMap<PrdId, PrdEligibility>
+and is_prd_eligible(&PrdId) -> bool. PrdEligibility has prd_id, prerequisites,
+eligible:bool and unmet_prerequisites:Vec<UnmetPrdPrerequisite> with prd_id:PrdId,
+missing:bool, open_task_count and total_task_count:usize.
+Require transitively eligible approved dependencies with planned tasks all done
+or closed. Exclude blocked PRDs from next and claims, preserving unplanned tasks.
+Return StoreError::UnmetPrdPrerequisites {prd_id:String, unmet:Vec<UnmetPrdPrerequisite>,
+reason:String} and corresponding RefusalKind on approval. plan::approve_with_options
+and Store::approve_inspected_prd_with_options add force_prerequisites:bool after
+authority, bypassing only prerequisite completion, never authority or lineage.""",
+    "T-LARGE-04": """Export anvil_core::diff_prd_revisions(&ParsedPrd, &ParsedPrd,
+&BTreeMap<TaskId, TaskStatus>) -> PrdRevisionDiff. Provide is_empty(),
+format_summary() starting with "Revision effect:" and added, changed, removed
+vectors of AddedTaskDiff, ChangedTaskDiff and RemovedTaskDiff. Each has task_id:TaskId,
+title:String. Added has acceptance_criteria:Vec<String>. Changed and removed have
+status:Option<TaskStatus>. Changed has changes:Vec<TaskFieldChange> with field,
+old,new:String for title, description, acceptance_criteria, verification, dependencies,
+likely_files and priority. Match bare IDs including qualified statuses. Changing
+both title and criteria counts as removal and addition. Ignore prose-only changes.
+anvil_actions::plan::preview_prd_revision(&Store, &PrdId, &str) and
+preview_prd_revision_for_inspected(&Store, &PrdView) -> Result<Option<PrdRevisionDiff>,
+Refusal> compare to the previous approval, None without one. CLI approval displays
+the effect and JSON revision_effect. Extend PlanOutcome and plan JSON with
+updated_tasks, notified_claimed_tasks, withdrawn_tasks:Vec<TaskId> and
+completed_earlier_revision:Vec<(TaskId, Option<u64>)> (JSON entries have task_id
+and approved_prd_revision), plus CLI counts updated_count, notified_claimed_count,
+withdrawn_count.
+Add terminal TaskStatus::Withdrawn ("withdrawn") for unclaimed proposed, drafted,
+reviewed, ready or rejected tasks. Add approved_prd_revision:Option<u64> to
+TaskCreatedData, TaskRevisedData and TaskView, resubmission_required_revision:
+Option<u64> to the latter two, and depends_on:Option<Vec<TaskId>> to TaskRevisedData.
+Omit absent fields and support older databases. Store::apply_approved_revision_plan
+takes &PrdView, &ExpectedPrdRevision, Vec<(CreateTaskInput, TaskPriority)>,
+Vec<TaskRevisedData>, Vec<TransitionTaskInput>, Vec<CreateTaskInput>, ActorId,
+Timestamp, bool (from approved snapshot) -> Result<Vec<Event>, StoreError>.
+Replanning creates ready additions, revises pre-claim tasks, withdraws removed
+pre-claim tasks, preserves local check edits and completed work with original
+revision. Retain active claims on changes, notify holders to resubmit, cancel
+obsolete checks and require fresh proof. Refuse stale writes atomically.
+Identical reapplication emits no events.
+Store::record_check_queued_checked(&self, CheckQueuedData, Option<u64> /* expected
+task revision */, ActorId, Timestamp) -> Result<Event, StoreError>.
+Store::list_task_local_check_mutations(&self, &TaskId) returns
+Result<Vec<TaskLocalCheckMutation>, StoreError> with Added(String) and
+Replaced {old:Option<String>, new:String} variants in event order.""",
+}
+
 SANDBOX_NOTE = (
     "This is an isolated coding exercise. Use workspace_command to edit the Rust sources "
     "in /work/crates/*/src and test locally. No Git history, network, task tracker, commits, "
@@ -1707,17 +2007,22 @@ SANDBOX_NOTE = (
 )
 
 
-def pilot_prompt(task: BenchmarkTask, condition: str, guide: str) -> str:
+def session_prompt(task: BenchmarkTask, condition: str, guide: str, *, pilot: bool = False) -> str:
+    contracts = CONTRACTS if pilot else STUDY_CONTRACTS
     prompt = build_prompt_pair(task)[condition]["prompt"]
     if condition == "with_anvil":
         prompt = (f"# Work packet {task.task_id}\nRevision {task.base_sha}\n"
                   f"Size {task.size}\n\n{prompt}\n\n{guide}")
-    return f"{prompt}\n\nPublic interface\n{CONTRACTS[task.task_id]}\n\n{SANDBOX_NOTE}"
+    return f"{prompt}\n\nPublic interface\n{contracts[task.task_id]}\n\n{SANDBOX_NOTE}"
 
 
-def prepare_pilot(private: Path, plan: list) -> dict:
+def prepare_controls(private: Path, tasks: tuple[BenchmarkTask, ...]) -> dict:
     controls = {}
-    for task in select_tasks(pilot=True):
+    lock = git("show", tasks[0].base_sha + ":Cargo.lock")
+    for task in tasks:
+        print("Checking merged control", task.task_id, file=sys.stderr, flush=True)
+        if any(git("show", revision + ":Cargo.lock") != lock for revision in (task.base_sha, task.merged_sha)):
+            raise ValueError("Unexpected historical Cargo.lock")
         if git("rev-parse", task.merged_sha + "^1").decode().strip() != task.base_sha:
             raise ValueError("Unexpected task parent")
         slot = private / task.task_id
@@ -1732,6 +2037,21 @@ def prepare_pilot(private: Path, plan: list) -> dict:
             raise ValueError("Merged control did not pass")
         controls[task.task_id] = dict(revision=task.merged_sha, tests=task.held_back_tests, passed=True,
                                       passed_count=TEST_COUNTS[task.task_id])
+        if task.task_id in LINT_PACKAGES:
+            if not supplemental_lints(slot, task):
+                raise ValueError("Merged control failed supplemental lints")
+            controls[task.task_id]["supplemental_lints_passed"] = True
+        shutil.rmtree(slot / "target")
+    return controls
+
+
+def prepare_pilot(private: Path, plan: list) -> dict:
+    controls = prepare_controls(private, select_tasks(pilot=True))
+    prepare_slots(private, plan, pilot=True)
+    return controls
+
+
+def prepare_slots(private: Path, plan: list, *, pilot: bool) -> None:
     for index, (task, condition, _) in enumerate(plan):
         slot = private / str(index)
         checkout(slot, task.base_sha)
@@ -1740,7 +2060,7 @@ def prepare_pilot(private: Path, plan: list) -> dict:
         for test in task.held_back_tests:
             (work / test).unlink(missing_ok=True)
         guide = work / "skills/anvil/SKILL.md"
-        prompt = pilot_prompt(task, condition, guide.read_text())
+        prompt = session_prompt(task, condition, guide.read_text(), pilot=pilot)
         guide.write_text("")  # install.rs includes this path at compile time.
         (slot / "prompt").write_text(prompt)
         with (slot / "offline.log").open("wb") as log:
@@ -1750,13 +2070,12 @@ def prepare_pilot(private: Path, plan: list) -> dict:
         (slot / "target/.rustc_info.json").unlink(missing_ok=True)
         probe_workspace(slot)
     codex_session(private)
-    return controls
 
 
 def copy_registry(private: Path, registry: Path, lock: Path) -> None:
     import tomllib
 
-    # Both historical tasks have the same Cargo.lock. Only stage their public dependencies.
+    # All historical tasks have the same Cargo.lock. Only stage their public dependencies.
     origin = "index.crates.io-1949cf8c6b5b557f"
     for folder in ("cache", "index"):
         (private / folder / origin).mkdir(parents=True)
@@ -1785,6 +2104,7 @@ def measure_attempt(slot: Path, task: BenchmarkTask, condition: str, repeat: int
     usage = codex_session(slot, slot)
     agent_seconds = time.monotonic() - start
     record_event(slot, "timing", agent_seconds=round(agent_seconds, 3))
+    (slot / "session.json").write_text(json.dumps(dict(recorded_at=recorded, **usage)))
     assessment = slot.with_name(slot.name + "-assessment")
     checkout(assessment, task.base_sha)
     changed = False
@@ -1811,48 +2131,199 @@ def measure_attempt(slot: Path, task: BenchmarkTask, condition: str, repeat: int
         (work / test).write_bytes(git("show", task.merged_sha + ":" + test))
     outcome = score(assessment, task)
     record_event(slot, "assessment", outcome=outcome)
+    wall_seconds = round(time.monotonic() - start, 3)
+    if task.task_id in LINT_PACKAGES:
+        usage["supplemental_lints_passed"] = supplemental_lints(assessment, task)
     return dict(task_id=task.task_id, task_rev=task.base_sha, condition=condition, repeat=repeat,
                 recorded_at=recorded, status="completed", hidden_tests_passed=outcome == "pass",
                 outcome=outcome, changed_rust_sources=changed, agent_seconds=round(agent_seconds, 3),
-                wall_seconds=round(time.monotonic() - start, 3), **usage)
+                wall_seconds=wall_seconds, **usage)
 
 
 def utc_now() -> str:
     return datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z")
 
 
-def preflight(private: Path, *, owner_approved_budget: bool = False) -> tuple[list, dict]:
+PILOT_PATH = Path(__file__).with_name("pilot.json")
+PILOT_SHA = "e782c283d6b746bce55a3ce4187e99ec9d0a2d82ea8f43018365c27e4470ab8b"
+
+
+def accepted_pilot(environment: dict, rule: dict) -> dict:
+    raw = PILOT_PATH.read_bytes()
+    if hashlib.sha256(raw).hexdigest() != PILOT_SHA:
+        raise ValueError("Accepted T102 pilot digest mismatch")
+    pilot = json.loads(raw)
+    if environment != pilot["preflight"]["environment"]:
+        raise ValueError("T001 environment or performance baseline differs from accepted T102 pilot")
+    if rule != pilot["preflight"]["decision_rule"] or utc_now()[:10] <= rule["date"]:
+        raise ValueError("Missing or changed dated R002 rule")
+    return pilot["budget"]["forecast_48"]
+
+
+def study_plan(*, pilot: bool) -> list:
+    plan = [(task, condition, repeat) for task in select_tasks(pilot=pilot) for repeat in (1, 2)
+            for condition in (CONDITIONS if repeat == 1 else CONDITIONS[::-1])]
+    if len(plan) != (8 if pilot else 48):
+        raise ValueError("Unexpected study size")
+    return plan
+
+
+def preflight(private: Path, *, owner_approved_budget: bool = False, pilot: bool = True) -> tuple[list, dict]:
     environment = check_environment()
+    rule = dict(date=DECISION_RULE_DATE, text=DECISION_RULE_TEXT)
+    if not pilot:
+        if owner_approved_budget is not True:
+            raise PermissionError("Explicit T001 budget approval required")
+        accepted_pilot(environment, rule)
     if utc_now()[:10] <= DECISION_RULE_DATE:
-        raise ValueError("Rule must precede pilot")
+        raise ValueError("Rule must precede study")
     if private == ROOT or ROOT in private.parents:
         raise ValueError("Use a new private directory outside this repository")
-    private.mkdir(mode=0o700)  # Existing output, including a partial pilot, is never reused.
-    print(f"Private pilot directory: {private}", file=sys.stderr, flush=True)
-    plan = [(task, condition, repeat) for task in select_tasks(pilot=True) for repeat in (1, 2)
-            for condition in (CONDITIONS if repeat == 1 else CONDITIONS[::-1])]
-    if len(plan) != 8 or {task.task_id for task, _, _ in plan} != set(TEST_COUNTS):
-        raise ValueError("Pilot requires exactly eight attempts")
-    controls = prepare_pilot(private, plan)
-    targets = [private / str(i) / "target" for i in range(8)]
-    if (len({target.stat().st_ino for target in targets}) != 8
+    private.mkdir(mode=0o700)
+    print(f"Private study directory: {private}", file=sys.stderr, flush=True)
+    plan = study_plan(pilot=pilot)
+    if pilot:
+        controls = prepare_pilot(private, plan)
+    else:
+        controls = prepare_controls(private, TASKS)
+        prepare_slots(private, plan, pilot=False)
+    return plan, freeze_preflight(private, plan, environment, rule, controls, pilot, owner_approved_budget)
+
+
+def workspace_digest(slot: Path, task: BenchmarkTask) -> str:
+    work = slot / "work"
+    if ((work / "skills/anvil/SKILL.md").read_bytes() or any((work / name).exists()
+            for name in ("AGENTS.md", ".git", *task.held_back_tests))):
+        raise ValueError("Unexpected study inputs")
+    digest = hashlib.sha256()
+    for path in sorted(work.rglob("*")):
+        if path.is_symlink():
+            raise ValueError("Unexpected workspace link")
+        if path.is_file():
+            digest.update(str(path.relative_to(work)).encode() + b"\0")
+            digest.update(hashlib.sha256(path.read_bytes()).digest())
+    return digest.hexdigest()
+
+
+def freeze_preflight(private, plan, environment, rule, controls, pilot, owner_approved_budget):
+    count = len(plan)
+    targets = [private / str(i) / "target" for i in range(count)]
+    if (len({target.stat().st_ino for target in targets}) != count
             or any(target.resolve() != target or any(target.iterdir()) for target in targets)):
-        raise ValueError("Pilot requires eight independent empty targets")
+        raise ValueError("Study requires independent empty targets")
     approved = owner_approved_budget is True
-    evidence = dict(mode="live_pilot" if approved else "preflight_only",
-                    environment=environment, controls=controls, verified_cold_targets=8,
+    mode = "live_pilot" if pilot else "live"
+    evidence = dict(mode=mode if approved else "preflight_only",
+                    environment=environment, controls=controls, verified_cold_targets=count,
                     controller=dict(sandbox="workspaceWrite", cwd="/work", native_environments=[],
                                     network_access=False, code_mode_host_prewarmed=True,
-                                    write_read_delete_probes=8, provider_fallback=False),
+                                    write_read_delete_probes=count, provider_fallback=False),
                     order=[dict(task_id=task.task_id, condition=condition, repeat=repeat,
                                 prompt_sha256=hashlib.sha256((private / str(i) / "prompt").read_bytes()).hexdigest())
                            for i, (task, condition, repeat) in enumerate(plan)],
-                    approval=dict(scope="T102 only", owner_approved_budget=approved, api_usd=0,
-                                  acknowledged_at=utc_now() if approved else None,
-                                  subscription="ChatGPT", attempts=8 if approved else 0),
-                    decision_rule=dict(date=DECISION_RULE_DATE, text=DECISION_RULE_TEXT))
-    (private / "preflight.json").write_text(json.dumps(evidence, indent=2))
-    return plan, evidence
+                    approval=dict(scope="T102 only" if pilot else "T001 only", owner_approved_budget=approved,
+                                  api_usd=0, acknowledged_at=utc_now() if approved else None,
+                                  subscription="ChatGPT", attempts=count if approved else 0),
+                    decision_rule=rule)
+    if not pilot:
+        workspaces = {}
+        for i, (task, _, _) in enumerate(plan):
+            digest = workspace_digest(private / str(i), task)
+            if workspaces.setdefault(task.task_id, digest) != digest:
+                raise ValueError("Mismatched study inputs")
+        source = Path(__file__).read_bytes()
+        revision = git("rev-parse", "HEAD").decode().strip()
+        if git("show", revision + ":benchmarks/with_without/run.py") != source:
+            raise ValueError("Commit the measured runner before starting T001")
+        evidence.update(workspace_sha256=workspaces, pilot_sha256=PILOT_SHA, forecast=accepted_pilot(environment, rule),
+                        source_commit=revision, runner_sha256=hashlib.sha256(source).hexdigest())
+        require_live_approval(evidence)
+    with (private / "preflight.json").open("x") as stream:
+        json.dump(evidence, stream, indent=2)
+    return evidence
+
+
+def live_study(private: Path, *, owner_approved_budget: bool, resume: bool = False) -> tuple[int, dict]:
+    if owner_approved_budget is not True:
+        raise PermissionError("Explicit T001 budget approval required")
+    if resume:
+        plan = study_plan(pilot=False)
+        evidence = json.loads((private / "preflight.json").read_bytes())
+        if evidence.get("mode") != "live":
+            raise PermissionError("T001 preflight required")
+        require_live_approval(evidence)
+    else:
+        plan, evidence = preflight(private, owner_approved_budget=True, pilot=False)
+    runs = []
+    for index, (task, condition, repeat) in enumerate(plan):
+        slot = private / str(index)
+        if (slot / "started").exists():
+            # Never retry a consumed session, even on interrupted measurement.
+            if not (slot / "result.json").is_file():
+                raise ValueError(f"Slot {index} started without a verified result. Inspect before continuing.")
+            result = json.loads((slot / "result.json").read_bytes())
+            receipt = json.loads((slot / "session.json").read_bytes())
+            if ((result["task_id"], result["condition"], result["repeat"]) != (task.task_id, condition, repeat)
+                    or not (slot / "requested").is_file()
+                    or not receipt or any(result[k] != v for k, v in receipt.items())
+                    or result["task_rev"] != task.base_sha or result["status"] != "completed"):
+                raise ValueError("Saved result differs from plan")
+        else:
+            result = run_slot(private, plan, evidence, index)
+            # Only disposable compiler output is removed, after durable measurement.
+            for finished in (slot, slot.with_name(slot.name + "-assessment")):
+                shutil.rmtree(finished / "target")
+        runs.append(result)
+    return study_report(evidence, runs)
+
+
+def paired_uncertainty(runs: list[dict]) -> dict:
+    # Resample tasks, not sessions. Keep size balance and both matched repeats.
+    groups = {task.task_id: [row for row in runs if row["task_id"] == task.task_id] for task in TASKS}
+    strata = [[t.task_id for t in TASKS if t.size == size] for size in sorted(VALID_SIZES)]
+    draws = 5000
+    generator = random.Random(20261215)
+    samples = {name: [] for name in (*CONDITIONS, "with_minus_without")}
+    for _ in range(draws):
+        chosen = [task for ids in strata for task in generator.choices(ids, k=len(ids))]
+        for condition in CONDITIONS:
+            rows = [r for task in chosen for r in groups[task] if r["condition"] == condition]
+            samples[condition].append([
+                sum(r["hidden_tests_passed"] for r in rows) / len(rows),
+                *(statistics.median(r[key] for r in rows)
+                  for key in ("wall_seconds", "total_tokens", "command_count")),
+            ])
+        samples["with_minus_without"].append([a - b for a, b in zip(*(samples[c][-1] for c in CONDITIONS))])
+
+    def interval(values):
+        bounds = statistics.quantiles(values, n=40, method="inclusive")
+        return [round(bounds[i], 4) for i in (0, -1)]
+
+    metrics = ("pass_rate", "median_wall_seconds", "median_total_tokens", "median_command_count")
+    return dict(method="Paired task bootstrap within size, 95% percentile intervals", draws=draws,
+                seed=20261215, intervals={key: dict(zip(metrics, map(interval, zip(*rows)), strict=True))
+                                         for key, rows in samples.items()})
+
+
+def add_study_metrics(report: dict) -> None:
+    rows = report["runs"]
+    report["uncertainty"] = paired_uncertainty(rows)
+    report["budget"] = {"measured": dict(attempts=len(rows), api_usd=0,
+        **{key: round(sum(row[key] for row in rows), 3)
+           for key in ("wall_seconds", "total_tokens", "command_count", "input_tokens", "output_tokens")})}
+
+
+def study_report(evidence: dict, runs: list) -> tuple[int, dict]:
+    report = build_report(dict(runs=runs, model_calls=len(runs)), pilot=False, mode="live")
+    report.pop("pilot_cost_estimate")
+    report["preflight"] = evidence
+    for row in report["runs"]:
+        raw = next(result for result in runs if all(result[k] == row[k] for k in ("task_id", "condition", "repeat")))
+        row.update(raw)
+    if report["completed_total_runs"] != 48 or not report["decision_rule"]["preceded_all_runs"]:
+        raise ValueError("Invalid or incomplete T001 study")
+    add_study_metrics(report)
+    return 0, report
 
 
 def live_pilot(private: Path, *, owner_approved_budget: bool = False) -> tuple[int, dict]:
@@ -1867,20 +2338,36 @@ def live_pilot(private: Path, *, owner_approved_budget: bool = False) -> tuple[i
 
 def run_slot(private: Path, plan: list, evidence: dict, index: int) -> dict:
     require_live_approval(evidence)
-    require_live_approval(json.loads((private / "preflight.json").read_bytes()))
+    stored = json.loads((private / "preflight.json").read_bytes())
+    require_live_approval(stored)
+    if stored != json.loads(json.dumps(evidence)):
+        raise ValueError("Changed preflight")
     task, condition, repeat = plan[index]
     slot = private / str(index)
+    if evidence["mode"] == "live":
+        entry = evidence["order"][index]
+        if (entry["task_id"], entry["condition"], entry["repeat"]) != (task.task_id, condition, repeat):
+            raise ValueError("Changed study plan")
+        guide = git("show", task.base_sha + ":skills/anvil/SKILL.md").decode()
+        if (slot / "prompt").read_text() != session_prompt(task, condition, guide):
+            raise ValueError("Changed study prompt")
+        if workspace_digest(slot, task) != evidence["workspace_sha256"][task.task_id]:
+            raise ValueError("Workspace changed since preflight")
+        if shutil.disk_usage(private).free < 32 * 2**30:
+            raise ValueError("Insufficient disk space before next slot")
     if (check_environment() != evidence["environment"] or any((slot / "target").iterdir())
             or hashlib.sha256((slot / "prompt").read_bytes()).hexdigest() != evidence["order"][index]["prompt_sha256"]):
-        raise ValueError("Pilot preparation drift")
+        raise ValueError("Study preparation drift")
     (slot / "started").touch(exist_ok=False)
-    print(f"Attempt {index+1}/8 {task.task_id} {condition} r{repeat}", file=sys.stderr, flush=True)
+    print(f"Attempt {index+1}/{len(plan)} {task.task_id} {condition} r{repeat}", file=sys.stderr, flush=True)
     try:
         result = measure_attempt(slot, task, condition, repeat)
     except (ValueError, OSError, KeyError, TypeError, subprocess.SubprocessError) as error:
         record_event(slot, "infra_failure", kind=type(error).__name__)
         raise
-    (slot / "result.json").write_text(json.dumps(result, indent=2))
+    with (slot / "result.json").open("x") as stream:
+        json.dump(result, stream, indent=2)
+    print("Recorded", task.task_id, result.get("outcome"), result.get("total_tokens"), file=sys.stderr, flush=True)
     if result.get("changed_rust_sources") is False:
         raise ValueError("No Rust edits. Inspect the completed attempt before proceeding.")
     return result
@@ -1915,12 +2402,14 @@ def run_comparison(
     pilot: bool = False,
     live: bool = False,
     pilot_dir: Path | None = None,
+    study_dir: Path | None = None,
+    resume: bool = False,
     owner_approved_budget: bool = False,
     fail_on_missing: bool = False,
 ) -> tuple[int, dict[str, Any]]:
     """Execute the comparison harness.
 
-    Only the explicitly approved eight-attempt pilot can start live sessions.
+    Live budgets are separate for the pilot and full comparison.
     """
     if live:
         if owner_approved_budget is not True:
@@ -1928,10 +2417,14 @@ def run_comparison(
                 "Refusing live model runs: explicit owner budget approval "
                 "(--owner-approved-budget) is required under D003 before T102/T001."
             )
-        if not pilot:
-            raise NotImplementedError("Full live comparison disabled")
         if fake or fixture_path is not None:
-            raise ValueError("Live pilot cannot accept fixtures")
+            raise ValueError("Live sessions cannot accept fixtures")
+        if not pilot:
+            if study_dir is None or pilot_dir is not None:
+                raise ValueError("Supply --study-dir for the approved comparison")
+            return live_study(study_dir.resolve(), owner_approved_budget=True, resume=resume)
+        if study_dir is not None or resume:
+            raise ValueError("Cannot use study options for a pilot")
         if pilot_dir is None:
             raise ValueError("Supply --pilot-dir with a new private directory for this approval")
         return live_pilot(pilot_dir.resolve(), owner_approved_budget=owner_approved_budget)
@@ -1957,6 +2450,12 @@ def run_comparison(
         report["budget"] = matched_budget(report["runs"])
         report["r002_evaluation"].update(verdict="pilot_only",
             summary="Offline replay of eight recorded pilot sessions. No new calls or recommendations.")
+    if (fixture_path is not None and not pilot and fixture.get("mode") == "live"
+            and fixture.get("decision_rule") == report["decision_rule"]
+            and report["completed_total_runs"] == 48 and report["decision_rule"]["preceded_all_runs"]):
+        report.pop("pilot_cost_estimate")
+        add_study_metrics(report)
+        report["r002_evaluation"] = evaluate_r002_decision(report["summaries"], [], mode="live")
     exit_code = 2 if (fail_on_missing and report["has_gaps"]) else 0
     return exit_code, report
 
@@ -1988,13 +2487,15 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--live",
         action="store_true",
-        help="Requires --pilot and explicit owner budget approval.",
+        help="Requires explicit approval and a private study or pilot directory.",
     )
+    parser.add_argument("--study-dir", type=Path, help="Private directory for one approved T001 comparison.")
+    parser.add_argument("--resume", action="store_true", help="Continue T001 at the first unused slot.")
     parser.add_argument("--pilot-dir", type=Path, help="New private directory for one approved pilot.")
     parser.add_argument(
         "--owner-approved-budget",
         action="store_true",
-        help="Acknowledge explicit owner budget approval for the eight-attempt T102 pilot.",
+        help="Acknowledge explicit owner budget approval for the selected study.",
     )
     parser.add_argument(
         "--fail-on-missing",
@@ -2058,6 +2559,8 @@ def main(argv: list[str] | None = None) -> int:
             pilot=args.pilot,
             live=args.live,
             pilot_dir=args.pilot_dir,
+            study_dir=args.study_dir,
+            resume=args.resume,
             owner_approved_budget=args.owner_approved_budget,
             fail_on_missing=args.fail_on_missing,
         )
