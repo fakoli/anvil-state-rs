@@ -5508,7 +5508,7 @@ async fn t005_mcp_status_and_show_prd_expose_all_delivery_states_and_zero_new_to
     )
     .await;
 
-    // AC2: MCP tool inventory reports zero new tools (still 11), and `submit` schema has no closing/known-problem fields.
+    // AC2: MCP tool inventory reports zero new closing tools, and `submit` schema has no closing/known-problem fields.
     let tools = client.list_tools().await;
     assert_eq!(
         tools.len(),

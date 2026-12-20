@@ -301,6 +301,7 @@ fn mcp_stdio_launches_without_python_and_exposes_one_tool_set() {
             [
                 "add_task",
                 "apply",
+                "ask",
                 "claim",
                 "get_packet",
                 "get_task",
