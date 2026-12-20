@@ -693,6 +693,8 @@ class PilotTest(unittest.TestCase):
         command = dict(id=7, method="item/tool/call", params=dict(tool="workspace_command", turnId="turn",
                                                                   arguments=dict(command="true")))
         with mock.patch.object(RUNNER, "workspace", return_value=0):
+            with self.assertRaisesRegex(ValueError, "usage"):
+                turn(usage(10), command, completed)
             result = turn(usage(10), command, usage(25), completed)
         self.assertEqual(result["total_tokens"], 27)
         self.assertEqual(result["command_count"], 1)
@@ -822,8 +824,14 @@ class FullStudyTest(unittest.TestCase):
                     for t in RUNNER.TASKS}
 
         def stage(private, plan):
+            for name in ("cache", "index"):
+                (private / name).mkdir()
+                (private / name / "package").write_text("pinned")
             for index, (task, condition, _) in enumerate(plan):
                 slot = private / str(index)
+                for name in ("cache", "index"):
+                    (slot / "cargo/registry" / name).mkdir(parents=True)
+                (slot / "cargo/registry/package").write_text("prepared")
                 (slot / "work/skills/anvil").mkdir(parents=True)
                 (slot / "work/skills/anvil/SKILL.md").touch()
                 (slot / "target").mkdir()
@@ -846,6 +854,50 @@ class FullStudyTest(unittest.TestCase):
             RUNNER.run_slot(self.private, plan, evidence, 0)
         self.assertFalse((self.private / "0/started").exists())
         self.launch.assert_not_called()
+
+    def test_registry_or_cargo_home_drift_blocks_resume_before_any_attempt(self):
+        plan, evidence = self.prepare()
+        self.saved_slot(plan)
+        self.launch.side_effect = AssertionError("launched with changed dependencies")
+        preflight = self.private / "preflight.json"
+        for key in ("registry_sha256", "cargo_home_sha256"):
+            preflight.write_text(json.dumps({k: v for k, v in evidence.items() if k != key}))
+            with self.subTest(missing=key), self.assertRaises(ValueError):
+                RUNNER.live_study(self.private, owner_approved_budget=True, resume=True)
+        preflight.write_text(json.dumps(evidence))
+        for relative in ("cache", "index", "47/cargo", "47/cargo/registry/cache",
+                         "cache/package", "index/package", "47/cargo/registry/package"):
+            path = self.private / relative
+            moved = path.with_name(path.name + "-saved")
+            path.rename(moved)
+            with self.subTest(relative=relative, state="missing"), self.assertRaises(ValueError):
+                RUNNER.live_study(self.private, owner_approved_budget=True, resume=True)
+            moved.rename(path)
+            if path.is_file():
+                original = path.read_bytes()
+                path.write_bytes(b"changed")
+                with self.subTest(relative=relative, state="changed"), self.assertRaises(ValueError):
+                    RUNNER.live_study(self.private, owner_approved_budget=True, resume=True)
+                path.write_bytes(original)
+        self.launch.assert_not_called()
+
+    def test_cargo_inputs_rechecked_before_slot_and_turn(self):
+        plan, evidence = self.prepare()
+        slot = self.private / "0"
+        for path in (slot / "cargo/config.toml", self.private / "index/extra"):
+            path.touch()
+            with self.subTest(path=path), self.assertRaises(ValueError):
+                RUNNER.run_slot(self.private, plan, evidence, 0)
+            self.assertFalse((slot / "started").exists())
+            path.unlink()
+        self.launch.assert_not_called()
+        (slot / "started").touch()
+        (self.private / "cache/package").unlink()
+        client = mock.Mock()
+        with self.assertRaises(ValueError):
+            RUNNER.run_turn(client, "thread", slot)
+        self.assertFalse((slot / "requested").exists())
+        client.stdin.write.assert_not_called()
 
     def saved_slot(self, plan):
         slot = self.private / "0"

@@ -1659,6 +1659,7 @@ def run_turn(client, thread, slot: Path) -> dict:
     if evidence["mode"] == "live":
         if not (slot / "started").is_file() or check_environment() != evidence["environment"]:
             raise ValueError("Unprepared study turn")
+        require_cargo_inputs(slot, evidence)
         (slot / "requested").touch(exist_ok=False)
     prompt = (slot / "prompt").read_text()
     record_event(slot, "turn_requested", **TURN_SETTINGS)
@@ -1672,6 +1673,7 @@ def run_turn(client, thread, slot: Path) -> dict:
         if method in ("model/rerouted", "error") or params.get("threadId", thread) != thread:
             break
         if method == "item/tool/call" and params["tool"] == TOOL["name"] and params["turnId"] == turn:
+            usage = {}  # Only a cumulative total after the final command can complete a turn.
             count += 1
             record_event(slot, "workspace_command", sequence=count)
             log = slot / f"command-{count}.log"
@@ -2216,6 +2218,39 @@ def workspace_digest(slot: Path, task: BenchmarkTask) -> str:
     return digest.hexdigest()
 
 
+def staged_cargo_digest(root: Path) -> str:
+    # Include empty mount points and reject links outside the prepared tree.
+    if not root.is_dir() or root.resolve() != root:
+        raise ValueError("Missing or redirected staged Cargo directory")
+    digest = hashlib.sha256()
+    populated = False
+    for path in sorted(root.rglob("*")):
+        if path.is_symlink() or not (path.is_file() or path.is_dir()):
+            raise ValueError("Unexpected staged Cargo input")
+        digest.update(str(path.relative_to(root)).encode() + b"\0")
+        digest.update(path.stat().st_mode.to_bytes(4, "big"))
+        if path.is_file():
+            with path.open("rb") as stream:
+                digest.update(hashlib.file_digest(stream, "sha256").digest())
+            populated = True
+    if not populated:
+        raise ValueError("Empty staged Cargo directory")
+    return digest.hexdigest()
+
+
+def registry_digests(private: Path) -> dict:
+    return {part: staged_cargo_digest(private / part) for part in ("cache", "index")}
+
+
+def require_cargo_inputs(slot: Path, evidence: dict, *, check_registry: bool = True) -> None:
+    if check_registry and registry_digests(slot.parent) != evidence.get("registry_sha256"):
+        raise ValueError("Offline registry changed since preflight")
+    homes = evidence.get("cargo_home_sha256")
+    if (not isinstance(homes, list) or len(homes) != 48
+            or staged_cargo_digest(slot / "cargo") != homes[int(slot.name)]):
+        raise ValueError("Prepared Cargo home changed since preflight")
+
+
 def freeze_preflight(private, plan, environment, rule, controls, pilot, owner_approved_budget):
     count = len(plan)
     targets = [private / str(i) / "target" for i in range(count)]
@@ -2246,7 +2281,10 @@ def freeze_preflight(private, plan, environment, rule, controls, pilot, owner_ap
         revision = git("rev-parse", "HEAD").decode().strip()
         if git("show", revision + ":benchmarks/with_without/run.py") != source:
             raise ValueError("Commit the measured runner before starting T001")
-        evidence.update(workspace_sha256=workspaces, pilot_sha256=PILOT_SHA, forecast=accepted_pilot(environment, rule),
+        # Offline metadata may write per-slot state, so bind each prepared home separately.
+        homes = [staged_cargo_digest(private / str(i) / "cargo") for i in range(count)]
+        evidence.update(registry_sha256=registry_digests(private), cargo_home_sha256=homes,
+                        workspace_sha256=workspaces, pilot_sha256=PILOT_SHA, forecast=accepted_pilot(environment, rule),
                         source_commit=revision, runner_sha256=hashlib.sha256(source).hexdigest())
         require_live_approval(evidence)
     with (private / "preflight.json").open("x") as stream:
@@ -2347,6 +2385,8 @@ def read_study_progress(private: Path, plan: list, evidence: dict) -> list:
             if (any((slot / name).exists() for name in artifacts) or any(slot.glob("command-*.log"))
                     or slot.with_name(slot.name + "-assessment").exists()):
                 raise ValueError(f"Slot {index} has orphaned session evidence")
+            # Shared registry inputs only need hashing once during the resume scan.
+            require_cargo_inputs(slot, evidence, check_registry=index == len(runs))
             target = slot / "target"
             if (not target.is_dir() or target.resolve() != target or any(target.iterdir())
                     or workspace_digest(slot, task) != evidence["workspace_sha256"][task.task_id]):
@@ -2461,6 +2501,7 @@ def run_slot(private: Path, plan: list, evidence: dict, index: int) -> dict:
             raise ValueError("Changed study prompt")
         if workspace_digest(slot, task) != evidence["workspace_sha256"][task.task_id]:
             raise ValueError("Workspace changed since preflight")
+        require_cargo_inputs(slot, evidence)
         if shutil.disk_usage(private).free < 32 * 2**30:
             raise ValueError("Insufficient disk space before next slot")
     if (check_environment() != evidence["environment"] or any((slot / "target").iterdir())
