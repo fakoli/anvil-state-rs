@@ -1441,7 +1441,7 @@ pub fn handle_packet(
     Ok((packet.markdown, data))
 }
 
-fn action_error(refusal: anvil_actions::Refusal) -> CliError {
+pub(crate) fn action_error(refusal: anvil_actions::Refusal) -> CliError {
     use anvil_actions::submit::GateDetail;
     let Some(gate) = refusal.gate_detail() else {
         return refusal.into();

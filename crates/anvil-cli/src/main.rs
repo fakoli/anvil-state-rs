@@ -44,6 +44,8 @@ Everyday commands
   submit            Run checks and submit evidence
   apply             Record a review decision
   release           Release a claim
+  ask               Ask a question about a held task
+  answer            Answer an open question
 
 Other commands
   doctor            Diagnose workspace health
