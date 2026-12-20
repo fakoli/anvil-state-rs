@@ -14,6 +14,8 @@ The [architecture guide](docs/architecture.md) defines all eight canonical [deli
 
 ## Start a project
 
+New to Anvil State-RS? Follow the [getting-started guide](docs/getting-started.md) to go from an empty folder to two completed tasks (one with `add` and one from a small PRD), each backed by a real file change and passing test. The guide runs verbatim in CI.
+
 Run `anvil-rs status` in the intended checkout to inspect the project and state directory. For a new project, run `anvil-rs init`. **No Python state migration** is available. The owner decides when to switch trackers manually (D005). Installing the Rust client leaves Python Anvil in place.
 
 For planned work, follow the [PRD guide](docs/prd-template.md) to register and inspect requirements. An authorized reviewer approves the current revision with `anvil-rs prd approve`. Run `anvil-rs plan` to create tasks. Specify `--prd` when selecting among multiple PRDs.

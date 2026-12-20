@@ -114,6 +114,14 @@ jobs:
       - name: Run published proof cases (CLI and MCP)
         run: cargo test --locked -p anvil-cli --test proof_cases_tdd
 
+      - name: Run getting-started guide verification (<=8 commands, <5 min)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --locked -p anvil-cli
+          python3 -m unittest discover -s tests -p run_guide_test.py -v
+          python3 scripts/run_guide.py docs/getting-started.md --anvil-bin ./target/debug/anvil-rs --max-commands 8 --timeout-secs 300
+
       - name: Run workspace tests (debug)
         shell: bash
         run: |
