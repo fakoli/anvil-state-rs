@@ -30,10 +30,10 @@ pub const API_V2_MACHINE_KIND_LOCAL: &str = "local";
 pub const API_V2_REPOSITORY_CLOSED_ACTION: &str = "closed";
 
 /// Frozen count of API v2 DTO structs in `contracts/api-v2.openapi.json`.
-pub const API_V2_DTO_COUNT: usize = 76;
+pub const API_V2_DTO_COUNT: usize = 79;
 
 /// Frozen count of API v2 HTTP/SSE endpoint paths in `contracts/api-v2.openapi.json`.
-pub const API_V2_ENDPOINT_COUNT: usize = 27;
+pub const API_V2_ENDPOINT_COUNT: usize = 28;
 
 /// Maximum permitted claim renewal lease duration in minutes (`(0, 1440]`).
 pub const MAX_CLAIM_RENEW_LEASE_MINUTES: f64 = 1440.0;
@@ -73,6 +73,7 @@ pub const API_V2_DTO_NAMES: [&str; API_V2_DTO_COUNT] = [
     "InboxClosingFindingItemV2",
     "InboxDecisionItemV2",
     "InboxNoticeItemV2",
+    "InboxQuestionItemV2",
     "InboxRepoErrorV2",
     "InboxResponseV2",
     "InboxSummaryV2",
@@ -101,6 +102,8 @@ pub const API_V2_DTO_NAMES: [&str; API_V2_DTO_COUNT] = [
     "PrdReviseRequestV2",
     "PreviewResolutionV2",
     "PreviewResponseV2",
+    "QuestionAnswerOutcomeV2",
+    "QuestionAnswerRequestV2",
     "RemoteHostSummaryV2",
     "RepositoryCloseResponseV2",
     "RepositoryOpenRequestV2",
@@ -553,6 +556,75 @@ pub struct InboxClosingFindingItemV2 {
     pub recorded_at: String,
 }
 
+/// Owner decision when replying to an open task question (`R005`, `R006`, `T106`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuestionAnswerDecisionV2 {
+    /// Owner accepts the agent's assumed answer (or replies to a blocked question with no assumption).
+    Agree,
+    /// Owner marks the reply as differing from the agent's assumed answer (`R006`).
+    Disagree,
+}
+
+/// Owner inbox entry for an unanswered agent question (`R004`-`R006`, `T106`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InboxQuestionItemV2 {
+    pub repository_id: String,
+    pub repository_label: String,
+    pub project_id: String,
+    pub prd_id: String,
+    #[serde(deserialize_with = "deserialize_non_blank_str")]
+    pub task_id: String,
+    #[serde(deserialize_with = "deserialize_non_blank_str")]
+    pub question_id: String,
+    #[serde(deserialize_with = "deserialize_non_blank_str")]
+    pub asked_by: String,
+    #[serde(deserialize_with = "deserialize_non_blank_str")]
+    pub asked_at: String,
+    #[serde(deserialize_with = "deserialize_non_blank_str")]
+    pub question: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assumption: Option<String>,
+    #[serde(default)]
+    pub blocked_task: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+}
+
+/// Request payload for an owner reply to an open task question (`R005`, `R006`, `T106`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QuestionAnswerRequestV2 {
+    pub decision: QuestionAnswerDecisionV2,
+    #[serde(deserialize_with = "deserialize_non_blank_str")]
+    pub answer: String,
+}
+
+/// Response payload confirming an owner reply recorded on a task question (`R005`, `R006`, `T106`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QuestionAnswerOutcomeV2 {
+    #[serde(
+        default = "default_api_version",
+        deserialize_with = "deserialize_api_version"
+    )]
+    pub api_version: String,
+    pub repository_id: String,
+    #[serde(deserialize_with = "deserialize_non_blank_str")]
+    pub task_id: String,
+    #[serde(deserialize_with = "deserialize_non_blank_str")]
+    pub question_id: String,
+    pub decision: QuestionAnswerDecisionV2,
+    pub disagrees: bool,
+    pub reopened_to_ready: bool,
+    pub notified_holder: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub follow_up_task_id: Option<String>,
+    #[serde(deserialize_with = "deserialize_non_blank_str")]
+    pub answered_at: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct InboxRepoErrorV2 {
@@ -578,6 +650,8 @@ pub struct InboxSummaryV2 {
     pub notice_count: u64,
     #[serde(default)]
     pub closing_finding_count: u64,
+    #[serde(default)]
+    pub question_count: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -595,6 +669,8 @@ pub struct InboxResponseV2 {
     pub notices: Vec<InboxNoticeItemV2>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub closing_findings: Vec<InboxClosingFindingItemV2>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub questions: Vec<InboxQuestionItemV2>,
     pub repository_errors: Vec<InboxRepoErrorV2>,
     pub summary: InboxSummaryV2,
 }

@@ -4633,6 +4633,7 @@ pub async fn build_inbox(
         labelled_count: u64::try_from(labelled_count).unwrap_or(u64::MAX),
         notice_count: u64::try_from(notices.len()).unwrap_or(u64::MAX),
         closing_finding_count: u64::try_from(closing_findings.len()).unwrap_or(u64::MAX),
+        question_count: 0,
     };
 
     InboxResponseV2 {
@@ -4642,6 +4643,7 @@ pub async fn build_inbox(
         decisions,
         notices,
         closing_findings,
+        questions: Vec::new(),
         repository_errors: repo_errors,
         summary,
     }
