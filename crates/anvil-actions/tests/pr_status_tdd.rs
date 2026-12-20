@@ -1277,3 +1277,82 @@ fn f004_cross_task_reused_pass_does_not_overwrite_task_failure() {
     );
     let _ = fake_gh;
 }
+
+#[test]
+fn f005_mixed_batch_foreign_reused_pass_plus_fresh_failure_still_posts_failure() {
+    let tmp = TempDir::new().unwrap();
+    let (repo, _remote) = init_repo_with_bare_remote(tmp.path());
+    let state = tmp.path().join("state");
+    let log = tmp.path().join("gh.log");
+    let fake_gh = write_fake_gh(tmp.path(), &log, 0, "");
+    let (store, task_a, actor, ts) = setup_store(&state);
+    let _ = store
+        .add_task_check(&task_a, "exit 1", actor.clone(), ts)
+        .expect("add failing check to task A");
+    let task_b = store
+        .add_small_task("Task B", CHECK_CMD, &[], actor.clone(), ts)
+        .expect("add task B");
+
+    write_check_script(&repo, "check", "exit 0");
+    let (commit, tree) = commit_file(&repo, "mixed.txt", "v1", "mixed commit");
+    git(&repo, &["push", "-u", "origin", "main"]);
+
+    let quiet_cfg = CheckRunnerConfig {
+        pr_status: false,
+        program_version_override: Some("test-1.0".to_owned()),
+        ..Default::default()
+    };
+    // Seed a reusable pass under Task B for CHECK_CMD.
+    let pass_b = run_check(
+        &store,
+        &CheckRequest {
+            task_id: task_b,
+            claim_id: None,
+            command: CHECK_CMD.to_owned(),
+            commit_sha: commit.clone(),
+            tree_sha: tree.clone(),
+            source_repo_dir: repo.clone(),
+            actor: actor.clone(),
+            now: ts,
+        },
+        &quiet_cfg,
+    )
+    .expect("task B pass");
+    assert!(pass_b.result.outcome.is_reusable_pass());
+
+    // Now run Task A's approved batch: check 1 is foreign reused pass (from B), check 2 is fresh failure (under A).
+    let pr_cfg = CheckRunnerConfig {
+        pr_status: true,
+        gh_program_override: Some(fake_gh),
+        program_version_override: Some("test-1.0".to_owned()),
+        ..Default::default()
+    };
+    let outcomes = run_approved_checks_for_task(
+        &store,
+        &ApprovedChecksRequest {
+            task_id: task_a.clone(),
+            claim_id: None,
+            commit_sha: commit.clone(),
+            tree_sha: tree,
+            source_repo_dir: repo,
+            actor,
+            now: ts,
+        },
+        &pr_cfg,
+    )
+    .expect("mixed batch");
+    assert_eq!(outcomes.len(), 2);
+    assert!(outcomes[0].reused);
+    assert!(!outcomes[1].reused);
+    assert!(!outcomes[1].result.outcome.is_reusable_pass());
+
+    let calls = read_gh_calls(&log);
+    assert_eq!(
+        calls.len(),
+        1,
+        "expected fresh failure to still publish: {calls:?}"
+    );
+    assert!(calls[0].contains(&commit));
+    assert!(calls[0].contains("state=failure"));
+    assert!(calls[0].contains(&format!("description={task_a}: fail (2 checks)")));
+}

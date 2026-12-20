@@ -1750,9 +1750,8 @@ pub fn run_approved_checks_for_task(
         let all_passed = outcomes.iter().all(|o| o.result.outcome.is_reusable_pass());
         let updates: Vec<PrStatusUpdate> = outcomes
             .iter()
-            .map(|o| pr_status_seq_for_unlinked_outcome(o, &req.task_id, &req.commit_sha))
-            .collect::<Option<Vec<u64>>>()
-            .and_then(|seqs| seqs.into_iter().max())
+            .filter_map(|o| pr_status_seq_for_unlinked_outcome(o, &req.task_id, &req.commit_sha))
+            .max()
             .map(|latest_seq| {
                 vec![(
                     req.task_id.clone(),
