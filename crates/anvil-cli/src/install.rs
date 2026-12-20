@@ -875,6 +875,7 @@ fn plan_hooks_write(
     let bin = shell_quote_binary(&spec.binary_path);
     let pre_cmd = format!("{bin} hook pre-edit");
     let post_cmd = format!("{bin} hook post-edit");
+    let stop_cmd = format!("{bin} hook stop-gate");
 
     let (scope, scope_root, rel_subdirs, filename, private_mode): (
         TargetScope,
@@ -902,7 +903,7 @@ fn plan_hooks_write(
                 write: None,
                 installed_lines: Vec::new(),
                 limitations: vec![
-                    "Codex CLI does not support pre-edit conflict-warning or post-edit lease-renewal tool hooks in ~/.codex/config.toml; MCP and instructions were configured normally.".to_owned(),
+                    "Codex CLI does not support pre-edit conflict-warning, post-edit lease-renewal, or Stop reminder hooks in ~/.codex/config.toml; MCP and instructions were configured normally.".to_owned(),
                 ],
             });
         }
@@ -911,7 +912,7 @@ fn plan_hooks_write(
                 write: None,
                 installed_lines: Vec::new(),
                 limitations: vec![
-                    "Pi does not support pre-edit conflict-warning or post-edit lease-renewal JSON settings hooks; MCP and instructions were configured normally.".to_owned(),
+                    "Pi does not support pre-edit conflict-warning, post-edit lease-renewal, or Stop reminder JSON settings hooks; MCP and instructions were configured normally.".to_owned(),
                 ],
             });
         }
@@ -919,14 +920,21 @@ fn plan_hooks_write(
 
     let full_path = validate_scoped_target_path(&scope_root, &rel_subdirs, &filename, scope)?;
     let existing = read_optional_regular_utf8(&full_path)?;
-    let merged =
-        merge_json_hooks_config(&full_path, existing.as_deref(), target, &pre_cmd, &post_cmd)?;
+    let merged = merge_json_hooks_config(
+        &full_path,
+        existing.as_deref(),
+        target,
+        &pre_cmd,
+        &post_cmd,
+        &stop_cmd,
+    )?;
     check_install_size(&full_path, merged.len())?;
 
-    let installed_lines = vec![pre_cmd.clone(), post_cmd.clone()];
+    let installed_lines = vec![pre_cmd.clone(), post_cmd.clone(), stop_cmd.clone()];
     let entry = json!({
         "pre_edit": pre_cmd,
         "post_edit": post_cmd,
+        "stop_gate": stop_cmd,
     });
 
     Ok(HooksPlan {
@@ -974,7 +982,7 @@ fn upsert_grouped_hook_event(
     container_obj: &mut Map<String, Value>,
     container_label: &str,
     event_name: &str,
-    matcher: &str,
+    matcher: Option<&str>,
     subcommand: &str,
     command: &str,
     path: &Path,
@@ -1004,23 +1012,54 @@ fn upsert_grouped_hook_event(
             return Ok(());
         }
     }
-    arr.push(json!({
-        "matcher": matcher,
-        "hooks": [inner_hook],
-    }));
+    let mut group = Map::new();
+    if let Some(matcher) = matcher {
+        group.insert("matcher".to_owned(), Value::String(matcher.to_owned()));
+    }
+    group.insert("hooks".to_owned(), Value::Array(vec![inner_hook]));
+    arr.push(Value::Object(group));
+    Ok(())
+}
+
+fn upsert_flat_hook_event(
+    container_obj: &mut Map<String, Value>,
+    container_label: &str,
+    event_name: &str,
+    subcommand: &str,
+    command: &str,
+    path: &Path,
+) -> Result<(), CliError> {
+    let inner_hook = json!({
+        "type": "command",
+        "command": command,
+    });
+    let list = container_obj
+        .entry(event_name.to_owned())
+        .or_insert_with(|| Value::Array(Vec::new()));
+    let arr = list.as_array_mut().ok_or_else(|| {
+        CliError::InvalidInput(format!(
+            "cannot merge hooks into {}: key {container_label}.{event_name} is not a JSON array",
+            path.display()
+        ))
+    })?;
+    if let Some(existing) = arr.iter_mut().find(|h| {
+        h.get("command")
+            .and_then(Value::as_str)
+            .is_some_and(|c| c == command || is_anvil_hook_command(c, subcommand))
+    }) {
+        *existing = inner_hook;
+        return Ok(());
+    }
+    arr.push(inner_hook);
     Ok(())
 }
 
 fn strip_grouped_hook_events(
     container_obj: &mut Map<String, Value>,
-    pre_exact: Option<&str>,
-    post_exact: Option<&str>,
+    events: &[(&str, &str, Option<&str>)],
 ) -> bool {
     let mut removed_any = false;
-    for (event_name, subcmd, exact) in [
-        ("PreToolUse", "pre-edit", pre_exact),
-        ("PostToolUse", "post-edit", post_exact),
-    ] {
+    for &(event_name, subcmd, exact) in events {
         if let Some(arr) = container_obj
             .get_mut(event_name)
             .and_then(Value::as_array_mut)
@@ -1051,6 +1090,33 @@ fn strip_grouped_hook_events(
         }
     }
     removed_any
+}
+
+fn strip_flat_hook_event(
+    container_obj: &mut Map<String, Value>,
+    event_name: &str,
+    subcmd: &str,
+    exact: Option<&str>,
+) -> bool {
+    let Some(arr) = container_obj
+        .get_mut(event_name)
+        .and_then(Value::as_array_mut)
+    else {
+        return false;
+    };
+    let before = arr.len();
+    arr.retain(|h| {
+        !h.get("command")
+            .and_then(Value::as_str)
+            .is_some_and(|c| exact.is_some_and(|e| c == e) || is_anvil_hook_command(c, subcmd))
+    });
+    if arr.len() < before {
+        if arr.is_empty() {
+            container_obj.remove(event_name);
+        }
+        return true;
+    }
+    false
 }
 
 fn strip_legacy_antigravity_hooks(
@@ -1095,6 +1161,7 @@ fn merge_json_hooks_config(
     target: InstallTarget,
     pre_cmd: &str,
     post_cmd: &str,
+    stop_cmd: &str,
 ) -> Result<String, CliError> {
     let mut root = match existing {
         None => Map::new(),
@@ -1116,7 +1183,7 @@ fn merge_json_hooks_config(
                 hooks_obj,
                 "hooks",
                 "PreToolUse",
-                CLAUDE_HOOK_EDIT_MATCHER,
+                Some(CLAUDE_HOOK_EDIT_MATCHER),
                 "pre-edit",
                 pre_cmd,
                 path,
@@ -1125,9 +1192,18 @@ fn merge_json_hooks_config(
                 hooks_obj,
                 "hooks",
                 "PostToolUse",
-                CLAUDE_HOOK_EDIT_MATCHER,
+                Some(CLAUDE_HOOK_EDIT_MATCHER),
                 "post-edit",
                 post_cmd,
+                path,
+            )?;
+            upsert_grouped_hook_event(
+                hooks_obj,
+                "hooks",
+                "Stop",
+                None,
+                "stop-gate",
+                stop_cmd,
                 path,
             )?;
         }
@@ -1145,7 +1221,7 @@ fn merge_json_hooks_config(
                 anvil_obj,
                 ANTIGRAVITY_HOOK_NAME,
                 "PreToolUse",
-                ANTIGRAVITY_HOOK_EDIT_MATCHER,
+                Some(ANTIGRAVITY_HOOK_EDIT_MATCHER),
                 "pre-edit",
                 pre_cmd,
                 path,
@@ -1154,9 +1230,18 @@ fn merge_json_hooks_config(
                 anvil_obj,
                 ANTIGRAVITY_HOOK_NAME,
                 "PostToolUse",
-                ANTIGRAVITY_HOOK_EDIT_MATCHER,
+                Some(ANTIGRAVITY_HOOK_EDIT_MATCHER),
                 "post-edit",
                 post_cmd,
+                path,
+            )?;
+            // Antigravity Stop hooks are a flat array of handler objects (no matcher/hooks wrapper).
+            upsert_flat_hook_event(
+                anvil_obj,
+                ANTIGRAVITY_HOOK_NAME,
+                "Stop",
+                "stop-gate",
+                stop_cmd,
                 path,
             )?;
             // Cleanly migrate any legacy `anvil-rs` commands out of `hooks.{pre,post}_write_code`
@@ -1189,6 +1274,9 @@ fn strip_anvil_hooks_from_doc(
     let post_exact = installed_entry
         .and_then(|e| e.get("post_edit"))
         .and_then(Value::as_str);
+    let stop_exact = installed_entry
+        .and_then(|e| e.get("stop_gate"))
+        .and_then(Value::as_str);
 
     match target {
         InstallTarget::ClaudeCode => {
@@ -1198,7 +1286,14 @@ fn strip_anvil_hooks_from_doc(
             let Some(hooks_obj) = hooks_val.as_object_mut() else {
                 return Some((root, false));
             };
-            let removed_any = strip_grouped_hook_events(hooks_obj, pre_exact, post_exact);
+            let removed_any = strip_grouped_hook_events(
+                hooks_obj,
+                &[
+                    ("PreToolUse", "pre-edit", pre_exact),
+                    ("PostToolUse", "post-edit", post_exact),
+                    ("Stop", "stop-gate", stop_exact),
+                ],
+            );
             if removed_any && hooks_obj.is_empty() {
                 root.remove("hooks");
             }
@@ -1209,8 +1304,16 @@ fn strip_anvil_hooks_from_doc(
                 let Some(anvil_obj) = anvil_val.as_object_mut() else {
                     return Some((root, false));
                 };
-                let removed_any = strip_grouped_hook_events(anvil_obj, pre_exact, post_exact);
-                if removed_any && anvil_obj.is_empty() {
+                let removed_grouped = strip_grouped_hook_events(
+                    anvil_obj,
+                    &[
+                        ("PreToolUse", "pre-edit", pre_exact),
+                        ("PostToolUse", "post-edit", post_exact),
+                    ],
+                );
+                let removed_stop =
+                    strip_flat_hook_event(anvil_obj, "Stop", "stop-gate", stop_exact);
+                if (removed_grouped || removed_stop) && anvil_obj.is_empty() {
                     root.remove(ANTIGRAVITY_HOOK_NAME);
                 }
             }
@@ -1252,14 +1355,14 @@ fn normalize_empty_managed_hooks_for_compare(
             normalize_empty_hook_container(
                 &mut normalized,
                 "hooks",
-                &["PreToolUse", "PostToolUse"],
+                &["PreToolUse", "PostToolUse", "Stop"],
             );
         }
         InstallTarget::Antigravity => {
             normalize_empty_hook_container(
                 &mut normalized,
                 ANTIGRAVITY_HOOK_NAME,
-                &["PreToolUse", "PostToolUse"],
+                &["PreToolUse", "PostToolUse", "Stop"],
             );
             normalize_empty_hook_container(
                 &mut normalized,
