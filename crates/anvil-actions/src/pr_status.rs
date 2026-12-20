@@ -123,6 +123,8 @@ pub struct PendingPrStatus {
 pub enum PrStatusResult {
     /// `pr_status` is disabled (`false`); no git check or `gh` call was made.
     Disabled,
+    /// A newer persisted result for the same `(task_id, commit_sha)` superseded this update.
+    Superseded,
     /// `gh` accepted the commit status on a pushed commit.
     Posted,
     /// Commit is not yet reachable from any remote-tracking ref; queued for later flush.
@@ -197,6 +199,22 @@ pub fn post_or_defer_pr_status(
     enabled: bool,
     req: &PrStatusRequest,
 ) -> PrStatusResult {
+    post_or_defer_pr_status_if_latest(state_dir, enabled, req, || false)
+}
+
+/// Post or defer a commit status under `pr-status-pending.lock`, revalidating `is_superseded`
+/// while holding the lock so a stale worker update can never overwrite a newer persisted result (`F004`).
+///
+/// Never returns an error and never mutates task state (`R008`).
+pub fn post_or_defer_pr_status_if_latest<F>(
+    state_dir: &Path,
+    enabled: bool,
+    req: &PrStatusRequest,
+    is_superseded: F,
+) -> PrStatusResult
+where
+    F: FnOnce() -> bool,
+{
     if !enabled {
         return PrStatusResult::Disabled;
     }
@@ -235,6 +253,10 @@ pub fn post_or_defer_pr_status(
             return PrStatusResult::FailedWithNotice { reason };
         }
     };
+
+    if is_superseded() {
+        return PrStatusResult::Superseded;
+    }
 
     if !is_commit_pushed(&req.repo_dir, &payload.commit_sha) {
         let entry = PendingPrStatus {
@@ -404,6 +426,63 @@ pub fn flush_deferred_pr_statuses(
     }
 
     report
+}
+
+/// Return the latest persisted event sequence number for `(task_id, commit_sha)` across
+/// `check_results` and `"review rejected"` `task_labels` (`F004`).
+#[must_use]
+pub fn latest_persisted_seq_for_task_commit(
+    store: &anvil_store::Store,
+    task_id: &TaskId,
+    commit_sha: &str,
+) -> Option<u64> {
+    let normalized = normalize_commit_sha(commit_sha).ok()?;
+    let check_max = store
+        .list_check_results(Some(task_id))
+        .ok()
+        .into_iter()
+        .flatten()
+        .filter(|r| {
+            r.commit_sha
+                .as_deref()
+                .is_some_and(|sha| sha.trim().eq_ignore_ascii_case(&normalized))
+        })
+        .map(|r| r.event_seq)
+        .max();
+    let label_max = store
+        .list_task_labels(Some(task_id))
+        .ok()
+        .into_iter()
+        .flatten()
+        .filter(|l| {
+            l.label == "review rejected"
+                && l.commit_sha
+                    .as_deref()
+                    .is_some_and(|sha| sha.trim().eq_ignore_ascii_case(&normalized))
+        })
+        .map(|l| l.seq)
+        .max();
+    check_max.into_iter().chain(label_max).max()
+}
+
+/// Flush deferred PR statuses if `config.pr_status` is enabled, the current process is not a
+/// closing review (`ANVIL_RS_CLOSING`), and `<state_dir>/pr-status-pending.jsonl` exists.
+///
+/// Performs zero git or `gh` calls and creates no lockfile when disabled, inside a closing
+/// review, or when no deferred file exists.
+pub fn maybe_flush_deferred_pr_statuses(
+    state_dir: &Path,
+    repo_dir: &Path,
+    config: &anvil_core::AnvilConfig,
+    now: Timestamp,
+) -> PrStatusFlushReport {
+    if !config.pr_status || crate::is_closing_process() {
+        return PrStatusFlushReport::default();
+    }
+    if !pending_file_path(state_dir).exists() {
+        return PrStatusFlushReport::default();
+    }
+    flush_deferred_pr_statuses(state_dir, repo_dir, true, None, now)
 }
 
 /// Read currently deferred PR status entries strictly read-only without creating files.

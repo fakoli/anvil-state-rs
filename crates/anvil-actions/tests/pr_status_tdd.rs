@@ -939,3 +939,136 @@ fn f002_concurrent_flush_and_newer_direct_post_never_overwrite_with_stale_succes
         "newer direct failure must land last: {calls_b:?}"
     );
 }
+
+#[test]
+fn f004_superseded_older_event_seq_is_skipped_under_lock() {
+    let tmp = TempDir::new().unwrap();
+    let (repo, _remote) = init_repo_with_bare_remote(tmp.path());
+    let state = tmp.path().join("state");
+    let log = tmp.path().join("gh.log");
+    let fake_gh = write_fake_gh(tmp.path(), &log, 0, "");
+    let (store, task_id, actor, ts) = setup_store(&state);
+
+    write_check_script(&repo, "check", "exit 0");
+    let (commit, tree) = commit_file(&repo, "seq.txt", "v1", "seq commit");
+    git(&repo, &["push", "-u", "origin", "main"]);
+
+    let quiet_cfg = CheckRunnerConfig {
+        pr_status: false,
+        program_version_override: Some("test-1.0".to_owned()),
+        ..Default::default()
+    };
+    let req_pass = CheckRequest {
+        task_id: task_id.clone(),
+        claim_id: None,
+        command: "./scripts/check".to_owned(),
+        commit_sha: commit.clone(),
+        tree_sha: tree.clone(),
+        source_repo_dir: repo.clone(),
+        actor: actor.clone(),
+        now: ts,
+    };
+    let pass_out = run_check(&store, &req_pass, &quiet_cfg).expect("persist pass");
+    let older_seq = pass_out.result.event_seq;
+
+    let req_fail = CheckRequest {
+        task_id: task_id.clone(),
+        claim_id: None,
+        command: "exit 1".to_owned(),
+        commit_sha: commit.clone(),
+        tree_sha: tree,
+        source_repo_dir: repo.clone(),
+        actor,
+        now: ts,
+    };
+    let fail_out = run_check(&store, &req_fail, &quiet_cfg).expect("persist newer fail");
+    let newer_seq = fail_out.result.event_seq;
+    assert!(newer_seq > older_seq);
+
+    assert_eq!(
+        anvil_actions::pr_status::latest_persisted_seq_for_task_commit(&store, &task_id, &commit),
+        Some(newer_seq)
+    );
+
+    // Simulating the delayed worker: attempts to post the older `success` (seq = older_seq).
+    let stale_res = anvil_actions::pr_status::post_or_defer_pr_status_if_latest(
+        &state,
+        true,
+        &PrStatusRequest {
+            task_id: task_id.clone(),
+            commit_sha: commit.clone(),
+            passed: true,
+            check_count: 1,
+            repo_dir: repo.clone(),
+            gh_program: Some(fake_gh.clone()),
+            now: ts,
+        },
+        || {
+            anvil_actions::pr_status::latest_persisted_seq_for_task_commit(
+                &store, &task_id, &commit,
+            )
+            .is_some_and(|latest| latest > older_seq)
+        },
+    );
+    assert_eq!(stale_res, PrStatusResult::Superseded);
+    assert!(
+        read_gh_calls(&log).is_empty(),
+        "stale success must not call gh"
+    );
+
+    // Newer failure with latest_seq IS posted.
+    let fresh_res = anvil_actions::pr_status::post_or_defer_pr_status_if_latest(
+        &state,
+        true,
+        &PrStatusRequest {
+            task_id: task_id.clone(),
+            commit_sha: commit.clone(),
+            passed: false,
+            check_count: 1,
+            repo_dir: repo,
+            gh_program: Some(fake_gh),
+            now: ts,
+        },
+        || {
+            anvil_actions::pr_status::latest_persisted_seq_for_task_commit(
+                &store, &task_id, &commit,
+            )
+            .is_some_and(|latest| latest > newer_seq)
+        },
+    );
+    assert_eq!(fresh_res, PrStatusResult::Posted);
+    let calls = read_gh_calls(&log);
+    assert_eq!(calls.len(), 1);
+    assert!(calls[0].contains("state=failure"));
+}
+
+#[test]
+fn f001_maybe_flush_deferred_pr_statuses_is_zero_io_when_disabled_or_empty() {
+    let tmp = TempDir::new().unwrap();
+    let (repo, _remote) = init_repo_with_bare_remote(tmp.path());
+    let state = tmp.path().join("state");
+    fs::create_dir_all(&state).unwrap();
+    let ts = Timestamp::parse_rfc3339_z("2026-12-20T18:00:00Z").unwrap();
+
+    let disabled_cfg = AnvilConfig {
+        pr_status: false,
+        ..Default::default()
+    };
+    let r1 = anvil_actions::pr_status::maybe_flush_deferred_pr_statuses(
+        &state,
+        &repo,
+        &disabled_cfg,
+        ts,
+    );
+    assert_eq!(r1.posted, 0);
+    assert!(!state.join("pr-status-pending.lock").exists());
+
+    let enabled_cfg = AnvilConfig {
+        pr_status: true,
+        ..Default::default()
+    };
+    let r2 =
+        anvil_actions::pr_status::maybe_flush_deferred_pr_statuses(&state, &repo, &enabled_cfg, ts);
+    assert_eq!(r2.posted, 0);
+    assert!(!state.join("pr-status-pending.lock").exists());
+}

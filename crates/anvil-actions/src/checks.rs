@@ -661,7 +661,7 @@ pub fn run_check(
     };
     if config.pr_status {
         publish_pr_status_and_flush(
-            store.state_dir(),
+            store,
             &req.source_repo_dir,
             config,
             &[(
@@ -669,6 +669,7 @@ pub fn run_check(
                 req.commit_sha.clone(),
                 outcome.result.outcome.is_reusable_pass(),
                 1,
+                (!outcome.reused).then_some(outcome.result.event_seq),
             )],
             req.now,
         );
@@ -705,7 +706,7 @@ pub fn drain_queued_checks(
     });
 
     let mut outcomes = Vec::new();
-    let mut pr_updates: Vec<(TaskId, String, bool, usize)> = Vec::new();
+    let mut pr_updates: Vec<PrStatusUpdate> = Vec::new();
     for row in queued {
         // Re-verify still queued under lock.
         let fresh_rows = store.list_pending_checks(Some(&row.task_id))?;
@@ -751,13 +752,14 @@ pub fn drain_queued_checks(
                 current.commit_sha.clone(),
                 outcome.result.outcome.is_reusable_pass(),
                 executed_count,
+                (!outcome.reused).then_some(outcome.result.event_seq),
             ));
             outcomes.push(outcome);
         }
     }
     drop(_lock);
     if config.pr_status {
-        publish_pr_status_and_flush(store.state_dir(), source_repo_dir, config, &pr_updates, now);
+        publish_pr_status_and_flush(store, source_repo_dir, config, &pr_updates, now);
     }
 
     Ok(outcomes)
@@ -810,7 +812,7 @@ where
     });
 
     let mut recoveries = Vec::new();
-    let mut pr_updates: Vec<(TaskId, String, bool, usize)> = Vec::new();
+    let mut pr_updates: Vec<PrStatusUpdate> = Vec::new();
     for row in running {
         // Re-verify row state under lock.
         let latest = store
@@ -864,6 +866,7 @@ where
                     row.commit_sha.clone(),
                     outcome.result.outcome.is_reusable_pass(),
                     executed_count,
+                    (!outcome.reused).then_some(outcome.result.event_seq),
                 ));
                 recoveries.push(PendingCheckRecovery {
                     check_id: row.check_id,
@@ -925,6 +928,11 @@ where
                 row.commit_sha.clone(),
                 false,
                 row.commands.len(),
+                crate::pr_status::latest_persisted_seq_for_task_commit(
+                    store,
+                    &row.task_id,
+                    &row.commit_sha,
+                ),
             ));
             recoveries.push(PendingCheckRecovery {
                 check_id: row.check_id,
@@ -940,7 +948,7 @@ where
     }
     drop(_lock);
     if config.pr_status {
-        publish_pr_status_and_flush(store.state_dir(), source_repo_dir, config, &pr_updates, now);
+        publish_pr_status_and_flush(store, source_repo_dir, config, &pr_updates, now);
     }
 
     Ok(recoveries)
@@ -1722,8 +1730,13 @@ pub fn run_approved_checks_for_task(
     };
     if config.pr_status {
         let all_passed = outcomes.iter().all(|o| o.result.outcome.is_reusable_pass());
+        let latest_seq = outcomes
+            .iter()
+            .filter(|o| !o.reused)
+            .map(|o| o.result.event_seq)
+            .max();
         publish_pr_status_and_flush(
-            store.state_dir(),
+            store,
             &req.source_repo_dir,
             config,
             &[(
@@ -1731,6 +1744,7 @@ pub fn run_approved_checks_for_task(
                 req.commit_sha.clone(),
                 all_passed,
                 outcomes.len(),
+                latest_seq,
             )],
             req.now,
         );
@@ -1738,14 +1752,17 @@ pub fn run_approved_checks_for_task(
     Ok(outcomes)
 }
 
+pub(crate) type PrStatusUpdate = (TaskId, String, bool, usize, Option<u64>);
+
 pub(crate) fn publish_pr_status_and_flush(
-    state_dir: &Path,
+    store: &Store,
     source_repo_dir: &Path,
     config: &CheckRunnerConfig,
-    updates: &[(TaskId, String, bool, usize)],
+    updates: &[PrStatusUpdate],
     now: Timestamp,
 ) {
-    for (task_id, commit_sha, passed, check_count) in updates {
+    let state_dir = store.state_dir();
+    for (task_id, commit_sha, passed, check_count, persisted_seq) in updates {
         let pr_req = crate::pr_status::PrStatusRequest {
             task_id: task_id.clone(),
             commit_sha: commit_sha.clone(),
@@ -1755,7 +1772,14 @@ pub(crate) fn publish_pr_status_and_flush(
             gh_program: config.gh_program_override.clone(),
             now,
         };
-        let _ = crate::pr_status::post_or_defer_pr_status(state_dir, true, &pr_req);
+        let _ =
+            crate::pr_status::post_or_defer_pr_status_if_latest(state_dir, true, &pr_req, || {
+                let Some(seq) = *persisted_seq else {
+                    return false;
+                };
+                crate::pr_status::latest_persisted_seq_for_task_commit(store, task_id, commit_sha)
+                    .is_some_and(|latest| latest > seq)
+            });
     }
     let _ = crate::pr_status::flush_deferred_pr_statuses(
         state_dir,
