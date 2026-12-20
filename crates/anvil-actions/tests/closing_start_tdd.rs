@@ -17,8 +17,10 @@ use anvil_actions::closing::{
     CLOSING_MAX_WAIT_SECS, CLOSING_POLL_INTERVAL_SECS, CLOSING_UNLANDED_NOTICE_SECS, ClosingClock,
     ClosingWaiterConfig, ClosingWaiterEnsureOutcome, NOTICE_CLOSING_FETCH_FAILED,
     NOTICE_CLOSING_UNLANDED_24H, NOTICE_CLOSING_WAIT_EXPIRED, PrdClosingReadiness,
-    assess_prd_closing, ensure_closing_waiter_running, inspect_closing_waiter, poll_closing_once,
-    record_due_reviews_if_landed, record_manual_closing_due, run_closing_waiter_loop,
+    PrdDeliveryState, assess_prd_closing, compute_prd_delivery_status_with_pid_check,
+    ensure_closing_waiter_running, inspect_closing_waiter, poll_closing_once,
+    record_due_reviews_if_landed, record_manual_closing_due, record_manual_closing_due_outcome,
+    run_closing_waiter_loop,
 };
 use anvil_core::{
     ActorId, ApprovalAuthority, CheckCompletedData, CheckOutcomeKind, CheckReuseInputs, ClaimId,
@@ -846,6 +848,122 @@ fn t001_all_withdrawn_gets_zero_reviews_blocked_prevents_and_mixed_withdrawal_al
         fx.store.list_closing_reviews(Some(&prd_mix)).unwrap().len(),
         1
     );
+}
+
+#[test]
+fn closed_superseded_tasks_do_not_hold_up_prd_closing_review() {
+    let fx = RemoteRepoFixture::new("closing-closed-tasks");
+    let cfg = ClosingWaiterConfig::default();
+    let contract = VerificationContract {
+        required_commands: vec!["true".to_owned()],
+        ..VerificationContract::default()
+    };
+
+    // 1. All planned tasks closed (zero Done) -> NoFinishedTasks.
+    let prd_all_closed = fx.create_approved_prd("PRD-ALL-CLOSED", 1);
+    let tc_only = TaskId::new("T001").unwrap();
+    fx.store
+        .create_task(
+            CreateTaskInput {
+                task_id: tc_only.clone(),
+                prd_id: prd_all_closed.clone(),
+                title: "Superseded only".to_owned(),
+                acceptance_criteria: vec!["ac".to_owned()],
+                conflict_files: Vec::new(),
+                conflict_groups: Vec::new(),
+                depends_on: Vec::new(),
+                verification_contract: contract.clone(),
+            },
+            fx.lead.clone(),
+            fx.t0.checked_add_secs(10).unwrap(),
+        )
+        .unwrap();
+    fx.store
+        .transition_task(
+            &tc_only,
+            TaskStatus::Closed,
+            Some("superseded by client-only decision".to_owned()),
+            fx.lead.clone(),
+            fx.t0.checked_add_secs(11).unwrap(),
+        )
+        .unwrap();
+    assert_eq!(
+        assess_prd_closing(&fx.store, &fx.local_repo, &cfg.main_ref, &prd_all_closed).unwrap(),
+        PrdClosingReadiness::NoFinishedTasks
+    );
+
+    // 2. Landed Done task plus closed (superseded) sibling -> ReadyToRecordDue, manual close
+    // records a Due review, and delivery status reports InReview instead of Building.
+    let prd_mix = fx.create_approved_prd("PRD-DONE-PLUS-CLOSED", 20);
+    let (cm, tm) = fx.commit_on_branch("feat/closed-sib", "c.txt", "c\n");
+    let _ = fx.create_done_task_at_commit(&prd_mix, "T002", &cm, &tm, 30);
+    let _ = fx.merge_branch_to_remote_main("feat/closed-sib");
+    let tc_sib = TaskId::new("T003").unwrap();
+    fx.store
+        .create_task(
+            CreateTaskInput {
+                task_id: tc_sib.clone(),
+                prd_id: prd_mix.clone(),
+                title: "Superseded sibling".to_owned(),
+                acceptance_criteria: vec!["ac".to_owned()],
+                conflict_files: Vec::new(),
+                conflict_groups: Vec::new(),
+                depends_on: Vec::new(),
+                verification_contract: contract,
+            },
+            fx.lead.clone(),
+            fx.t0.checked_add_secs(40).unwrap(),
+        )
+        .unwrap();
+    fx.store
+        .transition_task(
+            &tc_sib,
+            TaskStatus::Closed,
+            Some("parked under ADR hold".to_owned()),
+            fx.lead.clone(),
+            fx.t0.checked_add_secs(41).unwrap(),
+        )
+        .unwrap();
+
+    // Ensure local remote ref sees the merged commit before checking readiness.
+    let _ = Command::new("git")
+        .args([
+            "-C",
+            fx.local_repo.to_str().unwrap(),
+            "fetch",
+            "origin",
+            "main",
+        ])
+        .status()
+        .unwrap();
+
+    assert!(matches!(
+        assess_prd_closing(&fx.store, &fx.local_repo, &cfg.main_ref, &prd_mix).unwrap(),
+        PrdClosingReadiness::ReadyToRecordDue { .. }
+    ));
+    let outcome = record_manual_closing_due_outcome(
+        &fx.store,
+        &fx.local_repo,
+        &cfg.main_ref,
+        &prd_mix,
+        &fx.lead,
+        fx.t0.checked_add_secs(50).unwrap(),
+    )
+    .unwrap();
+    assert!(outcome.created);
+    assert_eq!(outcome.review.status, ClosingReviewStatus::Due);
+
+    let ro = anvil_store::ReadOnlyStore::open_consistent_read(fx.store.state_dir()).unwrap();
+    let delivery = compute_prd_delivery_status_with_pid_check(
+        &ro,
+        &fx.local_repo,
+        &cfg.main_ref,
+        &prd_mix,
+        fx.t0.checked_add_secs(55).unwrap(),
+        |_| false,
+    )
+    .unwrap();
+    assert_eq!(delivery.state, PrdDeliveryState::InReview);
 }
 
 #[test]

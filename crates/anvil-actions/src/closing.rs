@@ -275,10 +275,11 @@ pub fn assess_prd_closing(
     let mut done_tasks = Vec::new();
     for task in planned_tasks {
         match task.status {
-            TaskStatus::Withdrawn => continue,
+            TaskStatus::Withdrawn | TaskStatus::Closed => continue,
             TaskStatus::Done => done_tasks.push(task),
             // Blocked, Rejected, Drafted, Ready, Claimed, InProgress, NeedsReview, etc. keep
-            // the PRD in `Building` (R001: blocked tasks hold up the review; withdrawn ones do not).
+            // the PRD in `Building` (R001: blocked tasks hold up the review; withdrawn and closed
+            // superseded tasks do not).
             _ => return Ok(PrdClosingReadiness::Building),
         }
     }
@@ -3374,7 +3375,7 @@ where
     let mut done_tasks = Vec::new();
     for task in planned_tasks {
         match task.status {
-            TaskStatus::Withdrawn => continue,
+            TaskStatus::Withdrawn | TaskStatus::Closed => continue,
             TaskStatus::Done => done_tasks.push(task),
             _ => {
                 return Ok(PrdDeliveryStatus {
