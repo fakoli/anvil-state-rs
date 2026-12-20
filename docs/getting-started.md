@@ -41,7 +41,7 @@ then commit both files on the task branch.
 ```sh
 wt="../$(basename "$PWD").anvil-rs-worktrees/wt-small-t001"
 printf 'def greet(name: str) -> str:\n    return f"Hello, {name}!"\n' > "$wt/greet.py"
-printf 'import unittest\nfrom greet import greet\n\nclass GreetTest(unittest.TestCase):\n    def test_greet(self):\n        self.assertEqual(greet("Anvil"), "Hello, Anvil!")\n' > "$wt/test_greet.py"
+printf 'ut = __import__("unittest")\ngreet = __import__("greet").greet\n\nclass GreetTest(ut.TestCase):\n    def test_greet(self):\n        self.assertEqual(greet("Anvil"), "Hello, Anvil!")\n' > "$wt/test_greet.py"
 git -C "$wt" add greet.py test_greet.py && git -C "$wt" commit -m "Add greet helper and test"
 ```
 
@@ -109,7 +109,7 @@ worktree, and commit both files.
 anvil-rs claim greeting:T001
 wt="../$(basename "$PWD").anvil-rs-worktrees/wt-greeting-t001"
 printf 'def farewell(name: str) -> str:\n    return f"Goodbye, {name}!"\n' > "$wt/farewell.py"
-printf 'import unittest\nfrom farewell import farewell\n\nclass FarewellTest(unittest.TestCase):\n    def test_farewell(self):\n        self.assertEqual(farewell("Anvil"), "Goodbye, Anvil!")\n' > "$wt/test_farewell.py"
+printf 'ut = __import__("unittest")\nfarewell = __import__("farewell").farewell\n\nclass FarewellTest(ut.TestCase):\n    def test_farewell(self):\n        self.assertEqual(farewell("Anvil"), "Goodbye, Anvil!")\n' > "$wt/test_farewell.py"
 git -C "$wt" add farewell.py test_farewell.py && git -C "$wt" commit -m "Add farewell helper and test"
 ```
 
