@@ -277,9 +277,9 @@ mod tests {
         assert_eq!(
             registered,
             [
-                "add", "apply", "claim", "doctor", "hook", "init", "install", "list", "mcp",
-                "next", "packet", "plan", "prd", "release", "show", "snapshot", "status", "submit",
-                "web"
+                "add", "answer", "apply", "ask", "claim", "doctor", "hook", "init", "install",
+                "list", "mcp", "next", "packet", "plan", "prd", "release", "show", "snapshot",
+                "status", "submit", "web"
             ]
         );
         for command in root.get_subcommands() {
