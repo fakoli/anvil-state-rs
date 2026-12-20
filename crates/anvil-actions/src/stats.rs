@@ -166,7 +166,7 @@ pub fn compute_stats_from_state_dir(
 #[must_use]
 pub fn compute_stats_from_events(events: &[Event], period: StatsPeriod) -> StatsReport {
     let mut events_in_period = 0u64;
-    let mut completed_tasks = 0u64;
+    let mut completed_task_ids: BTreeSet<TaskId> = BTreeSet::new();
     let mut refused_submits = 0u64;
     let mut tests_changed_labels = 0u64;
     let mut question_ids: BTreeSet<String> = BTreeSet::new();
@@ -274,7 +274,7 @@ pub fn compute_stats_from_events(events: &[Event], period: StatsPeriod) -> Stats
                     .copied()
                     .or_else(|| latest_submit_for_task.get(&data.task_id).map(|(_, t)| *t));
                 if in_period {
-                    completed_tasks = completed_tasks.saturating_add(1);
+                    completed_task_ids.insert(data.task_id.clone());
                     if let Some(start) = submit_ts
                         && let Some(ms) = elapsed_ms_non_negative(start, ts)
                     {
@@ -298,30 +298,34 @@ pub fn compute_stats_from_events(events: &[Event], period: StatsPeriod) -> Stats
                     .get(&data.task_id)
                     .map(|(_, submit_ts)| *submit_ts);
 
-                let effective_submit_ts = if let Some(submit_ts) = explicit_submit {
-                    submit_ts
-                } else {
-                    let check_ts = active_claim
-                        .as_ref()
-                        .and_then(|(cid, _)| {
-                            latest_passing_check
-                                .get(&(data.task_id.clone(), cid.clone()))
-                                .copied()
-                        })
-                        .or_else(|| latest_passing_check_for_task.get(&data.task_id).copied())
-                        .unwrap_or(ts);
-                    if let Some((_, claim_ts)) = active_claim
-                        && period.contains(check_ts)
-                        && let Some(ms) = elapsed_ms_non_negative(claim_ts, check_ts)
-                    {
-                        claim_to_submit_ms.push(ms);
-                    }
-                    check_ts
-                };
+                // Keep submission timestamp optional so owner-accepted `Done` transitions
+                // without a submission or passing check never synthesize fake timing samples.
+                let effective_submit_ts: Option<Timestamp> =
+                    if let Some(submit_ts) = explicit_submit {
+                        Some(submit_ts)
+                    } else {
+                        let check_ts = active_claim
+                            .as_ref()
+                            .and_then(|(cid, _)| {
+                                latest_passing_check
+                                    .get(&(data.task_id.clone(), cid.clone()))
+                                    .copied()
+                            })
+                            .or_else(|| latest_passing_check_for_task.get(&data.task_id).copied());
+                        if let (Some((_, claim_ts)), Some(pass_ts)) = (&active_claim, check_ts)
+                            && period.contains(pass_ts)
+                            && let Some(ms) = elapsed_ms_non_negative(*claim_ts, pass_ts)
+                        {
+                            claim_to_submit_ms.push(ms);
+                        }
+                        check_ts
+                    };
 
                 if in_period {
-                    completed_tasks = completed_tasks.saturating_add(1);
-                    if let Some(ms) = elapsed_ms_non_negative(effective_submit_ts, ts) {
+                    completed_task_ids.insert(data.task_id.clone());
+                    if let Some(submit_ts) = effective_submit_ts
+                        && let Some(ms) = elapsed_ms_non_negative(submit_ts, ts)
+                    {
                         submit_to_done_ms.push(ms);
                     }
                 }
@@ -350,6 +354,7 @@ pub fn compute_stats_from_events(events: &[Event], period: StatsPeriod) -> Stats
     }
 
     let empty_period = events_in_period == 0;
+    let completed_tasks = u64::try_from(completed_task_ids.len()).unwrap_or(u64::MAX);
     let (
         claim_to_submit_median_secs,
         claim_to_submit_samples,

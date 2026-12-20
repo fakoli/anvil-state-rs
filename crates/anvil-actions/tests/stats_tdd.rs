@@ -630,3 +630,197 @@ fn stats_period_validation_rejects_invalid_inputs() {
     };
     assert!(reversed.validate().is_err());
 }
+
+#[test]
+fn stats_owner_accepted_done_without_submission_omits_timing_samples() {
+    let mut events = Vec::new();
+    let tid = TaskId::new("T077").unwrap();
+    let cid = ClaimId::new("CLM-accept-failed").unwrap();
+    push(
+        &mut events,
+        "2026-12-05T10:00:00Z",
+        task_created("T077", Some(TaskOrigin::Planned)),
+    );
+    push(
+        &mut events,
+        "2026-12-05T10:00:00Z",
+        EventPayload::TaskClaimed(TaskClaimedData {
+            task_id: tid.clone(),
+            prd_id: PrdId::new("PRD-stats").unwrap(),
+            claim_id: cid.clone(),
+            holder: actor("agent:test"),
+            generation: 1,
+            lease_expires_at: ts("2026-12-05T14:00:00Z"),
+            max_expires_at: ts("2026-12-05T22:00:00Z"),
+            harness_name: None,
+            session_id: None,
+            session_tag: None,
+            branch: None,
+            conflict_files: Vec::new(),
+            conflict_groups: Vec::new(),
+            git_context: None,
+            worktree_kind: None,
+        }),
+    );
+    // Check failed (no submission, no passing check).
+    push(
+        &mut events,
+        "2026-12-05T10:05:00Z",
+        check_event(
+            "CHK-fail-77",
+            "T077",
+            "CLM-accept-failed",
+            CheckOutcomeKind::CheckFailed,
+        ),
+    );
+    // Owner accepts task directly into Done without a submission or passing check.
+    push(
+        &mut events,
+        "2026-12-05T10:15:00Z",
+        EventPayload::TaskStatusChanged(TaskStatusChangedData {
+            task_id: tid,
+            from: TaskStatus::Claimed,
+            to: TaskStatus::Done,
+            reason: Some("accepted by owner".to_owned()),
+            closure_resolution: None,
+        }),
+    );
+
+    let report = compute_stats_from_events(
+        &events,
+        StatsPeriod {
+            since: Some(parse_period_bound("2026-12-05", false).unwrap()),
+            until: Some(parse_period_bound("2026-12-05", true).unwrap()),
+            days: None,
+        },
+    );
+    assert_eq!(report.completed_tasks, 1);
+    assert_eq!(report.refused_submits, 1);
+    assert_eq!(report.claim_to_submit_samples, 0);
+    assert_eq!(report.claim_to_submit_median_secs, None);
+    assert_eq!(report.submit_to_done_samples, 0);
+    assert_eq!(report.submit_to_done_median_secs, None);
+}
+
+#[test]
+fn stats_deduplicates_completed_tasks_across_reopen_cycles_while_keeping_samples() {
+    let mut events = Vec::new();
+    let tid = TaskId::new("T088").unwrap();
+    let c1 = ClaimId::new("CLM-r1").unwrap();
+    let c2 = ClaimId::new("CLM-r2").unwrap();
+    push(
+        &mut events,
+        "2026-12-06T09:00:00Z",
+        task_created("T088", Some(TaskOrigin::Planned)),
+    );
+
+    // Cycle 1: claim -> submit (100s) -> done via TaskCompleted (200s)
+    push(
+        &mut events,
+        "2026-12-06T09:00:00Z",
+        EventPayload::TaskClaimed(TaskClaimedData {
+            task_id: tid.clone(),
+            prd_id: PrdId::new("PRD-stats").unwrap(),
+            claim_id: c1.clone(),
+            holder: actor("agent:test"),
+            generation: 1,
+            lease_expires_at: ts("2026-12-06T13:00:00Z"),
+            max_expires_at: ts("2026-12-06T21:00:00Z"),
+            harness_name: None,
+            session_id: None,
+            session_tag: None,
+            branch: None,
+            conflict_files: Vec::new(),
+            conflict_groups: Vec::new(),
+            git_context: None,
+            worktree_kind: None,
+        }),
+    );
+    push(
+        &mut events,
+        "2026-12-06T09:01:40Z",
+        EventPayload::EvidenceSubmitted(EvidenceSubmittedData {
+            task_id: tid.clone(),
+            claim_id: c1.clone(),
+            commit_sha: None,
+            evidence: dummy_evidence(),
+        }),
+    );
+    push(
+        &mut events,
+        "2026-12-06T09:05:00Z",
+        EventPayload::TaskCompleted(TaskCompletedData {
+            task_id: tid.clone(),
+            claim_id: c1,
+            acceptance_proof_id: ProofId::new("PRF-ACC-88").unwrap(),
+        }),
+    );
+
+    // Reopen and Cycle 2: claim -> passing check (300s) -> done via TaskStatusChanged(Done) (0s)
+    push(
+        &mut events,
+        "2026-12-06T10:00:00Z",
+        EventPayload::TaskStatusChanged(TaskStatusChangedData {
+            task_id: tid.clone(),
+            from: TaskStatus::Done,
+            to: TaskStatus::Ready,
+            reason: Some("reopened".to_owned()),
+            closure_resolution: None,
+        }),
+    );
+    push(
+        &mut events,
+        "2026-12-06T10:00:00Z",
+        EventPayload::TaskClaimed(TaskClaimedData {
+            task_id: tid.clone(),
+            prd_id: PrdId::new("PRD-stats").unwrap(),
+            claim_id: c2,
+            holder: actor("agent:test"),
+            generation: 2,
+            lease_expires_at: ts("2026-12-06T14:00:00Z"),
+            max_expires_at: ts("2026-12-06T22:00:00Z"),
+            harness_name: None,
+            session_id: None,
+            session_tag: None,
+            branch: None,
+            conflict_files: Vec::new(),
+            conflict_groups: Vec::new(),
+            git_context: None,
+            worktree_kind: None,
+        }),
+    );
+    push(
+        &mut events,
+        "2026-12-06T10:05:00Z",
+        check_event("CHK-pass-88", "T088", "CLM-r2", CheckOutcomeKind::Passed),
+    );
+    push(
+        &mut events,
+        "2026-12-06T10:05:00Z",
+        EventPayload::TaskStatusChanged(TaskStatusChangedData {
+            task_id: tid,
+            from: TaskStatus::Claimed,
+            to: TaskStatus::Done,
+            reason: None,
+            closure_resolution: None,
+        }),
+    );
+
+    let report = compute_stats_from_events(
+        &events,
+        StatsPeriod {
+            since: Some(parse_period_bound("2026-12-06", false).unwrap()),
+            until: Some(parse_period_bound("2026-12-06", true).unwrap()),
+            days: None,
+        },
+    );
+    // Counted once as a distinct completed task in the period.
+    assert_eq!(report.completed_tasks, 1);
+    // Both real lifecycle timing samples are preserved:
+    // claim -> submit: [100, 300] => median 200.0s
+    assert_eq!(report.claim_to_submit_samples, 2);
+    assert_eq!(report.claim_to_submit_median_secs, Some(200.0));
+    // submit -> done: [0, 200] => median 100.0s
+    assert_eq!(report.submit_to_done_samples, 2);
+    assert_eq!(report.submit_to_done_median_secs, Some(100.0));
+}
