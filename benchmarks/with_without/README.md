@@ -2,9 +2,36 @@
 
 This directory defines the controlled before/after benchmark that measures whether working **with Anvil** (work packet + `skills/anvil/SKILL.md` guide) improves or slows down coding-agent outcomes compared to working **without Anvil** (plain-text goal and acceptance criteria) on real merged tasks from this repository.
 
+## Full T001 comparison · 20 December 2026 UTC
+
+The [full report](../../docs/does-it-help.md) explains the 48 fresh subscription
+sessions, exclusions, limitations and R002 decision. The packet arm passed
+15/24 and the plain arm passed 14/24. The [full results](results.json) and
+[original pilot](pilot.json) are separate artifacts.
+
+Replay the published comparison offline with zero new calls.
+
+```bash
+python3 benchmarks/with_without/run.py --fixture benchmarks/with_without/results.json
+```
+
+A new live study requires fresh owner approval for 48 sessions. With that
+approval, use a committed runner, the same environment as the pilot and a
+new private directory outside the checkout.
+
+```bash
+python3 benchmarks/with_without/run.py --live --owner-approved-budget --study-dir ../private-study --out-json ../private-study/results.json
+```
+
+If interrupted, preserve the private directory. Inspect the session receipts
+and setup failures first. The same command with `--resume` checks the full
+slot order, receipts, session events, timing and assessments against the
+approved plan before continuing. Gaps, partial records and changed inputs
+stop the run. Keep the original runner and private files intact.
+
 ## Measured T102 pilot · 19 December 2026
 
-[The pilot report](results.json) records eight fresh ChatGPT subscription sessions using `gpt-6-astra` at medium effort, plus three earlier setup failures listed separately. The matched sessions used **4,237,881 tokens** and **38 min 38 s** including scoring. They incurred **$0 in API charges**. The subscription still consumed quota.
+[The pilot report](pilot.json) records eight fresh ChatGPT subscription sessions using `gpt-6-astra` at medium effort, plus three earlier setup failures listed separately. The matched sessions used **4,237,881 tokens** and **38 min 38 s** including scoring. They incurred **$0 in API charges**. The subscription still consumed quota.
 
 | Condition | Hidden suites passed | Median seconds including scoring | Median tokens | Workspace commands |
 | --- | ---: | ---: | ---: | ---: |
@@ -19,25 +46,25 @@ All four small-task candidates passed. The second guided medium candidate lacked
 | Forecast for the minimum comparison | 40 | 3 h 05 min | 3 h 13 min | 21,189,405 | $0 |
 | Forecast for the full manifest | 48 | 3 h 42 min | 3 h 52 min | 25,427,286 | $0 |
 
-The matched total includes 3,855,850 cached input tokens. Across all 11 authorized sessions, usage was 4,301,024 tokens and 2,247.260 active agent seconds. Only the eight matched sessions contribute to the table. The full comparison requires a separate budget decision.
+The matched total includes 3,855,850 cached input tokens. Across all 11 authorized sessions, usage was 4,301,024 tokens and 2,247.260 active agent seconds. Only the eight matched sessions contribute to the table. The owner separately approved the 48-session comparison after reviewing the pilot estimate. That approval covered the recorded study only.
 
 View the matched outcomes and recomputed budget offline with zero new model calls.
 
 ```bash
-python3 benchmarks/with_without/run.py --fixture benchmarks/with_without/results.json
+python3 benchmarks/with_without/run.py --fixture benchmarks/with_without/pilot.json
 ```
 
 The measured runner came from checkpoint `d097ed66f25086390b926b825d647f97a25174d2` with SHA-256 `549bcf06216d4617494b64c25688ea180ad2c358362c4056dc605d499087c385`. The source pin predates the offline report viewer update. The report records the source pin, baseline, session order, hashes of both input prompts for each task, and the dated rule. Raw command logs and trial workspaces stay private.
 
 ## Running a separately approved pilot
 
-The T102 command consumes one approved eight-attempt budget. Run it only with the owner's approval of quota and elapsed time. Choose a new private directory outside the checkout. The runner never retries a turn or reuses a prior directory.
+A new pilot uses the clarified T001 contracts in both arms, including MED-01 equality. The archived T102 contracts remain available only for checking the original prompt hashes. The T102 command consumes one separately approved eight-attempt budget. Run it only with the owner's approval of quota and elapsed time. Choose a new private directory outside the checkout. The runner never retries a turn or reuses a prior directory.
 
 ```bash
 python3 benchmarks/with_without/run.py --live --pilot --owner-approved-budget --pilot-dir ../private-pilot --out-json ../private-pilot/results.json
 ```
 
-The full comparison is disabled. This command requires Python 3.11+ on Linux x86_64, 36 logical CPUs, Bubblewrap, Rustup with Rust/Cargo 1.98.1, a populated offline crates.io cache, a full Git history and Codex CLI 0.153.4 signed into ChatGPT. It accepts no API keys. The CLI's read-only login mount is confined to a fresh controller, separate from every shell and scorer. If an infrastructure or accounting failure stops the pilot, preserve the private directory and review the consumed attempts before any further authorization. Keep command logs, prompts and workspaces private.
+See [the full comparison](../../docs/does-it-help.md) for the separate T001 protocol. This command requires Python 3.11+ on Linux x86_64, 36 logical CPUs, Bubblewrap, Rustup with Rust/Cargo 1.98.1, a populated offline crates.io cache, a full Git history and Codex CLI 0.153.4 signed into ChatGPT. It accepts no API keys. The CLI's read-only login mount is confined to a fresh controller, separate from every shell and scorer. If an infrastructure or accounting failure stops the pilot, preserve the private directory and review the consumed attempts before any further authorization. Keep command logs, prompts and workspaces private.
 
 Before the first turn the runner checks the pinned Build & Verification Performance baseline, toolchain, both merged positive controls, offline dependencies, all eight independent empty targets and the ChatGPT model catalog. It records the baseline digest, prompt hashes, cache policy and approval in `preflight.json`. Preflight alone records `preflight_only`, zero authorized attempts and no approval timestamp. Both the slot runner and the controller reject a preflight-only record. Each ephemeral session requests `gpt-6-astra` at medium effort with provider fallback disabled and no loaded instructions, MCP servers or native workspace access. Only the benchmark's offline Bash tool can access candidate files. Each slot gets a fresh Cargo home, a read-only snapshot of public lockfile dependencies and 16 build jobs. Order within each task is guided, plain, plain, guided.
 

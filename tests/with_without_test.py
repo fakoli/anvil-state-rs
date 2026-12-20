@@ -103,7 +103,8 @@ class ManifestAndDocsTest(unittest.TestCase):
             re.compile(r"/data/workspaces/"),
             re.compile(r"\blocalhost:\d+"),
         )
-        for path in (RUN_PY_PATH, README_PATH, BENCH_DIR / "results.json"):
+        for path in (RUN_PY_PATH, README_PATH, BENCH_DIR / "pilot.json", BENCH_DIR / "results.json",
+                     REPO_ROOT / "docs/does-it-help.md"):
             content = path.read_text(encoding="utf-8")
             for pattern in forbidden_patterns:
                 self.assertIsNone(
@@ -318,7 +319,7 @@ class OfflineRunnerTest(unittest.TestCase):
     def test_live_mode_fails_closed_without_owner_approval(self) -> None:
         with self.assertRaises(PermissionError):
             RUNNER.run_comparison(live=True, owner_approved_budget=False)
-        with self.assertRaises(NotImplementedError):
+        with self.assertRaisesRegex(ValueError, "study-dir"):
             RUNNER.run_comparison(live=True, owner_approved_budget=True)
 
     def test_r002_live_decision_logic(self) -> None:
@@ -407,7 +408,7 @@ class CliSubprocessTest(unittest.TestCase):
 
 class PublishedPilotTest(unittest.TestCase):
     def test_direct_render_separates_setup_sessions_and_unknown_wall_time(self):
-        report = json.loads((BENCH_DIR / "results.json").read_text())
+        report = json.loads((BENCH_DIR / "pilot.json").read_text())
         text = RUNNER.format_markdown_report(report)
         self.assertIn("3 excluded setup sessions", text)
         self.assertIn("63,143 tokens", text)
@@ -416,7 +417,7 @@ class PublishedPilotTest(unittest.TestCase):
         self.assertIsNone(report["budget"]["all_sessions"]["wall_seconds"])
 
     def test_offline_replay_of_published_pilot_has_zero_new_calls(self):
-        source = BENCH_DIR / "results.json"
+        source = BENCH_DIR / "pilot.json"
         for explicit in (False, True):
             code, replay = RUNNER.run_comparison(fixture_path=source, pilot=explicit)
             self.assertEqual(code, 0)
@@ -431,7 +432,7 @@ class PublishedPilotTest(unittest.TestCase):
             self.assertIn("PartialEq", text)
 
     def test_matched_report_reconciles_and_excludes_setup_sessions(self):
-        report = json.loads((BENCH_DIR / "results.json").read_bytes())
+        report = json.loads((BENCH_DIR / "pilot.json").read_bytes())
         preflight = report["preflight"]
         RUNNER.require_live_approval(preflight)
         self.assertEqual(report["mode"], "live_pilot")
@@ -479,7 +480,7 @@ class PublishedPilotTest(unittest.TestCase):
         for entry in order:
             task = tasks[entry["task_id"]]
             guide = historical_bytes(task.base_sha, "skills/anvil/SKILL.md").decode()
-            prompt = RUNNER.pilot_prompt(task, entry["condition"], guide)
+            prompt = RUNNER.session_prompt(task, entry["condition"], guide, historical_pilot=True)
             self.assertEqual(hashlib.sha256(prompt.encode()).hexdigest(), entry["prompt_sha256"])
             row = next(row for row in rows if key(row) == key(entry))
             self.assertEqual(row["task_rev"], task.base_sha)
@@ -618,16 +619,35 @@ class PilotTest(unittest.TestCase):
 
     def test_same_public_interface_and_constraints_in_both_prompts(self):
         for task in RUNNER.select_tasks(pilot=True):
-            guided, plain = (RUNNER.pilot_prompt(task, condition, "unique guide marker")
+            guided, plain = (RUNNER.session_prompt(task, condition, "unique guide marker")
                              for condition in RUNNER.CONDITIONS)
             self.assertIn("unique guide marker", guided)
             self.assertNotIn("unique guide marker", plain)
             self.assertEqual(guided.split("Public interface")[-1], plain.split("Public interface")[-1])
-            for text in (task.goal, *task.acceptance_criteria, RUNNER.CONTRACTS[task.task_id]):
+            for text in (task.goal, *task.acceptance_criteria, RUNNER.STUDY_CONTRACTS[task.task_id]):
                 self.assertIn(text, guided)
                 self.assertIn(text, plain)
             for excluded in (task.merged_sha, *task.held_back_tests):
                 self.assertNotIn(excluded, guided + plain)
+
+    def test_new_pilot_uses_corrected_equality_contract_in_both_arms(self):
+        task = next(t for t in RUNNER.select_tasks(pilot=True) if t.task_id == "T-MED-01")
+        plan = [(task, condition, 1) for condition in RUNNER.CONDITIONS]
+
+        def checkout(slot, revision):
+            (slot / "work/skills/anvil").mkdir(parents=True)
+            (slot / "work/AGENTS.md").touch()
+            (slot / "work/skills/anvil/SKILL.md").write_text("guide")
+            (slot / "target").mkdir()
+
+        with mock.patch.object(RUNNER, "prepare_controls"), mock.patch.object(RUNNER, "codex_session"), \
+                mock.patch.object(RUNNER, "checkout", side_effect=checkout), \
+                mock.patch.object(RUNNER, "workspace", return_value=0):
+            RUNNER.prepare_pilot(self.private, plan)
+        for index, condition in enumerate(RUNNER.CONDITIONS):
+            text = (self.private / str(index) / "prompt").read_text()
+            self.assertEqual(text, RUNNER.session_prompt(task, condition, "guide"))
+            self.assertRegex(text, r"AgentHelperError implements\s+Debug, Clone, PartialEq")
 
     def test_session_requires_subscription_and_exact_model_without_fallback(self):
         thread = dict(cwd="/work", model=RUNNER.MODEL, modelProvider="openai", reasoningEffort="medium",
@@ -673,12 +693,16 @@ class PilotTest(unittest.TestCase):
         command = dict(id=7, method="item/tool/call", params=dict(tool="workspace_command", turnId="turn",
                                                                   arguments=dict(command="true")))
         with mock.patch.object(RUNNER, "workspace", return_value=0):
+            with self.assertRaisesRegex(ValueError, "usage"):
+                turn(usage(10), command, completed)
             result = turn(usage(10), command, usage(25), completed)
         self.assertEqual(result["total_tokens"], 27)
         self.assertEqual(result["command_count"], 1)
         self.assertNotIn("thread", (self.pilot / "events.jsonl").read_text())
         with self.assertRaises(ValueError):
             turn(usage(10), dict(method="model/rerouted"), completed)
+        with self.assertRaises(ValueError):
+            turn(usage(10), dict(method="error", params=dict(willRetry=True)), completed)
         with self.assertRaises(ValueError):
             turn(completed)
         with self.assertRaisesRegex(ValueError, "workspace command"):
@@ -749,6 +773,367 @@ error: could not compile `fixture` (lib) due to 1 previous error
             RUNNER.hidden_outcome(0, "", 0)
         with self.assertRaises(ValueError):
             RUNNER.hidden_outcome(0, "running 0 tests\ntest result: ok. 0 passed", 1)
+
+
+class FullStudyTest(unittest.TestCase):
+    def setUp(self):
+        self.private = Path(self.enterContext(tempfile.TemporaryDirectory())) / "study"
+        pilot = json.loads((BENCH_DIR / "pilot.json").read_text())
+        self.environment = pilot["preflight"]["environment"]
+        self.enterContext(mock.patch.object(RUNNER, "check_environment", return_value=self.environment))
+        self.launch = self.enterContext(mock.patch.object(RUNNER, "measure_attempt"))
+        def git(*args):
+            if args[0] == "rev-parse":
+                return b"1" * 40
+            return RUN_PY_PATH.read_bytes() if args[1].endswith("run.py") else b"example guide"
+        self.enterContext(mock.patch.object(RUNNER, "git", side_effect=git))
+
+    def test_gate_compares_accepted_pilot_before_any_turn(self):
+        with self.assertRaises(PermissionError):
+            RUNNER.live_study(self.private, owner_approved_budget=False)
+        for key in ("runner", "model", "effort", "codex", "rustc", "cargo", "cargo_jobs",
+                    "cache", "baseline_id", "baseline_sha256"):
+            with self.subTest(key=key), mock.patch.dict(self.environment, {key: "changed"}), \
+                    self.assertRaisesRegex(ValueError, "environment"):
+                RUNNER.live_study(self.private, owner_approved_budget=True)
+        for key in ("DECISION_RULE_TEXT", "DECISION_RULE_DATE", "PILOT_SHA"):
+            with self.subTest(key=key), mock.patch.object(RUNNER, key, ""), self.assertRaises(ValueError):
+                RUNNER.live_study(self.private, owner_approved_budget=True)
+        self.assertFalse(self.private.exists())
+        self.launch.assert_not_called()
+
+    def test_prompt_parity_and_public_error_equality(self):
+        for task in RUNNER.TASKS:
+            guided, plain = (RUNNER.session_prompt(task, condition, "guide marker")
+                             for condition in RUNNER.CONDITIONS)
+            self.assertIn("guide marker", guided)
+            self.assertNotIn("guide marker", plain)
+            self.assertEqual(guided.split("Public interface")[-1], plain.split("Public interface")[-1])
+            for text in (task.goal, *task.acceptance_criteria, RUNNER.STUDY_CONTRACTS[task.task_id]):
+                self.assertIn(text, guided)
+                self.assertIn(text, plain)
+            for excluded in (task.merged_sha, *task.held_back_tests):
+                self.assertNotIn(excluded, guided + plain)
+            if task.task_id == "T-MED-01":
+                for prompt in (guided, plain):
+                    self.assertRegex(prompt, r"AgentHelperError implements\s+Debug, Clone, PartialEq")
+
+    def prepare(self):
+        controls = {t.task_id: dict(revision=t.merged_sha, passed=True, tests=t.held_back_tests,
+                                    passed_count=RUNNER.TEST_COUNTS[t.task_id], supplemental_lints_passed=True)
+                    for t in RUNNER.TASKS}
+
+        def stage(private, plan):
+            for name in ("cache", "index"):
+                (private / name).mkdir()
+                (private / name / "package").write_text("pinned")
+            for index, (task, condition, _) in enumerate(plan):
+                slot = private / str(index)
+                for name in ("cache", "index"):
+                    (slot / "cargo/registry" / name).mkdir(parents=True)
+                (slot / "cargo/registry/package").write_text("prepared")
+                (slot / "work/skills/anvil").mkdir(parents=True)
+                (slot / "work/skills/anvil/SKILL.md").touch()
+                (slot / "target").mkdir()
+                (slot / "prompt").write_text(RUNNER.session_prompt(task, condition, "example guide"))
+
+        self.enterContext(mock.patch.object(RUNNER, "prepare_controls", return_value=controls))
+        self.enterContext(mock.patch.object(RUNNER, "prepare_slots", side_effect=stage))
+        self.enterContext(mock.patch.object(RUNNER.shutil, "disk_usage", return_value=mock.Mock(free=100 * 2**30)))
+        with mock.patch.object(RUNNER, "utc_now", return_value="2026-12-16T12:00:00Z"):
+            return RUNNER.preflight(self.private, pilot=False, owner_approved_budget=True)
+
+    def test_untrusted_preflight_and_workspace_drift_block_first_launch(self):
+        plan, evidence = self.prepare()
+        for key, value in (("approval", None), ("decision_rule", None), ("runner_sha256", "changed"),
+                           ("verified_cold_targets", 47), ("pilot_sha256", "changed")):
+            with self.subTest(key=key), self.assertRaises((ValueError, PermissionError)):
+                RUNNER.run_slot(self.private, plan, {**evidence, key: value}, 0)
+        (self.private / "0/work/AGENTS.md").touch()
+        with self.assertRaisesRegex(ValueError, "inputs"):
+            RUNNER.run_slot(self.private, plan, evidence, 0)
+        self.assertFalse((self.private / "0/started").exists())
+        self.launch.assert_not_called()
+
+    def test_registry_or_cargo_home_drift_blocks_resume_before_any_attempt(self):
+        plan, evidence = self.prepare()
+        self.saved_slot(plan)
+        self.launch.side_effect = AssertionError("launched with changed dependencies")
+        preflight = self.private / "preflight.json"
+        for key in ("registry_sha256", "cargo_home_sha256"):
+            preflight.write_text(json.dumps({k: v for k, v in evidence.items() if k != key}))
+            with self.subTest(missing=key), self.assertRaises(ValueError):
+                RUNNER.live_study(self.private, owner_approved_budget=True, resume=True)
+        preflight.write_text(json.dumps(evidence))
+        for relative in ("cache", "index", "47/cargo", "47/cargo/registry/cache",
+                         "cache/package", "index/package", "47/cargo/registry/package"):
+            path = self.private / relative
+            moved = path.with_name(path.name + "-saved")
+            path.rename(moved)
+            with self.subTest(relative=relative, state="missing"), self.assertRaises(ValueError):
+                RUNNER.live_study(self.private, owner_approved_budget=True, resume=True)
+            moved.rename(path)
+            if path.is_file():
+                original = path.read_bytes()
+                path.write_bytes(b"changed")
+                with self.subTest(relative=relative, state="changed"), self.assertRaises(ValueError):
+                    RUNNER.live_study(self.private, owner_approved_budget=True, resume=True)
+                path.write_bytes(original)
+        self.launch.assert_not_called()
+
+    def test_cargo_inputs_rechecked_before_slot_and_turn(self):
+        plan, evidence = self.prepare()
+        slot = self.private / "0"
+        for path in (slot / "cargo/config.toml", self.private / "index/extra"):
+            path.touch()
+            with self.subTest(path=path), self.assertRaises(ValueError):
+                RUNNER.run_slot(self.private, plan, evidence, 0)
+            self.assertFalse((slot / "started").exists())
+            path.unlink()
+        self.launch.assert_not_called()
+        (slot / "started").touch()
+        (self.private / "cache/package").unlink()
+        client = mock.Mock()
+        with self.assertRaises(ValueError):
+            RUNNER.run_turn(client, "thread", slot)
+        self.assertFalse((slot / "requested").exists())
+        client.stdin.write.assert_not_called()
+
+    def saved_slot(self, plan):
+        slot = self.private / "0"
+        task, condition, repeat = plan[0]
+        for name in ("started", "requested", "command-1.log"):
+            (slot / name).touch()
+        receipt = dict(recorded_at="2026-12-17T00:00:00Z", command_count=1, input_tokens=10,
+                       output_tokens=5, cached_input_tokens=8, total_tokens=15)
+        result = dict(receipt, task_id=task.task_id, task_rev=task.base_sha, condition=condition,
+                      repeat=repeat, status="completed", outcome="pass", hidden_tests_passed=True,
+                      changed_rust_sources=True, agent_seconds=6.0, wall_seconds=7.0)
+        events = [
+            dict(event="code_mode_host_ready"),
+            dict(event="turn_requested", model=RUNNER.MODEL, effort=RUNNER.EFFORT, provider="openai",
+                 login="chatgpt", allow_provider_model_fallback=False, instruction_sources=0,
+                 sandbox="workspaceWrite", network_access=False),
+            dict(event="workspace_command", sequence=1),
+            dict(event="usage", inputTokens=10, outputTokens=5, cachedInputTokens=8, totalTokens=15),
+            dict(event="turn_completed", command_count=1),
+            dict(event="timing", agent_seconds=6.0),
+            dict(event="assessment", outcome="pass"),
+        ]
+        for i, event in enumerate(events, 1):
+            event["at"] = f"2026-12-17T00:00:0{i}Z"
+        (slot / "session.json").write_text(json.dumps(receipt))
+        (slot / "result.json").write_text(json.dumps(result))
+        (slot / "events.jsonl").write_text("".join(json.dumps(e) + "\n" for e in events))
+        return receipt, result, events
+
+    def test_resume_rejects_incomplete_or_contradictory_history_before_any_turn(self):
+        plan, evidence = self.prepare()
+        slot = self.private / "0"
+        receipt, result, events = self.saved_slot(plan)
+        self.launch.side_effect = AssertionError("launched after invalid history")
+        for name, data in (
+            ("session.json", dict(total_tokens=15)),
+            ("session.json", dict(receipt, extra=0)),
+            ("result.json", dict(result, hidden_tests_passed=False)),
+            ("result.json", dict(result, status="missing")),
+            ("result.json", dict(result, outcome="test_failure", hidden_tests_passed=False)),
+            ("result.json", dict(result, wall_seconds=999)),
+            ("events.jsonl", []),
+            ("events.jsonl", events[:-1]),
+            ("events.jsonl", [events[0], dict(events[1], login="api"), *events[2:]]),
+            ("events.jsonl", [*events[:3], dict(events[3], totalTokens=16), *events[4:]]),
+            ("events.jsonl", [*events[:2], dict(events[2], at=events[0]["at"]), *events[3:]]),
+            ("events.jsonl", [*events[:4], *events[5:]]),
+            ("events.jsonl", [*events[:5], dict(events[5], agent_seconds=4), events[6]]),
+        ):
+            with self.subTest(file=name, data=data):
+                self.saved_slot(plan)
+                (slot / name).write_text("".join(json.dumps(e) + "\n" for e in data)
+                                         if name == "events.jsonl" else json.dumps(data))
+                with self.assertRaises(ValueError):
+                    RUNNER.live_study(self.private, owner_approved_budget=True, resume=True)
+        for path in ("requested", "started", "events.jsonl", "command-1.log"):
+            self.saved_slot(plan)
+            (slot / path).unlink()
+            with self.subTest(path=path), self.assertRaises(ValueError):
+                RUNNER.live_study(self.private, owner_approved_budget=True, resume=True)
+        self.saved_slot(plan)
+        for path in ("3/started", "4/requested", "5/session.json", "47/target/object"):
+            (self.private / path).touch()
+            with self.subTest(path=path), self.assertRaises(ValueError):
+                RUNNER.live_study(self.private, owner_approved_budget=True, resume=True)
+            (self.private / path).unlink()
+        for changed in (dict(evidence, order=evidence["order"][::-1]),
+                        dict(evidence, approval=dict(evidence["approval"], acknowledged_at=result["recorded_at"]))):
+            (self.private / "preflight.json").write_text(json.dumps(changed))
+            with self.assertRaises(ValueError):
+                RUNNER.live_study(self.private, owner_approved_budget=True, resume=True)
+        self.launch.assert_not_called()
+
+    def test_matching_pins_and_resume_never_repeat_a_consumed_slot(self):
+        plan, evidence = self.prepare()
+        self.assertEqual(evidence["approval"]["attempts"], 48)
+        self.assertEqual(evidence["approval"]["scope"], "T001 only")
+        self.assertEqual(evidence["approval"]["api_usd"], 0)
+        (self.private / "0/started").touch()
+        with self.assertRaisesRegex(ValueError, "started without"):
+            RUNNER.live_study(self.private, owner_approved_budget=True, resume=True)
+        self.launch.assert_not_called()
+        rows = RUNNER.generate_fake_fixture()["runs"]
+
+        def measure(slot, task, condition, repeat):
+            (slot.with_name(slot.name + "-assessment") / "target").mkdir(parents=True)
+            return next(row for row in rows if row["task_id"] == task.task_id
+                        and row["condition"] == condition and row["repeat"] == repeat)
+
+        _, first, _ = self.saved_slot(plan)
+        rows[0] = first
+        self.launch.side_effect = measure
+        code, report = RUNNER.live_study(self.private, owner_approved_budget=True, resume=True)
+        self.assertEqual(self.launch.call_count, 47)
+        self.assertEqual(code, 0)
+        self.assertEqual(report["completed_total_runs"], 48)
+        self.assertIn("95%", RUNNER.format_markdown_report(report))
+        self.assertIn("with_minus_without", report["uncertainty"]["intervals"])
+        self.assertEqual(report["uncertainty"], RUNNER.paired_uncertainty(rows))
+
+    def test_hidden_chains_and_ignored_inventory(self):
+        task = next(t for t in RUNNER.TASKS if t.task_id == "T-MED-02")
+        control = self.private / task.task_id
+        control.mkdir(parents=True)
+        calls = []
+        ignored_name = "cli_pinned_v03_checkpoint_recovery"
+
+        def cargo(slot, args, stream, timeout):
+            calls.append(args)
+            self.assertNotIn("&&", args)
+            self.assertEqual(args[-1], "--no-fail-fast")
+            cli = "cli_tdd" in args
+            if cli:
+                stream.write(f"test {ignored_name} ... ignored, requires external binary\n".encode())
+            stream.write((f"test {args[-2]} ... ok\ntest result: ok. 1 passed; 0 failed; "
+                          f"{int(cli)} ignored; 0 measured; 0 filtered out\n").encode())
+            return 0
+
+        with mock.patch.object(RUNNER, "workspace", side_effect=cargo), \
+                mock.patch.dict(RUNNER.TEST_COUNTS, {task.task_id: 2}):
+            self.assertEqual(RUNNER.score(control, task), "pass")
+            self.assertEqual(len(calls), 2)
+            ignored_name = "unexpected"
+            with self.assertRaisesRegex(ValueError, "inventory"):
+                RUNNER.score(control, task)
+
+
+class PublishedStudyTest(unittest.TestCase):
+    def test_approved_real_study_reconciles_with_frozen_protocol(self):
+        pilot = json.loads((BENCH_DIR / "pilot.json").read_bytes())
+        study = json.loads((BENCH_DIR / "results.json").read_bytes())
+        self.assertEqual(study["mode"], "live")
+        self.assertIs(study["pilot_only"], False)
+        self.assertEqual(study["model_calls"], 48)
+        self.assertEqual(study["completed_total_runs"], 48)
+        self.assertEqual(study["excluded_runs"], [])
+        self.assertEqual(study["missing_runs"], [])
+        self.assertEqual(study["decision_rule"], pilot["decision_rule"])
+        self.assertIs(study["decision_rule"]["preceded_all_runs"], True)
+        preflight = study["preflight"]
+        approval = preflight["approval"]
+        self.assertEqual(preflight["mode"], "live")
+        self.assertEqual(preflight["environment"], pilot["preflight"]["environment"])
+        self.assertEqual(preflight["environment"]["model"], "gpt-6-astra")
+        self.assertEqual(preflight["decision_rule"], pilot["preflight"]["decision_rule"])
+        self.assertEqual(preflight["pilot_sha256"], RUNNER.PILOT_SHA)
+        self.assertEqual(preflight["forecast"], pilot["budget"]["forecast_48"])
+        self.assertEqual(preflight["verified_cold_targets"], 48)
+        self.assertEqual(preflight["controller"]["write_read_delete_probes"], 48)
+        self.assertFalse(preflight["controller"]["provider_fallback"])
+        self.assertFalse(preflight["controller"]["network_access"])
+        self.assertEqual(approval["scope"], "T001 only")
+        self.assertIs(approval["owner_approved_budget"], True)
+        self.assertEqual(approval["attempts"], 48)
+        self.assertEqual(approval["subscription"], "ChatGPT")
+        self.assertEqual(approval["api_usd"], 0)
+        docs = (REPO_ROOT / "docs/does-it-help.md").read_text()
+        self.assertIn(preflight["source_commit"], docs)
+        self.assertIn(preflight["runner_sha256"], docs)
+        self.assertEqual(study["setup_incidents"], [
+            dict(before_attempt=14, kind="ProcessLookupError", model_calls=0, total_tokens=0,
+                 at="2026-12-20T02:10:51.774183Z")
+        ])
+        plan = RUNNER.study_plan(pilot=False)
+        by_slot = {(r["task_id"], r["condition"], r["repeat"]): r for r in study["runs"]}
+        self.assertEqual(len(study["runs"]), len(by_slot))
+        self.assertEqual(len(by_slot), 48)
+        history = RUNNER._manifest_history_root(REPO_ROOT)
+        guides = {t.task_id: subprocess.check_output(
+                    ["git", "--no-replace-objects", "show", t.base_sha + ":skills/anvil/SKILL.md"],
+                    cwd=history, env=RUNNER._clean_git_env()).decode() for t in RUNNER.TASKS}
+        previous = approval["acknowledged_at"]
+        self.assertLess(study["decision_rule"]["date"], previous[:10])
+        self.assertLess(max(row["recorded_at"] for row in pilot["runs"]), previous)
+        for (task, condition, repeat), entry in zip(plan, preflight["order"], strict=True):
+            control = preflight["controls"][task.task_id]
+            self.assertEqual(control["revision"], task.merged_sha)
+            self.assertEqual(control["tests"], list(task.held_back_tests))
+            self.assertIs(control["passed"], True)
+            self.assertEqual(control["passed_count"], RUNNER.TEST_COUNTS[task.task_id])
+            prompt = RUNNER.session_prompt(task, condition, guides[task.task_id])
+            self.assertEqual(entry, dict(task_id=task.task_id, condition=condition, repeat=repeat,
+                                         prompt_sha256=hashlib.sha256(prompt.encode()).hexdigest()))
+            row = by_slot[task.task_id, condition, repeat]
+            self.assertEqual(row["task_rev"], task.base_sha)
+            self.assertEqual(row["status"], "completed")
+            self.assertIs(row["changed_rust_sources"], True)
+            self.assertLess(previous, row["recorded_at"])
+            self.assertIsNotNone(RUNNER._parse_utc_date(row["recorded_at"]))
+            previous = row["recorded_at"]
+            self.assertGreater(row["agent_seconds"], 0)
+            self.assertLess(row["agent_seconds"], row["wall_seconds"])
+            self.assertGreater(row["command_count"], 0)
+            self.assertGreater(row["output_tokens"], 0)
+            self.assertEqual(row["total_tokens"], row["input_tokens"] + row["output_tokens"])
+            self.assertLessEqual(row["cached_input_tokens"], row["input_tokens"])
+            self.assertIn(row["outcome"], ("pass", "test_failure", "compile_failure"))
+            self.assertIs(row["hidden_tests_passed"], row["outcome"] == "pass")
+            if task.task_id in RUNNER.LINT_PACKAGES:
+                self.assertIs(control["supplemental_lints_passed"], True)
+                self.assertIs(type(row["supplemental_lints_passed"]), bool)
+        code, rebuilt = RUNNER.study_report(preflight, study["runs"])
+        self.assertEqual(code, 0)
+        self.assertEqual(study, dict(rebuilt, setup_incidents=study["setup_incidents"]))
+
+    def test_offline_replay_reports_measured_uncertainty_and_zero_new_calls(self):
+        path = BENCH_DIR / "results.json"
+        published = json.loads(path.read_bytes())
+        with mock.patch.object(RUNNER, "codex_session") as session:
+            code, replay = RUNNER.run_comparison(fixture_path=path, fail_on_missing=True)
+            session.assert_not_called()
+        self.assertEqual(code, 0)
+        self.assertEqual(replay["model_calls"], 0)
+        for key in ("summaries", "budget", "uncertainty", "r002_evaluation", "setup_incidents"):
+            self.assertEqual(replay[key], published[key])
+        text = RUNNER.format_markdown_report(replay)
+        for phrase in ("95%", "with_minus_without", "ProcessLookupError", "Excluded Infrastructure Failures"):
+            self.assertIn(phrase, text)
+
+    def test_synthetic_fixture_cannot_claim_the_measured_decision(self):
+        data = RUNNER.generate_fake_fixture()
+        data.update(mode="live", decision_rule=json.loads((BENCH_DIR / "results.json").read_bytes())["decision_rule"])
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "study.json"
+            path.write_text(json.dumps(data))
+            _, replay = RUNNER.run_comparison(fixture_path=path)
+        self.assertEqual(replay["model_calls"], 0)
+        self.assertEqual(replay["r002_evaluation"]["verdict"], "offline_validation_only")
+
+    def test_helper_probe_ignores_disappearing_descendants_but_requires_live_host(self):
+        with mock.patch.object(Path, "read_text", side_effect=[ProcessLookupError(), "codex-code-mode"]), \
+                mock.patch.object(RUNNER.time, "sleep"):
+            RUNNER.require_code_mode_host(1)
+        with mock.patch.object(Path, "read_text", side_effect=ProcessLookupError), \
+                mock.patch.object(RUNNER.time, "sleep"), self.assertRaisesRegex(ValueError, "did not start"):
+            RUNNER.require_code_mode_host(1)
 
 
 if __name__ == "__main__":

@@ -1,0 +1,455 @@
+{
+  "schema_version": "1.0",
+  "mode": "live_pilot",
+  "pilot_only": true,
+  "model_calls": 8,
+  "decision_rule": {
+    "date": "2026-12-15",
+    "text": "So few runs can show only a large difference. A part of the packet or guide is therefore cut only when it clearly adds time or tokens and the results show no sign that it helps. The report says this plainly.",
+    "preceded_all_runs": true
+  },
+  "task_count": 2,
+  "expected_total_runs": 8,
+  "completed_total_runs": 8,
+  "excluded_infra_failure_count": 0,
+  "missing_run_count": 0,
+  "has_gaps": false,
+  "summaries": {
+    "with_anvil": {
+      "condition": "with_anvil",
+      "expected_runs": 4,
+      "completed_runs": 4,
+      "passed_runs": 3,
+      "failed_runs": 1,
+      "pass_rate": 0.75,
+      "excluded_infra_failures": 0,
+      "missing_runs": 0,
+      "mean_wall_seconds": 279.99,
+      "median_wall_seconds": 284.74,
+      "total_wall_seconds": 1119.94,
+      "mean_total_tokens": 539455.5,
+      "median_total_tokens": 566039.0,
+      "total_tokens": 2157822,
+      "mean_command_count": 15.5,
+      "median_command_count": 15.5,
+      "total_command_count": 62
+    },
+    "without_anvil": {
+      "condition": "without_anvil",
+      "expected_runs": 4,
+      "completed_runs": 4,
+      "passed_runs": 4,
+      "failed_runs": 0,
+      "pass_rate": 1.0,
+      "excluded_infra_failures": 0,
+      "missing_runs": 0,
+      "mean_wall_seconds": 299.56,
+      "median_wall_seconds": 305.94,
+      "total_wall_seconds": 1198.24,
+      "mean_total_tokens": 520014.8,
+      "median_total_tokens": 501332.0,
+      "total_tokens": 2080059,
+      "mean_command_count": 15.5,
+      "median_command_count": 15.0,
+      "total_command_count": 62
+    }
+  },
+  "r002_evaluation": {
+    "verdict": "pilot_only",
+    "cut_recommended": false,
+    "summary": "Pilot measures budget only. No change to the packet or guide."
+  },
+  "runs": [
+    {
+      "task_id": "T-SMALL-01",
+      "task_rev": "c935b54f05ba49ffb53668c519a255ffaa32172c",
+      "size": "small",
+      "condition": "with_anvil",
+      "repeat": 1,
+      "status": "completed",
+      "hidden_tests_passed": true,
+      "outcome_label": "PASS",
+      "wall_seconds": 282.976,
+      "input_tokens": 523465,
+      "output_tokens": 8377,
+      "total_tokens": 531842,
+      "command_count": 15,
+      "failure_reason": null,
+      "recorded_at": "2026-12-19T22:13:29.992869Z",
+      "outcome": "pass",
+      "changed_rust_sources": true,
+      "agent_seconds": 270.08,
+      "cached_input_tokens": 482856
+    },
+    {
+      "task_id": "T-SMALL-01",
+      "task_rev": "c935b54f05ba49ffb53668c519a255ffaa32172c",
+      "size": "small",
+      "condition": "with_anvil",
+      "repeat": 2,
+      "status": "completed",
+      "hidden_tests_passed": true,
+      "outcome_label": "PASS",
+      "wall_seconds": 214.491,
+      "input_tokens": 279737,
+      "output_tokens": 5325,
+      "total_tokens": 285062,
+      "command_count": 11,
+      "failure_reason": null,
+      "recorded_at": "2026-12-19T22:25:44.349236Z",
+      "outcome": "pass",
+      "changed_rust_sources": true,
+      "agent_seconds": 201.771,
+      "cached_input_tokens": 255157
+    },
+    {
+      "task_id": "T-SMALL-01",
+      "task_rev": "c935b54f05ba49ffb53668c519a255ffaa32172c",
+      "size": "small",
+      "condition": "without_anvil",
+      "repeat": 1,
+      "status": "completed",
+      "hidden_tests_passed": true,
+      "outcome_label": "PASS",
+      "wall_seconds": 243.277,
+      "input_tokens": 324077,
+      "output_tokens": 7946,
+      "total_tokens": 332023,
+      "command_count": 11,
+      "failure_reason": null,
+      "recorded_at": "2026-12-19T22:18:13.024640Z",
+      "outcome": "pass",
+      "changed_rust_sources": true,
+      "agent_seconds": 230.58,
+      "cached_input_tokens": 298507
+    },
+    {
+      "task_id": "T-SMALL-01",
+      "task_rev": "c935b54f05ba49ffb53668c519a255ffaa32172c",
+      "size": "small",
+      "condition": "without_anvil",
+      "repeat": 2,
+      "status": "completed",
+      "hidden_tests_passed": true,
+      "outcome_label": "PASS",
+      "wall_seconds": 207.947,
+      "input_tokens": 295000,
+      "output_tokens": 6448,
+      "total_tokens": 301448,
+      "command_count": 12,
+      "failure_reason": null,
+      "recorded_at": "2026-12-19T22:22:16.357803Z",
+      "outcome": "pass",
+      "changed_rust_sources": true,
+      "agent_seconds": 195.186,
+      "cached_input_tokens": 269311
+    },
+    {
+      "task_id": "T-MED-01",
+      "task_rev": "e6df73120b877413c0ffaa166db51674b8493b06",
+      "size": "medium",
+      "condition": "with_anvil",
+      "repeat": 1,
+      "status": "completed",
+      "hidden_tests_passed": true,
+      "outcome_label": "PASS",
+      "wall_seconds": 335.964,
+      "input_tokens": 730147,
+      "output_tokens": 10535,
+      "total_tokens": 740682,
+      "command_count": 20,
+      "failure_reason": null,
+      "recorded_at": "2026-12-19T22:29:18.900641Z",
+      "outcome": "pass",
+      "changed_rust_sources": true,
+      "agent_seconds": 324.13,
+      "cached_input_tokens": 679707
+    },
+    {
+      "task_id": "T-MED-01",
+      "task_rev": "e6df73120b877413c0ffaa166db51674b8493b06",
+      "size": "medium",
+      "condition": "with_anvil",
+      "repeat": 2,
+      "status": "completed",
+      "hidden_tests_passed": false,
+      "outcome_label": "FAIL",
+      "wall_seconds": 286.51,
+      "input_tokens": 590423,
+      "output_tokens": 9813,
+      "total_tokens": 600236,
+      "command_count": 16,
+      "failure_reason": "E0369 compiling the hidden suite. AgentHelperError lacked PartialEq, a trait absent from the prompt specification.",
+      "recorded_at": "2026-12-19T22:47:21.994193Z",
+      "outcome": "compile_failure",
+      "changed_rust_sources": true,
+      "agent_seconds": 274.991,
+      "cached_input_tokens": 539379
+    },
+    {
+      "task_id": "T-MED-01",
+      "task_rev": "e6df73120b877413c0ffaa166db51674b8493b06",
+      "size": "medium",
+      "condition": "without_anvil",
+      "repeat": 1,
+      "status": "completed",
+      "hidden_tests_passed": true,
+      "outcome_label": "PASS",
+      "wall_seconds": 378.417,
+      "input_tokens": 656919,
+      "output_tokens": 13722,
+      "total_tokens": 670641,
+      "command_count": 18,
+      "failure_reason": null,
+      "recorded_at": "2026-12-19T22:34:54.896502Z",
+      "outcome": "pass",
+      "changed_rust_sources": true,
+      "agent_seconds": 366.699,
+      "cached_input_tokens": 607979
+    },
+    {
+      "task_id": "T-MED-01",
+      "task_rev": "e6df73120b877413c0ffaa166db51674b8493b06",
+      "size": "medium",
+      "condition": "without_anvil",
+      "repeat": 2,
+      "status": "completed",
+      "hidden_tests_passed": true,
+      "outcome_label": "PASS",
+      "wall_seconds": 368.599,
+      "input_tokens": 763414,
+      "output_tokens": 12533,
+      "total_tokens": 775947,
+      "command_count": 21,
+      "failure_reason": null,
+      "recorded_at": "2026-12-19T22:41:13.358787Z",
+      "outcome": "pass",
+      "changed_rust_sources": true,
+      "agent_seconds": 356.781,
+      "cached_input_tokens": 722954
+    }
+  ],
+  "excluded_runs": [],
+  "missing_runs": [],
+  "preflight": {
+    "mode": "live_pilot",
+    "environment": {
+      "platform": "Linux",
+      "architecture": "x86_64",
+      "logical_cpus": 36,
+      "rustc": [
+        "rustc 1.98.1 (48a229cea 2026-09-01)",
+        "binary: rustc",
+        "commit-hash: 48a229ceaefd4985c50990b14116b6d856af0985",
+        "commit-date: 2026-09-01",
+        "host: x86_64-unknown-linux-gnu",
+        "release: 1.98.1",
+        "LLVM version: 22.1.8"
+      ],
+      "cargo": "cargo 1.98.1 (797e8a9bc 2026-08-05)",
+      "model": "gpt-6-astra",
+      "effort": "medium",
+      "codex": "codex-cli 0.153.4",
+      "baseline_id": "sha256:48cb6329c237cb3f81500755766e004ca360bc3ba59e11404c7253dd656cfb5e",
+      "baseline_sha256": "1db9344d56213576d891452b84efd28f82e9b535045a0843ca8271bc3125df41",
+      "runner": "Linux CPU, bwrap, Codex CLI app-server, ChatGPT",
+      "cargo_jobs": 16,
+      "cache": "offline registry snapshot, independent cold Cargo homes and empty targets"
+    },
+    "controls": {
+      "T-SMALL-01": {
+        "revision": "2f5185d08d9ecf9cb0d3eafa17adaf7b5414dba1",
+        "tests": [
+          "crates/anvil-core/tests/prd_parser_tdd.rs",
+          "crates/anvil-core/tests/planning_tdd.rs"
+        ],
+        "passed": true,
+        "passed_count": 63
+      },
+      "T-MED-01": {
+        "revision": "251cdda8a693713c64c95dbc6f89f448970e65aa",
+        "tests": [
+          "crates/anvil-actions/tests/agents_tdd.rs"
+        ],
+        "passed": true,
+        "passed_count": 4
+      }
+    },
+    "verified_cold_targets": 8,
+    "controller": {
+      "sandbox": "workspaceWrite",
+      "cwd": "/work",
+      "native_environments": [],
+      "network_access": false,
+      "code_mode_host_prewarmed": true,
+      "write_read_delete_probes": 8,
+      "provider_fallback": false
+    },
+    "order": [
+      {
+        "task_id": "T-SMALL-01",
+        "condition": "with_anvil",
+        "repeat": 1,
+        "prompt_sha256": "84d2b431b3338cd9f4de2126a20a9441ed674fa3543f1896ae9825734038eadc"
+      },
+      {
+        "task_id": "T-SMALL-01",
+        "condition": "without_anvil",
+        "repeat": 1,
+        "prompt_sha256": "acb13600540009b325423bd46084fd75555071824407084cc221dca05a67ed92"
+      },
+      {
+        "task_id": "T-SMALL-01",
+        "condition": "without_anvil",
+        "repeat": 2,
+        "prompt_sha256": "acb13600540009b325423bd46084fd75555071824407084cc221dca05a67ed92"
+      },
+      {
+        "task_id": "T-SMALL-01",
+        "condition": "with_anvil",
+        "repeat": 2,
+        "prompt_sha256": "84d2b431b3338cd9f4de2126a20a9441ed674fa3543f1896ae9825734038eadc"
+      },
+      {
+        "task_id": "T-MED-01",
+        "condition": "with_anvil",
+        "repeat": 1,
+        "prompt_sha256": "8285197b9769473430ed541316cfd81de684bf6f5ddddf3c3e9f61a93a8a9737"
+      },
+      {
+        "task_id": "T-MED-01",
+        "condition": "without_anvil",
+        "repeat": 1,
+        "prompt_sha256": "9a4b85fb33eb55552d200cd48e670ea3e70cc62161e7223d5a8e40184d1ce2f4"
+      },
+      {
+        "task_id": "T-MED-01",
+        "condition": "without_anvil",
+        "repeat": 2,
+        "prompt_sha256": "9a4b85fb33eb55552d200cd48e670ea3e70cc62161e7223d5a8e40184d1ce2f4"
+      },
+      {
+        "task_id": "T-MED-01",
+        "condition": "with_anvil",
+        "repeat": 2,
+        "prompt_sha256": "8285197b9769473430ed541316cfd81de684bf6f5ddddf3c3e9f61a93a8a9737"
+      }
+    ],
+    "approval": {
+      "scope": "T102 only",
+      "owner_approved_budget": true,
+      "api_usd": 0,
+      "acknowledged_at": "2026-12-19T22:13:29.961977Z",
+      "subscription": "ChatGPT",
+      "attempts": 8
+    },
+    "decision_rule": {
+      "date": "2026-12-15",
+      "text": "So few runs can show only a large difference. A part of the packet or guide is therefore cut only when it clearly adds time or tokens and the results show no sign that it helps. The report says this plainly."
+    },
+    "source_commit": "d097ed66f25086390b926b825d647f97a25174d2",
+    "runner_sha256": "549bcf06216d4617494b64c25688ea180ad2c358362c4056dc605d499087c385"
+  },
+  "budget": {
+    "measured": {
+      "attempts": 8,
+      "api_usd": 0,
+      "total_tokens": 4237881,
+      "wall_seconds": 2318.181,
+      "agent_seconds": 2220.218,
+      "command_count": 124,
+      "input_tokens": 4163182,
+      "cached_input_tokens": 3855850,
+      "output_tokens": 74699
+    },
+    "forecast_40": {
+      "attempts": 40,
+      "api_usd": 0,
+      "total_tokens": 21189405,
+      "wall_seconds": 11590.905,
+      "agent_seconds": 11101.09,
+      "command_count": 620,
+      "input_tokens": 20815910,
+      "cached_input_tokens": 19279250,
+      "output_tokens": 373495
+    },
+    "forecast_48": {
+      "attempts": 48,
+      "api_usd": 0,
+      "total_tokens": 25427286,
+      "wall_seconds": 13909.086,
+      "agent_seconds": 13321.308,
+      "command_count": 744,
+      "input_tokens": 24979092,
+      "cached_input_tokens": 23135100,
+      "output_tokens": 448194
+    },
+    "all_sessions": {
+      "attempts": 11,
+      "api_usd": 0,
+      "agent_seconds": 2247.26,
+      "total_tokens": 4301024,
+      "wall_seconds": null
+    }
+  },
+  "excluded_setup_sessions": {
+    "attempts": [
+      {
+        "attempt": 1,
+        "task": "T-SMALL-01",
+        "condition": "with_anvil",
+        "repeat": 1,
+        "agent_seconds": 10.462,
+        "command_count": 0,
+        "input_tokens": 21186,
+        "output_tokens": 227,
+        "cached_input_tokens": 10516,
+        "total_tokens": 21413,
+        "status": "infra_failure",
+        "agent_started_at": "2026-12-19T21:48:13.356892Z",
+        "reason": "code-mode host disabled",
+        "api_usd": 0,
+        "partial_wall_to_last_log_write_seconds": 13.681
+      },
+      {
+        "attempt": 2,
+        "task": "T-SMALL-01",
+        "condition": "without_anvil",
+        "repeat": 1,
+        "agent_seconds": 8.62,
+        "command_count": 1,
+        "input_tokens": 20838,
+        "output_tokens": 217,
+        "cached_input_tokens": 9696,
+        "total_tokens": 21055,
+        "status": "infra_failure",
+        "agent_started_at": "2026-12-19T21:50:50.788589Z",
+        "reason": "controller enforced read-only instructions",
+        "api_usd": 0,
+        "wall_seconds": 17.298,
+        "observed_build": "unmodified candidate failed to compile with hidden tests"
+      },
+      {
+        "attempt": 3,
+        "task": "T-SMALL-01",
+        "condition": "without_anvil",
+        "repeat": 2,
+        "agent_seconds": 7.96,
+        "command_count": 1,
+        "input_tokens": 20476,
+        "output_tokens": 199,
+        "cached_input_tokens": 17376,
+        "total_tokens": 20675,
+        "status": "infra_failure",
+        "agent_started_at": "2026-12-19T21:51:08.131233Z",
+        "reason": "controller enforced read-only instructions",
+        "api_usd": 0,
+        "partial_wall_to_last_log_write_seconds": 16.581,
+        "observed_build": "unmodified candidate failed to compile with hidden tests"
+      }
+    ],
+    "agent_seconds": 27.042,
+    "total_tokens": 63143,
+    "api_usd": 0
+  }
+}
