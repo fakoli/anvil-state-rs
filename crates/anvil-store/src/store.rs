@@ -29,7 +29,8 @@ use anvil_core::{
     PrdApprovalLineage, PrdCreatedData, PrdId, PrdStatus, PrdStatusChangedData,
     ProgressAttestedData, ProjectId, ProjectInitializedData, TaskCheckAddedData, TaskClaimedData,
     TaskClosure, TaskCompletedData, TaskCompletionInput, TaskCreatedData, TaskId,
-    TaskLabelRecordedData, TaskLandedRecordedData, TaskPriority, TaskReviewInput, TaskReviewedData,
+    TaskLabelRecordedData, TaskLandedRecordedData, TaskPriority, TaskQuestionAnsweredData,
+    TaskQuestionAskedData, TaskReviewInput, TaskReviewedData,
     TaskRevisedData, TaskStatus, TaskStatusChangedData, TaskTransitionContext, Timestamp,
     TransitionError, VerificationContract, VerifiedProof, canonical_json_bytes,
     contains_disallowed_secret_input, redact_text, validate_evidence_submission,
@@ -52,7 +53,7 @@ use crate::snapshot::{
     CanonicalStateSnapshot, CheckResultView, ClaimView, ClosingFindingTestView, ClosingFindingView,
     ClosingOwnerDecisionView, ClosingReviewAttemptView, ClosingReviewView, ConflictLockView,
     EvidenceAttemptView, PendingCheckView, PrdEligibility, PrdPrerequisiteGraph, PrdView,
-    ProjectStatus, ReplayReport, TaskLabelView, TaskLandingView, TaskView,
+    ProjectStatus, ReplayReport, TaskLabelView, TaskLandingView, TaskQuestionView, TaskView,
 };
 
 /// Event log filename inside a state directory.
@@ -4170,6 +4171,117 @@ impl Store {
         projection::list_task_landings(&conn, task_id)
     }
 
+    /// Record a question (with optional assumption) against a task (`v0.6-daily-use:T103`, `R004`).
+    pub fn record_task_question_asked(
+        &self,
+        data: TaskQuestionAskedData,
+        actor: ActorId,
+        now: Timestamp,
+    ) -> Result<Event, StoreError> {
+        validate_safe_text_field("question_id", &data.question_id, 1, 64)?;
+        validate_safe_text_field("question", &data.question, 1, 4096)?;
+        if let Some(ref assumption) = data.assumption {
+            validate_safe_text_field("assumption", assumption, 1, 4096)?;
+        }
+        if let Some(ref branch) = data.branch {
+            validate_safe_text_field("branch", branch, 1, 512)?;
+        }
+        let target_id = data.task_id.to_string();
+        self.run_locked_mutation(
+            &actor,
+            "task_question_asked",
+            &target_id,
+            now,
+            |lock, conn| {
+                let _ = projection::load_task(conn, &data.task_id)?;
+                if projection::get_task_question(conn, &data.question_id)?.is_some() {
+                    return Err(StoreError::InvalidSchema(format!(
+                        "question_id `{}` already exists",
+                        data.question_id
+                    )));
+                }
+                self.append_and_project_locked(
+                    lock,
+                    conn,
+                    actor.clone(),
+                    now,
+                    EventPayload::TaskQuestionAsked(data),
+                )
+            },
+        )
+    }
+
+    /// Record the owner's answer (and optional disagreement / follow-up task) for a question
+    /// (`v0.6-daily-use:T103`, `R005`, `R006`).
+    pub fn record_task_question_answered(
+        &self,
+        data: TaskQuestionAnsweredData,
+        actor: ActorId,
+        now: Timestamp,
+    ) -> Result<Event, StoreError> {
+        validate_safe_text_field("question_id", &data.question_id, 1, 64)?;
+        validate_safe_text_field("answer", &data.answer, 1, 4096)?;
+        let target_id = data.task_id.to_string();
+        self.run_locked_mutation(
+            &actor,
+            "task_question_answered",
+            &target_id,
+            now,
+            |lock, conn| {
+                let existing = projection::get_task_question(conn, &data.question_id)?
+                    .ok_or_else(|| {
+                        StoreError::InvalidSchema(format!(
+                            "question_id `{}` not found",
+                            data.question_id
+                        ))
+                    })?;
+                if existing.task_id != data.task_id {
+                    return Err(StoreError::InvalidSchema(format!(
+                        "question_id `{}` belongs to task {}, not {}",
+                        data.question_id, existing.task_id, data.task_id
+                    )));
+                }
+                if existing.answer.is_some() {
+                    return Err(StoreError::InvalidSchema(format!(
+                        "question_id `{}` has already been answered",
+                        data.question_id
+                    )));
+                }
+                self.append_and_project_locked(
+                    lock,
+                    conn,
+                    actor.clone(),
+                    now,
+                    EventPayload::TaskQuestionAnswered(data),
+                )
+            },
+        )
+    }
+
+    /// Look up a single task question by `question_id`.
+    pub fn get_task_question(
+        &self,
+        question_id: &str,
+    ) -> Result<Option<TaskQuestionView>, StoreError> {
+        let conn = open_store_db(&self.db_path(), false)?;
+        projection::get_task_question(&conn, question_id)
+    }
+
+    /// List recorded task questions for `task_id` (or all tasks when `None`).
+    pub fn list_task_questions(
+        &self,
+        task_id: Option<&TaskId>,
+    ) -> Result<Vec<TaskQuestionView>, StoreError> {
+        let conn = open_store_db(&self.db_path(), false)?;
+        projection::list_task_questions(&conn, task_id)
+    }
+
+    /// List unanswered task questions ordered chronologically.
+    pub fn list_unanswered_questions(&self) -> Result<Vec<TaskQuestionView>, StoreError> {
+        let conn = open_store_db(&self.db_path(), false)?;
+        projection::list_unanswered_questions(&conn)
+    }
+
     /// Record or update a delivery closing review (`v0.6-delivery-closing:T101`, `R001`, `R002`).
     ///
     /// Returns `Ok(None)` (idempotent no-op) if an active non-superseded review already exists
@@ -6730,6 +6842,8 @@ fn payload_target_id(payload: &EventPayload) -> String {
         EventPayload::TaskCheckAdded(d) => d.task_id.to_string(),
         EventPayload::TaskLabelRecorded(d) => d.task_id.to_string(),
         EventPayload::TaskLandedRecorded(d) => d.task_id.to_string(),
+        EventPayload::TaskQuestionAsked(d) => d.task_id.to_string(),
+        EventPayload::TaskQuestionAnswered(d) => d.task_id.to_string(),
         EventPayload::ClosingReviewRecorded(d) => d.review_id.clone(),
         EventPayload::ClosingReviewAttemptRecorded(d) => d.review_id.clone(),
         EventPayload::ClosingFindingRecorded(d) => d.finding_id.clone(),
@@ -7488,6 +7602,27 @@ impl ReadOnlyStore {
         task_id: Option<&TaskId>,
     ) -> Result<Vec<TaskLandingView>, StoreError> {
         projection::list_task_landings(&self.conn, task_id)
+    }
+
+    /// Look up a single task question strictly read-only (`v0.6-daily-use:T103`).
+    pub fn get_task_question(
+        &self,
+        question_id: &str,
+    ) -> Result<Option<TaskQuestionView>, StoreError> {
+        projection::get_task_question(&self.conn, question_id)
+    }
+
+    /// List recorded task questions strictly read-only (`v0.6-daily-use:T103`).
+    pub fn list_task_questions(
+        &self,
+        task_id: Option<&TaskId>,
+    ) -> Result<Vec<TaskQuestionView>, StoreError> {
+        projection::list_task_questions(&self.conn, task_id)
+    }
+
+    /// List unanswered task questions strictly read-only (`v0.6-daily-use:T103`).
+    pub fn list_unanswered_questions(&self) -> Result<Vec<TaskQuestionView>, StoreError> {
+        projection::list_unanswered_questions(&self.conn)
     }
 
     /// Fast O(1) read-only check for whether any task is currently `done`.

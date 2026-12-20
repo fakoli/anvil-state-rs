@@ -92,7 +92,8 @@ pub use models::{
     PrdStatus, PrdStatusChangedData, ProgressAttestedData, ProjectInitializedData, ProofKind,
     RawClosingFinding, RawClosingReport, RawClosingRequirement, RawClosingRequirementStatus,
     TaskCheckAddedData, TaskClaimedData, TaskCompletedData, TaskCreatedData, TaskLabelRecordedData,
-    TaskLandedRecordedData, TaskOrigin, TaskReviewedData, TaskRevisedData, TaskStatus,
+    TaskLandedRecordedData, TaskOrigin, TaskQuestionAnsweredData, TaskQuestionAskedData,
+    TaskReviewedData, TaskRevisedData, TaskStatus,
     TaskStatusChangedData, VerificationContract, VerificationRecordedData, VerifiedCommandResult,
     VerifiedProof, WorktreeKind, parse_untrusted_closing_report, validate_check_env_key,
 };

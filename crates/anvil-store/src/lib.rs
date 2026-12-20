@@ -51,7 +51,8 @@ pub use snapshot::{
     ClosingReviewView, ConflictLockView, EventIndexView, EvidenceAttemptView, EvidenceRecordView,
     PendingCheckView, PrdEligibility, PrdPrerequisiteGraph, PrdRequirementStatus,
     PrdRequirementView, PrdRevisionView, PrdView, ProgressView, ProjectStatus, ReplayReport,
-    SNAPSHOT_COVERED_TABLES, TaskLabelView, TaskLandingView, TaskView, UNCHECKED_OVERLAP_WARNING,
+    SNAPSHOT_COVERED_TABLES, TaskLabelView, TaskLandingView, TaskQuestionView, TaskView,
+    UNCHECKED_OVERLAP_WARNING,
     UnmetPrdPrerequisite,
 };
 pub use store::{

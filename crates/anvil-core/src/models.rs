@@ -1224,6 +1224,10 @@ pub enum EventPayload {
     ClosingFindingTestRecorded(ClosingFindingTestRecordedData),
     /// Owner decision on a disputed or high-impact closing finding (`v0.6-delivery-closing:T101`, `R011`, `R014`).
     ClosingOwnerDecisionRecorded(ClosingOwnerDecisionRecordedData),
+    /// Question recorded against a task with an optional working assumption (`v0.6-daily-use:T103`, `R004`).
+    TaskQuestionAsked(TaskQuestionAskedData),
+    /// Owner reply recorded against a previously asked task question (`v0.6-daily-use:T103`, `R005`, `R006`).
+    TaskQuestionAnswered(TaskQuestionAnsweredData),
 }
 
 impl EventPayload {
@@ -1260,6 +1264,8 @@ impl EventPayload {
             Self::ClosingFindingRecorded(_) => "closing_finding_recorded",
             Self::ClosingFindingTestRecorded(_) => "closing_finding_test_recorded",
             Self::ClosingOwnerDecisionRecorded(_) => "closing_owner_decision_recorded",
+            Self::TaskQuestionAsked(_) => "task_question_asked",
+            Self::TaskQuestionAnswered(_) => "task_question_answered",
         }
     }
 }
@@ -2411,6 +2417,48 @@ pub struct ClosingFindingTestRecordedData {
     pub output_extract: String,
     /// Elapsed wall-clock duration in milliseconds.
     pub duration_ms: u64,
+}
+
+/// Payload for `task_question_asked` (`v0.6-daily-use:T103`, `R004`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskQuestionAskedData {
+    /// Stable unique question identifier (for example, `Q-1`).
+    pub question_id: String,
+    /// Target task identifier.
+    pub task_id: TaskId,
+    /// Active claim identifier held when the question was asked, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claim_id: Option<ClaimId>,
+    /// Question text recorded for the owner.
+    pub question: String,
+    /// Optional answer the agent assumed so work can continue (`--assume`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assumption: Option<String>,
+    /// True when the question had no assumption and blocked the task.
+    #[serde(default)]
+    pub blocked_task: bool,
+    /// Optional Git branch retained when blocking the task.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+}
+
+/// Payload for `task_question_answered` (`v0.6-daily-use:T103`, `R005`, `R006`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskQuestionAnsweredData {
+    /// Target question identifier.
+    pub question_id: String,
+    /// Target task identifier owning the question.
+    pub task_id: TaskId,
+    /// Owner's reply text.
+    pub answer: String,
+    /// True when the owner marked this reply as differing from the agent's assumption (`R006`).
+    #[serde(default)]
+    pub disagrees: bool,
+    /// Optional follow-up small task ID created when a finished task gets a disagreement reply (`R006`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub follow_up_task_id: Option<TaskId>,
 }
 
 /// Payload for `closing_owner_decision_recorded` (`v0.6-delivery-closing:T101`, `R011`, `R014`).
