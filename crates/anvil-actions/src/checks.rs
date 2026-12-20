@@ -1738,7 +1738,7 @@ pub fn run_approved_checks_for_task(
     Ok(outcomes)
 }
 
-fn publish_pr_status_and_flush(
+pub(crate) fn publish_pr_status_and_flush(
     state_dir: &Path,
     source_repo_dir: &Path,
     config: &CheckRunnerConfig,

@@ -16,6 +16,7 @@ use std::io::{ErrorKind as IoErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -45,6 +46,9 @@ pub const DEFAULT_GH_TIMEOUT_SECS: u64 = 15;
 
 /// Maximum wall-clock seconds allowed for the read-only `git for-each-ref` push check.
 const GIT_PROBE_TIMEOUT_SECS: u64 = 5;
+
+/// Grace window to drain pipe readers after killing a timed-out process group.
+const READER_DRAIN_GRACE: Duration = Duration::from_millis(250);
 
 /// Maximum bytes read from a single subprocess stdout/stderr stream.
 const MAX_SUBPROCESS_OUTPUT_BYTES: usize = 16 * 1024;
@@ -217,6 +221,21 @@ pub fn post_or_defer_pr_status(
         }
     };
 
+    let _lock = match acquire_pending_lock(state_dir) {
+        Ok(guard) => guard,
+        Err(reason) => {
+            record_failure_notice(
+                state_dir,
+                req.task_id.as_str(),
+                &payload.commit_sha,
+                &format!("could not lock PR status queue: {reason}"),
+                NEXT_CMD_CHECK_GH_AUTH,
+                req.now,
+            );
+            return PrStatusResult::FailedWithNotice { reason };
+        }
+    };
+
     if !is_commit_pushed(&req.repo_dir, &payload.commit_sha) {
         let entry = PendingPrStatus {
             task_id: req.task_id.as_str().to_owned(),
@@ -225,7 +244,7 @@ pub fn post_or_defer_pr_status(
             check_count: req.check_count,
             recorded_at: req.now.to_rfc3339_z(),
         };
-        if let Err(reason) = enqueue_pending_pr_status(state_dir, entry) {
+        if let Err(reason) = enqueue_pending_pr_status_locked(state_dir, entry) {
             record_failure_notice(
                 state_dir,
                 req.task_id.as_str(),
@@ -239,18 +258,18 @@ pub fn post_or_defer_pr_status(
         return PrStatusResult::DeferredUnpushed;
     }
 
-    match invoke_gh_commit_status(&req.repo_dir, req.gh_program.as_deref(), &payload) {
-        Ok(()) => {
-            // Clear any older deferred status for the same (task_id, commit_sha).
-            if let Err(err) = remove_matching_pending_for_task_commit(
-                state_dir,
-                req.task_id.as_str(),
-                &payload.commit_sha,
-            ) {
-                let _ = err;
-            }
-            PrStatusResult::Posted
-        }
+    let gh_result = invoke_gh_commit_status(&req.repo_dir, req.gh_program.as_deref(), &payload);
+    // Clear any older deferred status for the same (task_id, commit_sha) under the held lock
+    // so a stale deferred entry can never overwrite this newer result (F002).
+    if let Err(err) = remove_matching_pending_for_task_commit_locked(
+        state_dir,
+        req.task_id.as_str(),
+        &payload.commit_sha,
+    ) {
+        let _ = err;
+    }
+    match gh_result {
+        Ok(()) => PrStatusResult::Posted,
         Err((reason, next_cmd)) => {
             record_failure_notice(
                 state_dir,
@@ -267,6 +286,8 @@ pub fn post_or_defer_pr_status(
 
 /// Attempt to post any previously deferred PR statuses whose commits are now pushed.
 ///
+/// Holds the publication/pending lock across reading, revalidating, posting, and removing
+/// handled entries so concurrent direct posts cannot be overwritten by stale deferred entries.
 /// Does nothing (zero git or `gh` calls) when `enabled` is `false` or no pending file exists.
 pub fn flush_deferred_pr_statuses(
     state_dir: &Path,
@@ -284,7 +305,23 @@ pub fn flush_deferred_pr_statuses(
         return report;
     }
 
-    let snapshot = match read_pending_locked(state_dir) {
+    let _lock = match acquire_pending_lock(state_dir) {
+        Ok(guard) => guard,
+        Err(reason) => {
+            record_failure_notice(
+                state_dir,
+                "deferred",
+                "unknown",
+                &format!("could not lock deferred PR statuses: {reason}"),
+                NEXT_CMD_CHECK_GH_AUTH,
+                now,
+            );
+            report.failed_with_notice = 1;
+            return report;
+        }
+    };
+
+    let entries = match read_pending_unlocked(state_dir) {
         Ok(entries) => entries,
         Err(reason) => {
             record_failure_notice(
@@ -299,18 +336,19 @@ pub fn flush_deferred_pr_statuses(
             return report;
         }
     };
-    if snapshot.is_empty() {
+    if entries.is_empty() {
         return report;
     }
 
-    let mut handled: Vec<PendingPrStatus> = Vec::new();
-    for entry in snapshot {
+    let initial_len = entries.len();
+    let mut remaining: Vec<PendingPrStatus> = Vec::with_capacity(initial_len);
+    for entry in entries {
         if !is_commit_pushed(repo_dir, &entry.commit_sha) {
             report.still_deferred = report.still_deferred.saturating_add(1);
+            remaining.push(entry);
             continue;
         }
         let Ok(task_id) = TaskId::new(entry.task_id.clone()) else {
-            handled.push(entry);
             continue;
         };
         let payload = match build_commit_status_payload(
@@ -330,7 +368,6 @@ pub fn flush_deferred_pr_statuses(
                     now,
                 );
                 report.failed_with_notice = report.failed_with_notice.saturating_add(1);
-                handled.push(entry);
                 continue;
             }
         };
@@ -351,11 +388,10 @@ pub fn flush_deferred_pr_statuses(
                 report.failed_with_notice = report.failed_with_notice.saturating_add(1);
             }
         }
-        handled.push(entry);
     }
 
-    if !handled.is_empty()
-        && let Err(reason) = remove_handled_entries(state_dir, &handled)
+    if remaining.len() != initial_len
+        && let Err(reason) = write_pending_atomic(state_dir, &remaining)
     {
         record_failure_notice(
             state_dir,
@@ -571,6 +607,73 @@ enum ExecResult {
     TimedOut,
 }
 
+struct PipeReader {
+    rx: mpsc::Receiver<Vec<u8>>,
+    handle: thread::JoinHandle<()>,
+}
+
+fn spawn_pipe_reader<R: Read + Send + 'static>(mut reader: R, max_bytes: usize) -> PipeReader {
+    let (tx, rx) = mpsc::channel();
+    let handle = thread::spawn(move || {
+        let data = read_capped(&mut reader, max_bytes);
+        #[allow(
+            clippy::let_underscore_must_use,
+            reason = "caller may have timed out and dropped receiver before pipe EOF"
+        )]
+        let _ = tx.send(data);
+    });
+    PipeReader { rx, handle }
+}
+
+enum CollectResult {
+    Data(Vec<u8>),
+    TimedOut(PipeReader),
+}
+
+fn collect_reader_until(reader: PipeReader, deadline: Instant) -> CollectResult {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    match reader.rx.recv_timeout(remaining) {
+        Ok(data) => {
+            #[allow(
+                clippy::let_underscore_must_use,
+                reason = "reader thread already sent output; join only reaps thread handle"
+            )]
+            let _ = reader.handle.join();
+            CollectResult::Data(data)
+        }
+        Err(mpsc::RecvTimeoutError::Timeout) => CollectResult::TimedOut(reader),
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            #[allow(
+                clippy::let_underscore_must_use,
+                reason = "reader channel disconnected; join only reaps thread handle"
+            )]
+            let _ = reader.handle.join();
+            CollectResult::Data(Vec::new())
+        }
+    }
+}
+
+fn drain_reader_after_kill(reader: Option<PipeReader>, grace_deadline: Instant) {
+    let Some(reader) = reader else {
+        return;
+    };
+    let remaining = grace_deadline.saturating_duration_since(Instant::now());
+    if reader.rx.recv_timeout(remaining).is_ok()
+        || matches!(
+            reader.rx.recv_timeout(Duration::ZERO),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        )
+    {
+        #[allow(
+            clippy::let_underscore_must_use,
+            reason = "reader thread finished after kill; join only reaps thread handle"
+        )]
+        let _ = reader.handle.join();
+    }
+    // Otherwise detach the blocked reader handle (e.g. a setsid survivor holding the pipe open)
+    // so subprocess cleanup never hangs indefinitely (F003).
+}
+
 fn run_command_bounded(mut cmd: Command, timeout: Duration) -> std::io::Result<ExecResult> {
     #[cfg(unix)]
     {
@@ -579,36 +682,68 @@ fn run_command_bounded(mut cmd: Command, timeout: Duration) -> std::io::Result<E
     }
 
     let mut child = cmd.spawn()?;
-    let stdout_pipe = child.stdout.take();
-    let stderr_pipe = child.stderr.take();
-    let stdout_handle =
-        stdout_pipe.map(|r| thread::spawn(move || read_capped(r, MAX_SUBPROCESS_OUTPUT_BYTES)));
-    let stderr_handle =
-        stderr_pipe.map(|r| thread::spawn(move || read_capped(r, MAX_SUBPROCESS_OUTPUT_BYTES)));
+    let pgid = child.id();
+    let stdout_reader = child
+        .stdout
+        .take()
+        .map(|r| spawn_pipe_reader(r, MAX_SUBPROCESS_OUTPUT_BYTES));
+    let stderr_reader = child
+        .stderr
+        .take()
+        .map(|r| spawn_pipe_reader(r, MAX_SUBPROCESS_OUTPUT_BYTES));
 
     let deadline = Instant::now() + timeout;
     let status = loop {
         match child.try_wait()? {
             Some(status) => break Some(status),
             None if Instant::now() >= deadline => {
-                terminate_process_tree(&mut child);
+                terminate_process_tree(&mut child, pgid);
                 #[allow(
                     clippy::let_underscore_must_use,
                     reason = "best-effort reap of timed-out subprocess before returning TimedOut"
                 )]
                 let _ = child.wait();
-                break None;
+                let grace_deadline = Instant::now() + READER_DRAIN_GRACE;
+                drain_reader_after_kill(stdout_reader, grace_deadline);
+                drain_reader_after_kill(stderr_reader, grace_deadline);
+                return Ok(ExecResult::TimedOut);
             }
             None => thread::sleep(Duration::from_millis(5)),
         }
     };
 
-    let stdout = stdout_handle
-        .and_then(|h| h.join().ok())
-        .unwrap_or_default();
-    let stderr = stderr_handle
-        .and_then(|h| h.join().ok())
-        .unwrap_or_default();
+    let mut timed_out_stdout = None;
+    let stdout = match stdout_reader {
+        Some(r) => match collect_reader_until(r, deadline) {
+            CollectResult::Data(bytes) => bytes,
+            CollectResult::TimedOut(pending) => {
+                timed_out_stdout = Some(pending);
+                Vec::new()
+            }
+        },
+        None => Vec::new(),
+    };
+    let mut timed_out_stderr = None;
+    let stderr = match stderr_reader {
+        Some(r) => match collect_reader_until(r, deadline) {
+            CollectResult::Data(bytes) => bytes,
+            CollectResult::TimedOut(pending) => {
+                timed_out_stderr = Some(pending);
+                Vec::new()
+            }
+        },
+        None => Vec::new(),
+    };
+
+    if timed_out_stdout.is_some() || timed_out_stderr.is_some() {
+        // A descendant kept stdout/stderr open past the subprocess deadline; kill the process
+        // group and drain briefly without ever blocking indefinitely (F003).
+        terminate_process_group(pgid);
+        let grace_deadline = Instant::now() + READER_DRAIN_GRACE;
+        drain_reader_after_kill(timed_out_stdout, grace_deadline);
+        drain_reader_after_kill(timed_out_stderr, grace_deadline);
+        return Ok(ExecResult::TimedOut);
+    }
 
     match status {
         Some(st) => Ok(ExecResult::Exited {
@@ -620,21 +755,32 @@ fn run_command_bounded(mut cmd: Command, timeout: Duration) -> std::io::Result<E
     }
 }
 
-fn terminate_process_tree(child: &mut Child) {
+fn terminate_process_group(pgid: u32) {
     #[cfg(unix)]
     {
-        let pgid = format!("-{}", child.id());
+        if pgid <= 1 || i32::try_from(pgid).is_err() {
+            return;
+        }
+        let target = format!("-{pgid}");
         #[allow(
             clippy::let_underscore_must_use,
             reason = "best-effort SIGKILL on process group that may already have exited"
         )]
         let _ = Command::new("kill")
-            .args(["-s", "KILL", "--", &pgid])
+            .args(["-s", "KILL", "--", &target])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status();
     }
+    #[cfg(not(unix))]
+    {
+        let _ = pgid;
+    }
+}
+
+fn terminate_process_tree(child: &mut Child, pgid: u32) {
+    terminate_process_group(pgid);
     #[allow(
         clippy::let_underscore_must_use,
         reason = "best-effort kill on subprocess that may already have exited"
@@ -677,8 +823,10 @@ fn acquire_pending_lock(state_dir: &Path) -> Result<PendingLockGuard, String> {
     Ok(PendingLockGuard { _file: file })
 }
 
-fn enqueue_pending_pr_status(state_dir: &Path, entry: PendingPrStatus) -> Result<(), String> {
-    let _lock = acquire_pending_lock(state_dir)?;
+fn enqueue_pending_pr_status_locked(
+    state_dir: &Path,
+    entry: PendingPrStatus,
+) -> Result<(), String> {
     let mut entries = read_pending_unlocked(state_dir)?;
     entries.retain(|e| !(e.task_id == entry.task_id && e.commit_sha == entry.commit_sha));
     entries.push(entry);
@@ -686,7 +834,7 @@ fn enqueue_pending_pr_status(state_dir: &Path, entry: PendingPrStatus) -> Result
     write_pending_atomic(state_dir, &entries)
 }
 
-fn remove_matching_pending_for_task_commit(
+fn remove_matching_pending_for_task_commit_locked(
     state_dir: &Path,
     task_id: &str,
     commit_sha: &str,
@@ -694,7 +842,6 @@ fn remove_matching_pending_for_task_commit(
     if !pending_file_path(state_dir).exists() {
         return Ok(());
     }
-    let _lock = acquire_pending_lock(state_dir)?;
     let mut entries = read_pending_unlocked(state_dir)?;
     let before = entries.len();
     entries.retain(|e| !(e.task_id == task_id && e.commit_sha == commit_sha));
@@ -702,22 +849,6 @@ fn remove_matching_pending_for_task_commit(
         write_pending_atomic(state_dir, &entries)?;
     }
     Ok(())
-}
-
-fn remove_handled_entries(state_dir: &Path, handled: &[PendingPrStatus]) -> Result<(), String> {
-    let _lock = acquire_pending_lock(state_dir)?;
-    let mut entries = read_pending_unlocked(state_dir)?;
-    let before = entries.len();
-    entries.retain(|e| !handled.contains(e));
-    if entries.len() != before {
-        write_pending_atomic(state_dir, &entries)?;
-    }
-    Ok(())
-}
-
-fn read_pending_locked(state_dir: &Path) -> Result<Vec<PendingPrStatus>, String> {
-    let _lock = acquire_pending_lock(state_dir)?;
-    read_pending_unlocked(state_dir)
 }
 
 fn read_pending_unlocked(state_dir: &Path) -> Result<Vec<PendingPrStatus>, String> {
@@ -918,4 +1049,48 @@ fn parse_json_string(raw: &str) -> Option<String> {
         }
     }
     Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn run_command_bounded_times_out_when_descendant_holds_pipe_open() {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "(sleep 30) & exit 0"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        let start = Instant::now();
+        let res = run_command_bounded(cmd, Duration::from_millis(250));
+        let elapsed = start.elapsed();
+
+        assert!(matches!(res, Ok(ExecResult::TimedOut)));
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "descendant holding stdout/stderr open blocked for {elapsed:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_command_bounded_returns_output_when_child_exits_cleanly() {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "printf ok"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        let res = run_command_bounded(cmd, Duration::from_secs(5));
+        match res {
+            Ok(ExecResult::Exited { code, stdout, .. }) => {
+                assert_eq!(code, 0);
+                assert_eq!(stdout, b"ok");
+            }
+            _ => unreachable!("expected clean exit"),
+        }
+    }
 }

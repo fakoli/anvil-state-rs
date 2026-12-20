@@ -581,3 +581,361 @@ fn invalid_commit_sha_is_rejected_without_spawning_gh() {
     assert!(read_gh_calls(&log).is_empty());
     assert_eq!(inspect_open_notices(&state, None, true).unwrap().len(), 1);
 }
+
+#[test]
+fn f001_submit_worker_path_posts_pr_status_after_persistence() {
+    let tmp = TempDir::new().unwrap();
+    let (repo, _remote) = init_repo_with_bare_remote(tmp.path());
+    let state = tmp.path().join("state");
+    let log = tmp.path().join("gh.log");
+    let fake_gh = write_fake_gh(tmp.path(), &log, 0, "");
+    let (store, task_id, actor, ts) = setup_store(&state);
+    let claim_id = anvil_core::ClaimId::new("CLM-t005-worker").unwrap();
+    let _ = store
+        .claim_task(anvil_store::ClaimTaskInput {
+            task_id: task_id.clone(),
+            claim_id: claim_id.clone(),
+            holder: actor.clone(),
+            lease_ttl_secs: 3600,
+            max_claim_age_secs: 7200,
+            identity: anvil_store::ClaimIdentity::default(),
+            now: ts,
+        })
+        .expect("claim task");
+
+    write_check_script(&repo, "check", "exit 0");
+    let (commit, tree) = commit_file(&repo, "worker.txt", "ok", "worker submit");
+    git(&repo, &["push", "-u", "origin", "main"]);
+
+    let task = store.get_task(&task_id).unwrap();
+    let _ = enqueue_check(
+        &store,
+        &CheckRequest {
+            task_id: task_id.clone(),
+            claim_id: task.active_claim_id.clone(),
+            command: "./scripts/check".to_owned(),
+            commit_sha: commit.clone(),
+            tree_sha: tree,
+            source_repo_dir: repo.clone(),
+            actor: actor.clone(),
+            now: ts,
+        },
+        false,
+    )
+    .expect("enqueue");
+
+    let runner_cfg = CheckRunnerConfig {
+        pr_status: true,
+        gh_program_override: Some(fake_gh),
+        program_version_override: Some("test-1.0".to_owned()),
+        ..Default::default()
+    };
+    let anvil_cfg = AnvilConfig {
+        pr_status: true,
+        ..Default::default()
+    };
+    anvil_actions::submit::run_queued_check_worker(
+        &store,
+        &repo,
+        None,
+        &runner_cfg,
+        &anvil_cfg,
+        &actor,
+        None,
+        ts,
+    )
+    .expect("run worker");
+
+    assert_eq!(store.get_task(&task_id).unwrap().status, TaskStatus::Done);
+    let calls = read_gh_calls(&log);
+    assert_eq!(
+        calls.len(),
+        1,
+        "expected 1 gh call from worker, got {calls:?}"
+    );
+    assert!(calls[0].contains(&commit));
+    assert!(calls[0].contains("state=success"));
+    assert!(calls[0].contains(&format!("description={task_id}: pass (1 check)")));
+}
+
+#[test]
+fn f001_submit_automatic_sync_and_reused_fast_path_post_pr_status() {
+    let tmp = TempDir::new().unwrap();
+    let (repo, _remote) = init_repo_with_bare_remote(tmp.path());
+    let state = tmp.path().join("state");
+    let bin_dir = tmp.path().join("bin");
+    fs::create_dir_all(&bin_dir).unwrap();
+    let log = tmp.path().join("gh.log");
+    let _fake_gh = write_fake_gh(&bin_dir, &log, 0, "");
+    let (store, task_id, actor, _ts) = setup_store(&state);
+
+    write_check_script(&repo, "check", "exit 0");
+    let (commit, _tree) = commit_file(&repo, "sync.txt", "ok", "sync submit");
+    git(&repo, &["push", "-u", "origin", "main"]);
+
+    // Verify real `submit_automatic_sync` path posts status via `gh` found on PATH
+    // using a child process so we avoid `unsafe set_var` under `unsafe_code = forbid`.
+    if std::env::var_os("ANVIL_T005_SUBPROC_TEST").as_deref() == Some(std::ffi::OsStr::new("1")) {
+        let _ = store;
+        return;
+    }
+    let current_exe = std::env::current_exe().expect("current_exe");
+    let existing_path = std::env::var_os("PATH").unwrap_or_default();
+    let mut joined_path = std::ffi::OsString::from(&bin_dir);
+    joined_path.push(":");
+    joined_path.push(existing_path);
+
+    let child_out = Command::new(current_exe)
+        .args([
+            "--exact",
+            "f001_submit_automatic_sync_child_helper",
+            "--nocapture",
+        ])
+        .env("PATH", joined_path)
+        .env("ANVIL_T005_RUN_CHILD", "1")
+        .env("ANVIL_T005_REPO", &repo)
+        .env("ANVIL_T005_STATE", &state)
+        .env("ANVIL_T005_TASK", task_id.as_str())
+        .env("ANVIL_T005_ACTOR", actor.as_str())
+        .output()
+        .expect("spawn child test");
+    assert!(
+        child_out.status.success(),
+        "child failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&child_out.stdout),
+        String::from_utf8_lossy(&child_out.stderr)
+    );
+
+    let calls = read_gh_calls(&log);
+    assert_eq!(
+        calls.len(),
+        2,
+        "expected 1 call from submit_automatic_sync + 1 from reused fast path, got {calls:?}"
+    );
+    assert!(calls[0].contains(&commit) && calls[0].contains("state=success"));
+    assert!(calls[1].contains(&commit) && calls[1].contains("state=success"));
+}
+
+#[test]
+fn f001_submit_automatic_sync_child_helper() {
+    if std::env::var_os("ANVIL_T005_RUN_CHILD").as_deref() != Some(std::ffi::OsStr::new("1")) {
+        return;
+    }
+    let repo = PathBuf::from(std::env::var_os("ANVIL_T005_REPO").unwrap());
+    let state = PathBuf::from(std::env::var_os("ANVIL_T005_STATE").unwrap());
+    let task_id = TaskId::new(std::env::var("ANVIL_T005_TASK").unwrap()).unwrap();
+    let actor = ActorId::new(std::env::var("ANVIL_T005_ACTOR").unwrap()).unwrap();
+    let ts = Timestamp::parse_rfc3339_z("2026-12-20T18:00:00Z").unwrap();
+    let store = Store::open(&state).expect("open store");
+    let claim_id = anvil_core::ClaimId::new("CLM-t005-sync").unwrap();
+    let _ = store
+        .claim_task(anvil_store::ClaimTaskInput {
+            task_id: task_id.clone(),
+            claim_id: claim_id.clone(),
+            holder: actor.clone(),
+            lease_ttl_secs: 3600,
+            max_claim_age_secs: 7200,
+            identity: anvil_store::ClaimIdentity::default(),
+            now: ts,
+        })
+        .expect("claim task");
+
+    let cfg = AnvilConfig {
+        pr_status: true,
+        ..Default::default()
+    };
+    let req = anvil_actions::submit::AutoSubmitRequest {
+        task_id: &task_id,
+        working_dir: &repo,
+        claim: Some(claim_id.as_str()),
+        actor: actor.clone(),
+        session_id: None,
+        config: &cfg,
+        timeout_secs: 60,
+        wait_budget: std::time::Duration::from_secs(60),
+        wait: true,
+        fresh: false,
+        check_only: false,
+        add_checks: Vec::new(),
+        replace_check: None,
+        program_version_override: Some("test-1.0".to_owned()),
+    };
+    let out = anvil_actions::submit::submit_automatic_sync(&store, req, ts).expect("sync submit");
+    assert!(matches!(
+        out,
+        anvil_actions::submit::AutoSubmitOutcome::Done { .. }
+    ));
+
+    // Reused-result fast path through `submit_automatic` on the now-Done task.
+    let req_reused = anvil_actions::submit::AutoSubmitRequest {
+        task_id: &task_id,
+        working_dir: &repo,
+        claim: None,
+        actor,
+        session_id: None,
+        config: &cfg,
+        timeout_secs: 60,
+        wait_budget: std::time::Duration::from_secs(60),
+        wait: true,
+        fresh: false,
+        check_only: false,
+        add_checks: Vec::new(),
+        replace_check: None,
+        program_version_override: Some("test-1.0".to_owned()),
+    };
+    let out2 = anvil_actions::submit::submit_automatic(&store, req_reused, None, ts)
+        .expect("reused fast path submit");
+    assert!(matches!(
+        out2,
+        anvil_actions::submit::AutoSubmitOutcome::Done { .. }
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn f002_concurrent_flush_and_newer_direct_post_never_overwrite_with_stale_success() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::{Duration, Instant};
+
+    let tmp = TempDir::new().unwrap();
+    let (repo, _remote) = init_repo_with_bare_remote(tmp.path());
+    let state = tmp.path().join("state");
+    let log = tmp.path().join("gh.log");
+    let entered = tmp.path().join("entered");
+    let gh = tmp.path().join("gh-slow");
+    let script = format!(
+        "#!/bin/sh\necho \"$*\" >> '{}'\ntouch '{}'\nsleep 0.25\nexit 0\n",
+        log.display(),
+        entered.display()
+    );
+    fs::write(&gh, script).unwrap();
+    let mut perms = fs::metadata(&gh).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&gh, perms).unwrap();
+
+    let (_store, task_id, _actor, ts) = setup_store(&state);
+    let (commit, _tree) = commit_file(&repo, "race.txt", "data", "race commit");
+
+    // Defer an older `success` while unpushed.
+    let deferred = post_or_defer_pr_status(
+        &state,
+        true,
+        &PrStatusRequest {
+            task_id: task_id.clone(),
+            commit_sha: commit.clone(),
+            passed: true,
+            check_count: 1,
+            repo_dir: repo.clone(),
+            gh_program: Some(gh.clone()),
+            now: ts,
+        },
+    );
+    assert_eq!(deferred, PrStatusResult::DeferredUnpushed);
+    git(&repo, &["push", "-u", "origin", "main"]);
+
+    // Order A: direct `failure` enters gh first -> flush MUST wait, then see empty queue and NOT post stale success.
+    let state_a = state.clone();
+    let repo_a = repo.clone();
+    let gh_a = gh.clone();
+    let task_a = task_id.clone();
+    let commit_a = commit.clone();
+    let direct_thread = std::thread::spawn(move || {
+        post_or_defer_pr_status(
+            &state_a,
+            true,
+            &PrStatusRequest {
+                task_id: task_a,
+                commit_sha: commit_a,
+                passed: false,
+                check_count: 1,
+                repo_dir: repo_a,
+                gh_program: Some(gh_a),
+                now: ts,
+            },
+        )
+    });
+
+    let wait_start = Instant::now();
+    while !entered.exists() && wait_start.elapsed() < Duration::from_secs(3) {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(entered.exists(), "direct post never entered fake gh");
+
+    let flush_report = flush_deferred_pr_statuses(&state, &repo, true, Some(&gh), ts);
+    assert_eq!(direct_thread.join().unwrap(), PrStatusResult::Posted);
+    assert_eq!(
+        flush_report.posted, 0,
+        "stale deferred success must NOT be posted after newer failure"
+    );
+
+    let calls_a = read_gh_calls(&log);
+    assert_eq!(calls_a.len(), 1, "expected only 1 call, got {calls_a:?}");
+    assert!(calls_a[0].contains("state=failure"));
+
+    // Order B: flush enters gh first with stale deferred success -> newer direct failure MUST wait and land LAST.
+    fs::remove_file(&log).unwrap();
+    fs::remove_file(&entered).unwrap();
+    let (commit2, _tree2) = commit_file(&repo, "race2.txt", "data2", "race commit 2");
+    assert_eq!(
+        post_or_defer_pr_status(
+            &state,
+            true,
+            &PrStatusRequest {
+                task_id: task_id.clone(),
+                commit_sha: commit2.clone(),
+                passed: true,
+                check_count: 1,
+                repo_dir: repo.clone(),
+                gh_program: Some(gh.clone()),
+                now: ts,
+            },
+        ),
+        PrStatusResult::DeferredUnpushed
+    );
+    git(&repo, &["push", "origin", "main"]);
+
+    let state_b = state.clone();
+    let repo_b = repo.clone();
+    let gh_b = gh.clone();
+    let flush_thread = std::thread::spawn(move || {
+        flush_deferred_pr_statuses(&state_b, &repo_b, true, Some(&gh_b), ts)
+    });
+
+    let wait_start = Instant::now();
+    while !entered.exists() && wait_start.elapsed() < Duration::from_secs(3) {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(entered.exists(), "flush never entered fake gh");
+
+    let direct_res = post_or_defer_pr_status(
+        &state,
+        true,
+        &PrStatusRequest {
+            task_id,
+            commit_sha: commit2,
+            passed: false,
+            check_count: 1,
+            repo_dir: repo,
+            gh_program: Some(gh),
+            now: ts,
+        },
+    );
+    let report_b = flush_thread.join().unwrap();
+    assert_eq!(report_b.posted, 1);
+    assert_eq!(direct_res, PrStatusResult::Posted);
+
+    let calls_b = read_gh_calls(&log);
+    assert_eq!(
+        calls_b.len(),
+        2,
+        "expected 2 serialized calls, got {calls_b:?}"
+    );
+    assert!(
+        calls_b[0].contains("state=success"),
+        "flush should have landed first: {calls_b:?}"
+    );
+    assert!(
+        calls_b[1].contains("state=failure"),
+        "newer direct failure must land last: {calls_b:?}"
+    );
+}
