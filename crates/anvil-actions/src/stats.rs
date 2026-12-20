@@ -20,6 +20,9 @@ use crate::{Refusal, RefusalKind};
 /// Label recorded by `submit` when an operator `review_command` rejects a submission.
 const REVIEW_REJECTED_LABEL: &str = "review rejected";
 
+/// Label recorded by `accept_failed_task` when an owner accepts a task with failed checks.
+const OWNER_ACCEPT_FAILURE_LABEL: &str = "owner:accept_failure";
+
 /// Matches `anvil-store`'s bounded per-line event log guard (5 MiB).
 const MAX_EVENT_LINE_BYTES: usize = 5 * 1024 * 1024;
 
@@ -179,6 +182,7 @@ pub fn compute_stats_from_events(events: &[Event], period: StatsPeriod) -> Stats
         BTreeMap::new();
     let mut latest_passing_check: BTreeMap<(TaskId, ClaimId), Timestamp> = BTreeMap::new();
     let mut latest_passing_check_for_task: BTreeMap<TaskId, Timestamp> = BTreeMap::new();
+    let mut owner_accepted_failure_tasks: BTreeSet<TaskId> = BTreeSet::new();
     let mut done_times_for_task: BTreeMap<TaskId, Timestamp> = BTreeMap::new();
     let mut classic_completed_at: BTreeMap<TaskId, Timestamp> = BTreeMap::new();
 
@@ -204,6 +208,7 @@ pub fn compute_stats_from_events(events: &[Event], period: StatsPeriod) -> Stats
                 latest_claim_for_task.insert(data.task_id.clone(), (data.claim_id.clone(), ts));
                 latest_submit_for_task.remove(&data.task_id);
                 latest_passing_check_for_task.remove(&data.task_id);
+                owner_accepted_failure_tasks.remove(&data.task_id);
             }
             EventPayload::ClaimReleased(data) => {
                 if latest_claim_for_task
@@ -213,6 +218,7 @@ pub fn compute_stats_from_events(events: &[Event], period: StatsPeriod) -> Stats
                     latest_claim_for_task.remove(&data.task_id);
                     latest_submit_for_task.remove(&data.task_id);
                     latest_passing_check_for_task.remove(&data.task_id);
+                    owner_accepted_failure_tasks.remove(&data.task_id);
                 }
             }
             EventPayload::ClaimReaped(data) => {
@@ -223,6 +229,7 @@ pub fn compute_stats_from_events(events: &[Event], period: StatsPeriod) -> Stats
                     latest_claim_for_task.remove(&data.task_id);
                     latest_submit_for_task.remove(&data.task_id);
                     latest_passing_check_for_task.remove(&data.task_id);
+                    owner_accepted_failure_tasks.remove(&data.task_id);
                 }
             }
             EventPayload::EvidenceSubmitted(data) => {
@@ -254,11 +261,23 @@ pub fn compute_stats_from_events(events: &[Event], period: StatsPeriod) -> Stats
                     if in_period {
                         refused_submits = refused_submits.saturating_add(1);
                     }
+                    // Clear any earlier partial pass so a later failure cannot leave
+                    // a stale passing check timestamp to synthesize a submit time.
+                    if let Some(ref cid) = data.claim_id {
+                        latest_passing_check.remove(&(data.task_id.clone(), cid.clone()));
+                    }
+                    latest_passing_check_for_task.remove(&data.task_id);
                 }
                 CheckOutcomeKind::CouldNotRun => {}
             },
             EventPayload::TaskLabelRecorded(data) => {
-                if in_period {
+                if data.label == OWNER_ACCEPT_FAILURE_LABEL {
+                    owner_accepted_failure_tasks.insert(data.task_id.clone());
+                    if let Some((cid, _)) = latest_claim_for_task.get(&data.task_id) {
+                        latest_passing_check.remove(&(data.task_id.clone(), cid.clone()));
+                    }
+                    latest_passing_check_for_task.remove(&data.task_id);
+                } else if in_period {
                     if data.label == TESTS_CHANGED_LABEL
                         || data.label == TESTS_CHANGED_NOT_REVIEWED_LABEL
                     {
@@ -286,6 +305,7 @@ pub fn compute_stats_from_events(events: &[Event], period: StatsPeriod) -> Stats
                 latest_claim_for_task.remove(&data.task_id);
                 latest_submit_for_task.remove(&data.task_id);
                 latest_passing_check_for_task.remove(&data.task_id);
+                owner_accepted_failure_tasks.remove(&data.task_id);
             }
             EventPayload::TaskStatusChanged(data) if data.to == TaskStatus::Done => {
                 // Avoid double-counting if a synthetic fixture also emitted TaskCompleted
@@ -297,29 +317,31 @@ pub fn compute_stats_from_events(events: &[Event], period: StatsPeriod) -> Stats
                 let explicit_submit = latest_submit_for_task
                     .get(&data.task_id)
                     .map(|(_, submit_ts)| *submit_ts);
+                let owner_accepted_failure = owner_accepted_failure_tasks.remove(&data.task_id);
 
                 // Keep submission timestamp optional so owner-accepted `Done` transitions
-                // without a submission or passing check never synthesize fake timing samples.
-                let effective_submit_ts: Option<Timestamp> =
-                    if let Some(submit_ts) = explicit_submit {
-                        Some(submit_ts)
-                    } else {
-                        let check_ts = active_claim
-                            .as_ref()
-                            .and_then(|(cid, _)| {
-                                latest_passing_check
-                                    .get(&(data.task_id.clone(), cid.clone()))
-                                    .copied()
-                            })
-                            .or_else(|| latest_passing_check_for_task.get(&data.task_id).copied());
-                        if let (Some((_, claim_ts)), Some(pass_ts)) = (&active_claim, check_ts)
-                            && period.contains(pass_ts)
-                            && let Some(ms) = elapsed_ms_non_negative(*claim_ts, pass_ts)
-                        {
-                            claim_to_submit_ms.push(ms);
-                        }
-                        check_ts
-                    };
+                // without a submission or valid passing check never synthesize fake timing samples.
+                let effective_submit_ts: Option<Timestamp> = if owner_accepted_failure {
+                    None
+                } else if let Some(submit_ts) = explicit_submit {
+                    Some(submit_ts)
+                } else {
+                    let check_ts = active_claim
+                        .as_ref()
+                        .and_then(|(cid, _)| {
+                            latest_passing_check
+                                .get(&(data.task_id.clone(), cid.clone()))
+                                .copied()
+                        })
+                        .or_else(|| latest_passing_check_for_task.get(&data.task_id).copied());
+                    if let (Some((_, claim_ts)), Some(pass_ts)) = (&active_claim, check_ts)
+                        && period.contains(pass_ts)
+                        && let Some(ms) = elapsed_ms_non_negative(*claim_ts, pass_ts)
+                    {
+                        claim_to_submit_ms.push(ms);
+                    }
+                    check_ts
+                };
 
                 if in_period {
                     completed_task_ids.insert(data.task_id.clone());
@@ -330,6 +352,9 @@ pub fn compute_stats_from_events(events: &[Event], period: StatsPeriod) -> Stats
                     }
                 }
                 done_times_for_task.insert(data.task_id.clone(), ts);
+                if let Some((cid, _)) = active_claim {
+                    latest_passing_check.remove(&(data.task_id.clone(), cid));
+                }
                 latest_claim_for_task.remove(&data.task_id);
                 latest_submit_for_task.remove(&data.task_id);
                 latest_passing_check_for_task.remove(&data.task_id);

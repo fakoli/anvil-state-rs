@@ -824,3 +824,96 @@ fn stats_deduplicates_completed_tasks_across_reopen_cycles_while_keeping_samples
     assert_eq!(report.submit_to_done_samples, 2);
     assert_eq!(report.submit_to_done_median_secs, Some(100.0));
 }
+
+#[test]
+fn stats_partial_pass_then_failure_and_owner_accept_failure_emits_no_timing_samples() {
+    let mut events = Vec::new();
+    let tid = TaskId::new("T091").unwrap();
+    let cid = ClaimId::new("CLM-partial").unwrap();
+    push(
+        &mut events,
+        "2026-12-07T08:00:00Z",
+        task_created("T091", Some(TaskOrigin::Planned)),
+    );
+    push(
+        &mut events,
+        "2026-12-07T08:00:00Z",
+        EventPayload::TaskClaimed(TaskClaimedData {
+            task_id: tid.clone(),
+            prd_id: PrdId::new("PRD-stats").unwrap(),
+            claim_id: cid,
+            holder: actor("agent:test"),
+            generation: 1,
+            lease_expires_at: ts("2026-12-07T12:00:00Z"),
+            max_expires_at: ts("2026-12-07T20:00:00Z"),
+            harness_name: None,
+            session_id: None,
+            session_tag: None,
+            branch: None,
+            conflict_files: Vec::new(),
+            conflict_groups: Vec::new(),
+            git_context: None,
+            worktree_kind: None,
+        }),
+    );
+    // Partial pass followed by a failing check and owner:accept_failure -> Done.
+    push(
+        &mut events,
+        "2026-12-07T08:03:00Z",
+        check_event(
+            "CHK-pass-91",
+            "T091",
+            "CLM-partial",
+            CheckOutcomeKind::Passed,
+        ),
+    );
+    push(
+        &mut events,
+        "2026-12-07T08:06:00Z",
+        check_event(
+            "CHK-fail-91",
+            "T091",
+            "CLM-partial",
+            CheckOutcomeKind::CheckFailed,
+        ),
+    );
+    push(
+        &mut events,
+        "2026-12-07T08:10:00Z",
+        EventPayload::TaskLabelRecorded(TaskLabelRecordedData {
+            task_id: tid.clone(),
+            label: "owner:accept_failure".to_owned(),
+            commit_sha: None,
+            detail: Some("accepted despite failure".to_owned()),
+            replaced_check_old: None,
+            replaced_check_new: None,
+            review_command: None,
+        }),
+    );
+    push(
+        &mut events,
+        "2026-12-07T08:10:00Z",
+        EventPayload::TaskStatusChanged(TaskStatusChangedData {
+            task_id: tid,
+            from: TaskStatus::Claimed,
+            to: TaskStatus::Done,
+            reason: Some("accepted despite failure".to_owned()),
+            closure_resolution: None,
+        }),
+    );
+
+    let report = compute_stats_from_events(
+        &events,
+        StatsPeriod {
+            since: Some(parse_period_bound("2026-12-07", false).unwrap()),
+            until: Some(parse_period_bound("2026-12-07", true).unwrap()),
+            days: None,
+        },
+    );
+    assert_eq!(report.completed_tasks, 1);
+    assert_eq!(report.refused_submits, 1);
+    assert_eq!(report.claim_to_submit_samples, 0);
+    assert_eq!(report.claim_to_submit_median_secs, None);
+    assert_eq!(report.submit_to_done_samples, 0);
+    assert_eq!(report.submit_to_done_median_secs, None);
+}
