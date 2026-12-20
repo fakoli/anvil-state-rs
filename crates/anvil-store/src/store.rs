@@ -30,12 +30,12 @@ use anvil_core::{
     ProgressAttestedData, ProjectId, ProjectInitializedData, TaskCheckAddedData, TaskClaimedData,
     TaskClosure, TaskCompletedData, TaskCompletionInput, TaskCreatedData, TaskId,
     TaskLabelRecordedData, TaskLandedRecordedData, TaskPriority, TaskQuestionAnsweredData,
-    TaskQuestionAskedData, TaskReviewInput, TaskReviewedData,
-    TaskRevisedData, TaskStatus, TaskStatusChangedData, TaskTransitionContext, Timestamp,
-    TransitionError, VerificationContract, VerifiedProof, canonical_json_bytes,
-    contains_disallowed_secret_input, redact_text, validate_evidence_submission,
-    validate_prd_transition, validate_task_claim, validate_task_closure, validate_task_completion,
-    validate_task_progress, validate_task_review, validate_task_status_transition,
+    TaskQuestionAskedData, TaskReviewInput, TaskReviewedData, TaskRevisedData, TaskStatus,
+    TaskStatusChangedData, TaskTransitionContext, Timestamp, TransitionError, VerificationContract,
+    VerifiedProof, canonical_json_bytes, contains_disallowed_secret_input, redact_text,
+    validate_evidence_submission, validate_prd_transition, validate_task_claim,
+    validate_task_closure, validate_task_completion, validate_task_progress, validate_task_review,
+    validate_task_status_transition,
 };
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
@@ -4228,8 +4228,8 @@ impl Store {
             &target_id,
             now,
             |lock, conn| {
-                let existing = projection::get_task_question(conn, &data.question_id)?
-                    .ok_or_else(|| {
+                let existing =
+                    projection::get_task_question(conn, &data.question_id)?.ok_or_else(|| {
                         StoreError::InvalidSchema(format!(
                             "question_id `{}` not found",
                             data.question_id

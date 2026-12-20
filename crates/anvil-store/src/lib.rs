@@ -52,8 +52,7 @@ pub use snapshot::{
     PendingCheckView, PrdEligibility, PrdPrerequisiteGraph, PrdRequirementStatus,
     PrdRequirementView, PrdRevisionView, PrdView, ProgressView, ProjectStatus, ReplayReport,
     SNAPSHOT_COVERED_TABLES, TaskLabelView, TaskLandingView, TaskQuestionView, TaskView,
-    UNCHECKED_OVERLAP_WARNING,
-    UnmetPrdPrerequisite,
+    UNCHECKED_OVERLAP_WARNING, UnmetPrdPrerequisite,
 };
 pub use store::{
     AUDIT_LOG_FILENAME, AuditKind, AuditRecord, BatchMutation, ClaimPreparation, ClaimTaskInput,

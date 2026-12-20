@@ -6937,7 +6937,13 @@ fn t103_task_questions_replay_with_and_without_assumption_and_empty_history() {
 
     // Create one task and verify legacy/empty question history retains task history & reports 0 questions.
     let tid = store
-        .add_small_task("Add retry helper", "cargo test", &[], actor("agent:dev"), t0)
+        .add_small_task(
+            "Add retry helper",
+            "cargo test",
+            &[],
+            actor("agent:dev"),
+            t0,
+        )
         .unwrap();
     assert!(store.list_task_questions(None).unwrap().is_empty());
     assert!(store.list_unanswered_questions().unwrap().is_empty());
@@ -6945,7 +6951,10 @@ fn t103_task_questions_replay_with_and_without_assumption_and_empty_history() {
     let (empty_replayed, _) = Store::replay_from_empty(&state_dir).unwrap();
     assert!(empty_replayed.list_task_questions(None).unwrap().is_empty());
     assert_eq!(empty_replayed.list_tasks().unwrap().len(), 1);
-    assert_eq!(empty_replayed.get_task(&tid).unwrap().title, "Add retry helper");
+    assert_eq!(
+        empty_replayed.get_task(&tid).unwrap().title,
+        "Add retry helper"
+    );
 
     // Claim task so we can bind claim_id on the asked questions.
     let claim_id = ClaimId::new("CLM-qa-001").unwrap();
@@ -7009,7 +7018,10 @@ fn t103_task_questions_replay_with_and_without_assumption_and_empty_history() {
         )
         .unwrap();
     assert_eq!(store.list_unanswered_questions().unwrap().len(), 1);
-    assert_eq!(store.list_unanswered_questions().unwrap()[0].question_id, "Q-2");
+    assert_eq!(
+        store.list_unanswered_questions().unwrap()[0].question_id,
+        "Q-2"
+    );
 
     store
         .record_task_question_answered(
@@ -7078,13 +7090,19 @@ fn t103_task_questions_replay_with_and_without_assumption_and_empty_history() {
     );
     assert!(!qs[0].blocked_task);
     assert_eq!(qs[0].asked_by, actor("agent:dev"));
-    assert_eq!(qs[0].answer.as_deref(), Some("Respect Retry-After header first."));
+    assert_eq!(
+        qs[0].answer.as_deref(),
+        Some("Respect Retry-After header first.")
+    );
     assert_eq!(qs[0].answered_by, Some(actor("human:owner")));
     assert!(qs[0].disagrees);
     assert_eq!(qs[0].follow_up_task_id.as_ref(), Some(&follow_up_id));
 
     assert_eq!(qs[1].question_id, "Q-2");
-    assert_eq!(qs[1].question, "Which auth header should retry requests send?");
+    assert_eq!(
+        qs[1].question,
+        "Which auth header should retry requests send?"
+    );
     assert_eq!(qs[1].assumption, None);
     assert!(qs[1].blocked_task);
     assert_eq!(qs[1].branch.as_deref(), Some("feat/retry"));

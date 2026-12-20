@@ -7,9 +7,8 @@ use anvil_core::packets::render_work_packet_with_prd;
 use anvil_core::{
     ActorId, AnvilConfig, ClaimGitContext, ClaimId, ClaimStatus, Event, PacketClaimRef,
     PacketDependencyRef, PacketQuestionRef, PacketRefusalRef, PacketVariant, PrdId, ProofKind,
-    RequiredProofSpec,
-    TaskId, TaskStatus, TaskType, Timestamp, WorkPacket, WorkPacketInput, WorktreeKind,
-    render_work_packet, sha256_hex,
+    RequiredProofSpec, TaskId, TaskStatus, TaskType, Timestamp, WorkPacket, WorkPacketInput,
+    WorktreeKind, render_work_packet, sha256_hex,
 };
 use anvil_git::{
     ClaimIsolationInput, ClaimIsolationMode, ClaimWorktreeRequest, GitCommandConfig, GitError,

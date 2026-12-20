@@ -11213,7 +11213,10 @@ fn t105_cli_ask_answer_status_and_packet_round_trip() {
     // `next` offers t2 while t1 is blocked waiting for owner reply.
     let (ok, next_val, stdout, stderr) = run_cli_with_env(Some(repo), &[], &["--json", "next"]);
     assert!(ok, "next failed: {stdout} {stderr}");
-    assert_eq!(next_val["data"]["task"]["task_id"].as_str(), Some(t2.as_str()));
+    assert_eq!(
+        next_val["data"]["task"]["task_id"].as_str(),
+        Some(t2.as_str())
+    );
 
     // 3. Owner answers Q-1 -> task returns to ready, packet displays question and answer!
     let (ok, ans1_val, stdout, stderr) = run_cli_with_env(
@@ -11236,8 +11239,14 @@ fn t105_cli_ask_answer_status_and_packet_round_trip() {
     assert!(ok, "packet failed: {stdout} {stderr}");
     let pkt_md = pkt_val["data"]["markdown"].as_str().unwrap();
     assert!(pkt_md.contains("## Questions and answers"), "{pkt_md}");
-    assert!(pkt_md.contains("Which auth header should requests send?"), "{pkt_md}");
-    assert!(pkt_md.contains("Use Authorization bearer token."), "{pkt_md}");
+    assert!(
+        pkt_md.contains("Which auth header should requests send?"),
+        "{pkt_md}"
+    );
+    assert!(
+        pkt_md.contains("Use Authorization bearer token."),
+        "{pkt_md}"
+    );
 
     // 4. Ask WITH --assume on t2 keeps claim open and remains visible in status.
     let (ok, _, stdout, stderr) = run_cli_with_env(

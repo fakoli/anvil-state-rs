@@ -21,13 +21,13 @@ use serde_json::Value;
 use thiserror::Error;
 
 use crate::tools::{
-    AddTaskParams, ApplyReviewDecisionParams, ClaimTaskParams, GenerateWorkPacketParams,
-    GetTaskParams, ListTasksParams, PrdFileParams, ProjectScopeParams, ReleaseTaskParams,
-    SubmitCompletionEvidenceParams, ToolError, err_result, finish_result,
+    AddTaskParams, ApplyReviewDecisionParams, AskTaskParams, ClaimTaskParams,
+    GenerateWorkPacketParams, GetTaskParams, ListTasksParams, PrdFileParams, ProjectScopeParams,
+    ReleaseTaskParams, SubmitCompletionEvidenceParams, ToolError, err_result, finish_result,
 };
 
 /// Number of tools advertised to every client.
-pub const TOTAL_TOOL_COUNT: usize = 11;
+pub const TOTAL_TOOL_COUNT: usize = 12;
 
 /// Environment variable that explicitly names the active agent harness (`OQ001`).
 pub const HARNESS_ENV_VAR: &str = "ANVIL_HARNESS";
@@ -533,6 +533,22 @@ impl AnvilMcpServer {
     ) -> CallToolResult {
         self.run_mutating("apply", move |server, now| {
             tools::handle_apply_review_decision(&server, params, now)
+        })
+        .await
+    }
+
+    #[tool(
+        name = "ask",
+        description = "Ask a question about a held task. With `assume`, records the assumption and keeps the claim; without `assume`, blocks the task, releases the claim, and preserves the branch.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn ask(&self, Parameters(params): Parameters<AskTaskParams>) -> CallToolResult {
+        self.run_mutating("ask", move |server, now| {
+            tools::handle_ask_task(&server, params, now)
         })
         .await
     }

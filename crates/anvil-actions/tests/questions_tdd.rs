@@ -1,5 +1,6 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+#[allow(dead_code)]
 #[path = "support/project.rs"]
 mod project;
 
@@ -92,7 +93,10 @@ fn t104_ask_without_assume_blocks_frees_claim_keeps_branch_and_answer_reopens() 
     assert_eq!(task_after.status, TaskStatus::Blocked);
     assert!(task_after.active_claim_id.is_none());
     assert_eq!(store.get_claim(&cid).unwrap().status, ClaimStatus::Released);
-    assert_eq!(store.get_task(&other_tid).unwrap().status, TaskStatus::Ready);
+    assert_eq!(
+        store.get_task(&other_tid).unwrap().status,
+        TaskStatus::Ready
+    );
 
     // Unanswered list shows Q-1.
     assert_eq!(list_unanswered(&store).unwrap().len(), 1);
@@ -182,7 +186,10 @@ fn t104_non_holder_rejected_with_holder_name_and_assume_keeps_lease() {
     .unwrap();
     assert!(!asked.blocked_task);
     assert!(asked.released_claim_id.is_none());
-    assert_eq!(store.get_task(&tid).unwrap().active_claim_id.as_ref(), Some(&cid));
+    assert_eq!(
+        store.get_task(&tid).unwrap().active_claim_id.as_ref(),
+        Some(&cid)
+    );
     assert_eq!(store.get_claim(&cid).unwrap().status, ClaimStatus::Active);
 
     // Asker cannot answer their own question.
@@ -236,21 +243,15 @@ fn t104_disagree_notifies_held_agent_on_next_command_and_creates_one_followup_fo
     assert!(a1.follow_up_task_id.is_none());
 
     // Another actor does NOT receive alice's notice.
-    let other_notices = consume_notices_for_actor(
-        dir.path(),
-        "agent:bob",
-        t0.checked_add_secs(3).unwrap(),
-    )
-    .unwrap();
+    let other_notices =
+        consume_notices_for_actor(dir.path(), "agent:bob", t0.checked_add_secs(3).unwrap())
+            .unwrap();
     assert!(other_notices.is_empty());
 
     // Holder receives notice ONCE on next command.
-    let alice_notices = consume_notices_for_actor(
-        dir.path(),
-        "agent:alice",
-        t0.checked_add_secs(3).unwrap(),
-    )
-    .unwrap();
+    let alice_notices =
+        consume_notices_for_actor(dir.path(), "agent:alice", t0.checked_add_secs(3).unwrap())
+            .unwrap();
     assert_eq!(alice_notices.len(), 1);
     assert!(alice_notices[0].loss.contains("Q-1"));
     assert!(alice_notices[0].loss.contains(held_tid.as_str()));

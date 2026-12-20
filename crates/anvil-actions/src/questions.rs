@@ -220,7 +220,9 @@ pub fn answer(store: &Store, request: AnswerRequest) -> Result<AnswerOutcome, Re
 
     if existing.answer.is_some() {
         return Err(Refusal::new(RefusalKind::InvalidInput)
-            .with_detail(format!("Question `{question_id}` has already been answered."))
+            .with_detail(format!(
+                "Question `{question_id}` has already been answered."
+            ))
             .with_next(format!("anvil-rs packet {}", existing.task_id)));
     }
     if existing.asked_by == request.actor {
