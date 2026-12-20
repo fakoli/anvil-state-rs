@@ -2,6 +2,31 @@
 
 This directory defines the controlled before/after benchmark that measures whether working **with Anvil** (work packet + `skills/anvil/SKILL.md` guide) improves or slows down coding-agent outcomes compared to working **without Anvil** (plain-text goal and acceptance criteria) on real merged tasks from this repository.
 
+## Full T001 comparison · 20 December 2026 UTC
+
+The [full report](../../docs/does-it-help.md) explains the 48 fresh subscription
+sessions, exclusions, limitations and R002 decision. The packet arm passed
+15/24 and the plain arm passed 14/24. The [full results](results.json) and
+[original pilot](pilot.json) are separate artifacts.
+
+Replay the published comparison offline with zero new calls.
+
+```bash
+python3 benchmarks/with_without/run.py --fixture benchmarks/with_without/results.json
+```
+
+A new live study requires fresh owner approval for 48 sessions. With that
+approval, use a committed runner, the same environment as the pilot and a
+new private directory outside the checkout.
+
+```bash
+python3 benchmarks/with_without/run.py --live --owner-approved-budget --study-dir ../private-study --out-json ../private-study/results.json
+```
+
+If interrupted, preserve the private directory. Inspect the session receipts
+and setup failures first. The same command with `--resume` skips completed
+slots and refuses to repeat a started slot with no verified result.
+
 ## Measured T102 pilot · 19 December 2026
 
 [The pilot report](pilot.json) records eight fresh ChatGPT subscription sessions using `gpt-6-astra` at medium effort, plus three earlier setup failures listed separately. The matched sessions used **4,237,881 tokens** and **38 min 38 s** including scoring. They incurred **$0 in API charges**. The subscription still consumed quota.
@@ -19,7 +44,7 @@ All four small-task candidates passed. The second guided medium candidate lacked
 | Forecast for the minimum comparison | 40 | 3 h 05 min | 3 h 13 min | 21,189,405 | $0 |
 | Forecast for the full manifest | 48 | 3 h 42 min | 3 h 52 min | 25,427,286 | $0 |
 
-The matched total includes 3,855,850 cached input tokens. Across all 11 authorized sessions, usage was 4,301,024 tokens and 2,247.260 active agent seconds. Only the eight matched sessions contribute to the table. The full comparison requires a separate budget decision.
+The matched total includes 3,855,850 cached input tokens. Across all 11 authorized sessions, usage was 4,301,024 tokens and 2,247.260 active agent seconds. Only the eight matched sessions contribute to the table. The owner separately approved the 48-session comparison after reviewing the pilot estimate. That approval covered the recorded study only.
 
 View the matched outcomes and recomputed budget offline with zero new model calls.
 
@@ -31,7 +56,7 @@ The measured runner came from checkpoint `d097ed66f25086390b926b825d647f97a25174
 
 ## Running a separately approved pilot
 
-The T102 command consumes one approved eight-attempt budget. Run it only with the owner's approval of quota and elapsed time. Choose a new private directory outside the checkout. The runner never retries a turn or reuses a prior directory.
+A new pilot uses the clarified T001 contracts in both arms, including MED-01 equality. The archived T102 contracts remain available only for checking the original prompt hashes. The T102 command consumes one separately approved eight-attempt budget. Run it only with the owner's approval of quota and elapsed time. Choose a new private directory outside the checkout. The runner never retries a turn or reuses a prior directory.
 
 ```bash
 python3 benchmarks/with_without/run.py --live --pilot --owner-approved-budget --pilot-dir ../private-pilot --out-json ../private-pilot/results.json

@@ -1339,6 +1339,10 @@ def format_markdown_report(report: dict[str, Any]) -> str:
                 f"`{run['condition']}` | {run['repeat']} | {_md_cell(run['failure_reason'])} |"
             )
 
+    for incident in report.get("setup_incidents", []):
+        lines.extend(["", "## Setup before a model request", "",
+                      f"Before attempt {incident['before_attempt']}, `{incident['kind']}` stopped setup. "
+                      f"The incident used {incident['model_calls']} sessions and {incident['total_tokens']} tokens."])
     if "uncertainty" in report:
         uncertainty = report["uncertainty"]
         lines.extend(["", "## Uncertainty", "", uncertainty["method"],
@@ -1533,7 +1537,9 @@ def require_code_mode_host(pid: int) -> None:
                     return
                 for children in (process / "task").glob("*/children"):
                     pending.extend(children.read_text().split())
-            except FileNotFoundError:
+            except (FileNotFoundError, ProcessLookupError):
+                # A short-lived descendant may exit during a /proc read.
+                # Continue probing and still require the actual helper.
                 continue
         time.sleep(0.1)
     raise ValueError("Required code-mode host did not start")
@@ -1722,7 +1728,7 @@ def codex_session(private: Path, slot: Path | None = None) -> dict:
 
 # Public interface clarifications frozen before the pilot. No hidden test source is
 # consulted when constructing prompts. Each pair shares the same contract verbatim.
-CONTRACTS = {
+HISTORICAL_PILOT_CONTRACTS = {
     "T-SMALL-01": """Expose these public names from anvil_core:
 split_verification_coverage_suffix(&str) -> (String, Vec<usize>) trims the command,
 unwraps outer backticks and recognizes a trailing case-insensitive (covers 1, 3-5)
@@ -2007,8 +2013,8 @@ SANDBOX_NOTE = (
 )
 
 
-def session_prompt(task: BenchmarkTask, condition: str, guide: str, *, pilot: bool = False) -> str:
-    contracts = CONTRACTS if pilot else STUDY_CONTRACTS
+def session_prompt(task: BenchmarkTask, condition: str, guide: str, *, historical_pilot: bool = False) -> str:
+    contracts = HISTORICAL_PILOT_CONTRACTS if historical_pilot else STUDY_CONTRACTS
     prompt = build_prompt_pair(task)[condition]["prompt"]
     if condition == "with_anvil":
         prompt = (f"# Work packet {task.task_id}\nRevision {task.base_sha}\n"
@@ -2047,11 +2053,11 @@ def prepare_controls(private: Path, tasks: tuple[BenchmarkTask, ...]) -> dict:
 
 def prepare_pilot(private: Path, plan: list) -> dict:
     controls = prepare_controls(private, select_tasks(pilot=True))
-    prepare_slots(private, plan, pilot=True)
+    prepare_slots(private, plan)
     return controls
 
 
-def prepare_slots(private: Path, plan: list, *, pilot: bool) -> None:
+def prepare_slots(private: Path, plan: list) -> None:
     for index, (task, condition, _) in enumerate(plan):
         slot = private / str(index)
         checkout(slot, task.base_sha)
@@ -2060,7 +2066,7 @@ def prepare_slots(private: Path, plan: list, *, pilot: bool) -> None:
         for test in task.held_back_tests:
             (work / test).unlink(missing_ok=True)
         guide = work / "skills/anvil/SKILL.md"
-        prompt = session_prompt(task, condition, guide.read_text(), pilot=pilot)
+        prompt = session_prompt(task, condition, guide.read_text())
         guide.write_text("")  # install.rs includes this path at compile time.
         (slot / "prompt").write_text(prompt)
         with (slot / "offline.log").open("wb") as log:
@@ -2144,12 +2150,14 @@ def utc_now() -> str:
     return datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z")
 
 
+# A fixture cannot authorize an R002 recommendation by claiming to be live.
+PUBLISHED_RESULTS_SHA = "19827222876bb7da443a609a4683f9d045e90622b6c8e356df2576e4e69eed2c"
 PILOT_PATH = Path(__file__).with_name("pilot.json")
 PILOT_SHA = "e782c283d6b746bce55a3ce4187e99ec9d0a2d82ea8f43018365c27e4470ab8b"
 
 
 def accepted_pilot(environment: dict, rule: dict) -> dict:
-    raw = PILOT_PATH.read_bytes()
+    raw = PILOT_PATH.read_text(encoding="utf-8").encode()
     if hashlib.sha256(raw).hexdigest() != PILOT_SHA:
         raise ValueError("Accepted T102 pilot digest mismatch")
     pilot = json.loads(raw)
@@ -2186,7 +2194,7 @@ def preflight(private: Path, *, owner_approved_budget: bool = False, pilot: bool
         controls = prepare_pilot(private, plan)
     else:
         controls = prepare_controls(private, TASKS)
-        prepare_slots(private, plan, pilot=False)
+        prepare_slots(private, plan)
     return plan, freeze_preflight(private, plan, environment, rule, controls, pilot, owner_approved_budget)
 
 
@@ -2451,10 +2459,12 @@ def run_comparison(
         report["r002_evaluation"].update(verdict="pilot_only",
             summary="Offline replay of eight recorded pilot sessions. No new calls or recommendations.")
     if (fixture_path is not None and not pilot and fixture.get("mode") == "live"
+            and hashlib.sha256(raw_text.encode()).hexdigest() == PUBLISHED_RESULTS_SHA
             and fixture.get("decision_rule") == report["decision_rule"]
             and report["completed_total_runs"] == 48 and report["decision_rule"]["preceded_all_runs"]):
         report.pop("pilot_cost_estimate")
         add_study_metrics(report)
+        report["setup_incidents"] = fixture["setup_incidents"]
         report["r002_evaluation"] = evaluate_r002_decision(report["summaries"], [], mode="live")
     exit_code = 2 if (fail_on_missing and report["has_gaps"]) else 0
     return exit_code, report
