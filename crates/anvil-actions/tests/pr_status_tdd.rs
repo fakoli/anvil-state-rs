@@ -1072,3 +1072,65 @@ fn f001_maybe_flush_deferred_pr_statuses_is_zero_io_when_disabled_or_empty() {
     assert_eq!(r2.posted, 0);
     assert!(!state.join("pr-status-pending.lock").exists());
 }
+
+#[test]
+fn f004_reused_older_pass_does_not_overwrite_newer_failure() {
+    let tmp = TempDir::new().unwrap();
+    let (repo, _remote) = init_repo_with_bare_remote(tmp.path());
+    let state = tmp.path().join("state");
+    let log = tmp.path().join("gh.log");
+    let fake_gh = write_fake_gh(tmp.path(), &log, 0, "");
+    let (store, task_id, actor, ts) = setup_store(&state);
+
+    write_check_script(&repo, "check", "exit 0");
+    let (commit, tree) = commit_file(&repo, "reuse.txt", "v1", "reuse commit");
+    git(&repo, &["push", "-u", "origin", "main"]);
+
+    let quiet_cfg = CheckRunnerConfig {
+        pr_status: false,
+        program_version_override: Some("test-1.0".to_owned()),
+        ..Default::default()
+    };
+    let req_pass = CheckRequest {
+        task_id: task_id.clone(),
+        claim_id: None,
+        command: "./scripts/check".to_owned(),
+        commit_sha: commit.clone(),
+        tree_sha: tree.clone(),
+        source_repo_dir: repo.clone(),
+        actor: actor.clone(),
+        now: ts,
+    };
+    let first_pass = run_check(&store, &req_pass, &quiet_cfg).expect("persist pass");
+    assert!(first_pass.result.outcome.is_reusable_pass());
+
+    // Newer failure persisted on the same (task_id, commit_sha).
+    let req_fail = CheckRequest {
+        task_id,
+        claim_id: None,
+        command: "exit 1".to_owned(),
+        commit_sha: commit,
+        tree_sha: tree,
+        source_repo_dir: repo,
+        actor,
+        now: ts,
+    };
+    let fail = run_check(&store, &req_fail, &quiet_cfg).expect("persist newer fail");
+    assert!(!fail.result.outcome.is_reusable_pass());
+    assert!(fail.result.event_seq > first_pass.result.event_seq);
+
+    // Re-running the old passing command hits R004 reuse with the older `event_seq`;
+    // with `pr_status: true`, it must be skipped as superseded (0 gh calls).
+    let pr_cfg = CheckRunnerConfig {
+        pr_status: true,
+        gh_program_override: Some(fake_gh),
+        program_version_override: Some("test-1.0".to_owned()),
+        ..Default::default()
+    };
+    let reused = run_check(&store, &req_pass, &pr_cfg).expect("reused pass");
+    assert!(reused.reused);
+    assert!(
+        read_gh_calls(&log).is_empty(),
+        "reused older pass must not overwrite newer persisted failure"
+    );
+}

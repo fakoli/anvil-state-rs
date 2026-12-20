@@ -669,7 +669,7 @@ pub fn run_check(
                 req.commit_sha.clone(),
                 outcome.result.outcome.is_reusable_pass(),
                 1,
-                (!outcome.reused).then_some(outcome.result.event_seq),
+                Some(outcome.result.event_seq),
             )],
             req.now,
         );
@@ -747,12 +747,21 @@ pub fn drain_queued_checks(
             actor,
             now,
         )? {
+            let persisted_seq = if outcome.reused {
+                crate::pr_status::latest_persisted_seq_for_task_commit(
+                    store,
+                    &current.task_id,
+                    &current.commit_sha,
+                )
+            } else {
+                Some(outcome.result.event_seq)
+            };
             pr_updates.push((
                 current.task_id.clone(),
                 current.commit_sha.clone(),
                 outcome.result.outcome.is_reusable_pass(),
                 executed_count,
-                (!outcome.reused).then_some(outcome.result.event_seq),
+                persisted_seq,
             ));
             outcomes.push(outcome);
         }
@@ -861,12 +870,21 @@ where
                 actor,
                 now,
             )? {
+                let persisted_seq = if outcome.reused {
+                    crate::pr_status::latest_persisted_seq_for_task_commit(
+                        store,
+                        &row.task_id,
+                        &row.commit_sha,
+                    )
+                } else {
+                    Some(outcome.result.event_seq)
+                };
                 pr_updates.push((
                     row.task_id.clone(),
                     row.commit_sha.clone(),
                     outcome.result.outcome.is_reusable_pass(),
                     executed_count,
-                    (!outcome.reused).then_some(outcome.result.event_seq),
+                    persisted_seq,
                 ));
                 recoveries.push(PendingCheckRecovery {
                     check_id: row.check_id,
@@ -1730,11 +1748,7 @@ pub fn run_approved_checks_for_task(
     };
     if config.pr_status {
         let all_passed = outcomes.iter().all(|o| o.result.outcome.is_reusable_pass());
-        let latest_seq = outcomes
-            .iter()
-            .filter(|o| !o.reused)
-            .map(|o| o.result.event_seq)
-            .max();
+        let latest_seq = outcomes.iter().map(|o| o.result.event_seq).max();
         publish_pr_status_and_flush(
             store,
             &req.source_repo_dir,
