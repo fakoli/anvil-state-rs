@@ -127,6 +127,10 @@ pub struct CheckRunnerConfig {
     pub fresh: bool,
     /// Optional explicit program version override (for deterministic tests); probed when `None`.
     pub program_version_override: Option<String>,
+    /// Whether to post commit status via the installed `gh` CLI (`R007`, `T005`; default `false`).
+    pub pr_status: bool,
+    /// Optional explicit `gh` executable override (for deterministic tests); uses `"gh"` on `PATH` when `None`.
+    pub gh_program_override: Option<PathBuf>,
 }
 
 impl Default for CheckRunnerConfig {
@@ -140,6 +144,8 @@ impl Default for CheckRunnerConfig {
             max_output_bytes: MAX_OUTPUT_BYTES,
             fresh: false,
             program_version_override: None,
+            pr_status: false,
+            gh_program_override: None,
         }
     }
 }
@@ -150,6 +156,7 @@ impl CheckRunnerConfig {
     pub fn from_anvil_config(config: &AnvilConfig) -> Self {
         Self {
             setup_commands: config.worktree_setup_commands.clone(),
+            pr_status: config.pr_status,
             ..Self::default()
         }
     }
@@ -648,8 +655,25 @@ pub fn run_check(
     validate_request(req)?;
     validate_runner_config(config)?;
     let paths = RunnerPaths::for_state_dir(store.state_dir());
-    let _lock = acquire_runner_lock(&paths)?;
-    run_check_locked(store, &paths, req, config, None, config.fresh)
+    let outcome = {
+        let _lock = acquire_runner_lock(&paths)?;
+        run_check_locked(store, &paths, req, config, None, config.fresh)?
+    };
+    if config.pr_status {
+        publish_pr_status_and_flush(
+            store.state_dir(),
+            &req.source_repo_dir,
+            config,
+            &[(
+                req.task_id.clone(),
+                req.commit_sha.clone(),
+                outcome.result.outcome.is_reusable_pass(),
+                1,
+            )],
+            req.now,
+        );
+    }
+    Ok(outcome)
 }
 
 /// Drain all currently `Queued` pending checks in FIFO order, one at a time per project.
@@ -681,6 +705,7 @@ pub fn drain_queued_checks(
     });
 
     let mut outcomes = Vec::new();
+    let mut pr_updates: Vec<(TaskId, String, bool, usize)> = Vec::new();
     for row in queued {
         // Re-verify still queued under lock.
         let fresh_rows = store.list_pending_checks(Some(&row.task_id))?;
@@ -711,7 +736,7 @@ pub fn drain_queued_checks(
             Err(err) => return Err(err.into()),
         }
 
-        if let Some(outcome) = run_pending_row_or_record_could_not_run(
+        if let Some((outcome, executed_count)) = run_pending_row_or_record_could_not_run(
             store,
             &paths,
             &current,
@@ -721,8 +746,18 @@ pub fn drain_queued_checks(
             actor,
             now,
         )? {
+            pr_updates.push((
+                current.task_id.clone(),
+                current.commit_sha.clone(),
+                outcome.result.outcome.is_reusable_pass(),
+                executed_count,
+            ));
             outcomes.push(outcome);
         }
+    }
+    drop(_lock);
+    if config.pr_status {
+        publish_pr_status_and_flush(store.state_dir(), source_repo_dir, config, &pr_updates, now);
     }
 
     Ok(outcomes)
@@ -775,6 +810,7 @@ where
     });
 
     let mut recoveries = Vec::new();
+    let mut pr_updates: Vec<(TaskId, String, bool, usize)> = Vec::new();
     for row in running {
         // Re-verify row state under lock.
         let latest = store
@@ -813,7 +849,7 @@ where
                 Err(err) => return Err(err.into()),
             }
 
-            if let Some(outcome) = run_pending_row_or_record_could_not_run(
+            if let Some((outcome, executed_count)) = run_pending_row_or_record_could_not_run(
                 store,
                 &paths,
                 &row,
@@ -823,6 +859,12 @@ where
                 actor,
                 now,
             )? {
+                pr_updates.push((
+                    row.task_id.clone(),
+                    row.commit_sha.clone(),
+                    outcome.result.outcome.is_reusable_pass(),
+                    executed_count,
+                ));
                 recoveries.push(PendingCheckRecovery {
                     check_id: row.check_id,
                     task_id: row.task_id,
@@ -878,6 +920,12 @@ where
                 .map(|t| matches!(t.status, TaskStatus::Claimed | TaskStatus::InProgress))
                 .unwrap_or(false);
 
+            pr_updates.push((
+                row.task_id.clone(),
+                row.commit_sha.clone(),
+                false,
+                row.commands.len(),
+            ));
             recoveries.push(PendingCheckRecovery {
                 check_id: row.check_id,
                 task_id: row.task_id,
@@ -889,6 +937,10 @@ where
                 },
             });
         }
+    }
+    drop(_lock);
+    if config.pr_status {
+        publish_pr_status_and_flush(store.state_dir(), source_repo_dir, config, &pr_updates, now);
     }
 
     Ok(recoveries)
@@ -911,13 +963,14 @@ fn run_pending_row_or_record_could_not_run(
     config: &CheckRunnerConfig,
     actor: &ActorId,
     now: Timestamp,
-) -> Result<Option<CheckRunOutcome>, CheckError> {
+) -> Result<Option<(CheckRunOutcome, usize)>, CheckError> {
     let mut row_cfg = config.clone();
     if row.fresh {
         row_cfg.fresh = true;
     }
     let total = row.commands.len();
     let mut last_outcome: Option<CheckRunOutcome> = None;
+    let mut executed_count: usize = 0;
 
     for (idx, command) in row.commands.iter().enumerate() {
         let is_last = idx + 1 == total;
@@ -939,6 +992,7 @@ fn run_pending_row_or_record_could_not_run(
         let wipe_clean_copy = row_cfg.fresh && idx == 0;
         match run_check_locked(store, paths, &req, &row_cfg, link_id, wipe_clean_copy) {
             Ok(outcome) => {
+                executed_count = executed_count.saturating_add(1);
                 let passed = outcome.result.outcome.is_reusable_pass();
                 if !passed && !is_last {
                     // `run_check_locked` already recorded the single `check_results` row; mark the
@@ -963,6 +1017,7 @@ fn run_pending_row_or_record_could_not_run(
                 }
             }
             Err(err) => {
+                executed_count = executed_count.saturating_add(1);
                 let extract = redact_text(&format!(
                     "Check could not run before command execution: {err}"
                 ));
@@ -978,7 +1033,7 @@ fn run_pending_row_or_record_could_not_run(
                     extract,
                     Some("anvil-rs submit --wait".to_owned()),
                 ) {
-                    Ok(fallback) => return Ok(Some(fallback)),
+                    Ok(fallback) => return Ok(Some((fallback, executed_count))),
                     Err(CheckError::InvalidInput(_)) => {
                         // Malformed pending row cannot produce valid R004 reuse inputs: cancel it
                         // so it is never stranded in `Running` or blocking other tasks (`F002`).
@@ -1003,7 +1058,7 @@ fn run_pending_row_or_record_could_not_run(
         }
     }
 
-    Ok(last_outcome)
+    Ok(last_outcome.map(|o| (o, executed_count)))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1649,20 +1704,66 @@ pub fn run_approved_checks_for_task(
     }
 
     let paths = RunnerPaths::for_state_dir(store.state_dir());
-    let _lock = acquire_runner_lock(&paths)?;
-    let mut outcomes = Vec::with_capacity(check_reqs.len());
-    for (idx, check_req) in check_reqs.iter().enumerate() {
-        let outcome = run_check_locked(
-            store,
-            &paths,
-            check_req,
+    let outcomes = {
+        let _lock = acquire_runner_lock(&paths)?;
+        let mut outcomes = Vec::with_capacity(check_reqs.len());
+        for (idx, check_req) in check_reqs.iter().enumerate() {
+            let outcome = run_check_locked(
+                store,
+                &paths,
+                check_req,
+                config,
+                None,
+                config.fresh && idx == 0,
+            )?;
+            outcomes.push(outcome);
+        }
+        outcomes
+    };
+    if config.pr_status {
+        let all_passed = outcomes.iter().all(|o| o.result.outcome.is_reusable_pass());
+        publish_pr_status_and_flush(
+            store.state_dir(),
+            &req.source_repo_dir,
             config,
-            None,
-            config.fresh && idx == 0,
-        )?;
-        outcomes.push(outcome);
+            &[(
+                req.task_id.clone(),
+                req.commit_sha.clone(),
+                all_passed,
+                outcomes.len(),
+            )],
+            req.now,
+        );
     }
     Ok(outcomes)
+}
+
+fn publish_pr_status_and_flush(
+    state_dir: &Path,
+    source_repo_dir: &Path,
+    config: &CheckRunnerConfig,
+    updates: &[(TaskId, String, bool, usize)],
+    now: Timestamp,
+) {
+    for (task_id, commit_sha, passed, check_count) in updates {
+        let pr_req = crate::pr_status::PrStatusRequest {
+            task_id: task_id.clone(),
+            commit_sha: commit_sha.clone(),
+            passed: *passed,
+            check_count: *check_count,
+            repo_dir: source_repo_dir.to_path_buf(),
+            gh_program: config.gh_program_override.clone(),
+            now,
+        };
+        let _ = crate::pr_status::post_or_defer_pr_status(state_dir, true, &pr_req);
+    }
+    let _ = crate::pr_status::flush_deferred_pr_statuses(
+        state_dir,
+        source_repo_dir,
+        true,
+        config.gh_program_override.as_deref(),
+        now,
+    );
 }
 
 fn is_valid_git_oid(raw: &str) -> bool {

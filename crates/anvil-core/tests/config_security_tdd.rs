@@ -83,6 +83,7 @@ review_command: "my-reviewer --check"
 review_scope: all
 check_env: ["RUST_LOG"]
 closing_reviewer: "claude claude-fable-5-2 high"
+pr_status: true
 "#;
         let layer = load_config_layer_from_str(yaml, YamlLimits::default()).unwrap();
         let empty = ConfigLayer::default();
