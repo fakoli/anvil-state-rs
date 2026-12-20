@@ -11283,3 +11283,231 @@ fn t105_cli_ask_answer_status_and_packet_round_trip() {
         Some(q2.as_str())
     );
 }
+
+#[test]
+fn t005_status_flushes_deferred_pr_status_after_push_and_skips_in_closing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let repo = tmp.path().join("repo");
+    let remote = tmp.path().join("remote.git");
+    let state = tmp.path().join("state");
+    let bin_dir = tmp.path().join("bin");
+    let log_path = tmp.path().join("gh.log");
+    let global_cfg = tmp.path().join("global-config.yaml");
+
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&repo).unwrap();
+    fs::create_dir_all(&remote).unwrap();
+    fs::create_dir_all(&bin_dir).unwrap();
+    let _ = global_cfg;
+
+    // Fake gh executable (cross-platform: gh on Unix, gh.cmd on Windows).
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let script = bin_dir.join("gh");
+        fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexit 0\n",
+                log_path.display()
+            ),
+        )
+        .unwrap();
+        let mut perms = fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&script, perms).unwrap();
+    }
+    #[cfg(windows)]
+    {
+        let script = bin_dir.join("gh.cmd");
+        fs::write(
+            &script,
+            format!(
+                "@echo off\r\n>> \"{}\" echo %*\r\nexit /b 0\r\n",
+                log_path.display()
+            ),
+        )
+        .unwrap();
+    }
+
+    let git_ok = |dir: &Path, args: &[&str]| {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .env("HOME", &home)
+            .env("GIT_AUTHOR_NAME", "Anvil Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.test")
+            .env("GIT_COMMITTER_NAME", "Anvil Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.test")
+            .output()
+            .expect("spawn git");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+
+    git_ok(&remote, &["init", "--bare", "-b", "main"]);
+    git_ok(&repo, &["init", "-b", "main"]);
+    git_ok(&repo, &["config", "user.name", "Anvil Test"]);
+    git_ok(&repo, &["config", "user.email", "test@example.test"]);
+    git_ok(
+        &repo,
+        &["remote", "add", "origin", remote.to_str().unwrap()],
+    );
+
+    let scripts_dir = repo.join("scripts");
+    fs::create_dir_all(&scripts_dir).unwrap();
+    let check_cmd = if cfg!(windows) {
+        let p = scripts_dir.join("check.cmd");
+        fs::write(&p, "@echo off\r\nexit /b 0\r\n").unwrap();
+        "scripts\\check.cmd"
+    } else {
+        let p = scripts_dir.join("check");
+        fs::write(&p, "#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = fs::metadata(&p).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&p, perms).unwrap();
+        }
+        "./scripts/check"
+    };
+    git_ok(&repo, &["add", "-A"]);
+    git_ok(&repo, &["commit", "-m", "initial commit"]);
+
+    let commit_sha = String::from_utf8_lossy(
+        &Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(&repo)
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .trim()
+    .to_owned();
+
+    let existing_path = std::env::var_os("PATH").unwrap_or_default();
+    let joined_path = std::env::join_paths(
+        std::iter::once(bin_dir.clone()).chain(std::env::split_paths(&existing_path)),
+    )
+    .expect("join PATH");
+    let home_s = home.to_str().unwrap();
+    let state_s = state.to_str().unwrap();
+    let path_s = joined_path.to_str().unwrap();
+
+    let env_vars = [
+        ("HOME", home_s),
+        ("ANVIL_RS_STATE_DIR", state_s),
+        ("PATH", path_s),
+    ];
+
+    let (ok, init_val, stdout, stderr) = run_cli_with_env(
+        Some(&repo),
+        &env_vars,
+        &["--json", "init", "--name", "PR Status CLI"],
+    );
+    assert!(ok, "init failed: {init_val} {stdout} {stderr}");
+    fs::write(state.join("config.yaml"), "pr_status: true\n").unwrap();
+
+    let (ok, add_val, stdout, stderr) = run_cli_with_env(
+        Some(&repo),
+        &env_vars,
+        &[
+            "--json",
+            "add",
+            "Test deferred PR status flush",
+            "--check",
+            check_cmd,
+        ],
+    );
+    assert!(ok, "add failed: {add_val} {stdout} {stderr}");
+    let tid = add_val["data"]["task_id"].as_str().unwrap().to_owned();
+
+    let (ok, claim_val, stdout, stderr) = run_cli_with_env(
+        Some(&repo),
+        &env_vars,
+        &["--json", "--actor", "lane-s1-t005", "claim", &tid],
+    );
+    assert!(ok, "claim failed: {stdout} {stderr}");
+    let submit_dir = claim_val["data"]["worktree_path"]
+        .as_str()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| repo.clone());
+
+    let (ok, submit_val, stdout, stderr) = run_cli_with_env(
+        Some(&submit_dir),
+        &env_vars,
+        &[
+            "--json",
+            "--actor",
+            "lane-s1-t005",
+            "submit",
+            &tid,
+            "--wait",
+        ],
+    );
+    assert!(ok, "submit failed: {submit_val} {stdout} {stderr}");
+    assert_eq!(submit_val["data"]["status"], "done");
+
+    let pending_path = state.join("pr-status-pending.jsonl");
+    let wait_start = std::time::Instant::now();
+    while !pending_path.exists() && wait_start.elapsed() < std::time::Duration::from_secs(3) {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(
+        pending_path.exists(),
+        "unpushed commit must defer PR status"
+    );
+    assert!(
+        fs::read_to_string(&log_path).unwrap_or_default().is_empty(),
+        "fake gh must not be called before push"
+    );
+
+    // Push the commit to origin.
+    git_ok(&repo, &["push", "-u", "origin", "main"]);
+
+    // Closing-review guard must skip flushing.
+    let closing_env = [
+        ("HOME", home_s),
+        ("ANVIL_RS_STATE_DIR", state_s),
+        ("PATH", path_s),
+        ("ANVIL_RS_CLOSING", "1"),
+    ];
+    let (ok, _, stdout, stderr) =
+        run_cli_with_env(Some(&repo), &closing_env, &["--json", "status"]);
+    assert!(ok, "closing status failed: {stdout} {stderr}");
+    assert!(pending_path.exists(), "ANVIL_RS_CLOSING=1 must skip flush");
+    assert!(fs::read_to_string(&log_path).unwrap_or_default().is_empty());
+
+    // Normal `anvil-rs status` after push flushes the deferred status once.
+    let (ok, _, stdout, stderr) = run_cli_with_env(Some(&repo), &env_vars, &["--json", "status"]);
+    assert!(ok, "status failed: {stdout} {stderr}");
+    assert!(
+        !pending_path.exists(),
+        "pending file must be cleared after flush"
+    );
+    let calls: Vec<String> = fs::read_to_string(&log_path)
+        .unwrap_or_default()
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(ToOwned::to_owned)
+        .collect();
+    assert_eq!(
+        calls.len(),
+        1,
+        "expected 1 gh call after status, got {calls:?}"
+    );
+    assert!(calls[0].contains(&commit_sha), "{calls:?}");
+    assert!(calls[0].contains("state=success"), "{calls:?}");
+    assert!(
+        calls[0].contains(&format!("description={tid}: pass (1 check)")),
+        "{calls:?}"
+    );
+}
