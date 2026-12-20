@@ -550,12 +550,25 @@ fn exec_answer_question(
     let store = Store::open(&repo.state_dir).map_err(|e| map_store_error(&e, &forbidden))?;
     let now = Timestamp::now();
     let disagrees = matches!(decision, QuestionAnswerDecisionV2::Disagree);
+    // Resolve `agree` replies against the unredacted stored assumption so display
+    // redaction (`[path]`) from `snapshot.rs` is never persisted back into the log.
+    let effective_answer = if !disagrees {
+        store
+            .list_unanswered_questions()
+            .map_err(|e| map_store_error(&e, &forbidden))?
+            .into_iter()
+            .find(|q| q.question_id == question_id)
+            .and_then(|q| q.assumption)
+            .unwrap_or_else(|| answer.to_owned())
+    } else {
+        answer.to_owned()
+    };
 
     let outcome = questions::answer(
         &store,
         questions::AnswerRequest {
             question_id: question_id.to_owned(),
-            answer: answer.to_owned(),
+            answer: effective_answer,
             disagrees,
             actor,
             now,

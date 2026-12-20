@@ -10994,3 +10994,202 @@ async fn t107_questions_inbox_and_authenticated_answer_api() {
                 && q.question_id != q_blocked.question_id)
     );
 }
+
+#[tokio::test]
+async fn t107_agree_preserves_unredacted_assumption_and_multiline_answer_works() {
+    use anvil_actions::questions::{self, AskRequest};
+    use anvil_core::{ClaimId, Event, EventPayload};
+    use anvil_protocol::v2::QuestionAnswerOutcomeV2;
+    use anvil_store::{ClaimIdentity, ClaimTaskInput};
+    use serde_json::json;
+
+    let h = TestHarness::new();
+    let store = Store::open(&h.state_dir).unwrap();
+    let now = Timestamp::now();
+    let agent = ActorId::new("agent:builder").unwrap();
+
+    let tasks: Vec<_> = store.list_tasks().unwrap().into_iter().take(2).collect();
+    assert_eq!(tasks.len(), 2, "harness must provide at least 2 tasks");
+    for t in &tasks {
+        match t.status {
+            TaskStatus::Drafted => {
+                store
+                    .transition_task(&t.task_id, TaskStatus::Reviewed, None, h.actor.clone(), now)
+                    .unwrap();
+                store
+                    .transition_task(&t.task_id, TaskStatus::Ready, None, h.actor.clone(), now)
+                    .unwrap();
+            }
+            TaskStatus::Reviewed => {
+                store
+                    .transition_task(&t.task_id, TaskStatus::Ready, None, h.actor.clone(), now)
+                    .unwrap();
+            }
+            _ => {}
+        }
+    }
+
+    // F2: Question with an assumption containing the real repository path (which `snapshot.rs` scrubs).
+    let raw_assumption = format!(
+        "Read config from {}/config.yaml by default.",
+        h.repo_root.display()
+    );
+    store
+        .claim_task(ClaimTaskInput {
+            task_id: tasks[0].task_id.clone(),
+            claim_id: ClaimId::new("CLM-f20000000001").unwrap(),
+            holder: agent.clone(),
+            lease_ttl_secs: 3600,
+            max_claim_age_secs: 14400,
+            identity: ClaimIdentity::default(),
+            now,
+        })
+        .unwrap();
+    let q_path = questions::ask(
+        &store,
+        AskRequest {
+            task_id: tasks[0].task_id.clone(),
+            question: "Which config file path should we read?".to_owned(),
+            assumption: Some(raw_assumption.clone()),
+            actor: agent.clone(),
+            session_id: None,
+            now,
+        },
+    )
+    .unwrap();
+
+    // F3: Second question answered with multiline text containing `\n` and `\t`.
+    store
+        .claim_task(ClaimTaskInput {
+            task_id: tasks[1].task_id.clone(),
+            claim_id: ClaimId::new("CLM-f30000000001").unwrap(),
+            holder: agent.clone(),
+            lease_ttl_secs: 3600,
+            max_claim_age_secs: 14400,
+            identity: ClaimIdentity::default(),
+            now,
+        })
+        .unwrap();
+    let q_multiline = questions::ask(
+        &store,
+        AskRequest {
+            task_id: tasks[1].task_id.clone(),
+            question: "What timeout and retry policy should apply?".to_owned(),
+            assumption: Some("Use 10s with 1 retry.".to_owned()),
+            actor: agent,
+            session_id: None,
+            now,
+        },
+    )
+    .unwrap();
+
+    let server = h.build_server(true);
+    let csrf = server.csrf_token().unwrap().to_owned();
+
+    // Verify inbox exposes the scrubbed `[path]` assumption, never the raw repo path.
+    let (st_inbox, inbox): (_, InboxResponseV2) = read_json(
+        server
+            .router()
+            .oneshot(get_req("/api/v2/inbox"))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st_inbox, StatusCode::OK);
+    let scrubbed_assumption = inbox
+        .questions
+        .iter()
+        .find(|q| q.question_id == q_path.question_id)
+        .and_then(|q| q.assumption.as_deref())
+        .expect("question with scrubbed assumption present in inbox")
+        .to_owned();
+    assert!(
+        scrubbed_assumption.contains("[path]"),
+        "expected scrubbed assumption, got: {scrubbed_assumption}"
+    );
+    assert!(!scrubbed_assumption.contains(&h.repo_root.display().to_string()));
+
+    // Clicking Agree submits the redacted `[path]` string from the inbox; server must persist raw_assumption!
+    let q_path_url = format!(
+        "/api/v2/repositories/{}/questions/{}/answer",
+        h.repo_id, q_path.question_id
+    );
+    let (st_agree, _out_agree): (_, QuestionAnswerOutcomeV2) = read_json(
+        server
+            .router()
+            .oneshot(post_json_req(
+                &q_path_url,
+                &csrf,
+                &json!({
+                    "decision": "agree",
+                    "answer": scrubbed_assumption
+                }),
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st_agree, StatusCode::OK);
+
+    let read_answered_for = |qid: &str| {
+        std::fs::read_to_string(store.events_log_path())
+            .unwrap()
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Event>(line).ok())
+            .filter_map(|e| match e.payload {
+                EventPayload::TaskQuestionAnswered(data) if data.question_id == qid => Some(data),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let f2_events = read_answered_for(&q_path.question_id);
+    assert_eq!(f2_events.len(), 1);
+    assert_eq!(f2_events[0].answer, raw_assumption);
+    assert!(!f2_events[0].answer.contains("[path]"));
+
+    // F3: Multiline answer with `\n` and `\t` succeeds end-to-end and preserves newlines/tabs.
+    let q_multi_url = format!(
+        "/api/v2/repositories/{}/questions/{}/answer",
+        h.repo_id, q_multiline.question_id
+    );
+    // Reject non-whitespace control char and bidi override first.
+    for bad_answer in ["bad\u{0007}bell", "bad\u{202e}bidi"] {
+        let (st_bad, _): (_, ApiV2ErrorEnvelope) = read_json(
+            server
+                .router()
+                .oneshot(post_json_req(
+                    &q_multi_url,
+                    &csrf,
+                    &json!({
+                        "decision": "disagree",
+                        "answer": bad_answer
+                    }),
+                ))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_bad, StatusCode::BAD_REQUEST);
+    }
+
+    let multiline_answer = "Timeout policy:\n\tUse 45s timeout.\nRetry count: 3.";
+    let (st_multi, _out_multi): (_, QuestionAnswerOutcomeV2) = read_json(
+        server
+            .router()
+            .oneshot(post_json_req(
+                &q_multi_url,
+                &csrf,
+                &json!({
+                    "decision": "disagree",
+                    "answer": multiline_answer
+                }),
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st_multi, StatusCode::OK);
+    let f3_events = read_answered_for(&q_multiline.question_id);
+    assert_eq!(f3_events.len(), 1);
+    assert_eq!(f3_events[0].answer, multiline_answer);
+}

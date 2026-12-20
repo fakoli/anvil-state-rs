@@ -1178,4 +1178,153 @@ describe("Host Switcher & HostManagerModal integration in App", () => {
       }
     }
   });
+
+  it("resets answered question state when switching hosts sharing repository and question IDs", async () => {
+    window.localStorage.setItem(
+      HOSTS_STORAGE_KEY,
+      JSON.stringify({
+        activeHostId: "host-a",
+        hosts: [
+          {
+            id: "host-a",
+            label: "Host A",
+            baseUrl: "http://127.0.0.1:8780",
+          },
+          {
+            id: "host-b",
+            label: "Host B",
+            baseUrl: "https://host-b.example.test",
+          },
+        ],
+      }),
+    );
+
+    const makeSnapshot = (hostId: string, label: string) => ({
+      api_version: "2.0",
+      observed_at: "2026-12-20T20:00:00Z",
+      machine: { id: hostId, kind: "local", label },
+      repository: {
+        id: REPO_A_ID,
+        label: "shared-repo",
+        project_id: "shared-proj",
+        expected_schema_version: 28,
+        native_writer: true,
+        writable: true,
+      },
+      snapshot: { payload: { prds: [], features: [], tasks: [] } },
+      task_revisions: {},
+      task_editability: {},
+      workflow: { enabled: true, versions: {}, actions: {} },
+    });
+
+    const makeInbox = (questionText: string) => ({
+      api_version: "2.0",
+      observed_at: "2026-12-20T20:00:00Z",
+      summary: {
+        repositories_total: 1,
+        repositories_ok: 1,
+        repositories_failed: 0,
+        needs_review_count: 0,
+        decision_count: 0,
+        question_count: 1,
+      },
+      tasks: [],
+      decisions: [],
+      notices: [],
+      questions: [
+        {
+          repository_id: REPO_A_ID,
+          repository_label: "shared-repo",
+          project_id: "shared-proj",
+          prd_id: "v0.6-daily-use",
+          task_id: "v0.6-daily-use:T004",
+          question_id: "Q-1",
+          asked_by: "agent:builder",
+          asked_at: "2026-12-20T19:00:00Z",
+          question: questionText,
+          assumption: "Use default.",
+          blocked_task: false,
+        },
+      ],
+      repository_errors: [],
+    });
+
+    let hostAAnswered = false;
+    const fetchMock = vi.fn<typeof fetch>().mockImplementation(async (input, init) => {
+      const url = String(input);
+      const isHostB = url.startsWith("https://host-b.example.test");
+      if (url.endsWith("/api/v2/catalog")) {
+        return jsonResponse({
+          api_version: "2.0",
+          machine: { id: isHostB ? "host-b" : "host-a", kind: isHostB ? "remote" : "local", label: isHostB ? "Host B" : "Host A" },
+          repositories: [
+            {
+              id: REPO_A_ID,
+              label: "shared-repo",
+              project_id: "shared-proj",
+              expected_schema_version: 28,
+              native_writer: true,
+              writable: true,
+            },
+          ],
+          workflow: { enabled: true, actor: "owner", reason: null },
+          csrf_token: isHostB ? "csrf-b" : "csrf-a",
+        });
+      }
+      if (url.endsWith("/api/v2/inbox")) {
+        if (isHostB) {
+          return jsonResponse(makeInbox("Host B unanswered Q-1?"));
+        }
+        return jsonResponse(
+          hostAAnswered
+            ? {
+                ...makeInbox(""),
+                questions: [],
+                summary: { ...makeInbox("").summary, question_count: 0 },
+              }
+            : makeInbox("Host A open Q-1?"),
+        );
+      }
+      if (url.includes(`/repositories/${REPO_A_ID}/snapshot`)) {
+        return jsonResponse(makeSnapshot(isHostB ? "host-b" : "host-a", isHostB ? "Host B" : "Host A"));
+      }
+      if (url.endsWith(`/repositories/${REPO_A_ID}/questions/Q-1/answer`) && init?.method === "POST") {
+        hostAAnswered = true;
+        return jsonResponse({
+          api_version: "2.0",
+          repository_id: REPO_A_ID,
+          task_id: "v0.6-daily-use:T004",
+          question_id: "Q-1",
+          decision: "agree",
+          disagrees: false,
+          reopened_to_ready: false,
+          notified_holder: false,
+          follow_up_task_id: null,
+          answered_at: "2026-12-20T20:01:00Z",
+        });
+      }
+      return jsonResponse({ api_version: "2.0", observed_at: "2026-12-20T20:00:00Z", tasks: [] });
+    });
+
+    render(
+      <App
+        client={new AnvilApiClient({ fetchImpl: fetchMock })}
+        createEventSource={(url) => new ControlledEventSource(url)}
+      />,
+    );
+
+    // Open Review Inbox on Host A and answer Q-1.
+    fireEvent.click(await screen.findByRole("button", { name: /Review Inbox/i }));
+    expect(await screen.findByText("Host A open Q-1?")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Agree" }));
+    await waitFor(() => {
+      expect(screen.queryByText("Host A open Q-1?")).toBeNull();
+    });
+
+    // Switch to Host B with the same repository_id and question_id -> Host B's Q-1 must remain visible!
+    const hostSelect = screen.getByLabelText("Select host controller") as HTMLSelectElement;
+    fireEvent.change(hostSelect, { target: { value: "host-b" } });
+    expect(await screen.findByText("Host B unanswered Q-1?")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Agree" })).toBeTruthy();
+  });
 });

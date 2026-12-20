@@ -2159,6 +2159,7 @@ export function App({ client: providedClient, createEventSource }: AppProps) {
   const leftPane =
     activeLens === "inbox" ? (
       <ReviewInbox
+        key={`inbox-${activeHost.id}-${hostSwitchEpoch}`}
         inbox={inbox}
         loading={loading}
         onRefresh={() => {
