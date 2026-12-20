@@ -6,9 +6,9 @@ use std::path::{Path, PathBuf};
 use anvil_core::packets::render_work_packet_with_prd;
 use anvil_core::{
     ActorId, AnvilConfig, ClaimGitContext, ClaimId, ClaimStatus, Event, PacketClaimRef,
-    PacketDependencyRef, PacketRefusalRef, PacketVariant, PrdId, ProofKind, RequiredProofSpec,
-    TaskId, TaskStatus, TaskType, Timestamp, WorkPacket, WorkPacketInput, WorktreeKind,
-    render_work_packet, sha256_hex,
+    PacketDependencyRef, PacketQuestionRef, PacketRefusalRef, PacketVariant, PrdId, ProofKind,
+    RequiredProofSpec, TaskId, TaskStatus, TaskType, Timestamp, WorkPacket, WorkPacketInput,
+    WorktreeKind, render_work_packet, sha256_hex,
 };
 use anvil_git::{
     ClaimIsolationInput, ClaimIsolationMode, ClaimWorktreeRequest, GitCommandConfig, GitError,
@@ -1480,12 +1480,33 @@ pub fn collect_task_prior_refusals(
     refusals
 }
 
+fn collect_task_questions(
+    questions: &[anvil_store::TaskQuestionView],
+    task_id: &TaskId,
+) -> Vec<PacketQuestionRef> {
+    questions
+        .iter()
+        .filter(|q| q.task_id == *task_id)
+        .map(|q| PacketQuestionRef {
+            question_id: q.question_id.clone(),
+            question: q.question.clone(),
+            assumption: q.assumption.clone(),
+            blocked_task: q.blocked_task,
+            branch: q.branch.clone(),
+            answer: q.answer.clone(),
+            disagrees: q.disagrees,
+            follow_up_task_id: q.follow_up_task_id.clone(),
+        })
+        .collect()
+}
+
 fn build_work_packet_from_loaded(
     task: &TaskView,
     approved: Option<&anvil_store::ApprovedPrdRevision>,
     all_tasks: &[TaskView],
     active_claim: Option<&ClaimView>,
     prior_refusals: Vec<PacketRefusalRef>,
+    questions: Vec<PacketQuestionRef>,
     variant: PacketVariant,
 ) -> Result<WorkPacket, Refusal> {
     let parsed_prd = approved.map(|a| &a.parsed);
@@ -1573,6 +1594,7 @@ fn build_work_packet_from_loaded(
         requirements: Vec::new(),
         acceptance_criteria,
         prior_refusals,
+        questions,
         likely_files: task.conflict_files.clone(),
         constraints: Vec::new(),
         dependencies,
@@ -1623,12 +1645,14 @@ pub fn build_approved_work_packet(
         &snap.document.check_results,
         task_id,
     );
+    let questions = collect_task_questions(&snap.document.task_questions, task_id);
     build_work_packet_from_loaded(
         &task,
         approved.as_ref(),
         &snap.document.tasks,
         active_claim.as_ref(),
         prior_refusals,
+        questions,
         variant,
     )
 }
@@ -1658,12 +1682,14 @@ pub fn build_work_packet(
         &snap.document.check_results,
         task_id,
     );
+    let questions = collect_task_questions(&snap.document.task_questions, task_id);
     build_work_packet_from_loaded(
         &task,
         approved.as_ref(),
         &snap.document.tasks,
         active_claim.as_ref(),
         prior_refusals,
+        questions,
         variant,
     )
 }
@@ -1691,12 +1717,14 @@ pub fn build_approved_work_packet_readonly(
         &snap.document.check_results,
         task_id,
     );
+    let questions = collect_task_questions(&snap.document.task_questions, task_id);
     build_work_packet_from_loaded(
         &task,
         approved.as_ref(),
         &snap.document.tasks,
         active_claim.as_ref(),
         prior_refusals,
+        questions,
         variant,
     )
 }

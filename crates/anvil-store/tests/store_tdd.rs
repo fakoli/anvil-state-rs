@@ -1482,10 +1482,10 @@ fn replay_snapshot_zero_skip_lists_covers_all_11_schema_tables_and_columns() {
         .collect();
     assert_eq!(actual_tables, expected_tables);
     assert_eq!(SNAPSHOT_COVERED_TABLES, REQUIRED_TABLES);
-    assert_eq!(actual_tables.len(), 20);
+    assert_eq!(actual_tables.len(), 21);
 
-    // Assert every single column of all 20 tables is accounted for (zero skipped).
-    let expected_col_counts: [(&str, usize); 20] = [
+    // Assert every single column of all 21 tables is accounted for (zero skipped).
+    let expected_col_counts: [(&str, usize); 21] = [
         ("check_results", 19),
         ("claims", 21),
         ("closing_finding_tests", 15),
@@ -1505,6 +1505,7 @@ fn replay_snapshot_zero_skip_lists_covers_all_11_schema_tables_and_columns() {
         ("task_evidence", 7),
         ("task_labels", 10),
         ("task_landings", 8),
+        ("task_questions", 15),
         ("tasks", 20),
     ];
     for (table, expected_cols) in expected_col_counts {
@@ -6915,4 +6916,205 @@ fn t101_closing_review_enforces_composite_finding_scope_identity_hygiene_and_prd
         replayed.canonical_snapshot().unwrap().state_sha256,
         live_sha
     );
+}
+
+#[test]
+fn t103_task_questions_replay_with_and_without_assumption_and_empty_history() {
+    use anvil_core::{TaskQuestionAnsweredData, TaskQuestionAskedData};
+
+    let dir = tempfile::tempdir().unwrap();
+    let state_dir = dir.path().join(".anvil-rs");
+    let t0 = ts("2026-12-20T12:00:00Z");
+    let store = Store::init(
+        &state_dir,
+        ProjectId::new("qa-replay").unwrap(),
+        "QA Replay",
+        actor("human:owner"),
+        t0,
+        EvidenceGatePolicy::default(),
+    )
+    .unwrap();
+
+    // Create one task and verify legacy/empty question history retains task history & reports 0 questions.
+    let tid = store
+        .add_small_task(
+            "Add retry helper",
+            "cargo test",
+            &[],
+            actor("agent:dev"),
+            t0,
+        )
+        .unwrap();
+    assert!(store.list_task_questions(None).unwrap().is_empty());
+    assert!(store.list_unanswered_questions().unwrap().is_empty());
+
+    let (empty_replayed, _) = Store::replay_from_empty(&state_dir).unwrap();
+    assert!(empty_replayed.list_task_questions(None).unwrap().is_empty());
+    assert_eq!(empty_replayed.list_tasks().unwrap().len(), 1);
+    assert_eq!(
+        empty_replayed.get_task(&tid).unwrap().title,
+        "Add retry helper"
+    );
+
+    // Claim task so we can bind claim_id on the asked questions.
+    let claim_id = ClaimId::new("CLM-qa-001").unwrap();
+    store
+        .claim_task(ClaimTaskInput {
+            claim_id: claim_id.clone(),
+            task_id: tid.clone(),
+            holder: actor("agent:dev"),
+            now: t0.checked_add_secs(1).unwrap(),
+            lease_ttl_secs: 3600,
+            max_claim_age_secs: 7200,
+            identity: ClaimIdentity::default(),
+        })
+        .unwrap();
+
+    // 1. Question WITH assumption, answered with owner disagreement and follow-up task ID.
+    let follow_up_id = TaskId::new("small:T002").unwrap();
+    store
+        .record_task_question_asked(
+            TaskQuestionAskedData {
+                question_id: "Q-1".to_owned(),
+                task_id: tid.clone(),
+                claim_id: Some(claim_id.clone()),
+                question: "Retry on HTTP 429?".to_owned(),
+                assumption: Some("Yes, exponential backoff up to 3 attempts.".to_owned()),
+                blocked_task: false,
+                branch: Some("feat/retry".to_owned()),
+            },
+            actor("agent:dev"),
+            t0.checked_add_secs(2).unwrap(),
+        )
+        .unwrap();
+    store
+        .record_task_question_answered(
+            TaskQuestionAnsweredData {
+                question_id: "Q-1".to_owned(),
+                task_id: tid.clone(),
+                answer: "Respect Retry-After header first.".to_owned(),
+                disagrees: true,
+                follow_up_task_id: Some(follow_up_id.clone()),
+            },
+            actor("human:owner"),
+            t0.checked_add_secs(3).unwrap(),
+        )
+        .unwrap();
+
+    // 2. Question WITHOUT assumption (blocked), answered without disagreement.
+    store
+        .record_task_question_asked(
+            TaskQuestionAskedData {
+                question_id: "Q-2".to_owned(),
+                task_id: tid.clone(),
+                claim_id: Some(claim_id.clone()),
+                question: "Which auth header should retry requests send?".to_owned(),
+                assumption: None,
+                blocked_task: true,
+                branch: Some("feat/retry".to_owned()),
+            },
+            actor("agent:dev"),
+            t0.checked_add_secs(4).unwrap(),
+        )
+        .unwrap();
+    assert_eq!(store.list_unanswered_questions().unwrap().len(), 1);
+    assert_eq!(
+        store.list_unanswered_questions().unwrap()[0].question_id,
+        "Q-2"
+    );
+
+    store
+        .record_task_question_answered(
+            TaskQuestionAnsweredData {
+                question_id: "Q-2".to_owned(),
+                task_id: tid.clone(),
+                answer: "Reuse Authorization bearer token.".to_owned(),
+                disagrees: false,
+                follow_up_task_id: None,
+            },
+            actor("human:owner"),
+            t0.checked_add_secs(5).unwrap(),
+        )
+        .unwrap();
+
+    // Duplicate question_id and double-answer must fail closed.
+    assert!(
+        store
+            .record_task_question_asked(
+                TaskQuestionAskedData {
+                    question_id: "Q-1".to_owned(),
+                    task_id: tid.clone(),
+                    claim_id: None,
+                    question: "Duplicate?".to_owned(),
+                    assumption: None,
+                    blocked_task: false,
+                    branch: None,
+                },
+                actor("agent:dev"),
+                t0.checked_add_secs(6).unwrap(),
+            )
+            .is_err()
+    );
+    assert!(
+        store
+            .record_task_question_answered(
+                TaskQuestionAnsweredData {
+                    question_id: "Q-1".to_owned(),
+                    task_id: tid.clone(),
+                    answer: "Second answer?".to_owned(),
+                    disagrees: false,
+                    follow_up_task_id: None,
+                },
+                actor("human:owner"),
+                t0.checked_add_secs(7).unwrap(),
+            )
+            .is_err()
+    );
+
+    // Replay from empty and verify exact once-only reconstruction & snapshot hash parity.
+    let live_sha = store.canonical_snapshot().unwrap().state_sha256;
+    let (replayed, _) = Store::replay_from_empty(&state_dir).unwrap();
+    assert_eq!(
+        replayed.canonical_snapshot().unwrap().state_sha256,
+        live_sha
+    );
+
+    let qs = replayed.list_task_questions(Some(&tid)).unwrap();
+    assert_eq!(qs.len(), 2);
+
+    assert_eq!(qs[0].question_id, "Q-1");
+    assert_eq!(qs[0].question, "Retry on HTTP 429?");
+    assert_eq!(
+        qs[0].assumption.as_deref(),
+        Some("Yes, exponential backoff up to 3 attempts.")
+    );
+    assert!(!qs[0].blocked_task);
+    assert_eq!(qs[0].asked_by, actor("agent:dev"));
+    assert_eq!(
+        qs[0].answer.as_deref(),
+        Some("Respect Retry-After header first.")
+    );
+    assert_eq!(qs[0].answered_by, Some(actor("human:owner")));
+    assert!(qs[0].disagrees);
+    assert_eq!(qs[0].follow_up_task_id.as_ref(), Some(&follow_up_id));
+
+    assert_eq!(qs[1].question_id, "Q-2");
+    assert_eq!(
+        qs[1].question,
+        "Which auth header should retry requests send?"
+    );
+    assert_eq!(qs[1].assumption, None);
+    assert!(qs[1].blocked_task);
+    assert_eq!(qs[1].branch.as_deref(), Some("feat/retry"));
+    assert_eq!(
+        qs[1].answer.as_deref(),
+        Some("Reuse Authorization bearer token.")
+    );
+    assert!(!qs[1].disagrees);
+    assert_eq!(qs[1].follow_up_task_id, None);
+    assert!(replayed.list_unanswered_questions().unwrap().is_empty());
+
+    // Read-only view agrees with replayed live store.
+    let ro = ReadOnlyStore::open(&state_dir).unwrap();
+    assert_eq!(ro.list_task_questions(Some(&tid)).unwrap(), qs);
 }

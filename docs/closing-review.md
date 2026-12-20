@@ -87,7 +87,7 @@ anvil-rs status
 anvil-rs prd show
 ```
 
-One shared read-only state model in [closing.rs](../crates/anvil-actions/src/closing.rs) exposes six delivery states consistently across CLI (`anvil-rs status`, `anvil-rs prd show`), MCP (`status`, `show_prd` — still 11 MCP tools with zero new tools), and Web Workbench (`GET /api/v2/repositories/{repository_id}/prds/{prd_id}`, `GET /api/v2/inbox`, `POST /api/v2/repositories/{repository_id}/prds/{prd_id}/closing-findings/{finding_id}/decision`):
+One shared read-only state model in [closing.rs](../crates/anvil-actions/src/closing.rs) exposes six delivery states consistently across CLI (`anvil-rs status`, `anvil-rs prd show`), MCP (`status`, `show_prd` — still 12 MCP tools with zero new closing tools), and Web Workbench (`GET /api/v2/repositories/{repository_id}/prds/{prd_id}`, `GET /api/v2/inbox`, `POST /api/v2/repositories/{repository_id}/prds/{prd_id}/closing-findings/{finding_id}/decision`):
 
 - `building` — Planned tasks are still in progress.
 - `waiting_to_land` — All planned tasks are `done`, waiting for their commits to merge onto `main`.

@@ -23,9 +23,10 @@ fn repo_root() -> PathBuf {
         .to_path_buf()
 }
 
-const EXPECTED_TOOLS: [&str; 11] = [
+const EXPECTED_TOOLS: [&str; 12] = [
     "add_task",
     "apply",
+    "ask",
     "claim",
     "get_packet",
     "get_task",

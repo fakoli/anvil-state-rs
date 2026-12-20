@@ -2015,6 +2015,7 @@ mod packet_context {
             requirements: Vec::new(),
             acceptance_criteria: task.acceptance_criteria,
             prior_refusals: Vec::new(),
+            questions: Vec::new(),
             likely_files: vec![],
             constraints: vec![],
             dependencies: vec![],

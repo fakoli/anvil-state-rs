@@ -599,6 +599,35 @@ pub struct ClaimTaskParams {
     pub actor: Option<String>,
 }
 
+/// Parameters for asking a question about a held task (CLI: `ask <task_id> <question> [--assume <answer>]`).
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+#[serde(deny_unknown_fields)]
+pub struct AskTaskParams {
+    /// Task ID you currently hold.
+    pub task_id: String,
+    /// Question for the project owner.
+    pub question: String,
+    /// Optional answer you will assume so work continues without blocking (CLI: `--assume`).
+    #[serde(default)]
+    pub assume: Option<String>,
+    /// Override the detected session ID for a session-bound claim (CLI: `--session-id`).
+    #[serde(default)]
+    pub session_id: Option<String>,
+    /// Working directory or repository root (CLI: `--cwd` / `--root`).
+    #[serde(default, alias = "root")]
+    pub cwd: Option<String>,
+    /// Explicit direct `.anvil-rs` state directory override (CLI: `--state-dir`).
+    #[serde(default)]
+    pub state_dir: Option<String>,
+    /// Target PRD partition (CLI: `--prd`).
+    #[serde(default)]
+    pub prd: Option<String>,
+    /// Actor identity (CLI: `--actor`).
+    #[serde(default)]
+    pub actor: Option<String>,
+}
+
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[schemars(crate = "rmcp::schemars")]
 #[serde(deny_unknown_fields)]
@@ -2136,6 +2165,50 @@ fn claim_output(result: claims::ClaimResult) -> Value {
         "dirty_paths": dirty_paths,
         "claim": mcp_claim(result.claim),
     })
+}
+
+pub(crate) fn handle_ask_task(
+    server: &AnvilMcpServer,
+    params: AskTaskParams,
+    now: Timestamp,
+) -> Result<Value, ToolError> {
+    let scope = ScopeArgs {
+        cwd: params.cwd.as_deref(),
+        state_dir: params.state_dir.as_deref(),
+        prd: params.prd.as_deref(),
+        actor: params.actor.as_deref(),
+        ..ScopeArgs::default()
+    };
+    let ws = resolve_workspace(server, &scope)?;
+    let store = Store::open(&ws.state_dir)?;
+    let prd_opt = effective_prd(scope.prd, server.env_lookup());
+    let task_id = resolve_task_id(&store, &params.task_id, prd_opt.as_deref())?;
+    let actor = resolve_actor(server, scope.actor, "agent")?;
+    let session = params
+        .session_id
+        .or_else(|| detect_session_id_from_env(server.env_lookup()));
+
+    let outcome = anvil_actions::questions::ask(
+        &store,
+        anvil_actions::questions::AskRequest {
+            task_id,
+            question: params.question,
+            assumption: params.assume,
+            actor,
+            session_id: session,
+            now,
+        },
+    )?;
+
+    Ok(json!({
+        "question_id": outcome.question_id,
+        "task_id": outcome.task_id,
+        "claim_id": outcome.claim_id,
+        "assumption": outcome.assumption,
+        "blocked_task": outcome.blocked_task,
+        "branch": outcome.branch,
+        "released_claim_id": outcome.released_claim_id,
+    }))
 }
 
 pub(crate) fn handle_release_task(

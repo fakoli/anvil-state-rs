@@ -121,6 +121,34 @@ pub struct PacketRefusalRef {
     pub recorded_at: Option<Timestamp>,
 }
 
+/// Question and optional owner reply rendered into a work packet (`v0.6-daily-use:T105`, `R005`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PacketQuestionRef {
+    /// Stable question identifier (for example, `Q-1`).
+    pub question_id: String,
+    /// Original question text.
+    pub question: String,
+    /// Optional working assumption supplied with `--assume`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assumption: Option<String>,
+    /// True when asking blocked the task and released its claim.
+    #[serde(default)]
+    pub blocked_task: bool,
+    /// Optional Git branch retained when blocking the task.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    /// Owner reply text, if answered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer: Option<String>,
+    /// True when the owner marked the reply as different from the assumption.
+    #[serde(default)]
+    pub disagrees: bool,
+    /// Optional follow-up small task ID created for a disagreement on a finished task.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub follow_up_task_id: Option<TaskId>,
+}
+
 /// Active claim metadata rendered into a work packet.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -170,6 +198,8 @@ pub struct WorkPacketInput {
     pub acceptance_criteria: Vec<String>,
     /// Earlier refusals (review rejections and failed checks) for this task (`R003`).
     pub prior_refusals: Vec<PacketRefusalRef>,
+    /// Questions and owner answers recorded for this task (`v0.6-daily-use:T105`, `R005`).
+    pub questions: Vec<PacketQuestionRef>,
     /// Declared likely files.
     pub likely_files: Vec<String>,
     /// Constraints / non-goals / implementation notes.
@@ -228,6 +258,9 @@ pub struct WorkPacketJson {
     /// Earlier refusals (review rejections and failed checks) for this task (`R003`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub prior_refusals: Vec<PacketRefusalRef>,
+    /// Questions and owner answers recorded for this task (`v0.6-daily-use:T105`, `R005`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub questions: Vec<PacketQuestionRef>,
     /// Likely modified files.
     pub likely_files: Vec<String>,
     /// Constraints / non-goals.
@@ -999,6 +1032,45 @@ fn render_packet(input: &WorkPacketInput, context: Option<PacketContext>) -> Wor
         lines.push(String::new());
     }
 
+    if !input.questions.is_empty() {
+        lines.push("## Questions and answers".to_owned());
+        lines.push(String::new());
+        for q in &input.questions {
+            let mut tags: Vec<String> = Vec::new();
+            if q.blocked_task {
+                tags.push("blocked".to_owned());
+            }
+            if let Some(ref branch) = q.branch {
+                tags.push(format!("branch: {}", sanitize_single_line(branch)));
+            }
+            if let Some(ref assumption) = q.assumption {
+                tags.push(format!("assumed: {}", sanitize_single_line(assumption)));
+            }
+            if q.answer.is_some() {
+                if q.disagrees {
+                    tags.push("answered, owner disagreed".to_owned());
+                } else {
+                    tags.push("answered".to_owned());
+                }
+            } else {
+                tags.push("open".to_owned());
+            }
+            if let Some(ref follow_up) = q.follow_up_task_id {
+                tags.push(format!("follow-up: {follow_up}"));
+            }
+            lines.push(format!(
+                "- **{}** ({}): {}",
+                sanitize_single_line(&q.question_id),
+                tags.join(", "),
+                sanitize_single_line(&q.question)
+            ));
+            if let Some(ref answer) = q.answer {
+                lines.push(format!("  - Answer: {}", sanitize_single_line(answer)));
+            }
+        }
+        lines.push(String::new());
+    }
+
     if !deps_completed.is_empty() {
         lines.push("## Dependencies (completed)".to_owned());
         lines.push(String::new());
@@ -1252,6 +1324,7 @@ fn render_packet(input: &WorkPacketInput, context: Option<PacketContext>) -> Wor
         acceptance_criteria: input.acceptance_criteria.clone(),
         uncovered_criteria,
         prior_refusals: bounded_refusals,
+        questions: input.questions.clone(),
         likely_files: input.likely_files.clone(),
         constraints,
         dependencies_completed: deps_completed,

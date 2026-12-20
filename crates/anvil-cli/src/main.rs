@@ -44,6 +44,8 @@ Everyday commands
   submit            Run checks and submit evidence
   apply             Record a review decision
   release           Release a claim
+  ask               Ask a question about a held task
+  answer            Answer an open question
 
 Other commands
   doctor            Diagnose workspace health
@@ -275,9 +277,9 @@ mod tests {
         assert_eq!(
             registered,
             [
-                "add", "apply", "claim", "doctor", "hook", "init", "install", "list", "mcp",
-                "next", "packet", "plan", "prd", "release", "show", "snapshot", "status", "submit",
-                "web"
+                "add", "answer", "apply", "ask", "claim", "doctor", "hook", "init", "install",
+                "list", "mcp", "next", "packet", "plan", "prd", "release", "show", "snapshot",
+                "status", "submit", "web"
             ]
         );
         for command in root.get_subcommands() {

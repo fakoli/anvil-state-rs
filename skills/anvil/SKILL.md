@@ -26,4 +26,4 @@ No Python state migration is available. Only the owner switches trackers manuall
 
 The installer copies this page into the project's `CLAUDE.md` for Claude Code or `AGENTS.md` for Codex, Pi and Antigravity unless you pass `--no-instructions`. It keeps records in `~/.anvil-rs` or `ANVIL_RS_HOME` and uses the backup suffix `.anvil-rs-bak`.
 
-The `anvil-rs` server offers 11 MCP tools. They are `status`, `list_tasks`, `get_task`, `add_task`, `claim`, `get_packet`, `submit`, `apply`, `release`, `parse_prd` and `show_prd`.
+The `anvil-rs` server offers 12 MCP tools. They are `status`, `list_tasks`, `get_task`, `add_task`, `claim`, `get_packet`, `submit`, `apply`, `ask`, `release`, `parse_prd` and `show_prd`.

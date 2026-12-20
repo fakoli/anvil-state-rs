@@ -6385,7 +6385,9 @@ fn gap_surface_5_help_lists_everyday_commands_first_and_keeps_a_bounded_surface(
             "packet",
             "submit",
             "apply",
-            "release"
+            "release",
+            "ask",
+            "answer"
         ]
     );
     let secondary = rows(other.split("Options:").next().unwrap());
@@ -11108,5 +11110,176 @@ Verify deterministic wave and stacked PR slice grouping.
     assert!(
         text.contains("waves-test:T001 -> waves-test:T002"),
         "{text}"
+    );
+}
+
+#[test]
+fn t105_cli_ask_answer_status_and_packet_round_trip() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path();
+    let (ok, _, stdout, stderr) = run_cli_with_env(
+        Some(repo),
+        &[],
+        &["--json", "init", "--name", "qa-cli", "--layout", "local"],
+    );
+    assert!(ok, "init failed: {stdout} {stderr}");
+
+    // Add two small tasks so `next` can offer other work after task 1 is blocked by `ask`.
+    let (ok, t1_val, stdout, stderr) = run_cli_with_env(
+        Some(repo),
+        &[],
+        &[
+            "--json",
+            "add",
+            "Add auth header",
+            "--check",
+            "cargo test",
+            "--file",
+            "src/auth.rs",
+        ],
+    );
+    assert!(ok, "add t1 failed: {stdout} {stderr}");
+    let t1 = t1_val["data"]["task_id"].as_str().unwrap().to_owned();
+
+    let (ok, t2_val, stdout, stderr) = run_cli_with_env(
+        Some(repo),
+        &[],
+        &[
+            "--json",
+            "add",
+            "Add metrics counter",
+            "--check",
+            "cargo test",
+            "--file",
+            "src/metrics.rs",
+        ],
+    );
+    assert!(ok, "add t2 failed: {stdout} {stderr}");
+    let t2 = t2_val["data"]["task_id"].as_str().unwrap().to_owned();
+
+    // Claim t1 as agent:alice.
+    let (ok, _, stdout, stderr) = run_cli_with_env(
+        Some(repo),
+        &[],
+        &["--json", "--actor", "agent:alice", "claim", &t1],
+    );
+    assert!(ok, "claim t1 failed: {stdout} {stderr}");
+
+    // 1. Non-holder agent:bob rejected with holder's name.
+    let (ok, err_val, stdout, stderr) = run_cli_with_env(
+        Some(repo),
+        &[],
+        &[
+            "--json",
+            "--actor",
+            "agent:bob",
+            "ask",
+            &t1,
+            "Which header?",
+        ],
+    );
+    assert!(!ok, "non-holder ask should fail: {stdout} {stderr}");
+    assert!(
+        err_val["error"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("agent:alice"),
+        "expected holder name in error: {err_val}"
+    );
+
+    // 2. Holder asks WITHOUT --assume -> blocks task, releases claim, `next` offers t2.
+    let (ok, ask1_val, stdout, stderr) = run_cli_with_env(
+        Some(repo),
+        &[],
+        &[
+            "--json",
+            "--actor",
+            "agent:alice",
+            "ask",
+            &t1,
+            "Which auth header should requests send?",
+        ],
+    );
+    assert!(ok, "ask without --assume failed: {stdout} {stderr}");
+    let q1 = ask1_val["data"]["question_id"].as_str().unwrap().to_owned();
+    assert_eq!(ask1_val["data"]["blocked_task"], true);
+    assert!(ask1_val["data"]["released_claim_id"].is_string());
+
+    // `status` lists open question Q-1.
+    let status_text = lookup_text(repo, &["status"]);
+    assert!(status_text.contains("Open questions (1):"), "{status_text}");
+    assert!(status_text.contains(&q1), "{status_text}");
+
+    // `next` offers t2 while t1 is blocked waiting for owner reply.
+    let (ok, next_val, stdout, stderr) = run_cli_with_env(Some(repo), &[], &["--json", "next"]);
+    assert!(ok, "next failed: {stdout} {stderr}");
+    assert_eq!(
+        next_val["data"]["task"]["task_id"].as_str(),
+        Some(t2.as_str())
+    );
+
+    // 3. Owner answers Q-1 -> task returns to ready, packet displays question and answer!
+    let (ok, ans1_val, stdout, stderr) = run_cli_with_env(
+        Some(repo),
+        &[],
+        &[
+            "--json",
+            "--actor",
+            "human:owner",
+            "answer",
+            &q1,
+            "Use Authorization bearer token.",
+        ],
+    );
+    assert!(ok, "answer failed: {stdout} {stderr}");
+    assert_eq!(ans1_val["data"]["reopened_to_ready"], true);
+
+    let (ok, pkt_val, stdout, stderr) =
+        run_cli_with_env(Some(repo), &[], &["--json", "packet", &t1]);
+    assert!(ok, "packet failed: {stdout} {stderr}");
+    let pkt_md = pkt_val["data"]["markdown"].as_str().unwrap();
+    assert!(pkt_md.contains("## Questions and answers"), "{pkt_md}");
+    assert!(
+        pkt_md.contains("Which auth header should requests send?"),
+        "{pkt_md}"
+    );
+    assert!(
+        pkt_md.contains("Use Authorization bearer token."),
+        "{pkt_md}"
+    );
+
+    // 4. Ask WITH --assume on t2 keeps claim open and remains visible in status.
+    let (ok, _, stdout, stderr) = run_cli_with_env(
+        Some(repo),
+        &[],
+        &["--json", "--actor", "agent:bob", "claim", &t2],
+    );
+    assert!(ok, "claim t2 failed: {stdout} {stderr}");
+    let (ok, ask2_val, stdout, stderr) = run_cli_with_env(
+        Some(repo),
+        &[],
+        &[
+            "--json",
+            "--actor",
+            "agent:bob",
+            "ask",
+            &t2,
+            "Export counter as gauge or counter?",
+            "--assume",
+            "Counter",
+        ],
+    );
+    assert!(ok, "ask with --assume failed: {stdout} {stderr}");
+    let q2 = ask2_val["data"]["question_id"].as_str().unwrap().to_owned();
+    assert_eq!(ask2_val["data"]["blocked_task"], false);
+    assert!(ask2_val["data"]["released_claim_id"].is_null());
+
+    // Open question remains visible in status and packet!
+    let (ok, status_val, _, _) = run_cli_with_env(Some(repo), &[], &["--json", "status"]);
+    assert!(ok);
+    assert_eq!(status_val["data"]["open_question_count"], 1);
+    assert_eq!(
+        status_val["data"]["open_questions"][0]["question_id"].as_str(),
+        Some(q2.as_str())
     );
 }

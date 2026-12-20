@@ -14,6 +14,7 @@ pub mod closing;
 pub mod findings;
 pub mod judge;
 pub mod plan;
+pub mod questions;
 pub mod release;
 pub mod submit;
 pub mod workspace;

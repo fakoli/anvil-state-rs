@@ -528,6 +528,49 @@ pub struct TaskLandingView {
     pub event_seq: u64,
 }
 
+/// Materialized task question and optional owner answer covering every column of `task_questions` (`v0.6-daily-use:T103`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskQuestionView {
+    /// Stable unique question identifier.
+    pub question_id: String,
+    /// Owning task identifier.
+    pub task_id: TaskId,
+    /// Active claim identifier held when the question was asked, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claim_id: Option<ClaimId>,
+    /// Actor who recorded the question.
+    pub asked_by: ActorId,
+    /// UTC timestamp when the question was recorded.
+    pub asked_at: Timestamp,
+    /// Question text.
+    pub question: String,
+    /// Optional working assumption supplied via `--assume`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assumption: Option<String>,
+    /// True when asking blocked the task (no assumption).
+    pub blocked_task: bool,
+    /// Optional Git branch retained when blocking the task.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    /// Owner's reply text, if answered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer: Option<String>,
+    /// Actor who recorded the reply, if answered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answered_by: Option<ActorId>,
+    /// UTC timestamp when the reply was recorded, if answered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answered_at: Option<Timestamp>,
+    /// True when the owner marked the reply as differing from the assumption (`R006`).
+    pub disagrees: bool,
+    /// Optional follow-up small task ID created when a finished task received a disagreement reply.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub follow_up_task_id: Option<TaskId>,
+    /// Event sequence number of the latest event touching this question.
+    pub event_seq: u64,
+}
+
 /// Materialized closing review record covering every column of `closing_reviews` (`v0.6-delivery-closing:T101`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -740,6 +783,9 @@ pub struct CanonicalStateDocument {
     /// All recorded task landings sorted by `task_id`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub task_landings: Vec<TaskLandingView>,
+    /// All recorded task questions sorted by `(event_seq, question_id)`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub task_questions: Vec<TaskQuestionView>,
     /// All recorded closing reviews sorted by `(event_seq, review_id)`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub closing_reviews: Vec<ClosingReviewView>,

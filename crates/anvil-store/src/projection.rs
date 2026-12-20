@@ -25,7 +25,7 @@ use crate::snapshot::{
     ClosingReviewView, ConflictLockView, EventIndexView, EvidenceAttemptView, EvidenceRecordView,
     PendingCheckView, PrdEligibility, PrdPrerequisiteGraph, PrdRequirementStatus,
     PrdRequirementView, PrdRevisionView, PrdView, ProgressView, ProjectStatus, TaskLabelView,
-    TaskLandingView, TaskView, UnmetPrdPrerequisite,
+    TaskLandingView, TaskQuestionView, TaskView, UnmetPrdPrerequisite,
 };
 
 // A task-created event owns this partition. No PRD or approval event is
@@ -2004,6 +2004,74 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
                     seq_i64,
                 ],
             )?;
+        }
+        EventPayload::TaskQuestionAsked(data) => {
+            if data.question_id.trim().is_empty() || data.question.trim().is_empty() {
+                return Err(projection_invariant(
+                    event.seq,
+                    "task_question_asked requires non-empty question_id and question",
+                ));
+            }
+            if data
+                .assumption
+                .as_deref()
+                .is_some_and(|a| a.trim().is_empty())
+            {
+                return Err(projection_invariant(
+                    event.seq,
+                    "task_question_asked assumption must be non-empty when present",
+                ));
+            }
+            tx.execute(
+                "INSERT INTO task_questions (
+                    question_id, task_id, claim_id, asked_by, asked_at,
+                    question, assumption, blocked_task, branch,
+                    answer, answered_by, answered_at, disagrees, follow_up_task_id, event_seq
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL, NULL, NULL, 0, NULL, ?10)",
+                params![
+                    &data.question_id,
+                    data.task_id.as_str(),
+                    data.claim_id.as_ref().map(ClaimId::as_str),
+                    event.actor.as_str(),
+                    &ts_str,
+                    &data.question,
+                    data.assumption.as_deref(),
+                    i64::from(data.blocked_task),
+                    data.branch.as_deref(),
+                    seq_i64,
+                ],
+            )?;
+        }
+        EventPayload::TaskQuestionAnswered(data) => {
+            if data.question_id.trim().is_empty() || data.answer.trim().is_empty() {
+                return Err(projection_invariant(
+                    event.seq,
+                    "task_question_answered requires non-empty question_id and answer",
+                ));
+            }
+            let updated = tx.execute(
+                "UPDATE task_questions
+                 SET answer = ?1,
+                     answered_by = ?2,
+                     answered_at = ?3,
+                     disagrees = ?4,
+                     follow_up_task_id = ?5,
+                     event_seq = ?6
+                 WHERE question_id = ?7
+                   AND task_id = ?8
+                   AND answer IS NULL",
+                params![
+                    &data.answer,
+                    event.actor.as_str(),
+                    &ts_str,
+                    i64::from(data.disagrees),
+                    data.follow_up_task_id.as_ref().map(TaskId::as_str),
+                    seq_i64,
+                    &data.question_id,
+                    data.task_id.as_str(),
+                ],
+            )?;
+            expect_one_row(updated, event.seq, "task_question_answered")?;
         }
         EventPayload::ClosingReviewRecorded(data) => {
             if data.review_id.trim().is_empty() || data.result_key.trim().is_empty() {
@@ -4358,6 +4426,100 @@ pub(crate) fn list_task_landings(
     Ok(out)
 }
 
+const TASK_QUESTION_COLS: &str = "question_id, task_id, claim_id, asked_by, asked_at, question, assumption, blocked_task, branch, answer, answered_by, answered_at, disagrees, follow_up_task_id, event_seq";
+
+fn parse_task_question_row(row: &Row<'_>) -> Result<TaskQuestionView, StoreError> {
+    let question_id: String = row.get(0)?;
+    let raw_tid: String = row.get(1)?;
+    let raw_cid: Option<String> = row.get(2)?;
+    let raw_asked_by: String = row.get(3)?;
+    let raw_asked_at: String = row.get(4)?;
+    let question: String = row.get(5)?;
+    let assumption: Option<String> = row.get(6)?;
+    let blocked_i: i64 = row.get(7)?;
+    let branch: Option<String> = row.get(8)?;
+    let answer: Option<String> = row.get(9)?;
+    let raw_answered_by: Option<String> = row.get(10)?;
+    let raw_answered_at: Option<String> = row.get(11)?;
+    let disagrees_i: i64 = row.get(12)?;
+    let raw_follow_up: Option<String> = row.get(13)?;
+    let seq_i: i64 = row.get(14)?;
+    Ok(TaskQuestionView {
+        question_id,
+        task_id: TaskId::new(raw_tid)?,
+        claim_id: raw_cid.map(ClaimId::new).transpose()?,
+        asked_by: ActorId::new(raw_asked_by)?,
+        asked_at: Timestamp::parse_rfc3339_z(&raw_asked_at)?,
+        question,
+        assumption,
+        blocked_task: blocked_i != 0,
+        branch,
+        answer,
+        answered_by: raw_answered_by.map(ActorId::new).transpose()?,
+        answered_at: raw_answered_at
+            .as_deref()
+            .map(Timestamp::parse_rfc3339_z)
+            .transpose()?,
+        disagrees: disagrees_i != 0,
+        follow_up_task_id: raw_follow_up.map(TaskId::new).transpose()?,
+        event_seq: u64::try_from(seq_i).map_err(|err| {
+            StoreError::InvalidSchema(format!("negative task_questions.event_seq: {err}"))
+        })?,
+    })
+}
+
+/// Look up a single task question globally by `question_id`.
+pub(crate) fn get_task_question(
+    conn: &Connection,
+    question_id: &str,
+) -> Result<Option<TaskQuestionView>, StoreError> {
+    if !table_exists(conn, "task_questions")? {
+        return Ok(None);
+    }
+    let sql = format!("SELECT {TASK_QUESTION_COLS} FROM task_questions WHERE question_id = ?1");
+    let mut rows = collect_rows(conn, &sql, params![question_id], parse_task_question_row)?;
+    Ok(rows.pop())
+}
+
+/// List recorded task questions (optionally filtered to `task_id`), ordered by `(event_seq, question_id)`.
+pub(crate) fn list_task_questions(
+    conn: &Connection,
+    task_id: Option<&TaskId>,
+) -> Result<Vec<TaskQuestionView>, StoreError> {
+    if !table_exists(conn, "task_questions")? {
+        return Ok(Vec::new());
+    }
+    if let Some(tid) = task_id {
+        let sql = format!(
+            "SELECT {TASK_QUESTION_COLS} FROM task_questions
+             WHERE task_id = ?1
+             ORDER BY event_seq ASC, question_id ASC"
+        );
+        collect_rows(conn, &sql, params![tid.as_str()], parse_task_question_row)
+    } else {
+        let sql = format!(
+            "SELECT {TASK_QUESTION_COLS} FROM task_questions
+             ORDER BY event_seq ASC, question_id ASC"
+        );
+        collect_rows(conn, &sql, [], parse_task_question_row)
+    }
+}
+
+/// List unanswered task questions ordered by `(event_seq, question_id)`.
+pub(crate) fn list_unanswered_questions(
+    conn: &Connection,
+) -> Result<Vec<TaskQuestionView>, StoreError> {
+    if !table_exists(conn, "task_questions")? {
+        return Ok(Vec::new());
+    }
+    let sql = format!(
+        "SELECT {TASK_QUESTION_COLS} FROM task_questions
+         WHERE answer IS NULL
+         ORDER BY event_seq ASC, question_id ASC"
+    );
+    collect_rows(conn, &sql, [], parse_task_question_row)
+}
+
 /// Build an atomic MVCC point-in-time canonical snapshot covering every projected v2 table
 /// in one read view. A savepoint also works inside a caller's pinned read transaction.
 pub(crate) fn build_canonical_snapshot(
@@ -4380,6 +4542,7 @@ pub(crate) fn build_canonical_snapshot(
         check_results: list_check_results(&tx, None)?,
         task_labels: list_task_labels(&tx, None)?,
         task_landings: list_task_landings(&tx, None)?,
+        task_questions: list_task_questions(&tx, None)?,
         closing_reviews: list_closing_reviews(&tx, None)?,
         closing_review_attempts: list_closing_review_attempts(&tx, None)?,
         closing_findings: list_closing_findings(&tx, None)?,

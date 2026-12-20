@@ -93,6 +93,7 @@ pub const REQUIRED_TABLES: &[&str] = &[
     "task_evidence",
     "task_labels",
     "task_landings",
+    "task_questions",
     "tasks",
 ];
 
@@ -108,6 +109,7 @@ const ADDITIVE_V2_TABLES: &[&str] = &[
     "pending_checks",
     "task_labels",
     "task_landings",
+    "task_questions",
 ];
 
 macro_rules! closing_v2_tables_ddl {
@@ -308,6 +310,30 @@ CREATE TABLE IF NOT EXISTS task_landings (
     recorded_at        TEXT NOT NULL,
     event_seq          INTEGER NOT NULL CHECK (event_seq >= 1)
 );
+
+CREATE TABLE IF NOT EXISTS task_questions (
+    question_id       TEXT PRIMARY KEY,
+    task_id           TEXT NOT NULL REFERENCES tasks(task_id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+    claim_id          TEXT REFERENCES claims(claim_id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+    asked_by          TEXT NOT NULL,
+    asked_at          TEXT NOT NULL,
+    question          TEXT NOT NULL,
+    assumption        TEXT,
+    blocked_task      INTEGER NOT NULL DEFAULT 0 CHECK (blocked_task IN (0, 1)),
+    branch            TEXT,
+    answer            TEXT,
+    answered_by       TEXT,
+    answered_at       TEXT,
+    disagrees         INTEGER NOT NULL DEFAULT 0 CHECK (disagrees IN (0, 1)),
+    follow_up_task_id TEXT,
+    event_seq         INTEGER NOT NULL CHECK (event_seq >= 1)
+);
+
+CREATE INDEX IF NOT EXISTS idx_task_questions_task
+    ON task_questions(task_id, event_seq);
+
+CREATE INDEX IF NOT EXISTS idx_task_questions_unanswered
+    ON task_questions(answer, event_seq) WHERE answer IS NULL;
 "#,
     closing_v2_tables_ddl!(),
 );
@@ -636,6 +662,30 @@ CREATE TABLE IF NOT EXISTS task_landings (
     recorded_at        TEXT NOT NULL,
     event_seq          INTEGER NOT NULL CHECK (event_seq >= 1)
 );
+
+CREATE TABLE IF NOT EXISTS task_questions (
+    question_id       TEXT PRIMARY KEY,
+    task_id           TEXT NOT NULL REFERENCES tasks(task_id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+    claim_id          TEXT REFERENCES claims(claim_id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+    asked_by          TEXT NOT NULL,
+    asked_at          TEXT NOT NULL,
+    question          TEXT NOT NULL,
+    assumption        TEXT,
+    blocked_task      INTEGER NOT NULL DEFAULT 0 CHECK (blocked_task IN (0, 1)),
+    branch            TEXT,
+    answer            TEXT,
+    answered_by       TEXT,
+    answered_at       TEXT,
+    disagrees         INTEGER NOT NULL DEFAULT 0 CHECK (disagrees IN (0, 1)),
+    follow_up_task_id TEXT,
+    event_seq         INTEGER NOT NULL CHECK (event_seq >= 1)
+);
+
+CREATE INDEX IF NOT EXISTS idx_task_questions_task
+    ON task_questions(task_id, event_seq);
+
+CREATE INDEX IF NOT EXISTS idx_task_questions_unanswered
+    ON task_questions(answer, event_seq) WHERE answer IS NULL;
 "#,
     closing_v2_tables_ddl!(),
 );

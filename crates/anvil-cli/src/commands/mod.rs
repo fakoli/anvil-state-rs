@@ -1,6 +1,7 @@
 //! Command dispatcher and root-level commands (`init`, `status`, `snapshot`, `hook`).
 
 pub mod prd;
+pub mod questions;
 pub mod tasks;
 
 use std::collections::BTreeMap;
@@ -17,6 +18,7 @@ use clap::{Args, Subcommand, ValueEnum};
 use serde_json::{Value, json};
 
 use self::prd::{PlanArgs, PrdAction, PrdArgs, handle_plan, handle_prd};
+use self::questions::{AnswerArgs, AskArgs, handle_answer, handle_ask};
 use self::tasks::{
     AddArgs, ApplyArgs, ClaimArgs, ListArgs, PacketArgs, ReleaseArgs, ShowArgs, SubmitArgs,
     handle_add, handle_apply, handle_claim, handle_list, handle_next, handle_packet,
@@ -127,6 +129,10 @@ pub enum Commands {
     Apply(Box<ApplyArgs>),
     /// Release a claim or force a handoff with a reason.
     Release(ReleaseArgs),
+    /// Ask a question about a held task.
+    Ask(AskArgs),
+    /// Answer an open question.
+    Answer(AnswerArgs),
     /// Diagnose workspace health without writing.
     Doctor(DoctorArgs),
     /// Create or restore a verified backup.
@@ -197,6 +203,8 @@ pub const fn command_label(cmd: &Commands) -> &'static str {
         Commands::Claim(_) => "claim",
 
         Commands::Release(_) => "release",
+        Commands::Ask(_) => "ask",
+        Commands::Answer(_) => "answer",
         Commands::Packet(_) => "packet",
         Commands::Submit(_) => "submit",
         Commands::Apply(_) => "apply",
@@ -611,6 +619,8 @@ pub fn dispatch(command: Commands, global: &GlobalOpts) -> Result<CommandOutput,
                 Commands::Add(args) => handle_add(args, global, &ws, now)?,
                 Commands::Claim(args) => handle_claim(args, global, &ws, now)?,
                 Commands::Release(args) => handle_release(args, global, &ws, now)?,
+                Commands::Ask(args) => handle_ask(args, global, &ws, now)?,
+                Commands::Answer(args) => handle_answer(args, global, &ws, now)?,
                 Commands::Packet(args) => handle_packet(args, global, &ws, now)?,
                 Commands::Submit(args) => handle_submit(args, global, &ws, now)?,
                 Commands::Apply(args) => handle_apply(*args, global, &ws, now)?,
@@ -952,6 +962,24 @@ fn handle_status(
         }
     }
 
+    let open_questions = store.list_unanswered_questions().unwrap_or_default();
+    if !open_questions.is_empty() {
+        text.push_str(&format!("\nOpen questions ({}):", open_questions.len()));
+        for q in &open_questions {
+            let mode = if q.blocked_task {
+                "blocked"
+            } else if q.assumption.is_some() {
+                "assumed"
+            } else {
+                "open"
+            };
+            text.push_str(&format!(
+                "\n  - {} ({}, {mode}): {}",
+                q.question_id, q.task_id, q.question
+            ));
+        }
+    }
+
     if !recovered_checks.is_empty() {
         text.push_str(&format!("\nRecovered checks ({}):", recovered_checks.len()));
         for rec in &recovered_checks {
@@ -1000,6 +1028,8 @@ fn handle_status(
         "prds": prd_entries,
         "notices": open_notices,
         "open_notice_count": open_notices.len(),
+        "open_questions": open_questions,
+        "open_question_count": open_questions.len(),
         "pending_checks": pending_checks,
         "check_results": check_results,
         "recovered_checks": recovered_checks,

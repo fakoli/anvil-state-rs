@@ -92,9 +92,10 @@ pub use models::{
     PrdStatus, PrdStatusChangedData, ProgressAttestedData, ProjectInitializedData, ProofKind,
     RawClosingFinding, RawClosingReport, RawClosingRequirement, RawClosingRequirementStatus,
     TaskCheckAddedData, TaskClaimedData, TaskCompletedData, TaskCreatedData, TaskLabelRecordedData,
-    TaskLandedRecordedData, TaskOrigin, TaskReviewedData, TaskRevisedData, TaskStatus,
-    TaskStatusChangedData, VerificationContract, VerificationRecordedData, VerifiedCommandResult,
-    VerifiedProof, WorktreeKind, parse_untrusted_closing_report, validate_check_env_key,
+    TaskLandedRecordedData, TaskOrigin, TaskQuestionAnsweredData, TaskQuestionAskedData,
+    TaskReviewedData, TaskRevisedData, TaskStatus, TaskStatusChangedData, VerificationContract,
+    VerificationRecordedData, VerifiedCommandResult, VerifiedProof, WorktreeKind,
+    parse_untrusted_closing_report, validate_check_env_key,
 };
 pub use notices::{
     MAX_NOTICE_AUDIENCE_BYTES, MAX_NOTICE_CODE_BYTES, MAX_NOTICE_FILE_BYTES, MAX_NOTICE_LOSS_BYTES,
@@ -108,10 +109,10 @@ pub use packets::{
     ATTEMPT_VIEW_SCHEMA_ID, AttemptClaimSnapshot, AttemptEvidenceSnapshot, AttemptView,
     AttemptViewInput, DOMAIN_ATTEMPT_VIEW, DOMAIN_EVIDENCE_PREFLIGHT, EVIDENCE_PREFLIGHT_SCHEMA_ID,
     MAX_REFUSAL_OUTPUT_BYTES, PacketClaimRef, PacketDecisionRef, PacketDependencyRef, PacketError,
-    PacketRefusalRef, PacketRequirementRef, PacketVariant, RequiredProofSpec, WorkPacket,
-    WorkPacketInput, WorkPacketJson, closing_finding_marker, closing_review_repair_description,
-    format_closing_cherry_pick_instruction, relevant_assumptions, render_attempt_view,
-    render_work_packet,
+    PacketQuestionRef, PacketRefusalRef, PacketRequirementRef, PacketVariant, RequiredProofSpec,
+    WorkPacket, WorkPacketInput, WorkPacketJson, closing_finding_marker,
+    closing_review_repair_description, format_closing_cherry_pick_instruction,
+    relevant_assumptions, render_attempt_view, render_work_packet,
 };
 pub use prd_parser::{
     ArtifactAssertion, ArtifactFormat, AssertionValue, DOMAIN_PRD_MATERIAL,

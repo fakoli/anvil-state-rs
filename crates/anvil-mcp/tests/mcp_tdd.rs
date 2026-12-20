@@ -583,7 +583,7 @@ async fn schema_parameters_match_cli_flags_and_reject_unknown_fields() {
     let mut client = LiveMcpClient::spawn(cfg, env).await;
 
     let tools = client.list_tools().await;
-    assert_eq!(tools.len(), 11);
+    assert_eq!(tools.len(), 12);
 
     let schemas_by_name: BTreeMap<String, Value> = tools
         .into_iter()
@@ -629,6 +629,19 @@ async fn schema_parameters_match_cli_flags_and_reject_unknown_fields() {
                 "prd",
                 "actor",
                 "acknowledge_release",
+            ],
+        ),
+        (
+            "ask",
+            &[
+                "task_id",
+                "question",
+                "assume",
+                "session_id",
+                "cwd",
+                "state_dir",
+                "prd",
+                "actor",
             ],
         ),
         (
@@ -3651,7 +3664,7 @@ async fn gap_surface_6_add_task_exposes_checked_unplanned_work_in_every_task_vie
         tools.iter().any(|tool| tool["name"] == "add_task"),
         "missing add_task"
     );
-    assert_eq!(tools.len(), 11);
+    assert_eq!(tools.len(), 12);
     for invalid in [
         json!({"title":"No check"}),
         json!({"title":"Duplicate","check":"cargo test","task_id":"T001"}),
@@ -5495,7 +5508,7 @@ async fn t005_mcp_status_and_show_prd_expose_all_delivery_states_and_zero_new_to
     )
     .await;
 
-    // AC2: MCP tool inventory reports zero new tools (still 11), and `submit` schema has no closing/known-problem fields.
+    // AC2: MCP tool inventory reports zero new closing tools, and `submit` schema has no closing/known-problem fields.
     let tools = client.list_tools().await;
     assert_eq!(
         tools.len(),
@@ -5982,5 +5995,197 @@ Core feature.\n\n\
     assert_eq!(ro_show["delivery"]["state"], "delivered");
 
     closing_client.shutdown().await;
+    client.shutdown().await;
+}
+
+#[tokio::test]
+async fn t003_mcp_ask_matches_cli_error_blocking_and_owner_followup_rules() {
+    let (_tmp, home, repo_dir, mut env_map) = make_repo_and_home();
+    let state_dir = init_fixture(&repo_dir, &home);
+    let now = Timestamp::parse_rfc3339_z("2026-12-20T12:00:00Z").unwrap();
+    let store = Store::open(&state_dir).unwrap();
+
+    let t1 = store
+        .add_small_task(
+            "Add auth header",
+            "cargo test",
+            &["src/auth.rs".to_owned()],
+            ActorId::new("human:owner").unwrap(),
+            now,
+        )
+        .unwrap();
+    let t2 = store
+        .add_small_task(
+            "Add cache metric",
+            "cargo test",
+            &["src/cache.rs".to_owned()],
+            ActorId::new("human:owner").unwrap(),
+            now,
+        )
+        .unwrap();
+
+    env_map.insert("ANVIL_ACTOR".to_owned(), "agent:alice".to_owned());
+    let mut client = LiveMcpClient::spawn(
+        McpServerConfig {
+            project_root: Some(repo_dir.clone()),
+            ..Default::default()
+        },
+        env_map,
+    )
+    .await;
+
+    // Claim t1 as agent:alice via MCP.
+    let _ = client
+        .call_ok(
+            "claim",
+            json!({"task_id": t1.as_str(), "actor": "agent:alice"}),
+        )
+        .await;
+
+    // 1. Non-holder agent:bob rejected with same ClaimNotHolder error naming holder.
+    let err = client
+        .call_tool_err(
+            "ask",
+            json!({"task_id": t1.as_str(), "question": "Which header?", "actor": "agent:bob"}),
+        )
+        .await;
+    assert_eq!(err["code"].as_str(), Some("claim_not_holder"));
+    assert!(
+        err["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("agent:alice"),
+        "expected holder name in MCP error: {err}"
+    );
+    assert!(store.list_task_questions(Some(&t1)).unwrap().is_empty());
+
+    // 2. Ask WITHOUT assume via MCP blocks task, releases claim; owner answer via shared action restores readiness.
+    let asked = client
+        .call_ok(
+            "ask",
+            json!({"task_id": t1.as_str(), "question": "Bearer or Basic auth?", "actor": "agent:alice"}),
+        )
+        .await;
+    let q1 = asked["question_id"].as_str().unwrap().to_owned();
+    assert_eq!(asked["blocked_task"], true);
+    assert!(asked["released_claim_id"].is_string());
+    assert_eq!(store.get_task(&t1).unwrap().status, TaskStatus::Blocked);
+
+    let answered = anvil_actions::questions::answer(
+        &store,
+        anvil_actions::questions::AnswerRequest {
+            question_id: q1.clone(),
+            answer: "Use Bearer token.".to_owned(),
+            disagrees: false,
+            actor: ActorId::new("human:owner").unwrap(),
+            now: now.checked_add_secs(5).unwrap(),
+        },
+    )
+    .unwrap();
+    assert!(answered.reopened_to_ready);
+    assert_eq!(store.get_task(&t1).unwrap().status, TaskStatus::Ready);
+
+    // Packet returned via MCP shows the question and owner's answer.
+    let pkt = client
+        .call_ok("get_packet", json!({"task_id": t1.as_str()}))
+        .await;
+    let md = pkt["markdown"].as_str().unwrap();
+    assert!(md.contains("## Questions and answers"), "{md}");
+    assert!(md.contains("Bearer or Basic auth?"), "{md}");
+    assert!(md.contains("Use Bearer token."), "{md}");
+
+    // 3. Ask WITH assume on t2, finish t2, then owner disagree creates exactly 1 follow-up task; agreeing creates none.
+    let claim2 = client
+        .call_ok(
+            "claim",
+            json!({"task_id": t2.as_str(), "actor": "agent:alice"}),
+        )
+        .await;
+    let cid2 = ClaimId::new(claim2["claim"]["claim_id"].as_str().unwrap()).unwrap();
+    let q_agree = client
+        .call_ok(
+            "ask",
+            json!({"task_id": t2.as_str(), "question": "Monotonic counter?", "assume": "Yes", "actor": "agent:alice"}),
+        )
+        .await;
+    let q_disagree = client
+        .call_ok(
+            "ask",
+            json!({"task_id": t2.as_str(), "question": "Reset on restart?", "assume": "Persist to disk", "actor": "agent:alice"}),
+        )
+        .await;
+    assert_eq!(q_agree["blocked_task"], false);
+    assert_eq!(q_disagree["blocked_task"], false);
+
+    use anvil_core::{CheckCompletedData, CheckOutcomeKind, CheckReuseInputs};
+    let reuse_inputs = CheckReuseInputs {
+        tree: "b".repeat(40),
+        command: "cargo test".to_owned(),
+        working_dir_rel: ".".to_owned(),
+        os: "linux-x86_64".to_owned(),
+        program_version: "cargo 1.89".to_owned(),
+        setup_commands: Vec::new(),
+        check_env: BTreeMap::new(),
+    };
+    let reuse_key = reuse_inputs.reuse_key().unwrap();
+    let _ = store
+        .commit_automatic_submit_pass(
+            &t2,
+            Some(&cid2),
+            vec![CheckCompletedData {
+                result_id: "RES-t003-mcp-0".to_owned(),
+                check_id: None,
+                task_id: t2.clone(),
+                claim_id: Some(cid2.clone()),
+                commit_sha: Some("a".repeat(40)),
+                reuse_inputs,
+                reuse_key,
+                outcome: CheckOutcomeKind::Passed,
+                exit_code: Some(0),
+                attempt_count: 1,
+                test_count: Some(1),
+                output_extract: "1 passed".to_owned(),
+                next_step: None,
+                reused_from_result_id: None,
+                duration_ms: 10,
+            }],
+            ActorId::new("agent:alice").unwrap(),
+            now.checked_add_secs(10).unwrap(),
+        )
+        .unwrap();
+
+    let count_before = store.list_tasks().unwrap().len();
+    let agree_res = anvil_actions::questions::answer(
+        &store,
+        anvil_actions::questions::AnswerRequest {
+            question_id: q_agree["question_id"].as_str().unwrap().to_owned(),
+            answer: "Yes, monotonic.".to_owned(),
+            disagrees: false,
+            actor: ActorId::new("human:owner").unwrap(),
+            now: now.checked_add_secs(11).unwrap(),
+        },
+    )
+    .unwrap();
+    assert!(agree_res.follow_up_task_id.is_none());
+    assert_eq!(store.list_tasks().unwrap().len(), count_before);
+
+    let disagree_id_str = q_disagree["question_id"].as_str().unwrap().to_owned();
+    let disagree_res = anvil_actions::questions::answer(
+        &store,
+        anvil_actions::questions::AnswerRequest {
+            question_id: disagree_id_str.clone(),
+            answer: "Reset to zero on restart.".to_owned(),
+            disagrees: true,
+            actor: ActorId::new("human:owner").unwrap(),
+            now: now.checked_add_secs(12).unwrap(),
+        },
+    )
+    .unwrap();
+    let follow_up_id = disagree_res.follow_up_task_id.expect("follow-up task");
+    assert_eq!(store.list_tasks().unwrap().len(), count_before + 1);
+    let follow_up = store.get_task(&follow_up_id).unwrap();
+    assert!(follow_up.title.contains(t2.as_str()));
+    assert!(follow_up.title.contains(&disagree_id_str));
+
     client.shutdown().await;
 }
