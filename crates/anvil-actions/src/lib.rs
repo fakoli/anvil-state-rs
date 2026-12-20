@@ -17,6 +17,7 @@ pub mod plan;
 pub mod pr_status;
 pub mod questions;
 pub mod release;
+pub mod stats;
 pub mod submit;
 pub mod workspace;
 
