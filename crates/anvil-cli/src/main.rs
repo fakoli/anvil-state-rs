@@ -49,6 +49,7 @@ Everyday commands
 
 Other commands
   doctor            Diagnose workspace health
+  stats             Report daily-use metrics from the event log
   prd template      Write a PRD template
   snapshot create   Back up state
   snapshot restore  Restore a verified backup
@@ -279,7 +280,7 @@ mod tests {
             [
                 "add", "answer", "apply", "ask", "claim", "doctor", "hook", "init", "install",
                 "list", "mcp", "next", "packet", "plan", "prd", "release", "show", "snapshot",
-                "status", "submit", "web"
+                "stats", "status", "submit", "web"
             ]
         );
         for command in root.get_subcommands() {

@@ -2,6 +2,7 @@
 
 pub mod prd;
 pub mod questions;
+pub mod stats;
 pub mod tasks;
 
 use std::collections::BTreeMap;
@@ -19,6 +20,7 @@ use serde_json::{Value, json};
 
 use self::prd::{PlanArgs, PrdAction, PrdArgs, handle_plan, handle_prd};
 use self::questions::{AnswerArgs, AskArgs, handle_answer, handle_ask};
+use self::stats::{StatsArgs, handle_stats};
 use self::tasks::{
     AddArgs, ApplyArgs, ClaimArgs, ListArgs, PacketArgs, ReleaseArgs, ShowArgs, SubmitArgs,
     handle_add, handle_apply, handle_claim, handle_list, handle_next, handle_packet,
@@ -135,6 +137,8 @@ pub enum Commands {
     Answer(AnswerArgs),
     /// Diagnose workspace health without writing.
     Doctor(DoctorArgs),
+    /// Report daily-use metrics from the event log.
+    Stats(StatsArgs),
     /// Create or restore a verified backup.
     Snapshot(SnapshotArgs),
     /// Preview or apply harness installation.
@@ -213,6 +217,7 @@ pub const fn command_label(cmd: &Commands) -> &'static str {
         Commands::Hook(_) => "hook",
 
         Commands::Doctor(_) => "doctor",
+        Commands::Stats(_) => "stats",
         Commands::Mcp(_) => "mcp",
 
         Commands::Install(_) => "install",
@@ -624,6 +629,7 @@ pub fn dispatch(command: Commands, global: &GlobalOpts) -> Result<CommandOutput,
                 Commands::Packet(args) => handle_packet(args, global, &ws, now)?,
                 Commands::Submit(args) => handle_submit(args, global, &ws, now)?,
                 Commands::Apply(args) => handle_apply(*args, global, &ws, now)?,
+                Commands::Stats(args) => handle_stats(args, &ws, now)?,
                 Commands::Snapshot(args) => handle_snapshot(args, &ws, now)?,
                 Commands::Init(_)
                 | Commands::Prd(_)

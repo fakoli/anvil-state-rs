@@ -6395,6 +6395,7 @@ fn gap_surface_5_help_lists_everyday_commands_first_and_keeps_a_bounded_surface(
         secondary,
         [
             "doctor",
+            "stats",
             "prd template",
             "snapshot create",
             "snapshot restore",
@@ -11509,5 +11510,215 @@ fn t005_status_flushes_deferred_pr_status_after_push_and_skips_in_closing() {
     assert!(
         calls[0].contains(&format!("description={tid}: pass (1 check)")),
         "{calls:?}"
+    );
+}
+
+#[test]
+fn t002_cli_stats_reports_metrics_and_empty_period_explicitly() {
+    let dir = tempfile::tempdir().unwrap();
+    let state_dir = dir.path().join("state");
+
+    // Initialize workspace via CLI.
+    let (ok, init_val) = run_json(
+        &state_dir,
+        &["init", "--name", "CLI Stats", "--project-id", "cli-stats"],
+    );
+    assert!(ok, "init failed: {init_val}");
+
+    // Seed a deterministic multi-event timeline directly via Store so timestamps are exact.
+    let store = anvil_store::Store::open(&state_dir).unwrap();
+    let owner = anvil_core::ActorId::new("agent:owner").unwrap();
+    let worker = anvil_core::ActorId::new("agent:worker").unwrap();
+    let ts = |s: &str| anvil_core::Timestamp::parse_rfc3339_z(s).unwrap();
+    let task_id = store
+        .add_small_task(
+            "CLI stats fixture",
+            "cargo test",
+            &[],
+            owner.clone(),
+            ts("2026-12-05T10:00:00Z"),
+        )
+        .unwrap();
+    let claim_id = anvil_core::ClaimId::new("CLM-stats-1").unwrap();
+    store
+        .claim_task(anvil_store::ClaimTaskInput {
+            task_id: task_id.clone(),
+            claim_id: claim_id.clone(),
+            holder: worker.clone(),
+            lease_ttl_secs: 3600,
+            max_claim_age_secs: 14400,
+            identity: anvil_store::ClaimIdentity::default(),
+            now: ts("2026-12-05T10:05:00Z"),
+        })
+        .unwrap();
+
+    // Ask and answer one question (must count as 1 question, excluding the answer).
+    let asked = store
+        .ask_task_question(anvil_store::AskTaskQuestionInput {
+            task_id: &task_id,
+            question: "Should stats count answers?",
+            assumption: Some("No"),
+            session_id: None,
+            actor: worker.clone(),
+            now: ts("2026-12-05T10:06:00Z"),
+        })
+        .unwrap();
+    let qid = match asked {
+        anvil_store::AskTaskQuestionOutcome::Asked(res) => res.question_id,
+        other => panic!("expected Asked, got {other:?}"),
+    };
+    store
+        .answer_task_question(anvil_store::AnswerTaskQuestionInput {
+            question_id: &qid,
+            answer: "No, only questions.",
+            disagrees: false,
+            actor: owner.clone(),
+            now: ts("2026-12-05T10:07:00Z"),
+        })
+        .unwrap();
+
+    // Record one refused submit check failure, one passing check, one "tests changed" label, and complete!
+    let reuse_inputs = anvil_core::CheckReuseInputs {
+        tree: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
+        command: "cargo test".to_owned(),
+        working_dir_rel: ".".to_owned(),
+        os: "linux-x86_64".to_owned(),
+        program_version: "unknown".to_owned(),
+        setup_commands: Vec::new(),
+        check_env: std::collections::BTreeMap::new(),
+    };
+    let reuse_key = reuse_inputs.reuse_key().unwrap();
+    store
+        .record_check_completed(
+            anvil_core::CheckCompletedData {
+                result_id: "CHK-fail-1".to_owned(),
+                check_id: None,
+                task_id: task_id.clone(),
+                claim_id: Some(claim_id.clone()),
+                commit_sha: Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_owned()),
+                reuse_inputs: reuse_inputs.clone(),
+                reuse_key: reuse_key.clone(),
+                outcome: anvil_core::CheckOutcomeKind::CheckFailed,
+                exit_code: Some(1),
+                attempt_count: 1,
+                test_count: Some(1),
+                output_extract: "failed".to_owned(),
+                next_step: None,
+                reused_from_result_id: None,
+                duration_ms: 10,
+            },
+            worker.clone(),
+            ts("2026-12-05T10:08:00Z"),
+        )
+        .unwrap();
+    store
+        .commit_automatic_submit_pass_with_labels(
+            &task_id,
+            Some(&claim_id),
+            None,
+            vec![anvil_core::CheckCompletedData {
+                result_id: "CHK-pass-1".to_owned(),
+                check_id: None,
+                task_id: task_id.clone(),
+                claim_id: Some(claim_id.clone()),
+                commit_sha: Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_owned()),
+                reuse_inputs,
+                reuse_key,
+                outcome: anvil_core::CheckOutcomeKind::Passed,
+                exit_code: Some(0),
+                attempt_count: 1,
+                test_count: Some(1),
+                output_extract: "ok".to_owned(),
+                next_step: None,
+                reused_from_result_id: None,
+                duration_ms: 10,
+            }],
+            vec![anvil_core::TaskLabelRecordedData {
+                task_id: task_id.clone(),
+                label: "tests changed".to_owned(),
+                commit_sha: Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_owned()),
+                detail: Some("edited tests/foo.rs".to_owned()),
+                replaced_check_old: None,
+                replaced_check_new: None,
+                review_command: None,
+            }],
+            worker,
+            ts("2026-12-05T10:15:00Z"),
+        )
+        .unwrap();
+
+    // JSON query covering 2026-12-05: claim->submit = 600s, submit->done = 0s
+    let (ok, stats_val) = run_json(
+        &state_dir,
+        &["stats", "--since", "2026-12-05", "--until", "2026-12-05"],
+    );
+    assert!(ok, "stats failed: {stats_val}");
+    let data = &stats_val["data"];
+    assert_eq!(data["empty_period"], false);
+    assert_eq!(data["completed_tasks"], 1);
+    assert_eq!(data["claim_to_submit_median_secs"], 600.0);
+    assert_eq!(data["submit_to_done_median_secs"], 0.0);
+    assert_eq!(data["refused_submits"], 1);
+    assert_eq!(data["tests_changed_labels"], 1);
+    assert_eq!(data["questions"], 1);
+    assert_eq!(data["unplanned_tasks"], 1);
+
+    // Human-readable output for same period.
+    let human = anvil_bin()
+        .arg("--state-dir")
+        .arg(&state_dir)
+        .args(["stats", "--since", "2026-12-05", "--until", "2026-12-05"])
+        .output()
+        .unwrap();
+    let human_stdout = String::from_utf8_lossy(&human.stdout);
+    assert!(human.status.success(), "{human_stdout}");
+    assert!(
+        human_stdout.contains("Median claim -> submit: 10m"),
+        "{human_stdout}"
+    );
+    assert!(
+        human_stdout.contains("Median submit -> done: 0s"),
+        "{human_stdout}"
+    );
+    assert!(
+        human_stdout.contains("Refused submits: 1"),
+        "{human_stdout}"
+    );
+    assert!(
+        human_stdout.contains("Tests changed labels: 1"),
+        "{human_stdout}"
+    );
+    assert!(human_stdout.contains("Questions: 1"), "{human_stdout}");
+    assert!(
+        human_stdout.contains("Unplanned tasks: 1"),
+        "{human_stdout}"
+    );
+
+    // Empty period reports explicitly and emits null medians.
+    let (ok, empty_val) = run_json(
+        &state_dir,
+        &["stats", "--since", "2030-01-01", "--until", "2030-01-31"],
+    );
+    assert!(ok, "empty stats failed: {empty_val}");
+    assert_eq!(empty_val["data"]["empty_period"], true);
+    assert!(empty_val["data"]["claim_to_submit_median_secs"].is_null());
+    assert!(empty_val["data"]["submit_to_done_median_secs"].is_null());
+    assert!(empty_val["data"]["done_to_landed_median_secs"].is_null());
+
+    let empty_human = anvil_bin()
+        .arg("--state-dir")
+        .arg(&state_dir)
+        .args(["stats", "--since", "2030-01-01", "--until", "2030-01-31"])
+        .output()
+        .unwrap();
+    let empty_stdout = String::from_utf8_lossy(&empty_human.stdout);
+    assert!(empty_human.status.success(), "{empty_stdout}");
+    assert!(
+        empty_stdout.contains("No events in the selected period."),
+        "{empty_stdout}"
+    );
+    assert!(
+        empty_stdout.contains("no median available"),
+        "{empty_stdout}"
     );
 }
