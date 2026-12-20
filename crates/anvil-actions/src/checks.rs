@@ -660,19 +660,19 @@ pub fn run_check(
         run_check_locked(store, &paths, req, config, None, config.fresh)?
     };
     if config.pr_status {
-        publish_pr_status_and_flush(
-            store,
-            &req.source_repo_dir,
-            config,
-            &[(
-                req.task_id.clone(),
-                req.commit_sha.clone(),
-                outcome.result.outcome.is_reusable_pass(),
-                1,
-                Some(outcome.result.event_seq),
-            )],
-            req.now,
-        );
+        let updates: Vec<PrStatusUpdate> =
+            pr_status_seq_for_unlinked_outcome(&outcome, &req.task_id, &req.commit_sha)
+                .map(|seq| {
+                    vec![(
+                        req.task_id.clone(),
+                        req.commit_sha.clone(),
+                        outcome.result.outcome.is_reusable_pass(),
+                        1,
+                        Some(seq),
+                    )]
+                })
+                .unwrap_or_default();
+        publish_pr_status_and_flush(store, &req.source_repo_dir, config, &updates, req.now);
     }
     Ok(outcome)
 }
@@ -1748,22 +1748,46 @@ pub fn run_approved_checks_for_task(
     };
     if config.pr_status {
         let all_passed = outcomes.iter().all(|o| o.result.outcome.is_reusable_pass());
-        let latest_seq = outcomes.iter().map(|o| o.result.event_seq).max();
-        publish_pr_status_and_flush(
-            store,
-            &req.source_repo_dir,
-            config,
-            &[(
-                req.task_id.clone(),
-                req.commit_sha.clone(),
-                all_passed,
-                outcomes.len(),
-                latest_seq,
-            )],
-            req.now,
-        );
+        let updates: Vec<PrStatusUpdate> = outcomes
+            .iter()
+            .map(|o| pr_status_seq_for_unlinked_outcome(o, &req.task_id, &req.commit_sha))
+            .collect::<Option<Vec<u64>>>()
+            .and_then(|seqs| seqs.into_iter().max())
+            .map(|latest_seq| {
+                vec![(
+                    req.task_id.clone(),
+                    req.commit_sha.clone(),
+                    all_passed,
+                    outcomes.len(),
+                    Some(latest_seq),
+                )]
+            })
+            .unwrap_or_default();
+        publish_pr_status_and_flush(store, &req.source_repo_dir, config, &updates, req.now);
     }
     Ok(outcomes)
+}
+
+/// Return `Some(event_seq)` only when `outcome` belongs to `(task_id, commit_sha)`.
+///
+/// For unlinked reused passes (`pending_check_id == None`), returning `None` prevents a foreign
+/// task's cached pass (with a higher `event_seq`) from overwriting `task_id`'s own persisted
+/// failure on the same commit.
+fn pr_status_seq_for_unlinked_outcome(
+    outcome: &CheckRunOutcome,
+    task_id: &TaskId,
+    commit_sha: &str,
+) -> Option<u64> {
+    if !outcome.reused {
+        return Some(outcome.result.event_seq);
+    }
+    let same_task = outcome.result.task_id == *task_id;
+    let same_commit = outcome
+        .result
+        .commit_sha
+        .as_deref()
+        .is_some_and(|sha| sha.trim().eq_ignore_ascii_case(commit_sha.trim()));
+    (same_task && same_commit).then_some(outcome.result.event_seq)
 }
 
 pub(crate) type PrStatusUpdate = (TaskId, String, bool, usize, Option<u64>);

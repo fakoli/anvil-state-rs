@@ -1165,3 +1165,115 @@ fn f004_reused_older_pass_does_not_overwrite_newer_failure() {
         "reused older pass must not overwrite newer persisted failure"
     );
 }
+
+#[test]
+fn f004_cross_task_reused_pass_does_not_overwrite_task_failure() {
+    let tmp = TempDir::new().unwrap();
+    let (repo, _remote) = init_repo_with_bare_remote(tmp.path());
+    let state = tmp.path().join("state");
+    let log = tmp.path().join("gh.log");
+    let fake_gh = write_fake_gh(tmp.path(), &log, 0, "");
+    let (store, task_a, actor, ts) = setup_store(&state);
+    let task_b = store
+        .add_small_task("Task B", CHECK_CMD, &[], actor.clone(), ts)
+        .expect("add task B");
+
+    write_check_script(&repo, "check", "exit 0");
+    let (commit, tree) = commit_file(&repo, "cross.txt", "v1", "cross commit");
+    git(&repo, &["push", "-u", "origin", "main"]);
+
+    let quiet_cfg = CheckRunnerConfig {
+        pr_status: false,
+        program_version_override: Some("test-1.0".to_owned()),
+        ..Default::default()
+    };
+    // Task A fails at lower event_seq.
+    let fail_a = run_check(
+        &store,
+        &CheckRequest {
+            task_id: task_a.clone(),
+            claim_id: None,
+            command: "exit 1".to_owned(),
+            commit_sha: commit.clone(),
+            tree_sha: tree.clone(),
+            source_repo_dir: repo.clone(),
+            actor: actor.clone(),
+            now: ts,
+        },
+        &quiet_cfg,
+    )
+    .expect("task A fail");
+    assert!(!fail_a.result.outcome.is_reusable_pass());
+
+    // Task B passes at a HIGHER event_seq for the same tree + command.
+    let pass_b = run_check(
+        &store,
+        &CheckRequest {
+            task_id: task_b,
+            claim_id: None,
+            command: CHECK_CMD.to_owned(),
+            commit_sha: commit.clone(),
+            tree_sha: tree.clone(),
+            source_repo_dir: repo.clone(),
+            actor: actor.clone(),
+            now: ts,
+        },
+        &quiet_cfg,
+    )
+    .expect("task B pass");
+    assert!(pass_b.result.outcome.is_reusable_pass());
+    assert!(pass_b.result.event_seq > fail_a.result.event_seq);
+
+    // Running `CHECK_CMD` for Task A hits Task B's cached pass (higher event_seq).
+    // With `pr_status: true`, this foreign reused pass must NOT be published for Task A.
+    let pr_cfg = CheckRunnerConfig {
+        pr_status: true,
+        gh_program_override: Some(fake_gh.clone()),
+        program_version_override: Some("test-1.0".to_owned()),
+        ..Default::default()
+    };
+    let reused_a = run_check(
+        &store,
+        &CheckRequest {
+            task_id: task_a.clone(),
+            claim_id: None,
+            command: CHECK_CMD.to_owned(),
+            commit_sha: commit.clone(),
+            tree_sha: tree.clone(),
+            source_repo_dir: repo.clone(),
+            actor: actor.clone(),
+            now: ts,
+        },
+        &pr_cfg,
+    )
+    .expect("reused pass for task A");
+    assert!(reused_a.reused);
+    assert_ne!(reused_a.result.task_id, task_a);
+    assert!(
+        read_gh_calls(&log).is_empty(),
+        "foreign reused pass from task B must not post for task A"
+    );
+
+    // Same for `run_approved_checks_for_task`.
+    let approved_a = run_approved_checks_for_task(
+        &store,
+        &ApprovedChecksRequest {
+            task_id: task_a,
+            claim_id: None,
+            commit_sha: commit,
+            tree_sha: tree,
+            source_repo_dir: repo,
+            actor,
+            now: ts,
+        },
+        &pr_cfg,
+    )
+    .expect("approved reused pass for task A");
+    assert_eq!(approved_a.len(), 1);
+    assert!(approved_a[0].reused);
+    assert!(
+        read_gh_calls(&log).is_empty(),
+        "foreign reused pass from task B must not post for task A via approved batch"
+    );
+    let _ = fake_gh;
+}
