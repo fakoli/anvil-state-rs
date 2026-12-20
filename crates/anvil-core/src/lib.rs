@@ -24,6 +24,7 @@ pub mod revision_diff;
 pub mod time;
 pub mod transitions;
 pub mod verify;
+pub mod waves;
 
 pub use assertions::{
     AssertionResult, MAX_ARTIFACT_FILE_BYTES, evaluate_assertion_value, evaluate_assertions,
@@ -161,4 +162,9 @@ pub use verify::{
     MAX_COMMAND_TIMEOUT_SECS, MAX_DIAGNOSTIC_DETAIL_BYTES, MAX_OUTPUT_BYTES,
     MAX_VERIFICATION_COMMANDS, MIN_COMMAND_TIMEOUT_SECS, MIN_CONTRACT_OUTPUT_BYTES,
     VERIFICATION_FAILED_EVENT_ACTION,
+};
+pub use waves::{
+    DEFAULT_MAX_SLICE_FILES, DEFAULT_MAX_SLICE_TASKS, DEFAULT_MAX_TASK_FILES_WARNING,
+    ExecutionWave, PrSlice, TaskLayer, TaskSizeWarning, WaveConfig, WaveInputTask, WavePlan,
+    WaveTaskSummary, classify_task_layer, compute_waves,
 };

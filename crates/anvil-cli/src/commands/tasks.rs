@@ -102,6 +102,18 @@ pub struct ListArgs {
     /// Maximum rows returned. Compact JSON defaults to 50. Text and full JSON default to all.
     #[arg(long)]
     pub limit: Option<usize>,
+
+    /// Group open tasks into conflict-free parallel execution waves and stacked PR slices.
+    #[arg(long)]
+    pub waves: bool,
+
+    /// Maximum tasks grouped into one stacked PR slice (defaults to 4).
+    #[arg(long, requires = "waves")]
+    pub max_slice_tasks: Option<usize>,
+
+    /// Maximum distinct normalized files grouped into one stacked PR slice (defaults to 12).
+    #[arg(long, requires = "waves")]
+    pub max_slice_files: Option<usize>,
 }
 
 #[derive(Debug, Args)]
@@ -795,6 +807,40 @@ pub fn handle_list(
         store.list_tasks()?
     };
 
+    if args.waves {
+        let input_tasks: Vec<anvil_core::WaveInputTask> = tasks
+            .iter()
+            .map(|t| anvil_core::WaveInputTask {
+                task_id: t.task_id.clone(),
+                title: t.title.clone(),
+                status: t.status,
+                depends_on: t.depends_on.clone(),
+                target_files: t.conflict_files.clone(),
+            })
+            .collect();
+        let defaults = anvil_core::WaveConfig::default();
+        let config = anvil_core::WaveConfig {
+            max_slice_tasks: args.max_slice_tasks.unwrap_or(defaults.max_slice_tasks),
+            max_slice_files: args.max_slice_files.unwrap_or(defaults.max_slice_files),
+            max_task_files_warning: defaults.max_task_files_warning,
+        };
+        let plan = anvil_core::compute_waves(&input_tasks, config);
+        let text = if global.json {
+            String::new()
+        } else {
+            format_wave_plan_text(&plan)
+        };
+        let payload = json!({
+            "waves_mode": true,
+            "open_task_count": plan.open_task_count,
+            "waves": plan.waves,
+            "slices": plan.slices,
+            "size_warnings": plan.size_warnings,
+            "unschedulable": plan.unschedulable,
+        });
+        return Ok((text, payload));
+    }
+
     if args.open {
         tasks.retain(|t| !t.status.is_terminal());
     }
@@ -849,6 +895,68 @@ pub fn handle_list(
             "tasks": items,
         }),
     ))
+}
+
+fn format_wave_plan_text(plan: &anvil_core::WavePlan) -> String {
+    let mut lines = Vec::new();
+    lines.push(format!(
+        "Parallel waves ({} open tasks):",
+        plan.open_task_count
+    ));
+    if plan.waves.is_empty() {
+        lines.push("  (no schedulable open tasks)".to_owned());
+    } else {
+        for wave in &plan.waves {
+            lines.push(format!("  Wave {}:", wave.wave));
+            for task in &wave.tasks {
+                lines.push(format!(
+                    "    - {} [{}] — {}",
+                    task.task_id, task.layer, task.title
+                ));
+            }
+        }
+    }
+    if !plan.slices.is_empty() {
+        lines.push(String::new());
+        lines.push("Recommended PR slices:".to_owned());
+        for slice in &plan.slices {
+            let kind = if slice.stacked { "stacked" } else { "single" };
+            let chain = slice
+                .tasks
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(" -> ");
+            lines.push(format!(
+                "  {} [{}, {}, {} task(s), {} file(s)]: {}",
+                slice.slice_id,
+                slice.layer,
+                kind,
+                slice.tasks.len(),
+                slice.file_count,
+                chain
+            ));
+            lines.push(format!("    land: {}", slice.land_command));
+        }
+    }
+    if !plan.size_warnings.is_empty() {
+        lines.push(String::new());
+        lines.push("Size warnings:".to_owned());
+        for warn in &plan.size_warnings {
+            lines.push(format!("  - {}", warn.message));
+        }
+    }
+    if !plan.unschedulable.is_empty() {
+        lines.push(String::new());
+        let ids = plan
+            .unschedulable
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        lines.push(format!("Unschedulable: {ids}"));
+    }
+    lines.join("\n")
 }
 
 const fn isolation_mode_label(mode: ClaimIsolationMode) -> &'static str {
