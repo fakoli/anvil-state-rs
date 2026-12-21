@@ -426,7 +426,10 @@ jobs:
           docker compose -f deploy/compose.yml -f deploy/compose.proxy.yml config >/dev/null
 
       - name: Run container qualification unit tests
-        run: python3 -m unittest discover -s tests -p container_acceptance_test.py -v
+        run: |
+          python3 -m unittest discover -s tests -p container_acceptance_test.py -v
+          python3 -m unittest discover -s tests -p release_image_test.py -v
+          python3 -m unittest discover -s tests -p release_gate_test.py -v
 
       - name: Run hardened container smoke acceptance
         run: python3 scripts/container_acceptance.py

@@ -222,6 +222,20 @@ class DockerClient:
         payload = proc.stdout.decode("utf-8", errors="replace")
         return compute_canonical_image_digest(payload)
 
+    def inspect_image_platform(self, image_ref: str) -> str:
+        proc = self.run(
+            ["image", "inspect", "--format", "{{.Os}}/{{.Architecture}}", image_ref],
+            timeout=15.0,
+            check=True,
+        )
+        platform_str = proc.stdout.decode("utf-8", errors="replace").strip().lower()
+        if not platform_str or "/" not in platform_str:
+            raise RuntimeError(f"docker image inspect returned invalid platform payload: {platform_str!r}")
+        os_part, arch_part = platform_str.split("/", 1)
+        if os_part == "linux":
+            return normalize_arch(arch_part)
+        return platform_str
+
     def measure_compressed_layers_bytes(self, image_ref: str) -> int:
         """Compute total gzip-compressed layer size from `docker save`."""
         proc = self.run(["save", image_ref], timeout=180.0, check=True)
@@ -770,6 +784,17 @@ def evaluate_arch_report(
     runner = report.get("runner")
     if not isinstance(runner, dict) or not runner.get("os") or not runner.get("machine"):
         failures.append(f"{arch}: missing runner specifications")
+    else:
+        runner_arch = runner.get("arch")
+        if runner_arch is not None and runner_arch != arch:
+            failures.append(
+                f"{arch}: runner_arch_mismatch (runner.arch={runner_arch!r}, expected {arch!r})"
+            )
+        runner_machine = normalize_arch(str(runner.get("machine")))
+        if runner_machine != arch:
+            failures.append(
+                f"{arch}: runner_machine_mismatch (machine={runner.get('machine')!r} -> {runner_machine!r}, expected {arch!r})"
+            )
 
     smoke = report.get("smoke")
     if not isinstance(smoke, dict) or smoke.get("passed") is not True:
@@ -886,6 +911,13 @@ def evaluate_release_qualification(
         per_arch_results[arch] = res
         failures.extend(res["failures"])
 
+    if all(a in by_arch for a in REQUIRED_ARCHITECTURES):
+        digests = [by_arch[a].get("image_digest") for a in REQUIRED_ARCHITECTURES]
+        if all(is_valid_sha256_digest(d) for d in digests) and len(set(digests)) < len(digests):
+            failures.append(
+                "duplicate_image_digest: linux/amd64 and linux/arm64 qualification reports share an identical image_digest"
+            )
+
     return {
         "schema_version": SCHEMA_VERSION,
         "mode": "evaluate",
@@ -906,6 +938,122 @@ def evaluate_release_qualification(
     }
 
 
+def verify_handoff_bundle(
+    handoff_dir: pathlib.Path,
+    *,
+    expected_git_sha: str,
+    docker: DockerClient | None = None,
+    expected_fixture_digest: str = CANONICAL_FIXTURE_DIGEST,
+) -> dict[str, Any]:
+    """Verify saved native amd64 + arm64 image tarballs, digests, and reports before registry login."""
+    client = docker or DockerClient()
+    failures: list[str] = []
+    arch_by_slug = {"amd64": "linux/amd64", "arm64": "linux/arm64"}
+
+    for slug in ("amd64", "arm64"):
+        for fname in (f"report-{slug}.json", f"image-{slug}.tar", f"image-{slug}.digest"):
+            fpath = handoff_dir / fname
+            if not fpath.is_file() or fpath.stat().st_size == 0:
+                failures.append(f"missing_handoff_artifact: {fname}")
+
+    if failures:
+        return {
+            "schema_version": SCHEMA_VERSION,
+            "mode": "verify_handoff",
+            "passed": False,
+            "recorded_digests": {},
+            "loaded_digests": {},
+            "evaluation": None,
+            "failures": failures,
+        }
+
+    loaded_digests: dict[str, str] = {}
+    recorded_digests: dict[str, str] = {}
+    reports: list[dict[str, Any]] = []
+    load_failed_slugs: set[str] = set()
+
+    # Pass 1: load all platform tarballs before inspecting any tag so a later tarball
+    # cannot silently overwrite an already-verified platform tag.
+    for slug, expected_arch in arch_by_slug.items():
+        tar_path = handoff_dir / f"image-{slug}.tar"
+        try:
+            client.run(["load", "-i", str(tar_path)], timeout=180.0, check=True)
+        except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+            failures.append(f"{expected_arch}: docker_load_failed ({tar_path.name}): {exc}")
+            load_failed_slugs.add(slug)
+
+    # Pass 2: inspect all loaded platforms and canonical OCI config digests, then validate reports.
+    for slug, expected_arch in arch_by_slug.items():
+        if slug in load_failed_slugs:
+            continue
+        digest_path = handoff_dir / f"image-{slug}.digest"
+        report_path = handoff_dir / f"report-{slug}.json"
+        image_tag = f"anvil-rs:qualify-{slug}"
+
+        try:
+            recorded = digest_path.read_text(encoding="utf-8").strip()
+        except (OSError, UnicodeDecodeError) as exc:
+            failures.append(f"{expected_arch}: unreadable {digest_path.name}: {exc}")
+            continue
+
+        try:
+            loaded_platform = client.inspect_image_platform(image_tag)
+            loaded = client.inspect_image_id(image_tag)
+        except (OSError, UnicodeDecodeError, RuntimeError, subprocess.SubprocessError) as exc:
+            failures.append(f"{expected_arch}: docker_inspect_failed ({image_tag}): {exc}")
+            continue
+
+        recorded_digests[expected_arch] = recorded
+        loaded_digests[expected_arch] = loaded
+
+        if loaded_platform != expected_arch:
+            failures.append(
+                f"{expected_arch}: loaded_platform_mismatch (loaded={loaded_platform!r}, expected={expected_arch!r})"
+            )
+
+        if not is_valid_sha256_digest(recorded):
+            failures.append(f"{expected_arch}: invalid recorded digest {recorded!r}")
+        elif loaded != recorded:
+            failures.append(
+                f"{expected_arch}: loaded_digest_mismatch (loaded={loaded}, recorded={recorded})"
+            )
+
+        try:
+            rep = json.loads(report_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            failures.append(f"{expected_arch}: unreadable report-{slug}.json: {exc}")
+            continue
+        if not isinstance(rep, dict):
+            failures.append(f"{expected_arch}: report-{slug}.json must be a JSON object")
+            continue
+        if rep.get("architecture") != expected_arch:
+            failures.append(
+                f"{expected_arch}: swapped_platform_report (report-{slug}.json declared {rep.get('architecture')!r})"
+            )
+        reports.append(rep)
+
+    if len(loaded_digests) == 2 and len(set(loaded_digests.values())) < 2:
+        failures.append("duplicate_loaded_digest: loaded amd64 and arm64 images share an identical digest")
+
+    evaluation = evaluate_release_qualification(
+        reports,
+        expected_fixture_digest=expected_fixture_digest,
+        expected_git_sha=expected_git_sha,
+        expected_image_digests=loaded_digests,
+    )
+    failures.extend(evaluation["failures"])
+
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "mode": "verify_handoff",
+        "passed": len(failures) == 0,
+        "recorded_digests": recorded_digests,
+        "loaded_digests": loaded_digests,
+        "evaluation": evaluation,
+        "failures": failures,
+    }
+
+
 def parse_expected_image_digests(values: list[str]) -> dict[str, str]:
     out: dict[str, str] = {}
     for raw in values:
@@ -922,7 +1070,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--mode",
-        choices=("smoke", "measure", "evaluate"),
+        choices=("smoke", "measure", "evaluate", "verify-handoff"),
         default="smoke",
         help="Execution mode (default: smoke).",
     )
@@ -1003,6 +1151,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Print the canonical store-agnostic SHA-256 digest for `--image` and exit.",
     )
     parser.add_argument(
+        "--handoff-dir",
+        default="container-qualify",
+        help="Directory containing saved amd64/arm64 tarballs, digests, and reports for `--mode verify-handoff`.",
+    )
+    parser.add_argument(
         "--report-out",
         default=None,
         help="Optional output path to write the structured JSON report.",
@@ -1031,6 +1184,29 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.qualify:
         mode = "evaluate" if args.reports else "measure"
+
+    if mode == "verify-handoff":
+        if not args.expected_git_sha:
+            result = {
+                "schema_version": SCHEMA_VERSION,
+                "mode": "verify_handoff",
+                "passed": False,
+                "recorded_digests": {},
+                "loaded_digests": {},
+                "evaluation": None,
+                "failures": ["--expected-git-sha is required for --mode verify-handoff"],
+            }
+            emit_report(result, args.report_out)
+            return 1
+        docker = DockerClient(docker_bin=args.runtime)
+        result = verify_handoff_bundle(
+            pathlib.Path(args.handoff_dir),
+            expected_git_sha=args.expected_git_sha,
+            docker=docker,
+            expected_fixture_digest=args.expected_fixture_digest,
+        )
+        emit_report(result, args.report_out)
+        return 0 if result["passed"] else 1
 
     if mode == "evaluate":
         if not args.reports:

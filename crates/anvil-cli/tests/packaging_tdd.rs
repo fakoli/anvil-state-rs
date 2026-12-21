@@ -830,11 +830,31 @@ fn release_workflow_enforces_cross_os_packaging_audit_checksums_and_signing_hook
         "package-and-attest must invoke actions/attest-build-provenance without *.whl subjects"
     );
 
-    // 5. GitHub Release publish job: strictly tag-gated, contents: write only.
+    // 5. GitHub Release publish job: strictly tag-gated, contents: write only, gated on both channels.
     let gh_rel = jobs
         .get("publish-github-release")
         .expect("release.yml must define publish-github-release job");
     assert_needs_contains(gh_rel, "package-and-attest", "publish-github-release");
+    assert_needs_contains(gh_rel, "verify-container-handoff", "publish-github-release");
+
+    // 5b. Non-publishing container handoff verification job: read-only, runs on tags and workflow_dispatch.
+    let handoff = jobs
+        .get("verify-container-handoff")
+        .expect("release.yml must define verify-container-handoff job");
+    assert!(
+        handoff.get("permissions").is_none(),
+        "verify-container-handoff must inherit read-only top-level permissions"
+    );
+    assert_needs_contains(handoff, "preflight", "verify-container-handoff");
+    assert_needs_contains(handoff, "container-qualify", "verify-container-handoff");
+    let handoff_if = handoff
+        .get("if")
+        .and_then(Value::as_str)
+        .expect("verify-container-handoff must declare a skip-tolerant if guard");
+    assert!(
+        !handoff_if.contains("refs/tags/v"),
+        "verify-container-handoff must also run on non-publishing workflow_dispatch rehearsals: {handoff_if}"
+    );
     let gh_if = gh_rel
         .get("if")
         .and_then(Value::as_str)
@@ -2852,7 +2872,9 @@ fn validate_release_container_publish_policy(release_raw: &str) -> Result<(), St
         "preflight",
         "macos-preflight",
         "windows-preflight",
+        "package-and-attest",
         "container-qualify",
+        "verify-container-handoff",
     ] {
         if !pub_needs.iter().any(|v| v.as_str() == Some(req_need)) {
             return Err(format!("`publish-container` must depend on `{req_need}`"));
@@ -2902,11 +2924,9 @@ fn validate_release_container_publish_policy(release_raw: &str) -> Result<(), St
                 );
             }
             if run.contains("scripts/container_acceptance.py")
-                && run.contains("--print-digest")
-                && run.contains("--reports")
+                && run.contains("--mode verify-handoff")
+                && run.contains("--handoff-dir container-qualify")
                 && run.contains("--expected-git-sha")
-                && run.contains("--expected-image-digest")
-                && run.contains("docker load")
                 && !run.contains("{{.Id}}")
             {
                 gate_idx = Some(idx);
@@ -2999,8 +3019,8 @@ fn packaging_tdd_release_container_publish_policy_and_gating_simulation() {
     );
 
     let ungated_publish = release_raw.replacen(
-        "  publish-container:\n    name: Publish Qualified Multi-Arch Container to GHCR\n    needs: [preflight, macos-preflight, windows-preflight, container-qualify]\n    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')",
-        "  publish-container:\n    name: Publish Qualified Multi-Arch Container to GHCR\n    needs: [preflight, macos-preflight, windows-preflight, container-qualify]\n    if: always()",
+        "  publish-container:\n    name: Publish Qualified Multi-Arch Container to GHCR\n    needs: [preflight, macos-preflight, windows-preflight, package-and-attest, container-qualify, verify-container-handoff]\n    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')",
+        "  publish-container:\n    name: Publish Qualified Multi-Arch Container to GHCR\n    needs: [preflight, macos-preflight, windows-preflight, package-and-attest, container-qualify, verify-container-handoff]\n    if: always()",
         1,
     );
     assert!(
@@ -3008,10 +3028,19 @@ fn packaging_tdd_release_container_publish_policy_and_gating_simulation() {
         "ungated publish-container job must fail release publish audit"
     );
 
-    let with_post_rebuild = release_raw.replace(
-        "docker load -i \"container-qualify/image-${arch}.tar\"",
-        "docker build -t anvil-rs:rebuild . && docker load -i \"container-qualify/image-${arch}.tar\"",
+    let (before_pub, pub_section) = release_raw
+        .split_once("  publish-container:\n")
+        .expect("release.yml must contain publish-container job");
+    let mutated_pub = pub_section.replacen(
+        "--report-out container-qualify/evaluation.json",
+        "--report-out container-qualify/evaluation.json\n          docker build -t anvil-rs:rebuild .",
+        1,
     );
+    assert_ne!(
+        mutated_pub, pub_section,
+        "post-rebuild mutation must apply inside publish-container"
+    );
+    let with_post_rebuild = format!("{before_pub}  publish-container:\n{mutated_pub}");
     assert!(
         validate_release_container_publish_policy(&with_post_rebuild).is_err(),
         "post-check docker build inside publish-container must fail release publish audit"
