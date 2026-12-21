@@ -606,7 +606,7 @@ fn refused_rechecked_and_completed_before_landing_shows_two_attempts_proofs_and_
 
     let explained = explain_task_timeline(
         tmp.path(),
-        &TaskTimelineRequest::for_task(task_id, t0.checked_add_secs(200).unwrap()),
+        &TaskTimelineRequest::for_task(task_id.clone(), t0.checked_add_secs(200).unwrap()),
     )
     .unwrap();
 
@@ -667,6 +667,58 @@ fn refused_rechecked_and_completed_before_landing_shows_two_attempts_proofs_and_
     assert_eq!(
         explained.reconciliation.landed_commit.as_deref(),
         Some(commit2.as_str())
+    );
+
+    // F003 regression: paginated (`limit = 1`) and filtered (`generation = 1`) slices that do NOT
+    // contain the generation-2 `Completed` item on the returned page must still resolve
+    // `completed_at` task-wide instead of misreporting `ReconciliationOrder::Pending`.
+    let paginated = explain_task_timeline(
+        tmp.path(),
+        &TaskTimelineRequest::for_task(task_id.clone(), t0.checked_add_secs(200).unwrap())
+            .with_limit(1),
+    )
+    .unwrap();
+    assert_eq!(paginated.page.items.len(), 1);
+    assert!(paginated.page.has_more);
+    assert_eq!(
+        paginated.reconciliation.order,
+        ReconciliationOrder::CompletedBeforeLanding
+    );
+    assert_eq!(
+        paginated.reconciliation.completed_at,
+        explained.reconciliation.completed_at
+    );
+    assert_eq!(paginated.reconciliation.reconciliation_delay_secs, Some(0));
+    assert_eq!(
+        paginated.reconciliation.landing_lag_after_completion_secs,
+        Some(120)
+    );
+
+    let filtered_gen1 = explain_task_timeline(
+        tmp.path(),
+        &TaskTimelineRequest::for_task(task_id, t0.checked_add_secs(200).unwrap())
+            .with_generation(1),
+    )
+    .unwrap();
+    assert_eq!(filtered_gen1.attempts.len(), 1);
+    assert_eq!(filtered_gen1.attempts[0].generation, 1);
+    assert_eq!(
+        filtered_gen1.reconciliation.order,
+        ReconciliationOrder::CompletedBeforeLanding
+    );
+    assert_eq!(
+        filtered_gen1.reconciliation.completed_at,
+        explained.reconciliation.completed_at
+    );
+    assert_eq!(
+        filtered_gen1.reconciliation.reconciliation_delay_secs,
+        Some(0)
+    );
+    assert_eq!(
+        filtered_gen1
+            .reconciliation
+            .landing_lag_after_completion_secs,
+        Some(120)
     );
 }
 
@@ -863,4 +915,234 @@ fn closed_prd_with_linked_finding_returns_linked_task_id_and_both_outcomes_with_
         db_before
     );
     assert!(!tmp.path().join(AUDIT_LOG_FILENAME).exists());
+}
+
+#[test]
+fn subsecond_reconciliation_classifies_ordering_without_truncating_to_simultaneous() {
+    let tmp = TempDir::new().unwrap();
+    let t0 = ts("2026-12-20T13:00:00Z");
+    let lead = actor("human:lead");
+    let worker = actor("agent:worker-subsec");
+    let project_id = ProjectId::new("prj-timeline-t003-subsec").unwrap();
+    let store = Store::init(
+        tmp.path(),
+        project_id.clone(),
+        "Timeline T003 Subsecond",
+        lead.clone(),
+        t0,
+        EvidenceGatePolicy::default(),
+    )
+    .unwrap();
+
+    let prd_id = PrdId::new("PRD-subsec").unwrap();
+    seed_approved_prd(&store, &prd_id, &lead, t0.checked_add_secs(1).unwrap());
+
+    let t_before = TaskId::new("subsec:T001").unwrap();
+    let t_after = TaskId::new("subsec:T002").unwrap();
+    let t_exact = TaskId::new("subsec:T003").unwrap();
+    for tid in [&t_before, &t_after, &t_exact] {
+        store
+            .create_task(
+                CreateTaskInput {
+                    task_id: tid.clone(),
+                    prd_id: prd_id.clone(),
+                    title: format!("Task {tid}"),
+                    acceptance_criteria: vec!["Subsecond ordering preserved".to_owned()],
+                    verification_contract: VerificationContract {
+                        required_commands: vec!["cargo test".to_owned()],
+                        ..VerificationContract::default()
+                    },
+                    depends_on: Vec::new(),
+                    conflict_files: Vec::new(),
+                    conflict_groups: Vec::new(),
+                },
+                lead.clone(),
+                t0.checked_add_secs(2).unwrap(),
+            )
+            .unwrap();
+        store
+            .transition_task(
+                tid,
+                TaskStatus::Reviewed,
+                None,
+                lead.clone(),
+                t0.checked_add_secs(3).unwrap(),
+            )
+            .unwrap();
+        store
+            .transition_task(
+                tid,
+                TaskStatus::Ready,
+                None,
+                lead.clone(),
+                t0.checked_add_secs(4).unwrap(),
+            )
+            .unwrap();
+    }
+
+    // 1. Completed 500ms BEFORE landing -> CompletedBeforeLanding (not Simultaneous).
+    let clm_before = ClaimId::new("CLM-subsec-before").unwrap();
+    store
+        .claim_task(ClaimTaskInput {
+            task_id: t_before.clone(),
+            claim_id: clm_before.clone(),
+            holder: worker.clone(),
+            lease_ttl_secs: 600,
+            max_claim_age_secs: 1800,
+            identity: ClaimIdentity::default(),
+            now: ts("2026-12-20T13:00:05Z"),
+        })
+        .unwrap();
+    complete_task_with_proof(
+        &store,
+        &project_id,
+        &prd_id,
+        &t_before,
+        &clm_before,
+        "PRF-subsec-1",
+        "chkres-subsec-1",
+        &sha40("d1"),
+        &worker,
+        &lead,
+        ts("2026-12-20T13:00:05.250Z"), // completes at 13:00:25.250Z
+    );
+    store
+        .record_task_landed(
+            TaskLandedRecordedData {
+                task_id: t_before.clone(),
+                commit_sha: Some(sha40("d1")),
+                manual: false,
+                unchecked_commits: false,
+                reason: Some("landed 500ms after completion".to_owned()),
+            },
+            lead.clone(),
+            ts("2026-12-20T13:00:25.750Z"),
+        )
+        .unwrap();
+
+    // 2. Completed 500ms AFTER landing -> CompletedAfterLanding (not Simultaneous).
+    let clm_after = ClaimId::new("CLM-subsec-after").unwrap();
+    store
+        .claim_task(ClaimTaskInput {
+            task_id: t_after.clone(),
+            claim_id: clm_after.clone(),
+            holder: worker.clone(),
+            lease_ttl_secs: 600,
+            max_claim_age_secs: 1800,
+            identity: ClaimIdentity::default(),
+            now: ts("2026-12-20T13:01:05Z"),
+        })
+        .unwrap();
+    store
+        .record_task_landed(
+            TaskLandedRecordedData {
+                task_id: t_after.clone(),
+                commit_sha: Some(sha40("d2")),
+                manual: false,
+                unchecked_commits: false,
+                reason: Some("landed 500ms before completion".to_owned()),
+            },
+            lead.clone(),
+            ts("2026-12-20T13:01:25.250Z"),
+        )
+        .unwrap();
+    complete_task_with_proof(
+        &store,
+        &project_id,
+        &prd_id,
+        &t_after,
+        &clm_after,
+        "PRF-subsec-2",
+        "chkres-subsec-2",
+        &sha40("d2"),
+        &worker,
+        &lead,
+        ts("2026-12-20T13:01:05.750Z"), // completes at 13:01:25.750Z
+    );
+
+    // 3. Exact same UTC instant -> Simultaneous.
+    let clm_exact = ClaimId::new("CLM-subsec-exact").unwrap();
+    store
+        .claim_task(ClaimTaskInput {
+            task_id: t_exact.clone(),
+            claim_id: clm_exact.clone(),
+            holder: worker.clone(),
+            lease_ttl_secs: 600,
+            max_claim_age_secs: 1800,
+            identity: ClaimIdentity::default(),
+            now: ts("2026-12-20T13:02:05Z"),
+        })
+        .unwrap();
+    complete_task_with_proof(
+        &store,
+        &project_id,
+        &prd_id,
+        &t_exact,
+        &clm_exact,
+        "PRF-subsec-3",
+        "chkres-subsec-3",
+        &sha40("d3"),
+        &worker,
+        &lead,
+        ts("2026-12-20T13:02:05.500Z"), // completes at 13:02:25.500Z
+    );
+    store
+        .record_task_landed(
+            TaskLandedRecordedData {
+                task_id: t_exact.clone(),
+                commit_sha: Some(sha40("d3")),
+                manual: false,
+                unchecked_commits: false,
+                reason: Some("same exact instant".to_owned()),
+            },
+            lead,
+            ts("2026-12-20T13:02:25.500Z"),
+        )
+        .unwrap();
+
+    let eval_now = ts("2026-12-20T13:05:00Z");
+    let exp_before = explain_task_timeline(
+        tmp.path(),
+        &TaskTimelineRequest::for_task(t_before, eval_now),
+    )
+    .unwrap();
+    assert_eq!(
+        exp_before.reconciliation.order,
+        ReconciliationOrder::CompletedBeforeLanding
+    );
+    assert_eq!(exp_before.reconciliation.reconciliation_delay_secs, Some(0));
+    assert_eq!(
+        exp_before.reconciliation.landing_lag_after_completion_secs,
+        Some(0)
+    );
+
+    let exp_after = explain_task_timeline(
+        tmp.path(),
+        &TaskTimelineRequest::for_task(t_after, eval_now),
+    )
+    .unwrap();
+    assert_eq!(
+        exp_after.reconciliation.order,
+        ReconciliationOrder::CompletedAfterLanding
+    );
+    assert_eq!(exp_after.reconciliation.reconciliation_delay_secs, Some(0));
+    assert_eq!(
+        exp_after.reconciliation.landing_lag_after_completion_secs,
+        Some(0)
+    );
+
+    let exp_exact = explain_task_timeline(
+        tmp.path(),
+        &TaskTimelineRequest::for_task(t_exact, eval_now),
+    )
+    .unwrap();
+    assert_eq!(
+        exp_exact.reconciliation.order,
+        ReconciliationOrder::Simultaneous
+    );
+    assert_eq!(exp_exact.reconciliation.reconciliation_delay_secs, Some(0));
+    assert_eq!(
+        exp_exact.reconciliation.landing_lag_after_completion_secs,
+        Some(0)
+    );
 }

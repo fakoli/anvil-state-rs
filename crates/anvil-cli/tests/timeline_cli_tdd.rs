@@ -634,4 +634,203 @@ fn legacy_attempt_view_preserves_exact_schema_and_digest_and_neither_path_has_si
         fs::read(state_dir.join(NOTICES_FILENAME)).unwrap(),
         notices_before
     );
+
+    // F002 regression: `packet --attempt` MUST also fail closed on a stale projection without
+    // emitting stale attempt digests or repairing state.
+    let (ok_stale_att, stdout_stale_att, stderr_stale_att) = run_cli_isolated(
+        &repo_dir,
+        &state_dir,
+        &home_dir,
+        &["--json", "packet", t1.as_str(), "--attempt"],
+    );
+    assert!(
+        !ok_stale_att,
+        "stale projection must fail closed on packet --attempt: stdout={stdout_stale_att} stderr={stderr_stale_att}"
+    );
+    let combined_stale_att = format!("{stdout_stale_att}\n{stderr_stale_att}");
+    assert!(
+        combined_stale_att.contains("diverged")
+            || combined_stale_att.contains("stale")
+            || combined_stale_att.contains("ahead")
+            || combined_stale_att.contains("log_db_divergence")
+            || combined_stale_att.contains("store_error"),
+        "expected stale/divergence error on packet --attempt, got: {combined_stale_att}"
+    );
+    assert_eq!(fs::read(&events_path).unwrap(), stale_events_before);
+    assert_eq!(
+        fs::read(state_dir.join(STATE_DB_FILENAME)).unwrap(),
+        db_before
+    );
+    assert_eq!(
+        fs::read(state_dir.join(NOTICES_FILENAME)).unwrap(),
+        notices_before
+    );
+}
+
+#[test]
+fn cli_readonly_scoped_resolution_enforces_multi_prd_ambiguity_aliases_and_prefix_conflicts() {
+    let tmp = TempDir::new().unwrap();
+    let repo_dir = tmp.path().join("repo");
+    let state_dir = tmp.path().join("state");
+    let home_dir = tmp.path().join("home");
+    fs::create_dir_all(&state_dir).unwrap();
+    fs::create_dir_all(&home_dir).unwrap();
+    init_isolated_git_repo(&repo_dir);
+
+    let t0 = ts("2026-12-20T09:00:00Z");
+    let lead = actor("human:lead");
+    let auth = ApprovalAuthority::human_confirmed(lead.clone());
+    let store = Store::init(
+        &state_dir,
+        ProjectId::new("prj-timeline-cli-scoped").unwrap(),
+        "Timeline CLI Scoped Resolution",
+        lead.clone(),
+        t0,
+        EvidenceGatePolicy::default(),
+    )
+    .unwrap();
+
+    let prd_default = PrdId::new("PRD-default").unwrap();
+    let prd_beta = PrdId::new("PRD-beta").unwrap();
+    for (idx, prd_id) in [&prd_default, &prd_beta].iter().enumerate() {
+        let base = i64::try_from(idx * 10).unwrap();
+        store
+            .create_prd(
+                (*prd_id).clone(),
+                format!("PRD {prd_id}"),
+                sha256_hex(prd_id.as_str().as_bytes()),
+                lead.clone(),
+                t0.checked_add_secs(base + 1).unwrap(),
+            )
+            .unwrap();
+        store
+            .transition_prd(
+                prd_id,
+                PrdStatus::Reviewed,
+                None,
+                None,
+                lead.clone(),
+                t0.checked_add_secs(base + 2).unwrap(),
+            )
+            .unwrap();
+        store
+            .transition_prd(
+                prd_id,
+                PrdStatus::Approved,
+                None,
+                Some(&auth),
+                lead.clone(),
+                t0.checked_add_secs(base + 3).unwrap(),
+            )
+            .unwrap();
+    }
+
+    // Seed BOTH bare `T001` (in `PRD-default`) AND `beta:T001` (in `PRD-beta`).
+    // A naive direct PK shortcut on `T001` would miss ambiguity!
+    let t_default = TaskId::new("T001").unwrap();
+    let t_beta = TaskId::new("beta:T001").unwrap();
+    for (tid, pid) in [(&t_default, &prd_default), (&t_beta, &prd_beta)] {
+        store
+            .create_task(
+                CreateTaskInput {
+                    task_id: tid.clone(),
+                    prd_id: pid.clone(),
+                    title: format!("Task {tid}"),
+                    acceptance_criteria: vec!["Scoped lookup verified".to_owned()],
+                    verification_contract: VerificationContract {
+                        required_commands: vec!["cargo test".to_owned()],
+                        ..VerificationContract::default()
+                    },
+                    depends_on: Vec::new(),
+                    conflict_files: Vec::new(),
+                    conflict_groups: Vec::new(),
+                },
+                lead.clone(),
+                t0.checked_add_secs(30).unwrap(),
+            )
+            .unwrap();
+    }
+
+    // 1. Unscoped bare `T001` is ambiguous across `PRD-default` and `PRD-beta` for BOTH commands.
+    for args in [
+        vec!["--json", "show", "T001", "--timeline"],
+        vec!["--json", "packet", "T001", "--attempt"],
+    ] {
+        let (ok, stdout, stderr) = run_cli_isolated(&repo_dir, &state_dir, &home_dir, &args);
+        assert!(
+            !ok,
+            "unscoped bare T001 must be ambiguous for {args:?}: stdout={stdout} stderr={stderr}"
+        );
+        let combined = format!("{stdout}\n{stderr}");
+        assert!(
+            combined.contains("ambiguous_task_id"),
+            "expected ambiguous_task_id for {args:?}, got: {combined}"
+        );
+    }
+
+    // 2. `--prd` aliases (`beta`, `PRD-beta`, `default`) resolve bare `T001` cleanly.
+    for (prd_flag, expected_task, expected_prd) in [
+        ("beta", "beta:T001", "PRD-beta"),
+        ("PRD-beta", "beta:T001", "PRD-beta"),
+        ("default", "T001", "PRD-default"),
+    ] {
+        let (ok_tl, stdout_tl, stderr_tl) = run_cli_isolated(
+            &repo_dir,
+            &state_dir,
+            &home_dir,
+            &["--json", "--prd", prd_flag, "show", "T001", "--timeline"],
+        );
+        assert!(
+            ok_tl,
+            "show --timeline with --prd {prd_flag} failed: stdout={stdout_tl} stderr={stderr_tl}"
+        );
+        let env_tl: Value = serde_json::from_str(&stdout_tl).unwrap();
+        assert_eq!(env_tl["data"]["task_id"], expected_task);
+        assert_eq!(env_tl["data"]["prd_id"], expected_prd);
+
+        let (ok_att, stdout_att, stderr_att) = run_cli_isolated(
+            &repo_dir,
+            &state_dir,
+            &home_dir,
+            &["--json", "--prd", prd_flag, "packet", "T001", "--attempt"],
+        );
+        assert!(
+            ok_att,
+            "packet --attempt with --prd {prd_flag} failed: stdout={stdout_att} stderr={stderr_att}"
+        );
+        let env_att: Value = serde_json::from_str(&stdout_att).unwrap();
+        assert_eq!(env_att["data"]["attempt"]["task_id"], expected_task);
+        assert_eq!(env_att["data"]["attempt"]["prd_id"], expected_prd);
+    }
+
+    // 3. Conflicting task prefix (`beta:T001`) + `--prd default` fails with invalid_input.
+    for args in [
+        vec![
+            "--json",
+            "--prd",
+            "default",
+            "show",
+            "beta:T001",
+            "--timeline",
+        ],
+        vec![
+            "--json",
+            "--prd",
+            "default",
+            "packet",
+            "beta:T001",
+            "--attempt",
+        ],
+    ] {
+        let (ok, stdout, stderr) = run_cli_isolated(&repo_dir, &state_dir, &home_dir, &args);
+        assert!(
+            !ok,
+            "conflicting prefix + --prd must fail for {args:?}: stdout={stdout} stderr={stderr}"
+        );
+        let combined = format!("{stdout}\n{stderr}");
+        assert!(
+            combined.contains("invalid_input") && combined.contains("conflicts with PRD"),
+            "expected invalid_input prefix conflict for {args:?}, got: {combined}"
+        );
+    }
 }

@@ -8180,6 +8180,39 @@ impl ReadOnlyStore {
         crate::timeline::read_timeline_range_on_conn(&self.events_log_path(), &self.conn, query)
     }
 
+    /// Look up the latest `completed` timeline timestamp for `(prd_id, task_id)` at or below
+    /// `high_water_seq` strictly read-only via `idx_timeline_refs_task_seq` (`R002`, `R010`).
+    pub fn latest_task_completed_at(
+        &self,
+        prd_id: &PrdId,
+        task_id: &TaskId,
+        high_water_seq: u64,
+    ) -> Result<Option<Timestamp>, StoreError> {
+        let hw_i64 = i64::try_from(high_water_seq).unwrap_or(i64::MAX);
+        let raw: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT recorded_at
+                 FROM timeline_refs
+                 WHERE prd_id = ?1
+                   AND task_id = ?2
+                   AND seq <= ?3
+                   AND item_kind = ?4
+                 ORDER BY seq DESC, sub_index DESC
+                 LIMIT 1",
+                params![
+                    prd_id.as_str(),
+                    task_id.as_str(),
+                    hw_i64,
+                    anvil_core::TimelineItemKind::Completed.as_str()
+                ],
+                |r| r.get(0),
+            )
+            .optional()?;
+        raw.map(|ts| Timestamp::parse_rfc3339_z(&ts).map_err(StoreError::Core))
+            .transpose()
+    }
+
     /// Execute a strictly read-only, bounded, cursor-paginated native timeline query (`T002`).
     ///
     /// Enforces item-count (`<= 200`, default `50`) and exact encoded UTF-8 byte limits

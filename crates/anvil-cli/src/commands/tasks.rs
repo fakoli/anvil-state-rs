@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use anvil_actions::add::{AddClaim, AddRequest, add};
 use anvil_actions::claims::{self, ClaimRequest, ClaimResult};
 use anvil_actions::timeline::{
-    TaskTimelineExplanation, TaskTimelineRequest, explain_task_timeline,
+    TaskTimelineExplanation, TaskTimelineRequest, TimelineActionError,
     explain_task_timeline_with_reader,
 };
 use anvil_core::{
@@ -17,14 +17,17 @@ use anvil_core::{
     render_attempt_view,
 };
 use anvil_git::{ClaimIsolationMode, IsolationAction};
-use anvil_store::{ReadOnlyStore, Store, StoreError, TaskView, normalize_conflict_group_id};
+use anvil_store::{
+    ReadOnlyStore, Store, StoreError, TaskView, map_store_error_to_unavailable,
+    normalize_conflict_group_id,
+};
 use clap::{Args, ValueEnum};
 use serde_json::{Value, json};
 
 use crate::workspace::{
     CliError, GlobalOpts, JsonOkEnvelope, ResolvedWorkspace, build_claim_identity,
-    normalize_prd_input, resolve_actor, resolve_task_id, resolve_task_id_from_views,
-    safe_task_filename, write_symlink_safe_file,
+    normalize_prd_input, resolve_actor, resolve_bare_task, resolve_task_id,
+    resolve_task_id_from_views, safe_task_filename, write_symlink_safe_file,
 };
 
 const DEFAULT_LIST_LIMIT: usize = 50;
@@ -428,38 +431,26 @@ fn task_overlaps(
     overlaps
 }
 
-/// Resolve a task identifier strictly read-only, attempting a single O(1) PK lookup first so
-/// qualified IDs avoid scanning unrelated tasks on large histories.
+/// Resolve a task identifier strictly read-only using Anvil's canonical scoped-task rules,
+/// falling back to a bare-ID ambiguity scan only when the input is an unscoped bare ID.
 fn resolve_task_readonly_scoped(
     reader: &ReadOnlyStore,
     raw_task_id: &str,
     prd_filter: Option<&str>,
 ) -> Result<TaskView, CliError> {
-    if let Ok(direct_id) = TaskId::new(raw_task_id.trim()) {
-        match reader.get_task(&direct_id) {
-            Ok(task) => {
-                if let Some(raw_prd) = prd_filter {
-                    let expected_prd = normalize_prd_input(raw_prd)?;
-                    if task.prd_id != expected_prd {
-                        return Err(CliError::NotFound(format!(
-                            "task '{direct_id}' not found in PRD '{expected_prd}'"
-                        )));
-                    }
-                }
-                return Ok(task);
-            }
-            Err(StoreError::NotFound { .. }) => {}
-            Err(err) => return Err(err.into()),
+    let parsed = TaskId::new(raw_task_id.trim())?;
+    if let Some(id) = anvil_actions::workspace::resolve_scoped_task(&parsed, prd_filter, |id| {
+        match reader.get_task(id) {
+            Ok(task) => Ok(Some(task.prd_id)),
+            Err(StoreError::NotFound { .. }) => Ok(None),
+            Err(err) => Err(err),
         }
+    })? {
+        return Ok(reader.get_task(&id)?);
     }
 
     let tasks = reader.list_tasks()?;
-    let task_id = resolve_task_id_from_views(
-        &tasks,
-        raw_task_id,
-        prd_filter,
-        crate::workspace::task_with_prd,
-    )?;
+    let task_id = resolve_bare_task(&tasks, &parsed, crate::workspace::task_with_prd)?;
     tasks
         .into_iter()
         .find(|task| task.task_id == task_id)
@@ -674,46 +665,50 @@ fn handle_show_timeline(
         .transpose()?;
     let prd_override: Option<PrdId> = global.prd.as_deref().map(normalize_prd_input).transpose()?;
 
-    // Open strictly read-only; if opening fails (missing/corrupt/busy), route through
-    // `explain_task_timeline` so the caller gets the typed unavailable error + recovery hint.
-    let reader = match ReadOnlyStore::open_consistent_read(&ws.state_dir) {
-        Ok(r) => r,
-        Err(_) => {
-            let fallback_tid = TaskId::new(args.task_id.trim()).map_err(|err| {
-                CliError::InvalidInput(format!("invalid task ID `{}`: {err}", args.task_id))
-            })?;
-            let mut req = TaskTimelineRequest::for_task(fallback_tid, now);
-            if let Some(pid) = prd_override {
-                req = req.with_prd_id(pid);
-            }
-            if let Some(gen_num) = args.generation {
-                req = req.with_generation(gen_num);
-            }
-            if let Some(cid) = parsed_claim_id {
-                req = req.with_claim_id(cid);
-            }
-            if let Some(lim) = args.limit {
-                req = req.with_limit(lim);
-            }
-            if let Some(cur) = args.cursor {
-                req = req.with_cursor(cur);
-            }
-            let explained = explain_task_timeline(&ws.state_dir, &req)
-                .map_err(|err| CliError::Action(err.into_refusal()))?;
-            return Ok(format_timeline_explanation(&explained));
-        }
-    };
+    // Open strictly read-only and map store failures directly into the typed timeline unavailable
+    // refusal without reopening the store.
+    let reader = ReadOnlyStore::open_consistent_read(&ws.state_dir).map_err(|err| {
+        CliError::Action(
+            TimelineActionError::Timeline(map_store_error_to_unavailable(
+                err,
+                "open read-only timeline state",
+            ))
+            .into_refusal(),
+        )
+    })?;
 
-    // Resolve task strictly read-only without scanning unrelated tasks when qualified ID is given.
-    // Check O(1) log-vs-db parity first if direct lookup misses so stale/damaged state reports cleanly.
+    // Resolve task strictly read-only without scanning unrelated tasks when scoped.
+    // On NotFound, check O(1) log-vs-db parity first so stale/damaged state reports typed Unavailable.
     let resolved_task =
         match resolve_task_readonly_scoped(&reader, &args.task_id, global.prd.as_deref()) {
             Ok(task) => task,
-            Err(CliError::NotFound(msg)) => {
+            Err(err)
+                if matches!(&err, CliError::NotFound(_))
+                    || matches!(
+                        &err,
+                        CliError::Action(refusal)
+                            if refusal.kind == anvil_actions::RefusalKind::NotFound
+                    ) =>
+            {
                 if let Err(parity_err) = reader.verify_head_parity_readonly() {
-                    return Err(CliError::Store(parity_err));
+                    return Err(CliError::Action(
+                        TimelineActionError::Timeline(map_store_error_to_unavailable(
+                            parity_err,
+                            "verify read-only timeline parity",
+                        ))
+                        .into_refusal(),
+                    ));
                 }
-                return Err(CliError::NotFound(msg));
+                return Err(err);
+            }
+            Err(CliError::Store(store_err)) => {
+                return Err(CliError::Action(
+                    TimelineActionError::Timeline(map_store_error_to_unavailable(
+                        store_err,
+                        "resolve timeline task",
+                    ))
+                    .into_refusal(),
+                ));
             }
             Err(err) => return Err(err),
         };
@@ -1647,6 +1642,7 @@ pub fn handle_packet(
         // never opens a writable Store, never constructs `canonical_snapshot()`, and preserves
         // the exact legacy `AttemptView` schema and `digest_sha256` for identical input.
         let reader = ReadOnlyStore::open_consistent_read(&ws.state_dir)?;
+        reader.verify_head_parity_readonly()?;
         let task = resolve_task_readonly_scoped(&reader, &args.task_id, global.prd.as_deref())?;
         let summary = reader.load_scoped_attempt_summary(&task)?;
 

@@ -6,6 +6,7 @@
 //! a project snapshot, decoding unrelated task payloads, writing state, renewing leases,
 //! consuming notices, or starting closing reviews.
 
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::Path;
@@ -19,6 +20,7 @@ use anvil_core::{
 use anvil_store::{
     ConflictKind, ReadOnlyStore, StoreError, TaskView, TimelinePage, TimelinePageQuery,
     TimelineReadError, TimelineReadTelemetry, TimelineUnavailableReason,
+    map_store_error_to_unavailable,
 };
 
 use crate::{Refusal, RefusalKind};
@@ -209,8 +211,8 @@ pub struct CurrentEligibilityExplanation {
     pub observation: EligibilityObservation,
     /// `true` iff Anvil's owning claimability and prerequisite rules confirm readiness right now.
     pub owning_rule_confirmed_ready: bool,
-    /// Earliest observation timestamp at which the owning rule confirmed readiness (`None` while
-    /// any dependency, file conflict, PRD prerequisite, or blocking question persists).
+    /// Evaluation timestamp (`request.now`) at which the owning rule confirmed readiness (`None`
+    /// while any dependency, file conflict, PRD prerequisite, or blocking question persists).
     pub observed_eligible_at: Option<Timestamp>,
 }
 
@@ -279,7 +281,7 @@ pub enum ReconciliationOrder {
     Pending,
     /// Task was completed before its commit was recorded as landed (zero reconciliation delay).
     CompletedBeforeLanding,
-    /// Completion and landing share the exact same UTC second.
+    /// Completion and landing share the exact same UTC instant.
     Simultaneous,
     /// Task completion was reconciled after landing was recorded.
     CompletedAfterLanding,
@@ -301,7 +303,8 @@ impl ReconciliationOrder {
 /// Non-negative completion and landing reconciliation timing (`R002`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TaskReconciliationSummary {
-    /// Observed completion timestamp (`TimelineItemKind::Completed`), if recorded on this slice.
+    /// Observed completion timestamp (`TimelineItemKind::Completed`) resolved task-wide at or below
+    /// the pinned snapshot high-water sequence.
     pub completed_at: Option<Timestamp>,
     /// Observed landing timestamp (`task_landings`), if recorded for this task.
     pub landed_at: Option<Timestamp>,
@@ -391,7 +394,7 @@ pub fn explain_task_timeline(
     request: &TaskTimelineRequest,
 ) -> Result<TaskTimelineExplanation, TimelineActionError> {
     let reader = ReadOnlyStore::open_consistent_read(state_dir)
-        .map_err(|err| TimelineActionError::Timeline(map_open_store_error(err)))?;
+        .map_err(|err| map_store_err(err, "open read-only timeline state"))?;
     explain_task_timeline_with_reader(&reader, request)
 }
 
@@ -406,9 +409,10 @@ pub fn explain_task_timeline_with_reader(
             // Check O(1) log-vs-db head parity before claiming TaskNotFound so a stale or damaged
             // projection reports typed Unavailable rather than a misleading NotFound.
             if let Err(parity_err) = reader.verify_head_parity_readonly() {
-                return Err(TimelineActionError::Timeline(map_open_store_error(
+                return Err(map_store_err(
                     parity_err,
-                )));
+                    "verify read-only timeline parity",
+                ));
             }
             return Err(TimelineActionError::TaskNotFound {
                 task_id: request.task_id.clone(),
@@ -417,7 +421,7 @@ pub fn explain_task_timeline_with_reader(
                         .to_owned(),
             });
         }
-        Err(err) => return Err(TimelineActionError::Timeline(map_open_store_error(err))),
+        Err(err) => return Err(map_store_err(err, "load task for timeline explanation")),
     };
 
     if let Some(ref requested_prd) = request.prd_id
@@ -454,8 +458,12 @@ pub fn explain_task_timeline_with_reader(
 
     let current_eligibility = evaluate_task_eligibility_readonly(reader, &task, request.now)?;
     let attempts = summarize_attempts(&page_output.page.items);
-    let reconciliation =
-        build_reconciliation_summary(reader, &task.task_id, &page_output.page.items)?;
+    let reconciliation = build_reconciliation_summary(
+        reader,
+        &task.prd_id,
+        &task.task_id,
+        page_output.page.snapshot.high_water_seq,
+    )?;
     let closing_reviews = build_closing_review_explanations(reader, &task)?;
 
     Ok(TaskTimelineExplanation {
@@ -497,25 +505,16 @@ fn evaluate_task_eligibility_readonly(
     if !task.unplanned {
         let prd_elig = reader
             .prd_eligibility(&task.prd_id)
-            .map_err(|err| TimelineActionError::Timeline(map_open_store_error(err)))?;
+            .map_err(|err| map_store_err(err, "load PRD prerequisite eligibility"))?;
         for unmet in prd_elig.unmet_prerequisites {
-            let blocker = TimelineBlockerRef::new(
+            blockers.push(make_blocker(
                 TimelineBlockerKind::PrdPrerequisite,
                 None,
                 Some(unmet.prd_id),
                 None,
-                None,
                 "waiting on unmet prerequisite PRD",
-            )
-            .map_err(|err| {
-                TimelineActionError::Timeline(TimelineReadError::Unavailable {
-                    reason: TimelineUnavailableReason::ProjectionDamaged,
-                    detail: format!("invalid PRD prerequisite blocker: {err}"),
-                    recovery_hint: "Inspect projection integrity with `anvil-rs doctor`."
-                        .to_owned(),
-                })
-            })?;
-            blockers.push(blocker);
+                "PRD prerequisite",
+            )?);
         }
     }
 
@@ -524,71 +523,45 @@ fn evaluate_task_eligibility_readonly(
         match reader.get_task(dep_id) {
             Ok(dep_task) if dep_task.status == TaskStatus::Done => {}
             Ok(dep_task) => {
-                let blocker = TimelineBlockerRef::new(
+                blockers.push(make_blocker(
                     TimelineBlockerKind::DependencyTask,
                     Some(dep_task.task_id),
                     Some(dep_task.prd_id),
                     None,
-                    None,
                     "waiting on upstream dependency",
-                )
-                .map_err(|err| {
-                    TimelineActionError::Timeline(TimelineReadError::Unavailable {
-                        reason: TimelineUnavailableReason::ProjectionDamaged,
-                        detail: format!("invalid dependency blocker: {err}"),
-                        recovery_hint: "Inspect projection integrity with `anvil-rs doctor`."
-                            .to_owned(),
-                    })
-                })?;
-                blockers.push(blocker);
+                    "dependency",
+                )?);
             }
             Err(StoreError::NotFound { .. }) => {
-                let blocker = TimelineBlockerRef::new(
+                blockers.push(make_blocker(
                     TimelineBlockerKind::DependencyTask,
                     Some(dep_id.clone()),
                     None,
                     None,
-                    None,
                     "waiting on missing upstream dependency",
-                )
-                .map_err(|err| {
-                    TimelineActionError::Timeline(TimelineReadError::Unavailable {
-                        reason: TimelineUnavailableReason::ProjectionDamaged,
-                        detail: format!("invalid missing dependency blocker: {err}"),
-                        recovery_hint: "Inspect projection integrity with `anvil-rs doctor`."
-                            .to_owned(),
-                    })
-                })?;
-                blockers.push(blocker);
+                    "missing dependency",
+                )?);
             }
-            Err(err) => return Err(TimelineActionError::Timeline(map_open_store_error(err))),
+            Err(err) => return Err(map_store_err(err, "load upstream dependency")),
         }
     }
 
     // 3. Check unanswered blocking task questions (`assumption.is_none() && answer.is_none()`).
     let questions = reader
         .list_task_questions(Some(&task.task_id))
-        .map_err(|err| TimelineActionError::Timeline(map_open_store_error(err)))?;
+        .map_err(|err| map_store_err(err, "load task questions"))?;
     let has_blocking_question = questions
         .iter()
         .any(|q| q.answer.is_none() && q.assumption.is_none());
     if has_blocking_question {
-        let blocker = TimelineBlockerRef::new(
+        blockers.push(make_blocker(
             TimelineBlockerKind::OpenQuestion,
             None,
             None,
             None,
-            None,
             "waiting on unanswered blocking task question",
-        )
-        .map_err(|err| {
-            TimelineActionError::Timeline(TimelineReadError::Unavailable {
-                reason: TimelineUnavailableReason::ProjectionDamaged,
-                detail: format!("invalid open-question blocker: {err}"),
-                recovery_hint: "Inspect projection integrity with `anvil-rs doctor`.".to_owned(),
-            })
-        })?;
-        blockers.push(blocker);
+            "open-question",
+        )?);
     }
 
     // 4. Run Anvil's owning claimability rule (`ReadOnlyStore::claim_availability`).
@@ -601,47 +574,29 @@ fn evaluate_task_eligibility_readonly(
     })?;
     let availability = reader
         .claim_availability(task, &observer, None, now)
-        .map_err(|err| TimelineActionError::Timeline(map_open_store_error(err)))?;
+        .map_err(|err| map_store_err(err, "evaluate claim availability"))?;
 
     if let Some(conflict) = availability.blocker {
         match conflict.conflict_kind {
             ConflictKind::FileOverlap => {
-                let blocker = TimelineBlockerRef::new(
+                blockers.push(make_blocker(
                     TimelineBlockerKind::FileConflict,
                     Some(conflict.task_id),
                     Some(conflict.prd_id),
-                    None,
                     Some(conflict.claim_id),
                     "blocked on active file conflict lock",
-                )
-                .map_err(|err| {
-                    TimelineActionError::Timeline(TimelineReadError::Unavailable {
-                        reason: TimelineUnavailableReason::ProjectionDamaged,
-                        detail: format!("invalid file conflict blocker: {err}"),
-                        recovery_hint: "Inspect projection integrity with `anvil-rs doctor`."
-                            .to_owned(),
-                    })
-                })?;
-                blockers.push(blocker);
+                    "file conflict",
+                )?);
             }
             ConflictKind::ConflictGroup => {
-                let blocker = TimelineBlockerRef::new(
+                blockers.push(make_blocker(
                     TimelineBlockerKind::ConflictGroup,
                     Some(conflict.task_id),
                     Some(conflict.prd_id),
-                    None,
                     Some(conflict.claim_id),
                     "blocked on active conflict group lock",
-                )
-                .map_err(|err| {
-                    TimelineActionError::Timeline(TimelineReadError::Unavailable {
-                        reason: TimelineUnavailableReason::ProjectionDamaged,
-                        detail: format!("invalid conflict group blocker: {err}"),
-                        recovery_hint: "Inspect projection integrity with `anvil-rs doctor`."
-                            .to_owned(),
-                    })
-                })?;
-                blockers.push(blocker);
+                    "conflict group",
+                )?);
             }
             ConflictKind::SameTask => {
                 // Active claim on this task itself: not a conflict blocker when actively claimed.
@@ -666,62 +621,37 @@ fn evaluate_task_eligibility_readonly(
     }
 
     if task.status == TaskStatus::NeedsReview {
-        let blocker = TimelineBlockerRef::new(
+        blockers.push(make_blocker(
             TimelineBlockerKind::OwnerDecision,
             None,
             None,
             None,
-            None,
             "waiting on owner review or decision",
-        )
-        .map_err(|err| {
-            TimelineActionError::Timeline(TimelineReadError::Unavailable {
-                reason: TimelineUnavailableReason::ProjectionDamaged,
-                detail: format!("invalid review-wait blocker: {err}"),
-                recovery_hint: "Inspect projection integrity with `anvil-rs doctor`.".to_owned(),
-            })
-        })?;
-        blockers.push(blocker);
+            "review-wait",
+        )?);
     } else if task.status != TaskStatus::Ready {
-        let blocker = TimelineBlockerRef::new(
+        blockers.push(make_blocker(
             TimelineBlockerKind::TaskStatus,
             None,
             None,
             None,
-            None,
             format!("task status `{}` is not ready for claiming", task.status),
-        )
-        .map_err(|err| {
-            TimelineActionError::Timeline(TimelineReadError::Unavailable {
-                reason: TimelineUnavailableReason::ProjectionDamaged,
-                detail: format!("invalid status blocker: {err}"),
-                recovery_hint: "Inspect projection integrity with `anvil-rs doctor`.".to_owned(),
-            })
-        })?;
-        blockers.push(blocker);
+            "status",
+        )?);
     }
 
     // If any blocker persists OR the owning claimability rule did not confirm readiness,
     // NEVER report an eligible timestamp (`R002`).
     if !blockers.is_empty() || !availability.transition_allowed {
         if blockers.is_empty() {
-            let fallback = TimelineBlockerRef::new(
+            blockers.push(make_blocker(
                 TimelineBlockerKind::TaskStatus,
                 None,
                 None,
                 None,
-                None,
                 "task is not currently claimable under owning eligibility rules",
-            )
-            .map_err(|err| {
-                TimelineActionError::Timeline(TimelineReadError::Unavailable {
-                    reason: TimelineUnavailableReason::ProjectionDamaged,
-                    detail: format!("invalid fallback blocker: {err}"),
-                    recovery_hint: "Inspect projection integrity with `anvil-rs doctor`."
-                        .to_owned(),
-                })
-            })?;
-            blockers.push(fallback);
+                "fallback",
+            )?);
         }
         return Ok(CurrentEligibilityExplanation {
             observation: EligibilityObservation::blocked(blockers),
@@ -836,23 +766,26 @@ fn summarize_attempts(items: &[TimelineItem]) -> Vec<TimelineAttemptSummary> {
 
 /// Build a non-negative completion/landing reconciliation summary (`R002`).
 ///
-/// Earlier completion (`completed_at < landed_at`) produces `ReconciliationOrder::CompletedBeforeLanding`
-/// and `reconciliation_delay_secs = Some(0)` (never a negative delay).
+/// Resolves completion task-wide from the read-only `timeline_refs` projection at or below
+/// `high_water_seq` so paginated or filtered views never misreport landed `Done` tasks as
+/// `Pending`. Earlier completion (`completed_at < landed_at`, including sub-second deltas)
+/// produces `ReconciliationOrder::CompletedBeforeLanding` and `reconciliation_delay_secs = Some(0)`.
 fn build_reconciliation_summary(
     reader: &ReadOnlyStore,
+    prd_id: &PrdId,
     task_id: &TaskId,
-    items: &[TimelineItem],
+    high_water_seq: u64,
 ) -> Result<TaskReconciliationSummary, TimelineActionError> {
-    let completed_at = items
-        .iter()
-        .rev()
-        .find(|item| item.kind == TimelineItemKind::Completed)
-        .map(|item| item.recorded_at);
+    let completed_at = reader
+        .latest_task_completed_at(prd_id, task_id, high_water_seq)
+        .map_err(|err| map_store_err(err, "load task completion timestamp"))?;
 
     let landings = reader
         .list_task_landings(Some(task_id))
-        .map_err(|err| TimelineActionError::Timeline(map_open_store_error(err)))?;
-    let latest_landing = landings.last();
+        .map_err(|err| map_store_err(err, "load task landings"))?;
+    let latest_landing = landings
+        .iter()
+        .rfind(|landing| landing.event_seq <= high_water_seq);
     let landed_at = latest_landing.map(|l| l.recorded_at);
     let landed_commit = latest_landing
         .and_then(|l| l.commit_sha.as_ref())
@@ -861,31 +794,35 @@ fn build_reconciliation_summary(
 
     let (order, reconciliation_delay_secs, landing_lag_after_completion_secs) =
         match (completed_at, landed_at) {
-            (Some(done_at), Some(land_at)) => {
-                let delta = done_at
-                    .as_datetime()
-                    .signed_duration_since(land_at.as_datetime())
-                    .num_seconds();
-                if delta < 0 {
+            (Some(done_at), Some(land_at)) => match done_at.cmp(&land_at) {
+                Ordering::Less => {
                     // Completed BEFORE landing: clamp reconciliation delay at 0 (never negative)
                     // and expose the positive lag until landing separately.
-                    let lag = u64::try_from(delta.saturating_neg()).unwrap_or(u64::MAX);
+                    let lag_secs = land_at
+                        .as_datetime()
+                        .signed_duration_since(done_at.as_datetime())
+                        .num_seconds();
+                    let lag = u64::try_from(lag_secs).unwrap_or(0);
                     (
                         ReconciliationOrder::CompletedBeforeLanding,
                         Some(0),
                         Some(lag),
                     )
-                } else if delta == 0 {
-                    (ReconciliationOrder::Simultaneous, Some(0), Some(0))
-                } else {
-                    let delay = u64::try_from(delta).unwrap_or(u64::MAX);
+                }
+                Ordering::Equal => (ReconciliationOrder::Simultaneous, Some(0), Some(0)),
+                Ordering::Greater => {
+                    let delay_secs = done_at
+                        .as_datetime()
+                        .signed_duration_since(land_at.as_datetime())
+                        .num_seconds();
+                    let delay = u64::try_from(delay_secs).unwrap_or(0);
                     (
                         ReconciliationOrder::CompletedAfterLanding,
                         Some(delay),
                         Some(0),
                     )
                 }
-            }
+            },
             _ => (ReconciliationOrder::Pending, None, None),
         };
 
@@ -907,7 +844,7 @@ fn build_closing_review_explanations(
 ) -> Result<Vec<TaskClosingReviewExplanation>, TimelineActionError> {
     let reviews = reader
         .list_closing_reviews(Some(&task.prd_id))
-        .map_err(|err| TimelineActionError::Timeline(map_open_store_error(err)))?;
+        .map_err(|err| map_store_err(err, "load closing reviews"))?;
     if reviews.is_empty() {
         return Ok(Vec::new());
     }
@@ -916,10 +853,20 @@ fn build_closing_review_explanations(
     for review in reviews {
         let raw_findings = reader
             .list_closing_findings(Some(&review.review_id))
-            .map_err(|err| TimelineActionError::Timeline(map_open_store_error(err)))?;
+            .map_err(|err| map_store_err(err, "load closing review findings"))?;
+
+        let task_commit = review.task_commits.get(&task.task_id).cloned();
+        let references_task = task_commit.is_some()
+            || raw_findings
+                .iter()
+                .any(|f| f.linked_task_id.as_ref() == Some(&task.task_id));
+        if !references_task {
+            continue;
+        }
+
         let decisions = reader
             .list_closing_owner_decisions(Some(&review.review_id))
-            .map_err(|err| TimelineActionError::Timeline(map_open_store_error(err)))?;
+            .map_err(|err| map_store_err(err, "load closing owner decisions"))?;
 
         let mut latest_decision_by_finding: BTreeMap<
             &str,
@@ -930,15 +877,6 @@ fn build_closing_review_explanations(
                 dec.finding_id.as_str(),
                 (dec.decision, dec.created_task_id.as_ref()),
             );
-        }
-
-        let task_commit = review.task_commits.get(&task.task_id).cloned();
-        let references_task = task_commit.is_some()
-            || raw_findings
-                .iter()
-                .any(|f| f.linked_task_id.as_ref() == Some(&task.task_id));
-        if !references_task {
-            continue;
         }
 
         let mut findings = Vec::with_capacity(raw_findings.len());
@@ -954,7 +892,7 @@ fn build_closing_review_explanations(
                     Ok(linked_view) => Some(linked_view.status),
                     Err(StoreError::NotFound { .. }) => None,
                     Err(err) => {
-                        return Err(TimelineActionError::Timeline(map_open_store_error(err)));
+                        return Err(map_store_err(err, "load linked closing-finding task"));
                     }
                 },
                 None => None,
@@ -985,57 +923,31 @@ fn build_closing_review_explanations(
     Ok(out)
 }
 
-fn map_open_store_error(err: StoreError) -> TimelineReadError {
-    match err {
-        StoreError::NotInitialized(detail) => TimelineReadError::Unavailable {
-            reason: TimelineUnavailableReason::StateMissing,
-            detail,
-            recovery_hint: "Initialize or select a valid Anvil state directory first.".to_owned(),
-        },
-        StoreError::Io(io_err) if io_err.kind() == std::io::ErrorKind::NotFound => {
-            TimelineReadError::Unavailable {
-                reason: TimelineUnavailableReason::StateMissing,
-                detail: io_err.to_string(),
-                recovery_hint: "Initialize or select a valid Anvil state directory first."
-                    .to_owned(),
-            }
-        }
-        StoreError::LogDbDivergence {
-            log_seq,
-            db_seq,
-            reason,
-            ..
-        } if log_seq > db_seq => TimelineReadError::Unavailable {
-            reason: TimelineUnavailableReason::ProjectionStale,
-            detail: format!("{reason} (log_seq={log_seq}, db_seq={db_seq})"),
-            recovery_hint: "Wait for projection catch-up or run `anvil-rs doctor --repair`."
-                .to_owned(),
-        },
-        StoreError::Sqlite(sql_err) => {
-            if sql_err.to_string().contains("locked") || sql_err.to_string().contains("busy") {
-                TimelineReadError::Unavailable {
-                    reason: TimelineUnavailableReason::StoreBusy,
-                    detail: sql_err.to_string(),
-                    recovery_hint:
-                        "Retry after the active writer finishes; read-only timeline queries never force-unlock or repair the store."
-                            .to_owned(),
-                }
-            } else {
-                TimelineReadError::Unavailable {
-                    reason: TimelineUnavailableReason::ProjectionDamaged,
-                    detail: sql_err.to_string(),
-                    recovery_hint:
-                        "Run `anvil-rs doctor` to inspect projection integrity and rebuild from `events.jsonl`."
-                            .to_owned(),
-                }
-            }
-        }
-        other => TimelineReadError::Unavailable {
+fn make_blocker(
+    kind: TimelineBlockerKind,
+    blocking_task_id: Option<TaskId>,
+    blocking_prd_id: Option<PrdId>,
+    blocking_claim_id: Option<ClaimId>,
+    reason: impl Into<String>,
+    label: &'static str,
+) -> Result<TimelineBlockerRef, TimelineActionError> {
+    TimelineBlockerRef::new(
+        kind,
+        blocking_task_id,
+        blocking_prd_id,
+        None,
+        blocking_claim_id,
+        reason,
+    )
+    .map_err(|err| {
+        TimelineActionError::Timeline(TimelineReadError::Unavailable {
             reason: TimelineUnavailableReason::ProjectionDamaged,
-            detail: other.to_string(),
-            recovery_hint:
-                "Run `anvil-rs doctor` to inspect projection integrity and rebuild from `events.jsonl`."
-                    .to_owned(),
-        },
-    }
+            detail: format!("invalid {label} blocker: {err}"),
+            recovery_hint: "Inspect projection integrity with `anvil-rs doctor`.".to_owned(),
+        })
+    })
+}
+
+fn map_store_err(err: StoreError, context: &'static str) -> TimelineActionError {
+    TimelineActionError::Timeline(map_store_error_to_unavailable(err, context))
 }

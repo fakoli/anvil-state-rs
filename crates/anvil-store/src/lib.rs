@@ -71,6 +71,7 @@ pub use timeline::{
     TimelineCursorErrorKind, TimelinePage, TimelinePageOutput, TimelinePageQuery, TimelinePosition,
     TimelineRangeQuery, TimelineRangeResult, TimelineRangeStopReason, TimelineReadError,
     TimelineReadTelemetry, TimelineScopeFilter, TimelineSnapshotAnchor, TimelineUnavailableReason,
-    read_timeline_page_readonly, read_timeline_page_readonly_with_timeout,
-    read_timeline_range_readonly, read_timeline_range_readonly_with_timeout,
+    map_store_error_to_unavailable, read_timeline_page_readonly,
+    read_timeline_page_readonly_with_timeout, read_timeline_range_readonly,
+    read_timeline_range_readonly_with_timeout,
 };
