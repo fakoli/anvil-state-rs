@@ -580,6 +580,8 @@ class DocsSiteTests(unittest.TestCase):
                 check=False,
             )
             self.assertEqual(result.returncode, 0, result.stderr)
+            patterns = _excluded_patterns((REPO_ROOT / "mkdocs.yml").read_text(encoding="utf-8"))
+            arch_excluded = _is_excluded("architecture.md", patterns)
             for html_file in sorted(site_dir.rglob("*.html")):
                 html_text = html_file.read_text(encoding="utf-8")
                 hits = find_forbidden_legacy_phrases(html_text)
@@ -588,11 +590,12 @@ class DocsSiteTests(unittest.TestCase):
                     [],
                     f"built HTML {html_file.relative_to(site_dir).as_posix()} contains forbidden legacy phrases: {hits}",
                 )
-                self.assertNotRegex(
-                    html_text,
-                    r'href="(?:\.\./)*architecture(?:\.md|/)?(?:#[^"]*)?"',
-                    f"built HTML {html_file.relative_to(site_dir).as_posix()} links to excluded architecture page",
-                )
+                if arch_excluded:
+                    self.assertNotRegex(
+                        html_text,
+                        r'href="(?:\.\./)*architecture(?:\.md|/)?(?:#[^"]*)?"',
+                        f"built HTML {html_file.relative_to(site_dir).as_posix()} links to excluded architecture page",
+                    )
 
 
 if __name__ == "__main__":
