@@ -438,6 +438,7 @@ fn seed_large_log_via_public_actions(
                 title: None,
                 description: Some(format!("Revision round {round} details for {tid}")),
                 priority: None,
+                task_type: None,
                 acceptance_criteria: None,
                 verification_commands: None,
                 conflict_files: None,

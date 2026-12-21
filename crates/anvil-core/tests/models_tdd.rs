@@ -263,6 +263,7 @@ fn models_all_event_payload_variants_and_outer_envelope_deny_unknown_fields() {
                 depends_on: vec![TaskId::new("T001.1").unwrap()],
                 verification_contract: VerificationContract::default(),
                 approved_prd_revision: None,
+                task_type: None,
             }),
         ),
         (
@@ -273,6 +274,7 @@ fn models_all_event_payload_variants_and_outer_envelope_deny_unknown_fields() {
                 title: Some("Strict models (revised)".to_owned()),
                 description: Some("Clarified schema requirements".to_owned()),
                 priority: Some(TaskPriority::Critical),
+                task_type: None,
                 acceptance_criteria: Some(vec!["AC1 revised".to_owned()]),
                 verification_commands: Some(vec!["cargo test --locked -p anvil-core".to_owned()]),
                 conflict_files: Some(vec!["crates/anvil-core/src/models.rs".to_owned()]),
@@ -685,6 +687,7 @@ fn models_task_priority_status_editability_and_task_revised_roundtrip() {
         title: None,
         description: Some("Updated description".to_owned()),
         priority: None,
+        task_type: None,
         acceptance_criteria: None,
         verification_commands: None,
         conflict_files: None,

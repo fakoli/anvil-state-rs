@@ -1516,7 +1516,7 @@ fn replay_snapshot_zero_skip_lists_covers_all_11_schema_tables_and_columns() {
         ("task_labels", 10),
         ("task_landings", 8),
         ("task_questions", 15),
-        ("tasks", 20),
+        ("tasks", 21),
         ("timeline_refs", 18),
     ];
     for (table, expected_cols) in expected_col_counts {
@@ -4215,6 +4215,7 @@ fn task_revised_rejects_stale_cas_non_editable_statuses_and_invalid_inputs() {
             title: Some("Forged gap".to_owned()),
             description: None,
             priority: None,
+            task_type: None,
             acceptance_criteria: None,
             verification_commands: None,
             conflict_files: None,
@@ -5021,6 +5022,7 @@ fn gap_state_14_stored_byte_event_hashing_decodes_additive_unknown_fields_and_re
                 ..VerificationContract::default()
             },
             approved_prd_revision: None,
+            task_type: None,
         }),
     )
     .unwrap();

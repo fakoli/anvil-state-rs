@@ -206,6 +206,10 @@ pub struct TaskView {
     /// Task priority level (defaults to [`TaskPriority::Medium`]).
     #[serde(default)]
     pub priority: TaskPriority,
+    /// Task category (defaults to [`anvil_core::TaskType::Feature`]; omitted when default to
+    /// preserve historical canonical `state_sha256` snapshot parity).
+    #[serde(default, skip_serializing_if = "is_default_task_type")]
+    pub task_type: anvil_core::TaskType,
     /// Monotonic 1-based task specification revision (`>= 1`).
     #[serde(default = "default_task_revision")]
     pub revision: u64,
@@ -246,6 +250,10 @@ pub struct TaskView {
 
 const fn default_task_revision() -> u64 {
     1
+}
+
+const fn is_default_task_type(task_type: &anvil_core::TaskType) -> bool {
+    matches!(task_type, anvil_core::TaskType::Feature)
 }
 
 /// Materialized Claim lease row covering every column of `claims`.

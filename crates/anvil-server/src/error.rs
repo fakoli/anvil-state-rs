@@ -4,7 +4,10 @@ use std::net::SocketAddr;
 use std::path::Path;
 
 use anvil_core::{redact_json_value, redact_text};
-use anvil_protocol::v2::{ApiV2ErrorDetail, ApiV2ErrorEnvelope};
+use anvil_protocol::v2::{
+    API_V2_VERSION, ApiV2ErrorDetail, ApiV2ErrorEnvelope, HubErrorCodeV2, HubErrorDetailV2,
+    HubErrorEnvelopeV2,
+};
 use anvil_store::{PrdConflictDetails, PrdConflictKind, StoreError};
 use axum::Json;
 use axum::http::{HeaderValue, StatusCode, header};
@@ -132,6 +135,227 @@ impl IntoResponse for ApiError {
         let mut resp = (self.status, Json(envelope)).into_response();
         apply_security_headers(resp.headers_mut(), self.status);
         resp
+    }
+}
+
+/// Redacted HTTP Central Hub API v2 error returning [`HubErrorEnvelopeV2`].
+#[derive(Debug, Clone)]
+pub struct HubApiError {
+    /// HTTP status code (`400`, `401`, `403`, `404`, `409`, `413`, `500`, `503`).
+    pub status: StatusCode,
+    /// Structured typed Hub error detail (boxed to keep `Result<_, HubApiError>` compact).
+    pub detail: Box<HubErrorDetailV2>,
+}
+
+impl HubApiError {
+    /// Construct a redacted Central Hub API v2 error.
+    #[must_use]
+    pub fn new(status: StatusCode, code: HubErrorCodeV2, message: impl AsRef<str>) -> Self {
+        Self::with_forbidden_paths(status, code, message, &[])
+    }
+
+    /// Construct a redacted Central Hub API v2 error scrubbing local filesystem paths.
+    #[must_use]
+    pub fn with_forbidden_paths(
+        status: StatusCode,
+        code: HubErrorCodeV2,
+        message: impl AsRef<str>,
+        forbidden_paths: &[&Path],
+    ) -> Self {
+        Self {
+            status,
+            detail: Box::new(HubErrorDetailV2 {
+                code,
+                message: sanitize_message(message.as_ref(), forbidden_paths),
+                retryable: matches!(code, HubErrorCodeV2::Busy),
+                claim_id: None,
+                holder_actor: None,
+                holder_host_id: None,
+                lease_expires_at: None,
+                expected_commit_sha: None,
+            }),
+        }
+    }
+
+    /// Attach claim custody context (`claim_id`, `holder_actor`, `holder_host_id`, `lease_expires_at`).
+    #[must_use]
+    pub fn with_claim_context(
+        mut self,
+        claim_id: Option<String>,
+        holder_actor: Option<String>,
+        holder_host_id: Option<String>,
+        lease_expires_at: Option<String>,
+    ) -> Self {
+        self.detail.claim_id = claim_id;
+        self.detail.holder_actor = holder_actor;
+        self.detail.holder_host_id = holder_host_id;
+        self.detail.lease_expires_at = lease_expires_at;
+        self
+    }
+
+    /// Attach expected commit SHA context (for `commit_not_pushed`).
+    #[must_use]
+    pub fn with_expected_commit_sha(mut self, commit_sha: Option<String>) -> Self {
+        self.detail.expected_commit_sha = commit_sha;
+        self
+    }
+
+    /// Convert a generic [`ApiError`] into a typed [`HubApiError`] preserving redaction.
+    #[must_use]
+    pub fn from_api_error(err: ApiError) -> Self {
+        let code = match err.code.as_str() {
+            "hub_auth_failed" | "unauthorized" => HubErrorCodeV2::HubAuthFailed,
+            "lease_expired" => HubErrorCodeV2::LeaseExpired,
+            "host_custody_mismatch" => HubErrorCodeV2::HostCustodyMismatch,
+            "commit_not_pushed" => HubErrorCodeV2::CommitNotPushed,
+            "conflict_locked" => HubErrorCodeV2::ConflictLocked,
+            "stale_state" => HubErrorCodeV2::StaleState,
+            "not_found"
+            | "prd_not_found"
+            | "task_not_found"
+            | "claim_not_found"
+            | "repository_not_found" => HubErrorCodeV2::NotFound,
+            "read_only_session" | "read_only_repository" => HubErrorCodeV2::ReadOnlySession,
+            "busy" => HubErrorCodeV2::Busy,
+            "invalid_request" | "invalid_identifier" | "parse_error" | "payload_too_large"
+            | "reason_required" => HubErrorCodeV2::InvalidRequest,
+            _ if err.status == StatusCode::UNAUTHORIZED => HubErrorCodeV2::HubAuthFailed,
+            _ if err.status == StatusCode::FORBIDDEN => HubErrorCodeV2::ReadOnlySession,
+            _ if err.status == StatusCode::NOT_FOUND => HubErrorCodeV2::NotFound,
+            _ if err.status == StatusCode::CONFLICT => HubErrorCodeV2::StateConflict,
+            _ if err.status == StatusCode::SERVICE_UNAVAILABLE => HubErrorCodeV2::Busy,
+            _ if err.status.is_client_error() => HubErrorCodeV2::InvalidRequest,
+            _ => HubErrorCodeV2::StoreError,
+        };
+        let status = if err.status == StatusCode::BAD_GATEWAY {
+            StatusCode::INTERNAL_SERVER_ERROR
+        } else {
+            err.status
+        };
+        Self {
+            status,
+            detail: Box::new(HubErrorDetailV2 {
+                code,
+                message: err.message,
+                retryable: matches!(code, HubErrorCodeV2::Busy),
+                claim_id: None,
+                holder_actor: None,
+                holder_host_id: None,
+                lease_expires_at: None,
+                expected_commit_sha: None,
+            }),
+        }
+    }
+}
+
+impl IntoResponse for HubApiError {
+    fn into_response(self) -> Response {
+        let envelope = HubErrorEnvelopeV2 {
+            ok: false,
+            api_version: API_V2_VERSION.to_owned(),
+            error: *self.detail,
+        };
+        let mut resp = (self.status, Json(envelope)).into_response();
+        apply_security_headers(resp.headers_mut(), self.status);
+        resp
+    }
+}
+
+/// Map an [`anvil_store::StoreError`] to a redacted typed [`HubApiError`].
+#[must_use]
+pub fn map_hub_store_error(err: &StoreError, forbidden_paths: &[&Path]) -> HubApiError {
+    match err {
+        StoreError::ClaimExpired {
+            claim_id,
+            expired_at,
+        } => HubApiError::with_forbidden_paths(
+            StatusCode::CONFLICT,
+            HubErrorCodeV2::LeaseExpired,
+            err.to_string(),
+            forbidden_paths,
+        )
+        .with_claim_context(Some(claim_id.clone()), None, None, Some(expired_at.clone())),
+        StoreError::MaxClaimAgeExceeded {
+            claim_id,
+            max_expires_at,
+        } => HubApiError::with_forbidden_paths(
+            StatusCode::CONFLICT,
+            HubErrorCodeV2::LeaseExpired,
+            err.to_string(),
+            forbidden_paths,
+        )
+        .with_claim_context(
+            Some(claim_id.clone()),
+            None,
+            None,
+            Some(max_expires_at.clone()),
+        ),
+        StoreError::FileConflict { .. } | StoreError::ClaimConflict { .. } => {
+            HubApiError::with_forbidden_paths(
+                StatusCode::CONFLICT,
+                HubErrorCodeV2::ConflictLocked,
+                err.to_string(),
+                forbidden_paths,
+            )
+        }
+        StoreError::Transition(anvil_core::TransitionError::ClaimInvariantFailed { reason })
+            if reason.contains("bound to host") || reason.contains("cannot submit evidence") =>
+        {
+            HubApiError::with_forbidden_paths(
+                StatusCode::CONFLICT,
+                HubErrorCodeV2::HostCustodyMismatch,
+                err.to_string(),
+                forbidden_paths,
+            )
+        }
+        StoreError::NotFound { .. } => HubApiError::with_forbidden_paths(
+            StatusCode::NOT_FOUND,
+            HubErrorCodeV2::NotFound,
+            err.to_string(),
+            forbidden_paths,
+        ),
+        StoreError::PrdConflict(details) => {
+            let api = map_prd_conflict(details, forbidden_paths);
+            HubApiError::from_api_error(api)
+        }
+        StoreError::SequenceConflict { .. } | StoreError::TaskRevisionConflict { .. } => {
+            HubApiError::with_forbidden_paths(
+                StatusCode::CONFLICT,
+                HubErrorCodeV2::StaleState,
+                err.to_string(),
+                forbidden_paths,
+            )
+        }
+        StoreError::Core(_)
+        | StoreError::InvalidClaimMetadata(_)
+        | StoreError::InvalidAttestation(_)
+        | StoreError::InvalidLease(_)
+        | StoreError::InvalidTaskRevision { .. }
+        | StoreError::InvalidCheckResult { .. }
+        | StoreError::IneffectivePrdChecks { .. }
+        | StoreError::Json(_) => HubApiError::with_forbidden_paths(
+            StatusCode::BAD_REQUEST,
+            HubErrorCodeV2::InvalidRequest,
+            err.to_string(),
+            forbidden_paths,
+        ),
+        StoreError::Transition(_)
+        | StoreError::AlreadyExists { .. }
+        | StoreError::TaskNotEditable { .. }
+        | StoreError::ClaimGenerationMismatch { .. }
+        | StoreError::ClaimSessionMismatch { .. }
+        | StoreError::PrdSourceUnavailable { .. } => HubApiError::with_forbidden_paths(
+            StatusCode::CONFLICT,
+            HubErrorCodeV2::StateConflict,
+            err.to_string(),
+            forbidden_paths,
+        ),
+        _ => HubApiError::with_forbidden_paths(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            HubErrorCodeV2::StoreError,
+            err.to_string(),
+            forbidden_paths,
+        ),
     }
 }
 

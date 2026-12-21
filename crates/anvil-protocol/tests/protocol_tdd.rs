@@ -18,17 +18,27 @@ use anvil_protocol::{
     FilesystemBrowseResponseV2, FilesystemEntryV2, FilesystemRootV2, FrontierEventV2,
     FrontierRepoStateV2, GitDiffFileStatV2, GitDiffSummaryV2, GlobalSettingsResponseV2,
     HostDiagnosticsResponseV2, HostDirectoryResponseV2, HostLogEntryV2, HostLogLevelV2,
-    HostLogSourceV2, HostWriteModeV2, HostWritePolicyV2, InboxClosingFindingItemV2,
-    InboxClosingFindingKindV2, InboxDecisionItemV2, InboxNoticeItemV2, InboxQuestionItemV2,
-    InboxRepoErrorV2, InboxResponseV2, InboxSummaryV2, InboxTaskItemV2, MachineIdentityV2,
-    MergeCheckResponseV2, MergeCheckSharedSurfaceHitV2, MergeCheckSiblingConflictV2,
-    MergeCheckSiblingHolderV2, MergeCheckSiblingSkippedV2, MergeCheckSiblingSurfaceV2,
-    MergeCheckSiblingsV2, MergeCheckSurfaceSkippedV2, PlanConfirmRequestV2, PlanOutcomeV2,
-    PlanPreviewRequestV2, PrdActionConfirmRequestV2, PrdActionKind, PrdActionPreviewRequestV2,
-    PrdCreateConfirmRequestV2, PrdCreatePreviewRequestV2, PrdDecisionItemV2, PrdDeliveryCountsV2,
-    PrdDeliveryProgressV2, PrdDeliveryStateV2, PrdDeliveryStatusV2, PrdDocumentResponseV2,
-    PrdReviseRequestV2, PrdRevisionPreviewStatusV2, PrdRevisionPreviewV2, PrdStatus,
-    PrdStatusFilter, PreviewResolutionV2, PreviewResponseV2, ProofKind, QuestionAnswerDecisionV2,
+    HostLogSourceV2, HostWriteModeV2, HostWritePolicyV2, HubAddTaskRequestV2, HubAddTaskResponseV2,
+    HubAnswerQuestionRequestV2, HubAnswerQuestionResponseV2, HubApplyDecisionV2, HubApplyRequestV2,
+    HubApplyResponseV2, HubAskQuestionRequestV2, HubAskQuestionResponseV2, HubClaimRequestV2,
+    HubClaimResponseV2, HubClaimSummaryV2, HubCommandProofV2, HubErrorCodeV2, HubErrorDetailV2,
+    HubErrorEnvelopeV2, HubHostAttributionV2, HubNextResponseV2, HubPacketResponseV2,
+    HubPlanRequestV2, HubPlanResponseV2, HubPrdApproveActionV2, HubPrdApproveRequestV2,
+    HubPrdApproveResponseV2, HubPrdCloseRequestV2, HubPrdCloseResolutionV2, HubPrdCloseResponseV2,
+    HubPrdListResponseV2, HubPrdParseRequestV2, HubPrdParseResponseV2, HubPrdShowResponseV2,
+    HubPrdSummaryV2, HubQuestionSummaryV2, HubReleaseRequestV2, HubReleaseResponseV2,
+    HubStatusResponseV2, HubSubmitRequestV2, HubSubmitResponseV2, HubTaskListResponseV2,
+    HubTaskShowResponseV2, HubTaskSummaryV2, InboxClosingFindingItemV2, InboxClosingFindingKindV2,
+    InboxDecisionItemV2, InboxNoticeItemV2, InboxQuestionItemV2, InboxRepoErrorV2, InboxResponseV2,
+    InboxSummaryV2, InboxTaskItemV2, MachineIdentityV2, MergeCheckResponseV2,
+    MergeCheckSharedSurfaceHitV2, MergeCheckSiblingConflictV2, MergeCheckSiblingHolderV2,
+    MergeCheckSiblingSkippedV2, MergeCheckSiblingSurfaceV2, MergeCheckSiblingsV2,
+    MergeCheckSurfaceSkippedV2, PlanConfirmRequestV2, PlanOutcomeV2, PlanPreviewRequestV2,
+    PrdActionConfirmRequestV2, PrdActionKind, PrdActionPreviewRequestV2, PrdCreateConfirmRequestV2,
+    PrdCreatePreviewRequestV2, PrdDecisionItemV2, PrdDeliveryCountsV2, PrdDeliveryProgressV2,
+    PrdDeliveryStateV2, PrdDeliveryStatusV2, PrdDocumentResponseV2, PrdReviseRequestV2,
+    PrdRevisionPreviewStatusV2, PrdRevisionPreviewV2, PrdStatus, PrdStatusFilter,
+    PreviewResolutionV2, PreviewResponseV2, ProofKind, QuestionAnswerDecisionV2,
     QuestionAnswerOutcomeV2, QuestionAnswerRequestV2, RemoteHostSummaryV2,
     RepositoryCloseResponseV2, RepositoryOpenActionV2, RepositoryOpenRequestV2,
     RepositoryOpenResponseV2, RepositorySnapshotResponseV2, RepositorySourceV2,
@@ -1440,6 +1450,548 @@ fn all_api_v2_dtos_roundtrip_golden_fixtures_deny_unknown_fields_and_match_opena
         &mut seen,
     );
 
+    // Central Hub API v2 golden DTO fixtures (v0.7-central-hub:T004).
+    let hub_host = json!({
+        "host_id": "primary-node",
+        "os": "linux",
+        "arch": "x86_64"
+    });
+    let hub_error_detail = json!({
+        "code": "lease_expired",
+        "message": "Claim lease expired; re-claim before submitting.",
+        "retryable": false,
+        "claim_id": "CLM-12345678",
+        "holder_actor": "agent-1",
+        "holder_host_id": "primary-node",
+        "lease_expires_at": "2026-12-21T12:00:00Z",
+        "expected_commit_sha": null
+    });
+    let hub_task_summary = json!({
+        "id": "v0.7-central-hub:T004",
+        "prd_id": "v0.7-central-hub",
+        "feature_id": "F001",
+        "title": "Expand API v2 contract",
+        "description": "Add Hub API v2 DTOs and generated types.",
+        "status": "claimed",
+        "priority": "high",
+        "task_type": "feature",
+        "dependencies": ["v0.7-central-hub:T003"],
+        "conflict_files": ["contracts/api-v2.openapi.json"],
+        "verification_commands": ["cargo test --locked -p anvil-protocol"],
+        "active_claim_id": "CLM-12345678",
+        "active_claim_actor": "agent-1",
+        "active_claim_host_id": "primary-node",
+        "active_claim_lease_expires_at": "2026-12-21T16:00:00Z",
+        "updated_at": "2026-12-21T12:00:00Z"
+    });
+    let hub_claim_summary = json!({
+        "claim_id": "CLM-12345678",
+        "task_id": "v0.7-central-hub:T004",
+        "actor": "agent-1",
+        "host_id": "primary-node",
+        "session_id": "sess-1",
+        "status": "active",
+        "branch": "agent/t004",
+        "lease_expires_at": "2026-12-21T16:00:00Z",
+        "created_at": "2026-12-21T12:00:00Z"
+    });
+    let hub_question_summary = json!({
+        "question_id": "Q-1",
+        "task_id": "v0.7-central-hub:T004",
+        "asked_by": "agent-1",
+        "asked_at": "2026-12-21T12:05:00Z",
+        "question": "Should require_pushed_commit default to false?",
+        "assumption": "Yes, opt-in per project.",
+        "blocked_task": false,
+        "answered": true,
+        "answer": "Yes, opt-in per project.",
+        "answered_by": "owner",
+        "answered_at": "2026-12-21T12:10:00Z"
+    });
+    let hub_prd_summary = json!({
+        "prd_id": "v0.7-central-hub",
+        "title": "Central Hub",
+        "status": "approved",
+        "revision": 2,
+        "source_digest": DIGEST_A,
+        "task_count": 8,
+        "updated_at": "2026-12-21T12:00:00Z"
+    });
+    let hub_command_proof = json!({
+        "command": "cargo test --locked -p anvil-protocol",
+        "exit_code": 0,
+        "stdout_digest": DIGEST_A,
+        "stderr_digest": DIGEST_B,
+        "duration_ms": 420
+    });
+
+    assert_dto_contract::<HubHostAttributionV2>(
+        "HubHostAttributionV2",
+        hub_host.clone(),
+        schemas,
+        &mut seen,
+    );
+    assert_dto_contract::<HubErrorDetailV2>(
+        "HubErrorDetailV2",
+        hub_error_detail.clone(),
+        schemas,
+        &mut seen,
+    );
+    assert_dto_contract::<HubErrorEnvelopeV2>(
+        "HubErrorEnvelopeV2",
+        json!({
+            "ok": false,
+            "api_version": "2.0",
+            "error": hub_error_detail
+        }),
+        schemas,
+        &mut seen,
+    );
+    assert_dto_contract::<HubTaskSummaryV2>(
+        "HubTaskSummaryV2",
+        hub_task_summary.clone(),
+        schemas,
+        &mut seen,
+    );
+    assert_dto_contract::<HubClaimSummaryV2>(
+        "HubClaimSummaryV2",
+        hub_claim_summary.clone(),
+        schemas,
+        &mut seen,
+    );
+    assert_dto_contract::<HubQuestionSummaryV2>(
+        "HubQuestionSummaryV2",
+        hub_question_summary.clone(),
+        schemas,
+        &mut seen,
+    );
+    assert_dto_contract::<HubPrdSummaryV2>(
+        "HubPrdSummaryV2",
+        hub_prd_summary.clone(),
+        schemas,
+        &mut seen,
+    );
+    assert_dto_contract::<HubCommandProofV2>(
+        "HubCommandProofV2",
+        hub_command_proof.clone(),
+        schemas,
+        &mut seen,
+    );
+    assert_dto_contract::<HubStatusResponseV2>(
+        "HubStatusResponseV2",
+        json!({
+            "api_version": "2.0",
+            "project_key": "github.com/org/repo",
+            "repository_id": REPO_ID,
+            "project_id": "anvil-state-rs",
+            "project_name": "Anvil State-RS",
+            "default_prd_id": "v0.7-central-hub",
+            "state_version": 42,
+            "schema_version": 28,
+            "require_pushed_commit": false,
+            "prd_count": 1,
+            "task_counts": { "ready": 2, "claimed": 1 },
+            "active_claims": 1,
+            "open_questions": 0,
+            "observed_at": "2026-12-21T12:00:00Z"
+        }),
+        schemas,
+        &mut seen,
+    );
+    assert_dto_contract::<HubNextResponseV2>(
+        "HubNextResponseV2",
+        json!({
+            "api_version": "2.0",
+            "project_key": "github.com/org/repo",
+            "state_version": 42,
+            "task": hub_task_summary.clone(),
+            "ready_count": 2,
+            "blocked_by_conflicts": 0
+        }),
+        schemas,
+        &mut seen,
+    );
+    assert_dto_contract::<HubTaskListResponseV2>(
+        "HubTaskListResponseV2",
+        json!({
+            "api_version": "2.0",
+            "project_key": "github.com/org/repo",
+            "state_version": 42,
+            "tasks": [hub_task_summary.clone()],
+            "total": 1
+        }),
+        schemas,
+        &mut seen,
+    );
+    assert_dto_contract::<HubTaskShowResponseV2>(
+        "HubTaskShowResponseV2",
+        json!({
+            "api_version": "2.0",
+            "project_key": "github.com/org/repo",
+            "state_version": 42,
+            "task": hub_task_summary.clone(),
+            "claims": [hub_claim_summary.clone()],
+            "questions": [hub_question_summary.clone()],
+            "latest_commit_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "latest_evidence_digest": DIGEST_A
+        }),
+        schemas,
+        &mut seen,
+    );
+    assert_dto_contract::<HubAddTaskRequestV2>(
+        "HubAddTaskRequestV2",
+        json!({
+            "actor": "agent-1",
+            "host": hub_host.clone(),
+            "prd_id": "v0.7-central-hub",
+            "title": "Follow-up task",
+            "description": "Handle edge case.",
+            "priority": "medium",
+            "task_type": "bugfix",
+            "dependencies": [],
+            "conflict_files": ["crates/anvil-server/src/routes.rs"],
+            "verification_commands": ["cargo test --locked -p anvil-server"],
+            "acceptance_criteria": ["Returns 409 on conflict"]
+        }),
+        schemas,
+        &mut seen,
+    );
+    assert_dto_contract::<HubAddTaskResponseV2>(
+        "HubAddTaskResponseV2",
+        json!({
+            "api_version": "2.0",
+            "ok": true,
+            "project_key": "github.com/org/repo",
+            "state_version": 43,
+            "task": hub_task_summary.clone(),
+            "event_id": "EVT-0001"
+        }),
+        schemas,
+        &mut seen,
+    );
+    assert_dto_contract::<HubClaimRequestV2>(
+        "HubClaimRequestV2",
+        json!({
+            "actor": "agent-1",
+            "host": hub_host.clone(),
+            "session_id": "sess-1",
+            "branch": "agent/t004",
+            "lease_minutes": 120.0,
+            "expected_state_version": 42
+        }),
+        schemas,
+        &mut seen,
+    );
+    assert_dto_contract::<HubClaimResponseV2>(
+        "HubClaimResponseV2",
+        json!({
+            "api_version": "2.0",
+            "ok": true,
+            "project_key": "github.com/org/repo",
+            "state_version": 44,
+            "claim": hub_claim_summary.clone(),
+            "event_id": "EVT-0002"
+        }),
+        schemas,
+        &mut seen,
+    );
+    assert_dto_contract::<HubPacketResponseV2>(
+        "HubPacketResponseV2",
+        json!({
+            "api_version": "2.0",
+            "project_key": "github.com/org/repo",
+            "state_version": 44,
+            "task": hub_task_summary.clone(),
+            "active_claim": hub_claim_summary.clone(),
+            "acceptance_criteria": ["OpenAPI matches DTOs"],
+            "verification_commands": ["cargo test --locked -p anvil-protocol"],
+            "dependencies": ["v0.7-central-hub:T003"],
+            "conflict_files": ["contracts/api-v2.openapi.json"],
+            "open_questions": [hub_question_summary.clone()],
+            "require_pushed_commit": false,
+            "markdown": "# Work Packet\n"
+        }),
+        schemas,
+        &mut seen,
+    );
+    assert_dto_contract::<HubSubmitRequestV2>(
+        "HubSubmitRequestV2",
+        json!({
+            "actor": "agent-1",
+            "host": hub_host.clone(),
+            "claim_id": "CLM-12345678",
+            "summary": "Implemented Hub API v2 DTOs.",
+            "files_changed": ["crates/anvil-protocol/src/v2.rs"],
+            "commit_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "commands_run": [hub_command_proof],
+            "pushed_commit_verified": true
+        }),
+        schemas,
+        &mut seen,
+    );
+    assert_dto_contract::<HubSubmitResponseV2>(
+        "HubSubmitResponseV2",
+        json!({
+            "api_version": "2.0",
+            "ok": true,
+            "project_key": "github.com/org/repo",
+            "state_version": 45,
+            "task_id": "v0.7-central-hub:T004",
+            "claim_id": "CLM-12345678",
+            "host_id": "primary-node",
+            "status": "needs_review",
+            "evidence_digest": DIGEST_A,
+            "event_id": "EVT-0003"
+        }),
+        schemas,
+        &mut seen,
+    );
+    assert_dto_contract::<HubApplyRequestV2>(
+        "HubApplyRequestV2",
+        json!({
+            "actor": "reviewer-1",
+            "host": hub_host.clone(),
+            "decision": "approved",
+            "notes": "Verified clean.",
+            "commit_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "pushed_commit_verified": true
+        }),
+        schemas,
+        &mut seen,
+    );
+    assert_dto_contract::<HubApplyResponseV2>(
+        "HubApplyResponseV2",
+        json!({
+            "api_version": "2.0",
+            "ok": true,
+            "project_key": "github.com/org/repo",
+            "state_version": 46,
+            "task_id": "v0.7-central-hub:T004",
+            "decision": "approved",
+            "status": "done",
+            "commit_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "pushed_commit_verified": true,
+            "event_id": "EVT-0004"
+        }),
+        schemas,
+        &mut seen,
+    );
+    assert_dto_contract::<HubReleaseRequestV2>(
+        "HubReleaseRequestV2",
+        json!({
+            "actor": "agent-1",
+            "host": hub_host.clone(),
+            "claim_id": "CLM-12345678",
+            "reason": "Handing off to another host.",
+            "force": false
+        }),
+        schemas,
+        &mut seen,
+    );
+    assert_dto_contract::<HubReleaseResponseV2>(
+        "HubReleaseResponseV2",
+        json!({
+            "api_version": "2.0",
+            "ok": true,
+            "project_key": "github.com/org/repo",
+            "state_version": 47,
+            "task_id": "v0.7-central-hub:T004",
+            "claim_id": "CLM-12345678",
+            "status": "ready",
+            "event_id": "EVT-0005"
+        }),
+        schemas,
+        &mut seen,
+    );
+    assert_dto_contract::<HubAskQuestionRequestV2>(
+        "HubAskQuestionRequestV2",
+        json!({
+            "actor": "agent-1",
+            "host": hub_host.clone(),
+            "claim_id": "CLM-12345678",
+            "question": "Should require_pushed_commit default to false?",
+            "assumption": "Yes, opt-in per project.",
+            "block_task": false
+        }),
+        schemas,
+        &mut seen,
+    );
+    assert_dto_contract::<HubAskQuestionResponseV2>(
+        "HubAskQuestionResponseV2",
+        json!({
+            "api_version": "2.0",
+            "ok": true,
+            "project_key": "github.com/org/repo",
+            "state_version": 48,
+            "question": hub_question_summary,
+            "event_id": "EVT-0006"
+        }),
+        schemas,
+        &mut seen,
+    );
+    assert_dto_contract::<HubAnswerQuestionRequestV2>(
+        "HubAnswerQuestionRequestV2",
+        json!({
+            "actor": "owner",
+            "host": hub_host.clone(),
+            "decision": "agree",
+            "answer": "Yes, opt-in per project."
+        }),
+        schemas,
+        &mut seen,
+    );
+    assert_dto_contract::<HubAnswerQuestionResponseV2>(
+        "HubAnswerQuestionResponseV2",
+        json!({
+            "api_version": "2.0",
+            "ok": true,
+            "project_key": "github.com/org/repo",
+            "state_version": 49,
+            "task_id": "v0.7-central-hub:T004",
+            "question_id": "Q-1",
+            "decision": "agree",
+            "disagrees": false,
+            "reopened_to_ready": false,
+            "notified_holder": true,
+            "follow_up_task_id": null,
+            "answered_at": "2026-12-21T12:10:00Z"
+        }),
+        schemas,
+        &mut seen,
+    );
+    assert_dto_contract::<HubPrdListResponseV2>(
+        "HubPrdListResponseV2",
+        json!({
+            "api_version": "2.0",
+            "project_key": "github.com/org/repo",
+            "state_version": 49,
+            "prds": [hub_prd_summary.clone()],
+            "total": 1
+        }),
+        schemas,
+        &mut seen,
+    );
+    assert_dto_contract::<HubPrdShowResponseV2>(
+        "HubPrdShowResponseV2",
+        json!({
+            "api_version": "2.0",
+            "project_key": "github.com/org/repo",
+            "state_version": 49,
+            "prd": hub_prd_summary.clone(),
+            "markdown": "# Central Hub\n",
+            "open_decisions": 0
+        }),
+        schemas,
+        &mut seen,
+    );
+    assert_dto_contract::<HubPrdParseRequestV2>(
+        "HubPrdParseRequestV2",
+        json!({
+            "actor": "agent-1",
+            "host": hub_host.clone(),
+            "markdown": "# Central Hub\n",
+            "title": "Central Hub",
+            "expected_revision": 1
+        }),
+        schemas,
+        &mut seen,
+    );
+    assert_dto_contract::<HubPrdParseResponseV2>(
+        "HubPrdParseResponseV2",
+        json!({
+            "api_version": "2.0",
+            "ok": true,
+            "project_key": "github.com/org/repo",
+            "state_version": 50,
+            "prd": hub_prd_summary.clone(),
+            "event_id": "EVT-0007"
+        }),
+        schemas,
+        &mut seen,
+    );
+    assert_dto_contract::<HubPrdApproveRequestV2>(
+        "HubPrdApproveRequestV2",
+        json!({
+            "actor": "owner",
+            "host": hub_host.clone(),
+            "action": "approve",
+            "notes": "Approved for implementation.",
+            "expected_revision": 2
+        }),
+        schemas,
+        &mut seen,
+    );
+    assert_dto_contract::<HubPrdApproveResponseV2>(
+        "HubPrdApproveResponseV2",
+        json!({
+            "api_version": "2.0",
+            "ok": true,
+            "project_key": "github.com/org/repo",
+            "state_version": 51,
+            "prd": hub_prd_summary.clone(),
+            "action": "approve",
+            "event_id": "EVT-0008"
+        }),
+        schemas,
+        &mut seen,
+    );
+    assert_dto_contract::<HubPrdCloseRequestV2>(
+        "HubPrdCloseRequestV2",
+        json!({
+            "actor": "owner",
+            "host": hub_host.clone(),
+            "resolution": "archived",
+            "reason": "Release shipped.",
+            "superseded_by": null
+        }),
+        schemas,
+        &mut seen,
+    );
+    assert_dto_contract::<HubPrdCloseResponseV2>(
+        "HubPrdCloseResponseV2",
+        json!({
+            "api_version": "2.0",
+            "ok": true,
+            "project_key": "github.com/org/repo",
+            "state_version": 52,
+            "prd": hub_prd_summary,
+            "resolution": "archived",
+            "event_id": "EVT-0009"
+        }),
+        schemas,
+        &mut seen,
+    );
+    assert_dto_contract::<HubPlanRequestV2>(
+        "HubPlanRequestV2",
+        json!({
+            "actor": "agent-1",
+            "host": hub_host,
+            "expected_prd_revision": 2,
+            "prune_force": false
+        }),
+        schemas,
+        &mut seen,
+    );
+    assert_dto_contract::<HubPlanResponseV2>(
+        "HubPlanResponseV2",
+        json!({
+            "api_version": "2.0",
+            "ok": true,
+            "project_key": "github.com/org/repo",
+            "state_version": 53,
+            "prd_id": "v0.7-central-hub",
+            "features": 2,
+            "tasks": 8,
+            "created_tasks": ["v0.7-central-hub:T004"],
+            "conflict_groups": 1,
+            "pruned_task_ids": [],
+            "pruned_feature_ids": [],
+            "warnings": []
+        }),
+        schemas,
+        &mut seen,
+    );
+
     let expected: BTreeSet<&'static str> = API_V2_DTO_NAMES.into_iter().collect();
     assert_eq!(seen.len(), API_V2_DTO_COUNT);
     assert_eq!(seen, expected, "every frozen API v2 DTO must be tested");
@@ -2811,4 +3363,172 @@ fn t106_inbox_question_and_reply_contract() {
     .expect("legacy inbox must remain compatible");
     assert!(legacy_inbox.questions.is_empty());
     assert_eq!(legacy_inbox.summary.question_count, 0);
+}
+
+#[test]
+fn t004_hub_api_v2_contract_and_error_payloads() {
+    let doc = load_openapi_doc();
+    let paths = doc["paths"].as_object().expect("paths");
+    for required_hub_path in [
+        "/api/v2/hub/projects/{project_key}/status",
+        "/api/v2/hub/projects/{project_key}/next",
+        "/api/v2/hub/projects/{project_key}/tasks",
+        "/api/v2/hub/projects/{project_key}/tasks/add",
+        "/api/v2/hub/projects/{project_key}/tasks/{task_id}",
+        "/api/v2/hub/projects/{project_key}/tasks/{task_id}/claim",
+        "/api/v2/hub/projects/{project_key}/tasks/{task_id}/packet",
+        "/api/v2/hub/projects/{project_key}/tasks/{task_id}/submit",
+        "/api/v2/hub/projects/{project_key}/tasks/{task_id}/apply",
+        "/api/v2/hub/projects/{project_key}/tasks/{task_id}/release",
+        "/api/v2/hub/projects/{project_key}/tasks/{task_id}/ask",
+        "/api/v2/hub/projects/{project_key}/questions/{question_id}/answer",
+        "/api/v2/hub/projects/{project_key}/prds",
+        "/api/v2/hub/projects/{project_key}/prds/{prd_id}",
+        "/api/v2/hub/projects/{project_key}/prds/{prd_id}/parse",
+        "/api/v2/hub/projects/{project_key}/prds/{prd_id}/approve",
+        "/api/v2/hub/projects/{project_key}/prds/{prd_id}/close",
+        "/api/v2/hub/projects/{project_key}/prds/{prd_id}/plan",
+    ] {
+        let entry = paths
+            .get(required_hub_path)
+            .unwrap_or_else(|| panic!("OpenAPI missing Hub endpoint `{required_hub_path}`"));
+        let op = entry
+            .get("get")
+            .or_else(|| entry.get("post"))
+            .expect("Hub endpoint operation");
+        assert_eq!(
+            op["security"],
+            json!([{"HubBearerAuth": []}]),
+            "Hub endpoint `{required_hub_path}` must declare HubBearerAuth"
+        );
+    }
+
+    let ts_path = repo_root().join("apps/web/src/api/schema.generated.ts");
+    let ts_raw = std::fs::read_to_string(&ts_path).expect("read schema.generated.ts");
+    for symbol in [
+        "HubHostAttributionV2",
+        "HubErrorDetailV2",
+        "HubErrorEnvelopeV2",
+        "HubStatusResponseV2",
+        "HubNextResponseV2",
+        "HubTaskListResponseV2",
+        "HubTaskShowResponseV2",
+        "HubAddTaskRequestV2",
+        "HubClaimRequestV2",
+        "HubClaimResponseV2",
+        "HubPacketResponseV2",
+        "HubSubmitRequestV2",
+        "HubSubmitResponseV2",
+        "HubApplyRequestV2",
+        "HubApplyResponseV2",
+        "HubReleaseRequestV2",
+        "HubAskQuestionRequestV2",
+        "HubAnswerQuestionRequestV2",
+        "HubPrdListResponseV2",
+        "HubPrdShowResponseV2",
+        "HubPrdParseRequestV2",
+        "HubPrdApproveRequestV2",
+        "HubPrdCloseRequestV2",
+        "HubPlanRequestV2",
+        "HubPlanResponseV2",
+    ] {
+        assert!(
+            ts_raw.contains(&format!("export interface {symbol} {{")),
+            "schema.generated.ts must export interface {symbol}"
+        );
+    }
+
+    // Typed Hub error payloads for auth, lease expiry, custody mismatch, and unpushed commits.
+    for (code_str, expected_code) in [
+        ("hub_auth_failed", HubErrorCodeV2::HubAuthFailed),
+        ("lease_expired", HubErrorCodeV2::LeaseExpired),
+        ("host_custody_mismatch", HubErrorCodeV2::HostCustodyMismatch),
+        ("commit_not_pushed", HubErrorCodeV2::CommitNotPushed),
+        ("conflict_locked", HubErrorCodeV2::ConflictLocked),
+        ("stale_state", HubErrorCodeV2::StaleState),
+    ] {
+        let env: HubErrorEnvelopeV2 = serde_json::from_value(json!({
+            "error": {
+                "code": code_str,
+                "message": "typed error"
+            }
+        }))
+        .expect("minimal HubErrorEnvelopeV2");
+        assert!(!env.ok);
+        assert_eq!(env.api_version, API_V2_VERSION);
+        assert_eq!(env.error.code, expected_code);
+        assert_eq!(env.error.code.as_str(), code_str);
+    }
+
+    // Fail-closed validation on Hub errors, host attribution, and request DTOs.
+    for bad_err in [
+        json!({ "ok": true, "error": { "code": "hub_auth_failed", "message": "bad ok" } }),
+        json!({ "api_version": "1.0", "error": { "code": "hub_auth_failed", "message": "bad ver" } }),
+        json!({ "error": { "code": "unknown_hub_code", "message": "bad code" } }),
+        json!({ "error": { "code": "hub_auth_failed", "message": "extra" }, "extra": 1 }),
+    ] {
+        assert!(
+            serde_json::from_value::<HubErrorEnvelopeV2>(bad_err.clone()).is_err(),
+            "HubErrorEnvelopeV2 must reject invalid payload: {bad_err}"
+        );
+    }
+
+    assert!(
+        serde_json::from_value::<HubHostAttributionV2>(json!({ "host_id": "   " })).is_err(),
+        "blank host_id must fail closed"
+    );
+    assert!(
+        serde_json::from_value::<HubApplyRequestV2>(json!({
+            "actor": "reviewer",
+            "host": { "host_id": "node-a" },
+            "decision": "invalid_decision"
+        }))
+        .is_err(),
+        "unknown HubApplyDecisionV2 must fail closed"
+    );
+    assert!(
+        serde_json::from_value::<HubPrdApproveRequestV2>(json!({
+            "actor": "owner",
+            "host": { "host_id": "node-a" },
+            "action": "ship_it"
+        }))
+        .is_err(),
+        "unknown HubPrdApproveActionV2 must fail closed"
+    );
+    assert!(
+        serde_json::from_value::<HubPrdCloseRequestV2>(json!({
+            "actor": "owner",
+            "host": { "host_id": "node-a" },
+            "resolution": "deleted",
+            "reason": "nope"
+        }))
+        .is_err(),
+        "unknown HubPrdCloseResolutionV2 must fail closed"
+    );
+
+    // Ensure minimal valid enum round-trip checks exercise all new Hub enums.
+    let approve_req: HubPrdApproveRequestV2 = serde_json::from_value(json!({
+        "actor": "owner",
+        "host": { "host_id": "node-a" },
+        "action": "approve"
+    }))
+    .expect("minimal approve req");
+    assert_eq!(approve_req.action, HubPrdApproveActionV2::Approve);
+
+    let close_req: HubPrdCloseRequestV2 = serde_json::from_value(json!({
+        "actor": "owner",
+        "host": { "host_id": "node-a" },
+        "resolution": "superseded",
+        "reason": "Replaced by v0.8"
+    }))
+    .expect("minimal close req");
+    assert_eq!(close_req.resolution, HubPrdCloseResolutionV2::Superseded);
+
+    let apply_req: HubApplyRequestV2 = serde_json::from_value(json!({
+        "actor": "reviewer",
+        "host": { "host_id": "node-a" },
+        "decision": "reopened"
+    }))
+    .expect("minimal apply req");
+    assert_eq!(apply_req.decision, HubApplyDecisionV2::Reopened);
 }

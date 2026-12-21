@@ -1617,6 +1617,1972 @@
         "title": "HostWritePolicyV2",
         "type": "object"
       },
+      "HubAddTaskRequestV2": {
+        "additionalProperties": false,
+        "properties": {
+          "acceptance_criteria": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "actor": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "conflict_files": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "dependencies": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "description": {
+            "type": "string"
+          },
+          "host": {
+            "$ref": "#/components/schemas/HubHostAttributionV2"
+          },
+          "prd_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "priority": {
+            "enum": [
+              "low",
+              "medium",
+              "high",
+              "critical"
+            ],
+            "type": "string"
+          },
+          "task_type": {
+            "enum": [
+              "feature",
+              "bugfix",
+              "refactor",
+              "modify"
+            ],
+            "type": "string"
+          },
+          "title": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "verification_commands": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "actor",
+          "host",
+          "title"
+        ],
+        "type": "object"
+      },
+      "HubAddTaskResponseV2": {
+        "additionalProperties": false,
+        "properties": {
+          "api_version": {
+            "const": "2.0",
+            "type": "string"
+          },
+          "event_id": {
+            "type": "string"
+          },
+          "ok": {
+            "const": true,
+            "type": "boolean"
+          },
+          "project_key": {
+            "type": "string"
+          },
+          "state_version": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "task": {
+            "$ref": "#/components/schemas/HubTaskSummaryV2"
+          }
+        },
+        "required": [
+          "api_version",
+          "event_id",
+          "ok",
+          "project_key",
+          "state_version",
+          "task"
+        ],
+        "type": "object"
+      },
+      "HubAnswerQuestionRequestV2": {
+        "additionalProperties": false,
+        "properties": {
+          "actor": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "answer": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "decision": {
+            "enum": [
+              "agree",
+              "disagree"
+            ],
+            "type": "string"
+          },
+          "host": {
+            "$ref": "#/components/schemas/HubHostAttributionV2"
+          }
+        },
+        "required": [
+          "actor",
+          "answer",
+          "decision",
+          "host"
+        ],
+        "type": "object"
+      },
+      "HubAnswerQuestionResponseV2": {
+        "additionalProperties": false,
+        "properties": {
+          "answered_at": {
+            "type": "string"
+          },
+          "api_version": {
+            "const": "2.0",
+            "type": "string"
+          },
+          "decision": {
+            "enum": [
+              "agree",
+              "disagree"
+            ],
+            "type": "string"
+          },
+          "disagrees": {
+            "type": "boolean"
+          },
+          "follow_up_task_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "notified_holder": {
+            "type": "boolean"
+          },
+          "ok": {
+            "const": true,
+            "type": "boolean"
+          },
+          "project_key": {
+            "type": "string"
+          },
+          "question_id": {
+            "type": "string"
+          },
+          "reopened_to_ready": {
+            "type": "boolean"
+          },
+          "state_version": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "task_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "answered_at",
+          "api_version",
+          "decision",
+          "disagrees",
+          "follow_up_task_id",
+          "notified_holder",
+          "ok",
+          "project_key",
+          "question_id",
+          "reopened_to_ready",
+          "state_version",
+          "task_id"
+        ],
+        "type": "object"
+      },
+      "HubApplyRequestV2": {
+        "additionalProperties": false,
+        "properties": {
+          "actor": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "commit_sha": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "decision": {
+            "enum": [
+              "approved",
+              "rejected",
+              "reopened"
+            ],
+            "type": "string"
+          },
+          "host": {
+            "$ref": "#/components/schemas/HubHostAttributionV2"
+          },
+          "notes": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "pushed_commit_verified": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "actor",
+          "decision",
+          "host"
+        ],
+        "type": "object"
+      },
+      "HubApplyResponseV2": {
+        "additionalProperties": false,
+        "properties": {
+          "api_version": {
+            "const": "2.0",
+            "type": "string"
+          },
+          "commit_sha": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "decision": {
+            "enum": [
+              "approved",
+              "rejected",
+              "reopened"
+            ],
+            "type": "string"
+          },
+          "event_id": {
+            "type": "string"
+          },
+          "ok": {
+            "const": true,
+            "type": "boolean"
+          },
+          "project_key": {
+            "type": "string"
+          },
+          "pushed_commit_verified": {
+            "type": "boolean"
+          },
+          "state_version": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "status": {
+            "enum": [
+              "proposed",
+              "drafted",
+              "reviewed",
+              "ready",
+              "claimed",
+              "in_progress",
+              "blocked",
+              "needs_review",
+              "accepted",
+              "done",
+              "rejected",
+              "closed",
+              "withdrawn"
+            ],
+            "type": "string"
+          },
+          "task_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "api_version",
+          "commit_sha",
+          "decision",
+          "event_id",
+          "ok",
+          "project_key",
+          "pushed_commit_verified",
+          "state_version",
+          "status",
+          "task_id"
+        ],
+        "type": "object"
+      },
+      "HubAskQuestionRequestV2": {
+        "additionalProperties": false,
+        "properties": {
+          "actor": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "assumption": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "block_task": {
+            "type": "boolean"
+          },
+          "claim_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "host": {
+            "$ref": "#/components/schemas/HubHostAttributionV2"
+          },
+          "question": {
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "actor",
+          "host",
+          "question"
+        ],
+        "type": "object"
+      },
+      "HubAskQuestionResponseV2": {
+        "additionalProperties": false,
+        "properties": {
+          "api_version": {
+            "const": "2.0",
+            "type": "string"
+          },
+          "event_id": {
+            "type": "string"
+          },
+          "ok": {
+            "const": true,
+            "type": "boolean"
+          },
+          "project_key": {
+            "type": "string"
+          },
+          "question": {
+            "$ref": "#/components/schemas/HubQuestionSummaryV2"
+          },
+          "state_version": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "api_version",
+          "event_id",
+          "ok",
+          "project_key",
+          "question",
+          "state_version"
+        ],
+        "type": "object"
+      },
+      "HubClaimRequestV2": {
+        "additionalProperties": false,
+        "properties": {
+          "actor": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "branch": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "expected_state_version": {
+            "anyOf": [
+              {
+                "minimum": 0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "host": {
+            "$ref": "#/components/schemas/HubHostAttributionV2"
+          },
+          "lease_minutes": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "session_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "actor",
+          "host"
+        ],
+        "type": "object"
+      },
+      "HubClaimResponseV2": {
+        "additionalProperties": false,
+        "properties": {
+          "api_version": {
+            "const": "2.0",
+            "type": "string"
+          },
+          "claim": {
+            "$ref": "#/components/schemas/HubClaimSummaryV2"
+          },
+          "event_id": {
+            "type": "string"
+          },
+          "ok": {
+            "const": true,
+            "type": "boolean"
+          },
+          "project_key": {
+            "type": "string"
+          },
+          "state_version": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "api_version",
+          "claim",
+          "event_id",
+          "ok",
+          "project_key",
+          "state_version"
+        ],
+        "type": "object"
+      },
+      "HubClaimSummaryV2": {
+        "additionalProperties": false,
+        "properties": {
+          "actor": {
+            "type": "string"
+          },
+          "branch": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "claim_id": {
+            "type": "string"
+          },
+          "created_at": {
+            "type": "string"
+          },
+          "host_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "lease_expires_at": {
+            "type": "string"
+          },
+          "session_id": {
+            "type": "string"
+          },
+          "status": {
+            "enum": [
+              "active",
+              "completed",
+              "released",
+              "expired",
+              "superseded"
+            ],
+            "type": "string"
+          },
+          "task_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "actor",
+          "branch",
+          "claim_id",
+          "created_at",
+          "host_id",
+          "lease_expires_at",
+          "session_id",
+          "status",
+          "task_id"
+        ],
+        "type": "object"
+      },
+      "HubCommandProofV2": {
+        "additionalProperties": false,
+        "properties": {
+          "command": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "duration_ms": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "exit_code": {
+            "type": "integer"
+          },
+          "stderr_digest": {
+            "type": "string"
+          },
+          "stdout_digest": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "command",
+          "duration_ms",
+          "exit_code",
+          "stderr_digest",
+          "stdout_digest"
+        ],
+        "type": "object"
+      },
+      "HubErrorDetailV2": {
+        "additionalProperties": false,
+        "properties": {
+          "claim_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "code": {
+            "enum": [
+              "hub_auth_failed",
+              "lease_expired",
+              "host_custody_mismatch",
+              "commit_not_pushed",
+              "conflict_locked",
+              "stale_state",
+              "state_conflict",
+              "not_found",
+              "invalid_request",
+              "read_only_session",
+              "store_error",
+              "busy"
+            ],
+            "type": "string"
+          },
+          "expected_commit_sha": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "holder_actor": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "holder_host_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "lease_expires_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "message": {
+            "type": "string"
+          },
+          "retryable": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "claim_id",
+          "code",
+          "expected_commit_sha",
+          "holder_actor",
+          "holder_host_id",
+          "lease_expires_at",
+          "message",
+          "retryable"
+        ],
+        "type": "object"
+      },
+      "HubErrorEnvelopeV2": {
+        "additionalProperties": false,
+        "properties": {
+          "api_version": {
+            "const": "2.0",
+            "type": "string"
+          },
+          "error": {
+            "$ref": "#/components/schemas/HubErrorDetailV2"
+          },
+          "ok": {
+            "const": false,
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "api_version",
+          "error",
+          "ok"
+        ],
+        "type": "object"
+      },
+      "HubHostAttributionV2": {
+        "additionalProperties": false,
+        "properties": {
+          "arch": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "host_id": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "os": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "host_id"
+        ],
+        "type": "object"
+      },
+      "HubNextResponseV2": {
+        "additionalProperties": false,
+        "properties": {
+          "api_version": {
+            "const": "2.0",
+            "type": "string"
+          },
+          "blocked_by_conflicts": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "project_key": {
+            "type": "string"
+          },
+          "ready_count": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "state_version": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "task": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/HubTaskSummaryV2"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "api_version",
+          "blocked_by_conflicts",
+          "project_key",
+          "ready_count",
+          "state_version",
+          "task"
+        ],
+        "type": "object"
+      },
+      "HubPacketResponseV2": {
+        "additionalProperties": false,
+        "properties": {
+          "acceptance_criteria": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "active_claim": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/HubClaimSummaryV2"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "api_version": {
+            "const": "2.0",
+            "type": "string"
+          },
+          "conflict_files": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "dependencies": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "markdown": {
+            "type": "string"
+          },
+          "open_questions": {
+            "items": {
+              "$ref": "#/components/schemas/HubQuestionSummaryV2"
+            },
+            "type": "array"
+          },
+          "project_key": {
+            "type": "string"
+          },
+          "require_pushed_commit": {
+            "type": "boolean"
+          },
+          "state_version": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "task": {
+            "$ref": "#/components/schemas/HubTaskSummaryV2"
+          },
+          "verification_commands": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "acceptance_criteria",
+          "active_claim",
+          "api_version",
+          "conflict_files",
+          "dependencies",
+          "markdown",
+          "open_questions",
+          "project_key",
+          "require_pushed_commit",
+          "state_version",
+          "task",
+          "verification_commands"
+        ],
+        "type": "object"
+      },
+      "HubPlanRequestV2": {
+        "additionalProperties": false,
+        "properties": {
+          "actor": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "expected_prd_revision": {
+            "anyOf": [
+              {
+                "minimum": 0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "host": {
+            "$ref": "#/components/schemas/HubHostAttributionV2"
+          },
+          "prune_force": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "actor",
+          "host"
+        ],
+        "type": "object"
+      },
+      "HubPlanResponseV2": {
+        "additionalProperties": false,
+        "properties": {
+          "api_version": {
+            "const": "2.0",
+            "type": "string"
+          },
+          "conflict_groups": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "created_tasks": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "features": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "ok": {
+            "const": true,
+            "type": "boolean"
+          },
+          "prd_id": {
+            "type": "string"
+          },
+          "project_key": {
+            "type": "string"
+          },
+          "pruned_feature_ids": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "pruned_task_ids": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "state_version": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "tasks": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "warnings": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "api_version",
+          "conflict_groups",
+          "created_tasks",
+          "features",
+          "ok",
+          "prd_id",
+          "project_key",
+          "pruned_feature_ids",
+          "pruned_task_ids",
+          "state_version",
+          "tasks",
+          "warnings"
+        ],
+        "type": "object"
+      },
+      "HubPrdApproveRequestV2": {
+        "additionalProperties": false,
+        "properties": {
+          "action": {
+            "enum": [
+              "approve",
+              "request_changes",
+              "reject"
+            ],
+            "type": "string"
+          },
+          "actor": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "expected_revision": {
+            "anyOf": [
+              {
+                "minimum": 0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "host": {
+            "$ref": "#/components/schemas/HubHostAttributionV2"
+          },
+          "notes": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "action",
+          "actor",
+          "host"
+        ],
+        "type": "object"
+      },
+      "HubPrdApproveResponseV2": {
+        "additionalProperties": false,
+        "properties": {
+          "action": {
+            "enum": [
+              "approve",
+              "request_changes",
+              "reject"
+            ],
+            "type": "string"
+          },
+          "api_version": {
+            "const": "2.0",
+            "type": "string"
+          },
+          "event_id": {
+            "type": "string"
+          },
+          "ok": {
+            "const": true,
+            "type": "boolean"
+          },
+          "prd": {
+            "$ref": "#/components/schemas/HubPrdSummaryV2"
+          },
+          "project_key": {
+            "type": "string"
+          },
+          "state_version": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "action",
+          "api_version",
+          "event_id",
+          "ok",
+          "prd",
+          "project_key",
+          "state_version"
+        ],
+        "type": "object"
+      },
+      "HubPrdCloseRequestV2": {
+        "additionalProperties": false,
+        "properties": {
+          "actor": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "host": {
+            "$ref": "#/components/schemas/HubHostAttributionV2"
+          },
+          "reason": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "resolution": {
+            "enum": [
+              "archived",
+              "superseded"
+            ],
+            "type": "string"
+          },
+          "superseded_by": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "actor",
+          "host",
+          "reason",
+          "resolution"
+        ],
+        "type": "object"
+      },
+      "HubPrdCloseResponseV2": {
+        "additionalProperties": false,
+        "properties": {
+          "api_version": {
+            "const": "2.0",
+            "type": "string"
+          },
+          "event_id": {
+            "type": "string"
+          },
+          "ok": {
+            "const": true,
+            "type": "boolean"
+          },
+          "prd": {
+            "$ref": "#/components/schemas/HubPrdSummaryV2"
+          },
+          "project_key": {
+            "type": "string"
+          },
+          "resolution": {
+            "enum": [
+              "archived",
+              "superseded"
+            ],
+            "type": "string"
+          },
+          "state_version": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "api_version",
+          "event_id",
+          "ok",
+          "prd",
+          "project_key",
+          "resolution",
+          "state_version"
+        ],
+        "type": "object"
+      },
+      "HubPrdListResponseV2": {
+        "additionalProperties": false,
+        "properties": {
+          "api_version": {
+            "const": "2.0",
+            "type": "string"
+          },
+          "prds": {
+            "items": {
+              "$ref": "#/components/schemas/HubPrdSummaryV2"
+            },
+            "type": "array"
+          },
+          "project_key": {
+            "type": "string"
+          },
+          "state_version": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "total": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "api_version",
+          "prds",
+          "project_key",
+          "state_version",
+          "total"
+        ],
+        "type": "object"
+      },
+      "HubPrdParseRequestV2": {
+        "additionalProperties": false,
+        "properties": {
+          "actor": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "expected_revision": {
+            "anyOf": [
+              {
+                "minimum": 0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "host": {
+            "$ref": "#/components/schemas/HubHostAttributionV2"
+          },
+          "markdown": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "title": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "actor",
+          "host",
+          "markdown"
+        ],
+        "type": "object"
+      },
+      "HubPrdParseResponseV2": {
+        "additionalProperties": false,
+        "properties": {
+          "api_version": {
+            "const": "2.0",
+            "type": "string"
+          },
+          "event_id": {
+            "type": "string"
+          },
+          "ok": {
+            "const": true,
+            "type": "boolean"
+          },
+          "prd": {
+            "$ref": "#/components/schemas/HubPrdSummaryV2"
+          },
+          "project_key": {
+            "type": "string"
+          },
+          "state_version": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "api_version",
+          "event_id",
+          "ok",
+          "prd",
+          "project_key",
+          "state_version"
+        ],
+        "type": "object"
+      },
+      "HubPrdShowResponseV2": {
+        "additionalProperties": false,
+        "properties": {
+          "api_version": {
+            "const": "2.0",
+            "type": "string"
+          },
+          "markdown": {
+            "type": "string"
+          },
+          "open_decisions": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "prd": {
+            "$ref": "#/components/schemas/HubPrdSummaryV2"
+          },
+          "project_key": {
+            "type": "string"
+          },
+          "state_version": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "api_version",
+          "markdown",
+          "open_decisions",
+          "prd",
+          "project_key",
+          "state_version"
+        ],
+        "type": "object"
+      },
+      "HubPrdSummaryV2": {
+        "additionalProperties": false,
+        "properties": {
+          "prd_id": {
+            "type": "string"
+          },
+          "revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "source_digest": {
+            "type": "string"
+          },
+          "status": {
+            "enum": [
+              "draft",
+              "reviewed",
+              "approved",
+              "superseded",
+              "archived"
+            ],
+            "type": "string"
+          },
+          "task_count": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "title": {
+            "type": "string"
+          },
+          "updated_at": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "prd_id",
+          "revision",
+          "source_digest",
+          "status",
+          "task_count",
+          "title",
+          "updated_at"
+        ],
+        "type": "object"
+      },
+      "HubQuestionSummaryV2": {
+        "additionalProperties": false,
+        "properties": {
+          "answer": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "answered": {
+            "type": "boolean"
+          },
+          "answered_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "answered_by": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "asked_at": {
+            "type": "string"
+          },
+          "asked_by": {
+            "type": "string"
+          },
+          "assumption": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "blocked_task": {
+            "type": "boolean"
+          },
+          "question": {
+            "type": "string"
+          },
+          "question_id": {
+            "type": "string"
+          },
+          "task_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "answer",
+          "answered",
+          "answered_at",
+          "answered_by",
+          "asked_at",
+          "asked_by",
+          "assumption",
+          "blocked_task",
+          "question",
+          "question_id",
+          "task_id"
+        ],
+        "type": "object"
+      },
+      "HubReleaseRequestV2": {
+        "additionalProperties": false,
+        "properties": {
+          "actor": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "claim_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "force": {
+            "type": "boolean"
+          },
+          "host": {
+            "$ref": "#/components/schemas/HubHostAttributionV2"
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "actor",
+          "host"
+        ],
+        "type": "object"
+      },
+      "HubReleaseResponseV2": {
+        "additionalProperties": false,
+        "properties": {
+          "api_version": {
+            "const": "2.0",
+            "type": "string"
+          },
+          "claim_id": {
+            "type": "string"
+          },
+          "event_id": {
+            "type": "string"
+          },
+          "ok": {
+            "const": true,
+            "type": "boolean"
+          },
+          "project_key": {
+            "type": "string"
+          },
+          "state_version": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "status": {
+            "enum": [
+              "proposed",
+              "drafted",
+              "reviewed",
+              "ready",
+              "claimed",
+              "in_progress",
+              "blocked",
+              "needs_review",
+              "accepted",
+              "done",
+              "rejected",
+              "closed",
+              "withdrawn"
+            ],
+            "type": "string"
+          },
+          "task_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "api_version",
+          "claim_id",
+          "event_id",
+          "ok",
+          "project_key",
+          "state_version",
+          "status",
+          "task_id"
+        ],
+        "type": "object"
+      },
+      "HubStatusResponseV2": {
+        "additionalProperties": false,
+        "properties": {
+          "active_claims": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "api_version": {
+            "const": "2.0",
+            "type": "string"
+          },
+          "default_prd_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "observed_at": {
+            "type": "string"
+          },
+          "open_questions": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "prd_count": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "project_id": {
+            "type": "string"
+          },
+          "project_key": {
+            "type": "string"
+          },
+          "project_name": {
+            "type": "string"
+          },
+          "repository_id": {
+            "type": "string"
+          },
+          "require_pushed_commit": {
+            "type": "boolean"
+          },
+          "schema_version": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "state_version": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "task_counts": {
+            "additionalProperties": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": "object"
+          }
+        },
+        "required": [
+          "active_claims",
+          "api_version",
+          "default_prd_id",
+          "observed_at",
+          "open_questions",
+          "prd_count",
+          "project_id",
+          "project_key",
+          "project_name",
+          "repository_id",
+          "require_pushed_commit",
+          "schema_version",
+          "state_version",
+          "task_counts"
+        ],
+        "type": "object"
+      },
+      "HubSubmitRequestV2": {
+        "additionalProperties": false,
+        "properties": {
+          "actor": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "claim_id": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "commands_run": {
+            "items": {
+              "$ref": "#/components/schemas/HubCommandProofV2"
+            },
+            "type": "array"
+          },
+          "commit_sha": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "files_changed": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "host": {
+            "$ref": "#/components/schemas/HubHostAttributionV2"
+          },
+          "pushed_commit_verified": {
+            "type": "boolean"
+          },
+          "summary": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "actor",
+          "claim_id",
+          "host"
+        ],
+        "type": "object"
+      },
+      "HubSubmitResponseV2": {
+        "additionalProperties": false,
+        "properties": {
+          "api_version": {
+            "const": "2.0",
+            "type": "string"
+          },
+          "claim_id": {
+            "type": "string"
+          },
+          "event_id": {
+            "type": "string"
+          },
+          "evidence_digest": {
+            "type": "string"
+          },
+          "host_id": {
+            "type": "string"
+          },
+          "ok": {
+            "const": true,
+            "type": "boolean"
+          },
+          "project_key": {
+            "type": "string"
+          },
+          "state_version": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "status": {
+            "enum": [
+              "proposed",
+              "drafted",
+              "reviewed",
+              "ready",
+              "claimed",
+              "in_progress",
+              "blocked",
+              "needs_review",
+              "accepted",
+              "done",
+              "rejected",
+              "closed",
+              "withdrawn"
+            ],
+            "type": "string"
+          },
+          "task_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "api_version",
+          "claim_id",
+          "event_id",
+          "evidence_digest",
+          "host_id",
+          "ok",
+          "project_key",
+          "state_version",
+          "status",
+          "task_id"
+        ],
+        "type": "object"
+      },
+      "HubTaskListResponseV2": {
+        "additionalProperties": false,
+        "properties": {
+          "api_version": {
+            "const": "2.0",
+            "type": "string"
+          },
+          "project_key": {
+            "type": "string"
+          },
+          "state_version": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "tasks": {
+            "items": {
+              "$ref": "#/components/schemas/HubTaskSummaryV2"
+            },
+            "type": "array"
+          },
+          "total": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "api_version",
+          "project_key",
+          "state_version",
+          "tasks",
+          "total"
+        ],
+        "type": "object"
+      },
+      "HubTaskShowResponseV2": {
+        "additionalProperties": false,
+        "properties": {
+          "api_version": {
+            "const": "2.0",
+            "type": "string"
+          },
+          "claims": {
+            "items": {
+              "$ref": "#/components/schemas/HubClaimSummaryV2"
+            },
+            "type": "array"
+          },
+          "latest_commit_sha": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "latest_evidence_digest": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "project_key": {
+            "type": "string"
+          },
+          "questions": {
+            "items": {
+              "$ref": "#/components/schemas/HubQuestionSummaryV2"
+            },
+            "type": "array"
+          },
+          "state_version": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "task": {
+            "$ref": "#/components/schemas/HubTaskSummaryV2"
+          }
+        },
+        "required": [
+          "api_version",
+          "claims",
+          "latest_commit_sha",
+          "latest_evidence_digest",
+          "project_key",
+          "questions",
+          "state_version",
+          "task"
+        ],
+        "type": "object"
+      },
+      "HubTaskSummaryV2": {
+        "additionalProperties": false,
+        "properties": {
+          "active_claim_actor": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "active_claim_host_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "active_claim_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "active_claim_lease_expires_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "conflict_files": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "dependencies": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "description": {
+            "type": "string"
+          },
+          "feature_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "id": {
+            "type": "string"
+          },
+          "prd_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "priority": {
+            "enum": [
+              "low",
+              "medium",
+              "high",
+              "critical"
+            ],
+            "type": "string"
+          },
+          "status": {
+            "enum": [
+              "proposed",
+              "drafted",
+              "reviewed",
+              "ready",
+              "claimed",
+              "in_progress",
+              "blocked",
+              "needs_review",
+              "accepted",
+              "done",
+              "rejected",
+              "closed",
+              "withdrawn"
+            ],
+            "type": "string"
+          },
+          "task_type": {
+            "enum": [
+              "feature",
+              "bugfix",
+              "refactor",
+              "modify"
+            ],
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "updated_at": {
+            "type": "string"
+          },
+          "verification_commands": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "active_claim_actor",
+          "active_claim_host_id",
+          "active_claim_id",
+          "active_claim_lease_expires_at",
+          "conflict_files",
+          "dependencies",
+          "description",
+          "feature_id",
+          "id",
+          "prd_id",
+          "priority",
+          "status",
+          "task_type",
+          "title",
+          "updated_at",
+          "verification_commands"
+        ],
+        "type": "object"
+      },
       "InboxClosingFindingItemV2": {
         "additionalProperties": false,
         "description": "Owner inbox entry for a closing finding awaiting a fix_it or leave_it decision (R011).",
@@ -5150,6 +7116,11 @@
         "in": "header",
         "name": "X-Anvil-CSRF",
         "type": "apiKey"
+      },
+      "HubBearerAuth": {
+        "description": "Bearer API key in Authorization header for authenticated Central Hub API v2 requests.",
+        "scheme": "bearer",
+        "type": "http"
       }
     }
   },
@@ -5570,6 +7541,2023 @@
           }
         },
         "summary": "List local controller identity and gateway-proxied remote hosts."
+      }
+    },
+    "/api/v2/hub/projects/{project_key}/next": {
+      "get": {
+        "operationId": "hubGetNext",
+        "parameters": [
+          {
+            "description": "Canonical hub project key, project ID, or enrolled repository ID.",
+            "in": "path",
+            "name": "project_key",
+            "required": true,
+            "schema": {
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          {
+            "description": "Optional PRD filter.",
+            "in": "query",
+            "name": "prd_id",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HubNextResponseV2"
+                }
+              }
+            },
+            "description": "Next claimable task summary."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HubErrorEnvelopeV2"
+                }
+              }
+            },
+            "description": "Invalid Hub request payload, path segment, or identifier."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HubErrorEnvelopeV2"
+                }
+              }
+            },
+            "description": "Hub authentication failed (hub_auth_failed)."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HubErrorEnvelopeV2"
+                }
+              }
+            },
+            "description": "Project, PRD, task, claim, or question not found."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HubErrorEnvelopeV2"
+                }
+              }
+            },
+            "description": "Hub store or internal error (redacted)."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HubErrorEnvelopeV2"
+                }
+              }
+            },
+            "description": "Hub writer queue or concurrency limit saturated."
+          }
+        },
+        "security": [
+          {
+            "HubBearerAuth": []
+          }
+        ],
+        "summary": "Inspect next claimable ready task for a project."
+      }
+    },
+    "/api/v2/hub/projects/{project_key}/prds": {
+      "get": {
+        "operationId": "hubListPrds",
+        "parameters": [
+          {
+            "description": "Canonical hub project key, project ID, or enrolled repository ID.",
+            "in": "path",
+            "name": "project_key",
+            "required": true,
+            "schema": {
+              "minLength": 1,
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HubPrdListResponseV2"
+                }
+              }
+            },
+            "description": "PRD list response."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HubErrorEnvelopeV2"
+                }
+              }
+            },
+            "description": "Invalid Hub request payload, path segment, or identifier."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HubErrorEnvelopeV2"
+                }
+              }
+            },
+            "description": "Hub authentication failed (hub_auth_failed)."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HubErrorEnvelopeV2"
+                }
+              }
+            },
+            "description": "Project, PRD, task, claim, or question not found."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HubErrorEnvelopeV2"
+                }
+              }
+            },
+            "description": "Hub store or internal error (redacted)."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HubErrorEnvelopeV2"
+                }
+              }
+            },
+            "description": "Hub writer queue or concurrency limit saturated."
+          }
+        },
+        "security": [
+          {
+            "HubBearerAuth": []
+          }
+        ],
+        "summary": "List PRDs in a Central Hub project."
+      }
+    },
+    "/api/v2/hub/projects/{project_key}/prds/{prd_id}": {
+      "get": {
+        "operationId": "hubShowPrd",
+        "parameters": [
+          {
+            "description": "Canonical hub project key, project ID, or enrolled repository ID.",
+            "in": "path",
+            "name": "project_key",
+            "required": true,
+            "schema": {
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          {
+            "description": "PRD identifier.",
+            "in": "path",
+            "name": "prd_id",
+            "required": true,
+            "schema": {
+              "minLength": 1,
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HubPrdShowResponseV2"
+                }
+              }
+            },
+            "description": "PRD document response."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HubErrorEnvelopeV2"
+                }
+              }
+            },
+            "description": "Invalid Hub request payload, path segment, or identifier."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HubErrorEnvelopeV2"
+                }
+              }
+            },
+            "description": "Hub authentication failed (hub_auth_failed)."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HubErrorEnvelopeV2"
+                }
+              }
+            },
+            "description": "Project, PRD, task, claim, or question not found."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HubErrorEnvelopeV2"
+                }
+              }
+            },
+            "description": "Hub store or internal error (redacted)."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HubErrorEnvelopeV2"
+                }
+              }
+            },
+            "description": "Hub writer queue or concurrency limit saturated."
+          }
+        },
+        "security": [
+          {
+            "HubBearerAuth": []
+          }
+        ],
+        "summary": "Show a PRD document and revision metadata via Central Hub."
+      }
+    },
+    "/api/v2/hub/projects/{project_key}/prds/{prd_id}/approve": {
+      "post": {
+        "operationId": "hubApprovePrd",
+        "parameters": [
+          {
+            "description": "Canonical hub project key, project ID, or enrolled repository ID.",
+            "in": "path",
+            "name": "project_key",
+            "required": true,
+            "schema": {
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          {
+            "description": "PRD identifier.",
+            "in": "path",
+            "name": "prd_id",
+            "required": true,
+            "schema": {
+              "minLength": 1,
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/HubPrdApproveRequestV2"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HubPrdApproveResponseV2"
+                }
+              }
+            },
+            "description": "PRD review/approval outcome."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HubErrorEnvelopeV2"
+                }
+              }
+            },
+            "description": "Invalid Hub request payload, path segment, or identifier."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HubErrorEnvelopeV2"
+                }
+              }
+            },
+            "description": "Hub authentication failed (hub_auth_failed)."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HubErrorEnvelopeV2"
+                }
+              }
+            },
+            "description": "Hub or repository is read-only (read_only_session)."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HubErrorEnvelopeV2"
+                }
+              }
+            },
+            "description": "Project, PRD, task, claim, or question not found."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HubErrorEnvelopeV2"
+                }
+              }
+            },
+            "description": "Conflict: lease_expired, host_custody_mismatch, commit_not_pushed, conflict_locked, stale_state, or state_conflict."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HubErrorEnvelopeV2"
+                }
+              }
+            },
+            "description": "Hub store or internal error (redacted)."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HubErrorEnvelopeV2"
+                }
+              }
+            },
+            "description": "Hub writer queue or concurrency limit saturated."
+          }
+        },
+        "security": [
+          {
+            "HubBearerAuth": []
+          }
+        ],
+        "summary": "Approve, request changes on, or reject a PRD via Central Hub."
+      }
+    },
+    "/api/v2/hub/projects/{project_key}/prds/{prd_id}/close": {
+      "post": {
+        "operationId": "hubClosePrd",
+        "parameters": [
+          {
+            "description": "Canonical hub project key, project ID, or enrolled repository ID.",
+            "in": "path",
+            "name": "project_key",
+            "required": true,
+            "schema": {
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          {
+            "description": "PRD identifier.",
+            "in": "path",
+            "name": "prd_id",
+            "required": true,
+            "schema": {
+              "minLength": 1,
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/HubPrdCloseRequestV2"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HubPrdCloseResponseV2"
+                }
+              }
+            },
+            "description": "PRD closure outcome."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HubErrorEnvelopeV2"
+                }
+              }
+            },
+            "description": "Invalid Hub request payload, path segment, or identifier."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HubErrorEnvelopeV2"
+                }
+              }
+            },
+            "description": "Hub authentication failed (hub_auth_failed)."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HubErrorEnvelopeV2"
+                }
+              }
+            },
+            "description": "Hub or repository is read-only (read_only_session)."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HubErrorEnvelopeV2"
+                }
+              }
+            },
+            "description": "Project, PRD, task, claim, or question not found."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HubErrorEnvelopeV2"
+                }
+              }
+            },
+            "description": "Conflict: lease_expired, host_custody_mismatch, commit_not_pushed, conflict_locked, stale_state, or state_conflict."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HubErrorEnvelopeV2"
+                }
+              }
+            },
+            "description": "Hub store or internal error (redacted)."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HubErrorEnvelopeV2"
+                }
+              }
+            },
+            "description": "Hub writer queue or concurrency limit saturated."
+          }
+        },
+        "security": [
+          {
+            "HubBearerAuth": []
+          }
+        ],
+        "summary": "Archive or supersede a PRD via Central Hub."
+      }
+    },
+    "/api/v2/hub/projects/{project_key}/prds/{prd_id}/parse": {
+      "post": {
+        "operationId": "hubParsePrd",
+        "parameters": [
+          {
+            "description": "Canonical hub project key, project ID, or enrolled repository ID.",
+            "in": "path",
+            "name": "project_key",
+            "required": true,
+            "schema": {
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          {
+            "description": "PRD identifier.",
+            "in": "path",
+            "name": "prd_id",
+            "required": true,
+            "schema": {
+              "minLength": 1,
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/HubPrdParseRequestV2"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HubPrdParseResponseV2"
+                }
+              }
+            },
+            "description": "Parsed PRD outcome."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HubErrorEnvelopeV2"
+                }
+              }
+            },
+            "description": "Invalid Hub request payload, path segment, or identifier."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HubErrorEnvelopeV2"
+                }
+              }
+            },
+            "description": "Hub authentication failed (hub_auth_failed)."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HubErrorEnvelopeV2"
+                }
+              }
+            },
+            "description": "Hub or repository is read-only (read_only_session)."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HubErrorEnvelopeV2"
+                }
+              }
+            },
+            "description": "Project, PRD, task, claim, or question not found."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HubErrorEnvelopeV2"
+                }
+              }
+            },
+            "description": "Conflict: lease_expired, host_custody_mismatch, commit_not_pushed, conflict_locked, stale_state, or state_conflict."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HubErrorEnvelopeV2"
+                }
+              }
+            },
+            "description": "Hub store or internal error (redacted)."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HubErrorEnvelopeV2"
+                }
+              }
+            },
+            "description": "Hub writer queue or concurrency limit saturated."
+          }
+        },
+        "security": [
+          {
+            "HubBearerAuth": []
+          }
+        ],
+        "summary": "Parse and persist a PRD markdown revision via Central Hub."
+      }
+    },
+    "/api/v2/hub/projects/{project_key}/prds/{prd_id}/plan": {
+      "post": {
+        "operationId": "hubPlanPrd",
+        "parameters": [
+          {
+            "description": "Canonical hub project key, project ID, or enrolled repository ID.",
+            "in": "path",
+            "name": "project_key",
+            "required": true,
+            "schema": {
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          {
+            "description": "PRD identifier.",
+            "in": "path",
+            "name": "prd_id",
+            "required": true,
+            "schema": {
+              "minLength": 1,
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/HubPlanRequestV2"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HubPlanResponseV2"
+                }
+              }
+            },
+            "description": "PRD plan outcome."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HubErrorEnvelopeV2"
+                }
+              }
+            },
+            "description": "Invalid Hub request payload, path segment, or identifier."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HubErrorEnvelopeV2"
+                }
+              }
+            },
+            "description": "Hub authentication failed (hub_auth_failed)."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HubErrorEnvelopeV2"
+                }
+              }
+            },
+            "description": "Hub or repository is read-only (read_only_session)."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HubErrorEnvelopeV2"
+                }
+              }
+            },
+            "description": "Project, PRD, task, claim, or question not found."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HubErrorEnvelopeV2"
+                }
+              }
+            },
+            "description": "Conflict: lease_expired, host_custody_mismatch, commit_not_pushed, conflict_locked, stale_state, or state_conflict."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HubErrorEnvelopeV2"
+                }
+              }
+            },
+            "description": "Hub store or internal error (redacted)."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HubErrorEnvelopeV2"
+                }
+              }
+            },
+            "description": "Hub writer queue or concurrency limit saturated."
+          }
+        },
+        "security": [
+          {
+            "HubBearerAuth": []
+          }
+        ],
+        "summary": "Plan tasks and conflict groups for a PRD via Central Hub."
+      }
+    },
+    "/api/v2/hub/projects/{project_key}/questions/{question_id}/answer": {
+      "post": {
+        "operationId": "hubAnswerQuestion",
+        "parameters": [
+          {
+            "description": "Canonical hub project key, project ID, or enrolled repository ID.",
+            "in": "path",
+            "name": "project_key",
+            "required": true,
+            "schema": {
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          {
+            "description": "Task question identifier.",
+            "in": "path",
+            "name": "question_id",
+            "required": true,
+            "schema": {
+              "minLength": 1,
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/HubAnswerQuestionRequestV2"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HubAnswerQuestionResponseV2"
+                }
+              }
+            },
+            "description": "Recorded question answer."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HubErrorEnvelopeV2"
+                }
+              }
+            },
+            "description": "Invalid Hub request payload, path segment, or identifier."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HubErrorEnvelopeV2"
+                }
+              }
+            },
+            "description": "Hub authentication failed (hub_auth_failed)."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HubErrorEnvelopeV2"
+                }
+              }
+            },
+            "description": "Hub or repository is read-only (read_only_session)."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HubErrorEnvelopeV2"
+                }
+              }
+            },
+            "description": "Project, PRD, task, claim, or question not found."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HubErrorEnvelopeV2"
+                }
+              }
+            },
+            "description": "Conflict: lease_expired, host_custody_mismatch, commit_not_pushed, conflict_locked, stale_state, or state_conflict."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HubErrorEnvelopeV2"
+                }
+              }
+            },
+            "description": "Hub store or internal error (redacted)."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HubErrorEnvelopeV2"
+                }
+              }
+            },
+            "description": "Hub writer queue or concurrency limit saturated."
+          }
+        },
+        "security": [
+          {
+            "HubBearerAuth": []
+          }
+        ],
+        "summary": "Answer an open task question via Central Hub."
+      }
+    },
+    "/api/v2/hub/projects/{project_key}/status": {
+      "get": {
+        "operationId": "hubGetStatus",
+        "parameters": [
+          {
+            "description": "Canonical hub project key, project ID, or enrolled repository ID.",
+            "in": "path",
+            "name": "project_key",
+            "required": true,
+            "schema": {
+              "minLength": 1,
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HubStatusResponseV2"
+                }
+              }
+            },
+            "description": "Project status summary."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HubErrorEnvelopeV2"
+                }
+              }
+            },
+            "description": "Invalid Hub request payload, path segment, or identifier."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HubErrorEnvelopeV2"
+                }
+              }
+            },
+            "description": "Hub authentication failed (hub_auth_failed)."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HubErrorEnvelopeV2"
+                }
+              }
+            },
+            "description": "Project, PRD, task, claim, or question not found."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HubErrorEnvelopeV2"
+                }
+              }
+            },
+            "description": "Hub store or internal error (redacted)."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HubErrorEnvelopeV2"
+                }
+              }
+            },
+            "description": "Hub writer queue or concurrency limit saturated."
+          }
+        },
+        "security": [
+          {
+            "HubBearerAuth": []
+          }
+        ],
+        "summary": "Read Central Hub project status summary."
+      }
+    },
+    "/api/v2/hub/projects/{project_key}/tasks": {
+      "get": {
+        "operationId": "hubListTasks",
+        "parameters": [
+          {
+            "description": "Canonical hub project key, project ID, or enrolled repository ID.",
+            "in": "path",
+            "name": "project_key",
+            "required": true,
+            "schema": {
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          {
+            "description": "Optional PRD filter.",
+            "in": "query",
+            "name": "prd_id",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Optional task status filter.",
+            "in": "query",
+            "name": "status",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HubTaskListResponseV2"
+                }
+              }
+            },
+            "description": "Task list response."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HubErrorEnvelopeV2"
+                }
+              }
+            },
+            "description": "Invalid Hub request payload, path segment, or identifier."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HubErrorEnvelopeV2"
+                }
+              }
+            },
+            "description": "Hub authentication failed (hub_auth_failed)."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HubErrorEnvelopeV2"
+                }
+              }
+            },
+            "description": "Project, PRD, task, claim, or question not found."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HubErrorEnvelopeV2"
+                }
+              }
+            },
+            "description": "Hub store or internal error (redacted)."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HubErrorEnvelopeV2"
+                }
+              }
+            },
+            "description": "Hub writer queue or concurrency limit saturated."
+          }
+        },
+        "security": [
+          {
+            "HubBearerAuth": []
+          }
+        ],
+        "summary": "List tasks in a Central Hub project."
+      }
+    },
+    "/api/v2/hub/projects/{project_key}/tasks/add": {
+      "post": {
+        "operationId": "hubAddTask",
+        "parameters": [
+          {
+            "description": "Canonical hub project key, project ID, or enrolled repository ID.",
+            "in": "path",
+            "name": "project_key",
+            "required": true,
+            "schema": {
+              "minLength": 1,
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/HubAddTaskRequestV2"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HubAddTaskResponseV2"
+                }
+              }
+            },
+            "description": "Created task response."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HubErrorEnvelopeV2"
+                }
+              }
+            },
+            "description": "Invalid Hub request payload, path segment, or identifier."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HubErrorEnvelopeV2"
+                }
+              }
+            },
+            "description": "Hub authentication failed (hub_auth_failed)."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HubErrorEnvelopeV2"
+                }
+              }
+            },
+            "description": "Hub or repository is read-only (read_only_session)."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HubErrorEnvelopeV2"
+                }
+              }
+            },
+            "description": "Project, PRD, task, claim, or question not found."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HubErrorEnvelopeV2"
+                }
+              }
+            },
+            "description": "Conflict: lease_expired, host_custody_mismatch, commit_not_pushed, conflict_locked, stale_state, or state_conflict."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HubErrorEnvelopeV2"
+                }
+              }
+            },
+            "description": "Hub store or internal error (redacted)."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HubErrorEnvelopeV2"
+                }
+              }
+            },
+            "description": "Hub writer queue or concurrency limit saturated."
+          }
+        },
+        "security": [
+          {
+            "HubBearerAuth": []
+          }
+        ],
+        "summary": "Create a new standalone or PRD-scoped task via Central Hub single-writer arbitration."
+      }
+    },
+    "/api/v2/hub/projects/{project_key}/tasks/{task_id}": {
+      "get": {
+        "operationId": "hubShowTask",
+        "parameters": [
+          {
+            "description": "Canonical hub project key, project ID, or enrolled repository ID.",
+            "in": "path",
+            "name": "project_key",
+            "required": true,
+            "schema": {
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          {
+            "description": "Qualified or unambiguous task identifier.",
+            "in": "path",
+            "name": "task_id",
+            "required": true,
+            "schema": {
+              "minLength": 1,
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HubTaskShowResponseV2"
+                }
+              }
+            },
+            "description": "Task detail response."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HubErrorEnvelopeV2"
+                }
+              }
+            },
+            "description": "Invalid Hub request payload, path segment, or identifier."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HubErrorEnvelopeV2"
+                }
+              }
+            },
+            "description": "Hub authentication failed (hub_auth_failed)."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HubErrorEnvelopeV2"
+                }
+              }
+            },
+            "description": "Project, PRD, task, claim, or question not found."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HubErrorEnvelopeV2"
+                }
+              }
+            },
+            "description": "Hub store or internal error (redacted)."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HubErrorEnvelopeV2"
+                }
+              }
+            },
+            "description": "Hub writer queue or concurrency limit saturated."
+          }
+        },
+        "security": [
+          {
+            "HubBearerAuth": []
+          }
+        ],
+        "summary": "Inspect detailed task state, claims, and questions via Central Hub."
+      }
+    },
+    "/api/v2/hub/projects/{project_key}/tasks/{task_id}/apply": {
+      "post": {
+        "operationId": "hubApplyTask",
+        "parameters": [
+          {
+            "description": "Canonical hub project key, project ID, or enrolled repository ID.",
+            "in": "path",
+            "name": "project_key",
+            "required": true,
+            "schema": {
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          {
+            "description": "Qualified or unambiguous task identifier.",
+            "in": "path",
+            "name": "task_id",
+            "required": true,
+            "schema": {
+              "minLength": 1,
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/HubApplyRequestV2"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HubApplyResponseV2"
+                }
+              }
+            },
+            "description": "Recorded review decision."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HubErrorEnvelopeV2"
+                }
+              }
+            },
+            "description": "Invalid Hub request payload, path segment, or identifier."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HubErrorEnvelopeV2"
+                }
+              }
+            },
+            "description": "Hub authentication failed (hub_auth_failed)."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HubErrorEnvelopeV2"
+                }
+              }
+            },
+            "description": "Hub or repository is read-only (read_only_session)."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HubErrorEnvelopeV2"
+                }
+              }
+            },
+            "description": "Project, PRD, task, claim, or question not found."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HubErrorEnvelopeV2"
+                }
+              }
+            },
+            "description": "Conflict: lease_expired, host_custody_mismatch, commit_not_pushed, conflict_locked, stale_state, or state_conflict."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HubErrorEnvelopeV2"
+                }
+              }
+            },
+            "description": "Hub store or internal error (redacted)."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HubErrorEnvelopeV2"
+                }
+              }
+            },
+            "description": "Hub writer queue or concurrency limit saturated."
+          }
+        },
+        "security": [
+          {
+            "HubBearerAuth": []
+          }
+        ],
+        "summary": "Apply review decision to a task, enforcing optional require_pushed_commit policy on approval."
+      }
+    },
+    "/api/v2/hub/projects/{project_key}/tasks/{task_id}/ask": {
+      "post": {
+        "operationId": "hubAskQuestion",
+        "parameters": [
+          {
+            "description": "Canonical hub project key, project ID, or enrolled repository ID.",
+            "in": "path",
+            "name": "project_key",
+            "required": true,
+            "schema": {
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          {
+            "description": "Qualified or unambiguous task identifier.",
+            "in": "path",
+            "name": "task_id",
+            "required": true,
+            "schema": {
+              "minLength": 1,
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/HubAskQuestionRequestV2"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HubAskQuestionResponseV2"
+                }
+              }
+            },
+            "description": "Recorded task question."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HubErrorEnvelopeV2"
+                }
+              }
+            },
+            "description": "Invalid Hub request payload, path segment, or identifier."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HubErrorEnvelopeV2"
+                }
+              }
+            },
+            "description": "Hub authentication failed (hub_auth_failed)."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HubErrorEnvelopeV2"
+                }
+              }
+            },
+            "description": "Hub or repository is read-only (read_only_session)."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HubErrorEnvelopeV2"
+                }
+              }
+            },
+            "description": "Project, PRD, task, claim, or question not found."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HubErrorEnvelopeV2"
+                }
+              }
+            },
+            "description": "Conflict: lease_expired, host_custody_mismatch, commit_not_pushed, conflict_locked, stale_state, or state_conflict."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HubErrorEnvelopeV2"
+                }
+              }
+            },
+            "description": "Hub store or internal error (redacted)."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HubErrorEnvelopeV2"
+                }
+              }
+            },
+            "description": "Hub writer queue or concurrency limit saturated."
+          }
+        },
+        "security": [
+          {
+            "HubBearerAuth": []
+          }
+        ],
+        "summary": "Record a task question with host attribution via Central Hub."
+      }
+    },
+    "/api/v2/hub/projects/{project_key}/tasks/{task_id}/claim": {
+      "post": {
+        "operationId": "hubClaimTask",
+        "parameters": [
+          {
+            "description": "Canonical hub project key, project ID, or enrolled repository ID.",
+            "in": "path",
+            "name": "project_key",
+            "required": true,
+            "schema": {
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          {
+            "description": "Qualified or unambiguous task identifier.",
+            "in": "path",
+            "name": "task_id",
+            "required": true,
+            "schema": {
+              "minLength": 1,
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/HubClaimRequestV2"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HubClaimResponseV2"
+                }
+              }
+            },
+            "description": "Acquired claim lease."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HubErrorEnvelopeV2"
+                }
+              }
+            },
+            "description": "Invalid Hub request payload, path segment, or identifier."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HubErrorEnvelopeV2"
+                }
+              }
+            },
+            "description": "Hub authentication failed (hub_auth_failed)."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HubErrorEnvelopeV2"
+                }
+              }
+            },
+            "description": "Hub or repository is read-only (read_only_session)."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HubErrorEnvelopeV2"
+                }
+              }
+            },
+            "description": "Project, PRD, task, claim, or question not found."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HubErrorEnvelopeV2"
+                }
+              }
+            },
+            "description": "Conflict: lease_expired, host_custody_mismatch, commit_not_pushed, conflict_locked, stale_state, or state_conflict."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HubErrorEnvelopeV2"
+                }
+              }
+            },
+            "description": "Hub store or internal error (redacted)."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HubErrorEnvelopeV2"
+                }
+              }
+            },
+            "description": "Hub writer queue or concurrency limit saturated."
+          }
+        },
+        "security": [
+          {
+            "HubBearerAuth": []
+          }
+        ],
+        "summary": "Acquire an exclusive host-attributed task lease via Central Hub writer arbitration."
+      }
+    },
+    "/api/v2/hub/projects/{project_key}/tasks/{task_id}/packet": {
+      "get": {
+        "operationId": "hubGetPacket",
+        "parameters": [
+          {
+            "description": "Canonical hub project key, project ID, or enrolled repository ID.",
+            "in": "path",
+            "name": "project_key",
+            "required": true,
+            "schema": {
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          {
+            "description": "Qualified or unambiguous task identifier.",
+            "in": "path",
+            "name": "task_id",
+            "required": true,
+            "schema": {
+              "minLength": 1,
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HubPacketResponseV2"
+                }
+              }
+            },
+            "description": "Deterministic work packet."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HubErrorEnvelopeV2"
+                }
+              }
+            },
+            "description": "Invalid Hub request payload, path segment, or identifier."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HubErrorEnvelopeV2"
+                }
+              }
+            },
+            "description": "Hub authentication failed (hub_auth_failed)."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HubErrorEnvelopeV2"
+                }
+              }
+            },
+            "description": "Project, PRD, task, claim, or question not found."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HubErrorEnvelopeV2"
+                }
+              }
+            },
+            "description": "Hub store or internal error (redacted)."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HubErrorEnvelopeV2"
+                }
+              }
+            },
+            "description": "Hub writer queue or concurrency limit saturated."
+          }
+        },
+        "security": [
+          {
+            "HubBearerAuth": []
+          }
+        ],
+        "summary": "Fetch deterministic task work packet over Central Hub API v2."
+      }
+    },
+    "/api/v2/hub/projects/{project_key}/tasks/{task_id}/release": {
+      "post": {
+        "operationId": "hubReleaseTask",
+        "parameters": [
+          {
+            "description": "Canonical hub project key, project ID, or enrolled repository ID.",
+            "in": "path",
+            "name": "project_key",
+            "required": true,
+            "schema": {
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          {
+            "description": "Qualified or unambiguous task identifier.",
+            "in": "path",
+            "name": "task_id",
+            "required": true,
+            "schema": {
+              "minLength": 1,
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/HubReleaseRequestV2"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HubReleaseResponseV2"
+                }
+              }
+            },
+            "description": "Released claim outcome."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HubErrorEnvelopeV2"
+                }
+              }
+            },
+            "description": "Invalid Hub request payload, path segment, or identifier."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HubErrorEnvelopeV2"
+                }
+              }
+            },
+            "description": "Hub authentication failed (hub_auth_failed)."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HubErrorEnvelopeV2"
+                }
+              }
+            },
+            "description": "Hub or repository is read-only (read_only_session)."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HubErrorEnvelopeV2"
+                }
+              }
+            },
+            "description": "Project, PRD, task, claim, or question not found."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HubErrorEnvelopeV2"
+                }
+              }
+            },
+            "description": "Conflict: lease_expired, host_custody_mismatch, commit_not_pushed, conflict_locked, stale_state, or state_conflict."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HubErrorEnvelopeV2"
+                }
+              }
+            },
+            "description": "Hub store or internal error (redacted)."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HubErrorEnvelopeV2"
+                }
+              }
+            },
+            "description": "Hub writer queue or concurrency limit saturated."
+          }
+        },
+        "security": [
+          {
+            "HubBearerAuth": []
+          }
+        ],
+        "summary": "Release an active claim lease via Central Hub writer arbitration."
+      }
+    },
+    "/api/v2/hub/projects/{project_key}/tasks/{task_id}/submit": {
+      "post": {
+        "operationId": "hubSubmitTask",
+        "parameters": [
+          {
+            "description": "Canonical hub project key, project ID, or enrolled repository ID.",
+            "in": "path",
+            "name": "project_key",
+            "required": true,
+            "schema": {
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          {
+            "description": "Qualified or unambiguous task identifier.",
+            "in": "path",
+            "name": "task_id",
+            "required": true,
+            "schema": {
+              "minLength": 1,
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/HubSubmitRequestV2"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HubSubmitResponseV2"
+                }
+              }
+            },
+            "description": "Recorded evidence submission."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HubErrorEnvelopeV2"
+                }
+              }
+            },
+            "description": "Invalid Hub request payload, path segment, or identifier."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HubErrorEnvelopeV2"
+                }
+              }
+            },
+            "description": "Hub authentication failed (hub_auth_failed)."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HubErrorEnvelopeV2"
+                }
+              }
+            },
+            "description": "Hub or repository is read-only (read_only_session)."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HubErrorEnvelopeV2"
+                }
+              }
+            },
+            "description": "Project, PRD, task, claim, or question not found."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HubErrorEnvelopeV2"
+                }
+              }
+            },
+            "description": "Conflict: lease_expired, host_custody_mismatch, commit_not_pushed, conflict_locked, stale_state, or state_conflict."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HubErrorEnvelopeV2"
+                }
+              }
+            },
+            "description": "Hub store or internal error (redacted)."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HubErrorEnvelopeV2"
+                }
+              }
+            },
+            "description": "Hub writer queue or concurrency limit saturated."
+          }
+        },
+        "security": [
+          {
+            "HubBearerAuth": []
+          }
+        ],
+        "summary": "Submit verified satellite-host evidence enforcing (actor, host_id, claim_id) custody."
       }
     },
     "/api/v2/inbox": {

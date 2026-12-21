@@ -274,6 +274,31 @@ pub enum TaskType {
     Modify,
 }
 
+impl TaskType {
+    /// Stable lowercase wire/SQLite representation.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Feature => "feature",
+            Self::Bugfix => "bugfix",
+            Self::Refactor => "refactor",
+            Self::Modify => "modify",
+        }
+    }
+
+    /// Parse from canonical lowercase representation.
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "feature" => Some(Self::Feature),
+            "bugfix" => Some(Self::Bugfix),
+            "refactor" => Some(Self::Refactor),
+            "modify" => Some(Self::Modify),
+            _ => None,
+        }
+    }
+}
+
 /// Strict canonical claim kinds inside a task's `**Claims:**` contract
 /// (matching `docs/prd-template.md` and `TaskClaim`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]

@@ -51,6 +51,10 @@ const TASKS_ADDITIVE_COLUMNS: &[(&str, &str)] = &[
         "closing_review",
         "ALTER TABLE tasks ADD COLUMN closing_review INTEGER NOT NULL DEFAULT 0 CHECK (closing_review IN (0, 1));",
     ),
+    (
+        "task_type",
+        "ALTER TABLE tasks ADD COLUMN task_type TEXT NOT NULL DEFAULT 'feature' CHECK (task_type IN ('feature', 'bugfix', 'refactor', 'modify'));",
+    ),
 ];
 
 const CLAIMS_ADDITIVE_COLUMNS: &[(&str, &str)] = &[
@@ -538,6 +542,8 @@ CREATE TABLE IF NOT EXISTS tasks (
     approved_prd_revision      INTEGER,
     resubmission_required_revision INTEGER,
     closing_review             INTEGER NOT NULL DEFAULT 0 CHECK (closing_review IN (0, 1)),
+    task_type                  TEXT NOT NULL DEFAULT 'feature'
+                               CHECK (task_type IN ('feature', 'bugfix', 'refactor', 'modify')),
     created_at                 TEXT NOT NULL,
     updated_at                 TEXT NOT NULL,
     UNIQUE (task_id, prd_id),

@@ -420,6 +420,7 @@ fn historical_plans_are_drafted_until_their_recorded_status_changes() {
                 ..Default::default()
             },
             approved_prd_revision: None,
+            task_type: None,
         }),
     )
     .unwrap();
@@ -2238,6 +2239,7 @@ Verify R2-F001, R2-F002, and R2-F003 invariants.
                 title: None,
                 description: None,
                 priority: None,
+                task_type: None,
                 acceptance_criteria: None,
                 verification_commands: None,
                 conflict_files: None,

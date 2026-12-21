@@ -411,7 +411,8 @@ fn plan_parsed_with_expected_revision(
     let mut claim_notices: Vec<(TaskId, anvil_core::ClaimId)> = Vec::new();
 
     let is_revision_apply = inspected.revision > 1;
-    for (input, priority) in prepare_prioritized_tasks(prd_id, parsed, qualify, &known)? {
+    for (input, priority, task_type) in prepare_prioritized_tasks(prd_id, parsed, qualify, &known)?
+    {
         parsed_ids.insert(input.task_id.clone());
         if let Some(existing) = existing_map.get(&input.task_id).copied() {
             if existing.closing_review {
@@ -450,6 +451,7 @@ fn plan_parsed_with_expected_revision(
             )?;
             let title_changed = existing.title != input.title;
             let priority_changed = existing.priority != priority;
+            let task_type_changed = existing.task_type != task_type;
             let criteria_changed = existing.acceptance_criteria != input.acceptance_criteria;
             let commands_changed =
                 existing.verification_contract.required_commands != effective_commands;
@@ -457,6 +459,7 @@ fn plan_parsed_with_expected_revision(
             let files_changed = existing.conflict_files != input.conflict_files;
             let spec_changed = title_changed
                 || priority_changed
+                || task_type_changed
                 || criteria_changed
                 || commands_changed
                 || deps_changed
@@ -486,6 +489,7 @@ fn plan_parsed_with_expected_revision(
                     title: title_changed.then_some(input.title),
                     description: None,
                     priority: priority_changed.then_some(priority),
+                    task_type: task_type_changed.then_some(task_type),
                     acceptance_criteria: criteria_changed.then_some(input.acceptance_criteria),
                     verification_commands: commands_changed.then_some(effective_commands),
                     conflict_files: files_changed.then_some(input.conflict_files),
@@ -508,6 +512,7 @@ fn plan_parsed_with_expected_revision(
                     title: title_changed.then_some(input.title),
                     description: None,
                     priority: priority_changed.then_some(priority),
+                    task_type: task_type_changed.then_some(task_type),
                     acceptance_criteria: criteria_changed.then_some(input.acceptance_criteria),
                     verification_commands: commands_changed.then_some(effective_commands),
                     conflict_files: files_changed.then_some(input.conflict_files),
@@ -524,7 +529,7 @@ fn plan_parsed_with_expected_revision(
             }
         } else {
             created_tasks.push(input.task_id.clone());
-            planned.push((input, priority));
+            planned.push((input, priority, task_type));
         }
     }
 
@@ -587,7 +592,7 @@ fn plan_parsed_with_expected_revision(
         });
     }
     let added_extras = extras.len();
-    store.apply_approved_revision_plan(
+    store.apply_approved_revision_plan_with_types(
         inspected,
         expected,
         planned,
@@ -694,7 +699,7 @@ pub fn prepare_tasks(
     Ok(
         prepare_prioritized_tasks(prd_id, parsed, qualify, existing)?
             .into_iter()
-            .map(|(input, _)| input)
+            .map(|(input, _, _)| input)
             .collect(),
     )
 }
@@ -704,7 +709,7 @@ fn prepare_prioritized_tasks(
     parsed: ParsedPrd,
     qualify: bool,
     existing: &BTreeSet<TaskId>,
-) -> Result<Vec<(CreateTaskInput, TaskPriority)>, Refusal> {
+) -> Result<Vec<(CreateTaskInput, TaskPriority, anvil_core::TaskType)>, Refusal> {
     let map_id = |task: &TaskId| planned_id(prd_id, task, qualify, existing);
     let mut inputs = Vec::with_capacity(parsed.tasks.len());
     let mut graph = DependencyGraph::default();
@@ -750,6 +755,7 @@ fn prepare_prioritized_tasks(
                 },
             },
             task.priority,
+            task.task_type,
         ));
     }
     apply_dependency_edits(&graph, &edits)

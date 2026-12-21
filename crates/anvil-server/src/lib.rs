@@ -5,6 +5,7 @@
 pub mod assets;
 pub mod backend;
 pub mod error;
+pub mod hub;
 pub mod proxy;
 pub mod read_pool;
 pub mod routes;
@@ -30,7 +31,7 @@ use tokio::sync::{Semaphore, broadcast, watch};
 
 pub use assets::{WEB_UI_CSP_HEADER, WebAssets, embedded_asset_paths};
 pub use backend::BackendRegistry;
-pub use error::{API_CSP_HEADER, ApiError, ServerError};
+pub use error::{API_CSP_HEADER, ApiError, HubApiError, ServerError};
 pub use proxy::{
     MAX_PROXY_RESPONSE_BYTES, ParsedUpstreamOrigin, ProxyClient, UpstreamScheme,
     validate_remote_host_id, validate_remote_host_url,

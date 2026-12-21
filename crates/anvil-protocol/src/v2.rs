@@ -8,9 +8,9 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 pub use anvil_core::{
-    ClosingFindingStatus, ClosingFindingTestPhase, ClosingOwnerDecisionKind,
+    ClaimStatus, ClosingFindingStatus, ClosingFindingTestPhase, ClosingOwnerDecisionKind,
     ClosingRequirementResult, ClosingRequirementStatus, PrdCoverageReport, PrdParseNotice,
-    PrdRevisionDiff, TaskPriority, VerificationCheckWarning,
+    PrdRevisionDiff, PrdStatus, TaskPriority, TaskStatus, TaskType, VerificationCheckWarning,
 };
 use anvil_core::{ReadinessFinding, prd_parser::PrdRichContext};
 use serde::de::{self, Deserializer};
@@ -30,10 +30,10 @@ pub const API_V2_MACHINE_KIND_LOCAL: &str = "local";
 pub const API_V2_REPOSITORY_CLOSED_ACTION: &str = "closed";
 
 /// Frozen count of API v2 DTO structs in `contracts/api-v2.openapi.json`.
-pub const API_V2_DTO_COUNT: usize = 79;
+pub const API_V2_DTO_COUNT: usize = 116;
 
 /// Frozen count of API v2 HTTP/SSE endpoint paths in `contracts/api-v2.openapi.json`.
-pub const API_V2_ENDPOINT_COUNT: usize = 28;
+pub const API_V2_ENDPOINT_COUNT: usize = 46;
 
 /// Maximum permitted claim renewal lease duration in minutes (`(0, 1440]`).
 pub const MAX_CLAIM_RENEW_LEASE_MINUTES: f64 = 1440.0;
@@ -70,6 +70,43 @@ pub const API_V2_DTO_NAMES: [&str; API_V2_DTO_COUNT] = [
     "HostDirectoryResponseV2",
     "HostLogEntryV2",
     "HostWritePolicyV2",
+    "HubAddTaskRequestV2",
+    "HubAddTaskResponseV2",
+    "HubAnswerQuestionRequestV2",
+    "HubAnswerQuestionResponseV2",
+    "HubApplyRequestV2",
+    "HubApplyResponseV2",
+    "HubAskQuestionRequestV2",
+    "HubAskQuestionResponseV2",
+    "HubClaimRequestV2",
+    "HubClaimResponseV2",
+    "HubClaimSummaryV2",
+    "HubCommandProofV2",
+    "HubErrorDetailV2",
+    "HubErrorEnvelopeV2",
+    "HubHostAttributionV2",
+    "HubNextResponseV2",
+    "HubPacketResponseV2",
+    "HubPlanRequestV2",
+    "HubPlanResponseV2",
+    "HubPrdApproveRequestV2",
+    "HubPrdApproveResponseV2",
+    "HubPrdCloseRequestV2",
+    "HubPrdCloseResponseV2",
+    "HubPrdListResponseV2",
+    "HubPrdParseRequestV2",
+    "HubPrdParseResponseV2",
+    "HubPrdShowResponseV2",
+    "HubPrdSummaryV2",
+    "HubQuestionSummaryV2",
+    "HubReleaseRequestV2",
+    "HubReleaseResponseV2",
+    "HubStatusResponseV2",
+    "HubSubmitRequestV2",
+    "HubSubmitResponseV2",
+    "HubTaskListResponseV2",
+    "HubTaskShowResponseV2",
+    "HubTaskSummaryV2",
     "InboxClosingFindingItemV2",
     "InboxDecisionItemV2",
     "InboxNoticeItemV2",
@@ -1725,4 +1762,770 @@ pub struct HostDiagnosticsResponseV2 {
     pub logs: Vec<HostLogEntryV2>,
     #[serde(default)]
     pub logs_truncated: bool,
+}
+
+// ---------------------------------------------------------------------------
+// Central Hub API v2 contracts (v0.7-central-hub:T004)
+// ---------------------------------------------------------------------------
+
+/// Typed machine-readable error code returned by Central Hub API v2 endpoints.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HubErrorCodeV2 {
+    /// Missing, malformed, query-smuggled, or mismatched Bearer API key.
+    HubAuthFailed,
+    /// Active claim lease expired or exceeded maximum claim age.
+    LeaseExpired,
+    /// Mutation caller `(actor, host_id, claim_id)` does not match active claim custody.
+    HostCustodyMismatch,
+    /// Project requires a pushed commit before approval, and the commit is missing or unpushed.
+    CommitNotPushed,
+    /// Another active claim or conflict lock blocks the requested mutation.
+    ConflictLocked,
+    /// Expected state version or PRD revision did not match current Hub state.
+    StaleState,
+    /// Requested lifecycle transition is invalid for the current resource state.
+    StateConflict,
+    /// Requested project, PRD, task, claim, or question was not found.
+    NotFound,
+    /// Request body, path segment, query parameter, or identifier was invalid.
+    InvalidRequest,
+    /// Hub server or repository is running in read-only mode.
+    ReadOnlySession,
+    /// Underlying store or persistence operation failed.
+    StoreError,
+    /// Writer queue or concurrency capacity is temporarily saturated.
+    Busy,
+}
+
+impl HubErrorCodeV2 {
+    /// Stable wire string representation matching OpenAPI enum values.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::HubAuthFailed => "hub_auth_failed",
+            Self::LeaseExpired => "lease_expired",
+            Self::HostCustodyMismatch => "host_custody_mismatch",
+            Self::CommitNotPushed => "commit_not_pushed",
+            Self::ConflictLocked => "conflict_locked",
+            Self::StaleState => "stale_state",
+            Self::StateConflict => "state_conflict",
+            Self::NotFound => "not_found",
+            Self::InvalidRequest => "invalid_request",
+            Self::ReadOnlySession => "read_only_session",
+            Self::StoreError => "store_error",
+            Self::Busy => "busy",
+        }
+    }
+}
+
+impl fmt::Display for HubErrorCodeV2 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// PRD review/approval disposition over Central Hub API v2.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HubPrdApproveActionV2 {
+    Approve,
+    RequestChanges,
+    Reject,
+}
+
+/// PRD administrative close disposition over Central Hub API v2.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HubPrdCloseResolutionV2 {
+    Archived,
+    Superseded,
+}
+
+/// Task review apply disposition over Central Hub API v2.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HubApplyDecisionV2 {
+    Approved,
+    Rejected,
+    Reopened,
+}
+
+/// Canonical host attribution sent by satellite hosts and returned in Hub responses.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HubHostAttributionV2 {
+    #[serde(deserialize_with = "deserialize_non_blank_str")]
+    pub host_id: String,
+    #[serde(default)]
+    pub os: Option<String>,
+    #[serde(default)]
+    pub arch: Option<String>,
+}
+
+/// Typed structured error payload for Central Hub API v2 failures.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HubErrorDetailV2 {
+    pub code: HubErrorCodeV2,
+    pub message: String,
+    #[serde(default)]
+    pub retryable: bool,
+    #[serde(default)]
+    pub claim_id: Option<String>,
+    #[serde(default)]
+    pub holder_actor: Option<String>,
+    #[serde(default)]
+    pub holder_host_id: Option<String>,
+    #[serde(default)]
+    pub lease_expires_at: Option<String>,
+    #[serde(default)]
+    pub expected_commit_sha: Option<String>,
+}
+
+/// Typed Central Hub API v2 error envelope (`ok: false`, `api_version: "2.0"`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HubErrorEnvelopeV2 {
+    #[serde(default, deserialize_with = "deserialize_false_const")]
+    pub ok: bool,
+    #[serde(
+        default = "default_api_version",
+        deserialize_with = "deserialize_api_version"
+    )]
+    pub api_version: String,
+    pub error: HubErrorDetailV2,
+}
+
+/// Summary of an individual task returned by Hub endpoints.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HubTaskSummaryV2 {
+    pub id: String,
+    #[serde(default)]
+    pub prd_id: Option<String>,
+    #[serde(default)]
+    pub feature_id: Option<String>,
+    pub title: String,
+    pub description: String,
+    pub status: TaskStatus,
+    pub priority: TaskPriority,
+    pub task_type: TaskType,
+    #[serde(default)]
+    pub dependencies: Vec<String>,
+    #[serde(default)]
+    pub conflict_files: Vec<String>,
+    #[serde(default)]
+    pub verification_commands: Vec<String>,
+    #[serde(default)]
+    pub active_claim_id: Option<String>,
+    #[serde(default)]
+    pub active_claim_actor: Option<String>,
+    #[serde(default)]
+    pub active_claim_host_id: Option<String>,
+    #[serde(default)]
+    pub active_claim_lease_expires_at: Option<String>,
+    pub updated_at: String,
+}
+
+/// Summary of a claim lease with explicit `host_id` custody attribution.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HubClaimSummaryV2 {
+    pub claim_id: String,
+    pub task_id: String,
+    pub actor: String,
+    #[serde(default)]
+    pub host_id: Option<String>,
+    pub session_id: String,
+    pub status: ClaimStatus,
+    #[serde(default)]
+    pub branch: Option<String>,
+    pub lease_expires_at: String,
+    pub created_at: String,
+}
+
+/// Summary of a task question returned by Hub `show`, `packet`, and `ask` routes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HubQuestionSummaryV2 {
+    pub question_id: String,
+    pub task_id: String,
+    pub asked_by: String,
+    pub asked_at: String,
+    pub question: String,
+    #[serde(default)]
+    pub assumption: Option<String>,
+    pub blocked_task: bool,
+    pub answered: bool,
+    #[serde(default)]
+    pub answer: Option<String>,
+    #[serde(default)]
+    pub answered_by: Option<String>,
+    #[serde(default)]
+    pub answered_at: Option<String>,
+}
+
+/// Summary of a PRD returned by Hub PRD endpoints.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HubPrdSummaryV2 {
+    pub prd_id: String,
+    pub title: String,
+    pub status: PrdStatus,
+    pub revision: u64,
+    pub source_digest: String,
+    pub task_count: u64,
+    pub updated_at: String,
+}
+
+/// Response for `GET /api/v2/hub/projects/{project_key}/status`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HubStatusResponseV2 {
+    #[serde(
+        default = "default_api_version",
+        deserialize_with = "deserialize_api_version"
+    )]
+    pub api_version: String,
+    pub project_key: String,
+    pub repository_id: String,
+    pub project_id: String,
+    pub project_name: String,
+    #[serde(default)]
+    pub default_prd_id: Option<String>,
+    pub state_version: u64,
+    pub schema_version: u64,
+    pub require_pushed_commit: bool,
+    pub prd_count: u64,
+    #[serde(default)]
+    pub task_counts: BTreeMap<String, u64>,
+    pub active_claims: u64,
+    pub open_questions: u64,
+    pub observed_at: String,
+}
+
+/// Response for `GET /api/v2/hub/projects/{project_key}/next`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HubNextResponseV2 {
+    #[serde(
+        default = "default_api_version",
+        deserialize_with = "deserialize_api_version"
+    )]
+    pub api_version: String,
+    pub project_key: String,
+    pub state_version: u64,
+    #[serde(default)]
+    pub task: Option<HubTaskSummaryV2>,
+    pub ready_count: u64,
+    pub blocked_by_conflicts: u64,
+}
+
+/// Response for `GET /api/v2/hub/projects/{project_key}/tasks`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HubTaskListResponseV2 {
+    #[serde(
+        default = "default_api_version",
+        deserialize_with = "deserialize_api_version"
+    )]
+    pub api_version: String,
+    pub project_key: String,
+    pub state_version: u64,
+    #[serde(default)]
+    pub tasks: Vec<HubTaskSummaryV2>,
+    pub total: u64,
+}
+
+/// Response for `GET /api/v2/hub/projects/{project_key}/tasks/{task_id}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HubTaskShowResponseV2 {
+    #[serde(
+        default = "default_api_version",
+        deserialize_with = "deserialize_api_version"
+    )]
+    pub api_version: String,
+    pub project_key: String,
+    pub state_version: u64,
+    pub task: HubTaskSummaryV2,
+    #[serde(default)]
+    pub claims: Vec<HubClaimSummaryV2>,
+    #[serde(default)]
+    pub questions: Vec<HubQuestionSummaryV2>,
+    #[serde(default)]
+    pub latest_commit_sha: Option<String>,
+    #[serde(default)]
+    pub latest_evidence_digest: Option<String>,
+}
+
+/// Request body for `POST /api/v2/hub/projects/{project_key}/tasks/add`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HubAddTaskRequestV2 {
+    #[serde(deserialize_with = "deserialize_non_blank_str")]
+    pub actor: String,
+    pub host: HubHostAttributionV2,
+    #[serde(default)]
+    pub prd_id: Option<String>,
+    #[serde(deserialize_with = "deserialize_non_blank_str")]
+    pub title: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub priority: TaskPriority,
+    #[serde(default)]
+    pub task_type: TaskType,
+    #[serde(default)]
+    pub dependencies: Vec<String>,
+    #[serde(default)]
+    pub conflict_files: Vec<String>,
+    #[serde(default)]
+    pub verification_commands: Vec<String>,
+    #[serde(default)]
+    pub acceptance_criteria: Vec<String>,
+}
+
+/// Response for `POST /api/v2/hub/projects/{project_key}/tasks/add`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HubAddTaskResponseV2 {
+    #[serde(
+        default = "default_api_version",
+        deserialize_with = "deserialize_api_version"
+    )]
+    pub api_version: String,
+    #[serde(default = "default_true", deserialize_with = "deserialize_true_const")]
+    pub ok: bool,
+    pub project_key: String,
+    pub state_version: u64,
+    pub task: HubTaskSummaryV2,
+    pub event_id: String,
+}
+
+/// Request body for `POST /api/v2/hub/projects/{project_key}/tasks/{task_id}/claim`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HubClaimRequestV2 {
+    #[serde(deserialize_with = "deserialize_non_blank_str")]
+    pub actor: String,
+    pub host: HubHostAttributionV2,
+    #[serde(default)]
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub branch: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_lease_minutes")]
+    pub lease_minutes: Option<f64>,
+    #[serde(default)]
+    pub expected_state_version: Option<u64>,
+}
+
+/// Response for `POST /api/v2/hub/projects/{project_key}/tasks/{task_id}/claim`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HubClaimResponseV2 {
+    #[serde(
+        default = "default_api_version",
+        deserialize_with = "deserialize_api_version"
+    )]
+    pub api_version: String,
+    #[serde(default = "default_true", deserialize_with = "deserialize_true_const")]
+    pub ok: bool,
+    pub project_key: String,
+    pub state_version: u64,
+    pub claim: HubClaimSummaryV2,
+    pub event_id: String,
+}
+
+/// Response for `GET /api/v2/hub/projects/{project_key}/tasks/{task_id}/packet`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HubPacketResponseV2 {
+    #[serde(
+        default = "default_api_version",
+        deserialize_with = "deserialize_api_version"
+    )]
+    pub api_version: String,
+    pub project_key: String,
+    pub state_version: u64,
+    pub task: HubTaskSummaryV2,
+    #[serde(default)]
+    pub active_claim: Option<HubClaimSummaryV2>,
+    #[serde(default)]
+    pub acceptance_criteria: Vec<String>,
+    #[serde(default)]
+    pub verification_commands: Vec<String>,
+    #[serde(default)]
+    pub dependencies: Vec<String>,
+    #[serde(default)]
+    pub conflict_files: Vec<String>,
+    #[serde(default)]
+    pub open_questions: Vec<HubQuestionSummaryV2>,
+    pub require_pushed_commit: bool,
+    pub markdown: String,
+}
+
+/// Structured command proof submitted by a satellite host during `submit`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HubCommandProofV2 {
+    #[serde(deserialize_with = "deserialize_non_blank_str")]
+    pub command: String,
+    pub exit_code: i32,
+    pub stdout_digest: String,
+    pub stderr_digest: String,
+    pub duration_ms: u64,
+}
+
+/// Request body for `POST /api/v2/hub/projects/{project_key}/tasks/{task_id}/submit`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HubSubmitRequestV2 {
+    #[serde(deserialize_with = "deserialize_non_blank_str")]
+    pub actor: String,
+    pub host: HubHostAttributionV2,
+    #[serde(deserialize_with = "deserialize_non_blank_str")]
+    pub claim_id: String,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default)]
+    pub files_changed: Vec<String>,
+    #[serde(default)]
+    pub commit_sha: Option<String>,
+    #[serde(default)]
+    pub commands_run: Vec<HubCommandProofV2>,
+    #[serde(default)]
+    pub pushed_commit_verified: bool,
+}
+
+/// Response for `POST /api/v2/hub/projects/{project_key}/tasks/{task_id}/submit`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HubSubmitResponseV2 {
+    #[serde(
+        default = "default_api_version",
+        deserialize_with = "deserialize_api_version"
+    )]
+    pub api_version: String,
+    #[serde(default = "default_true", deserialize_with = "deserialize_true_const")]
+    pub ok: bool,
+    pub project_key: String,
+    pub state_version: u64,
+    pub task_id: String,
+    pub claim_id: String,
+    pub host_id: String,
+    pub status: TaskStatus,
+    pub evidence_digest: String,
+    pub event_id: String,
+}
+
+/// Request body for `POST /api/v2/hub/projects/{project_key}/tasks/{task_id}/apply`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HubApplyRequestV2 {
+    #[serde(deserialize_with = "deserialize_non_blank_str")]
+    pub actor: String,
+    pub host: HubHostAttributionV2,
+    pub decision: HubApplyDecisionV2,
+    #[serde(default)]
+    pub notes: Option<String>,
+    #[serde(default)]
+    pub commit_sha: Option<String>,
+    #[serde(default)]
+    pub pushed_commit_verified: bool,
+}
+
+/// Response for `POST /api/v2/hub/projects/{project_key}/tasks/{task_id}/apply`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HubApplyResponseV2 {
+    #[serde(
+        default = "default_api_version",
+        deserialize_with = "deserialize_api_version"
+    )]
+    pub api_version: String,
+    #[serde(default = "default_true", deserialize_with = "deserialize_true_const")]
+    pub ok: bool,
+    pub project_key: String,
+    pub state_version: u64,
+    pub task_id: String,
+    pub decision: HubApplyDecisionV2,
+    pub status: TaskStatus,
+    #[serde(default)]
+    pub commit_sha: Option<String>,
+    pub pushed_commit_verified: bool,
+    pub event_id: String,
+}
+
+/// Request body for `POST /api/v2/hub/projects/{project_key}/tasks/{task_id}/release`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HubReleaseRequestV2 {
+    #[serde(deserialize_with = "deserialize_non_blank_str")]
+    pub actor: String,
+    pub host: HubHostAttributionV2,
+    #[serde(default)]
+    pub claim_id: Option<String>,
+    #[serde(default)]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub force: bool,
+}
+
+/// Response for `POST /api/v2/hub/projects/{project_key}/tasks/{task_id}/release`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HubReleaseResponseV2 {
+    #[serde(
+        default = "default_api_version",
+        deserialize_with = "deserialize_api_version"
+    )]
+    pub api_version: String,
+    #[serde(default = "default_true", deserialize_with = "deserialize_true_const")]
+    pub ok: bool,
+    pub project_key: String,
+    pub state_version: u64,
+    pub task_id: String,
+    pub claim_id: String,
+    pub status: TaskStatus,
+    pub event_id: String,
+}
+
+/// Request body for `POST /api/v2/hub/projects/{project_key}/tasks/{task_id}/ask`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HubAskQuestionRequestV2 {
+    #[serde(deserialize_with = "deserialize_non_blank_str")]
+    pub actor: String,
+    pub host: HubHostAttributionV2,
+    #[serde(default)]
+    pub claim_id: Option<String>,
+    #[serde(deserialize_with = "deserialize_non_blank_str")]
+    pub question: String,
+    #[serde(default)]
+    pub assumption: Option<String>,
+    #[serde(default)]
+    pub block_task: bool,
+}
+
+/// Response for `POST /api/v2/hub/projects/{project_key}/tasks/{task_id}/ask`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HubAskQuestionResponseV2 {
+    #[serde(
+        default = "default_api_version",
+        deserialize_with = "deserialize_api_version"
+    )]
+    pub api_version: String,
+    #[serde(default = "default_true", deserialize_with = "deserialize_true_const")]
+    pub ok: bool,
+    pub project_key: String,
+    pub state_version: u64,
+    pub question: HubQuestionSummaryV2,
+    pub event_id: String,
+}
+
+/// Request body for `POST /api/v2/hub/projects/{project_key}/questions/{question_id}/answer`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HubAnswerQuestionRequestV2 {
+    #[serde(deserialize_with = "deserialize_non_blank_str")]
+    pub actor: String,
+    pub host: HubHostAttributionV2,
+    pub decision: QuestionAnswerDecisionV2,
+    #[serde(deserialize_with = "deserialize_non_blank_str")]
+    pub answer: String,
+}
+
+/// Response for `POST /api/v2/hub/projects/{project_key}/questions/{question_id}/answer`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HubAnswerQuestionResponseV2 {
+    #[serde(
+        default = "default_api_version",
+        deserialize_with = "deserialize_api_version"
+    )]
+    pub api_version: String,
+    #[serde(default = "default_true", deserialize_with = "deserialize_true_const")]
+    pub ok: bool,
+    pub project_key: String,
+    pub state_version: u64,
+    pub task_id: String,
+    pub question_id: String,
+    pub decision: QuestionAnswerDecisionV2,
+    pub disagrees: bool,
+    pub reopened_to_ready: bool,
+    pub notified_holder: bool,
+    #[serde(default)]
+    pub follow_up_task_id: Option<String>,
+    pub answered_at: String,
+}
+
+/// Response for `GET /api/v2/hub/projects/{project_key}/prds`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HubPrdListResponseV2 {
+    #[serde(
+        default = "default_api_version",
+        deserialize_with = "deserialize_api_version"
+    )]
+    pub api_version: String,
+    pub project_key: String,
+    pub state_version: u64,
+    #[serde(default)]
+    pub prds: Vec<HubPrdSummaryV2>,
+    pub total: u64,
+}
+
+/// Response for `GET /api/v2/hub/projects/{project_key}/prds/{prd_id}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HubPrdShowResponseV2 {
+    #[serde(
+        default = "default_api_version",
+        deserialize_with = "deserialize_api_version"
+    )]
+    pub api_version: String,
+    pub project_key: String,
+    pub state_version: u64,
+    pub prd: HubPrdSummaryV2,
+    pub markdown: String,
+    pub open_decisions: u64,
+}
+
+/// Request body for `POST /api/v2/hub/projects/{project_key}/prds/{prd_id}/parse`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HubPrdParseRequestV2 {
+    #[serde(deserialize_with = "deserialize_non_blank_str")]
+    pub actor: String,
+    pub host: HubHostAttributionV2,
+    #[serde(deserialize_with = "deserialize_non_blank_str")]
+    pub markdown: String,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub expected_revision: Option<u64>,
+}
+
+/// Response for `POST /api/v2/hub/projects/{project_key}/prds/{prd_id}/parse`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HubPrdParseResponseV2 {
+    #[serde(
+        default = "default_api_version",
+        deserialize_with = "deserialize_api_version"
+    )]
+    pub api_version: String,
+    #[serde(default = "default_true", deserialize_with = "deserialize_true_const")]
+    pub ok: bool,
+    pub project_key: String,
+    pub state_version: u64,
+    pub prd: HubPrdSummaryV2,
+    pub event_id: String,
+}
+
+/// Request body for `POST /api/v2/hub/projects/{project_key}/prds/{prd_id}/approve`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HubPrdApproveRequestV2 {
+    #[serde(deserialize_with = "deserialize_non_blank_str")]
+    pub actor: String,
+    pub host: HubHostAttributionV2,
+    pub action: HubPrdApproveActionV2,
+    #[serde(default)]
+    pub notes: Option<String>,
+    #[serde(default)]
+    pub expected_revision: Option<u64>,
+}
+
+/// Response for `POST /api/v2/hub/projects/{project_key}/prds/{prd_id}/approve`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HubPrdApproveResponseV2 {
+    #[serde(
+        default = "default_api_version",
+        deserialize_with = "deserialize_api_version"
+    )]
+    pub api_version: String,
+    #[serde(default = "default_true", deserialize_with = "deserialize_true_const")]
+    pub ok: bool,
+    pub project_key: String,
+    pub state_version: u64,
+    pub prd: HubPrdSummaryV2,
+    pub action: HubPrdApproveActionV2,
+    pub event_id: String,
+}
+
+/// Request body for `POST /api/v2/hub/projects/{project_key}/prds/{prd_id}/close`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HubPrdCloseRequestV2 {
+    #[serde(deserialize_with = "deserialize_non_blank_str")]
+    pub actor: String,
+    pub host: HubHostAttributionV2,
+    pub resolution: HubPrdCloseResolutionV2,
+    #[serde(deserialize_with = "deserialize_non_blank_str")]
+    pub reason: String,
+    #[serde(default)]
+    pub superseded_by: Option<String>,
+}
+
+/// Response for `POST /api/v2/hub/projects/{project_key}/prds/{prd_id}/close`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HubPrdCloseResponseV2 {
+    #[serde(
+        default = "default_api_version",
+        deserialize_with = "deserialize_api_version"
+    )]
+    pub api_version: String,
+    #[serde(default = "default_true", deserialize_with = "deserialize_true_const")]
+    pub ok: bool,
+    pub project_key: String,
+    pub state_version: u64,
+    pub prd: HubPrdSummaryV2,
+    pub resolution: HubPrdCloseResolutionV2,
+    pub event_id: String,
+}
+
+/// Request body for `POST /api/v2/hub/projects/{project_key}/prds/{prd_id}/plan`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HubPlanRequestV2 {
+    #[serde(deserialize_with = "deserialize_non_blank_str")]
+    pub actor: String,
+    pub host: HubHostAttributionV2,
+    #[serde(default)]
+    pub expected_prd_revision: Option<u64>,
+    #[serde(default)]
+    pub prune_force: bool,
+}
+
+/// Response for `POST /api/v2/hub/projects/{project_key}/prds/{prd_id}/plan`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HubPlanResponseV2 {
+    #[serde(
+        default = "default_api_version",
+        deserialize_with = "deserialize_api_version"
+    )]
+    pub api_version: String,
+    #[serde(default = "default_true", deserialize_with = "deserialize_true_const")]
+    pub ok: bool,
+    pub project_key: String,
+    pub state_version: u64,
+    pub prd_id: String,
+    pub features: u64,
+    pub tasks: u64,
+    #[serde(default)]
+    pub created_tasks: Vec<String>,
+    pub conflict_groups: u64,
+    #[serde(default)]
+    pub pruned_task_ids: Vec<String>,
+    #[serde(default)]
+    pub pruned_feature_ids: Vec<String>,
+    #[serde(default)]
+    pub warnings: Vec<String>,
 }

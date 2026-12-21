@@ -98,12 +98,17 @@ fn task_select_columns(conn: &Connection) -> Result<String, StoreError> {
     } else {
         "0"
     };
+    let task_type_expr = if cols.contains("task_type") {
+        "task_type"
+    } else {
+        "'feature'"
+    };
     Ok(format!(
         "task_id, prd_id, title, {desc_expr}, {prio_expr}, {rev_expr}, status, \
          acceptance_criteria_json, verification_contract_json, depends_on_json, \
          conflict_files_json, conflict_groups_json, active_claim_id, block_reason, \
          {closure_expr}, created_at, updated_at, prd_id IN ({SMALL_OWNER_QUERY}), \
-         {approved_prd_rev_expr}, {resubmit_rev_expr}, {closing_review_expr}"
+         {approved_prd_rev_expr}, {resubmit_rev_expr}, {closing_review_expr}, {task_type_expr}"
     ))
 }
 
@@ -715,6 +720,7 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
                     })
                 })
                 .transpose()?;
+            let task_type_str = data.task_type.unwrap_or_default().as_str();
             tx.execute(
                 "INSERT INTO tasks (
                     task_id, prd_id, title, description, priority, revision, status,
@@ -722,8 +728,8 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
                     depends_on_json, conflict_files_json, conflict_groups_json,
                     active_claim_id, block_reason, closure_resolution,
                     approved_prd_revision, resubmission_required_revision,
-                    closing_review, created_at, updated_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6, ?7, ?8, ?9, ?10, ?11, NULL, NULL, NULL, ?12, NULL, ?13, ?14, ?15)",
+                    closing_review, task_type, created_at, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6, ?7, ?8, ?9, ?10, ?11, NULL, NULL, NULL, ?12, NULL, ?13, ?14, ?15, ?16)",
                 params![
                     data.task_id.as_str(),
                     data.prd_id.as_str(),
@@ -743,6 +749,7 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
                     &groups_json,
                     approved_prd_rev_i64,
                     i64::from(closing_review),
+                    task_type_str,
                     &ts_str,
                     &ts_str,
                 ],
@@ -787,6 +794,7 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
             if data.title.is_none()
                 && data.description.is_none()
                 && data.priority.is_none()
+                && data.task_type.is_none()
                 && data.acceptance_criteria.is_none()
                 && data.verification_commands.is_none()
                 && data.conflict_files.is_none()
@@ -828,6 +836,7 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
                 cur_title,
                 cur_description,
                 cur_priority,
+                cur_task_type,
                 cur_revision,
                 cur_status_str,
                 cur_criteria_json,
@@ -839,7 +848,7 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
                 cur_resubmit_rev,
             ) = tx
                 .query_row(
-                    "SELECT title, description, priority, revision, status,
+                    "SELECT title, description, priority, task_type, revision, status,
                             acceptance_criteria_json, verification_contract_json,
                             depends_on_json, conflict_files_json, active_claim_id,
                             approved_prd_revision, resubmission_required_revision
@@ -850,15 +859,16 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
                             r.get::<_, String>(0)?,
                             r.get::<_, String>(1)?,
                             r.get::<_, String>(2)?,
-                            r.get::<_, i64>(3)?,
-                            r.get::<_, String>(4)?,
+                            r.get::<_, String>(3)?,
+                            r.get::<_, i64>(4)?,
                             r.get::<_, String>(5)?,
                             r.get::<_, String>(6)?,
                             r.get::<_, String>(7)?,
                             r.get::<_, String>(8)?,
-                            r.get::<_, Option<String>>(9)?,
-                            r.get::<_, Option<i64>>(10)?,
+                            r.get::<_, String>(9)?,
+                            r.get::<_, Option<String>>(10)?,
                             r.get::<_, Option<i64>>(11)?,
+                            r.get::<_, Option<i64>>(12)?,
                         ))
                     },
                 )
@@ -916,6 +926,10 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
             let new_priority: &str = match data.priority {
                 Some(p) => p.as_str(),
                 None => cur_priority.as_str(),
+            };
+            let new_task_type: &str = match data.task_type {
+                Some(t) => t.as_str(),
+                None => cur_task_type.as_str(),
             };
 
             let (effective_criteria, new_criteria_json) = match &data.acceptance_criteria {
@@ -1015,6 +1029,7 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
                      SET title = ?1,
                          description = ?2,
                          priority = ?3,
+                         task_type = ?14,
                          revision = ?4,
                          status = CASE WHEN status = 'needs_review' THEN 'in_progress' ELSE status END,
                          acceptance_criteria_json = ?5,
@@ -1042,6 +1057,7 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
                         &ts_str,
                         data.task_id.as_str(),
                         prev_rev_i64,
+                        new_task_type,
                     ],
                 )?
             } else if is_unclaimed_blocked_prd_revision {
@@ -1050,6 +1066,7 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
                      SET title = ?1,
                          description = ?2,
                          priority = ?3,
+                         task_type = ?13,
                          revision = ?4,
                          acceptance_criteria_json = ?5,
                          verification_contract_json = ?6,
@@ -1075,6 +1092,7 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
                         &ts_str,
                         data.task_id.as_str(),
                         prev_rev_i64,
+                        new_task_type,
                     ],
                 )?
             } else {
@@ -1083,6 +1101,7 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
                      SET title = ?1,
                          description = ?2,
                          priority = ?3,
+                         task_type = ?13,
                          revision = ?4,
                          acceptance_criteria_json = ?5,
                          verification_contract_json = ?6,
@@ -1108,6 +1127,7 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
                         &ts_str,
                         data.task_id.as_str(),
                         prev_rev_i64,
+                        new_task_type,
                     ],
                 )?
             };
@@ -4127,6 +4147,7 @@ struct RawTaskRow {
     title: String,
     description: String,
     priority: String,
+    task_type: String,
     revision: i64,
     status: String,
     acceptance_criteria_json: String,
@@ -4164,6 +4185,7 @@ fn read_raw_task_row(r: &Row<'_>) -> rusqlite::Result<RawTaskRow> {
         closure_resolution: r.get(14)?,
         approved_prd_revision: r.get(18)?,
         resubmission_required_revision: r.get(19)?,
+        task_type: r.get(21)?,
         created_at: r.get(15)?,
         updated_at: r.get(16)?,
     })
@@ -4235,6 +4257,12 @@ fn decode_task_row(row: RawTaskRow) -> Result<TaskView, StoreError> {
         Some(raw) => Some(serde_json::from_str::<ClosureResolution>(&raw)?),
         None => None,
     };
+    let task_type = anvil_core::TaskType::parse(&row.task_type).ok_or_else(|| {
+        StoreError::InvalidSchema(format!(
+            "tasks.task_type has invalid value `{}`",
+            row.task_type
+        ))
+    })?;
     Ok(TaskView {
         unplanned: row.unplanned,
         closing_review: row.closing_review,
@@ -4243,6 +4271,7 @@ fn decode_task_row(row: RawTaskRow) -> Result<TaskView, StoreError> {
         title: row.title,
         description: row.description,
         priority,
+        task_type,
         revision,
         status: parse_task_status(&row.status)?,
         acceptance_criteria,
