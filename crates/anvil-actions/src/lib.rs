@@ -11,6 +11,7 @@ pub mod changed_tests;
 pub mod checks;
 pub mod claims;
 pub mod closing;
+pub mod delivery_runs;
 pub mod findings;
 pub mod judge;
 pub mod observations;
