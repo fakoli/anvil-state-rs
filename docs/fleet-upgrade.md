@@ -91,7 +91,7 @@ python3 scripts/upgrade_fleet.py --manifest fleet.json --version v0.2.0 --apply
 
 - **Checksum-verified only:** Every binary download passes through `install.sh` or `install.ps1` and fails closed if `SHA256SUMS.txt` is missing or mismatched.
 - **Strict version tags:** `--version` must match `vX.Y.Z` (unpinned `latest`, path traversal, and shell metacharacters are rejected).
-- **Loopback health checks:** `healthz_host` must be `127.0.0.1` (`localhost` and non-loopback targets are rejected).
+- **Loopback health checks:** `healthz_host` must be `127.0.0.1` (loopback hostname aliases and non-loopback targets are rejected).
 - **Zero private defaults:** The helper carries no hardcoded operator hostnames, tailnet domains, or personal paths.
 
 ## Offline Verification
