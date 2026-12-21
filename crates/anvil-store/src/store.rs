@@ -2629,8 +2629,20 @@ impl Store {
         input: ClaimTaskInput,
         branch: Option<String>,
     ) -> Result<Event, StoreError> {
+        self.claim_task_with_host(input, branch, anvil_core::HostAttribution::default())
+    }
+
+    /// Atomically claim a ready task with optional Git branch and validated satellite host
+    /// attribution (`host_id`, `os`, `arch`; `v0.7-central-hub:T003`, `R002`).
+    pub fn claim_task_with_host(
+        &self,
+        input: ClaimTaskInput,
+        branch: Option<String>,
+        host: anvil_core::HostAttribution,
+    ) -> Result<Event, StoreError> {
+        host.validate()?;
         let preparation = self.lock_claim_preparation(&input.task_id)?;
-        self.commit_claim(input, branch, ClaimPlan::StateOnly, &preparation)
+        self.commit_claim(input, branch, ClaimPlan::StateOnly, &preparation, host)
     }
 
     /// Serialize Git work for one task, including rollback, outside the state lock.
@@ -2691,6 +2703,7 @@ impl Store {
                 context,
             },
             preparation,
+            anvil_core::HostAttribution::default(),
         )
     }
 
@@ -2701,7 +2714,13 @@ impl Store {
         input: ClaimTaskInput,
         preparation: &ClaimPreparation,
     ) -> Result<Event, StoreError> {
-        self.commit_claim(input, None, ClaimPlan::RefuseIfCleared, preparation)
+        self.commit_claim(
+            input,
+            None,
+            ClaimPlan::RefuseIfCleared,
+            preparation,
+            anvil_core::HostAttribution::default(),
+        )
     }
 
     fn commit_claim(
@@ -2710,7 +2729,9 @@ impl Store {
         branch: Option<String>,
         plan: ClaimPlan,
         preparation: &ClaimPreparation,
+        host: anvil_core::HostAttribution,
     ) -> Result<Event, StoreError> {
+        host.validate()?;
         if preparation.task_id != input.task_id || preparation.state_dir != self.state_dir {
             return Err(StoreError::InvalidLease(
                 "claim preparation belongs to a different task or project".to_owned(),
@@ -2876,6 +2897,9 @@ impl Store {
                 worktree_kind: identity.worktree_kind,
                 branch: normalized_branch,
                 git_context,
+                host_id: host.host_id,
+                os: host.os,
+                arch: host.arch,
                 lease_expires_at,
                 max_expires_at,
                 conflict_files,
@@ -3516,7 +3540,38 @@ impl Store {
         actor: ActorId,
         now: Timestamp,
     ) -> Result<Event, StoreError> {
-        self.submit_evidence_inner(task_id, claim_id, attempts, evidence, None, actor, now)
+        self.submit_evidence_inner(
+            task_id,
+            claim_id,
+            attempts,
+            evidence,
+            None,
+            anvil_core::HostAttribution::default(),
+            actor,
+            now,
+        )
+    }
+
+    /// Submit completion evidence and optional command capture attempts with validated satellite
+    /// host attribution (`host_id`, `os`, `arch`; `v0.7-central-hub:T003`, `R002`, `R004`).
+    ///
+    /// Enforces `(actor, host_id, claim_id)` custody whenever both the active claim and the
+    /// submission specify a `host_id`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn submit_evidence_with_host(
+        &self,
+        task_id: &TaskId,
+        claim_id: &ClaimId,
+        attempts: Vec<crate::prd_store::RecordEvidenceAttemptInput>,
+        evidence: EvidenceBundle,
+        host: anvil_core::HostAttribution,
+        actor: ActorId,
+        now: Timestamp,
+    ) -> Result<Event, StoreError> {
+        host.validate()?;
+        self.submit_evidence_inner(
+            task_id, claim_id, attempts, evidence, None, host, actor, now,
+        )
     }
 
     /// Bind the live submission to the checkout and session that ran the checks.
@@ -3543,6 +3598,7 @@ impl Store {
                 commit_sha,
                 inspected,
             }),
+            anvil_core::HostAttribution::default(),
             actor,
             now,
         )
@@ -3556,9 +3612,11 @@ impl Store {
         mut attempts: Vec<crate::prd_store::RecordEvidenceAttemptInput>,
         evidence: EvidenceBundle,
         capture: Option<EvidenceCapture<'_>>,
+        host: anvil_core::HostAttribution,
         actor: ActorId,
         now: Timestamp,
     ) -> Result<Event, StoreError> {
+        host.validate()?;
         for item in &attempts {
             if item.task_id != *task_id
                 || item.claim_id != *claim_id
@@ -3634,9 +3692,25 @@ impl Store {
                         expired_at: claim.lease_expires_at.to_rfc3339_z(),
                     });
                 }
+                if let (Some(claim_host), Some(submit_host)) =
+                    (claim.host_id.as_ref(), host.host_id.as_ref())
+                    && claim_host != submit_host
+                {
+                    return Err(StoreError::Transition(
+                        TransitionError::ClaimInvariantFailed {
+                            reason: format!(
+                                "host {submit_host} cannot submit evidence for claim {} bound to host {claim_host}",
+                                claim.claim_id
+                            ),
+                        },
+                    ));
+                }
                 let ctx = projection::load_task_transition_context(conn, task_id)?;
-                let mut payloads =
-                    crate::prd_store::validate_and_build_attempt_payloads_locked(conn, attempts)?;
+                let mut payloads = crate::prd_store::validate_and_build_attempt_payloads_locked(
+                    conn,
+                    attempts,
+                    Some(&host),
+                )?;
 
                 match validate_evidence_submission(&ctx, claim_id, &actor, &evidence, policy) {
                     Ok(()) => {
@@ -3644,6 +3718,9 @@ impl Store {
                             task_id: task_id.clone(),
                             claim_id: claim_id.clone(),
                             commit_sha,
+                            host_id: host.host_id.clone(),
+                            os: host.os.clone(),
+                            arch: host.arch.clone(),
                             evidence,
                         }));
                         let mut events =
@@ -6265,6 +6342,9 @@ impl Store {
                         conflict_files,
                         conflict_groups,
                         git_context,
+                        host_id: prev_claim.as_ref().and_then(|c| c.host_id.clone()),
+                        os: prev_claim.as_ref().and_then(|c| c.os.clone()),
+                        arch: prev_claim.as_ref().and_then(|c| c.arch.clone()),
                     }));
                     Some(new_claim_id)
                 } else {

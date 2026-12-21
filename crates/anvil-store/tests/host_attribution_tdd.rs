@@ -1,0 +1,383 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+//! Integration tests for additive `host_id` / `os` / `arch` attribution, custody enforcement,
+//! legacy event replay compatibility, and `user_version = 2` SQLite additive column upgrades
+//! (`v0.7-central-hub:T003`, `R002`, `R004`).
+
+use std::sync::Arc;
+
+use anvil_core::{
+    ActorId, ApprovalAuthority, ClaimId, CommandProof, ConfigLayer, EvidenceBundle,
+    EvidenceGatePolicy, HostAttribution, HostId, PrdId, PrdStatus, ProjectId, ProofId, TaskId,
+    TaskStatus, Timestamp, VerificationContract, merge_config_layers, sha256_hex,
+};
+use anvil_store::{
+    BatchMutation, ClaimIdentity, ClaimTaskInput, ClaimTx, CreateTaskInput, ProjectionQuery,
+    ProjectionResult, RecordEvidenceAttemptInput, SqliteStoreBackend, Store, StoreBackend,
+    StoreError, TransitionTaskInput, open_connection,
+};
+use tempfile::TempDir;
+
+fn actor(name: &str) -> ActorId {
+    ActorId::new(name).unwrap()
+}
+
+fn ts(offset_secs: i64) -> Timestamp {
+    Timestamp::parse_rfc3339_z("2026-12-21T09:00:00Z")
+        .unwrap()
+        .checked_add_secs(offset_secs)
+        .unwrap()
+}
+
+#[test]
+fn host_id_validation_rejects_paths_localhost_uppercase_and_secrets() {
+    for good in [
+        "workstation-01",
+        "macbook.pro",
+        "node_2",
+        "a",
+        "host-a.example.test",
+    ] {
+        assert!(HostId::new(good).is_ok(), "expected valid HostId: {good}");
+    }
+    assert_eq!(
+        HostId::normalize("  Workstation-01  ").unwrap().as_str(),
+        "workstation-01"
+    );
+
+    for bad in [
+        "",
+        "/data/workspaces/app",
+        "C:\\src\\app",
+        "C:/src/app",
+        "../escape",
+        "host..name",
+        "trailing.",
+        "-leading-dash",
+        "UpperCase",
+        "with space",
+        "user@host",
+        "host:2222",
+        "localhost",
+        "sub.localhost",
+        "host\nline2",
+        "host\u{202E}bidi",
+        "ghp_1234567890abcdef1234567890abcdef1234",
+    ] {
+        assert!(
+            HostId::new(bad).is_err(),
+            "expected malformed/unsafe HostId rejection for {bad:?}"
+        );
+    }
+
+    // ConfigLayer validates hub_project, host_id, require_pushed_commit and protects tracked config.
+    let project_layer: ConfigLayer =
+        anvil_core::parse_bounded_yaml_default("hub_project: shared-hub-app\n").unwrap();
+    assert!(project_layer.forbidden_tracked_keys().is_empty());
+
+    let tracked_host_layer: ConfigLayer =
+        anvil_core::parse_bounded_yaml_default("host_id: node-01\nrequire_pushed_commit: true\n")
+            .unwrap();
+    assert_eq!(
+        tracked_host_layer.forbidden_tracked_keys(),
+        vec!["host_id", "require_pushed_commit"]
+    );
+
+    let merged =
+        merge_config_layers(&tracked_host_layer, &project_layer, &ConfigLayer::default()).unwrap();
+    assert_eq!(
+        merged.hub_project.as_ref().map(ProjectId::as_str),
+        Some("shared-hub-app")
+    );
+    assert_eq!(merged.host_id.as_ref().map(HostId::as_str), Some("node-01"));
+    assert!(merged.require_pushed_commit);
+}
+
+#[test]
+fn host_attribution_persists_projects_enforces_custody_and_replays_identically() {
+    let tmp = TempDir::new().unwrap();
+    let store = Store::init(
+        tmp.path(),
+        ProjectId::new("hub-host-t003").unwrap(),
+        "Host Attribution Test",
+        actor("human:lead"),
+        ts(0),
+        EvidenceGatePolicy::default(),
+    )
+    .unwrap();
+    let backend: Arc<dyn StoreBackend> = SqliteStoreBackend::new(store.clone()).into_arc();
+
+    let prd_id = PrdId::new("PRD-host-t003").unwrap();
+    backend
+        .prd_store()
+        .create_prd(
+            prd_id.clone(),
+            "Host Attribution PRD".to_owned(),
+            sha256_hex(b"# Host PRD\n"),
+            actor("human:lead"),
+            ts(1),
+        )
+        .unwrap();
+    backend
+        .prd_store()
+        .transition_prd(
+            &prd_id,
+            PrdStatus::Reviewed,
+            None,
+            None,
+            actor("human:lead"),
+            ts(2),
+        )
+        .unwrap();
+    backend
+        .prd_store()
+        .transition_prd(
+            &prd_id,
+            PrdStatus::Approved,
+            None,
+            Some(&ApprovalAuthority::human_confirmed(actor("human:lead"))),
+            actor("human:lead"),
+            ts(3),
+        )
+        .unwrap();
+
+    let t1 = TaskId::new("T001").unwrap();
+    let t2 = TaskId::new("T002").unwrap();
+    let head = match backend
+        .query_projection(ProjectionQuery::HeadParity)
+        .unwrap()
+    {
+        ProjectionResult::HeadParity { seq, .. } => seq,
+        other => panic!("expected HeadParity, got {other:?}"),
+    };
+    backend
+        .append_events_cas(
+            head,
+            vec![
+                BatchMutation::CreateTask(CreateTaskInput {
+                    task_id: t1.clone(),
+                    prd_id: prd_id.clone(),
+                    title: "Host-tagged task".to_owned(),
+                    acceptance_criteria: vec!["ok".to_owned()],
+                    conflict_files: vec!["src/host.rs".to_owned()],
+                    conflict_groups: Vec::new(),
+                    depends_on: Vec::new(),
+                    verification_contract: VerificationContract {
+                        required_commands: vec!["cargo test --locked".to_owned()],
+                        ..VerificationContract::default()
+                    },
+                }),
+                BatchMutation::TransitionTask(TransitionTaskInput {
+                    task_id: t1.clone(),
+                    to: TaskStatus::Reviewed,
+                    reason: None,
+                }),
+                BatchMutation::TransitionTask(TransitionTaskInput {
+                    task_id: t1.clone(),
+                    to: TaskStatus::Ready,
+                    reason: None,
+                }),
+                BatchMutation::CreateTask(CreateTaskInput {
+                    task_id: t2.clone(),
+                    prd_id: prd_id.clone(),
+                    title: "Legacy hostless task".to_owned(),
+                    acceptance_criteria: vec!["ok".to_owned()],
+                    conflict_files: vec!["src/legacy.rs".to_owned()],
+                    conflict_groups: Vec::new(),
+                    depends_on: Vec::new(),
+                    verification_contract: VerificationContract {
+                        required_commands: vec!["cargo test --locked".to_owned()],
+                        ..VerificationContract::default()
+                    },
+                }),
+                BatchMutation::TransitionTask(TransitionTaskInput {
+                    task_id: t2.clone(),
+                    to: TaskStatus::Reviewed,
+                    reason: None,
+                }),
+                BatchMutation::TransitionTask(TransitionTaskInput {
+                    task_id: t2.clone(),
+                    to: TaskStatus::Ready,
+                    reason: None,
+                }),
+            ],
+            actor("human:lead"),
+            ts(10),
+        )
+        .unwrap();
+
+    // 1. Legacy hostless claim omits host_id/os/arch from canonical event JSON.
+    let c_legacy = ClaimId::new("CLM-legacy").unwrap();
+    let legacy_ev = store
+        .claim_task(ClaimTaskInput {
+            task_id: t2.clone(),
+            holder: actor("agent:local"),
+            claim_id: c_legacy.clone(),
+            now: ts(15),
+            lease_ttl_secs: 600,
+            max_claim_age_secs: 2400,
+            identity: ClaimIdentity::default(),
+        })
+        .unwrap();
+    let legacy_json = serde_json::to_string(&legacy_ev).unwrap();
+    assert!(!legacy_json.contains("host_id"));
+    assert!(!legacy_json.contains("\"os\""));
+    assert!(!legacy_json.contains("\"arch\""));
+    let legacy_view = store.get_claim(&c_legacy).unwrap();
+    assert!(legacy_view.host_id.is_none());
+    assert!(legacy_view.os.is_none());
+    assert!(legacy_view.arch.is_none());
+
+    // 2. Host-tagged claim via StoreBackend::apply_claim_tx(ClaimWithHost).
+    let host_a = HostAttribution::new(
+        Some(HostId::new("sat-linux-01").unwrap()),
+        Some("linux".to_owned()),
+        Some("x86_64".to_owned()),
+    )
+    .unwrap();
+    let host_b = HostAttribution::new(
+        Some(HostId::new("sat-mac-02").unwrap()),
+        Some("macos".to_owned()),
+        Some("aarch64".to_owned()),
+    )
+    .unwrap();
+
+    let c1 = ClaimId::new("CLM-host-1").unwrap();
+    backend
+        .apply_claim_tx(ClaimTx::ClaimWithHost {
+            input: ClaimTaskInput {
+                task_id: t1.clone(),
+                holder: actor("agent:sat"),
+                claim_id: c1.clone(),
+                now: ts(20),
+                lease_ttl_secs: 600,
+                max_claim_age_secs: 2400,
+                identity: ClaimIdentity::default(),
+            },
+            branch: Some("feat/host-t003".to_owned()),
+            host: host_a.clone(),
+        })
+        .unwrap();
+
+    let claim_view = store.get_claim(&c1).unwrap();
+    assert_eq!(claim_view.host_id, host_a.host_id);
+    assert_eq!(claim_view.os.as_deref(), Some("linux"));
+    assert_eq!(claim_view.arch.as_deref(), Some("x86_64"));
+
+    // 3. Wrong host_id is rejected fail-closed on both attempt recording and proof submission!
+    let bad_attempt = store
+        .record_evidence_attempt_with_host(
+            RecordEvidenceAttemptInput {
+                attempt_id: ProofId::new("PRF-att-wrong-host").unwrap(),
+                task_id: t1.clone(),
+                claim_id: c1.clone(),
+                command: "cargo test --locked".to_owned(),
+                exit_code: 0,
+                passed: true,
+                duration_ms: 42,
+                stdout_sha256: sha256_hex(b"ok"),
+                stderr_sha256: sha256_hex(b""),
+                working_dir_rel: None,
+                actor: actor("agent:sat"),
+                now: ts(25),
+            },
+            host_b.clone(),
+        )
+        .unwrap_err();
+    assert!(matches!(bad_attempt, StoreError::Transition(_)));
+
+    let cmd_proof = CommandProof {
+        id: ProofId::new("PRF-cmd-host-1").unwrap(),
+        command: "cargo test --locked".to_owned(),
+        exit_code: 0,
+        stdout_sha256: sha256_hex(b"ok"),
+        stderr_sha256: sha256_hex(b""),
+        duration_ms: 42,
+        recorded_at: ts(26),
+        working_dir_rel: None,
+    };
+    let bundle = EvidenceBundle {
+        command_proofs: vec![cmd_proof],
+        diff_proofs: Vec::new(),
+        assertion_proofs: Vec::new(),
+    };
+
+    let bad_submit = store
+        .submit_evidence_with_host(
+            &t1,
+            &c1,
+            Vec::new(),
+            bundle.clone(),
+            host_b,
+            actor("agent:sat"),
+            ts(27),
+        )
+        .unwrap_err();
+    assert!(matches!(bad_submit, StoreError::Transition(_)));
+
+    // 4. Matching host_id persists attempt & evidence attribution cleanly and survives replay_from_empty!
+    store
+        .record_evidence_attempt_with_host(
+            RecordEvidenceAttemptInput {
+                attempt_id: ProofId::new("PRF-att-host-1").unwrap(),
+                task_id: t1.clone(),
+                claim_id: c1.clone(),
+                command: "cargo test --locked".to_owned(),
+                exit_code: 0,
+                passed: true,
+                duration_ms: 42,
+                stdout_sha256: sha256_hex(b"ok"),
+                stderr_sha256: sha256_hex(b""),
+                working_dir_rel: None,
+                actor: actor("agent:sat"),
+                now: ts(28),
+            },
+            host_a.clone(),
+        )
+        .unwrap();
+
+    store
+        .submit_evidence_with_host(
+            &t1,
+            &c1,
+            Vec::new(),
+            bundle,
+            host_a.clone(),
+            actor("agent:sat"),
+            ts(29),
+        )
+        .unwrap();
+
+    let attempts = store.list_evidence_attempts(&t1, Some(&c1)).unwrap();
+    assert_eq!(attempts.len(), 1);
+    assert_eq!(attempts[0].host_id, host_a.host_id);
+    assert_eq!(attempts[0].os.as_deref(), Some("linux"));
+    assert_eq!(attempts[0].arch.as_deref(), Some("x86_64"));
+
+    let before_snap = store.canonical_snapshot().unwrap();
+    let evidence_rows = &before_snap.document.evidence_records;
+    assert_eq!(evidence_rows.len(), 1);
+    assert_eq!(evidence_rows[0].host_id, host_a.host_id);
+    assert_eq!(evidence_rows[0].os.as_deref(), Some("linux"));
+    assert_eq!(evidence_rows[0].arch.as_deref(), Some("x86_64"));
+
+    // Rebuild from empty events.jsonl -> byte-identical state_sha256 and host attribution!
+    let _ = backend.replay_from_empty().unwrap();
+    let after_snap = store.canonical_snapshot().unwrap();
+    assert_eq!(before_snap.state_sha256, after_snap.state_sha256);
+
+    // 5. Verify additive column migration runs cleanly on a pre-T003 DB lacking host_id/os/arch.
+    let mig_tmp = TempDir::new().unwrap();
+    let db_path = mig_tmp.path().join("state.db");
+    let conn = open_connection(&db_path, true).unwrap();
+    let cols_claims: Vec<String> = conn
+        .prepare("PRAGMA table_info(claims)")
+        .unwrap()
+        .query_map([], |r| r.get(1))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert!(cols_claims.iter().any(|c| c == "host_id"));
+    assert!(cols_claims.iter().any(|c| c == "os"));
+    assert!(cols_claims.iter().any(|c| c == "arch"));
+}

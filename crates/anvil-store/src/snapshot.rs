@@ -171,6 +171,15 @@ pub struct EvidenceAttemptView {
     /// Optional repository-relative working directory.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub working_dir_rel: Option<String>,
+    /// Optional satellite host identifier that executed this capture attempt (`R002`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_id: Option<anvil_core::HostId>,
+    /// Optional operating system label for the executing host (`R002`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub os: Option<String>,
+    /// Optional CPU architecture label for the executing host (`R002`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arch: Option<String>,
     /// Timestamp when this capture attempt was recorded.
     pub recorded_at: Timestamp,
 }
@@ -273,6 +282,15 @@ pub struct ClaimView {
     /// Repository and commit identities captured before the lease was granted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub git_context: Option<anvil_core::ClaimGitContext>,
+    /// Optional satellite host identifier that acquired this claim (`R002`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_id: Option<anvil_core::HostId>,
+    /// Optional operating system label for the claiming host (`R002`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub os: Option<String>,
+    /// Optional CPU architecture label for the claiming host (`R002`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arch: Option<String>,
     /// Acquisition timestamp.
     pub claimed_at: Timestamp,
     /// Current lease expiration timestamp.
@@ -357,6 +375,15 @@ pub struct EvidenceRecordView {
     pub proof_id: ProofId,
     /// Canonical proof JSON value.
     pub payload: serde_json::Value,
+    /// Optional satellite host identifier that submitted this proof (`R002`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_id: Option<anvil_core::HostId>,
+    /// Optional operating system label for the submitting host (`R002`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub os: Option<String>,
+    /// Optional CPU architecture label for the submitting host (`R002`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arch: Option<String>,
     /// Timestamp recorded.
     pub recorded_at: Timestamp,
 }

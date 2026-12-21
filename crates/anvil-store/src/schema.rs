@@ -59,6 +59,30 @@ const CLAIMS_ADDITIVE_COLUMNS: &[(&str, &str)] = &[
         "git_context_json",
         "ALTER TABLE claims ADD COLUMN git_context_json TEXT;",
     ),
+    ("host_id", "ALTER TABLE claims ADD COLUMN host_id TEXT;"),
+    ("os", "ALTER TABLE claims ADD COLUMN os TEXT;"),
+    ("arch", "ALTER TABLE claims ADD COLUMN arch TEXT;"),
+];
+
+const EVIDENCE_ATTEMPTS_ADDITIVE_COLUMNS: &[(&str, &str)] = &[
+    (
+        "host_id",
+        "ALTER TABLE evidence_attempts ADD COLUMN host_id TEXT;",
+    ),
+    ("os", "ALTER TABLE evidence_attempts ADD COLUMN os TEXT;"),
+    (
+        "arch",
+        "ALTER TABLE evidence_attempts ADD COLUMN arch TEXT;",
+    ),
+];
+
+const TASK_EVIDENCE_ADDITIVE_COLUMNS: &[(&str, &str)] = &[
+    (
+        "host_id",
+        "ALTER TABLE task_evidence ADD COLUMN host_id TEXT;",
+    ),
+    ("os", "ALTER TABLE task_evidence ADD COLUMN os TEXT;"),
+    ("arch", "ALTER TABLE task_evidence ADD COLUMN arch TEXT;"),
 ];
 
 const PRDS_ADDITIVE_COLUMNS: &[(&str, &str)] = &[
@@ -530,6 +554,9 @@ CREATE TABLE IF NOT EXISTS claims (
                               )),
     branch                    TEXT,
     git_context_json          TEXT,
+    host_id                   TEXT,
+    os                        TEXT,
+    arch                      TEXT,
     claimed_at                TEXT NOT NULL,
     lease_expires_at          TEXT NOT NULL,
     max_expires_at            TEXT NOT NULL,
@@ -591,6 +618,9 @@ CREATE TABLE IF NOT EXISTS task_evidence (
                  CHECK (kind IN ('command', 'diff', 'assertion', 'verified', 'acceptance')),
     proof_id     TEXT NOT NULL,
     payload_json TEXT NOT NULL,
+    host_id      TEXT,
+    os           TEXT,
+    arch         TEXT,
     recorded_at  TEXT NOT NULL,
     PRIMARY KEY (seq, kind, proof_id),
     FOREIGN KEY (claim_id, task_id)
@@ -613,6 +643,9 @@ CREATE TABLE IF NOT EXISTS evidence_attempts (
     stdout_sha256   TEXT NOT NULL,
     stderr_sha256   TEXT NOT NULL,
     working_dir_rel TEXT,
+    host_id         TEXT,
+    os              TEXT,
+    arch            TEXT,
     recorded_at     TEXT NOT NULL,
     FOREIGN KEY (claim_id, task_id)
         REFERENCES claims(claim_id, task_id) ON DELETE RESTRICT ON UPDATE RESTRICT
@@ -1207,6 +1240,8 @@ fn ensure_v2_additive_columns(conn: &mut Connection) -> Result<(), StoreError> {
     let task_cols = table_column_names(conn, "tasks")?;
     let claim_cols = table_column_names(conn, "claims")?;
     let prd_cols = table_column_names(conn, "prds")?;
+    let attempt_cols = table_column_names(conn, "evidence_attempts")?;
+    let evidence_cols = table_column_names(conn, "task_evidence")?;
     let needs_tasks_upgrade = TASKS_ADDITIVE_COLUMNS
         .iter()
         .any(|(col, _)| !task_cols.contains(*col));
@@ -1217,10 +1252,18 @@ fn ensure_v2_additive_columns(conn: &mut Connection) -> Result<(), StoreError> {
     let needs_prds_upgrade = PRDS_ADDITIVE_COLUMNS
         .iter()
         .any(|(col, _)| !prd_cols.contains(*col));
+    let needs_attempts_upgrade = EVIDENCE_ATTEMPTS_ADDITIVE_COLUMNS
+        .iter()
+        .any(|(col, _)| !attempt_cols.contains(*col));
+    let needs_evidence_upgrade = TASK_EVIDENCE_ADDITIVE_COLUMNS
+        .iter()
+        .any(|(col, _)| !evidence_cols.contains(*col));
     if !needs_tasks_upgrade
         && !needs_tasks_check_upgrade
         && !needs_claims_upgrade
         && !needs_prds_upgrade
+        && !needs_attempts_upgrade
+        && !needs_evidence_upgrade
     {
         return Ok(());
     }
@@ -1300,6 +1343,18 @@ fn ensure_v2_additive_columns(conn: &mut Connection) -> Result<(), StoreError> {
         let tx_prd_cols = table_column_names(&tx, "prds")?;
         for (col, ddl) in PRDS_ADDITIVE_COLUMNS {
             if !tx_prd_cols.contains(*col) {
+                tx.execute_batch(ddl)?;
+            }
+        }
+        let tx_attempt_cols = table_column_names(&tx, "evidence_attempts")?;
+        for (col, ddl) in EVIDENCE_ATTEMPTS_ADDITIVE_COLUMNS {
+            if !tx_attempt_cols.contains(*col) {
+                tx.execute_batch(ddl)?;
+            }
+        }
+        let tx_evidence_cols = table_column_names(&tx, "task_evidence")?;
+        for (col, ddl) in TASK_EVIDENCE_ADDITIVE_COLUMNS {
+            if !tx_evidence_cols.contains(*col) {
                 tx.execute_batch(ddl)?;
             }
         }

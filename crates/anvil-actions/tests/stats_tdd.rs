@@ -186,6 +186,9 @@ fn stats_counts_period_metrics_and_medians_across_classic_and_auto_lifecycles() 
             conflict_groups: Vec::new(),
             git_context: None,
             worktree_kind: None,
+            host_id: None,
+            os: None,
+            arch: None,
         }),
     );
     push(
@@ -195,6 +198,9 @@ fn stats_counts_period_metrics_and_medians_across_classic_and_auto_lifecycles() 
             task_id: t1.clone(),
             claim_id: c1.clone(),
             commit_sha: None,
+            host_id: None,
+            os: None,
+            arch: None,
             evidence: dummy_evidence(),
         }),
     );
@@ -258,6 +264,9 @@ fn stats_counts_period_metrics_and_medians_across_classic_and_auto_lifecycles() 
             conflict_groups: Vec::new(),
             git_context: None,
             worktree_kind: None,
+            host_id: None,
+            os: None,
+            arch: None,
         }),
     );
     push(
@@ -267,6 +276,9 @@ fn stats_counts_period_metrics_and_medians_across_classic_and_auto_lifecycles() 
             task_id: t2.clone(),
             claim_id: c2.clone(),
             commit_sha: None,
+            host_id: None,
+            os: None,
+            arch: None,
             evidence: dummy_evidence(),
         }),
     );
@@ -318,6 +330,9 @@ fn stats_counts_period_metrics_and_medians_across_classic_and_auto_lifecycles() 
             conflict_groups: Vec::new(),
             git_context: None,
             worktree_kind: None,
+            host_id: None,
+            os: None,
+            arch: None,
         }),
     );
     push(
@@ -660,6 +675,9 @@ fn stats_owner_accepted_done_without_submission_omits_timing_samples() {
             conflict_groups: Vec::new(),
             git_context: None,
             worktree_kind: None,
+            host_id: None,
+            os: None,
+            arch: None,
         }),
     );
     // Check failed (no submission, no passing check).
@@ -734,6 +752,9 @@ fn stats_deduplicates_completed_tasks_across_reopen_cycles_while_keeping_samples
             conflict_groups: Vec::new(),
             git_context: None,
             worktree_kind: None,
+            host_id: None,
+            os: None,
+            arch: None,
         }),
     );
     push(
@@ -743,6 +764,9 @@ fn stats_deduplicates_completed_tasks_across_reopen_cycles_while_keeping_samples
             task_id: tid.clone(),
             claim_id: c1.clone(),
             commit_sha: None,
+            host_id: None,
+            os: None,
+            arch: None,
             evidence: dummy_evidence(),
         }),
     );
@@ -787,6 +811,9 @@ fn stats_deduplicates_completed_tasks_across_reopen_cycles_while_keeping_samples
             conflict_groups: Vec::new(),
             git_context: None,
             worktree_kind: None,
+            host_id: None,
+            os: None,
+            arch: None,
         }),
     );
     push(
@@ -854,6 +881,9 @@ fn stats_partial_pass_then_failure_and_owner_accept_failure_emits_no_timing_samp
             conflict_groups: Vec::new(),
             git_context: None,
             worktree_kind: None,
+            host_id: None,
+            os: None,
+            arch: None,
         }),
     );
     // Partial pass followed by a failing check and owner:accept_failure -> Done.

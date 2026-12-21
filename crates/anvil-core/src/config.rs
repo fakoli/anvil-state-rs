@@ -34,7 +34,7 @@ use serde_saphyr::granit_parser::{self, ErrorKind as ScanErrorKind, Event, Parse
 use serde_saphyr::{DuplicateKeyPolicy, MergeKeyPolicy, NonFiniteFloatPolicy, Options};
 
 use crate::error::{ConfigError, YamlReferenceKind};
-use crate::ids::ProjectId;
+use crate::ids::{HostId, ProjectId};
 use crate::redact::{contains_secret_literal, redact_text};
 
 /// Hard maximum size in bytes for a single YAML configuration file (`128 KiB`).
@@ -158,6 +158,15 @@ pub struct ConfigLayer {
     /// State workspace storage layout (`home` or `local`).
     #[serde(default)]
     pub state_layout: Option<StateLayout>,
+    /// Explicit cross-host canonical hub project key override (`D001`, `R001`).
+    #[serde(default)]
+    pub hub_project: Option<ProjectId>,
+    /// Operator-local satellite host identifier override (`R002`).
+    #[serde(default)]
+    pub host_id: Option<HostId>,
+    /// Require submitted commit SHAs to be pushed before `apply --approve` (`D003`, `R004`).
+    #[serde(default)]
+    pub require_pushed_commit: Option<bool>,
 
     /// Default claim lease duration in seconds.
     #[serde(default)]
@@ -212,6 +221,12 @@ impl ConfigLayer {
         if self.pr_status.is_some() {
             keys.push("pr_status".to_owned());
         }
+        if self.host_id.is_some() {
+            keys.push("host_id".to_owned());
+        }
+        if self.require_pushed_commit.is_some() {
+            keys.push("require_pushed_commit".to_owned());
+        }
         keys.sort();
         keys
     }
@@ -229,6 +244,12 @@ impl ConfigLayer {
                 .clone()
                 .or_else(|| self.project_name.clone()),
             state_layout: higher.state_layout.or(self.state_layout),
+            hub_project: higher
+                .hub_project
+                .clone()
+                .or_else(|| self.hub_project.clone()),
+            host_id: higher.host_id.clone().or_else(|| self.host_id.clone()),
+            require_pushed_commit: higher.require_pushed_commit.or(self.require_pushed_commit),
             default_lease_secs: higher.default_lease_secs.or(self.default_lease_secs),
             max_command_timeout_secs: higher
                 .max_command_timeout_secs
@@ -406,6 +427,12 @@ pub struct AnvilConfig {
     pub project_name: Option<String>,
     /// Workspace storage layout.
     pub state_layout: StateLayout,
+    /// Optional explicit cross-host canonical hub project override (`D001`, `R001`).
+    pub hub_project: Option<ProjectId>,
+    /// Optional explicit satellite host identifier (`R002`).
+    pub host_id: Option<HostId>,
+    /// Require submitted commit SHAs to be pushed before `apply --approve` (`D003`, `R004`).
+    pub require_pushed_commit: bool,
 
     /// Default claim lease duration in seconds.
     pub default_lease_secs: u64,
@@ -434,6 +461,9 @@ impl Default for AnvilConfig {
             project_id: None,
             project_name: None,
             state_layout: StateLayout::Home,
+            hub_project: None,
+            host_id: None,
+            require_pushed_commit: false,
             default_lease_secs: DEFAULT_LEASE_SECS,
             max_command_timeout_secs: DEFAULT_MAX_COMMAND_TIMEOUT_SECS,
             capture_evidence: true,
@@ -1026,6 +1056,11 @@ pub fn merge_config_layers(
         project_id: merged.project_id,
         project_name: merged.project_name,
         state_layout: merged.state_layout.unwrap_or(defaults.state_layout),
+        hub_project: merged.hub_project,
+        host_id: merged.host_id,
+        require_pushed_commit: merged
+            .require_pushed_commit
+            .unwrap_or(defaults.require_pushed_commit),
         default_lease_secs: merged
             .default_lease_secs
             .unwrap_or(defaults.default_lease_secs),

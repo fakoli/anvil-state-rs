@@ -1746,7 +1746,8 @@ impl Store {
             &target_id,
             now,
             |lock, conn| {
-                let mut payloads = validate_and_build_attempt_payloads_locked(conn, vec![input])?;
+                let mut payloads =
+                    validate_and_build_attempt_payloads_locked(conn, vec![input], None)?;
                 let payload = payloads.pop().ok_or_else(|| {
                     StoreError::Io(std::io::Error::other(
                         "record_evidence_attempt produced zero payloads",
@@ -1824,8 +1825,39 @@ impl Store {
                 } else {
                     batch_now
                 };
-                let payloads = validate_and_build_attempt_payloads_locked(conn, attempts)?;
+                let payloads = validate_and_build_attempt_payloads_locked(conn, attempts, None)?;
                 self.append_and_project_batch_locked(lock, conn, batch_actor, batch_now, payloads)
+            },
+        )
+    }
+
+    /// Record a single lossless evidence capture attempt tagged with validated satellite host
+    /// attribution (`host_id`, `os`, `arch`; `v0.7-central-hub:T003`, `R002`, `R004`).
+    pub fn record_evidence_attempt_with_host(
+        &self,
+        input: RecordEvidenceAttemptInput,
+        host: anvil_core::HostAttribution,
+    ) -> Result<Event, StoreError> {
+        host.validate()?;
+        let actor_ref = input.actor.clone();
+        let batch_actor = input.actor.clone();
+        let target_id = input.task_id.as_str().to_owned();
+        let now = input.now;
+        self.run_locked_mutation(
+            &actor_ref,
+            "evidence_attempt_recorded",
+            &target_id,
+            now,
+            |lock, conn| {
+                let payloads =
+                    validate_and_build_attempt_payloads_locked(conn, vec![input], Some(&host))?;
+                let mut events =
+                    self.append_and_project_batch_locked(lock, conn, batch_actor, now, payloads)?;
+                events.pop().ok_or_else(|| {
+                    StoreError::Io(std::io::Error::other(
+                        "record_evidence_attempt_with_host returned zero events",
+                    ))
+                })
             },
         )
     }
@@ -1853,7 +1885,11 @@ impl Store {
 pub(crate) fn validate_and_build_attempt_payloads_locked(
     conn: &Connection,
     attempts: Vec<RecordEvidenceAttemptInput>,
+    host: Option<&anvil_core::HostAttribution>,
 ) -> Result<Vec<EventPayload>, StoreError> {
+    if let Some(attr) = host {
+        attr.validate()?;
+    }
     let mut payloads = Vec::with_capacity(attempts.len());
     let mut seen_attempt_ids: BTreeSet<ProofId> = BTreeSet::new();
     let mut dup_stmt =
@@ -1912,6 +1948,21 @@ pub(crate) fn validate_and_build_attempt_payloads_locked(
             });
         }
 
+        if let (Some(claim_host), Some(attempt_host)) = (
+            claim.host_id.as_ref(),
+            host.and_then(|attr| attr.host_id.as_ref()),
+        ) && claim_host != attempt_host
+        {
+            return Err(StoreError::Transition(
+                TransitionError::ClaimInvariantFailed {
+                    reason: format!(
+                        "host {attempt_host} cannot record evidence attempt for claim {} bound to host {claim_host}",
+                        claim.claim_id
+                    ),
+                },
+            ));
+        }
+
         let normalized_working_dir = match input.working_dir_rel.as_deref() {
             None | Some(".") | Some("./") => None,
             Some(raw) => {
@@ -1932,6 +1983,9 @@ pub(crate) fn validate_and_build_attempt_payloads_locked(
                 stdout_sha256: input.stdout_sha256,
                 stderr_sha256: input.stderr_sha256,
                 working_dir_rel: normalized_working_dir,
+                host_id: host.and_then(|attr| attr.host_id.clone()),
+                os: host.and_then(|attr| attr.os.clone()),
+                arch: host.and_then(|attr| attr.arch.clone()),
             },
         ));
     }

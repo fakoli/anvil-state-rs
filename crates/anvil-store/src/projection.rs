@@ -119,13 +119,87 @@ fn claim_select_columns(cols: &BTreeSet<String>) -> String {
     } else {
         "NULL"
     };
+    let host_id = if cols.contains("host_id") {
+        "c.host_id"
+    } else {
+        "NULL"
+    };
+    let os = if cols.contains("os") { "c.os" } else { "NULL" };
+    let arch = if cols.contains("arch") {
+        "c.arch"
+    } else {
+        "NULL"
+    };
     format!(
         "c.claim_id, c.task_id, c.prd_id, c.holder, c.status, c.generation, \
          c.harness_name, c.session_id, c.session_tag, c.worktree_kind, {branch}, \
          c.claimed_at, c.lease_expires_at, c.max_expires_at, c.last_progress_seq, \
          c.last_renewed_progress_seq, c.renewed_count, c.conflict_files_json, \
-         c.conflict_groups_json, c.updated_at, {context}"
+         c.conflict_groups_json, c.updated_at, {context}, {host_id}, {os}, {arch}"
     )
+}
+
+fn evidence_attempt_select_columns(cols: &BTreeSet<String>) -> String {
+    let host_id = if cols.contains("host_id") {
+        "host_id"
+    } else {
+        "NULL"
+    };
+    let os = if cols.contains("os") { "os" } else { "NULL" };
+    let arch = if cols.contains("arch") {
+        "arch"
+    } else {
+        "NULL"
+    };
+    format!(
+        "seq, attempt_id, task_id, claim_id, command, exit_code, passed, \
+         duration_ms, stdout_sha256, stderr_sha256, working_dir_rel, recorded_at, \
+         {host_id}, {os}, {arch}"
+    )
+}
+
+fn task_evidence_select_columns(cols: &BTreeSet<String>) -> String {
+    let host_id = if cols.contains("host_id") {
+        "host_id"
+    } else {
+        "NULL"
+    };
+    let os = if cols.contains("os") { "os" } else { "NULL" };
+    let arch = if cols.contains("arch") {
+        "arch"
+    } else {
+        "NULL"
+    };
+    format!(
+        "seq, task_id, claim_id, kind, proof_id, payload_json, recorded_at, \
+         {host_id}, {os}, {arch}"
+    )
+}
+
+fn validate_event_host_platform(
+    os: Option<&str>,
+    arch: Option<&str>,
+    event_seq: u64,
+) -> Result<(), StoreError> {
+    if let Some(val) = os {
+        anvil_core::validate_host_platform_label("HostOs", val).map_err(|err| {
+            StoreError::CorruptEventLog {
+                line: 0,
+                kind: EventLogCorruptionKind::ProjectionInvariant,
+                reason: format!("event seq {event_seq} has invalid host os ({err})"),
+            }
+        })?;
+    }
+    if let Some(val) = arch {
+        anvil_core::validate_host_platform_label("HostArch", val).map_err(|err| {
+            StoreError::CorruptEventLog {
+                line: 0,
+                kind: EventLogCorruptionKind::ProjectionInvariant,
+                reason: format!("event seq {event_seq} has invalid host arch ({err})"),
+            }
+        })?;
+    }
+    Ok(())
 }
 
 /// Open and configure a v2 SQLite projection connection (WAL, `foreign_keys = ON`, `busy_timeout`).
@@ -1248,6 +1322,7 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
                     ),
                 ));
             }
+            validate_event_host_platform(data.os.as_deref(), data.arch.as_deref(), event.seq)?;
             let conflict_json = canonical_json_string(&data.conflict_files)?;
             let groups_json = canonical_json_string(&data.conflict_groups)?;
             let gen_i64 =
@@ -1262,8 +1337,9 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
                     harness_name, session_id, session_tag, worktree_kind, branch,
                     claimed_at, lease_expires_at, max_expires_at,
                     last_progress_seq, last_renewed_progress_seq, renewed_count,
-                    conflict_files_json, conflict_groups_json, updated_at, git_context_json
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, 0, 0, 0, ?15, ?16, ?17, ?18)",
+                    conflict_files_json, conflict_groups_json, updated_at, git_context_json,
+                    host_id, os, arch
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, 0, 0, 0, ?15, ?16, ?17, ?18, ?19, ?20, ?21)",
                 params![
                     data.claim_id.as_str(),
                     data.task_id.as_str(),
@@ -1283,6 +1359,9 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
                     &groups_json,
                     &ts_str,
                     data.git_context.as_ref().map(canonical_json_string).transpose()?,
+                    data.host_id.as_ref().map(anvil_core::HostId::as_str),
+                    data.os.as_deref(),
+                    data.arch.as_deref(),
                 ],
             )?;
             let rows = tx.execute(
@@ -1517,6 +1596,7 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
             expect_one_row(task_rows, event.seq, "claim_reaped_task")?;
         }
         EventPayload::EvidenceAttemptRecorded(data) => {
+            validate_event_host_platform(data.os.as_deref(), data.arch.as_deref(), event.seq)?;
             let duration_i64 =
                 i64::try_from(data.duration_ms).map_err(|err| StoreError::CorruptEventLog {
                     line: 0,
@@ -1530,8 +1610,9 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
             tx.execute(
                 "INSERT INTO evidence_attempts (
                     seq, attempt_id, task_id, claim_id, command, exit_code, passed,
-                    duration_ms, stdout_sha256, stderr_sha256, working_dir_rel, recorded_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                    duration_ms, stdout_sha256, stderr_sha256, working_dir_rel, recorded_at,
+                    host_id, os, arch
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
                 params![
                     seq_i64,
                     data.attempt_id.as_str(),
@@ -1545,12 +1626,19 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
                     &data.stderr_sha256,
                     data.working_dir_rel.as_deref(),
                     &ts_str,
+                    data.host_id.as_ref().map(anvil_core::HostId::as_str),
+                    data.os.as_deref(),
+                    data.arch.as_deref(),
                 ],
             )?;
         }
         EventPayload::EvidenceSubmitted(data) => {
+            validate_event_host_platform(data.os.as_deref(), data.arch.as_deref(), event.seq)?;
+            let host_id = data.host_id.as_ref().map(anvil_core::HostId::as_str);
+            let os = data.os.as_deref();
+            let arch = data.arch.as_deref();
             for proof in &data.evidence.command_proofs {
-                insert_evidence(
+                insert_evidence_with_host(
                     tx,
                     seq_i64,
                     &data.task_id,
@@ -1559,10 +1647,13 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
                     &proof.id,
                     proof,
                     &ts_str,
+                    host_id,
+                    os,
+                    arch,
                 )?;
             }
             for proof in &data.evidence.diff_proofs {
-                insert_evidence(
+                insert_evidence_with_host(
                     tx,
                     seq_i64,
                     &data.task_id,
@@ -1571,10 +1662,13 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
                     &proof.id,
                     proof,
                     &ts_str,
+                    host_id,
+                    os,
+                    arch,
                 )?;
             }
             for proof in &data.evidence.assertion_proofs {
-                insert_evidence(
+                insert_evidence_with_host(
                     tx,
                     seq_i64,
                     &data.task_id,
@@ -1583,6 +1677,9 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
                     &proof.id,
                     proof,
                     &ts_str,
+                    host_id,
+                    os,
+                    arch,
                 )?;
             }
             let rows = tx.execute(
@@ -3295,10 +3392,39 @@ fn insert_evidence<T: serde::Serialize>(
     payload: &T,
     recorded_at: &str,
 ) -> Result<(), StoreError> {
+    insert_evidence_with_host(
+        tx,
+        seq,
+        task_id,
+        claim_id,
+        kind,
+        proof_id,
+        payload,
+        recorded_at,
+        None,
+        None,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn insert_evidence_with_host<T: serde::Serialize>(
+    tx: &Transaction<'_>,
+    seq: i64,
+    task_id: &TaskId,
+    claim_id: &ClaimId,
+    kind: &str,
+    proof_id: &ProofId,
+    payload: &T,
+    recorded_at: &str,
+    host_id: Option<&str>,
+    os: Option<&str>,
+    arch: Option<&str>,
+) -> Result<(), StoreError> {
     let payload_json = canonical_json_string(payload)?;
     tx.execute(
-        "INSERT INTO task_evidence (seq, task_id, claim_id, kind, proof_id, payload_json, recorded_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        "INSERT INTO task_evidence (seq, task_id, claim_id, kind, proof_id, payload_json, recorded_at, host_id, os, arch)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
         params![
             seq,
             task_id.as_str(),
@@ -3307,6 +3433,9 @@ fn insert_evidence<T: serde::Serialize>(
             proof_id.as_str(),
             &payload_json,
             recorded_at,
+            host_id,
+            os,
+            arch,
         ],
     )?;
     Ok(())
@@ -4133,6 +4262,9 @@ struct RawClaimRow {
     conflict_groups_json: String,
     updated_at: String,
     git_context_json: Option<String>,
+    host_id: Option<String>,
+    os: Option<String>,
+    arch: Option<String>,
 }
 
 fn read_raw_claim_row(r: &Row<'_>) -> rusqlite::Result<RawClaimRow> {
@@ -4158,6 +4290,9 @@ fn read_raw_claim_row(r: &Row<'_>) -> rusqlite::Result<RawClaimRow> {
         conflict_groups_json: r.get(18)?,
         updated_at: r.get(19)?,
         git_context_json: r.get(20)?,
+        host_id: r.get(21)?,
+        os: r.get(22)?,
+        arch: r.get(23)?,
     })
 }
 
@@ -4187,6 +4322,9 @@ fn decode_claim_row(row: RawClaimRow) -> Result<ClaimView, StoreError> {
             .as_deref()
             .map(serde_json::from_str)
             .transpose()?,
+        host_id: row.host_id.map(anvil_core::HostId::new).transpose()?,
+        os: row.os,
+        arch: row.arch,
         claimed_at: Timestamp::parse_rfc3339_z(&row.claimed_at)?,
         lease_expires_at: Timestamp::parse_rfc3339_z(&row.lease_expires_at)?,
         max_expires_at: Timestamp::parse_rfc3339_z(&row.max_expires_at)?,
@@ -4375,10 +4513,9 @@ pub(crate) fn list_progress_entries(conn: &Connection) -> Result<Vec<ProgressVie
 pub(crate) fn list_evidence_records(
     conn: &Connection,
 ) -> Result<Vec<EvidenceRecordView>, StoreError> {
-    let mut stmt = conn.prepare(
-        "SELECT seq, task_id, claim_id, kind, proof_id, payload_json, recorded_at
-         FROM task_evidence ORDER BY seq ASC, kind ASC, proof_id ASC",
-    )?;
+    let cols = task_evidence_select_columns(&schema::table_column_names(conn, "task_evidence")?);
+    let sql = format!("SELECT {cols} FROM task_evidence ORDER BY seq ASC, kind ASC, proof_id ASC");
+    let mut stmt = conn.prepare(&sql)?;
     let rows = stmt.query_map([], |r| {
         Ok((
             r.get::<_, i64>(0)?,
@@ -4388,11 +4525,15 @@ pub(crate) fn list_evidence_records(
             r.get::<_, String>(4)?,
             r.get::<_, String>(5)?,
             r.get::<_, String>(6)?,
+            r.get::<_, Option<String>>(7)?,
+            r.get::<_, Option<String>>(8)?,
+            r.get::<_, Option<String>>(9)?,
         ))
     })?;
     let mut out = Vec::new();
     for row in rows {
-        let (seq, task_id, claim_id, kind, proof_id, payload_json, recorded_at) = row?;
+        let (seq, task_id, claim_id, kind, proof_id, payload_json, recorded_at, host_id, os, arch) =
+            row?;
         out.push(EvidenceRecordView {
             seq: decode_non_negative_u64(seq, "task_evidence.seq")?,
             task_id: TaskId::new(task_id)?,
@@ -4400,6 +4541,9 @@ pub(crate) fn list_evidence_records(
             kind,
             proof_id: ProofId::new(proof_id)?,
             payload: serde_json::from_str(&payload_json)?,
+            host_id: host_id.map(anvil_core::HostId::new).transpose()?,
+            os,
+            arch,
             recorded_at: Timestamp::parse_rfc3339_z(&recorded_at)?,
         });
     }
@@ -4411,16 +4555,15 @@ pub(crate) fn list_evidence_attempts(
     task_id: Option<&TaskId>,
     claim_id: Option<&ClaimId>,
 ) -> Result<Vec<EvidenceAttemptView>, StoreError> {
+    let cols =
+        evidence_attempt_select_columns(&schema::table_column_names(conn, "evidence_attempts")?);
     let mut out = Vec::new();
     match (task_id, claim_id) {
         (Some(tid), Some(cid)) => {
-            let mut stmt = conn.prepare(
-                "SELECT seq, attempt_id, task_id, claim_id, command, exit_code, passed,
-                        duration_ms, stdout_sha256, stderr_sha256, working_dir_rel, recorded_at
-                 FROM evidence_attempts
-                 WHERE task_id = ?1 AND claim_id = ?2
-                 ORDER BY seq ASC",
-            )?;
+            let sql = format!(
+                "SELECT {cols} FROM evidence_attempts WHERE task_id = ?1 AND claim_id = ?2 ORDER BY seq ASC"
+            );
+            let mut stmt = conn.prepare(&sql)?;
             let rows = stmt.query_map(
                 params![tid.as_str(), cid.as_str()],
                 read_raw_evidence_attempt_row,
@@ -4430,38 +4573,27 @@ pub(crate) fn list_evidence_attempts(
             }
         }
         (Some(tid), None) => {
-            let mut stmt = conn.prepare(
-                "SELECT seq, attempt_id, task_id, claim_id, command, exit_code, passed,
-                        duration_ms, stdout_sha256, stderr_sha256, working_dir_rel, recorded_at
-                 FROM evidence_attempts
-                 WHERE task_id = ?1
-                 ORDER BY seq ASC",
-            )?;
+            let sql =
+                format!("SELECT {cols} FROM evidence_attempts WHERE task_id = ?1 ORDER BY seq ASC");
+            let mut stmt = conn.prepare(&sql)?;
             let rows = stmt.query_map(params![tid.as_str()], read_raw_evidence_attempt_row)?;
             for row in rows {
                 out.push(decode_evidence_attempt_row(row?)?);
             }
         }
         (None, Some(cid)) => {
-            let mut stmt = conn.prepare(
-                "SELECT seq, attempt_id, task_id, claim_id, command, exit_code, passed,
-                        duration_ms, stdout_sha256, stderr_sha256, working_dir_rel, recorded_at
-                 FROM evidence_attempts
-                 WHERE claim_id = ?1
-                 ORDER BY seq ASC",
-            )?;
+            let sql = format!(
+                "SELECT {cols} FROM evidence_attempts WHERE claim_id = ?1 ORDER BY seq ASC"
+            );
+            let mut stmt = conn.prepare(&sql)?;
             let rows = stmt.query_map(params![cid.as_str()], read_raw_evidence_attempt_row)?;
             for row in rows {
                 out.push(decode_evidence_attempt_row(row?)?);
             }
         }
         (None, None) => {
-            let mut stmt = conn.prepare(
-                "SELECT seq, attempt_id, task_id, claim_id, command, exit_code, passed,
-                        duration_ms, stdout_sha256, stderr_sha256, working_dir_rel, recorded_at
-                 FROM evidence_attempts
-                 ORDER BY seq ASC",
-            )?;
+            let sql = format!("SELECT {cols} FROM evidence_attempts ORDER BY seq ASC");
+            let mut stmt = conn.prepare(&sql)?;
             let rows = stmt.query_map([], read_raw_evidence_attempt_row)?;
             for row in rows {
                 out.push(decode_evidence_attempt_row(row?)?);
@@ -4484,6 +4616,9 @@ struct RawEvidenceAttemptRow {
     stderr_sha256: String,
     working_dir_rel: Option<String>,
     recorded_at: String,
+    host_id: Option<String>,
+    os: Option<String>,
+    arch: Option<String>,
 }
 
 fn read_raw_evidence_attempt_row(r: &Row<'_>) -> rusqlite::Result<RawEvidenceAttemptRow> {
@@ -4500,6 +4635,9 @@ fn read_raw_evidence_attempt_row(r: &Row<'_>) -> rusqlite::Result<RawEvidenceAtt
         stderr_sha256: r.get(9)?,
         working_dir_rel: r.get(10)?,
         recorded_at: r.get(11)?,
+        host_id: r.get(12)?,
+        os: r.get(13)?,
+        arch: r.get(14)?,
     })
 }
 
@@ -4527,6 +4665,9 @@ fn decode_evidence_attempt_row(
         stdout_sha256: row.stdout_sha256,
         stderr_sha256: row.stderr_sha256,
         working_dir_rel: row.working_dir_rel,
+        host_id: row.host_id.map(anvil_core::HostId::new).transpose()?,
+        os: row.os,
+        arch: row.arch,
         recorded_at: Timestamp::parse_rfc3339_z(&row.recorded_at)?,
     })
 }

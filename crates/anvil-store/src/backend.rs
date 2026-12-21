@@ -251,6 +251,15 @@ pub enum ProjectionResult {
 pub enum ClaimTx {
     /// Claim a ready task with atomic conflict-group/file locking.
     Claim(ClaimTaskInput),
+    /// Claim a ready task with validated satellite host attribution (`R002`).
+    ClaimWithHost {
+        /// Claim request input.
+        input: ClaimTaskInput,
+        /// Optional Git branch name captured at claim time.
+        branch: Option<String>,
+        /// Satellite host attribution (`host_id`, `os`, `arch`).
+        host: anvil_core::HostAttribution,
+    },
     /// Renew an active claim lease with generation and session checks.
     Renew(RenewClaimInput),
     /// Renew or resume a live/expired claim lease under Anvil's explicit renewal policy.
@@ -556,6 +565,13 @@ fn execute_projection_query(
 fn execute_claim_tx(store: &Store, tx: ClaimTx) -> Result<ClaimTxOutcome, StoreError> {
     match tx {
         ClaimTx::Claim(input) => Ok(ClaimTxOutcome::Claimed(Box::new(store.claim_task(input)?))),
+        ClaimTx::ClaimWithHost {
+            input,
+            branch,
+            host,
+        } => Ok(ClaimTxOutcome::Claimed(Box::new(
+            store.claim_task_with_host(input, branch, host)?,
+        ))),
         ClaimTx::Renew(input) => Ok(ClaimTxOutcome::Renewed(Box::new(store.renew_claim(input)?))),
         ClaimTx::RenewOrResume(input) => Ok(ClaimTxOutcome::Renewed(Box::new(
             store.renew_or_resume_live_claim(input)?,
