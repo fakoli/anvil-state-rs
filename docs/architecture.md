@@ -1,5 +1,10 @@
 # Anvil State RS architecture
 
+<figure markdown="1">
+![Architecture diagram of the eight Rust crates in anvil-state-rs and the events.jsonl plus SQLite WAL storage layer](img/architecture-crates.webp)
+<figcaption>Eight Rust crates share one deterministic domain core and append-only <code>events.jsonl</code> + SQLite WAL storage layer.</figcaption>
+</figure>
+
 ## Keep verified work moving
 
 **Let agents finish as much work in parallel as they safely can. Interrupt only the work that needs a decision.** Every accepted change still has to meet its requirements and pass its checks.
@@ -17,56 +22,56 @@ Each term below has one canonical definition describing **who acts next**, **wha
 - **Status:** Shipped.
 - **Actor:** An authorized reviewer approves the PRD revision (`anvil-rs prd approve`); a worker inspects eligible tasks with `anvil-rs next`.
 - **Action:** A task is ready when its owning PRD revision is approved, all declared prerequisite PRDs are approved and completed, and all upstream task dependencies are done. Unplanned small tasks created via `anvil-rs add` enter the ready queue immediately with their required check.
-- **Evidence:** Approved PRD lineage and satisfied dependency/prerequisite graph in [plan.rs](../crates/anvil-actions/src/plan.rs), [projection.rs](../crates/anvil-store/src/projection.rs), and [transitions.rs](../crates/anvil-core/src/transitions.rs).
+- **Evidence:** Approved PRD lineage and satisfied dependency/prerequisite graph in [plan.rs](https://github.com/fakoli/anvil-state-rs/blob/main/crates/anvil-actions/src/plan.rs), [projection.rs](https://github.com/fakoli/anvil-state-rs/blob/main/crates/anvil-store/src/projection.rs), and [transitions.rs](https://github.com/fakoli/anvil-state-rs/blob/main/crates/anvil-core/src/transitions.rs).
 
 ### Claim
 
 - **Status:** Shipped.
 - **Actor:** A worker acquires an exclusive lease with `anvil-rs claim` (CLI or MCP `claim`).
 - **Action:** Atomically reserves one eligible task, its declared conflict files and conflict groups across all PRDs in the project, and an isolated Git worktree and branch under `state.lock`.
-- **Evidence:** Durable `task_claimed` event with `claim_id`, monotonic generation, lease expiry, and checkout identity in [claims.rs](../crates/anvil-actions/src/claims.rs), [store.rs](../crates/anvil-store/src/store.rs), and [worktree.rs](../crates/anvil-git/src/worktree.rs).
+- **Evidence:** Durable `task_claimed` event with `claim_id`, monotonic generation, lease expiry, and checkout identity in [claims.rs](https://github.com/fakoli/anvil-state-rs/blob/main/crates/anvil-actions/src/claims.rs), [store.rs](https://github.com/fakoli/anvil-state-rs/blob/main/crates/anvil-store/src/store.rs), and [worktree.rs](https://github.com/fakoli/anvil-state-rs/blob/main/crates/anvil-git/src/worktree.rs).
 
 ### Proof
 
 - **Status:** Shipped.
 - **Actor:** Anvil's local check runner, invoked when a worker runs `anvil-rs submit <task> --wait` (CLI or MCP `submit`).
 - **Action:** Verifies the claimed checkout is clean, materializes that exact Git tree into an isolated clean copy with its own build directory, and executes every planned check with a scrubbed environment.
-- **Evidence:** Passing local `check_results` bound to `(commit_sha, tree_sha, command)` plus any review labels (`tests changed`, `check replaced`) in [checks.rs](../crates/anvil-actions/src/checks.rs), [changed_tests.rs](../crates/anvil-actions/src/changed_tests.rs), and [gates.rs](../crates/anvil-core/src/gates.rs).
+- **Evidence:** Passing local `check_results` bound to `(commit_sha, tree_sha, command)` plus any review labels (`tests changed`, `check replaced`) in [checks.rs](https://github.com/fakoli/anvil-state-rs/blob/main/crates/anvil-actions/src/checks.rs), [changed_tests.rs](https://github.com/fakoli/anvil-state-rs/blob/main/crates/anvil-actions/src/changed_tests.rs), and [gates.rs](https://github.com/fakoli/anvil-state-rs/blob/main/crates/anvil-core/src/gates.rs).
 
 ### Task completion
 
 - **Status:** Shipped.
 - **Actor:** Anvil completes the task automatically once all required checks pass on the submitted commit; an authorized owner handles exceptions or reopening (`anvil-rs apply` or Workbench inbox).
 - **Action:** Atomically records the passing `check_results` and transitions the task to `done`, releasing its active lease. Missing or failing proof leaves the task unfinished and rejects premature completion.
-- **Evidence:** Durable `check_completed` and `task_completed` events in `events.jsonl` and SQLite projection ([submit.rs](../crates/anvil-actions/src/submit.rs), [apply.rs](../crates/anvil-actions/src/apply.rs), [store.rs](../crates/anvil-store/src/store.rs)).
+- **Evidence:** Durable `check_completed` and `task_completed` events in `events.jsonl` and SQLite projection ([submit.rs](https://github.com/fakoli/anvil-state-rs/blob/main/crates/anvil-actions/src/submit.rs), [apply.rs](https://github.com/fakoli/anvil-state-rs/blob/main/crates/anvil-actions/src/apply.rs), [store.rs](https://github.com/fakoli/anvil-state-rs/blob/main/crates/anvil-store/src/store.rs)).
 
 ### Integration
 
 - **Status:** Shipped (Git/PR workflow and Workbench Merge Check).
 - **Actor:** An authorized integrator or reviewer lands the verified task commit onto the target integration branch (`main`).
 - **Action:** Checks branch overlap with **Merge Check** in the Workbench, resolves any merge conflicts by re-running `anvil-rs submit <task> --wait` on the updated commit, waits for required CI and reviews, and merges to the default branch.
-- **Evidence:** Merged commit on the default branch and recorded landing state in [landed.rs](../crates/anvil-git/src/landed.rs) and [routes.rs](../crates/anvil-server/src/routes.rs).
+- **Evidence:** Merged commit on the default branch and recorded landing state in [landed.rs](https://github.com/fakoli/anvil-state-rs/blob/main/crates/anvil-git/src/landed.rs) and [routes.rs](https://github.com/fakoli/anvil-state-rs/blob/main/crates/anvil-server/src/routes.rs).
 
 ### Closing review
 
 - **Status:** Shipped.
 - **Actor:** An independent coding-agent CLI configured via owner-only `closing_reviewer` (never the task author), scheduled automatically once every planned task of an approved PRD revision has landed on `main`, or started manually with `anvil-rs prd close`.
 - **Action:** Inspects the combined landed commit inside an isolated shallow copy under `<state_dir>/closing-review/` with `ANVIL_RS_CLOSING=1` read-only enforcement, comparing integrated behavior against the approved PRD requirements, writing focused failing tests for gaps, and holding no task claim.
-- **Evidence:** A closing record bound to `(PRD revision, integrated commit)` with double-run counted verification, preserved tests under `refs/anvil/closing/`, and routed outcomes in [closing.rs](../crates/anvil-actions/src/closing.rs), [findings.rs](../crates/anvil-actions/src/findings.rs), and [agents.rs](../crates/anvil-actions/src/agents.rs) (see [Closing procedure](#closing-procedure) and [Closing review guide](closing-review.md)).
+- **Evidence:** A closing record bound to `(PRD revision, integrated commit)` with double-run counted verification, preserved tests under `refs/anvil/closing/`, and routed outcomes in [closing.rs](https://github.com/fakoli/anvil-state-rs/blob/main/crates/anvil-actions/src/closing.rs), [findings.rs](https://github.com/fakoli/anvil-state-rs/blob/main/crates/anvil-actions/src/findings.rs), and [agents.rs](https://github.com/fakoli/anvil-state-rs/blob/main/crates/anvil-actions/src/agents.rs) (see [Closing procedure](#closing-procedure) and [Closing review guide](https://github.com/fakoli/anvil-state-rs/blob/main/docs/closing-review.md)).
 
 ### Follow-up
 
 - **Status:** Shipped.
 - **Actor:** Anvil's closing-finding router after independent double-run test confirmation (authors have no deferral option).
 - **Action:** Under **D006**, confirmed low-impact faults outside the approved PRD plan automatically become low-priority small tasks backed by the failing test without waiting for owner approval. High-impact or disputed outside-plan findings wait in the owner inbox for a single explicit decision (`fix_it` or `leave_it`). Broken PRD requirements always become high-priority corrective tasks and can never be deferred.
-- **Evidence:** Confirmed closing finding, preserved test commit under `refs/anvil/closing/`, and linked task ID or owner decision in [findings.rs](../crates/anvil-actions/src/findings.rs) and [writer.rs](../crates/anvil-server/src/writer.rs).
+- **Evidence:** Confirmed closing finding, preserved test commit under `refs/anvil/closing/`, and linked task ID or owner decision in [findings.rs](https://github.com/fakoli/anvil-state-rs/blob/main/crates/anvil-actions/src/findings.rs) and [writer.rs](https://github.com/fakoli/anvil-state-rs/blob/main/crates/anvil-server/src/writer.rs).
 
 ### Verified resolution
 
 - **Status:** Shipped.
 - **Actor:** Anvil's landed-verification runner after a corrective task's commit lands on `main`.
 - **Action:** Re-runs the preserved closing test from `refs/anvil/closing/` against the landed commit on `main` in an isolated clean copy and closes the finding as `resolved` only when the test passes; never auto-succeeds on timeout, missing reviewer, or missing proof.
-- **Evidence:** Passing landed verification bound to `(finding_id, landed_commit)` in [findings.rs](../crates/anvil-actions/src/findings.rs) and [closing_journey_tdd.rs](../crates/anvil-cli/tests/closing_journey_tdd.rs).
+- **Evidence:** Passing landed verification bound to `(finding_id, landed_commit)` in [findings.rs](https://github.com/fakoli/anvil-state-rs/blob/main/crates/anvil-actions/src/findings.rs) and [closing_journey_tdd.rs](https://github.com/fakoli/anvil-state-rs/blob/main/crates/anvil-cli/tests/closing_journey_tdd.rs).
 
 ## Measuring delivery
 
@@ -105,16 +110,16 @@ In the Web Workbench or container deployment, `anvil-rs web healthcheck` and `GE
 
 | Question | Responsibility | Implementation |
 | --- | --- | --- |
-| What did the owner approve? | A PRD revision records the requirements. Approval is tied to that revision and its content. | [PRD lineage](../crates/anvil-store/src/prd_store.rs) |
-| Which tasks can proceed together? | Dependencies determine readiness. Leased claims protect conflicting files and groups across PRDs in a project. | [Claim rules](../crates/anvil-core/src/transitions.rs) and [store operations](../crates/anvil-store/src/store.rs) |
-| What justifies completion? | Submitting a clean commit runs every planned check locally in an isolated clean copy of that Git tree. Passing local `check_results` and completion commit atomically; changed tests or replaced checks attach visible labels, and an owner can handle exceptions in the web inbox. | [Automatic submission](../crates/anvil-actions/src/submit.rs) and [store operations](../crates/anvil-store/src/store.rs) |
-| What survives a restart? | The store records events and maintains a SQLite projection. Replay lets the operator check the resulting state. | [Event store](../crates/anvil-store/src/store.rs) |
+| What did the owner approve? | A PRD revision records the requirements. Approval is tied to that revision and its content. | [PRD lineage](https://github.com/fakoli/anvil-state-rs/blob/main/crates/anvil-store/src/prd_store.rs) |
+| Which tasks can proceed together? | Dependencies determine readiness. Leased claims protect conflicting files and groups across PRDs in a project. | [Claim rules](https://github.com/fakoli/anvil-state-rs/blob/main/crates/anvil-core/src/transitions.rs) and [store operations](https://github.com/fakoli/anvil-state-rs/blob/main/crates/anvil-store/src/store.rs) |
+| What justifies completion? | Submitting a clean commit runs every planned check locally in an isolated clean copy of that Git tree. Passing local `check_results` and completion commit atomically; changed tests or replaced checks attach visible labels, and an owner can handle exceptions in the web inbox. | [Automatic submission](https://github.com/fakoli/anvil-state-rs/blob/main/crates/anvil-actions/src/submit.rs) and [store operations](https://github.com/fakoli/anvil-state-rs/blob/main/crates/anvil-store/src/store.rs) |
+| What survives a restart? | The store records events and maintains a SQLite projection. Replay lets the operator check the resulting state. | [Event store](https://github.com/fakoli/anvil-state-rs/blob/main/crates/anvil-store/src/store.rs) |
 
 A [PRD](prd-template.md) defines the user outcome and the checks that make it observable. An agent who encounters a defect while working should fix it or report a blocker. Listing a limitation cannot satisfy a failed acceptance criterion.
 
 ### One rule across clients
 
-[Shared actions](../crates/anvil-actions/src/lib.rs) enforce planning, approval, claims, submission and review rules. Clients translate requests and display results. The CLI lists 16 everyday commands first. Use the CLI or MCP to submit checks from the claimed checkout. The Workbench displays evidence and accepts authorized decisions.
+[Shared actions](https://github.com/fakoli/anvil-state-rs/blob/main/crates/anvil-actions/src/lib.rs) enforce planning, approval, claims, submission and review rules. Clients translate requests and display results. The CLI lists 16 everyday commands first. Use the CLI or MCP to submit checks from the claimed checkout. The Workbench displays evidence and accepts authorized decisions.
 
 The `anvil-rs` stdio server exposes 12 MCP tools. Use `status`, `list_tasks`, `get_task` and `get_packet` to inspect work, `add_task`, `claim`, `submit`, `apply`, `ask` and `release` to manage it, and `parse_prd` and `show_prd` for requirements.
 
@@ -122,7 +127,7 @@ The `anvil-rs` stdio server exposes 12 MCP tools. Use `status`, `list_tasks`, `g
 
 **No Python state migration** is available. The owner switches trackers manually (D005). The Rust installer keeps its lock and record under `~/.anvil-rs` or `ANVIL_RS_HOME`. Its MCP registration uses the distinct name `anvil-rs`. Existing files backed up by the installer use the suffix `.anvil-rs-bak`.
 
-Unless given `--no-instructions`, the installer places the [same embedded page](../skills/anvil/SKILL.md) in a managed block in the project's `CLAUDE.md` for Claude Code or `AGENTS.md` for Codex, Pi and Antigravity. Project rules outside the block remain in place.
+Unless given `--no-instructions`, the installer places the [same embedded page](https://github.com/fakoli/anvil-state-rs/blob/main/skills/anvil/SKILL.md) in a managed block in the project's `CLAUDE.md` for Claude Code or `AGENTS.md` for Codex, Pi and Antigravity. Project rules outside the block remain in place.
 
 ### How the CLI isolates a claim
 
@@ -130,7 +135,7 @@ Use `anvil-rs next` to preview eligible work or `anvil-rs claim` to take it. For
 
 Run `anvil-rs claim T001` in the project and work in the checkout it reports. In a Git repository, the first claim and later claims each get a branch. The default destination is a sibling directory named `<project>.anvil-rs-worktrees`. A relative `--worktree-path` resolves under that sibling directory. Choose a destination outside any Git checkout, Git metadata and Anvil state directories. New PRD-qualified branches separate the task from its title with two dashes so a task-like title cannot collide with a PRD name. An existing clean tool checkout keeps its branch. If that checkout has edits, save them before retrying or claim from the main checkout. In a project without Git, omit `--shared-tree` and `--worktree` to claim without a checkout.
 
-The [Git resolver](../crates/anvil-git/src/worktree.rs) fetches the remote default branch with a ten-second budget. If the server is unavailable, the CLI reports why it used the local default. A claim records both the default tip and the actual starting commit. Worktree preparation hashes the task ID into a bounded set of locks. Other tasks can proceed during fetch unless they share the same lock. The [store](../crates/anvil-store/src/store.rs) checks eligibility, ownership and the next claim generation again under its writer lock.
+The [Git resolver](https://github.com/fakoli/anvil-state-rs/blob/main/crates/anvil-git/src/worktree.rs) fetches the remote default branch with a ten-second budget. If the server is unavailable, the CLI reports why it used the local default. A claim records both the default tip and the actual starting commit. Worktree preparation hashes the task ID into a bounded set of locks. Other tasks can proceed during fetch unless they share the same lock. The [store](https://github.com/fakoli/anvil-state-rs/blob/main/crates/anvil-store/src/store.rs) checks eligibility, ownership and the next claim generation again under its writer lock.
 
 A reservation for `src` conflicts with `src/lib.rs` in either order. A reservation for `src2` remains independent. With no files listed, Anvil warns that it cannot check file overlap. Explicit conflict groups still apply.
 
@@ -160,7 +165,7 @@ Run `anvil-rs hook stop-gate --actor worker` for an explicit claim holder. The h
 
 ## Closing procedure
 
-Anvil's delivery closing procedure is **shipped** across the CLI, MCP server, and Web Workbench. It runs after execution, adds zero new MCP tools (the server remains at 12 MCP tools), adds zero new author-facing submission fields, and requires only one owner-local setting (`closing_reviewer`) in `~/.anvil-rs/config.yaml` (or `$ANVIL_RS_HOME/config.yaml`). See the [closing review guide](closing-review.md) for reviewer setup, CLI launch flags, and qualification details.
+Anvil's delivery closing procedure is **shipped** across the CLI, MCP server, and Web Workbench. It runs after execution, adds zero new MCP tools (the server remains at 12 MCP tools), adds zero new author-facing submission fields, and requires only one owner-local setting (`closing_reviewer`) in `~/.anvil-rs/config.yaml` (or `$ANVIL_RS_HOME/config.yaml`). See the [closing review guide](https://github.com/fakoli/anvil-state-rs/blob/main/docs/closing-review.md) for reviewer setup, CLI launch flags, and qualification details.
 
 ### Start once after the last task lands
 
@@ -170,7 +175,7 @@ The review binds to `(PRD revision, integrated commit)` and runs inside `<state_
 
 ### Six shared delivery states across CLI, MCP, and Web
 
-One shared read-only state model in [closing.rs](../crates/anvil-actions/src/closing.rs) computes the delivery state for every approved PRD and exposes it consistently in `anvil-rs status`, `anvil-rs prd show`, MCP `status` and `show_prd` ([tools.rs](../crates/anvil-mcp/src/tools.rs)), and the Workbench Web API (`GET /api/v2/repositories/{repository_id}/prds/{prd_id}`, `GET /api/v2/inbox`, `POST /api/v2/repositories/{repository_id}/prds/{prd_id}/closing-findings/{finding_id}/decision`):
+One shared read-only state model in [closing.rs](https://github.com/fakoli/anvil-state-rs/blob/main/crates/anvil-actions/src/closing.rs) computes the delivery state for every approved PRD and exposes it consistently in `anvil-rs status`, `anvil-rs prd show`, MCP `status` and `show_prd` ([tools.rs](https://github.com/fakoli/anvil-state-rs/blob/main/crates/anvil-mcp/src/tools.rs)), and the Workbench Web API (`GET /api/v2/repositories/{repository_id}/prds/{prd_id}`, `GET /api/v2/inbox`, `POST /api/v2/repositories/{repository_id}/prds/{prd_id}/closing-findings/{finding_id}/decision`):
 
 | State | Meaning |
 | --- | --- |
@@ -187,7 +192,7 @@ The reviewer receives the approved PRD, combined diff, and task evidence (`CONTE
 
 ### Route findings under D006 and verify resolutions on `main`
 
-Confirmed findings are routed deterministically in [findings.rs](../crates/anvil-actions/src/findings.rs):
+Confirmed findings are routed deterministically in [findings.rs](https://github.com/fakoli/anvil-state-rs/blob/main/crates/anvil-actions/src/findings.rs):
 
 | Finding | Decision & Next Action | Evidence Required |
 | --- | --- | --- |
@@ -200,7 +205,7 @@ Once a corrective task is fixed, submitted, and merged to `main`, Anvil re-runs 
 
 ### Worked example: mixed closing review
 
-The end-to-end journey test in [closing_journey_tdd.rs](../crates/anvil-cli/tests/closing_journey_tdd.rs) exercises one complete mixed closing review on an approved PRD with two requirements — `R001` (*Ledger export must flush the trailing record on close*) and `R002` (*Ledger header format remains stable*):
+The end-to-end journey test in [closing_journey_tdd.rs](https://github.com/fakoli/anvil-state-rs/blob/main/crates/anvil-cli/tests/closing_journey_tdd.rs) exercises one complete mixed closing review on an approved PRD with two requirements — `R001` (*Ledger export must flush the trailing record on close*) and `R002` (*Ledger header format remains stable*):
 
 1. **All tasks land on `main`:** `T001` completes and merges to `main` with a subtle planted fault (`BUG_MISSING_FLUSH`) that ordinary unit checks missed. Delivery state transitions from `waiting_to_land` to `in_review`.
 2. **Independent reviewer runs in isolation:** Anvil launches the configured `closing_reviewer` inside `<state_dir>/closing-review/` with `ANVIL_RS_CLOSING=1` (state-mutating CLI calls fail closed with `closing_review_read_only`). The reviewer inspects the landed tree, writes focused tests, and reports four findings.

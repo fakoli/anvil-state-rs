@@ -111,7 +111,6 @@ validation:
 # public site. Pages currently carrying repo-relative `../` source links remain
 # excluded until audited for public site links in follow-up tasks.
 exclude_docs: |
-  /architecture.md
   /build-verification.md
   /closing-review.md
   /cutover.md
@@ -130,9 +129,22 @@ nav:
   - Guides:
       - Daily delivery loop: guides/delivery-loop.md
       - Concurrent agents: guides/concurrent-agents.md
+      - Delivery timeline: delivery-timeline.md
       - PRD authoring: prd-template.md
       - Web Workbench: web-setup.md
       - Container deployment: container-deployment.md
-  - Proof:
+  - Reference:
+      - CLI: reference/cli.md
+      - MCP server: reference/mcp.md
+      - Hooks: reference/hooks.md
+      - Configuration & environment: reference/configuration.md
       - Automatic proof: proof.md
       - Proof cases: proof-cases.md
+  - Concepts:
+      - Architecture: architecture.md
+      - Why Rust: concepts/why-rust.md
+      - Rewriting Anvil in Rust: blog/rewriting-anvil-in-rust.md
+      - Conversion evidence brief: evidence/rust-conversion-brief.md
+  - Project:
+      - FAQ: faq.md
+      - Contributing: contributing.md
