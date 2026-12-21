@@ -62,10 +62,10 @@ Create a verified backup snapshot of a workspace:
 anvil-rs snapshot create
 ```
 
-Restore from a verified snapshot:
+Restore from a verified snapshot into a fresh target state directory:
 
 ```sh
-anvil-rs snapshot restore <snapshot-path>
+anvil-rs snapshot restore <snapshot-path> --target-state-dir <fresh-state-dir>
 ```
 
 Verify hash-chain integrity, SQLite WAL head parity, and deterministic replay equivalence at any time:
