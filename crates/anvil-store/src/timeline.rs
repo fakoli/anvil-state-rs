@@ -2426,34 +2426,47 @@ fn is_sqlite_busy(err: &rusqlite::Error) -> bool {
     )
 }
 
-fn map_sqlite_error(err: rusqlite::Error, context: &'static str) -> TimelineReadError {
+fn map_sqlite_error(err: rusqlite::Error, context: &str) -> TimelineReadError {
+    let prefix = if context.is_empty() {
+        String::new()
+    } else {
+        format!("{context}: ")
+    };
     if is_sqlite_busy(&err) {
         TimelineReadError::Unavailable {
             reason: TimelineUnavailableReason::StoreBusy,
-            detail: format!("{context}: SQLite database is locked or busy ({err})"),
+            detail: format!("{prefix}SQLite database is locked or busy ({err})"),
             recovery_hint: "Retry after the active writer finishes; read-only timeline queries never force-unlock or repair the store.".to_owned(),
         }
     } else {
         TimelineReadError::Unavailable {
             reason: TimelineUnavailableReason::ProjectionDamaged,
-            detail: format!("{context}: {err}"),
+            detail: format!("{prefix}{err}"),
             recovery_hint: "Run `anvil-rs doctor` to inspect projection health and rebuild from `events.jsonl` if needed.".to_owned(),
         }
     }
 }
 
-fn map_store_error_to_unavailable(err: StoreError, context: &'static str) -> TimelineReadError {
+/// Map a [`StoreError`] encountered during strictly read-only timeline inspection into a
+/// typed [`TimelineReadError::Unavailable`] with an actionable recovery hint (`R010`).
+#[must_use]
+pub fn map_store_error_to_unavailable(err: StoreError, context: &str) -> TimelineReadError {
+    let prefix = if context.is_empty() {
+        String::new()
+    } else {
+        format!("{context}: ")
+    };
     match err {
         StoreError::NotInitialized(detail) => TimelineReadError::Unavailable {
             reason: TimelineUnavailableReason::StateMissing,
-            detail: format!("{context}: {detail}"),
+            detail: format!("{prefix}{detail}"),
             recovery_hint: "Initialize or select a valid Anvil state directory first.".to_owned(),
         },
         StoreError::Sqlite(sql_err) => map_sqlite_error(sql_err, context),
         StoreError::Io(io_err) if io_err.kind() == std::io::ErrorKind::NotFound => {
             TimelineReadError::Unavailable {
                 reason: TimelineUnavailableReason::StateMissing,
-                detail: format!("{context}: {io_err}"),
+                detail: format!("{prefix}{io_err}"),
                 recovery_hint: "Initialize or select a valid Anvil state directory first."
                     .to_owned(),
             }
@@ -2465,13 +2478,35 @@ fn map_store_error_to_unavailable(err: StoreError, context: &'static str) -> Tim
             ..
         } if log_seq > db_seq => TimelineReadError::Unavailable {
             reason: TimelineUnavailableReason::ProjectionStale,
-            detail: format!("{context}: {reason} (log_seq={log_seq}, db_seq={db_seq})"),
+            detail: format!("{prefix}{reason} (log_seq={log_seq}, db_seq={db_seq})"),
             recovery_hint: "Wait for projection catch-up or run `anvil-rs doctor --repair`."
                 .to_owned(),
         },
+        StoreError::UnsupportedSchemaVersion { found, expected } if found > expected => {
+            TimelineReadError::Unavailable {
+                reason: TimelineUnavailableReason::ProjectionDamaged,
+                detail: format!(
+                    "{prefix}SQLite projection schema version {found} is newer than supported version {expected}"
+                ),
+                recovery_hint:
+                    "Upgrade `anvil-rs` to a version supporting this state schema before reading timeline history."
+                        .to_owned(),
+            }
+        }
+        StoreError::UnsupportedSchemaVersion { found, expected } => {
+            TimelineReadError::Unavailable {
+                reason: TimelineUnavailableReason::ProjectionDamaged,
+                detail: format!(
+                    "{prefix}unsupported SQLite projection schema version {found}; expected {expected}"
+                ),
+                recovery_hint:
+                    "Run `anvil-rs doctor --repair` (or replay from `events.jsonl`) to rebuild the v2 SQLite projection."
+                        .to_owned(),
+            }
+        }
         other => TimelineReadError::Unavailable {
             reason: TimelineUnavailableReason::ProjectionDamaged,
-            detail: format!("{context}: {other}"),
+            detail: format!("{prefix}{other}"),
             recovery_hint: "Run `anvil-rs doctor` to inspect projection integrity and rebuild from `events.jsonl` if needed.".to_owned(),
         },
     }

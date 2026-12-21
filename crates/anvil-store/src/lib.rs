@@ -63,7 +63,7 @@ pub use store::{
     MAX_TASK_CONFLICT_FILES, MAX_TASK_CRITERION_BYTES, MAX_TASK_DESCRIPTION_BYTES,
     MAX_TASK_REVISION_NOTE_BYTES, ReadOnlyStore, RecordProgressInput, RenewClaimInput,
     ReopenClaimInput, RepairReport, ReplayEquivalenceReport, ReviseTaskInput, STATE_DB_FILENAME,
-    STATE_LOCK_FILENAME, Store, StoreHealthInspection, TransitionTaskInput,
+    STATE_LOCK_FILENAME, ScopedAttemptSummary, Store, StoreHealthInspection, TransitionTaskInput,
     inspect_store_health_readonly, prd_prerequisite_graph_on_conn,
     task_has_passing_local_check_results_on_conn,
 };
@@ -71,6 +71,7 @@ pub use timeline::{
     TimelineCursorErrorKind, TimelinePage, TimelinePageOutput, TimelinePageQuery, TimelinePosition,
     TimelineRangeQuery, TimelineRangeResult, TimelineRangeStopReason, TimelineReadError,
     TimelineReadTelemetry, TimelineScopeFilter, TimelineSnapshotAnchor, TimelineUnavailableReason,
-    read_timeline_page_readonly, read_timeline_page_readonly_with_timeout,
-    read_timeline_range_readonly, read_timeline_range_readonly_with_timeout,
+    map_store_error_to_unavailable, read_timeline_page_readonly,
+    read_timeline_page_readonly_with_timeout, read_timeline_range_readonly,
+    read_timeline_range_readonly_with_timeout,
 };

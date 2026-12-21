@@ -20,6 +20,7 @@ pub mod questions;
 pub mod release;
 pub mod stats;
 pub mod submit;
+pub mod timeline;
 pub mod workspace;
 
 const MAX_FALLBACK_FIELD_CHARS: usize = 256;
