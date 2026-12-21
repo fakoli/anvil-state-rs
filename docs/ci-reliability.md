@@ -15,11 +15,11 @@ python3 -m unittest discover -s tests -p ci_reliability_test.py -v
 ```
 
 The command reads the checked-in, hash-verified metadata in
-[baseline.json](../benchmarks/build_verification/baseline.json) and
-[summary.json](../benchmarks/build_verification/summary.json) without calling
+`benchmarks/build_verification/baseline.json` and
+`benchmarks/build_verification/summary.json` without calling
 Git, Cargo, Docker, or the network. It reuses the timestamp, canonical JSON
 fingerprinting, and test-inventory rules from
-[benchmarks/build_verification/run.py](../benchmarks/build_verification/run.py).
+`benchmarks/build_verification/run.py`.
 
 ## Original failed examples
 
