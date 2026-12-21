@@ -146,6 +146,7 @@ fn try_run_internal_check_worker() -> Option<ExitCode> {
     let mut actor: Option<String> = None;
     let mut check_id: Option<String> = None;
     let mut timeout_secs: Option<u64> = None;
+    let mut host_id: Option<String> = None;
 
     while let Some(flag) = args.next() {
         let Some(flag_str) = flag.to_str() else {
@@ -162,6 +163,7 @@ fn try_run_internal_check_worker() -> Option<ExitCode> {
             "--timeout-secs" => {
                 timeout_secs = val.into_string().ok().and_then(|s| s.parse::<u64>().ok());
             }
+            "--host-id" => host_id = val.into_string().ok(),
             _ => return Some(ExitCode::FAILURE),
         }
     }
@@ -175,9 +177,15 @@ fn try_run_internal_check_worker() -> Option<ExitCode> {
         json: false,
         full: false,
     };
-    let Ok(ws) = crate::workspace::resolve_workspace(&global, None) else {
+    let Ok(mut ws) = crate::workspace::resolve_workspace(&global, None) else {
         return Some(ExitCode::FAILURE);
     };
+    if let Some(raw_host_id) = host_id {
+        let Ok(parsed_host_id) = anvil_core::HostId::new(raw_host_id) else {
+            return Some(ExitCode::FAILURE);
+        };
+        ws.config.host_id = Some(parsed_host_id);
+    }
     let session_id = std::env::var("ANVIL_SESSION_ID")
         .ok()
         .map(|s| s.trim().to_owned())

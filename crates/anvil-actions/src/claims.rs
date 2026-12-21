@@ -16,9 +16,9 @@ use anvil_git::{
     rollback_created_claim_worktree, worktree::available_claim_checkout,
 };
 use anvil_store::{
-    ClaimIdentity, ClaimTaskInput, ClaimView, ReadOnlyStore, RenewClaimInput, RenewalOutcome,
-    Store, StoreError, TaskView, claims::ForcedRelease, validate_lease_window,
-    verify_claim_discriminator,
+    ClaimIdentity, ClaimTaskInput, ClaimTx, ClaimTxOutcome, ClaimView, ReadOnlyStore,
+    RenewClaimInput, RenewalOutcome, Store, StoreBackend, StoreError, TaskView,
+    claims::ForcedRelease, validate_lease_window, verify_claim_discriminator,
 };
 
 use crate::{Refusal, RefusalKind};
@@ -498,6 +498,7 @@ pub fn claim_with_precondition(
     if let Some(worktree) = prepared {
         input.identity.worktree_kind = Some(worktree.worktree_kind);
     }
+    let host = args.config.host_attribution()?;
     let acquired = if skip_git {
         // If contention cleared after preflight, require a retry with Git preparation.
         store
@@ -510,7 +511,14 @@ pub fn claim_with_precondition(
             .and_then(|context| {
                 let branch = prepared.and_then(|worktree| worktree.branch.clone());
                 store
-                    .claim_prepared_task(input, branch, context, generation, &preparation)
+                    .claim_prepared_task_with_host(
+                        input,
+                        branch,
+                        context,
+                        generation,
+                        &preparation,
+                        host,
+                    )
                     .map_err(Refusal::from)
             })
     };
@@ -572,11 +580,21 @@ pub(crate) fn handoff_refusal(
     actor: &ActorId,
     claim_id: Option<&ClaimId>,
 ) -> Result<Option<Refusal>, Refusal> {
-    let Some(handoff) = store.forced_release_for_holder(task_id, actor, claim_id, None)? else {
+    handoff_refusal_backend(store, task_id, actor, claim_id)
+}
+
+fn handoff_refusal_backend(
+    backend: &dyn StoreBackend,
+    task_id: &TaskId,
+    actor: &ActorId,
+    claim_id: Option<&ClaimId>,
+) -> Result<Option<Refusal>, Refusal> {
+    let Some(handoff) =
+        crate::backend::query_forced_release_for_holder(backend, task_id, actor, claim_id, None)?
+    else {
         return Ok(None);
     };
-    let replacement = store
-        .latest_claim_for_task(task_id)?
+    let replacement = crate::backend::query_latest_claim_for_task(backend, task_id)?
         .filter(|claim| claim.status == ClaimStatus::Active);
     Ok(Some(stale_handoff(
         actor,
@@ -614,7 +632,21 @@ fn stale_handoff(
 /// A forced release can win the writer lock after a successful preflight.
 /// Consult the exact observed lease so an older handoff never masks an error.
 pub fn claim_write_error(store: &Store, claim: &ClaimView, error: StoreError) -> Refusal {
-    match handoff_refusal(store, &claim.task_id, &claim.holder, Some(&claim.claim_id)) {
+    claim_write_error_backend(store, claim, error)
+}
+
+/// Trait-backed equivalent of [`claim_write_error`] operating over `&dyn StoreBackend`.
+pub fn claim_write_error_backend(
+    backend: &dyn StoreBackend,
+    claim: &ClaimView,
+    error: StoreError,
+) -> Refusal {
+    match handoff_refusal_backend(
+        backend,
+        &claim.task_id,
+        &claim.holder,
+        Some(&claim.claim_id),
+    ) {
         Ok(Some(handoff)) => handoff,
         Ok(None) => Refusal::from(error),
         Err(lookup) => lookup,
@@ -627,10 +659,19 @@ fn verify_holder(
     actor: &ActorId,
     explicit: bool,
 ) -> Result<(), Refusal> {
+    verify_holder_backend(store, claim, actor, explicit)
+}
+
+fn verify_holder_backend(
+    backend: &dyn StoreBackend,
+    claim: &ClaimView,
+    actor: &ActorId,
+    explicit: bool,
+) -> Result<(), Refusal> {
     if claim.holder != *actor || !matches!(claim.status, ClaimStatus::Active | ClaimStatus::Expired)
     {
-        if let Some(refusal) = handoff_refusal(
-            store,
+        if let Some(refusal) = handoff_refusal_backend(
+            backend,
             &claim.task_id,
             actor,
             explicit.then_some(&claim.claim_id),
@@ -743,7 +784,42 @@ pub(crate) fn resume_if_elapsed(
 }
 
 pub fn renew(store: &Store, input: RenewClaimInput) -> Result<RenewalOutcome, Refusal> {
-    renew_with(store, input, Store::renew_or_resume_live_claim)
+    renew_with_backend(store, input)
+}
+
+/// Renew or resume a live/expired claim lease through `&dyn StoreBackend` (`v0.7-central-hub:T002`).
+pub fn renew_with_backend(
+    backend: &dyn StoreBackend,
+    mut input: RenewClaimInput,
+) -> Result<RenewalOutcome, Refusal> {
+    crate::require_not_closing_process("renew")?;
+    let claim = crate::backend::query_claim(backend, &input.claim_id)?;
+    verify_holder_backend(backend, &claim, &input.actor, true)?;
+    input.session_id = effective_session(&claim, input.session_id);
+    match backend
+        .apply_claim_tx(ClaimTx::RenewOrResume(input))
+        .map_err(|error| claim_write_error_backend(backend, &claim, error))?
+    {
+        ClaimTxOutcome::Renewed(outcome) => Ok(*outcome),
+        _ => Err(Refusal::from(StoreError::InvalidSchema(
+            "StoreBackend::apply_claim_tx(RenewOrResume) returned unexpected outcome".to_owned(),
+        ))),
+    }
+}
+
+/// Reap expired or max-age-exceeded claims through `&dyn StoreBackend` (`v0.7-central-hub:T002`).
+pub fn reap_stale_with_backend(
+    backend: &dyn StoreBackend,
+    actor: ActorId,
+    now: Timestamp,
+) -> Result<Vec<Event>, Refusal> {
+    crate::require_not_closing_process("reap-stale")?;
+    match backend.apply_claim_tx(ClaimTx::ReapStale { actor, now })? {
+        ClaimTxOutcome::Reaped(events) => Ok(events),
+        _ => Err(Refusal::from(StoreError::InvalidSchema(
+            "StoreBackend::apply_claim_tx(ReapStale) returned unexpected outcome".to_owned(),
+        ))),
+    }
 }
 
 /// A hook may run inside checkout preparation. Never wait on its own caller.
@@ -775,10 +851,23 @@ pub fn release(
     force: bool,
     session_id: Option<&str>,
 ) -> Result<Event, Refusal> {
+    release_with_backend(store, claim_id, reason, actor, now, force, session_id)
+}
+
+/// Release or force-release a claim through `&dyn StoreBackend` (`v0.7-central-hub:T002`).
+pub fn release_with_backend(
+    backend: &dyn StoreBackend,
+    claim_id: &ClaimId,
+    reason: Option<String>,
+    actor: ActorId,
+    now: Timestamp,
+    force: bool,
+    session_id: Option<&str>,
+) -> Result<Event, Refusal> {
     crate::require_not_closing_process("release")?;
-    let claim = store.get_claim(claim_id)?;
+    let claim = crate::backend::query_claim(backend, claim_id)?;
     if !force || claim.status != ClaimStatus::Active {
-        verify_holder(store, &claim, &actor, true)?;
+        verify_holder_backend(backend, &claim, &actor, true)?;
     }
     if force {
         let reason = reason
@@ -786,19 +875,35 @@ pub fn release(
             .ok_or_else(|| {
                 Refusal::new(RefusalKind::ForceReasonRequired).with_holder(claim.holder)
             })?;
-        Ok(store.force_release_claim(claim_id, reason, actor, now)?)
+        match backend.apply_claim_tx(ClaimTx::ForceRelease {
+            claim_id: claim_id.clone(),
+            actor,
+            reason,
+            now,
+        })? {
+            ClaimTxOutcome::Released(event) => Ok(*event),
+            _ => Err(Refusal::from(StoreError::InvalidSchema(
+                "StoreBackend::apply_claim_tx(ForceRelease) returned unexpected outcome".to_owned(),
+            ))),
+        }
     } else {
         if claim.session_id.is_some() {
             verify_claim_discriminator(&claim, None, session_id)?;
         }
-        store
-            .release_claim(
-                claim_id,
-                reason.unwrap_or_else(|| "released by holder".into()),
+        match backend
+            .apply_claim_tx(ClaimTx::Release {
+                claim_id: claim_id.clone(),
                 actor,
+                reason: reason.unwrap_or_else(|| "released by holder".into()),
                 now,
-            )
-            .map_err(|error| claim_write_error(store, &claim, error))
+            })
+            .map_err(|error| claim_write_error_backend(backend, &claim, error))?
+        {
+            ClaimTxOutcome::Released(event) => Ok(*event),
+            _ => Err(Refusal::from(StoreError::InvalidSchema(
+                "StoreBackend::apply_claim_tx(Release) returned unexpected outcome".to_owned(),
+            ))),
+        }
     }
 }
 

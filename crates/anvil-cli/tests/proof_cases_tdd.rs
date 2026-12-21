@@ -1910,3 +1910,167 @@ fn gap_mkt_b_14_past_rejections_validator_rejects_missing_reason_private_excerpt
         "sample_cap > 30 must fail"
     );
 }
+
+#[test]
+fn f002_cli_and_mcp_default_submit_persist_configured_host_id_and_omit_when_unset() {
+    for iface in [Interface::Cli, Interface::Mcp] {
+        // 1. Configured `host_id` propagates through ordinary default CLI/MCP submission
+        //    (including detached background check worker) into both `check_results` and `events.jsonl`.
+        let env_with_host = CaseEnv::new();
+        env_with_host.write_local_config("host_id: workstation-a\n");
+        let (tid, cid, wt) =
+            env_with_host.add_claimed_task(iface, "Host-attributed default submit", CHECK_TEST_CMD);
+        fs::write(wt.join("app.txt"), "expected\n# updated for check\n").expect("update app.txt");
+        git(&wt, &env_with_host.home, &["add", "app.txt"]);
+        git(
+            &wt,
+            &env_with_host.home,
+            &["commit", "-q", "-m", "make check pass"],
+        );
+
+        let (ok, resp) = env_with_host.submit_auto(iface, &wt, &tid, &[], json!({}));
+        assert!(ok, "default {iface:?} submit with host_id failed: {resp}");
+        assert_eq!(resp["data"]["status"], "done");
+
+        let (status_ok, status_val) = env_with_host.cli_json(&env_with_host.repo, &["status"]);
+        assert!(status_ok, "status failed: {status_val}");
+        let state_dir = PathBuf::from(
+            status_val["data"]["state_dir"]
+                .as_str()
+                .expect("status data.state_dir"),
+        );
+        let store = anvil_store::Store::open(&state_dir).expect("open store");
+        let task_id = anvil_core::TaskId::new(&tid).expect("valid task_id");
+        let claim_id = anvil_core::ClaimId::new(&cid).expect("valid claim_id");
+        let claim = store.get_claim(&claim_id).expect("load claim");
+        assert_eq!(
+            claim.host_id.as_ref().map(anvil_core::HostId::as_str),
+            Some("workstation-a"),
+            "{iface:?} claim must persist configured host_id"
+        );
+        assert_eq!(claim.os.as_deref(), Some(std::env::consts::OS));
+        assert_eq!(claim.arch.as_deref(), Some(std::env::consts::ARCH));
+
+        let check_results = store
+            .list_check_results(Some(&task_id))
+            .expect("list_check_results");
+        assert!(
+            !check_results.is_empty(),
+            "{iface:?} default submit must record check_results"
+        );
+        for row in &check_results {
+            assert_eq!(
+                row.host_id.as_ref().map(anvil_core::HostId::as_str),
+                Some("workstation-a"),
+                "{iface:?} check_results row must persist configured host_id"
+            );
+            assert_eq!(row.os.as_deref(), Some(std::env::consts::OS));
+            assert_eq!(row.arch.as_deref(), Some(std::env::consts::ARCH));
+        }
+        let events_raw =
+            fs::read_to_string(state_dir.join("events.jsonl")).expect("read events.jsonl");
+        let check_completed_lines: Vec<&str> = events_raw
+            .lines()
+            .filter(|line| line.contains("\"check_completed\""))
+            .collect();
+        assert!(
+            !check_completed_lines.is_empty(),
+            "{iface:?} must append check_completed event"
+        );
+        for line in check_completed_lines {
+            let parsed: Value = serde_json::from_str(line).expect("parse event line");
+            assert_eq!(parsed["payload"]["data"]["host_id"], "workstation-a");
+            assert_eq!(parsed["payload"]["data"]["os"], std::env::consts::OS);
+            assert_eq!(parsed["payload"]["data"]["arch"], std::env::consts::ARCH);
+        }
+
+        // 2. Unset `host_id` leaves attribution `None` and omits `host_id`/`os`/`arch` from event JSON.
+        let env_plain = CaseEnv::new();
+        let (tid_plain, cid_plain, wt_plain) =
+            env_plain.add_claimed_task(iface, "Unattributed default submit", CHECK_TEST_CMD);
+        fs::write(wt_plain.join("app.txt"), "expected\n# updated for plain\n")
+            .expect("update app.txt");
+        git(&wt_plain, &env_plain.home, &["add", "app.txt"]);
+        git(
+            &wt_plain,
+            &env_plain.home,
+            &["commit", "-q", "-m", "make check pass"],
+        );
+
+        let (ok_plain, resp_plain) =
+            env_plain.submit_auto(iface, &wt_plain, &tid_plain, &[], json!({}));
+        assert!(
+            ok_plain,
+            "default {iface:?} submit without host_id failed: {resp_plain}"
+        );
+        assert_eq!(resp_plain["data"]["status"], "done");
+
+        let (status_ok, status_val) = env_plain.cli_json(&env_plain.repo, &["status"]);
+        assert!(status_ok, "status failed: {status_val}");
+        let state_dir_plain = PathBuf::from(
+            status_val["data"]["state_dir"]
+                .as_str()
+                .expect("status data.state_dir"),
+        );
+        let store_plain = anvil_store::Store::open(&state_dir_plain).expect("open plain store");
+        let claim_plain = store_plain
+            .get_claim(&anvil_core::ClaimId::new(&cid_plain).expect("claim_id"))
+            .expect("load plain claim");
+        assert!(claim_plain.host_id.is_none());
+        assert!(claim_plain.os.is_none());
+        assert!(claim_plain.arch.is_none());
+
+        let plain_results = store_plain
+            .list_check_results(Some(&anvil_core::TaskId::new(&tid_plain).expect("task_id")))
+            .expect("list plain check_results");
+        assert!(!plain_results.is_empty());
+        for row in &plain_results {
+            assert!(row.host_id.is_none());
+            assert!(row.os.is_none());
+            assert!(row.arch.is_none());
+        }
+        let plain_events = fs::read_to_string(state_dir_plain.join("events.jsonl"))
+            .expect("read plain events.jsonl");
+        let plain_check_lines: Vec<&str> = plain_events
+            .lines()
+            .filter(|line| line.contains("\"check_completed\""))
+            .collect();
+        assert!(!plain_check_lines.is_empty());
+        for line in plain_check_lines {
+            let parsed: Value = serde_json::from_str(line).expect("parse plain event line");
+            let data = &parsed["payload"]["data"];
+            assert!(
+                data.get("host_id").is_none(),
+                "{iface:?} unconfigured check_completed event must omit host_id: {line}"
+            );
+            assert!(
+                data.get("os").is_none(),
+                "{iface:?} unconfigured check_completed event must omit os: {line}"
+            );
+            assert!(
+                data.get("arch").is_none(),
+                "{iface:?} unconfigured check_completed event must omit arch: {line}"
+            );
+        }
+
+        // 3. Cross-host automatic submit is refused fail-closed when active claim belongs to another host.
+        let env_mismatch = CaseEnv::new();
+        env_mismatch.write_local_config("host_id: workstation-a\n");
+        let (tid_m, _cid_m, wt_m) =
+            env_mismatch.add_claimed_task(iface, "Cross-host refusal check", CHECK_TEST_CMD);
+        fs::write(wt_m.join("app.txt"), "expected\n# updated for mismatch\n")
+            .expect("update app.txt");
+        git(&wt_m, &env_mismatch.home, &["add", "app.txt"]);
+        git(
+            &wt_m,
+            &env_mismatch.home,
+            &["commit", "-q", "-m", "make check pass"],
+        );
+        env_mismatch.write_local_config("host_id: workstation-b\n");
+        let (ok_m, resp_m) = env_mismatch.submit_auto(iface, &wt_m, &tid_m, &[], json!({}));
+        assert!(
+            !ok_m,
+            "{iface:?} submit from workstation-b on workstation-a claim must fail closed: {resp_m}"
+        );
+    }
+}

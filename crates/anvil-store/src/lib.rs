@@ -27,12 +27,12 @@ pub use backup::{
     restore_from_snapshot_backup, verify_snapshot_backup,
 };
 pub use claims::{
-    AttestProgressInput, CONFLICT_GROUP_LOCK_PREFIX, ClaimIdentity, ConflictHolderDiagnostics,
-    ConflictKind, MAX_ATTESTATION_SUMMARY_BYTES, MAX_CLAIM_AGE_MULTIPLIER,
-    MAX_CONFLICT_GROUP_BYTES, MAX_IDENTITY_FIELD_BYTES, RenewalOutcome, decode_conflict_group_lock,
-    encode_conflict_group_lock, normalize_branch_name, normalize_conflict_group_id,
-    normalize_unique_conflict_groups, validate_attestation_fields, validate_lease_window,
-    verify_claim_discriminator,
+    AttestProgressInput, CONFLICT_GROUP_LOCK_PREFIX, ClaimAvailability, ClaimIdentity,
+    ConflictHolderDiagnostics, ConflictKind, ForcedRelease, MAX_ATTESTATION_SUMMARY_BYTES,
+    MAX_CLAIM_AGE_MULTIPLIER, MAX_CONFLICT_GROUP_BYTES, MAX_IDENTITY_FIELD_BYTES, RenewalOutcome,
+    decode_conflict_group_lock, encode_conflict_group_lock, normalize_branch_name,
+    normalize_conflict_group_id, normalize_unique_conflict_groups, validate_attestation_fields,
+    validate_lease_window, verify_claim_discriminator,
 };
 pub use error::{EventLogCorruptionKind, PrdConflictDetails, PrdConflictKind, StoreError};
 pub use prd_store::{

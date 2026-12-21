@@ -74,9 +74,9 @@ pub use gates::{
     tasks_without_effective_checks,
 };
 pub use ids::{
-    ActorId, ClaimId, EventId, MAX_WORKSPACE_LABEL_BYTES, PrdId, ProjectId, ProofId, TaskId,
-    claim_paths_overlap, is_bidi_control, normalize_conflict_path, overlapping_path_owners,
-    validate_workspace_label,
+    ActorId, ClaimId, EventId, HostAttribution, HostId, MAX_WORKSPACE_LABEL_BYTES, PrdId,
+    ProjectId, ProofId, TaskId, claim_paths_overlap, is_bidi_control, normalize_conflict_path,
+    overlapping_path_owners, validate_host_platform_label, validate_workspace_label,
 };
 pub use models::{
     AcceptanceDecision, AcceptanceProof, AssertionProof, CheckCompletedData, CheckOutcomeKind,

@@ -71,6 +71,7 @@ pub struct AppState {
     pub sse_keepalive_interval: Duration,
     pub security: Arc<SecurityPolicy>,
     pub previews: Arc<PreviewStore>,
+    pub backends: Arc<crate::backend::BackendRegistry>,
     pub read_pool: Arc<ReadOnlyPool>,
     pub writer: WriteActorHandle,
     pub watcher: Arc<FrontierWatcher>,
@@ -575,6 +576,7 @@ async fn close_repository(
         .map_err(|e| ApiError::bad_gateway("workspace_worker_failed", e.to_string(), &[]))??;
 
     state.read_pool.evict_repo(&valid_id);
+    state.backends.evict_repo(&valid_id);
     state.watcher.reload_workspaces();
     #[allow(
         clippy::let_underscore_must_use,
@@ -1530,8 +1532,10 @@ async fn preview_prd_action(
 
     let pid_c = canon_prd.to_string();
     let raw_pid = prd_id.clone();
+    let repo_id_c = repo.id.clone();
     let repo_root_c = repo.repo_root.clone();
     let state_dir_c = repo.state_dir.clone();
+    let backends_c = Arc::clone(&state.backends);
     let req_action = req.action;
     let req_dec_id = req.decision_id.clone();
     let (rev, status, sha) = state
@@ -1560,9 +1564,11 @@ async fn preview_prd_action(
                         "decision_id is required when resolving a PRD decision.",
                     ));
                 }
-                let ro = anvil_store::ReadOnlyStore::open(&state_dir_c)
+                let backend = backends_c
+                    .get_or_open(&repo_id_c, &state_dir_c)
                     .map_err(|e| crate::error::map_store_error(&e, &forbidden))?;
-                let verified = ro
+                let verified = backend
+                    .prd_store()
                     .read_verified_prd_source(&canon_prd)
                     .map_err(|e| crate::error::map_store_error(&e, &forbidden))?;
                 let row_rev = u64::try_from(r).unwrap_or(1);

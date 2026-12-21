@@ -75,6 +75,9 @@ mod config_security {
 project_id: sample
 project_name: Sample Project
 state_layout: local
+hub_project: shared-hub-app
+host_id: node-01
+require_pushed_commit: true
 default_lease_secs: 60
 max_command_timeout_secs: 120
 worktree_setup_commands: ["cargo fetch"]

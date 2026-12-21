@@ -2736,7 +2736,8 @@ pub(crate) fn handle_submit_completion_evidence(
     let use_legacy = has_legacy_params;
     if use_legacy {
         let parsed_prd = approved_evidence_source(server, &store, &task)?;
-        let submitted = anvil_actions::submit::submit(
+        let host = ws.config.host_attribution()?;
+        let submitted = anvil_actions::submit::submit_with_host(
             &store,
             anvil_actions::submit::Submission {
                 task_id: &task_id,
@@ -2751,6 +2752,7 @@ pub(crate) fn handle_submit_completion_evidence(
                 checkout_root: &ws.checkout_root,
                 parsed_prd: parsed_prd.as_ref(),
             },
+            host,
             now,
         )?;
         return Ok(json!({

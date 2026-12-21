@@ -234,6 +234,7 @@ pub struct ReopenClaimInput {
     pub session_id: Option<String>,
     pub branch: Option<String>,
     pub git_context: Option<ClaimGitContext>,
+    pub host: Option<anvil_core::HostAttribution>,
 }
 
 fn validate_check_completed_data(data: &CheckCompletedData) -> Result<(), StoreError> {
@@ -241,6 +242,12 @@ fn validate_check_completed_data(data: &CheckCompletedData) -> Result<(), StoreE
         return Err(StoreError::InvalidCheckResult {
             reason: "result_id must be non-empty".to_owned(),
         });
+    }
+    if let Some(os) = data.os.as_deref() {
+        anvil_core::validate_host_platform_label("HostOs", os)?;
+    }
+    if let Some(arch) = data.arch.as_deref() {
+        anvil_core::validate_host_platform_label("HostArch", arch)?;
     }
     data.reuse_inputs
         .validate()
@@ -2629,8 +2636,20 @@ impl Store {
         input: ClaimTaskInput,
         branch: Option<String>,
     ) -> Result<Event, StoreError> {
+        self.claim_task_with_host(input, branch, anvil_core::HostAttribution::default())
+    }
+
+    /// Atomically claim a ready task with optional Git branch and validated satellite host
+    /// attribution (`host_id`, `os`, `arch`; `v0.7-central-hub:T003`, `R002`).
+    pub fn claim_task_with_host(
+        &self,
+        input: ClaimTaskInput,
+        branch: Option<String>,
+        host: anvil_core::HostAttribution,
+    ) -> Result<Event, StoreError> {
+        host.validate()?;
         let preparation = self.lock_claim_preparation(&input.task_id)?;
-        self.commit_claim(input, branch, ClaimPlan::StateOnly, &preparation)
+        self.commit_claim(input, branch, ClaimPlan::StateOnly, &preparation, host)
     }
 
     /// Serialize Git work for one task, including rollback, outside the state lock.
@@ -2683,6 +2702,28 @@ impl Store {
         expected_generation: u64,
         preparation: &ClaimPreparation,
     ) -> Result<Event, StoreError> {
+        self.claim_prepared_task_with_host(
+            input,
+            branch,
+            context,
+            expected_generation,
+            preparation,
+            anvil_core::HostAttribution::default(),
+        )
+    }
+
+    /// Record exactly the checkout prepared from the observed prior generation, tagged with
+    /// optional satellite host attribution (`host_id`, `os`, `arch`; `v0.7-central-hub:T003`).
+    pub fn claim_prepared_task_with_host(
+        &self,
+        input: ClaimTaskInput,
+        branch: Option<String>,
+        context: Option<ClaimGitContext>,
+        expected_generation: u64,
+        preparation: &ClaimPreparation,
+        host: anvil_core::HostAttribution,
+    ) -> Result<Event, StoreError> {
+        host.validate()?;
         self.commit_claim(
             input,
             branch,
@@ -2691,6 +2732,7 @@ impl Store {
                 context,
             },
             preparation,
+            host,
         )
     }
 
@@ -2701,7 +2743,13 @@ impl Store {
         input: ClaimTaskInput,
         preparation: &ClaimPreparation,
     ) -> Result<Event, StoreError> {
-        self.commit_claim(input, None, ClaimPlan::RefuseIfCleared, preparation)
+        self.commit_claim(
+            input,
+            None,
+            ClaimPlan::RefuseIfCleared,
+            preparation,
+            anvil_core::HostAttribution::default(),
+        )
     }
 
     fn commit_claim(
@@ -2710,7 +2758,9 @@ impl Store {
         branch: Option<String>,
         plan: ClaimPlan,
         preparation: &ClaimPreparation,
+        host: anvil_core::HostAttribution,
     ) -> Result<Event, StoreError> {
+        host.validate()?;
         if preparation.task_id != input.task_id || preparation.state_dir != self.state_dir {
             return Err(StoreError::InvalidLease(
                 "claim preparation belongs to a different task or project".to_owned(),
@@ -2876,6 +2926,9 @@ impl Store {
                 worktree_kind: identity.worktree_kind,
                 branch: normalized_branch,
                 git_context,
+                host_id: host.host_id,
+                os: host.os,
+                arch: host.arch,
                 lease_expires_at,
                 max_expires_at,
                 conflict_files,
@@ -3516,7 +3569,38 @@ impl Store {
         actor: ActorId,
         now: Timestamp,
     ) -> Result<Event, StoreError> {
-        self.submit_evidence_inner(task_id, claim_id, attempts, evidence, None, actor, now)
+        self.submit_evidence_inner(
+            task_id,
+            claim_id,
+            attempts,
+            evidence,
+            None,
+            anvil_core::HostAttribution::default(),
+            actor,
+            now,
+        )
+    }
+
+    /// Submit completion evidence and optional command capture attempts with validated satellite
+    /// host attribution (`host_id`, `os`, `arch`; `v0.7-central-hub:T003`, `R002`, `R004`).
+    ///
+    /// Enforces `(actor, host_id, claim_id)` custody whenever both the active claim and the
+    /// submission specify a `host_id`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn submit_evidence_with_host(
+        &self,
+        task_id: &TaskId,
+        claim_id: &ClaimId,
+        attempts: Vec<crate::prd_store::RecordEvidenceAttemptInput>,
+        evidence: EvidenceBundle,
+        host: anvil_core::HostAttribution,
+        actor: ActorId,
+        now: Timestamp,
+    ) -> Result<Event, StoreError> {
+        host.validate()?;
+        self.submit_evidence_inner(
+            task_id, claim_id, attempts, evidence, None, host, actor, now,
+        )
     }
 
     /// Bind the live submission to the checkout and session that ran the checks.
@@ -3532,6 +3616,35 @@ impl Store {
         actor: ActorId,
         now: Timestamp,
     ) -> Result<Event, StoreError> {
+        self.submit_captured_evidence_with_host(
+            inspected,
+            claim,
+            session_id,
+            attempts,
+            evidence,
+            commit_sha,
+            anvil_core::HostAttribution::default(),
+            actor,
+            now,
+        )
+    }
+
+    /// Bind the live submission to the checkout, session, and optional satellite host attribution
+    /// (`host_id`, `os`, `arch`; `v0.7-central-hub:T003`, `R002`, `R004`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn submit_captured_evidence_with_host(
+        &self,
+        inspected: &PrdView,
+        claim: &ClaimView,
+        session_id: Option<&str>,
+        attempts: Vec<crate::prd_store::RecordEvidenceAttemptInput>,
+        evidence: EvidenceBundle,
+        commit_sha: Option<String>,
+        host: anvil_core::HostAttribution,
+        actor: ActorId,
+        now: Timestamp,
+    ) -> Result<Event, StoreError> {
+        host.validate()?;
         self.submit_evidence_inner(
             &claim.task_id,
             &claim.claim_id,
@@ -3543,6 +3656,7 @@ impl Store {
                 commit_sha,
                 inspected,
             }),
+            host,
             actor,
             now,
         )
@@ -3556,9 +3670,11 @@ impl Store {
         mut attempts: Vec<crate::prd_store::RecordEvidenceAttemptInput>,
         evidence: EvidenceBundle,
         capture: Option<EvidenceCapture<'_>>,
+        host: anvil_core::HostAttribution,
         actor: ActorId,
         now: Timestamp,
     ) -> Result<Event, StoreError> {
+        host.validate()?;
         for item in &attempts {
             if item.task_id != *task_id
                 || item.claim_id != *claim_id
@@ -3634,9 +3750,25 @@ impl Store {
                         expired_at: claim.lease_expires_at.to_rfc3339_z(),
                     });
                 }
+                if let (Some(claim_host), Some(submit_host)) =
+                    (claim.host_id.as_ref(), host.host_id.as_ref())
+                    && claim_host != submit_host
+                {
+                    return Err(StoreError::Transition(
+                        TransitionError::ClaimInvariantFailed {
+                            reason: format!(
+                                "host {submit_host} cannot submit evidence for claim {} bound to host {claim_host}",
+                                claim.claim_id
+                            ),
+                        },
+                    ));
+                }
                 let ctx = projection::load_task_transition_context(conn, task_id)?;
-                let mut payloads =
-                    crate::prd_store::validate_and_build_attempt_payloads_locked(conn, attempts)?;
+                let mut payloads = crate::prd_store::validate_and_build_attempt_payloads_locked(
+                    conn,
+                    attempts,
+                    Some(&host),
+                )?;
 
                 match validate_evidence_submission(&ctx, claim_id, &actor, &evidence, policy) {
                     Ok(()) => {
@@ -3644,6 +3776,9 @@ impl Store {
                             task_id: task_id.clone(),
                             claim_id: claim_id.clone(),
                             commit_sha,
+                            host_id: host.host_id.clone(),
+                            os: host.os.clone(),
+                            arch: host.arch.clone(),
                             evidence,
                         }));
                         let mut events =
@@ -5853,6 +5988,21 @@ impl Store {
                         if task.active_claim_id.as_ref() != Some(expected_cid) {
                             return Err(StoreError::ClaimPreparationChanged);
                         }
+                        if let Ok(active_claim) = projection::load_claim(conn, expected_cid)
+                            && let Some(claim_host) = active_claim.host_id.as_ref()
+                            && let Some(submit_host) = results
+                                .iter()
+                                .filter_map(|r| r.host_id.as_ref())
+                                .find(|submit_host| *submit_host != claim_host)
+                        {
+                            return Err(StoreError::Transition(
+                                TransitionError::ClaimInvariantFailed {
+                                    reason: format!(
+                                        "host {submit_host} cannot submit checks for claim {expected_cid} bound to host {claim_host}"
+                                    ),
+                                },
+                            ));
+                        }
                         for data in results {
                             payloads.push(EventPayload::CheckCompleted(data));
                         }
@@ -5976,11 +6126,27 @@ impl Store {
                     referenced_check_ids.insert(pending.check_id.as_str());
                 }
                 verify_pending_checks_not_cancelled(conn, task_id, &referenced_check_ids)?;
-                if let Some(expected_cid) = claim_id
-                    && (!matches!(task.status, TaskStatus::Claimed | TaskStatus::InProgress)
-                        || task.active_claim_id.as_ref() != Some(expected_cid))
-                {
-                    return Err(StoreError::ClaimPreparationChanged);
+                if let Some(expected_cid) = claim_id {
+                    if !matches!(task.status, TaskStatus::Claimed | TaskStatus::InProgress)
+                        || task.active_claim_id.as_ref() != Some(expected_cid)
+                    {
+                        return Err(StoreError::ClaimPreparationChanged);
+                    }
+                    if let Ok(active_claim) = projection::load_claim(conn, expected_cid)
+                        && let Some(claim_host) = active_claim.host_id.as_ref()
+                        && let Some(submit_host) = results
+                            .iter()
+                            .filter_map(|r| r.host_id.as_ref())
+                            .find(|submit_host| *submit_host != claim_host)
+                    {
+                        return Err(StoreError::Transition(
+                            TransitionError::ClaimInvariantFailed {
+                                reason: format!(
+                                    "host {submit_host} cannot submit checks for claim {expected_cid} bound to host {claim_host}"
+                                ),
+                            },
+                        ));
+                    }
                 }
 
                 // Atomically evaluate the R009 3-consecutive-refusal rule strictly scoped to the
@@ -6142,6 +6308,9 @@ impl Store {
                 });
             }
         }
+        if let Some(ref host) = reopen.host {
+            host.validate()?;
+        }
         let target_id = task_id.to_string();
         self.run_locked_mutation(
             &actor,
@@ -6265,6 +6434,21 @@ impl Store {
                         conflict_files,
                         conflict_groups,
                         git_context,
+                        host_id: reopen
+                            .host
+                            .as_ref()
+                            .and_then(|h| h.host_id.clone())
+                            .or_else(|| prev_claim.as_ref().and_then(|c| c.host_id.clone())),
+                        os: reopen
+                            .host
+                            .as_ref()
+                            .and_then(|h| h.os.clone())
+                            .or_else(|| prev_claim.as_ref().and_then(|c| c.os.clone())),
+                        arch: reopen
+                            .host
+                            .as_ref()
+                            .and_then(|h| h.arch.clone())
+                            .or_else(|| prev_claim.as_ref().and_then(|c| c.arch.clone())),
                     }));
                     Some(new_claim_id)
                 } else {

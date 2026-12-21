@@ -200,6 +200,9 @@ fn t112_walk_every_legal_and_illegal_row_in_shared_state_table() {
         next_step: None,
         reused_from_result_id: None,
         duration_ms: 10,
+        host_id: None,
+        os: None,
+        arch: None,
     };
     store
         .commit_automatic_submit_pass(tid, Some(&cid2), vec![pass_data], actor.clone(), ts)
@@ -313,6 +316,9 @@ fn gap_chk_25_three_refusal_rule_blocks_task_releases_lease_and_ignores_could_no
                     next_step: Some("anvil-rs submit --wait".to_owned()),
                     reused_from_result_id: None,
                     duration_ms: 1,
+                    host_id: None,
+                    os: None,
+                    arch: None,
                 },
                 actor.clone(),
                 ts,
@@ -435,6 +441,9 @@ fn gap_trust_4_refuse_accept_failed_checks_and_apply_landed_manual_fallback() {
                 next_step: None,
                 reused_from_result_id: None,
                 duration_ms: 5,
+                host_id: None,
+                os: None,
+                arch: None,
             }],
             actor.clone(),
             ts,
@@ -503,6 +512,9 @@ fn gap_trust_4_refuse_accept_failed_checks_and_apply_landed_manual_fallback() {
                 next_step: None,
                 reused_from_result_id: None,
                 duration_ms: 5,
+                host_id: None,
+                os: None,
+                arch: None,
             }],
             actor.clone(),
             ts,
@@ -608,6 +620,9 @@ fn f07_f08_f09_atomic_block_streak_reset_on_reopen_display_next_and_session_cust
             next_step: None,
             reused_from_result_id: None,
             duration_ms: 10,
+            host_id: None,
+            os: None,
+            arch: None,
         }
     };
     store

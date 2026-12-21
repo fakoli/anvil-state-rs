@@ -176,6 +176,114 @@ define_validated_id! {
     validator = validate_actor_id;
 }
 
+define_validated_id! {
+    /// Validated canonical satellite host identifier (`^[a-z0-9][a-z0-9._-]{0,63}$`, no `..`,
+    /// no trailing `.`, no path separators, no `localhost`, and no embedded secrets; `R002`).
+    pub struct HostId;
+    kind = "HostId";
+    validator = validate_host_id;
+}
+
+impl HostId {
+    /// Normalize a raw machine hostname/label into a validated lowercase [`HostId`].
+    ///
+    /// Trims surrounding whitespace and lowercases ASCII letters before applying strict
+    /// [`HostId::new`] validation (still rejecting path separators, `..`, `localhost`,
+    /// control characters, or embedded secrets fail-closed).
+    pub fn normalize(raw: &str) -> Result<Self, CoreError> {
+        Self::new(raw.trim().to_ascii_lowercase())
+    }
+}
+
+/// Validate an optional host platform label (`os` or `arch`, `1..=32` lowercase `[a-z0-9_-]`).
+pub fn validate_host_platform_label(kind: &'static str, raw: &str) -> Result<String, CoreError> {
+    if raw.is_empty() || raw.len() > 32 {
+        return Err(CoreError::InvalidId {
+            kind,
+            value: raw.to_owned(),
+            reason: "must be 1..=32 characters",
+        });
+    }
+    let mut bytes = raw.bytes();
+    let Some(first) = bytes.next() else {
+        return Err(CoreError::InvalidId {
+            kind,
+            value: raw.to_owned(),
+            reason: "cannot be empty",
+        });
+    };
+    if !(first.is_ascii_lowercase() || first.is_ascii_digit()) {
+        return Err(CoreError::InvalidId {
+            kind,
+            value: raw.to_owned(),
+            reason: "must start with lowercase ASCII alphanumeric",
+        });
+    }
+    if !bytes.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-') {
+        return Err(CoreError::InvalidId {
+            kind,
+            value: raw.to_owned(),
+            reason: "may only contain lowercase ASCII alphanumeric, '_', or '-'",
+        });
+    }
+    Ok(raw.to_owned())
+}
+
+/// Optional additive satellite-host attribution recorded on claims, attempts, and proof
+/// submissions (`v0.7-central-hub:T003`, `R002`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HostAttribution {
+    /// Canonical satellite host identifier, when recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_id: Option<HostId>,
+    /// Optional operating system label (for example, `"linux"`, `"macos"`, `"windows"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub os: Option<String>,
+    /// Optional CPU architecture label (for example, `"x86_64"`, `"aarch64"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arch: Option<String>,
+}
+
+impl HostAttribution {
+    /// Construct a validated [`HostAttribution`] from optional host, OS, and architecture fields.
+    pub fn new(
+        host_id: Option<HostId>,
+        os: Option<String>,
+        arch: Option<String>,
+    ) -> Result<Self, CoreError> {
+        let attribution = Self { host_id, os, arch };
+        attribution.validate()?;
+        Ok(attribution)
+    }
+
+    /// Construct a [`HostAttribution`] for `host_id` tagged with the current binary's `os`/`arch`.
+    pub fn for_current_platform(host_id: HostId) -> Result<Self, CoreError> {
+        Self::new(
+            Some(host_id),
+            Some(std::env::consts::OS.to_ascii_lowercase()),
+            Some(std::env::consts::ARCH.to_ascii_lowercase()),
+        )
+    }
+
+    /// Returns `true` when no attribution fields are populated.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.host_id.is_none() && self.os.is_none() && self.arch.is_none()
+    }
+
+    /// Validate all populated fields fail-closed.
+    pub fn validate(&self) -> Result<(), CoreError> {
+        if let Some(ref os) = self.os {
+            let _ = validate_host_platform_label("HostOs", os)?;
+        }
+        if let Some(ref arch) = self.arch {
+            let _ = validate_host_platform_label("HostArch", arch)?;
+        }
+        Ok(())
+    }
+}
+
 fn validate_prefixed_slug(s: &str, prefix: &str, max_suffix: usize) -> Result<(), &'static str> {
     let Some(suffix) = s.strip_prefix(prefix) else {
         return Err("missing required prefix");
@@ -209,6 +317,40 @@ fn validate_project_id(s: &str) -> Result<(), &'static str> {
     }
     if !bytes.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_') {
         return Err("may only contain lowercase ASCII alphanumeric, '-', or '_'");
+    }
+    Ok(())
+}
+
+fn validate_host_id(s: &str) -> Result<(), &'static str> {
+    if s.is_empty() || s.len() > 64 {
+        return Err("length must be 1..=64");
+    }
+    if s.contains('/') || s.contains('\\') || s.contains(':') || s.contains('@') {
+        return Err("must not contain filesystem path, URI, or userinfo separators");
+    }
+    if s.contains("..") || s.ends_with('.') {
+        return Err("must not contain '..' or end with '.'");
+    }
+    if s == "localhost" || s.ends_with(".localhost") {
+        return Err("must not use forbidden 'localhost' identifier");
+    }
+    if s.chars().any(|c| c.is_control() || is_bidi_control(c)) {
+        return Err("must not contain control or bidi characters");
+    }
+    if crate::redact::contains_secret_literal(s) {
+        return Err("must not contain embedded secret literals");
+    }
+    let mut bytes = s.bytes();
+    let Some(first) = bytes.next() else {
+        return Err("cannot be empty");
+    };
+    if !(first.is_ascii_lowercase() || first.is_ascii_digit()) {
+        return Err("must start with lowercase ASCII alphanumeric");
+    }
+    if !bytes
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return Err("may only contain lowercase ASCII alphanumeric, '-', '_', or '.'");
     }
     Ok(())
 }

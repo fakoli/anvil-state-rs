@@ -32,9 +32,16 @@ use gix::status::{Item as StatusItem, UntrackedFiles};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+pub mod hub_identity;
 pub mod landed;
 pub mod snapshot;
 pub mod worktree;
+
+pub use hub_identity::{
+    DOMAIN_HUB_PROJECT_ID, HubProjectIdentity, HubProjectIdentitySource, MAX_REMOTE_URL_BYTES,
+    derive_hub_project_key, normalize_git_remote_url, resolve_hub_project_identity,
+    resolve_hub_project_identity_from_remote,
+};
 
 pub use landed::{
     DEFAULT_MAX_LANDING_SCAN_COMMITS, LandingCheckRequest, LandingStatus,

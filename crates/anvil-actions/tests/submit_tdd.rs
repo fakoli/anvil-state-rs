@@ -659,6 +659,9 @@ fn r1_f03_f04_fresh_retry_returns_done_and_partial_multi_check_not_checked() {
                 next_step: Some("retry".to_owned()),
                 reused_from_result_id: None,
                 duration_ms: 1,
+                host_id: None,
+                os: None,
+                arch: None,
             },
             ActorId::new("builder-1").expect("actor"),
             Timestamp::now(),
@@ -1018,6 +1021,9 @@ fn r2_f02_stale_claim_id_rejected_on_done_pass_and_displaced_failure() {
         next_step: None,
         reused_from_result_id: None,
         duration_ms: 1,
+        host_id: None,
+        os: None,
+        arch: None,
     };
 
     // R2-F02: `commit_automatic_submit_pass` on Done task MUST reject `Some(&orig_cid)`.
@@ -1052,6 +1058,9 @@ fn r2_f02_stale_claim_id_rejected_on_done_pass_and_displaced_failure() {
         next_step: Some("retry".to_owned()),
         reused_from_result_id: None,
         duration_ms: 1,
+        host_id: None,
+        os: None,
+        arch: None,
     };
     let fail_err = store
         .commit_automatic_submit_failure(

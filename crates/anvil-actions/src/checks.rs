@@ -131,6 +131,8 @@ pub struct CheckRunnerConfig {
     pub pr_status: bool,
     /// Optional explicit `gh` executable override (for deterministic tests); uses `"gh"` on `PATH` when `None`.
     pub gh_program_override: Option<PathBuf>,
+    /// Optional satellite host attribution (`host_id`, `os`, `arch`; `v0.7-central-hub:T003`, `R002`).
+    pub host: anvil_core::HostAttribution,
 }
 
 impl Default for CheckRunnerConfig {
@@ -146,6 +148,7 @@ impl Default for CheckRunnerConfig {
             program_version_override: None,
             pr_status: false,
             gh_program_override: None,
+            host: anvil_core::HostAttribution::default(),
         }
     }
 }
@@ -157,6 +160,7 @@ impl CheckRunnerConfig {
         Self {
             setup_commands: config.worktree_setup_commands.clone(),
             pr_status: config.pr_status,
+            host: config.host_attribution().unwrap_or_default(),
             ..Self::default()
         }
     }
@@ -553,6 +557,9 @@ pub(crate) fn execute_check_locked_no_record(
             next_step: existing.next_step,
             reused_from_result_id: Some(existing.result_id),
             duration_ms: 0,
+            host_id: config.host.host_id.clone(),
+            os: config.host.os.clone(),
+            arch: config.host.arch.clone(),
         };
         return Ok(PreparedCheckResult {
             completed,
@@ -637,6 +644,9 @@ pub(crate) fn execute_check_locked_no_record(
         next_step: judgment.next_step.clone(),
         reused_from_result_id: None,
         duration_ms,
+        host_id: config.host.host_id.clone(),
+        os: config.host.os.clone(),
+        arch: config.host.arch.clone(),
     };
     Ok(PreparedCheckResult {
         completed,
@@ -933,6 +943,9 @@ where
                 next_step: Some(next_step.clone()),
                 reused_from_result_id: None,
                 duration_ms: 0,
+                host_id: config.host.host_id.clone(),
+                os: config.host.os.clone(),
+                arch: config.host.arch.clone(),
             };
             store.record_check_completed(completed, actor.clone(), now)?;
 
@@ -1118,6 +1131,9 @@ fn record_pending_terminal_result(
         next_step,
         reused_from_result_id: None,
         duration_ms: 0,
+        host_id: config.host.host_id.clone(),
+        os: config.host.os.clone(),
+        arch: config.host.arch.clone(),
     };
     store.record_check_completed(completed, actor.clone(), now)?;
     let stored = store
@@ -1253,6 +1269,9 @@ fn run_check_locked(
                 next_step: existing.next_step.clone(),
                 reused_from_result_id: Some(existing.result_id.clone()),
                 duration_ms: 0,
+                host_id: config.host.host_id.clone(),
+                os: config.host.os.clone(),
+                arch: config.host.arch.clone(),
             };
             store.record_check_completed(completed, req.actor.clone(), req.now)?;
         }
@@ -1345,6 +1364,9 @@ fn run_check_locked(
         next_step: judgment.next_step.clone(),
         reused_from_result_id: None,
         duration_ms,
+        host_id: config.host.host_id.clone(),
+        os: config.host.os.clone(),
+        arch: config.host.arch.clone(),
     };
     store.record_check_completed(completed, req.actor.clone(), req.now)?;
 

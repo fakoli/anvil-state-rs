@@ -832,7 +832,7 @@ fn schema_checks_task_priority_revision_and_upgrades_pre_v03_v2_db_additively() 
         .unwrap()
         .count();
     assert_eq!(task_cols, 20);
-    assert_eq!(claim_cols, 22);
+    assert_eq!(claim_cols, 25);
     assert!(
         upgraded
             .execute(

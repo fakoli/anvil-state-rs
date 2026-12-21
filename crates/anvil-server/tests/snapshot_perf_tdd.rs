@@ -503,6 +503,9 @@ fn seed_large_log_store(store: &Store, actor: &ActorId, target_events: u64) -> (
                 output_extract: "ok".to_owned(),
                 next_step: None,
                 reused_from_result_id: None,
+                host_id: None,
+                os: None,
+                arch: None,
             };
             store
                 .commit_automatic_submit_pass(
