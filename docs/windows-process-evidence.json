@@ -8,6 +8,7 @@
     "core_windows_grandchild_timeout_secs": 5,
     "core_windows_grandchild_kill_limit_ms": 12000,
     "cli_submit_timeout_secs": 3,
+    "cli_submit_kill_limit_ms": 12000,
     "tasklist_poll_limit_secs": 2
   },
   "required_scenarios": [

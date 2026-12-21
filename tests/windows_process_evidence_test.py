@@ -30,8 +30,17 @@ EXPECTED_BOUNDS = {
     "core_windows_grandchild_timeout_secs": 5,
     "core_windows_grandchild_kill_limit_ms": 12000,
     "cli_submit_timeout_secs": 3,
+    "cli_submit_kill_limit_ms": 12000,
     "tasklist_poll_limit_secs": 2,
 }
+
+
+def _is_strict_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _is_strict_number(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
 
 
 def _unique_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -111,7 +120,7 @@ def validate_windows_process_evidence(doc: dict[str, Any]) -> dict[str, Any]:
         if not run.get("run_id") or not run.get("job_id") or not run.get("head_sha"):
             raise ValueError("Native Windows run must record run_id, job_id, and head_sha")
         attempt = run.get("attempt")
-        if not isinstance(attempt, int) or attempt < 1:
+        if not _is_strict_int(attempt) or attempt < 1:
             raise ValueError("Native Windows run must record integer attempt >= 1")
         if attempt != 1:
             raise ValueError("A retry attempt alone cannot qualify as a clean first-attempt pass")
@@ -137,24 +146,31 @@ def validate_windows_process_evidence(doc: dict[str, Any]) -> dict[str, Any]:
                 verified_scenarios.add(name)
                 continue
 
+            if name not in TIMEOUT_SCENARIOS:
+                raise ValueError(f"Unhandled scenario: {name!r}")
+
             # Timeout teardown scenarios
             if item.get("setup_status") != "complete":
                 raise ValueError(f"{name} must have setup_status='complete', got {item.get('setup_status')!r}")
             if item.get("timed_out") is not True:
                 raise ValueError(f"{name} must record timed_out=true")
-            if item.get("exit_code") != -1:
+            exit_code = item.get("exit_code")
+            if not _is_strict_int(exit_code) or exit_code != -1:
                 raise ValueError(f"{name} must record exit_code=-1 on timeout")
-            if item.get("survivor_count") != 0:
-                raise ValueError(f"{name} must have survivor_count=0, got {item.get('survivor_count')!r}")
+            survivor_count = item.get("survivor_count")
+            if not _is_strict_int(survivor_count) or survivor_count != 0:
+                raise ValueError(f"{name} must have survivor_count=0, got {survivor_count!r}")
             pid_count = item.get("pid_count")
             expected_pids = 1 if name == "core_orphaned_grandchild_timeout" else 2
-            if pid_count != expected_pids:
+            if not _is_strict_int(pid_count) or pid_count != expected_pids:
                 raise ValueError(f"{name} expected pid_count={expected_pids}, got {pid_count!r}")
             duration_ms = item.get("duration_ms")
-            if not isinstance(duration_ms, (int, float)) or duration_ms <= 0:
+            if not _is_strict_number(duration_ms) or duration_ms <= 0:
                 raise ValueError(f"{name} must record positive duration_ms")
             if name.startswith("core_") and duration_ms >= EXPECTED_BOUNDS["core_windows_grandchild_kill_limit_ms"]:
                 raise ValueError(f"{name} exceeded core kill bound: {duration_ms}ms")
+            if name == "cli_submit_windows_process_tree_timeout" and duration_ms >= EXPECTED_BOUNDS["cli_submit_kill_limit_ms"]:
+                raise ValueError(f"{name} exceeded CLI kill bound: {duration_ms}ms")
             verified_scenarios.add(name)
 
     missing = sorted(REQUIRED_SCENARIOS - verified_scenarios)
@@ -260,6 +276,26 @@ class WindowsProcessEvidenceTests(unittest.TestCase):
         slow_doc["runs"][0]["scenarios"][1]["duration_ms"] = 12500
         with self.assertRaisesRegex(ValueError, "exceeded core kill bound"):
             validate_windows_process_evidence(slow_doc)
+
+        slow_cli_doc = self._qualified_fixture()
+        slow_cli_doc["runs"][0]["scenarios"][3]["duration_ms"] = 12500
+        with self.assertRaisesRegex(ValueError, "exceeded CLI kill bound"):
+            validate_windows_process_evidence(slow_cli_doc)
+
+        bool_attempt_doc = self._qualified_fixture()
+        bool_attempt_doc["runs"][0]["attempt"] = True
+        with self.assertRaisesRegex(ValueError, "integer attempt"):
+            validate_windows_process_evidence(bool_attempt_doc)
+
+        bool_survivor_doc = self._qualified_fixture()
+        bool_survivor_doc["runs"][0]["scenarios"][1]["survivor_count"] = False
+        with self.assertRaisesRegex(ValueError, "survivor_count=0"):
+            validate_windows_process_evidence(bool_survivor_doc)
+
+        bool_duration_doc = self._qualified_fixture()
+        bool_duration_doc["runs"][0]["scenarios"][1]["duration_ms"] = True
+        with self.assertRaisesRegex(ValueError, "positive duration_ms"):
+            validate_windows_process_evidence(bool_duration_doc)
 
         relaxed_doc = copy.deepcopy(self._qualified_fixture())
         relaxed_doc["timeout_bounds"]["cli_submit_timeout_secs"] = 10

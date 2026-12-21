@@ -633,6 +633,7 @@ exit /b 1\r\n";
             assert!(ok, "bootstrap {args:?} failed: {resp}");
         }
 
+        let submit_started = Instant::now();
         let (submit_ok, submit_json) = run_cli(
             &state_dir,
             &work_dir,
@@ -650,6 +651,7 @@ exit /b 1\r\n";
             ],
             &[("PATH", shim_path.as_str())],
         );
+        let submit_elapsed_ms = submit_started.elapsed().as_millis();
         assert!(
             !submit_ok,
             "timed-out submit must fail closed on Windows: {submit_json}"
@@ -662,7 +664,7 @@ exit /b 1\r\n";
                     assert_windows_process_terminated(pid);
                 }
                 eprintln!(
-                    "WINDOWS_PROCESS_EVIDENCE_JSON={{\"scenario\":\"cli_submit_windows_process_tree_timeout\",\"timed_out\":true,\"exit_code\":-1,\"pid_count\":{},\"setup_status\":\"complete\",\"survivor_count\":0}}",
+                    "WINDOWS_PROCESS_EVIDENCE_JSON={{\"scenario\":\"cli_submit_windows_process_tree_timeout\",\"timed_out\":true,\"exit_code\":-1,\"duration_ms\":{submit_elapsed_ms},\"pid_count\":{},\"setup_status\":\"complete\",\"survivor_count\":0}}",
                     pid_list.len()
                 );
             }
