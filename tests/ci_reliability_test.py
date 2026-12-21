@@ -627,7 +627,30 @@ class LinuxReleaseSloRunnerTests(unittest.TestCase):
         self.assertEqual(over["diagnostics"][0]["claim_ms"], 260.5)
         self.assertEqual(len(over["over_budget_breaches"]), 1)
 
-        # 3. Complete pass (including --nocapture interleaved output) sets ok=True and critical_phase='none'.
+        # 3. Ignored expected test must fail closed even when returncode=0.
+        ignored = ci_reliability.analyze_selected_test_output(
+            "test test_alpha ... ok\ntest test_beta ... ignored, skipped\n",
+            expected_tests=expected,
+            returncode=0,
+            elapsed_ms=120,
+        )
+        self.assertFalse(ignored["ok"])
+        self.assertEqual(ignored["ignored_tests"], ["test_beta"])
+        self.assertEqual(ignored["missing_tests"], ["test_beta"])
+        self.assertEqual(ignored["critical_phase"], "command")
+
+        # 4. Breach-only output (returncode=0 with budget breach line) must fail closed.
+        breach_only = ci_reliability.analyze_selected_test_output(
+            "test test_alpha ... ok\nphase=command:status exceeded budget: observed=260.00 ms >= budget=250 ms\ntest test_beta ... ok\n",
+            expected_tests=expected,
+            returncode=0,
+            elapsed_ms=150,
+        )
+        self.assertFalse(breach_only["ok"])
+        self.assertEqual(len(breach_only["over_budget_breaches"]), 1)
+        self.assertEqual(breach_only["critical_phase"], "command")
+
+        # 5. Complete pass (including --nocapture interleaved output) sets ok=True and critical_phase='none'.
         clean = ci_reliability.analyze_selected_test_output(
             "test test_alpha ... ok\ntest test_beta ... diagnostic line\nok\n",
             expected_tests=expected,

@@ -1032,6 +1032,7 @@ def analyze_selected_test_output(
     executed: set[str] = set()
     passed: set[str] = set()
     failed: set[str] = set()
+    ignored: set[str] = set()
     diagnostics: list[dict[str, Any]] = []
     breaches: list[str] = []
     active_nocapture_test: str | None = None
@@ -1043,11 +1044,14 @@ def analyze_selected_test_output(
         match = TEST_RESULT_RE.match(line)
         if match:
             name = match.group(1)
-            executed.add(name)
             if line.endswith("... ok"):
+                executed.add(name)
                 passed.add(name)
             elif line.endswith("... FAILED"):
+                executed.add(name)
                 failed.add(name)
+            elif "... ignored" in line:
+                ignored.add(name)
             active_nocapture_test = None
             continue
         start_match = TEST_NOCAPTURE_START_RE.match(line)
@@ -1060,6 +1064,10 @@ def analyze_selected_test_output(
                 passed.add(active_nocapture_test)
             else:
                 failed.add(active_nocapture_test)
+            active_nocapture_test = None
+            continue
+        if active_nocapture_test is not None and line.startswith("ignored"):
+            ignored.add(active_nocapture_test)
             active_nocapture_test = None
             continue
         for prefix, kind in (
@@ -1082,14 +1090,19 @@ def analyze_selected_test_output(
     extra_failed = sorted(failed - expected_set)
     all_failed = sorted(failed)
 
-    if returncode == 0 and not missing and not all_failed:
+    ok = (
+        returncode == 0
+        and expected_set.issubset(passed)
+        and not all_failed
+        and not breaches
+    )
+    if ok:
         critical_phase = "none"
     elif not executed and returncode != 0:
         critical_phase = "setup"
     else:
         critical_phase = "command"
 
-    ok = returncode == 0 and not missing and not all_failed
     return {
         "schema_version": SCHEMA_VERSION,
         "mode": "linux_release_slo",
@@ -1102,6 +1115,7 @@ def analyze_selected_test_output(
         "executed_count": len(executed & expected_set),
         "expected_tests": list(expected_tests),
         "passed_tests": sorted(passed & expected_set),
+        "ignored_tests": sorted(ignored & expected_set),
         "failed_tests": failed_expected + extra_failed,
         "missing_tests": missing,
         "diagnostics": diagnostics,
