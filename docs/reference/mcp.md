@@ -78,3 +78,13 @@ Always call `show_prd` first to capture `revision` and `source_sha256`, then pas
   "expected_digest": "<sha256-from-show-prd>"
 }
 ```
+
+## Central Hub mode forwarding
+
+When Central Hub mode is enabled via `--server`, `ANVIL_RS_SERVER`, or operator-only `server` in `$ANVIL_RS_HOME/config.yaml`, `anvil-rs mcp` keeps its local stdio transport and forwards all 12 tools asynchronously through `crates/anvil-remote`:
+
+- Local Git worktree isolation and `submit` verification commands still execute locally on the satellite machine while claims, conflict locks, and proof receipts commit to the Hub.
+- Unreachable or unauthorized Hub calls fail closed with typed errors (`hub_unreachable`, `hub_auth_failed`, `lease_expired`, `host_custody_mismatch`) and never create fallback local `.anvil-rs/` state.
+- Unsupported Hub-mode modifiers (`get_task` with `timeline: true`, `get_packet` with `renew`, `apply` with `claim`/`no_complete`/`landed`, and non-completion `submit` categories or check-contract overrides) fail closed with explicit unsupported-mode errors.
+
+See [Central Hub Mode](../hub-mode.md) for full operator configuration and troubleshooting.

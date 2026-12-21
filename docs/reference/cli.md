@@ -23,6 +23,9 @@ Pass global flags before or after the subcommand:
 | `--prd <PRD>` | Target PRD partition (`feature-x`, `PRD-feature-x`, or `default`; `ANVIL_PRD`). |
 | `--actor <ACTOR>` | Explicit actor identifier (`--actor > ANVIL_ACTOR > ANVIL_GATE_ACTOR > derived`). |
 | `--session-tag <TAG>` | Session tag distinguishing concurrent loops sharing one checkout (`ANVIL_SESSION_TAG`). |
+| `--server <URL>` | Opt-in Central Hub server origin (`https://hub.example.test` or loopback `http://127.0.0.1:<port>`; `ANVIL_RS_SERVER`). |
+| `--api-key-file <PATH>` | Path to an owner-private (`0600`) file holding the Central Hub Bearer API key (`ANVIL_RS_API_KEY_FILE`). |
+| `--host-id <ID>` | Stable operator host identifier attributed to Central Hub claims and proof receipts (`ANVIL_RS_HOST_ID`). |
 | `--json` | Emit one canonical JSON envelope `{"ok", "command", "data" | "error"}`. |
 | `--full` | Opt into verbose/unbounded JSON payloads instead of compact bounded defaults. |
 
@@ -126,3 +129,7 @@ anvil-rs stats \
 ```
 
 See [Delivery Timeline & Opt-In Delivery Report](../delivery-timeline.md) for provenance rules, occupancy math, and hard byte/item bounds.
+
+## Central Hub mode
+
+When `--server`, `ANVIL_RS_SERVER`, or operator-only `server` in `$ANVIL_RS_HOME/config.yaml` is set, everyday commands (`status`, `next`, `list`, `show`, `packet`, `add`, `plan`, `prd`, `claim`, `submit`, `apply`, `release`, `ask`, `answer`) route through `crates/anvil-remote` to the Central Hub while running Git worktrees and verification commands locally. Local administrative commands (`init`, `snapshot`, `stats`, and `show --timeline`) run on the Hub host and fail closed in satellite Hub mode. See [Central Hub Mode](../hub-mode.md).

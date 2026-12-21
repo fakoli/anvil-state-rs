@@ -28,6 +28,9 @@ capture_evidence: true
 | `project_id` | `string` | Validated lowercase project slug. |
 | `project_name` | `string` | Human-readable project display name. |
 | `state_layout` | `home \| local` | Default `home` (`~/.anvil-rs/workspaces/<key>/.anvil-rs/`); `local` stores state in `<repo>/.anvil-rs/`. |
+| `hub_project` | `string` | Optional explicit canonical Central Hub project key overriding Git remote URL derivation. |
+| `host_id` | `string` | Optional stable operator host identifier (`^[a-z0-9][a-z0-9._-]{0,63}$`) attributed to claims, checks, and evidence. In Hub mode, `host_id` is read only from operator-scoped config (`$ANVIL_RS_HOME/config.yaml`), `--host-id`, or `ANVIL_RS_HOST_ID` (never repo-tracked `.anvil-rs/config.yaml`). |
+| `require_pushed_commit` | `boolean` | When `true` on a Hub project, requires the reviewed evidence commit SHA to exist on a Git remote before `apply --approve` (default `false`). |
 | `default_lease_secs` | `integer` | Default claim lease duration in seconds (`14400` = 4 hours). |
 | `max_command_timeout_secs` | `integer` | Per-command wall-clock timeout in seconds during `submit` verification. |
 | `capture_evidence` | `boolean` | Controls whether hooks capture command verification evidence automatically. |
@@ -44,6 +47,9 @@ To prevent untrusted repositories from executing arbitrary commands on an operat
 | `review_scope` | `labelled \| all` | Controls whether `review_command` runs on labelled tasks (`labelled`, default) or every completion (`all`). |
 | `closing_reviewer` | `string` | Owner-configured closing reviewer (`"<program> <model> <effort>"`). |
 | `pr_status` | `boolean` | When `true`, posts commit status via the installed `gh` CLI (default `false`). |
+| `server` | `string` | Central Hub server origin (`https://hub.example.test` or loopback `http://127.0.0.1:<port>`); refused in repo-tracked config. |
+| `api_key_file` | `string` | Path to an owner-private (`0600`) Bearer API key file for Central Hub mode; refused in repo-tracked config. |
+| `api_key_env` | `string` | Custom environment variable name holding the Central Hub Bearer API key (default `ANVIL_RS_API_KEY`); refused in repo-tracked config. |
 
 ## Environment variables
 
@@ -69,3 +75,9 @@ To prevent untrusted repositories from executing arbitrary commands on an operat
 | `ANVIL_WEB_API_KEY` / `ANVIL_WEB_API_KEY_FILE` | Bearer token or owner-private (`0600`) key file for `--auth-mode api-key`. |
 | `ANVIL_WEB_TAILSCALE_ALLOWED_USERS` | Allowlisted `Tailscale-User-Login` principals for `--auth-mode tailscale`. |
 | `ANVIL_WEB_TRUSTED_PROXY_IPS` | Trusted proxy peer IPs for `--auth-mode tailscale`. |
+| `ANVIL_RS_SERVER` | Central Hub server origin URL (`--server`; HTTPS required for non-loopback hosts). |
+| `ANVIL_RS_API_KEY` | Central Hub Bearer API key token (used when `--api-key-file` / `ANVIL_RS_API_KEY_FILE` is not set). |
+| `ANVIL_RS_API_KEY_FILE` | Path to an owner-private (`0600`) Central Hub Bearer API key file (`--api-key-file`). |
+| `ANVIL_RS_HOST_ID` | Operator host identifier attributed to Central Hub claims and proof receipts (`--host-id`). |
+
+See [Central Hub Mode](../hub-mode.md) for satellite setup, security boundaries, and error recovery.
