@@ -193,3 +193,60 @@ fix:
   `sidecar_lock_drop_unlocks_even_when_open_file_description_is_duplicated`
   passed on attempt 1. A single clean run does not yet complete a 5-run review
   window.
+
+## Latency & Large-Log Diagnostics (T005)
+
+### Running the locked Linux release SLO gate
+
+Run the exact Linux release SLO step from `.github/workflows/ci.yml` locally
+with identical Cargo build settings (`CARGO_PROFILE_RELEASE_LTO=false`,
+`CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16`) and all nine serial `--exact
+--test-threads=1 --nocapture` selectors:
+
+```sh
+python3 scripts/ci_reliability.py --linux-release
+```
+
+The runner parses interleaved `--nocapture` output and fails closed if any of
+the nine selected tests is missing (`missing_tests != []`), fails, or breaches a
+latency budget.
+
+### Setup separation and contractual thresholds
+
+- **`crates/anvil-cli/tests/mcp_cli_tdd.rs`**: Pre-creates all 61 linked
+  worktree checkouts during the timed `setup` phase before spawning the warm
+  `anvil-rs mcp` stdio process (`launch`), preventing interleaved
+  `git worktree add` filesystem contention from distorting contractual MCP
+  round-trip measurements. Preserves all contractual limits (`60` measured
+  rounds + `1` warmup, nearest-rank p95, debug combined p95 `< 25 ms`, release
+  combined and per-operation p95 `< 20 ms`, per-operation median `< 20 ms`) and
+  adds a deterministic over-budget control
+  (`latency_over_budget_control_identifies_phase_and_retains_sample`).
+- **`crates/anvil-cli/tests/large_log_tdd.rs`**: Separates `setup_seed_ms`
+  (seeding `>= 50,000` genuine events through public `Store` APIs) from the
+  contractual `status`, `next`, and `claim` CLI measurements (`< 250 ms` each),
+  emits `LARGE_LOG_DIAGNOSTIC_JSON`, and adds a deterministic over-budget
+  control (`large_log_over_budget_control_identifies_phase_and_retains_sample`).
+- **Platform exemptions preserved**: macOS and Windows retain their two
+  existing Linux-calibrated write-fsync skips
+  (`large_log_50k_events_cli_status_next_claim_under_250ms` and
+  `mcp_stdio_warm_round_trip_latency_stays_under_20ms_p95`) while Linux
+  enforces all nine release SLO gates serially.
+
+### Recorded first-attempt measurements (Linux)
+
+| Check | Mode | Setup / Launch | Measured contractual result | Budget | Outcome |
+| --- | --- | --- | --- | --- | --- |
+| `mcp_cli_tdd` (`mcp_stdio_warm_round_trip_latency_stays_under_20ms_p95`) | Isolated debug | `setup=403.48 ms`, `launch=4.89 ms` | `combined_p95=20.08 ms` (`status=17.56`, `claim=20.15`, `get_task=8.02`, `submit=24.35`) | `< 25.0 ms` | Pass |
+| `mcp_cli_tdd` (`mcp_stdio_warm_round_trip_latency_stays_under_20ms_p95`) | Locked `--linux-release` | `setup=340.51 ms`, `launch=1.91 ms` | `combined_p95=7.47 ms` (`status=7.44`, `claim=6.74`, `get_task=1.69`, `submit=8.33`) | `< 20.0 ms` | Pass |
+| `large_log_tdd` (`50,881` events) | Normal debug suite | `setup_seed=8281.37 ms` | `status=69.07 ms`, `next=20.58 ms`, `claim=245.90 ms` | `< 250 ms` | Pass |
+| `large_log_tdd` (`50,881` events) | Locked `--linux-release` | `setup_seed=1807.58 ms` | `status=20.42 ms`, `next=8.79 ms`, `claim=149.54 ms` | `< 250 ms` | Pass |
+| All 9 Linux release SLO selectors | Locked `--linux-release` | `9/9` executed | `0` missing, `0` failed, `7445 ms` warm total | All 9 gates | Pass |
+
+**Remaining variation note**: Unoptimized debug `large_log_tdd` `claim` runs
+close to the 250 ms ceiling (`245.90 ms` debug vs. `149.54 ms` release) due to
+unoptimized `gix` + SQLite worktree/claim work in debug builds; CI continues to
+enforce this gate under `--release --test-threads=1` and skip it in debug.
+Shared-runner disk I/O jitter on hosted runners remains an observed external
+variable; any breach retains its exact `phase=command:<op>` and sample values
+in the failure report.

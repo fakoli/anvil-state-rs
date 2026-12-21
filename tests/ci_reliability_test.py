@@ -585,5 +585,59 @@ class InventoryRedactionAndCliTests(unittest.TestCase):
             self.assertFalse(window["proves_fix"])
 
 
+class LinuxReleaseSloRunnerTests(unittest.TestCase):
+    def test_linux_release_selectors_match_ci_workflow(self) -> None:
+        ci_text = (Path(__file__).resolve().parents[1] / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        self.assertIn('CARGO_PROFILE_RELEASE_LTO: "false"', ci_text)
+        self.assertIn('CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"', ci_text)
+        for test_name in ci_reliability.LINUX_RELEASE_SLO_TESTS:
+            self.assertIn(test_name, ci_text, f"selector missing from ci.yml: {test_name}")
+
+    def test_analyze_selected_test_output_fails_when_any_test_is_missing_or_over_budget(self) -> None:
+        expected = ("test_alpha", "test_beta")
+        # 1. Silent 0-matched or partial-matched run must fail closed even on returncode=0.
+        partial = ci_reliability.analyze_selected_test_output(
+            "test test_alpha ... ok\n",
+            expected_tests=expected,
+            returncode=0,
+            elapsed_ms=100,
+        )
+        self.assertFalse(partial["ok"])
+        self.assertEqual(partial["missing_tests"], ["test_beta"])
+        self.assertEqual(partial["critical_phase"], "command")
+
+        # 2. Over-budget failure retains diagnostic JSON and redacted breach line.
+        over = ci_reliability.analyze_selected_test_output(
+            "\n".join(
+                [
+                    "test test_alpha ... ok",
+                    'LARGE_LOG_DIAGNOSTIC_JSON={"events":50000,"setup_seed_ms":1200.0,"status_ms":12.0,"next_ms":14.0,"claim_ms":260.5,"budget_ms":250}',
+                    "phase=command:claim exceeded budget: observed=260.50 ms >= budget=250 ms (events=50000)",
+                    "test test_beta ... FAILED",
+                ]
+            ),
+            expected_tests=expected,
+            returncode=101,
+            elapsed_ms=500,
+        )
+        self.assertFalse(over["ok"])
+        self.assertEqual(over["failed_tests"], ["test_beta"])
+        self.assertEqual(over["critical_phase"], "command")
+        self.assertEqual(len(over["diagnostics"]), 1)
+        self.assertEqual(over["diagnostics"][0]["claim_ms"], 260.5)
+        self.assertEqual(len(over["over_budget_breaches"]), 1)
+
+        # 3. Complete pass (including --nocapture interleaved output) sets ok=True and critical_phase='none'.
+        clean = ci_reliability.analyze_selected_test_output(
+            "test test_alpha ... ok\ntest test_beta ... diagnostic line\nok\n",
+            expected_tests=expected,
+            returncode=0,
+            elapsed_ms=250,
+        )
+        self.assertTrue(clean["ok"])
+        self.assertEqual(clean["critical_phase"], "none")
+        self.assertEqual(clean["missing_tests"], [])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -13,9 +13,12 @@ import argparse
 from collections import defaultdict
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
+import subprocess
 import sys
+import time
 from typing import Any
 
 sys.dont_write_bytecode = True
@@ -32,6 +35,54 @@ DEFAULT_BASELINE = BUILD_VERIFICATION_DIR / "baseline.json"
 DEFAULT_SUMMARY = BUILD_VERIFICATION_DIR / "summary.json"
 DEFAULT_MIN_WINDOW = 5
 
+LINUX_RELEASE_SLO_ENV = {
+    "CARGO_PROFILE_RELEASE_LTO": "false",
+    "CARGO_PROFILE_RELEASE_CODEGEN_UNITS": "16",
+}
+LINUX_RELEASE_SLO_TESTS = (
+    "cli_tdd_retained_commands_cold_start_and_end_to_end",
+    "cli_tdd_batched_plan_ready_1000_tasks_under_1000ms_and_replay_identical",
+    "large_log_50k_events_cli_status_next_claim_under_250ms",
+    "large_log_50k_events_snapshot_returns_complete_board_state_under_50ms",
+    "mcp_stdio_warm_round_trip_latency_stays_under_20ms_p95",
+    "serve_cli_tdd_1000_task_snapshot_and_non_server_cli_hook_fast_path",
+    "server_tdd_plan_confirm_1000_tasks_batches_atomically_under_1000ms_with_replay_parity",
+    "store_tdd_batched_writes_preserve_byte_identical_hash_chain_and_replay_equivalence_at_1000_tasks",
+    "thousand_task_snapshot_returns_complete_board_state_under_50ms_without_temp_dbs",
+)
+LINUX_RELEASE_SLO_CMD = (
+    "cargo",
+    "test",
+    "--locked",
+    "--release",
+    "--no-fail-fast",
+    "-p",
+    "anvil-cli",
+    "-p",
+    "anvil-server",
+    "-p",
+    "anvil-store",
+    "--test",
+    "cli_tdd",
+    "--test",
+    "large_log_tdd",
+    "--test",
+    "mcp_cli_tdd",
+    "--test",
+    "serve_cli_tdd",
+    "--test",
+    "server_tdd",
+    "--test",
+    "snapshot_perf_tdd",
+    "--test",
+    "store_tdd",
+    "--",
+    "--exact",
+    "--test-threads=1",
+    "--nocapture",
+    *LINUX_RELEASE_SLO_TESTS,
+)
+
 CRITICAL_PHASES = ("scheduling", "setup", "launch", "command", "cleanup")
 VALID_PHASES = frozenset((*CRITICAL_PHASES, "none", "unknown"))
 VALID_OS = frozenset(build_run.PLATFORMS)
@@ -43,6 +94,7 @@ NON_CLEAN_CONCLUSIONS = frozenset(
 ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 LOG_TIMESTAMP_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z\s+")
 TEST_RESULT_RE = re.compile(r"^test (.+?) \.\.\. (?:ok|FAILED|ignored.*)$")
+TEST_NOCAPTURE_START_RE = re.compile(r"^test ([A-Za-z0-9_:]+) \.\.\.(?:\s|$)")
 RELEASE_PROFILE_RE = re.compile(r"Finished `release` profile|Finished release \[")
 
 # Public-safe diagnostic redaction patterns (personal paths, tailnet names, localhost).
@@ -969,6 +1021,137 @@ def summarize_observations(
     }
 
 
+def analyze_selected_test_output(
+    combined_output: str,
+    *,
+    expected_tests: tuple[str, ...] = LINUX_RELEASE_SLO_TESTS,
+    returncode: int = 0,
+    elapsed_ms: int = 0,
+) -> dict[str, Any]:
+    """Verify every selected test ran and extract redacted phase/diagnostic samples."""
+    executed: set[str] = set()
+    passed: set[str] = set()
+    failed: set[str] = set()
+    diagnostics: list[dict[str, Any]] = []
+    breaches: list[str] = []
+    active_nocapture_test: str | None = None
+
+    for raw_line in combined_output.splitlines():
+        line = ANSI_RE.sub("", raw_line).replace("\r", "").strip()
+        if not line:
+            continue
+        match = TEST_RESULT_RE.match(line)
+        if match:
+            name = match.group(1)
+            executed.add(name)
+            if line.endswith("... ok"):
+                passed.add(name)
+            elif line.endswith("... FAILED"):
+                failed.add(name)
+            active_nocapture_test = None
+            continue
+        start_match = TEST_NOCAPTURE_START_RE.match(line)
+        if start_match:
+            active_nocapture_test = start_match.group(1)
+            continue
+        if active_nocapture_test is not None and line in ("ok", "FAILED"):
+            executed.add(active_nocapture_test)
+            if line == "ok":
+                passed.add(active_nocapture_test)
+            else:
+                failed.add(active_nocapture_test)
+            active_nocapture_test = None
+            continue
+        for prefix, kind in (
+            ("MCP_LATENCY_DIAGNOSTIC_JSON=", "mcp_latency"),
+            ("LARGE_LOG_DIAGNOSTIC_JSON=", "large_log"),
+        ):
+            if line.startswith(prefix):
+                try:
+                    payload = parse_json_strict(line[len(prefix) :])
+                except ValueError:
+                    continue
+                if isinstance(payload, dict):
+                    diagnostics.append({"kind": kind, **payload})
+        if "exceeded budget:" in line or "phase=command:" in line:
+            breaches.append(redact_diagnostic_text(line))
+
+    expected_set = set(expected_tests)
+    missing = sorted(expected_set - executed)
+    failed_expected = sorted(failed & expected_set)
+    extra_failed = sorted(failed - expected_set)
+    all_failed = sorted(failed)
+
+    if returncode == 0 and not missing and not all_failed:
+        critical_phase = "none"
+    elif not executed and returncode != 0:
+        critical_phase = "setup"
+    else:
+        critical_phase = "command"
+
+    ok = returncode == 0 and not missing and not all_failed
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "mode": "linux_release_slo",
+        "ok": ok,
+        "returncode": returncode,
+        "elapsed_ms": elapsed_ms,
+        "critical_phase": critical_phase,
+        "env": dict(LINUX_RELEASE_SLO_ENV),
+        "expected_count": len(expected_tests),
+        "executed_count": len(executed & expected_set),
+        "expected_tests": list(expected_tests),
+        "passed_tests": sorted(passed & expected_set),
+        "failed_tests": failed_expected + extra_failed,
+        "missing_tests": missing,
+        "diagnostics": diagnostics,
+        "over_budget_breaches": breaches,
+    }
+
+
+def run_linux_release_slo(*, repo_root: Path = ROOT) -> dict[str, Any]:
+    """Execute the exact Linux release SLO gate from .github/workflows/ci.yml and assert all 9 tests ran."""
+    env = dict(os.environ)
+    env.update(LINUX_RELEASE_SLO_ENV)
+    started = time.monotonic()
+    try:
+        proc = subprocess.run(
+            list(LINUX_RELEASE_SLO_CMD),
+            cwd=repo_root,
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            check=False,
+        )
+    except OSError as err:
+        elapsed_ms = round((time.monotonic() - started) * 1000)
+        return {
+            "schema_version": SCHEMA_VERSION,
+            "mode": "linux_release_slo",
+            "ok": False,
+            "returncode": -1,
+            "elapsed_ms": elapsed_ms,
+            "critical_phase": "launch",
+            "env": dict(LINUX_RELEASE_SLO_ENV),
+            "expected_count": len(LINUX_RELEASE_SLO_TESTS),
+            "executed_count": 0,
+            "expected_tests": list(LINUX_RELEASE_SLO_TESTS),
+            "passed_tests": [],
+            "failed_tests": [],
+            "missing_tests": list(LINUX_RELEASE_SLO_TESTS),
+            "diagnostics": [],
+            "over_budget_breaches": [redact_diagnostic_text(f"launch failed: {err}")],
+        }
+    elapsed_ms = round((time.monotonic() - started) * 1000)
+    return analyze_selected_test_output(
+        proc.stdout or "",
+        expected_tests=LINUX_RELEASE_SLO_TESTS,
+        returncode=proc.returncode,
+        elapsed_ms=elapsed_ms,
+    )
+
+
 def build_default_report(
     *,
     baseline_path: Path = DEFAULT_BASELINE,
@@ -1059,12 +1242,22 @@ def main(argv: list[str] | None = None) -> int:
         help="Do not require an ordinary CI job in the clean-window check",
     )
     parser.add_argument(
+        "--linux-release",
+        action="store_true",
+        help="Run the exact locked Linux release SLO step from .github/workflows/ci.yml and assert all 9 tests ran",
+    )
+    parser.add_argument(
         "--format",
         choices=("json", "summary"),
         default="json",
         help="Output format (default: json)",
     )
     args = parser.parse_args(argv)
+
+    if args.linux_release:
+        slo_result = run_linux_release_slo(repo_root=ROOT)
+        print(json.dumps(slo_result, indent=2, allow_nan=False))
+        return 0 if slo_result["ok"] else 1
 
     if args.parse_log is not None:
         inventory = extract_test_inventory(args.parse_log.read_text(encoding="utf-8", errors="replace"))
