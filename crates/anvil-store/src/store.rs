@@ -234,6 +234,7 @@ pub struct ReopenClaimInput {
     pub session_id: Option<String>,
     pub branch: Option<String>,
     pub git_context: Option<ClaimGitContext>,
+    pub host: Option<anvil_core::HostAttribution>,
 }
 
 fn validate_check_completed_data(data: &CheckCompletedData) -> Result<(), StoreError> {
@@ -241,6 +242,12 @@ fn validate_check_completed_data(data: &CheckCompletedData) -> Result<(), StoreE
         return Err(StoreError::InvalidCheckResult {
             reason: "result_id must be non-empty".to_owned(),
         });
+    }
+    if let Some(os) = data.os.as_deref() {
+        anvil_core::validate_host_platform_label("HostOs", os)?;
+    }
+    if let Some(arch) = data.arch.as_deref() {
+        anvil_core::validate_host_platform_label("HostArch", arch)?;
     }
     data.reuse_inputs
         .validate()
@@ -5981,6 +5988,20 @@ impl Store {
                         if task.active_claim_id.as_ref() != Some(expected_cid) {
                             return Err(StoreError::ClaimPreparationChanged);
                         }
+                        if let Ok(active_claim) = projection::load_claim(conn, expected_cid)
+                            && let Some(claim_host) = active_claim.host_id.as_ref()
+                            && let Some(submit_host) =
+                                results.iter().find_map(|r| r.host_id.as_ref())
+                            && claim_host != submit_host
+                        {
+                            return Err(StoreError::Transition(
+                                TransitionError::ClaimInvariantFailed {
+                                    reason: format!(
+                                        "host {submit_host} cannot submit checks for claim {expected_cid} bound to host {claim_host}"
+                                    ),
+                                },
+                            ));
+                        }
                         for data in results {
                             payloads.push(EventPayload::CheckCompleted(data));
                         }
@@ -6104,11 +6125,25 @@ impl Store {
                     referenced_check_ids.insert(pending.check_id.as_str());
                 }
                 verify_pending_checks_not_cancelled(conn, task_id, &referenced_check_ids)?;
-                if let Some(expected_cid) = claim_id
-                    && (!matches!(task.status, TaskStatus::Claimed | TaskStatus::InProgress)
-                        || task.active_claim_id.as_ref() != Some(expected_cid))
-                {
-                    return Err(StoreError::ClaimPreparationChanged);
+                if let Some(expected_cid) = claim_id {
+                    if !matches!(task.status, TaskStatus::Claimed | TaskStatus::InProgress)
+                        || task.active_claim_id.as_ref() != Some(expected_cid)
+                    {
+                        return Err(StoreError::ClaimPreparationChanged);
+                    }
+                    if let Ok(active_claim) = projection::load_claim(conn, expected_cid)
+                        && let Some(claim_host) = active_claim.host_id.as_ref()
+                        && let Some(submit_host) = results.iter().find_map(|r| r.host_id.as_ref())
+                        && claim_host != submit_host
+                    {
+                        return Err(StoreError::Transition(
+                            TransitionError::ClaimInvariantFailed {
+                                reason: format!(
+                                    "host {submit_host} cannot submit checks for claim {expected_cid} bound to host {claim_host}"
+                                ),
+                            },
+                        ));
+                    }
                 }
 
                 // Atomically evaluate the R009 3-consecutive-refusal rule strictly scoped to the
@@ -6270,6 +6305,9 @@ impl Store {
                 });
             }
         }
+        if let Some(ref host) = reopen.host {
+            host.validate()?;
+        }
         let target_id = task_id.to_string();
         self.run_locked_mutation(
             &actor,
@@ -6393,9 +6431,21 @@ impl Store {
                         conflict_files,
                         conflict_groups,
                         git_context,
-                        host_id: prev_claim.as_ref().and_then(|c| c.host_id.clone()),
-                        os: prev_claim.as_ref().and_then(|c| c.os.clone()),
-                        arch: prev_claim.as_ref().and_then(|c| c.arch.clone()),
+                        host_id: reopen
+                            .host
+                            .as_ref()
+                            .and_then(|h| h.host_id.clone())
+                            .or_else(|| prev_claim.as_ref().and_then(|c| c.host_id.clone())),
+                        os: reopen
+                            .host
+                            .as_ref()
+                            .and_then(|h| h.os.clone())
+                            .or_else(|| prev_claim.as_ref().and_then(|c| c.os.clone())),
+                        arch: reopen
+                            .host
+                            .as_ref()
+                            .and_then(|h| h.arch.clone())
+                            .or_else(|| prev_claim.as_ref().and_then(|c| c.arch.clone())),
                     }));
                     Some(new_claim_id)
                 } else {

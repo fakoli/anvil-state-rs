@@ -2010,6 +2010,15 @@ pub struct CheckCompletedData {
     pub reused_from_result_id: Option<String>,
     /// Elapsed execution duration in milliseconds.
     pub duration_ms: u64,
+    /// Optional satellite host identifier for multi-host attribution (`v0.7-central-hub:T003`, `R002`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_id: Option<HostId>,
+    /// Optional operating system label for the host executing or submitting the check (`R002`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub os: Option<String>,
+    /// Optional CPU architecture label for the host executing or submitting the check (`R002`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arch: Option<String>,
 }
 
 /// Payload for `task_label_recorded` (`T004`, `R010`, `R011`, `R019`).

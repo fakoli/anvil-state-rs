@@ -391,6 +391,9 @@ fn seed_large_log_via_public_actions(
                 output_extract: "ok".to_owned(),
                 next_step: None,
                 reused_from_result_id: None,
+                host_id: None,
+                os: None,
+                arch: None,
             };
             store
                 .commit_automatic_submit_pass(

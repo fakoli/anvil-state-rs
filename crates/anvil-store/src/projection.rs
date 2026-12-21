@@ -176,6 +176,26 @@ fn task_evidence_select_columns(cols: &BTreeSet<String>) -> String {
     )
 }
 
+fn check_results_select_columns(cols: &BTreeSet<String>) -> String {
+    let host_id = if cols.contains("host_id") {
+        "host_id"
+    } else {
+        "NULL"
+    };
+    let os = if cols.contains("os") { "os" } else { "NULL" };
+    let arch = if cols.contains("arch") {
+        "arch"
+    } else {
+        "NULL"
+    };
+    format!(
+        "result_id, check_id, task_id, claim_id, commit_sha, tree_sha, command, \
+         reuse_key, reuse_inputs_json, outcome, exit_code, attempt_count, test_count, \
+         output_extract, next_step, reused_from_result_id, duration_ms, recorded_at, event_seq, \
+         {host_id}, {os}, {arch}"
+    )
+}
+
 fn validate_event_host_platform(
     os: Option<&str>,
     arch: Option<&str>,
@@ -1928,6 +1948,7 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
                 .map_err(|err| StoreError::InvalidCheckResult {
                     reason: format!("test_count exceeds i64::MAX ({err})"),
                 })?;
+            validate_event_host_platform(data.os.as_deref(), data.arch.as_deref(), event.seq)?;
             let duration_i64 =
                 i64::try_from(data.duration_ms).map_err(|err| StoreError::InvalidCheckResult {
                     reason: format!("duration_ms exceeds i64::MAX ({err})"),
@@ -1936,9 +1957,11 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
                 "INSERT INTO check_results (
                     result_id, check_id, task_id, claim_id, commit_sha, tree_sha, command,
                     reuse_key, reuse_inputs_json, outcome, exit_code, attempt_count, test_count,
-                    output_extract, next_step, reused_from_result_id, duration_ms, recorded_at, event_seq
+                    output_extract, next_step, reused_from_result_id, duration_ms,
+                    host_id, os, arch, recorded_at, event_seq
                  ) VALUES (
-                    ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19
+                    ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17,
+                    ?18, ?19, ?20, ?21, ?22
                  )",
                 params![
                     &data.result_id,
@@ -1958,6 +1981,9 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
                     data.next_step.as_deref(),
                     data.reused_from_result_id.as_deref(),
                     duration_i64,
+                    data.host_id.as_ref().map(anvil_core::HostId::as_str),
+                    data.os.as_deref(),
+                    data.arch.as_deref(),
                     &ts_str,
                     seq_i64,
                 ],
@@ -5022,6 +5048,9 @@ fn row_to_check_result(row: &Row<'_>) -> Result<CheckResultView, StoreError> {
     let duration_ms_i64: i64 = row.get(16)?;
     let recorded_at_raw: String = row.get(17)?;
     let event_seq_i64: i64 = row.get(18)?;
+    let host_id_raw: Option<String> = row.get(19)?;
+    let os: Option<String> = row.get(20)?;
+    let arch: Option<String> = row.get(21)?;
 
     let outcome = CheckOutcomeKind::parse(&outcome_raw).ok_or_else(|| {
         StoreError::InvalidSchema(format!("unknown check_results outcome: {outcome_raw:?}"))
@@ -5045,6 +5074,9 @@ fn row_to_check_result(row: &Row<'_>) -> Result<CheckResultView, StoreError> {
         next_step,
         reused_from_result_id,
         duration_ms: u64::try_from(duration_ms_i64).unwrap_or(0),
+        host_id: host_id_raw.map(anvil_core::HostId::new).transpose()?,
+        os,
+        arch,
         recorded_at: Timestamp::parse_rfc3339_z(&recorded_at_raw)?,
         event_seq: u64::try_from(event_seq_i64).unwrap_or(0),
     })
@@ -5092,28 +5124,28 @@ pub(crate) fn list_check_results(
     if !table_exists(conn, "check_results")? {
         return Ok(Vec::new());
     }
+    let cols = crate::schema::table_column_names(conn, "check_results")?;
+    let select_cols = check_results_select_columns(&cols);
     let mut out = Vec::new();
     if let Some(tid) = task_id {
-        let mut stmt = conn.prepare(
-            "SELECT result_id, check_id, task_id, claim_id, commit_sha, tree_sha, command,
-                    reuse_key, reuse_inputs_json, outcome, exit_code, attempt_count, test_count,
-                    output_extract, next_step, reused_from_result_id, duration_ms, recorded_at, event_seq
+        let sql = format!(
+            "SELECT {select_cols}
              FROM check_results
              WHERE task_id = ?1
-             ORDER BY event_seq ASC, result_id ASC",
-        )?;
+             ORDER BY event_seq ASC, result_id ASC"
+        );
+        let mut stmt = conn.prepare(&sql)?;
         let mut rows = stmt.query(params![tid.as_str()])?;
         while let Some(row) = rows.next()? {
             out.push(row_to_check_result(row)?);
         }
     } else {
-        let mut stmt = conn.prepare(
-            "SELECT result_id, check_id, task_id, claim_id, commit_sha, tree_sha, command,
-                    reuse_key, reuse_inputs_json, outcome, exit_code, attempt_count, test_count,
-                    output_extract, next_step, reused_from_result_id, duration_ms, recorded_at, event_seq
+        let sql = format!(
+            "SELECT {select_cols}
              FROM check_results
-             ORDER BY event_seq ASC, result_id ASC",
-        )?;
+             ORDER BY event_seq ASC, result_id ASC"
+        );
+        let mut stmt = conn.prepare(&sql)?;
         let mut rows = stmt.query([])?;
         while let Some(row) = rows.next()? {
             out.push(row_to_check_result(row)?);
@@ -5129,15 +5161,16 @@ pub(crate) fn find_reusable_pass(
     if !table_exists(conn, "check_results")? {
         return Ok(None);
     }
-    let mut stmt = conn.prepare(
-        "SELECT result_id, check_id, task_id, claim_id, commit_sha, tree_sha, command,
-                reuse_key, reuse_inputs_json, outcome, exit_code, attempt_count, test_count,
-                output_extract, next_step, reused_from_result_id, duration_ms, recorded_at, event_seq
+    let cols = crate::schema::table_column_names(conn, "check_results")?;
+    let select_cols = check_results_select_columns(&cols);
+    let sql = format!(
+        "SELECT {select_cols}
          FROM check_results
          WHERE reuse_key = ?1 AND outcome IN ('passed', 'passed_flaky')
          ORDER BY event_seq DESC
-         LIMIT 1",
-    )?;
+         LIMIT 1"
+    );
+    let mut stmt = conn.prepare(&sql)?;
     let mut rows = stmt.query(params![reuse_key])?;
     if let Some(row) = rows.next()? {
         Ok(Some(row_to_check_result(row)?))

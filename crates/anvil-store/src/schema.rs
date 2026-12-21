@@ -85,6 +85,15 @@ const TASK_EVIDENCE_ADDITIVE_COLUMNS: &[(&str, &str)] = &[
     ("arch", "ALTER TABLE task_evidence ADD COLUMN arch TEXT;"),
 ];
 
+const CHECK_RESULTS_ADDITIVE_COLUMNS: &[(&str, &str)] = &[
+    (
+        "host_id",
+        "ALTER TABLE check_results ADD COLUMN host_id TEXT;",
+    ),
+    ("os", "ALTER TABLE check_results ADD COLUMN os TEXT;"),
+    ("arch", "ALTER TABLE check_results ADD COLUMN arch TEXT;"),
+];
+
 const PRDS_ADDITIVE_COLUMNS: &[(&str, &str)] = &[
     (
         "approved_markdown",
@@ -347,6 +356,9 @@ CREATE TABLE IF NOT EXISTS check_results (
     next_step              TEXT,
     reused_from_result_id  TEXT,
     duration_ms            INTEGER NOT NULL CHECK (duration_ms >= 0),
+    host_id                TEXT,
+    os                     TEXT,
+    arch                   TEXT,
     recorded_at            TEXT NOT NULL,
     event_seq              INTEGER NOT NULL CHECK (event_seq >= 1)
 );
@@ -709,6 +721,9 @@ CREATE TABLE IF NOT EXISTS check_results (
     next_step              TEXT,
     reused_from_result_id  TEXT,
     duration_ms            INTEGER NOT NULL CHECK (duration_ms >= 0),
+    host_id                TEXT,
+    os                     TEXT,
+    arch                   TEXT,
     recorded_at            TEXT NOT NULL,
     event_seq              INTEGER NOT NULL CHECK (event_seq >= 1)
 );
@@ -1242,6 +1257,7 @@ fn ensure_v2_additive_columns(conn: &mut Connection) -> Result<(), StoreError> {
     let prd_cols = table_column_names(conn, "prds")?;
     let attempt_cols = table_column_names(conn, "evidence_attempts")?;
     let evidence_cols = table_column_names(conn, "task_evidence")?;
+    let check_result_cols = table_column_names(conn, "check_results")?;
     let needs_tasks_upgrade = TASKS_ADDITIVE_COLUMNS
         .iter()
         .any(|(col, _)| !task_cols.contains(*col));
@@ -1258,12 +1274,16 @@ fn ensure_v2_additive_columns(conn: &mut Connection) -> Result<(), StoreError> {
     let needs_evidence_upgrade = TASK_EVIDENCE_ADDITIVE_COLUMNS
         .iter()
         .any(|(col, _)| !evidence_cols.contains(*col));
+    let needs_check_results_upgrade = CHECK_RESULTS_ADDITIVE_COLUMNS
+        .iter()
+        .any(|(col, _)| !check_result_cols.contains(*col));
     if !needs_tasks_upgrade
         && !needs_tasks_check_upgrade
         && !needs_claims_upgrade
         && !needs_prds_upgrade
         && !needs_attempts_upgrade
         && !needs_evidence_upgrade
+        && !needs_check_results_upgrade
     {
         return Ok(());
     }
@@ -1355,6 +1375,12 @@ fn ensure_v2_additive_columns(conn: &mut Connection) -> Result<(), StoreError> {
         let tx_evidence_cols = table_column_names(&tx, "task_evidence")?;
         for (col, ddl) in TASK_EVIDENCE_ADDITIVE_COLUMNS {
             if !tx_evidence_cols.contains(*col) {
+                tx.execute_batch(ddl)?;
+            }
+        }
+        let tx_check_result_cols = table_column_names(&tx, "check_results")?;
+        for (col, ddl) in CHECK_RESULTS_ADDITIVE_COLUMNS {
+            if !tx_check_result_cols.contains(*col) {
                 tx.execute_batch(ddl)?;
             }
         }

@@ -362,7 +362,9 @@ fn host_folds_path_case(host_port: &str) -> bool {
 }
 
 fn strip_git_suffix_case_insensitive(segment: &str) -> &str {
-    if segment.len() >= 4 && segment[segment.len() - 4..].eq_ignore_ascii_case(".git") {
+    let bytes = segment.as_bytes();
+    if bytes.len() >= 4 && bytes[bytes.len() - 4..].eq_ignore_ascii_case(b".git") {
+        // Safe UTF-8 boundary: `.git` (case-insensitive) is pure ASCII (4 single-byte code points).
         &segment[..segment.len() - 4]
     } else {
         segment
@@ -538,6 +540,36 @@ mod tests {
         assert_eq!(
             derive_hub_project_key(&upper_https).unwrap(),
             derive_hub_project_key(&upper).unwrap()
+        );
+    }
+
+    #[test]
+    fn unicode_repository_names_strip_git_suffix_without_panicking() {
+        // Two 3-byte UTF-8 characters (6 bytes total): `len - 4 == 2` lands mid-character.
+        assert_eq!(
+            normalize_git_remote_url("https://git.example.test/team/日本").unwrap(),
+            "git.example.test/team/日本"
+        );
+        assert_eq!(
+            normalize_git_remote_url("https://git.example.test/team/日本.git").unwrap(),
+            "git.example.test/team/日本"
+        );
+        assert_eq!(
+            normalize_git_remote_url("git@git.example.test:team/日本.GIT").unwrap(),
+            "git.example.test/team/日本"
+        );
+        // Other multi-byte UTF-8 lengths (`café` = 5 bytes, `日本語` = 9 bytes).
+        assert_eq!(
+            normalize_git_remote_url("https://git.example.test/team/café").unwrap(),
+            "git.example.test/team/café"
+        );
+        assert_eq!(
+            normalize_git_remote_url("https://git.example.test/team/日本語").unwrap(),
+            "git.example.test/team/日本語"
+        );
+        assert_eq!(
+            normalize_git_remote_url("https://git.example.test/team/日本語.git").unwrap(),
+            "git.example.test/team/日本語"
         );
     }
 }

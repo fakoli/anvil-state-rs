@@ -1024,6 +1024,9 @@ fn complete_task_at_commit(
                 next_step: None,
                 reused_from_result_id: None,
                 duration_ms: 10,
+                host_id: None,
+                os: None,
+                arch: None,
             }
         })
         .collect();

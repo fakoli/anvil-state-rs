@@ -234,6 +234,9 @@ fn mark_task_done_with_check(
         next_step: None,
         reused_from_result_id: None,
         attempt_count: 1,
+        host_id: None,
+        os: None,
+        arch: None,
     };
     let _ = store
         .commit_automatic_submit_pass(

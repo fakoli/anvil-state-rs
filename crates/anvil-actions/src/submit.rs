@@ -886,6 +886,9 @@ pub fn submit_automatic(
                         next_step: existing.next_step,
                         reused_from_result_id: Some(existing.result_id),
                         duration_ms: 0,
+                        host_id: runner_cfg.host.host_id.clone(),
+                        os: runner_cfg.host.os.clone(),
+                        arch: runner_cfg.host.arch.clone(),
                     },
                     reused: true,
                     judgment: None,
@@ -1263,6 +1266,9 @@ fn execute_and_finalize_worker_row(
                             next_step: Some("anvil-rs submit --wait".to_owned()),
                             reused_from_result_id: None,
                             duration_ms: 0,
+                            host_id: row_cfg.host.host_id.clone(),
+                            os: row_cfg.host.os.clone(),
+                            arch: row_cfg.host.arch.clone(),
                         },
                         reused: false,
                         judgment: None,
@@ -1416,6 +1422,16 @@ fn prepare_automatic_submit(
             None,
             request.session_id,
         )?;
+        let submit_host = request.config.host_attribution()?;
+        if let (Some(claim_host), Some(host_id)) =
+            (claim.host_id.as_ref(), submit_host.host_id.as_ref())
+            && claim_host != host_id
+        {
+            return Err(Refusal::new(RefusalKind::StaleClaim).with_detail(format!(
+                "host {host_id} cannot submit checks for claim {} bound to host {claim_host}",
+                claim.claim_id
+            )));
+        }
         let _ = checked_commit(&claim, request.working_dir)?;
         let snapshot = snapshot_clean_checkout(request.working_dir)?;
         // External worktree prerequisite guard (`R020`, `T012`, `F10`): verify current branch
@@ -1574,12 +1590,21 @@ fn finalize_prepared_results(
                 );
             }
         };
+    let host = config.host_attribution()?;
+    let reopen_host = (!host.is_empty()).then(|| host.clone());
     let summaries: Vec<AutoCheckSummary> = prepared_results
         .iter()
         .map(|p| AutoCheckSummary::from_completed(&p.completed, p.reused))
         .collect();
-    let completed_payloads: Vec<CheckCompletedData> =
-        prepared_results.into_iter().map(|p| p.completed).collect();
+    let completed_payloads: Vec<CheckCompletedData> = prepared_results
+        .into_iter()
+        .map(|mut p| {
+            p.completed.host_id = host.host_id.clone();
+            p.completed.os = host.os.clone();
+            p.completed.arch = host.arch.clone();
+            p.completed
+        })
+        .collect();
 
     if all_passed {
         // Wire `R010` changed-test detection, original-test replay, and operator `review_command`
@@ -1670,6 +1695,7 @@ fn finalize_prepared_results(
                                 session_id: session_id.map(ToOwned::to_owned),
                                 branch: None,
                                 git_context: None,
+                                host: reopen_host.clone(),
                             },
                             safe_detail,
                             actor.clone(),
@@ -1768,6 +1794,7 @@ fn finalize_prepared_results(
                 session_id: session_id.map(ToOwned::to_owned),
                 branch: None,
                 git_context: None,
+                host: reopen_host,
             },
             reason.clone(),
             actor.clone(),
@@ -1991,6 +2018,9 @@ fn spawn_detached_check_worker(
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
+        if let Some(ref host_id) = config.host_id {
+            cmd.arg("--host-id").arg(host_id.as_str());
+        }
         if let Some(sid) = session_id {
             cmd.env("ANVIL_SESSION_ID", sid);
         } else {

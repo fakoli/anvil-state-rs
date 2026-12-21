@@ -515,6 +515,15 @@ pub struct CheckResultView {
     pub reused_from_result_id: Option<String>,
     /// Elapsed duration in milliseconds.
     pub duration_ms: u64,
+    /// Optional satellite host identifier for multi-host attribution (`R002`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_id: Option<anvil_core::HostId>,
+    /// Optional operating system label for the submitting host (`R002`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub os: Option<String>,
+    /// Optional CPU architecture label for the submitting host (`R002`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arch: Option<String>,
     /// Timestamp recorded.
     pub recorded_at: Timestamp,
     /// Event sequence number.

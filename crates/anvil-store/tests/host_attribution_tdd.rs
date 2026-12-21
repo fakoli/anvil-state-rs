@@ -380,4 +380,14 @@ fn host_attribution_persists_projects_enforces_custody_and_replays_identically()
     assert!(cols_claims.iter().any(|c| c == "host_id"));
     assert!(cols_claims.iter().any(|c| c == "os"));
     assert!(cols_claims.iter().any(|c| c == "arch"));
+    let cols_checks: Vec<String> = conn
+        .prepare("PRAGMA table_info(check_results)")
+        .unwrap()
+        .query_map([], |r| r.get(1))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert!(cols_checks.iter().any(|c| c == "host_id"));
+    assert!(cols_checks.iter().any(|c| c == "os"));
+    assert!(cols_checks.iter().any(|c| c == "arch"));
 }
