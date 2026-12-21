@@ -1,0 +1,86 @@
+[
+  {
+    "act": "Plan",
+    "label": "Initialize state",
+    "comment": "Initialize an isolated event-sourced workspace for this repository.",
+    "cmd": "anvil-rs init",
+    "exit": 0,
+    "output": "Initialized shortener (shortener) at ~/.anvil-rs/workspaces/shortener-525a779a/.anvil-rs | PRD path: ~/.anvil-rs/workspaces/shortener-525a779a/.anvil-rs/prds/PRD-default.md"
+  },
+  {
+    "act": "Plan",
+    "label": "Add verified task",
+    "comment": "Create a task bound to its target file and executable check.",
+    "cmd": "anvil-rs add \"Normalize trailing slashes\" --file shortener.py --check \"python3 -m unittest test_shortener.py\"",
+    "exit": 0,
+    "output": "Added small:T001 [unplanned]"
+  },
+  {
+    "act": "Plan",
+    "label": "Queue second task",
+    "comment": "Add an independent task on a separate file so agents can work in parallel.",
+    "cmd": "anvil-rs add \"Add base62 slug generator\" --file slugs.py --check \"python3 -m unittest test_shortener.py\"",
+    "exit": 0,
+    "output": "Added small:T002 [unplanned]"
+  },
+  {
+    "act": "Plan",
+    "label": "Pick next ready task",
+    "comment": "Ask the state engine for the next claimable task.",
+    "cmd": "anvil-rs next",
+    "exit": 0,
+    "output": "Next eligible task: small:T001 [unplanned] — Normalize trailing slashes"
+  },
+  {
+    "act": "Coordinate",
+    "label": "Claim with lease",
+    "comment": "Agent A claims small:T001 and receives an exclusive lease and Git worktree.",
+    "cmd": "anvil-rs --actor agent-a claim small:T001",
+    "exit": 0,
+    "output": "Claimed small:T001 [unplanned] as CLM-9af67b9c94ec (gen=1, expires 2026-12-21T07:44:46.938126190Z)\nWorktree ~/shortener.anvil-rs-worktrees/wt-small-t001 on agent/small-t001--normalize-trailing-slashes. Start cc6896c75167cfb354b0bbdfb4ee86f7ae14bc34. Using the local default cc6896c75167cfb354b0bbdfb4ee86f7ae14bc34 (no unambiguous remote)."
+  },
+  {
+    "act": "Coordinate",
+    "label": "Refuse duplicate claim",
+    "comment": "Agent B tries to claim the same task; the lease guard refuses fail-closed.",
+    "cmd": "anvil-rs --actor agent-b claim small:T001",
+    "exit": 1,
+    "output": "error: Another claim holds this task or conflict group. same_task conflict on \"small:T001\": locked by active claim CLM-9af67b9c94ec (task small:T001, PRD PRD-anvil-small-list-1, actor agent-a, session=None, stale_reapable=false) Run `anvil-rs list`."
+  },
+  {
+    "act": "Coordinate",
+    "label": "Inspect work packet",
+    "comment": "Agent A reads its bounded work packet and required verification check.",
+    "cmd": "anvil-rs --actor agent-a packet small:T001",
+    "exit": 0,
+    "output": "# small:T001 [unplanned] — Normalize trailing slashes\n\n**Status:** claimed\n**Priority:** medium\n**Type:** feature\n\n## Acceptance criteria\n\n- Normalize trailing slashes\n\n## Scope (likely files)\n\n- shortener.py\n\n## Verification\n\nCommands:\n- `python3 -m unittest test_shortener.py`\n\nVerification contract:\n- Independent command re-verification: required\n\nRequired proofs (typed — never trimmed):\n- [command] `python3 -m unittest test_shortener.py` exits 0\n\n## Active claim\n\n**Claim ID:** CLM-9af67b9c94ec\n**Actor:** agent-a\n**Generation:** 1\n**Lease expires:** 2026-12-21T07:44:46.938126190Z\n**Branch:** agent/small-t001--normalize-trailing-slashes\n**Worktree:** ~/shortener.anvil-rs-worktrees/wt-small-t001\n\n## Update protocol\n\n- Submit from the claimed checkout and session. If you claimed with `--session-id`, repeat the same `--session-id` value on submit, even when a session is detected.\n- Run `anvil-rs submit small:T001 --prd PRD-anvil-small-list-1 --claim CLM-9af67b9c94ec --actor agent-a --cmd '<check>'` with one `--cmd` for each required check.",
+    "display_lines": [
+      0,
+      18
+    ]
+  },
+  {
+    "act": "Prove",
+    "label": "Automatic clean-copy proof",
+    "comment": "Submit runs the check itself in a clean checkout of the committed tree.",
+    "cmd": "anvil-rs --actor agent-a submit small:T001 --wait",
+    "exit": 0,
+    "output": "Done small:T001 (commit 280d659eaddb18e96409b0b7de7730e5c9b6db59)"
+  },
+  {
+    "act": "Prove",
+    "label": "Inspect project status",
+    "comment": "Status reflects the verified completion and remaining ready queue.",
+    "cmd": "anvil-rs status",
+    "exit": 0,
+    "output": "shortener (shortener) | schema v2 | events=8 | prds=0 | tasks=2 | unplanned=2 | active_claims=0 | locks=0\nState folder ~/.anvil-rs/workspaces/shortener-525a779a/.anvil-rs (Using the Rust home workspace.)"
+  },
+  {
+    "act": "Prove",
+    "label": "Verify ledger integrity",
+    "comment": "Doctor confirms the SHA-256 event log and SQLite projection are healthy.",
+    "cmd": "anvil-rs doctor",
+    "exit": 0,
+    "output": "[OK] config: config valid (lease=14400s, timeout=60s)\n[OK] wal_mount: SQLite WAL state mount is local (tmpfs at /tmp)\n[OK] notices: 0 open notice(s), 0 retained delivered notice(s)\n[OK] state_db: state.db reachable read-only (schema v2) at ~/.anvil-rs/workspaces/shortener-525a779a/.anvil-rs/state.db\n[OK] hooks: connected hooks: antigravity; no hook activity recorded yet\n[OK] claims: 0 active claim(s), 0 stale/expired\n[OK] head_parity: events.jsonl and state.db head match at seq=8\n[OK] replay: replay equivalence verified (8 event(s), state_sha256=7ae9f09f387530d5c13bdb1f9a91e49443f80eb2a48e21cb818c9532f8426ca0)\n[OK] prd_readability: all approved PRD file(s) readable on disk (0 PRD(s) checked)\n[OK] reconciliation: local drift summary: 0 total discrepancy(ies) (0 non-stale)\nDoctor summary: healthy=true worst_severity=ok"
+  }
+]

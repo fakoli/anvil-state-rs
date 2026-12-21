@@ -16,6 +16,8 @@ theme:
   # Template overrides: overrides/main.html (fonts, social meta) and
   # overrides/home.html (the landing page shell used by docs/index.md).
   custom_dir: overrides
+  logo: img/logo.svg
+  favicon: img/favicon.png
   # Fonts (IBM Plex Sans / IBM Plex Mono) are loaded in overrides/main.html so
   # exact weights stay pinned; the font stack lives in stylesheets/anvil.css.
   font: false
