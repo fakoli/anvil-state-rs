@@ -85,7 +85,10 @@ dependencies = [
  "anvil-core",
  "anvil-git",
  "anvil-store",
+ "serde",
+ "serde_json",
  "tempfile",
+ "thiserror",
 ]
 
 [[package]]
