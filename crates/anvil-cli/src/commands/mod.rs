@@ -624,6 +624,11 @@ pub fn dispatch(command: Commands, global: &GlobalOpts) -> Result<CommandOutput,
             let (text, data) = handle_packet(args, global, &ws, now)?;
             Ok(CommandOutput::ok(text, data))
         }
+        Commands::Stats(args) if !args.timeline.is_empty() => {
+            let ws = resolve_workspace(global, None)?;
+            let (text, data) = handle_stats(args, global, &ws, now)?;
+            Ok(CommandOutput::ok(text, data))
+        }
         other => {
             let ws = resolve_workspace_recording_config_notice(global, now)?;
             let list = matches!(&other, Commands::List(_));
@@ -641,7 +646,7 @@ pub fn dispatch(command: Commands, global: &GlobalOpts) -> Result<CommandOutput,
                 Commands::Packet(args) => handle_packet(args, global, &ws, now)?,
                 Commands::Submit(args) => handle_submit(args, global, &ws, now)?,
                 Commands::Apply(args) => handle_apply(*args, global, &ws, now)?,
-                Commands::Stats(args) => handle_stats(args, &ws, now)?,
+                Commands::Stats(args) => handle_stats(args, global, &ws, now)?,
                 Commands::Snapshot(args) => handle_snapshot(args, &ws, now)?,
                 Commands::Init(_)
                 | Commands::Prd(_)

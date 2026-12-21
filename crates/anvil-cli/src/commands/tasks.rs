@@ -433,7 +433,7 @@ fn task_overlaps(
 
 /// Resolve a task identifier strictly read-only using Anvil's canonical scoped-task rules,
 /// falling back to a bare-ID ambiguity scan only when the input is an unscoped bare ID.
-fn resolve_task_readonly_scoped(
+pub(crate) fn resolve_task_readonly_scoped(
     reader: &ReadOnlyStore,
     raw_task_id: &str,
     prd_filter: Option<&str>,
