@@ -517,6 +517,27 @@ pub fn dispatch(command: Commands, global: &GlobalOpts) -> Result<CommandOutput,
     let now = Timestamp::now();
     closing_guard_for_command(&command)?;
 
+    // Check operator-only Central Hub routing before opening or creating any local `.anvil-rs`
+    // store. Offline/local-only administrative commands keep their own resolution paths.
+    let hub_routable = !matches!(
+        &command,
+        Commands::Mcp(_)
+            | Commands::Install(_)
+            | Commands::Serve(_)
+            | Commands::Hook(_)
+            | Commands::Doctor(_)
+            | Commands::Prd(PrdArgs {
+                action: PrdAction::Template { .. },
+                ..
+            })
+            | Commands::Snapshot(SnapshotArgs {
+                action: SnapshotCommand::Restore { .. },
+            })
+    );
+    if hub_routable && let Some(hub_ctx) = crate::hub_cli::resolve_hub_context(global)? {
+        return crate::hub_cli::dispatch_hub_command(command, global, &hub_ctx);
+    }
+
     // Commands with no required workspace must still reject a retired setting
     // when one is present. Keep recovery usable without an initialized home.
     // Hooks, doctor and enrollment resolve their own targets. MCP reserves stdout

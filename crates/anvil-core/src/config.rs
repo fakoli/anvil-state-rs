@@ -198,6 +198,18 @@ pub struct ConfigLayer {
     /// Environment variable names whose values participate in `R004` check reuse keys.
     #[serde(default)]
     pub check_env: Option<Vec<String>>,
+
+    // --- Operator-only Central Hub connection settings (`R005`, `v0.7-central-hub:T007`) ---
+    // Refused fail-closed when present in any git-tracked / repository-controlled config file.
+    /// Central Hub server origin (`https://hub.example.test` or loopback `http://127.0.0.1:<port>`).
+    #[serde(default)]
+    pub server: Option<String>,
+    /// Path to a restricted (`0600`) file holding the Central Hub Bearer API key.
+    #[serde(default)]
+    pub api_key_file: Option<String>,
+    /// Environment variable name holding the Central Hub Bearer API key (defaults to `ANVIL_RS_API_KEY`).
+    #[serde(default)]
+    pub api_key_env: Option<String>,
 }
 
 impl ConfigLayer {
@@ -226,6 +238,15 @@ impl ConfigLayer {
         }
         if self.require_pushed_commit.is_some() {
             keys.push("require_pushed_commit".to_owned());
+        }
+        if self.server.is_some() {
+            keys.push("server".to_owned());
+        }
+        if self.api_key_file.is_some() {
+            keys.push("api_key_file".to_owned());
+        }
+        if self.api_key_env.is_some() {
+            keys.push("api_key_env".to_owned());
         }
         keys.sort();
         keys
@@ -273,6 +294,15 @@ impl ConfigLayer {
                 .or_else(|| self.closing_reviewer.clone()),
             pr_status: higher.pr_status.or(self.pr_status),
             check_env: higher.check_env.clone().or_else(|| self.check_env.clone()),
+            server: higher.server.clone().or_else(|| self.server.clone()),
+            api_key_file: higher
+                .api_key_file
+                .clone()
+                .or_else(|| self.api_key_file.clone()),
+            api_key_env: higher
+                .api_key_env
+                .clone()
+                .or_else(|| self.api_key_env.clone()),
         }
     }
 }
@@ -453,6 +483,12 @@ pub struct AnvilConfig {
     pub pr_status: bool,
     /// Environment variable names included in `R004` check reuse keys.
     pub check_env: Vec<String>,
+    /// Operator-only Central Hub server origin (`R005`).
+    pub server: Option<String>,
+    /// Operator-only path to the Central Hub Bearer API key file (`R005`).
+    pub api_key_file: Option<String>,
+    /// Operator-only environment variable name for the Central Hub Bearer API key (`R005`).
+    pub api_key_env: Option<String>,
 }
 
 impl Default for AnvilConfig {
@@ -473,6 +509,9 @@ impl Default for AnvilConfig {
             closing_reviewer: None,
             pr_status: false,
             check_env: Vec::new(),
+            server: None,
+            api_key_file: None,
+            api_key_env: None,
         }
     }
 }
@@ -579,6 +618,77 @@ impl AnvilConfig {
                     reason: reason.to_owned(),
                 }
             })?;
+        }
+        if let Some(ref server) = self.server {
+            let trimmed = server.trim();
+            if trimmed.is_empty()
+                || trimmed.len() > 1024
+                || trimmed
+                    .chars()
+                    .any(|c| c.is_control() || c.is_whitespace() || crate::ids::is_bidi_control(c))
+            {
+                return Err(ConfigError::InvalidValue {
+                    field: "server",
+                    reason:
+                        "must be a 1..=1024 character URL without whitespace or control characters"
+                            .to_owned(),
+                });
+            }
+            if contains_secret_literal(trimmed) {
+                return Err(ConfigError::InvalidValue {
+                    field: "server",
+                    reason: "must not contain embedded secret literals".to_owned(),
+                });
+            }
+            let lower = trimmed.to_ascii_lowercase();
+            let valid_scheme = lower.starts_with("https://")
+                || lower == "http://127.0.0.1"
+                || lower.starts_with("http://127.0.0.1:");
+            if !valid_scheme {
+                return Err(ConfigError::InvalidValue {
+                    field: "server",
+                    reason: "non-loopback hub URLs must use https://; plaintext http:// is allowed strictly for 127.0.0.1"
+                        .to_owned(),
+                });
+            }
+        }
+        if let Some(ref key_file) = self.api_key_file {
+            let trimmed = key_file.trim();
+            if trimmed.is_empty()
+                || trimmed.len() > 4096
+                || trimmed
+                    .chars()
+                    .any(|c| c.is_control() || crate::ids::is_bidi_control(c))
+            {
+                return Err(ConfigError::InvalidValue {
+                    field: "api_key_file",
+                    reason: "must be a 1..=4096 byte path without control characters".to_owned(),
+                });
+            }
+            if contains_secret_literal(trimmed) {
+                return Err(ConfigError::InvalidValue {
+                    field: "api_key_file",
+                    reason: "must be a file path reference, never a literal secret".to_owned(),
+                });
+            }
+        }
+        if let Some(ref key_env) = self.api_key_env {
+            let trimmed = key_env.trim();
+            let valid_ident = !trimmed.is_empty()
+                && trimmed.len() <= 128
+                && trimmed.bytes().enumerate().all(|(i, b)| {
+                    if i == 0 {
+                        b.is_ascii_alphabetic() || b == b'_'
+                    } else {
+                        b.is_ascii_alphanumeric() || b == b'_'
+                    }
+                });
+            if !valid_ident || contains_secret_literal(trimmed) {
+                return Err(ConfigError::InvalidValue {
+                    field: "api_key_env",
+                    reason: "must be a valid ASCII environment variable name".to_owned(),
+                });
+            }
         }
 
         Ok(())
@@ -1088,6 +1198,9 @@ pub fn merge_config_layers(
         closing_reviewer: merged.closing_reviewer,
         pr_status: merged.pr_status.unwrap_or(defaults.pr_status),
         check_env: merged.check_env.unwrap_or(defaults.check_env),
+        server: merged.server,
+        api_key_file: merged.api_key_file,
+        api_key_env: merged.api_key_env,
     };
 
     resolved.validate()?;
@@ -1128,6 +1241,19 @@ pub fn resolve_global_config_path(
         );
     }
     home_path.map(|h| h.join(".config").join("anvil").join("config.yaml"))
+}
+
+/// Resolve the operator-local Rust home configuration path (`$ANVIL_RS_HOME/config.yaml`,
+/// falling back to `$HOME/.anvil-rs/config.yaml`; `R005`, `v0.7-central-hub:T007`).
+#[must_use]
+pub fn rust_home_config_path() -> Option<PathBuf> {
+    if let Ok(explicit) = env::var("ANVIL_RS_HOME") {
+        let trimmed = explicit.trim();
+        if !trimmed.is_empty() {
+            return Some(PathBuf::from(trimmed).join("config.yaml"));
+        }
+    }
+    home_dir().map(|h| h.join(".anvil-rs").join("config.yaml"))
 }
 
 fn home_dir() -> Option<PathBuf> {

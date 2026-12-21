@@ -99,6 +99,8 @@ dependencies = [
  "anvil-core",
  "anvil-git",
  "anvil-mcp",
+ "anvil-protocol",
+ "anvil-remote",
  "anvil-server",
  "anvil-store",
  "clap",
