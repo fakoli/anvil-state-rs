@@ -705,6 +705,34 @@ pub fn redact_git_diagnostic_text(raw: &str, forbidden_paths: &[&Path]) -> Strin
 }
 
 /// Diagnose mount-induced Git problems for `repo_root` strictly read-only without modifying
+/// repository files or global Git trust (`v0.4 T013`, `v0.6 T007`):
+/// 1. Checks `<repo_root>/.git` for unreachable host-absolute worktree pointers or invalid pointers.
+/// 2. If a `.git` entry exists, probes `git rev-parse --git-dir` via `git_config` to surface
+///    directory ownership errors (`dubious ownership`) as a redacted [`GitMountDiagnostic`].
+///
+/// Unlike [`diagnose_git_mount`], this fallible variant returns `Err(...)` explicitly when the
+/// configured Git binary cannot be launched, times out, or fails input validation so callers can
+/// distinguish fixture/launch failures from a healthy mount.
+pub fn try_diagnose_git_mount(
+    repo_root: &Path,
+    git_config: &GitCommandConfig,
+) -> Result<Option<GitMountDiagnostic>, GitError> {
+    if let Some(diag) = inspect_git_mount_health(repo_root) {
+        return Ok(Some(diag));
+    }
+    if fs::symlink_metadata(repo_root.join(".git")).is_err() {
+        return Ok(None);
+    }
+    let args = vec!["rev-parse".to_owned(), "--git-dir".to_owned()];
+    match run_git_with_timeout(repo_root, &args, git_config) {
+        Ok(_) => Ok(None),
+        Err(GitError::MountDiagnostic(diag)) => Ok(Some(*diag)),
+        Err(GitError::GitCommandFailed { exit_code, .. }) if exit_code >= 0 => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
+/// Diagnose mount-induced Git problems for `repo_root` strictly read-only without modifying
 /// repository files or global Git trust (`v0.4 T013`):
 /// 1. Checks `<repo_root>/.git` for unreachable host-absolute worktree pointers or invalid pointers.
 /// 2. If a `.git` entry exists, probes `git rev-parse --git-dir` via `git_config` to surface
@@ -714,18 +742,7 @@ pub fn diagnose_git_mount(
     repo_root: &Path,
     git_config: &GitCommandConfig,
 ) -> Option<GitMountDiagnostic> {
-    if let Some(diag) = inspect_git_mount_health(repo_root) {
-        return Some(diag);
-    }
-    if fs::symlink_metadata(repo_root.join(".git")).is_err() {
-        return None;
-    }
-    let args = vec!["rev-parse".to_owned(), "--git-dir".to_owned()];
-    match run_git_with_timeout(repo_root, &args, git_config) {
-        Ok(_) => None,
-        Err(GitError::MountDiagnostic(diag)) => Some(*diag),
-        Err(_) => None,
-    }
+    try_diagnose_git_mount(repo_root, git_config).ok().flatten()
 }
 
 /// Read-only inspection report for a single registered linked worktree.
