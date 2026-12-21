@@ -261,6 +261,7 @@ class DocsSiteTests(unittest.TestCase):
         ci_yml = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
         self.assertIn("docs_site_test.py", ci_yml, "ci.yml docs job must run docs_site_test.py")
         self.assertIn("docs_parity_test.py", ci_yml, "ci.yml docs job must run docs_parity_test.py")
+        self.assertIn("blog_evidence_test.py", ci_yml, "ci.yml docs job must run blog_evidence_test.py")
         self.assertIn("mkdocs build --strict", ci_yml, "ci.yml docs job must run mkdocs build --strict")
 
     def test_mkdocs_build_strict_succeeds(self) -> None:

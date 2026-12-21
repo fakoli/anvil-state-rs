@@ -8,7 +8,7 @@ So we rebuilt Anvil State from a clean slate in Rust 2024 (`anvil-rs`), compiled
 
 Three practical limits pushed us to a clean-slate rewrite:
 
-- **Hook and CLI startup latency:** Coding-agent hooks (`session-start`, `pre-edit`, `post-edit`, `stop-gate`) run on every turn and file edit. Even a 200ms–400ms interpreter startup penalty adds visible drag across dozens of turns.
+- **Hook and CLI startup latency:** Coding-agent hooks (`session-start`, `pre-edit`, `post-edit`, `stop-gate`) run on every turn and file edit. Interpreter startup overhead adds visible drag across dozens of turns.
 - **Large-log and snapshot pressure:** As workspaces grew toward tens of thousands of events and hundreds of tasks, subprocess Git wrappers and ad-hoc projection queries created lock contention and slow board refreshes.
 - **Accumulated surface area:** Over early prototypes, Anvil had accrued multi-task coordination wrappers, LLM-driven scoring loops, external issue-tracker synchronization, staging buffers, and detached launcher scripts that complicated every change without helping daily single-repo or multi-agent work.
 

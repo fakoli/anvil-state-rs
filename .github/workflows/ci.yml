@@ -473,6 +473,7 @@ jobs:
           set -euo pipefail
           python3 -m unittest discover -s tests -p docs_site_test.py -v
           python3 -m unittest discover -s tests -p docs_parity_test.py -v
+          python3 -m unittest discover -s tests -p blog_evidence_test.py -v
 
       - name: Build MkDocs site strictly
         shell: bash

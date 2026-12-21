@@ -66,7 +66,7 @@ class BlogEvidenceTests(unittest.TestCase):
         for doc_name, text in (("blog", blog), ("brief", brief)):
             missing = verify_metric_tokens(
                 text,
-                ("2024", "1.89", "MIT OR Apache-2.0", 'unsafe_code = "forbid"', "12"),
+                ("Edition `2024`", "MSRV `1.89`", "MIT OR Apache-2.0", 'unsafe_code = "forbid"', "TOTAL_TOOL_COUNT = 12"),
             )
             self.assertEqual(missing, [], f"{doc_name} missing verified workspace/MCP tokens: {missing}")
 
@@ -119,17 +119,23 @@ class BlogEvidenceTests(unittest.TestCase):
         for marker in ("<= 60 MiB", "<= 32 MiB", "<= 250 ms"):
             self.assertIn(marker, container_doc)
 
-        for path in (BLOG_PATH, BRIEF_PATH):
-            text = path.read_text(encoding="utf-8")
-            missing = verify_metric_tokens(
-                text,
-                ("22", "<= 60 MiB", "<= 32 MiB", "<= 250 ms", "182", "10"),
-            )
-            self.assertEqual(
-                missing,
-                [],
-                f"{path.relative_to(REPO_ROOT).as_posix()} missing verified cutover/proof/container metrics: {missing}",
-            )
+        blog_text = BLOG_PATH.read_text(encoding="utf-8")
+        brief_text = BRIEF_PATH.read_text(encoding="utf-8")
+
+        self.assertEqual(
+            verify_metric_tokens(
+                blog_text,
+                ("`22` proof cases", "<= 60 MiB", "<= 32 MiB", "<= 250 ms", "`182` Markdown PRDs", "`10` repositories"),
+            ),
+            [],
+        )
+        self.assertEqual(
+            verify_metric_tokens(
+                brief_text,
+                ("`22` cases", "<= 60 MiB", "<= 32 MiB", "<= 250 ms", "`182` PRDs tested", "`10` projects"),
+            ),
+            [],
+        )
 
     def test_citations_exist_and_negative_fixtures_fail_closed(self) -> None:
         brief_text = BRIEF_PATH.read_text(encoding="utf-8")
