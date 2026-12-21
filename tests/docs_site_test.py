@@ -459,6 +459,21 @@ class DocsSiteTests(unittest.TestCase):
         module.on_page_markdown("body", page=plain_page, config=None, files=None)
         self.assertGreater(plain_page.meta["search"]["boost"], 1)
 
+        sample = "See [delivery terms](architecture.md#delivery-terms) and [guide](architecture.md)."
+        rewritten = module.rewrite_excluded_architecture_links(sample, architecture_published=False)
+        self.assertIn(
+            "https://github.com/fakoli/anvil-state-rs/blob/main/docs/architecture.md#delivery-terms",
+            rewritten,
+        )
+        self.assertIn(
+            "https://github.com/fakoli/anvil-state-rs/blob/main/docs/architecture.md)",
+            rewritten,
+        )
+        self.assertEqual(
+            module.rewrite_excluded_architecture_links(sample, architecture_published=True),
+            sample,
+        )
+
     def test_expected_visual_assets_exist_and_negative_fixture_rejects_empty(self) -> None:
         self.assertEqual(find_missing_or_empty_assets(REPO_ROOT, EXPECTED_IMAGE_ASSETS), [])
 
@@ -566,11 +581,17 @@ class DocsSiteTests(unittest.TestCase):
             )
             self.assertEqual(result.returncode, 0, result.stderr)
             for html_file in sorted(site_dir.rglob("*.html")):
-                hits = find_forbidden_legacy_phrases(html_file.read_text(encoding="utf-8"))
+                html_text = html_file.read_text(encoding="utf-8")
+                hits = find_forbidden_legacy_phrases(html_text)
                 self.assertEqual(
                     hits,
                     [],
                     f"built HTML {html_file.relative_to(site_dir).as_posix()} contains forbidden legacy phrases: {hits}",
+                )
+                self.assertNotRegex(
+                    html_text,
+                    r'href="(?:\.\./)*architecture(?:\.md|/)?(?:#[^"]*)?"',
+                    f"built HTML {html_file.relative_to(site_dir).as_posix()} links to excluded architecture page",
                 )
 
 

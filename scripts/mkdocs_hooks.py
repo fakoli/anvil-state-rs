@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from fnmatch import fnmatch
 from typing import Any
 
@@ -25,6 +26,9 @@ _PROMOTED = (
 _DEMOTED_BOOST = 0.2
 _PROMOTED_BOOST = 2
 
+_GITHUB_DOCS_BLOB_BASE = "https://github.com/fakoli/anvil-state-rs/blob/main/docs/"
+_EXCLUDED_ARCH_LINK_RE = re.compile(r"\]\((architecture\.md(?:#[^)\s]+)?)\)")
+
 
 def _matches(path: str, patterns: tuple[str, ...]) -> bool:
     return any(fnmatch(path, pattern) for pattern in patterns)
@@ -39,8 +43,15 @@ def search_metadata(path: str) -> dict[str, Any]:
     return {}
 
 
-def on_page_markdown(markdown: str, *, page: Any, **_: Any) -> str:
-    """Apply path-based search metadata without overriding explicit front matter."""
+def rewrite_excluded_architecture_links(markdown: str, *, architecture_published: bool) -> str:
+    """Rewrite relative ``architecture.md`` links to GitHub blob URLs while excluded."""
+    if architecture_published:
+        return markdown
+    return _EXCLUDED_ARCH_LINK_RE.sub(rf"]({_GITHUB_DOCS_BLOB_BASE}\1)", markdown)
+
+
+def on_page_markdown(markdown: str, *, page: Any, files: Any = None, **_: Any) -> str:
+    """Apply path-based search metadata and prevent 404s to excluded architecture.md."""
     implied = search_metadata(page.file.src_uri)
     if implied:
         explicit = page.meta.get("search")
@@ -48,4 +59,14 @@ def on_page_markdown(markdown: str, *, page: Any, **_: Any) -> str:
         if isinstance(explicit, dict):
             merged.update(explicit)
         page.meta["search"] = merged
-    return markdown
+
+    architecture_published = False
+    if files is not None:
+        doc_pages = getattr(files, "documentation_pages", None)
+        if callable(doc_pages):
+            architecture_published = any(
+                getattr(f, "src_uri", None) == "architecture.md" for f in doc_pages()
+            )
+    return rewrite_excluded_architecture_links(
+        markdown, architecture_published=architecture_published
+    )
