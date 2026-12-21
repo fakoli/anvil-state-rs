@@ -5990,9 +5990,10 @@ impl Store {
                         }
                         if let Ok(active_claim) = projection::load_claim(conn, expected_cid)
                             && let Some(claim_host) = active_claim.host_id.as_ref()
-                            && let Some(submit_host) =
-                                results.iter().find_map(|r| r.host_id.as_ref())
-                            && claim_host != submit_host
+                            && let Some(submit_host) = results
+                                .iter()
+                                .filter_map(|r| r.host_id.as_ref())
+                                .find(|submit_host| *submit_host != claim_host)
                         {
                             return Err(StoreError::Transition(
                                 TransitionError::ClaimInvariantFailed {
@@ -6133,8 +6134,10 @@ impl Store {
                     }
                     if let Ok(active_claim) = projection::load_claim(conn, expected_cid)
                         && let Some(claim_host) = active_claim.host_id.as_ref()
-                        && let Some(submit_host) = results.iter().find_map(|r| r.host_id.as_ref())
-                        && claim_host != submit_host
+                        && let Some(submit_host) = results
+                            .iter()
+                            .filter_map(|r| r.host_id.as_ref())
+                            .find(|submit_host| *submit_host != claim_host)
                     {
                         return Err(StoreError::Transition(
                             TransitionError::ClaimInvariantFailed {
