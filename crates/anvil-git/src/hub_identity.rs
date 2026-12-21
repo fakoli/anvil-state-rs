@@ -83,7 +83,7 @@ pub fn normalize_git_remote_url(raw: &str) -> Result<String, GitError> {
         )));
     };
 
-    let normalized_path = normalize_remote_path(raw_path)?;
+    let normalized_path = normalize_remote_path(raw_path, &host_port)?;
     Ok(format!("{host_port}/{normalized_path}"))
 }
 
@@ -236,14 +236,10 @@ fn is_local_filesystem_remote(s: &str) -> bool {
         return true;
     }
     let bytes = s.as_bytes();
-    if bytes.len() >= 3
+    bytes.len() >= 3
         && bytes[0].is_ascii_alphabetic()
         && bytes[1] == b':'
         && (bytes[2] == b'\\' || bytes[2] == b'/')
-    {
-        return true;
-    }
-    false
 }
 
 fn parse_scheme_remote<'a>(scheme: &str, rest: &'a str) -> Result<(String, &'a str), GitError> {
@@ -355,7 +351,25 @@ fn parse_port(raw: &str) -> Result<u16, GitError> {
     Ok(port)
 }
 
-fn normalize_remote_path(raw: &str) -> Result<String, GitError> {
+fn host_folds_path_case(host_port: &str) -> bool {
+    // Only fold repository path case on well-known case-insensitive Git hosting providers.
+    // Generic/self-hosted Git servers can distinguish `Team/App.git` from `team/app.git`.
+    let host = host_port.split_once(':').map_or(host_port, |(h, _)| h);
+    matches!(
+        host,
+        "github.com" | "bitbucket.org" | "dev.azure.com" | "ssh.dev.azure.com"
+    )
+}
+
+fn strip_git_suffix_case_insensitive(segment: &str) -> &str {
+    if segment.len() >= 4 && segment[segment.len() - 4..].eq_ignore_ascii_case(".git") {
+        &segment[..segment.len() - 4]
+    } else {
+        segment
+    }
+}
+
+fn normalize_remote_path(raw: &str, host_port: &str) -> Result<String, GitError> {
     if raw.contains('\\') {
         return Err(GitError::InvalidInput(
             "git remote path must not contain backslashes".to_owned(),
@@ -367,6 +381,7 @@ fn normalize_remote_path(raw: &str) -> Result<String, GitError> {
             "git remote repository path cannot be empty".to_owned(),
         ));
     }
+    let fold_case = host_folds_path_case(host_port);
     let mut segments: Vec<String> = Vec::new();
     for seg in trimmed.split('/') {
         if seg.is_empty() || seg == "." || seg == ".." {
@@ -374,17 +389,22 @@ fn normalize_remote_path(raw: &str) -> Result<String, GitError> {
                 "git remote path contains empty or traversal segments".to_owned(),
             ));
         }
-        segments.push(seg.to_ascii_lowercase());
-    }
-    if let Some(last) = segments.last_mut()
-        && let Some(stripped) = last.strip_suffix(".git")
-    {
-        if stripped.is_empty() {
-            return Err(GitError::InvalidInput(
-                "git remote repository name cannot be empty after stripping .git".to_owned(),
-            ));
+        if fold_case {
+            segments.push(seg.to_ascii_lowercase());
+        } else {
+            segments.push(seg.to_owned());
         }
-        *last = stripped.to_owned();
+    }
+    if let Some(last) = segments.last_mut() {
+        let stripped = strip_git_suffix_case_insensitive(last);
+        if stripped.len() != last.len() {
+            if stripped.is_empty() {
+                return Err(GitError::InvalidInput(
+                    "git remote repository name cannot be empty after stripping .git".to_owned(),
+                ));
+            }
+            *last = stripped.to_owned();
+        }
     }
     Ok(segments.join("/"))
 }
@@ -463,7 +483,7 @@ mod tests {
 
         for (dir, remote) in [
             (&dir_a, "git@git.example.test:Team/App.git"),
-            (&dir_b, "https://git.example.test/team/app.git"),
+            (&dir_b, "https://git.example.test/Team/App.git"),
         ] {
             assert!(
                 Command::new("git")
@@ -497,5 +517,27 @@ mod tests {
         assert_eq!(ov_a.project_key, override_id);
         assert_eq!(ov_b.project_key, override_id);
         assert_eq!(ov_a.source, HubProjectIdentitySource::ExplicitOverride);
+    }
+
+    #[test]
+    fn generic_case_sensitive_hosts_preserve_path_case_distinct_from_github() {
+        let upper = normalize_git_remote_url("git@git.example.test:Team/App.git").unwrap();
+        let lower = normalize_git_remote_url("https://git.example.test/team/app.git").unwrap();
+        assert_eq!(upper, "git.example.test/Team/App");
+        assert_eq!(lower, "git.example.test/team/app");
+        assert_ne!(
+            derive_hub_project_key(&upper).unwrap(),
+            derive_hub_project_key(&lower).unwrap(),
+            "distinct case paths on generic case-sensitive hosts must not collide"
+        );
+
+        // Same-case SSH and HTTPS on generic hosts still normalize identically (including `.GIT`).
+        let upper_https =
+            normalize_git_remote_url("https://GIT.EXAMPLE.TEST/Team/App.GIT").unwrap();
+        assert_eq!(upper_https, upper);
+        assert_eq!(
+            derive_hub_project_key(&upper_https).unwrap(),
+            derive_hub_project_key(&upper).unwrap()
+        );
     }
 }

@@ -1766,7 +1766,7 @@ impl Store {
         &self,
         attempts: Vec<RecordEvidenceAttemptInput>,
     ) -> Result<Vec<Event>, StoreError> {
-        self.record_attempts(attempts, false)
+        self.record_attempts(attempts, false, None)
     }
 
     /// Live diagnostics and interrupted submissions are subject to the same
@@ -1775,13 +1775,25 @@ impl Store {
         &self,
         attempts: Vec<RecordEvidenceAttemptInput>,
     ) -> Result<Vec<Event>, StoreError> {
-        self.record_attempts(attempts, true)
+        self.record_attempts(attempts, true, None)
+    }
+
+    /// Live diagnostics and interrupted submissions tagged with optional satellite host
+    /// attribution (`host_id`, `os`, `arch`; `v0.7-central-hub:T003`, `R002`).
+    pub fn record_live_evidence_attempts_with_host(
+        &self,
+        attempts: Vec<RecordEvidenceAttemptInput>,
+        host: anvil_core::HostAttribution,
+    ) -> Result<Vec<Event>, StoreError> {
+        host.validate()?;
+        self.record_attempts(attempts, true, Some(host))
     }
 
     fn record_attempts(
         &self,
         mut attempts: Vec<RecordEvidenceAttemptInput>,
         live: bool,
+        host: Option<anvil_core::HostAttribution>,
     ) -> Result<Vec<Event>, StoreError> {
         let Some(first) = attempts.first() else {
             return Ok(Vec::new());
@@ -1825,7 +1837,8 @@ impl Store {
                 } else {
                     batch_now
                 };
-                let payloads = validate_and_build_attempt_payloads_locked(conn, attempts, None)?;
+                let payloads =
+                    validate_and_build_attempt_payloads_locked(conn, attempts, host.as_ref())?;
                 self.append_and_project_batch_locked(lock, conn, batch_actor, batch_now, payloads)
             },
         )

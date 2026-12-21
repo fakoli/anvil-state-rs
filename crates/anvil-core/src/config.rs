@@ -478,6 +478,18 @@ impl Default for AnvilConfig {
 }
 
 impl AnvilConfig {
+    /// Resolve optional satellite host attribution (`host_id` + current binary `os`/`arch`)
+    /// from this resolved configuration (`v0.7-central-hub:T003`, `R002`).
+    ///
+    /// Returns [`crate::HostAttribution::default`] (all `None`) when `host_id` is unconfigured
+    /// so local workflows without `host_id` preserve byte-identical legacy events.
+    pub fn host_attribution(&self) -> Result<crate::HostAttribution, crate::CoreError> {
+        match &self.host_id {
+            Some(host_id) => crate::HostAttribution::for_current_platform(host_id.clone()),
+            None => Ok(crate::HostAttribution::default()),
+        }
+    }
+
     /// Validate all domain bounds, path hygiene, and secret-literal guards.
     pub fn validate(&self) -> Result<(), ConfigError> {
         if let Some(name) = &self.project_name {

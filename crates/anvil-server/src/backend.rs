@@ -10,12 +10,17 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use anvil_store::{SqliteStoreBackend, StoreBackend, StoreError};
+use anvil_store::{SqliteStoreBackend, Store, StoreBackend, StoreError};
 
 #[derive(Debug, Clone)]
 struct BackendEntry {
     state_dir: PathBuf,
     backend: Arc<dyn StoreBackend>,
+    /// Underlying local SQLite [`Store`] when backed by the default [`SqliteStoreBackend`],
+    /// or `None` when a custom [`StoreBackend`] was explicitly registered via
+    /// [`BackendRegistry::register_backend`] so local-only `Store` paths fail closed instead
+    /// of silently splitting state across two backends (`v0.7-central-hub:T002`).
+    local_store: Option<Store>,
 }
 
 /// Thread-safe registry mapping enrolled repository IDs to `Arc<dyn StoreBackend>` instances.
@@ -50,7 +55,9 @@ impl BackendRegistry {
             }
         }
 
-        let opened: Arc<dyn StoreBackend> = SqliteStoreBackend::open(state_dir)?.into_arc();
+        let sqlite = SqliteStoreBackend::open(state_dir)?;
+        let local_store = sqlite.store().clone();
+        let opened: Arc<dyn StoreBackend> = sqlite.into_arc();
         let mut guard = self
             .entries
             .lock()
@@ -65,12 +72,66 @@ impl BackendRegistry {
             BackendEntry {
                 state_dir: state_dir.to_path_buf(),
                 backend: Arc::clone(&opened),
+                local_store: Some(local_store),
             },
         );
         Ok(opened)
     }
 
+    /// Return the underlying local [`Store`] for `(repo_id, state_dir)` ONLY when this
+    /// repository is backed by the default [`SqliteStoreBackend`].
+    ///
+    /// Fails closed when a custom [`StoreBackend`] is registered for `(repo_id, state_dir)` so
+    /// operations that still require a concrete [`Store`] can never bypass the registered
+    /// backend and silently split repository state.
+    pub fn open_local_store(&self, repo_id: &str, state_dir: &Path) -> Result<Store, StoreError> {
+        {
+            let guard = self
+                .entries
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(existing) = guard.get(repo_id)
+                && existing.state_dir == state_dir
+            {
+                return existing.local_store.clone().ok_or_else(|| {
+                    StoreError::InvalidSchema(format!(
+                        "repository '{repo_id}' uses a custom StoreBackend; refusing direct local Store access to prevent split state"
+                    ))
+                });
+            }
+        }
+
+        let sqlite = SqliteStoreBackend::open(state_dir)?;
+        let local_store = sqlite.store().clone();
+        let opened: Arc<dyn StoreBackend> = sqlite.into_arc();
+        let mut guard = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(existing) = guard.get(repo_id)
+            && existing.state_dir == state_dir
+        {
+            return existing.local_store.clone().ok_or_else(|| {
+                StoreError::InvalidSchema(format!(
+                    "repository '{repo_id}' uses a custom StoreBackend; refusing direct local Store access to prevent split state"
+                ))
+            });
+        }
+        guard.insert(
+            repo_id.to_owned(),
+            BackendEntry {
+                state_dir: state_dir.to_path_buf(),
+                backend: opened,
+                local_store: Some(local_store.clone()),
+            },
+        );
+        Ok(local_store)
+    }
+
     /// Explicitly register a custom `Arc<dyn StoreBackend>` for `(repo_id, state_dir)`.
+    ///
+    /// Marks the repository as custom-backed so any code path calling [`Self::open_local_store`]
+    /// fails closed rather than silently bypassing the custom backend.
     pub fn register_backend(
         &self,
         repo_id: impl Into<String>,
@@ -86,6 +147,7 @@ impl BackendRegistry {
             BackendEntry {
                 state_dir: state_dir.as_ref().to_path_buf(),
                 backend,
+                local_store: None,
             },
         );
     }
@@ -132,6 +194,9 @@ mod tests {
         let b1 = registry.get_or_open("repo-1", tmp.path()).unwrap();
         let b2 = registry.get_or_open("repo-1", tmp.path()).unwrap();
         assert!(Arc::ptr_eq(&b1, &b2));
+        // Default SqliteStoreBackend allows consistent local Store access.
+        let local = registry.open_local_store("repo-1", tmp.path()).unwrap();
+        assert_eq!(local.state_dir(), tmp.path());
 
         let head = match b1.query_projection(ProjectionQuery::HeadParity).unwrap() {
             ProjectionResult::HeadParity { seq, .. } => seq,
@@ -139,15 +204,20 @@ mod tests {
         };
         assert_eq!(head, 1);
 
-        // Register custom backend override and verify eviction clears it cleanly.
+        // Register custom backend override: get_or_open returns it, while open_local_store
+        // fails closed so Store-only paths can never silently split state against local disk.
         let custom = SqliteStoreBackend::open(tmp.path()).unwrap().into_arc();
         registry.register_backend("repo-1", tmp.path(), Arc::clone(&custom));
         let b3 = registry.get_or_open("repo-1", tmp.path()).unwrap();
         assert!(Arc::ptr_eq(&b3, &custom));
+        let split_err = registry.open_local_store("repo-1", tmp.path()).unwrap_err();
+        assert!(matches!(split_err, StoreError::InvalidSchema(_)));
 
+        // Evicting restores default SqliteStoreBackend + open_local_store cleanly.
         registry.evict_repo("repo-1");
         let b4 = registry.get_or_open("repo-1", tmp.path()).unwrap();
         assert!(!Arc::ptr_eq(&b4, &custom));
+        assert!(registry.open_local_store("repo-1", tmp.path()).is_ok());
 
         // Verify SequenceConflict maps cleanly to HTTP 409 stale_state in both error paths.
         let seq_err = StoreError::SequenceConflict {

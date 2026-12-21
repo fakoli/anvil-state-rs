@@ -49,10 +49,9 @@ fn actor(name: &str) -> ActorId {
 }
 
 fn ts(offset_secs: i64) -> Timestamp {
-    Timestamp::parse_rfc3339_z("2026-12-21T09:00:00Z")
-        .unwrap()
-        .checked_add_secs(offset_secs)
-        .unwrap()
+    static BASE: std::sync::OnceLock<Timestamp> = std::sync::OnceLock::new();
+    let base = *BASE.get_or_init(Timestamp::now);
+    base.checked_add_secs(offset_secs).unwrap()
 }
 
 fn init_fresh_store() -> (TempDir, PathBuf, Store) {

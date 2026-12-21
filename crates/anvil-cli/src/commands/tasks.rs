@@ -1871,8 +1871,9 @@ pub fn handle_submit(
             checkout_root: &ws.checkout_root,
             parsed_prd: parsed_prd.as_ref(),
         };
-        let submitted =
-            anvil_actions::submit::submit(&store, submission, now).map_err(action_error)?;
+        let host = ws.config.host_attribution()?;
+        let submitted = anvil_actions::submit::submit_with_host(&store, submission, host, now)
+            .map_err(action_error)?;
         return Ok((
             format!(
                 "Submitted evidence for {task_id}/{} (digest={})",

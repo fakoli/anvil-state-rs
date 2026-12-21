@@ -162,7 +162,19 @@ pub fn submit(
     request: Submission<'_>,
     now: Timestamp,
 ) -> Result<Submitted, Refusal> {
+    submit_with_host(store, request, anvil_core::HostAttribution::default(), now)
+}
+
+/// Submit completion evidence with optional satellite host attribution (`host_id`, `os`, `arch`;
+/// `v0.7-central-hub:T003`, `R002`, `R004`).
+pub fn submit_with_host(
+    store: &Store,
+    request: Submission<'_>,
+    host: anvil_core::HostAttribution,
+    now: Timestamp,
+) -> Result<Submitted, Refusal> {
     crate::require_not_closing_process("submit")?;
+    host.validate()?;
     let Submission {
         task_id,
         claim: explicit_claim,
@@ -300,7 +312,9 @@ pub fn submit(
             Err(error) => Some(error),
         };
         if let Some(error) = checkout_error {
-            if let Err(recording) = store.record_live_evidence_attempts(attempt_inputs) {
+            if let Err(recording) =
+                store.record_live_evidence_attempts_with_host(attempt_inputs, host.clone())
+            {
                 let failure = write_error(recording);
                 let detail = format!(
                     "{} Checks could not be recorded. {failure}",
@@ -353,13 +367,14 @@ pub fn submit(
         EvidenceCategory::Completion | EvidenceCategory::PromotionQuality
     );
     let submission = if completion {
-        match store.submit_captured_evidence(
+        match store.submit_captured_evidence_with_host(
             &inspected,
             &claim,
             session_id,
             attempt_inputs,
             bundle.clone(),
             commit_sha.clone(),
+            host,
             actor.clone(),
             submitted_at,
         ) {
@@ -371,7 +386,7 @@ pub fn submit(
         }
     } else {
         store
-            .record_live_evidence_attempts(attempt_inputs)
+            .record_live_evidence_attempts_with_host(attempt_inputs, host)
             .map_err(write_error)?;
         Err(format!(
             "Evidence category '{category:?}' cannot satisfy completion claims. Command attempts were recorded."

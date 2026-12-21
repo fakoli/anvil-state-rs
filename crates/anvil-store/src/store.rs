@@ -2695,6 +2695,28 @@ impl Store {
         expected_generation: u64,
         preparation: &ClaimPreparation,
     ) -> Result<Event, StoreError> {
+        self.claim_prepared_task_with_host(
+            input,
+            branch,
+            context,
+            expected_generation,
+            preparation,
+            anvil_core::HostAttribution::default(),
+        )
+    }
+
+    /// Record exactly the checkout prepared from the observed prior generation, tagged with
+    /// optional satellite host attribution (`host_id`, `os`, `arch`; `v0.7-central-hub:T003`).
+    pub fn claim_prepared_task_with_host(
+        &self,
+        input: ClaimTaskInput,
+        branch: Option<String>,
+        context: Option<ClaimGitContext>,
+        expected_generation: u64,
+        preparation: &ClaimPreparation,
+        host: anvil_core::HostAttribution,
+    ) -> Result<Event, StoreError> {
+        host.validate()?;
         self.commit_claim(
             input,
             branch,
@@ -2703,7 +2725,7 @@ impl Store {
                 context,
             },
             preparation,
-            anvil_core::HostAttribution::default(),
+            host,
         )
     }
 
@@ -3587,6 +3609,35 @@ impl Store {
         actor: ActorId,
         now: Timestamp,
     ) -> Result<Event, StoreError> {
+        self.submit_captured_evidence_with_host(
+            inspected,
+            claim,
+            session_id,
+            attempts,
+            evidence,
+            commit_sha,
+            anvil_core::HostAttribution::default(),
+            actor,
+            now,
+        )
+    }
+
+    /// Bind the live submission to the checkout, session, and optional satellite host attribution
+    /// (`host_id`, `os`, `arch`; `v0.7-central-hub:T003`, `R002`, `R004`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn submit_captured_evidence_with_host(
+        &self,
+        inspected: &PrdView,
+        claim: &ClaimView,
+        session_id: Option<&str>,
+        attempts: Vec<crate::prd_store::RecordEvidenceAttemptInput>,
+        evidence: EvidenceBundle,
+        commit_sha: Option<String>,
+        host: anvil_core::HostAttribution,
+        actor: ActorId,
+        now: Timestamp,
+    ) -> Result<Event, StoreError> {
+        host.validate()?;
         self.submit_evidence_inner(
             &claim.task_id,
             &claim.claim_id,
@@ -3598,7 +3649,7 @@ impl Store {
                 commit_sha,
                 inspected,
             }),
-            anvil_core::HostAttribution::default(),
+            host,
             actor,
             now,
         )

@@ -498,6 +498,7 @@ pub fn claim_with_precondition(
     if let Some(worktree) = prepared {
         input.identity.worktree_kind = Some(worktree.worktree_kind);
     }
+    let host = args.config.host_attribution()?;
     let acquired = if skip_git {
         // If contention cleared after preflight, require a retry with Git preparation.
         store
@@ -510,7 +511,14 @@ pub fn claim_with_precondition(
             .and_then(|context| {
                 let branch = prepared.and_then(|worktree| worktree.branch.clone());
                 store
-                    .claim_prepared_task(input, branch, context, generation, &preparation)
+                    .claim_prepared_task_with_host(
+                        input,
+                        branch,
+                        context,
+                        generation,
+                        &preparation,
+                        host,
+                    )
                     .map_err(Refusal::from)
             })
     };

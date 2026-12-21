@@ -260,6 +260,7 @@ fn handle_command(
             reply,
         } => {
             let res = exec_confirm_task_action(
+                backends,
                 &repo,
                 actor.clone(),
                 &prd_id,
@@ -330,6 +331,7 @@ fn handle_command(
             reply,
         } => {
             let res = exec_revise_task(
+                backends,
                 &repo,
                 actor.clone(),
                 &prd_id,
@@ -457,6 +459,7 @@ fn handle_command(
             reply,
         } => {
             let res = exec_confirm_plan_prd(
+                backends,
                 &repo,
                 actor.clone(),
                 &prd_id,
@@ -491,6 +494,7 @@ fn handle_command(
             reply,
         } => {
             let res = exec_decide_closing_finding(
+                backends,
                 &repo,
                 actor.clone(),
                 &prd_id,
@@ -522,7 +526,14 @@ fn handle_command(
             answer,
             reply,
         } => {
-            let res = exec_answer_question(&repo, actor.clone(), &question_id, decision, &answer);
+            let res = exec_answer_question(
+                backends,
+                &repo,
+                actor.clone(),
+                &question_id,
+                decision,
+                &answer,
+            );
             if let Ok(ref outcome) = res {
                 let decision_label = match outcome.decision {
                     QuestionAnswerDecisionV2::Agree => "agree",
@@ -546,6 +557,7 @@ fn handle_command(
 }
 
 fn exec_answer_question(
+    backends: &BackendRegistry,
     repo: &EnrolledRepository,
     actor: ActorId,
     question_id: &str,
@@ -553,7 +565,9 @@ fn exec_answer_question(
     answer: &str,
 ) -> Result<QuestionAnswerOutcomeV2, ApiError> {
     let forbidden = [repo.repo_root.as_path(), repo.state_dir.as_path()];
-    let store = Store::open(&repo.state_dir).map_err(|e| map_store_error(&e, &forbidden))?;
+    let store = backends
+        .open_local_store(&repo.id, &repo.state_dir)
+        .map_err(|e| map_store_error(&e, &forbidden))?;
     let now = Timestamp::now();
     let disagrees = matches!(decision, QuestionAnswerDecisionV2::Disagree);
     // Resolve `agree` replies against the unredacted stored assumption so display
@@ -609,7 +623,9 @@ fn exec_answer_question(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn exec_decide_closing_finding(
+    backends: &BackendRegistry,
     repo: &EnrolledRepository,
     actor: ActorId,
     prd_id: &PrdId,
@@ -629,7 +645,9 @@ fn exec_decide_closing_finding(
         ));
     }
 
-    let store = Store::open(&repo.state_dir).map_err(|e| map_store_error(&e, &forbidden))?;
+    let store = backends
+        .open_local_store(&repo.id, &repo.state_dir)
+        .map_err(|e| map_store_error(&e, &forbidden))?;
     let _prd = store
         .get_prd(prd_id)
         .map_err(|e| map_store_error(&e, &forbidden))?;
@@ -774,6 +792,7 @@ fn repository_config(
 
 #[allow(clippy::too_many_arguments)]
 fn exec_confirm_task_action(
+    backends: &BackendRegistry,
     repo: &EnrolledRepository,
     actor: ActorId,
     prd_id: &str,
@@ -793,7 +812,9 @@ fn exec_confirm_task_action(
         reject_secret_or_control(dup, "duplicate_of")?;
         validate_task_id_param(dup, "duplicate_of")?;
     }
-    let store = Store::open(&repo.state_dir).map_err(|e| map_store_error(&e, &forbidden))?;
+    let store = backends
+        .open_local_store(&repo.id, &repo.state_dir)
+        .map_err(|e| map_store_error(&e, &forbidden))?;
     let tid = TaskId::new(stored_task_id.to_owned())
         .map_err(|e| ApiError::bad_request("invalid_identifier", e.to_string()))?;
 
@@ -1326,7 +1347,9 @@ fn resolve_duplicate_target_task_id(
         .map_err(|error| ApiError::bad_request("invalid_identifier", error.to_string()))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn exec_revise_task(
+    backends: &BackendRegistry,
     repo: &EnrolledRepository,
     actor: ActorId,
     prd_id: &str,
@@ -1336,7 +1359,9 @@ fn exec_revise_task(
     req: &TaskReviseRequestV2,
 ) -> Result<u64, ApiError> {
     let forbidden = [repo.repo_root.as_path(), repo.state_dir.as_path()];
-    let store = Store::open(&repo.state_dir).map_err(|e| map_store_error(&e, &forbidden))?;
+    let store = backends
+        .open_local_store(&repo.id, &repo.state_dir)
+        .map_err(|e| map_store_error(&e, &forbidden))?;
     let tid = TaskId::new(stored_task_id.to_owned())
         .map_err(|e| ApiError::bad_request("invalid_identifier", e.to_string()))?;
     let task = store
@@ -1586,6 +1611,7 @@ fn exec_confirm_prd_action(
 }
 
 fn exec_confirm_plan_prd(
+    backends: &BackendRegistry,
     repo: &EnrolledRepository,
     actor: ActorId,
     prd_id: &str,
@@ -1593,7 +1619,9 @@ fn exec_confirm_plan_prd(
     expected_source_sha256: &str,
 ) -> Result<PlanOutcomeV2, ApiError> {
     let forbidden = [repo.repo_root.as_path(), repo.state_dir.as_path()];
-    let store = Store::open(&repo.state_dir).map_err(|e| map_store_error(&e, &forbidden))?;
+    let store = backends
+        .open_local_store(&repo.id, &repo.state_dir)
+        .map_err(|e| map_store_error(&e, &forbidden))?;
     let pid = normalize_prd_id(prd_id)?;
     let prd = store
         .get_prd(&pid)
