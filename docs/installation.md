@@ -1,0 +1,121 @@
+# Installation & Harnesses
+
+Install the standalone `anvil-rs` Rust binary and connect your coding-agent harness in minutes. Every official release installer verifies `SHA256SUMS.txt` before extracting.
+
+## Install `anvil-rs`
+
+### macOS & Linux (recommended)
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/fakoli/anvil-state-rs/main/install.sh | sh
+```
+
+Pin a specific release tag or choose a custom install directory (default: `~/.local/bin`):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/fakoli/anvil-state-rs/main/install.sh \
+  | sh -s -- --version v0.1.0 --install-dir /usr/local/bin
+```
+
+You can also pass `ANVIL_RS_VERSION=v0.1.0` and `ANVIL_RS_INSTALL_DIR=/usr/local/bin` via environment variables.
+
+### Windows (PowerShell)
+
+```powershell
+irm https://raw.githubusercontent.com/fakoli/anvil-state-rs/main/install.ps1 | iex
+```
+
+Pin a version or target directory:
+
+```powershell
+$env:ANVIL_RS_VERSION = 'v0.1.0'
+irm https://raw.githubusercontent.com/fakoli/anvil-state-rs/main/install.ps1 | iex
+```
+
+Or download `install.ps1` and run `.\install.ps1 -Version v0.1.0 -InstallDir <dir>`.
+
+### Prebuilt GitHub Releases binaries
+
+Download platform archives (`linux x86_64/arm64`, `macos arm64/x86_64`, `windows x86_64`) and `SHA256SUMS.txt` directly from [GitHub Releases](https://github.com/fakoli/anvil-state-rs/releases).
+
+### Build from source with Cargo
+
+Requires Rust `1.89` or newer (Edition 2024):
+
+```sh
+cargo install --git https://github.com/fakoli/anvil-state-rs --tag v0.1.0 anvil-cli --locked
+```
+
+### Container image (GHCR)
+
+Multi-architecture (`linux/amd64`, `linux/arm64`) single-binary OCI images for the embedded Web Workbench are published to GitHub Container Registry:
+
+```sh
+docker pull ghcr.io/fakoli/anvil-state-rs:latest
+docker run --rm -p 127.0.0.1:8780:8780 ghcr.io/fakoli/anvil-state-rs:latest --version
+```
+
+### Verify installation
+
+```sh
+anvil-rs --version
+anvil-rs --help
+```
+
+## Connect a coding-agent harness
+
+`anvil-rs install <TARGET>` previews, applies, or rolls back MCP server registration and marked project instructions for four first-class harnesses.
+
+| Target | Aliases | Instruction File | Native Registration |
+| --- | --- | --- | --- |
+| `codex` | — | `AGENTS.md` | `codex mcp add` (`--native`) |
+| `claude-code` | `claude` | `CLAUDE.md` | `claude mcp add` (`--native`) |
+| `pi` | `pi-coding-agent` | `AGENTS.md` | `pi install -l <spec>` (`--package`) |
+| `antigravity` | `agy` | `AGENTS.md` | `agy plugin install <dir>` (`--plugin-dir`) |
+
+### 1. Preview changes (dry-run by default)
+
+Running `anvil-rs install` without `--write` never modifies disk. Inspect the planned file writes, MCP server spec, and native commands first:
+
+```sh
+anvil-rs install codex --json
+```
+
+### 2. Apply setup
+
+```sh
+anvil-rs install codex --write
+```
+
+Replace `codex` with `claude-code`, `pi`, or `antigravity`. By default, `anvil-rs install --write`:
+
+- Registers the stdio MCP server named `anvil-rs` pointing to your canonical `anvil-rs` executable.
+- Splices Anvil's marked agent instructions block into `CLAUDE.md` (Claude Code) or `AGENTS.md` (Codex, Pi, Antigravity).
+- Saves backups of any modified files with the `.anvil-rs-bak` suffix and records the install manifest under `~/.anvil-rs` (or `$ANVIL_RS_HOME`).
+
+### Useful install options
+
+| Flag | Purpose |
+| --- | --- |
+| `--write` | Apply planned writes and native harness registrations (omit for dry-run). |
+| `--rollback` | Surgically undo a prior `--write` for this target and project without discarding later user edits. |
+| `--pin-root` | Pass the resolved repository root to `anvil-rs mcp` via `--cwd`. |
+| `--no-instructions` | Skip splicing the marked instructions block into `AGENTS.md` or `CLAUDE.md`. |
+| `--binary <PATH>` | Pin an explicit absolute path to the `anvil-rs` executable. |
+| `--native` | Delegate registration to the harness's own CLI (`codex`, `claude`, `pi`, `agy`). |
+| `--package <SPEC>` | Pi only: install a Pi package spec via `pi install -l <spec>` (overrides `ANVIL_RS_PI_PACKAGE`). |
+| `--plugin-dir <DIR>` | Antigravity only: install a plugin directory via `agy plugin install <dir>` (overrides `ANVIL_RS_ANTIGRAVITY_PLUGIN`). |
+
+### 3. Roll back cleanly
+
+To undo Anvil's configuration for a target in the current repository without touching your other edits:
+
+```sh
+anvil-rs install codex --rollback
+```
+
+## Next steps
+
+- Follow the eight-command [Getting Started](getting-started.md) walkthrough.
+- Learn how Anvil stores and shares state across worktrees in [Where State Lives](state-location.md).
+- Review canonical terms in the [Glossary](glossary.md).
