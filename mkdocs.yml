@@ -143,6 +143,8 @@ nav:
   - Concepts:
       - Architecture: architecture.md
       - Why Rust: concepts/why-rust.md
+      - Rewriting Anvil in Rust: blog/rewriting-anvil-in-rust.md
+      - Conversion evidence brief: evidence/rust-conversion-brief.md
   - Project:
       - FAQ: faq.md
       - Contributing: contributing.md

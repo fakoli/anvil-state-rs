@@ -29,3 +29,8 @@ Anvil State is written as a clean-slate Rust 2024 workspace compiled into a sing
 - **Memory safety by default:** The workspace sets `unsafe_code = "forbid"` and denies `unwrap_used`, `expect_used`, `panic`, and `todo` via workspace Clippy lints.
 - **Tamper-evident ledger:** Every mutation appends canonical UTF-8 JSON to `events.jsonl` with domain-separated SHA-256 hash chaining before committing the SQLite WAL projection under `state.lock`.
 - **Verified recovery:** `anvil-rs doctor` verifies `events.jsonl` and `state.db` head parity and runs deterministic `replay_from_empty` equivalence checks without mutating live state.
+
+## Further reading
+
+- Read the full engineering write-up in [Rewriting Anvil State in Rust](../blog/rewriting-anvil-in-rust.md).
+- Inspect every tracked source citation and cutover trial receipt in the [Rust Conversion Evidence Brief](../evidence/rust-conversion-brief.md).
