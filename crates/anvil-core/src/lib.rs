@@ -22,6 +22,7 @@ pub mod redact;
 pub mod rejection;
 pub mod revision_diff;
 pub mod time;
+pub mod timeline;
 pub mod transitions;
 pub mod verify;
 pub mod waves;
@@ -151,6 +152,16 @@ pub use revision_diff::{
     diff_prd_revisions,
 };
 pub use time::Timestamp;
+pub use timeline::{
+    DEFAULT_TIMELINE_LIMIT, DOMAIN_TIMELINE_CURSOR, EligibilityObservation,
+    EligibilityObservationKind, MAX_TIMELINE_LIMIT, MAX_TIMELINE_REASON_BYTES,
+    MAX_TIMELINE_REF_ID_BYTES, MAX_TIMELINE_RESPONSE_BYTES, MAX_TIMELINE_SUMMARY_ITEMS,
+    QualifiedTaskRef, TIMELINE_SCHEMA_ID, TIMELINE_SCHEMA_VERSION, TimelineAttemptRef,
+    TimelineBlockerKind, TimelineBlockerRef, TimelineCandidateRef, TimelineEvidenceKind,
+    TimelineEvidenceRef, TimelineField, TimelineItem, TimelineItemKind, TimelineSourceId,
+    UnknownReason, canonical_local_task_id, normalize_requirement_ids, validate_git_sha,
+    validate_safe_timeline_reason, validate_safe_timeline_ref_id,
+};
 pub use transitions::{
     AcceptedInvalidationRequest, ApprovalAuthority, ClosureResolution, PrdApprovalLineage,
     PrdEntity, TaskClosure, TaskCompletionInput, TaskReviewInput, TaskTransitionContext,

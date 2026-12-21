@@ -8,16 +8,38 @@ use anvil_core::{
     ClosingFindingStatus, ClosingFindingTestPhase, ClosingOwnerDecisionKind,
     ClosingRequirementResult, ClosingReviewStatus, ClosureResolution, EventId, EvidenceGatePolicy,
     PendingCheckStatus, PrdId, PrdStatus, ProjectId, ProofId, TaskId, TaskPriority, TaskStatus,
-    Timestamp, VerificationContract, WorktreeKind,
+    TimelineEvidenceKind, TimelineItemKind, Timestamp, VerificationContract, WorktreeKind,
 };
 use serde::{Deserialize, Serialize};
 
-use crate::schema::REQUIRED_TABLES;
-
-/// Authoritative sorted list of all SQLite tables covered by [`CanonicalStateDocument`].
+/// Authoritative sorted list of all SQLite state tables covered by [`CanonicalStateDocument`].
 ///
-/// Always equals [`REQUIRED_TABLES`] with zero skip-lists.
-pub const SNAPSHOT_COVERED_TABLES: &[&str] = REQUIRED_TABLES;
+/// Together with [`crate::schema::DERIVED_INDEX_TABLES`], this partitions
+/// [`crate::schema::REQUIRED_TABLES`] with zero skip-lists while keeping pre-v0.6 canonical state
+/// digests stable.
+pub const SNAPSHOT_COVERED_TABLES: &[&str] = &[
+    "check_results",
+    "claims",
+    "closing_finding_tests",
+    "closing_findings",
+    "closing_owner_decisions",
+    "closing_review_attempts",
+    "closing_reviews",
+    "conflict_locks",
+    "events_index",
+    "evidence_attempts",
+    "meta",
+    "pending_checks",
+    "prd_requirements",
+    "prd_revisions",
+    "prds",
+    "progress_entries",
+    "task_evidence",
+    "task_labels",
+    "task_landings",
+    "task_questions",
+    "tasks",
+];
 
 /// Materialized PRD row covering every column of `prds`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -744,8 +766,61 @@ pub struct ClosingOwnerDecisionView {
     pub decided_at: Timestamp,
 }
 
-/// Full zero-skip-list deterministic projection payload covering all v2 SQLite tables
-/// for `replay_from_empty()` equivalence checks.
+/// Indexed native timeline reference row covering every column of `timeline_refs` (`T101`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TimelineRefView {
+    /// Monotonic event sequence number in `events.jsonl`.
+    pub seq: u64,
+    /// Deterministic sub-index when one event projects multiple task references.
+    pub sub_index: u32,
+    /// Content-addressed event ID at `seq`.
+    pub event_id: EventId,
+    /// Owning PRD identifier.
+    pub prd_id: PrdId,
+    /// Target task identifier.
+    pub task_id: TaskId,
+    /// Claim identifier when event is attempt-scoped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claim_id: Option<ClaimId>,
+    /// Claim generation (`>= 1`) when event is attempt-scoped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation: Option<u64>,
+    /// Approved PRD revision active on the task when the event was projected (`None` if legacy/unknown).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approved_prd_revision: Option<u64>,
+    /// Native timeline lifecycle item kind.
+    pub item_kind: TimelineItemKind,
+    /// Actor recorded on the event.
+    pub actor: ActorId,
+    /// UTC timestamp recorded on the event.
+    pub recorded_at: Timestamp,
+    /// Base commit SHA when explicitly recorded on the event (`None` if legacy/absent).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_sha: Option<String>,
+    /// Candidate commit SHA when explicitly recorded on the event (`None` if absent).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate_sha: Option<String>,
+    /// Safe referenced evidence category, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence_kind: Option<TimelineEvidenceKind>,
+    /// Safe opaque evidence identifier, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence_id: Option<String>,
+    /// Compact outcome label, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<String>,
+    /// Original result ID when reusing a verified check pass.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reused_from_id: Option<String>,
+    /// Related task ID (for example follow-up task or linked repair task).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub related_task_id: Option<TaskId>,
+}
+
+/// Full deterministic projection payload covering all authoritative v2 SQLite state tables in
+/// [`SNAPSHOT_COVERED_TABLES`] (excluding [`crate::schema::DERIVED_INDEX_TABLES`]) for
+/// `replay_from_empty()` equivalence checks.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CanonicalStateDocument {

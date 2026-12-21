@@ -12,6 +12,7 @@ mod projection;
 pub mod schema;
 pub mod snapshot;
 pub mod store;
+pub mod timeline;
 
 pub use anvil_core::claim_paths_overlap;
 pub use backup::{
@@ -41,9 +42,9 @@ pub use prd_store::{
 };
 pub use projection::{TaskLocalCheckMutation, checkout_overlaps, small_list_owner};
 pub use schema::{
-    BUSY_TIMEOUT_MS, REQUIRED_TABLES, SCHEMA_V2_DDL, SCHEMA_VERSION, SchemaPragmas,
-    inspect_pragmas, inspect_readonly_schema_version, open_connection, open_readonly_connection,
-    verify_foreign_keys,
+    BUSY_TIMEOUT_MS, DERIVED_INDEX_TABLES, REQUIRED_TABLES, SCHEMA_V2_DDL, SCHEMA_VERSION,
+    SchemaPragmas, inspect_pragmas, inspect_readonly_schema_version, open_connection,
+    open_readonly_connection, verify_foreign_keys,
 };
 pub use snapshot::{
     CanonicalStateDocument, CanonicalStateSnapshot, CheckResultView, ClaimView,
@@ -52,7 +53,7 @@ pub use snapshot::{
     PendingCheckView, PrdEligibility, PrdPrerequisiteGraph, PrdRequirementStatus,
     PrdRequirementView, PrdRevisionView, PrdView, ProgressView, ProjectStatus, ReplayReport,
     SNAPSHOT_COVERED_TABLES, TaskLabelView, TaskLandingView, TaskQuestionView, TaskView,
-    UNCHECKED_OVERLAP_WARNING, UnmetPrdPrerequisite,
+    TimelineRefView, UNCHECKED_OVERLAP_WARNING, UnmetPrdPrerequisite,
 };
 pub use store::{
     AUDIT_LOG_FILENAME, AnswerTaskQuestionInput, AnswerTaskQuestionOutcome,
@@ -65,4 +66,11 @@ pub use store::{
     STATE_LOCK_FILENAME, Store, StoreHealthInspection, TransitionTaskInput,
     inspect_store_health_readonly, prd_prerequisite_graph_on_conn,
     task_has_passing_local_check_results_on_conn,
+};
+pub use timeline::{
+    TimelineCursorErrorKind, TimelinePage, TimelinePageOutput, TimelinePageQuery, TimelinePosition,
+    TimelineRangeQuery, TimelineRangeResult, TimelineRangeStopReason, TimelineReadError,
+    TimelineReadTelemetry, TimelineScopeFilter, TimelineSnapshotAnchor, TimelineUnavailableReason,
+    read_timeline_page_readonly, read_timeline_page_readonly_with_timeout,
+    read_timeline_range_readonly, read_timeline_range_readonly_with_timeout,
 };

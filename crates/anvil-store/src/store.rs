@@ -6299,6 +6299,18 @@ impl Store {
         projection::build_canonical_snapshot(&mut conn)
     }
 
+    /// List indexed timeline references projected in `timeline_refs`, optionally filtered by
+    /// PRD, qualified task identifier, and claim generation.
+    pub fn list_timeline_refs(
+        &self,
+        prd_id: Option<&PrdId>,
+        task_id: Option<&TaskId>,
+        generation: Option<u64>,
+    ) -> Result<Vec<crate::TimelineRefView>, StoreError> {
+        let conn = open_store_db(&self.db_path(), false)?;
+        projection::list_timeline_refs(&conn, prd_id, task_id, generation)
+    }
+
     /// Execute a mutating closure strictly inside `state.lock`, performing safe under-lock
     /// crash recovery (truncated tail quarantine, older/missing/lagging projection catch-up)
     /// and routing rejections to sibling `audit.jsonl`.
@@ -7548,7 +7560,7 @@ fn read_verified_log_tail(events_path: &Path) -> Result<Option<(u64, EventId)>, 
 ///
 /// Fails closed if a non-empty log file lacks a trailing newline (`\n`) or if the
 /// tail line exceeds [`MAX_EVENT_LINE_BYTES`].
-fn read_last_event_line(events_path: &Path) -> Result<Option<String>, StoreError> {
+pub(crate) fn read_last_event_line(events_path: &Path) -> Result<Option<String>, StoreError> {
     let max_line_bytes = u64::try_from(MAX_EVENT_LINE_BYTES).unwrap_or(u64::MAX);
     let (mut file, _) = open_regular_file(events_path, RegularOpenMode::ReadOnly)?;
     let len = file.metadata()?.len();
@@ -8051,6 +8063,30 @@ impl ReadOnlyStore {
         Ok(exists != 0)
     }
 
+    /// Execute a strictly read-only, bounded, indexed native timeline range query (`T102`).
+    ///
+    /// Reads only indexed rows for the selected task/generation up to `high_water_seq` without
+    /// constructing a project snapshot or decoding unrelated task payloads. Never repairs,
+    /// mutates, renews leases, or spawns workers.
+    pub fn read_timeline_range(
+        &self,
+        query: &crate::timeline::TimelineRangeQuery,
+    ) -> Result<crate::timeline::TimelineRangeResult, crate::timeline::TimelineReadError> {
+        crate::timeline::read_timeline_range_on_conn(&self.events_log_path(), &self.conn, query)
+    }
+
+    /// Execute a strictly read-only, bounded, cursor-paginated native timeline query (`T002`).
+    ///
+    /// Enforces item-count (`<= 200`, default `50`) and exact encoded UTF-8 byte limits
+    /// (`<= 262_144`, including full response envelope and continuation token), binding opaque
+    /// cursors to project, history lineage, version, scope filter, and snapshot boundary.
+    pub fn read_timeline_page(
+        &self,
+        query: &crate::timeline::TimelinePageQuery,
+    ) -> Result<crate::timeline::TimelinePageOutput, crate::timeline::TimelineReadError> {
+        crate::timeline::read_timeline_page_on_conn(&self.events_log_path(), &self.conn, query)
+    }
+
     /// Build a point-in-time read-only canonical snapshot of the live SQLite projection.
     pub fn canonical_snapshot(&mut self) -> Result<CanonicalStateSnapshot, StoreError> {
         projection::build_canonical_snapshot(&mut self.conn)
@@ -8163,7 +8199,7 @@ fn task_exists_in_db(conn: &Connection, task_id: &TaskId) -> Result<bool, StoreE
     Ok(exists.is_some())
 }
 
-fn load_project_id(conn: &Connection) -> Result<ProjectId, StoreError> {
+pub(crate) fn load_project_id(conn: &Connection) -> Result<ProjectId, StoreError> {
     let raw: String = conn
         .query_row("SELECT value FROM meta WHERE key = 'project_id'", [], |r| {
             r.get(0)

@@ -6,13 +6,14 @@ use std::path::Path;
 
 use anvil_core::prd_parser::PrdRichContext;
 use anvil_core::{
-    AcceptanceProof, ActorId, CheckOutcomeKind, CheckReuseInputs, ClaimId, ClaimStatus,
-    ClosingAttemptOutcome, ClosingFindingStatus, ClosingFindingTestPhase, ClosingOwnerDecisionKind,
-    ClosingRequirementResult, ClosingResultIdentity, ClosingReviewStatus, ClosureResolution,
-    DOMAIN_STATE_SNAPSHOT, Event, EventId, EventPayload, EvidenceGatePolicy, PendingCheckStatus,
-    PrdApprovalLineage, PrdId, PrdStatus, ProjectId, ProofId, TaskId, TaskPriority, TaskStatus,
-    TaskTransitionContext, Timestamp, VerificationContract, VerifiedProof, WorktreeKind,
-    canonical_json_bytes, domain_separated_sha256,
+    AcceptanceDecision, AcceptanceProof, ActorId, CheckOutcomeKind, CheckReuseInputs, ClaimId,
+    ClaimStatus, ClosingAttemptOutcome, ClosingFindingStatus, ClosingFindingTestPhase,
+    ClosingOwnerDecisionKind, ClosingRequirementResult, ClosingResultIdentity, ClosingReviewStatus,
+    ClosureResolution, DOMAIN_STATE_SNAPSHOT, Event, EventId, EventPayload, EvidenceGatePolicy,
+    PendingCheckStatus, PrdApprovalLineage, PrdId, PrdStatus, ProjectId, ProofId, TaskId,
+    TaskPriority, TaskStatus, TaskTransitionContext, TimelineEvidenceKind, TimelineItemKind,
+    Timestamp, VerificationContract, VerifiedProof, WorktreeKind, canonical_json_bytes,
+    domain_separated_sha256, validate_git_sha, validate_safe_timeline_ref_id,
 };
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
 
@@ -25,7 +26,7 @@ use crate::snapshot::{
     ClosingReviewView, ConflictLockView, EventIndexView, EvidenceAttemptView, EvidenceRecordView,
     PendingCheckView, PrdEligibility, PrdPrerequisiteGraph, PrdRequirementStatus,
     PrdRequirementView, PrdRevisionView, PrdView, ProgressView, ProjectStatus, TaskLabelView,
-    TaskLandingView, TaskQuestionView, TaskView, UnmetPrdPrerequisite,
+    TaskLandingView, TaskQuestionView, TaskView, TimelineRefView, UnmetPrdPrerequisite,
 };
 
 // A task-created event owns this partition. No PRD or approval event is
@@ -2378,8 +2379,849 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
         }
     }
 
+    project_timeline_refs_in_tx(tx, event, seq_i64, &ts_str)?;
+
     upsert_meta(tx, "last_event_seq", &event.seq.to_string())?;
     upsert_meta(tx, "last_event_id", event.id.as_str())?;
+    Ok(())
+}
+
+struct TimelineRefInsert<'a> {
+    sub_index: u32,
+    prd_id: &'a str,
+    task_id: &'a str,
+    claim_id: Option<&'a str>,
+    generation: Option<i64>,
+    approved_prd_revision: Option<i64>,
+    item_kind: TimelineItemKind,
+    base_sha: Option<&'a str>,
+    candidate_sha: Option<&'a str>,
+    evidence_kind: Option<TimelineEvidenceKind>,
+    evidence_id: Option<&'a str>,
+    outcome: Option<&'a str>,
+    reused_from_id: Option<&'a str>,
+    related_task_id: Option<&'a str>,
+}
+
+fn safe_git_sha_opt(raw: Option<&str>) -> Option<&str> {
+    raw.filter(|sha| validate_git_sha(sha, "TimelineSha").is_ok())
+}
+
+fn safe_ref_id_opt(raw: Option<&str>) -> Option<&str> {
+    raw.filter(|s| validate_safe_timeline_ref_id(s, "TimelineRef").is_ok())
+}
+
+fn lookup_task_prd_and_revision(
+    tx: &Transaction<'_>,
+    task_id: &TaskId,
+) -> Result<Option<(String, Option<i64>)>, StoreError> {
+    tx.query_row(
+        "SELECT prd_id, approved_prd_revision FROM tasks WHERE task_id = ?1",
+        params![task_id.as_str()],
+        |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<i64>>(1)?)),
+    )
+    .optional()
+    .map_err(StoreError::from)
+}
+
+fn lookup_claim_generation(
+    tx: &Transaction<'_>,
+    claim_id: &ClaimId,
+) -> Result<Option<i64>, StoreError> {
+    tx.query_row(
+        "SELECT generation FROM claims WHERE claim_id = ?1",
+        params![claim_id.as_str()],
+        |row| row.get::<_, i64>(0),
+    )
+    .optional()
+    .map_err(StoreError::from)
+}
+
+fn insert_timeline_ref(
+    tx: &Transaction<'_>,
+    event: &Event,
+    seq_i64: i64,
+    ts_str: &str,
+    row: TimelineRefInsert<'_>,
+) -> Result<(), StoreError> {
+    tx.execute(
+        "INSERT INTO timeline_refs (
+            seq, sub_index, event_id, prd_id, task_id, claim_id, generation,
+            approved_prd_revision, item_kind, actor, recorded_at,
+            base_sha, candidate_sha, evidence_kind, evidence_id,
+            outcome, reused_from_id, related_task_id
+         ) VALUES (
+            ?1, ?2, ?3, ?4, ?5, ?6, ?7,
+            ?8, ?9, ?10, ?11,
+            ?12, ?13, ?14, ?15,
+            ?16, ?17, ?18
+         )",
+        params![
+            seq_i64,
+            i64::from(row.sub_index),
+            event.id.as_str(),
+            row.prd_id,
+            row.task_id,
+            row.claim_id,
+            row.generation,
+            row.approved_prd_revision,
+            row.item_kind.as_str(),
+            event.actor.as_str(),
+            ts_str,
+            safe_git_sha_opt(row.base_sha),
+            safe_git_sha_opt(row.candidate_sha),
+            row.evidence_kind.map(TimelineEvidenceKind::as_str),
+            safe_ref_id_opt(row.evidence_id),
+            safe_ref_id_opt(row.outcome),
+            safe_ref_id_opt(row.reused_from_id),
+            row.related_task_id,
+        ],
+    )?;
+    Ok(())
+}
+
+fn project_timeline_refs_in_tx(
+    tx: &Transaction<'_>,
+    event: &Event,
+    seq_i64: i64,
+    ts_str: &str,
+) -> Result<(), StoreError> {
+    if !table_exists(tx, "timeline_refs")? {
+        return Ok(());
+    }
+    let seq_ref_id = format!("seq:{}", event.seq);
+    match &event.payload {
+        EventPayload::ProjectInitialized(_)
+        | EventPayload::PrdCreated(_)
+        | EventPayload::PrdParsed(_)
+        | EventPayload::PrdRevised(_)
+        | EventPayload::PrdStatusChanged(_)
+        | EventPayload::ClosingReviewAttemptRecorded(_)
+        | EventPayload::ClosingFindingTestRecorded(_) => {}
+        EventPayload::TaskCreated(data) => {
+            if let Some((prd_id, approved_rev)) = lookup_task_prd_and_revision(tx, &data.task_id)? {
+                insert_timeline_ref(
+                    tx,
+                    event,
+                    seq_i64,
+                    ts_str,
+                    TimelineRefInsert {
+                        sub_index: 0,
+                        prd_id: &prd_id,
+                        task_id: data.task_id.as_str(),
+                        claim_id: None,
+                        generation: None,
+                        approved_prd_revision: approved_rev,
+                        item_kind: TimelineItemKind::TaskCreated,
+                        base_sha: None,
+                        candidate_sha: None,
+                        evidence_kind: None,
+                        evidence_id: None,
+                        outcome: None,
+                        reused_from_id: None,
+                        related_task_id: None,
+                    },
+                )?;
+            }
+        }
+        EventPayload::TaskRevised(data) => {
+            if let Some((prd_id, approved_rev)) = lookup_task_prd_and_revision(tx, &data.task_id)? {
+                insert_timeline_ref(
+                    tx,
+                    event,
+                    seq_i64,
+                    ts_str,
+                    TimelineRefInsert {
+                        sub_index: 0,
+                        prd_id: &prd_id,
+                        task_id: data.task_id.as_str(),
+                        claim_id: None,
+                        generation: None,
+                        approved_prd_revision: approved_rev,
+                        item_kind: TimelineItemKind::TaskRevised,
+                        base_sha: None,
+                        candidate_sha: None,
+                        evidence_kind: None,
+                        evidence_id: None,
+                        outcome: None,
+                        reused_from_id: None,
+                        related_task_id: None,
+                    },
+                )?;
+            }
+        }
+        EventPayload::TaskStatusChanged(data) => {
+            if let Some((prd_id, approved_rev)) = lookup_task_prd_and_revision(tx, &data.task_id)? {
+                let item_kind = match data.to {
+                    TaskStatus::Ready => TimelineItemKind::Ready,
+                    TaskStatus::NeedsReview => TimelineItemKind::OwnerWait,
+                    TaskStatus::Accepted => TimelineItemKind::Accepted,
+                    TaskStatus::Done => TimelineItemKind::Completed,
+                    TaskStatus::Rejected => TimelineItemKind::Refused,
+                    TaskStatus::Closed | TaskStatus::Withdrawn => TimelineItemKind::Closed,
+                    _ => TimelineItemKind::StatusChanged,
+                };
+                let outcome = data.to.to_string();
+                insert_timeline_ref(
+                    tx,
+                    event,
+                    seq_i64,
+                    ts_str,
+                    TimelineRefInsert {
+                        sub_index: 0,
+                        prd_id: &prd_id,
+                        task_id: data.task_id.as_str(),
+                        claim_id: None,
+                        generation: None,
+                        approved_prd_revision: approved_rev,
+                        item_kind,
+                        base_sha: None,
+                        candidate_sha: None,
+                        evidence_kind: None,
+                        evidence_id: None,
+                        outcome: Some(&outcome),
+                        reused_from_id: None,
+                        related_task_id: None,
+                    },
+                )?;
+            }
+        }
+        EventPayload::TaskClaimed(data) => {
+            if let Some((prd_id, approved_rev)) = lookup_task_prd_and_revision(tx, &data.task_id)? {
+                let generation = lookup_claim_generation(tx, &data.claim_id)?;
+                insert_timeline_ref(
+                    tx,
+                    event,
+                    seq_i64,
+                    ts_str,
+                    TimelineRefInsert {
+                        sub_index: 0,
+                        prd_id: &prd_id,
+                        task_id: data.task_id.as_str(),
+                        claim_id: Some(data.claim_id.as_str()),
+                        generation,
+                        approved_prd_revision: approved_rev,
+                        item_kind: TimelineItemKind::Claimed,
+                        base_sha: data.git_context.as_ref().map(|g| g.base_sha.as_str()),
+                        candidate_sha: data.git_context.as_ref().map(|g| g.start_sha.as_str()),
+                        evidence_kind: None,
+                        evidence_id: None,
+                        outcome: None,
+                        reused_from_id: None,
+                        related_task_id: None,
+                    },
+                )?;
+            }
+        }
+        EventPayload::ClaimProgressRecorded(data) => {
+            if let Some((prd_id, approved_rev)) = lookup_task_prd_and_revision(tx, &data.task_id)? {
+                let generation = lookup_claim_generation(tx, &data.claim_id)?;
+                insert_timeline_ref(
+                    tx,
+                    event,
+                    seq_i64,
+                    ts_str,
+                    TimelineRefInsert {
+                        sub_index: 0,
+                        prd_id: &prd_id,
+                        task_id: data.task_id.as_str(),
+                        claim_id: Some(data.claim_id.as_str()),
+                        generation,
+                        approved_prd_revision: approved_rev,
+                        item_kind: TimelineItemKind::Progress,
+                        base_sha: None,
+                        candidate_sha: None,
+                        evidence_kind: None,
+                        evidence_id: None,
+                        outcome: Some(data.phase.as_str()),
+                        reused_from_id: None,
+                        related_task_id: None,
+                    },
+                )?;
+            }
+        }
+        EventPayload::ProgressAttested(data) => {
+            if let Some((prd_id, approved_rev)) = lookup_task_prd_and_revision(tx, &data.task_id)? {
+                let generation = lookup_claim_generation(tx, &data.claim_id)?;
+                insert_timeline_ref(
+                    tx,
+                    event,
+                    seq_i64,
+                    ts_str,
+                    TimelineRefInsert {
+                        sub_index: 0,
+                        prd_id: &prd_id,
+                        task_id: data.task_id.as_str(),
+                        claim_id: Some(data.claim_id.as_str()),
+                        generation,
+                        approved_prd_revision: approved_rev,
+                        item_kind: TimelineItemKind::Progress,
+                        base_sha: None,
+                        candidate_sha: None,
+                        evidence_kind: None,
+                        evidence_id: None,
+                        outcome: Some("attested"),
+                        reused_from_id: None,
+                        related_task_id: None,
+                    },
+                )?;
+            }
+        }
+        EventPayload::ClaimRenewed(data) => {
+            if let Some((prd_id, approved_rev)) = lookup_task_prd_and_revision(tx, &data.task_id)? {
+                let generation = lookup_claim_generation(tx, &data.claim_id)?;
+                insert_timeline_ref(
+                    tx,
+                    event,
+                    seq_i64,
+                    ts_str,
+                    TimelineRefInsert {
+                        sub_index: 0,
+                        prd_id: &prd_id,
+                        task_id: data.task_id.as_str(),
+                        claim_id: Some(data.claim_id.as_str()),
+                        generation,
+                        approved_prd_revision: approved_rev,
+                        item_kind: TimelineItemKind::Renewed,
+                        base_sha: None,
+                        candidate_sha: None,
+                        evidence_kind: None,
+                        evidence_id: None,
+                        outcome: None,
+                        reused_from_id: None,
+                        related_task_id: None,
+                    },
+                )?;
+            }
+        }
+        EventPayload::ClaimReleased(data) => {
+            if let Some((prd_id, approved_rev)) = lookup_task_prd_and_revision(tx, &data.task_id)? {
+                let generation = lookup_claim_generation(tx, &data.claim_id)?;
+                insert_timeline_ref(
+                    tx,
+                    event,
+                    seq_i64,
+                    ts_str,
+                    TimelineRefInsert {
+                        sub_index: 0,
+                        prd_id: &prd_id,
+                        task_id: data.task_id.as_str(),
+                        claim_id: Some(data.claim_id.as_str()),
+                        generation,
+                        approved_prd_revision: approved_rev,
+                        item_kind: TimelineItemKind::Released,
+                        base_sha: None,
+                        candidate_sha: None,
+                        evidence_kind: None,
+                        evidence_id: None,
+                        outcome: Some(if data.forced { "forced" } else { "voluntary" }),
+                        reused_from_id: None,
+                        related_task_id: None,
+                    },
+                )?;
+            }
+        }
+        EventPayload::ClaimReaped(data) => {
+            if let Some((prd_id, approved_rev)) = lookup_task_prd_and_revision(tx, &data.task_id)? {
+                let generation = lookup_claim_generation(tx, &data.claim_id)?;
+                insert_timeline_ref(
+                    tx,
+                    event,
+                    seq_i64,
+                    ts_str,
+                    TimelineRefInsert {
+                        sub_index: 0,
+                        prd_id: &prd_id,
+                        task_id: data.task_id.as_str(),
+                        claim_id: Some(data.claim_id.as_str()),
+                        generation,
+                        approved_prd_revision: approved_rev,
+                        item_kind: TimelineItemKind::Reaped,
+                        base_sha: None,
+                        candidate_sha: None,
+                        evidence_kind: None,
+                        evidence_id: None,
+                        outcome: Some("expired"),
+                        reused_from_id: None,
+                        related_task_id: None,
+                    },
+                )?;
+            }
+        }
+        EventPayload::EvidenceAttemptRecorded(data) => {
+            if let Some((prd_id, approved_rev)) = lookup_task_prd_and_revision(tx, &data.task_id)? {
+                let generation = lookup_claim_generation(tx, &data.claim_id)?;
+                insert_timeline_ref(
+                    tx,
+                    event,
+                    seq_i64,
+                    ts_str,
+                    TimelineRefInsert {
+                        sub_index: 0,
+                        prd_id: &prd_id,
+                        task_id: data.task_id.as_str(),
+                        claim_id: Some(data.claim_id.as_str()),
+                        generation,
+                        approved_prd_revision: approved_rev,
+                        item_kind: TimelineItemKind::CheckCompleted,
+                        base_sha: None,
+                        candidate_sha: None,
+                        evidence_kind: Some(TimelineEvidenceKind::EvidenceAttempt),
+                        evidence_id: Some(data.attempt_id.as_str()),
+                        outcome: Some(if data.passed { "passed" } else { "failed" }),
+                        reused_from_id: None,
+                        related_task_id: None,
+                    },
+                )?;
+            }
+        }
+        EventPayload::EvidenceSubmitted(data) => {
+            if let Some((prd_id, approved_rev)) = lookup_task_prd_and_revision(tx, &data.task_id)? {
+                let generation = lookup_claim_generation(tx, &data.claim_id)?;
+                let first_proof = data
+                    .evidence
+                    .command_proofs
+                    .first()
+                    .map(|p| p.id.as_str())
+                    .or_else(|| data.evidence.diff_proofs.first().map(|p| p.id.as_str()))
+                    .or_else(|| {
+                        data.evidence
+                            .assertion_proofs
+                            .first()
+                            .map(|p| p.id.as_str())
+                    })
+                    .unwrap_or(seq_ref_id.as_str());
+                insert_timeline_ref(
+                    tx,
+                    event,
+                    seq_i64,
+                    ts_str,
+                    TimelineRefInsert {
+                        sub_index: 0,
+                        prd_id: &prd_id,
+                        task_id: data.task_id.as_str(),
+                        claim_id: Some(data.claim_id.as_str()),
+                        generation,
+                        approved_prd_revision: approved_rev,
+                        item_kind: TimelineItemKind::OwnerWait,
+                        base_sha: None,
+                        candidate_sha: data.commit_sha.as_deref(),
+                        evidence_kind: Some(TimelineEvidenceKind::Proof),
+                        evidence_id: Some(first_proof),
+                        outcome: Some("submitted"),
+                        reused_from_id: None,
+                        related_task_id: None,
+                    },
+                )?;
+            }
+        }
+        EventPayload::VerificationRecorded(data) => {
+            if let Some((prd_id, approved_rev)) = lookup_task_prd_and_revision(tx, &data.task_id)? {
+                let generation = lookup_claim_generation(tx, &data.claim_id)?;
+                insert_timeline_ref(
+                    tx,
+                    event,
+                    seq_i64,
+                    ts_str,
+                    TimelineRefInsert {
+                        sub_index: 0,
+                        prd_id: &prd_id,
+                        task_id: data.task_id.as_str(),
+                        claim_id: Some(data.claim_id.as_str()),
+                        generation,
+                        approved_prd_revision: approved_rev,
+                        item_kind: TimelineItemKind::CheckCompleted,
+                        base_sha: None,
+                        candidate_sha: None,
+                        evidence_kind: Some(TimelineEvidenceKind::Proof),
+                        evidence_id: Some(data.verified_proof.id.as_str()),
+                        outcome: Some(if data.verified_proof.all_passed {
+                            "passed"
+                        } else {
+                            "failed"
+                        }),
+                        reused_from_id: None,
+                        related_task_id: None,
+                    },
+                )?;
+            }
+        }
+        EventPayload::TaskReviewed(data) => {
+            if let Some((prd_id, approved_rev)) = lookup_task_prd_and_revision(tx, &data.task_id)? {
+                let generation = lookup_claim_generation(tx, &data.claim_id)?;
+                let (item_kind, outcome) = match data.acceptance_proof.decision {
+                    AcceptanceDecision::Approved => (TimelineItemKind::Accepted, "accepted"),
+                    AcceptanceDecision::Rejected => (TimelineItemKind::Refused, "rejected"),
+                };
+                insert_timeline_ref(
+                    tx,
+                    event,
+                    seq_i64,
+                    ts_str,
+                    TimelineRefInsert {
+                        sub_index: 0,
+                        prd_id: &prd_id,
+                        task_id: data.task_id.as_str(),
+                        claim_id: Some(data.claim_id.as_str()),
+                        generation,
+                        approved_prd_revision: approved_rev,
+                        item_kind,
+                        base_sha: None,
+                        candidate_sha: None,
+                        evidence_kind: Some(TimelineEvidenceKind::AcceptanceProof),
+                        evidence_id: Some(data.acceptance_proof.id.as_str()),
+                        outcome: Some(outcome),
+                        reused_from_id: None,
+                        related_task_id: None,
+                    },
+                )?;
+            }
+        }
+        EventPayload::TaskCompleted(data) => {
+            if let Some((prd_id, approved_rev)) = lookup_task_prd_and_revision(tx, &data.task_id)? {
+                let generation = lookup_claim_generation(tx, &data.claim_id)?;
+                insert_timeline_ref(
+                    tx,
+                    event,
+                    seq_i64,
+                    ts_str,
+                    TimelineRefInsert {
+                        sub_index: 0,
+                        prd_id: &prd_id,
+                        task_id: data.task_id.as_str(),
+                        claim_id: Some(data.claim_id.as_str()),
+                        generation,
+                        approved_prd_revision: approved_rev,
+                        item_kind: TimelineItemKind::Completed,
+                        base_sha: None,
+                        candidate_sha: None,
+                        evidence_kind: Some(TimelineEvidenceKind::AcceptanceProof),
+                        evidence_id: Some(data.acceptance_proof_id.as_str()),
+                        outcome: Some("done"),
+                        reused_from_id: None,
+                        related_task_id: None,
+                    },
+                )?;
+            }
+        }
+        EventPayload::CheckQueued(data) => {
+            if let Some((prd_id, approved_rev)) = lookup_task_prd_and_revision(tx, &data.task_id)? {
+                let generation = match data.claim_id.as_ref() {
+                    Some(cid) => lookup_claim_generation(tx, cid)?,
+                    None => None,
+                };
+                let status = data.status.as_str();
+                insert_timeline_ref(
+                    tx,
+                    event,
+                    seq_i64,
+                    ts_str,
+                    TimelineRefInsert {
+                        sub_index: 0,
+                        prd_id: &prd_id,
+                        task_id: data.task_id.as_str(),
+                        claim_id: data.claim_id.as_ref().map(ClaimId::as_str),
+                        generation,
+                        approved_prd_revision: approved_rev,
+                        item_kind: TimelineItemKind::Checking,
+                        base_sha: None,
+                        candidate_sha: Some(data.commit_sha.as_str()),
+                        evidence_kind: Some(TimelineEvidenceKind::PendingCheck),
+                        evidence_id: Some(data.check_id.as_str()),
+                        outcome: Some(status),
+                        reused_from_id: None,
+                        related_task_id: None,
+                    },
+                )?;
+            }
+        }
+        EventPayload::CheckCompleted(data) => {
+            if let Some((prd_id, approved_rev)) = lookup_task_prd_and_revision(tx, &data.task_id)? {
+                let generation = match data.claim_id.as_ref() {
+                    Some(cid) => lookup_claim_generation(tx, cid)?,
+                    None => None,
+                };
+                let kind = if data.reused_from_result_id.is_some() {
+                    TimelineEvidenceKind::ReusedCheckResult
+                } else {
+                    TimelineEvidenceKind::CheckResult
+                };
+                let outcome = data.outcome.as_str();
+                insert_timeline_ref(
+                    tx,
+                    event,
+                    seq_i64,
+                    ts_str,
+                    TimelineRefInsert {
+                        sub_index: 0,
+                        prd_id: &prd_id,
+                        task_id: data.task_id.as_str(),
+                        claim_id: data.claim_id.as_ref().map(ClaimId::as_str),
+                        generation,
+                        approved_prd_revision: approved_rev,
+                        item_kind: TimelineItemKind::CheckCompleted,
+                        base_sha: None,
+                        candidate_sha: data.commit_sha.as_deref(),
+                        evidence_kind: Some(kind),
+                        evidence_id: Some(data.result_id.as_str()),
+                        outcome: Some(outcome),
+                        reused_from_id: data.reused_from_result_id.as_deref(),
+                        related_task_id: None,
+                    },
+                )?;
+            }
+        }
+        EventPayload::TaskCheckAdded(data) => {
+            if let Some((prd_id, approved_rev)) = lookup_task_prd_and_revision(tx, &data.task_id)? {
+                insert_timeline_ref(
+                    tx,
+                    event,
+                    seq_i64,
+                    ts_str,
+                    TimelineRefInsert {
+                        sub_index: 0,
+                        prd_id: &prd_id,
+                        task_id: data.task_id.as_str(),
+                        claim_id: None,
+                        generation: None,
+                        approved_prd_revision: approved_rev,
+                        item_kind: TimelineItemKind::TaskRevised,
+                        base_sha: None,
+                        candidate_sha: None,
+                        evidence_kind: None,
+                        evidence_id: None,
+                        outcome: Some("check_added"),
+                        reused_from_id: None,
+                        related_task_id: None,
+                    },
+                )?;
+            }
+        }
+        EventPayload::TaskLabelRecorded(data) => {
+            if let Some((prd_id, approved_rev)) = lookup_task_prd_and_revision(tx, &data.task_id)? {
+                insert_timeline_ref(
+                    tx,
+                    event,
+                    seq_i64,
+                    ts_str,
+                    TimelineRefInsert {
+                        sub_index: 0,
+                        prd_id: &prd_id,
+                        task_id: data.task_id.as_str(),
+                        claim_id: None,
+                        generation: None,
+                        approved_prd_revision: approved_rev,
+                        item_kind: TimelineItemKind::StatusChanged,
+                        base_sha: None,
+                        candidate_sha: data.commit_sha.as_deref(),
+                        evidence_kind: Some(TimelineEvidenceKind::TaskLabel),
+                        evidence_id: Some(&seq_ref_id),
+                        outcome: None,
+                        reused_from_id: None,
+                        related_task_id: None,
+                    },
+                )?;
+            }
+        }
+        EventPayload::TaskLandedRecorded(data) => {
+            if let Some((prd_id, approved_rev)) = lookup_task_prd_and_revision(tx, &data.task_id)? {
+                insert_timeline_ref(
+                    tx,
+                    event,
+                    seq_i64,
+                    ts_str,
+                    TimelineRefInsert {
+                        sub_index: 0,
+                        prd_id: &prd_id,
+                        task_id: data.task_id.as_str(),
+                        claim_id: None,
+                        generation: None,
+                        approved_prd_revision: approved_rev,
+                        item_kind: TimelineItemKind::Landed,
+                        base_sha: None,
+                        candidate_sha: data.commit_sha.as_deref(),
+                        evidence_kind: Some(TimelineEvidenceKind::TaskLanding),
+                        evidence_id: Some(&seq_ref_id),
+                        outcome: Some(if data.manual { "manual" } else { "verified" }),
+                        reused_from_id: None,
+                        related_task_id: None,
+                    },
+                )?;
+            }
+        }
+        EventPayload::TaskQuestionAsked(data) => {
+            if let Some((prd_id, approved_rev)) = lookup_task_prd_and_revision(tx, &data.task_id)? {
+                let generation = match data.claim_id.as_ref() {
+                    Some(cid) => lookup_claim_generation(tx, cid)?,
+                    None => None,
+                };
+                insert_timeline_ref(
+                    tx,
+                    event,
+                    seq_i64,
+                    ts_str,
+                    TimelineRefInsert {
+                        sub_index: 0,
+                        prd_id: &prd_id,
+                        task_id: data.task_id.as_str(),
+                        claim_id: data.claim_id.as_ref().map(ClaimId::as_str),
+                        generation,
+                        approved_prd_revision: approved_rev,
+                        item_kind: TimelineItemKind::OwnerWait,
+                        base_sha: None,
+                        candidate_sha: None,
+                        evidence_kind: Some(TimelineEvidenceKind::TaskQuestion),
+                        evidence_id: Some(data.question_id.as_str()),
+                        outcome: Some(if data.blocked_task {
+                            "blocking"
+                        } else {
+                            "non_blocking"
+                        }),
+                        reused_from_id: None,
+                        related_task_id: None,
+                    },
+                )?;
+            }
+        }
+        EventPayload::TaskQuestionAnswered(data) => {
+            if let Some((prd_id, approved_rev)) = lookup_task_prd_and_revision(tx, &data.task_id)? {
+                let claim_id: Option<String> = tx
+                    .query_row(
+                        "SELECT claim_id FROM task_questions WHERE question_id = ?1",
+                        params![data.question_id.as_str()],
+                        |r| r.get(0),
+                    )
+                    .optional()?
+                    .flatten();
+                let generation = match claim_id.as_deref() {
+                    Some(raw) => tx
+                        .query_row(
+                            "SELECT generation FROM claims WHERE claim_id = ?1",
+                            params![raw],
+                            |r| r.get::<_, i64>(0),
+                        )
+                        .optional()?,
+                    None => None,
+                };
+                insert_timeline_ref(
+                    tx,
+                    event,
+                    seq_i64,
+                    ts_str,
+                    TimelineRefInsert {
+                        sub_index: 0,
+                        prd_id: &prd_id,
+                        task_id: data.task_id.as_str(),
+                        claim_id: claim_id.as_deref(),
+                        generation,
+                        approved_prd_revision: approved_rev,
+                        item_kind: TimelineItemKind::OwnerResponded,
+                        base_sha: None,
+                        candidate_sha: None,
+                        evidence_kind: Some(TimelineEvidenceKind::TaskQuestion),
+                        evidence_id: Some(data.question_id.as_str()),
+                        outcome: Some(if data.disagrees {
+                            "disagrees"
+                        } else {
+                            "answered"
+                        }),
+                        reused_from_id: None,
+                        related_task_id: data.follow_up_task_id.as_ref().map(TaskId::as_str),
+                    },
+                )?;
+            }
+        }
+        EventPayload::ClosingReviewRecorded(data) => {
+            let status = data.status.as_str();
+            let rev_i64 = i64::try_from(data.approved_revision).ok();
+            let mut sub_index: u32 = 0;
+            for (task_id, commit_sha) in &data.task_commits {
+                if let Some((prd_id, _)) = lookup_task_prd_and_revision(tx, task_id)? {
+                    insert_timeline_ref(
+                        tx,
+                        event,
+                        seq_i64,
+                        ts_str,
+                        TimelineRefInsert {
+                            sub_index,
+                            prd_id: &prd_id,
+                            task_id: task_id.as_str(),
+                            claim_id: None,
+                            generation: None,
+                            approved_prd_revision: rev_i64,
+                            item_kind: TimelineItemKind::ClosingReview,
+                            base_sha: None,
+                            candidate_sha: Some(commit_sha.as_str()),
+                            evidence_kind: Some(TimelineEvidenceKind::ClosingReview),
+                            evidence_id: Some(data.review_id.as_str()),
+                            outcome: Some(status),
+                            reused_from_id: None,
+                            related_task_id: None,
+                        },
+                    )?;
+                    sub_index = sub_index.saturating_add(1);
+                }
+            }
+        }
+        EventPayload::ClosingFindingRecorded(data) => {
+            if let Some(ref linked) = data.linked_task_id
+                && let Some((prd_id, approved_rev)) = lookup_task_prd_and_revision(tx, linked)?
+            {
+                let status = data.status.as_str();
+                insert_timeline_ref(
+                    tx,
+                    event,
+                    seq_i64,
+                    ts_str,
+                    TimelineRefInsert {
+                        sub_index: 0,
+                        prd_id: &prd_id,
+                        task_id: linked.as_str(),
+                        claim_id: None,
+                        generation: None,
+                        approved_prd_revision: approved_rev,
+                        item_kind: TimelineItemKind::ClosingFinding,
+                        base_sha: None,
+                        candidate_sha: None,
+                        evidence_kind: Some(TimelineEvidenceKind::ClosingFinding),
+                        evidence_id: Some(data.finding_id.as_str()),
+                        outcome: Some(status),
+                        reused_from_id: None,
+                        related_task_id: None,
+                    },
+                )?;
+            }
+        }
+        EventPayload::ClosingOwnerDecisionRecorded(data) => {
+            if let Some(ref created) = data.created_task_id
+                && let Some((prd_id, approved_rev)) = lookup_task_prd_and_revision(tx, created)?
+            {
+                let decision = data.decision.as_str();
+                insert_timeline_ref(
+                    tx,
+                    event,
+                    seq_i64,
+                    ts_str,
+                    TimelineRefInsert {
+                        sub_index: 0,
+                        prd_id: &prd_id,
+                        task_id: created.as_str(),
+                        claim_id: None,
+                        generation: None,
+                        approved_prd_revision: approved_rev,
+                        item_kind: TimelineItemKind::OwnerResponded,
+                        base_sha: None,
+                        candidate_sha: None,
+                        evidence_kind: Some(TimelineEvidenceKind::ClosingOwnerDecision),
+                        evidence_id: Some(data.finding_id.as_str()),
+                        outcome: Some(decision),
+                        reused_from_id: None,
+                        related_task_id: Some(created.as_str()),
+                    },
+                )?;
+            }
+        }
+    }
     Ok(())
 }
 
@@ -4520,7 +5362,130 @@ pub(crate) fn list_unanswered_questions(
     collect_rows(conn, &sql, [], parse_task_question_row)
 }
 
-/// Build an atomic MVCC point-in-time canonical snapshot covering every projected v2 table
+pub(crate) fn parse_timeline_ref_row(row: &Row<'_>) -> Result<TimelineRefView, StoreError> {
+    let seq = u64::try_from(row.get::<_, i64>(0)?)
+        .map_err(|err| StoreError::InvalidSchema(format!("negative timeline_refs.seq: {err}")))?;
+    let sub_index = u32::try_from(row.get::<_, i64>(1)?).map_err(|err| {
+        StoreError::InvalidSchema(format!("invalid timeline_refs.sub_index: {err}"))
+    })?;
+    let event_id = EventId::new(row.get::<_, String>(2)?)?;
+    let prd_id = PrdId::new(row.get::<_, String>(3)?)?;
+    let task_id = TaskId::new(row.get::<_, String>(4)?)?;
+    let claim_id = row
+        .get::<_, Option<String>>(5)?
+        .map(ClaimId::new)
+        .transpose()?;
+    let generation = row
+        .get::<_, Option<i64>>(6)?
+        .map(|g| {
+            u64::try_from(g).map_err(|err| {
+                StoreError::InvalidSchema(format!("negative timeline_refs.generation: {err}"))
+            })
+        })
+        .transpose()?;
+    let approved_prd_revision = row
+        .get::<_, Option<i64>>(7)?
+        .map(|rev| {
+            u64::try_from(rev).map_err(|err| {
+                StoreError::InvalidSchema(format!(
+                    "negative timeline_refs.approved_prd_revision: {err}"
+                ))
+            })
+        })
+        .transpose()?;
+    let raw_kind: String = row.get(8)?;
+    let item_kind = TimelineItemKind::parse_str(&raw_kind).ok_or_else(|| {
+        StoreError::InvalidSchema(format!("unknown timeline_refs.item_kind: {raw_kind:?}"))
+    })?;
+    let actor = ActorId::new(row.get::<_, String>(9)?)?;
+    let recorded_at = Timestamp::parse_rfc3339_z(&row.get::<_, String>(10)?)?;
+    let base_sha: Option<String> = row.get(11)?;
+    let candidate_sha: Option<String> = row.get(12)?;
+    let evidence_kind = row
+        .get::<_, Option<String>>(13)?
+        .map(|raw| {
+            TimelineEvidenceKind::parse_str(&raw).ok_or_else(|| {
+                StoreError::InvalidSchema(format!("unknown timeline_refs.evidence_kind: {raw:?}"))
+            })
+        })
+        .transpose()?;
+    let evidence_id: Option<String> = row.get(14)?;
+    let outcome: Option<String> = row.get(15)?;
+    let reused_from_id: Option<String> = row.get(16)?;
+    let related_task_id = row
+        .get::<_, Option<String>>(17)?
+        .map(TaskId::new)
+        .transpose()?;
+    Ok(TimelineRefView {
+        seq,
+        sub_index,
+        event_id,
+        prd_id,
+        task_id,
+        claim_id,
+        generation,
+        approved_prd_revision,
+        item_kind,
+        actor,
+        recorded_at,
+        base_sha,
+        candidate_sha,
+        evidence_kind,
+        evidence_id,
+        outcome,
+        reused_from_id,
+        related_task_id,
+    })
+}
+
+pub(crate) const TIMELINE_REF_COLS: &str = "seq, sub_index, event_id, prd_id, task_id, claim_id, generation, \
+    approved_prd_revision, item_kind, actor, recorded_at, base_sha, candidate_sha, \
+    evidence_kind, evidence_id, outcome, reused_from_id, related_task_id";
+
+pub(crate) fn list_timeline_refs(
+    conn: &Connection,
+    prd_id: Option<&PrdId>,
+    task_id: Option<&TaskId>,
+    generation: Option<u64>,
+) -> Result<Vec<TimelineRefView>, StoreError> {
+    if !table_exists(conn, "timeline_refs")? {
+        return Ok(Vec::new());
+    }
+    let mut clauses: Vec<String> = Vec::new();
+    let mut values: Vec<rusqlite::types::Value> = Vec::new();
+    if let Some(pid) = prd_id {
+        values.push(rusqlite::types::Value::Text(pid.as_str().to_owned()));
+        clauses.push(format!("prd_id = ?{}", values.len()));
+    }
+    if let Some(tid) = task_id {
+        values.push(rusqlite::types::Value::Text(tid.as_str().to_owned()));
+        clauses.push(format!("task_id = ?{}", values.len()));
+    }
+    if let Some(gen_num) = generation {
+        let gen_i64 = i64::try_from(gen_num).map_err(|err| {
+            StoreError::InvalidSchema(format!("generation exceeds i64::MAX: {err}"))
+        })?;
+        values.push(rusqlite::types::Value::Integer(gen_i64));
+        clauses.push(format!("generation = ?{}", values.len()));
+    }
+    let where_clause = if clauses.is_empty() {
+        String::new()
+    } else {
+        format!(" WHERE {}", clauses.join(" AND "))
+    };
+    let sql = format!(
+        "SELECT {TIMELINE_REF_COLS} FROM timeline_refs{where_clause} ORDER BY seq ASC, sub_index ASC"
+    );
+    collect_rows(
+        conn,
+        &sql,
+        rusqlite::params_from_iter(values),
+        parse_timeline_ref_row,
+    )
+}
+
+/// Build an atomic MVCC point-in-time canonical snapshot covering all authoritative v2 state
+/// tables in [`crate::SNAPSHOT_COVERED_TABLES`] (excluding [`crate::schema::DERIVED_INDEX_TABLES`])
 /// in one read view. A savepoint also works inside a caller's pinned read transaction.
 pub(crate) fn build_canonical_snapshot(
     conn: &mut Connection,

@@ -95,7 +95,13 @@ pub const REQUIRED_TABLES: &[&str] = &[
     "task_landings",
     "task_questions",
     "tasks",
+    "timeline_refs",
 ];
+
+/// Derived secondary read-index tables rebuilt deterministically from authoritative events
+/// during projection and replay. Excluded from [`crate::CanonicalStateDocument`] so pre-v0.6
+/// frozen canonical state digests and backups remain byte-compatible.
+pub const DERIVED_INDEX_TABLES: &[&str] = &["timeline_refs"];
 
 /// Additive v2 tables introduced after initial v2 rollout; auto-created on writable open and
 /// tolerated as absent when inspecting older v2 databases strictly read-only.
@@ -110,7 +116,50 @@ const ADDITIVE_V2_TABLES: &[&str] = &[
     "task_labels",
     "task_landings",
     "task_questions",
+    "timeline_refs",
 ];
+
+macro_rules! timeline_refs_ddl {
+    () => {
+        r#"
+CREATE TABLE IF NOT EXISTS timeline_refs (
+    seq                   INTEGER NOT NULL CHECK (seq >= 1)
+                          REFERENCES events_index(seq) ON DELETE RESTRICT ON UPDATE RESTRICT,
+    sub_index             INTEGER NOT NULL DEFAULT 0 CHECK (sub_index >= 0),
+    event_id              TEXT NOT NULL
+                          REFERENCES events_index(event_id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+    prd_id                TEXT NOT NULL
+                          REFERENCES prds(prd_id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+    task_id               TEXT NOT NULL
+                          REFERENCES tasks(task_id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+    claim_id              TEXT
+                          REFERENCES claims(claim_id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+    generation            INTEGER CHECK (generation IS NULL OR generation >= 1),
+    approved_prd_revision INTEGER CHECK (approved_prd_revision IS NULL OR approved_prd_revision >= 1),
+    item_kind             TEXT NOT NULL,
+    actor                 TEXT NOT NULL,
+    recorded_at           TEXT NOT NULL,
+    base_sha              TEXT,
+    candidate_sha         TEXT,
+    evidence_kind         TEXT,
+    evidence_id           TEXT,
+    outcome               TEXT,
+    reused_from_id        TEXT,
+    related_task_id       TEXT,
+    PRIMARY KEY (seq, sub_index)
+);
+
+CREATE INDEX IF NOT EXISTS idx_timeline_refs_task_seq
+    ON timeline_refs(prd_id, task_id, seq, sub_index);
+
+CREATE INDEX IF NOT EXISTS idx_timeline_refs_task_gen_seq
+    ON timeline_refs(prd_id, task_id, generation, seq, sub_index);
+
+CREATE INDEX IF NOT EXISTS idx_timeline_refs_claim_seq
+    ON timeline_refs(claim_id, seq, sub_index);
+"#
+    };
+}
 
 macro_rules! closing_v2_tables_ddl {
     () => {
@@ -336,6 +385,7 @@ CREATE INDEX IF NOT EXISTS idx_task_questions_unanswered
     ON task_questions(answer, event_seq) WHERE answer IS NULL;
 "#,
     closing_v2_tables_ddl!(),
+    timeline_refs_ddl!(),
 );
 
 /// Observed SQLite connection PRAGMA configuration verified at open/init time.
@@ -688,6 +738,7 @@ CREATE INDEX IF NOT EXISTS idx_task_questions_unanswered
     ON task_questions(answer, event_seq) WHERE answer IS NULL;
 "#,
     closing_v2_tables_ddl!(),
+    timeline_refs_ddl!(),
 );
 
 /// Open and validate a clean v2 SQLite WAL projection connection.
