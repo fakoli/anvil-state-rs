@@ -315,14 +315,26 @@ fn t006_redacts_secrets_in_invalid_record_errors_and_detects_submillisecond_cloc
     let ctx = sample_context();
     let secret = "ghp_0123456789abcdefghijklmnopqrstuvwxyz";
 
-    // F1: Malformed JSONL containing a secret token must not echo the secret in InvalidRecord.reason.
-    let bad_json = format!(r#"{{"schema_version":1,"unknown_{secret}":true}}"#);
-    let err = parse_observations_jsonl(bad_json.as_bytes(), &ctx).unwrap_err();
-    let err_msg = err.to_string();
-    assert!(
-        !err_msg.contains(secret),
-        "InvalidRecord leaked secret token: {err_msg}"
-    );
+    // F1: Malformed JSONL containing a secret token must not echo the secret in InvalidRecord.reason,
+    // including unknown fields, wrong-type string values, escaped quotes, and malformed typed fields.
+    let bad_payloads = [
+        format!(r#"{{"schema_version":1,"unknown_{secret}":true}}"#),
+        format!(r#"{{"schema_version":"bad_{secret}"}}"#),
+        format!(r#"{{"schema_version":"pre\"{secret}\"post"}}"#),
+        dispatch_line("obs-bad-proj", "T001", HEAD_B)
+            .replace("prj-demo-timeline", &format!("BAD_{secret}")),
+        dispatch_line("obs-bad-task", "T001", HEAD_B).replace("T001", &format!("BAD_{secret}")),
+        dispatch_line("obs-bad-ts", "T001", HEAD_B)
+            .replace("2026-12-20T10:00:00Z", &format!("not-a-ts-{secret}")),
+    ];
+    for payload in bad_payloads {
+        let err = parse_observations_jsonl(payload.as_bytes(), &ctx).unwrap_err();
+        let err_msg = err.to_string();
+        assert!(
+            !err_msg.contains(secret),
+            "InvalidRecord leaked secret token for payload: {err_msg}"
+        );
+    }
 
     // F2: Rejected untrusted ref values (PEM header / credentialed URL) must never be echoed verbatim.
     let base = dispatch_line("obs-sec", "T001", HEAD_B);

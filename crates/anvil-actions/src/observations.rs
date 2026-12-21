@@ -17,7 +17,8 @@ use std::path::Path;
 
 use anvil_core::{
     ClaimId, CoreError, PrdId, ProjectId, REDACTED, TaskId, Timestamp,
-    contains_disallowed_secret_input, redact_text, validate_git_sha, validate_safe_timeline_ref_id,
+    contains_disallowed_secret_input, is_bidi_control, redact_text, validate_git_sha,
+    validate_safe_timeline_ref_id,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -424,25 +425,43 @@ struct RawHarnessObservation {
 }
 
 fn redact_validation_reason(raw: &str) -> String {
-    let mut scrubbed = redact_text(raw);
-    for prefix in [
-        "unknown field `",
-        "unknown variant `",
-        "invalid value: string \"",
-    ] {
-        if let Some(start) = scrubbed.find(prefix) {
-            let after_prefix = start + prefix.len();
-            let close_delim = if prefix.ends_with('"') { '"' } else { '`' };
-            if let Some(rel_end) = scrubbed[after_prefix..].find(close_delim) {
-                let end = after_prefix + rel_end + 1;
-                scrubbed.replace_range(start..end, &format!("{}{REDACTED}{close_delim}", prefix));
+    let pre_scrubbed = redact_text(raw);
+    let mut out = String::with_capacity(pre_scrubbed.len());
+    let mut chars = pre_scrubbed.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        if ch == '"' {
+            out.push('"');
+            out.push_str(REDACTED);
+            let mut escaped = false;
+            for inner in chars.by_ref() {
+                if escaped {
+                    escaped = false;
+                } else if inner == '\\' {
+                    escaped = true;
+                } else if inner == '"' {
+                    break;
+                }
             }
+            out.push('"');
+        } else if ch == '`' {
+            out.push('`');
+            out.push_str(REDACTED);
+            for inner in chars.by_ref() {
+                if inner == '`' {
+                    break;
+                }
+            }
+            out.push('`');
+        } else if !ch.is_control() && !is_bidi_control(ch) {
+            out.push(ch);
         }
     }
-    if contains_disallowed_secret_input(&scrubbed) {
+
+    if contains_disallowed_secret_input(&out) {
         format!("redacted validation error ({REDACTED})")
     } else {
-        scrubbed
+        out
     }
 }
 
