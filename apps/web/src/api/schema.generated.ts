@@ -274,6 +274,390 @@ export interface HostWritePolicyV2 {
   writable_repositories: number;
 }
 
+export interface HubAddTaskRequestV2 {
+  acceptance_criteria?: string[];
+  actor: string;
+  conflict_files?: string[];
+  dependencies?: string[];
+  description?: string;
+  host: HubHostAttributionV2;
+  prd_id?: string | null;
+  priority?: "low" | "medium" | "high" | "critical";
+  task_type?: "feature" | "bugfix" | "refactor" | "modify";
+  title: string;
+  verification_commands?: string[];
+}
+
+export interface HubAddTaskResponseV2 {
+  api_version: "2.0";
+  event_id: string;
+  ok: true;
+  project_key: string;
+  state_version: number;
+  task: HubTaskSummaryV2;
+}
+
+export interface HubAnswerQuestionRequestV2 {
+  actor: string;
+  answer: string;
+  decision: "agree" | "disagree";
+  host: HubHostAttributionV2;
+}
+
+export interface HubAnswerQuestionResponseV2 {
+  answered_at: string;
+  api_version: "2.0";
+  decision: "agree" | "disagree";
+  disagrees: boolean;
+  follow_up_task_id: string | null;
+  notified_holder: boolean;
+  ok: true;
+  project_key: string;
+  question_id: string;
+  reopened_to_ready: boolean;
+  state_version: number;
+  task_id: string;
+}
+
+export interface HubApplyRequestV2 {
+  actor: string;
+  commit_sha?: string | null;
+  decision: "approved" | "rejected" | "reopened";
+  host: HubHostAttributionV2;
+  notes?: string | null;
+  pushed_commit_verified?: boolean;
+}
+
+export interface HubApplyResponseV2 {
+  api_version: "2.0";
+  commit_sha: string | null;
+  decision: "approved" | "rejected" | "reopened";
+  event_id: string;
+  ok: true;
+  project_key: string;
+  pushed_commit_verified: boolean;
+  state_version: number;
+  status: "proposed" | "drafted" | "reviewed" | "ready" | "claimed" | "in_progress" | "blocked" | "needs_review" | "accepted" | "done" | "rejected" | "closed" | "withdrawn";
+  task_id: string;
+}
+
+export interface HubAskQuestionRequestV2 {
+  actor: string;
+  assumption?: string | null;
+  block_task?: boolean;
+  claim_id?: string | null;
+  host: HubHostAttributionV2;
+  question: string;
+}
+
+export interface HubAskQuestionResponseV2 {
+  api_version: "2.0";
+  event_id: string;
+  ok: true;
+  project_key: string;
+  question: HubQuestionSummaryV2;
+  state_version: number;
+}
+
+export interface HubClaimRequestV2 {
+  actor: string;
+  branch?: string | null;
+  expected_state_version?: number | null;
+  host: HubHostAttributionV2;
+  lease_minutes?: number | null;
+  session_id?: string | null;
+}
+
+export interface HubClaimResponseV2 {
+  api_version: "2.0";
+  claim: HubClaimSummaryV2;
+  event_id: string;
+  ok: true;
+  project_key: string;
+  state_version: number;
+}
+
+export interface HubClaimSummaryV2 {
+  actor: string;
+  branch: string | null;
+  claim_id: string;
+  created_at: string;
+  host_id: string | null;
+  lease_expires_at: string;
+  session_id: string;
+  status: "active" | "completed" | "released" | "expired" | "superseded";
+  task_id: string;
+}
+
+export interface HubCommandProofV2 {
+  command: string;
+  duration_ms: number;
+  exit_code: number;
+  stderr_digest: string;
+  stdout_digest: string;
+}
+
+export interface HubErrorDetailV2 {
+  claim_id: string | null;
+  code: "hub_auth_failed" | "lease_expired" | "host_custody_mismatch" | "commit_not_pushed" | "conflict_locked" | "stale_state" | "state_conflict" | "not_found" | "invalid_request" | "read_only_session" | "store_error" | "busy";
+  expected_commit_sha: string | null;
+  holder_actor: string | null;
+  holder_host_id: string | null;
+  lease_expires_at: string | null;
+  message: string;
+  retryable: boolean;
+}
+
+export interface HubErrorEnvelopeV2 {
+  api_version: "2.0";
+  error: HubErrorDetailV2;
+  ok: false;
+}
+
+export interface HubHostAttributionV2 {
+  arch?: string | null;
+  host_id: string;
+  os?: string | null;
+}
+
+export interface HubNextResponseV2 {
+  api_version: "2.0";
+  blocked_by_conflicts: number;
+  project_key: string;
+  ready_count: number;
+  state_version: number;
+  task: HubTaskSummaryV2 | null;
+}
+
+export interface HubPacketResponseV2 {
+  acceptance_criteria: string[];
+  active_claim: HubClaimSummaryV2 | null;
+  api_version: "2.0";
+  conflict_files: string[];
+  dependencies: string[];
+  markdown: string;
+  open_questions: HubQuestionSummaryV2[];
+  project_key: string;
+  require_pushed_commit: boolean;
+  state_version: number;
+  task: HubTaskSummaryV2;
+  verification_commands: string[];
+}
+
+export interface HubPlanRequestV2 {
+  actor: string;
+  expected_prd_revision?: number | null;
+  host: HubHostAttributionV2;
+  prune_force?: boolean;
+}
+
+export interface HubPlanResponseV2 {
+  api_version: "2.0";
+  conflict_groups: number;
+  created_tasks: string[];
+  features: number;
+  ok: true;
+  prd_id: string;
+  project_key: string;
+  pruned_feature_ids: string[];
+  pruned_task_ids: string[];
+  state_version: number;
+  tasks: number;
+  warnings: string[];
+}
+
+export interface HubPrdApproveRequestV2 {
+  action: "approve" | "request_changes" | "reject";
+  actor: string;
+  expected_revision?: number | null;
+  host: HubHostAttributionV2;
+  notes?: string | null;
+}
+
+export interface HubPrdApproveResponseV2 {
+  action: "approve" | "request_changes" | "reject";
+  api_version: "2.0";
+  event_id: string;
+  ok: true;
+  prd: HubPrdSummaryV2;
+  project_key: string;
+  state_version: number;
+}
+
+export interface HubPrdCloseRequestV2 {
+  actor: string;
+  host: HubHostAttributionV2;
+  reason: string;
+  resolution: "archived" | "superseded";
+  superseded_by?: string | null;
+}
+
+export interface HubPrdCloseResponseV2 {
+  api_version: "2.0";
+  event_id: string;
+  ok: true;
+  prd: HubPrdSummaryV2;
+  project_key: string;
+  resolution: "archived" | "superseded";
+  state_version: number;
+}
+
+export interface HubPrdListResponseV2 {
+  api_version: "2.0";
+  prds: HubPrdSummaryV2[];
+  project_key: string;
+  state_version: number;
+  total: number;
+}
+
+export interface HubPrdParseRequestV2 {
+  actor: string;
+  expected_revision?: number | null;
+  host: HubHostAttributionV2;
+  markdown: string;
+  title?: string | null;
+}
+
+export interface HubPrdParseResponseV2 {
+  api_version: "2.0";
+  event_id: string;
+  ok: true;
+  prd: HubPrdSummaryV2;
+  project_key: string;
+  state_version: number;
+}
+
+export interface HubPrdShowResponseV2 {
+  api_version: "2.0";
+  markdown: string;
+  open_decisions: number;
+  prd: HubPrdSummaryV2;
+  project_key: string;
+  state_version: number;
+}
+
+export interface HubPrdSummaryV2 {
+  prd_id: string;
+  revision: number;
+  source_digest: string;
+  status: "draft" | "reviewed" | "approved" | "superseded" | "archived";
+  task_count: number;
+  title: string;
+  updated_at: string;
+}
+
+export interface HubQuestionSummaryV2 {
+  answer: string | null;
+  answered: boolean;
+  answered_at: string | null;
+  answered_by: string | null;
+  asked_at: string;
+  asked_by: string;
+  assumption: string | null;
+  blocked_task: boolean;
+  question: string;
+  question_id: string;
+  task_id: string;
+}
+
+export interface HubReleaseRequestV2 {
+  actor: string;
+  claim_id?: string | null;
+  force?: boolean;
+  host: HubHostAttributionV2;
+  reason?: string | null;
+}
+
+export interface HubReleaseResponseV2 {
+  api_version: "2.0";
+  claim_id: string;
+  event_id: string;
+  ok: true;
+  project_key: string;
+  state_version: number;
+  status: "proposed" | "drafted" | "reviewed" | "ready" | "claimed" | "in_progress" | "blocked" | "needs_review" | "accepted" | "done" | "rejected" | "closed" | "withdrawn";
+  task_id: string;
+}
+
+export interface HubStatusResponseV2 {
+  active_claims: number;
+  api_version: "2.0";
+  default_prd_id: string | null;
+  observed_at: string;
+  open_questions: number;
+  prd_count: number;
+  project_id: string;
+  project_key: string;
+  project_name: string;
+  repository_id: string;
+  require_pushed_commit: boolean;
+  schema_version: number;
+  state_version: number;
+  task_counts: Record<string, number>;
+}
+
+export interface HubSubmitRequestV2 {
+  actor: string;
+  claim_id: string;
+  commands_run?: HubCommandProofV2[];
+  commit_sha?: string | null;
+  files_changed?: string[];
+  host: HubHostAttributionV2;
+  pushed_commit_verified?: boolean;
+  summary?: string;
+}
+
+export interface HubSubmitResponseV2 {
+  api_version: "2.0";
+  claim_id: string;
+  event_id: string;
+  evidence_digest: string;
+  host_id: string;
+  ok: true;
+  project_key: string;
+  state_version: number;
+  status: "proposed" | "drafted" | "reviewed" | "ready" | "claimed" | "in_progress" | "blocked" | "needs_review" | "accepted" | "done" | "rejected" | "closed" | "withdrawn";
+  task_id: string;
+}
+
+export interface HubTaskListResponseV2 {
+  api_version: "2.0";
+  project_key: string;
+  state_version: number;
+  tasks: HubTaskSummaryV2[];
+  total: number;
+}
+
+export interface HubTaskShowResponseV2 {
+  api_version: "2.0";
+  claims: HubClaimSummaryV2[];
+  latest_commit_sha: string | null;
+  latest_evidence_digest: string | null;
+  project_key: string;
+  questions: HubQuestionSummaryV2[];
+  state_version: number;
+  task: HubTaskSummaryV2;
+}
+
+export interface HubTaskSummaryV2 {
+  active_claim_actor: string | null;
+  active_claim_host_id: string | null;
+  active_claim_id: string | null;
+  active_claim_lease_expires_at: string | null;
+  conflict_files: string[];
+  dependencies: string[];
+  description: string;
+  feature_id: string | null;
+  id: string;
+  prd_id: string | null;
+  priority: "low" | "medium" | "high" | "critical";
+  status: "proposed" | "drafted" | "reviewed" | "ready" | "claimed" | "in_progress" | "blocked" | "needs_review" | "accepted" | "done" | "rejected" | "closed" | "withdrawn";
+  task_type: "feature" | "bugfix" | "refactor" | "modify";
+  title: string;
+  updated_at: string;
+  verification_commands: string[];
+}
+
 export interface InboxClosingFindingItemV2 {
   disputed_reason?: string | null;
   finding_id: string;
@@ -888,6 +1272,24 @@ export interface JsonResponses {
   GlobalSettingsResponseV2: GlobalSettingsResponseV2;
   HostDiagnosticsResponseV2: HostDiagnosticsResponseV2;
   HostDirectoryResponseV2: HostDirectoryResponseV2;
+  HubAddTaskResponseV2: HubAddTaskResponseV2;
+  HubAnswerQuestionResponseV2: HubAnswerQuestionResponseV2;
+  HubApplyResponseV2: HubApplyResponseV2;
+  HubAskQuestionResponseV2: HubAskQuestionResponseV2;
+  HubClaimResponseV2: HubClaimResponseV2;
+  HubNextResponseV2: HubNextResponseV2;
+  HubPacketResponseV2: HubPacketResponseV2;
+  HubPlanResponseV2: HubPlanResponseV2;
+  HubPrdApproveResponseV2: HubPrdApproveResponseV2;
+  HubPrdCloseResponseV2: HubPrdCloseResponseV2;
+  HubPrdListResponseV2: HubPrdListResponseV2;
+  HubPrdParseResponseV2: HubPrdParseResponseV2;
+  HubPrdShowResponseV2: HubPrdShowResponseV2;
+  HubReleaseResponseV2: HubReleaseResponseV2;
+  HubStatusResponseV2: HubStatusResponseV2;
+  HubSubmitResponseV2: HubSubmitResponseV2;
+  HubTaskListResponseV2: HubTaskListResponseV2;
+  HubTaskShowResponseV2: HubTaskShowResponseV2;
   InboxResponseV2: InboxResponseV2;
   MergeCheckResponseV2: MergeCheckResponseV2;
   PlanOutcomeV2: PlanOutcomeV2;
@@ -911,6 +1313,24 @@ export const REQUIRED_RESPONSE_FIELDS = {
   GlobalSettingsResponseV2: {"api_version?":"string","config_digest":"string","default_lease_secs":"integer","exists":"boolean","max_command_timeout_secs":"integer","writable":"boolean"},
   HostDiagnosticsResponseV2: {"anvil_version":"string","api_version?":"string","enrolled_repositories":"integer","host_label":"string","logs?":[{"action":"string","actor?":{"$nullable":"string"},"level?":"string","message":"string","repository_id?":{"$nullable":"string"},"repository_label?":{"$nullable":"string"},"source":"string","target?":{"$nullable":"string"},"timestamp":"string"}],"logs_truncated?":"boolean","machine":{"id":"string","kind?":"string","label":"string"},"observed_at":"string","schema_version":"integer","write_policy":{"actor?":{"$nullable":"string"},"allow_writes":"boolean","allowed_origins_count":"integer","mode":"string","read_only_repositories":"integer","writable_repositories":"integer"}},
   HostDirectoryResponseV2: {"api_version?":"string","local":{"id":"string","kind?":"string","label":"string"},"remote_hosts?":[{"id":"string","label":"string","proxy_path":"string"}],"schema_id?":"string"},
+  HubAddTaskResponseV2: {"api_version":"string","event_id":"string","ok":"boolean","project_key":"string","state_version":"integer","task":{"active_claim_actor":{"$nullable":"string"},"active_claim_host_id":{"$nullable":"string"},"active_claim_id":{"$nullable":"string"},"active_claim_lease_expires_at":{"$nullable":"string"},"conflict_files":["string"],"dependencies":["string"],"description":"string","feature_id":{"$nullable":"string"},"id":"string","prd_id":{"$nullable":"string"},"priority":"string","status":"string","task_type":"string","title":"string","updated_at":"string","verification_commands":["string"]}},
+  HubAnswerQuestionResponseV2: {"answered_at":"string","api_version":"string","decision":"string","disagrees":"boolean","follow_up_task_id":{"$nullable":"string"},"notified_holder":"boolean","ok":"boolean","project_key":"string","question_id":"string","reopened_to_ready":"boolean","state_version":"integer","task_id":"string"},
+  HubApplyResponseV2: {"api_version":"string","commit_sha":{"$nullable":"string"},"decision":"string","event_id":"string","ok":"boolean","project_key":"string","pushed_commit_verified":"boolean","state_version":"integer","status":"string","task_id":"string"},
+  HubAskQuestionResponseV2: {"api_version":"string","event_id":"string","ok":"boolean","project_key":"string","question":{"answer":{"$nullable":"string"},"answered":"boolean","answered_at":{"$nullable":"string"},"answered_by":{"$nullable":"string"},"asked_at":"string","asked_by":"string","assumption":{"$nullable":"string"},"blocked_task":"boolean","question":"string","question_id":"string","task_id":"string"},"state_version":"integer"},
+  HubClaimResponseV2: {"api_version":"string","claim":{"actor":"string","branch":{"$nullable":"string"},"claim_id":"string","created_at":"string","host_id":{"$nullable":"string"},"lease_expires_at":"string","session_id":"string","status":"string","task_id":"string"},"event_id":"string","ok":"boolean","project_key":"string","state_version":"integer"},
+  HubNextResponseV2: {"api_version":"string","blocked_by_conflicts":"integer","project_key":"string","ready_count":"integer","state_version":"integer","task":{"$nullable":{"active_claim_actor":{"$nullable":"string"},"active_claim_host_id":{"$nullable":"string"},"active_claim_id":{"$nullable":"string"},"active_claim_lease_expires_at":{"$nullable":"string"},"conflict_files":["string"],"dependencies":["string"],"description":"string","feature_id":{"$nullable":"string"},"id":"string","prd_id":{"$nullable":"string"},"priority":"string","status":"string","task_type":"string","title":"string","updated_at":"string","verification_commands":["string"]}}},
+  HubPacketResponseV2: {"acceptance_criteria":["string"],"active_claim":{"$nullable":{"actor":"string","branch":{"$nullable":"string"},"claim_id":"string","created_at":"string","host_id":{"$nullable":"string"},"lease_expires_at":"string","session_id":"string","status":"string","task_id":"string"}},"api_version":"string","conflict_files":["string"],"dependencies":["string"],"markdown":"string","open_questions":[{"answer":{"$nullable":"string"},"answered":"boolean","answered_at":{"$nullable":"string"},"answered_by":{"$nullable":"string"},"asked_at":"string","asked_by":"string","assumption":{"$nullable":"string"},"blocked_task":"boolean","question":"string","question_id":"string","task_id":"string"}],"project_key":"string","require_pushed_commit":"boolean","state_version":"integer","task":{"active_claim_actor":{"$nullable":"string"},"active_claim_host_id":{"$nullable":"string"},"active_claim_id":{"$nullable":"string"},"active_claim_lease_expires_at":{"$nullable":"string"},"conflict_files":["string"],"dependencies":["string"],"description":"string","feature_id":{"$nullable":"string"},"id":"string","prd_id":{"$nullable":"string"},"priority":"string","status":"string","task_type":"string","title":"string","updated_at":"string","verification_commands":["string"]},"verification_commands":["string"]},
+  HubPlanResponseV2: {"api_version":"string","conflict_groups":"integer","created_tasks":["string"],"features":"integer","ok":"boolean","prd_id":"string","project_key":"string","pruned_feature_ids":["string"],"pruned_task_ids":["string"],"state_version":"integer","tasks":"integer","warnings":["string"]},
+  HubPrdApproveResponseV2: {"action":"string","api_version":"string","event_id":"string","ok":"boolean","prd":{"prd_id":"string","revision":"integer","source_digest":"string","status":"string","task_count":"integer","title":"string","updated_at":"string"},"project_key":"string","state_version":"integer"},
+  HubPrdCloseResponseV2: {"api_version":"string","event_id":"string","ok":"boolean","prd":{"prd_id":"string","revision":"integer","source_digest":"string","status":"string","task_count":"integer","title":"string","updated_at":"string"},"project_key":"string","resolution":"string","state_version":"integer"},
+  HubPrdListResponseV2: {"api_version":"string","prds":[{"prd_id":"string","revision":"integer","source_digest":"string","status":"string","task_count":"integer","title":"string","updated_at":"string"}],"project_key":"string","state_version":"integer","total":"integer"},
+  HubPrdParseResponseV2: {"api_version":"string","event_id":"string","ok":"boolean","prd":{"prd_id":"string","revision":"integer","source_digest":"string","status":"string","task_count":"integer","title":"string","updated_at":"string"},"project_key":"string","state_version":"integer"},
+  HubPrdShowResponseV2: {"api_version":"string","markdown":"string","open_decisions":"integer","prd":{"prd_id":"string","revision":"integer","source_digest":"string","status":"string","task_count":"integer","title":"string","updated_at":"string"},"project_key":"string","state_version":"integer"},
+  HubReleaseResponseV2: {"api_version":"string","claim_id":"string","event_id":"string","ok":"boolean","project_key":"string","state_version":"integer","status":"string","task_id":"string"},
+  HubStatusResponseV2: {"active_claims":"integer","api_version":"string","default_prd_id":{"$nullable":"string"},"observed_at":"string","open_questions":"integer","prd_count":"integer","project_id":"string","project_key":"string","project_name":"string","repository_id":"string","require_pushed_commit":"boolean","schema_version":"integer","state_version":"integer","task_counts":{"$values":"integer"}},
+  HubSubmitResponseV2: {"api_version":"string","claim_id":"string","event_id":"string","evidence_digest":"string","host_id":"string","ok":"boolean","project_key":"string","state_version":"integer","status":"string","task_id":"string"},
+  HubTaskListResponseV2: {"api_version":"string","project_key":"string","state_version":"integer","tasks":[{"active_claim_actor":{"$nullable":"string"},"active_claim_host_id":{"$nullable":"string"},"active_claim_id":{"$nullable":"string"},"active_claim_lease_expires_at":{"$nullable":"string"},"conflict_files":["string"],"dependencies":["string"],"description":"string","feature_id":{"$nullable":"string"},"id":"string","prd_id":{"$nullable":"string"},"priority":"string","status":"string","task_type":"string","title":"string","updated_at":"string","verification_commands":["string"]}],"total":"integer"},
+  HubTaskShowResponseV2: {"api_version":"string","claims":[{"actor":"string","branch":{"$nullable":"string"},"claim_id":"string","created_at":"string","host_id":{"$nullable":"string"},"lease_expires_at":"string","session_id":"string","status":"string","task_id":"string"}],"latest_commit_sha":{"$nullable":"string"},"latest_evidence_digest":{"$nullable":"string"},"project_key":"string","questions":[{"answer":{"$nullable":"string"},"answered":"boolean","answered_at":{"$nullable":"string"},"answered_by":{"$nullable":"string"},"asked_at":"string","asked_by":"string","assumption":{"$nullable":"string"},"blocked_task":"boolean","question":"string","question_id":"string","task_id":"string"}],"state_version":"integer","task":{"active_claim_actor":{"$nullable":"string"},"active_claim_host_id":{"$nullable":"string"},"active_claim_id":{"$nullable":"string"},"active_claim_lease_expires_at":{"$nullable":"string"},"conflict_files":["string"],"dependencies":["string"],"description":"string","feature_id":{"$nullable":"string"},"id":"string","prd_id":{"$nullable":"string"},"priority":"string","status":"string","task_type":"string","title":"string","updated_at":"string","verification_commands":["string"]}},
   InboxResponseV2: {"api_version?":"string","decisions":[{"decision_id":"string","kind":"string","location":"string","prd_id":"string","prd_ref?":"string","project_id":"string","repository_id":"string","repository_label":"string","suggested_resolution_field":"string","text":"string"}],"notices?":[{"audience?":{"$nullable":"string"},"code":"string","count":"integer","first_seen_at":"string","kind":"string","last_seen_at":"string","loss":"string","next_command":"string","repository_id":"string","repository_label":"string","source":"string"}],"observed_at":"string","repository_errors":[{"code":"string","message":"string","repository_id":"string","repository_label":"string"}],"summary":{"blocked_count?":"integer","decision_count":"integer","needs_review_count":"integer","notice_count?":"integer","repositories_failed":"integer","repositories_ok":"integer","repositories_total":"integer","labelled_count?":"integer","closing_finding_count?":"integer","question_count?":"integer"},"tasks":[{"actions":[{}],"blocked_reason?":{"$nullable":"string"},"has_evidence":"boolean","next_command?":{"$nullable":"string"},"prd_id":"string","priority":"string","project_id":"string","repository_id":"string","repository_label":"string","revision":"integer","status?":{"$nullable":"string"},"stored_task_id":"string","task_id":"string","title":"string","unplanned":"boolean","updated_at":"string","inbox_kind?":{"$nullable":"string"},"labels?":["string"],"last_failing_output?":{"$nullable":"string"}}],"closing_findings?":[{"disputed_reason?":{"$nullable":"string"},"finding_id":"string","kind":"string","linked_task_id?":{"$nullable":"string"},"output_extract?":"string","prd_id":"string","project_id":"string","recorded_at":"string","repository_id":"string","repository_label":"string","review_id":"string","test_command":"string","test_commit_ref?":{"$nullable":"string"},"title":"string","user_impact":"string"}],"questions?":[{"asked_at":"string","asked_by":"string","assumption?":{"$nullable":"string"},"blocked_task?":"boolean","branch?":{"$nullable":"string"},"prd_id":"string","project_id":"string","question":"string","question_id":"string","repository_id":"string","repository_label":"string","task_id":"string"}]},
   MergeCheckResponseV2: {"api_version?":"string","available":"boolean","base_reason?":{"$nullable":"string"},"base_ref?":{"$nullable":"string"},"behind_count?":{"$nullable":"integer"},"branch?":{"$nullable":"string"},"conflict_probe?":{"$nullable":"string"},"has_conflicts?":{"$nullable":"boolean"},"ok":"boolean","prd_id":"string","reason?":{"$nullable":"string"},"remote_checked?":"boolean","repository_id":"string","siblings?":{"conflicts?":[{"branch":"string","files":["string"],"tasks":[{"claim_id":"string","claimed_by":"string","task_id":"string"}]}],"probed?":"integer","shared_surfaces?":[{"branch":"string","surfaces":[{"files":["string"],"sibling_files":["string"],"surface":"string"}],"tasks":[{"claim_id":"string","claimed_by":"string","task_id":"string"}]}],"skipped?":[{"branch?":{"$nullable":"string"},"reason":"string","tasks":[{"claim_id":"string","claimed_by":"string","task_id":"string"}]}],"surface_skipped?":[{"branch":"string","reason":"string"}],"truncated?":"boolean"},"stored_task_id":"string","task_id":"string"},
   PlanOutcomeV2: {"conflict_groups":"integer","features":"integer","ok?":"boolean","prd_id":"string","created_tasks?":["string"],"pruned_feature_ids?":["string"],"pruned_task_ids?":["string"],"tasks":"integer","warning_count?":"integer","warnings?":["string"]},
