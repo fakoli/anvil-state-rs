@@ -56,7 +56,8 @@ pub use worktree::{
     inspect_orphan_worktrees, matches_task_branch, merge_check, merge_check_base,
     plan_claim_isolation, prepare_claim_worktree, reconcile_orphan_worktrees,
     redact_git_diagnostic_text, remove_orphan_worktree, resolve_claim_base,
-    rollback_created_claim_worktree, slugify_title, verified_claim_checkout,
+    rollback_created_claim_worktree, slugify_title, try_diagnose_git_mount,
+    verified_claim_checkout,
 };
 
 /// Domain prefix for deterministic canonical Git repository identifiers.

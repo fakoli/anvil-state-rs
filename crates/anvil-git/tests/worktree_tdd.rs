@@ -18,7 +18,10 @@ use anvil_git::{
     rollback_created_claim_worktree, slugify_title,
 };
 #[cfg(unix)]
-use anvil_git::{diagnose_git_mount, redact_git_diagnostic_text};
+use anvil_git::{
+    classify_git_stderr_diagnostic, diagnose_git_mount, redact_git_diagnostic_text,
+    try_diagnose_git_mount,
+};
 
 fn git_fixture(dir: &Path, args: &[&str]) -> String {
     let mut command = Command::new("git");
@@ -2311,10 +2314,42 @@ fn worktree_t013_diagnoses_unreachable_host_absolute_git_pointers_without_leakin
 }
 
 #[cfg(unix)]
-#[test]
-fn worktree_t013_diagnoses_simulated_git_ownership_errors_and_redacts_paths_and_secrets() {
+fn write_ready_unix_stub(path: &Path, script: &str) {
+    use std::io::{ErrorKind, Write};
     use std::os::unix::fs::PermissionsExt;
 
+    {
+        let mut file = fs::File::create(path).expect("create executable test stub");
+        file.write_all(script.as_bytes())
+            .expect("write executable test stub");
+        file.sync_all().expect("sync executable test stub");
+    }
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755))
+        .expect("chmod executable test stub");
+
+    // Wait out any transient Linux ETXTBSY window caused by concurrent test threads
+    // forking `git` while this stub was open for writing. Once a single exec succeeds,
+    // no writable descriptor remains anywhere in the process tree.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        match Command::new(path)
+            .arg("--anvil-stub-readiness-probe")
+            .output()
+        {
+            Ok(_) => return,
+            Err(err)
+                if err.kind() == ErrorKind::ExecutableFileBusy && Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(err) => panic!("stub {} failed readiness check: {err}", path.display()),
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn worktree_t013_diagnoses_simulated_git_ownership_errors_and_redacts_paths_and_secrets() {
     let root = tempfile::tempdir().unwrap();
     let repo_dir = root.path().join("ownership-repo");
     let _c1 = init_repo(&repo_dir);
@@ -2322,30 +2357,31 @@ fn worktree_t013_diagnoses_simulated_git_ownership_errors_and_redacts_paths_and_
 
     let secret = "ghp_0123456789abcdefghijklmnopqrstuvwxyz";
     let fake_git = root.path().join("fake-dubious-git.sh");
-    fs::write(
+    write_ready_unix_stub(
         &fake_git,
-        format!(
+        &format!(
             "#!/bin/sh\n\
+             if [ \"${{1:-}}\" = \"--anvil-stub-readiness-probe\" ]; then exit 0; fi\n\
              echo \"fatal: detected dubious ownership in repository at '/home/secret-owner/private-repo'\" >&2\n\
              echo \"To add an exception for this directory, call:\" >&2\n\
              echo \"\\tgit config --global --add safe.directory /home/secret-owner/private-repo\" >&2\n\
              echo \"token={secret}\" >&2\n\
              exit 128\n"
         ),
-    )
-    .unwrap();
-    fs::set_permissions(&fake_git, fs::Permissions::from_mode(0o755)).unwrap();
+    );
 
     let git_cfg = GitCommandConfig {
         git_bin: fake_git.clone(),
         timeout_secs: 10,
     };
 
-    // 1. Read-only `diagnose_git_mount` returns structured redacted `git_ownership_error`.
-    let diag = diagnose_git_mount(&repo_dir, &git_cfg)
+    // 1. Read-only `try_diagnose_git_mount` and `diagnose_git_mount` return structured redacted `git_ownership_error`.
+    let diag = try_diagnose_git_mount(&repo_dir, &git_cfg)
+        .expect("ready simulated dubious ownership stub must execute cleanly")
         .expect("simulated dubious ownership must produce GitMountDiagnostic");
     assert_eq!(diag.kind, GitMountDiagnosticKind::OwnershipMismatch);
     assert_eq!(diag.code, "git_ownership_error");
+    assert_eq!(diagnose_git_mount(&repo_dir, &git_cfg), Some(diag.clone()));
     let rendered = diag.format_reason();
     assert!(
         !rendered.contains("secret-owner"),
@@ -2404,6 +2440,116 @@ fn worktree_t013_diagnoses_simulated_git_ownership_errors_and_redacts_paths_and_
     );
     assert!(!scrubbed.contains(secret), "secret leaked: {scrubbed}");
     assert!(scrubbed.contains("[REDACTED_PATH]"));
+}
+
+#[cfg(unix)]
+#[test]
+fn worktree_t007_ownership_diagnostic_handles_concurrency_and_explicit_fixture_failures() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = tempfile::tempdir().unwrap();
+    let repo_dir = root.path().join("ownership-repo");
+    let _c1 = init_repo(&repo_dir);
+    let primary = GitRepo::discover(&repo_dir).unwrap();
+
+    let other_repo_dir = root.path().join("unrelated-repo");
+    let other_head = init_repo(&other_repo_dir);
+
+    let secret = "ghp_9876543210zyxwvutsrqponmlkjihgfedcba";
+
+    // 1. Verify classification & redaction independently of shell fixture readiness.
+    let raw_stderr = format!(
+        "fatal: detected dubious ownership in repository at '/home/private-user/client-repo'\n\
+         To add an exception for this directory, call:\n\
+         \tgit config --global --add safe.directory /home/private-user/client-repo\n\
+         Authorization: Bearer {secret}"
+    );
+    let classified = classify_git_stderr_diagnostic(&raw_stderr)
+        .expect("dubious ownership stderr must classify deterministically");
+    assert_eq!(classified.kind, GitMountDiagnosticKind::OwnershipMismatch);
+    assert_eq!(classified.code, "git_ownership_error");
+    let scrubbed = redact_git_diagnostic_text(&raw_stderr, &[&repo_dir]);
+    assert!(
+        !scrubbed.contains("private-user"),
+        "leaked path: {scrubbed}"
+    );
+    assert!(!scrubbed.contains(secret), "leaked secret: {scrubbed}");
+
+    // 2. Non-executable and missing fixtures must fail explicitly rather than returning Ok(None).
+    let non_exec = root.path().join("non-exec-git.sh");
+    fs::write(&non_exec, "#!/bin/sh\nexit 0\n").unwrap();
+    fs::set_permissions(&non_exec, fs::Permissions::from_mode(0o644)).unwrap();
+    for broken_bin in [&non_exec, &root.path().join("missing-git-bin")] {
+        let broken_cfg = GitCommandConfig {
+            git_bin: broken_bin.clone(),
+            timeout_secs: 10,
+        };
+        let err = try_diagnose_git_mount(&repo_dir, &broken_cfg)
+            .expect_err("unrunnable fixture must fail explicitly");
+        assert!(
+            matches!(err, GitError::GitCommandFailed { exit_code: -1, .. }),
+            "expected spawn failure exit_code -1 for {}, got {err:?}",
+            broken_bin.display()
+        );
+    }
+
+    // 3. Ready simulated stub succeeds under concurrent unrelated Git invocations,
+    //    and unrelated Git invocations retain their original behavior.
+    let fake_git = root.path().join("concurrent-dubious-git.sh");
+    write_ready_unix_stub(
+        &fake_git,
+        &format!(
+            "#!/bin/sh\n\
+             if [ \"${{1:-}}\" = \"--anvil-stub-readiness-probe\" ]; then exit 0; fi\n\
+             echo \"fatal: detected dubious ownership in repository at '/home/private-user/client-repo'\" >&2\n\
+             echo \"token={secret}\" >&2\n\
+             exit 128\n"
+        ),
+    );
+    let git_cfg = GitCommandConfig {
+        git_bin: fake_git,
+        timeout_secs: 10,
+    };
+
+    let concurrent_repo = other_repo_dir.clone();
+    let expected_head = other_head.clone();
+    let worker = std::thread::spawn(move || {
+        for _ in 0..8 {
+            let head = git_fixture(&concurrent_repo, &["rev-parse", "HEAD"]);
+            assert_eq!(head, expected_head);
+        }
+    });
+
+    for idx in 0..5 {
+        let diag = try_diagnose_git_mount(&repo_dir, &git_cfg)
+            .expect("ready stub must execute cleanly under concurrency")
+            .expect("ownership mismatch must be reported");
+        assert_eq!(diag.kind, GitMountDiagnosticKind::OwnershipMismatch);
+
+        let mut req = ClaimWorktreeRequest::new(ClaimIsolationInput {
+            task_id: tid(&format!("T71{idx}")),
+            task_title: "Concurrent Ownership".to_owned(),
+            mode: ClaimIsolationMode::Worktree,
+            custom_worktree_path: None,
+        });
+        req.git_config = git_cfg.clone();
+        let err = prepare_claim_worktree(&primary, &req).expect_err("must surface ownership error");
+        assert!(
+            matches!(
+                err,
+                GitError::MountDiagnostic(ref d)
+                    if d.kind == GitMountDiagnosticKind::OwnershipMismatch
+            ),
+            "expected MountDiagnostic(OwnershipMismatch), got {err:?}"
+        );
+        let msg = err.to_string();
+        assert!(!msg.contains("private-user"), "leaked path: {msg}");
+        assert!(!msg.contains(secret), "leaked secret: {msg}");
+    }
+
+    worker
+        .join()
+        .expect("concurrent unrelated git invocations must succeed without interference");
 }
 
 #[test]
