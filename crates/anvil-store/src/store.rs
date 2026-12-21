@@ -1606,6 +1606,45 @@ impl Store {
         self.run_batch_mutations(mutations, actor, now, BatchKind::Mixed)
     }
 
+    /// Atomically append a batch of validated domain mutations only if the authoritative
+    /// head event sequence equals `expected_seq` under `state.lock` (`R009`).
+    ///
+    /// Rejects any stale or future `expected_seq` with [`StoreError::SequenceConflict`]
+    /// before writing any byte to `events.jsonl` or mutating `state.db`.
+    pub fn append_events_cas(
+        &self,
+        expected_seq: u64,
+        mutations: Vec<BatchMutation>,
+        actor: ActorId,
+        now: Timestamp,
+    ) -> Result<Vec<Event>, StoreError> {
+        self.run_batch_mutations_with_cas(
+            Some(expected_seq),
+            mutations,
+            actor,
+            now,
+            BatchKind::Mixed,
+        )
+    }
+
+    /// Read and hash-chain-verify committed events strictly after `after_seq` (`seq > after_seq`),
+    /// optionally bounded to at most `limit` events (`R009`).
+    pub fn read_events(
+        &self,
+        after_seq: u64,
+        limit: Option<usize>,
+    ) -> Result<Vec<Event>, StoreError> {
+        let verified = read_and_verify_event_log(&self.events_log_path())?;
+        let iter = verified
+            .into_iter()
+            .map(|(_, event)| event)
+            .filter(|event| event.seq > after_seq);
+        Ok(match limit {
+            Some(max) => iter.take(max).collect(),
+            None => iter.collect(),
+        })
+    }
+
     /// Atomically create multiple tasks in `drafted` state in a single lock, fsync, and SQLite
     /// transaction (`R003`).
     ///
@@ -1885,6 +1924,17 @@ impl Store {
         now: Timestamp,
         kind: BatchKind<'_>,
     ) -> Result<Vec<Event>, StoreError> {
+        self.run_batch_mutations_with_cas(None, mutations, actor, now, kind)
+    }
+
+    fn run_batch_mutations_with_cas(
+        &self,
+        expected_seq: Option<u64>,
+        mutations: Vec<BatchMutation>,
+        actor: ActorId,
+        now: Timestamp,
+        kind: BatchKind<'_>,
+    ) -> Result<Vec<Event>, StoreError> {
         use anvil_core::TaskOrigin;
         let (audit_action, inspected_prd, expected_prd, from_approved_snapshot) = match kind {
             BatchKind::Mixed => ("events_batch", None, None, false),
@@ -1905,11 +1955,23 @@ impl Store {
                 ("task_status_changed_batch", inspected, None, false)
             }
         };
-        if mutations.is_empty() && inspected_prd.is_none() {
+        if mutations.is_empty() && inspected_prd.is_none() && expected_seq.is_none() {
             return Ok(Vec::new());
         }
         let actor_ref = actor.clone();
         self.run_locked_mutation(&actor_ref, audit_action, "*", now, |lock, conn| {
+            if let Some(expected) = expected_seq {
+                let (actual_seq, _) = verify_db_and_log_head(&self.events_log_path(), conn)?;
+                if actual_seq != expected {
+                    return Err(StoreError::SequenceConflict {
+                        expected_seq: expected,
+                        actual_seq,
+                    });
+                }
+            }
+            if mutations.is_empty() && inspected_prd.is_none() {
+                return Ok(Vec::new());
+            }
             let mut prd_cache: HashMap<PrdId, (PrdView, PrdApprovalLineage)> = HashMap::new();
             if let Some(inspected) = inspected_prd {
                 let prd = projection::load_prd(conn, &inspected.prd_id)?;
@@ -8223,6 +8285,24 @@ impl ReadOnlyStore {
         query: &crate::timeline::TimelinePageQuery,
     ) -> Result<crate::timeline::TimelinePageOutput, crate::timeline::TimelineReadError> {
         crate::timeline::read_timeline_page_on_conn(&self.events_log_path(), &self.conn, query)
+    }
+
+    /// Read and hash-chain-verify committed events strictly after `after_seq` (`seq > after_seq`),
+    /// optionally bounded to at most `limit` events (`R009`).
+    pub fn read_events(
+        &self,
+        after_seq: u64,
+        limit: Option<usize>,
+    ) -> Result<Vec<Event>, StoreError> {
+        let verified = read_and_verify_event_log(&self.events_log_path())?;
+        let iter = verified
+            .into_iter()
+            .map(|(_, event)| event)
+            .filter(|event| event.seq > after_seq);
+        Ok(match limit {
+            Some(max) => iter.take(max).collect(),
+            None => iter.collect(),
+        })
     }
 
     /// Build a point-in-time read-only canonical snapshot of the live SQLite projection.
