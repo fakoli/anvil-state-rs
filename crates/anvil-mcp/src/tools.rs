@@ -55,6 +55,18 @@ pub enum ToolError {
     Core(#[from] anvil_core::CoreError),
 
     #[error(transparent)]
+    Config(#[from] anvil_core::ConfigError),
+
+    #[error(transparent)]
+    Verify(#[from] anvil_core::VerifyError),
+
+    #[error(transparent)]
+    Git(#[from] anvil_git::GitError),
+
+    #[error(transparent)]
+    Remote(#[from] anvil_remote::RemoteError),
+
+    #[error(transparent)]
     Canonical(#[from] anvil_core::CanonicalJsonError),
 
     #[error(transparent)]
@@ -134,6 +146,10 @@ impl ToolError {
             Self::CheckFailed { .. } => "evidence_gate_failed",
             Self::ReadOnlyClient(_) => "read_only_client",
             Self::Core(_) => "core_error",
+            Self::Config(_) => "config_error",
+            Self::Verify(_) => "verify_error",
+            Self::Git(error) => anvil_actions::RefusalKind::from(error).code(),
+            Self::Remote(error) => error.code(),
             Self::Canonical(_) => "canonical_json_error",
             Self::Packet(_) => "packet_error",
             Self::Store(error) => store_error_code(error),
@@ -221,6 +237,51 @@ impl ToolError {
             }
             Self::BatchPartialFailure { details, .. } | Self::CheckFailed { details, .. } => {
                 obj.insert("details".to_owned(), redact_json_value(details));
+            }
+            Self::Remote(error) => {
+                obj.insert("recovery_hint".to_owned(), json!(error.recovery_hint()));
+                obj.insert("retryable".to_owned(), json!(error.is_retryable()));
+                match error {
+                    anvil_remote::RemoteError::HubUnreachable { origin, .. } => {
+                        obj.insert("origin".to_owned(), json!(origin));
+                    }
+                    anvil_remote::RemoteError::HubAuthFailed { status, .. } => {
+                        obj.insert("http_status".to_owned(), json!(status));
+                    }
+                    anvil_remote::RemoteError::LeaseExpired {
+                        status,
+                        claim_id,
+                        lease_expires_at,
+                        ..
+                    } => {
+                        obj.insert("http_status".to_owned(), json!(status));
+                        if let Some(cid) = claim_id {
+                            obj.insert("claim_id".to_owned(), json!(cid));
+                        }
+                        if let Some(exp) = lease_expires_at {
+                            obj.insert("lease_expires_at".to_owned(), json!(exp));
+                        }
+                    }
+                    anvil_remote::RemoteError::HubApi { status, detail } => {
+                        obj.insert("http_status".to_owned(), json!(status));
+                        if let Some(ref cid) = detail.claim_id {
+                            obj.insert("claim_id".to_owned(), json!(cid));
+                        }
+                        if let Some(ref actor) = detail.holder_actor {
+                            obj.insert("holder_actor".to_owned(), json!(actor));
+                        }
+                        if let Some(ref host_id) = detail.holder_host_id {
+                            obj.insert("holder_host_id".to_owned(), json!(host_id));
+                        }
+                        if let Some(ref exp) = detail.lease_expires_at {
+                            obj.insert("lease_expires_at".to_owned(), json!(exp));
+                        }
+                        if let Some(ref sha) = detail.expected_commit_sha {
+                            obj.insert("expected_commit_sha".to_owned(), json!(sha));
+                        }
+                    }
+                    _ => {}
+                }
             }
             Self::StoreWithNotices { notices, .. } if !notices.is_empty() => {
                 obj.insert("notices".to_owned(), json!(notices));

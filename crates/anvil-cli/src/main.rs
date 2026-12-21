@@ -4,6 +4,7 @@ mod commands;
 
 mod doctor;
 mod hooks;
+mod hub_cli;
 mod install;
 mod mcp;
 mod serve;
@@ -79,7 +80,8 @@ fn replacement(args: impl Iterator<Item = std::ffi::OsString>) -> Option<&'stati
     while let Some(arg) = args.next() {
         let word = arg.to_str()?;
         match word.split('=').next()? {
-            "--cwd" | "--root" | "--state-dir" | "--actor" | "--session-tag" | "--prd" => {
+            "--cwd" | "--root" | "--state-dir" | "--actor" | "--session-tag" | "--prd"
+            | "--server" | "--api-key-file" | "--host-id" => {
                 if !word.contains('=') {
                     args.next()?;
                 }
@@ -174,6 +176,9 @@ fn try_run_internal_check_worker() -> Option<ExitCode> {
         prd: None,
         actor,
         session_tag: None,
+        server: None,
+        api_key_file: None,
+        host_id: None,
         json: false,
         full: false,
     };
@@ -263,6 +268,9 @@ fn main() -> ExitCode {
                 }
             } else {
                 eprintln!("error: {}", redact_text(&err.to_string()));
+                if let crate::workspace::CliError::Remote(ref remote) = err {
+                    eprintln!("hint: {}", redact_text(remote.recovery_hint()));
+                }
             }
             ExitCode::FAILURE
         }

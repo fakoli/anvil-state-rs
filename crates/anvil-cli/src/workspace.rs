@@ -59,6 +59,18 @@ pub struct GlobalOpts {
     /// Optional session tag distinguishing concurrent loops sharing a checkout (`OQ001`).
     #[arg(long, global = true, env = "ANVIL_SESSION_TAG")]
     pub session_tag: Option<String>,
+
+    /// Central Hub server origin (`https://hub.example.test` or loopback `http://127.0.0.1:<port>`).
+    #[arg(long, global = true, env = "ANVIL_RS_SERVER")]
+    pub server: Option<String>,
+
+    /// Path to a restricted (`0600`) file holding the Central Hub Bearer API key.
+    #[arg(long, global = true, env = "ANVIL_RS_API_KEY_FILE")]
+    pub api_key_file: Option<PathBuf>,
+
+    /// Stable operator host identifier attributed to Central Hub claims and proof receipts.
+    #[arg(long, global = true, env = "ANVIL_RS_HOST_ID")]
+    pub host_id: Option<String>,
 }
 
 /// Typed CLI error mapped cleanly onto structured, redacted JSON error envelopes.
@@ -99,6 +111,9 @@ pub enum CliError {
 
     #[error(transparent)]
     Server(#[from] ServerError),
+
+    #[error(transparent)]
+    Remote(#[from] anvil_remote::RemoteError),
 
     #[error("JSON serialization error: {0}")]
     Json(#[from] serde_json::Error),
@@ -165,6 +180,7 @@ impl CliError {
             Self::Server(ServerError::InvalidConfig(_)) => "invalid_server_config",
             Self::Server(ServerError::Io(_)) => "server_io_error",
             Self::Server(ServerError::Runtime(_)) => "server_runtime_error",
+            Self::Remote(err) => err.code(),
             Self::Core(_) => anvil_actions::RefusalKind::CoreError.code(),
             Self::Canonical(_) => "canonical_json_error",
             Self::Verify(_) => "verify_error",
@@ -231,6 +247,7 @@ impl CliError {
             }
             Self::Store(error) => store_details(error),
             Self::Git(error) => git_details(error),
+            Self::Remote(error) => remote_details(error),
             _ => json!({}),
         };
         raw["code"] = json!(code);
@@ -337,6 +354,55 @@ fn git_details(error: &GitError) -> Value {
 
 fn serialize_conflicts(conflicts: &[ConflictHolderDiagnostics]) -> Value {
     serde_json::to_value(conflicts).unwrap_or_else(|_| Value::Array(Vec::new()))
+}
+
+fn remote_details(error: &anvil_remote::RemoteError) -> Value {
+    let mut obj = json!({
+        "recovery_hint": error.recovery_hint(),
+        "retryable": error.is_retryable(),
+    });
+    match error {
+        anvil_remote::RemoteError::HubUnreachable { origin, .. } => {
+            obj["origin"] = json!(origin);
+        }
+        anvil_remote::RemoteError::HubAuthFailed { status, .. } => {
+            obj["http_status"] = json!(status);
+        }
+        anvil_remote::RemoteError::LeaseExpired {
+            status,
+            claim_id,
+            lease_expires_at,
+            ..
+        } => {
+            obj["http_status"] = json!(status);
+            if let Some(cid) = claim_id {
+                obj["claim_id"] = json!(cid);
+            }
+            if let Some(exp) = lease_expires_at {
+                obj["lease_expires_at"] = json!(exp);
+            }
+        }
+        anvil_remote::RemoteError::HubApi { status, detail } => {
+            obj["http_status"] = json!(status);
+            if let Some(ref cid) = detail.claim_id {
+                obj["claim_id"] = json!(cid);
+            }
+            if let Some(ref actor) = detail.holder_actor {
+                obj["holder_actor"] = json!(actor);
+            }
+            if let Some(ref host_id) = detail.holder_host_id {
+                obj["holder_host_id"] = json!(host_id);
+            }
+            if let Some(ref exp) = detail.lease_expires_at {
+                obj["lease_expires_at"] = json!(exp);
+            }
+            if let Some(ref sha) = detail.expected_commit_sha {
+                obj["expected_commit_sha"] = json!(sha);
+            }
+        }
+        _ => {}
+    }
+    obj
 }
 
 pub(crate) fn env_home_dir() -> Result<PathBuf, CliError> {

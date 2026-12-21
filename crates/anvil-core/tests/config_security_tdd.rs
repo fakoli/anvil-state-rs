@@ -40,8 +40,6 @@ mod config_security {
             "review_tier_light_risk_max",
             "credentials_path",
             "secrets_dir",
-            "api_key_file",
-            "api_key_env",
             "llm_allow_api",
             "llm_base_url",
         ] {
@@ -87,6 +85,9 @@ review_scope: all
 check_env: ["RUST_LOG"]
 closing_reviewer: "claude claude-fable-5-2 high"
 pr_status: true
+server: "https://hub.example.test"
+api_key_file: "/etc/anvil/hub.key"
+api_key_env: "ANVIL_RS_API_KEY"
 "#;
         let layer = load_config_layer_from_str(yaml, YamlLimits::default()).unwrap();
         let empty = ConfigLayer::default();
@@ -1475,6 +1476,87 @@ capture_evidence: false
             redact_text("ssh://git@example.test/org/repo.git"),
             "ssh://[REDACTED]@example.test/org/repo.git"
         );
+    }
+
+    #[test]
+    fn hub_operator_only_settings_refused_in_tracked_config_and_validated() {
+        let tracked = load_config_layer_from_str(
+            "server: \"https://hub.example.test\"\napi_key_file: \"/etc/anvil/key\"\napi_key_env: \"ANVIL_RS_API_KEY\"\n",
+            YamlLimits::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            tracked.forbidden_tracked_keys(),
+            vec!["api_key_env", "api_key_file", "server"]
+        );
+
+        let tmp = tempfile::tempdir().unwrap();
+        let tracked_cfg_path = tmp.path().join("config.yaml");
+        fs::write(
+            &tracked_cfg_path,
+            "server: \"https://hub.example.test\"\napi_key_file: \"/tmp/key\"\n",
+        )
+        .unwrap();
+
+        struct AlwaysTracked;
+        impl RepoProvenanceChecker for AlwaysTracked {
+            fn is_repository_controlled(&self, _path: &Path) -> bool {
+                true
+            }
+        }
+        let err = load_config_with_checker(
+            &ConfigLoadOptions {
+                global_path: None,
+                project_path: Some(&tracked_cfg_path),
+                require_project_file: true,
+                cli_overrides: ConfigLayer::default(),
+                limits: YamlLimits::default(),
+            },
+            &AlwaysTracked,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, ConfigError::TrackedConfigForbiddenKeys { .. }),
+            "expected TrackedConfigForbiddenKeys, got {err:?}"
+        );
+
+        // Non-loopback plaintext HTTP and localhost must fail closed.
+        for bad_server in [
+            "http://hub.example.test",
+            "http://hub.example.test:8780",
+            "http://localhost:8780",
+            "http://127.0.0.1.evil.test:8780",
+        ] {
+            let layer = load_config_layer_from_str(
+                &format!("server: \"{bad_server}\"\n"),
+                YamlLimits::default(),
+            )
+            .unwrap();
+            let err = merge_config_layers(&layer, &ConfigLayer::default(), &ConfigLayer::default())
+                .unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    ConfigError::InvalidValue {
+                        field: "server",
+                        ..
+                    }
+                ),
+                "expected InvalidValue(server) for {bad_server}, got {err:?}"
+            );
+        }
+
+        // Loopback 127.0.0.1 and HTTPS origins succeed.
+        for ok_server in ["https://hub.example.test", "http://127.0.0.1:8780"] {
+            let layer = load_config_layer_from_str(
+                &format!("server: \"{ok_server}\"\n"),
+                YamlLimits::default(),
+            )
+            .unwrap();
+            let cfg = merge_config_layers(&layer, &ConfigLayer::default(), &ConfigLayer::default())
+                .unwrap();
+            assert_eq!(cfg.server.as_deref(), Some(ok_server));
+        }
     }
 
     proptest! {

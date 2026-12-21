@@ -1,5 +1,6 @@
 //! Built-in stdio MCP server. All clients use one tool router.
 
+pub mod hub_tools;
 pub mod serve_catalog;
 pub mod tools;
 
@@ -42,6 +43,14 @@ const SNAPSHOT_ENV_KEYS: &[&str] = &[
     "ANVIL_PRD",
     anvil_store::ANVIL_RS_HOME_ENV,
     "ANVIL_RS_STATE_DIR",
+    anvil_remote::HUB_SERVER_ENV,
+    anvil_remote::HUB_API_KEY_ENV,
+    anvil_remote::HUB_API_KEY_FILE_ENV,
+    "ANVIL_RS_HOST_ID",
+    "ANVIL_GLOBAL_CONFIG",
+    "XDG_CONFIG_HOME",
+    "HOSTNAME",
+    "COMPUTERNAME",
     anvil_actions::submit::SUBMIT_WAIT_SECS_ENV,
     "ANVIL_STATE_LAYOUT",
     "ANVIL_SESSION_ID",
@@ -152,6 +161,12 @@ pub struct McpServerConfig {
     pub actor: Option<String>,
     /// When true, mutating operations such as `parse_prd` are refused (`T009`).
     pub read_only: bool,
+    /// Optional Central Hub server origin override (`--server` / `ANVIL_RS_SERVER`).
+    pub server: Option<String>,
+    /// Optional Central Hub API key file path override (`--api-key-file` / `ANVIL_RS_API_KEY_FILE`).
+    pub api_key_file: Option<PathBuf>,
+    /// Optional operator host identifier override (`--host-id` / `ANVIL_RS_HOST_ID`).
+    pub host_id: Option<String>,
 }
 
 /// Capture only workspace and identity inputs. Preserve native path bytes
@@ -411,10 +426,16 @@ impl AnvilMcpServer {
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn status(&self, Parameters(params): Parameters<ProjectScopeParams>) -> CallToolResult {
-        self.run_blocking("status", move |server, _| {
-            tools::handle_get_project_status(&server, params)
-        })
-        .await
+        match hub_tools::resolve_mcp_hub_context(self, params.cwd.as_deref()) {
+            Ok(Some(hub)) => finish_result("status", hub_tools::hub_status(&hub).await),
+            Ok(None) => {
+                self.run_blocking("status", move |server, _| {
+                    tools::handle_get_project_status(&server, params)
+                })
+                .await
+            }
+            Err(err) => err_result("status", err),
+        }
     }
 
     #[tool(
@@ -423,10 +444,19 @@ impl AnvilMcpServer {
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn list_tasks(&self, Parameters(params): Parameters<ListTasksParams>) -> CallToolResult {
-        self.run_blocking("list_tasks", move |server, _| {
-            tools::handle_list_tasks(&server, params)
-        })
-        .await
+        match hub_tools::resolve_mcp_hub_context(self, params.cwd.as_deref()) {
+            Ok(Some(hub)) => finish_result(
+                "list_tasks",
+                hub_tools::hub_list_tasks(self, &hub, params).await,
+            ),
+            Ok(None) => {
+                self.run_blocking("list_tasks", move |server, _| {
+                    tools::handle_list_tasks(&server, params)
+                })
+                .await
+            }
+            Err(err) => err_result("list_tasks", err),
+        }
     }
 
     #[tool(
@@ -435,10 +465,19 @@ impl AnvilMcpServer {
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn get_task(&self, Parameters(params): Parameters<GetTaskParams>) -> CallToolResult {
-        self.run_blocking("get_task", move |server, _| {
-            tools::handle_get_task(&server, params)
-        })
-        .await
+        match hub_tools::resolve_mcp_hub_context(self, params.cwd.as_deref()) {
+            Ok(Some(hub)) => finish_result(
+                "get_task",
+                hub_tools::hub_get_task(self, &hub, params).await,
+            ),
+            Ok(None) => {
+                self.run_blocking("get_task", move |server, _| {
+                    tools::handle_get_task(&server, params)
+                })
+                .await
+            }
+            Err(err) => err_result("get_task", err),
+        }
     }
 
     #[tool(
@@ -451,10 +490,27 @@ impl AnvilMcpServer {
         )
     )]
     async fn add_task(&self, Parameters(params): Parameters<AddTaskParams>) -> CallToolResult {
-        self.run_mutating("add_task", move |server, now| {
-            tools::handle_add_task(&server, params, now)
-        })
-        .await
+        if self.is_read_only() {
+            return err_result(
+                "add_task",
+                ToolError::ReadOnlyClient(
+                    "add_task is disabled for read-only MCP clients.".to_owned(),
+                ),
+            );
+        }
+        match hub_tools::resolve_mcp_hub_context(self, params.cwd.as_deref()) {
+            Ok(Some(hub)) => finish_result(
+                "add_task",
+                hub_tools::hub_add_task(self, &hub, params).await,
+            ),
+            Ok(None) => {
+                self.run_mutating("add_task", move |server, now| {
+                    tools::handle_add_task(&server, params, now)
+                })
+                .await
+            }
+            Err(err) => err_result("add_task", err),
+        }
     }
 
     #[tool(
@@ -467,10 +523,24 @@ impl AnvilMcpServer {
         )
     )]
     async fn claim(&self, Parameters(params): Parameters<ClaimTaskParams>) -> CallToolResult {
-        self.run_mutating("claim", move |server, now| {
-            tools::handle_claim_task(&server, params, now)
-        })
-        .await
+        if self.is_read_only() {
+            return err_result(
+                "claim",
+                ToolError::ReadOnlyClient(
+                    "claim is disabled for read-only MCP clients.".to_owned(),
+                ),
+            );
+        }
+        match hub_tools::resolve_mcp_hub_context(self, params.cwd.as_deref()) {
+            Ok(Some(hub)) => finish_result("claim", hub_tools::hub_claim(self, &hub, params).await),
+            Ok(None) => {
+                self.run_mutating("claim", move |server, now| {
+                    tools::handle_claim_task(&server, params, now)
+                })
+                .await
+            }
+            Err(err) => err_result("claim", err),
+        }
     }
 
     #[tool(
@@ -492,11 +562,19 @@ impl AnvilMcpServer {
                 ),
             );
         }
-        self.run_handler(move |server, _| {
-            tools::handle_generate_work_packet(&server, params, context.id)
-        })
-        .await
-        .unwrap_or_else(|error| err_result("get_packet", error))
+        match hub_tools::resolve_mcp_hub_context(self, params.cwd.as_deref()) {
+            Ok(Some(hub)) => finish_result(
+                "get_packet",
+                hub_tools::hub_get_packet(self, &hub, params).await,
+            ),
+            Ok(None) => self
+                .run_handler(move |server, _| {
+                    tools::handle_generate_work_packet(&server, params, context.id)
+                })
+                .await
+                .unwrap_or_else(|error| err_result("get_packet", error)),
+            Err(err) => err_result("get_packet", err),
+        }
     }
 
     #[tool(
@@ -512,10 +590,26 @@ impl AnvilMcpServer {
         &self,
         Parameters(params): Parameters<SubmitCompletionEvidenceParams>,
     ) -> CallToolResult {
-        self.run_mutating("submit", move |server, now| {
-            tools::handle_submit_completion_evidence(&server, params, now)
-        })
-        .await
+        if self.is_read_only() {
+            return err_result(
+                "submit",
+                ToolError::ReadOnlyClient(
+                    "submit is disabled for read-only MCP clients.".to_owned(),
+                ),
+            );
+        }
+        match hub_tools::resolve_mcp_hub_context(self, params.cwd.as_deref()) {
+            Ok(Some(hub)) => {
+                finish_result("submit", hub_tools::hub_submit(self, &hub, params).await)
+            }
+            Ok(None) => {
+                self.run_mutating("submit", move |server, now| {
+                    tools::handle_submit_completion_evidence(&server, params, now)
+                })
+                .await
+            }
+            Err(err) => err_result("submit", err),
+        }
     }
 
     #[tool(
@@ -531,10 +625,24 @@ impl AnvilMcpServer {
         &self,
         Parameters(params): Parameters<ApplyReviewDecisionParams>,
     ) -> CallToolResult {
-        self.run_mutating("apply", move |server, now| {
-            tools::handle_apply_review_decision(&server, params, now)
-        })
-        .await
+        if self.is_read_only() {
+            return err_result(
+                "apply",
+                ToolError::ReadOnlyClient(
+                    "apply is disabled for read-only MCP clients.".to_owned(),
+                ),
+            );
+        }
+        match hub_tools::resolve_mcp_hub_context(self, params.cwd.as_deref()) {
+            Ok(Some(hub)) => finish_result("apply", hub_tools::hub_apply(self, &hub, params).await),
+            Ok(None) => {
+                self.run_mutating("apply", move |server, now| {
+                    tools::handle_apply_review_decision(&server, params, now)
+                })
+                .await
+            }
+            Err(err) => err_result("apply", err),
+        }
     }
 
     #[tool(
@@ -547,10 +655,22 @@ impl AnvilMcpServer {
         )
     )]
     async fn ask(&self, Parameters(params): Parameters<AskTaskParams>) -> CallToolResult {
-        self.run_mutating("ask", move |server, now| {
-            tools::handle_ask_task(&server, params, now)
-        })
-        .await
+        if self.is_read_only() {
+            return err_result(
+                "ask",
+                ToolError::ReadOnlyClient("ask is disabled for read-only MCP clients.".to_owned()),
+            );
+        }
+        match hub_tools::resolve_mcp_hub_context(self, params.cwd.as_deref()) {
+            Ok(Some(hub)) => finish_result("ask", hub_tools::hub_ask(self, &hub, params).await),
+            Ok(None) => {
+                self.run_mutating("ask", move |server, now| {
+                    tools::handle_ask_task(&server, params, now)
+                })
+                .await
+            }
+            Err(err) => err_result("ask", err),
+        }
     }
 
     #[tool(
@@ -563,10 +683,26 @@ impl AnvilMcpServer {
         )
     )]
     async fn release(&self, Parameters(params): Parameters<ReleaseTaskParams>) -> CallToolResult {
-        self.run_mutating("release", move |server, now| {
-            tools::handle_release_task(&server, params, now)
-        })
-        .await
+        if self.is_read_only() {
+            return err_result(
+                "release",
+                ToolError::ReadOnlyClient(
+                    "release is disabled for read-only MCP clients.".to_owned(),
+                ),
+            );
+        }
+        match hub_tools::resolve_mcp_hub_context(self, params.cwd.as_deref()) {
+            Ok(Some(hub)) => {
+                finish_result("release", hub_tools::hub_release(self, &hub, params).await)
+            }
+            Ok(None) => {
+                self.run_mutating("release", move |server, now| {
+                    tools::handle_release_task(&server, params, now)
+                })
+                .await
+            }
+            Err(err) => err_result("release", err),
+        }
     }
 
     #[tool(
@@ -579,10 +715,27 @@ impl AnvilMcpServer {
         )
     )]
     async fn parse_prd(&self, Parameters(params): Parameters<PrdFileParams>) -> CallToolResult {
-        self.run_mutating("parse_prd", move |server, now| {
-            tools::handle_parse_prd(&server, params, now)
-        })
-        .await
+        if self.is_read_only() {
+            return err_result(
+                "parse_prd",
+                ToolError::ReadOnlyClient(
+                    "parse_prd is disabled for read-only MCP clients.".to_owned(),
+                ),
+            );
+        }
+        match hub_tools::resolve_mcp_hub_context(self, params.cwd.as_deref()) {
+            Ok(Some(hub)) => finish_result(
+                "parse_prd",
+                hub_tools::hub_parse_prd(self, &hub, params).await,
+            ),
+            Ok(None) => {
+                self.run_mutating("parse_prd", move |server, now| {
+                    tools::handle_parse_prd(&server, params, now)
+                })
+                .await
+            }
+            Err(err) => err_result("parse_prd", err),
+        }
     }
 
     #[tool(
@@ -591,10 +744,19 @@ impl AnvilMcpServer {
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn show_prd(&self, Parameters(params): Parameters<ProjectScopeParams>) -> CallToolResult {
-        self.run_blocking("show_prd", move |server, _| {
-            tools::handle_show_prd(&server, params)
-        })
-        .await
+        match hub_tools::resolve_mcp_hub_context(self, params.cwd.as_deref()) {
+            Ok(Some(hub)) => finish_result(
+                "show_prd",
+                hub_tools::hub_show_prd(self, &hub, params).await,
+            ),
+            Ok(None) => {
+                self.run_blocking("show_prd", move |server, _| {
+                    tools::handle_show_prd(&server, params)
+                })
+                .await
+            }
+            Err(err) => err_result("show_prd", err),
+        }
     }
 }
 
