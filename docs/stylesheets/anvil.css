@@ -181,7 +181,7 @@
 
 .md-header__button.md-logo img {
   block-size: 1.4rem;
-  inline-size: auto;
+  inline-size: 1.4rem;
 }
 
 .md-header__topic:first-child {

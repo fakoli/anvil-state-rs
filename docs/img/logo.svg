@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="Anvil State">
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64" role="img" aria-label="Anvil State">
   <!-- Anvil State (Rust) mark: forged-iron slab with copper-ember proof band and teal ledger top. -->
   <g transform="translate(32 32) scale(1.56) translate(-32 -32)">
     <path d="M32 30.2 50 39.8 32 49.4 14 39.8Z" fill="#21293d" fill-opacity="0.95"/>

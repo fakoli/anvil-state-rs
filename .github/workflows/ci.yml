@@ -467,8 +467,13 @@ jobs:
           python3 -m pip install --upgrade pip
           python3 -m pip install -r docs/requirements.txt
 
-      - name: Run docs site hygiene and strict build tests
-        run: python3 -m unittest discover -s tests -p docs_site_test.py -v
+      - name: Run docs site hygiene, parity, and strict build tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m unittest discover -s tests -p docs_site_test.py -v
+          python3 -m unittest discover -s tests -p docs_parity_test.py -v
+          python3 -m unittest discover -s tests -p blog_evidence_test.py -v
 
       - name: Build MkDocs site strictly
         shell: bash
