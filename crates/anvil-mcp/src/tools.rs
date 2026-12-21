@@ -10,6 +10,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use anvil_actions::add::{AddClaim, AddRequest, add};
 use anvil_actions::claims;
+use anvil_actions::timeline::{
+    TaskTimelineExplanation, TaskTimelineRequest, TimelineActionError,
+    explain_task_timeline_with_reader,
+};
 use anvil_actions::workspace::{ResolvedWorkspace, is_default_prd, resolve_scoped_task};
 use anvil_core::{
     AcceptanceDecision, ActorId, CanonicalLimits, ClaimId, EvidenceCategory, MAX_PRD_BYTES,
@@ -22,7 +26,7 @@ use anvil_store::is_initialized_state_dir;
 use anvil_store::{
     ClaimIdentity, ClaimView, ConflictHolderDiagnostics, MANAGED_PRDS_DIRNAME,
     ParsedPrdSyncMetadata, PrdSyncOutcome, ReadOnlyStore, RenewClaimInput, RenewalOutcome, Store,
-    StoreError, TaskView, canonicalize_repo_root,
+    StoreError, TaskView, canonicalize_repo_root, map_store_error_to_unavailable,
 };
 use rmcp::model::{CallToolResult, JsonRpcResponse, JsonRpcVersion2_0, RequestId};
 use rmcp::schemars::JsonSchema;
@@ -529,6 +533,21 @@ pub struct GetTaskParams {
     /// Opt into verbose/unbounded JSON output (CLI: `--full`).
     #[serde(default)]
     pub full: bool,
+    /// Return the scoped read-only delivery timeline instead of the standard task summary (CLI: `show --timeline`).
+    #[serde(default)]
+    pub timeline: bool,
+    /// Narrow timeline output to one 1-based claim generation (requires `timeline: true`).
+    #[serde(default)]
+    pub generation: Option<u64>,
+    /// Narrow timeline output to one claim ID `CLM-...` (requires `timeline: true`).
+    #[serde(default, alias = "claim")]
+    pub claim_id: Option<String>,
+    /// Maximum timeline items per page (`1..=200`, default `50`; requires `timeline: true`).
+    #[serde(default)]
+    pub limit: Option<usize>,
+    /// Opaque continuation token from a prior timeline page (requires `timeline: true`).
+    #[serde(default)]
+    pub cursor: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
@@ -1979,11 +1998,192 @@ pub(crate) fn handle_list_tasks(
     Ok(payload)
 }
 
+fn timeline_explanation_to_json(explained: &TaskTimelineExplanation) -> Value {
+    let attempts_json: Vec<Value> = explained
+        .attempts
+        .iter()
+        .map(|att| {
+            json!({
+                "claim_id": att.claim_id,
+                "generation": att.generation,
+                "holder": att.holder,
+                "started_at": att.started_at,
+                "ended_at": att.ended_at,
+                "outcome": att.outcome.as_str(),
+                "proof_ids": att.proof_ids,
+                "base_sha": att.base_sha,
+                "candidate_sha": att.candidate_sha,
+            })
+        })
+        .collect();
+
+    let closing_json: Vec<Value> = explained
+        .closing_reviews
+        .iter()
+        .map(|rev| {
+            let findings: Vec<Value> = rev
+                .findings
+                .iter()
+                .map(|f| {
+                    json!({
+                        "finding_id": f.finding_id,
+                        "requirement_id": f.requirement_id,
+                        "high_impact": f.high_impact,
+                        "status": f.status,
+                        "linked_task_id": f.linked_task_id,
+                        "linked_task_status": f.linked_task_status,
+                        "owner_decision": f.owner_decision,
+                    })
+                })
+                .collect();
+            json!({
+                "review_id": rev.review_id,
+                "prd_id": rev.prd_id,
+                "approved_revision": rev.approved_revision,
+                "status": rev.status,
+                "integrated_commit": rev.integrated_commit,
+                "task_commit": rev.task_commit,
+                "findings": findings,
+            })
+        })
+        .collect();
+
+    json!({
+        "task_id": explained.task_id,
+        "prd_id": explained.prd_id,
+        "task_status": explained.task_status,
+        "timeline": explained.page,
+        "encoded_page_bytes": explained.encoded_page_bytes,
+        "eligibility": {
+            "observation": explained.current_eligibility.observation,
+            "owning_rule_confirmed_ready": explained.current_eligibility.owning_rule_confirmed_ready,
+            "observed_eligible_at": explained.current_eligibility.observed_eligible_at,
+        },
+        "attempts": attempts_json,
+        "reconciliation": {
+            "completed_at": explained.reconciliation.completed_at,
+            "landed_at": explained.reconciliation.landed_at,
+            "landed_commit": explained.reconciliation.landed_commit,
+            "order": explained.reconciliation.order.as_str(),
+            "reconciliation_delay_secs": explained.reconciliation.reconciliation_delay_secs,
+            "landing_lag_after_completion_secs": explained.reconciliation.landing_lag_after_completion_secs,
+        },
+        "closing_reviews": closing_json,
+    })
+}
+
+fn handle_get_task_timeline(
+    server: &AnvilMcpServer,
+    params: GetTaskParams,
+    now: Timestamp,
+) -> Result<Value, ToolError> {
+    let parsed_claim_id = params
+        .claim_id
+        .as_deref()
+        .map(|raw| {
+            ClaimId::new(raw.trim()).map_err(|err| {
+                ToolError::InvalidInput(format!("invalid `claim_id` `{raw}`: {err}"))
+            })
+        })
+        .transpose()?;
+
+    let scope = ScopeArgs {
+        cwd: params.cwd.as_deref(),
+        state_dir: params.state_dir.as_deref(),
+        prd: params.prd.as_deref(),
+        full: params.full,
+        ..ScopeArgs::default()
+    };
+    let ws = resolve_workspace(server, &scope)?;
+    let prd_opt = effective_prd(scope.prd, server.env_lookup());
+    let prd_override: Option<PrdId> = prd_opt.as_deref().map(normalize_prd_input).transpose()?;
+
+    // Open strictly read-only without delivering or consuming notices, creating state,
+    // or repairing stale projections (R010).
+    let reader = ReadOnlyStore::open_consistent_read(&ws.state_dir).map_err(|err| {
+        ToolError::Action(
+            TimelineActionError::Timeline(map_store_error_to_unavailable(
+                err,
+                "open read-only timeline state",
+            ))
+            .into_refusal(),
+        )
+    })?;
+
+    let task_id = match resolve_task_id(&reader, &params.task_id, prd_opt.as_deref()) {
+        Ok(id) => id,
+        Err(err @ ToolError::NotFound(_)) => {
+            if let Err(parity_err) = reader.verify_head_parity_readonly() {
+                return Err(ToolError::Action(
+                    TimelineActionError::Timeline(map_store_error_to_unavailable(
+                        parity_err,
+                        "verify read-only timeline parity",
+                    ))
+                    .into_refusal(),
+                ));
+            }
+            return Err(err);
+        }
+        Err(ToolError::Store(store_err)) => {
+            return Err(ToolError::Action(
+                TimelineActionError::Timeline(map_store_error_to_unavailable(
+                    store_err,
+                    "resolve timeline task",
+                ))
+                .into_refusal(),
+            ));
+        }
+        Err(err) => return Err(err),
+    };
+
+    let task = reader.get_task(&task_id).map_err(|store_err| {
+        ToolError::Action(
+            TimelineActionError::Timeline(map_store_error_to_unavailable(
+                store_err,
+                "read timeline task",
+            ))
+            .into_refusal(),
+        )
+    })?;
+
+    let mut req = TaskTimelineRequest::for_task(task.task_id, now)
+        .with_prd_id(prd_override.unwrap_or(task.prd_id));
+    if let Some(gen_num) = params.generation {
+        req = req.with_generation(gen_num);
+    }
+    if let Some(cid) = parsed_claim_id {
+        req = req.with_claim_id(cid);
+    }
+    if let Some(lim) = params.limit {
+        req = req.with_limit(lim);
+    }
+    if let Some(cur) = params.cursor {
+        req = req.with_cursor(cur);
+    }
+
+    let explained = explain_task_timeline_with_reader(&reader, &req)
+        .map_err(|err| ToolError::Action(err.into_refusal()))?;
+    Ok(timeline_explanation_to_json(&explained))
+}
+
 pub(crate) fn handle_get_task(
     server: &AnvilMcpServer,
     params: GetTaskParams,
 ) -> Result<Value, ToolError> {
     let now = Timestamp::now();
+    if params.timeline {
+        return handle_get_task_timeline(server, params, now);
+    }
+    if params.generation.is_some()
+        || params.claim_id.is_some()
+        || params.limit.is_some()
+        || params.cursor.is_some()
+    {
+        return Err(ToolError::InvalidInput(
+            "timeline options (`generation`, `claim_id`, `limit`, `cursor`) require `timeline: true`"
+                .to_owned(),
+        ));
+    }
     let scope = ScopeArgs {
         cwd: params.cwd.as_deref(),
         state_dir: params.state_dir.as_deref(),
