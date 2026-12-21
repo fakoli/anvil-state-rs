@@ -374,17 +374,28 @@
       button.addEventListener("click", function () {
         var text = button.getAttribute("data-copy");
         if (!navigator.clipboard) return;
-        navigator.clipboard.writeText(text).then(function () {
-          button.classList.add("is-copied");
-          if (label) label.textContent = "Copied";
-          if (status) status.textContent = "Install command copied";
-          window.clearTimeout(reset);
-          reset = window.setTimeout(function () {
+        navigator.clipboard
+          .writeText(text)
+          .then(function () {
+            button.classList.add("is-copied");
+            if (label) label.textContent = "Copied";
+            if (status) status.textContent = "Install command copied";
+            window.clearTimeout(reset);
+            reset = window.setTimeout(function () {
+              button.classList.remove("is-copied");
+              if (label) label.textContent = idle;
+              if (status) status.textContent = "";
+            }, 1800);
+          })
+          .catch(function () {
             button.classList.remove("is-copied");
             if (label) label.textContent = idle;
-            if (status) status.textContent = "";
-          }, 1800);
-        });
+            if (status) status.textContent = "Could not copy install command";
+            window.clearTimeout(reset);
+            reset = window.setTimeout(function () {
+              if (status) status.textContent = "";
+            }, 1800);
+          });
       });
     });
   }
