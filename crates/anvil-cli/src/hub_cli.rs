@@ -44,8 +44,8 @@ use serde_json::{Value, json};
 use crate::commands::prd::{PlanArgs, PrdAction, PrdArgs, PrdCommand};
 use crate::commands::questions::{AnswerArgs, AskArgs};
 use crate::commands::tasks::{
-    AddArgs, ApplyArgs, ClaimArgs, DecisionArg, ListArgs, PacketArgs, ReleaseArgs, ShowArgs,
-    SubmitArgs,
+    AddArgs, ApplyArgs, ClaimArgs, DecisionArg, EvidenceCategoryArg, ListArgs, PacketArgs,
+    ReleaseArgs, ShowArgs, SubmitArgs,
 };
 use crate::commands::{CommandOutput, Commands};
 use crate::workspace::{
@@ -565,6 +565,11 @@ fn handle_hub_list(
     global: &GlobalOpts,
     ctx: &HubCliContext,
 ) -> Result<CommandOutput, CliError> {
+    if args.waves {
+        return Err(CliError::InvalidInput(
+            "list --waves is not yet supported in Central Hub mode.".to_owned(),
+        ));
+    }
     let prd_scope = global
         .prd
         .as_deref()
@@ -618,6 +623,17 @@ fn handle_hub_show(
     global: &GlobalOpts,
     ctx: &HubCliContext,
 ) -> Result<CommandOutput, CliError> {
+    if args.timeline
+        || args.generation.is_some()
+        || args.claim_id.is_some()
+        || args.limit.is_some()
+        || args.cursor.is_some()
+    {
+        return Err(CliError::InvalidInput(
+            "show --timeline (and timeline filters) are not yet supported in Central Hub mode."
+                .to_owned(),
+        ));
+    }
     let task_id = resolve_hub_task_id(ctx, &args.task_id, global.prd.as_deref())?;
     let resp = ctx.client.show_task(&ctx.project_key, &task_id)?;
     let mut lines = vec![format_hub_task_row(&resp.task)];
@@ -656,6 +672,11 @@ fn handle_hub_packet(
     global: &GlobalOpts,
     ctx: &HubCliContext,
 ) -> Result<CommandOutput, CliError> {
+    if args.attempt {
+        return Err(CliError::InvalidInput(
+            "packet --attempt is not yet supported in Central Hub mode.".to_owned(),
+        ));
+    }
     if args.write_to_packets_dir {
         return Err(CliError::InvalidInput(
             "--write-to-packets-dir is disabled in Central Hub mode so no local .anvil-rs directory is created.".to_owned(),
@@ -993,6 +1014,35 @@ fn execute_hub_claim(
     global: &GlobalOpts,
     ctx: &HubCliContext,
 ) -> Result<CommandOutput, CliError> {
+    // F003: Reject unsupported claim controls fail-closed before acquiring a Hub lease.
+    if args.claim_id.is_some() {
+        return Err(CliError::InvalidInput(
+            "--claim-id is not supported in Central Hub mode; the Hub assigns claim IDs centrally."
+                .to_owned(),
+        ));
+    }
+    if args.acknowledge_release.is_some() {
+        return Err(CliError::InvalidInput(
+            "--acknowledge-release is not yet supported in Central Hub mode.".to_owned(),
+        ));
+    }
+    if args.max_age_secs.is_some() {
+        return Err(CliError::InvalidInput(
+            "--max-age-secs is not yet supported in Central Hub mode; use --ttl-secs instead."
+                .to_owned(),
+        ));
+    }
+    if args.harness.is_some() {
+        return Err(CliError::InvalidInput(
+            "--harness override is not yet supported in Central Hub mode.".to_owned(),
+        ));
+    }
+    if args.worktree_kind.is_some() {
+        return Err(CliError::InvalidInput(
+            "--worktree-kind is not yet supported in Central Hub mode.".to_owned(),
+        ));
+    }
+
     let actor = resolve_actor(global.actor.as_deref(), "agent")?;
     let session_id = args
         .session_id
@@ -1031,7 +1081,21 @@ fn execute_hub_claim(
     // 2. Plan local Git worktree isolation read-only BEFORE taking a central lease,
     //    so invalid local worktree options fail cleanly without acquiring a lease.
     let git_repo = GitRepo::discover(&ctx.working_dir).ok();
+    if git_repo.is_none()
+        && (args.worktree
+            || args.shared_tree
+            || args.worktree_path.is_some()
+            || args.base_ref.is_some())
+    {
+        return Err(CliError::InvalidInput(
+            "local Git worktree isolation flags (--worktree, --shared-tree, --worktree-path, --base-ref) require a Git checkout."
+                .to_owned(),
+        ));
+    }
     let worktree_req = if let Some(ref repo) = git_repo {
+        if let Some(ref base_ref) = args.base_ref {
+            repo.rev_parse_commit(base_ref)?;
+        }
         let isolation = ClaimIsolationInput {
             task_id: parsed_task_id.clone(),
             task_title: task_summary.title.clone(),
@@ -1159,66 +1223,87 @@ fn handle_hub_submit(
     global: &GlobalOpts,
     ctx: &HubCliContext,
 ) -> Result<CommandOutput, CliError> {
+    // F002: Reject unsupported evidence categories and check-contract modifiers fail-closed
+    // before executing any commands or submitting evidence.
+    if args.category != EvidenceCategoryArg::Completion {
+        return Err(CliError::InvalidInput(
+            "non-completion --category values are not yet supported in Central Hub mode."
+                .to_owned(),
+        ));
+    }
+    if !args.add_checks.is_empty() {
+        return Err(CliError::InvalidInput(
+            "--add-check is not yet supported in Central Hub mode.".to_owned(),
+        ));
+    }
+    if args.replace_check.is_some() {
+        return Err(CliError::InvalidInput(
+            "--replace-check is not yet supported in Central Hub mode.".to_owned(),
+        ));
+    }
+
     let actor = resolve_actor(global.actor.as_deref(), "agent")?;
     let task_id = resolve_hub_task_id(ctx, &args.task_id, global.prd.as_deref())?;
     let packet = ctx.client.get_packet(&ctx.project_key, &task_id)?;
 
-    // 1. Validate active claim custody before running local verification commands.
+    // 1. F004: Only require an active claim and custody validation for actual submissions;
+    //    `--check-only` runs local verification cleanly on unclaimed Hub tasks too.
     let active_claim = packet.active_claim.as_ref();
-    let claim_id = match args.claim.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        Some(explicit) => explicit.to_owned(),
-        None => active_claim
-            .map(|c| c.claim_id.clone())
+    let explicit_claim = args
+        .claim
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let claim_id: Option<String> = if args.check_only {
+        explicit_claim.or_else(|| active_claim.map(|c| c.claim_id.clone()))
+    } else {
+        let resolved = explicit_claim
+            .or_else(|| active_claim.map(|c| c.claim_id.clone()))
             .ok_or_else(|| {
                 CliError::InvalidInput(format!(
                     "task '{task_id}' has no active claim on Central Hub; claim it first or pass --claim <CLM-...>"
                 ))
-            })?,
-    };
-
-    if !args.check_only
-        && let Some(active) = active_claim
-    {
-        let actor_mismatch = active.actor != actor.as_str();
-        let host_mismatch = active
-            .host_id
-            .as_deref()
-            .is_some_and(|holder_host| holder_host != ctx.host.host_id);
-        let claim_mismatch = active.claim_id != claim_id;
-        if actor_mismatch || host_mismatch || claim_mismatch {
-            return Err(RemoteError::HubApi {
-                status: 409,
-                detail: Box::new(HubErrorDetailV2 {
-                    code: HubErrorCodeV2::HostCustodyMismatch,
-                    message: format!(
-                        "Active claim {} on {} is held by {}@{}; cannot submit as {}@{} with claim {}.",
-                        active.claim_id,
-                        task_id,
-                        active.actor,
-                        active.host_id.as_deref().unwrap_or("unknown"),
-                        actor,
-                        ctx.host.host_id,
-                        claim_id,
-                    ),
-                    retryable: false,
-                    claim_id: Some(active.claim_id.clone()),
-                    holder_actor: Some(active.actor.clone()),
-                    holder_host_id: active.host_id.clone(),
-                    lease_expires_at: Some(active.lease_expires_at.clone()),
-                    expected_commit_sha: None,
-                }),
+            })?;
+        if let Some(active) = active_claim {
+            let actor_mismatch = active.actor != actor.as_str();
+            let host_mismatch = active
+                .host_id
+                .as_deref()
+                .is_some_and(|holder_host| holder_host != ctx.host.host_id);
+            let claim_mismatch = active.claim_id != resolved;
+            if actor_mismatch || host_mismatch || claim_mismatch {
+                return Err(RemoteError::HubApi {
+                    status: 409,
+                    detail: Box::new(HubErrorDetailV2 {
+                        code: HubErrorCodeV2::HostCustodyMismatch,
+                        message: format!(
+                            "Active claim {} on {} is held by {}@{}; cannot submit as {}@{} with claim {}.",
+                            active.claim_id,
+                            task_id,
+                            active.actor,
+                            active.host_id.as_deref().unwrap_or("unknown"),
+                            actor,
+                            ctx.host.host_id,
+                            resolved,
+                        ),
+                        retryable: false,
+                        claim_id: Some(active.claim_id.clone()),
+                        holder_actor: Some(active.actor.clone()),
+                        holder_host_id: active.host_id.clone(),
+                        lease_expires_at: Some(active.lease_expires_at.clone()),
+                        expected_commit_sha: None,
+                    }),
+                }
+                .into());
             }
-            .into());
         }
-    }
+        Some(resolved)
+    };
 
     // 2. Run verification commands locally with scrubbed env & bounded capture.
     let commands_to_run: Vec<String> = if !args.cmds.is_empty() {
         args.cmds.clone()
-    } else if !args.add_checks.is_empty() {
-        let mut combined = packet.verification_commands.clone();
-        combined.extend(args.add_checks.clone());
-        combined
     } else {
         packet.verification_commands.clone()
     };
@@ -1326,10 +1411,16 @@ fn handle_hub_submit(
         )
     };
 
+    let resolved_claim_id = claim_id.ok_or_else(|| {
+        CliError::InvalidInput(format!(
+            "task '{task_id}' has no active claim on Central Hub; claim it first or pass --claim <CLM-...>"
+        ))
+    })?;
+
     let submit_req = HubSubmitRequestV2 {
         actor: actor.as_str().to_owned(),
         host: ctx.host.clone(),
-        claim_id: claim_id.clone(),
+        claim_id: resolved_claim_id,
         summary,
         files_changed: git_meta.files_changed.clone(),
         commit_sha: git_meta.commit_sha.clone(),
@@ -1377,6 +1468,17 @@ fn handle_hub_apply(
     if args.supersede {
         return Err(CliError::InvalidInput(
             "--supersede is not yet supported via Central Hub API v2.".to_owned(),
+        ));
+    }
+    if args.no_complete {
+        return Err(CliError::InvalidInput(
+            "--no-complete is not yet supported via Central Hub API v2 (Hub approvals finalize directly to done)."
+                .to_owned(),
+        ));
+    }
+    if args.landed || args.commit.is_some() {
+        return Err(CliError::InvalidInput(
+            "--landed / --commit is not yet supported via Central Hub API v2.".to_owned(),
         ));
     }
     let decision = if args.reopen {

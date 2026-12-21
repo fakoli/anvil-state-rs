@@ -841,3 +841,275 @@ fn satellite_end_to_end_hub_workflow_with_local_worktree_and_local_checks_zero_l
         "satellite HOME must never have local ~/.anvil-rs/workspaces created in Hub mode"
     );
 }
+
+#[test]
+fn hub_cli_f001_to_f005_fail_closed_unsupported_flags_and_unclaimed_check_only() {
+    let hub = LiveHubHarness::start("demo-hub-guards");
+    let tmp = tempfile::tempdir().unwrap();
+    let sat_home = tmp.path().join("sat-home");
+    let sat_repo = tmp.path().join("sat-repo");
+    fs::create_dir_all(&sat_home).unwrap();
+    init_satellite_git_repo(&sat_repo, &sat_home);
+
+    let key_file = sat_home.join(".anvil-rs").join("hub.key");
+    write_restricted_key_file(&key_file, TEST_API_KEY);
+    fs::write(
+        sat_home.join(".anvil-rs").join("config.yaml"),
+        format!(
+            "server: \"{}\"\napi_key_file: \"{}\"\nhost_id: \"sat-guard-1\"\nhub_project: \"demo-hub-guards\"\n",
+            hub.origin,
+            key_file.display().to_string().replace('\\', "/"),
+        ),
+    )
+    .unwrap();
+
+    let repo_str = sat_repo.to_str().unwrap();
+
+    // Seed one ready task via Hub `add`.
+    let add_out = run_anvil(
+        &sat_home,
+        &[
+            "--cwd",
+            repo_str,
+            "--actor",
+            "owner",
+            "add",
+            "Guard verification task",
+            "--check",
+            "test -f README.md",
+            "--json",
+        ],
+        &[],
+    );
+    assert!(add_out.status.success());
+    let task_id = parse_stdout_json(&add_out)["data"]["task_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // F005: `show --timeline` and `packet --attempt` fail closed with explicit unsupported error.
+    for args in [
+        vec!["--cwd", repo_str, "show", &task_id, "--timeline", "--json"],
+        vec!["--cwd", repo_str, "packet", &task_id, "--attempt", "--json"],
+    ] {
+        let out = run_anvil(&sat_home, &args, &[]);
+        assert!(!out.status.success(), "expected failure for {args:?}");
+        let env = parse_stdout_json(&out);
+        assert_eq!(
+            env["error"]["code"], "invalid_input",
+            "args={args:?}: {env}"
+        );
+    }
+
+    // F004: `--check-only` succeeds on an UNCLAIMED Hub task without mutating Hub state.
+    let check_only_out = run_anvil(
+        &sat_home,
+        &[
+            "--cwd",
+            repo_str,
+            "--actor",
+            "alice",
+            "submit",
+            &task_id,
+            "--check-only",
+            "--json",
+        ],
+        &[],
+    );
+    assert!(
+        check_only_out.status.success(),
+        "unclaimed --check-only must succeed: stdout={} stderr={}",
+        String::from_utf8_lossy(&check_only_out.stdout),
+        String::from_utf8_lossy(&check_only_out.stderr),
+    );
+    let check_only_json = parse_stdout_json(&check_only_out);
+    assert_eq!(check_only_json["data"]["check_only"], true);
+    assert_eq!(check_only_json["data"]["commands_run"][0]["exit_code"], 0);
+
+    // F003: Unsupported claim controls and invalid `--base-ref` fail closed BEFORE acquiring a Hub lease.
+    for bad_claim_args in [
+        vec![
+            "--cwd",
+            repo_str,
+            "--actor",
+            "alice",
+            "claim",
+            &task_id,
+            "--claim-id",
+            "CLM-custom",
+            "--json",
+        ],
+        vec![
+            "--cwd",
+            repo_str,
+            "--actor",
+            "alice",
+            "claim",
+            &task_id,
+            "--acknowledge-release",
+            "CLM-old",
+            "--json",
+        ],
+        vec![
+            "--cwd",
+            repo_str,
+            "--actor",
+            "alice",
+            "claim",
+            &task_id,
+            "--max-age-secs",
+            "7200",
+            "--json",
+        ],
+        vec![
+            "--cwd",
+            repo_str,
+            "--actor",
+            "alice",
+            "claim",
+            &task_id,
+            "--harness",
+            "codex",
+            "--json",
+        ],
+        vec![
+            "--cwd",
+            repo_str,
+            "--actor",
+            "alice",
+            "claim",
+            &task_id,
+            "--worktree-kind",
+            "primary",
+            "--json",
+        ],
+        vec![
+            "--cwd",
+            repo_str,
+            "--actor",
+            "alice",
+            "claim",
+            &task_id,
+            "--base-ref",
+            "refs/heads/does-not-exist",
+            "--json",
+        ],
+    ] {
+        let out = run_anvil(&sat_home, &bad_claim_args, &[]);
+        assert!(
+            !out.status.success(),
+            "expected fail-closed refusal for {bad_claim_args:?}"
+        );
+    }
+    // Verify task is STILL unclaimed (`ready`, no active claim).
+    let show_after_bad_claims = parse_stdout_json(&run_anvil(
+        &sat_home,
+        &["--cwd", repo_str, "show", &task_id, "--json"],
+        &[],
+    ));
+    assert_eq!(show_after_bad_claims["data"]["task"]["status"], "ready");
+    assert!(show_after_bad_claims["data"]["task"]["active_claim_id"].is_null());
+
+    // Claim cleanly, then test F002 (`--category`, `--add-check`, `--replace-check`) fail-closed.
+    let claim_out = run_anvil(
+        &sat_home,
+        &[
+            "--cwd", repo_str, "--actor", "alice", "claim", &task_id, "--json",
+        ],
+        &[],
+    );
+    assert!(claim_out.status.success());
+    let wt_root = parse_stdout_json(&claim_out)["data"]["worktree_root"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    for bad_submit_args in [
+        vec![
+            "--cwd",
+            &wt_root,
+            "--actor",
+            "alice",
+            "submit",
+            &task_id,
+            "--category",
+            "diagnostic",
+            "--json",
+        ],
+        vec![
+            "--cwd",
+            &wt_root,
+            "--actor",
+            "alice",
+            "submit",
+            &task_id,
+            "--add-check",
+            "true",
+            "--json",
+        ],
+        vec![
+            "--cwd",
+            &wt_root,
+            "--actor",
+            "alice",
+            "submit",
+            &task_id,
+            "--replace-check",
+            "true",
+            "--json",
+        ],
+    ] {
+        let out = run_anvil(&sat_home, &bad_submit_args, &[]);
+        assert!(
+            !out.status.success(),
+            "expected fail-closed refusal for {bad_submit_args:?}"
+        );
+        let env = parse_stdout_json(&out);
+        assert_eq!(
+            env["error"]["code"], "invalid_input",
+            "args={bad_submit_args:?}: {env}"
+        );
+    }
+
+    // Submit legitimately, then verify F001 (`apply --no-complete`) fails closed without finalizing!
+    let submit_ok = run_anvil(
+        &sat_home,
+        &[
+            "--cwd", &wt_root, "--actor", "alice", "submit", &task_id, "--json",
+        ],
+        &[],
+    );
+    assert!(submit_ok.status.success());
+
+    let no_complete_out = run_anvil(
+        &sat_home,
+        &[
+            "--cwd",
+            repo_str,
+            "apply",
+            &task_id,
+            "--reviewer",
+            "bob",
+            "--decision",
+            "approved",
+            "--no-complete",
+            "--json",
+        ],
+        &[],
+    );
+    assert!(!no_complete_out.status.success());
+    let no_complete_json = parse_stdout_json(&no_complete_out);
+    assert_eq!(no_complete_json["error"]["code"], "invalid_input");
+
+    // Task must STILL be in `needs_review` (not transitioned to `done`).
+    let show_after_no_complete = parse_stdout_json(&run_anvil(
+        &sat_home,
+        &["--cwd", repo_str, "show", &task_id, "--json"],
+        &[],
+    ));
+    assert_eq!(
+        show_after_no_complete["data"]["task"]["status"],
+        "needs_review"
+    );
+    assert!(!sat_repo.join(".anvil-rs").exists());
+}

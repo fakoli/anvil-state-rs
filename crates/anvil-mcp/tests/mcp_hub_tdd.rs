@@ -597,3 +597,132 @@ async fn mcp_hub_mode_fails_closed_on_unreachable_bad_auth_read_only_and_tracked
     assert!(!sat_repo.join(".anvil-rs").exists());
     assert!(!sat_home.join(".anvil-rs").join("workspaces").exists());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mcp_hub_f001_to_f005_fail_closed_unsupported_params_and_unclaimed_check_only() {
+    let hub = LiveHub::start("mcp-hub-guards").await;
+    let tmp = tempfile::tempdir().unwrap();
+    let sat_home = tmp.path().join("home");
+    let sat_repo = tmp.path().join("sat-repo");
+    fs::create_dir_all(&sat_home).unwrap();
+    init_satellite_repo(&sat_repo, &sat_home);
+
+    let key_file = sat_home.join(".anvil-rs").join("hub.key");
+    write_restricted_key_file(&key_file, HUB_API_KEY);
+    fs::write(
+        sat_home.join(".anvil-rs").join("config.yaml"),
+        format!(
+            "server: \"{}\"\napi_key_file: \"{}\"\nhost_id: \"mcp-guard-1\"\nhub_project: \"mcp-hub-guards\"\n",
+            hub.origin,
+            key_file.display().to_string().replace('\\', "/"),
+        ),
+    )
+    .unwrap();
+
+    let home_str = sat_home.to_string_lossy().into_owned();
+    let server = AnvilMcpServer::new_with_env(
+        McpServerConfig {
+            project_root: Some(sat_repo.clone()),
+            actor: Some("alice".to_owned()),
+            ..McpServerConfig::default()
+        },
+        move |key| match key {
+            "HOME" | "USERPROFILE" => Some(home_str.clone()),
+            _ => None,
+        },
+    );
+    let mut mcp = DuplexMcpClient::start(server).await;
+
+    let (err, added) = mcp
+        .call_tool(
+            "add_task",
+            json!({
+                "title": "MCP Guard Task",
+                "check": "test -f README.md"
+            }),
+        )
+        .await;
+    assert!(!err, "add_task failed: {added}");
+    let tid = added["data"]["task_id"].as_str().unwrap().to_owned();
+
+    // F005: `get_task` timeline flags fail closed.
+    for args in [
+        json!({ "task_id": tid, "timeline": true }),
+        json!({ "task_id": tid, "generation": 1 }),
+    ] {
+        let (is_err, res) = mcp.call_tool("get_task", args).await;
+        assert!(is_err, "expected timeline refusal: {res}");
+        assert_eq!(res["error"]["code"], "invalid_input");
+    }
+
+    // F004: `submit` with `check_only: true` succeeds on an UNCLAIMED Hub task.
+    let (is_err, chk) = mcp
+        .call_tool("submit", json!({ "task_id": tid, "check_only": true }))
+        .await;
+    assert!(!is_err, "unclaimed check_only must succeed: {chk}");
+    assert_eq!(chk["data"]["check_only"], true);
+    assert_eq!(chk["data"]["commands_run"][0]["exit_code"], 0);
+
+    // F003: Unsupported `claim` controls fail closed BEFORE acquiring a Hub lease.
+    for args in [
+        json!({ "task_id": tid, "claim_id": "CLM-custom" }),
+        json!({ "task_id": tid, "acknowledge_release": "CLM-old" }),
+        json!({ "task_id": tid, "max_age_secs": 7200 }),
+        json!({ "task_id": tid, "harness": "codex" }),
+        json!({ "task_id": tid, "worktree_kind": "primary" }),
+    ] {
+        let (is_err, res) = mcp.call_tool("claim", args).await;
+        assert!(is_err, "expected claim refusal: {res}");
+        assert_eq!(res["error"]["code"], "invalid_input");
+    }
+    let (err, got) = mcp.call_tool("get_task", json!({ "task_id": tid })).await;
+    assert!(!err);
+    assert_eq!(got["data"]["task"]["status"], "ready");
+    assert!(got["data"]["task"]["active_claim_id"].is_null());
+
+    // Claim cleanly, then verify F002 (`category`, `add_check`, `replace_check`) fail closed.
+    let (err, claimed) = mcp.call_tool("claim", json!({ "task_id": tid })).await;
+    assert!(!err, "claim failed: {claimed}");
+    let wt_root = claimed["data"]["worktree_root"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    for args in [
+        json!({ "task_id": tid, "cwd": wt_root, "category": "diagnostic" }),
+        json!({ "task_id": tid, "cwd": wt_root, "add_check": ["true"] }),
+        json!({ "task_id": tid, "cwd": wt_root, "replace_check": "true" }),
+    ] {
+        let (is_err, res) = mcp.call_tool("submit", args).await;
+        assert!(is_err, "expected submit refusal: {res}");
+        assert_eq!(res["error"]["code"], "invalid_input");
+    }
+
+    // Submit legitimately, then verify F001 (`apply` with `no_complete: true`) fails closed!
+    let (err, sub) = mcp
+        .call_tool("submit", json!({ "task_id": tid, "cwd": wt_root }))
+        .await;
+    assert!(!err, "submit failed: {sub}");
+
+    let (is_err, app_nc) = mcp
+        .call_tool(
+            "apply",
+            json!({
+                "task_id": tid,
+                "reviewer": "bob",
+                "decision": "approved",
+                "no_complete": true
+            }),
+        )
+        .await;
+    assert!(is_err, "no_complete must fail closed: {app_nc}");
+    assert_eq!(app_nc["error"]["code"], "invalid_input");
+
+    let (err, got_after) = mcp.call_tool("get_task", json!({ "task_id": tid })).await;
+    assert!(!err);
+    assert_eq!(got_after["data"]["task"]["status"], "needs_review");
+
+    mcp.shutdown().await;
+    hub.stop().await;
+    assert!(!sat_repo.join(".anvil-rs").exists());
+}

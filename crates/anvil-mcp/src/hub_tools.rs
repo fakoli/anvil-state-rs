@@ -44,8 +44,8 @@ use serde_json::{Value, json};
 
 use crate::tools::{
     AddTaskParams, ApplyReviewDecisionParams, AskTaskParams, ClaimTaskParams, DecisionParam,
-    GenerateWorkPacketParams, GetTaskParams, ListTasksParams, PrdFileParams, ProjectScopeParams,
-    ReleaseTaskParams, SubmitCompletionEvidenceParams, ToolError,
+    EvidenceCategoryParam, GenerateWorkPacketParams, GetTaskParams, ListTasksParams, PrdFileParams,
+    ProjectScopeParams, ReleaseTaskParams, SubmitCompletionEvidenceParams, ToolError,
 };
 use crate::{AnvilMcpServer, EnvLookup};
 
@@ -688,6 +688,17 @@ pub async fn hub_get_task(
     hub: &McpHubContext,
     params: GetTaskParams,
 ) -> Result<Value, ToolError> {
+    if params.timeline
+        || params.generation.is_some()
+        || params.claim_id.is_some()
+        || params.limit.is_some()
+        || params.cursor.is_some()
+    {
+        return Err(ToolError::InvalidInput(
+            "get_task timeline views and timeline filters are not yet supported in Central Hub mode."
+                .to_owned(),
+        ));
+    }
     let prd_scope = resolve_mcp_prd_scope(server, params.prd.as_deref())?;
     let task_id = resolve_hub_task_id(hub, &params.task_id, prd_scope.as_deref()).await?;
     let resp = hub.client.show_task(&hub.project_key, &task_id).await?;
@@ -767,6 +778,35 @@ pub async fn hub_claim(
     hub: &McpHubContext,
     params: ClaimTaskParams,
 ) -> Result<Value, ToolError> {
+    // F003: Reject unsupported claim controls fail-closed before acquiring a Hub lease.
+    if params.claim_id.is_some() {
+        return Err(ToolError::InvalidInput(
+            "claim_id override is not supported in Central Hub mode; the Hub assigns claim IDs centrally."
+                .to_owned(),
+        ));
+    }
+    if params.acknowledge_release.is_some() {
+        return Err(ToolError::InvalidInput(
+            "acknowledge_release is not yet supported in Central Hub mode.".to_owned(),
+        ));
+    }
+    if params.max_age_secs.is_some() {
+        return Err(ToolError::InvalidInput(
+            "max_age_secs is not yet supported in Central Hub mode; use ttl_secs instead."
+                .to_owned(),
+        ));
+    }
+    if params.harness.is_some() {
+        return Err(ToolError::InvalidInput(
+            "harness override is not yet supported in Central Hub mode.".to_owned(),
+        ));
+    }
+    if params.worktree_kind.is_some() {
+        return Err(ToolError::InvalidInput(
+            "worktree_kind is not yet supported in Central Hub mode.".to_owned(),
+        ));
+    }
+
     let actor = resolve_mcp_actor(server, params.actor.as_deref(), "agent")?;
     let prd_scope = resolve_mcp_prd_scope(server, params.prd.as_deref())?;
     let task_id = resolve_hub_task_id(hub, &params.task_id, prd_scope.as_deref()).await?;
@@ -885,6 +925,11 @@ pub async fn hub_get_packet(
     hub: &McpHubContext,
     params: GenerateWorkPacketParams,
 ) -> Result<Value, ToolError> {
+    if params.renew.is_some() {
+        return Err(ToolError::InvalidInput(
+            "get_packet renew is not yet supported in Central Hub mode.".to_owned(),
+        ));
+    }
     if params.write_to_packets_dir {
         return Err(ToolError::InvalidInput(
             "write_to_packets_dir is disabled in Central Hub mode so no local .anvil-rs directory is created.".to_owned(),
@@ -916,68 +961,86 @@ pub async fn hub_submit(
     hub: &McpHubContext,
     params: SubmitCompletionEvidenceParams,
 ) -> Result<Value, ToolError> {
+    // F002: Reject unsupported evidence categories and check-contract modifiers fail-closed
+    // before executing any commands or submitting evidence.
+    if params.category != EvidenceCategoryParam::Completion {
+        return Err(ToolError::InvalidInput(
+            "non-completion category values are not yet supported in Central Hub mode.".to_owned(),
+        ));
+    }
+    if !params.add_check.is_empty() {
+        return Err(ToolError::InvalidInput(
+            "add_check is not yet supported in Central Hub mode.".to_owned(),
+        ));
+    }
+    if params.replace_check.is_some() {
+        return Err(ToolError::InvalidInput(
+            "replace_check is not yet supported in Central Hub mode.".to_owned(),
+        ));
+    }
+
     let actor = resolve_mcp_actor(server, params.actor.as_deref(), "agent")?;
     let prd_scope = resolve_mcp_prd_scope(server, params.prd.as_deref())?;
     let task_id = resolve_hub_task_id(hub, &params.task_id, prd_scope.as_deref()).await?;
     let packet = hub.client.get_packet(&hub.project_key, &task_id).await?;
 
+    // F004: Only require active claim and custody validation for actual submissions;
+    // `check_only: true` runs local verification cleanly on unclaimed Hub tasks too.
     let active_claim = packet.active_claim.as_ref();
-    let claim_id = match params
+    let explicit_claim = params
         .claim
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-    {
-        Some(explicit) => explicit.to_owned(),
-        None => active_claim.map(|c| c.claim_id.clone()).ok_or_else(|| {
-            ToolError::InvalidInput(format!(
-                "task '{task_id}' has no active claim on Central Hub; claim it first or pass claim"
-            ))
-        })?,
-    };
-
-    if !params.check_only
-        && let Some(active) = active_claim
-    {
-        let actor_mismatch = active.actor != actor.as_str();
-        let host_mismatch = active
-            .host_id
-            .as_deref()
-            .is_some_and(|h| h != hub.host.host_id);
-        let claim_mismatch = active.claim_id != claim_id;
-        if actor_mismatch || host_mismatch || claim_mismatch {
-            return Err(RemoteError::HubApi {
-                status: 409,
-                detail: Box::new(HubErrorDetailV2 {
-                    code: HubErrorCodeV2::HostCustodyMismatch,
-                    message: format!(
-                        "Active claim {} on {} is held by {}@{}; cannot submit as {}@{} with claim {}.",
-                        active.claim_id,
-                        task_id,
-                        active.actor,
-                        active.host_id.as_deref().unwrap_or("unknown"),
-                        actor,
-                        hub.host.host_id,
-                        claim_id,
-                    ),
-                    retryable: false,
-                    claim_id: Some(active.claim_id.clone()),
-                    holder_actor: Some(active.actor.clone()),
-                    holder_host_id: active.host_id.clone(),
-                    lease_expires_at: Some(active.lease_expires_at.clone()),
-                    expected_commit_sha: None,
-                }),
+        .map(ToOwned::to_owned);
+    let claim_id: Option<String> = if params.check_only {
+        explicit_claim.or_else(|| active_claim.map(|c| c.claim_id.clone()))
+    } else {
+        let resolved = explicit_claim
+            .or_else(|| active_claim.map(|c| c.claim_id.clone()))
+            .ok_or_else(|| {
+                ToolError::InvalidInput(format!(
+                    "task '{task_id}' has no active claim on Central Hub; claim it first or pass claim"
+                ))
+            })?;
+        if let Some(active) = active_claim {
+            let actor_mismatch = active.actor != actor.as_str();
+            let host_mismatch = active
+                .host_id
+                .as_deref()
+                .is_some_and(|h| h != hub.host.host_id);
+            let claim_mismatch = active.claim_id != resolved;
+            if actor_mismatch || host_mismatch || claim_mismatch {
+                return Err(RemoteError::HubApi {
+                    status: 409,
+                    detail: Box::new(HubErrorDetailV2 {
+                        code: HubErrorCodeV2::HostCustodyMismatch,
+                        message: format!(
+                            "Active claim {} on {} is held by {}@{}; cannot submit as {}@{} with claim {}.",
+                            active.claim_id,
+                            task_id,
+                            active.actor,
+                            active.host_id.as_deref().unwrap_or("unknown"),
+                            actor,
+                            hub.host.host_id,
+                            resolved,
+                        ),
+                        retryable: false,
+                        claim_id: Some(active.claim_id.clone()),
+                        holder_actor: Some(active.actor.clone()),
+                        holder_host_id: active.host_id.clone(),
+                        lease_expires_at: Some(active.lease_expires_at.clone()),
+                        expected_commit_sha: None,
+                    }),
+                }
+                .into());
             }
-            .into());
         }
-    }
+        Some(resolved)
+    };
 
     let commands_to_run: Vec<String> = if !params.commands.is_empty() {
         params.commands.clone()
-    } else if !params.add_check.is_empty() {
-        let mut combined = packet.verification_commands.clone();
-        combined.extend(params.add_check.clone());
-        combined
     } else {
         packet.verification_commands.clone()
     };
@@ -1062,10 +1125,15 @@ pub async fn hub_submit(
         proofs.len(),
         git_meta.files_changed.len(),
     );
+    let resolved_claim_id = claim_id.ok_or_else(|| {
+        ToolError::InvalidInput(format!(
+            "task '{task_id}' has no active claim on Central Hub; claim it first or pass claim"
+        ))
+    })?;
     let req = HubSubmitRequestV2 {
         actor: actor.as_str().to_owned(),
         host: hub.host.clone(),
-        claim_id,
+        claim_id: resolved_claim_id,
         summary,
         files_changed: git_meta.files_changed.clone(),
         commit_sha: git_meta.commit_sha.clone(),
@@ -1103,6 +1171,17 @@ pub async fn hub_apply(
     if params.supersede {
         return Err(ToolError::InvalidInput(
             "supersede is not yet supported via Central Hub API v2.".to_owned(),
+        ));
+    }
+    if params.no_complete {
+        return Err(ToolError::InvalidInput(
+            "no_complete is not yet supported via Central Hub API v2 (Hub approvals finalize directly to done)."
+                .to_owned(),
+        ));
+    }
+    if params.landed || params.commit.is_some() {
+        return Err(ToolError::InvalidInput(
+            "landed / commit is not yet supported via Central Hub API v2.".to_owned(),
         ));
     }
     let mut raw_ids = params.task_ids.clone();
