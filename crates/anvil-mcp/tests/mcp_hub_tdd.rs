@@ -718,6 +718,21 @@ async fn mcp_hub_f001_to_f005_fail_closed_unsupported_params_and_unclaimed_check
     assert!(is_err, "no_complete must fail closed: {app_nc}");
     assert_eq!(app_nc["error"]["code"], "invalid_input");
 
+    // R2-F001: `apply` with `claim` fails closed without finalizing.
+    let (is_err_clm, app_clm) = mcp
+        .call_tool(
+            "apply",
+            json!({
+                "task_id": tid,
+                "reviewer": "bob",
+                "decision": "approved",
+                "claim": "CLM-explicit"
+            }),
+        )
+        .await;
+    assert!(is_err_clm, "apply with claim must fail closed: {app_clm}");
+    assert_eq!(app_clm["error"]["code"], "invalid_input");
+
     let (err, got_after) = mcp.call_tool("get_task", json!({ "task_id": tid })).await;
     assert!(!err);
     assert_eq!(got_after["data"]["task"]["status"], "needs_review");

@@ -1101,6 +1101,28 @@ fn hub_cli_f001_to_f005_fail_closed_unsupported_flags_and_unclaimed_check_only()
     let no_complete_json = parse_stdout_json(&no_complete_out);
     assert_eq!(no_complete_json["error"]["code"], "invalid_input");
 
+    // R2-F001: `apply --claim` fails closed without finalizing.
+    let apply_claim_out = run_anvil(
+        &sat_home,
+        &[
+            "--cwd",
+            repo_str,
+            "apply",
+            &task_id,
+            "--reviewer",
+            "bob",
+            "--decision",
+            "approved",
+            "--claim",
+            "CLM-explicit",
+            "--json",
+        ],
+        &[],
+    );
+    assert!(!apply_claim_out.status.success());
+    let apply_claim_json = parse_stdout_json(&apply_claim_out);
+    assert_eq!(apply_claim_json["error"]["code"], "invalid_input");
+
     // Task must STILL be in `needs_review` (not transitioned to `done`).
     let show_after_no_complete = parse_stdout_json(&run_anvil(
         &sat_home,

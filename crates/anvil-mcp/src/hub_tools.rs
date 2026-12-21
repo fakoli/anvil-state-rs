@@ -1184,6 +1184,11 @@ pub async fn hub_apply(
             "landed / commit is not yet supported via Central Hub API v2.".to_owned(),
         ));
     }
+    if params.claim.is_some() {
+        return Err(ToolError::InvalidInput(
+            "claim is not yet supported on Hub `apply` via Central Hub API v2.".to_owned(),
+        ));
+    }
     let mut raw_ids = params.task_ids.clone();
     if let Some(single) = params.task_id
         && !single.trim().is_empty()

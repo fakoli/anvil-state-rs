@@ -1481,6 +1481,11 @@ fn handle_hub_apply(
             "--landed / --commit is not yet supported via Central Hub API v2.".to_owned(),
         ));
     }
+    if args.claim.is_some() {
+        return Err(CliError::InvalidInput(
+            "--claim is not yet supported on Hub `apply` via Central Hub API v2.".to_owned(),
+        ));
+    }
     let decision = if args.reopen {
         HubApplyDecisionV2::Reopened
     } else if args.reject {
