@@ -1,0 +1,4 @@
+# Docs-site build dependencies (Koli-0 offline --network=none build + CI + local `mkdocs serve`).
+# Keep strictly minimal so the offline site builder installs only MkDocs + Material.
+mkdocs>=1.6,<2
+mkdocs-material>=9.5,<10
