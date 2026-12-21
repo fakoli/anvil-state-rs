@@ -302,8 +302,8 @@ fn deterministic_source_ordering_and_safe_reference_hygiene_guards() {
     }
     for invalid in [
         "",
-        "/home/alice/secret",
-        r"C:\Users\alice\repo",
+        "/var/tmp/secret",
+        r"C:\Temp\repo",
         "https://example.test/raw",
         "../escape",
         "has space",
@@ -315,6 +315,30 @@ fn deterministic_source_ordering_and_safe_reference_hygiene_guards() {
             "expected unsafe ref to fail: {invalid:?}"
         );
     }
+
+    // Blocker reason trims valid surrounding whitespace and rejects padded >256-byte bypasses.
+    let padded_oversize = format!("{}x{}", " ".repeat(200), " ".repeat(200));
+    assert!(
+        TimelineBlockerRef::new(
+            TimelineBlockerKind::DependencyTask,
+            None,
+            None,
+            None,
+            None,
+            padded_oversize,
+        )
+        .is_err()
+    );
+    let trimmed_blocker = TimelineBlockerRef::new(
+        TimelineBlockerKind::DependencyTask,
+        None,
+        None,
+        None,
+        None,
+        "   waiting on prerequisite   ",
+    )
+    .unwrap();
+    assert_eq!(trimmed_blocker.reason, "waiting on prerequisite");
 
     // Strict serde denies unknown fields on TimelineField and TimelineItem.
     let bad_field = serde_json::json!({

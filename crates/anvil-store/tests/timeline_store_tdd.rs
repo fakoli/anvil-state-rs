@@ -431,7 +431,7 @@ fn concurrent_appends_preserve_snapshot_and_invalid_mismatched_obsolete_and_over
         }
         other => panic!("expected OversizedEntry, got {other:?}"),
     };
-    // Retrying with the exact same unmodified `cursor1` and `required_bytes` succeeds cleanly.
+    // Retrying with the exact same unmodified `cursor1` and exact `required_bytes` succeeds cleanly.
     let retry_ok = read_timeline_page_readonly(
         tmp.path(),
         &TimelinePageQuery::for_task(prd_target.clone(), target_task.clone())
@@ -441,6 +441,7 @@ fn concurrent_appends_preserve_snapshot_and_invalid_mismatched_obsolete_and_over
             .with_cursor(cursor1.clone()),
     )
     .unwrap();
+    assert_eq!(retry_ok.encoded_page_bytes, required_bytes);
     assert_eq!(retry_ok.page.items[0].source, snapshot_items[3].source);
 
     // Modified / tampered cursor -> Malformed.

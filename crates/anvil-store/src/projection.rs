@@ -5362,7 +5362,7 @@ pub(crate) fn list_unanswered_questions(
     collect_rows(conn, &sql, [], parse_task_question_row)
 }
 
-fn parse_timeline_ref_row(row: &Row<'_>) -> Result<TimelineRefView, StoreError> {
+pub(crate) fn parse_timeline_ref_row(row: &Row<'_>) -> Result<TimelineRefView, StoreError> {
     let seq = u64::try_from(row.get::<_, i64>(0)?)
         .map_err(|err| StoreError::InvalidSchema(format!("negative timeline_refs.seq: {err}")))?;
     let sub_index = u32::try_from(row.get::<_, i64>(1)?).map_err(|err| {
@@ -5438,7 +5438,7 @@ fn parse_timeline_ref_row(row: &Row<'_>) -> Result<TimelineRefView, StoreError> 
     })
 }
 
-const TIMELINE_REF_COLS: &str = "seq, sub_index, event_id, prd_id, task_id, claim_id, generation, \
+pub(crate) const TIMELINE_REF_COLS: &str = "seq, sub_index, event_id, prd_id, task_id, claim_id, generation, \
     approved_prd_revision, item_kind, actor, recorded_at, base_sha, candidate_sha, \
     evidence_kind, evidence_id, outcome, reused_from_id, related_task_id";
 
@@ -5451,52 +5451,37 @@ pub(crate) fn list_timeline_refs(
     if !table_exists(conn, "timeline_refs")? {
         return Ok(Vec::new());
     }
-    match (prd_id, task_id, generation) {
-        (Some(pid), Some(tid), Some(gen_num)) => {
-            let gen_i64 = i64::try_from(gen_num).map_err(|err| {
-                StoreError::InvalidSchema(format!("generation exceeds i64::MAX: {err}"))
-            })?;
-            let sql = format!(
-                "SELECT {TIMELINE_REF_COLS} FROM timeline_refs
-                 WHERE prd_id = ?1 AND task_id = ?2 AND generation = ?3
-                 ORDER BY seq ASC, sub_index ASC"
-            );
-            collect_rows(
-                conn,
-                &sql,
-                params![pid.as_str(), tid.as_str(), gen_i64],
-                parse_timeline_ref_row,
-            )
-        }
-        (Some(pid), Some(tid), None) => {
-            let sql = format!(
-                "SELECT {TIMELINE_REF_COLS} FROM timeline_refs
-                 WHERE prd_id = ?1 AND task_id = ?2
-                 ORDER BY seq ASC, sub_index ASC"
-            );
-            collect_rows(
-                conn,
-                &sql,
-                params![pid.as_str(), tid.as_str()],
-                parse_timeline_ref_row,
-            )
-        }
-        (None, Some(tid), None) => {
-            let sql = format!(
-                "SELECT {TIMELINE_REF_COLS} FROM timeline_refs
-                 WHERE task_id = ?1
-                 ORDER BY seq ASC, sub_index ASC"
-            );
-            collect_rows(conn, &sql, params![tid.as_str()], parse_timeline_ref_row)
-        }
-        _ => {
-            let sql = format!(
-                "SELECT {TIMELINE_REF_COLS} FROM timeline_refs
-                 ORDER BY seq ASC, sub_index ASC"
-            );
-            collect_rows(conn, &sql, [], parse_timeline_ref_row)
-        }
+    let mut clauses: Vec<String> = Vec::new();
+    let mut values: Vec<rusqlite::types::Value> = Vec::new();
+    if let Some(pid) = prd_id {
+        values.push(rusqlite::types::Value::Text(pid.as_str().to_owned()));
+        clauses.push(format!("prd_id = ?{}", values.len()));
     }
+    if let Some(tid) = task_id {
+        values.push(rusqlite::types::Value::Text(tid.as_str().to_owned()));
+        clauses.push(format!("task_id = ?{}", values.len()));
+    }
+    if let Some(gen_num) = generation {
+        let gen_i64 = i64::try_from(gen_num).map_err(|err| {
+            StoreError::InvalidSchema(format!("generation exceeds i64::MAX: {err}"))
+        })?;
+        values.push(rusqlite::types::Value::Integer(gen_i64));
+        clauses.push(format!("generation = ?{}", values.len()));
+    }
+    let where_clause = if clauses.is_empty() {
+        String::new()
+    } else {
+        format!(" WHERE {}", clauses.join(" AND "))
+    };
+    let sql = format!(
+        "SELECT {TIMELINE_REF_COLS} FROM timeline_refs{where_clause} ORDER BY seq ASC, sub_index ASC"
+    );
+    collect_rows(
+        conn,
+        &sql,
+        rusqlite::params_from_iter(values),
+        parse_timeline_ref_row,
+    )
 }
 
 /// Build an atomic MVCC point-in-time canonical snapshot covering every projected v2 table

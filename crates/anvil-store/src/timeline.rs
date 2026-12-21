@@ -1,27 +1,28 @@
-//! Strictly read-only, indexed, bounded native timeline range reads (`R001`, `R002`, `R003`, `R010`).
+//! Strictly read-only, indexed, bounded native timeline reads and cursor pagination
+//! (`R001`, `R002`, `R003`, `R010`).
 //!
 //! Queries `timeline_refs` by `(prd_id, task_id, [generation,] seq, sub_index)` or
 //! `(claim_id, seq, sub_index)` up to a fixed high-water sequence without constructing a project
-//! snapshot or decoding unrelated task payloads. Every failure mode (missing state, unindexed
-//! projection, stale projection, locked/busy database, or damaged files) fails closed with a
-//! typed [`TimelineReadError`] and an actionable recovery hint while triggering zero writes,
-//! repairs, lease renewals, or background work.
+//! snapshot or decoding unrelated task payloads. Every failure mode (missing state, missing or
+//! incomplete secondary index, stale projection, locked/busy database, or damaged files) fails
+//! closed with a typed [`TimelineReadError`] and an actionable recovery hint while triggering
+//! zero writes, repairs, lease renewals, or background work.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::io::{BufRead, BufReader, Read};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use anvil_core::{
-    ActorId, ClaimId, DEFAULT_TIMELINE_LIMIT, DOMAIN_TIMELINE_CURSOR, EligibilityObservation,
-    Event, EventId, MAX_TIMELINE_LIMIT, MAX_TIMELINE_RESPONSE_BYTES, PrdId, ProjectId,
-    QualifiedTaskRef, TIMELINE_SCHEMA_ID, TIMELINE_SCHEMA_VERSION, TaskId, TimelineAttemptRef,
-    TimelineBlockerKind, TimelineBlockerRef, TimelineCandidateRef, TimelineEvidenceKind,
-    TimelineEvidenceRef, TimelineItem, TimelineItemKind, TimelineSourceId, Timestamp,
+    ActorId, ClaimId, DEFAULT_TIMELINE_LIMIT, DOMAIN_EVENT_ID, DOMAIN_TIMELINE_CURSOR,
+    EligibilityObservation, Event, EventId, MAX_TIMELINE_LIMIT, MAX_TIMELINE_RESPONSE_BYTES, PrdId,
+    ProjectId, QualifiedTaskRef, TIMELINE_SCHEMA_ID, TIMELINE_SCHEMA_VERSION, TaskId,
+    TimelineAttemptRef, TimelineBlockerKind, TimelineBlockerRef, TimelineCandidateRef,
+    TimelineEvidenceKind, TimelineEvidenceRef, TimelineItem, TimelineItemKind, TimelineSourceId,
     UnknownReason, WorktreeKind, canonical_json_bytes, validate_safe_timeline_ref_id,
 };
-use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, Row, params};
+use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, params, params_from_iter};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
@@ -36,9 +37,23 @@ use crate::store::{
     read_last_event_line,
 };
 
-const TIMELINE_REF_COLS: &str = "seq, sub_index, event_id, prd_id, task_id, claim_id, generation, \
-    approved_prd_revision, item_kind, actor, recorded_at, base_sha, candidate_sha, \
-    evidence_kind, evidence_id, outcome, reused_from_id, related_task_id";
+const CURSOR_TOKEN_PREFIX: &str = "tlc1";
+const CURSOR_CHECKSUM_BYTES: usize = 32;
+const MAX_CURSOR_TOKEN_BYTES: usize = 4_096;
+const EMPTY_JSON_ARRAY_BYTES: usize = 2;
+
+/// Core task-scoped `events_index.action` values that always project at least one `timeline_refs`
+/// row at the same `seq`. Checked via O(log N) `MIN(seq)`/`MAX(seq)` edge probes on
+/// `idx_events_action` to detect partially populated legacy indexes after post-upgrade writes.
+const INDEXED_TASK_ACTIONS: &[&str] = &[
+    "task_created",
+    "task_status_changed",
+    "task_claimed",
+    "claim_progress_recorded",
+    "evidence_submitted",
+    "task_reviewed",
+    "task_completed",
+];
 
 /// Typed reason why a strictly read-only timeline read could not access a consistent projection (`R010`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -46,7 +61,7 @@ const TIMELINE_REF_COLS: &str = "seq, sub_index, event_id, prd_id, task_id, clai
 pub enum TimelineUnavailableReason {
     /// `state.db` or `events.jsonl` does not exist yet in the target state directory.
     StateMissing,
-    /// Existing v2 projection lacks the `timeline_refs` secondary index (or predates indexing for this task).
+    /// Existing v2 projection lacks the `timeline_refs` secondary index or has incomplete coverage.
     IndexMissing,
     /// `events.jsonl` has newer events that are not yet projected into `state.db`.
     ProjectionStale,
@@ -73,7 +88,7 @@ impl fmt::Display for TimelineUnavailableReason {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TimelineCursorErrorKind {
-    /// Cursor syntax, base64url encoding, JSON payload, or integrity MAC is invalid.
+    /// Cursor syntax, base64url encoding, JSON payload, or domain-separated SHA-256 checksum is invalid.
     Malformed,
     /// Cursor schema version does not match the supported timeline version.
     VersionMismatch,
@@ -151,7 +166,7 @@ pub enum TimelineReadError {
         /// Actionable recovery hint.
         recovery_hint: String,
     },
-    /// Continuation cursor is malformed, mismatched, tampered, or obsolete (`R003`).
+    /// Continuation cursor is malformed, mismatched, modified, or obsolete (`R003`).
     #[error("invalid timeline cursor ({kind}): {detail} (hint: {recovery_hint})")]
     InvalidCursor {
         /// Machine-readable cursor rejection reason.
@@ -228,7 +243,7 @@ pub struct TimelineSnapshotAnchor {
     pub high_water_event_id: Option<EventId>,
 }
 
-/// Explicit reason why a bounded range scan stopped (`R003`).
+/// Explicit reason why a bounded range scan or page stopped (`R003`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TimelineRangeStopReason {
@@ -255,9 +270,9 @@ pub struct TimelineRangeQuery {
     pub after: Option<TimelinePosition>,
     /// Maximum items to return (`1..=MAX_TIMELINE_LIMIT`, defaults to `DEFAULT_TIMELINE_LIMIT = 50`).
     pub limit: Option<usize>,
-    /// Maximum encoded UTF-8 bytes allowed (`1..=MAX_TIMELINE_RESPONSE_BYTES`, defaults to `262_144`).
+    /// Maximum encoded UTF-8 bytes allowed (`2..=MAX_TIMELINE_RESPONSE_BYTES`, defaults to `262_144`).
     pub max_encoded_bytes: Option<usize>,
-    /// Additional framing/envelope bytes reserved within `max_encoded_bytes` by callers (for example page envelopes).
+    /// Additional framing/envelope bytes reserved within `max_encoded_bytes` by callers.
     pub reserved_envelope_bytes: usize,
 }
 
@@ -317,7 +332,7 @@ impl TimelineRangeQuery {
         self
     }
 
-    /// Override the maximum encoded byte budget (`1..=MAX_TIMELINE_RESPONSE_BYTES`).
+    /// Override the maximum encoded byte budget (`2..=MAX_TIMELINE_RESPONSE_BYTES`).
     #[must_use]
     pub const fn with_max_encoded_bytes(mut self, max_encoded_bytes: usize) -> Self {
         self.max_encoded_bytes = Some(max_encoded_bytes);
@@ -325,21 +340,21 @@ impl TimelineRangeQuery {
     }
 }
 
-/// Instrumentation counters proving bounded indexed reads never decode unrelated history (`T102`).
+/// Instrumentation counters recorded dynamically during a scoped timeline read (`T102`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TimelineReadTelemetry {
     /// Number of indexed rows fetched from `timeline_refs` (at most `limit + 1`).
     pub indexed_rows_scanned: usize,
-    /// Number of timeline items returned in this range result.
+    /// Number of timeline items returned in this range/page result.
     pub items_returned: usize,
     /// Number of distinct `claims` rows fetched by primary key for returned items.
     pub claims_loaded: usize,
     /// Number of distinct `(prd_id, approved_prd_revision)` requirement sets loaded for returned items.
     pub requirement_revisions_loaded: usize,
-    /// Number of unrelated task payloads decoded (always `0` on scoped indexed reads).
+    /// Count of unrelated task event payloads decoded during this read (`0` on canonical indexed reads).
     pub unrelated_task_payloads_decoded: usize,
-    /// Whether a full project snapshot was constructed (always `false` on scoped indexed reads).
+    /// Whether a full project snapshot was constructed during this read (`false` on scoped reads).
     pub project_snapshot_constructed: bool,
     /// Exact encoded UTF-8 byte length of the serialized `items` JSON array.
     pub items_encoded_bytes: usize,
@@ -364,13 +379,161 @@ pub struct TimelineRangeResult {
     pub telemetry: TimelineReadTelemetry,
 }
 
-/// Minimal header deserialized from boundary lines of `events.jsonl` without decoding any task payload.
+/// Paged read-only timeline query accepting an opaque continuation cursor (`R003`, `R010`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TimelinePageQuery {
+    /// Qualified task / generation / claim scope filter.
+    pub filter: TimelineScopeFilter,
+    /// Maximum items to return (`1..=MAX_TIMELINE_LIMIT`, defaults to `DEFAULT_TIMELINE_LIMIT = 50`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<usize>,
+    /// Maximum encoded UTF-8 JSON bytes for the full [`TimelinePage`] envelope including `next_cursor`
+    /// (`1..=MAX_TIMELINE_RESPONSE_BYTES`, defaults to `262_144`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_encoded_bytes: Option<usize>,
+    /// Opaque continuation token returned by an earlier [`TimelinePage::next_cursor`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<String>,
+}
+
+impl TimelinePageQuery {
+    /// Construct a default paged query scoped to `(prd_id, task_id)`.
+    #[must_use]
+    pub const fn for_task(prd_id: PrdId, task_id: TaskId) -> Self {
+        Self {
+            filter: TimelineScopeFilter {
+                prd_id,
+                task_id,
+                generation: None,
+                claim_id: None,
+            },
+            limit: None,
+            max_encoded_bytes: None,
+            cursor: None,
+        }
+    }
+
+    /// Narrow this paged query to a single claim generation (`>= 1`).
+    #[must_use]
+    pub const fn with_generation(mut self, generation: u64) -> Self {
+        self.filter.generation = Some(generation);
+        self
+    }
+
+    /// Narrow this paged query to a single claim identifier.
+    #[must_use]
+    pub fn with_claim_id(mut self, claim_id: ClaimId) -> Self {
+        self.filter.claim_id = Some(claim_id);
+        self
+    }
+
+    /// Override the per-page item limit (`1..=MAX_TIMELINE_LIMIT`).
+    #[must_use]
+    pub const fn with_limit(mut self, limit: usize) -> Self {
+        self.limit = Some(limit);
+        self
+    }
+
+    /// Override the maximum encoded UTF-8 byte budget for the full response envelope.
+    #[must_use]
+    pub const fn with_max_encoded_bytes(mut self, max_encoded_bytes: usize) -> Self {
+        self.max_encoded_bytes = Some(max_encoded_bytes);
+        self
+    }
+
+    /// Continue from an opaque continuation cursor returned by a previous page.
+    #[must_use]
+    pub fn with_cursor(mut self, cursor: impl Into<String>) -> Self {
+        self.cursor = Some(cursor.into());
+        self
+    }
+}
+
+/// Wire-ready, versioned, bounded timeline page envelope (`R003`).
+///
+/// Its exact compact JSON serialization (`serde_json::to_vec(&page)?.len()`) is guaranteed not to
+/// exceed the requested `max_encoded_bytes` (default `262_144`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TimelinePage {
+    /// Canonical schema identifier (`"anvil.timeline.v1"`).
+    pub schema_id: String,
+    /// Numeric schema version (`1`).
+    pub schema_version: u32,
+    /// Fixed snapshot anchor bound to project, history lineage, and high-water sequence.
+    pub snapshot: TimelineSnapshotAnchor,
+    /// Scope filter bound to this page and its continuation cursor.
+    pub filter: TimelineScopeFilter,
+    /// Deterministically ordered native timeline items for this page.
+    pub items: Vec<TimelineItem>,
+    /// Opaque continuation token for the next page, or `None` when [`Self::has_more`] is `false`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
+    /// `true` iff at least one additional matching item exists in the pinned snapshot.
+    pub has_more: bool,
+    /// Explicit reason why this page stopped (`end_of_snapshot`, `item_limit_reached`, or `byte_budget_reached`).
+    pub stop_reason: TimelineRangeStopReason,
+}
+
+/// Paged timeline result pairing the wire-ready [`TimelinePage`] with exact byte size and
+/// instrumentation telemetry (`R003`, `R010`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TimelinePageOutput {
+    /// Bounded, wire-ready timeline page envelope.
+    pub page: TimelinePage,
+    /// Exact encoded UTF-8 JSON byte length of [`Self::page`] (always `<= max_encoded_bytes`).
+    pub encoded_page_bytes: usize,
+    /// Scoped-read instrumentation counters (`unrelated_task_payloads_decoded`, `indexed_rows_scanned`, etc.).
+    pub telemetry: TimelineReadTelemetry,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TimelineCursorPayload {
+    v: u32,
+    project_id: ProjectId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    history_id: Option<EventId>,
+    high_water_seq: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    high_water_event_id: Option<EventId>,
+    filter: TimelineScopeFilter,
+    after: TimelinePosition,
+}
+
+/// Minimal header deserialized from boundary lines of `events.jsonl` while skipping `"payload"`
+/// via `serde::de::IgnoredAny`.
 #[derive(Debug, Deserialize)]
 struct EventBoundaryHeader {
     seq: u64,
     id: EventId,
     #[serde(default)]
     parent_id: Option<EventId>,
+}
+
+/// Mutable dynamic counters tracked throughout a scoped read execution.
+#[derive(Debug, Default)]
+struct ReadTelemetryCounters {
+    indexed_rows_scanned: usize,
+    claims_loaded: usize,
+    requirement_revisions_loaded: usize,
+    unrelated_task_payloads_decoded: usize,
+    project_snapshot_constructed: bool,
+}
+
+impl ReadTelemetryCounters {
+    fn finish(self, items_returned: usize, items_encoded_bytes: usize) -> TimelineReadTelemetry {
+        TimelineReadTelemetry {
+            indexed_rows_scanned: self.indexed_rows_scanned,
+            items_returned,
+            claims_loaded: self.claims_loaded,
+            requirement_revisions_loaded: self.requirement_revisions_loaded,
+            unrelated_task_payloads_decoded: self.unrelated_task_payloads_decoded,
+            project_snapshot_constructed: self.project_snapshot_constructed,
+            items_encoded_bytes,
+        }
+    }
 }
 
 /// Compact claim metadata fetched strictly by `claim_id` PK for returned timeline items.
@@ -448,7 +611,38 @@ pub fn read_timeline_range_readonly_with_timeout(
     query: &TimelineRangeQuery,
     busy_timeout: Duration,
 ) -> Result<TimelineRangeResult, TimelineReadError> {
-    let dir = state_dir.as_ref();
+    let (events_path, conn) = open_readonly_timeline_state(state_dir.as_ref(), busy_timeout)?;
+    read_timeline_range_on_conn(&events_path, &conn, query)
+}
+
+/// Open `state_dir` strictly read-only (`SQLITE_OPEN_READ_ONLY` + `PRAGMA query_only = ON`)
+/// and read one bounded, cursor-paginated timeline page with the default SQLite busy timeout (`R003`, `R010`).
+pub fn read_timeline_page_readonly(
+    state_dir: impl AsRef<Path>,
+    query: &TimelinePageQuery,
+) -> Result<TimelinePageOutput, TimelineReadError> {
+    read_timeline_page_readonly_with_timeout(
+        state_dir,
+        query,
+        Duration::from_millis(u64::from(BUSY_TIMEOUT_MS)),
+    )
+}
+
+/// Open `state_dir` strictly read-only with an explicit SQLite `busy_timeout` and read one
+/// bounded, cursor-paginated timeline page (`R003`, `R010`).
+pub fn read_timeline_page_readonly_with_timeout(
+    state_dir: impl AsRef<Path>,
+    query: &TimelinePageQuery,
+    busy_timeout: Duration,
+) -> Result<TimelinePageOutput, TimelineReadError> {
+    let (events_path, conn) = open_readonly_timeline_state(state_dir.as_ref(), busy_timeout)?;
+    read_timeline_page_on_conn(&events_path, &conn, query)
+}
+
+fn open_readonly_timeline_state(
+    dir: &Path,
+    busy_timeout: Duration,
+) -> Result<(PathBuf, Connection), TimelineReadError> {
     crate::prd_store::validate_native_state_path(dir).map_err(|err| {
         TimelineReadError::Unavailable {
             reason: TimelineUnavailableReason::ProjectionDamaged,
@@ -473,12 +667,14 @@ pub fn read_timeline_range_readonly_with_timeout(
                 events_exists,
                 db_exists
             ),
-            recovery_hint: "Initialize or point to a valid Anvil state directory before reading timeline history.".to_owned(),
+            recovery_hint:
+                "Initialize or point to a valid Anvil state directory before reading timeline history."
+                    .to_owned(),
         });
     }
 
     let conn = open_readonly_timeline_connection(&db_path, busy_timeout)?;
-    read_timeline_range_on_conn(&events_path, &conn, query)
+    Ok((events_path, conn))
 }
 
 /// Open `db_path` strictly read-only (`SQLITE_OPEN_READ_ONLY` + `PRAGMA query_only = ON`)
@@ -488,17 +684,19 @@ pub(crate) fn open_readonly_timeline_connection(
     db_path: &Path,
     busy_timeout: Duration,
 ) -> Result<Connection, TimelineReadError> {
+    // Clamp to SQLite's `i32` millisecond range and avoid unchecked `Instant` overflow.
+    let bounded_timeout = busy_timeout.min(Duration::from_millis(i32::MAX as u64));
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
     let conn = Connection::open_with_flags(db_path, flags)
         .map_err(|err| map_sqlite_error(err, "open state.db read-only"))?;
-    conn.busy_timeout(busy_timeout)
+    conn.busy_timeout(bounded_timeout)
         .map_err(|err| map_sqlite_error(err, "configure SQLite busy_timeout"))?;
     conn.pragma_update(None, "foreign_keys", "ON")
         .map_err(|err| map_sqlite_error(err, "enable PRAGMA foreign_keys"))?;
     conn.pragma_update(None, "query_only", "ON")
         .map_err(|err| map_sqlite_error(err, "enable PRAGMA query_only"))?;
 
-    let deadline = Instant::now() + busy_timeout;
+    let deadline = Instant::now().checked_add(bounded_timeout);
     loop {
         let check: Result<(), StoreError> = (|| {
             let version: u32 = conn.query_row("PRAGMA user_version;", [], |row| row.get(0))?;
@@ -515,7 +713,7 @@ pub(crate) fn open_readonly_timeline_connection(
         match check {
             Ok(()) => return Ok(conn),
             Err(StoreError::Sqlite(ref err))
-                if is_sqlite_busy(err) && Instant::now() < deadline =>
+                if is_sqlite_busy(err) && deadline.is_none_or(|d| Instant::now() < d) =>
             {
                 std::thread::sleep(Duration::from_millis(5));
             }
@@ -537,22 +735,16 @@ pub(crate) fn read_timeline_range_on_conn(
     query: &TimelineRangeQuery,
 ) -> Result<TimelineRangeResult, TimelineReadError> {
     let (limit, max_encoded_bytes) = validate_range_query(query)?;
+    let mut counters = ReadTelemetryCounters::default();
 
-    // Pin one atomic SQLite MVCC read snapshot before comparing with `events.jsonl` boundaries.
+    // Pin one atomic SQLite MVCC read snapshot before verifying index coverage and log boundaries.
     let savepoint = ReadonlySavepoint::enter(conn)?;
-
-    // Verify `timeline_refs` secondary index exists and is populated before scanning.
     ensure_timeline_index_available(conn, &query.filter)?;
-
-    // Verify O(1) log-boundary vs projection parity (reads ONLY line 1 and final line of
-    // `events.jsonl` — zero unrelated task payloads decoded).
     let (db_head_seq, db_head_event_id, history_id) =
-        verify_readonly_projection_parity(events_path, conn)?;
-
+        verify_readonly_projection_parity(events_path, conn, &mut counters)?;
     let project_id = load_project_id(conn)
         .map_err(|err| map_store_error_to_unavailable(err, "load meta.project_id"))?;
 
-    // Resolve and validate snapshot high-water boundary & history lineage guards.
     if let Some(ref expected_hist) = query.expected_history_id
         && history_id.as_ref() != Some(expected_hist)
     {
@@ -613,7 +805,6 @@ pub(crate) fn read_timeline_range_on_conn(
         high_water_event_id,
     };
 
-    // Fetch at most `limit + 1` indexed rows strictly within `(filter, after, high_water_seq)`.
     let fetch_limit = limit.saturating_add(1);
     let mut rows = fetch_indexed_timeline_refs(
         conn,
@@ -622,25 +813,22 @@ pub(crate) fn read_timeline_range_on_conn(
         query.after,
         fetch_limit,
     )?;
-    let indexed_rows_scanned = rows.len();
+    counters.indexed_rows_scanned = rows.len();
 
     let fetched_more_than_limit = rows.len() > limit;
     if fetched_more_than_limit {
         rows.truncate(limit);
     }
 
-    // Hydrate compact claim and revision-locked requirement metadata strictly for the candidate rows.
     let claims_map = load_claims_for_refs(conn, &rows)?;
     let reqs_map = load_requirements_for_refs(conn, &rows)?;
-    let claims_loaded = claims_map.len();
-    let requirement_revisions_loaded = reqs_map.len();
+    counters.claims_loaded = claims_map.len();
+    counters.requirement_revisions_loaded = reqs_map.len();
 
-    // Release the SQLite read snapshot promptly once all indexed reads finish.
     savepoint.release()?;
 
-    // Materialize `TimelineItem`s and enforce the exact UTF-8 JSON encoded byte budget (`R003`).
     let mut items = Vec::with_capacity(rows.len());
-    let mut items_encoded_bytes: usize = 2; // `[]`
+    let mut items_encoded_bytes: usize = EMPTY_JSON_ARRAY_BYTES;
     let mut hit_byte_budget = false;
 
     for row in rows {
@@ -697,16 +885,7 @@ pub(crate) fn read_timeline_range_on_conn(
         seq: item.source.seq,
         sub_index: item.source.sub_index,
     });
-
-    let telemetry = TimelineReadTelemetry {
-        indexed_rows_scanned,
-        items_returned: items.len(),
-        claims_loaded,
-        requirement_revisions_loaded,
-        unrelated_task_payloads_decoded: 0,
-        project_snapshot_constructed: false,
-        items_encoded_bytes,
-    };
+    let telemetry = counters.finish(items.len(), items_encoded_bytes);
 
     Ok(TimelineRangeResult {
         snapshot,
@@ -719,8 +898,275 @@ pub(crate) fn read_timeline_range_on_conn(
     })
 }
 
-fn validate_range_query(query: &TimelineRangeQuery) -> Result<(usize, usize), TimelineReadError> {
-    if let Some(generation) = query.filter.generation
+/// Execute a strictly read-only, bounded, cursor-paginated timeline read on an open read-only
+/// connection (`R003`, `R010`).
+pub(crate) fn read_timeline_page_on_conn(
+    events_path: &Path,
+    conn: &Connection,
+    query: &TimelinePageQuery,
+) -> Result<TimelinePageOutput, TimelineReadError> {
+    let (limit, max_encoded_bytes) =
+        validate_common_query_limits(&query.filter, query.limit, query.max_encoded_bytes)?;
+    let mut counters = ReadTelemetryCounters::default();
+
+    // Decode & verify cursor syntax, checksum, and schema version before touching SQLite.
+    let decoded_cursor = match query.cursor.as_deref() {
+        Some(raw) => Some(decode_timeline_cursor(raw)?),
+        None => None,
+    };
+
+    let savepoint = ReadonlySavepoint::enter(conn)?;
+    ensure_timeline_index_available(conn, &query.filter)?;
+    let (db_head_seq, db_head_event_id, live_history_id) =
+        verify_readonly_projection_parity(events_path, conn, &mut counters)?;
+    let live_project_id = load_project_id(conn)
+        .map_err(|err| map_store_error_to_unavailable(err, "load meta.project_id"))?;
+
+    let (snapshot, after) = match decoded_cursor {
+        Some(cursor) => {
+            if cursor.project_id != live_project_id {
+                return Err(TimelineReadError::InvalidCursor {
+                    kind: TimelineCursorErrorKind::ProjectMismatch,
+                    detail: format!(
+                        "cursor belongs to project {}, but state directory owns {}",
+                        cursor.project_id, live_project_id
+                    ),
+                    recovery_hint: "Restart pagination against the target project without reusing a cursor from another project.".to_owned(),
+                });
+            }
+            if cursor.filter != query.filter {
+                return Err(TimelineReadError::InvalidCursor {
+                    kind: TimelineCursorErrorKind::FilterMismatch,
+                    detail: "cursor scope filter does not match the requested prd_id/task_id/generation/claim_id".to_owned(),
+                    recovery_hint: "Keep the same task/generation/claim filter across pages, or omit `cursor` to start a new query.".to_owned(),
+                });
+            }
+            if cursor.history_id != live_history_id {
+                return Err(TimelineReadError::InvalidCursor {
+                    kind: TimelineCursorErrorKind::ObsoleteHistory,
+                    detail: format!(
+                        "cursor history lineage ({:?}) no longer matches current history ({:?})",
+                        cursor.history_id, live_history_id
+                    ),
+                    recovery_hint: "History was replaced or reinitialized; restart pagination without the obsolete cursor.".to_owned(),
+                });
+            }
+            if cursor.high_water_seq > db_head_seq {
+                return Err(TimelineReadError::InvalidCursor {
+                    kind: TimelineCursorErrorKind::ObsoleteHistory,
+                    detail: format!(
+                        "cursor high_water_seq ({}) exceeds current consistent store head ({db_head_seq})",
+                        cursor.high_water_seq
+                    ),
+                    recovery_hint: "History was truncated or replaced; restart pagination without the obsolete cursor.".to_owned(),
+                });
+            }
+            let live_hw_event_id = if cursor.high_water_seq == 0 {
+                None
+            } else if cursor.high_water_seq == db_head_seq {
+                db_head_event_id
+            } else {
+                load_event_id_at_seq(conn, cursor.high_water_seq)?
+            };
+            if cursor.high_water_event_id != live_hw_event_id {
+                return Err(TimelineReadError::InvalidCursor {
+                    kind: TimelineCursorErrorKind::ObsoleteHistory,
+                    detail: format!(
+                        "cursor snapshot anchor at seq={} ({:?}) disagrees with current event ({:?})",
+                        cursor.high_water_seq, cursor.high_water_event_id, live_hw_event_id
+                    ),
+                    recovery_hint: "History at the cursor snapshot changed; restart pagination without the obsolete cursor.".to_owned(),
+                });
+            }
+
+            (
+                TimelineSnapshotAnchor {
+                    project_id: live_project_id.clone(),
+                    history_id: cursor.history_id,
+                    high_water_seq: cursor.high_water_seq,
+                    high_water_event_id: cursor.high_water_event_id,
+                },
+                Some(cursor.after),
+            )
+        }
+        None => (
+            TimelineSnapshotAnchor {
+                project_id: live_project_id.clone(),
+                history_id: live_history_id,
+                high_water_seq: db_head_seq,
+                high_water_event_id: db_head_event_id,
+            },
+            None,
+        ),
+    };
+
+    let fetch_limit = limit.saturating_add(1);
+    let mut rows = fetch_indexed_timeline_refs(
+        conn,
+        &query.filter,
+        snapshot.high_water_seq,
+        after,
+        fetch_limit,
+    )?;
+    counters.indexed_rows_scanned = rows.len();
+    let fetched_more_than_limit = rows.len() > limit;
+    if fetched_more_than_limit {
+        rows.truncate(limit);
+    }
+
+    let claims_map = load_claims_for_refs(conn, &rows)?;
+    let reqs_map = load_requirements_for_refs(conn, &rows)?;
+    counters.claims_loaded = claims_map.len();
+    counters.requirement_revisions_loaded = reqs_map.len();
+
+    savepoint.release()?;
+
+    if rows.is_empty() {
+        let empty_page = TimelinePage {
+            schema_id: TIMELINE_SCHEMA_ID.to_owned(),
+            schema_version: TIMELINE_SCHEMA_VERSION,
+            snapshot,
+            filter: query.filter.clone(),
+            items: Vec::new(),
+            next_cursor: None,
+            has_more: false,
+            stop_reason: TimelineRangeStopReason::EndOfSnapshot,
+        };
+        let encoded_page_bytes = encode_page_len(&empty_page)?;
+        if encoded_page_bytes > max_encoded_bytes {
+            return Err(TimelineReadError::InvalidQuery {
+                field: "max_encoded_bytes",
+                detail: format!(
+                    "max_encoded_bytes ({max_encoded_bytes}) is smaller than the empty timeline envelope ({encoded_page_bytes} bytes)"
+                ),
+                recovery_hint: format!(
+                    "Increase `max_encoded_bytes` to at least {encoded_page_bytes} (up to {MAX_TIMELINE_RESPONSE_BYTES})."
+                ),
+            });
+        }
+        let telemetry = counters.finish(0, EMPTY_JSON_ARRAY_BYTES);
+        return Ok(TimelinePageOutput {
+            page: empty_page,
+            encoded_page_bytes,
+            telemetry,
+        });
+    }
+
+    let mut items = Vec::with_capacity(rows.len());
+    // Counts only the bytes strictly *inside* `items: [...]` (item JSON + `,` separators).
+    // `empty_page_envelope_len` already includes the outer `[]` brackets, so
+    // `envelope_len + candidate_inner_bytes` equals `serde_json::to_vec(&page).len()` exactly.
+    let mut items_inner_bytes: usize = 0;
+    let mut accepted_next_cursor: Option<String> = None;
+    let mut accepted_has_more = false;
+    let mut accepted_stop_reason = TimelineRangeStopReason::EndOfSnapshot;
+
+    let total_candidates = rows.len();
+    for (idx, row) in rows.into_iter().enumerate() {
+        let item = build_timeline_item(&live_project_id, &row, &claims_map, &reqs_map)?;
+        let item_json_len = serde_json::to_vec(&item)
+            .map_err(|err| TimelineReadError::Unavailable {
+                reason: TimelineUnavailableReason::ProjectionDamaged,
+                detail: format!(
+                    "failed to encode timeline item at seq={}, sub_index={}: {err}",
+                    row.seq, row.sub_index
+                ),
+                recovery_hint: "Inspect projection integrity with `anvil-rs doctor`.".to_owned(),
+            })?
+            .len();
+
+        let separator = usize::from(!items.is_empty());
+        let candidate_inner_bytes = items_inner_bytes
+            .saturating_add(separator)
+            .saturating_add(item_json_len);
+
+        let pos = TimelinePosition {
+            seq: row.seq,
+            sub_index: row.sub_index,
+        };
+        let has_more_after_this = fetched_more_than_limit || (idx + 1 < total_candidates);
+        let (candidate_cursor, candidate_stop_reason) = if has_more_after_this {
+            let cursor_token = encode_timeline_cursor(&snapshot, &query.filter, pos)?;
+            let reason = if idx + 1 < total_candidates {
+                TimelineRangeStopReason::ByteBudgetReached
+            } else {
+                TimelineRangeStopReason::ItemLimitReached
+            };
+            (Some(cursor_token), reason)
+        } else {
+            (None, TimelineRangeStopReason::EndOfSnapshot)
+        };
+
+        let envelope_len = empty_page_envelope_len(
+            &snapshot,
+            &query.filter,
+            candidate_cursor.clone(),
+            has_more_after_this,
+            candidate_stop_reason,
+        )?;
+        let exact_candidate_page_bytes = envelope_len.saturating_add(candidate_inner_bytes);
+
+        if exact_candidate_page_bytes > max_encoded_bytes {
+            if items.is_empty() {
+                return Err(TimelineReadError::OversizedEntry {
+                    seq: row.seq,
+                    sub_index: row.sub_index,
+                    event_id: row.event_id,
+                    encoded_bytes: exact_candidate_page_bytes,
+                    max_encoded_bytes,
+                    recovery_hint: format!(
+                        "Increase `max_encoded_bytes` to at least {exact_candidate_page_bytes} (up to {MAX_TIMELINE_RESPONSE_BYTES}) without advancing the cursor."
+                    ),
+                });
+            }
+            break;
+        }
+
+        items.push(item);
+        items_inner_bytes = candidate_inner_bytes;
+        accepted_next_cursor = candidate_cursor;
+        accepted_has_more = has_more_after_this;
+        accepted_stop_reason = candidate_stop_reason;
+    }
+
+    let page = TimelinePage {
+        schema_id: TIMELINE_SCHEMA_ID.to_owned(),
+        schema_version: TIMELINE_SCHEMA_VERSION,
+        snapshot,
+        filter: query.filter.clone(),
+        items,
+        next_cursor: accepted_next_cursor,
+        has_more: accepted_has_more,
+        stop_reason: accepted_stop_reason,
+    };
+    let encoded_page_bytes = encode_page_len(&page)?;
+    if encoded_page_bytes > max_encoded_bytes {
+        return Err(TimelineReadError::Unavailable {
+            reason: TimelineUnavailableReason::ProjectionDamaged,
+            detail: format!(
+                "encoded timeline page ({encoded_page_bytes} bytes) exceeded budget ({max_encoded_bytes} bytes)"
+            ),
+            recovery_hint: "Retry with a larger `max_encoded_bytes` budget.".to_owned(),
+        });
+    }
+
+    let telemetry = counters.finish(
+        page.items.len(),
+        items_inner_bytes.saturating_add(EMPTY_JSON_ARRAY_BYTES),
+    );
+    Ok(TimelinePageOutput {
+        page,
+        encoded_page_bytes,
+        telemetry,
+    })
+}
+
+fn validate_common_query_limits(
+    filter: &TimelineScopeFilter,
+    limit: Option<usize>,
+    max_encoded_bytes: Option<usize>,
+) -> Result<(usize, usize), TimelineReadError> {
+    if let Some(generation) = filter.generation
         && generation == 0
     {
         return Err(TimelineReadError::InvalidQuery {
@@ -731,7 +1177,7 @@ fn validate_range_query(query: &TimelineRangeQuery) -> Result<(usize, usize), Ti
         });
     }
 
-    let limit = query.limit.unwrap_or(DEFAULT_TIMELINE_LIMIT);
+    let limit = limit.unwrap_or(DEFAULT_TIMELINE_LIMIT);
     if limit == 0 || limit > MAX_TIMELINE_LIMIT {
         return Err(TimelineReadError::InvalidQuery {
             field: "limit",
@@ -744,9 +1190,7 @@ fn validate_range_query(query: &TimelineRangeQuery) -> Result<(usize, usize), Ti
         });
     }
 
-    let max_encoded_bytes = query
-        .max_encoded_bytes
-        .unwrap_or(MAX_TIMELINE_RESPONSE_BYTES);
+    let max_encoded_bytes = max_encoded_bytes.unwrap_or(MAX_TIMELINE_RESPONSE_BYTES);
     if max_encoded_bytes == 0 || max_encoded_bytes > MAX_TIMELINE_RESPONSE_BYTES {
         return Err(TimelineReadError::InvalidQuery {
             field: "max_encoded_bytes",
@@ -759,16 +1203,24 @@ fn validate_range_query(query: &TimelineRangeQuery) -> Result<(usize, usize), Ti
         });
     }
 
-    if query.reserved_envelope_bytes >= max_encoded_bytes {
+    Ok((limit, max_encoded_bytes))
+}
+
+fn validate_range_query(query: &TimelineRangeQuery) -> Result<(usize, usize), TimelineReadError> {
+    let (limit, max_encoded_bytes) =
+        validate_common_query_limits(&query.filter, query.limit, query.max_encoded_bytes)?;
+
+    let min_required_bytes = query
+        .reserved_envelope_bytes
+        .saturating_add(EMPTY_JSON_ARRAY_BYTES);
+    if max_encoded_bytes < min_required_bytes {
         return Err(TimelineReadError::InvalidQuery {
             field: "max_encoded_bytes",
             detail: format!(
-                "max_encoded_bytes ({max_encoded_bytes}) is too small for response envelope overhead ({} bytes)",
-                query.reserved_envelope_bytes
+                "max_encoded_bytes ({max_encoded_bytes}) is smaller than the minimum empty response ({min_required_bytes} bytes)"
             ),
             recovery_hint: format!(
-                "Increase `max_encoded_bytes` above {} bytes (up to {MAX_TIMELINE_RESPONSE_BYTES}).",
-                query.reserved_envelope_bytes
+                "Increase `max_encoded_bytes` to at least {min_required_bytes} (up to {MAX_TIMELINE_RESPONSE_BYTES})."
             ),
         });
     }
@@ -776,6 +1228,12 @@ fn validate_range_query(query: &TimelineRangeQuery) -> Result<(usize, usize), Ti
     Ok((limit, max_encoded_bytes))
 }
 
+/// Verify that `timeline_refs` exists and provides complete genesis-to-head coverage without
+/// scanning unrelated task payloads.
+///
+/// Catches both completely absent `timeline_refs` tables and partially populated legacy v2
+/// databases where writable open created an empty `timeline_refs` table and later appends
+/// inserted only post-upgrade events.
 fn ensure_timeline_index_available(
     conn: &Connection,
     filter: &TimelineScopeFilter,
@@ -790,54 +1248,91 @@ fn ensure_timeline_index_available(
         });
     }
 
-    // Detect an empty index on a populated legacy projection without scanning all rows.
-    let has_any_task: i64 = conn
-        .query_row("SELECT EXISTS(SELECT 1 FROM tasks LIMIT 1)", [], |row| {
-            row.get(0)
-        })
-        .map_err(|err| map_sqlite_error(err, "check whether tasks table is populated"))?;
-    if has_any_task != 0 {
-        let has_any_ref: i64 = conn
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM timeline_refs LIMIT 1)",
-                [],
-                |row| row.get(0),
-            )
-            .map_err(|err| map_sqlite_error(err, "check whether timeline_refs is populated"))?;
-        if has_any_ref == 0 {
-            return Err(TimelineReadError::Unavailable {
-                reason: TimelineUnavailableReason::IndexMissing,
-                detail: "SQLite projection has tasks but `timeline_refs` is empty (unindexed legacy projection)".to_owned(),
-                recovery_hint: "Rebuild the SQLite projection from `events.jsonl` to backfill `timeline_refs`.".to_owned(),
-            });
-        }
+    // 1. O(log N) global genesis-to-head boundary probe on `idx_events_action` + `timeline_refs` PK.
+    //    Any pre-upgrade task-scoped event has `min_seq` before the additive upgrade point and
+    //    will be missing from `timeline_refs` even after subsequent appends.
+    let mut action_bounds_stmt = conn
+        .prepare("SELECT MIN(seq), MAX(seq) FROM events_index WHERE action = ?1")
+        .map_err(|err| map_sqlite_error(err, "prepare events_index action boundary probe"))?;
+    let mut ref_seq_stmt = conn
+        .prepare("SELECT EXISTS(SELECT 1 FROM timeline_refs WHERE seq = ?1)")
+        .map_err(|err| map_sqlite_error(err, "prepare timeline_refs seq coverage probe"))?;
 
-        // Also detect a partially upgraded projection where the requested task predates indexing.
-        let task_exists: i64 = conn
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM tasks WHERE task_id = ?1 AND prd_id = ?2)",
-                params![filter.task_id.as_str(), filter.prd_id.as_str()],
-                |row| row.get(0),
-            )
-            .map_err(|err| map_sqlite_error(err, "check scoped task existence"))?;
-        if task_exists != 0 {
-            let has_task_ref: i64 = conn
-                .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM timeline_refs WHERE prd_id = ?1 AND task_id = ?2 LIMIT 1)",
-                    params![filter.prd_id.as_str(), filter.task_id.as_str()],
-                    |row| row.get(0),
-                )
-                .map_err(|err| map_sqlite_error(err, "check scoped task index coverage"))?;
-            if has_task_ref == 0 {
+    for action in INDEXED_TASK_ACTIONS {
+        let (min_seq, max_seq): (Option<i64>, Option<i64>) = action_bounds_stmt
+            .query_row(params![action], |row| Ok((row.get(0)?, row.get(1)?)))
+            .map_err(|err| map_sqlite_error(err, "query events_index action boundary"))?;
+        for seq_i in [min_seq, max_seq].into_iter().flatten() {
+            let indexed: i64 = ref_seq_stmt
+                .query_row(params![seq_i], |row| row.get(0))
+                .map_err(|err| map_sqlite_error(err, "verify timeline_refs seq coverage"))?;
+            if indexed == 0 {
                 return Err(TimelineReadError::Unavailable {
                     reason: TimelineUnavailableReason::IndexMissing,
                     detail: format!(
-                        "task {} in {} exists in `tasks` but has no entries in `timeline_refs`",
-                        filter.task_id, filter.prd_id
+                        "timeline_refs is incomplete: events_index `{action}` at seq={seq_i} has no indexed timeline reference"
                     ),
-                    recovery_hint: "Rebuild the SQLite projection from `events.jsonl` to backfill historical timeline references.".to_owned(),
+                    recovery_hint: "Rebuild the SQLite projection from `events.jsonl` (for example via `anvil-rs doctor --repair`) to backfill `timeline_refs`.".to_owned(),
                 });
             }
+        }
+    }
+
+    // 2. Scoped task & claim coverage check in O(log N) for the requested `(prd_id, task_id)`.
+    let task_exists: i64 = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM tasks WHERE task_id = ?1 AND prd_id = ?2)",
+            params![filter.task_id.as_str(), filter.prd_id.as_str()],
+            |row| row.get(0),
+        )
+        .map_err(|err| map_sqlite_error(err, "check scoped task existence"))?;
+    if task_exists != 0 {
+        let has_created_ref: i64 = conn
+            .query_row(
+                "SELECT EXISTS(
+                     SELECT 1 FROM timeline_refs
+                     WHERE prd_id = ?1 AND task_id = ?2 AND item_kind = 'task_created'
+                     LIMIT 1
+                 )",
+                params![filter.prd_id.as_str(), filter.task_id.as_str()],
+                |row| row.get(0),
+            )
+            .map_err(|err| map_sqlite_error(err, "check scoped task_created index coverage"))?;
+        if has_created_ref == 0 {
+            return Err(TimelineReadError::Unavailable {
+                reason: TimelineUnavailableReason::IndexMissing,
+                detail: format!(
+                    "task {} in {} exists in `tasks` but is missing its `task_created` entry in `timeline_refs`",
+                    filter.task_id, filter.prd_id
+                ),
+                recovery_hint: "Rebuild the SQLite projection from `events.jsonl` to backfill historical timeline references.".to_owned(),
+            });
+        }
+
+        let claim_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM claims WHERE prd_id = ?1 AND task_id = ?2",
+                params![filter.prd_id.as_str(), filter.task_id.as_str()],
+                |row| row.get(0),
+            )
+            .map_err(|err| map_sqlite_error(err, "count scoped task claims"))?;
+        let indexed_claim_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM timeline_refs
+                 WHERE prd_id = ?1 AND task_id = ?2 AND item_kind = 'claimed'",
+                params![filter.prd_id.as_str(), filter.task_id.as_str()],
+                |row| row.get(0),
+            )
+            .map_err(|err| map_sqlite_error(err, "count indexed scoped task claims"))?;
+        if indexed_claim_count < claim_count {
+            return Err(TimelineReadError::Unavailable {
+                reason: TimelineUnavailableReason::IndexMissing,
+                detail: format!(
+                    "task {} in {} has {claim_count} claims in `claims` but only {indexed_claim_count} `claimed` entries in `timeline_refs`",
+                    filter.task_id, filter.prd_id
+                ),
+                recovery_hint: "Rebuild the SQLite projection from `events.jsonl` to backfill historical claim timeline references.".to_owned(),
+            });
         }
     }
 
@@ -849,6 +1344,7 @@ fn ensure_timeline_index_available(
 fn verify_readonly_projection_parity(
     events_path: &Path,
     conn: &Connection,
+    counters: &mut ReadTelemetryCounters,
 ) -> Result<(u64, Option<EventId>, Option<EventId>), TimelineReadError> {
     let (db_seq, db_event_id) = projection::load_head(conn)
         .map_err(|err| map_store_error_to_unavailable(err, "load state.db meta head"))?;
@@ -865,7 +1361,7 @@ fn verify_readonly_projection_parity(
         });
     }
 
-    let boundaries = read_log_boundary_headers(events_path)?;
+    let boundaries = read_log_boundary_headers(events_path, counters)?;
     match boundaries {
         None => {
             if db_seq == 0 && db_event_id.is_none() {
@@ -932,10 +1428,10 @@ fn verify_readonly_projection_parity(
     }
 }
 
-/// Read and verify ONLY line 1 and the final line of `events.jsonl` in O(1) bounded I/O,
-/// validating canonical `EventId` digests without decoding any unrelated task payloads.
+/// Read and verify ONLY line 1 and the final line of `events.jsonl` in O(1) bounded I/O.
 fn read_log_boundary_headers(
     events_path: &Path,
+    counters: &mut ReadTelemetryCounters,
 ) -> Result<Option<(EventBoundaryHeader, EventBoundaryHeader)>, TimelineReadError> {
     let first_line = read_first_event_line(events_path)?;
     let Some(first_raw) = first_line else {
@@ -950,8 +1446,8 @@ fn read_log_boundary_headers(
             recovery_hint: "Inspect `events.jsonl` and retry.".to_owned(),
         })?;
 
-    let first = verify_boundary_line(&first_raw, true)?;
-    let last = verify_boundary_line(&last_raw, false)?;
+    let first = verify_boundary_line(&first_raw, true, counters)?;
+    let last = verify_boundary_line(&last_raw, false, counters)?;
     if first.seq == last.seq && first.id != last.id {
         return Err(TimelineReadError::Unavailable {
             reason: TimelineUnavailableReason::ProjectionDamaged,
@@ -1015,7 +1511,9 @@ fn read_first_event_line(events_path: &Path) -> Result<Option<String>, TimelineR
 fn verify_boundary_line(
     line: &str,
     expect_genesis: bool,
+    counters: &mut ReadTelemetryCounters,
 ) -> Result<EventBoundaryHeader, TimelineReadError> {
+    // Parse only `{seq, id, parent_id}`; `"payload"` is skipped via serde `IgnoredAny`.
     let header: EventBoundaryHeader =
         serde_json::from_str(line).map_err(|err| TimelineReadError::Unavailable {
             reason: TimelineUnavailableReason::ProjectionDamaged,
@@ -1049,23 +1547,60 @@ fn verify_boundary_line(
             recovery_hint: "Inspect `events.jsonl` hash chain with `anvil-rs doctor`.".to_owned(),
         });
     }
-    let recomputed =
-        Event::compute_id_from_stored_json(line).map_err(|err| TimelineReadError::Unavailable {
-            reason: TimelineUnavailableReason::ProjectionDamaged,
-            detail: format!("failed to verify boundary EventId digest: {err}"),
-            recovery_hint: "Inspect `events.jsonl` integrity with `anvil-rs doctor`.".to_owned(),
+
+    // Fast canonical byte-level EventId digest verification (zero `serde_json::Value` payload
+    // decoding on canonical Anvil event logs). Falls back to full JSON canonicalization only for
+    // non-canonical formatting, incrementing the decode counter honestly if fallback runs.
+    if !fast_canonical_event_id_matches(line, &header.id) {
+        if !expect_genesis {
+            counters.unrelated_task_payloads_decoded =
+                counters.unrelated_task_payloads_decoded.saturating_add(1);
+        }
+        let recomputed = Event::compute_id_from_stored_json(line).map_err(|err| {
+            TimelineReadError::Unavailable {
+                reason: TimelineUnavailableReason::ProjectionDamaged,
+                detail: format!("failed to verify boundary EventId digest: {err}"),
+                recovery_hint: "Inspect `events.jsonl` integrity with `anvil-rs doctor`."
+                    .to_owned(),
+            }
         })?;
-    if recomputed != header.id {
-        return Err(TimelineReadError::Unavailable {
-            reason: TimelineUnavailableReason::ProjectionDamaged,
-            detail: format!(
-                "boundary EventId digest mismatch at seq={}: expected {}, got {}",
-                header.seq, recomputed, header.id
-            ),
-            recovery_hint: "Inspect `events.jsonl` integrity with `anvil-rs doctor`.".to_owned(),
-        });
+        if recomputed != header.id {
+            return Err(TimelineReadError::Unavailable {
+                reason: TimelineUnavailableReason::ProjectionDamaged,
+                detail: format!(
+                    "boundary EventId digest mismatch at seq={}: expected {}, got {}",
+                    header.seq, recomputed, header.id
+                ),
+                recovery_hint: "Inspect `events.jsonl` integrity with `anvil-rs doctor`."
+                    .to_owned(),
+            });
+        }
     }
     Ok(header)
+}
+
+/// Verify the domain-separated `EventId` digest directly over canonical JSON bytes without
+/// constructing a `serde_json::Value` DOM for `"payload"`.
+fn fast_canonical_event_id_matches(line: &str, expected_id: &EventId) -> bool {
+    let needle = format!(",\"id\":\"{}\"", expected_id.as_str());
+    let Some(pos) = line.find(&needle) else {
+        return false;
+    };
+    let mut hasher = Sha256::new();
+    hasher.update(DOMAIN_EVENT_ID.as_bytes());
+    hasher.update(&line.as_bytes()[..pos]);
+    hasher.update(&line.as_bytes()[pos + needle.len()..]);
+    let digest = hasher.finalize();
+
+    // Format the first 8 digest bytes as 16 lowercase hex chars prefixed with `E-`.
+    let mut candidate = String::with_capacity(18);
+    candidate.push_str("E-");
+    for &byte in &digest[..8] {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        candidate.push(HEX[(byte >> 4) as usize] as char);
+        candidate.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    candidate == expected_id.as_str()
 }
 
 fn load_event_id_at_seq(conn: &Connection, seq: u64) -> Result<Option<EventId>, TimelineReadError> {
@@ -1118,256 +1653,73 @@ fn fetch_indexed_timeline_refs(
         None => (0i64, -1i64),
     };
 
-    let mut out = Vec::new();
-    match (&filter.claim_id, filter.generation) {
-        (Some(claim_id), Some(generation)) => {
-            let gen_i =
-                i64::try_from(generation).map_err(|err| TimelineReadError::InvalidQuery {
-                    field: "generation",
-                    detail: format!("generation {generation} overflows SQLite INTEGER: {err}"),
-                    recovery_hint: "Provide a valid claim generation.".to_owned(),
-                })?;
-            let sql = format!(
-                "SELECT {TIMELINE_REF_COLS}
-                 FROM timeline_refs
-                 WHERE claim_id = ?1
-                   AND prd_id = ?2
-                   AND task_id = ?3
-                   AND generation = ?4
-                   AND seq <= ?5
-                   AND (seq, sub_index) > (?6, ?7)
-                 ORDER BY seq ASC, sub_index ASC
-                 LIMIT ?8"
-            );
-            let mut stmt = conn
-                .prepare(&sql)
-                .map_err(|err| map_sqlite_error(err, "prepare claim+gen timeline query"))?;
-            let rows = stmt
-                .query_map(
-                    params![
-                        claim_id.as_str(),
-                        filter.prd_id.as_str(),
-                        filter.task_id.as_str(),
-                        gen_i,
-                        hw_i,
-                        after_seq_i,
-                        after_sub_i,
-                        limit_i,
-                    ],
-                    parse_timeline_ref_row,
-                )
-                .map_err(|err| map_sqlite_error(err, "execute claim+gen timeline query"))?;
-            for row in rows {
-                let parsed = row
-                    .map_err(|err| map_sqlite_error(err, "read timeline_refs row"))?
-                    .map_err(|err| {
-                        map_store_error_to_unavailable(err, "decode timeline_refs row")
-                    })?;
-                out.push(parsed);
-            }
-        }
-        (Some(claim_id), None) => {
-            let sql = format!(
-                "SELECT {TIMELINE_REF_COLS}
-                 FROM timeline_refs
-                 WHERE claim_id = ?1
-                   AND prd_id = ?2
-                   AND task_id = ?3
-                   AND seq <= ?4
-                   AND (seq, sub_index) > (?5, ?6)
-                 ORDER BY seq ASC, sub_index ASC
-                 LIMIT ?7"
-            );
-            let mut stmt = conn
-                .prepare(&sql)
-                .map_err(|err| map_sqlite_error(err, "prepare claim timeline query"))?;
-            let rows = stmt
-                .query_map(
-                    params![
-                        claim_id.as_str(),
-                        filter.prd_id.as_str(),
-                        filter.task_id.as_str(),
-                        hw_i,
-                        after_seq_i,
-                        after_sub_i,
-                        limit_i,
-                    ],
-                    parse_timeline_ref_row,
-                )
-                .map_err(|err| map_sqlite_error(err, "execute claim timeline query"))?;
-            for row in rows {
-                let parsed = row
-                    .map_err(|err| map_sqlite_error(err, "read timeline_refs row"))?
-                    .map_err(|err| {
-                        map_store_error_to_unavailable(err, "decode timeline_refs row")
-                    })?;
-                out.push(parsed);
-            }
-        }
-        (None, Some(generation)) => {
-            let gen_i =
-                i64::try_from(generation).map_err(|err| TimelineReadError::InvalidQuery {
-                    field: "generation",
-                    detail: format!("generation {generation} overflows SQLite INTEGER: {err}"),
-                    recovery_hint: "Provide a valid claim generation.".to_owned(),
-                })?;
-            let sql = format!(
-                "SELECT {TIMELINE_REF_COLS}
-                 FROM timeline_refs
-                 WHERE prd_id = ?1
-                   AND task_id = ?2
-                   AND generation = ?3
-                   AND seq <= ?4
-                   AND (seq, sub_index) > (?5, ?6)
-                 ORDER BY seq ASC, sub_index ASC
-                 LIMIT ?7"
-            );
-            let mut stmt = conn
-                .prepare(&sql)
-                .map_err(|err| map_sqlite_error(err, "prepare generation timeline query"))?;
-            let rows = stmt
-                .query_map(
-                    params![
-                        filter.prd_id.as_str(),
-                        filter.task_id.as_str(),
-                        gen_i,
-                        hw_i,
-                        after_seq_i,
-                        after_sub_i,
-                        limit_i,
-                    ],
-                    parse_timeline_ref_row,
-                )
-                .map_err(|err| map_sqlite_error(err, "execute generation timeline query"))?;
-            for row in rows {
-                let parsed = row
-                    .map_err(|err| map_sqlite_error(err, "read timeline_refs row"))?
-                    .map_err(|err| {
-                        map_store_error_to_unavailable(err, "decode timeline_refs row")
-                    })?;
-                out.push(parsed);
-            }
-        }
-        (None, None) => {
-            let sql = format!(
-                "SELECT {TIMELINE_REF_COLS}
-                 FROM timeline_refs
-                 WHERE prd_id = ?1
-                   AND task_id = ?2
-                   AND seq <= ?3
-                   AND (seq, sub_index) > (?4, ?5)
-                 ORDER BY seq ASC, sub_index ASC
-                 LIMIT ?6"
-            );
-            let mut stmt = conn
-                .prepare(&sql)
-                .map_err(|err| map_sqlite_error(err, "prepare task timeline query"))?;
-            let rows = stmt
-                .query_map(
-                    params![
-                        filter.prd_id.as_str(),
-                        filter.task_id.as_str(),
-                        hw_i,
-                        after_seq_i,
-                        after_sub_i,
-                        limit_i,
-                    ],
-                    parse_timeline_ref_row,
-                )
-                .map_err(|err| map_sqlite_error(err, "execute task timeline query"))?;
-            for row in rows {
-                let parsed = row
-                    .map_err(|err| map_sqlite_error(err, "read timeline_refs row"))?
-                    .map_err(|err| {
-                        map_store_error_to_unavailable(err, "decode timeline_refs row")
-                    })?;
-                out.push(parsed);
-            }
-        }
+    // Place `claim_id` first when present so SQLite prefers `idx_timeline_refs_claim_seq`;
+    // otherwise `(prd_id, task_id[, generation])` aligns with `idx_timeline_refs_task[_gen]_seq`.
+    let mut clauses: Vec<String> = Vec::with_capacity(6);
+    let mut bind_values: Vec<rusqlite::types::Value> = Vec::with_capacity(8);
+
+    if let Some(ref claim_id) = filter.claim_id {
+        bind_values.push(rusqlite::types::Value::Text(claim_id.as_str().to_owned()));
+        clauses.push(format!("claim_id = ?{}", bind_values.len()));
+    }
+    bind_values.push(rusqlite::types::Value::Text(
+        filter.prd_id.as_str().to_owned(),
+    ));
+    clauses.push(format!("prd_id = ?{}", bind_values.len()));
+
+    bind_values.push(rusqlite::types::Value::Text(
+        filter.task_id.as_str().to_owned(),
+    ));
+    clauses.push(format!("task_id = ?{}", bind_values.len()));
+
+    if let Some(generation) = filter.generation {
+        let gen_i = i64::try_from(generation).map_err(|err| TimelineReadError::InvalidQuery {
+            field: "generation",
+            detail: format!("generation {generation} overflows SQLite INTEGER: {err}"),
+            recovery_hint: "Provide a valid claim generation.".to_owned(),
+        })?;
+        bind_values.push(rusqlite::types::Value::Integer(gen_i));
+        clauses.push(format!("generation = ?{}", bind_values.len()));
     }
 
-    Ok(out)
-}
+    bind_values.push(rusqlite::types::Value::Integer(hw_i));
+    let hw_param = bind_values.len();
+    clauses.push(format!("seq <= ?{hw_param}"));
 
-fn parse_timeline_ref_row(row: &Row<'_>) -> rusqlite::Result<Result<TimelineRefView, StoreError>> {
-    let seq_i: i64 = row.get(0)?;
-    let sub_i: i64 = row.get(1)?;
-    let event_id_raw: String = row.get(2)?;
-    let prd_id_raw: String = row.get(3)?;
-    let task_id_raw: String = row.get(4)?;
-    let claim_id_raw: Option<String> = row.get(5)?;
-    let gen_i: Option<i64> = row.get(6)?;
-    let rev_i: Option<i64> = row.get(7)?;
-    let item_kind_raw: String = row.get(8)?;
-    let actor_raw: String = row.get(9)?;
-    let ts_raw: String = row.get(10)?;
-    let base_sha: Option<String> = row.get(11)?;
-    let candidate_sha: Option<String> = row.get(12)?;
-    let evidence_kind_raw: Option<String> = row.get(13)?;
-    let evidence_id: Option<String> = row.get(14)?;
-    let outcome: Option<String> = row.get(15)?;
-    let reused_from_id: Option<String> = row.get(16)?;
-    let related_task_raw: Option<String> = row.get(17)?;
+    bind_values.push(rusqlite::types::Value::Integer(after_seq_i));
+    let after_seq_param = bind_values.len();
+    bind_values.push(rusqlite::types::Value::Integer(after_sub_i));
+    let after_sub_param = bind_values.len();
+    clauses.push(format!(
+        "(seq, sub_index) > (?{after_seq_param}, ?{after_sub_param})"
+    ));
 
-    let parsed = (|| -> Result<TimelineRefView, StoreError> {
-        let seq = u64::try_from(seq_i).map_err(|err| {
-            StoreError::InvalidSchema(format!("invalid timeline_refs.seq: {err}"))
-        })?;
-        let sub_index = u32::try_from(sub_i).map_err(|err| {
-            StoreError::InvalidSchema(format!("invalid timeline_refs.sub_index: {err}"))
-        })?;
-        let generation = gen_i
-            .map(|g| {
-                u64::try_from(g).map_err(|err| {
-                    StoreError::InvalidSchema(format!("invalid timeline_refs.generation: {err}"))
-                })
-            })
-            .transpose()?;
-        let approved_prd_revision = rev_i
-            .map(|r| {
-                u64::try_from(r).map_err(|err| {
-                    StoreError::InvalidSchema(format!(
-                        "invalid timeline_refs.approved_prd_revision: {err}"
-                    ))
-                })
-            })
-            .transpose()?;
-        let item_kind = TimelineItemKind::parse_str(&item_kind_raw).ok_or_else(|| {
-            StoreError::InvalidSchema(format!(
-                "unknown timeline_refs.item_kind: {item_kind_raw:?}"
-            ))
-        })?;
-        let evidence_kind = evidence_kind_raw
-            .map(|raw| {
-                TimelineEvidenceKind::parse_str(&raw).ok_or_else(|| {
-                    StoreError::InvalidSchema(format!(
-                        "unknown timeline_refs.evidence_kind: {raw:?}"
-                    ))
-                })
-            })
-            .transpose()?;
-        Ok(TimelineRefView {
-            seq,
-            sub_index,
-            event_id: EventId::new(event_id_raw)?,
-            prd_id: PrdId::new(prd_id_raw)?,
-            task_id: TaskId::new(task_id_raw)?,
-            claim_id: claim_id_raw.map(ClaimId::new).transpose()?,
-            generation,
-            approved_prd_revision,
-            item_kind,
-            actor: ActorId::new(actor_raw)?,
-            recorded_at: Timestamp::parse_rfc3339_z(&ts_raw)?,
-            base_sha,
-            candidate_sha,
-            evidence_kind,
-            evidence_id,
-            outcome,
-            reused_from_id,
-            related_task_id: related_task_raw.map(TaskId::new).transpose()?,
+    bind_values.push(rusqlite::types::Value::Integer(limit_i));
+    let limit_param = bind_values.len();
+
+    let sql = format!(
+        "SELECT {} FROM timeline_refs WHERE {} ORDER BY seq ASC, sub_index ASC LIMIT ?{limit_param}",
+        projection::TIMELINE_REF_COLS,
+        clauses.join(" AND "),
+    );
+
+    let mut stmt = conn
+        .prepare(&sql)
+        .map_err(|err| map_sqlite_error(err, "prepare indexed timeline_refs query"))?;
+    let rows = stmt
+        .query_map(params_from_iter(bind_values), |row| {
+            Ok(projection::parse_timeline_ref_row(row))
         })
-    })();
-    Ok(parsed)
+        .map_err(|err| map_sqlite_error(err, "execute indexed timeline_refs query"))?;
+
+    let mut out = Vec::new();
+    for row in rows {
+        let parsed = row
+            .map_err(|err| map_sqlite_error(err, "read timeline_refs row"))?
+            .map_err(|err| map_store_error_to_unavailable(err, "decode timeline_refs row"))?;
+        out.push(parsed);
+    }
+    Ok(out)
 }
 
 fn load_claims_for_refs(
@@ -1466,6 +1818,12 @@ fn load_claims_for_refs(
                     })
                 })
                 .transpose()?;
+            // Filter optional opaque labels through the safe timeline reference validator so
+            // filesystem paths, URLs, or whitespace never leak into timeline responses.
+            let safe_harness =
+                harness_name.filter(|h| validate_safe_timeline_ref_id(h, "HarnessName").is_ok());
+            let safe_session_tag =
+                session_tag.filter(|t| validate_safe_timeline_ref_id(t, "SessionTag").is_ok());
             let safe_branch =
                 branch.filter(|b| validate_safe_timeline_ref_id(b, "BranchRef").is_ok());
             out.insert(
@@ -1474,8 +1832,8 @@ fn load_claims_for_refs(
                     claim_id,
                     generation,
                     holder,
-                    harness_name,
-                    session_tag,
+                    harness_name: safe_harness,
+                    session_tag: safe_session_tag,
                     worktree_kind,
                     branch: safe_branch,
                 },
@@ -1582,14 +1940,17 @@ fn build_timeline_item(
             session_tag: clm.session_tag.clone(),
             worktree_kind: clm.worktree_kind,
         }),
-        (Some(cid), None) => Some(TimelineAttemptRef {
-            claim_id: cid.clone(),
-            generation: row.generation.unwrap_or(1),
-            holder: row.actor.clone(),
-            harness_name: None,
-            session_tag: None,
-            worktree_kind: None,
-        }),
+        // Fail closed rather than fabricating attempt holder/generation on damaged projections.
+        (Some(cid), None) => {
+            return Err(TimelineReadError::Unavailable {
+                reason: TimelineUnavailableReason::ProjectionDamaged,
+                detail: format!(
+                    "timeline_refs row at seq={} references claim {cid}, which is missing from `claims`",
+                    row.seq
+                ),
+                recovery_hint: "Rebuild the SQLite projection from `events.jsonl` via `anvil-rs doctor --repair`.".to_owned(),
+            });
+        }
         (None, _) => None,
     };
 
@@ -1725,20 +2086,28 @@ fn build_eligibility_observation(
             Ok(Some(EligibilityObservation::blocked(vec![blocker])))
         }
         TimelineItemKind::OwnerWait => {
+            // Non-blocking task questions carry a working assumption and do not block eligibility.
+            if row.evidence_kind == Some(TimelineEvidenceKind::TaskQuestion)
+                && row.outcome.as_deref() == Some("non_blocking")
+            {
+                return Ok(None);
+            }
             let kind = match row.evidence_kind {
                 Some(TimelineEvidenceKind::TaskQuestion) => TimelineBlockerKind::OpenQuestion,
                 _ => TimelineBlockerKind::OwnerDecision,
             };
             let reason = match kind {
-                TimelineBlockerKind::OpenQuestion => "waiting on unanswered task question",
+                TimelineBlockerKind::OpenQuestion => "waiting on unanswered blocking task question",
                 _ => "waiting on owner review or decision",
             };
+            // `row.claim_id` on submissions/questions is the target task's own claim, never a
+            // conflicting blocking claim, so `blocking_claim_id` is omitted.
             let blocker = TimelineBlockerRef::new(
                 kind,
                 row.related_task_id.clone(),
                 None,
                 None,
-                row.claim_id.clone(),
+                None,
                 reason,
             )
             .map_err(|err| TimelineReadError::Unavailable {
@@ -1750,569 +2119,6 @@ fn build_eligibility_observation(
         }
         _ => Ok(None),
     }
-}
-
-fn is_sqlite_busy(err: &rusqlite::Error) -> bool {
-    matches!(
-        err,
-        rusqlite::Error::SqliteFailure(ffi_err, _)
-            if matches!(
-                ffi_err.code,
-                ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked
-            )
-    )
-}
-
-fn map_sqlite_error(err: rusqlite::Error, context: &'static str) -> TimelineReadError {
-    if is_sqlite_busy(&err) {
-        TimelineReadError::Unavailable {
-            reason: TimelineUnavailableReason::StoreBusy,
-            detail: format!("{context}: SQLite database is locked or busy ({err})"),
-            recovery_hint: "Retry after the active writer finishes; read-only timeline queries never force-unlock or repair the store.".to_owned(),
-        }
-    } else {
-        TimelineReadError::Unavailable {
-            reason: TimelineUnavailableReason::ProjectionDamaged,
-            detail: format!("{context}: {err}"),
-            recovery_hint: "Run `anvil-rs doctor` to inspect projection health and rebuild from `events.jsonl` if needed.".to_owned(),
-        }
-    }
-}
-
-fn map_store_error_to_unavailable(err: StoreError, context: &'static str) -> TimelineReadError {
-    match err {
-        StoreError::NotInitialized(detail) => TimelineReadError::Unavailable {
-            reason: TimelineUnavailableReason::StateMissing,
-            detail: format!("{context}: {detail}"),
-            recovery_hint: "Initialize or select a valid Anvil state directory first.".to_owned(),
-        },
-        StoreError::Sqlite(sql_err) => map_sqlite_error(sql_err, context),
-        StoreError::Io(io_err) if io_err.kind() == std::io::ErrorKind::NotFound => {
-            TimelineReadError::Unavailable {
-                reason: TimelineUnavailableReason::StateMissing,
-                detail: format!("{context}: {io_err}"),
-                recovery_hint: "Initialize or select a valid Anvil state directory first."
-                    .to_owned(),
-            }
-        }
-        StoreError::LogDbDivergence {
-            log_seq,
-            db_seq,
-            reason,
-            ..
-        } if log_seq > db_seq => TimelineReadError::Unavailable {
-            reason: TimelineUnavailableReason::ProjectionStale,
-            detail: format!("{context}: {reason} (log_seq={log_seq}, db_seq={db_seq})"),
-            recovery_hint: "Wait for projection catch-up or run `anvil-rs doctor --repair`."
-                .to_owned(),
-        },
-        other => TimelineReadError::Unavailable {
-            reason: TimelineUnavailableReason::ProjectionDamaged,
-            detail: format!("{context}: {other}"),
-            recovery_hint: "Run `anvil-rs doctor` to inspect projection integrity and rebuild from `events.jsonl` if needed.".to_owned(),
-        },
-    }
-}
-
-const CURSOR_TOKEN_PREFIX: &str = "tlc1";
-const CURSOR_TAG_BYTES: usize = 32;
-const MAX_CURSOR_TOKEN_BYTES: usize = 4_096;
-
-/// Paged read-only timeline query accepting an opaque continuation cursor (`R003`, `R010`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct TimelinePageQuery {
-    /// Qualified task / generation / claim scope filter.
-    pub filter: TimelineScopeFilter,
-    /// Maximum items to return (`1..=MAX_TIMELINE_LIMIT`, defaults to `DEFAULT_TIMELINE_LIMIT = 50`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub limit: Option<usize>,
-    /// Maximum encoded UTF-8 JSON bytes for the full [`TimelinePage`] envelope including `next_cursor`
-    /// (`1..=MAX_TIMELINE_RESPONSE_BYTES`, defaults to `262_144`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max_encoded_bytes: Option<usize>,
-    /// Opaque continuation token returned by an earlier [`TimelinePage::next_cursor`].
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cursor: Option<String>,
-}
-
-impl TimelinePageQuery {
-    /// Construct a default paged query scoped to `(prd_id, task_id)`.
-    #[must_use]
-    pub const fn for_task(prd_id: PrdId, task_id: TaskId) -> Self {
-        Self {
-            filter: TimelineScopeFilter {
-                prd_id,
-                task_id,
-                generation: None,
-                claim_id: None,
-            },
-            limit: None,
-            max_encoded_bytes: None,
-            cursor: None,
-        }
-    }
-
-    /// Narrow this paged query to a single claim generation (`>= 1`).
-    #[must_use]
-    pub const fn with_generation(mut self, generation: u64) -> Self {
-        self.filter.generation = Some(generation);
-        self
-    }
-
-    /// Narrow this paged query to a single claim identifier.
-    #[must_use]
-    pub fn with_claim_id(mut self, claim_id: ClaimId) -> Self {
-        self.filter.claim_id = Some(claim_id);
-        self
-    }
-
-    /// Override the per-page item limit (`1..=MAX_TIMELINE_LIMIT`).
-    #[must_use]
-    pub const fn with_limit(mut self, limit: usize) -> Self {
-        self.limit = Some(limit);
-        self
-    }
-
-    /// Override the maximum encoded UTF-8 byte budget for the full response envelope.
-    #[must_use]
-    pub const fn with_max_encoded_bytes(mut self, max_encoded_bytes: usize) -> Self {
-        self.max_encoded_bytes = Some(max_encoded_bytes);
-        self
-    }
-
-    /// Continue from an opaque continuation cursor returned by a previous page.
-    #[must_use]
-    pub fn with_cursor(mut self, cursor: impl Into<String>) -> Self {
-        self.cursor = Some(cursor.into());
-        self
-    }
-}
-
-/// Wire-ready, versioned, bounded timeline page envelope (`R003`).
-///
-/// Its exact compact JSON serialization (`serde_json::to_vec(&page)?.len()`) is guaranteed not to
-/// exceed the requested `max_encoded_bytes` (default `262_144`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct TimelinePage {
-    /// Canonical schema identifier (`"anvil.timeline.v1"`).
-    pub schema_id: String,
-    /// Numeric schema version (`1`).
-    pub schema_version: u32,
-    /// Fixed snapshot anchor bound to project, history lineage, and high-water sequence.
-    pub snapshot: TimelineSnapshotAnchor,
-    /// Scope filter bound to this page and its continuation cursor.
-    pub filter: TimelineScopeFilter,
-    /// Deterministically ordered native timeline items for this page.
-    pub items: Vec<TimelineItem>,
-    /// Opaque continuation token for the next page, or `None` when [`Self::has_more`] is `false`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub next_cursor: Option<String>,
-    /// `true` iff at least one additional matching item exists in the pinned snapshot.
-    pub has_more: bool,
-    /// Explicit reason why this page stopped (`end_of_snapshot`, `item_limit_reached`, or `byte_budget_reached`).
-    pub stop_reason: TimelineRangeStopReason,
-}
-
-/// Paged timeline result pairing the wire-ready [`TimelinePage`] with exact byte size and
-/// instrumentation telemetry (`R003`, `R010`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TimelinePageOutput {
-    /// Bounded, wire-ready timeline page envelope.
-    pub page: TimelinePage,
-    /// Exact encoded UTF-8 JSON byte length of [`Self::page`] (always `<= max_encoded_bytes`).
-    pub encoded_page_bytes: usize,
-    /// Scoped-read instrumentation counters (`unrelated_task_payloads_decoded == 0`, etc.).
-    pub telemetry: TimelineReadTelemetry,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct TimelineCursorPayload {
-    v: u32,
-    project_id: ProjectId,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    history_id: Option<EventId>,
-    high_water_seq: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    high_water_event_id: Option<EventId>,
-    filter: TimelineScopeFilter,
-    after: TimelinePosition,
-}
-
-/// Open `state_dir` strictly read-only (`SQLITE_OPEN_READ_ONLY` + `PRAGMA query_only = ON`)
-/// and read one bounded, cursor-paginated timeline page with the default SQLite busy timeout (`R003`, `R010`).
-pub fn read_timeline_page_readonly(
-    state_dir: impl AsRef<Path>,
-    query: &TimelinePageQuery,
-) -> Result<TimelinePageOutput, TimelineReadError> {
-    read_timeline_page_readonly_with_timeout(
-        state_dir,
-        query,
-        Duration::from_millis(u64::from(BUSY_TIMEOUT_MS)),
-    )
-}
-
-/// Open `state_dir` strictly read-only with an explicit SQLite `busy_timeout` and read one
-/// bounded, cursor-paginated timeline page (`R003`, `R010`).
-pub fn read_timeline_page_readonly_with_timeout(
-    state_dir: impl AsRef<Path>,
-    query: &TimelinePageQuery,
-    busy_timeout: Duration,
-) -> Result<TimelinePageOutput, TimelineReadError> {
-    let dir = state_dir.as_ref();
-    crate::prd_store::validate_native_state_path(dir).map_err(|err| {
-        TimelineReadError::Unavailable {
-            reason: TimelineUnavailableReason::ProjectionDamaged,
-            detail: format!("invalid state directory path: {err}"),
-            recovery_hint: "Verify the Anvil state directory path and retry.".to_owned(),
-        }
-    })?;
-
-    let events_path = dir.join(EVENTS_LOG_FILENAME);
-    let db_path = dir.join(STATE_DB_FILENAME);
-
-    let events_exists = inspect_regular_file(&events_path)
-        .map_err(|err| map_store_error_to_unavailable(err, "inspect events.jsonl"))?;
-    let db_exists = inspect_sqlite_files(&db_path)
-        .map_err(|err| map_store_error_to_unavailable(err, "inspect state.db"))?;
-    if !events_exists || !db_exists {
-        return Err(TimelineReadError::Unavailable {
-            reason: TimelineUnavailableReason::StateMissing,
-            detail: format!(
-                "required state files missing in {} (events.jsonl={}, state.db={})",
-                dir.display(),
-                events_exists,
-                db_exists
-            ),
-            recovery_hint: "Initialize or point to a valid Anvil state directory before reading timeline history.".to_owned(),
-        });
-    }
-
-    let conn = open_readonly_timeline_connection(&db_path, busy_timeout)?;
-    read_timeline_page_on_conn(&events_path, &conn, query)
-}
-
-/// Execute a strictly read-only, bounded, cursor-paginated timeline read on an open read-only
-/// connection (`R003`, `R010`).
-pub(crate) fn read_timeline_page_on_conn(
-    events_path: &Path,
-    conn: &Connection,
-    query: &TimelinePageQuery,
-) -> Result<TimelinePageOutput, TimelineReadError> {
-    let (limit, max_encoded_bytes) = validate_page_query(query)?;
-
-    // Decode & verify cursor syntax, MAC integrity, and schema version before touching SQLite.
-    let decoded_cursor = match query.cursor.as_deref() {
-        Some(raw) => Some(decode_timeline_cursor(raw)?),
-        None => None,
-    };
-
-    // Pin one atomic SQLite MVCC read snapshot and verify index + O(1) log-boundary parity.
-    let savepoint = ReadonlySavepoint::enter(conn)?;
-    ensure_timeline_index_available(conn, &query.filter)?;
-    let (db_head_seq, db_head_event_id, live_history_id) =
-        verify_readonly_projection_parity(events_path, conn)?;
-    let live_project_id = load_project_id(conn)
-        .map_err(|err| map_store_error_to_unavailable(err, "load meta.project_id"))?;
-
-    // Resolve snapshot anchor and `after` position, validating every cursor binding strictly.
-    let (snapshot, after) = match decoded_cursor {
-        Some(cursor) => {
-            if cursor.project_id != live_project_id {
-                return Err(TimelineReadError::InvalidCursor {
-                    kind: TimelineCursorErrorKind::ProjectMismatch,
-                    detail: format!(
-                        "cursor belongs to project {}, but state directory owns {}",
-                        cursor.project_id, live_project_id
-                    ),
-                    recovery_hint: "Restart pagination against the target project without reusing a cursor from another project.".to_owned(),
-                });
-            }
-            if cursor.filter != query.filter {
-                return Err(TimelineReadError::InvalidCursor {
-                    kind: TimelineCursorErrorKind::FilterMismatch,
-                    detail: "cursor scope filter does not match the requested prd_id/task_id/generation/claim_id".to_owned(),
-                    recovery_hint: "Keep the same task/generation/claim filter across pages, or omit `cursor` to start a new query.".to_owned(),
-                });
-            }
-            if cursor.history_id != live_history_id {
-                return Err(TimelineReadError::InvalidCursor {
-                    kind: TimelineCursorErrorKind::ObsoleteHistory,
-                    detail: format!(
-                        "cursor history lineage ({:?}) no longer matches current history ({:?})",
-                        cursor.history_id, live_history_id
-                    ),
-                    recovery_hint: "History was replaced or reinitialized; restart pagination without the obsolete cursor.".to_owned(),
-                });
-            }
-            if cursor.high_water_seq > db_head_seq {
-                return Err(TimelineReadError::InvalidCursor {
-                    kind: TimelineCursorErrorKind::ObsoleteHistory,
-                    detail: format!(
-                        "cursor high_water_seq ({}) exceeds current consistent store head ({db_head_seq})",
-                        cursor.high_water_seq
-                    ),
-                    recovery_hint: "History was truncated or replaced; restart pagination without the obsolete cursor.".to_owned(),
-                });
-            }
-            let live_hw_event_id = if cursor.high_water_seq == 0 {
-                None
-            } else if cursor.high_water_seq == db_head_seq {
-                db_head_event_id
-            } else {
-                load_event_id_at_seq(conn, cursor.high_water_seq)?
-            };
-            if cursor.high_water_event_id != live_hw_event_id {
-                return Err(TimelineReadError::InvalidCursor {
-                    kind: TimelineCursorErrorKind::ObsoleteHistory,
-                    detail: format!(
-                        "cursor snapshot anchor at seq={} ({:?}) disagrees with current event ({:?})",
-                        cursor.high_water_seq, cursor.high_water_event_id, live_hw_event_id
-                    ),
-                    recovery_hint: "History at the cursor snapshot changed; restart pagination without the obsolete cursor.".to_owned(),
-                });
-            }
-
-            (
-                TimelineSnapshotAnchor {
-                    project_id: live_project_id.clone(),
-                    history_id: cursor.history_id,
-                    high_water_seq: cursor.high_water_seq,
-                    high_water_event_id: cursor.high_water_event_id,
-                },
-                Some(cursor.after),
-            )
-        }
-        None => (
-            TimelineSnapshotAnchor {
-                project_id: live_project_id.clone(),
-                history_id: live_history_id,
-                high_water_seq: db_head_seq,
-                high_water_event_id: db_head_event_id,
-            },
-            None,
-        ),
-    };
-
-    // Fetch at most `limit + 1` indexed rows from `timeline_refs`.
-    let fetch_limit = limit.saturating_add(1);
-    let mut rows = fetch_indexed_timeline_refs(
-        conn,
-        &query.filter,
-        snapshot.high_water_seq,
-        after,
-        fetch_limit,
-    )?;
-    let indexed_rows_scanned = rows.len();
-    let fetched_more_than_limit = rows.len() > limit;
-    if fetched_more_than_limit {
-        rows.truncate(limit);
-    }
-
-    // Hydrate compact claim and revision-locked requirement lookups strictly for candidate rows.
-    let claims_map = load_claims_for_refs(conn, &rows)?;
-    let reqs_map = load_requirements_for_refs(conn, &rows)?;
-    let claims_loaded = claims_map.len();
-    let requirement_revisions_loaded = reqs_map.len();
-
-    savepoint.release()?;
-
-    // Handle empty page: ensure the envelope itself fits within `max_encoded_bytes`.
-    if rows.is_empty() {
-        let empty_page = TimelinePage {
-            schema_id: TIMELINE_SCHEMA_ID.to_owned(),
-            schema_version: TIMELINE_SCHEMA_VERSION,
-            snapshot,
-            filter: query.filter.clone(),
-            items: Vec::new(),
-            next_cursor: None,
-            has_more: false,
-            stop_reason: TimelineRangeStopReason::EndOfSnapshot,
-        };
-        let encoded_page_bytes = encode_page_len(&empty_page)?;
-        if encoded_page_bytes > max_encoded_bytes {
-            return Err(TimelineReadError::InvalidQuery {
-                field: "max_encoded_bytes",
-                detail: format!(
-                    "max_encoded_bytes ({max_encoded_bytes}) is smaller than the empty timeline envelope ({encoded_page_bytes} bytes)"
-                ),
-                recovery_hint: format!(
-                    "Increase `max_encoded_bytes` to at least {encoded_page_bytes} (up to {MAX_TIMELINE_RESPONSE_BYTES})."
-                ),
-            });
-        }
-        return Ok(TimelinePageOutput {
-            page: empty_page,
-            encoded_page_bytes,
-            telemetry: TimelineReadTelemetry {
-                indexed_rows_scanned,
-                items_returned: 0,
-                claims_loaded,
-                requirement_revisions_loaded,
-                unrelated_task_payloads_decoded: 0,
-                project_snapshot_constructed: false,
-                items_encoded_bytes: 2,
-            },
-        });
-    }
-
-    // Add items one by one while accounting for the EXACT JSON byte length of the full
-    // `TimelinePage` envelope INCLUDING `next_cursor` and `stop_reason` (`R003`).
-    let mut items = Vec::with_capacity(rows.len());
-    let mut items_inner_bytes: usize = 0; // bytes inside `items: [...]`, excluding `[` and `]`
-    let mut accepted_next_cursor: Option<String> = None;
-    let mut accepted_has_more = false;
-    let mut accepted_stop_reason = TimelineRangeStopReason::EndOfSnapshot;
-
-    let total_candidates = rows.len();
-    for (idx, row) in rows.into_iter().enumerate() {
-        let item = build_timeline_item(&live_project_id, &row, &claims_map, &reqs_map)?;
-        let item_json_len = serde_json::to_vec(&item)
-            .map_err(|err| TimelineReadError::Unavailable {
-                reason: TimelineUnavailableReason::ProjectionDamaged,
-                detail: format!(
-                    "failed to encode timeline item at seq={}, sub_index={}: {err}",
-                    row.seq, row.sub_index
-                ),
-                recovery_hint: "Inspect projection integrity with `anvil-rs doctor`.".to_owned(),
-            })?
-            .len();
-
-        let separator = usize::from(!items.is_empty());
-        let candidate_inner_bytes = items_inner_bytes
-            .saturating_add(separator)
-            .saturating_add(item_json_len);
-
-        let pos = TimelinePosition {
-            seq: row.seq,
-            sub_index: row.sub_index,
-        };
-        let has_more_after_this = fetched_more_than_limit || (idx + 1 < total_candidates);
-        let (candidate_cursor, candidate_stop_reason) = if has_more_after_this {
-            let cursor_token = encode_timeline_cursor(&snapshot, &query.filter, pos)?;
-            let reason = if idx + 1 < total_candidates {
-                TimelineRangeStopReason::ByteBudgetReached
-            } else {
-                TimelineRangeStopReason::ItemLimitReached
-            };
-            (Some(cursor_token), reason)
-        } else {
-            (None, TimelineRangeStopReason::EndOfSnapshot)
-        };
-
-        let envelope_len = empty_page_envelope_len(
-            &snapshot,
-            &query.filter,
-            candidate_cursor.clone(),
-            has_more_after_this,
-            candidate_stop_reason,
-        )?;
-        let exact_candidate_page_bytes = envelope_len.saturating_add(candidate_inner_bytes);
-
-        if exact_candidate_page_bytes > max_encoded_bytes {
-            if items.is_empty() {
-                return Err(TimelineReadError::OversizedEntry {
-                    seq: row.seq,
-                    sub_index: row.sub_index,
-                    event_id: row.event_id,
-                    encoded_bytes: exact_candidate_page_bytes,
-                    max_encoded_bytes,
-                    recovery_hint: format!(
-                        "Increase `max_encoded_bytes` to at least {exact_candidate_page_bytes} (up to {MAX_TIMELINE_RESPONSE_BYTES}) without advancing the cursor."
-                    ),
-                });
-            }
-            // Previously accepted `items` ALREADY verified fit with `ByteBudgetReached` + its `next_cursor`.
-            break;
-        }
-
-        items.push(item);
-        items_inner_bytes = candidate_inner_bytes;
-        accepted_next_cursor = candidate_cursor;
-        accepted_has_more = has_more_after_this;
-        accepted_stop_reason = candidate_stop_reason;
-    }
-
-    let page = TimelinePage {
-        schema_id: TIMELINE_SCHEMA_ID.to_owned(),
-        schema_version: TIMELINE_SCHEMA_VERSION,
-        snapshot,
-        filter: query.filter.clone(),
-        items,
-        next_cursor: accepted_next_cursor,
-        has_more: accepted_has_more,
-        stop_reason: accepted_stop_reason,
-    };
-    let encoded_page_bytes = encode_page_len(&page)?;
-    if encoded_page_bytes > max_encoded_bytes {
-        return Err(TimelineReadError::Unavailable {
-            reason: TimelineUnavailableReason::ProjectionDamaged,
-            detail: format!(
-                "encoded timeline page ({encoded_page_bytes} bytes) exceeded budget ({max_encoded_bytes} bytes)"
-            ),
-            recovery_hint: "Retry with a larger `max_encoded_bytes` budget.".to_owned(),
-        });
-    }
-
-    let items_returned = page.items.len();
-    Ok(TimelinePageOutput {
-        page,
-        encoded_page_bytes,
-        telemetry: TimelineReadTelemetry {
-            indexed_rows_scanned,
-            items_returned,
-            claims_loaded,
-            requirement_revisions_loaded,
-            unrelated_task_payloads_decoded: 0,
-            project_snapshot_constructed: false,
-            items_encoded_bytes: items_inner_bytes.saturating_add(2),
-        },
-    })
-}
-
-fn validate_page_query(query: &TimelinePageQuery) -> Result<(usize, usize), TimelineReadError> {
-    if let Some(generation) = query.filter.generation
-        && generation == 0
-    {
-        return Err(TimelineReadError::InvalidQuery {
-            field: "generation",
-            detail: "claim generation must be >= 1".to_owned(),
-            recovery_hint: "Pass a 1-based claim generation (for example `generation = 1`)."
-                .to_owned(),
-        });
-    }
-
-    let limit = query.limit.unwrap_or(DEFAULT_TIMELINE_LIMIT);
-    if limit == 0 || limit > MAX_TIMELINE_LIMIT {
-        return Err(TimelineReadError::InvalidQuery {
-            field: "limit",
-            detail: format!(
-                "requested limit {limit} is outside permitted range 1..={MAX_TIMELINE_LIMIT}"
-            ),
-            recovery_hint: format!(
-                "Specify a timeline limit between 1 and {MAX_TIMELINE_LIMIT} (default {DEFAULT_TIMELINE_LIMIT})."
-            ),
-        });
-    }
-
-    let max_encoded_bytes = query
-        .max_encoded_bytes
-        .unwrap_or(MAX_TIMELINE_RESPONSE_BYTES);
-    if max_encoded_bytes == 0 || max_encoded_bytes > MAX_TIMELINE_RESPONSE_BYTES {
-        return Err(TimelineReadError::InvalidQuery {
-            field: "max_encoded_bytes",
-            detail: format!(
-                "requested max_encoded_bytes {max_encoded_bytes} is outside permitted range 1..={MAX_TIMELINE_RESPONSE_BYTES}"
-            ),
-            recovery_hint: format!(
-                "Specify `max_encoded_bytes` between 1 and {MAX_TIMELINE_RESPONSE_BYTES}."
-            ),
-        });
-    }
-
-    Ok((limit, max_encoded_bytes))
 }
 
 fn empty_page_envelope_len(
@@ -2345,6 +2151,8 @@ fn encode_page_len(page: &TimelinePage) -> Result<usize, TimelineReadError> {
         })
 }
 
+/// Encode an opaque continuation cursor carrying an unkeyed domain-separated SHA-256 integrity
+/// checksum (`DOMAIN_TIMELINE_CURSOR`) to detect accidental modification or corruption.
 fn encode_timeline_cursor(
     snapshot: &TimelineSnapshotAnchor,
     filter: &TimelineScopeFilter,
@@ -2365,11 +2173,11 @@ fn encode_timeline_cursor(
             detail: format!("failed to canonicalize timeline cursor payload: {err}"),
             recovery_hint: "Inspect projection integrity with `anvil-rs doctor`.".to_owned(),
         })?;
-    let tag = compute_cursor_tag(&canonical);
+    let checksum = compute_cursor_checksum(&canonical);
     Ok(format!(
         "{CURSOR_TOKEN_PREFIX}.{}.{}",
         base64url_encode(&canonical),
-        base64url_encode(&tag),
+        base64url_encode(&checksum),
     ))
 }
 
@@ -2390,19 +2198,20 @@ fn decode_timeline_cursor(raw: &str) -> Result<TimelineCursorPayload, TimelineRe
     let mut parts = raw.split('.');
     let prefix = parts.next();
     let payload_part = parts.next();
-    let tag_part = parts.next();
+    let checksum_part = parts.next();
     let extra = parts.next();
     if prefix != Some(CURSOR_TOKEN_PREFIX) || extra.is_some() {
         return Err(TimelineReadError::InvalidCursor {
             kind: TimelineCursorErrorKind::Malformed,
-            detail: "cursor token does not match expected `tlc1.<payload>.<tag>` format".to_owned(),
+            detail: "cursor token does not match expected `tlc1.<payload>.<checksum>` format"
+                .to_owned(),
             recovery_hint: "Pass an unmodified `next_cursor` returned by a previous page, or omit `cursor` to restart.".to_owned(),
         });
     }
-    let (Some(payload_b64), Some(tag_b64)) = (payload_part, tag_part) else {
+    let (Some(payload_b64), Some(checksum_b64)) = (payload_part, checksum_part) else {
         return Err(TimelineReadError::InvalidCursor {
             kind: TimelineCursorErrorKind::Malformed,
-            detail: "cursor token is missing payload or integrity tag".to_owned(),
+            detail: "cursor token is missing payload or integrity checksum".to_owned(),
             recovery_hint: "Pass an unmodified `next_cursor` returned by a previous page, or omit `cursor` to restart.".to_owned(),
         });
     };
@@ -2414,69 +2223,71 @@ fn decode_timeline_cursor(raw: &str) -> Result<TimelineCursorPayload, TimelineRe
             recovery_hint: "Pass an unmodified `next_cursor` returned by a previous page, or omit `cursor` to restart.".to_owned(),
         }
     })?;
-    let tag_bytes = base64url_decode(tag_b64).ok_or_else(|| TimelineReadError::InvalidCursor {
-        kind: TimelineCursorErrorKind::Malformed,
-        detail: "cursor integrity tag is not valid canonical base64url".to_owned(),
-        recovery_hint: "Pass an unmodified `next_cursor` returned by a previous page, or omit `cursor` to restart.".to_owned(),
-    })?;
-    if tag_bytes.len() != CURSOR_TAG_BYTES {
+    let checksum_bytes =
+        base64url_decode(checksum_b64).ok_or_else(|| TimelineReadError::InvalidCursor {
+            kind: TimelineCursorErrorKind::Malformed,
+            detail: "cursor checksum is not valid canonical base64url".to_owned(),
+            recovery_hint: "Pass an unmodified `next_cursor` returned by a previous page, or omit `cursor` to restart.".to_owned(),
+        })?;
+    if checksum_bytes.len() != CURSOR_CHECKSUM_BYTES {
         return Err(TimelineReadError::InvalidCursor {
             kind: TimelineCursorErrorKind::Malformed,
             detail: format!(
-                "cursor integrity tag length is {}, expected {CURSOR_TAG_BYTES}",
-                tag_bytes.len()
+                "cursor checksum length is {}, expected {CURSOR_CHECKSUM_BYTES}",
+                checksum_bytes.len()
             ),
             recovery_hint: "Pass an unmodified `next_cursor` returned by a previous page, or omit `cursor` to restart.".to_owned(),
         });
     }
 
-    let expected_tag = compute_cursor_tag(&payload_bytes);
-    if !constant_time_eq(&tag_bytes, &expected_tag) {
+    let expected_checksum = compute_cursor_checksum(&payload_bytes);
+    if !constant_time_eq(&checksum_bytes, &expected_checksum) {
         return Err(TimelineReadError::InvalidCursor {
             kind: TimelineCursorErrorKind::Malformed,
-            detail: "cursor integrity digest verification failed (modified or tampered cursor)"
+            detail: "cursor SHA-256 checksum verification failed (modified or corrupted cursor)"
                 .to_owned(),
             recovery_hint:
                 "Do not modify continuation tokens; omit `cursor` to restart pagination.".to_owned(),
         });
     }
 
-    // Check cursor version first so a validly tagged cursor from another version reports VersionMismatch.
+    // Parse once into `serde_json::Value`, inspect `"v"` for clean `VersionMismatch` reporting
+    // even across forward/backward schema changes, then deserialize into `TimelineCursorPayload`.
     let value: serde_json::Value =
         serde_json::from_slice(&payload_bytes).map_err(|err| TimelineReadError::InvalidCursor {
             kind: TimelineCursorErrorKind::Malformed,
             detail: format!("cursor payload is not valid JSON: {err}"),
             recovery_hint: "Omit `cursor` to restart pagination from a fresh snapshot.".to_owned(),
         })?;
-    if let Some(version_u64) = value.get("v").and_then(serde_json::Value::as_u64)
-        && version_u64 != u64::from(TIMELINE_SCHEMA_VERSION)
-    {
-        return Err(TimelineReadError::InvalidCursor {
-            kind: TimelineCursorErrorKind::VersionMismatch,
-            detail: format!(
-                "cursor schema version {version_u64} does not match supported version {TIMELINE_SCHEMA_VERSION}"
-            ),
-            recovery_hint: "Restart pagination without the incompatible cursor token.".to_owned(),
-        });
+    match value.get("v").and_then(serde_json::Value::as_u64) {
+        Some(version_u64) if version_u64 != u64::from(TIMELINE_SCHEMA_VERSION) => {
+            return Err(TimelineReadError::InvalidCursor {
+                kind: TimelineCursorErrorKind::VersionMismatch,
+                detail: format!(
+                    "cursor schema version {version_u64} does not match supported version {TIMELINE_SCHEMA_VERSION}"
+                ),
+                recovery_hint: "Restart pagination without the incompatible cursor token."
+                    .to_owned(),
+            });
+        }
+        Some(_) => {}
+        None => {
+            return Err(TimelineReadError::InvalidCursor {
+                kind: TimelineCursorErrorKind::Malformed,
+                detail: "cursor payload is missing numeric schema version `v`".to_owned(),
+                recovery_hint: "Omit `cursor` to restart pagination from a fresh snapshot."
+                    .to_owned(),
+            });
+        }
     }
 
     let payload: TimelineCursorPayload =
-        serde_json::from_slice(&payload_bytes).map_err(|err| TimelineReadError::InvalidCursor {
+        serde_json::from_value(value).map_err(|err| TimelineReadError::InvalidCursor {
             kind: TimelineCursorErrorKind::Malformed,
             detail: format!("cursor payload schema invalid: {err}"),
             recovery_hint: "Omit `cursor` to restart pagination from a fresh snapshot.".to_owned(),
         })?;
 
-    if payload.v != TIMELINE_SCHEMA_VERSION {
-        return Err(TimelineReadError::InvalidCursor {
-            kind: TimelineCursorErrorKind::VersionMismatch,
-            detail: format!(
-                "cursor schema version {} does not match supported version {TIMELINE_SCHEMA_VERSION}",
-                payload.v
-            ),
-            recovery_hint: "Restart pagination without the incompatible cursor token.".to_owned(),
-        });
-    }
     if payload.after.seq == 0 || payload.after.seq > payload.high_water_seq {
         return Err(TimelineReadError::InvalidCursor {
             kind: TimelineCursorErrorKind::Malformed,
@@ -2491,12 +2302,12 @@ fn decode_timeline_cursor(raw: &str) -> Result<TimelineCursorPayload, TimelineRe
     Ok(payload)
 }
 
-fn compute_cursor_tag(payload_bytes: &[u8]) -> [u8; CURSOR_TAG_BYTES] {
+fn compute_cursor_checksum(payload_bytes: &[u8]) -> [u8; CURSOR_CHECKSUM_BYTES] {
     let mut hasher = Sha256::new();
     hasher.update(DOMAIN_TIMELINE_CURSOR.as_bytes());
     hasher.update(payload_bytes);
     let digest = hasher.finalize();
-    let mut out = [0u8; CURSOR_TAG_BYTES];
+    let mut out = [0u8; CURSOR_CHECKSUM_BYTES];
     out.copy_from_slice(&digest);
     out
 }
@@ -2581,7 +2392,7 @@ fn base64url_decode(input: &str) -> Option<Vec<u8>> {
             let a = u32::from(base64url_val(bytes[full])?);
             let b = u32::from(base64url_val(bytes[full + 1])?);
             if (b & 0x0f) != 0 {
-                return None; // Non-canonical trailing bits rejected.
+                return None;
             }
             let n = (a << 18) | (b << 12);
             out.push(((n >> 16) & 0xff) as u8);
@@ -2591,7 +2402,7 @@ fn base64url_decode(input: &str) -> Option<Vec<u8>> {
             let b = u32::from(base64url_val(bytes[full + 1])?);
             let c = u32::from(base64url_val(bytes[full + 2])?);
             if (c & 0x03) != 0 {
-                return None; // Non-canonical trailing bits rejected.
+                return None;
             }
             let n = (a << 18) | (b << 12) | (c << 6);
             out.push(((n >> 16) & 0xff) as u8);
@@ -2600,4 +2411,66 @@ fn base64url_decode(input: &str) -> Option<Vec<u8>> {
         _ => {}
     }
     Some(out)
+}
+
+fn is_sqlite_busy(err: &rusqlite::Error) -> bool {
+    matches!(
+        err,
+        rusqlite::Error::SqliteFailure(ffi_err, _)
+            if matches!(
+                ffi_err.code,
+                ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked
+            )
+    )
+}
+
+fn map_sqlite_error(err: rusqlite::Error, context: &'static str) -> TimelineReadError {
+    if is_sqlite_busy(&err) {
+        TimelineReadError::Unavailable {
+            reason: TimelineUnavailableReason::StoreBusy,
+            detail: format!("{context}: SQLite database is locked or busy ({err})"),
+            recovery_hint: "Retry after the active writer finishes; read-only timeline queries never force-unlock or repair the store.".to_owned(),
+        }
+    } else {
+        TimelineReadError::Unavailable {
+            reason: TimelineUnavailableReason::ProjectionDamaged,
+            detail: format!("{context}: {err}"),
+            recovery_hint: "Run `anvil-rs doctor` to inspect projection health and rebuild from `events.jsonl` if needed.".to_owned(),
+        }
+    }
+}
+
+fn map_store_error_to_unavailable(err: StoreError, context: &'static str) -> TimelineReadError {
+    match err {
+        StoreError::NotInitialized(detail) => TimelineReadError::Unavailable {
+            reason: TimelineUnavailableReason::StateMissing,
+            detail: format!("{context}: {detail}"),
+            recovery_hint: "Initialize or select a valid Anvil state directory first.".to_owned(),
+        },
+        StoreError::Sqlite(sql_err) => map_sqlite_error(sql_err, context),
+        StoreError::Io(io_err) if io_err.kind() == std::io::ErrorKind::NotFound => {
+            TimelineReadError::Unavailable {
+                reason: TimelineUnavailableReason::StateMissing,
+                detail: format!("{context}: {io_err}"),
+                recovery_hint: "Initialize or select a valid Anvil state directory first."
+                    .to_owned(),
+            }
+        }
+        StoreError::LogDbDivergence {
+            log_seq,
+            db_seq,
+            reason,
+            ..
+        } if log_seq > db_seq => TimelineReadError::Unavailable {
+            reason: TimelineUnavailableReason::ProjectionStale,
+            detail: format!("{context}: {reason} (log_seq={log_seq}, db_seq={db_seq})"),
+            recovery_hint: "Wait for projection catch-up or run `anvil-rs doctor --repair`."
+                .to_owned(),
+        },
+        other => TimelineReadError::Unavailable {
+            reason: TimelineUnavailableReason::ProjectionDamaged,
+            detail: format!("{context}: {other}"),
+            recovery_hint: "Run `anvil-rs doctor` to inspect projection integrity and rebuild from `events.jsonl` if needed.".to_owned(),
+        },
+    }
 }

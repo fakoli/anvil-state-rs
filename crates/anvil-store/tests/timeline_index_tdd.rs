@@ -342,3 +342,97 @@ fn rebuilding_projection_from_valid_history_produces_identical_refs_and_preserve
     );
     assert_eq!(after_snap.state_sha256, before_snap.state_sha256);
 }
+
+#[test]
+fn list_timeline_refs_enforces_every_partial_filter_combination() {
+    let tmp = TempDir::new().unwrap();
+    let (store, prd_alpha, prd_beta, task_alpha, task_beta, t0) =
+        seed_two_prds_with_shared_local_t001(tmp.path());
+    let worker = actor("agent:worker-filter");
+
+    // Claim alpha gen 1, release, then claim alpha gen 2; claim beta gen 1.
+    let clm_a1 = ClaimId::new("CLM-flt-a1").unwrap();
+    store
+        .claim_task(ClaimTaskInput {
+            task_id: task_alpha.clone(),
+            claim_id: clm_a1.clone(),
+            holder: worker.clone(),
+            lease_ttl_secs: 300,
+            max_claim_age_secs: 1200,
+            identity: ClaimIdentity::default(),
+            now: t0.checked_add_secs(50).unwrap(),
+        })
+        .unwrap();
+    store
+        .release_claim(
+            &clm_a1,
+            "rotate",
+            worker.clone(),
+            t0.checked_add_secs(55).unwrap(),
+        )
+        .unwrap();
+    let clm_a2 = ClaimId::new("CLM-flt-a2").unwrap();
+    store
+        .claim_task(ClaimTaskInput {
+            task_id: task_alpha.clone(),
+            claim_id: clm_a2,
+            holder: worker.clone(),
+            lease_ttl_secs: 300,
+            max_claim_age_secs: 1200,
+            identity: ClaimIdentity::default(),
+            now: t0.checked_add_secs(60).unwrap(),
+        })
+        .unwrap();
+    let clm_b1 = ClaimId::new("CLM-flt-b1").unwrap();
+    store
+        .claim_task(ClaimTaskInput {
+            task_id: task_beta.clone(),
+            claim_id: clm_b1,
+            holder: worker,
+            lease_ttl_secs: 300,
+            max_claim_age_secs: 1200,
+            identity: ClaimIdentity::default(),
+            now: t0.checked_add_secs(65).unwrap(),
+        })
+        .unwrap();
+
+    // (Some(prd), None, None) -> only PRD-alpha rows.
+    let only_alpha = store
+        .list_timeline_refs(Some(&prd_alpha), None, None)
+        .unwrap();
+    assert!(!only_alpha.is_empty());
+    assert!(only_alpha.iter().all(|r| r.prd_id == prd_alpha));
+    assert!(only_alpha.iter().all(|r| r.prd_id != prd_beta));
+
+    // (None, None, Some(2)) -> only generation 2 rows (alpha only).
+    let only_gen2 = store.list_timeline_refs(None, None, Some(2)).unwrap();
+    assert!(!only_gen2.is_empty());
+    assert!(
+        only_gen2
+            .iter()
+            .all(|r| r.generation == Some(2) && r.task_id == task_alpha)
+    );
+
+    // (None, Some(task), Some(gen)) -> only alpha generation 2 rows.
+    let task_gen2 = store
+        .list_timeline_refs(None, Some(&task_alpha), Some(2))
+        .unwrap();
+    assert_eq!(task_gen2, only_gen2);
+
+    // (Some(prd_beta), None, Some(2)) -> empty (beta never reached gen 2).
+    let beta_gen2 = store
+        .list_timeline_refs(Some(&prd_beta), None, Some(2))
+        .unwrap();
+    assert!(beta_gen2.is_empty());
+
+    // (Some(prd_beta), None, Some(1)) -> only beta gen 1 rows.
+    let beta_gen1 = store
+        .list_timeline_refs(Some(&prd_beta), None, Some(1))
+        .unwrap();
+    assert!(!beta_gen1.is_empty());
+    assert!(
+        beta_gen1
+            .iter()
+            .all(|r| r.prd_id == prd_beta && r.task_id == task_beta && r.generation == Some(1))
+    );
+}

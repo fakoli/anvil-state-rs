@@ -8,15 +8,17 @@ use std::io::Write;
 use std::time::Duration;
 
 use anvil_core::{
-    ActorId, ApprovalAuthority, ClaimId, Event, EventPayload, EvidenceGatePolicy, PrdId, PrdStatus,
-    ProjectId, TaskId, TaskStatus, TaskStatusChangedData, Timestamp, VerificationContract,
+    ActorId, ApprovalAuthority, ClaimId, EligibilityObservationKind, Event, EventPayload,
+    EvidenceGatePolicy, PrdId, PrdStatus, ProjectId, TaskId, TaskStatus, TaskStatusChangedData,
+    TimelineBlockerKind, TimelineEvidenceKind, TimelineItemKind, Timestamp, VerificationContract,
     sha256_hex,
 };
 use anvil_store::{
-    AUDIT_LOG_FILENAME, BatchMutation, ClaimIdentity, ClaimTaskInput, CreateTaskInput,
-    EVENTS_LOG_FILENAME, ReadOnlyStore, RecordProgressInput, STATE_DB_FILENAME, Store,
-    TimelineRangeQuery, TimelineRangeStopReason, TimelineReadError, TimelineUnavailableReason,
-    read_timeline_range_readonly, read_timeline_range_readonly_with_timeout,
+    AUDIT_LOG_FILENAME, AskTaskQuestionInput, BatchMutation, ClaimIdentity, ClaimTaskInput,
+    CreateTaskInput, EVENTS_LOG_FILENAME, ReadOnlyStore, RecordProgressInput, STATE_DB_FILENAME,
+    Store, TimelineRangeQuery, TimelineRangeStopReason, TimelineReadError,
+    TimelineUnavailableReason, read_timeline_range_readonly,
+    read_timeline_range_readonly_with_timeout,
 };
 use rusqlite::Connection;
 use tempfile::TempDir;
@@ -553,4 +555,310 @@ fn missing_unindexed_stale_busy_and_damaged_projections_return_typed_unavailable
             events_before
         );
     }
+
+    // 6. Partially initialized legacy `timeline_refs` after post-upgrade writes -> IndexMissing!
+    //    Even when a post-upgrade write adds a new event for the SAME task AND creates a new task,
+    //    earlier pre-upgrade history is missing so reads MUST fail closed until full replay.
+    {
+        let dir = clone_state();
+        {
+            let conn = Connection::open(dir.path().join(STATE_DB_FILENAME)).unwrap();
+            conn.execute_batch("DROP TABLE timeline_refs;").unwrap();
+        }
+        // Opening read-write recreates empty `timeline_refs`, then appends post-upgrade events.
+        let upgraded = Store::open(dir.path()).unwrap();
+        upgraded
+            .transition_task(
+                &task_id,
+                TaskStatus::Reviewed,
+                None,
+                actor("human:lead"),
+                t0.checked_add_secs(50).unwrap(),
+            )
+            .unwrap();
+        let new_task = TaskId::new("unavail:T002").unwrap();
+        upgraded
+            .create_task(
+                CreateTaskInput {
+                    task_id: new_task.clone(),
+                    prd_id: prd_id.clone(),
+                    title: "Post-upgrade task".to_owned(),
+                    acceptance_criteria: vec!["Backfill required".to_owned()],
+                    verification_contract: VerificationContract {
+                        required_commands: vec!["cargo test".to_owned()],
+                        ..VerificationContract::default()
+                    },
+                    depends_on: Vec::new(),
+                    conflict_files: Vec::new(),
+                    conflict_groups: Vec::new(),
+                },
+                actor("human:lead"),
+                t0.checked_add_secs(55).unwrap(),
+            )
+            .unwrap();
+
+        // Both the old task (which now has 1 post-upgrade row) AND the brand-new task fail closed!
+        let err_old = read_timeline_range_readonly(dir.path(), &query).unwrap_err();
+        assert_eq!(
+            err_old.unavailable_reason(),
+            Some(TimelineUnavailableReason::IndexMissing)
+        );
+        let err_new = read_timeline_range_readonly(
+            dir.path(),
+            &TimelineRangeQuery::for_task(prd_id.clone(), new_task),
+        )
+        .unwrap_err();
+        assert_eq!(
+            err_new.unavailable_reason(),
+            Some(TimelineUnavailableReason::IndexMissing)
+        );
+
+        // Full replay backfills `timeline_refs` and restores complete history.
+        let (_rebuilt, _) = Store::replay_from_empty(dir.path()).unwrap();
+        let ok = read_timeline_range_readonly(dir.path(), &query).unwrap();
+        assert_eq!(ok.items.len(), 2); // task_created + reviewed
+        assert_eq!(ok.items[0].kind, TimelineItemKind::TaskCreated);
+    }
+
+    // 7. Missing claim row in damaged projection fails closed with ProjectionDamaged (never fabricates).
+    {
+        let dir = clone_state();
+        let store_dmg = Store::open(dir.path()).unwrap();
+        store_dmg
+            .transition_task(
+                &task_id,
+                TaskStatus::Reviewed,
+                None,
+                actor("human:lead"),
+                t0.checked_add_secs(10).unwrap(),
+            )
+            .unwrap();
+        store_dmg
+            .transition_task(
+                &task_id,
+                TaskStatus::Ready,
+                None,
+                actor("human:lead"),
+                t0.checked_add_secs(11).unwrap(),
+            )
+            .unwrap();
+        store_dmg
+            .claim_task(ClaimTaskInput {
+                task_id: task_id.clone(),
+                claim_id: ClaimId::new("CLM-missing-row").unwrap(),
+                holder: actor("agent:worker"),
+                lease_ttl_secs: 300,
+                max_claim_age_secs: 1200,
+                identity: ClaimIdentity::default(),
+                now: t0.checked_add_secs(12).unwrap(),
+            })
+            .unwrap();
+        {
+            let conn = Connection::open(dir.path().join(STATE_DB_FILENAME)).unwrap();
+            conn.execute_batch(
+                "PRAGMA foreign_keys = OFF; DELETE FROM claims WHERE claim_id = 'CLM-missing-row';",
+            )
+            .unwrap();
+        }
+        let err = read_timeline_range_readonly(dir.path(), &query).unwrap_err();
+        assert_eq!(
+            err.unavailable_reason(),
+            Some(TimelineUnavailableReason::ProjectionDamaged)
+        );
+    }
+}
+
+#[test]
+fn range_read_enforces_min_bytes_large_timeout_safe_claim_labels_and_question_eligibility() {
+    let tmp = TempDir::new().unwrap();
+    let t0 = ts("2026-12-20T03:00:00Z");
+    let lead = actor("human:lead");
+    let worker = actor("agent:worker-q");
+    let auth = ApprovalAuthority::human_confirmed(lead.clone());
+    let prd_id = PrdId::new("PRD-edge").unwrap();
+    let task_id = TaskId::new("edge:T001").unwrap();
+
+    let store = Store::init(
+        tmp.path(),
+        ProjectId::new("prj-edge-t102").unwrap(),
+        "Edge T102 Project",
+        lead.clone(),
+        t0,
+        EvidenceGatePolicy::default(),
+    )
+    .unwrap();
+    store
+        .create_prd(
+            prd_id.clone(),
+            "Edge PRD".to_owned(),
+            sha256_hex(b"edge"),
+            lead.clone(),
+            t0.checked_add_secs(1).unwrap(),
+        )
+        .unwrap();
+    store
+        .transition_prd(
+            &prd_id,
+            PrdStatus::Reviewed,
+            None,
+            None,
+            lead.clone(),
+            t0.checked_add_secs(2).unwrap(),
+        )
+        .unwrap();
+    store
+        .transition_prd(
+            &prd_id,
+            PrdStatus::Approved,
+            None,
+            Some(&auth),
+            lead.clone(),
+            t0.checked_add_secs(3).unwrap(),
+        )
+        .unwrap();
+    store
+        .create_task(
+            CreateTaskInput {
+                task_id: task_id.clone(),
+                prd_id: prd_id.clone(),
+                title: "Edge check task".to_owned(),
+                acceptance_criteria: vec!["Check edge invariants".to_owned()],
+                verification_contract: VerificationContract {
+                    required_commands: vec!["cargo test".to_owned()],
+                    ..VerificationContract::default()
+                },
+                depends_on: Vec::new(),
+                conflict_files: Vec::new(),
+                conflict_groups: Vec::new(),
+            },
+            lead.clone(),
+            t0.checked_add_secs(4).unwrap(),
+        )
+        .unwrap();
+    store
+        .transition_task(
+            &task_id,
+            TaskStatus::Reviewed,
+            None,
+            lead.clone(),
+            t0.checked_add_secs(5).unwrap(),
+        )
+        .unwrap();
+    store
+        .transition_task(
+            &task_id,
+            TaskStatus::Ready,
+            None,
+            lead,
+            t0.checked_add_secs(6).unwrap(),
+        )
+        .unwrap();
+
+    // Claim with unsafe path-like harness_name and URL-like session_tag -> scrubbed on read.
+    let clm_id = ClaimId::new("CLM-edge-1").unwrap();
+    store
+        .claim_task(ClaimTaskInput {
+            task_id: task_id.clone(),
+            claim_id: clm_id,
+            holder: worker.clone(),
+            lease_ttl_secs: 300,
+            max_claim_age_secs: 1200,
+            identity: ClaimIdentity {
+                harness_name: Some("/usr/local/bin/agent".to_owned()),
+                session_tag: Some("https://example.test/session".to_owned()),
+                ..ClaimIdentity::default()
+            },
+            now: t0.checked_add_secs(7).unwrap(),
+        })
+        .unwrap();
+
+    // Non-blocking question (with working assumption) -> eligibility MUST remain None.
+    store
+        .ask_task_question(AskTaskQuestionInput {
+            task_id: &task_id,
+            question: "Should default limit stay 50?",
+            assumption: Some("Yes, keeping 50 per R003."),
+            session_id: None,
+            actor: worker.clone(),
+            now: t0.checked_add_secs(10).unwrap(),
+        })
+        .unwrap();
+
+    // Blocking question (no working assumption) -> Blocked(OpenQuestion) with blocking_claim_id == None.
+    store
+        .ask_task_question(AskTaskQuestionInput {
+            task_id: &task_id,
+            question: "Confirm retention policy before proceeding?",
+            assumption: None,
+            session_id: None,
+            actor: worker,
+            now: t0.checked_add_secs(12).unwrap(),
+        })
+        .unwrap();
+
+    // 1. max_encoded_bytes == 1 is rejected upfront (empty `[]` requires 2 bytes).
+    let tiny_err = read_timeline_range_readonly(
+        tmp.path(),
+        &TimelineRangeQuery::for_task(prd_id.clone(), task_id.clone()).with_max_encoded_bytes(1),
+    )
+    .unwrap_err();
+    assert!(matches!(
+        tiny_err,
+        TimelineReadError::InvalidQuery {
+            field: "max_encoded_bytes",
+            ..
+        }
+    ));
+
+    // 2. Duration::MAX does not panic (checked deadline + bounded SQLite timeout).
+    let res = read_timeline_range_readonly_with_timeout(
+        tmp.path(),
+        &TimelineRangeQuery::for_task(prd_id, task_id),
+        Duration::MAX,
+    )
+    .unwrap();
+
+    // 3. Path/URL harness_name and session_tag are filtered out of TimelineAttemptRef.
+    let claimed = res
+        .items
+        .iter()
+        .find(|i| i.kind == TimelineItemKind::Claimed)
+        .unwrap();
+    let attempt = claimed.attempt.as_ref().unwrap();
+    assert_eq!(attempt.harness_name, None);
+    assert_eq!(attempt.session_tag, None);
+
+    // 4. Non-blocking question has eligibility == None; blocking question has Blocked with blocking_claim_id == None.
+    let question_items: Vec<_> = res
+        .items
+        .iter()
+        .filter(|i| {
+            i.evidence
+                .iter()
+                .any(|e| e.kind == TimelineEvidenceKind::TaskQuestion)
+        })
+        .collect();
+    assert_eq!(question_items.len(), 2);
+
+    let non_blocking = question_items
+        .iter()
+        .find(|i| i.evidence[0].outcome.as_deref() == Some("non_blocking"))
+        .unwrap();
+    assert_eq!(
+        non_blocking.eligibility, None,
+        "non-blocking question with assumption must not report blocked eligibility"
+    );
+
+    let blocking = question_items
+        .iter()
+        .find(|i| i.evidence[0].outcome.as_deref() == Some("blocking"))
+        .unwrap();
+    let elig = blocking.eligibility.as_ref().unwrap();
+    assert_eq!(elig.observation, EligibilityObservationKind::Blocked);
+    assert_eq!(elig.blockers.len(), 1);
+    assert_eq!(elig.blockers[0].kind, TimelineBlockerKind::OpenQuestion);
+    assert_eq!(
+        elig.blockers[0].blocking_claim_id, None,
+        "OwnerWait blocker must not attribute the task's own claim as blocking_claim_id"
+    );
 }

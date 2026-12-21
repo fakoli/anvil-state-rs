@@ -631,8 +631,9 @@ impl TimelineBlockerRef {
         blocking_claim_id: Option<ClaimId>,
         reason: impl Into<String>,
     ) -> Result<Self, CoreError> {
-        let reason = reason.into();
-        validate_safe_timeline_reason(&reason, "BlockerReason")?;
+        let raw_reason = reason.into();
+        validate_safe_timeline_reason(&raw_reason, "BlockerReason")?;
+        let reason = raw_reason.trim().to_owned();
         if let Some(ref req) = blocking_requirement_id {
             validate_safe_timeline_ref_id(req, "RequirementId")?;
         }
@@ -821,19 +822,19 @@ pub fn validate_git_sha(raw: &str, kind: &'static str) -> Result<(), CoreError> 
 
 /// Validate a short safe timeline reason string (bounded, no control/bidi characters).
 pub fn validate_safe_timeline_reason(raw: &str, kind: &'static str) -> Result<(), CoreError> {
+    if raw.len() > MAX_TIMELINE_REASON_BYTES {
+        return Err(CoreError::InvalidId {
+            kind,
+            value: raw.chars().take(48).collect(),
+            reason: "reason exceeds 256-byte limit",
+        });
+    }
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err(CoreError::InvalidId {
             kind,
             value: raw.to_owned(),
             reason: "reason must not be empty",
-        });
-    }
-    if trimmed.len() > MAX_TIMELINE_REASON_BYTES {
-        return Err(CoreError::InvalidId {
-            kind,
-            value: trimmed.chars().take(48).collect(),
-            reason: "reason exceeds 256-byte limit",
         });
     }
     if trimmed
