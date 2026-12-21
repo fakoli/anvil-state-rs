@@ -249,4 +249,57 @@ mod tests {
             assert_eq!(err.code, "busy");
         }
     }
+
+    #[tokio::test]
+    async fn read_pool_exhaustion_on_one_repo_keeps_503_observable_without_blocking_other_repo() {
+        let pool = Arc::new(ReadOnlyPool::new(1));
+        let busy_root = PathBuf::from(".");
+        let busy_state = PathBuf::from(".");
+        let busy_slot = pool.slot_for("busy-repo", &busy_root, &busy_state);
+        let held_permit = busy_slot.permits.clone().try_acquire_owned();
+        assert!(held_permit.is_ok());
+
+        // Exhausting `busy-repo` must not block another repository's read pool slot.
+        let other_dir = tempfile::tempdir();
+        assert!(other_dir.is_ok());
+        if let Ok(other_dir) = other_dir {
+            let db_path = other_dir.path().join(STATE_DB_FILENAME);
+            let conn = anvil_store::open_connection(&db_path, true);
+            assert!(conn.is_ok());
+            drop(conn);
+
+            let other_res = pool
+                .with_read_tx("other-repo", other_dir.path(), other_dir.path(), |conn| {
+                    let version: i64 = conn
+                        .query_row("PRAGMA user_version", [], |row| row.get(0))
+                        .map_err(|e| {
+                            ApiError::bad_gateway("db_query_failed", e.to_string(), &[])
+                        })?;
+                    Ok(version)
+                })
+                .await;
+            assert!(
+                other_res.is_ok(),
+                "exhausting busy-repo must not block other-repo reads: {other_res:?}"
+            );
+        }
+
+        // First attempt against the exhausted repository must fail with 503 after the bounded wait.
+        let started = std::time::Instant::now();
+        let err = pool
+            .with_read_tx("busy-repo", &busy_root, &busy_state, |_conn| Ok(()))
+            .await;
+        let elapsed = started.elapsed();
+        drop(held_permit);
+
+        assert!(
+            elapsed >= Duration::from_millis(200),
+            "bounded read-pool acquire wait must remain intact (elapsed={elapsed:?})"
+        );
+        assert!(err.is_err());
+        if let Err(err) = err {
+            assert_eq!(err.status, StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(err.code, "busy");
+        }
+    }
 }

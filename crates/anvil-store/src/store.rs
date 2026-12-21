@@ -357,6 +357,18 @@ pub struct ClaimPreparation {
     live: bool,
 }
 
+impl Drop for ClaimPreparation {
+    fn drop(&mut self) {
+        // A concurrent Unix `fork()` can keep this open file description alive until
+        // `exec()`, so closing the parent's fd alone does not release `flock(LOCK_EX)`.
+        #[allow(
+            clippy::let_underscore_must_use,
+            reason = "best-effort explicit unlock in Drop cannot propagate I/O errors"
+        )]
+        let _ = self._file.unlock();
+    }
+}
+
 impl ClaimPreparation {
     /// Recheck preview state after Git preparation, under the writer lock.
     pub fn require_unchanged(&mut self, expected: ClaimPrecondition) {
@@ -393,6 +405,19 @@ enum ClaimPlan {
 
 pub(crate) struct SidecarLockGuard {
     _file: File,
+}
+
+impl Drop for SidecarLockGuard {
+    fn drop(&mut self) {
+        // A concurrent Unix `fork()` (e.g. `Command::process_group(0)` in another thread)
+        // duplicates this open file description until `exec()`. Explicitly unlock before
+        // closing the parent's fd so `flock(LOCK_EX)` releases immediately on Drop.
+        #[allow(
+            clippy::let_underscore_must_use,
+            reason = "best-effort explicit unlock in Drop cannot propagate I/O errors"
+        )]
+        let _ = self._file.unlock();
+    }
 }
 
 pub(crate) fn acquire_sidecar_lock(state_dir: &Path) -> Result<SidecarLockGuard, StoreError> {
@@ -9337,5 +9362,25 @@ mod batch_unit_tests {
         assert_eq!(fs::read(store.events_log_path()).unwrap(), initial_bytes);
         assert!(store.list_prds().unwrap().is_empty());
         assert_eq!(store.verify_head_parity().unwrap().0, 1);
+    }
+
+    #[test]
+    fn sidecar_lock_drop_unlocks_even_when_open_file_description_is_duplicated() {
+        let dir = tempfile::tempdir().unwrap();
+        let guard = acquire_sidecar_lock(dir.path()).unwrap();
+        // Simulate a concurrent Unix `fork()` duplicating the open file description of
+        // `state.lock` before `exec()` closes `O_CLOEXEC` descriptors.
+        let inherited = guard._file.try_clone().unwrap();
+        drop(guard);
+
+        let probe = OpenOptions::new()
+            .read(true)
+            .open(dir.path().join(STATE_LOCK_FILENAME))
+            .unwrap();
+        probe
+            .try_lock_shared()
+            .expect("SidecarLockGuard::drop must explicitly unlock state.lock even if a duplicated descriptor outlives drop");
+        probe.unlock().unwrap();
+        drop(inherited);
     }
 }

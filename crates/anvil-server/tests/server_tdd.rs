@@ -248,10 +248,16 @@ async fn connect_sse(addr: SocketAddr, path: &str) -> SseClient {
         .read_line(&mut status_line)
         .await
         .expect("read status line");
-    assert!(
-        status_line.starts_with("HTTP/1.1 200"),
-        "expected HTTP 200 for SSE, got {status_line:?}"
-    );
+    if !status_line.starts_with("HTTP/1.1 200") {
+        let mut diag = String::new();
+        #[allow(
+            clippy::let_underscore_must_use,
+            reason = "best-effort diagnostic read before panicking on non-200 SSE status"
+        )]
+        let _ = tokio::time::timeout(Duration::from_millis(250), reader.read_to_string(&mut diag))
+            .await;
+        panic!("expected HTTP 200 for SSE, got {status_line:?} (path={path}, details={diag:?})");
+    }
     loop {
         let mut hdr = String::new();
         reader.read_line(&mut hdr).await.expect("read header");
@@ -926,6 +932,21 @@ async fn server_tdd_sse_busy_repo_preserves_last_sample_and_recovers_by_polling(
     .expect("response");
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
     assert!(response.headers().contains_key(header::RETRY_AFTER));
+    let (_, busy_err): (_, ApiV2ErrorEnvelope) = read_json(response).await;
+    assert_eq!(busy_err.error.code, "frontier_busy");
+
+    // While `busy` remains locked, opening a new stream scoped to `other` must succeed on
+    // the first attempt and deliver `other`'s updates independently without duplicates.
+    let mut other_sse = connect_sse(
+        addr,
+        &format!("/api/v2/events?repository_id={}", other.enrolled.id),
+    )
+    .await;
+    let (other_ev0, other_hello) = read_next_sse_event(&mut other_sse, timeout).await;
+    assert_eq!(other_ev0, "hello");
+    assert_eq!(other_hello.repositories.len(), 1);
+    check(&other_hello, &other, 5);
+
     let review = |repo: &SeededRepo| {
         Store::open(&repo.state_dir)
             .expect("store")
@@ -947,6 +968,16 @@ async fn server_tdd_sse_busy_repo_preserves_last_sample_and_recovers_by_polling(
         sample(&changed, &other).state_revision_tag,
         sample(&hello, &other).state_revision_tag
     );
+    let (other_ev1, other_changed) = read_next_sse_event(&mut other_sse, timeout).await;
+    assert_eq!(other_ev1, "frontier");
+    assert_eq!(other_changed.repositories.len(), 1);
+    check(&other_changed, &other, 6);
+    assert_eq!(
+        sse_data_within(&mut other_sse, Duration::from_millis(250)).await,
+        None,
+        "other-repo filtered stream emitted duplicate frontier frame"
+    );
+    drop(other_sse);
 
     // Roll back the simulated partial write and make a real one with
     // notifications disabled. The first result must already be readable.
@@ -5728,4 +5759,206 @@ async fn t138_empty_path_startup_completes_readonly_requests_without_execution_r
     );
     let _inspection: TaskInspectionResponseV2 =
         serde_json::from_value(inspection_raw).expect("valid TaskInspectionResponseV2");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn server_tdd_sse_startup_does_not_503_under_concurrent_subprocess_forks() {
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command, Stdio};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    // Reproduce the macOS/Unix parallel-suite 503 race: another thread in the same
+    // process spawns child subprocesses with `process_group(0)` (using `fork()` + `exec()`)
+    // while `SeededRepo::new` acquires and drops `SidecarLockGuard` on `state.lock` right
+    // before opening `/api/v2/events` over loopback.
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut spawners = Vec::new();
+    for _ in 0..4 {
+        let stop_flag = Arc::clone(&stop);
+        spawners.push(std::thread::spawn(move || {
+            while !stop_flag.load(Ordering::Relaxed) {
+                let mut cmd = Command::new("git");
+                cmd.arg("--version")
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .process_group(0);
+                if let Ok(mut child) = cmd.spawn() {
+                    #[allow(
+                        clippy::let_underscore_must_use,
+                        reason = "best-effort wait on concurrent git probe child in stress loop"
+                    )]
+                    let _ = child.wait();
+                }
+            }
+        }));
+    }
+
+    let seeded = SeededRepo::new("fork-sse", "fork-sse-proj");
+    let settings = TempDir::new().expect("settings");
+    let mut cfg = ServerConfig::loopback(settings.path().join("settings.yaml"));
+    cfg.repositories = vec![seeded.enrolled.clone()];
+    cfg.enable_fs_watcher = false;
+    cfg.frontier_rescan_interval = Duration::from_secs(60);
+    cfg.max_sse_connections = 128;
+    let bound = AnvilServer::new(cfg)
+        .expect("server")
+        .bind_loopback()
+        .await
+        .expect("bind");
+    let addr = bound.local_addr();
+    let router = bound.router();
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let server_handle = tokio::spawn(async move {
+        #[allow(
+            clippy::let_underscore_must_use,
+            reason = "background test server exits on shutdown signal"
+        )]
+        let _ = bound
+            .serve_with_graceful_shutdown(async move {
+                #[allow(
+                    clippy::let_underscore_must_use,
+                    reason = "shutdown signal resolves on send or sender drop"
+                )]
+                let _ = shutdown_rx.await;
+            })
+            .await;
+    });
+    let store = Store::open(&seeded.state_dir).expect("open store");
+    let prd_id = PrdId::new("PRD-default").expect("prd");
+
+    for iter in 0..150 {
+        store
+            .create_task(
+                CreateTaskInput {
+                    task_id: TaskId::new(format!("T{:03}", iter + 2)).expect("task id"),
+                    prd_id: prd_id.clone(),
+                    title: format!("fork-sse title {iter}"),
+                    acceptance_criteria: vec!["Works".to_owned()],
+                    conflict_files: Vec::new(),
+                    conflict_groups: Vec::new(),
+                    depends_on: Vec::new(),
+                    verification_contract: VerificationContract::default(),
+                },
+                seeded.actor.clone(),
+                Timestamp::now(),
+            )
+            .expect("create task");
+        if iter % 15 == 0 {
+            let mut sse = connect_sse(addr, "/api/v2/events").await;
+            let (ev, hello) = read_next_sse_event(&mut sse, Duration::from_secs(3)).await;
+            assert_eq!(ev, "hello");
+            assert_eq!(hello.repositories.len(), 1);
+            assert!(hello.repositories[0].available);
+            drop(sse);
+        } else {
+            let resp = router
+                .clone()
+                .oneshot(get_req_port("/api/v2/events", addr.port()))
+                .await
+                .expect("sse response");
+            let status = resp.status();
+            if status != StatusCode::OK {
+                let bytes = resp
+                    .into_body()
+                    .collect()
+                    .await
+                    .expect("collect body")
+                    .to_bytes();
+                stop.store(true, Ordering::Relaxed);
+                for h in spawners {
+                    #[allow(
+                        clippy::let_underscore_must_use,
+                        reason = "best-effort background spawner join during panic teardown"
+                    )]
+                    let _ = h.join();
+                }
+                panic!(
+                    "iter {iter}: expected HTTP 200 for /api/v2/events after Store write under concurrent forks, got {status}: {}",
+                    String::from_utf8_lossy(&bytes)
+                );
+            }
+        }
+    }
+
+    stop.store(true, Ordering::Relaxed);
+    for h in spawners {
+        #[allow(
+            clippy::let_underscore_must_use,
+            reason = "best-effort background spawner join during teardown"
+        )]
+        let _ = h.join();
+    }
+    #[allow(
+        clippy::let_underscore_must_use,
+        reason = "best-effort test server shutdown signal"
+    )]
+    let _ = shutdown_tx.send(());
+    #[allow(
+        clippy::let_underscore_must_use,
+        reason = "best-effort test server join during teardown"
+    )]
+    let _ = server_handle.await;
+}
+
+#[tokio::test]
+async fn server_tdd_read_pool_and_sse_connection_exhaustion_remain_observable_as_503() {
+    let seeded = SeededRepo::new("exhaust-repo", "exhaust-proj");
+    let settings_dir = TempDir::new().expect("settings dir");
+    let mut cfg = ServerConfig::loopback(settings_dir.path().join("settings.yaml"));
+    cfg.repositories = vec![seeded.enrolled.clone()];
+    cfg.max_sse_connections = 1;
+    let bound = AnvilServer::new(cfg)
+        .expect("server")
+        .bind_loopback()
+        .await
+        .expect("bind");
+    let addr = bound.local_addr();
+    let router = bound.router();
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let server_handle = tokio::spawn(async move {
+        #[allow(
+            clippy::let_underscore_must_use,
+            reason = "background test server exits on shutdown signal"
+        )]
+        let _ = bound
+            .serve_with_graceful_shutdown(async move {
+                #[allow(
+                    clippy::let_underscore_must_use,
+                    reason = "shutdown signal resolves on send or sender drop"
+                )]
+                let _ = shutdown_rx.await;
+            })
+            .await;
+    });
+
+    // Hold the sole SSE connection slot so genuine saturation is observable on the first attempt.
+    let mut first = connect_sse(addr, "/api/v2/events").await;
+    let (ev, _) = read_next_sse_event(&mut first, Duration::from_secs(3)).await;
+    assert_eq!(ev, "hello");
+
+    let (status, err): (_, ApiV2ErrorEnvelope) = read_json(
+        router
+            .clone()
+            .oneshot(get_req_port("/api/v2/events", addr.port()))
+            .await
+            .expect("second sse response"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(err.error.code, "too_many_connections");
+
+    drop(first);
+    #[allow(
+        clippy::let_underscore_must_use,
+        reason = "best-effort test server shutdown signal"
+    )]
+    let _ = shutdown_tx.send(());
+    #[allow(
+        clippy::let_underscore_must_use,
+        reason = "best-effort test server join during teardown"
+    )]
+    let _ = server_handle.await;
 }
