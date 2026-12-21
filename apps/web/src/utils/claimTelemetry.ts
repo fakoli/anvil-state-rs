@@ -7,12 +7,37 @@ export type ClaimTelemetryFields = Pick<
   | "claim_id"
   | "claimed_by"
   | "session_id"
+  | "host_id"
   | "lease_expires_at"
   | "last_heartbeat_at"
   | "last_renewed_at"
   | "renewal_count"
   | "latest_progress_phase"
 >;
+
+export function normalizeHostId(hostId?: string | null): string | null {
+  if (typeof hostId !== "string") {
+    return null;
+  }
+  const trimmed = hostId.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+export function formatActorAttribution(actor: string, hostId?: string | null): string {
+  const normalizedHost = normalizeHostId(hostId);
+  return normalizedHost ? `${actor} @ ${normalizedHost}` : actor;
+}
+
+export function collectDistinctHostIds(values: Array<string | null | undefined>): string[] {
+  const unique = new Set<string>();
+  for (const raw of values) {
+    const normalized = normalizeHostId(raw);
+    if (normalized) {
+      unique.add(normalized);
+    }
+  }
+  return Array.from(unique).sort((a, b) => a.localeCompare(b));
+}
 
 export interface LeaseCountdown {
   label: string;
@@ -97,9 +122,11 @@ export function formatShortTimestamp(iso?: string | null): string {
 
 export function buildClaimTooltip(telemetry: ClaimTelemetryFields, nowMs = Date.now()): string {
   const lease = formatRemainingLease(telemetry.lease_expires_at, nowMs);
+  const hostId = normalizeHostId(telemetry.host_id);
   const parts = [
-    `Claim ${telemetry.claim_id} by ${telemetry.claimed_by}`,
+    `Claim ${telemetry.claim_id} by ${formatActorAttribution(telemetry.claimed_by, hostId)}`,
     telemetry.session_id ? `session: ${telemetry.session_id}` : null,
+    hostId ? `host: ${hostId}` : null,
     `lease: ${lease.label}`,
     `renewed: ${telemetry.renewal_count}x`,
     telemetry.last_renewed_at

@@ -7,6 +7,7 @@ import type {
 } from "../api/schema.generated";
 import { isWebTaskAction } from "../api/snapshotTypes";
 import { buildTaskDraftKey, useLocalDraft } from "../hooks/useLocalDraft";
+import { formatActorAttribution, normalizeHostId } from "../utils/claimTelemetry";
 import { ClaimTelemetryStrip } from "./ClaimTelemetryStrip";
 import { MarkdownPreview } from "./MarkdownPreview";
 import { ReviewCockpit } from "./ReviewCockpit";
@@ -243,6 +244,11 @@ export function TaskEditor({
   const attemptCurrent = asRecord(inspection.attempt_view.current);
   const attemptHistory = asRecord(inspection.attempt_view.history);
   const activeClaim = asRecord(attemptCurrent?.claim);
+  const attemptRecords = Array.isArray(inspection.attempt_view.attempts)
+    ? inspection.attempt_view.attempts
+        .map(asRecord)
+        .filter((r): r is Record<string, unknown> => r !== null)
+    : [];
   const historyEvents = Array.isArray(attemptHistory?.events)
     ? attemptHistory.events.map(asRecord).filter((r): r is Record<string, unknown> => r !== null)
     : [];
@@ -559,15 +565,21 @@ export function TaskEditor({
                   <div>
                     <strong>Active Claim:</strong>{" "}
                     <code>{effectiveClaimTelemetry.claim_id}</code> by{" "}
-                    {effectiveClaimTelemetry.claimed_by} ({effectiveClaimTelemetry.renewal_count}x
-                    renewed)
+                    {formatActorAttribution(
+                      effectiveClaimTelemetry.claimed_by,
+                      effectiveClaimTelemetry.host_id,
+                    )}{" "}
+                    ({effectiveClaimTelemetry.renewal_count}x renewed)
                   </div>
                 ) : (
                   activeClaim && (
                     <div>
                       <strong>Active Claim:</strong>{" "}
                       <code>{asString(activeClaim.id, "claimed")}</code> by{" "}
-                      {asString(activeClaim.claimed_by, "operator")}
+                      {formatActorAttribution(
+                        asString(activeClaim.claimed_by, "operator"),
+                        asString(activeClaim.host_id) || asString(attemptCurrent?.host_id) || null,
+                      )}
                     </div>
                   )
                 )}
@@ -596,20 +608,98 @@ export function TaskEditor({
               </section>
             )}
 
+            {attemptRecords.length > 0 && (
+              <section className="cockpit-section" aria-label="Evidence Attempts">
+                <h3 className="inbox-section-title">
+                  Evidence Attempts ({attemptRecords.length})
+                </h3>
+                <ul className="proof-list">
+                  {attemptRecords.map((att, idx) => {
+                    const attClaimId = asString(att.claim_id);
+                    const currentClaimId =
+                      effectiveClaimTelemetry?.claim_id ?? asString(attemptCurrent?.claim_id);
+                    const matchesCurrentClaim =
+                      Boolean(attClaimId) && Boolean(currentClaimId) && attClaimId === currentClaimId;
+                    const attHost =
+                      normalizeHostId(asString(att.host_id)) ??
+                      (matchesCurrentClaim
+                        ? normalizeHostId(
+                            effectiveClaimTelemetry?.host_id ?? asString(attemptCurrent?.host_id),
+                          )
+                        : null);
+                    const explicitActor = asString(att.actor);
+                    const attActor =
+                      explicitActor ||
+                      (matchesCurrentClaim
+                        ? effectiveClaimTelemetry?.claimed_by ||
+                          asString(attemptCurrent?.holder)
+                        : "");
+                    const attBadgeLabel = attActor
+                      ? formatActorAttribution(attActor, attHost)
+                      : attHost;
+                    const passed = att.passed === true;
+                    return (
+                      <li
+                        key={asString(att.attempt_id, String(idx))}
+                        className="proof-row"
+                      >
+                        <code className="proof-cmd">{asString(att.command, "command")}</code>
+                        <span className="inbox-item-meta">
+                          {attHost && attBadgeLabel && (
+                            <span
+                              className="claim-chip claim-chip-host"
+                              data-testid="attempt-host-badge"
+                            >
+                              {attBadgeLabel}
+                            </span>
+                          )}
+                          <span className={`verdict-pill ${passed ? "is-pass" : "is-danger"}`}>
+                            {passed ? "passed" : "failed"}
+                          </span>
+                        </span>
+                      </li>
+                    );
+                  })}
+                </ul>
+              </section>
+            )}
+
             <section className="cockpit-section" aria-label="Activity History">
               <h3 className="inbox-section-title">Recent Activity</h3>
               {historyEvents.length === 0 ? (
                 <p className="pane-muted">No recent transition events recorded in attempt view.</p>
               ) : (
                 <ul className="proof-list">
-                  {historyEvents.map((evt, idx) => (
-                    <li key={idx} className="proof-row">
-                      <span>{asString(evt.action, "event")}</span>
-                      <span className="pane-muted">
-                        {asString(evt.actor, "")} {asString(evt.timestamp, "")}
-                      </span>
-                    </li>
-                  ))}
+                  {historyEvents.map((evt, idx) => {
+                    const evtHost =
+                      normalizeHostId(asString(evt.host_id)) ??
+                      (asString(evt.claim_id) &&
+                      asString(evt.claim_id) === asString(attemptCurrent?.claim_id)
+                        ? normalizeHostId(asString(attemptCurrent?.host_id))
+                        : null);
+                    const evtActor = asString(evt.actor, "");
+                    const attributedActor = evtActor
+                      ? formatActorAttribution(evtActor, evtHost)
+                      : evtHost ?? "";
+                    return (
+                      <li key={idx} className="proof-row">
+                        <span>{asString(evt.action, "event")}</span>
+                        <span className="pane-muted">
+                          {evtHost ? (
+                            <span
+                              className="claim-chip claim-chip-host"
+                              data-testid="timeline-host-badge"
+                            >
+                              {attributedActor}
+                            </span>
+                          ) : (
+                            attributedActor
+                          )}{" "}
+                          {asString(evt.timestamp, "")}
+                        </span>
+                      </li>
+                    );
+                  })}
                 </ul>
               )}
             </section>

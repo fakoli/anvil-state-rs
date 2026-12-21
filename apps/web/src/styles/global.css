@@ -529,6 +529,7 @@ textarea {
 
 .prd-select,
 .task-filter-input,
+.host-filter-select,
 .move-select,
 .modal-input {
   background: var(--bg-input);
@@ -1633,6 +1634,18 @@ textarea {
 .claim-chip-actor {
   color: var(--ink-primary);
   border-color: var(--border-strong);
+}
+
+.claim-chip-host {
+  color: var(--ink-primary);
+  border-color: var(--accent);
+}
+
+.lens-header-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--space-xs);
+  flex-wrap: wrap;
 }
 
 .claim-chip-harness {
