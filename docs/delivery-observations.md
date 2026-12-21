@@ -61,63 +61,12 @@ negative durations.
 
 ## Synthetic writer example
 
-The following standalone Python example emits a valid synthetic two-line
+The following standalone shell snippet writes a valid synthetic two-line
 `anvil.observations.v1` JSONL file for local coordinator analysis:
 
-```python
-import json
-
-records = [
-    {
-        "schema_version": 1,
-        "observation_id": "obs-dispatch-001",
-        "project_id": "prj-demo-timeline",
-        "kind": "dispatch",
-        "source": "codex-harness",
-        "run_id": "run-demo-01",
-        "task_attempts": [
-            {
-                "task_id": "T001",
-                "claim_id": "CLM-000000000001",
-                "generation": 1,
-            }
-        ],
-        "head_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-        "queued_at": "2026-12-20T10:00:00Z",
-        "started_at": "2026-12-20T10:00:05Z",
-        "finished_at": "2026-12-20T10:01:05Z",
-        "outcome": "passed",
-        "agent_role": "implementer",
-        "harness": "codex",
-        "slot_capacity": {"used_slots": 2, "max_slots": 4},
-        "token_delta": {
-            "input_tokens": 1200,
-            "cached_input_tokens": 400,
-            "output_tokens": 300,
-        },
-    },
-    {
-        "schema_version": 1,
-        "observation_id": "obs-review-r1",
-        "project_id": "prj-demo-timeline",
-        "kind": "review_attempt",
-        "source": "anvil-review",
-        "run_id": "run-rev-01",
-        "task_attempts": [{"task_id": "T001"}],
-        "head_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-        "queued_at": "2026-12-20T10:01:10Z",
-        "started_at": "2026-12-20T10:01:15Z",
-        "finished_at": "2026-12-20T10:02:00Z",
-        "outcome": "changes_requested",
-        "review_stage": "verifier_judge",
-        "review_round": 1,
-        "finding_ids": ["F001"],
-        "case_id": "case-pr-221",
-        "pr_number": 221,
-    },
-]
-
-with open("observations.jsonl", "w", encoding="utf-8") as handle:
-    for row in records:
-        handle.write(json.dumps(row, separators=(",", ":")) + "\n")
+```sh
+cat <<'EOF' > observations.jsonl
+{"schema_version":1,"observation_id":"obs-dispatch-001","project_id":"prj-demo-timeline","kind":"dispatch","source":"codex-harness","run_id":"run-demo-01","task_attempts":[{"task_id":"T001","claim_id":"CLM-000000000001","generation":1}],"head_sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","queued_at":"2026-12-20T10:00:00Z","started_at":"2026-12-20T10:00:05Z","finished_at":"2026-12-20T10:01:05Z","outcome":"passed","agent_role":"implementer","harness":"codex","slot_capacity":{"used_slots":2,"max_slots":4},"token_delta":{"input_tokens":1200,"cached_input_tokens":400,"output_tokens":300}}
+{"schema_version":1,"observation_id":"obs-review-r1","project_id":"prj-demo-timeline","kind":"review_attempt","source":"anvil-review","run_id":"run-rev-01","task_attempts":[{"task_id":"T001"}],"head_sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","queued_at":"2026-12-20T10:01:10Z","started_at":"2026-12-20T10:01:15Z","finished_at":"2026-12-20T10:02:00Z","outcome":"changes_requested","review_stage":"verifier_judge","review_round":1,"finding_ids":["F001"],"case_id":"case-pr-221","pr_number":221}
+EOF
 ```
