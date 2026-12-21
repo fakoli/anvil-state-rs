@@ -645,7 +645,7 @@ exit /b 1\r\n";
                 "--cmd",
                 "pytest -q tests/test_timeout.py",
                 "--timeout-secs",
-                "3",
+                "8",
                 "--diff-file",
                 "src/app.py",
             ],

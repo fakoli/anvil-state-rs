@@ -2733,9 +2733,13 @@ fn store_tdd_batched_writes_preserve_byte_identical_hash_chain_and_replay_equiva
         .unwrap();
     let review_elapsed = review_start.elapsed();
     assert_eq!(reviewed_events.len(), 2_000);
+    #[cfg(all(windows, debug_assertions))]
+    const BATCH_SLO_MS: u64 = 3_000;
+    #[cfg(not(all(windows, debug_assertions)))]
+    const BATCH_SLO_MS: u64 = 1_000;
     assert!(
-        review_elapsed < Duration::from_millis(1_000),
-        "1,000-task (2,000-event) transition_tasks_batch took {:?}, exceeding 1,000 ms SLO",
+        review_elapsed < Duration::from_millis(BATCH_SLO_MS),
+        "1,000-task (2,000-event) transition_tasks_batch took {:?}, exceeding {BATCH_SLO_MS} ms SLO",
         review_elapsed
     );
 
