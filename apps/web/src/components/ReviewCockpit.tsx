@@ -6,7 +6,7 @@ import type {
   TaskProofCheckItemV2,
   TaskProofSummaryV2,
 } from "../api/schema.generated";
-import { formatActorAttribution, normalizeHostId } from "../utils/claimTelemetry";
+import { normalizeHostId } from "../utils/claimTelemetry";
 import { ClaimTelemetryStrip } from "./ClaimTelemetryStrip";
 import { MergeCheckPanel } from "./MergeCheckPanel";
 
@@ -276,11 +276,7 @@ export function ReviewCockpit({
                           className="claim-chip claim-chip-host"
                           data-testid="proof-check-host-badge"
                         >
-                          {formatActorAttribution(
-                            claimTelemetry?.claimed_by ??
-                              asString(attemptCurrent?.holder, "agent"),
-                            check.host_id,
-                          )}
+                          {normalizeHostId(check.host_id)}
                         </span>
                       )}
                       {check.test_count != null && <span>{check.test_count} tests</span>}

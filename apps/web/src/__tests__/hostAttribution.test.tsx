@@ -361,7 +361,10 @@ describe("Host attribution badges and filters (v0.7-central-hub:T009)", () => {
     );
 
     expect(screen.getByTestId("proof-check-host-badge").textContent).toBe(
-      "codex @ workstation-alpha",
+      "workstation-alpha",
+    );
+    expect(screen.getByTestId("proof-check-host-badge").textContent).not.toContain(
+      "codex",
     );
     unmount();
 
@@ -393,6 +396,15 @@ describe("Host attribution badges and filters (v0.7-central-hub:T009)", () => {
           reviews: [],
         },
         attempts: [
+          {
+            attempt_id: "ATT-0",
+            claim_id: "CLM-PRIOR",
+            command: "cargo test -p anvil-core --old",
+            passed: false,
+            duration_ms: 190,
+            host_id: "laptop-beta",
+            recorded_at: "2026-12-20T09:00:00Z",
+          },
           {
             attempt_id: "ATT-1",
             claim_id: "CLM-100",
@@ -434,9 +446,13 @@ describe("Host attribution badges and filters (v0.7-central-hub:T009)", () => {
     fireEvent.click(screen.getByRole("tab", { name: "Versions & Activity" }));
 
     const attemptsSection = screen.getByLabelText("Evidence Attempts");
-    expect(within(attemptsSection).getByTestId("attempt-host-badge").textContent).toBe(
-      "codex @ workstation-alpha",
-    );
+    const attemptBadges = within(attemptsSection).getAllByTestId("attempt-host-badge");
+    expect(attemptBadges).toHaveLength(2);
+    // Historical attempt from a prior claim renders host-only (never misattributed to new claimant).
+    expect(attemptBadges[0]?.textContent).toBe("laptop-beta");
+    expect(attemptBadges[0]?.textContent).not.toContain("codex");
+    // Current claim's attempt renders actor @ host_id.
+    expect(attemptBadges[1]?.textContent).toBe("codex @ workstation-alpha");
 
     const historySection = screen.getByLabelText("Activity History");
     expect(within(historySection).getByTestId("timeline-host-badge").textContent).toBe(

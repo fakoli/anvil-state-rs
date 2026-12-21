@@ -615,15 +615,28 @@ export function TaskEditor({
                 </h3>
                 <ul className="proof-list">
                   {attemptRecords.map((att, idx) => {
+                    const attClaimId = asString(att.claim_id);
+                    const currentClaimId =
+                      effectiveClaimTelemetry?.claim_id ?? asString(attemptCurrent?.claim_id);
+                    const matchesCurrentClaim =
+                      Boolean(attClaimId) && Boolean(currentClaimId) && attClaimId === currentClaimId;
                     const attHost =
                       normalizeHostId(asString(att.host_id)) ??
-                      (asString(att.claim_id) === asString(attemptCurrent?.claim_id)
-                        ? normalizeHostId(asString(attemptCurrent?.host_id))
+                      (matchesCurrentClaim
+                        ? normalizeHostId(
+                            effectiveClaimTelemetry?.host_id ?? asString(attemptCurrent?.host_id),
+                          )
                         : null);
+                    const explicitActor = asString(att.actor);
                     const attActor =
-                      asString(att.actor) ||
-                      effectiveClaimTelemetry?.claimed_by ||
-                      asString(attemptCurrent?.holder, "agent");
+                      explicitActor ||
+                      (matchesCurrentClaim
+                        ? effectiveClaimTelemetry?.claimed_by ||
+                          asString(attemptCurrent?.holder)
+                        : "");
+                    const attBadgeLabel = attActor
+                      ? formatActorAttribution(attActor, attHost)
+                      : attHost;
                     const passed = att.passed === true;
                     return (
                       <li
@@ -632,12 +645,12 @@ export function TaskEditor({
                       >
                         <code className="proof-cmd">{asString(att.command, "command")}</code>
                         <span className="inbox-item-meta">
-                          {attHost && (
+                          {attHost && attBadgeLabel && (
                             <span
                               className="claim-chip claim-chip-host"
                               data-testid="attempt-host-badge"
                             >
-                              {formatActorAttribution(attActor, attHost)}
+                              {attBadgeLabel}
                             </span>
                           )}
                           <span className={`verdict-pill ${passed ? "is-pass" : "is-danger"}`}>

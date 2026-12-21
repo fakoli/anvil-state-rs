@@ -1991,12 +1991,10 @@ test.describe.serial("Anvil Workbench v2 Live Rust E2E Journeys (J01–J14)", ()
     await leftHostFilter.selectOption("");
     await expect(page.getByText("Build request middleware")).toBeVisible();
 
-    // 2. Task inspection shows `actor @ host_id` on proof checks, evidence attempts, and timeline events.
+    // 2. Task inspection shows host-only on proof checks and `actor @ host_id` on current claim's evidence attempts and timeline events.
     await page.getByRole("button", { name: /Build request middleware/i }).click();
     await page.getByRole("tab", { name: "Review & Evidence" }).click();
-    await expect(page.getByTestId("proof-check-host-badge")).toContainText(
-      `${meta.actor} @ workstation-alpha`,
-    );
+    await expect(page.getByTestId("proof-check-host-badge")).toHaveText("workstation-alpha");
     await page.getByRole("tab", { name: "Versions & Activity" }).click();
     await expect(page.getByTestId("attempt-host-badge")).toContainText(
       `${meta.actor} @ workstation-alpha`,
