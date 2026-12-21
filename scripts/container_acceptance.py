@@ -222,6 +222,20 @@ class DockerClient:
         payload = proc.stdout.decode("utf-8", errors="replace")
         return compute_canonical_image_digest(payload)
 
+    def inspect_image_platform(self, image_ref: str) -> str:
+        proc = self.run(
+            ["image", "inspect", "--format", "{{.Os}}/{{.Architecture}}", image_ref],
+            timeout=15.0,
+            check=True,
+        )
+        platform_str = proc.stdout.decode("utf-8", errors="replace").strip().lower()
+        if not platform_str or "/" not in platform_str:
+            raise RuntimeError(f"docker image inspect returned invalid platform payload: {platform_str!r}")
+        os_part, arch_part = platform_str.split("/", 1)
+        if os_part == "linux":
+            return normalize_arch(arch_part)
+        return platform_str
+
     def measure_compressed_layers_bytes(self, image_ref: str) -> int:
         """Compute total gzip-compressed layer size from `docker save`."""
         proc = self.run(["save", image_ref], timeout=180.0, check=True)
@@ -947,6 +961,9 @@ def verify_handoff_bundle(
             "schema_version": SCHEMA_VERSION,
             "mode": "verify_handoff",
             "passed": False,
+            "recorded_digests": {},
+            "loaded_digests": {},
+            "evaluation": None,
             "failures": failures,
         }
 
@@ -960,11 +977,32 @@ def verify_handoff_bundle(
         report_path = handoff_dir / f"report-{slug}.json"
         image_tag = f"anvil-rs:qualify-{slug}"
 
-        client.run(["load", "-i", str(tar_path)], timeout=180.0, check=True)
-        recorded = digest_path.read_text(encoding="utf-8").strip()
-        loaded = client.inspect_image_id(image_tag)
+        try:
+            client.run(["load", "-i", str(tar_path)], timeout=180.0, check=True)
+        except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+            failures.append(f"{expected_arch}: docker_load_failed ({tar_path.name}): {exc}")
+            continue
+
+        try:
+            recorded = digest_path.read_text(encoding="utf-8").strip()
+        except (OSError, UnicodeDecodeError) as exc:
+            failures.append(f"{expected_arch}: unreadable {digest_path.name}: {exc}")
+            continue
+
+        try:
+            loaded_platform = client.inspect_image_platform(image_tag)
+            loaded = client.inspect_image_id(image_tag)
+        except (OSError, UnicodeDecodeError, RuntimeError, subprocess.SubprocessError) as exc:
+            failures.append(f"{expected_arch}: docker_inspect_failed ({image_tag}): {exc}")
+            continue
+
         recorded_digests[expected_arch] = recorded
         loaded_digests[expected_arch] = loaded
+
+        if loaded_platform != expected_arch:
+            failures.append(
+                f"{expected_arch}: loaded_platform_mismatch (loaded={loaded_platform!r}, expected={expected_arch!r})"
+            )
 
         if not is_valid_sha256_digest(recorded):
             failures.append(f"{expected_arch}: invalid recorded digest {recorded!r}")
@@ -975,7 +1013,7 @@ def verify_handoff_bundle(
 
         try:
             rep = json.loads(report_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as exc:
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
             failures.append(f"{expected_arch}: unreadable report-{slug}.json: {exc}")
             continue
         if not isinstance(rep, dict):
@@ -1025,7 +1063,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--mode",
-        choices=("smoke", "measure", "evaluate"),
+        choices=("smoke", "measure", "evaluate", "verify-handoff"),
         default="smoke",
         help="Execution mode (default: smoke).",
     )
@@ -1106,6 +1144,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Print the canonical store-agnostic SHA-256 digest for `--image` and exit.",
     )
     parser.add_argument(
+        "--handoff-dir",
+        default="container-qualify",
+        help="Directory containing saved amd64/arm64 tarballs, digests, and reports for `--mode verify-handoff`.",
+    )
+    parser.add_argument(
         "--report-out",
         default=None,
         help="Optional output path to write the structured JSON report.",
@@ -1134,6 +1177,29 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.qualify:
         mode = "evaluate" if args.reports else "measure"
+
+    if mode == "verify-handoff":
+        if not args.expected_git_sha:
+            result = {
+                "schema_version": SCHEMA_VERSION,
+                "mode": "verify_handoff",
+                "passed": False,
+                "recorded_digests": {},
+                "loaded_digests": {},
+                "evaluation": None,
+                "failures": ["--expected-git-sha is required for --mode verify-handoff"],
+            }
+            emit_report(result, args.report_out)
+            return 1
+        docker = DockerClient(docker_bin=args.runtime)
+        result = verify_handoff_bundle(
+            pathlib.Path(args.handoff_dir),
+            expected_git_sha=args.expected_git_sha,
+            docker=docker,
+            expected_fixture_digest=args.expected_fixture_digest,
+        )
+        emit_report(result, args.report_out)
+        return 0 if result["passed"] else 1
 
     if mode == "evaluate":
         if not args.reports:

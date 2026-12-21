@@ -325,6 +325,11 @@ class ContainerAcceptanceTests(unittest.TestCase):
             mock.patch.object(fake, "inspect_image_id", return_value="sha256:" + "a" * 64),
             mock.patch.object(fake, "measure_compressed_layers_bytes", return_value=1),
             mock.patch.object(ca, "detect_git_sha", return_value="1" * 40),
+            mock.patch.object(
+                ca,
+                "collect_runner_specs",
+                return_value={"os": "Linux", "machine": "x86_64", "arch": "linux/amd64"},
+            ),
             mock.patch.object(ca, "seed_synthetic_fixture_in_container", return_value="repo"),
             mock.patch.object(ca, "wait_for_healthz", return_value=(1.0, {})),
             mock.patch.object(ca, "http_get_raw", return_value=(200, {}, b"{}")),

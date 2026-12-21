@@ -254,12 +254,16 @@ class ReleaseGateIsolationTest(unittest.TestCase):
             )
             self.assertFalse(any(name.endswith(".tar") or "image-" in name for name in downloaded_names))
 
-            # Checksum manifest covers only isolated binary archives.
-            sums_lines = [
+            # Checksum manifest covers only isolated binary archives (never container tarballs).
+            expected_sums = [
+                f"{hashlib.sha256(b'fake-windows-archive').hexdigest()}  anvil-rs-0.2.0-x86_64-pc-windows-msvc.zip",
+                f"{hashlib.sha256(b'fake-linux-amd64-archive').hexdigest()}  anvil-rs-0.2.0-x86_64-unknown-linux-gnu.tar.gz",
+            ]
+            actual_sums = [
                 f"{hashlib.sha256((release_assets / name).read_bytes()).hexdigest()}  {name}"
                 for name in downloaded_names
             ]
-            self.assertEqual(len(sums_lines), 2)
+            self.assertEqual(actual_sums, expected_sums)
 
     def test_verify_container_handoff_and_publish_jobs_enforce_cross_channel_isolation(self) -> None:
         self.assertIn("verify-container-handoff", self.jobs)
@@ -268,11 +272,11 @@ class ReleaseGateIsolationTest(unittest.TestCase):
         self.assertEqual(set(handoff["needs"]), {"preflight", "container-qualify"})
         handoff_runs = "\n".join(handoff["runs"])
         for marker in (
-            "docker load -i",
-            "scripts/container_acceptance.py --print-digest",
-            "--reports container-qualify/report-amd64.json container-qualify/report-arm64.json",
+            "scripts/container_acceptance.py",
+            "--mode verify-handoff",
+            "--handoff-dir container-qualify",
             "--expected-git-sha",
-            "--expected-image-digest",
+            "--report-out container-qualify/evaluation.json",
         ):
             self.assertIn(marker, handoff_runs)
         self.assertNotIn("docker/login-action", " ".join(handoff["uses"]))

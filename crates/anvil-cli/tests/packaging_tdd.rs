@@ -2924,11 +2924,9 @@ fn validate_release_container_publish_policy(release_raw: &str) -> Result<(), St
                 );
             }
             if run.contains("scripts/container_acceptance.py")
-                && run.contains("--print-digest")
-                && run.contains("--reports")
+                && run.contains("--mode verify-handoff")
+                && run.contains("--handoff-dir container-qualify")
                 && run.contains("--expected-git-sha")
-                && run.contains("--expected-image-digest")
-                && run.contains("docker load")
                 && !run.contains("{{.Id}}")
             {
                 gate_idx = Some(idx);
@@ -3031,8 +3029,8 @@ fn packaging_tdd_release_container_publish_policy_and_gating_simulation() {
     );
 
     let with_post_rebuild = release_raw.replace(
-        "docker load -i \"container-qualify/image-${arch}.tar\"",
-        "docker build -t anvil-rs:rebuild . && docker load -i \"container-qualify/image-${arch}.tar\"",
+        "--mode verify-handoff",
+        "--mode verify-handoff && docker build -t anvil-rs:rebuild .",
     );
     assert!(
         validate_release_container_publish_policy(&with_post_rebuild).is_err(),

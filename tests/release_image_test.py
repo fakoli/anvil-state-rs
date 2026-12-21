@@ -6,6 +6,8 @@ for `linux/amd64` and `linux/arm64` without touching any external registry.
 
 from __future__ import annotations
 
+import hashlib
+import io
 import json
 import pathlib
 import subprocess
@@ -13,6 +15,7 @@ import sys
 import tempfile
 import unittest
 from typing import Any
+from unittest import mock
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 SCRIPTS_DIR = REPO_ROOT / "scripts"
@@ -91,11 +94,18 @@ def _make_qualify_report(
 
 
 class SimulatedHandoffDocker(ca.DockerClient):
-    """In-memory Docker simulator modeling cross-version `docker save` / `docker load`."""
+    """In-memory Docker simulator modeling cross-version `docker save` / `docker load`.
 
-    def __init__(self) -> None:
+    Each engine version derives a distinct daemon-local `{{.Id}}` on load (matching
+    Docker 28.0.4 vs 29.4.2 store-dependent IDs) while preserving identical
+    `IMAGE_DIGEST_FORMAT` canonical OCI config fields and `{{.Os}}/{{.Architecture}}`.
+    """
+
+    def __init__(self, *, engine_version: str = "29.4.2") -> None:
         super().__init__(docker_bin="docker")
+        self.engine_version = engine_version
         self.loaded_images: dict[str, str] = {}
+        self.loaded_daemon_ids: dict[str, str] = {}
         self.calls: list[list[str]] = []
         self.login_or_push_called = False
 
@@ -113,21 +123,39 @@ class SimulatedHandoffDocker(ca.DockerClient):
             self.login_or_push_called = True
         if args[:2] == ["load", "-i"] and len(args) >= 3:
             tar_path = pathlib.Path(args[2])
-            tar_data = json.loads(tar_path.read_text(encoding="utf-8"))
-            self.loaded_images[tar_data["image_tag"]] = tar_data["inspect_payload"]
+            try:
+                tar_data = json.loads(tar_path.read_text(encoding="utf-8"))
+                image_tag = tar_data["image_tag"]
+                payload = tar_data["inspect_payload"]
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError, KeyError, TypeError) as exc:
+                if check:
+                    raise RuntimeError(f"corrupt tarball {tar_path.name}: {exc}") from exc
+                return subprocess.CompletedProcess(["docker", *args], 1, b"", str(exc).encode("utf-8"))
+            self.loaded_images[image_tag] = payload
+            self.loaded_daemon_ids[image_tag] = (
+                "sha256:" + hashlib.sha256(f"{self.engine_version}:{payload}".encode("utf-8")).hexdigest()
+            )
             return subprocess.CompletedProcess(["docker", *args], 0, b"Loaded image\n", b"")
         if args[:3] == ["image", "inspect", "--format"] and len(args) >= 5:
+            fmt = args[3]
             image_ref = args[4]
             if image_ref not in self.loaded_images:
                 if check:
                     raise RuntimeError(f"image not loaded: {image_ref}")
                 return subprocess.CompletedProcess(["docker", *args], 1, b"", b"No such image")
-            return subprocess.CompletedProcess(
-                ["docker", *args],
-                0,
-                self.loaded_images[image_ref].encode("utf-8"),
-                b"",
-            )
+            payload = self.loaded_images[image_ref]
+            if fmt == "{{.Id}}":
+                return subprocess.CompletedProcess(
+                    ["docker", *args],
+                    0,
+                    (self.loaded_daemon_ids[image_ref] + "\n").encode("utf-8"),
+                    b"",
+                )
+            if fmt == "{{.Os}}/{{.Architecture}}":
+                parts = payload.split("|", 2)
+                plat = f"{parts[0]}/{parts[1]}\n"
+                return subprocess.CompletedProcess(["docker", *args], 0, plat.encode("utf-8"), b"")
+            return subprocess.CompletedProcess(["docker", *args], 0, payload.encode("utf-8"), b"")
         return subprocess.CompletedProcess(["docker", *args], 0, b"", b"")
 
 
@@ -185,17 +213,49 @@ class ReleaseImageHandoffTest(unittest.TestCase):
         handoff_dir = self.tmp / "handoff"
         handoff_dir.mkdir()
         staged = _stage_valid_handoff_dir(handoff_dir)
-        docker = SimulatedHandoffDocker()
+        docker_28 = SimulatedHandoffDocker(engine_version="28.0.4")
+        docker_29 = SimulatedHandoffDocker(engine_version="29.4.2")
 
-        res = ca.verify_handoff_bundle(
-            handoff_dir,
-            expected_git_sha=SAMPLE_GIT_SHA,
-            docker=docker,
+        res_28 = ca.verify_handoff_bundle(handoff_dir, expected_git_sha=SAMPLE_GIT_SHA, docker=docker_28)
+        res_29 = ca.verify_handoff_bundle(handoff_dir, expected_git_sha=SAMPLE_GIT_SHA, docker=docker_29)
+
+        self.assertTrue(res_28["passed"], f"expected Docker 28 handoff pass, got: {res_28['failures']}")
+        self.assertTrue(res_29["passed"], f"expected Docker 29 handoff pass, got: {res_29['failures']}")
+        # Store-dependent daemon .Id differs across Docker 28.0.4 vs 29.4.2, while canonical digest matches.
+        self.assertNotEqual(
+            docker_28.loaded_daemon_ids["anvil-rs:qualify-arm64"],
+            docker_29.loaded_daemon_ids["anvil-rs:qualify-arm64"],
         )
-        self.assertTrue(res["passed"], f"expected handoff pass, got: {res['failures']}")
-        self.assertEqual(res["loaded_digests"]["linux/amd64"], staged["amd64_digest"])
-        self.assertEqual(res["loaded_digests"]["linux/arm64"], staged["arm64_digest"])
-        self.assertFalse(docker.login_or_push_called)
+        self.assertEqual(res_28["loaded_digests"]["linux/arm64"], staged["arm64_digest"])
+        self.assertEqual(res_29["loaded_digests"]["linux/arm64"], staged["arm64_digest"])
+        self.assertEqual(res_29["loaded_digests"]["linux/amd64"], staged["amd64_digest"])
+        self.assertFalse(docker_28.login_or_push_called)
+        self.assertFalse(docker_29.login_or_push_called)
+
+    def test_cli_verify_handoff_mode_emits_report_and_exits_zero_on_valid_bundle(self) -> None:
+        handoff_dir = self.tmp / "cli-handoff"
+        handoff_dir.mkdir()
+        _stage_valid_handoff_dir(handoff_dir)
+        out_path = handoff_dir / "evaluation.json"
+        docker = SimulatedHandoffDocker(engine_version="29.4.2")
+
+        buf = io.StringIO()
+        with mock.patch.object(ca, "DockerClient", return_value=docker), mock.patch.object(sys, "stdout", buf):
+            rc = ca.main(
+                [
+                    "--mode",
+                    "verify-handoff",
+                    "--handoff-dir",
+                    str(handoff_dir),
+                    "--expected-git-sha",
+                    SAMPLE_GIT_SHA,
+                    "--report-out",
+                    str(out_path),
+                ]
+            )
+        self.assertEqual(rc, 0, msg=buf.getvalue())
+        written = json.loads(out_path.read_text(encoding="utf-8"))
+        self.assertTrue(written["passed"])
 
     def test_missing_platform_digest_report_or_tarball_fails_before_login(self) -> None:
         for missing_file in (
@@ -219,9 +279,58 @@ class ReleaseImageHandoffTest(unittest.TestCase):
                     docker=docker,
                 )
                 self.assertFalse(res["passed"])
+                self.assertEqual(res["recorded_digests"], {})
+                self.assertEqual(res["loaded_digests"], {})
+                self.assertIsNone(res["evaluation"])
                 self.assertTrue(any(missing_file in f for f in res["failures"]), res["failures"])
                 self.assertEqual(docker.calls, [], "must fail closed before any docker load/login")
                 self.assertFalse(docker.login_or_push_called)
+
+    def test_corrupt_tarball_or_non_utf8_digest_returns_structured_failure(self) -> None:
+        # Corrupt tarball fails cleanly without uncaught traceback.
+        d_corrupt = self.tmp / "corrupt-tar"
+        d_corrupt.mkdir()
+        _stage_valid_handoff_dir(d_corrupt)
+        (d_corrupt / "image-arm64.tar").write_bytes(b"\x80\x81not-valid-tar")
+        docker1 = SimulatedHandoffDocker()
+        res1 = ca.verify_handoff_bundle(d_corrupt, expected_git_sha=SAMPLE_GIT_SHA, docker=docker1)
+        self.assertFalse(res1["passed"])
+        self.assertTrue(any("docker_load_failed" in f for f in res1["failures"]), res1["failures"])
+
+        # Non-UTF-8 digest file fails cleanly without uncaught UnicodeDecodeError.
+        d_bad_utf8 = self.tmp / "bad-utf8-digest"
+        d_bad_utf8.mkdir()
+        _stage_valid_handoff_dir(d_bad_utf8)
+        (d_bad_utf8 / "image-arm64.digest").write_bytes(b"\xff\xfe\xfd")
+        docker2 = SimulatedHandoffDocker()
+        res2 = ca.verify_handoff_bundle(d_bad_utf8, expected_git_sha=SAMPLE_GIT_SHA, docker=docker2)
+        self.assertFalse(res2["passed"])
+        self.assertTrue(any("unreadable image-arm64.digest" in f for f in res2["failures"]), res2["failures"])
+
+    def test_loaded_oci_platform_mismatch_fails_closed(self) -> None:
+        handoff_dir = self.tmp / "wrong-platform"
+        handoff_dir.mkdir()
+        _stage_valid_handoff_dir(handoff_dir)
+        # Distinct amd64 image placed into arm64 slot with matching digest/report -> must still fail on Os/Arch!
+        wrong_arch_payload = _build_inspect_payload(
+            arch_go="amd64",
+            layers=["sha256:" + ("9" * 64)],
+        )
+        wrong_arch_digest = ca.compute_canonical_image_digest(wrong_arch_payload)
+        (handoff_dir / "image-arm64.tar").write_text(
+            json.dumps({"image_tag": "anvil-rs:qualify-arm64", "inspect_payload": wrong_arch_payload}),
+            encoding="utf-8",
+        )
+        (handoff_dir / "image-arm64.digest").write_text(wrong_arch_digest + "\n", encoding="utf-8")
+        arm_report = json.loads((handoff_dir / "report-arm64.json").read_text(encoding="utf-8"))
+        arm_report["image_digest"] = wrong_arch_digest
+        (handoff_dir / "report-arm64.json").write_text(json.dumps(arm_report), encoding="utf-8")
+
+        docker = SimulatedHandoffDocker()
+        res = ca.verify_handoff_bundle(handoff_dir, expected_git_sha=SAMPLE_GIT_SHA, docker=docker)
+        self.assertFalse(res["passed"])
+        self.assertTrue(any("loaded_platform_mismatch" in f for f in res["failures"]), res["failures"])
+        self.assertFalse(docker.login_or_push_called)
 
     def test_swapped_reports_digests_or_duplicate_platform_image_fail_closed(self) -> None:
         # 1. Swapped report files
