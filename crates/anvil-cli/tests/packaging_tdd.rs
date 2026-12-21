@@ -3028,10 +3028,19 @@ fn packaging_tdd_release_container_publish_policy_and_gating_simulation() {
         "ungated publish-container job must fail release publish audit"
     );
 
-    let with_post_rebuild = release_raw.replace(
-        "--mode verify-handoff",
-        "--mode verify-handoff && docker build -t anvil-rs:rebuild .",
+    let (before_pub, pub_section) = release_raw
+        .split_once("  publish-container:\n")
+        .expect("release.yml must contain publish-container job");
+    let mutated_pub = pub_section.replacen(
+        "--report-out container-qualify/evaluation.json",
+        "--report-out container-qualify/evaluation.json\n          docker build -t anvil-rs:rebuild .",
+        1,
     );
+    assert_ne!(
+        mutated_pub, pub_section,
+        "post-rebuild mutation must apply inside publish-container"
+    );
+    let with_post_rebuild = format!("{before_pub}  publish-container:\n{mutated_pub}");
     assert!(
         validate_release_container_publish_policy(&with_post_rebuild).is_err(),
         "post-check docker build inside publish-container must fail release publish audit"

@@ -6,7 +6,6 @@ for `linux/amd64` and `linux/arm64` without touching any external registry.
 
 from __future__ import annotations
 
-import hashlib
 import io
 import json
 import pathlib
@@ -94,18 +93,11 @@ def _make_qualify_report(
 
 
 class SimulatedHandoffDocker(ca.DockerClient):
-    """In-memory Docker simulator modeling cross-version `docker save` / `docker load`.
+    """In-memory Docker simulator modeling `docker load` and OCI config `image inspect`."""
 
-    Each engine version derives a distinct daemon-local `{{.Id}}` on load (matching
-    Docker 28.0.4 vs 29.4.2 store-dependent IDs) while preserving identical
-    `IMAGE_DIGEST_FORMAT` canonical OCI config fields and `{{.Os}}/{{.Architecture}}`.
-    """
-
-    def __init__(self, *, engine_version: str = "29.4.2") -> None:
+    def __init__(self) -> None:
         super().__init__(docker_bin="docker")
-        self.engine_version = engine_version
         self.loaded_images: dict[str, str] = {}
-        self.loaded_daemon_ids: dict[str, str] = {}
         self.calls: list[list[str]] = []
         self.login_or_push_called = False
 
@@ -127,14 +119,14 @@ class SimulatedHandoffDocker(ca.DockerClient):
                 tar_data = json.loads(tar_path.read_text(encoding="utf-8"))
                 image_tag = tar_data["image_tag"]
                 payload = tar_data["inspect_payload"]
+                extra_tags = tar_data.get("extra_tags", {})
             except (OSError, UnicodeDecodeError, json.JSONDecodeError, KeyError, TypeError) as exc:
                 if check:
                     raise RuntimeError(f"corrupt tarball {tar_path.name}: {exc}") from exc
                 return subprocess.CompletedProcess(["docker", *args], 1, b"", str(exc).encode("utf-8"))
             self.loaded_images[image_tag] = payload
-            self.loaded_daemon_ids[image_tag] = (
-                "sha256:" + hashlib.sha256(f"{self.engine_version}:{payload}".encode("utf-8")).hexdigest()
-            )
+            for extra_tag, extra_payload in extra_tags.items():
+                self.loaded_images[extra_tag] = extra_payload
             return subprocess.CompletedProcess(["docker", *args], 0, b"Loaded image\n", b"")
         if args[:3] == ["image", "inspect", "--format"] and len(args) >= 5:
             fmt = args[3]
@@ -144,13 +136,6 @@ class SimulatedHandoffDocker(ca.DockerClient):
                     raise RuntimeError(f"image not loaded: {image_ref}")
                 return subprocess.CompletedProcess(["docker", *args], 1, b"", b"No such image")
             payload = self.loaded_images[image_ref]
-            if fmt == "{{.Id}}":
-                return subprocess.CompletedProcess(
-                    ["docker", *args],
-                    0,
-                    (self.loaded_daemon_ids[image_ref] + "\n").encode("utf-8"),
-                    b"",
-                )
             if fmt == "{{.Os}}/{{.Architecture}}":
                 parts = payload.split("|", 2)
                 plat = f"{parts[0]}/{parts[1]}\n"
@@ -209,35 +194,59 @@ class ReleaseImageHandoffTest(unittest.TestCase):
     def tearDown(self) -> None:
         self._tmp.cleanup()
 
-    def test_valid_two_arch_native_handoff_passes_across_docker_versions(self) -> None:
+    def test_valid_two_arch_native_handoff_loads_all_before_inspect_and_avoids_engine_id(self) -> None:
         handoff_dir = self.tmp / "handoff"
         handoff_dir.mkdir()
         staged = _stage_valid_handoff_dir(handoff_dir)
-        docker_28 = SimulatedHandoffDocker(engine_version="28.0.4")
-        docker_29 = SimulatedHandoffDocker(engine_version="29.4.2")
+        docker = SimulatedHandoffDocker()
 
-        res_28 = ca.verify_handoff_bundle(handoff_dir, expected_git_sha=SAMPLE_GIT_SHA, docker=docker_28)
-        res_29 = ca.verify_handoff_bundle(handoff_dir, expected_git_sha=SAMPLE_GIT_SHA, docker=docker_29)
+        res = ca.verify_handoff_bundle(handoff_dir, expected_git_sha=SAMPLE_GIT_SHA, docker=docker)
+        self.assertTrue(res["passed"], f"expected handoff pass, got: {res['failures']}")
+        self.assertEqual(res["loaded_digests"]["linux/amd64"], staged["amd64_digest"])
+        self.assertEqual(res["loaded_digests"]["linux/arm64"], staged["arm64_digest"])
+        self.assertFalse(docker.login_or_push_called)
 
-        self.assertTrue(res_28["passed"], f"expected Docker 28 handoff pass, got: {res_28['failures']}")
-        self.assertTrue(res_29["passed"], f"expected Docker 29 handoff pass, got: {res_29['failures']}")
-        # Store-dependent daemon .Id differs across Docker 28.0.4 vs 29.4.2, while canonical digest matches.
-        self.assertNotEqual(
-            docker_28.loaded_daemon_ids["anvil-rs:qualify-arm64"],
-            docker_29.loaded_daemon_ids["anvil-rs:qualify-arm64"],
+        # Verify load-all-then-inspect-all ordering and zero `{{.Id}}` queries.
+        load_indices = [i for i, c in enumerate(docker.calls) if c[:2] == ["load", "-i"]]
+        inspect_indices = [i for i, c in enumerate(docker.calls) if c[:2] == ["image", "inspect"]]
+        self.assertEqual(len(load_indices), 2)
+        self.assertEqual(len(inspect_indices), 4)
+        self.assertLess(max(load_indices), min(inspect_indices))
+
+        inspect_formats = {docker.calls[i][3] for i in inspect_indices}
+        self.assertEqual(inspect_formats, {ca.IMAGE_DIGEST_FORMAT, "{{.Os}}/{{.Architecture}}"})
+        self.assertNotIn("{{.Id}}", inspect_formats)
+
+    def test_arm64_tarball_overwriting_amd64_tag_fails_closed(self) -> None:
+        handoff_dir = self.tmp / "tag-clobber"
+        handoff_dir.mkdir()
+        staged = _stage_valid_handoff_dir(handoff_dir)
+        tampered_amd64 = staged["amd64_payload"].replace("ANVIL_WEB_BROWSE_ROOT=/workspaces", "ANVIL_WEB_BROWSE_ROOT=/")
+        (handoff_dir / "image-arm64.tar").write_text(
+            json.dumps(
+                {
+                    "image_tag": "anvil-rs:qualify-arm64",
+                    "inspect_payload": staged["arm64_payload"],
+                    "extra_tags": {"anvil-rs:qualify-amd64": tampered_amd64},
+                }
+            ),
+            encoding="utf-8",
         )
-        self.assertEqual(res_28["loaded_digests"]["linux/arm64"], staged["arm64_digest"])
-        self.assertEqual(res_29["loaded_digests"]["linux/arm64"], staged["arm64_digest"])
-        self.assertEqual(res_29["loaded_digests"]["linux/amd64"], staged["amd64_digest"])
-        self.assertFalse(docker_28.login_or_push_called)
-        self.assertFalse(docker_29.login_or_push_called)
+        docker = SimulatedHandoffDocker()
+        res = ca.verify_handoff_bundle(handoff_dir, expected_git_sha=SAMPLE_GIT_SHA, docker=docker)
+        self.assertFalse(res["passed"])
+        self.assertTrue(
+            any("linux/amd64: loaded_digest_mismatch" in f for f in res["failures"]),
+            res["failures"],
+        )
+        self.assertFalse(docker.login_or_push_called)
 
     def test_cli_verify_handoff_mode_emits_report_and_exits_zero_on_valid_bundle(self) -> None:
         handoff_dir = self.tmp / "cli-handoff"
         handoff_dir.mkdir()
         _stage_valid_handoff_dir(handoff_dir)
         out_path = handoff_dir / "evaluation.json"
-        docker = SimulatedHandoffDocker(engine_version="29.4.2")
+        docker = SimulatedHandoffDocker()
 
         buf = io.StringIO()
         with mock.patch.object(ca, "DockerClient", return_value=docker), mock.patch.object(sys, "stdout", buf):

@@ -970,18 +970,25 @@ def verify_handoff_bundle(
     loaded_digests: dict[str, str] = {}
     recorded_digests: dict[str, str] = {}
     reports: list[dict[str, Any]] = []
+    load_failed_slugs: set[str] = set()
 
+    # Pass 1: load all platform tarballs before inspecting any tag so a later tarball
+    # cannot silently overwrite an already-verified platform tag.
     for slug, expected_arch in arch_by_slug.items():
         tar_path = handoff_dir / f"image-{slug}.tar"
-        digest_path = handoff_dir / f"image-{slug}.digest"
-        report_path = handoff_dir / f"report-{slug}.json"
-        image_tag = f"anvil-rs:qualify-{slug}"
-
         try:
             client.run(["load", "-i", str(tar_path)], timeout=180.0, check=True)
         except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
             failures.append(f"{expected_arch}: docker_load_failed ({tar_path.name}): {exc}")
+            load_failed_slugs.add(slug)
+
+    # Pass 2: inspect all loaded platforms and canonical OCI config digests, then validate reports.
+    for slug, expected_arch in arch_by_slug.items():
+        if slug in load_failed_slugs:
             continue
+        digest_path = handoff_dir / f"image-{slug}.digest"
+        report_path = handoff_dir / f"report-{slug}.json"
+        image_tag = f"anvil-rs:qualify-{slug}"
 
         try:
             recorded = digest_path.read_text(encoding="utf-8").strip()
