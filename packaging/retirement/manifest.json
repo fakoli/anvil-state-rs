@@ -40,7 +40,7 @@
     }
   ],
   "evidence_bindings": {
-    "hub_t010_commit": "c8555ea6a5d6f4beb6dcf990fc954e7e058d64f3",
+    "hub_t010_commit": "04e099b87516946b2352b5ffaed6c6cb8c54be77",
     "hub_t010_test_target": "crates/anvil-cli/tests/multi_host_hub_tdd.rs",
     "hub_t010_doc": "docs/hub-mode.md",
     "cli_mcp_parity_test": "tests/docs_parity_test.py",
@@ -55,7 +55,7 @@
       "failures": 0,
       "broken_images": 0,
       "horizontal_overflow_px": 0,
-      "verified_at": "2026-12-21T05:50:00Z"
+      "verified_at": "2026-12-21T08:45:00Z"
     }
   },
   "readiness_gate_template": {
