@@ -302,6 +302,18 @@ pub struct ServeCatalogLockGuard {
     _file: File,
 }
 
+impl Drop for ServeCatalogLockGuard {
+    fn drop(&mut self) {
+        // Explicitly release `flock(LOCK_EX)` before closing the fd so a concurrent
+        // Unix `fork()` duplicating the open file description cannot keep it locked.
+        #[allow(
+            clippy::let_underscore_must_use,
+            reason = "best-effort explicit unlock in Drop cannot propagate I/O errors"
+        )]
+        let _ = self._file.unlock();
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct FileStatSig {
     #[cfg(unix)]

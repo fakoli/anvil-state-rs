@@ -121,3 +121,75 @@ python3 scripts/ci_reliability.py --parse-log /path/to/private-job.log
 Keep raw logs private and out of Git. Diagnostic summaries scrub personal home
 paths, tailnet hostnames (replaced with `example.test`), GitHub tokens, and
 non-IP loopback hostnames (replaced with `127.0.0.1`).
+
+## Event-stream startup `503` diagnosis (T008)
+
+### Observed macOS failures
+
+Parallel `cargo test` runs on 3-core `macos-15` runners intermittently failed
+the very first `GET /api/v2/events` open with `HTTP 503 Service Unavailable`
+before any test-controlled lock or overload condition existed:
+
+- `server_tdd_sse_busy_repo_preserves_last_sample_and_recovers_by_polling`
+  failed at `crates/anvil-server/tests/server_tdd.rs:251` (`expected HTTP 200
+  for SSE, got "HTTP/1.1 503 Service Unavailable\r\n"`) in runs `50526133769`
+  (job `155902081523`), `50700941181`, and `50719192662` (job `156507258933`).
+- `refuses_symlinked_settings_file_cross_origin_get_and_sse_saturation` failed
+  at `crates/anvil-server/tests/server_api_tdd.rs:2568` (`left: 503, right:
+  200`) on an in-process `router.oneshot(get_req("/api/v2/events"))` call in
+  run `50657487216` (job `156312588132`).
+
+Because the `server_api_tdd` failure occurred on the very first in-process
+`oneshot` request (no TCP bind/accept race, `max_sse_connections = 1` unused,
+and `ReadOnlyPool` untouched by `/api/v2/events`), the `503` was definitively
+`frontier_busy` from `build_sse_response` -> `scan_for_stream` ->
+`committed_revision` -> `File::try_lock_shared()` returning `WouldBlock`.
+
+### Root cause and pre-fix reproduction
+
+On Unix, `flock(2)` locks belong to the kernel **open file description**, not
+to an individual file descriptor. `SidecarLockGuard` (`state.lock`),
+`ClaimPreparation` (`claim-*.lock`), and `ServeCatalogLockGuard`
+(`.<catalog>.lock`) acquired exclusive `flock(LOCK_EX)` locks and relied solely
+on `close(fd)` during `Drop` without calling `File::unlock()`.
+
+Whenever another thread in the same process spawned a child subprocess with
+`Command::process_group(0)` (for example `anvil-server`'s `run_git_bounded` in
+`/inspection` and `/merge-check`, `anvil-git`, or parallel tests calling `git`),
+`fork()` duplicated the open `state.lock` file description into the child until
+`execve()` closed `O_CLOEXEC` descriptors. Dropping `SidecarLockGuard` before
+the child completed `execve()` left `flock(LOCK_EX)` held, causing an immediate
+nonblocking `committed_revision` probe on `/api/v2/events` to fail with
+`WouldBlock` and return `503 frontier_busy`.
+
+Two pre-fix regressions reproduced the failure deterministically before the
+fix:
+
+1. `store::batch_unit_tests::sidecar_lock_drop_unlocks_even_when_open_file_description_is_duplicated`
+   failed with `WouldBlock` when a `try_clone()` duplicate outlived
+   `SidecarLockGuard::drop`.
+2. `server_tdd_sse_startup_does_not_503_under_concurrent_subprocess_forks`
+   failed on iteration 1 in 0.03 s with `503 Service Unavailable`
+   (`{"ok":false,"error":{"code":"frontier_busy","message":"Repository is changing. Retry shortly."}}`).
+
+### Fix and preserved guarantees
+
+- Added explicit `Drop` implementations calling `File::unlock()` on
+  `SidecarLockGuard`, `ClaimPreparation`, and `ServeCatalogLockGuard`, matching
+  the existing fork-safe explicit `unlock()` in `committed_revision`.
+- Preserved the 250 ms `ReadOnlyPool` acquisition bound, `too_many_connections`
+  and `frontier_busy` `503` + `Retry-After` responses on genuine overload or
+  active writers, and zero blind connection retries in `connect_sse`.
+- Extended `server_tdd` and `read_pool` unit tests to verify that a busy or
+  exhausted repository keeps its `503` observable while a stream or read on an
+  unrelated repository succeeds immediately.
+- Native `macos-15` CI first-attempt result recorded on commit
+  `6d9dadeab32fb3708bff1c6ef77b4456c008c45f` (run `50722467739`, job
+  `156517643936`, `macOS Workspace Test Suite` = `success`): both previously
+  failing tests (`server_tdd_sse_busy_repo_preserves_last_sample_and_recovers_by_polling`
+  and `refuses_symlinked_settings_file_cross_origin_get_and_sse_saturation`),
+  all 8 `server_tdd_sse_*` tests (including
+  `server_tdd_sse_startup_does_not_503_under_concurrent_subprocess_forks`), and
+  `sidecar_lock_drop_unlocks_even_when_open_file_description_is_duplicated`
+  passed on attempt 1. A single clean run does not yet complete a 5-run review
+  window.

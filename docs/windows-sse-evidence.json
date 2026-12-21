@@ -1,0 +1,59 @@
+{
+  "schema_version": 1,
+  "issue": "https://github.com/fakoli/anvil-state-rs/issues/97",
+  "task_id": "v0.6-release-ci-reliability:T009",
+  "qualification_status": "pending_native_windows_ci",
+  "qualifies_windows": false,
+  "contract": {
+    "scan_limit_bytes": 67108864,
+    "scan_limits": [
+      "logical_database_image_bytes",
+      "committed_wal_prefix_bytes"
+    ],
+    "ordinary_checkpoint_max_extra_refreshes": 0,
+    "ambiguous_identity_loss_max_extra_refreshes": 1,
+    "repeated_poll_max_extra_refreshes": 0,
+    "allow_retained_blocking_handle": false,
+    "portable_only_can_qualify_windows": false
+  },
+  "required_scenarios": [
+    "ordinary_truncate",
+    "ordinary_restart",
+    "last_writer_close_under_limits",
+    "immediate_readonly_reopen",
+    "reused_creation_time",
+    "another_page_change",
+    "subsequent_writer",
+    "over_64mib_logical_db",
+    "over_64mib_committed_wal",
+    "busy_repo_isolation"
+  ],
+  "native_windows_commands": [
+    "cargo test --locked -p anvil-server --lib snapshot::frontier_tests::windows_last_writer_close_under_and_over_64mib_limits -- --exact --nocapture",
+    "cargo test --locked -p anvil-server --lib frontier_tests",
+    "cargo test --locked -p anvil-server --test server_tdd server_tdd_sse_ -- --nocapture"
+  ],
+  "portable_precheck": {
+    "os": "linux",
+    "portable_only": true,
+    "qualifies_windows": false,
+    "notes": "Exercises PortableWalCommit on inert fixture copies across both 64 MiB limits on Linux; cannot qualify native Windows handle/NTFS behavior."
+  },
+  "native_windows_ci_observation": {
+    "os": "windows",
+    "runner_os": "windows-latest",
+    "tested_commit": "6d9dadeab32fb3708bff1c6ef77b4456c008c45f",
+    "run_id": 50722467739,
+    "job_id": 156517644121,
+    "conclusion": "success",
+    "first_attempt_failed": false,
+    "anvil_server_lib_passed": 33,
+    "anvil_server_lib_duration_secs": 5.38,
+    "server_tdd_sse_passed": 7,
+    "windows_64mib_test_passed": true,
+    "windows_loopback_sse_test_passed": true,
+    "per_scenario_scan_ms_captured": false,
+    "notes": "Native windows-latest CI passed all 33 anvil-server lib tests (including windows_last_writer_close_under_and_over_64mib_limits) and all 7 Windows server_tdd_sse_* tests (including server_tdd_sse_last_writer_close_reopen_truncate_restart_and_busy_isolation) on attempt 1. Per-scenario scan_ms JSON requires a --nocapture Windows run, so qualifies_windows remains false."
+  },
+  "native_windows_execution": null
+}
