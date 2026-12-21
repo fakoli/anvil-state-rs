@@ -13,6 +13,10 @@
 //!   `.anvil-rs` directory.
 
 use std::collections::BTreeSet;
+use std::fs::OpenOptions;
+use std::io::Read;
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
@@ -20,9 +24,9 @@ use std::time::Duration;
 use anvil_core::verify::{CommandRunner, CommandSpec, LocalCommandRunner};
 use anvil_core::{
     ConfigError, ConfigLayer, DEFAULT_MAX_COMMAND_TIMEOUT_SECS, DEFAULT_MAX_OUTPUT_BYTES,
-    GitProvenanceChecker, HostId, MAX_PRD_BYTES, ProjectId, RepoProvenanceChecker, TaskId,
-    TaskPriority, TaskStatus, TaskType, YamlLimits, global_config_path,
-    load_config_layer_from_path, parse_prd, redact_text, rust_home_config_path, sha256_hex,
+    GitProvenanceChecker, HostId, MAX_CONFIG_BYTES, MAX_PRD_BYTES, ProjectId,
+    RepoProvenanceChecker, TaskId, TaskPriority, TaskStatus, TaskType, YamlLimits,
+    load_config_layer_from_str, parse_prd, redact_text, rust_home_config_path, sha256_hex,
 };
 use anvil_git::{
     ClaimIsolationInput, ClaimIsolationMode, ClaimWorktreeRequest, GitCommandConfig, GitRepo,
@@ -86,7 +90,6 @@ pub fn resolve_hub_context(global: &GlobalOpts) -> Result<Option<HubCliContext>,
         .as_ref()
         .map(|repo| repo.worktree_root().to_path_buf());
 
-    let global_cfg_path = global_config_path();
     let rust_home_cfg_path = rust_home_config_path();
 
     // 1. Refuse repository-local or git-tracked `.anvil-rs/config.yaml` setting operator-only
@@ -96,22 +99,16 @@ pub fn resolve_hub_context(global: &GlobalOpts) -> Result<Option<HubCliContext>,
         &working_dir,
         repo_root.as_deref(),
         checkout_root.as_deref(),
-        global_cfg_path.as_deref(),
         rust_home_cfg_path.as_deref(),
     )?;
 
-    // 2. Load operator-only global configuration layers (`global_config_path` < `~/.anvil-rs/config.yaml`).
-    let base_global = match global_cfg_path.as_deref() {
-        Some(path) if path.exists() => load_operator_global_layer(path)?,
-        _ => ConfigLayer::default(),
+    // 2. Load operator-only Rust home configuration (`$ANVIL_RS_HOME/config.yaml` or
+    //    `$HOME/.anvil-rs/config.yaml`; never reads legacy Python `~/.config/anvil/config.yaml`).
+    //    Uses `symlink_metadata` + `O_NOFOLLOW` so symlinks are refused before reading.
+    let operator_layer = match rust_home_cfg_path.as_deref() {
+        Some(path) => load_operator_global_layer(path)?,
+        None => ConfigLayer::default(),
     };
-    let rust_home_layer = match rust_home_cfg_path.as_deref() {
-        Some(path) if path.exists() && global_cfg_path.as_deref().is_none_or(|g| g != path) => {
-            load_operator_global_layer(path)?
-        }
-        _ => ConfigLayer::default(),
-    };
-    let operator_layer = base_global.merge_over(&rust_home_layer);
 
     // 3. Determine whether Hub mode is active (`--server` / `ANVIL_RS_SERVER` > operator global config).
     let raw_server = global
@@ -183,7 +180,6 @@ fn inspect_repo_config_for_hub_overrides(
     working_dir: &Path,
     repo_root: Option<&Path>,
     checkout_root: Option<&Path>,
-    global_cfg_path: Option<&Path>,
     rust_home_cfg_path: Option<&Path>,
 ) -> Result<ConfigLayer, CliError> {
     let mut candidates: Vec<PathBuf> = Vec::new();
@@ -192,9 +188,6 @@ fn inspect_repo_config_for_hub_overrides(
         .flatten()
     {
         let candidate = root.join(".anvil-rs").join("config.yaml");
-        if global_cfg_path.is_some_and(|g| same_path_or_canonical(g, &candidate)) {
-            continue;
-        }
         if rust_home_cfg_path.is_some_and(|h| same_path_or_canonical(h, &candidate)) {
             continue;
         }
@@ -221,16 +214,20 @@ fn inspect_repo_config_for_hub_overrides(
         }
         match std::fs::symlink_metadata(&path) {
             Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
-                return Err(CliError::InvalidStateRoot(format!(
-                    "refusing symlinked or non-regular config file: {}",
-                    path.display()
-                )));
+                return Err(ConfigError::InvalidValue {
+                    field: "config_path",
+                    reason: format!(
+                        "refusing symlinked or non-regular config file: {}",
+                        path.display()
+                    ),
+                }
+                .into());
             }
             Ok(_) => {}
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
             Err(err) => return Err(err.into()),
         }
-        let layer = match load_config_layer_from_path(&path, YamlLimits::default()) {
+        let layer = match read_and_parse_config_layer_no_follow(&path) {
             Ok(layer) => layer,
             // Defer non-hub local YAML errors to local workspace resolution when Hub mode is off.
             Err(_) => continue,
@@ -266,7 +263,39 @@ fn inspect_repo_config_for_hub_overrides(
 }
 
 fn load_operator_global_layer(path: &Path) -> Result<ConfigLayer, CliError> {
-    let layer = load_config_layer_from_path(path, YamlLimits::default())?;
+    if let Some(parent) = path.parent() {
+        match std::fs::symlink_metadata(parent) {
+            Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
+                return Err(CliError::InvalidStateRoot(format!(
+                    "refusing symlinked or non-directory Rust home directory: {}",
+                    parent.display()
+                )));
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(ConfigLayer::default());
+            }
+            Err(err) => return Err(err.into()),
+        }
+    }
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
+            return Err(ConfigError::InvalidValue {
+                field: "config_path",
+                reason: format!(
+                    "refusing symlinked or non-regular config file: {}",
+                    path.display()
+                ),
+            }
+            .into());
+        }
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(ConfigLayer::default());
+        }
+        Err(err) => return Err(err.into()),
+    }
+    let layer = read_and_parse_config_layer_no_follow(path)?;
     let forbidden = layer.forbidden_tracked_keys();
     if !forbidden.is_empty() && GitProvenanceChecker.is_repository_controlled(path) {
         return Err(ConfigError::TrackedConfigForbiddenKeys {
@@ -276,6 +305,47 @@ fn load_operator_global_layer(path: &Path) -> Result<ConfigLayer, CliError> {
         .into());
     }
     Ok(layer)
+}
+
+fn read_and_parse_config_layer_no_follow(path: &Path) -> Result<ConfigLayer, CliError> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    let file = opts.open(path).map_err(|err| ConfigError::InvalidValue {
+        field: "config_path",
+        reason: format!("failed to open config file safely: {err}"),
+    })?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(ConfigError::InvalidValue {
+            field: "config_path",
+            reason: format!("config path is not a regular file: {}", path.display()),
+        }
+        .into());
+    }
+    let limit = u64::try_from(MAX_CONFIG_BYTES).unwrap_or(u64::MAX);
+    if meta.len() > limit {
+        return Err(ConfigError::InvalidValue {
+            field: "config_path",
+            reason: format!("config file exceeds {MAX_CONFIG_BYTES} bytes"),
+        }
+        .into());
+    }
+    let mut buf = Vec::new();
+    file.take(limit.saturating_add(1)).read_to_end(&mut buf)?;
+    if buf.len() > MAX_CONFIG_BYTES {
+        return Err(ConfigError::InvalidValue {
+            field: "config_path",
+            reason: format!("config file exceeds {MAX_CONFIG_BYTES} bytes"),
+        }
+        .into());
+    }
+    let raw = String::from_utf8(buf).map_err(|err| ConfigError::InvalidValue {
+        field: "config_path",
+        reason: format!("config file is not valid UTF-8: {err}"),
+    })?;
+    Ok(load_config_layer_from_str(&raw, YamlLimits::default())?)
 }
 
 fn same_path_or_canonical(a: &Path, b: &Path) -> bool {
