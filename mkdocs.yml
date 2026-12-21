@@ -114,14 +114,11 @@ exclude_docs: |
   /architecture.md
   /build-verification.md
   /closing-review.md
-  /container-deployment.md
   /cutover.md
   /cutover-trial.json
   /does-it-help.md
-  /prd-template.md
   /release-runs.json
   /requirements.txt
-  /web-setup.md
   /windows-cutover-inventory.md
 
 nav:
@@ -130,6 +127,12 @@ nav:
       - Installation & harnesses: installation.md
       - Where state lives: state-location.md
       - Glossary: glossary.md
+  - Guides:
+      - Daily delivery loop: guides/delivery-loop.md
+      - Concurrent agents: guides/concurrent-agents.md
+      - PRD authoring: prd-template.md
+      - Web Workbench: web-setup.md
+      - Container deployment: container-deployment.md
   - Proof:
       - Automatic proof: proof.md
       - Proof cases: proof-cases.md

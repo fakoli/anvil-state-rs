@@ -29,6 +29,30 @@ anvil-rs --json web --host 127.0.0.1 --port 8780
 
 The readiness envelope reports `url`, `host`, `port`, `allow_writes`, `catalog_path`, `repositories`, `remote_hosts`, `allowed_https_origins`, and API endpoint paths (`catalog`, `events`, `healthz`, `hosts`, `ui`) without ever printing the session `X-Anvil-CSRF` token to stdout.
 
+## Visual Tour
+
+The embedded Workbench ships with two built-in themes (**Forge Dark** and **Drafting Table**) and three primary lenses (**Workspace**, **Claims & Conflicts**, and **Event Frontier**).
+
+<figure markdown="1">
+![Anvil Web Workbench in Forge Dark theme showing active claims, ready queue, and task cockpit](img/web/01-workbench-dark.webp)
+<figcaption>Workspace lens in Forge Dark theme with an active claimed task open in the right-hand cockpit.</figcaption>
+</figure>
+
+<figure markdown="1">
+![Anvil Web Workbench in Drafting Table light theme showing workspace queues and task details](img/web/02-workbench-light.webp)
+<figcaption>Workspace lens in Drafting Table light theme, toggled from the bottom-left navigation rail.</figcaption>
+</figure>
+
+<figure markdown="1">
+![Anvil Web Workbench Claims and Conflicts lens showing active leases and merge check](img/web/03-claims-conflicts.webp)
+<figcaption>Claims &amp; Conflicts lens showing active leases, remaining TTL, and read-only merge checks.</figcaption>
+</figure>
+
+<figure markdown="1">
+![Anvil Web Workbench Event Frontier lens showing live SSE stream status](img/web/04-event-frontier.webp)
+<figcaption>Event Frontier lens showing live Server-Sent Events connectivity and committed sequence counts.</figcaption>
+</figure>
+
 ## Isolated Rust Home & Catalog (`$ANVIL_RS_HOME/serve-catalog.json`)
 
 `anvil-rs web` stores all web daemon configuration and workspace enrollments exclusively under `$ANVIL_RS_HOME` (default `~/.anvil-rs/`):
