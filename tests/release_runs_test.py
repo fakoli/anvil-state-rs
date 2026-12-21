@@ -193,13 +193,25 @@ def validate_release_runs(
                 if not (isinstance(sha, str) and SHA256_HEX_RE.fullmatch(sha)):
                     errors.append(f"{sp}.sha256 must be 64-char lowercase hex, got {sha!r}")
 
-                wheel = sys_entry.get("wheel_file")
-                if not (isinstance(wheel, str) and wheel.endswith(".whl")):
-                    errors.append(f"{sp}.wheel_file must end with .whl, got {wheel!r}")
+                has_wheel_file = "wheel_file" in sys_entry
+                has_wheel_sha = "wheel_sha256" in sys_entry
+                is_historical_v010 = isinstance(archive, str) and archive.startswith("anvil-rs-0.1.0-")
+                if has_wheel_file != has_wheel_sha:
+                    errors.append(
+                        f"{sp} partial wheel pair: wheel_file and wheel_sha256 must either both be present or both omitted"
+                    )
+                elif has_wheel_file and has_wheel_sha:
+                    wheel = sys_entry.get("wheel_file")
+                    if not (isinstance(wheel, str) and wheel.endswith(".whl")):
+                        errors.append(f"{sp}.wheel_file must end with .whl, got {wheel!r}")
 
-                wsha = sys_entry.get("wheel_sha256")
-                if not (isinstance(wsha, str) and SHA256_HEX_RE.fullmatch(wsha)):
-                    errors.append(f"{sp}.wheel_sha256 must be 64-char lowercase hex, got {wsha!r}")
+                    wsha = sys_entry.get("wheel_sha256")
+                    if not (isinstance(wsha, str) and SHA256_HEX_RE.fullmatch(wsha)):
+                        errors.append(f"{sp}.wheel_sha256 must be 64-char lowercase hex, got {wsha!r}")
+                elif is_historical_v010:
+                    errors.append(
+                        f"{sp} historical v0.1.0 record must include both wheel_file and wheel_sha256"
+                    )
 
                 smoke = sys_entry.get("smoke")
                 if not isinstance(smoke, dict):
@@ -372,6 +384,81 @@ class ReleaseRunsTest(unittest.TestCase):
         payload = self._base_payload(ancestor_sha)
         payload["platforms"]["linux"]["suite_commit"] = ancestor_sha
         self.assertEqual(validate_release_runs(payload, repo), [])
+
+    def _post_wheel_native_only_payload(self, commit: str, version: str = "0.1.1") -> dict[str, Any]:
+        payload = self._base_payload(commit)
+        for plat_entry in payload["platforms"].values():
+            for sys_entry in plat_entry["systems"]:
+                sys_entry["binary_archive"] = sys_entry["binary_archive"].replace(
+                    "anvil-rs-0.1.0-", f"anvil-rs-{version}-"
+                )
+                sys_entry.pop("wheel_file", None)
+                sys_entry.pop("wheel_sha256", None)
+        return payload
+
+    def test_post_wheel_native_only_release_without_wheel_fields_passes(self) -> None:
+        repo = self.tmp / "repo"
+        ancestor_sha, _ = _make_git_repo(repo)
+        payload = self._post_wheel_native_only_payload(ancestor_sha, version="0.1.1")
+        self.assertEqual(validate_release_runs(payload, repo), [])
+
+    def test_partial_wheel_pairs_historical_omission_and_malformed_native_checksums_fail_closed(self) -> None:
+        repo = self.tmp / "repo"
+        ancestor_sha, _ = _make_git_repo(repo)
+        native_base = self._post_wheel_native_only_payload(ancestor_sha, version="0.2.0")
+        historical_base = self._base_payload(ancestor_sha)
+
+        cases = [
+            (
+                "wheel_file without wheel_sha256 on post-wheel entry",
+                native_base,
+                lambda p: p["platforms"]["linux"]["systems"][0].__setitem__(
+                    "wheel_file", "anvil_state_rs-0.2.0-py3-none-manylinux2014_x86_64.whl"
+                ),
+                "partial wheel pair",
+            ),
+            (
+                "wheel_sha256 without wheel_file on post-wheel entry",
+                native_base,
+                lambda p: p["platforms"]["macos"]["systems"][0].__setitem__(
+                    "wheel_sha256", "a" * 64
+                ),
+                "partial wheel pair",
+            ),
+            (
+                "null wheel pair on post-wheel entry",
+                native_base,
+                lambda p: p["platforms"]["windows"]["systems"][0].update(
+                    {"wheel_file": None, "wheel_sha256": None}
+                ),
+                "wheel_file must end with .whl",
+            ),
+            (
+                "malformed native sha256 on post-wheel entry",
+                native_base,
+                lambda p: p["platforms"]["linux"]["systems"][0].__setitem__("sha256", "not-a-sha"),
+                "sha256 must be 64-char lowercase hex",
+            ),
+            (
+                "omitted wheel fields on historical v0.1.0 entry",
+                historical_base,
+                lambda p: (
+                    p["platforms"]["linux"]["systems"][0].pop("wheel_file"),
+                    p["platforms"]["linux"]["systems"][0].pop("wheel_sha256"),
+                ),
+                "historical v0.1.0 record must include both wheel_file and wheel_sha256",
+            ),
+        ]
+        for label, template, mutate, expected_fragment in cases:
+            with self.subTest(label=label):
+                candidate = copy.deepcopy(template)
+                mutate(candidate)
+                errors = validate_release_runs(candidate, repo)
+                self.assertTrue(errors, f"expected validation error for {label}")
+                self.assertTrue(
+                    any(expected_fragment in e for e in errors),
+                    f"expected {expected_fragment!r} for {label}, got {errors}",
+                )
 
     def test_missing_empty_or_malformed_checksums_fail(self) -> None:
         repo = self.tmp / "repo"
