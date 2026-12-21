@@ -1,0 +1,76 @@
+{
+  "schema_version": 1,
+  "repository": "fakoli/anvil-state-rs",
+  "workflow": ".github/workflows/release.yml",
+  "recorded_at": "2026-12-21T03:05:00Z",
+  "historical_qualification_ref": "docs/release-runs.json",
+  "releases": [
+    {
+      "version": "0.1.0",
+      "tag": "v0.1.0",
+      "commit": "ac5c93d8c0fc02972d1fd643b3a11e618f3ab7a0",
+      "overall_status": "partial",
+      "source_run": {
+        "run_id": 49867724968,
+        "run_url": "https://github.com/fakoli/anvil-state-rs/actions/runs/49867724968",
+        "event": "push",
+        "conclusion": "failure",
+        "created_at": "2026-12-16T18:07:27Z",
+        "updated_at": "2026-12-16T18:46:27Z"
+      },
+      "active_channels": {
+        "github_releases": {
+          "result": "published",
+          "reference": "https://github.com/fakoli/anvil-state-rs/releases/tag/v0.1.0",
+          "observed_at": "2026-12-16T18:46:23Z",
+          "source_run_id": 49867724968,
+          "source_job_id": 153698064900,
+          "expected_artifacts": [
+            "anvil-rs-0.1.0-aarch64-apple-darwin.tar.gz",
+            "anvil-rs-0.1.0-aarch64-unknown-linux-gnu.tar.gz",
+            "anvil-rs-0.1.0-x86_64-apple-darwin.tar.gz",
+            "anvil-rs-0.1.0-x86_64-pc-windows-msvc.zip",
+            "anvil-rs-0.1.0-x86_64-unknown-linux-gnu.tar.gz",
+            "SHA256SUMS.txt"
+          ],
+          "observed_artifacts": [
+            "anvil-rs-0.1.0-aarch64-apple-darwin.tar.gz",
+            "anvil-rs-0.1.0-aarch64-unknown-linux-gnu.tar.gz",
+            "anvil-rs-0.1.0-x86_64-apple-darwin.tar.gz",
+            "anvil-rs-0.1.0-x86_64-pc-windows-msvc.zip",
+            "anvil-rs-0.1.0-x86_64-unknown-linux-gnu.tar.gz",
+            "SHA256SUMS.txt"
+          ],
+          "notes": "Published from run 49867724968 with all 5 native target archives and SHA256SUMS.txt (plus legacy v0.1.0 wheels and container qualification tarballs prior to PR #210 binary-* artifact isolation). Preserve as immutable.",
+          "recovery_action": "Keep the published v0.1.0 GitHub Release immutable; do not delete or re-tag v0.1.0. Cut a new patch or minor version tag (such as v0.1.1 or v0.2.0) after rehearsal passes."
+        },
+        "ghcr": {
+          "result": "unpublished",
+          "reference": "ghcr.io/fakoli/anvil-state-rs:v0.1.0",
+          "observed_at": "2026-12-21T03:04:00Z",
+          "source_run_id": 49867724968,
+          "source_job_id": 153696299525,
+          "expected_artifacts": [
+            "linux/amd64",
+            "linux/arm64"
+          ],
+          "observed_artifacts": [],
+          "notes": "Job 153696299525 (Publish Qualified Multi-Arch Container to GHCR) failed in step 4 before registry login due to an arm64 {{.Id}} digest mismatch across Docker 28.0.4 and 29.4.2; read-only GHCR package query returned HTTP 404. Fixed for future tags in PR #210 via scripts/container_acceptance.py --print-digest.",
+          "recovery_action": "Do not backfill or overwrite v0.1.0. Rehearse native container qualification on workflow_dispatch and publish GHCR multi-arch manifests on the next version tag (v0.1.1+ or v0.2.0) with explicit owner approval."
+        }
+      },
+      "retired_channels": {
+        "pypi": {
+          "result": "retired",
+          "reference": "https://github.com/fakoli/anvil-state-rs/pull/210",
+          "observed_at": "2026-12-20T18:59:30Z",
+          "source_run_id": 49867724968,
+          "source_job_id": 153698064966,
+          "retired_in_commit": "105e15ed11081270d9276ad51bd5a1389098d42e",
+          "notes": "Job 153698064966 failed on PyPI OIDC Trusted Publishing during v0.1.0. PR #210 retired PyPI/maturin wheels in favor of native GitHub Releases binaries verified by install.sh and install.ps1.",
+          "recovery_action": "No action required; PyPI wheel distribution is permanently retired."
+        }
+      }
+    }
+  ]
+}

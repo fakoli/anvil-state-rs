@@ -1,0 +1,541 @@
+"""Offline reconciliation and validation tests for `docs/release-reliability.json` (`v0.6-release-ci-reliability:T001`)."""
+
+from __future__ import annotations
+
+import copy
+import datetime
+import json
+import os
+import re
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+from typing import Any
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+RELEASE_RELIABILITY_PATH = REPO_ROOT / "docs" / "release-reliability.json"
+RELEASE_RECOVERY_DOC_PATH = REPO_ROOT / "docs" / "release-recovery.md"
+HISTORICAL_QUALIFICATION_REF = "docs/release-runs.json"
+
+EXPECTED_REPOSITORY = "fakoli/anvil-state-rs"
+EXPECTED_WORKFLOW = ".github/workflows/release.yml"
+ACTIVE_CHANNELS = ("github_releases", "ghcr")
+ALLOWED_ACTIVE_RESULTS = frozenset({"published", "unpublished", "unknown", "failed"})
+ALLOWED_OVERALL_STATUSES = frozenset({"complete", "partial", "unknown", "unpublished", "failed"})
+ALLOWED_RUN_CONCLUSIONS = frozenset({"success", "failure", "cancelled", "timed_out", "neutral", "skipped"})
+FORBIDDEN_PUBLIC_TOKENS = ("/home/", "/Users/", "/data/", "localhost:")
+
+SEMVER_RE = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?")
+COMMIT_SHA_RE = re.compile(r"[0-9a-f]{40}")
+ISO_UTC_RE = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z")
+BINARY_ARCHIVE_VERSION_RE = re.compile(
+    r"^anvil-rs-([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?)-(?:x86_64|aarch64)-[a-z0-9-]+\.(?:tar\.gz|zip)$"
+)
+
+GIT_ENV_STRIP_KEYS = frozenset(
+    {
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_COMMON_DIR",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    }
+)
+
+
+def _clean_git_env(extra: dict[str, str] | None = None) -> dict[str, str]:
+    env = {k: v for k, v in os.environ.items() if k not in GIT_ENV_STRIP_KEYS}
+    env["GIT_CONFIG_NOSYSTEM"] = "1"
+    env["GIT_CONFIG_GLOBAL"] = os.devnull
+    if extra:
+        env.update(extra)
+    return env
+
+
+def _is_strict_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _is_valid_iso_utc(value: Any) -> bool:
+    if not isinstance(value, str) or not ISO_UTC_RE.fullmatch(value):
+        return False
+    try:
+        datetime.datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    return True
+
+
+def _is_git_ancestor(repo_root: Path, commit: str) -> bool:
+    proc = subprocess.run(
+        ["git", "-C", str(repo_root), "merge-base", "--is-ancestor", commit, "HEAD"],
+        env=_clean_git_env(),
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    return proc.returncode == 0
+
+
+def derive_overall_status(channel_results: dict[str, str]) -> str:
+    """Compute the reconciled overall status from per-channel results without writing state."""
+    values = [channel_results[ch] for ch in ACTIVE_CHANNELS]
+    if all(v == "published" for v in values):
+        return "complete"
+    if any(v == "published" for v in values):
+        return "partial"
+    if any(v == "unknown" for v in values):
+        return "unknown"
+    if all(v == "unpublished" for v in values):
+        return "unpublished"
+    return "failed"
+
+
+def reconcile_release_record(record: Any, repo_root: Path, prefix: str = "releases[0]") -> list[str]:
+    """Validate and reconcile a single release record read-only. Returns a list of errors."""
+    errors: list[str] = []
+    if not isinstance(record, dict):
+        return [f"{prefix} must be a JSON object"]
+
+    version = record.get("version")
+    valid_version = isinstance(version, str) and bool(SEMVER_RE.fullmatch(version))
+    if not valid_version:
+        errors.append(f"{prefix}.version must be a semver string, got {version!r}")
+
+    tag = record.get("tag")
+    if valid_version:
+        expected_tag = f"v{version}"
+        if tag != expected_tag:
+            errors.append(
+                f"{prefix}.tag version conflict: expected {expected_tag!r} for version {version!r}, got {tag!r}"
+            )
+    elif not (isinstance(tag, str) and tag.startswith("v")):
+        errors.append(f"{prefix}.tag must start with 'v', got {tag!r}")
+
+    commit = record.get("commit")
+    if not (isinstance(commit, str) and COMMIT_SHA_RE.fullmatch(commit)):
+        errors.append(f"{prefix}.commit must be a 40-char lowercase hex SHA, got {commit!r}")
+    elif not _is_git_ancestor(repo_root, commit):
+        errors.append(f"{prefix}.commit {commit} is not an ancestor of HEAD in {repo_root}")
+
+    overall_status = record.get("overall_status")
+    if overall_status not in ALLOWED_OVERALL_STATUSES:
+        errors.append(
+            f"{prefix}.overall_status must be one of {sorted(ALLOWED_OVERALL_STATUSES)}, got {overall_status!r}"
+        )
+
+    source_run = record.get("source_run")
+    source_run_id: int | None = None
+    if not isinstance(source_run, dict):
+        errors.append(f"{prefix}.source_run must be a JSON object")
+    else:
+        rid = source_run.get("run_id")
+        if _is_strict_int(rid) and rid > 0:
+            source_run_id = rid
+        else:
+            errors.append(f"{prefix}.source_run.run_id must be a positive int, got {rid!r}")
+
+        run_url = source_run.get("run_url")
+        if source_run_id is not None:
+            expected_url = f"https://github.com/{EXPECTED_REPOSITORY}/actions/runs/{source_run_id}"
+            if run_url != expected_url:
+                errors.append(f"{prefix}.source_run.run_url must be {expected_url!r}, got {run_url!r}")
+        elif not (isinstance(run_url, str) and run_url.startswith("https://")):
+            errors.append(f"{prefix}.source_run.run_url must start with https://, got {run_url!r}")
+
+        if not isinstance(source_run.get("event"), str) or not source_run["event"].strip():
+            errors.append(f"{prefix}.source_run.event must be a non-empty string")
+
+        if source_run.get("conclusion") not in ALLOWED_RUN_CONCLUSIONS:
+            errors.append(
+                f"{prefix}.source_run.conclusion must be one of {sorted(ALLOWED_RUN_CONCLUSIONS)}, "
+                f"got {source_run.get('conclusion')!r}"
+            )
+
+        for ts_field in ("created_at", "updated_at"):
+            if not _is_valid_iso_utc(source_run.get(ts_field)):
+                errors.append(
+                    f"{prefix}.source_run.{ts_field} must be a valid RFC3339 UTC timestamp, "
+                    f"got {source_run.get(ts_field)!r}"
+                )
+
+    active_channels = record.get("active_channels")
+    if not isinstance(active_channels, dict):
+        errors.append(f"{prefix}.active_channels must be a JSON object")
+        return errors
+
+    extra_active = set(active_channels.keys()) - set(ACTIVE_CHANNELS)
+    if extra_active:
+        errors.append(f"{prefix}.active_channels contains unexpected channels: {sorted(extra_active)}")
+
+    observed_results: dict[str, str] = {}
+    for channel in ACTIVE_CHANNELS:
+        cp = f"{prefix}.active_channels.{channel}"
+        entry = active_channels.get(channel)
+        if not isinstance(entry, dict):
+            errors.append(f"{cp} is required and must be a JSON object")
+            continue
+
+        result = entry.get("result")
+        if result not in ALLOWED_ACTIVE_RESULTS:
+            errors.append(
+                f"{cp}.result must be one of {sorted(ALLOWED_ACTIVE_RESULTS)}, got {result!r}"
+            )
+        else:
+            observed_results[channel] = result
+
+        ref = entry.get("reference")
+        if not isinstance(ref, str) or not ref.strip():
+            errors.append(f"{cp}.reference must be a non-empty string")
+        elif channel == "github_releases" and valid_version:
+            expected_ref = f"https://github.com/{EXPECTED_REPOSITORY}/releases/tag/v{version}"
+            if ref != expected_ref:
+                errors.append(
+                    f"{cp}.reference version conflict: expected {expected_ref!r}, got {ref!r}"
+                )
+        elif channel == "ghcr" and valid_version:
+            expected_ref = f"ghcr.io/{EXPECTED_REPOSITORY}:v{version}"
+            if ref != expected_ref:
+                errors.append(
+                    f"{cp}.reference version conflict: expected {expected_ref!r}, got {ref!r}"
+                )
+
+        if not _is_valid_iso_utc(entry.get("observed_at")):
+            errors.append(
+                f"{cp}.observed_at must be a valid RFC3339 UTC timestamp, got {entry.get('observed_at')!r}"
+            )
+
+        ch_run_id = entry.get("source_run_id")
+        if not (_is_strict_int(ch_run_id) and ch_run_id > 0):
+            errors.append(f"{cp}.source_run_id must be a positive int, got {ch_run_id!r}")
+        elif source_run_id is not None and ch_run_id != source_run_id:
+            errors.append(
+                f"{cp}.source_run_id ({ch_run_id}) must match source_run.run_id ({source_run_id})"
+            )
+
+        ch_job_id = entry.get("source_job_id")
+        if not (_is_strict_int(ch_job_id) and ch_job_id > 0):
+            errors.append(f"{cp}.source_job_id must be a positive int, got {ch_job_id!r}")
+
+        expected_artifacts = entry.get("expected_artifacts")
+        if (
+            not isinstance(expected_artifacts, list)
+            or not expected_artifacts
+            or not all(isinstance(a, str) and a.strip() for a in expected_artifacts)
+        ):
+            errors.append(f"{cp}.expected_artifacts must be a non-empty list of non-empty strings")
+            expected_artifacts = []
+
+        observed_artifacts = entry.get("observed_artifacts")
+        if not isinstance(observed_artifacts, list) or not all(
+            isinstance(a, str) and a.strip() for a in observed_artifacts
+        ):
+            errors.append(f"{cp}.observed_artifacts must be a list of non-empty strings")
+            observed_artifacts = []
+
+        if channel == "github_releases" and valid_version:
+            for field_name, items in (
+                ("expected_artifacts", expected_artifacts),
+                ("observed_artifacts", observed_artifacts),
+            ):
+                for art in items:
+                    match = BINARY_ARCHIVE_VERSION_RE.fullmatch(art)
+                    if match and match.group(1) != version:
+                        errors.append(
+                            f"{cp}.{field_name} version conflict: artifact {art!r} has version "
+                            f"{match.group(1)!r}, expected {version!r}"
+                        )
+
+        if result == "published":
+            missing_artifacts = [a for a in expected_artifacts if a not in observed_artifacts]
+            if missing_artifacts:
+                errors.append(
+                    f"{cp} marked 'published' with absent expected artifacts: {missing_artifacts}"
+                )
+        elif result == "unknown" and observed_artifacts:
+            errors.append(f"{cp} marked 'unknown' must not claim observed_artifacts")
+
+        action = entry.get("recovery_action")
+        if not isinstance(action, str) or not action.strip():
+            errors.append(f"{cp}.recovery_action must be a non-empty string")
+
+        notes = entry.get("notes")
+        if not isinstance(notes, str) or not notes.strip():
+            errors.append(f"{cp}.notes must be a non-empty string")
+
+    if len(observed_results) == len(ACTIVE_CHANNELS):
+        derived = derive_overall_status(observed_results)
+        if overall_status != derived:
+            errors.append(
+                f"{prefix}.overall_status is {overall_status!r} but reconciled active channels "
+                f"require {derived!r}"
+            )
+        if overall_status == "complete" and any(v != "published" for v in observed_results.values()):
+            errors.append(f"{prefix}.overall_status cannot be 'complete' when any active channel is not published")
+
+    retired_channels = record.get("retired_channels")
+    if retired_channels is not None:
+        if not isinstance(retired_channels, dict):
+            errors.append(f"{prefix}.retired_channels must be a JSON object when present")
+        else:
+            for ch_name, entry in retired_channels.items():
+                rp = f"{prefix}.retired_channels.{ch_name}"
+                if not isinstance(entry, dict):
+                    errors.append(f"{rp} must be a JSON object")
+                    continue
+                if entry.get("result") != "retired":
+                    errors.append(f"{rp}.result must be 'retired', got {entry.get('result')!r}")
+                if not isinstance(entry.get("reference"), str) or not entry["reference"].strip():
+                    errors.append(f"{rp}.reference must be a non-empty string")
+                if not _is_valid_iso_utc(entry.get("observed_at")):
+                    errors.append(
+                        f"{rp}.observed_at must be a valid RFC3339 UTC timestamp, got {entry.get('observed_at')!r}"
+                    )
+                retired_commit = entry.get("retired_in_commit")
+                if not (isinstance(retired_commit, str) and COMMIT_SHA_RE.fullmatch(retired_commit)):
+                    errors.append(f"{rp}.retired_in_commit must be a 40-char lowercase hex SHA")
+                elif not _is_git_ancestor(repo_root, retired_commit):
+                    errors.append(
+                        f"{rp}.retired_in_commit {retired_commit} is not an ancestor of HEAD in {repo_root}"
+                    )
+                if not isinstance(entry.get("recovery_action"), str) or not entry["recovery_action"].strip():
+                    errors.append(f"{rp}.recovery_action must be a non-empty string")
+                if not isinstance(entry.get("notes"), str) or not entry["notes"].strip():
+                    errors.append(f"{rp}.notes must be a non-empty string")
+
+    return errors
+
+
+def validate_release_reliability(payload: Any, repo_root: Path) -> list[str]:
+    """Validate `docs/release-reliability.json` read-only. Returns a list of errors (empty == valid)."""
+    errors: list[str] = []
+    if not isinstance(payload, dict):
+        return ["root payload must be a JSON object"]
+
+    schema_version = payload.get("schema_version")
+    if not (_is_strict_int(schema_version) and schema_version == 1):
+        errors.append(f"schema_version must be integer 1, got {schema_version!r}")
+
+    if payload.get("repository") != EXPECTED_REPOSITORY:
+        errors.append(f"repository must be {EXPECTED_REPOSITORY!r}, got {payload.get('repository')!r}")
+
+    if payload.get("workflow") != EXPECTED_WORKFLOW:
+        errors.append(f"workflow must be {EXPECTED_WORKFLOW!r}, got {payload.get('workflow')!r}")
+
+    if not _is_valid_iso_utc(payload.get("recorded_at")):
+        errors.append(
+            f"recorded_at must be a valid RFC3339 UTC timestamp, got {payload.get('recorded_at')!r}"
+        )
+
+    if payload.get("historical_qualification_ref") != HISTORICAL_QUALIFICATION_REF:
+        errors.append(
+            f"historical_qualification_ref must be {HISTORICAL_QUALIFICATION_REF!r}, "
+            f"got {payload.get('historical_qualification_ref')!r}"
+        )
+
+    releases = payload.get("releases")
+    if not isinstance(releases, list) or not releases:
+        errors.append("releases must be a non-empty list")
+        return errors
+
+    seen_versions: set[str] = set()
+    for idx, rec in enumerate(releases):
+        if isinstance(rec, dict):
+            ver = rec.get("version")
+            if isinstance(ver, str):
+                if ver in seen_versions:
+                    errors.append(f"releases[{idx}].version duplicate value {ver!r}")
+                seen_versions.add(ver)
+        errors.extend(reconcile_release_record(rec, repo_root, prefix=f"releases[{idx}]"))
+
+    return errors
+
+
+def _make_git_repo(root: Path) -> tuple[str, str]:
+    """Create a disposable git repo and return `(ancestor_commit, orphan_commit)`."""
+    env = _clean_git_env(
+        {
+            "GIT_AUTHOR_NAME": "Release Reliability Test",
+            "GIT_AUTHOR_EMAIL": "release-reliability@example.test",
+            "GIT_COMMITTER_NAME": "Release Reliability Test",
+            "GIT_COMMITTER_EMAIL": "release-reliability@example.test",
+        }
+    )
+
+    def run_git(*args: str) -> str:
+        proc = subprocess.run(
+            ["git", "-C", str(root), *args],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        return proc.stdout.strip()
+
+    root.mkdir(parents=True, exist_ok=True)
+    run_git("init", "-b", "main")
+    run_git("-c", "commit.gpgsign=false", "commit", "--allow-empty", "-m", "ancestor")
+    ancestor_sha = run_git("rev-parse", "HEAD")
+    run_git("-c", "commit.gpgsign=false", "commit", "--allow-empty", "-m", "head")
+    run_git("checkout", "--orphan", "unrelated-orphan")
+    run_git("-c", "commit.gpgsign=false", "commit", "--allow-empty", "-m", "orphan")
+    orphan_sha = run_git("rev-parse", "HEAD")
+    run_git("checkout", "main")
+    return ancestor_sha, orphan_sha
+
+
+def _dir_snapshot(root: Path) -> dict[str, tuple[int, int]]:
+    snap: dict[str, tuple[int, int]] = {}
+    for p in sorted(root.rglob("*")):
+        if p.is_file():
+            st = p.stat()
+            snap[str(p.relative_to(root))] = (st.st_size, st.st_mtime_ns)
+    return snap
+
+
+class ReleaseReliabilityTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tmp = Path(self._tmp.name)
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def _complete_synthetic_payload(self, commit: str) -> dict[str, Any]:
+        payload = json.loads(RELEASE_RELIABILITY_PATH.read_text(encoding="utf-8"))
+        rec = payload["releases"][0]
+        rec["commit"] = commit
+        rec["overall_status"] = "complete"
+        rec["source_run"]["conclusion"] = "success"
+        rec["active_channels"]["ghcr"]["result"] = "published"
+        rec["active_channels"]["ghcr"]["observed_artifacts"] = ["linux/amd64", "linux/arm64"]
+        rec["active_channels"]["ghcr"]["recovery_action"] = "No recovery required."
+        rec["retired_channels"]["pypi"]["retired_in_commit"] = commit
+        return payload
+
+    def test_committed_release_reliability_and_recovery_doc_are_valid_and_public_safe(self) -> None:
+        raw_json = RELEASE_RELIABILITY_PATH.read_text(encoding="utf-8")
+        self.assertTrue(raw_json.endswith("\n"), "docs/release-reliability.json must end with a newline")
+        for forbidden in FORBIDDEN_PUBLIC_TOKENS:
+            self.assertNotIn(forbidden, raw_json)
+
+        payload = json.loads(raw_json)
+        errors = validate_release_reliability(payload, REPO_ROOT)
+        self.assertEqual(errors, [], f"committed docs/release-reliability.json failed: {errors}")
+
+        rec = payload["releases"][0]
+        self.assertEqual(rec["tag"], "v0.1.0")
+        self.assertEqual(rec["overall_status"], "partial")
+        self.assertEqual(rec["active_channels"]["github_releases"]["result"], "published")
+        self.assertEqual(rec["active_channels"]["ghcr"]["result"], "unpublished")
+        self.assertEqual(rec["retired_channels"]["pypi"]["result"], "retired")
+
+        doc_text = RELEASE_RECOVERY_DOC_PATH.read_text(encoding="utf-8")
+        for forbidden in FORBIDDEN_PUBLIC_TOKENS:
+            self.assertNotIn(forbidden, doc_text)
+        for required_marker in (
+            "49867724968",
+            "v0.1.0",
+            "GitHub Releases",
+            "GHCR",
+            "PyPI",
+            "docs/release-runs.json",
+            "unknown",
+        ):
+            self.assertIn(required_marker, doc_text)
+
+    def test_complete_synthetic_release_passes_when_both_active_channels_published(self) -> None:
+        repo = self.tmp / "repo"
+        ancestor_sha, _ = _make_git_repo(repo)
+        payload = self._complete_synthetic_payload(ancestor_sha)
+        self.assertEqual(validate_release_reliability(payload, repo), [])
+
+    def test_missing_registry_access_remains_unknown_and_refuses_complete(self) -> None:
+        repo = self.tmp / "repo"
+        ancestor_sha, _ = _make_git_repo(repo)
+        payload = self._complete_synthetic_payload(ancestor_sha)
+
+        # Simulate missing GHCR registry access: channel result is unknown and no artifacts observed.
+        payload["releases"][0]["active_channels"]["ghcr"]["result"] = "unknown"
+        payload["releases"][0]["active_channels"]["ghcr"]["observed_artifacts"] = []
+
+        # Claiming overall_status == "complete" must fail.
+        errors_complete = validate_release_reliability(payload, repo)
+        self.assertTrue(errors_complete, "expected complete status to be refused when GHCR is unknown")
+        self.assertTrue(any("partial" in e for e in errors_complete), errors_complete)
+
+        # Marking overall_status == "partial" passes when GitHub Releases is published and GHCR is unknown.
+        payload["releases"][0]["overall_status"] = "partial"
+        self.assertEqual(validate_release_reliability(payload, repo), [])
+
+        # When both channels are unknown, overall_status must be "unknown".
+        payload["releases"][0]["active_channels"]["github_releases"]["result"] = "unknown"
+        payload["releases"][0]["active_channels"]["github_releases"]["observed_artifacts"] = []
+        payload["releases"][0]["overall_status"] = "complete"
+        errors_both_unknown = validate_release_reliability(payload, repo)
+        self.assertTrue(any("unknown" in e for e in errors_both_unknown), errors_both_unknown)
+        payload["releases"][0]["overall_status"] = "unknown"
+        self.assertEqual(validate_release_reliability(payload, repo), [])
+
+    def test_version_conflict_absent_artifact_and_unrelated_commit_refuse_complete_with_no_writes(
+        self,
+    ) -> None:
+        repo = self.tmp / "repo"
+        ancestor_sha, orphan_sha = _make_git_repo(repo)
+        base = self._complete_synthetic_payload(ancestor_sha)
+
+        cases = [
+            (
+                "tag version conflict",
+                lambda p: p["releases"][0].__setitem__("tag", "v0.1.1"),
+                "version conflict",
+            ),
+            (
+                "artifact filename version conflict",
+                lambda p: p["releases"][0]["active_channels"]["github_releases"]["observed_artifacts"].__setitem__(
+                    0, "anvil-rs-0.2.0-aarch64-apple-darwin.tar.gz"
+                ),
+                "version conflict",
+            ),
+            (
+                "absent github_releases artifact",
+                lambda p: p["releases"][0]["active_channels"]["github_releases"]["observed_artifacts"].pop(),
+                "absent expected artifacts",
+            ),
+            (
+                "absent ghcr platform artifact",
+                lambda p: p["releases"][0]["active_channels"]["ghcr"]["observed_artifacts"].pop(),
+                "absent expected artifacts",
+            ),
+            (
+                "unrelated orphan commit",
+                lambda p: p["releases"][0].__setitem__("commit", orphan_sha),
+                "not an ancestor",
+            ),
+            (
+                "nonexistent commit",
+                lambda p: p["releases"][0].__setitem__("commit", "0" * 40),
+                "not an ancestor",
+            ),
+        ]
+
+        for label, mutate, expected_fragment in cases:
+            with self.subTest(label=label):
+                before = _dir_snapshot(repo)
+                candidate = copy.deepcopy(base)
+                mutate(candidate)
+                errors = validate_release_reliability(candidate, repo)
+                after = _dir_snapshot(repo)
+                self.assertEqual(before, after, f"checker performed unexpected writes during {label}")
+                self.assertTrue(errors, f"expected validation error for {label}")
+                self.assertTrue(
+                    any(expected_fragment in e for e in errors),
+                    f"expected {expected_fragment!r} in errors for {label}, got {errors}",
+                )
+
+
+if __name__ == "__main__":
+    unittest.main()
