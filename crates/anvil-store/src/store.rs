@@ -276,6 +276,7 @@ enum BatchKind<'a> {
         inspected: &'a PrdView,
         expected: &'a ExpectedPrdRevision,
         priorities: &'a [TaskPriority],
+        task_types: &'a [anvil_core::TaskType],
         from_approved_snapshot: bool,
     },
     Transitions,
@@ -1823,6 +1824,7 @@ impl Store {
             inspected,
             expected,
             priorities: &priorities,
+            task_types: &[],
             from_approved_snapshot,
         };
         self.run_batch_mutations(mutations, actor, now, kind)
@@ -1845,9 +1847,41 @@ impl Store {
         now: Timestamp,
         from_approved_snapshot: bool,
     ) -> Result<Vec<Event>, StoreError> {
+        let typed = planned
+            .into_iter()
+            .map(|(task, priority)| (task, priority, anvil_core::TaskType::Feature))
+            .collect();
+        self.apply_approved_revision_plan_with_types(
+            inspected,
+            expected,
+            typed,
+            revisions,
+            withdrawals,
+            extras,
+            actor,
+            now,
+            from_approved_snapshot,
+        )
+    }
+
+    /// Atomically apply an approved PRD revision while preserving each planned task's parsed
+    /// [`anvil_core::TaskType`] (`v0.7-central-hub:T005`, `F006`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_approved_revision_plan_with_types(
+        &self,
+        inspected: &PrdView,
+        expected: &ExpectedPrdRevision,
+        planned: Vec<(CreateTaskInput, TaskPriority, anvil_core::TaskType)>,
+        revisions: Vec<TaskRevisedData>,
+        withdrawals: Vec<TransitionTaskInput>,
+        extras: Vec<CreateTaskInput>,
+        actor: ActorId,
+        now: Timestamp,
+        from_approved_snapshot: bool,
+    ) -> Result<Vec<Event>, StoreError> {
         if planned
             .iter()
-            .map(|(task, _)| task)
+            .map(|(task, _, _)| task)
             .chain(&extras)
             .any(|task| task.prd_id != inspected.prd_id)
         {
@@ -1858,12 +1892,14 @@ impl Store {
             .into());
         }
         let mut priorities = Vec::with_capacity(planned.len());
+        let mut task_types = Vec::with_capacity(planned.len());
         let mut mutations = Vec::with_capacity(
             planned.len() * 3 + revisions.len() + withdrawals.len() + extras.len(),
         );
         let mut promotions = Vec::with_capacity(planned.len() * 2);
-        for (task, priority) in planned {
+        for (task, priority, task_type) in planned {
             priorities.push(priority);
+            task_types.push(task_type);
             for to in [TaskStatus::Reviewed, TaskStatus::Ready] {
                 promotions.push(BatchMutation::TransitionTask(TransitionTaskInput {
                     task_id: task.task_id.clone(),
@@ -1881,6 +1917,7 @@ impl Store {
             inspected,
             expected,
             priorities: &priorities,
+            task_types: &task_types,
             from_approved_snapshot,
         };
         self.run_batch_mutations(mutations, actor, now, kind)
@@ -2092,15 +2129,25 @@ impl Store {
                             },
                         );
 
-                        let (origin, priority) = match kind {
-                            BatchKind::Plan { priorities, .. } => match priorities.get(index) {
-                                Some(priority) => (Some(TaskOrigin::Planned), Some(*priority)),
-                                None => (Some(TaskOrigin::Manual), None),
+                        let (origin, priority, task_type) = match kind {
+                            BatchKind::Plan {
+                                priorities,
+                                task_types,
+                                ..
+                            } => match priorities.get(index) {
+                                Some(priority) => {
+                                    let stored_type = task_types
+                                        .get(index)
+                                        .copied()
+                                        .filter(|t| *t != anvil_core::TaskType::Feature);
+                                    (Some(TaskOrigin::Planned), Some(*priority), stored_type)
+                                }
+                                None => (Some(TaskOrigin::Manual), None, None),
                             },
-                            BatchKind::Manual => (Some(TaskOrigin::Manual), None),
+                            BatchKind::Manual => (Some(TaskOrigin::Manual), None, None),
                             BatchKind::Mixed
                             | BatchKind::Transitions
-                            | BatchKind::Reopen { .. } => (None, None),
+                            | BatchKind::Reopen { .. } => (None, None, None),
                         };
                         payloads.push(EventPayload::TaskCreated(TaskCreatedData {
                             origin,
@@ -2115,7 +2162,7 @@ impl Store {
                             depends_on: input.depends_on,
                             verification_contract: input.verification_contract,
                             approved_prd_revision: inspected_prd.map(|p| p.revision),
-                            task_type: None,
+                            task_type,
                         }));
                     }
                     BatchMutation::ReviseTask(mut data) => {

@@ -411,7 +411,8 @@ fn plan_parsed_with_expected_revision(
     let mut claim_notices: Vec<(TaskId, anvil_core::ClaimId)> = Vec::new();
 
     let is_revision_apply = inspected.revision > 1;
-    for (input, priority) in prepare_prioritized_tasks(prd_id, parsed, qualify, &known)? {
+    for (input, priority, task_type) in prepare_prioritized_tasks(prd_id, parsed, qualify, &known)?
+    {
         parsed_ids.insert(input.task_id.clone());
         if let Some(existing) = existing_map.get(&input.task_id).copied() {
             if existing.closing_review {
@@ -524,7 +525,7 @@ fn plan_parsed_with_expected_revision(
             }
         } else {
             created_tasks.push(input.task_id.clone());
-            planned.push((input, priority));
+            planned.push((input, priority, task_type));
         }
     }
 
@@ -587,7 +588,7 @@ fn plan_parsed_with_expected_revision(
         });
     }
     let added_extras = extras.len();
-    store.apply_approved_revision_plan(
+    store.apply_approved_revision_plan_with_types(
         inspected,
         expected,
         planned,
@@ -694,7 +695,7 @@ pub fn prepare_tasks(
     Ok(
         prepare_prioritized_tasks(prd_id, parsed, qualify, existing)?
             .into_iter()
-            .map(|(input, _)| input)
+            .map(|(input, _, _)| input)
             .collect(),
     )
 }
@@ -704,7 +705,7 @@ fn prepare_prioritized_tasks(
     parsed: ParsedPrd,
     qualify: bool,
     existing: &BTreeSet<TaskId>,
-) -> Result<Vec<(CreateTaskInput, TaskPriority)>, Refusal> {
+) -> Result<Vec<(CreateTaskInput, TaskPriority, anvil_core::TaskType)>, Refusal> {
     let map_id = |task: &TaskId| planned_id(prd_id, task, qualify, existing);
     let mut inputs = Vec::with_capacity(parsed.tasks.len());
     let mut graph = DependencyGraph::default();
@@ -750,6 +751,7 @@ fn prepare_prioritized_tasks(
                 },
             },
             task.priority,
+            task.task_type,
         ));
     }
     apply_dependency_edits(&graph, &edits)

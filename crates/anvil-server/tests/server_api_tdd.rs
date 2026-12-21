@@ -12478,7 +12478,7 @@ Core feature.
 
 **Feature:** F001
 **Priority:** high
-**Type:** feature
+**Type:** bugfix
 **Likely files:** crates/anvil-server/src/hub.rs
 
 Keep this task.
@@ -12495,7 +12495,7 @@ Keep this task.
 
 **Feature:** F001
 **Priority:** medium
-**Type:** feature
+**Type:** modify
 **Likely files:** crates/anvil-server/src/routes.rs
 
 Remove this task in revision 2.
@@ -12626,12 +12626,54 @@ Keep this task.
     .await;
     assert_eq!(st_plan1, StatusCode::OK);
     assert_eq!(plan1.created_tasks.len(), 2);
+    let kept_tid = plan1
+        .created_tasks
+        .iter()
+        .find(|id| id.ends_with("T001"))
+        .cloned()
+        .expect("T001 created");
     let removed_tid = plan1
         .created_tasks
         .iter()
         .find(|id| id.ends_with("T002"))
         .cloned()
         .expect("T002 created");
+
+    // F006 regression: PRD parse -> approve -> plan -> show preserves non-feature task_type!
+    let (st_show_t1, show_t1): (_, HubTaskShowResponseV2) = read_json(
+        router
+            .clone()
+            .oneshot(hub_get_req(
+                &format!("{base}/tasks/{kept_tid}"),
+                Some(HUB_TEST_API_KEY),
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st_show_t1, StatusCode::OK);
+    assert_eq!(
+        show_t1.task.task_type,
+        TaskType::Bugfix,
+        "planned task T001 must preserve parsed Type: bugfix"
+    );
+    let (st_show_t2, show_t2): (_, HubTaskShowResponseV2) = read_json(
+        router
+            .clone()
+            .oneshot(hub_get_req(
+                &format!("{base}/tasks/{removed_tid}"),
+                Some(HUB_TEST_API_KEY),
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st_show_t2, StatusCode::OK);
+    assert_eq!(
+        show_t2.task.task_type,
+        TaskType::Modify,
+        "planned task T002 must preserve parsed Type: modify"
+    );
 
     // Revise PRD to remove T002, approve revision 2, and re-plan -> pruned_task_ids reports T002!
     let (st_p2, _): (_, HubPrdParseResponseV2) = read_json(
