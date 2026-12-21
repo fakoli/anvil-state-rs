@@ -2,7 +2,7 @@
   "schema_version": 1,
   "repository": "fakoli/anvil-state-rs",
   "workflow": ".github/workflows/release.yml",
-  "recorded_at": "2026-12-21T03:05:00Z",
+  "recorded_at": "2026-12-21T05:52:00Z",
   "historical_qualification_ref": "docs/release-runs.json",
   "releases": [
     {
@@ -72,5 +72,129 @@
         }
       }
     }
-  ]
+  ],
+  "combined_rehearsal": {
+    "integrated_commit": "9f8395783df5acd707728af01460418a4e7240f1",
+    "rehearsed_at": "2026-12-21T05:52:00Z",
+    "mode": "offline_zero_write_rehearsal",
+    "publishes_artifacts": false,
+    "authorizes_real_release": false,
+    "ci_inventory": {
+      "executed_jobs": 34,
+      "carried_jobs": 0,
+      "first_attempt_passes": 27,
+      "first_attempt_failures": 5,
+      "cancellations": 1,
+      "retries": 2,
+      "original_failure_count": 6,
+      "counted_runner_minutes": 374.717
+    },
+    "rehearsal_checks": [
+      {
+        "suite": "tests/release_reliability_test.py",
+        "result": "passed",
+        "tests_run": 7
+      },
+      {
+        "suite": "tests/ci_reliability_test.py",
+        "result": "passed",
+        "tests_run": 14
+      },
+      {
+        "suite": "tests/release_runs_test.py",
+        "result": "passed",
+        "tests_run": 7
+      },
+      {
+        "suite": "tests/upgrade_fleet_test.py",
+        "result": "passed",
+        "tests_run": 6
+      },
+      {
+        "suite": "tests/release_image_test.py",
+        "result": "passed",
+        "tests_run": 10
+      },
+      {
+        "suite": "tests/release_gate_test.py",
+        "result": "passed",
+        "tests_run": 5
+      },
+      {
+        "suite": "tests/windows_process_evidence_test.py",
+        "result": "passed",
+        "tests_run": 6
+      },
+      {
+        "suite": "tests/windows_sse_evidence_test.py",
+        "result": "passed",
+        "tests_run": 5
+      }
+    ],
+    "channel_rehearsal_status": {
+      "github_releases": {
+        "rehearsal_result": "verified_offline",
+        "published": false,
+        "hosted_rehearsal_status": "pending_workflow_dispatch",
+        "remaining_owner_action": "Trigger non-publishing workflow_dispatch (platforms: all) to generate hosted release-bundle artifacts and attestations, then obtain separate owner approval before cutting a new version tag."
+      },
+      "ghcr": {
+        "rehearsal_result": "verified_offline",
+        "published": false,
+        "hosted_rehearsal_status": "pending_workflow_dispatch",
+        "remaining_owner_action": "Trigger non-publishing workflow_dispatch (platforms: all) to verify hosted linux/amd64 and linux/arm64 container qualification and verify-container-handoff, then obtain separate owner approval before tagging."
+      }
+    },
+    "platform_evidence": {
+      "linux": {
+        "status": "verified_native_linux",
+        "evidence_kind": "local_native_and_ci",
+        "named_tests_passed": 9,
+        "source_ref": "docs/ci-reliability.md",
+        "unresolved_items": [
+          "Hosted 5-run clean review window on integrated revision 9f8395783df5acd707728af01460418a4e7240f1 is still open; shared-runner disk I/O jitter remains an external variable."
+        ]
+      },
+      "macos": {
+        "status": "observed_single_native_run",
+        "evidence_kind": "hosted_native_ci",
+        "source_run_id": 50722467739,
+        "source_job_id": 156517643936,
+        "named_tests_passed": 8,
+        "source_ref": "docs/ci-reliability.md",
+        "unresolved_items": [
+          "Only 1 clean native macos-15 run (50722467739) is recorded so far; 4 more consecutive clean first-attempt runs on one head are still required to complete the 5-run review window."
+        ]
+      },
+      "windows": {
+        "status": "pending_native_windows_nocapture_qualification",
+        "evidence_kind": "hosted_native_ci_partial",
+        "source_run_id": 50722467739,
+        "source_job_id": 156517644121,
+        "named_tests_passed": 40,
+        "source_ref": "docs/windows-sse-evidence.json",
+        "process_evidence_ref": "docs/windows-process-evidence.json",
+        "unresolved_items": [
+          "Issue #97 (docs/windows-sse-evidence.json): qualifies_windows remains false until a --nocapture windows-latest run captures per-scenario scan_ms JSON.",
+          "T006 (docs/windows-process-evidence.json): qualifies_windows remains false until a --nocapture windows-latest run captures WINDOWS_PROCESS_EVIDENCE_JSON for all 4 process-tree scenarios."
+        ]
+      }
+    },
+    "rollback_contract": {
+      "restores_previous_workflow": true,
+      "preserves_tag_only_publishing": true,
+      "republishes_existing_tags": false,
+      "rollback_steps": [
+        "Revert the workflow or gate PR cleanly on main without rewriting git history or deleting published tags.",
+        "Re-run tests/release_gate_test.py and cargo test --locked -p anvil-cli --test packaging_tdd to confirm tag-only publishing and least-privilege permissions remain intact.",
+        "Never delete, overwrite, or re-push immutable v0.1.0 release assets or tags during rollback."
+      ]
+    },
+    "remaining_owner_decisions": [
+      "Run a non-publishing workflow_dispatch (platforms: all) rehearsal on the integrated main revision to collect hosted build, attestation, and verify-container-handoff artifacts.",
+      "Capture native --nocapture windows-latest evidence for Issue #97 (docs/windows-sse-evidence.json) and T006 (docs/windows-process-evidence.json) before closing Issue #97.",
+      "Complete the remaining 4 consecutive clean first-attempt macos-15 runs on one head if a full 5-run review window is desired for T008.",
+      "Decide separately whether to bump [workspace.package].version in Cargo.toml and push a new v0.1.1 or v0.2.0 tag; this rehearsal never authorizes tagging or publishing."
+    ]
+  }
 }
