@@ -28,7 +28,10 @@ Install the standalone `anvil-rs` binary from GitHub Releases (each installer ve
   irm https://raw.githubusercontent.com/fakoli/anvil-state-rs/main/install.ps1 | iex
   ```
 
-Pass `--version v0.1.0` (or `ANVIL_RS_VERSION=v0.1.0`) to pin a specific release, or `--install-dir <dir>` (`ANVIL_RS_INSTALL_DIR`) to override the default `~/.local/bin` location.
+To pin a version or override the default `~/.local/bin` install directory:
+
+- **macOS / Linux:** `curl -fsSL https://raw.githubusercontent.com/fakoli/anvil-state-rs/main/install.sh | sh -s -- --version v0.1.0 --install-dir /usr/local/bin` (or set `ANVIL_RS_VERSION=v0.1.0` / `ANVIL_RS_INSTALL_DIR`).
+- **Windows (PowerShell):** `$env:ANVIL_RS_VERSION = 'v0.1.0'; irm https://raw.githubusercontent.com/fakoli/anvil-state-rs/main/install.ps1 | iex` (or download and run `.\install.ps1 -Version v0.1.0 -InstallDir <dir>`).
 
 - **Direct binary download:** Grab platform archives (`linux x86_64/arm64`, `macos arm64/x86_64`, `windows x86_64`) and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/fakoli/anvil-state-rs/releases).
 - **Build from source with Cargo:**

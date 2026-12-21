@@ -68,6 +68,9 @@ need_cmd curl
 need_cmd tar
 need_cmd mktemp
 need_cmd uname
+need_cmd awk
+need_cmd sed
+need_cmd head
 
 detect_target() {
   os="$(uname -s)"
@@ -141,8 +144,12 @@ else
 fi
 
 TMP_DIR="$(mktemp -d)"
+TMP_INSTALL=""
 cleanup() {
   rm -rf "$TMP_DIR"
+  if [ -n "$TMP_INSTALL" ]; then
+    rm -f "$TMP_INSTALL"
+  fi
 }
 trap cleanup EXIT INT TERM
 
@@ -191,6 +198,7 @@ TMP_INSTALL="$(mktemp "${INSTALL_DIR}/.anvil-rs.tmp.XXXXXX")"
 cp "$EXTRACTED_BIN" "$TMP_INSTALL"
 chmod 0755 "$TMP_INSTALL"
 mv -f "$TMP_INSTALL" "${INSTALL_DIR}/anvil-rs"
+TMP_INSTALL=""
 
 INSTALLED_VERSION="$("${INSTALL_DIR}/anvil-rs" --version)"
 echo "Installed ${INSTALLED_VERSION} to ${INSTALL_DIR}/anvil-rs"

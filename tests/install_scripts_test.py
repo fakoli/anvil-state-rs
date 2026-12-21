@@ -180,6 +180,9 @@ class InstallScriptsTest(unittest.TestCase):
             "x86_64-pc-windows-msvc",
             "ANVIL_RS_BASE_URL",
             "Expand-Archive",
+            "$LASTEXITCODE -ne 0",
+            "& {",
+            "$tmpDest = $null",
         ):
             self.assertIn(required, text, f"install.ps1 missing required marker: {required}")
 

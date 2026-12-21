@@ -156,7 +156,10 @@ def run_cmd(
 
 IMAGE_DIGEST_FORMAT = (
     "{{.Os}}|{{.Architecture}}|{{json .RootFS.Layers}}|"
-    "{{json .Config.Entrypoint}}|{{json .Config.Cmd}}|{{.Config.User}}"
+    "{{json .Config.Entrypoint}}|{{json .Config.Cmd}}|{{.Config.User}}|"
+    "{{json .Config.Env}}|{{json .Config.WorkingDir}}|{{json .Config.ExposedPorts}}|"
+    "{{json .Config.StopSignal}}|{{json .Config.Healthcheck}}|"
+    "{{json .Config.Labels}}|{{json .Config.Volumes}}"
 )
 
 
@@ -995,6 +998,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Expected image digest per architecture as `<arch>=sha256:<hex>` (repeatable).",
     )
     parser.add_argument(
+        "--print-digest",
+        action="store_true",
+        help="Print the canonical store-agnostic SHA-256 digest for `--image` and exit.",
+    )
+    parser.add_argument(
         "--report-out",
         default=None,
         help="Optional output path to write the structured JSON report.",
@@ -1017,6 +1025,10 @@ def main(argv: list[str] | None = None) -> int:
     repo_root = pathlib.Path(__file__).resolve().parent.parent
 
     mode = args.mode
+    if args.print_digest:
+        docker = DockerClient(docker_bin=args.runtime)
+        print(docker.inspect_image_id(args.image))
+        return 0
     if args.qualify:
         mode = "evaluate" if args.reports else "measure"
 

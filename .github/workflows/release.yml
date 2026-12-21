@@ -769,12 +769,7 @@ jobs:
             --platform "$TARGET_PLATFORM" \
             --report-out "container-qualify/report-${ARCH_SLUG}.json"
 
-          DIGEST_FMT='{{.Os}}|{{.Architecture}}|{{json .RootFS.Layers}}|{{json .Config.Entrypoint}}|{{json .Config.Cmd}}|{{.Config.User}}'
-          IMAGE_DIGEST="sha256:$(docker image inspect --format "$DIGEST_FMT" "$IMAGE_TAG" | tr -d '\r\n' | sha256sum | awk '{print $1}')"
-          if [ -z "$IMAGE_DIGEST" ] || [ "$IMAGE_DIGEST" = "sha256:" ]; then
-            echo "ERROR: failed to inspect qualified image digest for $IMAGE_TAG" >&2
-            exit 1
-          fi
+          IMAGE_DIGEST="$(python3 scripts/container_acceptance.py --print-digest --image "$IMAGE_TAG")"
           printf '%s\n' "$IMAGE_DIGEST" > "container-qualify/image-${ARCH_SLUG}.digest"
           docker save "$IMAGE_TAG" -o "container-qualify/image-${ARCH_SLUG}.tar"
 
@@ -855,9 +850,8 @@ jobs:
 
           AMD64_RECORDED="$(tr -d '[:space:]' < container-qualify/image-amd64.digest)"
           ARM64_RECORDED="$(tr -d '[:space:]' < container-qualify/image-arm64.digest)"
-          DIGEST_FMT='{{.Os}}|{{.Architecture}}|{{json .RootFS.Layers}}|{{json .Config.Entrypoint}}|{{json .Config.Cmd}}|{{.Config.User}}'
-          AMD64_LOADED="sha256:$(docker image inspect --format "$DIGEST_FMT" anvil-rs:qualify-amd64 | tr -d '\r\n' | sha256sum | awk '{print $1}')"
-          ARM64_LOADED="sha256:$(docker image inspect --format "$DIGEST_FMT" anvil-rs:qualify-arm64 | tr -d '\r\n' | sha256sum | awk '{print $1}')"
+          AMD64_LOADED="$(python3 scripts/container_acceptance.py --print-digest --image anvil-rs:qualify-amd64)"
+          ARM64_LOADED="$(python3 scripts/container_acceptance.py --print-digest --image anvil-rs:qualify-arm64)"
           if [ "$AMD64_LOADED" != "$AMD64_RECORDED" ] || [ "$ARM64_LOADED" != "$ARM64_RECORDED" ]; then
             echo "ERROR: loaded image digest mismatch (amd64=$AMD64_LOADED vs $AMD64_RECORDED, arm64=$ARM64_LOADED vs $ARM64_RECORDED)" >&2
             exit 1

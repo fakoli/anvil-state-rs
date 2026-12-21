@@ -2821,9 +2821,8 @@ fn validate_release_container_publish_policy(release_raw: &str) -> Result<(), St
     for required in [
         "scripts/container_acceptance.py",
         "--qualify",
+        "--print-digest",
         "docker save",
-        "docker image inspect",
-        ".RootFS.Layers",
         "anvil.acceptance.run",
     ] {
         if !qualify_runs.contains(required) {
@@ -2834,7 +2833,7 @@ fn validate_release_container_publish_policy(release_raw: &str) -> Result<(), St
     }
     if qualify_runs.contains("{{.Id}}") {
         return Err(
-            "`container-qualify` must compute a store-agnostic digest using .RootFS.Layers, not {{.Id}}"
+            "`container-qualify` must use `scripts/container_acceptance.py --print-digest`, not {{.Id}}"
                 .to_owned(),
         );
     }
@@ -2903,11 +2902,11 @@ fn validate_release_container_publish_policy(release_raw: &str) -> Result<(), St
                 );
             }
             if run.contains("scripts/container_acceptance.py")
+                && run.contains("--print-digest")
                 && run.contains("--reports")
                 && run.contains("--expected-git-sha")
                 && run.contains("--expected-image-digest")
                 && run.contains("docker load")
-                && run.contains(".RootFS.Layers")
                 && !run.contains("{{.Id}}")
             {
                 gate_idx = Some(idx);
