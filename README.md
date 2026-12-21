@@ -2,7 +2,7 @@
 
 Clean-slate Rust 2024 implementation of the **Anvil State** event-sourced project-state engine (MSRV `1.89`, `resolver = "3"`, `unsafe_code = "forbid"`).
 
-Documentation site: [https://anvilstate.com/](https://anvilstate.com/) · [Getting Started](docs/getting-started.md) · [Installation & Harnesses](docs/installation.md) · [Where State Lives](docs/state-location.md) · [Glossary](docs/glossary.md)
+Documentation site: [https://anvilstate.com/](https://anvilstate.com/) · [Getting Started](docs/getting-started.md) · [Installation & Harnesses](docs/installation.md) · [Central Hub Mode](docs/hub-mode.md) · [Where State Lives](docs/state-location.md) · [Glossary](docs/glossary.md)
 
 ## Delivery principle
 
@@ -89,11 +89,16 @@ Run `anvil-rs mcp` over stdio. All clients get the same 12 MCP tools.
 
 To request a lease renewal with a packet, pass the task ID and a nested `renew` object containing the claim ID. For example, use `{"task_id":"T001","renew":{"claim_id":"CLM-A"}}`. An ordinary packet request leaves the lease unchanged.
 
+## Central Hub mode
+
+Coordinate multiple workstations, laptops, and coding agents against one central `anvil-rs web` server while keeping Git worktrees and test execution local on each satellite host. Configure `server`, `api_key_file`, and `host_id` strictly in operator-only `~/.anvil-rs/config.yaml` (or via `--server` / `ANVIL_RS_SERVER`, `--api-key-file` / `ANVIL_RS_API_KEY_FILE`, and `--host-id` / `ANVIL_RS_HOST_ID`). Both CLI commands and stdio `anvil-rs mcp` forward transparently over `crates/anvil-remote` and fail closed without creating fallback local state when the Hub is unreachable. See the [Central Hub Mode guide](docs/hub-mode.md).
+
 ## Workspace layout
 
 - `crates/anvil-core` defines validated IDs, normalized conflict paths, state transitions, strict evidence checks and bounded command verification. It uses canonical UTF-8 JSON, domain-separated SHA-256 hashes, strict Ed25519 verification and fail-closed trust lists.
 - `crates/anvil-store` locks `state.lock`, verifies the event and database heads and appends to `events.jsonl` before committing the SQLite WAL projection. The log supports deterministic replay.
 - `crates/anvil-actions` shares workspace, lease and review rules across the CLI, MCP and web clients.
+- `crates/anvil-remote` provides the hardened `hyper` + `tokio-rustls` Central Hub API v2 client (zero `reqwest` or `oauth2`, `#![forbid(unsafe_code)]`) powering opt-in satellite CLI and stdio MCP forwarding.
 
 ## Development and verification
 

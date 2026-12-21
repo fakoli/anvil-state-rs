@@ -132,6 +132,7 @@ nav:
       - Delivery timeline: delivery-timeline.md
       - PRD authoring: prd-template.md
       - Web Workbench: web-setup.md
+      - Central Hub mode: hub-mode.md
       - Container deployment: container-deployment.md
   - Reference:
       - CLI: reference/cli.md
