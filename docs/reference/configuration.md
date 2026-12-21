@@ -29,7 +29,7 @@ capture_evidence: true
 | `project_name` | `string` | Human-readable project display name. |
 | `state_layout` | `home \| local` | Default `home` (`~/.anvil-rs/workspaces/<key>/.anvil-rs/`); `local` stores state in `<repo>/.anvil-rs/`. |
 | `hub_project` | `string` | Optional explicit canonical Central Hub project key overriding Git remote URL derivation. |
-| `host_id` | `string` | Optional stable operator host identifier (`^[a-z0-9][a-z0-9._-]{0,63}$`) attributed to claims, checks, and evidence. |
+| `host_id` | `string` | Optional stable operator host identifier (`^[a-z0-9][a-z0-9._-]{0,63}$`) attributed to claims, checks, and evidence. In Hub mode, `host_id` is read only from operator-scoped config (`$ANVIL_RS_HOME/config.yaml`), `--host-id`, or `ANVIL_RS_HOST_ID` (never repo-tracked `.anvil-rs/config.yaml`). |
 | `require_pushed_commit` | `boolean` | When `true` on a Hub project, requires the reviewed evidence commit SHA to exist on a Git remote before `apply --approve` (default `false`). |
 | `default_lease_secs` | `integer` | Default claim lease duration in seconds (`14400` = 4 hours). |
 | `max_command_timeout_secs` | `integer` | Per-command wall-clock timeout in seconds during `submit` verification. |

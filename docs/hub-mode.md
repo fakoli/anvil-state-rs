@@ -25,12 +25,16 @@ openssl rand -hex 32 > ~/.anvil-rs/hub.key
 chmod 600 ~/.anvil-rs/hub.key
 
 anvil-rs web \
-  --bind 127.0.0.1:8780 \
+  --host 127.0.0.1 \
+  --port 8780 \
   --allow-writes \
+  --actor human:hub-operator \
   --auth-mode api-key \
   --api-key-file ~/.anvil-rs/hub.key \
-  --allowed-https-origin https://hub.example.test
+  --allowed-origin https://hub.example.test
 ```
+
+`--allow-writes` requires an explicit actor via `--actor` (or the `ANVIL_ACTOR` environment variable); starting a writable server without an actor fails closed.
 
 Place an HTTPS reverse proxy (such as Caddy, nginx, or your private mesh TLS terminator) in front of `127.0.0.1:8780` so satellite hosts reach the Hub over TLS at `https://hub.example.test`.
 
@@ -160,6 +164,6 @@ Hub clients never fall back to local disk state on failure and always redact API
 | `host_custody_mismatch` | Submission or release came from a different `host_id` than the active claim holder. | Submit from the claiming host or coordinate an explicit release. |
 | `conflict_locked` | Another satellite host already holds the task or an overlapping conflict file. | Pick an independent task via `anvil-rs next` or wait for the holder to finish. |
 | `commit_not_pushed` | `require_pushed_commit: true` rejected approval for an unpushed evidence commit. | Push the commit (`git push origin HEAD`) and retry `anvil-rs apply`. |
-| `read_only_session` | Hub server is running without `--allow-writes`. | Start `anvil-rs web` with `--allow-writes` for writable Hub sessions. |
+| `read_only_session` | Hub server is running without `--allow-writes`. | Start `anvil-rs web` with `--allow-writes` and `--actor` (or `ANVIL_ACTOR`) for writable Hub sessions. |
 
 See the [CLI Reference](reference/cli.md), [Configuration & Environment Reference](reference/configuration.md), and [Web Workbench Setup](web-setup.md) for complete flag and option tables.
