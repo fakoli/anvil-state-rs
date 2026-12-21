@@ -699,7 +699,24 @@ impl StoreBackend for SqliteStoreBackend {
     }
 
     fn read_events(&self, after_seq: u64, limit: Option<usize>) -> Result<Vec<Event>, StoreError> {
-        self.store.read_events(after_seq, limit)
+        let mut reader = self.read_pool.acquire()?;
+        let res = crate::store::read_committed_events_on_conn(
+            &self.store.events_log_path(),
+            &mut reader.conn,
+            after_seq,
+            limit,
+        );
+        if matches!(
+            &res,
+            Err(StoreError::Sqlite(_)
+                | StoreError::Io(_)
+                | StoreError::CorruptEventLog { .. }
+                | StoreError::LogDbDivergence { .. }
+                | StoreError::InvalidSchema(_))
+        ) {
+            reader.mark_tainted();
+        }
+        res
     }
 
     fn query_projection(&self, query: ProjectionQuery) -> Result<ProjectionResult, StoreError> {

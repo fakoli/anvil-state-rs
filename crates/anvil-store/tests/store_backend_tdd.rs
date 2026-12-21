@@ -6,6 +6,7 @@
 
 use std::fs::{self, OpenOptions};
 use std::io::Write;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Barrier};
 use std::thread;
 
@@ -442,19 +443,150 @@ fn snapshot_export_restore_prd_store_and_read_pool_behave_cleanly() {
 
     let restored_backend: Arc<dyn StoreBackend> =
         SqliteStoreBackend::open(&restore_dir).unwrap().into_arc();
+    let committed_events = restored_backend.read_events(0, None).unwrap();
+    assert_eq!(committed_events, backend.read_events(0, None).unwrap());
+
+    // Uncommitted trailing partial bytes past the committed state.db head (simulating a
+    // concurrent writer mid-append before SQLite commit) are ignored rather than causing
+    // spurious CorruptEventLog or leaking uncommitted events.
+    let restore_log = restore_dir.join(anvil_store::EVENTS_LOG_FILENAME);
+    {
+        let mut f = OpenOptions::new().append(true).open(&restore_log).unwrap();
+        write!(f, "{{\"in_flight_partial\":true").unwrap();
+    }
     assert_eq!(
         restored_backend.read_events(0, None).unwrap(),
-        backend.read_events(0, None).unwrap()
+        committed_events
     );
 
-    // Corrupting events.jsonl causes read_events to fail closed without mutating anything.
-    {
-        let mut f = OpenOptions::new()
-            .append(true)
-            .open(restore_dir.join(anvil_store::EVENTS_LOG_FILENAME))
-            .unwrap();
-        writeln!(f, "{{\"corrupt\":true}}").unwrap();
-    }
+    // Corrupting a committed event line inside 1..=committed_seq fails closed immediately.
+    fs::write(&restore_log, "{\"corrupt\":true}\n").unwrap();
     let corrupt_err = restored_backend.read_events(0, None).unwrap_err();
     assert!(matches!(corrupt_err, StoreError::CorruptEventLog { .. }));
+}
+
+#[test]
+fn concurrent_read_events_against_append_events_cas_sees_only_committed_events() {
+    let (_tmp, store) = init_test_store();
+    let backend: Arc<dyn StoreBackend> = SqliteStoreBackend::new(store).into_arc();
+    let prd_id = seed_approved_prd(&backend);
+
+    let initial_seq = match backend
+        .query_projection(ProjectionQuery::HeadParity)
+        .unwrap()
+    {
+        ProjectionResult::HeadParity { seq, .. } => seq,
+        other => panic!("expected HeadParity, got {other:?}"),
+    };
+
+    let writers = 4usize;
+    let writes_per_writer = 15usize;
+    let readers = 3usize;
+    let done = Arc::new(AtomicBool::new(false));
+    let start_barrier = Arc::new(Barrier::new(writers + readers));
+
+    let mut writer_handles = Vec::with_capacity(writers);
+    for w in 0..writers {
+        let backend = Arc::clone(&backend);
+        let prd_id = prd_id.clone();
+        let barrier = Arc::clone(&start_barrier);
+        writer_handles.push(thread::spawn(move || {
+            barrier.wait();
+            for i in 0..writes_per_writer {
+                let task_num = w * 100 + i + 1;
+                let task_id_str = format!("T{task_num:03}");
+                let task_id = TaskId::new(task_id_str.clone()).unwrap();
+                let mut expected_seq = 0u64; // force at least one stale CAS rejection per write
+                loop {
+                    let mutations = vec![
+                        BatchMutation::CreateTask(make_task_input(
+                            &prd_id,
+                            &task_id_str,
+                            vec![format!("src/concurrent_{w}_{i}.rs")],
+                        )),
+                        BatchMutation::TransitionTask(TransitionTaskInput {
+                            task_id: task_id.clone(),
+                            to: TaskStatus::Reviewed,
+                            reason: None,
+                        }),
+                    ];
+                    match backend.append_events_cas(
+                        expected_seq,
+                        mutations,
+                        actor(&format!("agent:writer-{w}")),
+                        ts(100 + (task_num as i64)),
+                    ) {
+                        Ok(events) => {
+                            assert_eq!(events.len(), 2);
+                            break;
+                        }
+                        Err(StoreError::SequenceConflict { actual_seq, .. }) => {
+                            expected_seq = actual_seq;
+                        }
+                        Err(other) => panic!("unexpected writer error: {other:?}"),
+                    }
+                }
+            }
+        }));
+    }
+
+    let mut reader_handles = Vec::with_capacity(readers);
+    for _ in 0..readers {
+        let backend = Arc::clone(&backend);
+        let done = Arc::clone(&done);
+        let barrier = Arc::clone(&start_barrier);
+        reader_handles.push(thread::spawn(move || {
+            barrier.wait();
+            let mut last_seen_head = initial_seq;
+            let mut iterations = 0usize;
+            while !done.load(Ordering::Acquire) || iterations < 30 {
+                let full = backend.read_events(0, None).expect(
+                    "concurrent read_events must never return CorruptEventLog or divergence",
+                );
+                assert!(full.len() as u64 >= last_seen_head);
+                for (idx, ev) in full.iter().enumerate() {
+                    assert_eq!(ev.seq, (idx as u64) + 1);
+                }
+                let current_head = full.last().map_or(0, |e| e.seq);
+                assert!(current_head >= last_seen_head);
+
+                let page = backend
+                    .read_events(last_seen_head, Some(4))
+                    .expect("concurrent paged read_events must succeed cleanly");
+                assert!(page.len() <= 4);
+                for (offset, ev) in page.iter().enumerate() {
+                    assert_eq!(ev.seq, last_seen_head + (offset as u64) + 1);
+                }
+
+                last_seen_head = current_head;
+                iterations += 1;
+            }
+            iterations
+        }));
+    }
+
+    for h in writer_handles {
+        h.join().unwrap();
+    }
+    done.store(true, Ordering::Release);
+    for h in reader_handles {
+        let iters = h.join().unwrap();
+        assert!(iters >= 30);
+    }
+
+    let final_head = match backend
+        .query_projection(ProjectionQuery::HeadParity)
+        .unwrap()
+    {
+        ProjectionResult::HeadParity { seq, .. } => seq,
+        other => panic!("expected HeadParity, got {other:?}"),
+    };
+    let expected_final_seq = initial_seq + (writers * writes_per_writer * 2) as u64;
+    assert_eq!(final_head, expected_final_seq);
+
+    let all_events = backend.read_events(0, None).unwrap();
+    assert_eq!(all_events.len() as u64, expected_final_seq);
+    for (idx, ev) in all_events.iter().enumerate() {
+        assert_eq!(ev.seq, (idx as u64) + 1);
+    }
 }

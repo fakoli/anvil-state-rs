@@ -1629,20 +1629,17 @@ impl Store {
 
     /// Read and hash-chain-verify committed events strictly after `after_seq` (`seq > after_seq`),
     /// optionally bounded to at most `limit` events (`R009`).
+    ///
+    /// Bounds the scan lock-free to the committed `state.db` head `(seq, event_id)` read in a
+    /// consistent WAL snapshot, verifying hash-chain and `EventId` parity up to that committed
+    /// head while ignoring any uncommitted trailing bytes from a concurrent writer.
     pub fn read_events(
         &self,
         after_seq: u64,
         limit: Option<usize>,
     ) -> Result<Vec<Event>, StoreError> {
-        let verified = read_and_verify_event_log(&self.events_log_path())?;
-        let iter = verified
-            .into_iter()
-            .map(|(_, event)| event)
-            .filter(|event| event.seq > after_seq);
-        Ok(match limit {
-            Some(max) => iter.take(max).collect(),
-            None => iter.collect(),
-        })
+        let mut conn = open_store_db(&self.db_path(), false)?;
+        read_committed_events_on_conn(&self.events_log_path(), &mut conn, after_seq, limit)
     }
 
     /// Atomically create multiple tasks in `drafted` state in a single lock, fsync, and SQLite
@@ -7751,6 +7748,91 @@ pub(crate) fn read_bounded_line<R: BufRead>(
         })
 }
 
+pub(crate) fn read_committed_events_on_conn(
+    events_path: &Path,
+    conn: &mut Connection,
+    after_seq: u64,
+    limit: Option<usize>,
+) -> Result<Vec<Event>, StoreError> {
+    // Capture meta head and events_index head from the same SQLite WAL read snapshot, then
+    // immediately end the deferred read transaction before scanning events.jsonl.
+    let (db_seq, db_event_id, idx_seq, idx_event_id) = {
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
+        let (db_seq, db_event_id) = projection::load_head(&tx)?;
+        let (idx_seq, idx_event_id) = projection::load_events_index_head(&tx)?;
+        drop(tx);
+        (db_seq, db_event_id, idx_seq, idx_event_id)
+    };
+
+    if (db_seq == 0) != db_event_id.is_none() {
+        return Err(StoreError::LogDbDivergence {
+            log_seq: 0,
+            log_event_id: None,
+            db_seq,
+            db_event_id: db_event_id.map(|id| id.to_string()),
+            reason: "state.db meta head seq/event_id pair is inconsistent".to_owned(),
+        });
+    }
+    if idx_seq != db_seq || idx_event_id != db_event_id {
+        return Err(StoreError::LogDbDivergence {
+            log_seq: 0,
+            log_event_id: None,
+            db_seq,
+            db_event_id: db_event_id.map(|id| id.to_string()),
+            reason: format!(
+                "state.db meta head (seq={db_seq}) disagrees with events_index head (seq={idx_seq})"
+            ),
+        });
+    }
+    if db_seq == 0 {
+        let _ = inspect_regular_file(events_path)?;
+        return Ok(Vec::new());
+    }
+
+    let verified =
+        scan_and_verify_event_log(events_path, ScanMode::CommittedPrefix { max_seq: db_seq })?
+            .events;
+    match verified.last() {
+        Some((_, tail)) if tail.seq == db_seq && Some(&tail.id) == db_event_id.as_ref() => {}
+        Some((_, tail)) if tail.seq < db_seq => {
+            return Err(StoreError::LogDbDivergence {
+                log_seq: tail.seq,
+                log_event_id: Some(tail.id.to_string()),
+                db_seq,
+                db_event_id: db_event_id.map(|id| id.to_string()),
+                reason: "events.jsonl is behind state.db".to_owned(),
+            });
+        }
+        Some((_, tail)) => {
+            return Err(StoreError::LogDbDivergence {
+                log_seq: tail.seq,
+                log_event_id: Some(tail.id.to_string()),
+                db_seq,
+                db_event_id: db_event_id.map(|id| id.to_string()),
+                reason: "events.jsonl committed EventId differs from state.db head".to_owned(),
+            });
+        }
+        None => {
+            return Err(StoreError::LogDbDivergence {
+                log_seq: 0,
+                log_event_id: None,
+                db_seq,
+                db_event_id: db_event_id.map(|id| id.to_string()),
+                reason: "events.jsonl is empty while state.db has projected events".to_owned(),
+            });
+        }
+    }
+
+    let iter = verified
+        .into_iter()
+        .map(|(_, event)| event)
+        .filter(|event| event.seq > after_seq);
+    Ok(match limit {
+        Some(max) => iter.take(max).collect(),
+        None => iter.collect(),
+    })
+}
+
 pub(crate) fn read_and_verify_event_log(
     events_path: &Path,
 ) -> Result<Vec<(usize, Event)>, StoreError> {
@@ -8285,24 +8367,6 @@ impl ReadOnlyStore {
         query: &crate::timeline::TimelinePageQuery,
     ) -> Result<crate::timeline::TimelinePageOutput, crate::timeline::TimelineReadError> {
         crate::timeline::read_timeline_page_on_conn(&self.events_log_path(), &self.conn, query)
-    }
-
-    /// Read and hash-chain-verify committed events strictly after `after_seq` (`seq > after_seq`),
-    /// optionally bounded to at most `limit` events (`R009`).
-    pub fn read_events(
-        &self,
-        after_seq: u64,
-        limit: Option<usize>,
-    ) -> Result<Vec<Event>, StoreError> {
-        let verified = read_and_verify_event_log(&self.events_log_path())?;
-        let iter = verified
-            .into_iter()
-            .map(|(_, event)| event)
-            .filter(|event| event.seq > after_seq);
-        Ok(match limit {
-            Some(max) => iter.take(max).collect(),
-            None => iter.collect(),
-        })
     }
 
     /// Build a point-in-time read-only canonical snapshot of the live SQLite projection.
@@ -8905,6 +8969,9 @@ struct VerifiedLogScan {
 
 enum ScanMode<'a> {
     Strict,
+    CommittedPrefix {
+        max_seq: u64,
+    },
     InspectOnly,
     RecoverTruncatedTail {
         state_dir: &'a Path,
@@ -8914,13 +8981,28 @@ enum ScanMode<'a> {
 }
 
 /// Single shared full-log verifier used by strict replay (`read_and_verify_event_log`),
-/// read-only health inspection (`inspect_store_health_readonly`), and under-lock crash recovery
+/// lock-free committed-prefix reads (`read_committed_events_on_conn`), read-only health
+/// inspection (`inspect_store_health_readonly`), and under-lock crash recovery
 /// (`ensure_store_recovered_locked`).
 fn scan_and_verify_event_log(
     events_path: &Path,
     mode: ScanMode<'_>,
 ) -> Result<VerifiedLogScan, StoreError> {
-    if !matches!(mode, ScanMode::Strict) && !inspect_regular_file(events_path)? {
+    if !matches!(mode, ScanMode::Strict | ScanMode::CommittedPrefix { .. })
+        && !inspect_regular_file(events_path)?
+    {
+        return Ok(VerifiedLogScan {
+            events: Vec::new(),
+            quarantined_path: None,
+            truncated_tail_bytes: 0,
+        });
+    }
+    let committed_max_seq = match mode {
+        ScanMode::CommittedPrefix { max_seq } => Some(max_seq),
+        _ => None,
+    };
+    if committed_max_seq == Some(0) {
+        let _ = inspect_regular_file(events_path)?;
         return Ok(VerifiedLogScan {
             events: Vec::new(),
             quarantined_path: None,
@@ -8946,7 +9028,10 @@ fn scan_and_verify_event_log(
     let mut line_no = 0usize;
     let mut raw_buf = Vec::new();
     let mut needs_quarantine = false;
-    let allow_tail_quarantine = !matches!(mode, ScanMode::Strict);
+    let allow_tail_quarantine = matches!(
+        mode,
+        ScanMode::InspectOnly | ScanMode::RecoverTruncatedTail { .. }
+    );
 
     let read_cap = u64::try_from(MAX_EVENT_LINE_BYTES.saturating_add(2)).unwrap_or(u64::MAX);
     loop {
@@ -9084,9 +9169,13 @@ fn scan_and_verify_event_log(
                 kind: EventLogCorruptionKind::SequenceGap,
                 reason: "event sequence overflow during replay".to_owned(),
             })?;
+        let event_seq = event.seq;
         offset = next_offset;
         last_valid_end = next_offset;
         events.push((line_no, event));
+        if committed_max_seq == Some(event_seq) {
+            break;
+        }
     }
 
     if !needs_quarantine {
