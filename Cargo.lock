@@ -169,6 +169,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "anvil-remote"
+version = "0.1.0"
+dependencies = [
+ "anvil-core",
+ "anvil-git",
+ "anvil-protocol",
+ "anvil-server",
+ "anvil-store",
+ "bytes",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "libc",
+ "rustls",
+ "rustls-pki-types",
+ "rustls-platform-verifier",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tokio-rustls",
+]
+
+[[package]]
 name = "anvil-server"
 version = "0.1.0"
 dependencies = [

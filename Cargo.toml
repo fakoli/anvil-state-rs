@@ -4,6 +4,7 @@ members = [
     "crates/anvil-actions",
     "crates/anvil-core",
     "crates/anvil-protocol",
+    "crates/anvil-remote",
     "crates/anvil-store",
     "crates/anvil-git",
     "crates/anvil-mcp",
@@ -27,6 +28,7 @@ anvil-core = { path = "crates/anvil-core" }
 anvil-git = { path = "crates/anvil-git" }
 anvil-mcp = { path = "crates/anvil-mcp" }
 anvil-protocol = { path = "crates/anvil-protocol" }
+anvil-remote = { path = "crates/anvil-remote" }
 anvil-server = { path = "crates/anvil-server" }
 anvil-store = { path = "crates/anvil-store" }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
