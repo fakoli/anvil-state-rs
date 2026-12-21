@@ -31,7 +31,13 @@ use serde::de::DeserializeOwned;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast, watch};
 
 use crate::assets::serve_embedded_web;
-use crate::error::ApiError;
+use crate::error::{ApiError, HubApiError};
+use crate::hub::{
+    hub_add_task, hub_answer_question, hub_apply_task, hub_approve_prd, hub_ask_question,
+    hub_claim_task, hub_close_prd, hub_get_next, hub_get_packet, hub_get_status, hub_list_prds,
+    hub_list_tasks, hub_parse_prd, hub_plan_prd, hub_release_task, hub_show_prd, hub_show_task,
+    hub_submit_task,
+};
 use crate::proxy::{
     ProxyClient, list_merged_remote_host_summaries, proxy_api_v2_get, proxy_api_v2_post,
 };
@@ -262,6 +268,17 @@ fn parse_allowed_query(uri: &Uri, allowed: &[&str]) -> Result<HashMap<String, St
     parse_allowed_query_with_limit(uri, allowed, 1024)
 }
 
+pub(crate) fn reject_any_query_hub(uri: &Uri) -> Result<(), HubApiError> {
+    reject_any_query(uri).map_err(HubApiError::from_api_error)
+}
+
+pub(crate) fn parse_allowed_query_hub(
+    uri: &Uri,
+    allowed: &[&str],
+) -> Result<HashMap<String, String>, HubApiError> {
+    parse_allowed_query(uri, allowed).map_err(HubApiError::from_api_error)
+}
+
 /// Build the complete Axum router mounting all API v2 routes.
 pub fn build_api_v2_router(state: Arc<AppState>) -> Router {
     let security = Arc::clone(&state.security);
@@ -365,6 +382,76 @@ pub fn build_api_v2_router(state: Arc<AppState>) -> Router {
         )
         // Global settings
         .route("/api/v2/settings", get(get_settings))
+        // Central Hub API v2 endpoints (v0.7-central-hub:T005)
+        .route(
+            "/api/v2/hub/projects/{project_key}/status",
+            get(hub_get_status),
+        )
+        .route("/api/v2/hub/projects/{project_key}/next", get(hub_get_next))
+        .route(
+            "/api/v2/hub/projects/{project_key}/tasks",
+            get(hub_list_tasks),
+        )
+        .route(
+            "/api/v2/hub/projects/{project_key}/tasks/add",
+            post(hub_add_task),
+        )
+        .route(
+            "/api/v2/hub/projects/{project_key}/tasks/{task_id}",
+            get(hub_show_task),
+        )
+        .route(
+            "/api/v2/hub/projects/{project_key}/tasks/{task_id}/claim",
+            post(hub_claim_task),
+        )
+        .route(
+            "/api/v2/hub/projects/{project_key}/tasks/{task_id}/packet",
+            get(hub_get_packet),
+        )
+        .route(
+            "/api/v2/hub/projects/{project_key}/tasks/{task_id}/submit",
+            post(hub_submit_task),
+        )
+        .route(
+            "/api/v2/hub/projects/{project_key}/tasks/{task_id}/apply",
+            post(hub_apply_task),
+        )
+        .route(
+            "/api/v2/hub/projects/{project_key}/tasks/{task_id}/release",
+            post(hub_release_task),
+        )
+        .route(
+            "/api/v2/hub/projects/{project_key}/tasks/{task_id}/ask",
+            post(hub_ask_question),
+        )
+        .route(
+            "/api/v2/hub/projects/{project_key}/questions/{question_id}/answer",
+            post(hub_answer_question),
+        )
+        .route(
+            "/api/v2/hub/projects/{project_key}/prds",
+            get(hub_list_prds),
+        )
+        .route(
+            "/api/v2/hub/projects/{project_key}/prds/{prd_id}",
+            get(hub_show_prd),
+        )
+        .route(
+            "/api/v2/hub/projects/{project_key}/prds/{prd_id}/parse",
+            post(hub_parse_prd),
+        )
+        .route(
+            "/api/v2/hub/projects/{project_key}/prds/{prd_id}/approve",
+            post(hub_approve_prd),
+        )
+        .route(
+            "/api/v2/hub/projects/{project_key}/prds/{prd_id}/close",
+            post(hub_close_prd),
+        )
+        .route(
+            "/api/v2/hub/projects/{project_key}/prds/{prd_id}/plan",
+            post(hub_plan_prd),
+        )
         // Multi-host gateway reverse proxy (`/hosts/{host_id}/api/v2/*` JSON + SSE)
         .route(
             "/hosts/{host_id}/api/v2/{*subpath}",

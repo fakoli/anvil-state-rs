@@ -30,7 +30,8 @@ use axum::http::StatusCode;
 use tokio::sync::{broadcast, mpsc, oneshot};
 
 use crate::backend::BackendRegistry;
-use crate::error::{ApiError, ServerError, map_store_error, sanitize_message};
+use crate::error::{ApiError, HubApiError, ServerError, map_store_error, sanitize_message};
+use crate::hub::{HubWriteOp, HubWriteOutcome, ResolvedHubProject, execute_hub_write};
 use crate::security::HostLogRing;
 use crate::settings::{ensure_no_symlink_under, reject_secret_or_control};
 use crate::snapshot::{
@@ -131,6 +132,11 @@ pub enum WriteCommand {
         answer: String,
         reply: oneshot::Sender<Result<QuestionAnswerOutcomeV2, ApiError>>,
     },
+    HubMutation {
+        resolved: Box<ResolvedHubProject>,
+        op: Box<HubWriteOp>,
+        reply: oneshot::Sender<Result<HubWriteOutcome, HubApiError>>,
+    },
 }
 
 /// Cloneable handle communicating with the single-writer actor over bounded `tokio::sync::mpsc`.
@@ -186,6 +192,39 @@ impl WriteActorHandle {
                 "writer_unavailable",
                 format!("Write actor dropped reply: {err}."),
                 &[],
+            )
+        })?
+    }
+
+    /// Enqueue a Central Hub API v2 mutation onto the single-writer actor and await its result.
+    pub async fn execute_hub(
+        &self,
+        resolved: ResolvedHubProject,
+        op: HubWriteOp,
+    ) -> Result<HubWriteOutcome, HubApiError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        let cmd = WriteCommand::HubMutation {
+            resolved: Box::new(resolved),
+            op: Box::new(op),
+            reply: reply_tx,
+        };
+        self.tx.try_send(cmd).map_err(|err| match err {
+            mpsc::error::TrySendError::Full(_) => HubApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                anvil_protocol::v2::HubErrorCodeV2::Busy,
+                "Write queue is saturated. Retry shortly.",
+            ),
+            mpsc::error::TrySendError::Closed(_) => HubApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                anvil_protocol::v2::HubErrorCodeV2::StoreError,
+                "Single-writer actor is stopped.",
+            ),
+        })?;
+        reply_rx.await.map_err(|err| {
+            HubApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                anvil_protocol::v2::HubErrorCodeV2::StoreError,
+                format!("Write actor dropped reply: {err}."),
             )
         })?
     }
@@ -550,6 +589,35 @@ fn handle_command(
                     "Task question owner reply recorded.",
                 );
                 emit_frontier(frontier_tx, Some(&repo.id), "question_answered");
+            }
+            send_reply(reply, res);
+        }
+        WriteCommand::HubMutation {
+            resolved,
+            op,
+            reply,
+        } => {
+            let action_label = op.action_label();
+            let actor_label = op.actor_label().to_owned();
+            let target_label = op.target_label();
+            let res = execute_hub_write(backends, &resolved, *op);
+            if res.is_ok() {
+                let forbidden = [
+                    resolved.repo.repo_root.as_path(),
+                    resolved.repo.state_dir.as_path(),
+                ];
+                host_logs.record_with_forbidden_paths(
+                    HostLogSourceV2::Controller,
+                    HostLogLevelV2::Info,
+                    action_label,
+                    Some(resolved.repo.id.clone()),
+                    Some(resolved.repo.label.clone()),
+                    Some(actor_label),
+                    target_label,
+                    "Central Hub API v2 mutation committed.",
+                    &forbidden,
+                );
+                emit_frontier(frontier_tx, Some(&resolved.repo.id), action_label);
             }
             send_reply(reply, res);
         }

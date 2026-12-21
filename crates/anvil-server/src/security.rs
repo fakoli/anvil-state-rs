@@ -23,7 +23,7 @@ use axum::http::{HeaderMap, HeaderValue, Method, Request, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 
-use crate::error::{ApiError, ServerError, apply_security_headers, sanitize_message};
+use crate::error::{ApiError, HubApiError, ServerError, apply_security_headers, sanitize_message};
 use crate::settings::ensure_no_symlink_target;
 
 /// Default environment variable consulted when `--auth-mode api-key` is used without `--api-key-file` or `--api-key-env`.
@@ -858,6 +858,7 @@ impl SecurityPolicy {
         };
 
         let is_safe_method = *method == Method::GET || *method == Method::HEAD;
+        let is_hub_path = path == "/api/v2/hub" || path.starts_with("/api/v2/hub/");
         let is_api_or_proxy = path == "/api"
             || path.starts_with("/api/")
             || path == "/hosts"
@@ -865,20 +866,32 @@ impl SecurityPolicy {
         let is_public_health = is_safe_method && path == "/api/v2/healthz";
         let is_public_static = is_safe_method && !is_api_or_proxy;
 
-        // 4a. Bearer API-key authentication when enabled (`T009`):
+        // 4a. Bearer API-key authentication when enabled (`T009`, `v0.7-central-hub:T005`):
         //     Only static Web UI bootstrap (`GET`/`HEAD` outside `/api*` and `/hosts*`) and minimal
         //     health (`GET`/`HEAD /api/v2/healthz`) remain public. Tokens in URL query strings are
         //     always rejected fail-closed.
+        let mut bearer_authenticated = false;
         if let Some(expected_digest) = self.api_key_sha256.as_ref() {
+            let auth_code = if is_hub_path {
+                "hub_auth_failed"
+            } else {
+                "unauthorized"
+            };
             if query.is_some_and(query_contains_forbidden_auth_param) {
                 return Err(ApiError::new(
                     StatusCode::UNAUTHORIZED,
-                    "unauthorized",
+                    auth_code,
                     "API credentials must be provided via Authorization: Bearer header, never in URL query parameters.",
                 ));
             }
             if !(is_public_health || is_public_static) {
-                verify_bearer_authorization(headers, expected_digest)?;
+                verify_bearer_authorization(headers, expected_digest).map_err(|mut err| {
+                    if is_hub_path {
+                        err.code = "hub_auth_failed".to_owned();
+                    }
+                    err
+                })?;
+                bearer_authenticated = true;
             }
         }
 
@@ -888,10 +901,15 @@ impl SecurityPolicy {
         //     principal for all API/SSE/proxy routes. Only `GET`/`HEAD /api/v2/healthz` remains
         //     reachable locally without Serve identity headers.
         if let Some(ts_cfg) = self.tailscale_auth.as_ref() {
+            let auth_code = if is_hub_path {
+                "hub_auth_failed"
+            } else {
+                "unauthorized"
+            };
             if query.is_some_and(query_contains_forbidden_auth_param) {
                 return Err(ApiError::new(
                     StatusCode::UNAUTHORIZED,
-                    "unauthorized",
+                    auth_code,
                     "Credentials must never be passed in URL query parameters.",
                 ));
             }
@@ -919,13 +937,30 @@ impl SecurityPolicy {
                     ));
                 }
                 if !is_public_static {
-                    verify_tailscale_serve_identity(headers, ts_cfg)?;
+                    verify_tailscale_serve_identity(headers, ts_cfg).map_err(|mut err| {
+                        if is_hub_path && err.status == StatusCode::UNAUTHORIZED {
+                            err.code = "hub_auth_failed".to_owned();
+                        }
+                        err
+                    })?;
                 }
             }
         }
 
         // 5. Mutating HTTP methods require write mode, matching Origin, and CSRF header.
+        //    Non-browser Central Hub clients authenticated via `Authorization: Bearer` (no
+        //    `Origin` header) are immune to browser CSRF and bypass browser-only `Origin`/CSRF
+        //    headers while still obeying `allow_writes`.
         if !is_safe_method {
+            if is_hub_path && bearer_authenticated && parsed_origin_authority.is_none() {
+                if !self.allow_writes {
+                    return Err(ApiError::forbidden(
+                        "read_only_session",
+                        "Server is running in read-only mode; mutations are disabled.",
+                    ));
+                }
+                return Ok(());
+            }
             let Some(origin_auth) = parsed_origin_authority else {
                 return Err(ApiError::forbidden(
                     "missing_origin",
@@ -1116,9 +1151,14 @@ pub async fn security_middleware(
         req.headers(),
         peer_addr,
     ) {
+        let is_hub_path = path == "/api/v2/hub" || path.starts_with("/api/v2/hub/");
         let needs_www_auth =
             api_err.status == StatusCode::UNAUTHORIZED && policy.requires_api_key();
-        let mut resp = api_err.into_response();
+        let mut resp = if is_hub_path {
+            HubApiError::from_api_error(api_err).into_response()
+        } else {
+            api_err.into_response()
+        };
         if needs_www_auth {
             resp.headers_mut().insert(
                 header::WWW_AUTHENTICATE,
