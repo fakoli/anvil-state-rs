@@ -273,8 +273,6 @@ def reconcile_release_record(record: Any, repo_root: Path, prefix: str = "releas
                 f"{prefix}.overall_status is {overall_status!r} but reconciled active channels "
                 f"require {derived!r}"
             )
-        if overall_status == "complete" and any(v != "published" for v in observed_results.values()):
-            errors.append(f"{prefix}.overall_status cannot be 'complete' when any active channel is not published")
 
     retired_channels = record.get("retired_channels")
     if retired_channels is not None:

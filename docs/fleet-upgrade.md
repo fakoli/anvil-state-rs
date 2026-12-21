@@ -51,7 +51,7 @@ Keep your real host inventory outside Git (for example in an untracked local fil
 }
 ```
 
-Set `"skip_restart": true` on CLI-only hosts that do not run `anvil-web`.
+Set `"skip_restart": true` on CLI-only hosts that do not run `anvil-web` (this also skips `/api/v2/healthz` by default unless `"skip_healthcheck": false` is explicitly set).
 
 ## Dry-Run First (Default)
 
