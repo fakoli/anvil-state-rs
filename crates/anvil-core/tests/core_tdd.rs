@@ -1427,6 +1427,103 @@ fn assert_unix_process_terminated(pid: &str) {
     }
 }
 
+/// Distinguishes a fixture that recorded all expected PIDs before timeout from an
+/// incomplete startup stall. A missing or partial PID file must never be treated as
+/// successful teardown; any partially recorded PIDs are returned for cleanup verification.
+#[derive(Debug, PartialEq, Eq)]
+enum PidFixtureOutcome {
+    Ready(Vec<String>),
+    IncompleteSetup {
+        reason: String,
+        partial_pids: Vec<String>,
+    },
+}
+
+fn parse_positive_pids(raw: &str) -> Vec<String> {
+    raw.split([',', '\n', '\r', ' ', '\t'])
+        .map(str::trim)
+        .filter(|tok| !tok.is_empty() && tok.parse::<u32>().is_ok_and(|n| n > 0))
+        .map(ToOwned::to_owned)
+        .collect()
+}
+
+fn inspect_pid_fixture(
+    pid_file: &std::path::Path,
+    tmp_file: &std::path::Path,
+    expected_count: usize,
+) -> PidFixtureOutcome {
+    match std::fs::read_to_string(pid_file) {
+        Ok(raw) => {
+            let pids = parse_positive_pids(&raw);
+            if pids.len() == expected_count {
+                PidFixtureOutcome::Ready(pids)
+            } else {
+                PidFixtureOutcome::IncompleteSetup {
+                    reason: format!(
+                        "expected {expected_count} numeric PID(s) in {}, found {} ({raw:?})",
+                        pid_file.display(),
+                        pids.len()
+                    ),
+                    partial_pids: pids,
+                }
+            }
+        }
+        Err(err) => {
+            let partial_pids = std::fs::read_to_string(tmp_file)
+                .map(|raw| parse_positive_pids(&raw))
+                .unwrap_or_default();
+            PidFixtureOutcome::IncompleteSetup {
+                reason: format!(
+                    "missing PID file {} ({err}); tmp_file_exists={}",
+                    pid_file.display(),
+                    tmp_file.exists()
+                ),
+                partial_pids,
+            }
+        }
+    }
+}
+
+#[test]
+fn verify_missing_pid_file_reports_incomplete_setup_and_never_counts_as_teardown() {
+    let dir = tempfile::tempdir().unwrap();
+    let pid_file = dir.path().join("stalled.pid");
+    let tmp_file = dir.path().join("stalled.pid.tmp");
+
+    // 1. Missing PID file with no tmp file reports incomplete setup (never Ready).
+    let missing = inspect_pid_fixture(&pid_file, &tmp_file, 2);
+    assert!(
+        matches!(
+            missing,
+            PidFixtureOutcome::IncompleteSetup {
+                ref partial_pids, ..
+            } if partial_pids.is_empty()
+        ),
+        "missing PID file must report IncompleteSetup, got {missing:?}"
+    );
+
+    // 2. Stalled write leaving only tmp file exposes partial PIDs for cleanup verification
+    //    while still reporting IncompleteSetup.
+    std::fs::write(&tmp_file, "4242").unwrap();
+    let partial = inspect_pid_fixture(&pid_file, &tmp_file, 2);
+    assert!(
+        matches!(
+            partial,
+            PidFixtureOutcome::IncompleteSetup {
+                ref partial_pids, ..
+            } if partial_pids == &["4242"]
+        ),
+        "partial tmp file must report IncompleteSetup with partial_pids, got {partial:?}"
+    );
+
+    // 3. Complete PID file with exact expected count reports Ready.
+    std::fs::write(&pid_file, "4242,4243").unwrap();
+    assert_eq!(
+        inspect_pid_fixture(&pid_file, &tmp_file, 2),
+        PidFixtureOutcome::Ready(vec!["4242".to_owned(), "4243".to_owned()])
+    );
+}
+
 #[test]
 fn verify_timeout_kills_grandchild_process_groups_and_leaked_background_pipes_deterministically() {
     let dir = tempfile::tempdir().unwrap();
@@ -1459,8 +1556,21 @@ fn verify_timeout_kills_grandchild_process_groups_and_leaked_background_pipes_de
             "leaked stdout grandchild must be terminated at deadline, took {}ms",
             exec.duration_ms
         );
-        let pid = std::fs::read_to_string(&pid_file).unwrap();
-        assert_unix_process_terminated(pid.trim());
+        match inspect_pid_fixture(&pid_file, &tmp_file, 1) {
+            PidFixtureOutcome::Ready(pids) => assert_unix_process_terminated(&pids[0]),
+            PidFixtureOutcome::IncompleteSetup {
+                reason,
+                partial_pids,
+            } => {
+                for pid in &partial_pids {
+                    assert_unix_process_terminated(pid);
+                }
+                panic!(
+                    "incomplete_setup: stdout grandchild fixture stalled before recording PID ({reason}); verified cleanup of {} partial PID(s); missing PID file cannot pass teardown",
+                    partial_pids.len()
+                );
+            }
+        }
 
         // 2. Direct child exits 0 immediately while leaked background grandchild holds ONLY stderr open
         let err_pid_file = dir.path().join("bg_stderr.pid");
@@ -1486,8 +1596,21 @@ fn verify_timeout_kills_grandchild_process_groups_and_leaked_background_pipes_de
             "leaked stderr grandchild must be terminated at deadline, took {}ms",
             err_exec.duration_ms
         );
-        let err_pid = std::fs::read_to_string(&err_pid_file).unwrap();
-        assert_unix_process_terminated(err_pid.trim());
+        match inspect_pid_fixture(&err_pid_file, &err_tmp_file, 1) {
+            PidFixtureOutcome::Ready(pids) => assert_unix_process_terminated(&pids[0]),
+            PidFixtureOutcome::IncompleteSetup {
+                reason,
+                partial_pids,
+            } => {
+                for pid in &partial_pids {
+                    assert_unix_process_terminated(pid);
+                }
+                panic!(
+                    "incomplete_setup: stderr grandchild fixture stalled before recording PID ({reason}); verified cleanup of {} partial PID(s); missing PID file cannot pass teardown",
+                    partial_pids.len()
+                );
+            }
+        }
 
         // 3. Repeated 5-iteration stress check ensuring deterministic grandchild PGID kill + reap
         for iter in 0..5 {
@@ -1514,8 +1637,21 @@ fn verify_timeout_kills_grandchild_process_groups_and_leaked_background_pipes_de
                 "iteration {iter} took {}ms",
                 res.duration_ms
             );
-            let gc_pid = std::fs::read_to_string(&pfile).unwrap();
-            assert_unix_process_terminated(gc_pid.trim());
+            match inspect_pid_fixture(&pfile, &tfile, 1) {
+                PidFixtureOutcome::Ready(pids) => assert_unix_process_terminated(&pids[0]),
+                PidFixtureOutcome::IncompleteSetup {
+                    reason,
+                    partial_pids,
+                } => {
+                    for pid in &partial_pids {
+                        assert_unix_process_terminated(pid);
+                    }
+                    panic!(
+                        "incomplete_setup: stress iteration {iter} stalled before recording PID ({reason}); verified cleanup of {} partial PID(s); missing PID file cannot pass teardown",
+                        partial_pids.len()
+                    );
+                }
+            }
         }
     }
 
@@ -1562,16 +1698,31 @@ fn verify_timeout_kills_grandchild_process_groups_and_leaked_background_pipes_de
             "Windows live process tree took {}ms",
             tree_exec.duration_ms
         );
-        let pids = std::fs::read_to_string(&pid_file)
-            .expect("PowerShell script must record child and grandchild PIDs before timeout");
-        let pid_list: Vec<&str> = pids.trim().split(',').collect();
-        assert_eq!(
-            pid_list.len(),
-            2,
-            "expected exactly 2 PIDs (child + grandchild), got {pids:?}"
-        );
-        for pid in pid_list {
-            assert_windows_process_terminated(pid);
+        match inspect_pid_fixture(&pid_file, &tmp_file, 2) {
+            PidFixtureOutcome::Ready(pid_list) => {
+                for pid in &pid_list {
+                    assert_windows_process_terminated(pid);
+                }
+                eprintln!(
+                    "WINDOWS_PROCESS_EVIDENCE_JSON={{\"scenario\":\"core_live_child_and_grandchild_timeout\",\"timed_out\":{},\"exit_code\":{},\"duration_ms\":{},\"pid_count\":{},\"setup_status\":\"complete\",\"survivor_count\":0}}",
+                    tree_exec.timed_out,
+                    tree_exec.exit_code,
+                    tree_exec.duration_ms,
+                    pid_list.len()
+                );
+            }
+            PidFixtureOutcome::IncompleteSetup {
+                reason,
+                partial_pids,
+            } => {
+                for pid in &partial_pids {
+                    assert_windows_process_terminated(pid);
+                }
+                panic!(
+                    "incomplete_setup: Windows live process tree fixture stalled before recording child and grandchild PIDs ({reason}); verified cleanup of {} partial PID(s); missing PID file cannot pass teardown",
+                    partial_pids.len()
+                );
+            }
         }
 
         // 2. Early-exiting direct child + surviving background grandchild:
@@ -1615,9 +1766,30 @@ fn verify_timeout_kills_grandchild_process_groups_and_leaked_background_pipes_de
             "Windows orphaned grandchild took {}ms",
             orphan_exec.duration_ms
         );
-        let orphan_pid = std::fs::read_to_string(&orphan_pid_file)
-            .expect("PowerShell script must record orphaned grandchild PID before timeout");
-        assert_windows_process_terminated(orphan_pid.trim());
+        match inspect_pid_fixture(&orphan_pid_file, &orphan_tmp_file, 1) {
+            PidFixtureOutcome::Ready(pid_list) => {
+                assert_windows_process_terminated(&pid_list[0]);
+                eprintln!(
+                    "WINDOWS_PROCESS_EVIDENCE_JSON={{\"scenario\":\"core_orphaned_grandchild_timeout\",\"timed_out\":{},\"exit_code\":{},\"duration_ms\":{},\"pid_count\":{},\"setup_status\":\"complete\",\"survivor_count\":0}}",
+                    orphan_exec.timed_out,
+                    orphan_exec.exit_code,
+                    orphan_exec.duration_ms,
+                    pid_list.len()
+                );
+            }
+            PidFixtureOutcome::IncompleteSetup {
+                reason,
+                partial_pids,
+            } => {
+                for pid in &partial_pids {
+                    assert_windows_process_terminated(pid);
+                }
+                panic!(
+                    "incomplete_setup: Windows orphaned grandchild fixture stalled before recording PID ({reason}); verified cleanup of {} partial PID(s); missing PID file cannot pass teardown",
+                    partial_pids.len()
+                );
+            }
+        }
     }
 
     // 4. Zero-byte capture cap drains stdout cleanly without hanging or SIGPIPE deadlock

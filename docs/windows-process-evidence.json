@@ -1,0 +1,25 @@
+{
+  "schema_version": "1.0",
+  "task_id": "v0.6-release-ci-reliability:T006",
+  "status": "pending_native_windows_ci",
+  "qualifies_windows": false,
+  "note": "No native Windows CI run has been captured yet on this revision. Missing native execution cannot pass qualification; capture real windows-latest CI output before setting status to qualified.",
+  "timeout_bounds": {
+    "core_windows_grandchild_timeout_secs": 5,
+    "core_windows_grandchild_kill_limit_ms": 12000,
+    "cli_submit_timeout_secs": 3,
+    "tasklist_poll_limit_secs": 2
+  },
+  "required_scenarios": [
+    "missing_pid_incomplete_setup",
+    "core_live_child_and_grandchild_timeout",
+    "core_orphaned_grandchild_timeout",
+    "cli_submit_windows_process_tree_timeout"
+  ],
+  "capture_commands": [
+    "cargo test --locked -p anvil-core --test core_tdd verify_missing_pid_file_reports_incomplete_setup_and_never_counts_as_teardown -- --exact --nocapture",
+    "cargo test --locked -p anvil-core --test core_tdd verify_timeout_kills_grandchild_process_groups_and_leaked_background_pipes_deterministically -- --exact --nocapture",
+    "cargo test --locked -p anvil-cli --test verify_env_scrub_tdd -- --nocapture"
+  ],
+  "runs": []
+}

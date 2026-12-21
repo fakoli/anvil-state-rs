@@ -102,6 +102,99 @@ fn run_cli(
     (output.status.success(), parsed)
 }
 
+/// Distinguishes a fixture that recorded all expected PIDs before timeout from an
+/// incomplete startup stall. A missing or partial PID file must never count as
+/// successful teardown; any partially recorded PIDs are returned for cleanup checks.
+#[derive(Debug, PartialEq, Eq)]
+enum PidFixtureOutcome {
+    Ready(Vec<String>),
+    IncompleteSetup {
+        reason: String,
+        partial_pids: Vec<String>,
+    },
+}
+
+fn parse_positive_pids(raw: &str) -> Vec<String> {
+    raw.split([',', '\n', '\r', ' ', '\t'])
+        .map(str::trim)
+        .filter(|tok| !tok.is_empty() && tok.parse::<u32>().is_ok_and(|n| n > 0))
+        .map(ToOwned::to_owned)
+        .collect()
+}
+
+fn inspect_pid_fixture(
+    pid_file: &Path,
+    tmp_file: &Path,
+    expected_count: usize,
+) -> PidFixtureOutcome {
+    match std::fs::read_to_string(pid_file) {
+        Ok(raw) => {
+            let pids = parse_positive_pids(&raw);
+            if pids.len() == expected_count {
+                PidFixtureOutcome::Ready(pids)
+            } else {
+                PidFixtureOutcome::IncompleteSetup {
+                    reason: format!(
+                        "expected {expected_count} numeric PID(s) in {}, found {} ({raw:?})",
+                        pid_file.display(),
+                        pids.len()
+                    ),
+                    partial_pids: pids,
+                }
+            }
+        }
+        Err(err) => {
+            let partial_pids = std::fs::read_to_string(tmp_file)
+                .map(|raw| parse_positive_pids(&raw))
+                .unwrap_or_default();
+            PidFixtureOutcome::IncompleteSetup {
+                reason: format!(
+                    "missing PID file {} ({err}); tmp_file_exists={}",
+                    pid_file.display(),
+                    tmp_file.exists()
+                ),
+                partial_pids,
+            }
+        }
+    }
+}
+
+#[test]
+fn cli_timeout_fixture_missing_pid_reports_incomplete_setup_never_successful_teardown() {
+    let root = tempfile::tempdir().unwrap();
+    let pid_file = root.path().join("gc.pid");
+    let tmp_file = root.path().join("gc.pid.tmp");
+
+    let missing = inspect_pid_fixture(&pid_file, &tmp_file, 2);
+    assert!(
+        matches!(
+            missing,
+            PidFixtureOutcome::IncompleteSetup {
+                ref partial_pids, ..
+            } if partial_pids.is_empty()
+        ),
+        "missing gc.pid must report IncompleteSetup, got {missing:?}"
+    );
+
+    std::fs::write(&tmp_file, "1111").unwrap();
+    let partial = inspect_pid_fixture(&pid_file, &tmp_file, 2);
+    assert!(
+        matches!(
+            partial,
+            PidFixtureOutcome::IncompleteSetup {
+                ref partial_pids, ..
+            } if partial_pids == &["1111"]
+        ),
+        "partial gc.pid.tmp must report IncompleteSetup with partial PID for cleanup, got {partial:?}"
+    );
+
+    std::fs::write(&pid_file, "1111,2222").unwrap();
+    assert_eq!(
+        inspect_pid_fixture(&pid_file, &tmp_file, 2),
+        PidFixtureOutcome::Ready(vec!["1111".to_owned(), "2222".to_owned()])
+    );
+}
+
 #[cfg(unix)]
 mod unix_tests {
     use std::fs;
@@ -294,7 +387,7 @@ mod windows_tests {
     use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
 
-    use super::{PRD_MD, run_cli};
+    use super::{PRD_MD, PidFixtureOutcome, inspect_pid_fixture, run_cli};
 
     const TIMEOUT_PRD_MD: &str = r#"# Project: Windows Timeout Cleanup Regression
 
@@ -563,16 +656,28 @@ exit /b 1\r\n";
         );
         assert_eq!(submit_json["ok"], false);
 
-        let pids = fs::read_to_string(work_dir.join("gc.pid"))
-            .expect("slow_check.ps1 must record child and grandchild PIDs before timeout");
-        let pid_list: Vec<&str> = pids.trim().split(',').collect();
-        assert_eq!(
-            pid_list.len(),
-            2,
-            "expected exactly 2 PIDs (child + grandchild), got {pids:?}"
-        );
-        for pid in pid_list {
-            assert_windows_process_terminated(pid);
+        match inspect_pid_fixture(&work_dir.join("gc.pid"), &work_dir.join("gc.pid.tmp"), 2) {
+            PidFixtureOutcome::Ready(pid_list) => {
+                for pid in &pid_list {
+                    assert_windows_process_terminated(pid);
+                }
+                eprintln!(
+                    "WINDOWS_PROCESS_EVIDENCE_JSON={{\"scenario\":\"cli_submit_windows_process_tree_timeout\",\"timed_out\":true,\"exit_code\":-1,\"pid_count\":{},\"setup_status\":\"complete\",\"survivor_count\":0}}",
+                    pid_list.len()
+                );
+            }
+            PidFixtureOutcome::IncompleteSetup {
+                reason,
+                partial_pids,
+            } => {
+                for pid in &partial_pids {
+                    assert_windows_process_terminated(pid);
+                }
+                panic!(
+                    "incomplete_setup: slow_check.ps1 stalled before recording child and grandchild PIDs ({reason}); verified cleanup of {} partial PID(s); missing PID file cannot pass teardown",
+                    partial_pids.len()
+                );
+            }
         }
     }
 }
