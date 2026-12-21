@@ -98,6 +98,21 @@ def validate_windows_sse_evidence(record: dict) -> tuple[bool, list[str]]:
             if portable.get("portable_only") is not True:
                 errors.append("portable_precheck.portable_only must be true")
 
+    ci_obs = record.get("native_windows_ci_observation")
+    if ci_obs is not None:
+        if not isinstance(ci_obs, dict):
+            errors.append("native_windows_ci_observation must be an object or null")
+        else:
+            if ci_obs.get("os") != "windows":
+                errors.append("native_windows_ci_observation.os must be 'windows'")
+            obs_commit = ci_obs.get("tested_commit")
+            if not isinstance(obs_commit, str) or not HEX40_RE.match(obs_commit):
+                errors.append("native_windows_ci_observation.tested_commit must be a 40-char lowercase hex SHA")
+            for id_field in ("run_id", "job_id"):
+                val = ci_obs.get(id_field)
+                if not isinstance(val, int) or isinstance(val, bool) or val <= 0:
+                    errors.append(f"native_windows_ci_observation.{id_field} must be a positive integer")
+
     status = record.get("qualification_status")
     qualifies = record.get("qualifies_windows")
     native = record.get("native_windows_execution")

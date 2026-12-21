@@ -183,5 +183,13 @@ fix:
 - Extended `server_tdd` and `read_pool` unit tests to verify that a busy or
   exhausted repository keeps its `503` observable while a stream or read on an
   unrelated repository succeeds immediately.
-- Native `macos-15` CI results for both affected tests are recorded from the
-  hosted macOS Actions job on the PR revision rather than inferred from Linux.
+- Native `macos-15` CI first-attempt result recorded on commit
+  `6d9dadeab32fb3708bff1c6ef77b4456c008c45f` (run `50722467739`, job
+  `156517643936`, `macOS Workspace Test Suite` = `success`): both previously
+  failing tests (`server_tdd_sse_busy_repo_preserves_last_sample_and_recovers_by_polling`
+  and `refuses_symlinked_settings_file_cross_origin_get_and_sse_saturation`),
+  all 8 `server_tdd_sse_*` tests (including
+  `server_tdd_sse_startup_does_not_503_under_concurrent_subprocess_forks`), and
+  `sidecar_lock_drop_unlocks_even_when_open_file_description_is_duplicated`
+  passed on attempt 1. A single clean run does not yet complete a 5-run review
+  window.
