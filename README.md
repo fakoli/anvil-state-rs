@@ -2,6 +2,8 @@
 
 Clean-slate Rust 2024 implementation of the **Anvil State** event-sourced project-state engine (MSRV `1.89`, `resolver = "3"`, `unsafe_code = "forbid"`).
 
+Documentation site: [https://anvilstate.com/](https://anvilstate.com/) · [Getting Started](docs/getting-started.md) · [Installation & Harnesses](docs/installation.md) · [Where State Lives](docs/state-location.md) · [Glossary](docs/glossary.md)
+
 ## Delivery principle
 
 Keep verified work moving. Coordinate conflicting changes, let independent tasks proceed in parallel and interrupt the owner only for decisions that need their authority. Every accepted task still needs evidence.

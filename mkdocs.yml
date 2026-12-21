@@ -118,7 +118,6 @@ exclude_docs: |
   /cutover.md
   /cutover-trial.json
   /does-it-help.md
-  /getting-started.md
   /prd-template.md
   /release-runs.json
   /requirements.txt
@@ -126,6 +125,11 @@ exclude_docs: |
   /windows-cutover-inventory.md
 
 nav:
+  - Get started:
+      - Getting started: getting-started.md
+      - Installation & harnesses: installation.md
+      - Where state lives: state-location.md
+      - Glossary: glossary.md
   - Proof:
       - Automatic proof: proof.md
       - Proof cases: proof-cases.md

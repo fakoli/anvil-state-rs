@@ -55,8 +55,17 @@ PRIVATE_STRING_PATTERNS = (
     re.compile(r"\blocalhost\b"),
 )
 
-ASCII_BOX_ART_RE = re.compile(r"[┌┐└┘╔╗╚╝═]|\+---+\+")
+ASCII_BOX_ART_RE = re.compile(r"[┌┐┘╔╗╚╝═]|\+---+\+")
 LIST_ITEM_RE = re.compile(r"^\s*(?:[-*+]|\d+\.)\s+\S")
+
+FORBIDDEN_LEGACY_PHRASES = (
+    "uv tool install anvil-state",
+    "python-to-rust migration",
+    "migrate from python anvil",
+    "execution bundle",
+    "evidence buffer",
+    "github sync",
+)
 
 
 def _mkdocs_command() -> list[str]:
@@ -156,6 +165,25 @@ def find_missing_or_empty_assets(root: Path, rel_paths: tuple[str, ...]) -> list
         if not path.is_file() or path.stat().st_size == 0:
             problems.append(rel)
     return sorted(problems)
+
+
+def find_forbidden_legacy_phrases(text: str) -> list[str]:
+    """Return any forbidden legacy Python migration or retired-feature phrases found."""
+    lower = text.lower()
+    return [phrase for phrase in FORBIDDEN_LEGACY_PHRASES if phrase in lower]
+
+
+def _resolve_site_source(docs_dir: Path, url_path: str) -> Path | None:
+    clean = url_path.strip("/")
+    if not clean:
+        return docs_dir / "index.md"
+    direct = docs_dir / clean
+    if direct.is_file():
+        return direct
+    for candidate in (docs_dir / f"{clean}.md", direct / "index.md"):
+        if candidate.is_file():
+            return candidate
+    return None
 
 
 def check_markdown_list_blank_lines(text: str) -> list[int]:
@@ -468,6 +496,68 @@ class DocsSiteTests(unittest.TestCase):
             any("replay equivalence verified" in s["output"] for s in steps),
             "recorded session must verify replay equivalence via anvil-rs doctor",
         )
+
+    def test_landing_page_links_and_installation_contract(self) -> None:
+        landing = (DOCS_DIR / "index.md").read_text(encoding="utf-8")
+        refs = set(re.findall(r'\s(?:href|src|data-src|data-fallback-href)="([^"]+)"', landing))
+        relative = {r for r in refs if not re.match(r"(?:https?:|mailto:|#)", r)}
+        self.assertTrue(relative, "docs/index.md must link to local docs pages and assets")
+        missing = sorted(
+            r for r in relative if _resolve_site_source(DOCS_DIR, r.split("#")[0]) is None
+        )
+        self.assertEqual(missing, [], f"docs/index.md references missing local targets: {missing}")
+
+        ids = set(re.findall(r'\sid="([^"]+)"', landing))
+        anchors = set(re.findall(r'\shref="#([^"]+)"', landing))
+        self.assertTrue(anchors <= ids, f"docs/index.md has dangling anchors: {sorted(anchors - ids)}")
+
+        install_doc = (DOCS_DIR / "installation.md").read_text(encoding="utf-8")
+        for required in (
+            "anvil-state-rs",
+            "anvil-rs",
+            "SHA256SUMS.txt",
+            "ghcr.io/fakoli/anvil-state-rs",
+            "codex",
+            "claude-code",
+            "pi",
+            "antigravity",
+            "--rollback",
+        ):
+            self.assertIn(required, install_doc, f"docs/installation.md missing required token {required!r}")
+
+    def test_no_legacy_python_migration_or_retired_features_in_published_docs_and_html(self) -> None:
+        # Negative fixture: injected legacy install/migration phrase must be caught.
+        self.assertEqual(
+            find_forbidden_legacy_phrases("Install via uv tool install anvil-state or execution bundle"),
+            ["uv tool install anvil-state", "execution bundle"],
+        )
+
+        for page in _published_markdown_files(REPO_ROOT):
+            hits = find_forbidden_legacy_phrases(page.read_text(encoding="utf-8"))
+            self.assertEqual(
+                hits,
+                [],
+                f"{page.relative_to(REPO_ROOT).as_posix()} contains forbidden legacy phrases: {hits}",
+            )
+
+        cmd = _mkdocs_command()
+        with tempfile.TemporaryDirectory() as tmpdir:
+            site_dir = Path(tmpdir) / "site"
+            result = subprocess.run(
+                [*cmd, "build", "--strict", "--site-dir", str(site_dir)],
+                cwd=REPO_ROOT,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            for html_file in sorted(site_dir.rglob("*.html")):
+                hits = find_forbidden_legacy_phrases(html_file.read_text(encoding="utf-8"))
+                self.assertEqual(
+                    hits,
+                    [],
+                    f"built HTML {html_file.relative_to(site_dir).as_posix()} contains forbidden legacy phrases: {hits}",
+                )
 
 
 if __name__ == "__main__":

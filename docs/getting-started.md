@@ -7,7 +7,7 @@ lets Anvil run the check automatically in a clean copy.
 
 ## Prerequisites
 
-- Git (`git`), Python 3 (`python3`), and [`anvil-rs`](../README.md#install) on your `PATH`
+- Git (`git`), Python 3 (`python3`), and [`anvil-rs`](installation.md) on your `PATH`
 - A Git author identity configured (`git config --global user.name` and
   `git config --global user.email`)
 - An empty folder (for example, `mkdir demo && cd demo`)
@@ -136,7 +136,8 @@ unit test rather than a self-reported exit code:
 
 - Inspect state and evidence with `anvil-rs status`, `anvil-rs list`, and
   `anvil-rs show <task-id>`.
-- Learn more about PRD authoring in [PRD authoring and recovery](prd-template.md).
+- Connect a coding-agent harness in [Installation & Harnesses](installation.md).
+- Learn how Anvil stores and shares state across worktrees in [Where State Lives](state-location.md).
 - Read what automatic proof guarantees and checks in [Automatic Proof](proof.md).
-- Connect a coding agent using the [agent guide](../skills/anvil/SKILL.md) or
-  return to the [README](../README.md).
+- Review canonical terms in the [Glossary](glossary.md) or read the
+  [agent guide](https://github.com/fakoli/anvil-state-rs/blob/main/skills/anvil/SKILL.md).
