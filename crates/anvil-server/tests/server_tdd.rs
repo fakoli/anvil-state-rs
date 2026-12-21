@@ -5962,3 +5962,188 @@ async fn server_tdd_read_pool_and_sse_connection_exhaustion_remain_observable_as
     )]
     let _ = server_handle.await;
 }
+
+#[tokio::test]
+async fn server_tdd_sse_last_writer_close_reopen_truncate_restart_and_busy_isolation() {
+    let target = SeededRepo::new("win-target", "win-target-proj");
+    let busy = SeededRepo::new("win-busy", "win-busy-proj");
+    let settings = TempDir::new().expect("settings");
+    let mut cfg = ServerConfig::loopback(settings.path().join("settings.yaml"));
+    cfg.repositories = vec![target.enrolled.clone(), busy.enrolled.clone()];
+    cfg.enable_fs_watcher = false;
+    cfg.frontier_rescan_interval = Duration::from_millis(50);
+
+    let bound = AnvilServer::new(cfg)
+        .expect("server")
+        .bind_loopback()
+        .await
+        .expect("bind");
+    let addr = bound.local_addr();
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(async move {
+        #[allow(
+            clippy::let_underscore_must_use,
+            reason = "background test server exits on shutdown signal"
+        )]
+        let _ = bound
+            .serve_with_graceful_shutdown(async move {
+                #[allow(
+                    clippy::let_underscore_must_use,
+                    reason = "shutdown signal resolves on send or sender drop"
+                )]
+                let _ = shutdown_rx.await;
+            })
+            .await;
+    });
+
+    let timeout = Duration::from_secs(3);
+    let mut sse = connect_sse(addr, "/api/v2/events").await;
+    let (ev0, hello) = read_next_sse_event(&mut sse, timeout).await;
+    assert_eq!(ev0, "hello");
+    let state_of = |event: &FrontierEventV2, repo: &SeededRepo| {
+        event
+            .repositories
+            .iter()
+            .find(|s| s.repository_id == repo.enrolled.id)
+            .expect("repo in frontier")
+            .clone()
+    };
+    let mut prev_target = state_of(&hello, &target);
+
+    // 1. Writer updates DB while holding state.lock: no early frame before unlock.
+    let db_path = target.state_dir.join("state.db");
+    let lock = std::fs::File::open(target.state_dir.join("state.lock")).expect("open lock");
+    let writer = anvil_store::open_connection(&db_path, false).expect("open writer");
+    lock.lock().expect("acquire state.lock");
+    writer
+        .execute("UPDATE tasks SET title = ?1", ["t009-step1"])
+        .expect("update step1");
+    assert_eq!(
+        sse_data_within(&mut sse, Duration::from_millis(200)).await,
+        None,
+        "must not emit an early frame while state.lock is held"
+    );
+    lock.unlock().expect("release state.lock");
+
+    let (ev1, f1) = read_next_sse_event(&mut sse, timeout).await;
+    assert_eq!(ev1, "frontier");
+    let cur1 = state_of(&f1, &target);
+    assert_ne!(cur1.state_revision_tag, prev_target.state_revision_tag);
+    prev_target = cur1;
+
+    // 2. Ordinary TRUNCATE checkpoint must emit 0 extra frames.
+    writer
+        .execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")
+        .expect("truncate");
+    assert_eq!(
+        sse_data_within(&mut sse, Duration::from_millis(250)).await,
+        None,
+        "ordinary TRUNCATE checkpoint must not emit a duplicate frame"
+    );
+
+    // 3. Another write, then close the last writer and immediately reopen read-only.
+    lock.lock().expect("lock step2");
+    writer
+        .execute("UPDATE tasks SET title = ?1", ["t009-step2"])
+        .expect("update step2");
+    lock.unlock().expect("unlock step2");
+    let (ev2, f2) = read_next_sse_event(&mut sse, timeout).await;
+    assert_eq!(ev2, "frontier");
+    let cur2 = state_of(&f2, &target);
+    assert_ne!(cur2.state_revision_tag, prev_target.state_revision_tag);
+    prev_target = cur2;
+
+    drop(writer);
+    let reader = anvil_store::open_readonly_connection(&db_path).expect("immediate readonly open");
+    let title: String = reader
+        .query_row("SELECT title FROM tasks LIMIT 1", [], |r| r.get(0))
+        .expect("read title");
+    assert_eq!(title, "t009-step2");
+    assert_eq!(
+        sse_data_within(&mut sse, Duration::from_millis(250)).await,
+        None,
+        "last writer close + immediate read-only reopen under 64 MiB must emit 0 extra frames"
+    );
+    drop(reader);
+
+    // 4. Subsequent writer opens cleanly (zero retained blocking handles), updates another
+    //    table/page (`prds`), and exercises RESTART + same-size update.
+    let writer2 = anvil_store::open_connection(&db_path, false).expect("open subsequent writer");
+    lock.lock().expect("lock other page");
+    writer2
+        .execute("UPDATE prds SET title = ?1", ["t009-other-page-1"])
+        .expect("update prds page");
+    lock.unlock().expect("unlock other page");
+    let (ev3, f3) = read_next_sse_event(&mut sse, timeout).await;
+    assert_eq!(ev3, "frontier");
+    let cur3 = state_of(&f3, &target);
+    assert_ne!(cur3.state_revision_tag, prev_target.state_revision_tag);
+    prev_target = cur3;
+
+    writer2
+        .execute_batch("PRAGMA wal_checkpoint(RESTART)")
+        .expect("restart checkpoint");
+    assert_eq!(
+        sse_data_within(&mut sse, Duration::from_millis(200)).await,
+        None,
+        "RESTART checkpoint without a new write must not emit a duplicate frame"
+    );
+    lock.lock().expect("lock post-restart");
+    writer2
+        .execute("UPDATE prds SET title = ?1", ["t009-other-page-2"])
+        .expect("same-size update after RESTART");
+    lock.unlock().expect("unlock post-restart");
+    let (ev4, f4) = read_next_sse_event(&mut sse, timeout).await;
+    assert_eq!(ev4, "frontier");
+    let cur4 = state_of(&f4, &target);
+    assert_ne!(cur4.state_revision_tag, prev_target.state_revision_tag);
+    prev_target = cur4;
+
+    // 5. While `busy` holds its state.lock, `target` continues making independent progress
+    //    on both the existing stream and a newly opened filtered SSE stream.
+    let busy_lock = std::fs::File::open(busy.state_dir.join("state.lock")).expect("busy lock");
+    busy_lock.lock().expect("hold busy state.lock");
+
+    let mut filtered = connect_sse(
+        addr,
+        &format!("/api/v2/events?repository_id={}", target.enrolled.id),
+    )
+    .await;
+    let (fev0, fhello) = read_next_sse_event(&mut filtered, timeout).await;
+    assert_eq!(fev0, "hello");
+    assert_eq!(fhello.repositories.len(), 1);
+
+    lock.lock().expect("lock independent update");
+    writer2
+        .execute("UPDATE prds SET title = ?1", ["t009-other-page-3"])
+        .expect("independent update while sibling repo busy");
+    lock.unlock().expect("unlock independent update");
+    let (ev5, f5) = read_next_sse_event(&mut sse, timeout).await;
+    assert_eq!(ev5, "frontier");
+    assert_ne!(
+        state_of(&f5, &target).state_revision_tag,
+        prev_target.state_revision_tag
+    );
+    let (fev1, ff1) = read_next_sse_event(&mut filtered, timeout).await;
+    assert_eq!(fev1, "frontier");
+    assert_eq!(ff1.repositories.len(), 1);
+    assert_ne!(
+        ff1.repositories[0].state_revision_tag,
+        prev_target.state_revision_tag
+    );
+
+    busy_lock.unlock().expect("release busy lock");
+    drop(writer2);
+    drop(filtered);
+    drop(sse);
+    #[allow(
+        clippy::let_underscore_must_use,
+        reason = "best-effort test server shutdown signal"
+    )]
+    let _ = shutdown_tx.send(());
+    #[allow(
+        clippy::let_underscore_must_use,
+        reason = "best-effort test server join during teardown"
+    )]
+    let _ = server.await;
+}

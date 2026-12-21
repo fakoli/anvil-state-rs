@@ -8676,4 +8676,410 @@ mod frontier_tests {
             "truncated PEM headers must still be redacted in stored text"
         );
     }
+
+    #[cfg(unix)]
+    fn portable_tag_step(
+        dir: &Path,
+        previous: Option<&(FrontierRevision, Option<PortableWalCommit>, Option<String>)>,
+    ) -> (FrontierRevision, Option<PortableWalCommit>, Option<String>) {
+        let rev = FrontierRevision::read(dir);
+        let prev_commit = previous.and_then(|(_, commit, _)| commit.as_ref());
+        let commit = rev
+            .db
+            .and_then(|_| PortableWalCommit::observe(dir, rev, prev_commit));
+        let tag = if let Some((old, old_commit, old_tag)) = previous
+            && rev.events == old.events
+        {
+            let same_commit = commit.as_ref().map(|current| {
+                old_commit
+                    .as_ref()
+                    .is_some_and(|prior| current.same_commit(prior))
+            });
+            let checkpoint = old.wal.is_some()
+                && (rev.wal == old.wal || rev.wal.is_none())
+                && rev
+                    .db
+                    .zip(old.db)
+                    .is_some_and(|(db, prior)| db.0 == prior.0)
+                && same_commit == Some(true);
+            if (rev == *old && same_commit != Some(false)) || checkpoint {
+                old_tag.clone()
+            } else {
+                let mut hasher = Sha256::new();
+                hasher.update(b"anvil.v2.portable_probe\0");
+                for part in [rev.events, rev.db, rev.wal] {
+                    if let Some((ino, len, secs, nanos)) = part {
+                        hasher.update([1u8]);
+                        hasher.update(ino.to_be_bytes());
+                        hasher.update(len.to_be_bytes());
+                        hasher.update(secs.to_be_bytes());
+                        hasher.update(nanos.to_be_bytes());
+                    } else {
+                        hasher.update([0u8]);
+                    }
+                }
+                if let Some(ref c) = commit {
+                    c.header.hash_identity(&mut hasher);
+                }
+                Some(hex::encode(hasher.finalize())[..16].to_owned())
+            }
+        } else {
+            let mut hasher = Sha256::new();
+            hasher.update(b"anvil.v2.portable_probe\0");
+            for part in [rev.events, rev.db, rev.wal] {
+                if let Some((ino, len, secs, nanos)) = part {
+                    hasher.update([1u8]);
+                    hasher.update(ino.to_be_bytes());
+                    hasher.update(len.to_be_bytes());
+                    hasher.update(secs.to_be_bytes());
+                    hasher.update(nanos.to_be_bytes());
+                } else {
+                    hasher.update([0u8]);
+                }
+            }
+            if let Some(ref c) = commit {
+                c.header.hash_identity(&mut hasher);
+            }
+            Some(hex::encode(hasher.finalize())[..16].to_owned())
+        };
+        let retained = commit.filter(|c| rev.wal.is_some() || c.retain_after_checkpoint());
+        (rev, retained, tag)
+    }
+
+    #[test]
+    fn windows_last_writer_close_under_and_over_64mib_limits()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // Issue #97 / T009: exercise both sides of both 64 MiB scan limits
+        // (logical database image and committed WAL prefix), plus last-writer close,
+        // immediate read-only reopen, TRUNCATE, RESTART, another-page updates,
+        // reused creation timestamps, and subsequent writers.
+        //
+        // On native Windows (`#[cfg(not(unix))]`) this executes the live production
+        // `scan_single_repo_frontier` scanner directly against real NTFS handles.
+        // On Unix (`#[cfg(unix)]`) it validates the identical `PortableWalCommit`
+        // state machine on inert fixture copies without disturbing POSIX SQLite locks.
+        #[cfg(not(unix))]
+        {
+            let run_timed =
+                |repo_id: &str,
+                 dir: &Path,
+                 prev: Option<&FrontierSample>|
+                 -> Result<(FrontierSample, f64), Box<dyn std::error::Error>> {
+                    let start = Instant::now();
+                    let sample = scan_single_repo_frontier(repo_id, dir, prev)
+                        .ok_or("expected committed frontier sample")?;
+                    let ms = start.elapsed().as_secs_f64() * 1000.0;
+                    Ok((sample, ms))
+                };
+
+            // 1. Under both 64 MiB limits: TRUNCATE, last-writer close, immediate read-only
+            //    reopen, subsequent writer another-page change, and RESTART.
+            let under = tempfile::tempdir()?;
+            let dir = under.path();
+            File::create(dir.join(STATE_LOCK_FILENAME))?;
+            fs::write(dir.join(EVENTS_LOG_FILENAME), b"{}\n")?;
+            let db_path = dir.join(STATE_DB_FILENAME);
+            let writer = anvil_store::open_connection(&db_path, true)?;
+            writer.execute_batch(
+                "CREATE TABLE demo(value TEXT);
+                 CREATE TABLE other(value TEXT);
+                 INSERT INTO demo VALUES('alpha');
+                 INSERT INTO other VALUES('first');
+                 PRAGMA wal_checkpoint(TRUNCATE);",
+            )?;
+            let (s0, ms_under_base) = run_timed("win-under", dir, None)?;
+            writer.execute_batch("UPDATE demo SET value='bravo'")?;
+            let (s1, ms_under_write) = run_timed("win-under", dir, Some(&s0))?;
+            assert_ne!(s1.state, s0.state);
+            assert!(
+                s1.wal_commit.as_ref().and_then(|c| c.image).is_some(),
+                "under-limit commit must compute projected checkpoint digest"
+            );
+
+            // Ordinary TRUNCATE must emit 0 extra updates.
+            writer.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")?;
+            let (s_trunc, ms_truncate) = run_timed("win-under", dir, Some(&s1))?;
+            assert_eq!(
+                s_trunc.state, s1.state,
+                "ordinary TRUNCATE emitted duplicate"
+            );
+
+            // Write again, then close the last writer and immediately reopen read-only.
+            writer.execute_batch("UPDATE demo SET value='gamma'")?;
+            let (s2, _) = run_timed("win-under", dir, Some(&s_trunc))?;
+            assert_ne!(s2.state, s_trunc.state);
+            drop(writer);
+            let reader = anvil_store::open_readonly_connection(&db_path)?;
+            let observed_val: String =
+                reader.query_row("SELECT value FROM demo", [], |r| r.get(0))?;
+            assert_eq!(observed_val, "gamma");
+            let (s_close, ms_under_close) = run_timed("win-under", dir, Some(&s2))?;
+            assert_eq!(
+                s_close.state, s2.state,
+                "under-limit last-writer close + immediate read-only reopen must emit 0 extra updates"
+            );
+            let (s_repeat, _) = run_timed("win-under", dir, Some(&s_close))?;
+            assert_eq!(s_repeat.state, s_close.state);
+            drop(reader);
+
+            // Subsequent writer opens cleanly (proving zero blocking handles) and changes
+            // another page + exercises RESTART.
+            let next_writer = anvil_store::open_connection(&db_path, false)?;
+            next_writer.execute_batch("UPDATE other SET value='second'")?;
+            let (s_other_page, _) = run_timed("win-under", dir, Some(&s_repeat))?;
+            assert_ne!(
+                s_other_page.state, s_repeat.state,
+                "another-page change by subsequent writer must be delivered"
+            );
+            next_writer.execute_batch("PRAGMA wal_checkpoint(RESTART)")?;
+            let (s_restart_idle, ms_restart) = run_timed("win-under", dir, Some(&s_other_page))?;
+            assert_eq!(s_restart_idle.state, s_other_page.state);
+            next_writer.execute_batch("UPDATE other SET value='thirds'")?;
+            let (s_after_restart, _) = run_timed("win-under", dir, Some(&s_restart_idle))?;
+            assert_ne!(
+                s_after_restart.state, s_restart_idle.state,
+                "same-size update after RESTART must be delivered"
+            );
+            drop(next_writer);
+
+            // 2. Over 64 MiB logical database limit (small WAL): ambiguous last-writer close
+            //    allows at most 1 extra refresh across repeated polls, then delivers next change.
+            let over_db = tempfile::tempdir()?;
+            let db_dir = over_db.path();
+            File::create(db_dir.join(STATE_LOCK_FILENAME))?;
+            fs::write(db_dir.join(EVENTS_LOG_FILENAME), b"{}\n")?;
+            let big_path = db_dir.join(STATE_DB_FILENAME);
+            let big_writer = anvil_store::open_connection(&big_path, true)?;
+            big_writer.execute_batch(
+                "PRAGMA synchronous=NORMAL;
+                 CREATE TABLE demo(value TEXT);
+                 CREATE TABLE other(value TEXT);
+                 CREATE TABLE pad(bytes BLOB);
+                 INSERT INTO demo VALUES('alpha');
+                 INSERT INTO other VALUES('first');
+                 INSERT INTO pad VALUES(zeroblob(67108864));
+                 PRAGMA wal_checkpoint(TRUNCATE);",
+            )?;
+            assert!(big_path.metadata()?.len() > PortableWalCommit::MAX_BYTES);
+            let (b0, _) = run_timed("win-over-db", db_dir, None)?;
+            big_writer.execute_batch("UPDATE demo SET value='bravo'")?;
+            let (b1, ms_over_db_write) = run_timed("win-over-db", db_dir, Some(&b0))?;
+            assert_ne!(b1.state, b0.state);
+            assert!(
+                b1.wal_commit.as_ref().and_then(|c| c.image).is_none(),
+                "logical DB > 64 MiB must skip full-image projection"
+            );
+            // In-session TRUNCATE while writer remains open still emits 0 extra updates.
+            big_writer.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")?;
+            let (b_trunc, _) = run_timed("win-over-db", db_dir, Some(&b1))?;
+            assert_eq!(b_trunc.state, b1.state);
+            big_writer.execute_batch("UPDATE demo SET value='gamma'")?;
+            let (b2, _) = run_timed("win-over-db", db_dir, Some(&b_trunc))?;
+            assert_ne!(b2.state, b_trunc.state);
+            drop(big_writer);
+
+            // Ambiguous close: at most 1 extra refresh across repeated polls + read-only reopen.
+            let (b_close1, ms_over_db_close) = run_timed("win-over-db", db_dir, Some(&b2))?;
+            let over_db_extra = usize::from(b_close1.state != b2.state);
+            assert!(over_db_extra <= 1);
+            let big_reader = anvil_store::open_readonly_connection(&big_path)?;
+            let _: String = big_reader.query_row("SELECT value FROM demo", [], |r| r.get(0))?;
+            let mut prev_big = b_close1;
+            let mut over_db_repeat_extra = 0usize;
+            for _ in 0..3 {
+                let (poll, _) = run_timed("win-over-db", db_dir, Some(&prev_big))?;
+                if poll.state != prev_big.state {
+                    over_db_repeat_extra += 1;
+                }
+                prev_big = poll;
+            }
+            assert_eq!(
+                over_db_repeat_extra, 0,
+                "ambiguous over-64MiB DB close must emit 0 further refreshes across repeated polls"
+            );
+            drop(big_reader);
+
+            let big_next = anvil_store::open_connection(&big_path, false)?;
+            big_next.execute_batch("UPDATE other SET value='second'")?;
+            let (b_next, _) = run_timed("win-over-db", db_dir, Some(&prev_big))?;
+            assert_ne!(b_next.state, prev_big.state);
+            drop(big_next);
+
+            // 3. Over 64 MiB committed WAL limit (logical DB <= 4 MiB, WAL > 64 MiB).
+            let over_wal = tempfile::tempdir()?;
+            let wal_dir = over_wal.path();
+            File::create(wal_dir.join(STATE_LOCK_FILENAME))?;
+            fs::write(wal_dir.join(EVENTS_LOG_FILENAME), b"{}\n")?;
+            let wal_db_path = wal_dir.join(STATE_DB_FILENAME);
+            let wal_writer = anvil_store::open_connection(&wal_db_path, true)?;
+            wal_writer.execute_batch(
+                "PRAGMA synchronous=NORMAL;
+                 PRAGMA wal_autocheckpoint=0;
+                 CREATE TABLE demo(id INTEGER PRIMARY KEY, payload BLOB);
+                 CREATE TABLE other(value TEXT);
+                 INSERT INTO demo VALUES(1, zeroblob(1048576));
+                 INSERT INTO other VALUES('first');
+                 PRAGMA wal_checkpoint(TRUNCATE);",
+            )?;
+            assert!(wal_db_path.metadata()?.len() <= 4 * 1024 * 1024);
+            let (w0, _) = run_timed("win-over-wal", wal_dir, None)?;
+            for i in 1..=70u32 {
+                let payload = vec![(i & 0xff) as u8; 1_048_576];
+                wal_writer.execute(
+                    "UPDATE demo SET payload = ?1 WHERE id = 1",
+                    [payload.as_slice()],
+                )?;
+            }
+            let wal_len = wal_dir.join("state.db-wal").metadata()?.len();
+            let db_len = wal_db_path.metadata()?.len();
+            assert!(
+                wal_len > PortableWalCommit::MAX_BYTES,
+                "WAL must exceed 64 MiB limit (wal_len={wal_len}, db_len={db_len})"
+            );
+            assert!(
+                db_len <= 4 * 1024 * 1024,
+                "logical DB must stay <= 4 MiB (db_len={db_len}, wal_len={wal_len})"
+            );
+            let (w1, ms_over_wal_write) = run_timed("win-over-wal", wal_dir, Some(&w0))?;
+            assert_ne!(w1.state, w0.state);
+            assert!(
+                w1.wal_commit.as_ref().and_then(|c| c.image).is_none(),
+                "committed WAL > 64 MiB must skip full-image projection"
+            );
+            drop(wal_writer);
+
+            let (w_close1, ms_over_wal_close) = run_timed("win-over-wal", wal_dir, Some(&w1))?;
+            let over_wal_extra = usize::from(w_close1.state != w1.state);
+            assert!(over_wal_extra <= 1);
+            let wal_reader = anvil_store::open_readonly_connection(&wal_db_path)?;
+            let _: String = wal_reader.query_row("SELECT value FROM other", [], |r| r.get(0))?;
+            let mut prev_wal = w_close1;
+            let mut over_wal_repeat_extra = 0usize;
+            for _ in 0..3 {
+                let (poll, _) = run_timed("win-over-wal", wal_dir, Some(&prev_wal))?;
+                if poll.state != prev_wal.state {
+                    over_wal_repeat_extra += 1;
+                }
+                prev_wal = poll;
+            }
+            assert_eq!(
+                over_wal_repeat_extra, 0,
+                "ambiguous over-64MiB WAL close must emit 0 further refreshes across repeated polls"
+            );
+            drop(wal_reader);
+
+            let wal_next = anvil_store::open_connection(&wal_db_path, false)?;
+            wal_next.execute_batch("UPDATE other SET value='second'")?;
+            let (w_next, _) = run_timed("win-over-wal", wal_dir, Some(&prev_wal))?;
+            assert_ne!(w_next.state, prev_wal.state);
+            drop(wal_next);
+
+            println!(
+                "WINDOWS_SSE_QUALIFICATION_JSON={{\"under_base_ms\":{ms_under_base:.3},\"under_write_ms\":{ms_under_write:.3},\"truncate_ms\":{ms_truncate:.3},\"under_close_ms\":{ms_under_close:.3},\"restart_ms\":{ms_restart:.3},\"over_db_write_ms\":{ms_over_db_write:.3},\"over_db_close_ms\":{ms_over_db_close:.3},\"over_db_extra\":{over_db_extra},\"over_wal_write_ms\":{ms_over_wal_write:.3},\"over_wal_close_ms\":{ms_over_wal_close:.3},\"over_wal_extra\":{over_wal_extra}}}"
+            );
+        }
+
+        #[cfg(unix)]
+        {
+            // Portable precheck on Unix inert fixture copies (explicitly does NOT qualify
+            // Windows, but exercises both 64 MiB limit boundaries of `PortableWalCommit`).
+            let over_db_src = tempfile::tempdir()?;
+            let over_db_copy = tempfile::tempdir()?;
+            let big_path = over_db_src.path().join(STATE_DB_FILENAME);
+            let writer = anvil_store::open_connection(&big_path, true)?;
+            writer.execute_batch(
+                "PRAGMA synchronous=NORMAL;
+                 CREATE TABLE demo(value TEXT);
+                 CREATE TABLE other(value TEXT);
+                 CREATE TABLE pad(bytes BLOB);
+                 INSERT INTO demo VALUES('alpha');
+                 INSERT INTO other VALUES('first');
+                 INSERT INTO pad VALUES(zeroblob(67108864));
+                 PRAGMA wal_checkpoint(TRUNCATE);
+                 UPDATE demo SET value='bravo';",
+            )?;
+            assert!(big_path.metadata()?.len() > PortableWalCommit::MAX_BYTES);
+            copy_portable_fixture(over_db_src.path(), over_db_copy.path())?;
+            fs::write(over_db_copy.path().join(EVENTS_LOG_FILENAME), b"{}\n")?;
+            let step1 = portable_tag_step(over_db_copy.path(), None);
+            assert!(step1.1.as_ref().and_then(|c| c.image).is_none());
+
+            // Last writer close -> ambiguous identity loss -> at most 1 extra refresh,
+            // 0 further refreshes across repeated polls.
+            drop(writer);
+            copy_portable_fixture(over_db_src.path(), over_db_copy.path())?;
+            let step_close = portable_tag_step(over_db_copy.path(), Some(&step1));
+            let mut prev = step_close;
+            for _ in 0..3 {
+                let poll = portable_tag_step(over_db_copy.path(), Some(&prev));
+                assert_eq!(poll.2, prev.2, "repeated poll after close must not re-fire");
+                prev = poll;
+            }
+            let next_writer = anvil_store::open_connection(&big_path, false)?;
+            next_writer.execute_batch("UPDATE other SET value='second'")?;
+            copy_portable_fixture(over_db_src.path(), over_db_copy.path())?;
+            let step_next = portable_tag_step(over_db_copy.path(), Some(&prev));
+            assert_ne!(step_next.2, prev.2, "subsequent writer change must fire");
+            drop(next_writer);
+
+            // Over 64 MiB committed WAL limit with small logical DB (<= 4 MiB).
+            let over_wal_src = tempfile::tempdir()?;
+            let over_wal_copy = tempfile::tempdir()?;
+            let wal_db_path = over_wal_src.path().join(STATE_DB_FILENAME);
+            let wal_writer = anvil_store::open_connection(&wal_db_path, true)?;
+            wal_writer.execute_batch(
+                "PRAGMA synchronous=NORMAL;
+                 PRAGMA wal_autocheckpoint=0;
+                 CREATE TABLE demo(id INTEGER PRIMARY KEY, payload BLOB);
+                 CREATE TABLE other(value TEXT);
+                 INSERT INTO demo VALUES(1, zeroblob(1048576));
+                 INSERT INTO other VALUES('first');
+                 PRAGMA wal_checkpoint(TRUNCATE);",
+            )?;
+            for i in 1..=70u32 {
+                let payload = vec![(i & 0xff) as u8; 1_048_576];
+                wal_writer.execute(
+                    "UPDATE demo SET payload = ?1 WHERE id = 1",
+                    [payload.as_slice()],
+                )?;
+            }
+            let wal_len = over_wal_src.path().join("state.db-wal").metadata()?.len();
+            let db_len = wal_db_path.metadata()?.len();
+            assert!(
+                wal_len > PortableWalCommit::MAX_BYTES,
+                "WAL must exceed 64 MiB limit (wal_len={wal_len}, db_len={db_len})"
+            );
+            assert!(
+                db_len <= 4 * 1024 * 1024,
+                "logical DB must stay <= 4 MiB (db_len={db_len}, wal_len={wal_len})"
+            );
+            copy_portable_fixture(over_wal_src.path(), over_wal_copy.path())?;
+            fs::write(over_wal_copy.path().join(EVENTS_LOG_FILENAME), b"{}\n")?;
+            let w1 = portable_tag_step(over_wal_copy.path(), None);
+            assert!(w1.1.as_ref().and_then(|c| c.image).is_none());
+            drop(wal_writer);
+            copy_portable_fixture(over_wal_src.path(), over_wal_copy.path())?;
+            let w_close = portable_tag_step(over_wal_copy.path(), Some(&w1));
+            let mut w_prev = w_close;
+            for _ in 0..3 {
+                let poll = portable_tag_step(over_wal_copy.path(), Some(&w_prev));
+                assert_eq!(
+                    poll.2, w_prev.2,
+                    "repeated poll after >64MiB WAL close must not re-fire"
+                );
+                w_prev = poll;
+            }
+            let wal_next = anvil_store::open_connection(&wal_db_path, false)?;
+            wal_next.execute_batch("UPDATE other SET value='second'")?;
+            copy_portable_fixture(over_wal_src.path(), over_wal_copy.path())?;
+            let w_next = portable_tag_step(over_wal_copy.path(), Some(&w_prev));
+            assert_ne!(
+                w_next.2, w_prev.2,
+                "another-page change after >64MiB WAL close must fire"
+            );
+            drop(wal_next);
+        }
+
+        Ok(())
+    }
 }
