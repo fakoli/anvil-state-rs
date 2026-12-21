@@ -7,6 +7,7 @@ digests, lingering containers, and guaranteed container cleanup after smoke fail
 
 from __future__ import annotations
 
+import io
 import json
 import pathlib
 import subprocess
@@ -429,6 +430,75 @@ class ContainerAcceptanceTests(unittest.TestCase):
         parsed_podman = parser.parse_args(["--runtime", "podman", "--qualify"])
         self.assertEqual(parsed_podman.runtime, "podman")
         self.assertTrue(parsed_podman.qualify)
+
+    def test_inspect_image_id_uses_store_agnostic_canonical_digest(self) -> None:
+        for required_field in (
+            ".Os",
+            ".Architecture",
+            ".RootFS.Layers",
+            ".Config.Entrypoint",
+            ".Config.Cmd",
+            ".Config.User",
+            ".Config.Env",
+            ".Config.WorkingDir",
+            ".Config.ExposedPorts",
+            ".Config.StopSignal",
+            ".Config.Healthcheck",
+            ".Config.Labels",
+            ".Config.Volumes",
+        ):
+            self.assertIn(required_field, ca.IMAGE_DIGEST_FORMAT)
+
+        sample_payload = (
+            'linux|arm64|["sha256:aaa","sha256:bbb"]|["anvil-rs"]|["web"]|10001:10001|'
+            '["ANVIL_RS_HOME=/var/lib/anvil","ANVIL_WEB_BROWSE_ROOT=/workspaces"]|'
+            '"/workspaces"|{"8780/tcp":{}}|"SIGTERM"|{"Test":["CMD","anvil-rs"]}|'
+            '{"org.opencontainers.image.title":"anvil-rs"}|null\r\n'
+        )
+        expected = ca.compute_canonical_image_digest(sample_payload)
+        self.assertRegex(expected, r"^sha256:[0-9a-f]{64}$")
+        self.assertEqual(
+            expected,
+            ca.compute_canonical_image_digest(sample_payload.rstrip("\r\n")),
+        )
+
+        # Changing security/runtime metadata (e.g. Env) must change the canonical digest.
+        mutated_payload = sample_payload.replace("ANVIL_WEB_BROWSE_ROOT=/workspaces", "ANVIL_WEB_BROWSE_ROOT=/")
+        self.assertNotEqual(expected, ca.compute_canonical_image_digest(mutated_payload))
+
+        docker = ca.DockerClient("docker")
+        proc = subprocess.CompletedProcess(
+            args=["docker"],
+            returncode=0,
+            stdout=sample_payload.encode("utf-8"),
+            stderr=b"",
+        )
+        with mock.patch.object(docker, "run", return_value=proc) as mock_run:
+            actual = docker.inspect_image_id("anvil-rs:qualify-arm64")
+        self.assertEqual(actual, expected)
+        mock_run.assert_called_once_with(
+            ["image", "inspect", "--format", ca.IMAGE_DIGEST_FORMAT, "anvil-rs:qualify-arm64"],
+            timeout=15.0,
+            check=True,
+        )
+
+        with mock.patch.object(ca, "DockerClient") as mock_cls:
+            mock_cls.return_value.inspect_image_id.return_value = expected
+            buf = io.StringIO()
+            with mock.patch.object(sys, "stdout", buf):
+                rc = ca.main(["--print-digest", "--image", "anvil-rs:qualify-arm64"])
+            self.assertEqual(rc, 0)
+            self.assertEqual(buf.getvalue().strip(), expected)
+
+        empty_proc = subprocess.CompletedProcess(
+            args=["docker"],
+            returncode=0,
+            stdout=b"\r\n",
+            stderr=b"",
+        )
+        with mock.patch.object(docker, "run", return_value=empty_proc):
+            with self.assertRaises(RuntimeError):
+                docker.inspect_image_id("anvil-rs:empty")
 
 
 if __name__ == "__main__":

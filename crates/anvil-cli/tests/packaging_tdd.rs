@@ -1,9 +1,9 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-//! TDD suite verifying `maturin` `bindings = "bin"` (`py3-none-*`) wheel
-//! packaging metadata (`pyproject.toml`), CI dependency/feature guards
-//! (`.github/workflows/ci.yml`), and cross-OS release workflow security &
-//! signing readiness hooks (`.github/workflows/release.yml`) for `T018.1`.
+//! TDD suite verifying Cargo & installer-script packaging metadata, CI
+//! dependency/feature guards (`.github/workflows/ci.yml`), and cross-OS release
+//! workflow security, checksum verification, signing readiness hooks, and GHCR
+//! container publishing (`.github/workflows/release.yml`).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -205,16 +205,17 @@ fn collect_all_uses(doc: &Value) -> Vec<(String, String)> {
 }
 
 #[test]
-fn pyproject_defines_valid_maturin_bin_wheel_metadata_synced_with_workspace() {
+fn cargo_and_installer_packaging_metadata_is_valid_and_synced() {
     let root = repo_root();
-    let pyproject_raw =
-        fs::read_to_string(root.join("pyproject.toml")).expect("pyproject.toml must exist at root");
+    assert!(
+        !root.join("pyproject.toml").exists(),
+        "pyproject.toml must remain removed after retiring PyPI/maturin wheels"
+    );
     let cargo_raw =
         fs::read_to_string(root.join("Cargo.toml")).expect("Cargo.toml must exist at root");
     let cli_cargo_raw = fs::read_to_string(root.join("crates/anvil-cli/Cargo.toml"))
         .expect("crates/anvil-cli/Cargo.toml must exist");
 
-    let pyproject = parse_toml_sections(&pyproject_raw);
     let cargo = parse_toml_sections(&cargo_raw);
     let cli_cargo = parse_toml_sections(&cli_cargo_raw);
 
@@ -231,103 +232,25 @@ fn pyproject_defines_valid_maturin_bin_wheel_metadata_synced_with_workspace() {
             .get("license")
             .expect("[workspace.package].license must exist"),
     );
-
-    // [build-system]
-    let build_sys = pyproject
-        .get("build-system")
-        .expect("pyproject.toml must define [build-system]");
-    assert_eq!(
-        unquote_toml_string(
-            build_sys
-                .get("build-backend")
-                .expect("build-backend must be set")
-        ),
-        "maturin"
-    );
-    let requires = build_sys
-        .get("requires")
-        .expect("[build-system].requires must be set");
     assert!(
-        requires.contains("maturin>="),
-        "[build-system].requires must pin maturin, got: {requires}"
+        !ws_version.is_empty(),
+        "[workspace.package].version must be non-empty"
+    );
+    assert!(
+        !ws_license.is_empty(),
+        "[workspace.package].license must be non-empty"
     );
 
-    // [project]
-    let project = pyproject
-        .get("project")
-        .expect("pyproject.toml must define [project]");
-    assert_eq!(
-        unquote_toml_string(project.get("name").expect("[project].name must be set")),
-        "anvil-state-rs"
-    );
-    assert_eq!(
-        unquote_toml_string(
-            project
-                .get("version")
-                .expect("[project].version must be set")
-        ),
-        ws_version,
-        "pyproject.toml [project].version must match Cargo.toml [workspace.package].version"
-    );
-    let readme = unquote_toml_string(project.get("readme").expect("[project].readme must be set"));
-    assert_eq!(readme, "README.md");
-    assert!(
-        root.join(&readme).is_file(),
-        "readme path declared in pyproject.toml must exist"
-    );
-    assert!(
-        project.contains_key("requires-python"),
-        "[project].requires-python must be declared"
-    );
-    let license_raw = project
-        .get("license")
-        .expect("[project].license must be declared");
-    assert!(
-        license_raw.contains(&ws_license),
-        "pyproject.toml license ({license_raw}) must match workspace license ({ws_license})"
-    );
-    let deps = project
-        .get("dependencies")
-        .expect("[project].dependencies must be explicitly declared empty");
-    assert_eq!(
-        deps.replace(' ', ""),
-        "[]",
-        "py3-none-* bin wheel must declare zero Python runtime dependencies"
-    );
-
-    // [tool.maturin]
-    let maturin = pyproject
-        .get("tool.maturin")
-        .expect("pyproject.toml must define [tool.maturin]");
-    assert_eq!(
-        unquote_toml_string(
-            maturin
-                .get("bindings")
-                .expect("[tool.maturin].bindings must be set")
-        ),
-        "bin",
-        "maturin must use bindings = \"bin\" for py3-none-* native binary wheels"
-    );
-    let manifest_path = unquote_toml_string(
-        maturin
-            .get("manifest-path")
-            .expect("[tool.maturin].manifest-path must be set"),
-    );
-    assert_eq!(manifest_path, "crates/anvil-cli/Cargo.toml");
-    assert!(
-        root.join(&manifest_path).is_file(),
-        "manifest-path {manifest_path} must exist"
-    );
-    assert_eq!(
-        maturin.get("locked").map(String::as_str),
-        Some("true"),
-        "[tool.maturin].locked must be true for reproducible builds"
-    );
-    assert_eq!(
-        maturin.get("strip").map(String::as_str),
-        Some("true"),
-        "[tool.maturin].strip must be true to keep native wheel binaries lean"
-    );
+    for installer in ["install.sh", "install.ps1"] {
+        let content = fs::read_to_string(root.join(installer))
+            .unwrap_or_else(|e| panic!("{installer} must exist at repo root: {e}"));
+        for marker in ["SHA256SUMS.txt", "anvil-rs", "releases/download"] {
+            assert!(
+                content.contains(marker),
+                "{installer} must reference {marker:?}"
+            );
+        }
+    }
 
     // Confirm target crate builds the single `anvil-rs` binary (no second web server binary).
     assert_eq!(
@@ -490,8 +413,10 @@ fn ci_workflow_enforces_workspace_tests_clippy_and_dependency_policy_guards() {
         );
     }
     assert!(
-        check_runs.contains("pyproject.toml") && check_runs.contains("tomllib"),
-        "ci.yml `check` job must validate pyproject.toml metadata and version parity"
+        check_runs.contains("Cargo.toml")
+            && check_runs.contains("tomllib")
+            && check_runs.contains("install_scripts_test.py"),
+        "ci.yml `check` job must validate Cargo packaging metadata and run install_scripts_test.py"
     );
 
     // Every latency-sensitive test skipped during parallel debug execution must be explicitly
@@ -687,7 +612,7 @@ fn release_workflow_enforces_cross_os_packaging_audit_checksums_and_signing_hook
         "preserve_order",
         "serde_json",
         "unsafe[-_]libyaml",
-        "pyproject.toml",
+        "Cargo.toml",
         "GITHUB_REF_NAME",
     ] {
         assert!(
@@ -750,76 +675,22 @@ fn release_workflow_enforces_cross_os_packaging_audit_checksums_and_signing_hook
         "windows-preflight must run cargo test --workspace --locked"
     );
 
-    // 2. Cross-OS maturin py3-none-* wheels job.
-    let wheels = jobs
-        .get("wheels")
-        .expect("release.yml must define wheels job");
-    assert!(
-        wheels.get("permissions").is_none(),
-        "wheels job must inherit read-only permissions"
-    );
-    assert_needs_contains(wheels, "preflight", "wheels");
-    assert_needs_contains(wheels, "macos-preflight", "wheels");
-    assert_needs_contains(wheels, "windows-preflight", "wheels");
-    let wheel_matrix = serde_json::to_string(
-        wheels
-            .get("strategy")
-            .and_then(|s| s.get("matrix"))
-            .expect("wheels job must define strategy.matrix"),
-    )
-    .expect("serialize wheels matrix");
-    for os_marker in ["ubuntu", "macos", "windows"] {
-        assert!(
-            wheel_matrix.contains(os_marker),
-            "wheels matrix must include {os_marker} runner"
-        );
-    }
+    // 2. Retired maturin wheels and PyPI publishing must remain absent.
     let uses = collect_all_uses(&doc);
     assert!(
-        uses.iter()
-            .any(|(j, u)| j == "wheels" && u.starts_with("PyO3/maturin-action@")),
-        "wheels job must build binary wheels with PyO3/maturin-action"
-    );
-    let wheels_runs: String = runs
-        .iter()
-        .filter(|(j, _, _)| j == "wheels")
-        .map(|(_, _, s)| s.as_str())
-        .collect::<Vec<_>>()
-        .join("\n");
-    assert!(
-        wheels_runs.contains("py3-none-"),
-        "wheels job must verify output wheel carries py3-none-* tag"
+        jobs.get("wheels").is_none(),
+        "release.yml must not define retired maturin wheels job"
     );
     assert!(
-        wheels_runs.contains("anvil-rs"),
-        "wheels job must smoke-test the packaged anvil-rs binary"
+        jobs.get("publish-pypi").is_none(),
+        "release.yml must not define retired publish-pypi job"
     );
     assert!(
-        wheels_runs.contains("\"$PYTHON_BIN\"") && !wheels_runs.contains("command -v python3"),
-        "wheels smoke test must invoke PYTHON_BIN from actions/setup-python instead of OS python3 stubs"
-    );
-    let wheel_steps = wheels
-        .get("steps")
-        .and_then(Value::as_array)
-        .expect("wheels job must define steps");
-    assert!(
-        wheel_steps.iter().any(|step| {
-            step.get("id").and_then(Value::as_str) == Some("setup-python")
-                && step
-                    .get("uses")
-                    .and_then(Value::as_str)
-                    .is_some_and(|u| u.starts_with("actions/setup-python@"))
-        }),
-        "wheels job must set id: setup-python on actions/setup-python"
-    );
-    assert!(
-        wheel_steps.iter().any(|step| {
-            step.get("env")
-                .and_then(|e| e.get("PYTHON_BIN"))
-                .and_then(Value::as_str)
-                == Some("${{ steps.setup-python.outputs.python-path }}")
-        }),
-        "wheels smoke step must bind PYTHON_BIN from steps.setup-python.outputs.python-path"
+        !uses
+            .iter()
+            .any(|(_, u)| u.starts_with("PyO3/maturin-action@")
+                || u.starts_with("pypa/gh-action-pypi-publish@")),
+        "release.yml must not invoke retired maturin or PyPI publish actions"
     );
 
     // 3. Cross-OS standalone native binaries + signing readiness hooks.
@@ -878,7 +749,6 @@ fn release_workflow_enforces_cross_os_packaging_audit_checksums_and_signing_hook
         .get("package-and-attest")
         .expect("release.yml must define package-and-attest job");
     assert_needs_contains(attest, "preflight", "package-and-attest");
-    assert_needs_contains(attest, "wheels", "package-and-attest");
     assert_needs_contains(attest, "binaries", "package-and-attest");
     let attest_if = attest
         .get("if")
@@ -888,7 +758,6 @@ fn release_workflow_enforces_cross_os_packaging_audit_checksums_and_signing_hook
         "!failure()",
         "!cancelled()",
         "needs.preflight.result == 'success'",
-        "needs.wheels.result == 'success'",
         "needs.binaries.result == 'success'",
     ] {
         assert!(
@@ -896,6 +765,23 @@ fn release_workflow_enforces_cross_os_packaging_audit_checksums_and_signing_hook
             "package-and-attest if guard must require `{token}` so single-platform dispatches still attest without bypassing failures: {attest_if}"
         );
     }
+    let attest_steps = attest
+        .get("steps")
+        .and_then(Value::as_array)
+        .expect("package-and-attest must define steps");
+    assert!(
+        attest_steps.iter().any(|step| {
+            step.get("uses")
+                .and_then(Value::as_str)
+                .is_some_and(|u| u.starts_with("actions/download-artifact@"))
+                && step
+                    .get("with")
+                    .and_then(|w| w.get("pattern"))
+                    .and_then(Value::as_str)
+                    == Some("binary-*")
+        }),
+        "package-and-attest must download only pattern: binary-* so container-qualify artifacts never enter GitHub Releases"
+    );
     let attest_perms = attest
         .get("permissions")
         .and_then(Value::as_object)
@@ -924,14 +810,24 @@ fn release_workflow_enforces_cross_os_packaging_audit_checksums_and_signing_hook
         .collect::<Vec<_>>()
         .join("\n");
     assert!(
-        attest_runs.contains("SHA256SUMS.txt") && attest_runs.contains("sha256sum"),
-        "package-and-attest must generate and verify SHA256SUMS.txt"
+        attest_runs.contains("SHA256SUMS.txt")
+            && attest_runs.contains("sha256sum")
+            && !attest_runs.contains("*.whl"),
+        "package-and-attest must generate and verify SHA256SUMS.txt without *.whl"
     );
     assert!(
-        uses.iter()
-            .any(|(j, u)| j == "package-and-attest"
-                && u.starts_with("actions/attest-build-provenance@")),
-        "package-and-attest must invoke actions/attest-build-provenance"
+        attest_steps.iter().any(|step| {
+            step.get("uses")
+                .and_then(Value::as_str)
+                .is_some_and(|u| u.starts_with("actions/attest-build-provenance@"))
+                && !step
+                    .get("with")
+                    .and_then(|w| w.get("subject-path"))
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .contains("*.whl")
+        }),
+        "package-and-attest must invoke actions/attest-build-provenance without *.whl subjects"
     );
 
     // 5. GitHub Release publish job: strictly tag-gated, contents: write only.
@@ -973,51 +869,6 @@ fn release_workflow_enforces_cross_os_packaging_audit_checksums_and_signing_hook
                     .is_some_and(|r| r.contains("gh release create --repo \"$GH_REPO\""))
         }),
         "publish-github-release must bind GH_REPO from github.repository and pass --repo \"$GH_REPO\" to gh release create"
-    );
-
-    // 6. PyPI Trusted Publishing job: strictly tag-gated, environment: pypi, id-token: write only.
-    let pypi = jobs
-        .get("publish-pypi")
-        .expect("release.yml must define publish-pypi job");
-    assert_needs_contains(pypi, "package-and-attest", "publish-pypi");
-    let pypi_if = pypi
-        .get("if")
-        .and_then(Value::as_str)
-        .expect("publish-pypi must be gated by if:");
-    assert!(
-        pypi_if.contains("github.event_name == 'push'")
-            && pypi_if.contains("startsWith(github.ref, 'refs/tags/v')"),
-        "publish-pypi must only run on v* tag pushes, got: {pypi_if}"
-    );
-    assert_eq!(
-        pypi.get("environment").and_then(Value::as_str),
-        Some("pypi"),
-        "publish-pypi must use protected pypi deployment environment"
-    );
-    let pypi_perms = pypi
-        .get("permissions")
-        .and_then(Value::as_object)
-        .expect("publish-pypi must declare scoped permissions");
-    assert_eq!(pypi_perms.len(), 1);
-    assert_eq!(
-        pypi_perms.get("id-token").and_then(Value::as_str),
-        Some("write")
-    );
-    assert!(
-        uses.iter()
-            .any(|(j, u)| j == "publish-pypi" && u.starts_with("pypa/gh-action-pypi-publish@")),
-        "publish-pypi must use pypa/gh-action-pypi-publish OIDC Trusted Publishing"
-    );
-    let pypi_runs: String = runs
-        .iter()
-        .filter(|(j, _, _)| j == "publish-pypi")
-        .map(|(_, _, s)| s.as_str())
-        .collect::<Vec<_>>()
-        .join("\n");
-    assert!(
-        pypi_runs.contains("sha256sum -c SHA256SUMS.txt")
-            && pypi_runs.contains("anvil_state_rs-*-py3-none-*.whl"),
-        "publish-pypi must verify SHA256SUMS.txt and isolate py3-none-* wheels before upload"
     );
 }
 
@@ -1083,7 +934,8 @@ fn workspace_lockfile_and_packaging_files_are_public_safe_and_policy_clean() {
         "AKIA",
     ];
     for rel in [
-        "pyproject.toml",
+        "install.sh",
+        "install.ps1",
         "Dockerfile",
         ".dockerignore",
         "deploy/compose.yml",
@@ -2404,7 +2256,8 @@ fn packaging_tdd_import_command_is_absent_from_production_and_deployment() {
         "deploy",
         "Dockerfile",
         ".dockerignore",
-        "pyproject.toml",
+        "install.sh",
+        "install.ps1",
         "Cargo.toml",
         ".github/workflows",
         "scripts/container_acceptance.py",
@@ -2968,8 +2821,8 @@ fn validate_release_container_publish_policy(release_raw: &str) -> Result<(), St
     for required in [
         "scripts/container_acceptance.py",
         "--qualify",
+        "--print-digest",
         "docker save",
-        "docker image inspect",
         "anvil.acceptance.run",
     ] {
         if !qualify_runs.contains(required) {
@@ -2977,6 +2830,12 @@ fn validate_release_container_publish_policy(release_raw: &str) -> Result<(), St
                 "`container-qualify` must execute `{required}` to capture exact qualified artifacts"
             ));
         }
+    }
+    if qualify_runs.contains("{{.Id}}") {
+        return Err(
+            "`container-qualify` must use `scripts/container_acceptance.py --print-digest`, not {{.Id}}"
+                .to_owned(),
+        );
     }
 
     // 4. `publish-container` is strictly release-tag-gated, confines `packages: write`, loads exact
@@ -3043,10 +2902,12 @@ fn validate_release_container_publish_policy(release_raw: &str) -> Result<(), St
                 );
             }
             if run.contains("scripts/container_acceptance.py")
+                && run.contains("--print-digest")
                 && run.contains("--reports")
                 && run.contains("--expected-git-sha")
                 && run.contains("--expected-image-digest")
                 && run.contains("docker load")
+                && !run.contains("{{.Id}}")
             {
                 gate_idx = Some(idx);
             }

@@ -12,6 +12,36 @@ Compare delivery changes over the **same workload and period** using five measur
 
 The [architecture guide](docs/architecture.md) defines all eight canonical [delivery terms](docs/architecture.md#delivery-terms) — [readiness](docs/architecture.md#readiness), [claim](docs/architecture.md#claim), [proof](docs/architecture.md#proof), [task completion](docs/architecture.md#task-completion), [integration](docs/architecture.md#integration), [closing review](docs/architecture.md#closing-review), [follow-up](docs/architecture.md#follow-up), and [verified resolution](docs/architecture.md#verified-resolution) — alongside the shipped [closing procedure](docs/architecture.md#closing-procedure) and [closing review setup guide](docs/closing-review.md) (`closing_reviewer` and `anvil-rs prd close`).
 
+## Install
+
+Install the standalone `anvil-rs` binary from GitHub Releases (each installer verifies `SHA256SUMS.txt` before extracting):
+
+- **macOS / Linux:**
+
+  ```sh
+  curl -fsSL https://raw.githubusercontent.com/fakoli/anvil-state-rs/main/install.sh | sh
+  ```
+
+- **Windows (PowerShell):**
+
+  ```powershell
+  irm https://raw.githubusercontent.com/fakoli/anvil-state-rs/main/install.ps1 | iex
+  ```
+
+To pin a version or override the default `~/.local/bin` install directory:
+
+- **macOS / Linux:** `curl -fsSL https://raw.githubusercontent.com/fakoli/anvil-state-rs/main/install.sh | sh -s -- --version v0.1.0 --install-dir /usr/local/bin` (or set `ANVIL_RS_VERSION=v0.1.0` / `ANVIL_RS_INSTALL_DIR`).
+- **Windows (PowerShell):** `$env:ANVIL_RS_VERSION = 'v0.1.0'; irm https://raw.githubusercontent.com/fakoli/anvil-state-rs/main/install.ps1 | iex` (or download and run `.\install.ps1 -Version v0.1.0 -InstallDir <dir>`).
+
+- **Direct binary download:** Grab platform archives (`linux x86_64/arm64`, `macos arm64/x86_64`, `windows x86_64`) and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/fakoli/anvil-state-rs/releases).
+- **Build from source with Cargo:**
+
+  ```sh
+  cargo install --git https://github.com/fakoli/anvil-state-rs --tag v0.1.0 anvil-cli --locked
+  ```
+
+- **Container image:** Multi-arch images (`linux/amd64`, `linux/arm64`) are published to `ghcr.io/fakoli/anvil-state-rs`. See the [Container Deployment Guide](docs/container-deployment.md).
+
 ## Start a project
 
 New to Anvil State-RS? Follow the [getting-started guide](docs/getting-started.md) to go from an empty folder to two completed tasks (one with `add` and one from a small PRD), each backed by a real file change and passing test. The guide runs verbatim in CI.

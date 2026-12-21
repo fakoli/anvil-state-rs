@@ -154,6 +154,23 @@ def run_cmd(
     return proc
 
 
+IMAGE_DIGEST_FORMAT = (
+    "{{.Os}}|{{.Architecture}}|{{json .RootFS.Layers}}|"
+    "{{json .Config.Entrypoint}}|{{json .Config.Cmd}}|{{.Config.User}}|"
+    "{{json .Config.Env}}|{{json .Config.WorkingDir}}|{{json .Config.ExposedPorts}}|"
+    "{{json .Config.StopSignal}}|{{json .Config.Healthcheck}}|"
+    "{{json .Config.Labels}}|{{json .Config.Volumes}}"
+)
+
+
+def compute_canonical_image_digest(inspect_payload: str) -> str:
+    """Compute a store-agnostic SHA-256 digest from immutable OCI config fields."""
+    normalized = inspect_payload.replace("\r", "").replace("\n", "")
+    if not normalized:
+        raise RuntimeError("docker image inspect returned empty canonical digest payload")
+    return "sha256:" + hashlib.sha256(normalized.encode("utf-8")).hexdigest()
+
+
 class DockerClient:
     """Thin subprocess wrapper over the local `docker` CLI."""
 
@@ -197,11 +214,13 @@ class DockerClient:
         self.run(args, cwd=repo_root, timeout=900.0, check=True)
 
     def inspect_image_id(self, image_ref: str) -> str:
-        proc = self.run(["image", "inspect", "--format", "{{.Id}}", image_ref], timeout=15.0, check=True)
-        digest = proc.stdout.decode("utf-8", errors="replace").strip()
-        if is_valid_sha256_digest(digest):
-            return digest
-        return "sha256:" + hashlib.sha256(digest.encode("utf-8")).hexdigest()
+        proc = self.run(
+            ["image", "inspect", "--format", IMAGE_DIGEST_FORMAT, image_ref],
+            timeout=15.0,
+            check=True,
+        )
+        payload = proc.stdout.decode("utf-8", errors="replace")
+        return compute_canonical_image_digest(payload)
 
     def measure_compressed_layers_bytes(self, image_ref: str) -> int:
         """Compute total gzip-compressed layer size from `docker save`."""
@@ -979,6 +998,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Expected image digest per architecture as `<arch>=sha256:<hex>` (repeatable).",
     )
     parser.add_argument(
+        "--print-digest",
+        action="store_true",
+        help="Print the canonical store-agnostic SHA-256 digest for `--image` and exit.",
+    )
+    parser.add_argument(
         "--report-out",
         default=None,
         help="Optional output path to write the structured JSON report.",
@@ -1001,6 +1025,10 @@ def main(argv: list[str] | None = None) -> int:
     repo_root = pathlib.Path(__file__).resolve().parent.parent
 
     mode = args.mode
+    if args.print_digest:
+        docker = DockerClient(docker_bin=args.runtime)
+        print(docker.inspect_image_id(args.image))
+        return 0
     if args.qualify:
         mode = "evaluate" if args.reports else "measure"
 
