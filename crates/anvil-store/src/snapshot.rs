@@ -818,8 +818,9 @@ pub struct TimelineRefView {
     pub related_task_id: Option<TaskId>,
 }
 
-/// Full zero-skip-list deterministic projection payload covering all v2 SQLite tables
-/// for `replay_from_empty()` equivalence checks.
+/// Full deterministic projection payload covering all authoritative v2 SQLite state tables in
+/// [`SNAPSHOT_COVERED_TABLES`] (excluding [`crate::schema::DERIVED_INDEX_TABLES`]) for
+/// `replay_from_empty()` equivalence checks.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CanonicalStateDocument {

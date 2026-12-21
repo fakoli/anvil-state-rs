@@ -167,7 +167,7 @@ impl TimelineSourceId {
 
 /// Qualified task identity anchored to its owning PRD and historical approved revision (`R001`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(try_from = "RawQualifiedTaskRef")]
 pub struct QualifiedTaskRef {
     /// Owning PRD identifier (`PRD-...`).
     pub prd_id: PrdId,
@@ -179,6 +179,56 @@ pub struct QualifiedTaskRef {
     pub approved_prd_revision: TimelineField<u64>,
     /// Sorted, deduplicated requirement IDs linked at the recorded approved revision.
     pub requirement_ids: TimelineField<Vec<String>>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawQualifiedTaskRef {
+    prd_id: PrdId,
+    task_id: TaskId,
+    local_task_id: String,
+    approved_prd_revision: TimelineField<u64>,
+    requirement_ids: TimelineField<Vec<String>>,
+}
+
+impl TryFrom<RawQualifiedTaskRef> for QualifiedTaskRef {
+    type Error = CoreError;
+
+    fn try_from(raw: RawQualifiedTaskRef) -> Result<Self, Self::Error> {
+        let expected_local = canonical_local_task_id(&raw.task_id);
+        if raw.local_task_id != expected_local {
+            return Err(CoreError::InvalidId {
+                kind: "LocalTaskId",
+                value: raw.local_task_id,
+                reason: "local_task_id must match canonical local suffix of task_id",
+            });
+        }
+        if let TimelineField::Known { value: rev } = raw.approved_prd_revision
+            && rev == 0
+        {
+            return Err(CoreError::InvalidId {
+                kind: "ApprovedPrdRevision",
+                value: "0".to_owned(),
+                reason: "approved PRD revision must be >= 1",
+            });
+        }
+        let requirement_ids = match raw.requirement_ids {
+            TimelineField::Known { value } => {
+                for item in &value {
+                    validate_safe_timeline_ref_id(item, "RequirementId")?;
+                }
+                TimelineField::Known { value }
+            }
+            TimelineField::Unknown { reason } => TimelineField::Unknown { reason },
+        };
+        Ok(Self {
+            prd_id: raw.prd_id,
+            task_id: raw.task_id,
+            local_task_id: raw.local_task_id,
+            approved_prd_revision: raw.approved_prd_revision,
+            requirement_ids,
+        })
+    }
 }
 
 impl QualifiedTaskRef {
@@ -229,7 +279,7 @@ impl QualifiedTaskRef {
 
 /// Safe attempt identity distinguishing multiple claims and reclaims of one task (`R001`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(try_from = "RawTimelineAttemptRef")]
 pub struct TimelineAttemptRef {
     /// Claim identifier (`CLM-...`).
     pub claim_id: ClaimId,
@@ -248,12 +298,54 @@ pub struct TimelineAttemptRef {
     pub worktree_kind: Option<WorktreeKind>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawTimelineAttemptRef {
+    claim_id: ClaimId,
+    generation: u64,
+    holder: ActorId,
+    #[serde(default)]
+    harness_name: Option<String>,
+    #[serde(default)]
+    session_tag: Option<String>,
+    #[serde(default)]
+    worktree_kind: Option<WorktreeKind>,
+}
+
+impl TryFrom<RawTimelineAttemptRef> for TimelineAttemptRef {
+    type Error = CoreError;
+
+    fn try_from(raw: RawTimelineAttemptRef) -> Result<Self, Self::Error> {
+        if raw.generation == 0 {
+            return Err(CoreError::InvalidId {
+                kind: "ClaimGeneration",
+                value: "0".to_owned(),
+                reason: "claim generation must be >= 1",
+            });
+        }
+        if let Some(ref harness) = raw.harness_name {
+            validate_safe_timeline_ref_id(harness, "HarnessName")?;
+        }
+        if let Some(ref tag) = raw.session_tag {
+            validate_safe_timeline_ref_id(tag, "SessionTag")?;
+        }
+        Ok(Self {
+            claim_id: raw.claim_id,
+            generation: raw.generation,
+            holder: raw.holder,
+            harness_name: raw.harness_name,
+            session_tag: raw.session_tag,
+            worktree_kind: raw.worktree_kind,
+        })
+    }
+}
+
 /// Historical Git base and candidate references recorded on an event (`R001`).
 ///
 /// Missing historical SHAs remain [`TimelineField::Unknown`] with an explicit [`UnknownReason`]
 /// and never substitute the current repository `HEAD` or branch tip.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(try_from = "RawTimelineCandidateRef")]
 pub struct TimelineCandidateRef {
     /// Base commit SHA observed when the claim/candidate started, or typed unknown.
     pub base_sha: TimelineField<String>,
@@ -265,6 +357,42 @@ pub struct TimelineCandidateRef {
     /// Optional safe branch reference name (never a filesystem path).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branch: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawTimelineCandidateRef {
+    base_sha: TimelineField<String>,
+    candidate_sha: TimelineField<String>,
+    #[serde(default)]
+    tree_sha: Option<String>,
+    #[serde(default)]
+    branch: Option<String>,
+}
+
+impl TryFrom<RawTimelineCandidateRef> for TimelineCandidateRef {
+    type Error = CoreError;
+
+    fn try_from(raw: RawTimelineCandidateRef) -> Result<Self, Self::Error> {
+        if let TimelineField::Known { ref value } = raw.base_sha {
+            validate_git_sha(value, "BaseSha")?;
+        }
+        if let TimelineField::Known { ref value } = raw.candidate_sha {
+            validate_git_sha(value, "CandidateSha")?;
+        }
+        if let Some(ref tree) = raw.tree_sha {
+            validate_git_sha(tree, "TreeSha")?;
+        }
+        if let Some(ref branch) = raw.branch {
+            validate_safe_timeline_ref_id(branch, "BranchRef")?;
+        }
+        Ok(Self {
+            base_sha: raw.base_sha,
+            candidate_sha: raw.candidate_sha,
+            tree_sha: raw.tree_sha,
+            branch: raw.branch,
+        })
+    }
 }
 
 impl TimelineCandidateRef {
@@ -398,7 +526,7 @@ impl TimelineEvidenceKind {
 
 /// Compact, safe evidence reference omitting large bodies, commands, and host paths (`R001`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(try_from = "RawTimelineEvidenceRef")]
 pub struct TimelineEvidenceRef {
     /// Category of referenced native evidence.
     pub kind: TimelineEvidenceKind,
@@ -413,6 +541,33 @@ pub struct TimelineEvidenceRef {
     /// Related task ID (for example linked follow-up task or shared check task).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub related_task_id: Option<TaskId>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawTimelineEvidenceRef {
+    kind: TimelineEvidenceKind,
+    id: String,
+    #[serde(default)]
+    outcome: Option<String>,
+    #[serde(default)]
+    reused_from_id: Option<String>,
+    #[serde(default)]
+    related_task_id: Option<TaskId>,
+}
+
+impl TryFrom<RawTimelineEvidenceRef> for TimelineEvidenceRef {
+    type Error = CoreError;
+
+    fn try_from(raw: RawTimelineEvidenceRef) -> Result<Self, Self::Error> {
+        Self::new(
+            raw.kind,
+            raw.id,
+            raw.outcome,
+            raw.reused_from_id,
+            raw.related_task_id,
+        )
+    }
 }
 
 impl TimelineEvidenceRef {
@@ -601,7 +756,7 @@ pub enum TimelineBlockerKind {
 
 /// Safe blocker reference identifying the blocking task, PRD, requirement, or claim when known (`R002`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(try_from = "RawTimelineBlockerRef")]
 pub struct TimelineBlockerRef {
     /// Blocker category.
     pub kind: TimelineBlockerKind,
@@ -619,6 +774,36 @@ pub struct TimelineBlockerRef {
     pub blocking_claim_id: Option<ClaimId>,
     /// Short, safe blocker explanation.
     pub reason: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawTimelineBlockerRef {
+    kind: TimelineBlockerKind,
+    #[serde(default)]
+    blocking_task_id: Option<TaskId>,
+    #[serde(default)]
+    blocking_prd_id: Option<PrdId>,
+    #[serde(default)]
+    blocking_requirement_id: Option<String>,
+    #[serde(default)]
+    blocking_claim_id: Option<ClaimId>,
+    reason: String,
+}
+
+impl TryFrom<RawTimelineBlockerRef> for TimelineBlockerRef {
+    type Error = CoreError;
+
+    fn try_from(raw: RawTimelineBlockerRef) -> Result<Self, Self::Error> {
+        Self::new(
+            raw.kind,
+            raw.blocking_task_id,
+            raw.blocking_prd_id,
+            raw.blocking_requirement_id,
+            raw.blocking_claim_id,
+            raw.reason,
+        )
+    }
 }
 
 impl TimelineBlockerRef {
@@ -705,7 +890,7 @@ impl EligibilityObservation {
 
 /// Versioned native timeline entry for one task/attempt observation (`R001`, `R002`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(try_from = "RawTimelineItem")]
 pub struct TimelineItem {
     /// Version of this timeline item schema (`TIMELINE_SCHEMA_VERSION = 1`).
     pub schema_version: u32,
@@ -735,6 +920,69 @@ pub struct TimelineItem {
     /// Optional short safe reason/detail string (never raw paths or large bodies).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawTimelineItem {
+    schema_version: u32,
+    source: TimelineSourceId,
+    kind: TimelineItemKind,
+    recorded_at: Timestamp,
+    project_id: ProjectId,
+    task: QualifiedTaskRef,
+    #[serde(default)]
+    attempt: Option<TimelineAttemptRef>,
+    actor: ActorId,
+    candidate: TimelineCandidateRef,
+    #[serde(default)]
+    evidence: Vec<TimelineEvidenceRef>,
+    #[serde(default)]
+    eligibility: Option<EligibilityObservation>,
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+impl TryFrom<RawTimelineItem> for TimelineItem {
+    type Error = CoreError;
+
+    fn try_from(raw: RawTimelineItem) -> Result<Self, Self::Error> {
+        if raw.schema_version != TIMELINE_SCHEMA_VERSION {
+            return Err(CoreError::InvalidId {
+                kind: "TimelineSchemaVersion",
+                value: raw.schema_version.to_string(),
+                reason: "unsupported timeline schema version",
+            });
+        }
+        if raw.source.seq == 0 {
+            return Err(CoreError::InvalidId {
+                kind: "TimelineSourceSeq",
+                value: "0".to_owned(),
+                reason: "timeline source seq must be >= 1",
+            });
+        }
+        let reason = match raw.reason {
+            Some(r) => {
+                validate_safe_timeline_reason(&r, "TimelineReason")?;
+                Some(r.trim().to_owned())
+            }
+            None => None,
+        };
+        Ok(Self {
+            schema_version: raw.schema_version,
+            source: raw.source,
+            kind: raw.kind,
+            recorded_at: raw.recorded_at,
+            project_id: raw.project_id,
+            task: raw.task,
+            attempt: raw.attempt,
+            actor: raw.actor,
+            candidate: raw.candidate,
+            evidence: raw.evidence,
+            eligibility: raw.eligibility,
+            reason,
+        })
+    }
 }
 
 /// Extract the local task ID (`"T001"`, `"T014.3"`) from a bare or PRD-qualified [`TaskId`].
@@ -776,7 +1024,12 @@ pub fn validate_safe_timeline_ref_id(raw: &str, kind: &'static str) -> Result<()
             reason: "exceeds 128-byte timeline reference limit",
         });
     }
-    if raw.starts_with('/') || raw.starts_with('\\') || raw.contains("..") || raw.contains("://") {
+    if raw.starts_with('/')
+        || raw.starts_with('~')
+        || raw.contains('\\')
+        || raw.contains("..")
+        || raw.contains("://")
+    {
         return Err(CoreError::InvalidId {
             kind,
             value: raw.to_owned(),
@@ -785,14 +1038,11 @@ pub fn validate_safe_timeline_ref_id(raw: &str, kind: &'static str) -> Result<()
     }
     let bytes = raw.as_bytes();
     if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
-        // Allow compact `seq:123` / `task:T001` / `prd:T001` prefixes, refuse `C:\...` or `C:/...`.
-        if bytes.get(2).is_some_and(|b| *b == b'\\' || *b == b'/') {
-            return Err(CoreError::InvalidId {
-                kind,
-                value: raw.to_owned(),
-                reason: "must not contain Windows drive paths",
-            });
-        }
+        return Err(CoreError::InvalidId {
+            kind,
+            value: raw.to_owned(),
+            reason: "must not contain Windows drive prefixes",
+        });
     }
     if raw
         .chars()

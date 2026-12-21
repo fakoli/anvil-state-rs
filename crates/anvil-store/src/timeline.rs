@@ -348,9 +348,11 @@ pub struct TimelineReadTelemetry {
     pub indexed_rows_scanned: usize,
     /// Number of timeline items returned in this range/page result.
     pub items_returned: usize,
-    /// Number of distinct `claims` rows fetched by primary key for returned items.
+    /// Number of distinct `claims` rows fetched by primary key for candidate rows scanned in this
+    /// query (up to `limit`); may exceed `items_returned` if `ByteBudgetReached` stops early.
     pub claims_loaded: usize,
-    /// Number of distinct `(prd_id, approved_prd_revision)` requirement sets loaded for returned items.
+    /// Number of distinct `(prd_id, approved_prd_revision)` requirement sets loaded for candidate
+    /// rows scanned in this query (up to `limit`); may exceed `items_returned` on early byte stops.
     pub requirement_revisions_loaded: usize,
     /// Count of unrelated task event payloads decoded during this read (`0` on canonical indexed reads).
     pub unrelated_task_payloads_decoded: usize,

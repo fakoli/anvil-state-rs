@@ -5484,7 +5484,8 @@ pub(crate) fn list_timeline_refs(
     )
 }
 
-/// Build an atomic MVCC point-in-time canonical snapshot covering every projected v2 table
+/// Build an atomic MVCC point-in-time canonical snapshot covering all authoritative v2 state
+/// tables in [`crate::SNAPSHOT_COVERED_TABLES`] (excluding [`crate::schema::DERIVED_INDEX_TABLES`])
 /// in one read view. A savepoint also works inside a caller's pinned read transaction.
 pub(crate) fn build_canonical_snapshot(
     conn: &mut Connection,

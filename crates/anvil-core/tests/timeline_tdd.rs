@@ -303,6 +303,9 @@ fn deterministic_source_ordering_and_safe_reference_hygiene_guards() {
     for invalid in [
         "",
         "/var/tmp/secret",
+        "~/.ssh/id_rsa",
+        "C:secret",
+        r"dir\file",
         r"C:\Temp\repo",
         "https://example.test/raw",
         "../escape",
@@ -347,4 +350,117 @@ fn deterministic_source_ordering_and_safe_reference_hygiene_guards() {
         "extra_injected": "nope"
     });
     assert!(serde_json::from_value::<TimelineField<u64>>(bad_field).is_err());
+
+    // Deserialization enforces constructor invariants across all timeline wire structs (F002).
+    assert!(
+        serde_json::from_value::<TimelineAttemptRef>(serde_json::json!({
+            "claim_id": "CLM-001",
+            "generation": 0,
+            "holder": "agent:worker"
+        }))
+        .is_err()
+    );
+    assert!(
+        serde_json::from_value::<TimelineAttemptRef>(serde_json::json!({
+            "claim_id": "CLM-001",
+            "generation": 1,
+            "holder": "agent:worker",
+            "harness_name": "~/.ssh/id_rsa"
+        }))
+        .is_err()
+    );
+    assert!(
+        serde_json::from_value::<TimelineCandidateRef>(serde_json::json!({
+            "base_sha": {"state": "known", "value": "not-a-40-char-sha"},
+            "candidate_sha": {"state": "unknown", "reason": "not_recorded"}
+        }))
+        .is_err()
+    );
+    assert!(
+        serde_json::from_value::<TimelineCandidateRef>(serde_json::json!({
+            "base_sha": {"state": "unknown", "reason": "not_recorded"},
+            "candidate_sha": {"state": "unknown", "reason": "not_recorded"},
+            "branch": "C:secret"
+        }))
+        .is_err()
+    );
+    assert!(
+        serde_json::from_value::<TimelineEvidenceRef>(serde_json::json!({
+            "kind": "proof",
+            "id": "dir\\file"
+        }))
+        .is_err()
+    );
+    assert!(
+        serde_json::from_value::<TimelineBlockerRef>(serde_json::json!({
+            "kind": "dependency_task",
+            "reason": "bad\u{202E}bidi"
+        }))
+        .is_err()
+    );
+    assert!(
+        serde_json::from_value::<QualifiedTaskRef>(serde_json::json!({
+            "prd_id": "PRD-alpha",
+            "task_id": "alpha:T001",
+            "local_task_id": "T001",
+            "approved_prd_revision": {"state": "known", "value": 0},
+            "requirement_ids": {"state": "known", "value": ["R001"]}
+        }))
+        .is_err()
+    );
+    assert!(
+        serde_json::from_value::<QualifiedTaskRef>(serde_json::json!({
+            "prd_id": "PRD-alpha",
+            "task_id": "alpha:T001",
+            "local_task_id": "T999",
+            "approved_prd_revision": {"state": "known", "value": 1},
+            "requirement_ids": {"state": "known", "value": ["R001"]}
+        }))
+        .is_err()
+    );
+    assert!(
+        serde_json::from_value::<TimelineItem>(serde_json::json!({
+            "schema_version": 99,
+            "source": {"seq": 1, "sub_index": 0, "event_id": event_id("11")},
+            "kind": "task_created",
+            "recorded_at": "2026-12-20T00:00:00Z",
+            "project_id": "proj-1",
+            "task": {
+                "prd_id": "PRD-alpha",
+                "task_id": "alpha:T001",
+                "local_task_id": "T001",
+                "approved_prd_revision": {"state": "known", "value": 1},
+                "requirement_ids": {"state": "known", "value": ["R001"]}
+            },
+            "actor": "human:lead",
+            "candidate": {
+                "base_sha": {"state": "unknown", "reason": "not_applicable"},
+                "candidate_sha": {"state": "unknown", "reason": "not_applicable"}
+            }
+        }))
+        .is_err()
+    );
+    assert!(
+        serde_json::from_value::<TimelineItem>(serde_json::json!({
+            "schema_version": TIMELINE_SCHEMA_VERSION,
+            "source": {"seq": 1, "sub_index": 0, "event_id": event_id("11")},
+            "kind": "task_created",
+            "recorded_at": "2026-12-20T00:00:00Z",
+            "project_id": "proj-1",
+            "task": {
+                "prd_id": "PRD-alpha",
+                "task_id": "alpha:T001",
+                "local_task_id": "T001",
+                "approved_prd_revision": {"state": "known", "value": 1},
+                "requirement_ids": {"state": "known", "value": ["R001"]}
+            },
+            "actor": "human:lead",
+            "candidate": {
+                "base_sha": {"state": "unknown", "reason": "not_applicable"},
+                "candidate_sha": {"state": "unknown", "reason": "not_applicable"}
+            },
+            "reason": "x".repeat(300)
+        }))
+        .is_err()
+    );
 }
