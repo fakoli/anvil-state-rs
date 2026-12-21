@@ -74,6 +74,23 @@ fn require_min_event_count(observed: u64, min_required: u64) -> Result<(), Strin
     Ok(())
 }
 
+/// Fail-closed latency gate that identifies the breaching phase and retains the sample.
+fn check_cli_latency_budget(
+    phase: &str,
+    elapsed: Duration,
+    budget_ms: u64,
+    events: u64,
+) -> Result<(), String> {
+    let budget = Duration::from_millis(budget_ms);
+    if elapsed >= budget {
+        return Err(format!(
+            "phase={phase} exceeded budget: observed={:.2} ms >= budget={budget_ms} ms (events={events})",
+            elapsed.as_secs_f64() * 1000.0
+        ));
+    }
+    Ok(())
+}
+
 fn count_jsonl_lines(path: &Path) -> u64 {
     let file = fs::File::open(path).expect("open events.jsonl");
     let reader = BufReader::new(file);
@@ -465,6 +482,40 @@ fn large_log_validator_rejects_fewer_than_50000_events() {
 }
 
 #[test]
+fn large_log_over_budget_control_identifies_phase_and_retains_sample() {
+    let exact = check_cli_latency_budget(
+        "command:claim",
+        Duration::from_millis(CLI_OP_BUDGET_MS),
+        CLI_OP_BUDGET_MS,
+        MIN_LARGE_LOG_EVENTS,
+    )
+    .expect_err("sample at exact budget must fail deterministically");
+    assert!(exact.contains("phase=command:claim"), "{exact}");
+    assert!(exact.contains("250.00 ms"), "{exact}");
+    assert!(exact.contains("events=50000"), "{exact}");
+
+    let slow = check_cli_latency_budget(
+        "command:status",
+        Duration::from_millis(312),
+        CLI_OP_BUDGET_MS,
+        50_005,
+    )
+    .expect_err("over-budget status must fail deterministically");
+    assert!(slow.contains("phase=command:status"), "{slow}");
+    assert!(slow.contains("312.00 ms"), "{slow}");
+
+    assert!(
+        check_cli_latency_budget(
+            "command:next",
+            Duration::from_millis(CLI_OP_BUDGET_MS - 1),
+            CLI_OP_BUDGET_MS,
+            MIN_LARGE_LOG_EVENTS,
+        )
+        .is_ok()
+    );
+}
+
+#[test]
 fn large_log_50k_events_cli_status_next_claim_under_250ms() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let home = tmp.path().join("home");
@@ -539,20 +590,29 @@ fn large_log_50k_events_cli_status_next_claim_under_250ms() {
     );
 
     eprintln!(
-        "large_log_tdd ({head_seq} events) latencies: status={status_elapsed:?}, next={next_elapsed:?}, claim={claim_elapsed:?} (budget: <{CLI_OP_BUDGET_MS} ms each)"
+        "large_log_tdd ({head_seq} events) latencies: setup_seed={seed_elapsed:?}, status={status_elapsed:?}, next={next_elapsed:?}, claim={claim_elapsed:?} (budget: <{CLI_OP_BUDGET_MS} ms each)"
+    );
+    eprintln!(
+        "LARGE_LOG_DIAGNOSTIC_JSON={{\"events\":{head_seq},\"setup_seed_ms\":{:.2},\"status_ms\":{:.2},\"next_ms\":{:.2},\"claim_ms\":{:.2},\"budget_ms\":{CLI_OP_BUDGET_MS}}}",
+        seed_elapsed.as_secs_f64() * 1000.0,
+        status_elapsed.as_secs_f64() * 1000.0,
+        next_elapsed.as_secs_f64() * 1000.0,
+        claim_elapsed.as_secs_f64() * 1000.0,
     );
 
-    let budget = Duration::from_millis(CLI_OP_BUDGET_MS);
-    assert!(
-        status_elapsed < budget,
-        "status exceeded {CLI_OP_BUDGET_MS} ms budget: {status_elapsed:?} (events={head_seq})"
-    );
-    assert!(
-        next_elapsed < budget,
-        "next exceeded {CLI_OP_BUDGET_MS} ms budget: {next_elapsed:?} (events={head_seq})"
-    );
-    assert!(
-        claim_elapsed < budget,
-        "claim exceeded {CLI_OP_BUDGET_MS} ms budget: {claim_elapsed:?} (events={head_seq})"
-    );
+    if let Err(msg) =
+        check_cli_latency_budget("command:status", status_elapsed, CLI_OP_BUDGET_MS, head_seq)
+    {
+        panic!("{msg}");
+    }
+    if let Err(msg) =
+        check_cli_latency_budget("command:next", next_elapsed, CLI_OP_BUDGET_MS, head_seq)
+    {
+        panic!("{msg}");
+    }
+    if let Err(msg) =
+        check_cli_latency_budget("command:claim", claim_elapsed, CLI_OP_BUDGET_MS, head_seq)
+    {
+        panic!("{msg}");
+    }
 }

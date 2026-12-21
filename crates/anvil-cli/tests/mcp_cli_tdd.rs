@@ -703,6 +703,39 @@ fn mcp_submits_the_exact_task_recovered_by_the_cli() {
     assert_eq!(sibling["data"], expected);
 }
 
+fn check_latency_budget(
+    phase: &str,
+    observed_ms: f64,
+    budget_ms: f64,
+    max_ms: f64,
+) -> Result<(), String> {
+    if observed_ms >= budget_ms {
+        return Err(format!(
+            "phase={phase} exceeded budget: observed={observed_ms:.2} ms >= budget={budget_ms:.2} ms (max_sample={max_ms:.2} ms)"
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn latency_over_budget_control_identifies_phase_and_retains_sample() {
+    let err = check_latency_budget(
+        "command:combined_p95",
+        COMBINED_P95_BUDGET_MS,
+        COMBINED_P95_BUDGET_MS,
+        42.5,
+    )
+    .expect_err("over-budget combined p95 must fail deterministically");
+    assert!(err.contains("phase=command:combined_p95"), "{err}");
+    assert!(err.contains("max_sample=42.50 ms"), "{err}");
+
+    let op_err = check_latency_budget("command:submit_p95", 21.75, 20.0, 35.0)
+        .expect_err("over-budget release submit p95 must fail deterministically");
+    assert!(op_err.contains("phase=command:submit_p95"), "{op_err}");
+    assert!(op_err.contains("observed=21.75 ms"), "{op_err}");
+    assert!(op_err.contains("max_sample=35.00 ms"), "{op_err}");
+}
+
 #[test]
 fn latency_p95_ignores_one_stall_but_catches_sustained_slowness() {
     let p95_with_stalls = |stalls: usize| {
@@ -725,6 +758,7 @@ fn mcp_stdio_warm_round_trip_latency_stays_under_20ms_p95() {
     let _serial = STDIO_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     const WARMUP_ROUNDS: usize = 1;
     const TOTAL_TASKS: usize = WARMUP_ROUNDS + MEASURED_ROUNDS;
+    let setup_started = Instant::now();
     let (tmp, home, repo) = make_temp_workspace();
     fs::write(repo.join("prd.md"), build_batch_prd(TOTAL_TASKS)).expect("write batch prd");
     git(&repo, &home, &["add", "prd.md"]);
@@ -735,21 +769,31 @@ fn mcp_stdio_warm_round_trip_latency_stays_under_20ms_p95() {
     run_cli_ok(&["--cwd", cwd, "--json", "init"], &home);
     run_cli_ok(&["--cwd", cwd, "--json", "prd", "parse"], &home);
     approve_and_plan(&["--cwd", cwd], &home);
+
+    // Prepare all linked checkouts during setup so `git worktree add` I/O does not
+    // contend with the contractual MCP stdio round-trip measurements.
+    let checkouts: Vec<PathBuf> = (1..=TOTAL_TASKS)
+        .map(|idx| {
+            let checkout = tmp.path().join(format!("checkout-{idx}"));
+            add_linked_checkout(&repo, &home, &checkout);
+            checkout
+        })
+        .collect();
+    let setup_ms = setup_started.elapsed().as_secs_f64() * 1000.0;
+
+    let launch_started = Instant::now();
     let mut proc = StdioMcpProcess::spawn(
         &["--cwd", cwd, "--actor", "bench-agent", "mcp"],
         &[("HOME", home.to_str().unwrap())],
         false,
     );
+    let launch_ms = launch_started.elapsed().as_secs_f64() * 1000.0;
 
     let mut samples = ["status", "claim", "get_task", "submit"]
         .map(|name| (name, Vec::with_capacity(MEASURED_ROUNDS)));
     let mut all_samples = Vec::with_capacity(MEASURED_ROUNDS * samples.len());
-    for idx in 1..=TOTAL_TASKS {
+    for (idx, checkout) in (1..=TOTAL_TASKS).zip(checkouts.iter()) {
         let task_id = format!("T{idx:03}");
-        // Pending reviews retain their checkouts. Each claim validates its
-        // own linked worktree, prepared before timing the stdio round trip.
-        let checkout = tmp.path().join(format!("checkout-{idx}"));
-        add_linked_checkout(&repo, &home, &checkout);
         let (status, status_time) = proc.call_ok_timed("status", json!({}));
         assert_eq!(status["task_total"], TOTAL_TASKS);
         let (claimed, claim_time) =
@@ -789,18 +833,51 @@ fn mcp_stdio_warm_round_trip_latency_stays_under_20ms_p95() {
     assert_eq!(proc.shutdown_cleanly(), (String::new(), String::new()));
 
     let p95_all = percentile_ms(&all_samples, 0.95);
-    eprintln!("warm stdio (ms): all_p95={p95_all:.2}");
+    let max_all = percentile_ms(&all_samples, 1.0);
+    eprintln!(
+        "warm stdio (ms): setup={setup_ms:.2} launch={launch_ms:.2} all_p95={p95_all:.2} all_max={max_all:.2}"
+    );
+    let mut op_metrics = serde_json::Map::new();
     for (name, timings) in samples {
         let median = percentile_ms(&timings, 0.50);
         let p95 = percentile_ms(&timings, 0.95);
-        eprintln!("{name} median={median:.2} ms p95={p95:.2} ms");
-        assert!(median < 20.0, "{name} median ({median:.2} ms) >= 20 ms");
+        let max_sample = percentile_ms(&timings, 1.0);
+        eprintln!("{name} median={median:.2} ms p95={p95:.2} ms max={max_sample:.2} ms");
+        op_metrics.insert(
+            name.to_owned(),
+            json!({
+                "median_ms": (median * 100.0).round() / 100.0,
+                "p95_ms": (p95 * 100.0).round() / 100.0,
+                "max_ms": (max_sample * 100.0).round() / 100.0,
+            }),
+        );
+        if let Err(msg) =
+            check_latency_budget(&format!("command:{name}_median"), median, 20.0, max_sample)
+        {
+            panic!("{msg}");
+        }
         #[cfg(not(debug_assertions))]
-        assert!(p95 < 20.0, "{name} release p95 ({p95:.2} ms) >= 20 ms");
+        if let Err(msg) =
+            check_latency_budget(&format!("command:{name}_p95"), p95, 20.0, max_sample)
+        {
+            panic!("{msg}");
+        }
     }
+    eprintln!(
+        "MCP_LATENCY_DIAGNOSTIC_JSON={}",
+        json!({
+            "profile": if cfg!(debug_assertions) { "debug" } else { "release" },
+            "setup_ms": (setup_ms * 100.0).round() / 100.0,
+            "launch_ms": (launch_ms * 100.0).round() / 100.0,
+            "combined_p95_ms": (p95_all * 100.0).round() / 100.0,
+            "combined_max_ms": (max_all * 100.0).round() / 100.0,
+            "budget_ms": COMBINED_P95_BUDGET_MS,
+            "ops": op_metrics,
+        })
+    );
     assert!(
         combined_p95_within_budget(p95_all),
-        "combined warm stdio round-trip p95 ({p95_all:.2} ms) >= {COMBINED_P95_BUDGET_MS} ms"
+        "phase=command:combined_p95 exceeded budget: observed={p95_all:.2} ms >= budget={COMBINED_P95_BUDGET_MS} ms (max_sample={max_all:.2} ms, setup_ms={setup_ms:.2}, launch_ms={launch_ms:.2})"
     );
 
     // Cross-check state via regular CLI subcommand on the exact same binary (zero version skew).
