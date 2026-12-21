@@ -442,3 +442,33 @@ jobs:
             docker ps -a --filter 'label=anvil.acceptance.run' >&2
             exit 1
           fi
+
+  docs:
+    name: Docs Site Build & Hygiene
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install MkDocs site dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m pip install --upgrade pip
+          python3 -m pip install -r docs/requirements.txt
+
+      - name: Run docs site hygiene and strict build tests
+        run: python3 -m unittest discover -s tests -p docs_site_test.py -v
+
+      - name: Build MkDocs site strictly
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdocs build --strict --site-dir "$RUNNER_TEMP/anvil-docs-site"
