@@ -17,13 +17,15 @@
 
 set -uo pipefail   # deliberately no -e: competing claim step is EXPECTED to fail
 
-ANVIL_REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+die() { printf 'record-site-demo: %s\n' "$*" >&2; exit 1; }
+
+ANVIL_REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)" || die "cannot resolve repository root"
 OUT_DIR="$ANVIL_REPO/docs/demo"
-WORK="$(mktemp -d "${TMPDIR:-/tmp}/anvil-site-demo.XXXXXX")"
+WORK="$(mktemp -d "${TMPDIR:-/tmp}/anvil-site-demo.XXXXXX")" || die "failed to create temp directory"
+[ -n "$WORK" ] && [ -d "$WORK" ] || die "invalid temp directory: $WORK"
 PROJECT="$WORK/shortener"
 RAW="$WORK/raw"
 
-die() { printf 'record-site-demo: %s\n' "$*" >&2; exit 1; }
 cleanup() { [ "${KEEP_WORK:-}" = 1 ] && printf 'kept %s\n' "$WORK" || rm -rf "$WORK"; }
 trap cleanup EXIT
 
@@ -34,8 +36,10 @@ done
 ANVIL_BIN_PATH="${ANVIL_BIN:-$(command -v anvil-rs || true)}"
 [ -n "$ANVIL_BIN_PATH" ] && [ -x "$ANVIL_BIN_PATH" ] \
   || die "anvil-rs binary not found; install anvil-rs or set ANVIL_BIN"
+ANVIL_BIN_DIR="$(cd "$(dirname "$ANVIL_BIN_PATH")" && pwd)" || die "cannot resolve ANVIL_BIN directory: $ANVIL_BIN_PATH"
+ANVIL_BIN_PATH="$ANVIL_BIN_DIR/$(basename "$ANVIL_BIN_PATH")"
 
-mkdir -p "$OUT_DIR" "$RAW" "$WORK/home"
+mkdir -p "$OUT_DIR" "$RAW" "$WORK/home" || die "failed to create working directories"
 
 # Isolate environment so state never leaves $WORK.
 while IFS= read -r var; do unset "$var"; done < <(compgen -e | grep -E '^ANVIL_' | grep -vE '^(ANVIL_REPO|ANVIL_BIN_PATH)$')
@@ -206,5 +210,7 @@ step "Prove" "Verify ledger integrity" \
   "anvil-rs doctor"
 expect_exit 0
 
-build_json "$STEPS_FILE" "$OUT_DIR/session.json"
+TMP_SESSION="$RAW/session.json"
+build_json "$STEPS_FILE" "$TMP_SESSION" || die "failed to render session JSON with jq"
+mv "$TMP_SESSION" "$OUT_DIR/session.json" || die "failed to write $OUT_DIR/session.json"
 printf '\nWrote %s (%d steps)\n' "$OUT_DIR/session.json" "$STEP_NO"

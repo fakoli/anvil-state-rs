@@ -439,7 +439,13 @@ class DocsSiteTests(unittest.TestCase):
 
         session_path = DOCS_DIR / "demo" / "session.json"
         self.assertTrue(session_path.is_file(), "docs/demo/session.json must exist")
-        steps = json.loads(session_path.read_text(encoding="utf-8"))
+        raw_session = session_path.read_text(encoding="utf-8")
+        for pattern in PRIVATE_STRING_PATTERNS:
+            self.assertIsNone(
+                pattern.search(raw_session),
+                f"docs/demo/session.json leaked private string: {pattern.pattern}",
+            )
+        steps = json.loads(raw_session)
         self.assertIsInstance(steps, list)
         self.assertGreaterEqual(len(steps), 5)
 
@@ -455,11 +461,6 @@ class DocsSiteTests(unittest.TestCase):
                 f"step[{idx}] command must use anvil-rs: {step['cmd']!r}",
             )
             self.assertNotIn("\x1b[", step["output"], f"step[{idx}] leaked ANSI escape codes")
-            for pattern in PRIVATE_STRING_PATTERNS:
-                self.assertIsNone(
-                    pattern.search(step["output"]),
-                    f"step[{idx}] leaked private string: {pattern.pattern}",
-                )
 
         refused = [s for s in steps if s["exit"] != 0]
         self.assertTrue(refused, "recorded session must demonstrate a fail-closed refusal (exit != 0)")
