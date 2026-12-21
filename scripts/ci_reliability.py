@@ -198,6 +198,8 @@ def classify_job_failure(
         failed_step = _first_failing_step_name(steps)
         if conclusion == "success" and explicit_phase != "none":
             raise ValueError("Successful job cannot carry a failure critical_phase")
+        if conclusion != "success" and explicit_phase == "none":
+            raise ValueError("Non-success job cannot carry critical_phase='none'")
         return explicit_phase, failed_step
 
     if conclusion == "success":
@@ -575,10 +577,17 @@ def reconcile_attempts(observations: list[dict[str, Any]]) -> list[dict[str, Any
         if item["attempt"] > 1 and prior_executed:
             if item.get("carried") or item.get("carried_from_job_id") is not None:
                 target_id = item.get("carried_from_job_id")
-                carried_source = next(
-                    (prev for prev in prior_executed if target_id is None or prev["job_id"] == int(target_id)),
-                    prior_executed[-1],
-                )
+                if target_id is not None:
+                    carried_source = next(
+                        (prev for prev in prior_executed if prev["job_id"] == int(target_id)),
+                        None,
+                    )
+                    if carried_source is None:
+                        raise ValueError(
+                            f"Job {job_id} references unknown carried_from_job_id={target_id} in slot {slot}"
+                        )
+                else:
+                    carried_source = prior_executed[-1]
             else:
                 for prev in prior_executed:
                     same_log = bool(item.get("log_sha256")) and item.get("log_sha256") == prev.get("log_sha256")
@@ -1090,7 +1099,6 @@ def main(argv: list[str] | None = None) -> int:
             min_window=args.min_window,
         )
     else:
-        report = build_default_report(min_window=args.min_window)
         if args.window_head or args.window_os:
             if not (args.window_head and args.window_os):
                 raise ValueError("--window-head and --window-os must be provided together")
@@ -1106,6 +1114,7 @@ def main(argv: list[str] | None = None) -> int:
             )
             print(json.dumps(result, indent=2, allow_nan=False))
             return 0
+        report = build_default_report(min_window=args.min_window)
 
     if args.format == "summary":
         print(format_summary_text(report))

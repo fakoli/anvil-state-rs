@@ -245,6 +245,37 @@ class CarriedAndRetryAccountingTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "started before previous attempt"):
             ci_reliability.reconcile_attempts(obs)
 
+    def test_unknown_carried_from_job_id_fails_closed(self) -> None:
+        head = "c" * 40
+        records = [
+            _make_job(
+                run_id=9003,
+                attempt=1,
+                job_id=4001,
+                head_sha=head,
+                conclusion="success",
+                started_at="2026-12-20T18:51:57Z",
+                completed_at="2026-12-20T18:58:05Z",
+                log_sha256="a" * 64,
+            ),
+            {
+                **_make_job(
+                    run_id=9003,
+                    attempt=2,
+                    job_id=4002,
+                    head_sha=head,
+                    conclusion="success",
+                    started_at="2026-12-20T18:51:57Z",
+                    completed_at="2026-12-20T18:58:05Z",
+                    log_sha256="a" * 64,
+                ),
+                "carried_from_job_id": 999999,
+            },
+        ]
+        obs = ci_reliability.normalize_custom_observations(records, source_label="bad-carried.json")
+        with self.assertRaisesRegex(ValueError, "unknown carried_from_job_id=999999"):
+            ci_reliability.reconcile_attempts(obs)
+
 
 class FailurePhaseClassificationTests(unittest.TestCase):
     def test_separates_all_five_r004_failure_phases(self) -> None:
@@ -276,6 +307,12 @@ class FailurePhaseClassificationTests(unittest.TestCase):
             with self.subTest(phase=expected_phase):
                 phase, _ = ci_reliability.classify_job_failure(conclusion, steps, started_at=started_at)
                 self.assertEqual(phase, expected_phase)
+
+    def test_rejects_inconsistent_explicit_critical_phase(self) -> None:
+        with self.assertRaisesRegex(ValueError, "Non-success job cannot carry critical_phase='none'"):
+            ci_reliability.classify_job_failure("failure", [], explicit_phase="none")
+        with self.assertRaisesRegex(ValueError, "Successful job cannot carry a failure critical_phase"):
+            ci_reliability.classify_job_failure("success", [], explicit_phase="command")
 
 
 class CleanWindowQualificationTests(unittest.TestCase):
