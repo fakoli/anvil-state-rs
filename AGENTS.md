@@ -44,7 +44,7 @@ cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo test --locked --workspace
 ```
 
-For `apps/web/` or `contracts/` changes, run the React 19 Workbench checks and commit deterministic `apps/web/dist/` output. Rebuild and verify a clean diff. Keep Rust tests and maturin builds independent of Node and Docker.
+For `apps/web/` or `contracts/` changes, run the React 19 Workbench checks and commit deterministic `apps/web/dist/` output. Rebuild and verify a clean diff. Keep Rust tests and release binary builds independent of Node and Docker.
 
 ```bash
 npm --prefix apps/web run generate:check

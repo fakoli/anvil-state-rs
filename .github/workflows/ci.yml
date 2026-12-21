@@ -76,7 +76,7 @@ jobs:
           # 4. Enforce R014 error-lint allow reason policy and disposable clippy fixtures (single source of truth in packaging_tdd).
           cargo test --locked -p anvil-cli --test packaging_tdd -- --exact t006_workspace_error_lints_enforced_in_ci_and_reject_disposable_fixtures
 
-      - name: Validate pyproject.toml maturin metadata
+      - name: Validate Cargo packaging metadata and installer scripts
         shell: bash
         run: |
           set -euo pipefail
@@ -84,32 +84,23 @@ jobs:
           import pathlib
           import tomllib
 
-          pyproject = tomllib.loads(pathlib.Path("pyproject.toml").read_text(encoding="utf-8"))
+          assert not pathlib.Path("pyproject.toml").exists(), "pyproject.toml must remain removed"
           cargo = tomllib.loads(pathlib.Path("Cargo.toml").read_text(encoding="utf-8"))
           cli_cargo = tomllib.loads(pathlib.Path("crates/anvil-cli/Cargo.toml").read_text(encoding="utf-8"))
 
-          build_sys = pyproject["build-system"]
-          assert build_sys["build-backend"] == "maturin", build_sys
-          assert any(r.startswith("maturin>=") for r in build_sys["requires"]), build_sys
-
-          project = pyproject["project"]
-          ws_version = cargo["workspace"]["package"]["version"]
-          assert project["name"] == "anvil-state-rs", project
-          assert project["version"] == ws_version, (project["version"], ws_version)
-          assert project["dependencies"] == [], project["dependencies"]
-          assert pathlib.Path(project["readme"]).is_file(), project["readme"]
-
-          maturin = pyproject["tool"]["maturin"]
-          assert maturin["bindings"] == "bin", maturin
-          assert maturin["manifest-path"] == "crates/anvil-cli/Cargo.toml", maturin
-          assert maturin["locked"] is True, maturin
-          assert maturin["strip"] is True, maturin
-          assert pathlib.Path(maturin["manifest-path"]).is_file(), maturin["manifest-path"]
+          ws_pkg = cargo["workspace"]["package"]
+          ws_version = ws_pkg["version"]
+          ws_license = ws_pkg["license"]
+          assert ws_version and ws_license, ws_pkg
 
           bins = cli_cargo.get("bin", [])
           assert len(bins) == 1 and bins[0]["name"] == "anvil-rs", bins
-          print(f"Verified pyproject.toml maturin bin metadata (version={ws_version}, bin=anvil-rs)")
+
+          for installer in ("install.sh", "install.ps1"):
+              assert pathlib.Path(installer).is_file(), f"missing {installer}"
+          print(f"Verified Cargo packaging metadata and installers (version={ws_version}, bin=anvil-rs)")
           PY
+          python3 -m unittest discover -s tests -p install_scripts_test.py -v
 
       - name: Run published proof cases (CLI and MCP)
         run: cargo test --locked -p anvil-cli --test proof_cases_tdd

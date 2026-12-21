@@ -430,6 +430,41 @@ class ContainerAcceptanceTests(unittest.TestCase):
         self.assertEqual(parsed_podman.runtime, "podman")
         self.assertTrue(parsed_podman.qualify)
 
+    def test_inspect_image_id_uses_store_agnostic_canonical_digest(self) -> None:
+        sample_payload = 'linux|arm64|["sha256:aaa","sha256:bbb"]|["anvil-rs"]|["web"]|10001:10001\r\n'
+        expected = ca.compute_canonical_image_digest(sample_payload)
+        self.assertRegex(expected, r"^sha256:[0-9a-f]{64}$")
+        self.assertEqual(
+            expected,
+            ca.compute_canonical_image_digest(sample_payload.rstrip("\r\n")),
+        )
+
+        docker = ca.DockerClient("docker")
+        proc = subprocess.CompletedProcess(
+            args=["docker"],
+            returncode=0,
+            stdout=sample_payload.encode("utf-8"),
+            stderr=b"",
+        )
+        with mock.patch.object(docker, "run", return_value=proc) as mock_run:
+            actual = docker.inspect_image_id("anvil-rs:qualify-arm64")
+        self.assertEqual(actual, expected)
+        mock_run.assert_called_once_with(
+            ["image", "inspect", "--format", ca.IMAGE_DIGEST_FORMAT, "anvil-rs:qualify-arm64"],
+            timeout=15.0,
+            check=True,
+        )
+
+        empty_proc = subprocess.CompletedProcess(
+            args=["docker"],
+            returncode=0,
+            stdout=b"\r\n",
+            stderr=b"",
+        )
+        with mock.patch.object(docker, "run", return_value=empty_proc):
+            with self.assertRaises(RuntimeError):
+                docker.inspect_image_id("anvil-rs:empty")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -7,7 +7,7 @@ lets Anvil run the check automatically in a clean copy.
 
 ## Prerequisites
 
-- Git (`git`), Python 3 (`python3`), and `anvil-rs` on your `PATH`
+- Git (`git`), Python 3 (`python3`), and [`anvil-rs`](../README.md#install) on your `PATH`
 - A Git author identity configured (`git config --global user.name` and
   `git config --global user.email`)
 - An empty folder (for example, `mkdir demo && cd demo`)
