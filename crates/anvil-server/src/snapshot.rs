@@ -434,6 +434,8 @@ fn table_has_column(conn: &Connection, table: &str, column: &str) -> bool {
     let sql = match table {
         "tasks" => "PRAGMA table_info(tasks)",
         "claims" => "PRAGMA table_info(claims)",
+        "check_results" => "PRAGMA table_info(check_results)",
+        "evidence_attempts" => "PRAGMA table_info(evidence_attempts)",
         _ => return false,
     };
     let Ok(mut stmt) = conn.prepare_cached(sql) else {
@@ -643,14 +645,22 @@ fn load_task_proof_summary(
     let mut flaky_count: u64 = 0;
     let mut total_retries: u64 = 0;
     if has_checks {
+        let checks_has_host_id = table_has_column(conn, "check_results", "host_id");
+        let check_sql = if checks_has_host_id {
+            "SELECT commit_sha, command, outcome, exit_code, attempt_count, test_count,
+                    output_extract, reused_from_result_id, duration_ms, recorded_at, host_id
+             FROM check_results
+             WHERE task_id = ?1
+             ORDER BY event_seq ASC"
+        } else {
+            "SELECT commit_sha, command, outcome, exit_code, attempt_count, test_count,
+                    output_extract, reused_from_result_id, duration_ms, recorded_at, NULL
+             FROM check_results
+             WHERE task_id = ?1
+             ORDER BY event_seq ASC"
+        };
         let mut stmt = conn
-            .prepare_cached(
-                "SELECT commit_sha, command, outcome, exit_code, attempt_count, test_count,
-                        output_extract, reused_from_result_id, duration_ms, recorded_at
-                 FROM check_results
-                 WHERE task_id = ?1
-                 ORDER BY event_seq ASC",
-            )
+            .prepare_cached(check_sql)
             .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), forbidden))?;
         let rows = stmt
             .query_map(params![stored_task_id], |r| {
@@ -665,6 +675,7 @@ fn load_task_proof_summary(
                     r.get::<_, Option<String>>(7)?,
                     r.get::<_, i64>(8)?,
                     r.get::<_, String>(9)?,
+                    r.get::<_, Option<String>>(10)?,
                 ))
             })
             .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), forbidden))?;
@@ -680,6 +691,7 @@ fn load_task_proof_summary(
                 reused_from,
                 duration_ms_raw,
                 recorded_at,
+                host_id,
             ) =
                 r.map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), forbidden))?;
             if let Some(sha) = commit_sha
@@ -717,6 +729,10 @@ fn load_task_proof_summary(
                 exit_code,
                 duration_ms,
                 output_extract: sanitize_message(&output_extract, forbidden),
+                host_id: host_id
+                    .as_deref()
+                    .map(|s| sanitize_message(s, forbidden))
+                    .filter(|s| !s.is_empty()),
                 recorded_at,
             });
         }
@@ -2066,6 +2082,7 @@ struct ActiveClaimBulkRow {
     prd_id: String,
     holder: String,
     session_id: Option<String>,
+    host_id: Option<String>,
     claimed_at: String,
     lease_expires_at: String,
     updated_at: String,
@@ -2437,15 +2454,24 @@ pub async fn build_repository_snapshot_json_bytes_with_source(
 
         let mut active_claims_by_task: HashMap<String, ActiveClaimBulkRow> = HashMap::new();
         {
+            let claims_has_host_id = table_has_column(conn, "claims", "host_id");
+            let active_claim_sql = if claims_has_host_id {
+                "SELECT c.claim_id, c.task_id, c.prd_id, c.holder, c.session_id,
+                        c.claimed_at, c.lease_expires_at, c.updated_at, c.renewed_count,
+                        p.phase, c.host_id
+                 FROM claims c
+                 LEFT JOIN progress_entries p ON p.seq = c.last_progress_seq
+                 WHERE c.status = 'active'"
+            } else {
+                "SELECT c.claim_id, c.task_id, c.prd_id, c.holder, c.session_id,
+                        c.claimed_at, c.lease_expires_at, c.updated_at, c.renewed_count,
+                        p.phase, NULL
+                 FROM claims c
+                 LEFT JOIN progress_entries p ON p.seq = c.last_progress_seq
+                 WHERE c.status = 'active'"
+            };
             let mut stmt = conn
-                .prepare_cached(
-                    "SELECT c.claim_id, c.task_id, c.prd_id, c.holder, c.session_id,
-                            c.claimed_at, c.lease_expires_at, c.updated_at, c.renewed_count,
-                            p.phase
-                     FROM claims c
-                     LEFT JOIN progress_entries p ON p.seq = c.last_progress_seq
-                     WHERE c.status = 'active'",
-                )
+                .prepare_cached(active_claim_sql)
                 .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden))?;
             let rows = stmt
                 .query_map([], |row| {
@@ -2461,6 +2487,7 @@ pub async fn build_repository_snapshot_json_bytes_with_source(
                         updated_at: row.get(7)?,
                         renewed_count: u64::try_from(renewed).unwrap_or(0),
                         latest_progress_phase: row.get(9)?,
+                        host_id: row.get(10)?,
                     })
                 })
                 .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden))?;
@@ -2694,6 +2721,11 @@ pub async fn build_repository_snapshot_json_bytes_with_source(
                             .session_id
                             .as_deref()
                             .map(|s| sanitize_message(s, &forbidden)),
+                        host_id: claim
+                            .host_id
+                            .as_deref()
+                            .map(|s| sanitize_message(s, &forbidden))
+                            .filter(|s| !s.is_empty()),
                         created_at: claim.claimed_at.clone(),
                         lease_expires_at: claim.lease_expires_at.clone(),
                         last_heartbeat_at: claim.updated_at.clone(),
@@ -4268,14 +4300,23 @@ fn build_repo_question_inbox_items(
         return Ok(Vec::new());
     }
 
+    let claims_has_host_id = table_has_column(conn, "claims", "host_id");
+    let question_sql = if claims_has_host_id {
+        "SELECT q.question_id, q.task_id, q.asked_by, q.asked_at, q.question, q.assumption,
+                q.blocked_task, q.branch, c.host_id
+         FROM task_questions q
+         LEFT JOIN claims c ON c.claim_id = q.claim_id
+         WHERE q.answer IS NULL
+         ORDER BY q.asked_at ASC, q.event_seq ASC, q.question_id ASC"
+    } else {
+        "SELECT q.question_id, q.task_id, q.asked_by, q.asked_at, q.question, q.assumption,
+                q.blocked_task, q.branch, NULL
+         FROM task_questions q
+         WHERE q.answer IS NULL
+         ORDER BY q.asked_at ASC, q.event_seq ASC, q.question_id ASC"
+    };
     let mut stmt = conn
-        .prepare_cached(
-            "SELECT question_id, task_id, asked_by, asked_at, question, assumption,
-                    blocked_task, branch
-             FROM task_questions
-             WHERE answer IS NULL
-             ORDER BY asked_at ASC, event_seq ASC, question_id ASC",
-        )
+        .prepare_cached(question_sql)
         .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), forbidden))?;
     let rows = stmt
         .query_map([], |r| {
@@ -4289,14 +4330,24 @@ fn build_repo_question_inbox_items(
                 r.get::<_, Option<String>>(5)?,
                 blocked_int != 0,
                 r.get::<_, Option<String>>(7)?,
+                r.get::<_, Option<String>>(8)?,
             ))
         })
         .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), forbidden))?;
 
     let mut items = Vec::new();
     for row in rows {
-        let (question_id, task_id, asked_by, asked_at, question, assumption, blocked_task, branch) =
-            row.map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), forbidden))?;
+        let (
+            question_id,
+            task_id,
+            asked_by,
+            asked_at,
+            question,
+            assumption,
+            blocked_task,
+            branch,
+            host_id,
+        ) = row.map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), forbidden))?;
         let prd_id = task_id
             .split_once(':')
             .map_or_else(|| "default".to_owned(), |(prd, _)| prd.to_owned());
@@ -4315,6 +4366,10 @@ fn build_repo_question_inbox_items(
                 .map(|s| scrub_untruncated(s, forbidden)),
             blocked_task,
             branch: branch.as_deref().map(|s| scrub_untruncated(s, forbidden)),
+            host_id: host_id
+                .as_deref()
+                .map(|s| sanitize_message(s, forbidden))
+                .filter(|s| !s.is_empty()),
         });
     }
     Ok(items)
@@ -4412,6 +4467,46 @@ pub async fn build_inbox(
                 let inbox_has_labels = table_exists(conn, "task_labels");
                 let inbox_has_landings = table_exists(conn, "task_landings");
                 let inbox_has_checks = table_exists(conn, "check_results");
+                let mut latest_claim_by_task: HashMap<String, (String, Option<String>)> =
+                    HashMap::new();
+                if table_exists(conn, "claims") {
+                    let claims_has_host_id = table_has_column(conn, "claims", "host_id");
+                    let claim_sql = if claims_has_host_id {
+                        "SELECT task_id, holder, host_id FROM claims
+                         ORDER BY CASE WHEN status = 'active' THEN 0 ELSE 1 END, generation DESC"
+                    } else {
+                        "SELECT task_id, holder, NULL FROM claims
+                         ORDER BY CASE WHEN status = 'active' THEN 0 ELSE 1 END, generation DESC"
+                    };
+                    let mut stmt = conn.prepare_cached(claim_sql).map_err(|e| {
+                        ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden)
+                    })?;
+                    let rows = stmt
+                        .query_map([], |r| {
+                            Ok((
+                                r.get::<_, String>(0)?,
+                                r.get::<_, String>(1)?,
+                                r.get::<_, Option<String>>(2)?,
+                            ))
+                        })
+                        .map_err(|e| {
+                            ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden)
+                        })?;
+                    for r in rows {
+                        let (tid, holder, host_id) = r.map_err(|e| {
+                            ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden)
+                        })?;
+                        latest_claim_by_task.entry(tid).or_insert_with(|| {
+                            (
+                                sanitize_message(&holder, &forbidden),
+                                host_id
+                                    .as_deref()
+                                    .map(|s| sanitize_message(s, &forbidden))
+                                    .filter(|s| !s.is_empty()),
+                            )
+                        });
+                    }
+                }
                 {
                     let where_clause = if inbox_has_labels {
                         "WHERE t.status IN ('needs_review', 'blocked')
@@ -4575,6 +4670,10 @@ pub async fn build_inbox(
                         } else {
                             (None, None)
                         };
+                        let (claimed_by, host_id) = latest_claim_by_task
+                            .get(&stored_id)
+                            .map(|(holder, host)| (Some(holder.clone()), host.clone()))
+                            .unwrap_or((None, None));
                         repo_tasks.push(InboxTaskItemV2 {
                             repository_id: repo_clone.id.clone(),
                             repository_label: repo_clone.label.clone(),
@@ -4594,6 +4693,8 @@ pub async fn build_inbox(
                             inbox_kind: Some(inbox_kind.to_owned()),
                             labels: active_labels,
                             last_failing_output,
+                            claimed_by,
+                            host_id,
                             actions,
                         });
                     }
@@ -4827,15 +4928,27 @@ pub async fn build_task_inspection(
                 )
                 .unwrap_or(false);
 
+            let claims_has_host_id = table_has_column(conn, "claims", "host_id");
+            let active_claim_sql = if claims_has_host_id {
+                "SELECT c.claim_id, c.task_id, c.prd_id, c.holder, c.session_id,
+                        c.claimed_at, c.lease_expires_at, c.updated_at, c.renewed_count,
+                        p.phase, c.host_id
+                 FROM claims c
+                 LEFT JOIN progress_entries p ON p.seq = c.last_progress_seq
+                 WHERE c.task_id = ?1 AND c.status = 'active'
+                 LIMIT 1"
+            } else {
+                "SELECT c.claim_id, c.task_id, c.prd_id, c.holder, c.session_id,
+                        c.claimed_at, c.lease_expires_at, c.updated_at, c.renewed_count,
+                        p.phase, NULL
+                 FROM claims c
+                 LEFT JOIN progress_entries p ON p.seq = c.last_progress_seq
+                 WHERE c.task_id = ?1 AND c.status = 'active'
+                 LIMIT 1"
+            };
             let active_claim: Option<ActiveClaimBulkRow> = conn
                 .query_row(
-                    "SELECT c.claim_id, c.task_id, c.prd_id, c.holder, c.session_id,
-                            c.claimed_at, c.lease_expires_at, c.updated_at, c.renewed_count,
-                            p.phase
-                     FROM claims c
-                     LEFT JOIN progress_entries p ON p.seq = c.last_progress_seq
-                     WHERE c.task_id = ?1 AND c.status = 'active'
-                     LIMIT 1",
+                    active_claim_sql,
                     params![stored_task_id],
                     |row| {
                         let renewed: i64 = row.get(8)?;
@@ -4850,29 +4963,42 @@ pub async fn build_task_inspection(
                             updated_at: row.get(7)?,
                             renewed_count: u64::try_from(renewed).unwrap_or(0),
                             latest_progress_phase: row.get(9)?,
+                            host_id: row.get(10)?,
                         })
                     },
                 )
                 .optional()
                 .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden))?;
 
-            // Load claim metadata (holder, status, optional v0.3 branch) ordered newest generation first.
+            // Load claim metadata (holder, status, optional v0.3 branch, optional v0.7 host_id) ordered newest generation first.
             struct TaskClaimMeta {
                 claim_id: String,
                 holder: String,
                 status: String,
                 branch: Option<String>,
+                host_id: Option<String>,
             }
             let claims_has_branch = table_has_column(conn, "claims", "branch");
             let mut task_claims: Vec<TaskClaimMeta> = Vec::new();
             let mut claim_holder_by_id: HashMap<String, String> = HashMap::new();
             {
-                let sql = if claims_has_branch {
-                    "SELECT claim_id, holder, status, branch FROM claims
-                     WHERE task_id = ?1 ORDER BY generation DESC"
-                } else {
-                    "SELECT claim_id, holder, status, NULL FROM claims
-                     WHERE task_id = ?1 ORDER BY generation DESC"
+                let sql = match (claims_has_branch, claims_has_host_id) {
+                    (true, true) => {
+                        "SELECT claim_id, holder, status, branch, host_id FROM claims
+                         WHERE task_id = ?1 ORDER BY generation DESC"
+                    }
+                    (true, false) => {
+                        "SELECT claim_id, holder, status, branch, NULL FROM claims
+                         WHERE task_id = ?1 ORDER BY generation DESC"
+                    }
+                    (false, true) => {
+                        "SELECT claim_id, holder, status, NULL, host_id FROM claims
+                         WHERE task_id = ?1 ORDER BY generation DESC"
+                    }
+                    (false, false) => {
+                        "SELECT claim_id, holder, status, NULL, NULL FROM claims
+                         WHERE task_id = ?1 ORDER BY generation DESC"
+                    }
                 };
                 let mut stmt = conn
                     .prepare_cached(sql)
@@ -4884,6 +5010,7 @@ pub async fn build_task_inspection(
                             holder: r.get(1)?,
                             status: r.get(2)?,
                             branch: r.get(3)?,
+                            host_id: r.get(4)?,
                         })
                     })
                     .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden))?;
@@ -4972,11 +5099,16 @@ pub async fn build_task_inspection(
             let mut current_attempts: Vec<Value> = Vec::new();
             let mut passed_commands: HashSet<String> = HashSet::new();
             {
+                let attempts_has_host_id = table_has_column(conn, "evidence_attempts", "host_id");
+                let attempt_sql = if attempts_has_host_id {
+                    "SELECT attempt_id, claim_id, command, exit_code, passed, duration_ms, recorded_at, host_id
+                     FROM evidence_attempts WHERE task_id = ?1 ORDER BY seq ASC"
+                } else {
+                    "SELECT attempt_id, claim_id, command, exit_code, passed, duration_ms, recorded_at, NULL
+                     FROM evidence_attempts WHERE task_id = ?1 ORDER BY seq ASC"
+                };
                 let mut stmt = conn
-                    .prepare_cached(
-                        "SELECT attempt_id, claim_id, command, exit_code, passed, duration_ms, recorded_at
-                         FROM evidence_attempts WHERE task_id = ?1 ORDER BY seq ASC",
-                    )
+                    .prepare_cached(attempt_sql)
                     .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden))?;
                 let rows = stmt
                     .query_map(params![stored_task_id], |r| {
@@ -4988,26 +5120,37 @@ pub async fn build_task_inspection(
                             r.get::<_, i64>(4)? != 0,
                             r.get::<_, i64>(5)?,
                             r.get::<_, String>(6)?,
+                            r.get::<_, Option<String>>(7)?,
                         ))
                     })
                     .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden))?;
                 for r in rows {
-                    let (aid, cid, cmd, exit_code, passed, dur, rec_at) = r.map_err(|e| {
+                    let (aid, cid, cmd, exit_code, passed, dur, rec_at, host_id) = r.map_err(|e| {
                         ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden)
                     })?;
                     let is_current = target_claim_id.as_deref() == Some(cid.as_str());
                     if is_current && passed {
                         passed_commands.insert(cmd.clone());
                     }
-                    let att_val = json!({
-                        "attempt_id": aid,
-                        "claim_id": cid,
-                        "command": sanitize_message(&cmd, &forbidden),
-                        "exit_code": exit_code,
-                        "passed": passed,
-                        "duration_ms": dur,
-                        "recorded_at": rec_at,
-                    });
+                    let mut att_obj = Map::new();
+                    att_obj.insert("attempt_id".to_owned(), Value::String(aid));
+                    att_obj.insert("claim_id".to_owned(), Value::String(cid));
+                    att_obj.insert(
+                        "command".to_owned(),
+                        Value::String(sanitize_message(&cmd, &forbidden)),
+                    );
+                    att_obj.insert("exit_code".to_owned(), json!(exit_code));
+                    att_obj.insert("passed".to_owned(), Value::Bool(passed));
+                    att_obj.insert("duration_ms".to_owned(), json!(dur));
+                    att_obj.insert("recorded_at".to_owned(), Value::String(rec_at));
+                    if let Some(hid) = host_id
+                        .as_deref()
+                        .map(|s| sanitize_message(s, &forbidden))
+                        .filter(|s| !s.is_empty())
+                    {
+                        att_obj.insert("host_id".to_owned(), Value::String(hid));
+                    }
+                    let att_val = Value::Object(att_obj);
                     if is_current {
                         current_attempts.push(att_val.clone());
                     }
@@ -5250,6 +5393,11 @@ pub async fn build_task_inspection(
                 claim_id: c.claim_id.clone(),
                 claimed_by: sanitize_message(&c.holder, &forbidden),
                 session_id: c.session_id.as_deref().map(|s| sanitize_message(s, &forbidden)),
+                host_id: c
+                    .host_id
+                    .as_deref()
+                    .map(|s| sanitize_message(s, &forbidden))
+                    .filter(|s| !s.is_empty()),
                 created_at: c.claimed_at.clone(),
                 lease_expires_at: c.lease_expires_at.clone(),
                 last_heartbeat_at: c.updated_at.clone(),
@@ -5487,6 +5635,10 @@ pub async fn build_task_inspection(
                     "claim_id": target_claim_id,
                     "claim_status": current_claim_meta.map(|c| c.status.as_str()),
                     "holder": current_claim_meta.map(|c| sanitize_message(&c.holder, &forbidden)),
+                    "host_id": current_claim_meta
+                        .and_then(|c| c.host_id.as_deref())
+                        .map(|s| sanitize_message(s, &forbidden))
+                        .filter(|s| !s.is_empty()),
                     "attempts": current_attempts,
                     "reviews": current_reviews_vals,
                 }),
@@ -6453,16 +6605,26 @@ pub async fn build_conflicts(
         let mut active_task_ids: HashSet<String> = HashSet::new();
         let mut active_claims: Vec<ActiveClaimSummaryV2> = Vec::new();
         {
+            let claims_has_host_id = table_has_column(conn, "claims", "host_id");
+            let conflict_claim_sql = if claims_has_host_id {
+                "SELECT c.claim_id, c.task_id, c.prd_id, c.holder, c.session_id,
+                        c.claimed_at, c.lease_expires_at, c.updated_at, c.renewed_count,
+                        p.phase, c.host_id
+                 FROM claims c
+                 LEFT JOIN progress_entries p ON p.seq = c.last_progress_seq
+                 WHERE c.status = 'active'
+                 ORDER BY c.claimed_at ASC, c.claim_id ASC"
+            } else {
+                "SELECT c.claim_id, c.task_id, c.prd_id, c.holder, c.session_id,
+                        c.claimed_at, c.lease_expires_at, c.updated_at, c.renewed_count,
+                        p.phase, NULL
+                 FROM claims c
+                 LEFT JOIN progress_entries p ON p.seq = c.last_progress_seq
+                 WHERE c.status = 'active'
+                 ORDER BY c.claimed_at ASC, c.claim_id ASC"
+            };
             let mut stmt = conn
-                .prepare_cached(
-                    "SELECT c.claim_id, c.task_id, c.prd_id, c.holder, c.session_id,
-                            c.claimed_at, c.lease_expires_at, c.updated_at, c.renewed_count,
-                            p.phase
-                     FROM claims c
-                     LEFT JOIN progress_entries p ON p.seq = c.last_progress_seq
-                     WHERE c.status = 'active'
-                     ORDER BY c.claimed_at ASC, c.claim_id ASC",
-                )
+                .prepare_cached(conflict_claim_sql)
                 .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden))?;
             let rows = stmt
                 .query_map([], |row| {
@@ -6478,6 +6640,7 @@ pub async fn build_conflicts(
                         updated_at: row.get(7)?,
                         renewed_count: u64::try_from(renewed).unwrap_or(0),
                         latest_progress_phase: row.get(9)?,
+                        host_id: row.get(10)?,
                     })
                 })
                 .map_err(|e| ApiError::bad_gateway("db_query_failed", e.to_string(), &forbidden))?;
@@ -6501,6 +6664,11 @@ pub async fn build_conflicts(
                             .as_deref()
                             .map(|s| sanitize_message(s, &forbidden)),
                         branch: None,
+                        host_id: c
+                            .host_id
+                            .as_deref()
+                            .map(|s| sanitize_message(s, &forbidden))
+                            .filter(|s| !s.is_empty()),
                         created_at: c.claimed_at,
                         lease_expires_at: c.lease_expires_at,
                         last_heartbeat_at: c.updated_at.clone(),

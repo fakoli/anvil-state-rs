@@ -1,8 +1,10 @@
 import {
   buildClaimTooltip,
+  formatActorAttribution,
   formatRemainingLease,
   formatShortTimestamp,
   inferHarnessLabel,
+  normalizeHostId,
 } from "../utils/claimTelemetry";
 import type { ClaimTelemetryFields } from "../utils/claimTelemetry";
 
@@ -25,6 +27,8 @@ export function ClaimTelemetryStrip({
 }: ClaimTelemetryStripProps) {
   const lease = formatRemainingLease(telemetry.lease_expires_at, nowMs);
   const harness = inferHarnessLabel(telemetry.claimed_by, telemetry.session_id);
+  const hostId = normalizeHostId(telemetry.host_id);
+  const actorLabel = formatActorAttribution(telemetry.claimed_by, hostId);
   const tooltip = buildClaimTooltip(telemetry, nowMs);
   const activityTimestamp = telemetry.last_renewed_at ?? telemetry.last_heartbeat_at;
   const activityLabel = telemetry.last_renewed_at ? "Renewed" : "Heartbeat";
@@ -36,7 +40,9 @@ export function ClaimTelemetryStrip({
         title={tooltip}
         data-testid={`claim-telemetry-${variant}`}
       >
-        <span className="claim-chip claim-chip-actor">{telemetry.claimed_by}</span>
+        <span className="claim-chip claim-chip-actor" data-testid="claim-actor-badge">
+          {actorLabel}
+        </span>
         {harness && <span className="claim-chip claim-chip-harness">{harness}</span>}
         <span
           className={`claim-chip claim-chip-ttl ${lease.isExpiring ? "is-expiring" : ""} ${lease.isExpired ? "is-expired" : ""}`}
@@ -65,7 +71,9 @@ export function ClaimTelemetryStrip({
     >
       <div className="claim-detail-top">
         <div className="claim-detail-badges">
-          <span className="claim-chip claim-chip-actor">{telemetry.claimed_by}</span>
+          <span className="claim-chip claim-chip-actor" data-testid="claim-actor-badge">
+            {actorLabel}
+          </span>
           {harness && <span className="claim-chip claim-chip-harness">{harness}</span>}
           <span
             className={`claim-chip claim-chip-ttl ${lease.isExpiring ? "is-expiring" : ""} ${lease.isExpired ? "is-expired" : ""}`}
@@ -111,6 +119,11 @@ export function ClaimTelemetryStrip({
         {telemetry.session_id && (
           <span>
             Session <code>{telemetry.session_id}</code>
+          </span>
+        )}
+        {hostId && (
+          <span>
+            Host <code>{hostId}</code>
           </span>
         )}
         <span title={activityTimestamp}>
