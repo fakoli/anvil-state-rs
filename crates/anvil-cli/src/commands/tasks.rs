@@ -6,14 +6,18 @@ use std::path::PathBuf;
 
 use anvil_actions::add::{AddClaim, AddRequest, add};
 use anvil_actions::claims::{self, ClaimRequest, ClaimResult};
+use anvil_actions::timeline::{
+    TaskTimelineExplanation, TaskTimelineRequest, explain_task_timeline,
+    explain_task_timeline_with_reader,
+};
 use anvil_core::{
     AcceptanceDecision, ActorId, AttemptClaimSnapshot, AttemptEvidenceSnapshot, AttemptViewInput,
-    ClaimId, ClaimStatus, EvidenceCategory, PacketError, TaskId, TaskStatus, Timestamp,
+    ClaimId, ClaimStatus, EvidenceCategory, PacketError, PrdId, TaskId, TaskStatus, Timestamp,
     WorktreeKind, canonical_json_bytes, normalize_conflict_path, redact_json_value, redact_text,
     render_attempt_view,
 };
 use anvil_git::{ClaimIsolationMode, IsolationAction};
-use anvil_store::{Store, TaskView, normalize_conflict_group_id};
+use anvil_store::{ReadOnlyStore, Store, StoreError, TaskView, normalize_conflict_group_id};
 use clap::{Args, ValueEnum};
 use serde_json::{Value, json};
 
@@ -87,6 +91,26 @@ impl From<EvidenceCategoryArg> for EvidenceCategory {
 pub struct ShowArgs {
     /// Task ID (bare `T001` or qualified `feature-x:T001`).
     pub task_id: String,
+
+    /// Show scoped, bounded native delivery timeline history for this task (`R004`).
+    #[arg(long)]
+    pub timeline: bool,
+
+    /// Filter timeline history to a single 1-based claim generation (requires `--timeline`).
+    #[arg(long, requires = "timeline")]
+    pub generation: Option<u64>,
+
+    /// Filter timeline history to a single claim identifier `CLM-...` (requires `--timeline`).
+    #[arg(long = "claim", value_name = "CLAIM_ID", requires = "timeline")]
+    pub claim_id: Option<String>,
+
+    /// Maximum timeline items per page (`1..=200`, default `50`; requires `--timeline`).
+    #[arg(long, requires = "timeline")]
+    pub limit: Option<usize>,
+
+    /// Opaque continuation cursor returned by a previous `--timeline` page (requires `--timeline`).
+    #[arg(long, requires = "timeline")]
+    pub cursor: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -404,11 +428,325 @@ fn task_overlaps(
     overlaps
 }
 
+/// Resolve a task identifier strictly read-only, attempting a single O(1) PK lookup first so
+/// qualified IDs avoid scanning unrelated tasks on large histories.
+fn resolve_task_readonly_scoped(
+    reader: &ReadOnlyStore,
+    raw_task_id: &str,
+    prd_filter: Option<&str>,
+) -> Result<TaskView, CliError> {
+    if let Ok(direct_id) = TaskId::new(raw_task_id.trim()) {
+        match reader.get_task(&direct_id) {
+            Ok(task) => {
+                if let Some(raw_prd) = prd_filter {
+                    let expected_prd = normalize_prd_input(raw_prd)?;
+                    if task.prd_id != expected_prd {
+                        return Err(CliError::NotFound(format!(
+                            "task '{direct_id}' not found in PRD '{expected_prd}'"
+                        )));
+                    }
+                }
+                return Ok(task);
+            }
+            Err(StoreError::NotFound { .. }) => {}
+            Err(err) => return Err(err.into()),
+        }
+    }
+
+    let tasks = reader.list_tasks()?;
+    let task_id = resolve_task_id_from_views(
+        &tasks,
+        raw_task_id,
+        prd_filter,
+        crate::workspace::task_with_prd,
+    )?;
+    tasks
+        .into_iter()
+        .find(|task| task.task_id == task_id)
+        .ok_or_else(|| CliError::NotFound(format!("task '{task_id}' not found")))
+}
+
+fn format_timeline_explanation(explained: &TaskTimelineExplanation) -> (String, Value) {
+    let mut text = format!(
+        "Timeline for {} ({}) [status={}, snapshot_seq={}]",
+        explained.task_id,
+        explained.prd_id,
+        explained.task_status,
+        explained.page.snapshot.high_water_seq,
+    );
+    if let Some(gen_num) = explained.page.filter.generation {
+        append_fmt!(text, " [generation={gen_num}]");
+    }
+    if let Some(ref cid) = explained.page.filter.claim_id {
+        append_fmt!(text, " [claim={cid}]");
+    }
+
+    append_fmt!(
+        text,
+        "\nEligibility: {:?} (confirmed_ready={})",
+        explained.current_eligibility.observation.observation,
+        explained.current_eligibility.owning_rule_confirmed_ready,
+    );
+    if let Some(ts) = explained.current_eligibility.observed_eligible_at {
+        append_fmt!(text, " observed_at={ts}");
+    }
+    for blocker in &explained.current_eligibility.observation.blockers {
+        append_fmt!(text, "\n  blocker: {:?} — {}", blocker.kind, blocker.reason);
+        if let Some(ref tid) = blocker.blocking_task_id {
+            append_fmt!(text, " (task={tid})");
+        }
+        if let Some(ref cid) = blocker.blocking_claim_id {
+            append_fmt!(text, " (claim={cid})");
+        }
+    }
+
+    append_fmt!(text, "\nItems ({}):", explained.page.items.len());
+    if explained.page.items.is_empty() {
+        text.push_str(" none");
+    }
+    for item in &explained.page.items {
+        append_fmt!(
+            text,
+            "\n  #{}.{} {} {:?} by {}",
+            item.source.seq,
+            item.source.sub_index,
+            item.recorded_at,
+            item.kind,
+            item.actor,
+        );
+        if let Some(ref attempt) = item.attempt {
+            append_fmt!(text, " [gen={} {}]", attempt.generation, attempt.claim_id);
+        }
+        if !item.evidence.is_empty() {
+            let ids: Vec<&str> = item.evidence.iter().map(|e| e.id.as_str()).collect();
+            append_fmt!(text, " evidence=[{}]", ids.join(", "));
+        }
+    }
+
+    if !explained.attempts.is_empty() {
+        text.push_str("\nAttempts:");
+        for att in &explained.attempts {
+            append_fmt!(
+                text,
+                "\n  gen={} {} ({}) outcome={}",
+                att.generation,
+                att.claim_id,
+                att.holder,
+                att.outcome.as_str(),
+            );
+            if !att.proof_ids.is_empty() {
+                append_fmt!(text, " proofs=[{}]", att.proof_ids.join(", "));
+            }
+        }
+    }
+
+    if explained.reconciliation.completed_at.is_some()
+        || explained.reconciliation.landed_at.is_some()
+    {
+        append_fmt!(
+            text,
+            "\nReconciliation: {}",
+            explained.reconciliation.order.as_str()
+        );
+        if let Some(delay) = explained.reconciliation.reconciliation_delay_secs {
+            append_fmt!(text, " delay_secs={delay}");
+        }
+        if let Some(lag) = explained.reconciliation.landing_lag_after_completion_secs {
+            append_fmt!(text, " landing_lag_secs={lag}");
+        }
+    }
+
+    if !explained.closing_reviews.is_empty() {
+        text.push_str("\nClosing reviews:");
+        for rev in &explained.closing_reviews {
+            append_fmt!(text, "\n  {} ({:?})", rev.review_id, rev.status);
+            for fnd in &rev.findings {
+                append_fmt!(text, "\n    finding {} ({:?})", fnd.finding_id, fnd.status);
+                if let Some(ref linked) = fnd.linked_task_id {
+                    append_fmt!(text, " linked_task={linked}");
+                    if let Some(st) = fnd.linked_task_status {
+                        append_fmt!(text, " ({st})");
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(ref next) = explained.page.next_cursor {
+        append_fmt!(
+            text,
+            "\nNext cursor ({:?}): {next}",
+            explained.page.stop_reason
+        );
+    } else {
+        append_fmt!(text, "\nEnd of snapshot ({:?})", explained.page.stop_reason);
+    }
+
+    let attempts_json: Vec<Value> = explained
+        .attempts
+        .iter()
+        .map(|att| {
+            json!({
+                "claim_id": att.claim_id,
+                "generation": att.generation,
+                "holder": att.holder,
+                "started_at": att.started_at,
+                "ended_at": att.ended_at,
+                "outcome": att.outcome.as_str(),
+                "proof_ids": att.proof_ids,
+                "base_sha": att.base_sha,
+                "candidate_sha": att.candidate_sha,
+            })
+        })
+        .collect();
+
+    let closing_json: Vec<Value> = explained
+        .closing_reviews
+        .iter()
+        .map(|rev| {
+            let findings: Vec<Value> = rev
+                .findings
+                .iter()
+                .map(|f| {
+                    json!({
+                        "finding_id": f.finding_id,
+                        "requirement_id": f.requirement_id,
+                        "high_impact": f.high_impact,
+                        "status": f.status,
+                        "linked_task_id": f.linked_task_id,
+                        "linked_task_status": f.linked_task_status,
+                        "owner_decision": f.owner_decision,
+                    })
+                })
+                .collect();
+            json!({
+                "review_id": rev.review_id,
+                "prd_id": rev.prd_id,
+                "approved_revision": rev.approved_revision,
+                "status": rev.status,
+                "integrated_commit": rev.integrated_commit,
+                "task_commit": rev.task_commit,
+                "findings": findings,
+            })
+        })
+        .collect();
+
+    let data = json!({
+        "task_id": explained.task_id,
+        "prd_id": explained.prd_id,
+        "task_status": explained.task_status,
+        "timeline": explained.page,
+        "encoded_page_bytes": explained.encoded_page_bytes,
+        "eligibility": {
+            "observation": explained.current_eligibility.observation,
+            "owning_rule_confirmed_ready": explained.current_eligibility.owning_rule_confirmed_ready,
+            "observed_eligible_at": explained.current_eligibility.observed_eligible_at,
+        },
+        "attempts": attempts_json,
+        "reconciliation": {
+            "completed_at": explained.reconciliation.completed_at,
+            "landed_at": explained.reconciliation.landed_at,
+            "landed_commit": explained.reconciliation.landed_commit,
+            "order": explained.reconciliation.order.as_str(),
+            "reconciliation_delay_secs": explained.reconciliation.reconciliation_delay_secs,
+            "landing_lag_after_completion_secs": explained.reconciliation.landing_lag_after_completion_secs,
+        },
+        "closing_reviews": closing_json,
+    });
+
+    (text, data)
+}
+
+fn handle_show_timeline(
+    args: ShowArgs,
+    global: &GlobalOpts,
+    ws: &ResolvedWorkspace,
+    now: Timestamp,
+) -> Result<(String, Value), CliError> {
+    let parsed_claim_id = args
+        .claim_id
+        .as_deref()
+        .map(|raw| {
+            ClaimId::new(raw.trim()).map_err(|err| {
+                CliError::InvalidInput(format!("invalid --claim identifier `{raw}`: {err}"))
+            })
+        })
+        .transpose()?;
+    let prd_override: Option<PrdId> = global.prd.as_deref().map(normalize_prd_input).transpose()?;
+
+    // Open strictly read-only; if opening fails (missing/corrupt/busy), route through
+    // `explain_task_timeline` so the caller gets the typed unavailable error + recovery hint.
+    let reader = match ReadOnlyStore::open_consistent_read(&ws.state_dir) {
+        Ok(r) => r,
+        Err(_) => {
+            let fallback_tid = TaskId::new(args.task_id.trim()).map_err(|err| {
+                CliError::InvalidInput(format!("invalid task ID `{}`: {err}", args.task_id))
+            })?;
+            let mut req = TaskTimelineRequest::for_task(fallback_tid, now);
+            if let Some(pid) = prd_override {
+                req = req.with_prd_id(pid);
+            }
+            if let Some(gen_num) = args.generation {
+                req = req.with_generation(gen_num);
+            }
+            if let Some(cid) = parsed_claim_id {
+                req = req.with_claim_id(cid);
+            }
+            if let Some(lim) = args.limit {
+                req = req.with_limit(lim);
+            }
+            if let Some(cur) = args.cursor {
+                req = req.with_cursor(cur);
+            }
+            let explained = explain_task_timeline(&ws.state_dir, &req)
+                .map_err(|err| CliError::Action(err.into_refusal()))?;
+            return Ok(format_timeline_explanation(&explained));
+        }
+    };
+
+    // Resolve task strictly read-only without scanning unrelated tasks when qualified ID is given.
+    // Check O(1) log-vs-db parity first if direct lookup misses so stale/damaged state reports cleanly.
+    let resolved_task =
+        match resolve_task_readonly_scoped(&reader, &args.task_id, global.prd.as_deref()) {
+            Ok(task) => task,
+            Err(CliError::NotFound(msg)) => {
+                if let Err(parity_err) = reader.verify_head_parity_readonly() {
+                    return Err(CliError::Store(parity_err));
+                }
+                return Err(CliError::NotFound(msg));
+            }
+            Err(err) => return Err(err),
+        };
+
+    let mut req = TaskTimelineRequest::for_task(resolved_task.task_id, now)
+        .with_prd_id(prd_override.unwrap_or(resolved_task.prd_id));
+    if let Some(gen_num) = args.generation {
+        req = req.with_generation(gen_num);
+    }
+    if let Some(cid) = parsed_claim_id {
+        req = req.with_claim_id(cid);
+    }
+    if let Some(lim) = args.limit {
+        req = req.with_limit(lim);
+    }
+    if let Some(cur) = args.cursor {
+        req = req.with_cursor(cur);
+    }
+
+    let explained = explain_task_timeline_with_reader(&reader, &req)
+        .map_err(|err| CliError::Action(err.into_refusal()))?;
+    Ok(format_timeline_explanation(&explained))
+}
+
 pub fn handle_show(
     args: ShowArgs,
     global: &GlobalOpts,
     ws: &ResolvedWorkspace,
+    now: Timestamp,
 ) -> Result<(String, Value), CliError> {
+    if args.timeline {
+        return handle_show_timeline(args, global, ws, now);
+    }
     let store = super::open_lookup(ws)?;
     let tasks = store.list_tasks()?;
     let task_id = resolve_task_id_from_views(
@@ -1304,71 +1642,43 @@ pub fn handle_packet(
     ws: &ResolvedWorkspace,
     now: Timestamp,
 ) -> Result<(String, Value), CliError> {
-    let store = Store::open(&ws.state_dir)?;
-    let task_id = resolve_task_id(&store, &args.task_id, global.prd.as_deref())?;
-    let task = store.get_task(&task_id)?;
-
     if args.attempt {
-        let snap = store.canonical_snapshot()?;
-        let prd = if task.unplanned {
-            store.inspect_evidence_source(&task, None)?
-        } else {
-            store.get_prd(&task.prd_id)?
-        };
-        let task_claims: Vec<_> = snap
-            .document
-            .claims
-            .iter()
-            .filter(|c| c.task_id == task_id)
-            .collect();
-        let current_claim_view = task
-            .active_claim_id
+        // Strictly read-only, scoped single-task attempt read (`R004`, `R010`):
+        // never opens a writable Store, never constructs `canonical_snapshot()`, and preserves
+        // the exact legacy `AttemptView` schema and `digest_sha256` for identical input.
+        let reader = ReadOnlyStore::open_consistent_read(&ws.state_dir)?;
+        let task = resolve_task_readonly_scoped(&reader, &args.task_id, global.prd.as_deref())?;
+        let summary = reader.load_scoped_attempt_summary(&task)?;
+
+        let current_claim = summary
+            .current_claim
             .as_ref()
-            .and_then(|cid| task_claims.iter().find(|c| &c.claim_id == cid).copied())
-            .or_else(|| task_claims.last().copied());
+            .map(|c| AttemptClaimSnapshot {
+                claim_id: c.claim_id.clone(),
+                claimed_by: c.holder.clone(),
+                status: c.status,
+                generation: u32::try_from(c.generation).unwrap_or(u32::MAX),
+                created_at: c.claimed_at,
+                lease_expires_at: c.lease_expires_at,
+                released_at: (c.status != ClaimStatus::Active).then_some(c.updated_at),
+                branch: None,
+                worktree_path: None,
+            });
 
-        let current_claim = current_claim_view.map(|c| AttemptClaimSnapshot {
-            claim_id: c.claim_id.clone(),
-            claimed_by: c.holder.clone(),
-            status: c.status,
-            generation: u32::try_from(c.generation).unwrap_or(u32::MAX),
-            created_at: c.claimed_at,
-            lease_expires_at: c.lease_expires_at,
-            released_at: (c.status != ClaimStatus::Active).then_some(c.updated_at),
-            branch: None,
-            worktree_path: None,
-        });
-
-        let progress_count = current_claim_view.map_or(0, |c| {
-            u64::try_from(
-                snap.document
-                    .progress_entries
-                    .iter()
-                    .filter(|p| p.claim_id == c.claim_id)
-                    .count(),
-            )
-            .unwrap_or(0)
-        });
-
-        let latest_evidence = current_claim_view.and_then(|c| {
-            let bundle = store.get_evidence_bundle(&task_id, &c.claim_id).ok()?;
+        let latest_evidence = summary.current_claim.as_ref().and_then(|c| {
+            let bundle = summary.latest_evidence_bundle.as_ref()?;
             let digest = bundle.digest().ok()?;
             let cmds = bundle
                 .command_proofs
                 .iter()
                 .map(|p| p.command.clone())
                 .collect();
-            let ev_row = snap
-                .document
-                .evidence_records
-                .iter()
-                .rev()
-                .find(|r| r.task_id == task_id && r.claim_id == c.claim_id)?;
+            let (proof_id, recorded_at) = summary.latest_evidence_record.as_ref()?;
             Some(AttemptEvidenceSnapshot {
-                evidence_id: ev_row.proof_id.to_string(),
+                evidence_id: proof_id.to_string(),
                 claim_id: c.claim_id.clone(),
                 submitted_by: c.holder.clone(),
-                submitted_at: ev_row.recorded_at,
+                submitted_at: *recorded_at,
                 evidence_digest: digest,
                 commands_run: cmds,
             })
@@ -1377,11 +1687,11 @@ pub fn handle_packet(
         let view = render_attempt_view(&AttemptViewInput {
             task_id: task.task_id.clone(),
             prd_id: task.prd_id.clone(),
-            prd_revision: u32::try_from(prd.revision).unwrap_or(1),
+            prd_revision: u32::try_from(summary.prd_revision).unwrap_or(1),
             task_status: task.status,
             as_of: now,
             current_claim,
-            progress_count,
+            progress_count: summary.progress_count,
             latest_evidence,
             rejections: Vec::new(),
         })?;
@@ -1401,6 +1711,10 @@ pub fn handle_packet(
             }),
         ));
     }
+
+    let store = Store::open(&ws.state_dir)?;
+    let task_id = resolve_task_id(&store, &args.task_id, global.prd.as_deref())?;
+    let task = store.get_task(&task_id)?;
 
     let variant = if global.full {
         anvil_core::PacketVariant::Full

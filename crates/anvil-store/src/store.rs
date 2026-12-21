@@ -7752,6 +7752,25 @@ pub(crate) fn replay_events_into_staging_db(
     Ok(())
 }
 
+/// Strictly scoped read-only attempt summary for a single task (`R004`, `T004`).
+///
+/// Replaces full-store `canonical_snapshot()` construction on `packet TASK --attempt` while
+/// preserving exact schema and `digest_sha256` parity for identical input.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScopedAttemptSummary {
+    /// Owning PRD revision (`tasks.prd_id` / `PRD-small` for unplanned tasks).
+    pub prd_revision: u64,
+    /// Active claim if present, else the lexicographically last claim for this task.
+    pub current_claim: Option<ClaimView>,
+    /// Number of recorded `progress_entries` rows for `current_claim` (`0` when unclaimed).
+    pub progress_count: u64,
+    /// Latest submitted `EvidenceBundle` for `(task_id, current_claim)` when present.
+    pub latest_evidence_bundle: Option<EvidenceBundle>,
+    /// `(proof_id, recorded_at)` of the latest `task_evidence` row ordered by `(seq, kind, proof_id)`
+    /// for `(task_id, current_claim)`.
+    pub latest_evidence_record: Option<(anvil_core::ProofId, Timestamp)>,
+}
+
 /// Result of read-only replay equivalence verification (`doctor` probe).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReplayEquivalenceReport {
@@ -7900,6 +7919,92 @@ impl ReadOnlyStore {
             Err(StoreError::NotFound { .. }) => Ok(None),
             Err(err) => Err(err),
         }
+    }
+
+    /// Load a strictly scoped single-task attempt summary without constructing a project snapshot
+    /// (`R004`, `T004`). Preserves exact schema and digest parity with the legacy snapshot path.
+    pub fn load_scoped_attempt_summary(
+        &self,
+        task: &TaskView,
+    ) -> Result<ScopedAttemptSummary, StoreError> {
+        let prd = if task.unplanned {
+            let owner = projection::load_task_owner(&self.conn, &task.prd_id)?;
+            if owner.material_sha256.is_some() {
+                return Err(TransitionError::OwningPrdLineageMismatch {
+                    prd_id: task.prd_id.to_string(),
+                    reason: "Missing managed PRD. Restore the source or parse it again.".to_owned(),
+                }
+                .into());
+            }
+            owner
+        } else {
+            projection::load_prd(&self.conn, &task.prd_id)?
+        };
+
+        let current_claim = if let Some(ref active_cid) = task.active_claim_id {
+            match projection::load_claim(&self.conn, active_cid) {
+                Ok(claim) => Some(claim),
+                Err(StoreError::NotFound { .. }) => None,
+                Err(err) => return Err(err),
+            }
+        } else {
+            let latest_cid: Option<String> = self
+                .conn
+                .query_row(
+                    "SELECT claim_id FROM claims WHERE task_id = ?1 ORDER BY claim_id DESC LIMIT 1",
+                    params![task.task_id.as_str()],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            match latest_cid {
+                Some(raw_cid) => {
+                    let cid = ClaimId::new(raw_cid)?;
+                    Some(projection::load_claim(&self.conn, &cid)?)
+                }
+                None => None,
+            }
+        };
+
+        let (progress_count, latest_evidence_bundle, latest_evidence_record) =
+            if let Some(ref claim) = current_claim {
+                let raw_count: i64 = self.conn.query_row(
+                    "SELECT COUNT(*) FROM progress_entries WHERE claim_id = ?1",
+                    params![claim.claim_id.as_str()],
+                    |r| r.get(0),
+                )?;
+                let count = u64::try_from(raw_count).unwrap_or(0);
+                let bundle = self.get_evidence_bundle(&task.task_id, &claim.claim_id)?;
+                let ev_row: Option<(String, String)> = self
+                    .conn
+                    .query_row(
+                        "SELECT proof_id, recorded_at
+                         FROM task_evidence
+                         WHERE task_id = ?1 AND claim_id = ?2
+                         ORDER BY seq DESC, kind DESC, proof_id DESC
+                         LIMIT 1",
+                        params![task.task_id.as_str(), claim.claim_id.as_str()],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()?;
+                let latest_record = match ev_row {
+                    Some((pid_raw, ts_raw)) => Some((
+                        anvil_core::ProofId::new(pid_raw)?,
+                        Timestamp::parse_rfc3339_z(&ts_raw)?,
+                    )),
+                    None => None,
+                };
+                (count, bundle, latest_record)
+            } else {
+                (0, None, None)
+            };
+
+        Ok(ScopedAttemptSummary {
+            prd_revision: prd.revision,
+            current_claim,
+            progress_count,
+            latest_evidence_bundle,
+            latest_evidence_record,
+        })
     }
 
     /// Load the latest independent [`VerifiedProof`] for `(task_id, claim_id)` if present.
