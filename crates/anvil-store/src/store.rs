@@ -8075,6 +8075,18 @@ impl ReadOnlyStore {
         crate::timeline::read_timeline_range_on_conn(&self.events_log_path(), &self.conn, query)
     }
 
+    /// Execute a strictly read-only, bounded, cursor-paginated native timeline query (`T002`).
+    ///
+    /// Enforces item-count (`<= 200`, default `50`) and exact encoded UTF-8 byte limits
+    /// (`<= 262_144`, including full response envelope and continuation token), binding opaque
+    /// cursors to project, history lineage, version, scope filter, and snapshot boundary.
+    pub fn read_timeline_page(
+        &self,
+        query: &crate::timeline::TimelinePageQuery,
+    ) -> Result<crate::timeline::TimelinePageOutput, crate::timeline::TimelineReadError> {
+        crate::timeline::read_timeline_page_on_conn(&self.events_log_path(), &self.conn, query)
+    }
+
     /// Build a point-in-time read-only canonical snapshot of the live SQLite projection.
     pub fn canonical_snapshot(&mut self) -> Result<CanonicalStateSnapshot, StoreError> {
         projection::build_canonical_snapshot(&mut self.conn)

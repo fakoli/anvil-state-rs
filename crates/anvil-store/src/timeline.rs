@@ -14,15 +14,16 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use anvil_core::{
-    ActorId, ClaimId, DEFAULT_TIMELINE_LIMIT, EligibilityObservation, Event, EventId,
-    MAX_TIMELINE_LIMIT, MAX_TIMELINE_RESPONSE_BYTES, PrdId, ProjectId, QualifiedTaskRef,
-    TIMELINE_SCHEMA_VERSION, TaskId, TimelineAttemptRef, TimelineBlockerKind, TimelineBlockerRef,
-    TimelineCandidateRef, TimelineEvidenceKind, TimelineEvidenceRef, TimelineItem,
-    TimelineItemKind, TimelineSourceId, Timestamp, UnknownReason, WorktreeKind,
-    validate_safe_timeline_ref_id,
+    ActorId, ClaimId, DEFAULT_TIMELINE_LIMIT, DOMAIN_TIMELINE_CURSOR, EligibilityObservation,
+    Event, EventId, MAX_TIMELINE_LIMIT, MAX_TIMELINE_RESPONSE_BYTES, PrdId, ProjectId,
+    QualifiedTaskRef, TIMELINE_SCHEMA_ID, TIMELINE_SCHEMA_VERSION, TaskId, TimelineAttemptRef,
+    TimelineBlockerKind, TimelineBlockerRef, TimelineCandidateRef, TimelineEvidenceKind,
+    TimelineEvidenceRef, TimelineItem, TimelineItemKind, TimelineSourceId, Timestamp,
+    UnknownReason, WorktreeKind, canonical_json_bytes, validate_safe_timeline_ref_id,
 };
 use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 use crate::error::StoreError;
@@ -1811,4 +1812,792 @@ fn map_store_error_to_unavailable(err: StoreError, context: &'static str) -> Tim
             recovery_hint: "Run `anvil-rs doctor` to inspect projection integrity and rebuild from `events.jsonl` if needed.".to_owned(),
         },
     }
+}
+
+const CURSOR_TOKEN_PREFIX: &str = "tlc1";
+const CURSOR_TAG_BYTES: usize = 32;
+const MAX_CURSOR_TOKEN_BYTES: usize = 4_096;
+
+/// Paged read-only timeline query accepting an opaque continuation cursor (`R003`, `R010`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TimelinePageQuery {
+    /// Qualified task / generation / claim scope filter.
+    pub filter: TimelineScopeFilter,
+    /// Maximum items to return (`1..=MAX_TIMELINE_LIMIT`, defaults to `DEFAULT_TIMELINE_LIMIT = 50`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<usize>,
+    /// Maximum encoded UTF-8 JSON bytes for the full [`TimelinePage`] envelope including `next_cursor`
+    /// (`1..=MAX_TIMELINE_RESPONSE_BYTES`, defaults to `262_144`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_encoded_bytes: Option<usize>,
+    /// Opaque continuation token returned by an earlier [`TimelinePage::next_cursor`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<String>,
+}
+
+impl TimelinePageQuery {
+    /// Construct a default paged query scoped to `(prd_id, task_id)`.
+    #[must_use]
+    pub const fn for_task(prd_id: PrdId, task_id: TaskId) -> Self {
+        Self {
+            filter: TimelineScopeFilter {
+                prd_id,
+                task_id,
+                generation: None,
+                claim_id: None,
+            },
+            limit: None,
+            max_encoded_bytes: None,
+            cursor: None,
+        }
+    }
+
+    /// Narrow this paged query to a single claim generation (`>= 1`).
+    #[must_use]
+    pub const fn with_generation(mut self, generation: u64) -> Self {
+        self.filter.generation = Some(generation);
+        self
+    }
+
+    /// Narrow this paged query to a single claim identifier.
+    #[must_use]
+    pub fn with_claim_id(mut self, claim_id: ClaimId) -> Self {
+        self.filter.claim_id = Some(claim_id);
+        self
+    }
+
+    /// Override the per-page item limit (`1..=MAX_TIMELINE_LIMIT`).
+    #[must_use]
+    pub const fn with_limit(mut self, limit: usize) -> Self {
+        self.limit = Some(limit);
+        self
+    }
+
+    /// Override the maximum encoded UTF-8 byte budget for the full response envelope.
+    #[must_use]
+    pub const fn with_max_encoded_bytes(mut self, max_encoded_bytes: usize) -> Self {
+        self.max_encoded_bytes = Some(max_encoded_bytes);
+        self
+    }
+
+    /// Continue from an opaque continuation cursor returned by a previous page.
+    #[must_use]
+    pub fn with_cursor(mut self, cursor: impl Into<String>) -> Self {
+        self.cursor = Some(cursor.into());
+        self
+    }
+}
+
+/// Wire-ready, versioned, bounded timeline page envelope (`R003`).
+///
+/// Its exact compact JSON serialization (`serde_json::to_vec(&page)?.len()`) is guaranteed not to
+/// exceed the requested `max_encoded_bytes` (default `262_144`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TimelinePage {
+    /// Canonical schema identifier (`"anvil.timeline.v1"`).
+    pub schema_id: String,
+    /// Numeric schema version (`1`).
+    pub schema_version: u32,
+    /// Fixed snapshot anchor bound to project, history lineage, and high-water sequence.
+    pub snapshot: TimelineSnapshotAnchor,
+    /// Scope filter bound to this page and its continuation cursor.
+    pub filter: TimelineScopeFilter,
+    /// Deterministically ordered native timeline items for this page.
+    pub items: Vec<TimelineItem>,
+    /// Opaque continuation token for the next page, or `None` when [`Self::has_more`] is `false`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
+    /// `true` iff at least one additional matching item exists in the pinned snapshot.
+    pub has_more: bool,
+    /// Explicit reason why this page stopped (`end_of_snapshot`, `item_limit_reached`, or `byte_budget_reached`).
+    pub stop_reason: TimelineRangeStopReason,
+}
+
+/// Paged timeline result pairing the wire-ready [`TimelinePage`] with exact byte size and
+/// instrumentation telemetry (`R003`, `R010`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TimelinePageOutput {
+    /// Bounded, wire-ready timeline page envelope.
+    pub page: TimelinePage,
+    /// Exact encoded UTF-8 JSON byte length of [`Self::page`] (always `<= max_encoded_bytes`).
+    pub encoded_page_bytes: usize,
+    /// Scoped-read instrumentation counters (`unrelated_task_payloads_decoded == 0`, etc.).
+    pub telemetry: TimelineReadTelemetry,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TimelineCursorPayload {
+    v: u32,
+    project_id: ProjectId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    history_id: Option<EventId>,
+    high_water_seq: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    high_water_event_id: Option<EventId>,
+    filter: TimelineScopeFilter,
+    after: TimelinePosition,
+}
+
+/// Open `state_dir` strictly read-only (`SQLITE_OPEN_READ_ONLY` + `PRAGMA query_only = ON`)
+/// and read one bounded, cursor-paginated timeline page with the default SQLite busy timeout (`R003`, `R010`).
+pub fn read_timeline_page_readonly(
+    state_dir: impl AsRef<Path>,
+    query: &TimelinePageQuery,
+) -> Result<TimelinePageOutput, TimelineReadError> {
+    read_timeline_page_readonly_with_timeout(
+        state_dir,
+        query,
+        Duration::from_millis(u64::from(BUSY_TIMEOUT_MS)),
+    )
+}
+
+/// Open `state_dir` strictly read-only with an explicit SQLite `busy_timeout` and read one
+/// bounded, cursor-paginated timeline page (`R003`, `R010`).
+pub fn read_timeline_page_readonly_with_timeout(
+    state_dir: impl AsRef<Path>,
+    query: &TimelinePageQuery,
+    busy_timeout: Duration,
+) -> Result<TimelinePageOutput, TimelineReadError> {
+    let dir = state_dir.as_ref();
+    crate::prd_store::validate_native_state_path(dir).map_err(|err| {
+        TimelineReadError::Unavailable {
+            reason: TimelineUnavailableReason::ProjectionDamaged,
+            detail: format!("invalid state directory path: {err}"),
+            recovery_hint: "Verify the Anvil state directory path and retry.".to_owned(),
+        }
+    })?;
+
+    let events_path = dir.join(EVENTS_LOG_FILENAME);
+    let db_path = dir.join(STATE_DB_FILENAME);
+
+    let events_exists = inspect_regular_file(&events_path)
+        .map_err(|err| map_store_error_to_unavailable(err, "inspect events.jsonl"))?;
+    let db_exists = inspect_sqlite_files(&db_path)
+        .map_err(|err| map_store_error_to_unavailable(err, "inspect state.db"))?;
+    if !events_exists || !db_exists {
+        return Err(TimelineReadError::Unavailable {
+            reason: TimelineUnavailableReason::StateMissing,
+            detail: format!(
+                "required state files missing in {} (events.jsonl={}, state.db={})",
+                dir.display(),
+                events_exists,
+                db_exists
+            ),
+            recovery_hint: "Initialize or point to a valid Anvil state directory before reading timeline history.".to_owned(),
+        });
+    }
+
+    let conn = open_readonly_timeline_connection(&db_path, busy_timeout)?;
+    read_timeline_page_on_conn(&events_path, &conn, query)
+}
+
+/// Execute a strictly read-only, bounded, cursor-paginated timeline read on an open read-only
+/// connection (`R003`, `R010`).
+pub(crate) fn read_timeline_page_on_conn(
+    events_path: &Path,
+    conn: &Connection,
+    query: &TimelinePageQuery,
+) -> Result<TimelinePageOutput, TimelineReadError> {
+    let (limit, max_encoded_bytes) = validate_page_query(query)?;
+
+    // Decode & verify cursor syntax, MAC integrity, and schema version before touching SQLite.
+    let decoded_cursor = match query.cursor.as_deref() {
+        Some(raw) => Some(decode_timeline_cursor(raw)?),
+        None => None,
+    };
+
+    // Pin one atomic SQLite MVCC read snapshot and verify index + O(1) log-boundary parity.
+    let savepoint = ReadonlySavepoint::enter(conn)?;
+    ensure_timeline_index_available(conn, &query.filter)?;
+    let (db_head_seq, db_head_event_id, live_history_id) =
+        verify_readonly_projection_parity(events_path, conn)?;
+    let live_project_id = load_project_id(conn)
+        .map_err(|err| map_store_error_to_unavailable(err, "load meta.project_id"))?;
+
+    // Resolve snapshot anchor and `after` position, validating every cursor binding strictly.
+    let (snapshot, after) = match decoded_cursor {
+        Some(cursor) => {
+            if cursor.project_id != live_project_id {
+                return Err(TimelineReadError::InvalidCursor {
+                    kind: TimelineCursorErrorKind::ProjectMismatch,
+                    detail: format!(
+                        "cursor belongs to project {}, but state directory owns {}",
+                        cursor.project_id, live_project_id
+                    ),
+                    recovery_hint: "Restart pagination against the target project without reusing a cursor from another project.".to_owned(),
+                });
+            }
+            if cursor.filter != query.filter {
+                return Err(TimelineReadError::InvalidCursor {
+                    kind: TimelineCursorErrorKind::FilterMismatch,
+                    detail: "cursor scope filter does not match the requested prd_id/task_id/generation/claim_id".to_owned(),
+                    recovery_hint: "Keep the same task/generation/claim filter across pages, or omit `cursor` to start a new query.".to_owned(),
+                });
+            }
+            if cursor.history_id != live_history_id {
+                return Err(TimelineReadError::InvalidCursor {
+                    kind: TimelineCursorErrorKind::ObsoleteHistory,
+                    detail: format!(
+                        "cursor history lineage ({:?}) no longer matches current history ({:?})",
+                        cursor.history_id, live_history_id
+                    ),
+                    recovery_hint: "History was replaced or reinitialized; restart pagination without the obsolete cursor.".to_owned(),
+                });
+            }
+            if cursor.high_water_seq > db_head_seq {
+                return Err(TimelineReadError::InvalidCursor {
+                    kind: TimelineCursorErrorKind::ObsoleteHistory,
+                    detail: format!(
+                        "cursor high_water_seq ({}) exceeds current consistent store head ({db_head_seq})",
+                        cursor.high_water_seq
+                    ),
+                    recovery_hint: "History was truncated or replaced; restart pagination without the obsolete cursor.".to_owned(),
+                });
+            }
+            let live_hw_event_id = if cursor.high_water_seq == 0 {
+                None
+            } else if cursor.high_water_seq == db_head_seq {
+                db_head_event_id
+            } else {
+                load_event_id_at_seq(conn, cursor.high_water_seq)?
+            };
+            if cursor.high_water_event_id != live_hw_event_id {
+                return Err(TimelineReadError::InvalidCursor {
+                    kind: TimelineCursorErrorKind::ObsoleteHistory,
+                    detail: format!(
+                        "cursor snapshot anchor at seq={} ({:?}) disagrees with current event ({:?})",
+                        cursor.high_water_seq, cursor.high_water_event_id, live_hw_event_id
+                    ),
+                    recovery_hint: "History at the cursor snapshot changed; restart pagination without the obsolete cursor.".to_owned(),
+                });
+            }
+
+            (
+                TimelineSnapshotAnchor {
+                    project_id: live_project_id.clone(),
+                    history_id: cursor.history_id,
+                    high_water_seq: cursor.high_water_seq,
+                    high_water_event_id: cursor.high_water_event_id,
+                },
+                Some(cursor.after),
+            )
+        }
+        None => (
+            TimelineSnapshotAnchor {
+                project_id: live_project_id.clone(),
+                history_id: live_history_id,
+                high_water_seq: db_head_seq,
+                high_water_event_id: db_head_event_id,
+            },
+            None,
+        ),
+    };
+
+    // Fetch at most `limit + 1` indexed rows from `timeline_refs`.
+    let fetch_limit = limit.saturating_add(1);
+    let mut rows = fetch_indexed_timeline_refs(
+        conn,
+        &query.filter,
+        snapshot.high_water_seq,
+        after,
+        fetch_limit,
+    )?;
+    let indexed_rows_scanned = rows.len();
+    let fetched_more_than_limit = rows.len() > limit;
+    if fetched_more_than_limit {
+        rows.truncate(limit);
+    }
+
+    // Hydrate compact claim and revision-locked requirement lookups strictly for candidate rows.
+    let claims_map = load_claims_for_refs(conn, &rows)?;
+    let reqs_map = load_requirements_for_refs(conn, &rows)?;
+    let claims_loaded = claims_map.len();
+    let requirement_revisions_loaded = reqs_map.len();
+
+    savepoint.release()?;
+
+    // Handle empty page: ensure the envelope itself fits within `max_encoded_bytes`.
+    if rows.is_empty() {
+        let empty_page = TimelinePage {
+            schema_id: TIMELINE_SCHEMA_ID.to_owned(),
+            schema_version: TIMELINE_SCHEMA_VERSION,
+            snapshot,
+            filter: query.filter.clone(),
+            items: Vec::new(),
+            next_cursor: None,
+            has_more: false,
+            stop_reason: TimelineRangeStopReason::EndOfSnapshot,
+        };
+        let encoded_page_bytes = encode_page_len(&empty_page)?;
+        if encoded_page_bytes > max_encoded_bytes {
+            return Err(TimelineReadError::InvalidQuery {
+                field: "max_encoded_bytes",
+                detail: format!(
+                    "max_encoded_bytes ({max_encoded_bytes}) is smaller than the empty timeline envelope ({encoded_page_bytes} bytes)"
+                ),
+                recovery_hint: format!(
+                    "Increase `max_encoded_bytes` to at least {encoded_page_bytes} (up to {MAX_TIMELINE_RESPONSE_BYTES})."
+                ),
+            });
+        }
+        return Ok(TimelinePageOutput {
+            page: empty_page,
+            encoded_page_bytes,
+            telemetry: TimelineReadTelemetry {
+                indexed_rows_scanned,
+                items_returned: 0,
+                claims_loaded,
+                requirement_revisions_loaded,
+                unrelated_task_payloads_decoded: 0,
+                project_snapshot_constructed: false,
+                items_encoded_bytes: 2,
+            },
+        });
+    }
+
+    // Add items one by one while accounting for the EXACT JSON byte length of the full
+    // `TimelinePage` envelope INCLUDING `next_cursor` and `stop_reason` (`R003`).
+    let mut items = Vec::with_capacity(rows.len());
+    let mut items_inner_bytes: usize = 0; // bytes inside `items: [...]`, excluding `[` and `]`
+    let mut accepted_next_cursor: Option<String> = None;
+    let mut accepted_has_more = false;
+    let mut accepted_stop_reason = TimelineRangeStopReason::EndOfSnapshot;
+
+    let total_candidates = rows.len();
+    for (idx, row) in rows.into_iter().enumerate() {
+        let item = build_timeline_item(&live_project_id, &row, &claims_map, &reqs_map)?;
+        let item_json_len = serde_json::to_vec(&item)
+            .map_err(|err| TimelineReadError::Unavailable {
+                reason: TimelineUnavailableReason::ProjectionDamaged,
+                detail: format!(
+                    "failed to encode timeline item at seq={}, sub_index={}: {err}",
+                    row.seq, row.sub_index
+                ),
+                recovery_hint: "Inspect projection integrity with `anvil-rs doctor`.".to_owned(),
+            })?
+            .len();
+
+        let separator = usize::from(!items.is_empty());
+        let candidate_inner_bytes = items_inner_bytes
+            .saturating_add(separator)
+            .saturating_add(item_json_len);
+
+        let pos = TimelinePosition {
+            seq: row.seq,
+            sub_index: row.sub_index,
+        };
+        let has_more_after_this = fetched_more_than_limit || (idx + 1 < total_candidates);
+        let (candidate_cursor, candidate_stop_reason) = if has_more_after_this {
+            let cursor_token = encode_timeline_cursor(&snapshot, &query.filter, pos)?;
+            let reason = if idx + 1 < total_candidates {
+                TimelineRangeStopReason::ByteBudgetReached
+            } else {
+                TimelineRangeStopReason::ItemLimitReached
+            };
+            (Some(cursor_token), reason)
+        } else {
+            (None, TimelineRangeStopReason::EndOfSnapshot)
+        };
+
+        let envelope_len = empty_page_envelope_len(
+            &snapshot,
+            &query.filter,
+            candidate_cursor.clone(),
+            has_more_after_this,
+            candidate_stop_reason,
+        )?;
+        let exact_candidate_page_bytes = envelope_len.saturating_add(candidate_inner_bytes);
+
+        if exact_candidate_page_bytes > max_encoded_bytes {
+            if items.is_empty() {
+                return Err(TimelineReadError::OversizedEntry {
+                    seq: row.seq,
+                    sub_index: row.sub_index,
+                    event_id: row.event_id,
+                    encoded_bytes: exact_candidate_page_bytes,
+                    max_encoded_bytes,
+                    recovery_hint: format!(
+                        "Increase `max_encoded_bytes` to at least {exact_candidate_page_bytes} (up to {MAX_TIMELINE_RESPONSE_BYTES}) without advancing the cursor."
+                    ),
+                });
+            }
+            // Previously accepted `items` ALREADY verified fit with `ByteBudgetReached` + its `next_cursor`.
+            break;
+        }
+
+        items.push(item);
+        items_inner_bytes = candidate_inner_bytes;
+        accepted_next_cursor = candidate_cursor;
+        accepted_has_more = has_more_after_this;
+        accepted_stop_reason = candidate_stop_reason;
+    }
+
+    let page = TimelinePage {
+        schema_id: TIMELINE_SCHEMA_ID.to_owned(),
+        schema_version: TIMELINE_SCHEMA_VERSION,
+        snapshot,
+        filter: query.filter.clone(),
+        items,
+        next_cursor: accepted_next_cursor,
+        has_more: accepted_has_more,
+        stop_reason: accepted_stop_reason,
+    };
+    let encoded_page_bytes = encode_page_len(&page)?;
+    if encoded_page_bytes > max_encoded_bytes {
+        return Err(TimelineReadError::Unavailable {
+            reason: TimelineUnavailableReason::ProjectionDamaged,
+            detail: format!(
+                "encoded timeline page ({encoded_page_bytes} bytes) exceeded budget ({max_encoded_bytes} bytes)"
+            ),
+            recovery_hint: "Retry with a larger `max_encoded_bytes` budget.".to_owned(),
+        });
+    }
+
+    let items_returned = page.items.len();
+    Ok(TimelinePageOutput {
+        page,
+        encoded_page_bytes,
+        telemetry: TimelineReadTelemetry {
+            indexed_rows_scanned,
+            items_returned,
+            claims_loaded,
+            requirement_revisions_loaded,
+            unrelated_task_payloads_decoded: 0,
+            project_snapshot_constructed: false,
+            items_encoded_bytes: items_inner_bytes.saturating_add(2),
+        },
+    })
+}
+
+fn validate_page_query(query: &TimelinePageQuery) -> Result<(usize, usize), TimelineReadError> {
+    if let Some(generation) = query.filter.generation
+        && generation == 0
+    {
+        return Err(TimelineReadError::InvalidQuery {
+            field: "generation",
+            detail: "claim generation must be >= 1".to_owned(),
+            recovery_hint: "Pass a 1-based claim generation (for example `generation = 1`)."
+                .to_owned(),
+        });
+    }
+
+    let limit = query.limit.unwrap_or(DEFAULT_TIMELINE_LIMIT);
+    if limit == 0 || limit > MAX_TIMELINE_LIMIT {
+        return Err(TimelineReadError::InvalidQuery {
+            field: "limit",
+            detail: format!(
+                "requested limit {limit} is outside permitted range 1..={MAX_TIMELINE_LIMIT}"
+            ),
+            recovery_hint: format!(
+                "Specify a timeline limit between 1 and {MAX_TIMELINE_LIMIT} (default {DEFAULT_TIMELINE_LIMIT})."
+            ),
+        });
+    }
+
+    let max_encoded_bytes = query
+        .max_encoded_bytes
+        .unwrap_or(MAX_TIMELINE_RESPONSE_BYTES);
+    if max_encoded_bytes == 0 || max_encoded_bytes > MAX_TIMELINE_RESPONSE_BYTES {
+        return Err(TimelineReadError::InvalidQuery {
+            field: "max_encoded_bytes",
+            detail: format!(
+                "requested max_encoded_bytes {max_encoded_bytes} is outside permitted range 1..={MAX_TIMELINE_RESPONSE_BYTES}"
+            ),
+            recovery_hint: format!(
+                "Specify `max_encoded_bytes` between 1 and {MAX_TIMELINE_RESPONSE_BYTES}."
+            ),
+        });
+    }
+
+    Ok((limit, max_encoded_bytes))
+}
+
+fn empty_page_envelope_len(
+    snapshot: &TimelineSnapshotAnchor,
+    filter: &TimelineScopeFilter,
+    next_cursor: Option<String>,
+    has_more: bool,
+    stop_reason: TimelineRangeStopReason,
+) -> Result<usize, TimelineReadError> {
+    let skeleton = TimelinePage {
+        schema_id: TIMELINE_SCHEMA_ID.to_owned(),
+        schema_version: TIMELINE_SCHEMA_VERSION,
+        snapshot: snapshot.clone(),
+        filter: filter.clone(),
+        items: Vec::new(),
+        next_cursor,
+        has_more,
+        stop_reason,
+    };
+    encode_page_len(&skeleton)
+}
+
+fn encode_page_len(page: &TimelinePage) -> Result<usize, TimelineReadError> {
+    serde_json::to_vec(page)
+        .map(|buf| buf.len())
+        .map_err(|err| TimelineReadError::Unavailable {
+            reason: TimelineUnavailableReason::ProjectionDamaged,
+            detail: format!("failed to serialize timeline page envelope: {err}"),
+            recovery_hint: "Inspect projection integrity with `anvil-rs doctor`.".to_owned(),
+        })
+}
+
+fn encode_timeline_cursor(
+    snapshot: &TimelineSnapshotAnchor,
+    filter: &TimelineScopeFilter,
+    after: TimelinePosition,
+) -> Result<String, TimelineReadError> {
+    let payload = TimelineCursorPayload {
+        v: TIMELINE_SCHEMA_VERSION,
+        project_id: snapshot.project_id.clone(),
+        history_id: snapshot.history_id.clone(),
+        high_water_seq: snapshot.high_water_seq,
+        high_water_event_id: snapshot.high_water_event_id.clone(),
+        filter: filter.clone(),
+        after,
+    };
+    let canonical =
+        canonical_json_bytes(&payload).map_err(|err| TimelineReadError::Unavailable {
+            reason: TimelineUnavailableReason::ProjectionDamaged,
+            detail: format!("failed to canonicalize timeline cursor payload: {err}"),
+            recovery_hint: "Inspect projection integrity with `anvil-rs doctor`.".to_owned(),
+        })?;
+    let tag = compute_cursor_tag(&canonical);
+    Ok(format!(
+        "{CURSOR_TOKEN_PREFIX}.{}.{}",
+        base64url_encode(&canonical),
+        base64url_encode(&tag),
+    ))
+}
+
+fn decode_timeline_cursor(raw: &str) -> Result<TimelineCursorPayload, TimelineReadError> {
+    if raw.is_empty() || raw.len() > MAX_CURSOR_TOKEN_BYTES {
+        return Err(TimelineReadError::InvalidCursor {
+            kind: TimelineCursorErrorKind::Malformed,
+            detail: format!(
+                "cursor token length ({}) is empty or exceeds {MAX_CURSOR_TOKEN_BYTES} bytes",
+                raw.len()
+            ),
+            recovery_hint:
+                "Omit `cursor` to restart pagination from the beginning of a fresh snapshot."
+                    .to_owned(),
+        });
+    }
+
+    let mut parts = raw.split('.');
+    let prefix = parts.next();
+    let payload_part = parts.next();
+    let tag_part = parts.next();
+    let extra = parts.next();
+    if prefix != Some(CURSOR_TOKEN_PREFIX) || extra.is_some() {
+        return Err(TimelineReadError::InvalidCursor {
+            kind: TimelineCursorErrorKind::Malformed,
+            detail: "cursor token does not match expected `tlc1.<payload>.<tag>` format".to_owned(),
+            recovery_hint: "Pass an unmodified `next_cursor` returned by a previous page, or omit `cursor` to restart.".to_owned(),
+        });
+    }
+    let (Some(payload_b64), Some(tag_b64)) = (payload_part, tag_part) else {
+        return Err(TimelineReadError::InvalidCursor {
+            kind: TimelineCursorErrorKind::Malformed,
+            detail: "cursor token is missing payload or integrity tag".to_owned(),
+            recovery_hint: "Pass an unmodified `next_cursor` returned by a previous page, or omit `cursor` to restart.".to_owned(),
+        });
+    };
+
+    let payload_bytes = base64url_decode(payload_b64).ok_or_else(|| {
+        TimelineReadError::InvalidCursor {
+            kind: TimelineCursorErrorKind::Malformed,
+            detail: "cursor payload is not valid canonical base64url".to_owned(),
+            recovery_hint: "Pass an unmodified `next_cursor` returned by a previous page, or omit `cursor` to restart.".to_owned(),
+        }
+    })?;
+    let tag_bytes = base64url_decode(tag_b64).ok_or_else(|| TimelineReadError::InvalidCursor {
+        kind: TimelineCursorErrorKind::Malformed,
+        detail: "cursor integrity tag is not valid canonical base64url".to_owned(),
+        recovery_hint: "Pass an unmodified `next_cursor` returned by a previous page, or omit `cursor` to restart.".to_owned(),
+    })?;
+    if tag_bytes.len() != CURSOR_TAG_BYTES {
+        return Err(TimelineReadError::InvalidCursor {
+            kind: TimelineCursorErrorKind::Malformed,
+            detail: format!(
+                "cursor integrity tag length is {}, expected {CURSOR_TAG_BYTES}",
+                tag_bytes.len()
+            ),
+            recovery_hint: "Pass an unmodified `next_cursor` returned by a previous page, or omit `cursor` to restart.".to_owned(),
+        });
+    }
+
+    let expected_tag = compute_cursor_tag(&payload_bytes);
+    if !constant_time_eq(&tag_bytes, &expected_tag) {
+        return Err(TimelineReadError::InvalidCursor {
+            kind: TimelineCursorErrorKind::Malformed,
+            detail: "cursor integrity digest verification failed (modified or tampered cursor)"
+                .to_owned(),
+            recovery_hint:
+                "Do not modify continuation tokens; omit `cursor` to restart pagination.".to_owned(),
+        });
+    }
+
+    // Check cursor version first so a validly tagged cursor from another version reports VersionMismatch.
+    let value: serde_json::Value =
+        serde_json::from_slice(&payload_bytes).map_err(|err| TimelineReadError::InvalidCursor {
+            kind: TimelineCursorErrorKind::Malformed,
+            detail: format!("cursor payload is not valid JSON: {err}"),
+            recovery_hint: "Omit `cursor` to restart pagination from a fresh snapshot.".to_owned(),
+        })?;
+    if let Some(version_u64) = value.get("v").and_then(serde_json::Value::as_u64)
+        && version_u64 != u64::from(TIMELINE_SCHEMA_VERSION)
+    {
+        return Err(TimelineReadError::InvalidCursor {
+            kind: TimelineCursorErrorKind::VersionMismatch,
+            detail: format!(
+                "cursor schema version {version_u64} does not match supported version {TIMELINE_SCHEMA_VERSION}"
+            ),
+            recovery_hint: "Restart pagination without the incompatible cursor token.".to_owned(),
+        });
+    }
+
+    let payload: TimelineCursorPayload =
+        serde_json::from_slice(&payload_bytes).map_err(|err| TimelineReadError::InvalidCursor {
+            kind: TimelineCursorErrorKind::Malformed,
+            detail: format!("cursor payload schema invalid: {err}"),
+            recovery_hint: "Omit `cursor` to restart pagination from a fresh snapshot.".to_owned(),
+        })?;
+
+    if payload.v != TIMELINE_SCHEMA_VERSION {
+        return Err(TimelineReadError::InvalidCursor {
+            kind: TimelineCursorErrorKind::VersionMismatch,
+            detail: format!(
+                "cursor schema version {} does not match supported version {TIMELINE_SCHEMA_VERSION}",
+                payload.v
+            ),
+            recovery_hint: "Restart pagination without the incompatible cursor token.".to_owned(),
+        });
+    }
+    if payload.after.seq == 0 || payload.after.seq > payload.high_water_seq {
+        return Err(TimelineReadError::InvalidCursor {
+            kind: TimelineCursorErrorKind::Malformed,
+            detail: format!(
+                "cursor position seq={} is outside pinned snapshot 1..={}",
+                payload.after.seq, payload.high_water_seq
+            ),
+            recovery_hint: "Omit `cursor` to restart pagination from a fresh snapshot.".to_owned(),
+        });
+    }
+
+    Ok(payload)
+}
+
+fn compute_cursor_tag(payload_bytes: &[u8]) -> [u8; CURSOR_TAG_BYTES] {
+    let mut hasher = Sha256::new();
+    hasher.update(DOMAIN_TIMELINE_CURSOR.as_bytes());
+    hasher.update(payload_bytes);
+    let digest = hasher.finalize();
+    let mut out = [0u8; CURSOR_TAG_BYTES];
+    out.copy_from_slice(&digest);
+    out
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&lhs, &rhs) in a.iter().zip(b.iter()) {
+        diff |= lhs ^ rhs;
+    }
+    diff == 0
+}
+
+const B64URL_ALPHABET: &[u8; 64] =
+    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+
+fn base64url_encode(input: &[u8]) -> String {
+    let mut out = String::with_capacity((input.len() * 4).div_ceil(3));
+    let mut idx = 0;
+    while idx + 3 <= input.len() {
+        let n = (u32::from(input[idx]) << 16)
+            | (u32::from(input[idx + 1]) << 8)
+            | u32::from(input[idx + 2]);
+        out.push(B64URL_ALPHABET[((n >> 18) & 0x3f) as usize] as char);
+        out.push(B64URL_ALPHABET[((n >> 12) & 0x3f) as usize] as char);
+        out.push(B64URL_ALPHABET[((n >> 6) & 0x3f) as usize] as char);
+        out.push(B64URL_ALPHABET[(n & 0x3f) as usize] as char);
+        idx += 3;
+    }
+    match input.len() - idx {
+        1 => {
+            let n = u32::from(input[idx]) << 16;
+            out.push(B64URL_ALPHABET[((n >> 18) & 0x3f) as usize] as char);
+            out.push(B64URL_ALPHABET[((n >> 12) & 0x3f) as usize] as char);
+        }
+        2 => {
+            let n = (u32::from(input[idx]) << 16) | (u32::from(input[idx + 1]) << 8);
+            out.push(B64URL_ALPHABET[((n >> 18) & 0x3f) as usize] as char);
+            out.push(B64URL_ALPHABET[((n >> 12) & 0x3f) as usize] as char);
+            out.push(B64URL_ALPHABET[((n >> 6) & 0x3f) as usize] as char);
+        }
+        _ => {}
+    }
+    out
+}
+
+fn base64url_val(byte: u8) -> Option<u8> {
+    match byte {
+        b'A'..=b'Z' => Some(byte - b'A'),
+        b'a'..=b'z' => Some(byte - b'a' + 26),
+        b'0'..=b'9' => Some(byte - b'0' + 52),
+        b'-' => Some(62),
+        b'_' => Some(63),
+        _ => None,
+    }
+}
+
+fn base64url_decode(input: &str) -> Option<Vec<u8>> {
+    let bytes = input.as_bytes();
+    let rem = bytes.len() % 4;
+    if rem == 1 {
+        return None;
+    }
+    let mut out = Vec::with_capacity((bytes.len() / 4) * 3 + rem.saturating_sub(1));
+    let full = bytes.len() - rem;
+    let mut idx = 0;
+    while idx < full {
+        let a = u32::from(base64url_val(bytes[idx])?);
+        let b = u32::from(base64url_val(bytes[idx + 1])?);
+        let c = u32::from(base64url_val(bytes[idx + 2])?);
+        let d = u32::from(base64url_val(bytes[idx + 3])?);
+        let n = (a << 18) | (b << 12) | (c << 6) | d;
+        out.push(((n >> 16) & 0xff) as u8);
+        out.push(((n >> 8) & 0xff) as u8);
+        out.push((n & 0xff) as u8);
+        idx += 4;
+    }
+    match rem {
+        2 => {
+            let a = u32::from(base64url_val(bytes[full])?);
+            let b = u32::from(base64url_val(bytes[full + 1])?);
+            if (b & 0x0f) != 0 {
+                return None; // Non-canonical trailing bits rejected.
+            }
+            let n = (a << 18) | (b << 12);
+            out.push(((n >> 16) & 0xff) as u8);
+        }
+        3 => {
+            let a = u32::from(base64url_val(bytes[full])?);
+            let b = u32::from(base64url_val(bytes[full + 1])?);
+            let c = u32::from(base64url_val(bytes[full + 2])?);
+            if (c & 0x03) != 0 {
+                return None; // Non-canonical trailing bits rejected.
+            }
+            let n = (a << 18) | (b << 12) | (c << 6);
+            out.push(((n >> 16) & 0xff) as u8);
+            out.push(((n >> 8) & 0xff) as u8);
+        }
+        _ => {}
+    }
+    Some(out)
 }

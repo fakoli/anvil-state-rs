@@ -68,8 +68,9 @@ pub use store::{
     task_has_passing_local_check_results_on_conn,
 };
 pub use timeline::{
-    TimelineCursorErrorKind, TimelinePosition, TimelineRangeQuery, TimelineRangeResult,
-    TimelineRangeStopReason, TimelineReadError, TimelineReadTelemetry, TimelineScopeFilter,
-    TimelineSnapshotAnchor, TimelineUnavailableReason, read_timeline_range_readonly,
-    read_timeline_range_readonly_with_timeout,
+    TimelineCursorErrorKind, TimelinePage, TimelinePageOutput, TimelinePageQuery, TimelinePosition,
+    TimelineRangeQuery, TimelineRangeResult, TimelineRangeStopReason, TimelineReadError,
+    TimelineReadTelemetry, TimelineScopeFilter, TimelineSnapshotAnchor, TimelineUnavailableReason,
+    read_timeline_page_readonly, read_timeline_page_readonly_with_timeout,
+    read_timeline_range_readonly, read_timeline_range_readonly_with_timeout,
 };
