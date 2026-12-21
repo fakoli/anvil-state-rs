@@ -431,7 +431,7 @@ impl AnvilMcpServer {
 
     #[tool(
         name = "get_task",
-        description = "Inspect checks, dependencies, and active claim for one task.",
+        description = "Inspect checks, dependencies, active claim, or optional scoped delivery timeline for one task.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn get_task(&self, Parameters(params): Parameters<GetTaskParams>) -> CallToolResult {
