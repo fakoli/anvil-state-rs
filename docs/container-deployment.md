@@ -12,6 +12,12 @@ mkdir -p deploy/workspaces
 docker compose -f deploy/compose.yml up -d
 ```
 
+To pull a published multi-architecture image from GitHub Container Registry instead of building locally, substitute a published release tag (`vX.Y.Z` or `X.Y.Z`, published starting after `v0.1.0`):
+
+```bash
+docker pull ghcr.io/fakoli/anvil-state-rs:vX.Y.Z
+```
+
 Verify container health and open the Workbench at `http://127.0.0.1:8780`:
 
 ```bash

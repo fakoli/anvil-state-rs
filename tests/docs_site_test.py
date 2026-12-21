@@ -382,6 +382,20 @@ class DocsSiteTests(unittest.TestCase):
         # Negative fixture: list immediately following prose without a blank line fails.
         self.assertEqual(check_markdown_list_blank_lines("Intro:\n- item 1\n- item 2\n"), [2])
 
+    def test_markdown_figure_images_resolve_to_nonempty_assets(self) -> None:
+        published = _published_markdown_files(REPO_ROOT)
+        missing: list[str] = []
+        figure_img_re = re.compile(r"!\[[^\]]*\]\(([^)\s]+)\)")
+        for page in published:
+            text = page.read_text(encoding="utf-8")
+            for target in figure_img_re.findall(text):
+                if re.match(r"https?://", target):
+                    continue
+                resolved = (page.parent / target).resolve()
+                if not resolved.is_file() or resolved.stat().st_size == 0:
+                    missing.append(f"{page.relative_to(REPO_ROOT).as_posix()} -> {target}")
+        self.assertEqual(missing, [], f"Broken or empty Markdown image references: {missing}")
+
     def test_typography_and_grid_css_contract(self) -> None:
         for css_name in ("anvil.css", "home.css"):
             css = (DOCS_DIR / "stylesheets" / css_name).read_text(encoding="utf-8")
