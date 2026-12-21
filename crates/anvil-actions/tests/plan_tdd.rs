@@ -2239,6 +2239,7 @@ Verify R2-F001, R2-F002, and R2-F003 invariants.
                 title: None,
                 description: None,
                 priority: None,
+                task_type: None,
                 acceptance_criteria: None,
                 verification_commands: None,
                 conflict_files: None,

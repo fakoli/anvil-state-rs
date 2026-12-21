@@ -794,6 +794,7 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
             if data.title.is_none()
                 && data.description.is_none()
                 && data.priority.is_none()
+                && data.task_type.is_none()
                 && data.acceptance_criteria.is_none()
                 && data.verification_commands.is_none()
                 && data.conflict_files.is_none()
@@ -835,6 +836,7 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
                 cur_title,
                 cur_description,
                 cur_priority,
+                cur_task_type,
                 cur_revision,
                 cur_status_str,
                 cur_criteria_json,
@@ -846,7 +848,7 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
                 cur_resubmit_rev,
             ) = tx
                 .query_row(
-                    "SELECT title, description, priority, revision, status,
+                    "SELECT title, description, priority, task_type, revision, status,
                             acceptance_criteria_json, verification_contract_json,
                             depends_on_json, conflict_files_json, active_claim_id,
                             approved_prd_revision, resubmission_required_revision
@@ -857,15 +859,16 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
                             r.get::<_, String>(0)?,
                             r.get::<_, String>(1)?,
                             r.get::<_, String>(2)?,
-                            r.get::<_, i64>(3)?,
-                            r.get::<_, String>(4)?,
+                            r.get::<_, String>(3)?,
+                            r.get::<_, i64>(4)?,
                             r.get::<_, String>(5)?,
                             r.get::<_, String>(6)?,
                             r.get::<_, String>(7)?,
                             r.get::<_, String>(8)?,
-                            r.get::<_, Option<String>>(9)?,
-                            r.get::<_, Option<i64>>(10)?,
+                            r.get::<_, String>(9)?,
+                            r.get::<_, Option<String>>(10)?,
                             r.get::<_, Option<i64>>(11)?,
+                            r.get::<_, Option<i64>>(12)?,
                         ))
                     },
                 )
@@ -923,6 +926,10 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
             let new_priority: &str = match data.priority {
                 Some(p) => p.as_str(),
                 None => cur_priority.as_str(),
+            };
+            let new_task_type: &str = match data.task_type {
+                Some(t) => t.as_str(),
+                None => cur_task_type.as_str(),
             };
 
             let (effective_criteria, new_criteria_json) = match &data.acceptance_criteria {
@@ -1022,6 +1029,7 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
                      SET title = ?1,
                          description = ?2,
                          priority = ?3,
+                         task_type = ?14,
                          revision = ?4,
                          status = CASE WHEN status = 'needs_review' THEN 'in_progress' ELSE status END,
                          acceptance_criteria_json = ?5,
@@ -1049,6 +1057,7 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
                         &ts_str,
                         data.task_id.as_str(),
                         prev_rev_i64,
+                        new_task_type,
                     ],
                 )?
             } else if is_unclaimed_blocked_prd_revision {
@@ -1057,6 +1066,7 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
                      SET title = ?1,
                          description = ?2,
                          priority = ?3,
+                         task_type = ?13,
                          revision = ?4,
                          acceptance_criteria_json = ?5,
                          verification_contract_json = ?6,
@@ -1082,6 +1092,7 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
                         &ts_str,
                         data.task_id.as_str(),
                         prev_rev_i64,
+                        new_task_type,
                     ],
                 )?
             } else {
@@ -1090,6 +1101,7 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
                      SET title = ?1,
                          description = ?2,
                          priority = ?3,
+                         task_type = ?13,
                          revision = ?4,
                          acceptance_criteria_json = ?5,
                          verification_contract_json = ?6,
@@ -1115,6 +1127,7 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
                         &ts_str,
                         data.task_id.as_str(),
                         prev_rev_i64,
+                        new_task_type,
                     ],
                 )?
             };

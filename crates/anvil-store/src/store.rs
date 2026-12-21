@@ -1622,6 +1622,7 @@ impl Store {
                 title,
                 description,
                 priority: input.priority,
+                task_type: None,
                 acceptance_criteria,
                 verification_commands,
                 conflict_files,

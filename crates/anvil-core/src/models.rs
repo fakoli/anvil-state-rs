@@ -1493,6 +1493,10 @@ pub struct TaskRevisedData {
     /// Updated task priority, if changed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub priority: Option<TaskPriority>,
+    /// Updated task category, if changed (`v0.7-central-hub:T005`, `F007`; omitted when `None` to
+    /// preserve historical canonical `EventId` byte parity).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_type: Option<crate::prd_parser::TaskType>,
     /// Updated acceptance criteria list, if changed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub acceptance_criteria: Option<Vec<String>>,

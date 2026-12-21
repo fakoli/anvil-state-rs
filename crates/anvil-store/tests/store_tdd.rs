@@ -4215,6 +4215,7 @@ fn task_revised_rejects_stale_cas_non_editable_statuses_and_invalid_inputs() {
             title: Some("Forged gap".to_owned()),
             description: None,
             priority: None,
+            task_type: None,
             acceptance_criteria: None,
             verification_commands: None,
             conflict_files: None,

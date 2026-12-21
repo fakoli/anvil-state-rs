@@ -451,6 +451,7 @@ fn plan_parsed_with_expected_revision(
             )?;
             let title_changed = existing.title != input.title;
             let priority_changed = existing.priority != priority;
+            let task_type_changed = existing.task_type != task_type;
             let criteria_changed = existing.acceptance_criteria != input.acceptance_criteria;
             let commands_changed =
                 existing.verification_contract.required_commands != effective_commands;
@@ -458,6 +459,7 @@ fn plan_parsed_with_expected_revision(
             let files_changed = existing.conflict_files != input.conflict_files;
             let spec_changed = title_changed
                 || priority_changed
+                || task_type_changed
                 || criteria_changed
                 || commands_changed
                 || deps_changed
@@ -487,6 +489,7 @@ fn plan_parsed_with_expected_revision(
                     title: title_changed.then_some(input.title),
                     description: None,
                     priority: priority_changed.then_some(priority),
+                    task_type: task_type_changed.then_some(task_type),
                     acceptance_criteria: criteria_changed.then_some(input.acceptance_criteria),
                     verification_commands: commands_changed.then_some(effective_commands),
                     conflict_files: files_changed.then_some(input.conflict_files),
@@ -509,6 +512,7 @@ fn plan_parsed_with_expected_revision(
                     title: title_changed.then_some(input.title),
                     description: None,
                     priority: priority_changed.then_some(priority),
+                    task_type: task_type_changed.then_some(task_type),
                     acceptance_criteria: criteria_changed.then_some(input.acceptance_criteria),
                     verification_commands: commands_changed.then_some(effective_commands),
                     conflict_files: files_changed.then_some(input.conflict_files),

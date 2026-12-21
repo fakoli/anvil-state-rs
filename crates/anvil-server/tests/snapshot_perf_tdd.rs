@@ -542,6 +542,7 @@ fn seed_large_log_store(store: &Store, actor: &ActorId, target_events: u64) -> (
                 title: None,
                 description: Some(format!("Revision round {round} details for {tid}")),
                 priority: None,
+                task_type: None,
                 acceptance_criteria: None,
                 verification_commands: None,
                 conflict_files: None,

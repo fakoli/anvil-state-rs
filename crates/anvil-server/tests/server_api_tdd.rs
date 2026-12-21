@@ -12734,4 +12734,124 @@ Keep this task.
         vec![removed_tid],
         "withdrawn tasks must be returned in pruned_task_ids"
     );
+
+    // F007 regression: type-only PRD revision (`feature` -> `bugfix` on T001) persists through
+    // TaskRevisedData and reflects in Hub show, list, and packet.
+    let prd_v3_type_only = prd_v2.replace("**Type:** feature", "**Type:** bugfix");
+    // In prd_v2 T001 was already `feature` (was `bugfix` in prd_v1, revised to `feature` in prd_v2).
+    // Assert prd_v2 revised T001 back to `feature`, then prd_v3 type-only revises it to `bugfix`!
+    let (_, show_v2): (_, HubTaskShowResponseV2) = read_json(
+        router
+            .clone()
+            .oneshot(hub_get_req(
+                &format!("{base}/tasks/{kept_tid}"),
+                Some(HUB_TEST_API_KEY),
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(
+        show_v2.task.task_type,
+        TaskType::Feature,
+        "rev 2 changed T001 from bugfix to feature"
+    );
+
+    let (st_p3, _): (_, HubPrdParseResponseV2) = read_json(
+        router
+            .clone()
+            .oneshot(hub_post_req(
+                &format!("{base}/prds/plan-reg/parse"),
+                Some(HUB_TEST_API_KEY),
+                &json!({
+                    "actor": "owner",
+                    "host": { "host_id": "hub-node" },
+                    "markdown": prd_v3_type_only
+                }),
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st_p3, StatusCode::OK);
+
+    let (st_a3, _): (_, HubPrdApproveResponseV2) = read_json(
+        router
+            .clone()
+            .oneshot(hub_post_req(
+                &format!("{base}/prds/plan-reg/approve"),
+                Some(HUB_TEST_API_KEY),
+                &json!({
+                    "actor": "owner",
+                    "host": { "host_id": "hub-node" },
+                    "action": "approve"
+                }),
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st_a3, StatusCode::OK);
+
+    let (st_plan3, _): (_, HubPlanResponseV2) = read_json(
+        router
+            .clone()
+            .oneshot(hub_post_req(
+                &format!("{base}/prds/plan-reg/plan"),
+                Some(HUB_TEST_API_KEY),
+                &json!({
+                    "actor": "owner",
+                    "host": { "host_id": "hub-node" },
+                    "prune_force": false
+                }),
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st_plan3, StatusCode::OK);
+
+    let (_, show_v3): (_, HubTaskShowResponseV2) = read_json(
+        router
+            .clone()
+            .oneshot(hub_get_req(
+                &format!("{base}/tasks/{kept_tid}"),
+                Some(HUB_TEST_API_KEY),
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(show_v3.task.task_type, TaskType::Bugfix);
+
+    let (_, list_v3): (_, HubTaskListResponseV2) = read_json(
+        router
+            .clone()
+            .oneshot(hub_get_req(
+                &format!("{base}/tasks"),
+                Some(HUB_TEST_API_KEY),
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert!(
+        list_v3
+            .tasks
+            .iter()
+            .any(|t| t.id == kept_tid && t.task_type == TaskType::Bugfix)
+    );
+
+    let (_, pkt_v3): (_, HubPacketResponseV2) = read_json(
+        router
+            .clone()
+            .oneshot(hub_get_req(
+                &format!("{base}/tasks/{kept_tid}/packet"),
+                Some(HUB_TEST_API_KEY),
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(pkt_v3.task.task_type, TaskType::Bugfix);
 }
