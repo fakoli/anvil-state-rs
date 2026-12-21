@@ -10,6 +10,8 @@ description = "Built-in rmcp 3.12 stdio MCP server with shared CLI actions for A
 anvil-actions.workspace = true
 anvil-core.workspace = true
 anvil-git.workspace = true
+anvil-protocol.workspace = true
+anvil-remote.workspace = true
 anvil-store.workspace = true
 rmcp.workspace = true
 serde.workspace = true
@@ -21,6 +23,7 @@ tokio.workspace = true
 libc.workspace = true
 
 [dev-dependencies]
+anvil-server.workspace = true
 tempfile.workspace = true
 
 [lints]

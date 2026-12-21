@@ -206,10 +206,35 @@ fn inspect_repo_config_for_hub_overrides(
     let checker = GitProvenanceChecker;
     let mut merged = ConfigLayer::default();
     for path in candidates {
-        if !path.exists() {
-            continue;
+        if let Some(dot_dir) = path.parent() {
+            match std::fs::symlink_metadata(dot_dir) {
+                Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
+                    return Err(CliError::InvalidStateRoot(format!(
+                        "refusing symlinked or non-directory state root: {}",
+                        dot_dir.display()
+                    )));
+                }
+                Ok(_) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err) => return Err(err.into()),
+            }
         }
-        let layer = load_config_layer_from_path(&path, YamlLimits::default())?;
+        match std::fs::symlink_metadata(&path) {
+            Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
+                return Err(CliError::InvalidStateRoot(format!(
+                    "refusing symlinked or non-regular config file: {}",
+                    path.display()
+                )));
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(err.into()),
+        }
+        let layer = match load_config_layer_from_path(&path, YamlLimits::default()) {
+            Ok(layer) => layer,
+            // Defer non-hub local YAML errors to local workspace resolution when Hub mode is off.
+            Err(_) => continue,
+        };
         let mut hub_keys = Vec::new();
         if layer.server.is_some() {
             hub_keys.push("server".to_owned());

@@ -136,6 +136,19 @@ pub fn handle_mcp(args: McpArgs, global: &GlobalOpts) -> CommandOutput {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned),
+        server: global
+            .server
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned),
+        api_key_file: global.api_key_file.clone(),
+        host_id: global
+            .host_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned),
         ..McpServerConfig::default()
     };
 
@@ -149,7 +162,7 @@ pub fn handle_mcp(args: McpArgs, global: &GlobalOpts) -> CommandOutput {
     });
 
     let rt = match tokio::runtime::Builder::new_current_thread()
-        .enable_time()
+        .enable_all()
         .build()
     {
         Ok(rt) => rt,

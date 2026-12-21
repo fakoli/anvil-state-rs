@@ -2296,3 +2296,177 @@ Prove CLI and MCP serve byte-identical approved packets with requirements and ea
 
     assert_eq!(mcp.shutdown_cleanly(), (String::new(), String::new()));
 }
+
+#[test]
+fn stdio_mcp_binary_forwards_hub_mode_over_real_pipes_and_fails_closed_without_local_state() {
+    use std::net::{Ipv4Addr, SocketAddr, TcpListener};
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::mpsc;
+    use std::thread;
+
+    use anvil_core::{ActorId, EvidenceGatePolicy, ProjectId, Timestamp};
+    use anvil_server::{AnvilServer, ApiKeySecret, EnrolledRepository, ServerConfig, WebAuthMode};
+    use anvil_store::Store;
+
+    let _guard = STDIO_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let api_key = "anvil_stdio_mcp_hub_key_0123456789abcdef012345";
+
+    let tmp = TempDir::new().unwrap();
+    let hub_repo = tmp.path().join("hub-repo");
+    let hub_state = tmp.path().join("hub-state");
+    fs::create_dir_all(&hub_repo).unwrap();
+    fs::create_dir_all(&hub_state).unwrap();
+    let store = Store::init(
+        &hub_state,
+        ProjectId::new("stdio-hub").unwrap(),
+        "Stdio Hub".to_owned(),
+        ActorId::new("hub-init").unwrap(),
+        Timestamp::now(),
+        EvidenceGatePolicy::default(),
+    )
+    .unwrap();
+    drop(store);
+    fs::write(
+        hub_state.join("config.yaml"),
+        "hub_project: stdio-hub-app\n",
+    )
+    .unwrap();
+
+    let enrolled = EnrolledRepository::new("Stdio Hub", hub_repo, hub_state, "stdio-hub");
+    let mut cfg = ServerConfig::loopback(tmp.path().join("hub-settings.yaml"));
+    cfg.auth_mode = WebAuthMode::ApiKey;
+    cfg.api_key = Some(ApiKeySecret::new(api_key).unwrap());
+    cfg.allow_writes = true;
+    cfg.actor = Some(ActorId::new("hub-operator").unwrap());
+    cfg.repositories = vec![enrolled];
+    cfg.enable_fs_watcher = false;
+
+    let (addr_tx, addr_rx) = mpsc::channel::<SocketAddr>();
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let srv_thread = thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            let bound = AnvilServer::new(cfg).unwrap().bind().await.unwrap();
+            addr_tx.send(bound.local_addr()).unwrap();
+            bound
+                .serve_with_graceful_shutdown(async move {
+                    shutdown_rx.await.ok();
+                })
+                .await
+                .unwrap();
+        });
+    });
+    let hub_origin = format!("http://127.0.0.1:{}", addr_rx.recv().unwrap().port());
+
+    let sat_home = tmp.path().join("sat-home");
+    let sat_repo = tmp.path().join("sat-repo");
+    fs::create_dir_all(&sat_home).unwrap();
+    fs::create_dir_all(&sat_repo).unwrap();
+    fs::write(sat_repo.join("README.md"), "# Stdio Satellite\n").unwrap();
+
+    let key_file = sat_home.join(".anvil-rs").join("hub.key");
+    fs::create_dir_all(key_file.parent().unwrap()).unwrap();
+    fs::write(&key_file, format!("{api_key}\n")).unwrap();
+    #[cfg(unix)]
+    fs::set_permissions(&key_file, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::write(
+        sat_home.join(".anvil-rs").join("config.yaml"),
+        "hub_project: stdio-hub-app\n",
+    )
+    .unwrap();
+
+    let home_str = sat_home.to_str().unwrap();
+    let repo_str = sat_repo.to_str().unwrap();
+    let key_str = key_file.to_str().unwrap();
+
+    // 1. Live Hub mode over real stdio pipes (`anvil-rs --server ... mcp`).
+    let mut mcp = StdioMcpProcess::spawn(
+        &[
+            "--cwd",
+            repo_str,
+            "--server",
+            &hub_origin,
+            "--api-key-file",
+            key_str,
+            "--host-id",
+            "stdio-sat-1",
+            "--actor",
+            "alice",
+            "mcp",
+        ],
+        &[("HOME", home_str), ("USERPROFILE", home_str)],
+        false,
+    );
+
+    let (status_data, _) = mcp.call_ok_timed("status", json!({}));
+    assert_eq!(status_data["mode"], "hub");
+    assert_eq!(status_data["project_key"], "stdio-hub-app");
+    assert_eq!(status_data["host_id"], "stdio-sat-1");
+
+    let (added, _) = mcp.call_ok_timed(
+        "add_task",
+        json!({
+            "title": "Stdio Hub Task",
+            "check": "test -f README.md"
+        }),
+    );
+    let task_id = added["task_id"].as_str().unwrap().to_owned();
+
+    let (listed, _) = mcp.call_ok_timed("list_tasks", json!({}));
+    assert_eq!(listed["total"], 1);
+
+    let (claimed, _) = mcp.call_ok_timed("claim", json!({ "task_id": task_id }));
+    assert_eq!(claimed["host_id"], "stdio-sat-1");
+    let claim_id = claimed["claim_id"].as_str().unwrap().to_owned();
+
+    let (pkt, _) = mcp.call_ok_timed("get_packet", json!({ "task_id": task_id }));
+    assert!(pkt["markdown"].as_str().unwrap().contains("Stdio Hub Task"));
+
+    let (released, _) = mcp.call_ok_timed(
+        "release",
+        json!({ "claim_id": claim_id, "reason": "stdio test release" }),
+    );
+    assert_eq!(released["status"], "ready");
+
+    assert_eq!(mcp.shutdown_cleanly(), (String::new(), String::new()));
+
+    // 2. Unreachable Hub fails closed over real stdio pipes with hub_unreachable + recovery_hint.
+    let closed = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let dead_origin = format!("http://127.0.0.1:{}", closed.local_addr().unwrap().port());
+    drop(closed);
+
+    let mut mcp_dead = StdioMcpProcess::spawn(
+        &[
+            "--cwd",
+            repo_str,
+            "--server",
+            &dead_origin,
+            "--api-key-file",
+            key_str,
+            "mcp",
+        ],
+        &[("HOME", home_str), ("USERPROFILE", home_str)],
+        false,
+    );
+    let (raw_err, _) = mcp_dead.call_raw_timed("status", json!({}));
+    assert_eq!(raw_err["result"]["isError"], true, "raw_err={raw_err}");
+    let err_payload = &raw_err["result"]["structuredContent"]["error"];
+    assert_eq!(err_payload["code"], "hub_unreachable");
+    assert!(
+        err_payload["recovery_hint"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty())
+    );
+    assert_eq!(mcp_dead.shutdown_cleanly(), (String::new(), String::new()));
+
+    shutdown_tx.send(()).ok();
+    srv_thread.join().ok();
+
+    assert!(!sat_repo.join(".anvil-rs").exists());
+    assert!(!sat_home.join(".anvil-rs").join("workspaces").exists());
+}
