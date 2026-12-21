@@ -12,6 +12,7 @@ mod projection;
 pub mod schema;
 pub mod snapshot;
 pub mod store;
+pub mod timeline;
 
 pub use anvil_core::claim_paths_overlap;
 pub use backup::{
@@ -65,4 +66,10 @@ pub use store::{
     STATE_LOCK_FILENAME, Store, StoreHealthInspection, TransitionTaskInput,
     inspect_store_health_readonly, prd_prerequisite_graph_on_conn,
     task_has_passing_local_check_results_on_conn,
+};
+pub use timeline::{
+    TimelineCursorErrorKind, TimelinePosition, TimelineRangeQuery, TimelineRangeResult,
+    TimelineRangeStopReason, TimelineReadError, TimelineReadTelemetry, TimelineScopeFilter,
+    TimelineSnapshotAnchor, TimelineUnavailableReason, read_timeline_range_readonly,
+    read_timeline_range_readonly_with_timeout,
 };
