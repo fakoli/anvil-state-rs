@@ -9,6 +9,8 @@ performs strictly read-only, offline integrity checks on:
 - CLI/MCP parity and strict site build contracts
 - desktop (1280x800) and mobile (390x844) browser sign-off bound to the exact
   current site tree hash
+- optional `--readiness FILE` live-retirement readiness gate evaluation bound to
+  the exact manifest SHA-256 digest
 """
 
 from __future__ import annotations
@@ -32,6 +34,8 @@ MIN_CLEAN_OPERATION_DAYS = 14
 FORBIDDEN_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("personal Linux home path", re.compile(r"/home/")),
     ("personal macOS home path", re.compile(r"/Users/")),
+    ("private host /data/ path", re.compile(r"/data/")),
+    ("private infra repo name", re.compile(r"\bfakoli-lab/ai-infra\b", re.IGNORECASE)),
     ("tailnet IP", re.compile(r"\b100\.64\.\d+\.\d+\b")),
     ("tailnet domain", re.compile(r"\.ts\.net\b")),
     ("literal localhost", re.compile(r"\blocalhost\b")),
@@ -103,7 +107,11 @@ def compute_site_tree_sha256(repo_root: Path) -> str:
     return hasher.hexdigest()
 
 
-def evaluate_readiness(readiness: Any) -> list[str]:
+def evaluate_readiness(
+    readiness: Any,
+    *,
+    expected_manifest_sha256: str | None = None,
+) -> list[str]:
     """Validate live-retirement readiness gates. Returns blocking error messages."""
     errors: list[str] = []
     if not isinstance(readiness, dict):
@@ -138,6 +146,11 @@ def evaluate_readiness(readiness: Any) -> list[str]:
     approved_hash = readiness.get("approved_manifest_sha256")
     if not isinstance(approved_hash, str) or not re.fullmatch(r"[0-9a-f]{64}", approved_hash):
         errors.append("approved_manifest_sha256 must be a 64-char hex SHA-256 digest")
+    elif expected_manifest_sha256 is not None and approved_hash != expected_manifest_sha256:
+        errors.append(
+            f"approved_manifest_sha256 mismatch: expected {expected_manifest_sha256}, "
+            f"got {approved_hash}"
+        )
 
     return errors
 
@@ -151,30 +164,36 @@ def _scan_text_hygiene(rel_path: str, text: str) -> list[str]:
     return issues
 
 
-def _git_is_ancestor(repo_root: Path, commit_sha: str) -> bool:
-    proc = subprocess.run(
-        ["git", "-C", str(repo_root), "merge-base", "--is-ancestor", commit_sha, "HEAD"],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    return proc.returncode == 0
+def _git_is_ancestor(repo_root: Path, commit_sha: str) -> tuple[bool, str | None]:
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(repo_root), "merge-base", "--is-ancestor", commit_sha, "HEAD"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except OSError as exc:
+        return False, f"unable to invoke git to verify commit {commit_sha}: {exc}"
+    if proc.returncode != 0:
+        return False, f"evidence_bindings.hub_t010_commit {commit_sha} is not an ancestor of HEAD"
+    return True, None
 
 
 def verify_bundle(
     repo_root: Path = REPO_ROOT,
     *,
     manifest_path: Path | None = None,
-    check_git_commit: bool = True,
 ) -> list[str]:
     """Verify staged retirement artifacts, evidence bindings, and hygiene offline."""
     errors: list[str] = []
-    mpath = manifest_path or (repo_root / "packaging" / "retirement" / "manifest.json")
+    mpath = (manifest_path or (repo_root / "packaging" / "retirement" / "manifest.json")).resolve()
     if not mpath.is_file():
         return [f"missing retirement manifest: {mpath}"]
 
+    manifest_text = mpath.read_text(encoding="utf-8")
+    errors.extend(_scan_text_hygiene("packaging/retirement/manifest.json", manifest_text))
     try:
-        manifest = json.loads(mpath.read_text(encoding="utf-8"))
+        manifest = json.loads(manifest_text)
     except json.JSONDecodeError as exc:
         return [f"invalid JSON in {mpath}: {exc}"]
 
@@ -187,7 +206,7 @@ def verify_bundle(
     if manifest.get("live_mutations_executed") is not False:
         errors.append("manifest must set live_mutations_executed=false (staging grants no live authority)")
 
-    # 2. Verify staged artifact hashes and required files.
+    # 2. Verify staged artifact hashes, hygiene, and required files.
     artifacts = manifest.get("artifacts")
     if not isinstance(artifacts, list) or not artifacts:
         errors.append("manifest.artifacts must be a non-empty list")
@@ -228,14 +247,14 @@ def verify_bundle(
     if ai_patch.is_file():
         ai_text = ai_patch.read_text(encoding="utf-8")
         for needle in (
-            "modern/config/websites.json",
-            "modern/scripts/anvil_docs_build.py",
-            "modern/scripts/website_host.py",
+            "config/websites.json",
+            "scripts/anvil_docs_build.py",
+            "scripts/website_host.py",
             "https://github.com/fakoli/anvil-state-rs.git",
             "'anvilstate.com': 'getting-started/'",
         ):
             if needle not in ai_text:
-                errors.append(f"ai-infra cutover patch missing required content: {needle}")
+                errors.append(f"site cutover patch missing required content: {needle}")
 
     py_patch = repo_root / "packaging" / "retirement" / "anvil-python-retirement.patch"
     if py_patch.is_file():
@@ -255,7 +274,6 @@ def verify_bundle(
     runbook = repo_root / "docs" / "retirement-runbook.md"
     if runbook.is_file():
         rb_text = runbook.read_text(encoding="utf-8")
-        errors.extend(_scan_text_hygiene("docs/retirement-runbook.md", rb_text))
         for needle in (
             "no authority",
             "install.sh",
@@ -264,6 +282,7 @@ def verify_bundle(
             "14",
             "rollback",
             "getting-started/",
+            "re-hashed",
         ):
             if needle.lower() not in rb_text.lower():
                 errors.append(f"docs/retirement-runbook.md missing required topic: {needle}")
@@ -279,8 +298,10 @@ def verify_bundle(
     hub_commit = evidence.get("hub_t010_commit")
     if not isinstance(hub_commit, str) or not re.fullmatch(r"[0-9a-f]{40}", hub_commit):
         errors.append(f"evidence_bindings.hub_t010_commit must be a 40-char hex SHA (got {hub_commit!r})")
-    elif check_git_commit and not _git_is_ancestor(repo_root, hub_commit):
-        errors.append(f"evidence_bindings.hub_t010_commit {hub_commit} is not an ancestor of HEAD")
+    else:
+        ok_ancestor, git_err = _git_is_ancestor(repo_root, hub_commit)
+        if not ok_ancestor and git_err:
+            errors.append(git_err)
 
     for rel_key in ("hub_t010_test_target", "hub_t010_doc", "cli_mcp_parity_test", "site_build_test"):
         rel_val = evidence.get(rel_key)
@@ -322,6 +343,14 @@ def verify_bundle(
     return errors
 
 
+def _format_manifest_display_path(manifest_path: Path, repo_root: Path = REPO_ROOT) -> str:
+    resolved = manifest_path.resolve()
+    root_resolved = repo_root.resolve()
+    if resolved.is_relative_to(root_resolved):
+        return resolved.relative_to(root_resolved).as_posix()
+    return str(resolved)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -329,6 +358,12 @@ def main(argv: list[str] | None = None) -> int:
         type=Path,
         default=DEFAULT_MANIFEST_PATH,
         help="Path to packaging/retirement/manifest.json",
+    )
+    parser.add_argument(
+        "--readiness",
+        type=Path,
+        default=None,
+        help="Optional path to operator readiness JSON evaluated against the manifest SHA-256",
     )
     parser.add_argument(
         "--print-site-sha",
@@ -341,7 +376,29 @@ def main(argv: list[str] | None = None) -> int:
         print(compute_site_tree_sha256(REPO_ROOT))
         return 0
 
-    errors = verify_bundle(REPO_ROOT, manifest_path=args.manifest)
+    resolved_manifest = args.manifest.resolve()
+    errors = verify_bundle(REPO_ROOT, manifest_path=resolved_manifest)
+
+    readiness_checked = False
+    if args.readiness is not None:
+        readiness_checked = True
+        readiness_path = args.readiness.resolve()
+        if not readiness_path.is_file():
+            errors.append(f"missing readiness file: {readiness_path}")
+        else:
+            try:
+                readiness_data = json.loads(readiness_path.read_text(encoding="utf-8"))
+            except json.JSONDecodeError as exc:
+                errors.append(f"invalid JSON in {readiness_path}: {exc}")
+            else:
+                expected_sha = sha256_file(resolved_manifest) if resolved_manifest.is_file() else None
+                errors.extend(
+                    evaluate_readiness(
+                        readiness_data,
+                        expected_manifest_sha256=expected_sha,
+                    )
+                )
+
     if errors:
         for err in errors:
             print(f"ERROR: {err}", file=sys.stderr)
@@ -351,8 +408,10 @@ def main(argv: list[str] | None = None) -> int:
         json.dumps(
             {
                 "ok": True,
-                "manifest": str(args.manifest.relative_to(REPO_ROOT)),
+                "manifest": _format_manifest_display_path(resolved_manifest, REPO_ROOT),
+                "manifest_sha256": sha256_file(resolved_manifest),
                 "site_tree_sha256": compute_site_tree_sha256(REPO_ROOT),
+                "readiness_checked": readiness_checked,
                 "human_approval_required": True,
                 "live_mutations_executed": False,
             },

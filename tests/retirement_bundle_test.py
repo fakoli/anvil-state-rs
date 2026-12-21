@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import copy
+import io
 import json
-import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -21,6 +22,78 @@ class RetirementBundleTests(unittest.TestCase):
     def test_real_staged_bundle_passes_offline_verification(self) -> None:
         errors = vrb.verify_bundle(REPO_ROOT)
         self.assertEqual(errors, [], f"Expected zero errors, got: {errors}")
+
+    def test_cli_accepts_relative_and_external_manifest_paths_and_enforces_readiness(self) -> None:
+        manifest_path = REPO_ROOT / "packaging" / "retirement" / "manifest.json"
+        manifest_sha = vrb.sha256_file(manifest_path)
+
+        # Relative --manifest path must succeed without ValueError.
+        out = io.StringIO()
+        err = io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            rc = vrb.main(["--manifest", "packaging/retirement/manifest.json"])
+        self.assertEqual(rc, 0, err.getvalue())
+        payload = json.loads(out.getvalue())
+        self.assertEqual(payload["manifest"], "packaging/retirement/manifest.json")
+        self.assertEqual(payload["manifest_sha256"], manifest_sha)
+        self.assertFalse(payload["readiness_checked"])
+
+        # External --manifest path and valid --readiness JSON bound to manifest SHA-256.
+        with tempfile.TemporaryDirectory() as td:
+            ext_manifest = Path(td) / "manifest.json"
+            ext_manifest.write_text(manifest_path.read_text(encoding="utf-8"), encoding="utf-8")
+            readiness_file = Path(td) / "readiness.json"
+            readiness_file.write_text(
+                json.dumps(
+                    {
+                        "verified_rust_install_channels": {
+                            "install_sh": True,
+                            "install_ps1": True,
+                            "ghcr_image": True,
+                        },
+                        "clean_operation_days": 14,
+                        "intervening_rollbacks": 0,
+                        "backups_preserved": True,
+                        "owner_payload_approved": True,
+                        "approved_manifest_sha256": manifest_sha,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            out2 = io.StringIO()
+            err2 = io.StringIO()
+            with redirect_stdout(out2), redirect_stderr(err2):
+                rc2 = vrb.main(["--manifest", str(ext_manifest), "--readiness", str(readiness_file)])
+            self.assertEqual(rc2, 0, err2.getvalue())
+            payload2 = json.loads(out2.getvalue())
+            self.assertTrue(payload2["readiness_checked"])
+            self.assertEqual(payload2["manifest"], str(ext_manifest.resolve()))
+
+            # Mismatched approved_manifest_sha256 must fail closed.
+            bad_readiness = Path(td) / "bad_readiness.json"
+            bad_readiness.write_text(
+                json.dumps(
+                    {
+                        "verified_rust_install_channels": {
+                            "install_sh": True,
+                            "install_ps1": True,
+                            "ghcr_image": True,
+                        },
+                        "clean_operation_days": 14,
+                        "intervening_rollbacks": 0,
+                        "backups_preserved": True,
+                        "owner_payload_approved": True,
+                        "approved_manifest_sha256": "0" * 64,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            out3 = io.StringIO()
+            err3 = io.StringIO()
+            with redirect_stdout(out3), redirect_stderr(err3):
+                rc3 = vrb.main(["--manifest", str(ext_manifest), "--readiness", str(bad_readiness)])
+            self.assertEqual(rc3, 1)
+            self.assertIn("approved_manifest_sha256 mismatch", err3.getvalue())
 
     def test_readiness_gate_accepts_complete_evidence_and_rejects_gaps_or_rollbacks(self) -> None:
         valid = {
@@ -35,7 +108,7 @@ class RetirementBundleTests(unittest.TestCase):
             "owner_payload_approved": True,
             "approved_manifest_sha256": "a" * 64,
         }
-        self.assertEqual(vrb.evaluate_readiness(valid), [])
+        self.assertEqual(vrb.evaluate_readiness(valid, expected_manifest_sha256="a" * 64), [])
 
         # Missing install channel -> rejected
         missing_channel = copy.deepcopy(valid)
@@ -110,13 +183,11 @@ class RetirementBundleTests(unittest.TestCase):
             self.assertTrue(any("digest mismatch" in e for e in errors), errors)
             self.assertTrue(any("live_mutations_executed" in e for e in errors), errors)
 
-    def test_hygiene_scanner_rejects_private_hostnames_and_secrets(self) -> None:
-        self.assertTrue(
-            vrb._scan_text_hygiene("sample.md", "deploy to http://localhost:8000")
-        )
-        self.assertTrue(
-            vrb._scan_text_hygiene("sample.md", "host: koli-0")
-        )
+    def test_hygiene_scanner_rejects_private_paths_repos_hostnames_and_secrets(self) -> None:
+        self.assertTrue(vrb._scan_text_hygiene("sample.md", "deploy to http://localhost:8000"))
+        self.assertTrue(vrb._scan_text_hygiene("sample.md", "host: koli-0"))
+        self.assertTrue(vrb._scan_text_hygiene("sample.md", "source: /data/cache/site"))
+        self.assertTrue(vrb._scan_text_hygiene("sample.md", "repo: fakoli-lab/ai-infra"))
         self.assertTrue(
             vrb._scan_text_hygiene("sample.md", "token = ghp_abcdefghijklmnopqrstuvwxyz")
         )
@@ -125,51 +196,108 @@ class RetirementBundleTests(unittest.TestCase):
             [],
         )
 
-    def test_staged_patches_apply_cleanly_to_synthetic_target_copies(self) -> None:
+    def test_both_staged_patches_apply_cleanly_to_synthetic_target_copies(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
-            # Synthetic minimal ai-infra target matching exact staged hunks.
-            ai_dir = tmp / "ai-infra"
-            (ai_dir / "modern" / "config").mkdir(parents=True)
-            (ai_dir / "modern" / "scripts").mkdir(parents=True)
-            (ai_dir / "modern" / "config" / "websites.json").write_text(
-                "\n" * 105
-                + '    "anvilstate.com": {\n'
-                + '      "kind": "static",\n'
-                + '      "source": "/data/cache/fakoli/website-sources/anvil",\n'
-                + '      "repository": "git@github.com:fakoli/anvil.git",\n'
-                + '      "revision": "c28b669c67ffc1a68e01db5feae0a0fab7b460a2",\n'
-                + '      "mkdocs": {\n'
-                + '        "image": "python:3.13-slim@sha256:e48f59cdba69a3cbd9ed2cf0f348d90d45a8d350d98134cf1070bc106ee9ed90",\n',
+            # 1. Synthetic site-deployment target matching exact staged cutover hunks.
+            site_dir = tmp / "site-deploy"
+            (site_dir / "config").mkdir(parents=True)
+            (site_dir / "scripts").mkdir(parents=True)
+            (site_dir / "config" / "websites.json").write_text(
+                '    "anvilstate.com": {\n'
+                '      "kind": "static",\n'
+                '      "source": "<website-source-cache>/anvil",\n'
+                '      "repository": "git@github.com:fakoli/anvil.git",\n'
+                '      "revision": "<PRIOR_PYTHON_ANVIL_SHA>",\n'
+                '      "mkdocs": {\n'
+                '        "requirements": "docs/requirements.txt",\n'
+                '        "site_url": "https://anvilstate.com/"\n',
                 encoding="utf-8",
             )
-            (ai_dir / "modern" / "scripts" / "anvil_docs_build.py").write_text(
-                "\n" * 7
-                + "import subprocess\n\n"
-                + "SOURCES = {\n"
-                + "    'anvilstate.com': 'https://github.com/fakoli/anvil.git',\n"
-                + "    'anvilserving.com': 'https://github.com/fakoli/anvil-serving.git',\n"
-                + "}\n",
+            (site_dir / "scripts" / "anvil_docs_build.py").write_text(
+                "SOURCES = {\n"
+                "    'anvilstate.com': 'https://github.com/fakoli/anvil.git',\n"
+                "    'anvilserving.com': 'https://github.com/fakoli/anvil-serving.git',\n"
+                "}\n",
                 encoding="utf-8",
             )
-            (ai_dir / "modern" / "scripts" / "website_host.py").write_text(
-                "\n" * 48
-                + "def command(argv):\n\n"
-                + "ANVIL_DOC_ENTRY_PAGES = {\n"
-                + "    'anvilstate.com': 'how-to/getting-started/',\n"
-                + "    'anvilserving.com': 'GETTING-STARTED/',\n"
-                + "}\n",
+            (site_dir / "scripts" / "website_host.py").write_text(
+                "ANVIL_DOC_ENTRY_PAGES = {\n"
+                "    'anvilstate.com': 'how-to/getting-started/',\n"
+                "    'anvilserving.com': 'GETTING-STARTED/',\n"
+                "}\n",
                 encoding="utf-8",
             )
             ai_patch = REPO_ROOT / "packaging" / "retirement" / "ai-infra-anvilstate-cutover.patch"
-            proc = subprocess.run(
+            proc1 = subprocess.run(
                 ["git", "apply", "--check", str(ai_patch)],
-                cwd=ai_dir,
+                cwd=site_dir,
                 capture_output=True,
                 text=True,
                 check=False,
             )
-            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(proc1.returncode, 0, proc1.stderr)
+
+            # 2. Synthetic fakoli/anvil target matching exact staged retirement hunks.
+            anvil_dir = tmp / "anvil"
+            (anvil_dir / ".claude-plugin").mkdir(parents=True)
+            (anvil_dir / "docs").mkdir(parents=True)
+            (anvil_dir / ".claude-plugin" / "marketplace.json").write_text(
+                '{\n'
+                '  "name": "anvil",\n'
+                '  "owner": {\n'
+                '    "name": "Fakoli",\n'
+                '    "url": "https://github.com/fakoli"\n'
+                '  },\n'
+                '  "metadata": {\n'
+                '    "description": "Anvil State — local-first, runtime-neutral project state for humans and AI coding agents."\n'
+                '  },\n'
+                '  "plugins": [\n'
+                '    {\n'
+                '      "name": "anvil",\n'
+                '      "source": "./",\n'
+                '      "description": "Local-first, runtime-neutral project state for humans and AI coding agents — turn PRDs into lockable, evidence-backed work packets."\n'
+                '    }\n'
+                '  ]\n'
+                '}\n',
+                encoding="utf-8",
+            )
+            (anvil_dir / ".claude-plugin" / "plugin.json").write_text(
+                '{\n'
+                '  "name": "anvil",\n'
+                '  "version": "0.6.38",\n'
+                '  "description": "Local-first, runtime-neutral project state for humans and AI coding agents \\u2014 turn PRDs into lockable, evidence-backed work packets.",\n'
+                '  "author": {\n'
+                '    "name": "Fakoli",\n'
+                '    "url": "https://github.com/fakoli"\n'
+                '  },\n'
+                '  "repository": "https://github.com/fakoli/anvil",\n'
+                '  "license": "MIT",\n'
+                '  "keywords": [\n',
+                encoding="utf-8",
+            )
+            (anvil_dir / "README.md").write_text(
+                '<div align="center">\n\n'
+                '<img src="docs/img/logo.svg" width="80" height="80" alt="Anvil State">\n',
+                encoding="utf-8",
+            )
+            (anvil_dir / "docs" / "index.md").write_text(
+                "\n" * 27
+                + "-->\n\n"
+                + '<section class="hero anvil-ink" aria-labelledby="hero-title">\n'
+                + '<div class="wrap">\n'
+                + '<div class="hero__intro">\n',
+                encoding="utf-8",
+            )
+            py_patch = REPO_ROOT / "packaging" / "retirement" / "anvil-python-retirement.patch"
+            proc2 = subprocess.run(
+                ["git", "apply", "--check", str(py_patch)],
+                cwd=anvil_dir,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc2.returncode, 0, proc2.stderr)
 
 
 if __name__ == "__main__":

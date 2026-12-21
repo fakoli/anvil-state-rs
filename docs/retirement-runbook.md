@@ -2,7 +2,7 @@
 
 This runbook defines the readiness gates, staged offline payloads, and human approval boundaries for cutting `https://anvilstate.com/` over to `fakoli/anvil-state-rs` and retiring the legacy Python repository (`fakoli/anvil`) and PyPI package (`anvil-state`).
 
-> **Staging authority boundary:** Staging patches, manifests, and verification scripts in this repository grants **no authority** to deploy to the production static-site host, push to `fakoli-lab/ai-infra`, archive `fakoli/anvil`, or publish to PyPI. Every live mutation requires separate, explicit owner approval of the exact staged payload.
+> **Staging authority boundary:** Staging patches, manifests, and verification scripts in this repository grants **no authority** to deploy to the production static-site host, push to the private site-deployment repository (`<private-site-repo>`), archive `fakoli/anvil`, or publish to PyPI. Every live mutation requires separate, explicit owner approval of the exact staged payload.
 
 ## Replacement install channels
 
@@ -14,29 +14,29 @@ All retirement notices point users directly to the Rust `anvil-rs` distribution 
 
 ## Readiness gates (all required before live execution)
 
-Run `python3 scripts/verify_retirement_bundle.py` offline before requesting owner approval. Live retirement is blocked unless **every** gate passes:
+Run `python3 scripts/verify_retirement_bundle.py --readiness <private-readiness.json>` offline before requesting owner approval. Live retirement is blocked unless **every** gate passes:
 
 1. **Verified Rust install channels:** Checksum-verified `install.sh`, `install.ps1`, and pinned `ghcr.io/fakoli/anvil-state-rs:vX.Y.Z` container releases are published and verified on clean environments.
 2. **Two weeks of clean operation (`>= 14` days):** All active projects run cleanly on `anvil-rs` for at least 14 consecutive days with **zero intervening rollbacks** (`intervening_rollbacks == 0`). Any rollback resets the 14-day clock.
 3. **Preserved backups:** Read-only archive backups of prior static-site deployment manifests and legacy repository state are preserved outside the live host.
 4. **Integrated Hub & site evidence:** The offline verifier confirms commit-bound Hub contention and documentation evidence (`multi_host_hub_tdd.rs` and [Central Hub mode](hub-mode.md)), current CLI/MCP parity (`docs_parity_test.py`), strict site build (`docs_site_test.py`), and refreshed desktop (`1280x800`) and mobile (`390x844`) browser sign-off bound to the exact final site revision.
-5. **Separate owner approval:** The owner explicitly approves the exact SHA-256 hashes recorded in [packaging/retirement/manifest.json](https://github.com/fakoli/anvil-state-rs/blob/main/packaging/retirement/manifest.json) before any external repository, host, or package index is mutated.
+5. **Separate owner approval:** The owner explicitly approves the exact SHA-256 hashes recorded in [packaging/retirement/manifest.json](https://github.com/fakoli/anvil-state-rs/blob/main/packaging/retirement/manifest.json) (and the SHA-256 of the manifest itself in `approved_manifest_sha256`). Any substitution of placeholders (such as pinning `<PINNED_ANVIL_STATE_RS_MAIN_SHA>` or resolving private host paths in operator-private storage) produces a new payload that must be re-hashed and re-approved before applying.
 
-## Phase 1 — Staged `anvilstate.com` static-site cutover (`fakoli-lab/ai-infra`)
+## Phase 1 — Staged `anvilstate.com` static-site cutover (`<private-site-repo>`)
 
-Staged artifact: [packaging/retirement/ai-infra-anvilstate-cutover.patch](https://github.com/fakoli/anvil-state-rs/blob/main/packaging/retirement/ai-infra-anvilstate-cutover.patch).
+Public template artifact: [packaging/retirement/ai-infra-anvilstate-cutover.patch](https://github.com/fakoli/anvil-state-rs/blob/main/packaging/retirement/ai-infra-anvilstate-cutover.patch). Concrete host paths and private repository references stay strictly in operator-private storage and are verified by SHA-256 before cutover.
 
-The staged patch updates three files in `fakoli-lab/ai-infra` while preserving the offline `--network=none` MkDocs build contract (`docs/requirements.txt` containing only `mkdocs>=1.6,<2` and `mkdocs-material>=9.5,<10`):
+The staged cutover updates three configuration/script targets while preserving the offline `--network=none` MkDocs build contract (`docs/requirements.txt` containing only `mkdocs>=1.6,<2` and `mkdocs-material>=9.5,<10`):
 
-- `modern/scripts/anvil_docs_build.py`: switches the `anvilstate.com` clone source from `https://github.com/fakoli/anvil.git` to `https://github.com/fakoli/anvil-state-rs.git`.
-- `modern/config/websites.json`: updates the `anvilstate.com` source cache directory and repository URL to `git@github.com:fakoli/anvil-state-rs.git` (pinning the reviewed `main` commit SHA at cutover).
-- `modern/scripts/website_host.py`: updates `ANVIL_DOC_ENTRY_PAGES['anvilstate.com']` from `how-to/getting-started/` to `getting-started/` so post-deploy health probes verify the flat Rust Getting Started route.
+- `anvil_docs_build.py`: switches the `anvilstate.com` clone source from `https://github.com/fakoli/anvil.git` to `https://github.com/fakoli/anvil-state-rs.git`.
+- `websites.json`: updates the `anvilstate.com` source cache entry and repository URL to `git@github.com:fakoli/anvil-state-rs.git` (pinning the reviewed `main` commit SHA at cutover).
+- `website_host.py`: updates `ANVIL_DOC_ENTRY_PAGES['anvilstate.com']` from `how-to/getting-started/` to `getting-started/` so post-deploy health probes verify the flat Rust Getting Started route.
 
 ### Human-gated execution steps (Phase 1)
 
-1. Apply `ai-infra-anvilstate-cutover.patch` in a clean branch of `fakoli-lab/ai-infra` and replace the pinned revision placeholder with the reviewed `fakoli/anvil-state-rs` `main` SHA.
-2. Run the `ai-infra` offline test suite and dry-run build locally before pushing.
-3. Obtain explicit owner sign-off on the diff and deployment manifest, then run the standard `ai-infra` static-site release workflow.
+1. Resolve the template placeholders (`<website-source-cache>`, `<PINNED_ANVIL_STATE_RS_MAIN_SHA>`) inside a clean branch of `<private-site-repo>`, then re-hash the concrete diff for owner sign-off.
+2. Run the private deployment repo's offline test suite and dry-run build locally before pushing.
+3. Obtain explicit owner sign-off on the resolved diff and deployment manifest, then run the standard static-site release workflow.
 4. Verify live HTTP 200 responses on `https://anvilstate.com/` and `https://anvilstate.com/getting-started/`.
 
 ## Phase 2 — Staged `fakoli/anvil` deprecation & archival
@@ -64,9 +64,10 @@ Staged artifact: [packaging/retirement/pypi-deprecation-notice.md](https://githu
 
 ## Offline verification
 
-Verify the staged bundle integrity, readiness gate logic, Hub commit binding, CLI/MCP parity, and browser sign-off offline:
+Verify the staged bundle integrity, Hub commit binding, CLI/MCP parity, and browser sign-off offline:
 
 ```bash
 python3 scripts/verify_retirement_bundle.py
+python3 scripts/verify_retirement_bundle.py --readiness <private-readiness.json>
 python3 tests/retirement_bundle_test.py
 ```

@@ -2,7 +2,8 @@
   "schema_version": "1.0",
   "human_approval_required": true,
   "live_mutations_executed": false,
-  "authority_notice": "Staging this manifest grants no authority to deploy, push, archive, or publish. Separate owner approval of exact artifact hashes is required before live execution.",
+  "re_hash_required_on_substitution": true,
+  "authority_notice": "Staging this manifest grants no authority to deploy, push, archive, or publish. Separate owner approval of exact artifact hashes (and re-hashing of any placeholder-substituted private deployment payload) is required before live execution.",
   "replacement_channels": {
     "repository": "https://github.com/fakoli/anvil-state-rs",
     "releases": "https://github.com/fakoli/anvil-state-rs/releases",
@@ -17,13 +18,13 @@
       "path": "docs/retirement-runbook.md",
       "target": "anvil-state-rs",
       "purpose": "Operator readiness gates and human-gated retirement runbook",
-      "sha256": "d675ee9699b8621c4c256b021d1fe4acc1888f53ae239cf621f2d5848fac1388"
+      "sha256": "b4709339ebfc57e1b0aecafdedca177c97c8ca34e8080bf18f2cdc05d451117d"
     },
     {
       "path": "packaging/retirement/ai-infra-anvilstate-cutover.patch",
-      "target": "fakoli-lab/ai-infra",
-      "purpose": "Staged anvilstate.com cutover diff (anvil_docs_build.py, websites.json, website_host.py)",
-      "sha256": "7b63c502fb7492870bc7725460c0ec82a861826ef98cc157d8a8c63b8b96810f"
+      "target": "<private-site-repo>",
+      "purpose": "Public-safe template cutover diff (websites.json, anvil_docs_build.py, website_host.py); resolve placeholders in operator-private storage and re-hash before approval",
+      "sha256": "8696ea38638188f0f7ca5b95290459bac8a9811790bb7d9a1ec7ec500be83c7e"
     },
     {
       "path": "packaging/retirement/anvil-python-retirement.patch",
@@ -45,7 +46,7 @@
     "cli_mcp_parity_test": "tests/docs_parity_test.py",
     "site_build_test": "tests/docs_site_test.py",
     "browser_signoff": {
-      "site_tree_sha256": "e2ca8f6fb6f017b168aa760383c99e28ecfd70572ed2cc6e3b726fc8d51afcdb",
+      "site_tree_sha256": "33b1324a187ca6e4ba0aa3a21ab1aedfb5b0cd72e4b7bdfe1f0c15fbba1f0ef3",
       "viewports": [
         "1280x800",
         "390x844"
@@ -54,7 +55,7 @@
       "failures": 0,
       "broken_images": 0,
       "horizontal_overflow_px": 0,
-      "verified_at": "2026-12-21T05:45:00Z"
+      "verified_at": "2026-12-21T05:50:00Z"
     }
   },
   "readiness_gate_template": {
