@@ -8,19 +8,31 @@ import json
 import os
 import re
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+SCRIPTS_DIR = REPO_ROOT / "scripts"
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+import ci_reliability  # noqa: E402
+
 RELEASE_RELIABILITY_PATH = REPO_ROOT / "docs" / "release-reliability.json"
 RELEASE_RECOVERY_DOC_PATH = REPO_ROOT / "docs" / "release-recovery.md"
+CI_RELIABILITY_DOC_PATH = REPO_ROOT / "docs" / "ci-reliability.md"
+WINDOWS_SSE_EVIDENCE_PATH = REPO_ROOT / "docs" / "windows-sse-evidence.json"
+WINDOWS_PROCESS_EVIDENCE_PATH = REPO_ROOT / "docs" / "windows-process-evidence.json"
 HISTORICAL_QUALIFICATION_REF = "docs/release-runs.json"
 
 EXPECTED_REPOSITORY = "fakoli/anvil-state-rs"
 EXPECTED_WORKFLOW = ".github/workflows/release.yml"
 ACTIVE_CHANNELS = ("github_releases", "ghcr")
+AFFECTED_PLATFORMS = ("linux", "macos", "windows")
+ALLOWED_EVIDENCE_KINDS = frozenset({"local_native_and_ci", "hosted_native_ci", "hosted_native_ci_partial"})
 ALLOWED_ACTIVE_RESULTS = frozenset({"published", "unpublished", "unknown", "failed"})
 ALLOWED_OVERALL_STATUSES = frozenset({"complete", "partial", "unknown", "unpublished", "failed"})
 ALLOWED_RUN_CONCLUSIONS = frozenset({"success", "failure", "cancelled", "timed_out", "neutral", "skipped"})
@@ -349,6 +361,143 @@ def validate_release_reliability(payload: Any, repo_root: Path) -> list[str]:
                 seen_versions.add(ver)
         errors.extend(reconcile_release_record(rec, repo_root, prefix=f"releases[{idx}]"))
 
+    combined = payload.get("combined_rehearsal")
+    if combined is not None:
+        errors.extend(validate_combined_rehearsal(combined, repo_root))
+
+    return errors
+
+
+def validate_combined_rehearsal(
+    combined: Any,
+    repo_root: Path,
+    *,
+    expected_ci_report: dict[str, Any] | None = None,
+) -> list[str]:
+    """Validate the T010 offline combined rehearsal record read-only."""
+    errors: list[str] = []
+    prefix = "combined_rehearsal"
+    if not isinstance(combined, dict):
+        return [f"{prefix} must be a JSON object"]
+
+    commit = combined.get("integrated_commit")
+    if not (isinstance(commit, str) and COMMIT_SHA_RE.fullmatch(commit)):
+        errors.append(f"{prefix}.integrated_commit must be a 40-char lowercase hex SHA, got {commit!r}")
+    elif not _is_git_ancestor(repo_root, commit):
+        errors.append(f"{prefix}.integrated_commit {commit} is not an ancestor of HEAD in {repo_root}")
+
+    if not _is_valid_iso_utc(combined.get("rehearsed_at")):
+        errors.append(f"{prefix}.rehearsed_at must be a valid RFC3339 UTC timestamp")
+
+    if combined.get("mode") != "offline_zero_write_rehearsal":
+        errors.append(
+            f"{prefix}.mode must be 'offline_zero_write_rehearsal', got {combined.get('mode')!r}"
+        )
+
+    if combined.get("publishes_artifacts") is not False:
+        errors.append(f"{prefix}.publishes_artifacts must be false")
+
+    if combined.get("authorizes_real_release") is not False:
+        errors.append(f"{prefix}.authorizes_real_release must be false")
+
+    ci_inv = combined.get("ci_inventory")
+    if not isinstance(ci_inv, dict):
+        errors.append(f"{prefix}.ci_inventory must be a JSON object")
+    else:
+        report = expected_ci_report if expected_ci_report is not None else ci_reliability.build_default_report()
+        totals = report["totals"]
+        expected_fields = {
+            "executed_jobs": totals["executed_jobs"],
+            "carried_jobs": totals["carried_jobs"],
+            "first_attempt_passes": totals["first_attempt_passes"],
+            "first_attempt_failures": totals["first_attempt_failures"],
+            "cancellations": totals["first_attempt_cancellations"],
+            "retries": totals["retries"],
+            "original_failure_count": len(report["original_failures"]),
+            "counted_runner_minutes": totals["counted_runner_minutes"],
+        }
+        for key, expected_val in expected_fields.items():
+            actual_val = ci_inv.get(key)
+            if actual_val != expected_val:
+                errors.append(
+                    f"{prefix}.ci_inventory.{key} mismatch: got {actual_val!r}, expected {expected_val!r}"
+                )
+
+    checks = combined.get("rehearsal_checks")
+    if not isinstance(checks, list) or not checks:
+        errors.append(f"{prefix}.rehearsal_checks must be a non-empty list")
+    else:
+        for idx, item in enumerate(checks):
+            cp = f"{prefix}.rehearsal_checks[{idx}]"
+            if not isinstance(item, dict):
+                errors.append(f"{cp} must be a JSON object")
+                continue
+            if not isinstance(item.get("suite"), str) or not item["suite"].strip():
+                errors.append(f"{cp}.suite must be a non-empty string")
+            if item.get("result") != "passed":
+                errors.append(f"{cp}.result must be 'passed', got {item.get('result')!r}")
+            tests_run = item.get("tests_run")
+            if not (_is_strict_int(tests_run) and tests_run > 0):
+                errors.append(f"{cp}.tests_run must be a positive int, got {tests_run!r}")
+
+    ch_status = combined.get("channel_rehearsal_status")
+    if not isinstance(ch_status, dict):
+        errors.append(f"{prefix}.channel_rehearsal_status must be a JSON object")
+    else:
+        for ch in ACTIVE_CHANNELS:
+            cp = f"{prefix}.channel_rehearsal_status.{ch}"
+            entry = ch_status.get(ch)
+            if not isinstance(entry, dict):
+                errors.append(f"{cp} is required and must be a JSON object")
+                continue
+            if entry.get("published") is not False:
+                errors.append(
+                    f"{cp}.published must be false: a successful rehearsal cannot mark a distribution channel published"
+                )
+            if entry.get("rehearsal_result") != "verified_offline":
+                errors.append(f"{cp}.rehearsal_result must be 'verified_offline', got {entry.get('rehearsal_result')!r}")
+            if not isinstance(entry.get("remaining_owner_action"), str) or not entry["remaining_owner_action"].strip():
+                errors.append(f"{cp}.remaining_owner_action must be a non-empty string")
+
+    plat_ev = combined.get("platform_evidence")
+    if not isinstance(plat_ev, dict):
+        errors.append(f"{prefix}.platform_evidence must be a JSON object")
+    else:
+        for plat in AFFECTED_PLATFORMS:
+            pp = f"{prefix}.platform_evidence.{plat}"
+            entry = plat_ev.get(plat)
+            if not isinstance(entry, dict):
+                errors.append(f"{pp} is required and must be a JSON object")
+                continue
+            if entry.get("evidence_kind") not in ALLOWED_EVIDENCE_KINDS:
+                errors.append(
+                    f"{pp}.evidence_kind must be one of {sorted(ALLOWED_EVIDENCE_KINDS)}, got {entry.get('evidence_kind')!r}"
+                )
+            passed = entry.get("named_tests_passed")
+            if not (_is_strict_int(passed) and passed > 0):
+                errors.append(f"{pp}.named_tests_passed must be a positive int, got {passed!r}")
+            unresolved = entry.get("unresolved_items")
+            if not isinstance(unresolved, list) or not all(isinstance(u, str) and u.strip() for u in unresolved):
+                errors.append(f"{pp}.unresolved_items must be a list of non-empty strings")
+
+    rollback = combined.get("rollback_contract")
+    if not isinstance(rollback, dict):
+        errors.append(f"{prefix}.rollback_contract must be a JSON object")
+    else:
+        if rollback.get("restores_previous_workflow") is not True:
+            errors.append(f"{prefix}.rollback_contract.restores_previous_workflow must be true")
+        if rollback.get("preserves_tag_only_publishing") is not True:
+            errors.append(f"{prefix}.rollback_contract.preserves_tag_only_publishing must be true")
+        if rollback.get("republishes_existing_tags") is not False:
+            errors.append(f"{prefix}.rollback_contract.republishes_existing_tags must be false")
+        steps = rollback.get("rollback_steps")
+        if not isinstance(steps, list) or not steps or not all(isinstance(s, str) and s.strip() for s in steps):
+            errors.append(f"{prefix}.rollback_contract.rollback_steps must be a non-empty list of strings")
+
+    decisions = combined.get("remaining_owner_decisions")
+    if not isinstance(decisions, list) or not decisions or not all(isinstance(d, str) and d.strip() for d in decisions):
+        errors.append(f"{prefix}.remaining_owner_decisions must be a non-empty list of non-empty strings")
+
     return errors
 
 
@@ -412,6 +561,8 @@ class ReleaseReliabilityTest(unittest.TestCase):
         rec["active_channels"]["ghcr"]["observed_artifacts"] = ["linux/amd64", "linux/arm64"]
         rec["active_channels"]["ghcr"]["recovery_action"] = "No recovery required."
         rec["retired_channels"]["pypi"]["retired_in_commit"] = commit
+        if "combined_rehearsal" in payload:
+            payload["combined_rehearsal"]["integrated_commit"] = commit
         return payload
 
     def test_committed_release_reliability_and_recovery_doc_are_valid_and_public_safe(self) -> None:
@@ -532,6 +683,80 @@ class ReleaseReliabilityTest(unittest.TestCase):
                 self.assertTrue(
                     any(expected_fragment in e for e in errors),
                     f"expected {expected_fragment!r} in errors for {label}, got {errors}",
+                )
+
+    def test_combined_rehearsal_matches_pinned_ci_inventory_and_windows_evidence_offline(self) -> None:
+        payload = json.loads(RELEASE_RELIABILITY_PATH.read_text(encoding="utf-8"))
+        self.assertIn("combined_rehearsal", payload)
+        combined = payload["combined_rehearsal"]
+        self.assertEqual(validate_combined_rehearsal(combined, REPO_ROOT), [])
+
+        # Unresolved Windows qualification records must remain explicitly noted while qualifies_windows is false.
+        win_sse = json.loads(WINDOWS_SSE_EVIDENCE_PATH.read_text(encoding="utf-8"))
+        win_proc = json.loads(WINDOWS_PROCESS_EVIDENCE_PATH.read_text(encoding="utf-8"))
+        win_unresolved = " ".join(combined["platform_evidence"]["windows"]["unresolved_items"])
+        if win_sse.get("qualifies_windows") is False:
+            self.assertIn("docs/windows-sse-evidence.json", win_unresolved)
+        if win_proc.get("qualifies_windows") is False:
+            self.assertIn("docs/windows-process-evidence.json", win_unresolved)
+
+        # Verify docs/ci-reliability.md and docs/release-recovery.md stay public-safe and link-clean.
+        for doc_path in (RELEASE_RECOVERY_DOC_PATH, CI_RELIABILITY_DOC_PATH):
+            text = doc_path.read_text(encoding="utf-8")
+            for forbidden in FORBIDDEN_PUBLIC_TOKENS:
+                self.assertNotIn(forbidden, text, f"forbidden token {forbidden!r} in {doc_path.name}")
+            self.assertNotIn("](../", text, f"out-of-tree relative Markdown link in {doc_path.name}")
+
+    def test_successful_rehearsal_cannot_mark_distribution_channel_published(self) -> None:
+        repo = self.tmp / "repo"
+        ancestor_sha, _ = _make_git_repo(repo)
+        base = self._complete_synthetic_payload(ancestor_sha)
+
+        for channel in ACTIVE_CHANNELS:
+            with self.subTest(channel=channel):
+                candidate = copy.deepcopy(base)
+                candidate["combined_rehearsal"]["channel_rehearsal_status"][channel]["published"] = True
+                errors = validate_release_reliability(candidate, repo)
+                self.assertTrue(
+                    any("cannot mark a distribution channel published" in e for e in errors),
+                    errors,
+                )
+
+    def test_rehearsal_rejects_zero_native_tests_ci_inventory_drift_and_unsafe_rollback(self) -> None:
+        repo = self.tmp / "repo"
+        ancestor_sha, _ = _make_git_repo(repo)
+        base = self._complete_synthetic_payload(ancestor_sha)
+
+        cases = [
+            (
+                "zero named native tests on macos",
+                lambda p: p["combined_rehearsal"]["platform_evidence"]["macos"].__setitem__("named_tests_passed", 0),
+                "named_tests_passed must be a positive int",
+            ),
+            (
+                "ci_inventory original_failure_count drift",
+                lambda p: p["combined_rehearsal"]["ci_inventory"].__setitem__("original_failure_count", 0),
+                "ci_inventory.original_failure_count mismatch",
+            ),
+            (
+                "rollback republishing existing tags",
+                lambda p: p["combined_rehearsal"]["rollback_contract"].__setitem__("republishes_existing_tags", True),
+                "republishes_existing_tags must be false",
+            ),
+            (
+                "rehearsal authorizing real release",
+                lambda p: p["combined_rehearsal"].__setitem__("authorizes_real_release", True),
+                "authorizes_real_release must be false",
+            ),
+        ]
+        for label, mutate, expected_fragment in cases:
+            with self.subTest(label=label):
+                candidate = copy.deepcopy(base)
+                mutate(candidate)
+                errors = validate_release_reliability(candidate, repo)
+                self.assertTrue(
+                    any(expected_fragment in e for e in errors),
+                    f"expected {expected_fragment!r} for {label}, got {errors}",
                 )
 
 

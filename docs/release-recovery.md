@@ -71,7 +71,42 @@ python3 -m unittest discover -s tests -p release_runs_test.py
 | `unpublished` | `unpublished` | `unpublished` | Rehearse via `workflow_dispatch` and obtain owner approval before tagging. |
 | `failed` | `unpublished` / `failed` | `failed` | Inspect the earliest failing job in the source run and fix on `main` before rehearsing again. |
 
+## Combined Rehearsal, Rollback, and Remaining Owner Decisions (T010)
+
+### Offline Zero-Write Rehearsal vs. Hosted Build Evidence
+
+The integrated revision `9f8395783df5acd707728af01460418a4e7240f1` was rehearsed offline with zero remote writes (`combined_rehearsal.mode = "offline_zero_write_rehearsal"` in [docs/release-reliability.json](release-reliability.json)). A passing offline rehearsal verifies the workflow DAG, cross-channel tag-gate isolation, `binary-*` artifact scoping, store-agnostic OCI config digest handoff, and CI retry accounting — it **never** substitutes for hosted `workflow_dispatch` build artifacts and **never** marks GitHub Releases or GHCR as `published`.
+
+Replay the full offline rehearsal locally:
+
+```bash
+python3 scripts/ci_reliability.py --format summary
+python3 -m unittest discover -s tests -p release_reliability_test.py
+python3 -m unittest discover -s tests -p ci_reliability_test.py
+python3 -m unittest discover -s tests -p release_runs_test.py
+python3 -m unittest discover -s tests -p upgrade_fleet_test.py
+python3 -m unittest discover -s tests -p release_image_test.py
+python3 -m unittest discover -s tests -p release_gate_test.py
+python3 -m unittest discover -s tests -p windows_process_evidence_test.py
+python3 -m unittest discover -s tests -p windows_sse_evidence_test.py
+```
+
+### Rollback Procedure Without Republishing
+
+If a workflow or gate change must be rolled back before cutting a new release:
+
+1. Revert the workflow or gate PR cleanly on `main` (never rewrite history and never delete or force-push existing published tags such as `v0.1.0`).
+2. Re-run `python3 -m unittest discover -s tests -p release_gate_test.py` and `cargo test --locked -p anvil-cli --test packaging_tdd` to verify tag-only publishing (`push` on `refs/tags/v*`), least-privilege top-level `contents: read`, and `binary-*` artifact isolation remain intact.
+3. Rehearse again via non-publishing `workflow_dispatch` before considering any future tag.
+
+### Remaining Owner-Gated Decisions
+
+- **Hosted `workflow_dispatch` rehearsal:** Run `.github/workflows/release.yml` with `platforms: all` on the integrated `main` revision to produce hosted `release-bundle` and `container-handoff-evaluation` artifacts without publishing.
+- **Native Windows `--nocapture` evidence:** Capture `WINDOWS_SSE_QUALIFICATION_JSON` (`docs/windows-sse-evidence.json`, Issue #97) and `WINDOWS_PROCESS_EVIDENCE_JSON` (`docs/windows-process-evidence.json`, T006) on `windows-latest` before marking `qualifies_windows: true` or closing Issue #97.
+- **macOS 5-run clean review window:** One clean first-attempt `macos-15` run (`50722467739`, job `156517643936`) is recorded; four additional consecutive clean first-attempt runs on one head remain open to complete the 5-run window.
+- **Cutting a real release:** Bumping `[workspace.package].version` in `Cargo.toml` and pushing a new `v0.1.1` or `v0.2.0` tag remains a separate, explicit owner decision.
+
 ## Non-Goals
 
 - This runbook and its offline validation tests perform zero remote writes.
-- Passing offline validation never authorizes tag creation, release replacement, GHCR upload, account changes, or external issue closure.
+- Passing offline validation or a `workflow_dispatch` rehearsal never authorizes tag creation, release replacement, GHCR upload, account changes, or external issue closure.

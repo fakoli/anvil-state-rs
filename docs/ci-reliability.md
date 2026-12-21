@@ -250,3 +250,23 @@ enforce this gate under `--release --test-threads=1` and skip it in debug.
 Shared-runner disk I/O jitter on hosted runners remains an observed external
 variable; any breach retains its exact `phase=command:<op>` and sample values
 in the failure report.
+
+## Integrated Rehearsal Status (T010)
+
+On integrated revision `9f8395783df5acd707728af01460418a4e7240f1`, the offline
+combined rehearsal matches the pinned baseline CI inventory verbatim
+(`34` executed jobs, `0` carried, `27` first-attempt passes, `5` first-attempt
+failures, `1` cancellation, `2` retries, `6` preserved original failures,
+`374.717` counted runner minutes) and keeps every unresolved platform gap
+explicit in [release-reliability.json](release-reliability.json):
+
+| Platform | Evidence kind | Named native tests passed | Remaining explicit gap |
+| --- | --- | ---: | --- |
+| `linux` | Local native + CI | `9` (all 9 locked release SLO selectors) | 5-run hosted review window on `9f839578` still open; shared-runner I/O jitter remains external. |
+| `macos` | Hosted native CI (`50722467739` / `156517643936`) | `8` (`server_tdd_sse_*` + `server_api_tdd`) | 4 more consecutive clean first-attempt `macos-15` runs needed for a full 5-run review window. |
+| `windows` | Hosted native CI partial (`50722467739` / `156517644121`) | `40` (`33` `anvil-server --lib` + `7` `server_tdd_sse_*`) | `--nocapture` JSON captures still pending in `docs/windows-sse-evidence.json` (Issue #97) and `docs/windows-process-evidence.json` (T006); `qualifies_windows` remains `false`. |
+
+Both active distribution channels (`github_releases` and `ghcr`) remain
+`published: false` in the combined rehearsal record; see
+[release-recovery.md](release-recovery.md) for rollback steps and remaining
+owner-gated decisions.
