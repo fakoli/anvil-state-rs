@@ -4,17 +4,23 @@
 //! cross-process mutations through a dedicated sidecar `state.lock` (`std::fs::File::lock`),
 //! and projects into a clean v2 bundled SQLite WAL database via `BEGIN IMMEDIATE`.
 
+pub mod backend;
 pub mod backup;
 pub mod claims;
 pub mod error;
 pub mod prd_store;
 mod projection;
+pub mod read_pool;
 pub mod schema;
 pub mod snapshot;
 pub mod store;
 pub mod timeline;
 
 pub use anvil_core::claim_paths_overlap;
+pub use backend::{
+    ClaimTx, ClaimTxOutcome, PrdStoreBackend, ProjectionQuery, ProjectionResult,
+    SqliteStoreBackend, StoreBackend,
+};
 pub use backup::{
     BackupReport, RestoreReport, SNAPSHOT_DB_FILENAME, SNAPSHOT_EVENTS_FILENAME,
     SNAPSHOT_MANIFEST_FILENAME, SNAPSHOT_MANIFEST_SCHEMA_VERSION, SnapshotBackupManifest,
@@ -41,6 +47,7 @@ pub use prd_store::{
     resolve_workspace_paths_in_rust_home, validate_direct_rust_state_dir, workspace_key_for_root,
 };
 pub use projection::{TaskLocalCheckMutation, checkout_overlaps, small_list_owner};
+pub use read_pool::{DEFAULT_STORE_READ_POOL_SIZE, PooledReadOnlyStore, StoreReadPool};
 pub use schema::{
     BUSY_TIMEOUT_MS, DERIVED_INDEX_TABLES, REQUIRED_TABLES, SCHEMA_V2_DDL, SCHEMA_VERSION,
     SchemaPragmas, inspect_pragmas, inspect_readonly_schema_version, open_connection,

@@ -332,6 +332,17 @@ pub enum StoreError {
         reason: String,
     },
 
+    /// Optimistic-concurrency head sequence check failed before appending events (`R009`).
+    #[error(
+        "event sequence conflict: expected head seq {expected_seq}, actual head seq is {actual_seq}"
+    )]
+    SequenceConflict {
+        /// Caller-supplied expected head sequence number.
+        expected_seq: u64,
+        /// Authoritative current head sequence number observed under `state.lock`.
+        actual_seq: u64,
+    },
+
     /// Optimistic-concurrency precondition failed when revising a task (`R007`).
     #[error(
         "task {task_id} revision conflict (expected revision={expected_revision}, actual revision={actual_revision}): {reason}"
