@@ -309,3 +309,50 @@ fn t006_reported_approval_creates_zero_native_records_preserves_stale_and_clock_
     );
     assert!(serde_json::from_str::<HarnessObservation>(&forged_provenance).is_err());
 }
+
+#[test]
+fn t006_redacts_secrets_in_invalid_record_errors_and_detects_submillisecond_clock_inversion() {
+    let ctx = sample_context();
+    let secret = "ghp_0123456789abcdefghijklmnopqrstuvwxyz";
+
+    // F1: Malformed JSONL containing a secret token must not echo the secret in InvalidRecord.reason.
+    let bad_json = format!(r#"{{"schema_version":1,"unknown_{secret}":true}}"#);
+    let err = parse_observations_jsonl(bad_json.as_bytes(), &ctx).unwrap_err();
+    let err_msg = err.to_string();
+    assert!(
+        !err_msg.contains(secret),
+        "InvalidRecord leaked secret token: {err_msg}"
+    );
+
+    // F2: Rejected untrusted ref values (PEM header / credentialed URL) must never be echoed verbatim.
+    let base = dispatch_line("obs-sec", "T001", HEAD_B);
+    for sensitive in [
+        "https://user:supersecret@example.test/case",
+        "-----BEGIN PRIVATE KEY-----",
+    ] {
+        let bad = base.replace(r#""obs-sec""#, &format!("{sensitive:?}"));
+        let err = parse_observations_jsonl(bad.as_bytes(), &ctx).unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            !msg.contains("supersecret") && !msg.contains("BEGIN PRIVATE KEY"),
+            "rejected ref leaked untrusted value: {msg}"
+        );
+    }
+
+    // F3: Sub-millisecond clock inversion (-400us) must report ClockInconsistency, not Some(0).
+    let sub_ms_inverted = r#"{"schema_version":1,"observation_id":"obs-subms","project_id":"prj-demo-timeline","kind":"dispatch","source":"codex-harness","run_id":"run-subms","task_attempts":[{"task_id":"T001"}],"queued_at":"2026-12-20T10:00:00.000500Z","started_at":"2026-12-20T10:00:00.000100Z","finished_at":"2026-12-20T10:00:00.000050Z","outcome":"passed"}"#;
+    let report = parse_observations_jsonl(sub_ms_inverted.as_bytes(), &ctx).unwrap();
+    assert_eq!(report.observations.len(), 1);
+    assert_eq!(report.observations[0].queue_wait_ms, None);
+    assert_eq!(report.observations[0].execution_ms, None);
+    let clock_diags: Vec<_> = report
+        .diagnostics
+        .iter()
+        .filter(|d| matches!(d, ObservationDiagnostic::ClockInconsistency { .. }))
+        .collect();
+    assert_eq!(
+        clock_diags.len(),
+        2,
+        "expected both queue and execution sub-millisecond inversions reported, got {clock_diags:?}"
+    );
+}

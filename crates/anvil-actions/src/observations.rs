@@ -16,8 +16,8 @@ use std::io::Read;
 use std::path::Path;
 
 use anvil_core::{
-    ClaimId, PrdId, ProjectId, TaskId, Timestamp, contains_disallowed_secret_input,
-    validate_git_sha, validate_safe_timeline_ref_id,
+    ClaimId, CoreError, PrdId, ProjectId, REDACTED, TaskId, Timestamp,
+    contains_disallowed_secret_input, redact_text, validate_git_sha, validate_safe_timeline_ref_id,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -423,9 +423,38 @@ struct RawHarnessObservation {
     token_delta: Option<TokenDelta>,
 }
 
+fn redact_validation_reason(raw: &str) -> String {
+    let mut scrubbed = redact_text(raw);
+    for prefix in [
+        "unknown field `",
+        "unknown variant `",
+        "invalid value: string \"",
+    ] {
+        if let Some(start) = scrubbed.find(prefix) {
+            let after_prefix = start + prefix.len();
+            let close_delim = if prefix.ends_with('"') { '"' } else { '`' };
+            if let Some(rel_end) = scrubbed[after_prefix..].find(close_delim) {
+                let end = after_prefix + rel_end + 1;
+                scrubbed.replace_range(start..end, &format!("{}{REDACTED}{close_delim}", prefix));
+            }
+        }
+    }
+    if contains_disallowed_secret_input(&scrubbed) {
+        format!("redacted validation error ({REDACTED})")
+    } else {
+        scrubbed
+    }
+}
+
 /// Validate a safe opaque observation identifier (rejects paths, URLs, emails, secrets, control/bidi).
 pub fn validate_safe_observation_id(raw: &str, field: &'static str) -> Result<(), String> {
-    validate_safe_timeline_ref_id(raw, field).map_err(|err| err.to_string())?;
+    if contains_disallowed_secret_input(raw) {
+        return Err(format!("{field} contains disallowed secret material"));
+    }
+    validate_safe_timeline_ref_id(raw, field).map_err(|err| match err {
+        CoreError::InvalidId { reason, .. } => format!("{field}: {reason}"),
+        other => redact_validation_reason(&other.to_string()),
+    })?;
     let lower = raw.to_ascii_lowercase();
     if raw.contains('@') {
         return Err(format!(
@@ -440,9 +469,6 @@ pub fn validate_safe_observation_id(raw: &str, field: &'static str) -> Result<()
         || lower.contains(".ts.net")
     {
         return Err(format!("{field} must not contain URLs or hostnames"));
-    }
-    if contains_disallowed_secret_input(raw) {
-        return Err(format!("{field} contains disallowed secret material"));
     }
     Ok(())
 }
@@ -470,7 +496,10 @@ impl TryFrom<RawHarnessObservation> for HarnessObservation {
             ));
         }
         if let Some(ref sha) = raw.head_sha {
-            validate_git_sha(sha, "head_sha").map_err(|err| err.to_string())?;
+            validate_git_sha(sha, "head_sha").map_err(|err| match err {
+                CoreError::InvalidId { reason, .. } => format!("head_sha: {reason}"),
+                other => redact_validation_reason(&other.to_string()),
+            })?;
         }
         if let Some(ref role) = raw.agent_role {
             validate_safe_observation_id(role, "agent_role")?;
@@ -891,7 +920,7 @@ pub fn parse_observations_jsonl(
         let obs: HarnessObservation =
             serde_json::from_str(trimmed).map_err(|err| ObservationError::InvalidRecord {
                 line: line_no,
-                reason: err.to_string(),
+                reason: redact_validation_reason(&err.to_string()),
             })?;
 
         if obs.project_id != context.project_id {
@@ -1064,6 +1093,9 @@ fn validate_associations(
 }
 
 fn diff_ms_non_negative(earlier: Timestamp, later: Timestamp) -> Option<u64> {
+    if later < earlier {
+        return None;
+    }
     let delta = later
         .as_datetime()
         .signed_duration_since(earlier.as_datetime());
