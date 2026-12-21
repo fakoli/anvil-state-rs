@@ -612,6 +612,18 @@ pub fn dispatch(command: Commands, global: &GlobalOpts) -> Result<CommandOutput,
             )?;
             Ok(CommandOutput::ok(text, data))
         }
+        // Strictly side-effect-free read-only timeline and attempt views (`R004`, `R010`):
+        // never write config notices, consume `notices.jsonl`, acquire `state.lock`, or renew claims.
+        Commands::Show(args) if args.timeline => {
+            let ws = resolve_workspace(global, None)?;
+            let (text, data) = handle_show(args, global, &ws, now)?;
+            Ok(CommandOutput::ok(text, data))
+        }
+        Commands::Packet(args) if args.attempt => {
+            let ws = resolve_workspace(global, None)?;
+            let (text, data) = handle_packet(args, global, &ws, now)?;
+            Ok(CommandOutput::ok(text, data))
+        }
         other => {
             let ws = resolve_workspace_recording_config_notice(global, now)?;
             let list = matches!(&other, Commands::List(_));
@@ -619,7 +631,7 @@ pub fn dispatch(command: Commands, global: &GlobalOpts) -> Result<CommandOutput,
                 Commands::Status => handle_status(global, &ws, now)?,
                 Commands::Plan(args) => handle_plan(args, global, &ws, now)?,
                 Commands::Next => handle_next(global, &ws, now)?,
-                Commands::Show(args) => handle_show(args, global, &ws)?,
+                Commands::Show(args) => handle_show(args, global, &ws, now)?,
                 Commands::List(args) => handle_list(args, global, &ws)?,
                 Commands::Add(args) => handle_add(args, global, &ws, now)?,
                 Commands::Claim(args) => handle_claim(args, global, &ws, now)?,

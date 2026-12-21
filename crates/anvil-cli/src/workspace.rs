@@ -698,7 +698,7 @@ pub fn task_with_prd(task: &TaskView) -> String {
     format!("{} (prd={})", task.task_id, task.prd_id)
 }
 
-fn resolve_bare_task(
+pub(crate) fn resolve_bare_task(
     all_tasks: &[TaskView],
     parsed: &TaskId,
     candidate: fn(&TaskView) -> String,
