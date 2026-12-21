@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="Anvil State">
+  <!-- Anvil State (Rust) mark: forged-iron slab with copper-ember proof band and teal ledger top. -->
+  <g transform="translate(32 32) scale(1.56) translate(-32 -32)">
+    <path d="M32 30.2 50 39.8 32 49.4 14 39.8Z" fill="#21293d" fill-opacity="0.95"/>
+    <path d="M15.4 29.8 32 38.2v6.4L15.4 36.2Z" fill="#0b888d"/>
+    <path d="M32 38.2 48.6 29.8v6.4L32 44.6Z" fill="#b8530c"/>
+    <path d="M32 21.4 48.6 29.8 32 38.2 15.4 29.8Z" fill="#161d2e"/>
+    <path d="M17.6 32.8 29.6 38.8M17.6 34.8 29.6 40.8" stroke="#72e4dd" stroke-width="0.9" stroke-linecap="round"/>
+    <path d="M34.4 38.8 46.4 32.8M34.4 40.8 46.4 34.8" stroke="#f8be68" stroke-width="0.9" stroke-linecap="round"/>
+    <path d="M32 14.6 49.6 24.0 32 33.4 14.4 24.0Z" fill="#41cfcb" fill-opacity="0.88"/>
+    <path d="M32 18.0 43.2 24.0 32 30.0 20.8 24.0Z" fill="#f19a38" fill-opacity="0.92"/>
+  </g>
+</svg>

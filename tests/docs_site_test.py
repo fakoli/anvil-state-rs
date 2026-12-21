@@ -15,6 +15,7 @@ Enforces:
 from __future__ import annotations
 
 import importlib.util
+import json
 import os
 import re
 import shutil
@@ -27,6 +28,19 @@ from types import SimpleNamespace
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 DOCS_DIR = REPO_ROOT / "docs"
+
+EXPECTED_IMAGE_ASSETS = (
+    "docs/img/logo.svg",
+    "docs/img/favicon.png",
+    "docs/img/hero-rust.webp",
+    "docs/img/how-it-works.webp",
+    "docs/img/architecture-crates.webp",
+    "docs/img/social-card.jpg",
+    "docs/img/web/01-workbench-dark.webp",
+    "docs/img/web/02-workbench-light.webp",
+    "docs/img/web/03-claims-conflicts.webp",
+    "docs/img/web/04-event-frontier.webp",
+)
 
 RESERVED_ORIGIN_FILES = (
     "mkdocs.origin-build.yml",
@@ -132,6 +146,16 @@ def find_reserved_origin_files(root: Path) -> list[str]:
             if candidate.exists() or candidate.is_symlink():
                 found.append(candidate.relative_to(root).as_posix())
     return sorted(found)
+
+
+def find_missing_or_empty_assets(root: Path, rel_paths: tuple[str, ...]) -> list[str]:
+    """Return repo-relative paths for assets that are missing or zero-byte."""
+    problems: list[str] = []
+    for rel in rel_paths:
+        path = root / rel
+        if not path.is_file() or path.stat().st_size == 0:
+            problems.append(rel)
+    return sorted(problems)
 
 
 def check_markdown_list_blank_lines(text: str) -> list[int]:
@@ -392,6 +416,57 @@ class DocsSiteTests(unittest.TestCase):
         )
         module.on_page_markdown("body", page=plain_page, config=None, files=None)
         self.assertGreater(plain_page.meta["search"]["boost"], 1)
+
+    def test_expected_visual_assets_exist_and_negative_fixture_rejects_empty(self) -> None:
+        self.assertEqual(find_missing_or_empty_assets(REPO_ROOT, EXPECTED_IMAGE_ASSETS), [])
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            (tmp / "docs" / "img").mkdir(parents=True)
+            (tmp / "docs" / "img" / "logo.svg").write_bytes(b"")
+            self.assertEqual(
+                find_missing_or_empty_assets(
+                    tmp,
+                    ("docs/img/logo.svg", "docs/img/hero-rust.webp"),
+                ),
+                ["docs/img/hero-rust.webp", "docs/img/logo.svg"],
+            )
+
+    def test_recorded_demo_session_schema_and_hygiene(self) -> None:
+        recorder = REPO_ROOT / "scripts" / "record-site-demo.sh"
+        self.assertTrue(recorder.is_file(), "scripts/record-site-demo.sh must exist")
+        self.assertTrue(os.access(recorder, os.X_OK), "scripts/record-site-demo.sh must be executable")
+
+        session_path = DOCS_DIR / "demo" / "session.json"
+        self.assertTrue(session_path.is_file(), "docs/demo/session.json must exist")
+        steps = json.loads(session_path.read_text(encoding="utf-8"))
+        self.assertIsInstance(steps, list)
+        self.assertGreaterEqual(len(steps), 5)
+
+        required_keys = {"act", "label", "comment", "cmd", "exit", "output"}
+        for idx, step in enumerate(steps):
+            self.assertTrue(
+                required_keys <= set(step.keys()),
+                f"step[{idx}] missing required keys: {required_keys - set(step.keys())}",
+            )
+            self.assertIsInstance(step["exit"], int)
+            self.assertTrue(
+                step["cmd"].startswith("anvil-rs "),
+                f"step[{idx}] command must use anvil-rs: {step['cmd']!r}",
+            )
+            self.assertNotIn("\x1b[", step["output"], f"step[{idx}] leaked ANSI escape codes")
+            for pattern in PRIVATE_STRING_PATTERNS:
+                self.assertIsNone(
+                    pattern.search(step["output"]),
+                    f"step[{idx}] leaked private string: {pattern.pattern}",
+                )
+
+        refused = [s for s in steps if s["exit"] != 0]
+        self.assertTrue(refused, "recorded session must demonstrate a fail-closed refusal (exit != 0)")
+        self.assertTrue(
+            any("replay equivalence verified" in s["output"] for s in steps),
+            "recorded session must verify replay equivalence via anvil-rs doctor",
+        )
 
 
 if __name__ == "__main__":
