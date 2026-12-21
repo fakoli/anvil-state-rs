@@ -246,6 +246,7 @@ class UpgradeFleetTest(unittest.TestCase):
             ("ssh option injection", lambda m: m["hosts"][0].__setitem__("ssh_host", "-oProxyCommand=id")),
             ("shell injection in install_dir", lambda m: m["hosts"][0].__setitem__("install_dir", "/tmp/bin;id")),
             ("command substitution in $HOME install_dir", lambda m: m["hosts"][0].__setitem__("install_dir", "$HOME/$(id)")),
+            ("leading slash in $HOME install_dir", lambda m: m["hosts"][0].__setitem__("install_dir", "$HOME//etc")),
             ("path traversal in install_dir", lambda m: m["hosts"][0].__setitem__("install_dir", "/tmp/../bin")),
             ("mismatched service_manager", lambda m: m["hosts"][0].__setitem__("service_manager", "launchd")),
             ("bool healthz_port", lambda m: m["hosts"][0].__setitem__("healthz_port", True)),

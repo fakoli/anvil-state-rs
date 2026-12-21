@@ -100,6 +100,10 @@ def _validate_install_dir(install_dir: str, os_name: str) -> str:
             if install_dir.startswith("$HOME/")
             else ("" if install_dir == "$HOME" else install_dir)
         )
+        if install_dir.startswith("$HOME/") and (not suffix or suffix.startswith("/")):
+            raise FleetValidationError(
+                f"install_dir {install_dir!r} must not have an empty or leading-slash suffix after '$HOME/'"
+            )
         if any(ch in UNSAFE_UNIX_PATH_CHARS for ch in suffix):
             raise FleetValidationError(
                 f"install_dir {install_dir!r} contains unsafe Unix path or shell expansion characters"
@@ -230,10 +234,19 @@ def _encode_ps_command(script: str) -> str:
 
 
 def _expand_local_unix_install_dir(install_dir: str) -> str:
+    home = pathlib.Path.home()
     if install_dir == "$HOME":
-        return str(pathlib.Path.home())
+        return str(home)
     if install_dir.startswith("$HOME/"):
-        return str(pathlib.Path.home() / install_dir[len("$HOME/") :])
+        suffix = install_dir[len("$HOME/") :]
+        if not suffix or suffix.startswith("/"):
+            raise FleetValidationError(
+                f"install_dir {install_dir!r} must not have an empty or leading-slash suffix after '$HOME/'"
+            )
+        resolved = home / suffix
+        if not resolved.is_relative_to(home):
+            raise FleetValidationError(f"install_dir {install_dir!r} resolves outside home directory")
+        return str(resolved)
     return install_dir
 
 
