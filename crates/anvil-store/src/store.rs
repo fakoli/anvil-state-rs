@@ -6299,6 +6299,18 @@ impl Store {
         projection::build_canonical_snapshot(&mut conn)
     }
 
+    /// List indexed timeline references projected in `timeline_refs`, optionally filtered by
+    /// PRD, qualified task identifier, and claim generation.
+    pub fn list_timeline_refs(
+        &self,
+        prd_id: Option<&PrdId>,
+        task_id: Option<&TaskId>,
+        generation: Option<u64>,
+    ) -> Result<Vec<crate::TimelineRefView>, StoreError> {
+        let conn = open_store_db(&self.db_path(), false)?;
+        projection::list_timeline_refs(&conn, prd_id, task_id, generation)
+    }
+
     /// Execute a mutating closure strictly inside `state.lock`, performing safe under-lock
     /// crash recovery (truncated tail quarantine, older/missing/lagging projection catch-up)
     /// and routing rejections to sibling `audit.jsonl`.

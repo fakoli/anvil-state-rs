@@ -41,9 +41,9 @@ pub use prd_store::{
 };
 pub use projection::{TaskLocalCheckMutation, checkout_overlaps, small_list_owner};
 pub use schema::{
-    BUSY_TIMEOUT_MS, REQUIRED_TABLES, SCHEMA_V2_DDL, SCHEMA_VERSION, SchemaPragmas,
-    inspect_pragmas, inspect_readonly_schema_version, open_connection, open_readonly_connection,
-    verify_foreign_keys,
+    BUSY_TIMEOUT_MS, DERIVED_INDEX_TABLES, REQUIRED_TABLES, SCHEMA_V2_DDL, SCHEMA_VERSION,
+    SchemaPragmas, inspect_pragmas, inspect_readonly_schema_version, open_connection,
+    open_readonly_connection, verify_foreign_keys,
 };
 pub use snapshot::{
     CanonicalStateDocument, CanonicalStateSnapshot, CheckResultView, ClaimView,
@@ -52,7 +52,7 @@ pub use snapshot::{
     PendingCheckView, PrdEligibility, PrdPrerequisiteGraph, PrdRequirementStatus,
     PrdRequirementView, PrdRevisionView, PrdView, ProgressView, ProjectStatus, ReplayReport,
     SNAPSHOT_COVERED_TABLES, TaskLabelView, TaskLandingView, TaskQuestionView, TaskView,
-    UNCHECKED_OVERLAP_WARNING, UnmetPrdPrerequisite,
+    TimelineRefView, UNCHECKED_OVERLAP_WARNING, UnmetPrdPrerequisite,
 };
 pub use store::{
     AUDIT_LOG_FILENAME, AnswerTaskQuestionInput, AnswerTaskQuestionOutcome,

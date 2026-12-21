@@ -14,10 +14,10 @@ use anvil_core::{
 };
 use anvil_store::{
     AuditKind, BUSY_TIMEOUT_MS, BatchMutation, ClaimIdentity, ClaimTaskInput, ConflictKind,
-    CreateTaskInput, EVENTS_LOG_FILENAME, EventLogCorruptionKind, REQUIRED_TABLES, ReadOnlyStore,
-    RecordProgressInput, RenewClaimInput, RenewalOutcome, ReviseTaskInput, SCHEMA_VERSION,
-    SNAPSHOT_COVERED_TABLES, STATE_DB_FILENAME, STATE_LOCK_FILENAME, Store, StoreError,
-    TransitionTaskInput,
+    CreateTaskInput, DERIVED_INDEX_TABLES, EVENTS_LOG_FILENAME, EventLogCorruptionKind,
+    REQUIRED_TABLES, ReadOnlyStore, RecordProgressInput, RenewClaimInput, RenewalOutcome,
+    ReviseTaskInput, SCHEMA_VERSION, SNAPSHOT_COVERED_TABLES, STATE_DB_FILENAME,
+    STATE_LOCK_FILENAME, Store, StoreError, TransitionTaskInput,
 };
 use rusqlite::Connection;
 
@@ -1476,16 +1476,23 @@ fn replay_snapshot_zero_skip_lists_covers_all_11_schema_tables_and_columns() {
         .unwrap()
         .map(Result::unwrap)
         .collect();
-    let expected_tables: Vec<String> = SNAPSHOT_COVERED_TABLES
+    let mut expected_tables: Vec<String> = SNAPSHOT_COVERED_TABLES
         .iter()
+        .chain(DERIVED_INDEX_TABLES.iter())
         .map(|s| (*s).to_owned())
         .collect();
+    expected_tables.sort();
     assert_eq!(actual_tables, expected_tables);
-    assert_eq!(SNAPSHOT_COVERED_TABLES, REQUIRED_TABLES);
-    assert_eq!(actual_tables.len(), 21);
+    let required_tables: Vec<String> = REQUIRED_TABLES.iter().map(|s| (*s).to_owned()).collect();
+    assert_eq!(expected_tables, required_tables);
+    assert_eq!(
+        SNAPSHOT_COVERED_TABLES.len() + DERIVED_INDEX_TABLES.len(),
+        REQUIRED_TABLES.len()
+    );
+    assert_eq!(actual_tables.len(), 22);
 
-    // Assert every single column of all 21 tables is accounted for (zero skipped).
-    let expected_col_counts: [(&str, usize); 21] = [
+    // Assert every single column of all 22 tables is accounted for (zero skipped).
+    let expected_col_counts: [(&str, usize); 22] = [
         ("check_results", 19),
         ("claims", 21),
         ("closing_finding_tests", 15),
@@ -1507,6 +1514,7 @@ fn replay_snapshot_zero_skip_lists_covers_all_11_schema_tables_and_columns() {
         ("task_landings", 8),
         ("task_questions", 15),
         ("tasks", 20),
+        ("timeline_refs", 18),
     ];
     for (table, expected_cols) in expected_col_counts {
         let mut col_stmt = conn
