@@ -1,0 +1,72 @@
+{
+  "schema_version": "1.0",
+  "human_approval_required": true,
+  "live_mutations_executed": false,
+  "authority_notice": "Staging this manifest grants no authority to deploy, push, archive, or publish. Separate owner approval of exact artifact hashes is required before live execution.",
+  "replacement_channels": {
+    "repository": "https://github.com/fakoli/anvil-state-rs",
+    "releases": "https://github.com/fakoli/anvil-state-rs/releases",
+    "install_sh": "https://github.com/fakoli/anvil-state-rs/releases/latest/download/install.sh",
+    "install_ps1": "https://github.com/fakoli/anvil-state-rs/releases/latest/download/install.ps1",
+    "container_image_template": "ghcr.io/fakoli/anvil-state-rs:vX.Y.Z",
+    "site_url": "https://anvilstate.com/",
+    "entry_page": "getting-started/"
+  },
+  "artifacts": [
+    {
+      "path": "docs/retirement-runbook.md",
+      "target": "anvil-state-rs",
+      "purpose": "Operator readiness gates and human-gated retirement runbook",
+      "sha256": "d675ee9699b8621c4c256b021d1fe4acc1888f53ae239cf621f2d5848fac1388"
+    },
+    {
+      "path": "packaging/retirement/ai-infra-anvilstate-cutover.patch",
+      "target": "fakoli-lab/ai-infra",
+      "purpose": "Staged anvilstate.com cutover diff (anvil_docs_build.py, websites.json, website_host.py)",
+      "sha256": "7b63c502fb7492870bc7725460c0ec82a861826ef98cc157d8a8c63b8b96810f"
+    },
+    {
+      "path": "packaging/retirement/anvil-python-retirement.patch",
+      "target": "fakoli/anvil",
+      "purpose": "Staged deprecation diff (README.md, .claude-plugin/, docs/index.md)",
+      "sha256": "97501c25e1b2693c4cce1dddd2f842dba953f4de40e01fbd1c294a96fb674cd3"
+    },
+    {
+      "path": "packaging/retirement/pypi-deprecation-notice.md",
+      "target": "PyPI:anvil-state",
+      "purpose": "Human-gated PyPI deprecation instructions preserving pinned wheels",
+      "sha256": "d3aef9a4e1ffb7bac8b4172e0c7591df006e2943677eff83d0aa88226babdb91"
+    }
+  ],
+  "evidence_bindings": {
+    "hub_t010_commit": "c8555ea6a5d6f4beb6dcf990fc954e7e058d64f3",
+    "hub_t010_test_target": "crates/anvil-cli/tests/multi_host_hub_tdd.rs",
+    "hub_t010_doc": "docs/hub-mode.md",
+    "cli_mcp_parity_test": "tests/docs_parity_test.py",
+    "site_build_test": "tests/docs_site_test.py",
+    "browser_signoff": {
+      "site_tree_sha256": "e2ca8f6fb6f017b168aa760383c99e28ecfd70572ed2cc6e3b726fc8d51afcdb",
+      "viewports": [
+        "1280x800",
+        "390x844"
+      ],
+      "routes_checked": 29,
+      "failures": 0,
+      "broken_images": 0,
+      "horizontal_overflow_px": 0,
+      "verified_at": "2026-12-21T05:45:00Z"
+    }
+  },
+  "readiness_gate_template": {
+    "verified_rust_install_channels": {
+      "install_sh": false,
+      "install_ps1": false,
+      "ghcr_image": false
+    },
+    "clean_operation_days": 0,
+    "intervening_rollbacks": 0,
+    "backups_preserved": false,
+    "owner_payload_approved": false,
+    "approved_manifest_sha256": ""
+  }
+}

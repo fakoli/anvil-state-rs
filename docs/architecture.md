@@ -228,3 +228,14 @@ Closing review state enforces four invariants yielding **1 resumable review per 
 | **Integrated commit changes** | Preserves prior evidence as historical context, invalidates conclusions tied to the old commit, and requires fresh verification on the new landed commit (`0` unverified resolutions). |
 
 Track one finding per distinct failure even if several tasks mention it. Resolve the original finding only when landed verification of the linked fix demonstrates the required outcome.
+
+## Multi-host Hub coordination
+
+When teams coordinate across multiple workstations, `anvil-rs` supports an opt-in **Central Hub mode** powered by `crates/anvil-remote` (`hyper` + `hyper-util` + `tokio-rustls`, zero `reqwest`/`oauth2`) and the authenticated Hub API v2 routes in `crates/anvil-server`:
+
+- **Canonical project identity:** Satellite checkouts on Linux, macOS, and Windows resolve to one canonical hub project key derived from the normalized Git remote URL (or an explicit operator-configured `hub_project` override).
+- **Single-writer arbitration and custody:** The Hub serializes all claims, submissions, and approvals through `StoreBackend`, enforcing `(actor, host_id, claim_id)` custody on leases and proof submissions while checks still execute locally in each satellite's isolated Git worktree.
+- **Pushed-commit policy:** Projects can opt into `require_pushed_commit = true` so `apply --approve` verifies that the reviewed evidence commit SHA exists on the configured Git remote before marking a task `done`.
+- **Unified Fleet Workbench:** `anvil-rs web` surfaces `actor @ host_id` attribution badges and host filters across projects while preserving read-only vs `--allow-writes` authorization.
+
+See [Central Hub mode](hub-mode.md) and [multi_host_hub_tdd.rs](https://github.com/fakoli/anvil-state-rs/blob/main/crates/anvil-cli/tests/multi_host_hub_tdd.rs) for the complete operational setup and contention verification suite.

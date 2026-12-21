@@ -1,0 +1,37 @@
+diff --git a/modern/config/websites.json b/modern/config/websites.json
+index 40e93d4..1442aea 100644
+--- a/modern/config/websites.json
++++ b/modern/config/websites.json
+@@ -106,7 +106,7 @@
+     "anvilstate.com": {
+       "kind": "static",
+-      "source": "/data/cache/fakoli/website-sources/anvil",
+-      "repository": "git@github.com:fakoli/anvil.git",
+-      "revision": "c28b669c67ffc1a68e01db5feae0a0fab7b460a2",
++      "source": "/data/cache/fakoli/website-sources/anvil-state-rs",
++      "repository": "git@github.com:fakoli/anvil-state-rs.git",
++      "revision": "<PINNED_ANVIL_STATE_RS_MAIN_SHA>",
+       "mkdocs": {
+         "image": "python:3.13-slim@sha256:e48f59cdba69a3cbd9ed2cf0f348d90d45a8d350d98134cf1070bc106ee9ed90",
+diff --git a/modern/scripts/anvil_docs_build.py b/modern/scripts/anvil_docs_build.py
+index 7ea104b..19d3f22 100644
+--- a/modern/scripts/anvil_docs_build.py
++++ b/modern/scripts/anvil_docs_build.py
+@@ -8,5 +8,5 @@ import subprocess
+ 
+ SOURCES = {
+-    'anvilstate.com': 'https://github.com/fakoli/anvil.git',
++    'anvilstate.com': 'https://github.com/fakoli/anvil-state-rs.git',
+     'anvilserving.com': 'https://github.com/fakoli/anvil-serving.git',
+ }
+diff --git a/modern/scripts/website_host.py b/modern/scripts/website_host.py
+index bcc5d49..9c5d87d 100644
+--- a/modern/scripts/website_host.py
++++ b/modern/scripts/website_host.py
+@@ -49,5 +49,5 @@ def command(argv):
+ 
+ ANVIL_DOC_ENTRY_PAGES = {
+-    'anvilstate.com': 'how-to/getting-started/',
++    'anvilstate.com': 'getting-started/',
+     'anvilserving.com': 'GETTING-STARTED/',
+ }

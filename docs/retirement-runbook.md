@@ -1,0 +1,72 @@
+# Site cutover and legacy Python retirement runbook
+
+This runbook defines the readiness gates, staged offline payloads, and human approval boundaries for cutting `https://anvilstate.com/` over to `fakoli/anvil-state-rs` and retiring the legacy Python repository (`fakoli/anvil`) and PyPI package (`anvil-state`).
+
+> **Staging authority boundary:** Staging patches, manifests, and verification scripts in this repository grants **no authority** to deploy to the production static-site host, push to `fakoli-lab/ai-infra`, archive `fakoli/anvil`, or publish to PyPI. Every live mutation requires separate, explicit owner approval of the exact staged payload.
+
+## Replacement install channels
+
+All retirement notices point users directly to the Rust `anvil-rs` distribution channels:
+
+- **GitHub Releases (`install.sh` / `install.ps1`):** Checksum-verified native binaries for Linux, macOS, and Windows at [fakoli/anvil-state-rs/releases](https://github.com/fakoli/anvil-state-rs/releases) (see [Installation & harnesses](installation.md)).
+- **Container image (GHCR):** Pinned versioned releases at `ghcr.io/fakoli/anvil-state-rs:vX.Y.Z` (see [Container deployment](container-deployment.md)).
+- **Documentation:** [https://anvilstate.com/](https://anvilstate.com/) and [Getting started](getting-started.md).
+
+## Readiness gates (all required before live execution)
+
+Run `python3 scripts/verify_retirement_bundle.py` offline before requesting owner approval. Live retirement is blocked unless **every** gate passes:
+
+1. **Verified Rust install channels:** Checksum-verified `install.sh`, `install.ps1`, and pinned `ghcr.io/fakoli/anvil-state-rs:vX.Y.Z` container releases are published and verified on clean environments.
+2. **Two weeks of clean operation (`>= 14` days):** All active projects run cleanly on `anvil-rs` for at least 14 consecutive days with **zero intervening rollbacks** (`intervening_rollbacks == 0`). Any rollback resets the 14-day clock.
+3. **Preserved backups:** Read-only archive backups of prior static-site deployment manifests and legacy repository state are preserved outside the live host.
+4. **Integrated Hub & site evidence:** The offline verifier confirms commit-bound Hub contention and documentation evidence (`multi_host_hub_tdd.rs` and [Central Hub mode](hub-mode.md)), current CLI/MCP parity (`docs_parity_test.py`), strict site build (`docs_site_test.py`), and refreshed desktop (`1280x800`) and mobile (`390x844`) browser sign-off bound to the exact final site revision.
+5. **Separate owner approval:** The owner explicitly approves the exact SHA-256 hashes recorded in [packaging/retirement/manifest.json](https://github.com/fakoli/anvil-state-rs/blob/main/packaging/retirement/manifest.json) before any external repository, host, or package index is mutated.
+
+## Phase 1 — Staged `anvilstate.com` static-site cutover (`fakoli-lab/ai-infra`)
+
+Staged artifact: [packaging/retirement/ai-infra-anvilstate-cutover.patch](https://github.com/fakoli/anvil-state-rs/blob/main/packaging/retirement/ai-infra-anvilstate-cutover.patch).
+
+The staged patch updates three files in `fakoli-lab/ai-infra` while preserving the offline `--network=none` MkDocs build contract (`docs/requirements.txt` containing only `mkdocs>=1.6,<2` and `mkdocs-material>=9.5,<10`):
+
+- `modern/scripts/anvil_docs_build.py`: switches the `anvilstate.com` clone source from `https://github.com/fakoli/anvil.git` to `https://github.com/fakoli/anvil-state-rs.git`.
+- `modern/config/websites.json`: updates the `anvilstate.com` source cache directory and repository URL to `git@github.com:fakoli/anvil-state-rs.git` (pinning the reviewed `main` commit SHA at cutover).
+- `modern/scripts/website_host.py`: updates `ANVIL_DOC_ENTRY_PAGES['anvilstate.com']` from `how-to/getting-started/` to `getting-started/` so post-deploy health probes verify the flat Rust Getting Started route.
+
+### Human-gated execution steps (Phase 1)
+
+1. Apply `ai-infra-anvilstate-cutover.patch` in a clean branch of `fakoli-lab/ai-infra` and replace the pinned revision placeholder with the reviewed `fakoli/anvil-state-rs` `main` SHA.
+2. Run the `ai-infra` offline test suite and dry-run build locally before pushing.
+3. Obtain explicit owner sign-off on the diff and deployment manifest, then run the standard `ai-infra` static-site release workflow.
+4. Verify live HTTP 200 responses on `https://anvilstate.com/` and `https://anvilstate.com/getting-started/`.
+
+## Phase 2 — Staged `fakoli/anvil` deprecation & archival
+
+Staged artifact: [packaging/retirement/anvil-python-retirement.patch](https://github.com/fakoli/anvil-state-rs/blob/main/packaging/retirement/anvil-python-retirement.patch).
+
+The staged patch updates four files in `fakoli/anvil` before archival:
+
+- `README.md`: prepends a deprecation banner pointing users to `https://github.com/fakoli/anvil-state-rs`, GitHub Releases (`install.sh` / `install.ps1`), `ghcr.io/fakoli/anvil-state-rs:vX.Y.Z`, and `https://anvilstate.com/`.
+- `.claude-plugin/plugin.json` and `.claude-plugin/marketplace.json`: marks the legacy plugin metadata as `[DEPRECATED]` with the canonical Rust repository URL.
+- `docs/index.md`: prepends a deprecation notice above the legacy landing page pointing visitors to `https://anvilstate.com/` and `https://github.com/fakoli/anvil-state-rs`.
+
+### Human-gated execution steps (Phase 2)
+
+1. Apply `anvil-python-retirement.patch` to a clean branch of `fakoli/anvil`, verify the diff, and merge to `main` only after Phase 1 is live and healthy.
+2. Confirm backups are preserved and obtain explicit owner approval for archival.
+3. Archive the legacy repository manually (`gh repo archive fakoli/anvil --yes` — never automated from CI).
+
+## Phase 3 — Staged PyPI `anvil-state` deprecation
+
+Staged artifact: [packaging/retirement/pypi-deprecation-notice.md](https://github.com/fakoli/anvil-state-rs/blob/main/packaging/retirement/pypi-deprecation-notice.md).
+
+- **Preserve existing pinned wheels:** Never delete or yank working historical `anvil-state` releases on PyPI so pinned downstream environments do not break unexpectedly.
+- **Publish deprecation metadata only after owner approval:** If publishing a final deprecation patch release, set the Trove classifier to `Development Status :: 7 - Inactive` and include the replacement install links (`install.sh`, `install.ps1`, `ghcr.io/fakoli/anvil-state-rs:vX.Y.Z`, and `https://github.com/fakoli/anvil-state-rs`) in the PyPI project description.
+
+## Offline verification
+
+Verify the staged bundle integrity, readiness gate logic, Hub commit binding, CLI/MCP parity, and browser sign-off offline:
+
+```bash
+python3 scripts/verify_retirement_bundle.py
+python3 tests/retirement_bundle_test.py
+```
