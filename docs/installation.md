@@ -48,11 +48,11 @@ cargo install --git https://github.com/fakoli/anvil-state-rs --tag v0.1.0 anvil-
 
 ### Container image (GHCR)
 
-Multi-architecture (`linux/amd64`, `linux/arm64`) single-binary OCI images for the embedded Web Workbench are published to GitHub Container Registry:
+Multi-architecture (`linux/amd64`, `linux/arm64`) single-binary OCI images for the embedded Web Workbench are published to GitHub Container Registry under versioned release tags (`vX.Y.Z` and `X.Y.Z`):
 
 ```sh
-docker pull ghcr.io/fakoli/anvil-state-rs:latest
-docker run --rm -p 127.0.0.1:8780:8780 ghcr.io/fakoli/anvil-state-rs:latest --version
+docker pull ghcr.io/fakoli/anvil-state-rs:v0.1.0
+docker run --rm -p 127.0.0.1:8780:8780 ghcr.io/fakoli/anvil-state-rs:v0.1.0 --version
 ```
 
 ### Verify installation
