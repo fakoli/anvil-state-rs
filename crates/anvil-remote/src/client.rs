@@ -11,7 +11,7 @@ use anvil_protocol::v2::{
     HubAddTaskRequestV2, HubAddTaskResponseV2, HubAnswerQuestionRequestV2,
     HubAnswerQuestionResponseV2, HubApplyRequestV2, HubApplyResponseV2, HubAskQuestionRequestV2,
     HubAskQuestionResponseV2, HubClaimRequestV2, HubClaimResponseV2, HubErrorCodeV2,
-    HubErrorEnvelopeV2, HubNextResponseV2, HubPacketResponseV2, HubPlanRequestV2,
+    HubErrorDetailV2, HubErrorEnvelopeV2, HubNextResponseV2, HubPacketResponseV2, HubPlanRequestV2,
     HubPlanResponseV2, HubPrdApproveRequestV2, HubPrdApproveResponseV2, HubPrdCloseRequestV2,
     HubPrdCloseResponseV2, HubPrdListResponseV2, HubPrdParseRequestV2, HubPrdParseResponseV2,
     HubPrdShowResponseV2, HubReleaseRequestV2, HubReleaseResponseV2, HubStatusResponseV2,
@@ -509,7 +509,8 @@ impl HubClient {
             reason: self.sanitize(&format!("Failed to build Hub HTTP request: {err}.")),
         })?;
 
-        let deadline = Instant::now() + self.config.request_timeout;
+        let now = Instant::now();
+        let deadline = checked_deadline(now, self.config.request_timeout, "request_timeout")?;
         let (resp, _conn_guard) = self.send_request(req, deadline).await?;
         let status = resp.status();
 
@@ -551,13 +552,16 @@ impl HubClient {
         deadline: Instant,
     ) -> Result<(hyper::Response<Incoming>, ConnTaskGuard), RemoteError> {
         let origin = &self.config.origin;
+        let connect_deadline = checked_deadline(
+            Instant::now(),
+            self.config.connect_timeout,
+            "connect_timeout",
+        )?
+        .min(deadline);
         match origin.scheme {
             HubScheme::HttpLoopback => {
                 let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, origin.connect_port));
-                let connect_budget = self
-                    .config
-                    .connect_timeout
-                    .min(self.remaining_until(deadline)?);
+                let connect_budget = self.remaining_until_phase(connect_deadline, "TCP connect")?;
                 let stream = self
                     .await_step(connect_budget, "TCP connect", TcpStream::connect(addr))
                     .await?;
@@ -567,10 +571,8 @@ impl HubClient {
                 )]
                 let _ = stream.set_nodelay(true);
                 let io = TokioIo::new(stream);
-                let handshake_budget = self
-                    .config
-                    .connect_timeout
-                    .min(self.remaining_until(deadline)?);
+                let handshake_budget =
+                    self.remaining_until_phase(connect_deadline, "HTTP/1.1 handshake")?;
                 let (mut sender, conn) = self
                     .await_step(
                         handshake_budget,
@@ -605,10 +607,7 @@ impl HubClient {
                     }
                 })?;
 
-                let dns_budget = self
-                    .config
-                    .connect_timeout
-                    .min(self.remaining_until(deadline)?);
+                let dns_budget = self.remaining_until_phase(connect_deadline, "DNS resolution")?;
                 let resolved = self
                     .await_step(
                         dns_budget,
@@ -627,43 +626,24 @@ impl HubClient {
                     });
                 }
 
-                let mut connected: Option<TcpStream> = None;
-                let mut last_err = String::new();
-                for addr in addrs {
-                    let attempt_budget = self
-                        .config
-                        .connect_timeout
-                        .min(self.remaining_until(deadline)?);
-                    match tokio::time::timeout(attempt_budget, TcpStream::connect(addr)).await {
-                        Ok(Ok(stream)) => {
-                            connected = Some(stream);
-                            break;
-                        }
-                        Ok(Err(err)) => {
-                            last_err = self.sanitize(&err.to_string());
-                        }
-                        Err(_) => {
-                            last_err = "TCP connect timed out".to_owned();
-                        }
-                    }
-                }
-                let Some(stream) = connected else {
-                    return Err(RemoteError::HubUnreachable {
-                        origin: origin.origin.clone(),
-                        reason: if last_err.is_empty() {
-                            "TCP connect failed".to_owned()
-                        } else {
-                            last_err
-                        },
-                    });
-                };
+                let stream = connect_first_with(
+                    &addrs,
+                    connect_deadline,
+                    &origin.origin,
+                    |s| self.sanitize(s),
+                    TcpStream::connect,
+                )
+                .await?;
                 #[allow(
                     clippy::let_underscore_must_use,
                     reason = "TCP_NODELAY is a best-effort latency hint"
                 )]
                 let _ = stream.set_nodelay(true);
 
-                let tls_budget = self.config.tls_timeout.min(self.remaining_until(deadline)?);
+                let tls_deadline =
+                    checked_deadline(Instant::now(), self.config.tls_timeout, "tls_timeout")?
+                        .min(deadline);
+                let tls_budget = self.remaining_until_phase(tls_deadline, "TLS handshake")?;
                 let tls_stream = self
                     .await_step(
                         tls_budget,
@@ -672,10 +652,15 @@ impl HubClient {
                     )
                     .await?;
                 let io = TokioIo::new(tls_stream);
-                let handshake_budget = self
-                    .config
-                    .connect_timeout
-                    .min(self.remaining_until(deadline)?);
+                let handshake_budget = self.remaining_until_phase(
+                    checked_deadline(
+                        Instant::now(),
+                        self.config.connect_timeout,
+                        "connect_timeout",
+                    )?
+                    .min(deadline),
+                    "HTTP/1.1 handshake",
+                )?;
                 let (mut sender, conn) = self
                     .await_step(
                         handshake_budget,
@@ -741,7 +726,7 @@ impl HubClient {
     fn map_error_response(&self, status: StatusCode, body: &[u8]) -> RemoteError {
         let status_u16 = status.as_u16();
         if let Ok(mut env) = serde_json::from_slice::<HubErrorEnvelopeV2>(body) {
-            env.error.message = self.sanitize(&env.error.message);
+            self.sanitize_error_detail(&mut env.error);
             if status == StatusCode::UNAUTHORIZED || env.error.code == HubErrorCodeV2::HubAuthFailed
             {
                 return RemoteError::HubAuthFailed {
@@ -784,12 +769,39 @@ impl HubClient {
         }
     }
 
+    fn sanitize_error_detail(&self, detail: &mut HubErrorDetailV2) {
+        detail.message = self.sanitize(&detail.message);
+        if let Some(ref mut v) = detail.claim_id {
+            *v = self.sanitize(v);
+        }
+        if let Some(ref mut v) = detail.holder_actor {
+            *v = self.sanitize(v);
+        }
+        if let Some(ref mut v) = detail.holder_host_id {
+            *v = self.sanitize(v);
+        }
+        if let Some(ref mut v) = detail.lease_expires_at {
+            *v = self.sanitize(v);
+        }
+        if let Some(ref mut v) = detail.expected_commit_sha {
+            *v = self.sanitize(v);
+        }
+    }
+
     fn remaining_until(&self, deadline: Instant) -> Result<Duration, RemoteError> {
+        self.remaining_until_phase(deadline, "Hub request")
+    }
+
+    fn remaining_until_phase(
+        &self,
+        deadline: Instant,
+        phase: &str,
+    ) -> Result<Duration, RemoteError> {
         let now = Instant::now();
         if now >= deadline {
             return Err(RemoteError::HubUnreachable {
                 origin: self.config.origin.origin.clone(),
-                reason: "Hub request timed out".to_owned(),
+                reason: format!("{phase} timed out"),
             });
         }
         Ok(deadline.saturating_duration_since(now))
@@ -1095,5 +1107,113 @@ impl BlockingHubClient {
         request: &HubPlanRequestV2,
     ) -> Result<HubPlanResponseV2, RemoteError> {
         self.block_on(self.inner.plan_prd(project_key, prd_id, request))
+    }
+}
+
+fn checked_deadline(now: Instant, timeout: Duration, field: &str) -> Result<Instant, RemoteError> {
+    now.checked_add(timeout)
+        .ok_or_else(|| RemoteError::InvalidInput {
+            reason: format!("Hub {field} exceeds representable Instant deadline."),
+        })
+}
+
+async fn connect_first_with<T, E, F, Fut>(
+    addrs: &[SocketAddr],
+    connect_deadline: Instant,
+    origin: &str,
+    sanitize: impl Fn(&str) -> String,
+    mut dial: F,
+) -> Result<T, RemoteError>
+where
+    E: fmt::Display,
+    F: FnMut(SocketAddr) -> Fut,
+    Fut: std::future::Future<Output = Result<T, E>>,
+{
+    let mut last_err = String::new();
+    for &addr in addrs {
+        let Some(remaining) = connect_deadline.checked_duration_since(Instant::now()) else {
+            return Err(RemoteError::HubUnreachable {
+                origin: origin.to_owned(),
+                reason: "TCP connect timed out".to_owned(),
+            });
+        };
+        if remaining.is_zero() {
+            return Err(RemoteError::HubUnreachable {
+                origin: origin.to_owned(),
+                reason: "TCP connect timed out".to_owned(),
+            });
+        }
+        match tokio::time::timeout(remaining, dial(addr)).await {
+            Ok(Ok(stream)) => return Ok(stream),
+            Ok(Err(err)) => {
+                last_err = sanitize(&err.to_string());
+            }
+            Err(_) => {
+                return Err(RemoteError::HubUnreachable {
+                    origin: origin.to_owned(),
+                    reason: "TCP connect timed out".to_owned(),
+                });
+            }
+        }
+    }
+    Err(RemoteError::HubUnreachable {
+        origin: origin.to_owned(),
+        reason: if last_err.is_empty() {
+            "TCP connect failed".to_owned()
+        } else {
+            last_err
+        },
+    })
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn f004_shared_connect_deadline_caps_all_address_attempts_to_single_timeout() {
+        let addrs: Vec<SocketAddr> = (1..=4)
+            .map(|p| SocketAddr::from((Ipv4Addr::LOCALHOST, 40_000 + p)))
+            .collect();
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let start = Instant::now();
+        let connect_timeout = Duration::from_millis(140);
+        let connect_deadline = checked_deadline(start, connect_timeout, "connect_timeout").unwrap();
+
+        let attempts_ref = Arc::clone(&attempts);
+        let res: Result<(), RemoteError> = connect_first_with(
+            &addrs,
+            connect_deadline,
+            "https://hub.example.test",
+            |s| s.to_owned(),
+            move |_addr| {
+                let c = Arc::clone(&attempts_ref);
+                async move {
+                    c.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(60)).await;
+                    Err::<(), &str>("simulated dial error")
+                }
+            },
+        )
+        .await;
+
+        let elapsed = start.elapsed();
+        let err = res.expect_err("all slow attempts must time out within shared connect_deadline");
+        assert!(matches!(err, RemoteError::HubUnreachable { .. }));
+        assert_eq!(err.code(), "hub_unreachable");
+        // Attempt 1 (60ms) + attempt 2 (60ms) + attempt 3 hits remaining ~20ms deadline -> never reaches 4th!
+        assert!(
+            attempts.load(Ordering::SeqCst) <= 3,
+            "shared connect deadline should stop before exhausting all 4 full attempts, got {}",
+            attempts.load(Ordering::SeqCst)
+        );
+        // Must NOT multiply connect_timeout by 4x (560ms).
+        assert!(
+            elapsed < Duration::from_millis(350),
+            "shared connect_deadline took too long: {elapsed:?}"
+        );
     }
 }

@@ -1,7 +1,9 @@
 //! Redacted Bearer API-key secret wrapper and restricted-permission key-file loader (`R005`, `R011`).
 
 use std::fmt;
-use std::fs::{self, File};
+#[cfg(not(unix))]
+use std::fs;
+use std::fs::OpenOptions;
 use std::io::Read;
 use std::path::Path;
 
@@ -56,18 +58,65 @@ impl HubApiKey {
 
     /// Read and validate a Hub Bearer API key from a restricted regular file.
     ///
-    /// Security checks:
-    /// - Refuses symlinks and non-regular files fail-closed.
-    /// - On Unix, requires owner-only permissions (`mode & 0o077 == 0`, i.e., `0600` or stricter).
+    /// Security checks (enforced directly on the opened file descriptor to prevent TOCTOU races):
+    /// - On Unix, opens with `O_NOFOLLOW | O_NONBLOCK` so symlinks fail atomically at `open(2)`
+    ///   and FIFOs cannot block, then validates regular-file type, owner-only permissions
+    ///   (`mode & 0o077 == 0`, i.e., `0600` or stricter), and size cap via `fstat` (`file.metadata()`).
+    /// - On non-Unix platforms, refuses symlinks and re-verifies regular-file type and size cap on
+    ///   the opened file handle before reading.
     /// - Enforces a strict [`DEFAULT_MAX_API_KEY_FILE_BYTES`] upper read bound.
-    /// - Strips a single trailing LF / CRLF newline sequence before token validation.
+    /// - Strips trailing LF / CRLF newline characters before token validation.
     pub fn from_file(path: &Path) -> Result<Self, RemoteError> {
-        let meta = fs::symlink_metadata(path).map_err(|err| RemoteError::InvalidApiKey {
-            reason: format!("Failed to inspect Hub API key file: {err}."),
+        let max_bytes = u64::try_from(DEFAULT_MAX_API_KEY_FILE_BYTES).unwrap_or(4096);
+
+        #[cfg(unix)]
+        let file = {
+            use std::os::unix::fs::OpenOptionsExt;
+            OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(path)
+                .map_err(|err| {
+                    if err.raw_os_error() == Some(libc::ELOOP) {
+                        RemoteError::InvalidApiKey {
+                            reason:
+                                "Hub API key file must be a regular file (symlinks are refused)."
+                                    .to_owned(),
+                        }
+                    } else {
+                        RemoteError::InvalidApiKey {
+                            reason: format!("Failed to open Hub API key file: {err}."),
+                        }
+                    }
+                })?
+        };
+
+        #[cfg(not(unix))]
+        let file = {
+            let link_meta =
+                fs::symlink_metadata(path).map_err(|err| RemoteError::InvalidApiKey {
+                    reason: format!("Failed to inspect Hub API key file: {err}."),
+                })?;
+            if link_meta.file_type().is_symlink() || !link_meta.is_file() {
+                return Err(RemoteError::InvalidApiKey {
+                    reason: "Hub API key file must be a regular file (symlinks and directories are refused).".to_owned(),
+                });
+            }
+            OpenOptions::new()
+                .read(true)
+                .open(path)
+                .map_err(|err| RemoteError::InvalidApiKey {
+                    reason: format!("Failed to open Hub API key file: {err}."),
+                })?
+        };
+
+        // Validate regular-file type, permissions, and size cap directly on the opened handle.
+        let meta = file.metadata().map_err(|err| RemoteError::InvalidApiKey {
+            reason: format!("Failed to inspect opened Hub API key file: {err}."),
         })?;
-        if meta.file_type().is_symlink() || !meta.is_file() {
+        if !meta.is_file() {
             return Err(RemoteError::InvalidApiKey {
-                reason: "Hub API key file must be a regular file (symlinks and directories are refused).".to_owned(),
+                reason: "Hub API key file must be a regular file (symlinks, directories, and special files are refused).".to_owned(),
             });
         }
         #[cfg(unix)]
@@ -82,7 +131,6 @@ impl HubApiKey {
                 });
             }
         }
-        let max_bytes = u64::try_from(DEFAULT_MAX_API_KEY_FILE_BYTES).unwrap_or(4096);
         if meta.len() > max_bytes {
             return Err(RemoteError::InvalidApiKey {
                 reason: format!(
@@ -91,9 +139,6 @@ impl HubApiKey {
             });
         }
 
-        let file = File::open(path).map_err(|err| RemoteError::InvalidApiKey {
-            reason: format!("Failed to open Hub API key file: {err}."),
-        })?;
         let mut buf = Vec::new();
         let mut limited = file.take(max_bytes.saturating_add(1));
         limited

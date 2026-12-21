@@ -1029,3 +1029,108 @@ async fn hub_client_refuses_redirects_enforces_timeouts_response_size_cap_and_tl
     assert_eq!(tls_err.code(), "hub_unreachable");
     fake_tls_server.await.expect("join fake tls server");
 }
+
+#[tokio::test]
+async fn f002_and_f003_redact_api_key_in_all_error_detail_fields_and_reject_overflowing_timeouts() {
+    let key = HubApiKey::new(TEST_API_KEY).unwrap();
+
+    // F003: Duration::MAX on request_timeout or connect_timeout returns typed InvalidInput instead of panicking.
+    let overflow_req_client = HubClient::new(
+        HubClientConfig::new(HubOrigin::parse("http://127.0.0.1:1").unwrap(), key.clone())
+            .with_timeouts(
+                Duration::from_secs(1),
+                Duration::from_secs(1),
+                Duration::MAX,
+            ),
+    )
+    .unwrap();
+    let overflow_req_err = overflow_req_client
+        .status("demo")
+        .await
+        .expect_err("Duration::MAX request_timeout must return typed error");
+    assert!(matches!(overflow_req_err, RemoteError::InvalidInput { .. }));
+    assert_eq!(overflow_req_err.code(), "invalid_request");
+
+    let overflow_conn_client = HubClient::new(
+        HubClientConfig::new(HubOrigin::parse("http://127.0.0.1:1").unwrap(), key.clone())
+            .with_timeouts(
+                Duration::MAX,
+                Duration::from_secs(1),
+                Duration::from_secs(5),
+            ),
+    )
+    .unwrap();
+    let overflow_conn_err = overflow_conn_client
+        .status("demo")
+        .await
+        .expect_err("Duration::MAX connect_timeout must return typed error");
+    assert!(matches!(
+        overflow_conn_err,
+        RemoteError::InvalidInput { .. }
+    ));
+    assert_eq!(overflow_conn_err.code(), "invalid_request");
+
+    // F002: API key echoed inside EVERY structured HubErrorDetailV2 field is redacted in Display & Debug
+    //       for both `LeaseExpired` and `HubApi` error variants.
+    let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+        .await
+        .unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let mock_server = tokio::spawn(async move {
+        let payloads = [
+            format!(
+                r#"{{"ok":false,"api_version":"2.0","error":{{"code":"lease_expired","message":"expired {TEST_API_KEY}","retryable":false,"claim_id":"CLM-{TEST_API_KEY}","lease_expires_at":"2026-{TEST_API_KEY}"}}}}"#
+            ),
+            format!(
+                r#"{{"ok":false,"api_version":"2.0","error":{{"code":"conflict_locked","message":"locked {TEST_API_KEY}","retryable":false,"claim_id":"CLM-{TEST_API_KEY}","holder_actor":"actor-{TEST_API_KEY}","holder_host_id":"host-{TEST_API_KEY}","lease_expires_at":"ts-{TEST_API_KEY}","expected_commit_sha":"sha-{TEST_API_KEY}"}}}}"#
+            ),
+        ];
+        for body in payloads {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut req_buf = [0u8; 1024];
+                drop(stream.read(&mut req_buf).await);
+                let resp = format!(
+                    "HTTP/1.1 409 Conflict\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                drop(stream.write_all(resp.as_bytes()).await);
+            }
+        }
+    });
+
+    let client = HubClient::new(HubClientConfig::new(
+        HubOrigin::parse(&format!("http://127.0.0.1:{port}")).unwrap(),
+        key,
+    ))
+    .unwrap();
+
+    let lease_err = client
+        .status("demo")
+        .await
+        .expect_err("mock lease_expired must fail");
+    assert!(matches!(lease_err, RemoteError::LeaseExpired { .. }));
+    assert!(
+        !lease_err.to_string().contains(TEST_API_KEY),
+        "LeaseExpired Display leaked API key: {lease_err}"
+    );
+    assert!(
+        !format!("{lease_err:?}").contains(TEST_API_KEY),
+        "LeaseExpired Debug leaked API key: {lease_err:?}"
+    );
+
+    let api_err = client
+        .status("demo")
+        .await
+        .expect_err("mock conflict_locked must fail");
+    assert!(matches!(api_err, RemoteError::HubApi { .. }));
+    assert!(
+        !api_err.to_string().contains(TEST_API_KEY),
+        "HubApi Display leaked API key: {api_err}"
+    );
+    assert!(
+        !format!("{api_err:?}").contains(TEST_API_KEY),
+        "HubApi Debug leaked API key: {api_err:?}"
+    );
+
+    mock_server.await.expect("join mock error server");
+}
