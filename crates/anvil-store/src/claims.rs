@@ -711,7 +711,7 @@ pub(crate) fn check_resume_reservations(
 }
 
 /// The actor on the event is the operator, distinct from the holder in the claim.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct ForcedRelease {
     pub claim_id: ClaimId,
     pub operator: ActorId,
@@ -720,7 +720,7 @@ pub struct ForcedRelease {
 }
 
 /// Read-only preflight. A claim must recheck all of this under the writer lock.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct ClaimAvailability {
     pub latest: Option<ClaimView>,
     pub handoff: Option<ForcedRelease>,
@@ -864,7 +864,7 @@ pub(crate) fn verify_handoff(
 
 // Select the latest generation *before* filtering for forced release. A voluntary
 // release clears that identity's history, while another holder cannot erase it.
-fn load_forced_release(
+pub(crate) fn load_forced_release(
     conn: &Connection,
     task_id: &TaskId,
     actor: &ActorId,

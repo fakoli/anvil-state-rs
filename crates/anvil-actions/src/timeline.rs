@@ -403,12 +403,221 @@ pub fn explain_task_timeline_with_reader(
     reader: &ReadOnlyStore,
     request: &TaskTimelineRequest,
 ) -> Result<TaskTimelineExplanation, TimelineActionError> {
+    explain_task_timeline_with_source(reader, request)
+}
+
+/// Execute [`explain_task_timeline`] purely through `&dyn StoreBackend` (`v0.7-central-hub:T002`,
+/// `R009`), yielding identical ordered evidence, eligibility, reconciliation, and closing-review
+/// summaries as [`explain_task_timeline_with_reader`].
+pub fn explain_task_timeline_with_backend(
+    backend: &dyn anvil_store::StoreBackend,
+    request: &TaskTimelineRequest,
+) -> Result<TaskTimelineExplanation, TimelineActionError> {
+    explain_task_timeline_with_source(&backend, request)
+}
+
+trait TimelineReadSource {
+    fn get_task(&self, task_id: &TaskId) -> Result<TaskView, StoreError>;
+    fn verify_head_parity(&self) -> Result<(u64, Option<anvil_core::EventId>), StoreError>;
+    fn read_timeline_page(
+        &self,
+        query: &TimelinePageQuery,
+    ) -> Result<anvil_store::TimelinePageOutput, TimelineActionError>;
+    fn prd_eligibility(&self, prd_id: &PrdId) -> Result<anvil_store::PrdEligibility, StoreError>;
+    fn list_task_questions(
+        &self,
+        task_id: &TaskId,
+    ) -> Result<Vec<anvil_store::TaskQuestionView>, StoreError>;
+    fn claim_availability(
+        &self,
+        task: &TaskView,
+        actor: &ActorId,
+        now: Timestamp,
+    ) -> Result<anvil_store::ClaimAvailability, StoreError>;
+    fn latest_task_completed_at(
+        &self,
+        prd_id: &PrdId,
+        task_id: &TaskId,
+        high_water_seq: u64,
+    ) -> Result<Option<Timestamp>, StoreError>;
+    fn list_task_landings(
+        &self,
+        task_id: &TaskId,
+    ) -> Result<Vec<anvil_store::TaskLandingView>, StoreError>;
+    fn list_closing_reviews(
+        &self,
+        prd_id: &PrdId,
+    ) -> Result<Vec<anvil_store::ClosingReviewView>, StoreError>;
+    fn list_closing_findings(
+        &self,
+        review_id: &str,
+    ) -> Result<Vec<anvil_store::ClosingFindingView>, StoreError>;
+    fn list_closing_owner_decisions(
+        &self,
+        review_id: &str,
+    ) -> Result<Vec<anvil_store::ClosingOwnerDecisionView>, StoreError>;
+}
+
+impl TimelineReadSource for ReadOnlyStore {
+    fn get_task(&self, task_id: &TaskId) -> Result<TaskView, StoreError> {
+        ReadOnlyStore::get_task(self, task_id)
+    }
+
+    fn verify_head_parity(&self) -> Result<(u64, Option<anvil_core::EventId>), StoreError> {
+        self.verify_head_parity_readonly()
+    }
+
+    fn read_timeline_page(
+        &self,
+        query: &TimelinePageQuery,
+    ) -> Result<anvil_store::TimelinePageOutput, TimelineActionError> {
+        Ok(ReadOnlyStore::read_timeline_page(self, query)?)
+    }
+
+    fn prd_eligibility(&self, prd_id: &PrdId) -> Result<anvil_store::PrdEligibility, StoreError> {
+        ReadOnlyStore::prd_eligibility(self, prd_id)
+    }
+
+    fn list_task_questions(
+        &self,
+        task_id: &TaskId,
+    ) -> Result<Vec<anvil_store::TaskQuestionView>, StoreError> {
+        ReadOnlyStore::list_task_questions(self, Some(task_id))
+    }
+
+    fn claim_availability(
+        &self,
+        task: &TaskView,
+        actor: &ActorId,
+        now: Timestamp,
+    ) -> Result<anvil_store::ClaimAvailability, StoreError> {
+        ReadOnlyStore::claim_availability(self, task, actor, None, now)
+    }
+
+    fn latest_task_completed_at(
+        &self,
+        prd_id: &PrdId,
+        task_id: &TaskId,
+        high_water_seq: u64,
+    ) -> Result<Option<Timestamp>, StoreError> {
+        ReadOnlyStore::latest_task_completed_at(self, prd_id, task_id, high_water_seq)
+    }
+
+    fn list_task_landings(
+        &self,
+        task_id: &TaskId,
+    ) -> Result<Vec<anvil_store::TaskLandingView>, StoreError> {
+        ReadOnlyStore::list_task_landings(self, Some(task_id))
+    }
+
+    fn list_closing_reviews(
+        &self,
+        prd_id: &PrdId,
+    ) -> Result<Vec<anvil_store::ClosingReviewView>, StoreError> {
+        ReadOnlyStore::list_closing_reviews(self, Some(prd_id))
+    }
+
+    fn list_closing_findings(
+        &self,
+        review_id: &str,
+    ) -> Result<Vec<anvil_store::ClosingFindingView>, StoreError> {
+        ReadOnlyStore::list_closing_findings(self, Some(review_id))
+    }
+
+    fn list_closing_owner_decisions(
+        &self,
+        review_id: &str,
+    ) -> Result<Vec<anvil_store::ClosingOwnerDecisionView>, StoreError> {
+        ReadOnlyStore::list_closing_owner_decisions(self, Some(review_id))
+    }
+}
+
+impl TimelineReadSource for &dyn anvil_store::StoreBackend {
+    fn get_task(&self, task_id: &TaskId) -> Result<TaskView, StoreError> {
+        crate::backend::query_task(*self, task_id)
+    }
+
+    fn verify_head_parity(&self) -> Result<(u64, Option<anvil_core::EventId>), StoreError> {
+        crate::backend::query_head_parity(*self)
+    }
+
+    fn read_timeline_page(
+        &self,
+        query: &TimelinePageQuery,
+    ) -> Result<anvil_store::TimelinePageOutput, TimelineActionError> {
+        let inner = crate::backend::query_timeline_page(*self, query.clone())
+            .map_err(|err| map_store_err(err, "read timeline page via StoreBackend"))?;
+        Ok(inner?)
+    }
+
+    fn prd_eligibility(&self, prd_id: &PrdId) -> Result<anvil_store::PrdEligibility, StoreError> {
+        crate::backend::query_prd_eligibility(*self, prd_id)
+    }
+
+    fn list_task_questions(
+        &self,
+        task_id: &TaskId,
+    ) -> Result<Vec<anvil_store::TaskQuestionView>, StoreError> {
+        crate::backend::query_list_task_questions(*self, task_id)
+    }
+
+    fn claim_availability(
+        &self,
+        task: &TaskView,
+        actor: &ActorId,
+        now: Timestamp,
+    ) -> Result<anvil_store::ClaimAvailability, StoreError> {
+        crate::backend::query_claim_availability(*self, task, actor, None, now)
+    }
+
+    fn latest_task_completed_at(
+        &self,
+        prd_id: &PrdId,
+        task_id: &TaskId,
+        high_water_seq: u64,
+    ) -> Result<Option<Timestamp>, StoreError> {
+        crate::backend::query_latest_task_completed_at(*self, prd_id, task_id, high_water_seq)
+    }
+
+    fn list_task_landings(
+        &self,
+        task_id: &TaskId,
+    ) -> Result<Vec<anvil_store::TaskLandingView>, StoreError> {
+        crate::backend::query_list_task_landings(*self, Some(task_id))
+    }
+
+    fn list_closing_reviews(
+        &self,
+        prd_id: &PrdId,
+    ) -> Result<Vec<anvil_store::ClosingReviewView>, StoreError> {
+        crate::backend::query_list_closing_reviews(*self, Some(prd_id))
+    }
+
+    fn list_closing_findings(
+        &self,
+        review_id: &str,
+    ) -> Result<Vec<anvil_store::ClosingFindingView>, StoreError> {
+        crate::backend::query_list_closing_findings(*self, Some(review_id))
+    }
+
+    fn list_closing_owner_decisions(
+        &self,
+        review_id: &str,
+    ) -> Result<Vec<anvil_store::ClosingOwnerDecisionView>, StoreError> {
+        crate::backend::query_list_closing_owner_decisions(*self, Some(review_id))
+    }
+}
+
+fn explain_task_timeline_with_source<S: TimelineReadSource>(
+    reader: &S,
+    request: &TaskTimelineRequest,
+) -> Result<TaskTimelineExplanation, TimelineActionError> {
     let task = match reader.get_task(&request.task_id) {
         Ok(task) => task,
         Err(StoreError::NotFound { .. }) => {
             // Check O(1) log-vs-db head parity before claiming TaskNotFound so a stale or damaged
             // projection reports typed Unavailable rather than a misleading NotFound.
-            if let Err(parity_err) = reader.verify_head_parity_readonly() {
+            if let Err(parity_err) = reader.verify_head_parity() {
                 return Err(map_store_err(
                     parity_err,
                     "verify read-only timeline parity",
@@ -483,8 +692,8 @@ pub fn explain_task_timeline_with_reader(
 /// Evaluate current task eligibility strictly read-only using Anvil's existing owning rules:
 /// PRD prerequisites (`prd_eligibility`), upstream dependencies (`task.depends_on`), active
 /// file/group conflicts + `validate_task_claim` (`claim_availability`), and blocking questions.
-fn evaluate_task_eligibility_readonly(
-    reader: &ReadOnlyStore,
+fn evaluate_task_eligibility_readonly<S: TimelineReadSource>(
+    reader: &S,
     task: &TaskView,
     now: Timestamp,
 ) -> Result<CurrentEligibilityExplanation, TimelineActionError> {
@@ -548,7 +757,7 @@ fn evaluate_task_eligibility_readonly(
 
     // 3. Check unanswered blocking task questions (`assumption.is_none() && answer.is_none()`).
     let questions = reader
-        .list_task_questions(Some(&task.task_id))
+        .list_task_questions(&task.task_id)
         .map_err(|err| map_store_err(err, "load task questions"))?;
     let has_blocking_question = questions
         .iter()
@@ -573,7 +782,7 @@ fn evaluate_task_eligibility_readonly(
         })
     })?;
     let availability = reader
-        .claim_availability(task, &observer, None, now)
+        .claim_availability(task, &observer, now)
         .map_err(|err| map_store_err(err, "evaluate claim availability"))?;
 
     if let Some(conflict) = availability.blocker {
@@ -770,8 +979,8 @@ fn summarize_attempts(items: &[TimelineItem]) -> Vec<TimelineAttemptSummary> {
 /// `high_water_seq` so paginated or filtered views never misreport landed `Done` tasks as
 /// `Pending`. Earlier completion (`completed_at < landed_at`, including sub-second deltas)
 /// produces `ReconciliationOrder::CompletedBeforeLanding` and `reconciliation_delay_secs = Some(0)`.
-fn build_reconciliation_summary(
-    reader: &ReadOnlyStore,
+fn build_reconciliation_summary<S: TimelineReadSource>(
+    reader: &S,
     prd_id: &PrdId,
     task_id: &TaskId,
     high_water_seq: u64,
@@ -781,7 +990,7 @@ fn build_reconciliation_summary(
         .map_err(|err| map_store_err(err, "load task completion timestamp"))?;
 
     let landings = reader
-        .list_task_landings(Some(task_id))
+        .list_task_landings(task_id)
         .map_err(|err| map_store_err(err, "load task landings"))?;
     let latest_landing = landings
         .iter()
@@ -838,12 +1047,12 @@ fn build_reconciliation_summary(
 
 /// Project read-only closing-review and linked-finding outcomes for the task's PRD (`R002`, `R010`).
 /// Never creates, starts, or modifies any closing review.
-fn build_closing_review_explanations(
-    reader: &ReadOnlyStore,
+fn build_closing_review_explanations<S: TimelineReadSource>(
+    reader: &S,
     task: &TaskView,
 ) -> Result<Vec<TaskClosingReviewExplanation>, TimelineActionError> {
     let reviews = reader
-        .list_closing_reviews(Some(&task.prd_id))
+        .list_closing_reviews(&task.prd_id)
         .map_err(|err| map_store_err(err, "load closing reviews"))?;
     if reviews.is_empty() {
         return Ok(Vec::new());
@@ -852,7 +1061,7 @@ fn build_closing_review_explanations(
     let mut out = Vec::new();
     for review in reviews {
         let raw_findings = reader
-            .list_closing_findings(Some(&review.review_id))
+            .list_closing_findings(&review.review_id)
             .map_err(|err| map_store_err(err, "load closing review findings"))?;
 
         let task_commit = review.task_commits.get(&task.task_id).cloned();
@@ -865,7 +1074,7 @@ fn build_closing_review_explanations(
         }
 
         let decisions = reader
-            .list_closing_owner_decisions(Some(&review.review_id))
+            .list_closing_owner_decisions(&review.review_id)
             .map_err(|err| map_store_err(err, "load closing owner decisions"))?;
 
         let mut latest_decision_by_finding: BTreeMap<

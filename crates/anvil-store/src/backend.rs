@@ -14,7 +14,7 @@ use anvil_core::{
 };
 
 use crate::backup::{BackupReport, RestoreReport, restore_from_snapshot_backup};
-use crate::claims::RenewalOutcome;
+use crate::claims::{ClaimAvailability, ForcedRelease, RenewalOutcome, load_forced_release};
 use crate::error::StoreError;
 use crate::prd_store::{
     ApprovedPrdRevision, ParsedPrdSyncMetadata, PrdLineageView, PrdSyncOutcome, PrdWriteBase,
@@ -22,12 +22,14 @@ use crate::prd_store::{
 };
 use crate::read_pool::{DEFAULT_STORE_READ_POOL_SIZE, StoreReadPool};
 use crate::snapshot::{
-    CanonicalStateSnapshot, CheckResultView, ClaimView, ConflictLockView, EvidenceAttemptView,
+    CanonicalStateSnapshot, CheckResultView, ClaimView, ClosingFindingView,
+    ClosingOwnerDecisionView, ClosingReviewView, ConflictLockView, EvidenceAttemptView,
     PendingCheckView, PrdEligibility, PrdPrerequisiteGraph, PrdRevisionView, PrdView,
     ProjectStatus, ReplayReport, TaskLabelView, TaskLandingView, TaskQuestionView, TaskView,
 };
 use crate::store::{
-    BatchMutation, ClaimTaskInput, ReadOnlyStore, RenewClaimInput, ReplayEquivalenceReport, Store,
+    BatchMutation, ClaimTaskInput, ExpectedPrdRevision, ReadOnlyStore, RenewClaimInput,
+    ReplayEquivalenceReport, Store,
 };
 use crate::timeline::{TimelinePageOutput, TimelinePageQuery, TimelineReadError};
 
@@ -85,6 +87,17 @@ pub enum ProjectionQuery {
         /// Target task identifier.
         task_id: TaskId,
     },
+    /// Look up the latest forced-release handoff record for one holder on a task, if any.
+    ForcedReleaseForHolder {
+        /// Target task identifier.
+        task_id: TaskId,
+        /// Former holder actor identity.
+        actor: ActorId,
+        /// Optional explicit claim identifier filter.
+        claim_id: Option<ClaimId>,
+        /// Optional claim session filter.
+        session_id: Option<String>,
+    },
     /// List evidence attempts for a task (optionally narrowed to one claim).
     ListEvidenceAttempts {
         /// Target task identifier.
@@ -124,6 +137,41 @@ pub enum ProjectionQuery {
     },
     /// List all currently unanswered questions across the project.
     ListUnansweredQuestions,
+    /// Evaluate claimability and active conflict blockers for one task at `now`.
+    ClaimAvailability {
+        /// Task view to evaluate.
+        task: Box<TaskView>,
+        /// Evaluating actor identity.
+        actor: ActorId,
+        /// Optional claim session identity.
+        session_id: Option<String>,
+        /// Evaluation UTC timestamp.
+        now: Timestamp,
+    },
+    /// Resolve the latest task completion timestamp at or below `max_seq` from `timeline_refs`.
+    LatestTaskCompletedAt {
+        /// Owning PRD identifier.
+        prd_id: PrdId,
+        /// Target task identifier.
+        task_id: TaskId,
+        /// Inclusive event sequence watermark.
+        max_seq: u64,
+    },
+    /// List closing reviews (optionally narrowed to one PRD).
+    ListClosingReviews {
+        /// Optional PRD filter.
+        prd_id: Option<PrdId>,
+    },
+    /// List closing-review findings (optionally narrowed to one review).
+    ListClosingFindings {
+        /// Optional review identifier filter.
+        review_id: Option<String>,
+    },
+    /// List owner decisions on closing-review findings (optionally narrowed to one review).
+    ListClosingOwnerDecisions {
+        /// Optional review identifier filter.
+        review_id: Option<String>,
+    },
     /// Build a canonical deterministic snapshot of the entire projection.
     CanonicalSnapshot,
     /// Read a bounded, cursor-paginated native timeline page.
@@ -160,6 +208,8 @@ pub enum ProjectionResult {
     Claim(Box<ClaimView>),
     /// Result for [`ProjectionQuery::LatestClaimForTask`].
     OptionalClaim(Option<Box<ClaimView>>),
+    /// Result for [`ProjectionQuery::ForcedReleaseForHolder`].
+    OptionalForcedRelease(Option<ForcedRelease>),
     /// Result for [`ProjectionQuery::ListClaims`], [`ProjectionQuery::ListActiveClaims`], or [`ProjectionQuery::ListBlockingClaims`].
     Claims(Vec<ClaimView>),
     /// Result for [`ProjectionQuery::ListConflictLocks`].
@@ -178,6 +228,16 @@ pub enum ProjectionResult {
     TaskLandings(Vec<TaskLandingView>),
     /// Result for [`ProjectionQuery::ListTaskQuestions`] or [`ProjectionQuery::ListUnansweredQuestions`].
     TaskQuestions(Vec<TaskQuestionView>),
+    /// Result for [`ProjectionQuery::ClaimAvailability`].
+    ClaimAvailability(Box<ClaimAvailability>),
+    /// Result for [`ProjectionQuery::LatestTaskCompletedAt`].
+    OptionalTimestamp(Option<Timestamp>),
+    /// Result for [`ProjectionQuery::ListClosingReviews`].
+    ClosingReviews(Vec<ClosingReviewView>),
+    /// Result for [`ProjectionQuery::ListClosingFindings`].
+    ClosingFindings(Vec<ClosingFindingView>),
+    /// Result for [`ProjectionQuery::ListClosingOwnerDecisions`].
+    ClosingOwnerDecisions(Vec<ClosingOwnerDecisionView>),
     /// Result for [`ProjectionQuery::CanonicalSnapshot`].
     CanonicalSnapshot(Box<CanonicalStateSnapshot>),
     /// Result for [`ProjectionQuery::TimelinePage`].
@@ -193,6 +253,8 @@ pub enum ClaimTx {
     Claim(ClaimTaskInput),
     /// Renew an active claim lease with generation and session checks.
     Renew(RenewClaimInput),
+    /// Renew or resume a live/expired claim lease under Anvil's explicit renewal policy.
+    RenewOrResume(RenewClaimInput),
     /// Voluntarily release an active claim held by `actor`.
     Release {
         /// Target claim identifier.
@@ -273,6 +335,20 @@ pub trait PrdStoreBackend: Send + Sync + fmt::Debug {
         &self,
         prd_id: &PrdId,
         to: PrdStatus,
+        note: Option<String>,
+        authority: Option<&ApprovalAuthority>,
+        actor: ActorId,
+        now: Timestamp,
+    ) -> Result<Event, StoreError>;
+
+    /// Transition a PRD to a new lifecycle status only if its stored revision and verified
+    /// source digest match `expected_base`.
+    #[allow(clippy::too_many_arguments)]
+    fn transition_prd_if_base(
+        &self,
+        prd_id: &PrdId,
+        to: PrdStatus,
+        expected_base: &ExpectedPrdRevision,
         note: Option<String>,
         authority: Option<&ApprovalAuthority>,
         actor: ActorId,
@@ -399,6 +475,20 @@ fn execute_projection_query(
                 .map(Box::new);
             Ok(ProjectionResult::OptionalClaim(latest))
         }
+        ProjectionQuery::ForcedReleaseForHolder {
+            task_id,
+            actor,
+            claim_id,
+            session_id,
+        } => Ok(ProjectionResult::OptionalForcedRelease(
+            load_forced_release(
+                &reader.conn,
+                &task_id,
+                &actor,
+                claim_id.as_ref(),
+                session_id.as_deref(),
+            )?,
+        )),
         ProjectionQuery::ListEvidenceAttempts { task_id, claim_id } => {
             Ok(ProjectionResult::EvidenceAttempts(
                 reader.list_evidence_attempts(&task_id, claim_id.as_ref())?,
@@ -425,6 +515,32 @@ fn execute_projection_query(
         ProjectionQuery::ListUnansweredQuestions => Ok(ProjectionResult::TaskQuestions(
             reader.list_unanswered_questions()?,
         )),
+        ProjectionQuery::ClaimAvailability {
+            task,
+            actor,
+            session_id,
+            now,
+        } => Ok(ProjectionResult::ClaimAvailability(Box::new(
+            reader.claim_availability(&task, &actor, session_id.as_deref(), now)?,
+        ))),
+        ProjectionQuery::LatestTaskCompletedAt {
+            prd_id,
+            task_id,
+            max_seq,
+        } => Ok(ProjectionResult::OptionalTimestamp(
+            reader.latest_task_completed_at(&prd_id, &task_id, max_seq)?,
+        )),
+        ProjectionQuery::ListClosingReviews { prd_id } => Ok(ProjectionResult::ClosingReviews(
+            reader.list_closing_reviews(prd_id.as_ref())?,
+        )),
+        ProjectionQuery::ListClosingFindings { review_id } => Ok(
+            ProjectionResult::ClosingFindings(reader.list_closing_findings(review_id.as_deref())?),
+        ),
+        ProjectionQuery::ListClosingOwnerDecisions { review_id } => {
+            Ok(ProjectionResult::ClosingOwnerDecisions(
+                reader.list_closing_owner_decisions(review_id.as_deref())?,
+            ))
+        }
         ProjectionQuery::CanonicalSnapshot => Ok(ProjectionResult::CanonicalSnapshot(Box::new(
             reader.canonical_snapshot()?,
         ))),
@@ -441,6 +557,9 @@ fn execute_claim_tx(store: &Store, tx: ClaimTx) -> Result<ClaimTxOutcome, StoreE
     match tx {
         ClaimTx::Claim(input) => Ok(ClaimTxOutcome::Claimed(Box::new(store.claim_task(input)?))),
         ClaimTx::Renew(input) => Ok(ClaimTxOutcome::Renewed(Box::new(store.renew_claim(input)?))),
+        ClaimTx::RenewOrResume(input) => Ok(ClaimTxOutcome::Renewed(Box::new(
+            store.renew_or_resume_live_claim(input)?,
+        ))),
         ClaimTx::Release {
             claim_id,
             actor,
@@ -509,6 +628,19 @@ impl PrdStoreBackend for Store {
         now: Timestamp,
     ) -> Result<Event, StoreError> {
         Store::transition_prd(self, prd_id, to, note, authority, actor, now)
+    }
+
+    fn transition_prd_if_base(
+        &self,
+        prd_id: &PrdId,
+        to: PrdStatus,
+        expected_base: &ExpectedPrdRevision,
+        note: Option<String>,
+        authority: Option<&ApprovalAuthority>,
+        actor: ActorId,
+        now: Timestamp,
+    ) -> Result<Event, StoreError> {
+        Store::transition_prd_if_base(self, prd_id, to, expected_base, note, authority, actor, now)
     }
 
     fn sync_prd_bytes_if_base(
@@ -670,6 +802,20 @@ impl PrdStoreBackend for SqliteStoreBackend {
     ) -> Result<Event, StoreError> {
         self.store
             .transition_prd(prd_id, to, note, authority, actor, now)
+    }
+
+    fn transition_prd_if_base(
+        &self,
+        prd_id: &PrdId,
+        to: PrdStatus,
+        expected_base: &ExpectedPrdRevision,
+        note: Option<String>,
+        authority: Option<&ApprovalAuthority>,
+        actor: ActorId,
+        now: Timestamp,
+    ) -> Result<Event, StoreError> {
+        self.store
+            .transition_prd_if_base(prd_id, to, expected_base, note, authority, actor, now)
     }
 
     fn sync_prd_bytes_if_base(

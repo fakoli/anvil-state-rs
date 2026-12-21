@@ -269,12 +269,14 @@ pub fn map_store_error(err: &StoreError, forbidden_paths: &[&Path]) -> ApiError 
             ),
             forbidden_paths,
         ),
-        StoreError::TaskRevisionConflict { .. } => ApiError::with_forbidden_paths(
-            StatusCode::CONFLICT,
-            "stale_state",
-            err.to_string(),
-            forbidden_paths,
-        ),
+        StoreError::SequenceConflict { .. } | StoreError::TaskRevisionConflict { .. } => {
+            ApiError::with_forbidden_paths(
+                StatusCode::CONFLICT,
+                "stale_state",
+                err.to_string(),
+                forbidden_paths,
+            )
+        }
         StoreError::TaskNotEditable { .. } => ApiError::with_forbidden_paths(
             StatusCode::CONFLICT,
             "task_not_editable",

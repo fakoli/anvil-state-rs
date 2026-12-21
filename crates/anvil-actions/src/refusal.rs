@@ -17,6 +17,7 @@ pub enum RefusalKind {
     PrdNotApproved,
     UnmetPrdPrerequisites,
     StaleRevision,
+    StaleState,
     ApprovalRequired,
     MissingEvidence,
     ClaimNotActive,
@@ -97,6 +98,10 @@ impl RefusalKind {
                 "Complete prerequisite PRDs before approving this PRD, or pass --force on `anvil-rs prd approve`.",
             ),
             Self::StaleRevision => ("stale_revision", "The PRD changed after it was inspected."),
+            Self::StaleState => (
+                "stale_state",
+                "State changed concurrently after it was inspected.",
+            ),
             Self::ApprovalRequired => (
                 "approval_required",
                 "Approval requires an explicit decision.",
@@ -197,7 +202,7 @@ impl RefusalKind {
             Self::PrdNotApproved | Self::UnmetPrdPrerequisites | Self::StaleRevision => {
                 Some("anvil-rs prd list")
             }
-            Self::AlreadyInitialized => Some("anvil-rs status"),
+            Self::AlreadyInitialized | Self::StaleState => Some("anvil-rs status"),
             Self::NotInitialized => Some("anvil-rs init"),
             _ => None,
         }
@@ -320,6 +325,9 @@ impl From<&StoreError> for RefusalKind {
             StoreError::NotInitialized(_) => Kind::NotInitialized,
             StoreError::AlreadyInitialized(_) => Kind::AlreadyInitialized,
             StoreError::AlreadyExists { .. } => Kind::AlreadyExists,
+            StoreError::SequenceConflict { .. } | StoreError::TaskRevisionConflict { .. } => {
+                Kind::StaleState
+            }
             StoreError::PrdPrerequisiteCycle { .. } | StoreError::IneffectivePrdChecks { .. } => {
                 Kind::InvalidInput
             }

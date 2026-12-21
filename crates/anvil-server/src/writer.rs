@@ -29,6 +29,7 @@ use anvil_store::{
 use axum::http::StatusCode;
 use tokio::sync::{broadcast, mpsc, oneshot};
 
+use crate::backend::BackendRegistry;
 use crate::error::{ApiError, ServerError, map_store_error, sanitize_message};
 use crate::security::HostLogRing;
 use crate::settings::{ensure_no_symlink_under, reject_secret_or_control};
@@ -149,13 +150,14 @@ impl WriteActorHandle {
     pub fn spawn(
         frontier_tx: broadcast::Sender<FrontierNotification>,
         host_logs: Arc<HostLogRing>,
+        backends: Arc<BackendRegistry>,
     ) -> Result<Self, ServerError> {
         let (tx, mut rx) = mpsc::channel::<WriteCommand>(WRITER_CHANNEL_CAPACITY);
         thread::Builder::new()
             .name("anvil-server-writer".to_owned())
             .spawn(move || {
                 while let Some(cmd) = rx.blocking_recv() {
-                    handle_command(cmd, &frontier_tx, &host_logs);
+                    handle_command(cmd, &frontier_tx, &host_logs, &backends);
                 }
             })
             .map_err(|e| {
@@ -241,6 +243,7 @@ fn handle_command(
     cmd: WriteCommand,
     frontier_tx: &broadcast::Sender<FrontierNotification>,
     host_logs: &HostLogRing,
+    backends: &BackendRegistry,
 ) {
     match cmd {
         WriteCommand::ConfirmTaskAction {
@@ -293,6 +296,7 @@ fn handle_command(
             reply,
         } => {
             let res = exec_confirm_claim_renew(
+                backends,
                 &repo,
                 actor.clone(),
                 &stored_task_id,
@@ -356,7 +360,7 @@ fn handle_command(
             markdown,
             reply,
         } => {
-            let res = exec_confirm_prd_create(&repo, actor.clone(), &prd_id, &markdown);
+            let res = exec_confirm_prd_create(backends, &repo, actor.clone(), &prd_id, &markdown);
             if res.is_ok() {
                 host_logs.record(
                     HostLogSourceV2::Controller,
@@ -382,6 +386,7 @@ fn handle_command(
             reply,
         } => {
             let res = exec_revise_prd(
+                backends,
                 &repo,
                 actor.clone(),
                 &prd_id,
@@ -417,6 +422,7 @@ fn handle_command(
             reply,
         } => {
             let res = exec_confirm_prd_action(
+                backends,
                 &repo,
                 actor.clone(),
                 &prd_id,
@@ -1205,6 +1211,7 @@ fn exec_confirm_task_action(
 }
 
 fn exec_confirm_claim_renew(
+    backends: &BackendRegistry,
     repo: &EnrolledRepository,
     actor: ActorId,
     stored_task_id: &str,
@@ -1213,11 +1220,12 @@ fn exec_confirm_claim_renew(
     lease_ttl_secs: i64,
 ) -> Result<ClaimRenewOutcomeV2, ApiError> {
     let forbidden = [repo.repo_root.as_path(), repo.state_dir.as_path()];
-    let store = Store::open(&repo.state_dir).map_err(|e| map_store_error(&e, &forbidden))?;
+    let backend = backends
+        .get_or_open(&repo.id, &repo.state_dir)
+        .map_err(|e| map_store_error(&e, &forbidden))?;
     let cid = ClaimId::new(claim_id.to_owned())
         .map_err(|e| ApiError::bad_request("invalid_identifier", e.to_string()))?;
-    let live_claim = store
-        .get_claim(&cid)
+    let live_claim = anvil_actions::backend::query_claim(backend.as_ref(), &cid)
         .map_err(|e| map_store_error(&e, &forbidden))?;
     if live_claim.task_id.as_str() != stored_task_id {
         return Err(ApiError::conflict(
@@ -1232,8 +1240,8 @@ fn exec_confirm_claim_renew(
         ));
     }
     let now = Timestamp::now();
-    let outcome = claims::renew(
-        &store,
+    let outcome = claims::renew_with_backend(
+        backend.as_ref(),
         RenewClaimInput {
             claim_id: cid.clone(),
             actor,
@@ -1245,8 +1253,7 @@ fn exec_confirm_claim_renew(
     )
     .map_err(|error| claim_error(error, &forbidden))?;
 
-    let updated = store
-        .get_claim(&cid)
+    let updated = anvil_actions::backend::query_claim(backend.as_ref(), &cid)
         .map_err(|e| map_store_error(&e, &forbidden))?;
     let (renewed, progress_source, lease_expires_at, renewal_count, last_renewed_at) = match outcome
     {
@@ -1390,17 +1397,21 @@ fn project_stored_prd(
 }
 
 fn exec_confirm_prd_create(
+    backends: &BackendRegistry,
     repo: &EnrolledRepository,
     actor: ActorId,
     prd_id: &str,
     markdown: &str,
 ) -> Result<PrdDocumentResponseV2, ApiError> {
     let forbidden = [repo.repo_root.as_path(), repo.state_dir.as_path()];
-    let store = Store::open(&repo.state_dir).map_err(|e| map_store_error(&e, &forbidden))?;
+    let backend = backends
+        .get_or_open(&repo.id, &repo.state_dir)
+        .map_err(|e| map_store_error(&e, &forbidden))?;
     let pid = normalize_prd_id(prd_id)?;
     let parsed =
         parse_prd(markdown).map_err(|e| ApiError::bad_request("parse_error", e.to_string()))?;
-    let synced = store
+    let synced = backend
+        .prd_store()
         .sync_prd_bytes_if_base(
             pid,
             markdown.as_bytes(),
@@ -1414,6 +1425,7 @@ fn exec_confirm_prd_create(
 }
 
 fn exec_revise_prd(
+    backends: &BackendRegistry,
     repo: &EnrolledRepository,
     actor: ActorId,
     prd_id: &str,
@@ -1422,7 +1434,9 @@ fn exec_revise_prd(
     markdown: &str,
 ) -> Result<PrdDocumentResponseV2, ApiError> {
     let forbidden = [repo.repo_root.as_path(), repo.state_dir.as_path()];
-    let store = Store::open(&repo.state_dir).map_err(|e| map_store_error(&e, &forbidden))?;
+    let backend = backends
+        .get_or_open(&repo.id, &repo.state_dir)
+        .map_err(|e| map_store_error(&e, &forbidden))?;
     let pid = normalize_prd_id(prd_id)?;
     let Some(expected_sha) = expected_source_digest
         .map(str::trim)
@@ -1437,7 +1451,7 @@ fn exec_revise_prd(
         ));
     };
     if markdown.contains(anvil_core::REDACTED)
-        && let Ok(existing_prd) = store.get_prd(&pid)
+        && let Ok(existing_prd) = backend.prd_store().get_prd(&pid)
         && existing_prd.revision == expected_revision
         && existing_prd.content_sha256 == expected_sha
         && let Ok(current_doc) = project_stored_prd(repo, &existing_prd)
@@ -1451,7 +1465,8 @@ fn exec_revise_prd(
     let parsed =
         parse_prd(markdown).map_err(|e| ApiError::bad_request("parse_error", e.to_string()))?;
     let expected_base = anvil_store::PrdWriteBase::revision(expected_revision, expected_sha);
-    let synced = store
+    let synced = backend
+        .prd_store()
         .sync_prd_bytes_if_base(
             pid,
             markdown.as_bytes(),
@@ -1466,6 +1481,7 @@ fn exec_revise_prd(
 
 #[allow(clippy::too_many_arguments)]
 fn exec_confirm_prd_action(
+    backends: &BackendRegistry,
     repo: &EnrolledRepository,
     actor: ActorId,
     prd_id: &str,
@@ -1480,7 +1496,9 @@ fn exec_confirm_prd_action(
     if let Some(ref n) = notes {
         reject_secret_or_control(n, "notes")?;
     }
-    let store = Store::open(&repo.state_dir).map_err(|e| map_store_error(&e, &forbidden))?;
+    let backend = backends
+        .get_or_open(&repo.id, &repo.state_dir)
+        .map_err(|e| map_store_error(&e, &forbidden))?;
     let pid = normalize_prd_id(prd_id)?;
     let expected_rev = anvil_store::ExpectedPrdRevision {
         expected_revision,
@@ -1498,7 +1516,8 @@ fn exec_confirm_prd_action(
             } else {
                 (PrdStatus::Reviewed, None)
             };
-            store
+            backend
+                .prd_store()
                 .transition_prd_if_base(
                     &pid,
                     target_status,
@@ -1511,7 +1530,8 @@ fn exec_confirm_prd_action(
                 .map_err(|e| map_store_error(&e, &forbidden))?;
             // Other writers can change the revision or managed file while the
             // transition waits for state.lock. Never relabel the previous read.
-            let committed = store
+            let committed = backend
+                .prd_store()
                 .get_prd(&pid)
                 .map_err(|e| map_store_error(&e, &forbidden))?;
             project_stored_prd(repo, &committed)
@@ -1529,7 +1549,8 @@ fn exec_confirm_prd_action(
                     "resolution text is required to resolve a PRD decision.",
                 ));
             };
-            let verified = store
+            let verified = backend
+                .prd_store()
                 .read_verified_prd_source(&pid)
                 .map_err(|e| map_store_error(&e, &forbidden))?;
             if verified.revision != expected_revision
@@ -1548,7 +1569,8 @@ fn exec_confirm_prd_action(
             let parsed = parse_prd(&updated_md)
                 .map_err(|e| ApiError::bad_request("parse_error", e.to_string()))?;
             let expected_base = anvil_store::PrdWriteBase::Revision(expected_rev);
-            let synced = store
+            let synced = backend
+                .prd_store()
                 .sync_prd_bytes_if_base(
                     pid,
                     updated_md.as_bytes(),

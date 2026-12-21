@@ -7,6 +7,7 @@ pub use refusal::{COMMON_MISTAKES, Refusal, RefusalKind};
 pub mod add;
 pub mod agents;
 pub mod apply;
+pub mod backend;
 pub mod changed_tests;
 pub mod checks;
 pub mod claims;

@@ -165,6 +165,16 @@ pub fn compute_stats_from_state_dir(
     Ok(compute_stats_from_events(&events, period))
 }
 
+/// Compute daily-use metrics through `&dyn StoreBackend` (`v0.7-central-hub:T002`, `R009`).
+pub fn compute_stats_from_backend(
+    backend: &dyn anvil_store::StoreBackend,
+    period: StatsPeriod,
+) -> Result<StatsReport, Refusal> {
+    period.validate()?;
+    let events = backend.read_events(0, None)?;
+    Ok(compute_stats_from_events(&events, period))
+}
+
 /// Compute daily-use metrics directly from an ordered slice of events.
 #[must_use]
 pub fn compute_stats_from_events(events: &[Event], period: StatsPeriod) -> StatsReport {

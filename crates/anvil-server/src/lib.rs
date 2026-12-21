@@ -3,6 +3,7 @@
 //! for Anvil State-RS (`R022`, `A003`, `T017.2`).
 
 pub mod assets;
+pub mod backend;
 pub mod error;
 pub mod proxy;
 pub mod read_pool;
@@ -28,6 +29,7 @@ use tokio::net::TcpListener;
 use tokio::sync::{Semaphore, broadcast, watch};
 
 pub use assets::{WEB_UI_CSP_HEADER, WebAssets, embedded_asset_paths};
+pub use backend::BackendRegistry;
 pub use error::{API_CSP_HEADER, ApiError, ServerError};
 pub use proxy::{
     MAX_PROXY_RESPONSE_BYTES, ParsedUpstreamOrigin, ProxyClient, UpstreamScheme,
@@ -511,7 +513,12 @@ impl AnvilServer {
         let (frontier_tx, _) = broadcast::channel(128);
         let (shutdown_tx, _) = watch::channel(false);
         let host_logs = Arc::new(HostLogRing::new());
-        let writer = WriteActorHandle::spawn(frontier_tx.clone(), Arc::clone(&host_logs))?;
+        let backends = Arc::new(BackendRegistry::new());
+        let writer = WriteActorHandle::spawn(
+            frontier_tx.clone(),
+            Arc::clone(&host_logs),
+            Arc::clone(&backends),
+        )?;
         let workspaces = Arc::new(
             WorkspaceRegistry::new(config.repositories, config.catalog_path, config.home_dir)?
                 .with_browse_root(config.browse_root)?
@@ -546,6 +553,7 @@ impl AnvilServer {
             sse_keepalive_interval: config.sse_keepalive_interval,
             security,
             previews,
+            backends,
             read_pool,
             writer,
             watcher,
