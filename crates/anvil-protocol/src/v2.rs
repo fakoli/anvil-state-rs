@@ -520,6 +520,12 @@ pub struct InboxTaskItemV2 {
     /// Last redacted failing check output excerpt for blocked tasks (`R015`).
     #[serde(default)]
     pub last_failing_output: Option<String>,
+    /// Optional actor holding or most recently claiming this task (`R008`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claimed_by: Option<String>,
+    /// Optional satellite host identifier attributed to this task (`R008`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_id: Option<String>,
     pub actions: Vec<Map<String, Value>>,
 }
 
@@ -627,6 +633,9 @@ pub struct InboxQuestionItemV2 {
     pub blocked_task: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branch: Option<String>,
+    /// Optional satellite host identifier attributed to the claim that asked this question (`R008`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_id: Option<String>,
 }
 
 /// Request payload for an owner reply to an open task question (`R005`, `R006`, `T106`).
@@ -719,6 +728,9 @@ pub struct ClaimTelemetryV2 {
     pub claimed_by: String,
     #[serde(default)]
     pub session_id: Option<String>,
+    /// Optional satellite host identifier holding this claim (`R008`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_id: Option<String>,
     pub created_at: String,
     pub lease_expires_at: String,
     pub last_heartbeat_at: String,
@@ -805,6 +817,9 @@ pub struct TaskProofCheckItemV2 {
     pub duration_ms: u64,
     #[serde(default)]
     pub output_extract: String,
+    /// Optional satellite host identifier that executed this check (`R008`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_id: Option<String>,
     pub recorded_at: String,
 }
 
@@ -1464,6 +1479,9 @@ pub struct ActiveClaimSummaryV2 {
     pub session_id: Option<String>,
     #[serde(default)]
     pub branch: Option<String>,
+    /// Optional satellite host identifier holding this claim (`R008`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_id: Option<String>,
     pub created_at: String,
     pub lease_expires_at: String,
     pub last_heartbeat_at: String,

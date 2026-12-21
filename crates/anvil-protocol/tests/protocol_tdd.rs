@@ -332,6 +332,7 @@ fn all_api_v2_dtos_roundtrip_golden_fixtures_deny_unknown_fields_and_match_opena
         "claim_id": "C12345678",
         "claimed_by": "operator",
         "session_id": "sess-1",
+        "host_id": "workstation-1",
         "created_at": "2026-12-07T20:00:00Z",
         "lease_expires_at": "2026-12-08T00:00:00Z",
         "last_heartbeat_at": "2026-12-07T21:00:00Z",
@@ -403,6 +404,7 @@ fn all_api_v2_dtos_roundtrip_golden_fixtures_deny_unknown_fields_and_match_opena
         "claimed_by": "operator",
         "session_id": null,
         "branch": "agent/t017.1",
+        "host_id": "workstation-1",
         "created_at": "2026-12-07T20:00:00Z",
         "lease_expires_at": "2026-12-08T00:00:00Z",
         "last_heartbeat_at": "2026-12-07T21:00:00Z",
@@ -485,6 +487,8 @@ fn all_api_v2_dtos_roundtrip_golden_fixtures_deny_unknown_fields_and_match_opena
         "inbox_kind": "needs_review",
         "labels": [],
         "last_failing_output": null,
+        "claimed_by": "operator",
+        "host_id": "workstation-1",
         "actions": [{ "kind": "approve" }]
     });
     let inbox_decision = json!({
@@ -899,7 +903,8 @@ fn all_api_v2_dtos_roundtrip_golden_fixtures_deny_unknown_fields_and_match_opena
         "question": "Should open questions appear above blocked tasks?",
         "assumption": "Yes, list open questions first.",
         "blocked_task": false,
-        "branch": "agent/v0.6-daily-use-t004"
+        "branch": "agent/v0.6-daily-use-t004",
+        "host_id": "workstation-1"
     });
     assert_dto_contract::<InboxQuestionItemV2>(
         "InboxQuestionItemV2",
@@ -1342,6 +1347,7 @@ fn all_api_v2_dtos_roundtrip_golden_fixtures_deny_unknown_fields_and_match_opena
         "exit_code": 0,
         "duration_ms": 420,
         "output_extract": "14 passed; 0 failed",
+        "host_id": "workstation-1",
         "recorded_at": "2026-12-07T15:00:00Z"
     });
     let proof_label = json!({

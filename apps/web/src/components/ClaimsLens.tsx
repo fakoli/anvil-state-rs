@@ -1,5 +1,7 @@
+import { useEffect, useMemo, useState } from "react";
 import { normalizePrdTargetKey } from "../api/snapshotTypes";
 import type { ConflictsResponseV2, MergeCheckResponseV2 } from "../api/schema.generated";
+import { collectDistinctHostIds, normalizeHostId } from "../utils/claimTelemetry";
 import { ClaimTelemetryStrip } from "./ClaimTelemetryStrip";
 import { MergeCheckPanel } from "./MergeCheckPanel";
 
@@ -38,8 +40,31 @@ export function ClaimsLens({
   onReleaseClaim,
   onCheckMerge,
 }: ClaimsLensProps) {
+  const [hostFilter, setHostFilter] = useState<string>("");
+
+  useEffect(() => {
+    setHostFilter("");
+  }, [repositoryId]);
+
   const activeClaims = conflicts?.active_claims ?? [];
   const conflictGroups = conflicts?.conflict_groups ?? [];
+  const hostOptions = useMemo(
+    () => collectDistinctHostIds(activeClaims.map((claim) => claim.host_id)),
+    [activeClaims],
+  );
+  const hasUnattributedClaims = useMemo(
+    () => activeClaims.some((claim) => normalizeHostId(claim.host_id) === null),
+    [activeClaims],
+  );
+  const filteredClaims = useMemo(() => {
+    if (!hostFilter) {
+      return activeClaims;
+    }
+    if (hostFilter === "__unattributed__") {
+      return activeClaims.filter((claim) => normalizeHostId(claim.host_id) === null);
+    }
+    return activeClaims.filter((claim) => normalizeHostId(claim.host_id) === hostFilter);
+  }, [activeClaims, hostFilter]);
 
   return (
     <div className="inbox-lens" role="region" aria-label="Active Claims and Conflicts">
@@ -48,18 +73,40 @@ export function ClaimsLens({
           <h2 className="pane-heading">Active Claims &amp; Conflicts</h2>
           <p className="pane-muted">
             Scope: {unplanned ? "Small tasks (unplanned)" : selectedPrdId ? `PRD ${selectedPrdId}` : "All PRDs"} &middot;{" "}
-            {activeClaims.length} active claim(s) &middot; {conflictGroups.length} conflict
+            {filteredClaims.length} active claim(s)
+            {hostFilter ? ` (of ${activeClaims.length})` : ""} &middot; {conflictGroups.length} conflict
             group(s)
           </p>
         </div>
-        <button
-          type="button"
-          className="btn-secondary"
-          disabled={!repositoryId || loading}
-          onClick={onRefresh}
-        >
-          {loading ? "Refreshing..." : "Refresh"}
-        </button>
+        <div className="lens-header-actions">
+          {(hostOptions.length > 0 || hostFilter !== "") && (
+            <select
+              aria-label="Filter claims by host"
+              data-testid="claims-host-filter"
+              className="host-filter-select"
+              value={hostFilter}
+              onChange={(e) => setHostFilter(e.target.value)}
+            >
+              <option value="">All hosts</option>
+              {hostOptions.map((hostId) => (
+                <option key={hostId} value={hostId}>
+                  Host: {hostId}
+                </option>
+              ))}
+              {hasUnattributedClaims && (
+                <option value="__unattributed__">Host: unattributed</option>
+              )}
+            </select>
+          )}
+          <button
+            type="button"
+            className="btn-secondary"
+            disabled={!repositoryId || loading}
+            onClick={onRefresh}
+          >
+            {loading ? "Refreshing..." : "Refresh"}
+          </button>
+        </div>
       </div>
 
       {!repositoryId ? (
@@ -73,14 +120,27 @@ export function ClaimsLens({
       ) : (
         <>
           <section className="inbox-section" aria-label="Active claims">
-            <h3 className="inbox-section-title">Active Claims ({activeClaims.length})</h3>
-            {activeClaims.length === 0 ? (
+            <h3 className="inbox-section-title">Active Claims ({filteredClaims.length})</h3>
+            {filteredClaims.length === 0 ? (
               <div className="pane-card">
-                <p className="pane-muted">No active claims in the current scope.</p>
+                <p className="pane-muted">
+                  {hostFilter
+                    ? `No active claims match host ${hostFilter === "__unattributed__" ? "unattributed" : hostFilter}.`
+                    : "No active claims in the current scope."}
+                </p>
+                {hostFilter && (
+                  <button
+                    type="button"
+                    className="btn-secondary"
+                    onClick={() => setHostFilter("")}
+                  >
+                    Clear host filter
+                  </button>
+                )}
               </div>
             ) : (
               <div className="inbox-cards">
-                {activeClaims.map((claim) => {
+                {filteredClaims.map((claim) => {
                   const prdId = normalizePrdTargetKey(claim.prd_id);
                   const taskKey = `${prdId}:${claim.local_task_id}`;
                   const scopedKey = `${repositoryId}:${taskKey}`;

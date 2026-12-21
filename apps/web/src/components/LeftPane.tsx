@@ -7,6 +7,7 @@ import type {
   UnmetPrdPrerequisite,
   WorkflowActionEntry,
 } from "../api/snapshotTypes";
+import { collectDistinctHostIds, normalizeHostId } from "../utils/claimTelemetry";
 import { ColumnsView } from "./ColumnsView";
 import { DependencyGraph } from "./DependencyGraph";
 import { StagesView } from "./StagesView";
@@ -95,10 +96,15 @@ export function LeftPane({
 }: LeftPaneProps) {
   const [viewMode, setViewMode] = useState<LeftViewMode>("stages");
   const [query, setQuery] = useState("");
+  const [hostFilter, setHostFilter] = useState("");
 
   useEffect(() => {
     setQuery("");
   }, [repositoryId, selectedPrdId]);
+
+  useEffect(() => {
+    setHostFilter("");
+  }, [repositoryId]);
 
   const prds = parsedSnapshot?.prds ?? [];
   const activePrd = prds.find((item) => item.prd_id === selectedPrdId) ?? prds[0] ?? null;
@@ -136,22 +142,41 @@ export function LeftPane({
   const activeUnmet = activePrd?.unmet_prerequisites ?? [];
   const activePrdComplete = activePrd ? completedPrdIds.has(activePrd.prd_id) : false;
 
+  const hostOptions = useMemo(() => {
+    const allTasks = parsedSnapshot?.tasks ?? [];
+    const prdFiltered = activePrd
+      ? allTasks.filter((task) => task.prd_id === activePrd.prd_id)
+      : allTasks;
+    return collectDistinctHostIds(
+      prdFiltered.map((task) => claimTelemetry[task.key]?.host_id),
+    );
+  }, [parsedSnapshot, activePrd, claimTelemetry]);
+
   const visibleTasks = useMemo(() => {
     const allTasks = parsedSnapshot?.tasks ?? [];
     const prdFiltered = activePrd
       ? allTasks.filter((task) => task.prd_id === activePrd.prd_id)
       : allTasks;
+    const hostFiltered = hostFilter
+      ? prdFiltered.filter(
+          (task) => normalizeHostId(claimTelemetry[task.key]?.host_id) === hostFilter,
+        )
+      : prdFiltered;
     const trimmed = query.trim().toLowerCase();
     if (!trimmed) {
-      return prdFiltered;
+      return hostFiltered;
     }
-    return prdFiltered.filter(
-      (task) =>
+    return hostFiltered.filter((task) => {
+      const telemetry = claimTelemetry[task.key];
+      return (
         task.id.toLowerCase().includes(trimmed) ||
         task.title.toLowerCase().includes(trimmed) ||
-        (task.feature_id?.toLowerCase().includes(trimmed) ?? false),
-    );
-  }, [parsedSnapshot, activePrd, query]);
+        (task.feature_id?.toLowerCase().includes(trimmed) ?? false) ||
+        (telemetry?.claimed_by.toLowerCase().includes(trimmed) ?? false) ||
+        (telemetry?.host_id?.toLowerCase().includes(trimmed) ?? false)
+      );
+    });
+  }, [parsedSnapshot, activePrd, hostFilter, query, claimTelemetry]);
 
   return (
     <div className="left-pane-shell">
@@ -283,14 +308,33 @@ export function LeftPane({
             )}
           </div>
 
-          <input
-            type="search"
-            className="task-filter-input"
-            aria-label={`Filter tasks in ${repositoryLabel}`}
-            placeholder="Filter tasks..."
-            value={query}
-            onChange={(e) => setQuery(e.target.value)}
-          />
+          <div className="prd-view-actions">
+            {(hostOptions.length > 0 || hostFilter !== "") && (
+              <select
+                aria-label={`Filter tasks by host in ${repositoryLabel}`}
+                data-testid="left-pane-host-filter"
+                className="host-filter-select"
+                value={hostFilter}
+                onChange={(e) => setHostFilter(e.target.value)}
+              >
+                <option value="">All hosts</option>
+                {hostOptions.map((hostId) => (
+                  <option key={hostId} value={hostId}>
+                    Host: {hostId}
+                  </option>
+                ))}
+              </select>
+            )}
+
+            <input
+              type="search"
+              className="task-filter-input"
+              aria-label={`Filter tasks in ${repositoryLabel}`}
+              placeholder="Filter tasks..."
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+            />
+          </div>
         </div>
       </div>
 

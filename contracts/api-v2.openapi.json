@@ -112,6 +112,18 @@
             "title": "Created At",
             "type": "string"
           },
+          "host_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Host Id"
+          },
           "last_heartbeat_at": {
             "title": "Last Heartbeat At",
             "type": "string"
@@ -450,6 +462,18 @@
           "created_at": {
             "title": "Created At",
             "type": "string"
+          },
+          "host_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Host Id"
           },
           "last_heartbeat_at": {
             "title": "Last Heartbeat At",
@@ -3868,6 +3892,18 @@
               }
             ]
           },
+          "host_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Host Id"
+          },
           "prd_id": {
             "type": "string"
           },
@@ -4105,9 +4141,33 @@
             "default": null,
             "title": "Blocked Reason"
           },
+          "claimed_by": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Claimed By"
+          },
           "has_evidence": {
             "title": "Has Evidence",
             "type": "boolean"
+          },
+          "host_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Host Id"
           },
           "next_command": {
             "anyOf": [
@@ -6726,6 +6786,18 @@
             "default": false,
             "title": "Flaky",
             "type": "boolean"
+          },
+          "host_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Host Id"
           },
           "outcome": {
             "title": "Outcome",

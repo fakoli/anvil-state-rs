@@ -1784,4 +1784,251 @@ test.describe.serial("Anvil Workbench v2 Live Rust E2E Journeys (J01–J14)", ()
 
     guards.assertClean();
   });
+
+  test("Journey 11: Multi-host attribution badges, cross-project host filters, and empty/read-only states (T009)", async ({
+    page,
+  }) => {
+    const meta = readPrimaryFixtureMeta();
+    const alphaRepo = meta.repositories.find((r) => r.label === "Alpha App");
+    const betaRepo = meta.repositories.find((r) => r.label === "Beta Service");
+    expect(alphaRepo).toBeTruthy();
+    expect(betaRepo).toBeTruthy();
+    if (!alphaRepo || !betaRepo) return;
+
+    const guards = attachStrictGuards(page);
+
+    // Enrich live snapshot/conflicts/inbox/inspection responses with distinct satellite host_id values.
+    await page.route(`**/api/v2/repositories/${alphaRepo.id}/snapshot*`, async (route) => {
+      const response = await route.fetch();
+      const body = (await response.json()) as {
+        claim_telemetry?: Record<string, Record<string, unknown>>;
+      };
+      const telemetry = body.claim_telemetry ?? {};
+      for (const [key, item] of Object.entries(telemetry)) {
+        item.host_id = key.endsWith(":T002") ? "workstation-alpha" : "laptop-beta";
+      }
+      telemetry["default:T004"] = {
+        claim_id: "CLM-E2E-BETA",
+        claimed_by: "claude-agent",
+        session_id: "claude-e2e",
+        host_id: "laptop-beta",
+        created_at: "2026-12-20T10:00:00Z",
+        lease_expires_at: "2099-01-01T00:00:00Z",
+        last_heartbeat_at: "2026-12-20T10:05:00Z",
+        renewal_count: 1,
+        last_renewed_at: "2026-12-20T10:05:00Z",
+        latest_progress_phase: "testing",
+      };
+      body.claim_telemetry = telemetry;
+      await route.fulfill({ response, json: body });
+    });
+
+    await page.route(`**/api/v2/repositories/${alphaRepo.id}/conflicts*`, async (route) => {
+      const response = await route.fetch();
+      const body = (await response.json()) as {
+        active_claims?: Array<Record<string, unknown>>;
+      };
+      const claims = body.active_claims ?? [];
+      for (const item of claims) {
+        item.host_id = "workstation-alpha";
+      }
+      claims.push({
+        claim_id: "CLM-E2E-BETA",
+        task_id: "default:T004",
+        prd_id: "default",
+        local_task_id: "T004",
+        claimed_by: "claude-agent",
+        session_id: "claude-e2e",
+        branch: "agent/t004",
+        host_id: "laptop-beta",
+        created_at: "2026-12-20T10:00:00Z",
+        lease_expires_at: "2099-01-01T00:00:00Z",
+        last_heartbeat_at: "2026-12-20T10:05:00Z",
+        renewal_count: 1,
+        last_renewed_at: "2026-12-20T10:05:00Z",
+        latest_progress_phase: "testing",
+      });
+      body.active_claims = claims;
+      await route.fulfill({ response, json: body });
+    });
+
+    await page.route("**/api/v2/inbox*", async (route) => {
+      const response = await route.fetch();
+      const body = (await response.json()) as {
+        tasks?: Array<Record<string, unknown>>;
+        questions?: Array<Record<string, unknown>>;
+        summary?: Record<string, number>;
+      };
+      const tasks = body.tasks ?? [];
+      for (const task of tasks) {
+        if (task.repository_id === alphaRepo.id) {
+          task.claimed_by = "e2e-builder";
+          task.host_id = "workstation-alpha";
+        } else {
+          task.claimed_by = "claude-agent";
+          task.host_id = "laptop-beta";
+        }
+      }
+      tasks.push({
+        repository_id: betaRepo.id,
+        repository_label: betaRepo.label,
+        project_id: "beta-service",
+        prd_id: "default",
+        task_id: "T099",
+        stored_task_id: "default:T099",
+        title: "Verify cross-host lease attribution",
+        priority: "medium",
+        updated_at: "2026-12-20T12:00:00Z",
+        revision: 1,
+        has_evidence: true,
+        unplanned: false,
+        status: "needs_review",
+        inbox_kind: "needs_review",
+        claimed_by: "claude-agent",
+        host_id: "laptop-beta",
+        actions: [],
+      });
+      body.tasks = tasks;
+      body.questions = [
+        ...(body.questions ?? []),
+        {
+          repository_id: betaRepo.id,
+          repository_label: betaRepo.label,
+          project_id: "beta-service",
+          prd_id: "default",
+          task_id: "default:T099",
+          question_id: "Q-HOST-1",
+          asked_by: "claude-agent",
+          asked_at: "2026-12-20T11:55:00Z",
+          question: "Should Beta enforce pushed commit checks on release branches?",
+          assumption: "Yes, enforce pushed commits.",
+          blocked_task: false,
+          host_id: "laptop-beta",
+        },
+      ];
+      if (body.summary) {
+        body.summary.needs_review_count = tasks.filter(
+          (t) => t.status === "needs_review",
+        ).length;
+        body.summary.question_count = body.questions.length;
+      }
+      await route.fulfill({ response, json: body });
+    });
+
+    await page.route(
+      `**/api/v2/repositories/${alphaRepo.id}/tasks/default/T002/inspection*`,
+      async (route) => {
+        const response = await route.fetch();
+        const body = (await response.json()) as {
+          claim_telemetry?: Record<string, unknown> | null;
+          attempt_view?: Record<string, unknown>;
+          proof?: { checks?: Array<Record<string, unknown>> } | null;
+        };
+        if (body.claim_telemetry) {
+          body.claim_telemetry.host_id = "workstation-alpha";
+        }
+        body.proof = {
+          ...(body.proof ?? { local_machine_statement: "Verified on workstation-alpha." }),
+          checks: [
+            {
+              command: "node --test tests/math.test.mjs",
+              outcome: "passed",
+              display_label: "passed",
+              duration_ms: 145,
+              host_id: "workstation-alpha",
+              recorded_at: "2026-12-20T10:15:00Z",
+            },
+          ],
+        };
+        body.attempt_view = {
+          ...(body.attempt_view ?? {}),
+          current: {
+            claim_id: meta.alpha?.t2_claim_id ?? "CLM-T2",
+            holder: meta.actor,
+            host_id: "workstation-alpha",
+            attempts: [],
+            reviews: [],
+          },
+          attempts: [
+            {
+              attempt_id: "ATT-E2E-1",
+              claim_id: meta.alpha?.t2_claim_id ?? "CLM-T2",
+              command: "node --test tests/math.test.mjs",
+              passed: true,
+              duration_ms: 145,
+              host_id: "workstation-alpha",
+              recorded_at: "2026-12-20T10:15:00Z",
+            },
+          ],
+          history: {
+            events: [
+              {
+                action: "task_claimed",
+                actor: meta.actor,
+                host_id: "workstation-alpha",
+                timestamp: "2026-12-20T10:00:00Z",
+              },
+            ],
+          },
+        };
+        await route.fulfill({ response, json: body });
+      },
+    );
+
+    await waitForConnectedWorkbench(page);
+    await selectRepository(page, "Alpha App");
+
+    // 1. LeftPane renders `actor @ host_id` badges and filters tasks by host.
+    await expect(page.getByText(`${meta.actor} @ workstation-alpha`).first()).toBeVisible({
+      timeout: 10_000,
+    });
+    await expect(page.getByText("claude-agent @ laptop-beta").first()).toBeVisible();
+
+    const leftHostFilter = page.getByTestId("left-pane-host-filter");
+    await leftHostFilter.selectOption("laptop-beta");
+    await expect(page.getByText(/configuration schema validation/i)).toBeVisible();
+    await expect(page.getByText("Build request middleware")).toBeHidden();
+    await leftHostFilter.selectOption("");
+    await expect(page.getByText("Build request middleware")).toBeVisible();
+
+    // 2. Task inspection shows host-only on proof checks and `actor @ host_id` on current claim's evidence attempts and timeline events.
+    await page.getByRole("button", { name: /Build request middleware/i }).click();
+    await page.getByRole("tab", { name: "Review & Evidence" }).click();
+    await expect(page.getByTestId("proof-check-host-badge")).toHaveText("workstation-alpha");
+    await page.getByRole("tab", { name: "Versions & Activity" }).click();
+    await expect(page.getByTestId("attempt-host-badge")).toContainText(
+      `${meta.actor} @ workstation-alpha`,
+    );
+    await expect(page.getByTestId("timeline-host-badge")).toContainText(
+      `${meta.actor} @ workstation-alpha`,
+    );
+
+    // 3. Active Claims lens renders `actor @ host_id` and filters claims by host.
+    await page.getByRole("button", { name: /Claims & Conflicts/i }).click();
+    const claimsRegion = page.getByRole("region", { name: "Active Claims and Conflicts" });
+    const claimsFilter = claimsRegion.getByTestId("claims-host-filter");
+    await expect(claimsFilter).toBeVisible({ timeout: 10_000 });
+    await claimsFilter.selectOption("laptop-beta");
+    await expect(claimsRegion.getByText("claude-agent @ laptop-beta")).toBeVisible();
+    await expect(claimsRegion.getByText(`${meta.actor} @ workstation-alpha`)).toBeHidden();
+    await claimsFilter.selectOption("");
+
+    // 4. Unified Fleet Review Inbox renders multi-project tasks + open questions with `actor @ host_id` and filters by host.
+    await page.getByRole("button", { name: /Review Inbox/i }).click();
+    const inboxFilter = page.getByTestId("inbox-host-filter");
+    await expect(inboxFilter).toBeVisible({ timeout: 10_000 });
+    await expect(page.getByTestId("question-host-badge")).toContainText(
+      "by claude-agent @ laptop-beta",
+    );
+    await inboxFilter.selectOption("workstation-alpha");
+    await expect(page.getByText("e2e-builder @ workstation-alpha").first()).toBeVisible();
+    await expect(page.getByText("Verify cross-host lease attribution")).toBeHidden();
+    await expect(page.getByTestId("question-host-badge")).toBeHidden();
+
+    await inboxFilter.selectOption("laptop-beta");
+    await expect(page.getByText("Verify cross-host lease attribution")).toBeVisible();
+    await expect(page.getByTestId("question-host-badge")).toBeVisible();
+
+    guards.assertClean();
+  });
 });

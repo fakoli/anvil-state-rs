@@ -6,6 +6,7 @@ import type {
   TaskProofCheckItemV2,
   TaskProofSummaryV2,
 } from "../api/schema.generated";
+import { normalizeHostId } from "../utils/claimTelemetry";
 import { ClaimTelemetryStrip } from "./ClaimTelemetryStrip";
 import { MergeCheckPanel } from "./MergeCheckPanel";
 
@@ -270,6 +271,14 @@ export function ReviewCockpit({
                       </span>
                     </div>
                     <div className="inbox-item-meta">
+                      {normalizeHostId(check.host_id) && (
+                        <span
+                          className="claim-chip claim-chip-host"
+                          data-testid="proof-check-host-badge"
+                        >
+                          {normalizeHostId(check.host_id)}
+                        </span>
+                      )}
                       {check.test_count != null && <span>{check.test_count} tests</span>}
                       {check.reused && <span className="prd-status-pill">reused</span>}
                       {check.flaky && <span className="verdict-pill is-warn">flaky</span>}

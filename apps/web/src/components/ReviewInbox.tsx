@@ -1,6 +1,11 @@
-import { useRef, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import { ApiV2ClientError } from "../api/client";
 import { normalizePrdTargetKey } from "../api/snapshotTypes";
+import {
+  collectDistinctHostIds,
+  formatActorAttribution,
+  normalizeHostId,
+} from "../utils/claimTelemetry";
 import type {
   ClosingFindingDecisionOutcomeV2,
   ClosingFindingDecisionRequestV2,
@@ -91,6 +96,7 @@ export function ReviewInbox({
   onAnswerQuestion,
 }: ReviewInboxProps) {
   const [reasonByKey, setReasonByKey] = useState<Record<string, string>>({});
+  const [hostFilter, setHostFilter] = useState<string>("");
   const [errorByKey, setErrorByKey] = useState<Record<string, string>>({});
   const [submittingByKey, setSubmittingByKey] = useState<Record<string, boolean>>({});
   const inFlightKeysRef = useRef<Set<string>>(new Set());
@@ -118,6 +124,16 @@ export function ReviewInbox({
     prdId: string;
   } | null>(null);
 
+  const hostOptions = useMemo(() => {
+    if (!inbox) {
+      return [];
+    }
+    return collectDistinctHostIds([
+      ...inbox.tasks.map((task) => task.host_id),
+      ...(inbox.questions ?? []).map((question) => question.host_id),
+    ]);
+  }, [inbox]);
+
   if (loading && !inbox) {
     return (
       <div className="pane-card">
@@ -139,17 +155,21 @@ export function ReviewInbox({
     );
   }
 
-  const blockedTasks = inbox.tasks.filter(
+  const matchesHostFilter = (hostId?: string | null): boolean =>
+    !hostFilter || normalizeHostId(hostId) === hostFilter;
+
+  const filteredTasks = inbox.tasks.filter((task) => matchesHostFilter(task.host_id));
+  const blockedTasks = filteredTasks.filter(
     (task) => task.inbox_kind === "blocked" || task.status === "blocked",
   );
-  const reviewTasks = inbox.tasks.filter(
+  const reviewTasks = filteredTasks.filter(
     (task) =>
       task.status !== "blocked" &&
       task.inbox_kind !== "blocked" &&
       (task.status === "needs_review" ||
         (task.inbox_kind !== "labelled" && !(task.labels && task.labels.length > 0))),
   );
-  const labelledTasks = inbox.tasks.filter(
+  const labelledTasks = filteredTasks.filter(
     (task) =>
       task.status !== "blocked" &&
       task.inbox_kind !== "blocked" &&
@@ -158,21 +178,34 @@ export function ReviewInbox({
   );
   const openNotices = deduplicateNotices(inbox.notices ?? []);
   const openQuestions = (inbox.questions ?? []).filter(
-    (q) => !answeredQuestionKeys[`${q.repository_id}:${q.question_id}`],
+    (q) =>
+      !answeredQuestionKeys[`${q.repository_id}:${q.question_id}`] &&
+      matchesHostFilter(q.host_id),
   );
   const closingFindings = inbox.closing_findings ?? [];
   const questionCount =
-    inbox.questions !== undefined
+    inbox.questions !== undefined || hostFilter
       ? openQuestions.length
       : (inbox.summary.question_count ?? 0);
-  const blockedCount = inbox.summary.blocked_count ?? blockedTasks.length;
+  const blockedCount = hostFilter
+    ? blockedTasks.length
+    : (inbox.summary.blocked_count ?? blockedTasks.length);
   const labelledCount =
-    inbox.tasks.length > 0 ? labelledTasks.length : (inbox.summary.labelled_count ?? 0);
+    hostFilter || inbox.tasks.length > 0
+      ? labelledTasks.length
+      : (inbox.summary.labelled_count ?? 0);
+  const reviewCount = hostFilter ? reviewTasks.length : inbox.summary.needs_review_count;
   const noticeCount = inbox.notices !== undefined ? openNotices.length : (inbox.summary.notice_count ?? 0);
   const closingFindingCount =
     inbox.closing_findings !== undefined
       ? closingFindings.length
       : (inbox.summary.closing_finding_count ?? 0);
+  const hostFilterEmpty =
+    Boolean(hostFilter) &&
+    openQuestions.length === 0 &&
+    blockedTasks.length === 0 &&
+    labelledTasks.length === 0 &&
+    reviewTasks.length === 0;
 
   async function submitClosingDecision(
     item: InboxClosingFindingItemV2,
@@ -336,15 +369,48 @@ export function ReviewInbox({
             {closingFindingCount} closing finding(s) &middot;{" "}
             {blockedCount} blocked &middot; {labelledCount} labelled &middot;{" "}
             {noticeCount} open notice(s) &middot;{" "}
-            {inbox.summary.needs_review_count} task(s) awaiting review &middot;{" "}
+            {reviewCount} task(s) awaiting review &middot;{" "}
             {inbox.summary.decision_count} open decision(s) across{" "}
             {inbox.summary.repositories_ok}/{inbox.summary.repositories_total} repositories
           </p>
         </div>
-        <button type="button" className="btn-secondary" onClick={onRefresh}>
-          Refresh
-        </button>
+        <div className="lens-header-actions">
+          {(hostOptions.length > 0 || hostFilter !== "") && (
+            <select
+              aria-label="Filter inbox by host"
+              data-testid="inbox-host-filter"
+              className="host-filter-select"
+              value={hostFilter}
+              onChange={(e) => setHostFilter(e.target.value)}
+            >
+              <option value="">All hosts</option>
+              {hostOptions.map((hostId) => (
+                <option key={hostId} value={hostId}>
+                  Host: {hostId}
+                </option>
+              ))}
+            </select>
+          )}
+          <button type="button" className="btn-secondary" onClick={onRefresh}>
+            Refresh
+          </button>
+        </div>
       </div>
+
+      {hostFilterEmpty && (
+        <div className="pane-card" role="status" data-testid="inbox-host-empty">
+          <p className="pane-muted">
+            No inbox items match host <code>{hostFilter}</code>.
+          </p>
+          <button
+            type="button"
+            className="btn-secondary"
+            onClick={() => setHostFilter("")}
+          >
+            Clear host filter
+          </button>
+        </div>
+      )}
 
       {answeredBanner && (
         <div className="inbox-section" role="status" aria-live="polite">
@@ -402,7 +468,12 @@ export function ReviewInbox({
                   <div className="inbox-item-title">{item.question}</div>
                   <div className="inbox-item-meta">
                     <span title={item.asked_at}>Asked {ageLabel}</span>
-                    <span>by {item.asked_by}</span>
+                    <span
+                      className={item.host_id ? "claim-chip claim-chip-actor" : undefined}
+                      data-testid={item.host_id ? "question-host-badge" : undefined}
+                    >
+                      by {formatActorAttribution(item.asked_by, item.host_id)}
+                    </span>
                   </div>
                   {item.assumption ? (
                     <p className="inbox-question-assumption">
@@ -695,6 +766,13 @@ export function ReviewInbox({
                   <span className={`priority-pill is-${task.priority}`}>{task.priority}</span>
                 </span>
                 <span className="inbox-item-title">{task.title}</span>
+                {(task.claimed_by || task.host_id) && (
+                  <span className="inbox-item-meta">
+                    <span className="claim-chip claim-chip-actor" data-testid="inbox-task-host-badge">
+                      {formatActorAttribution(task.claimed_by ?? "agent", task.host_id)}
+                    </span>
+                  </span>
+                )}
                 {task.blocked_reason && (
                   <span className="inbox-item-meta">
                     <span>Blocked: {task.blocked_reason}</span>
@@ -740,6 +818,11 @@ export function ReviewInbox({
                   </span>
                 )}
                 <span className="inbox-item-meta">
+                  {(task.claimed_by || task.host_id) && (
+                    <span className="claim-chip claim-chip-actor" data-testid="inbox-task-host-badge">
+                      {formatActorAttribution(task.claimed_by ?? "agent", task.host_id)}
+                    </span>
+                  )}
                   {(task.labels ?? []).map((lbl) => (
                     <span key={lbl} className="verdict-pill is-warn">
                       {lbl}
@@ -780,6 +863,11 @@ export function ReviewInbox({
                   </span>
                 )}
                 <span className="inbox-item-meta">
+                  {(task.claimed_by || task.host_id) && (
+                    <span className="claim-chip claim-chip-actor" data-testid="inbox-task-host-badge">
+                      {formatActorAttribution(task.claimed_by ?? "agent", task.host_id)}
+                    </span>
+                  )}
                   {(task.labels ?? []).map((lbl) => (
                     <span key={lbl} className="verdict-pill is-warn">
                       {lbl}
