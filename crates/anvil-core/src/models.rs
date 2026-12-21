@@ -1470,6 +1470,10 @@ pub struct TaskCreatedData {
     /// Omitted when `None` to preserve pre-v0.5 canonical `EventId` byte parity.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approved_prd_revision: Option<u64>,
+    /// Optional task category (`None` projects as [`crate::prd_parser::TaskType::Feature`];
+    /// omitted when `None` to preserve pre-v0.7 canonical `EventId` byte parity).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_type: Option<crate::prd_parser::TaskType>,
 }
 
 /// Payload for `task_revised` (optimistically revisioned inline task metadata edit; `R007`).
@@ -2648,6 +2652,7 @@ mod log_compat_tests {
                     ..VerificationContract::default()
                 },
                 approved_prd_revision: None,
+                task_type: None,
             }),
         )
         .unwrap();

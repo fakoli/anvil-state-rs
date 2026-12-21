@@ -263,6 +263,7 @@ fn models_all_event_payload_variants_and_outer_envelope_deny_unknown_fields() {
                 depends_on: vec![TaskId::new("T001.1").unwrap()],
                 verification_contract: VerificationContract::default(),
                 approved_prd_revision: None,
+                task_type: None,
             }),
         ),
         (

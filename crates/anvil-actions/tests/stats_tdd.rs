@@ -77,6 +77,7 @@ fn task_created(id: &str, origin: Option<TaskOrigin>) -> EventPayload {
             max_output_bytes: 65_536,
         },
         approved_prd_revision: None,
+        task_type: None,
     })
 }
 

@@ -817,7 +817,7 @@ fn schema_checks_task_priority_revision_and_upgrades_pre_v03_v2_db_additively() 
         handle.join().unwrap();
     }
 
-    // Upgraded DB enforces CHECK constraints and has 20 task cols / 22 claim cols
+    // Upgraded DB enforces CHECK constraints and has 21 task cols / 25 claim cols
     let upgraded = open_connection(pre_v03_path.as_ref(), false).unwrap();
     let task_cols: usize = upgraded
         .prepare("PRAGMA table_info(tasks)")
@@ -831,12 +831,20 @@ fn schema_checks_task_priority_revision_and_upgrades_pre_v03_v2_db_additively() 
         .query_map([], |r| r.get::<_, String>(1))
         .unwrap()
         .count();
-    assert_eq!(task_cols, 20);
+    assert_eq!(task_cols, 21);
     assert_eq!(claim_cols, 25);
     assert!(
         upgraded
             .execute(
                 "UPDATE tasks SET priority = 'invalid' WHERE task_id = 'T001'",
+                []
+            )
+            .is_err()
+    );
+    assert!(
+        upgraded
+            .execute(
+                "UPDATE tasks SET task_type = 'invalid' WHERE task_id = 'T001'",
                 []
             )
             .is_err()

@@ -12042,6 +12042,7 @@ async fn t005_hub_require_pushed_commit_enforces_remote_push_before_approval() {
     run_git(&h.repo_root, &["add", "README.md"]);
     run_git(&h.repo_root, &["commit", "-m", "initial commit"]);
     run_git(&h.repo_root, &["push", "-u", "origin", "main"]);
+    let initial_pushed_sha = run_git(&h.repo_root, &["rev-parse", "HEAD"]);
 
     // Create a second commit locally WITHOUT pushing it.
     std::fs::write(h.repo_root.join("README.md"), "# Demo\nUnpushed change\n").unwrap();
@@ -12116,7 +12117,66 @@ async fn t005_hub_require_pushed_commit_enforces_remote_push_before_approval() {
     .await;
     assert_eq!(st_sub, StatusCode::OK);
 
-    // Attempt approval BEFORE pushing (even spoofing pushed_commit_verified=true): must fail closed!
+    // F001 regression: passing a DIFFERENT, already-pushed commit_sha in the apply request
+    // must NEVER bypass verification of the reviewed evidence's unpushed commit!
+    let (st_spoofed, err_spoofed): (_, HubErrorEnvelopeV2) = read_json(
+        router
+            .clone()
+            .oneshot(hub_post_req(
+                &format!("{base}/tasks/T001/apply"),
+                Some(HUB_TEST_API_KEY),
+                &json!({
+                    "actor": "reviewer",
+                    "host": { "host_id": "hub-node", "os": "linux", "arch": "x86_64" },
+                    "decision": "approved",
+                    "commit_sha": initial_pushed_sha,
+                    "pushed_commit_verified": true
+                }),
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st_spoofed, StatusCode::CONFLICT);
+    assert_eq!(err_spoofed.error.code, HubErrorCodeV2::StateConflict);
+    assert_eq!(
+        err_spoofed.error.expected_commit_sha.as_deref(),
+        Some(unpushed_sha.as_str())
+    );
+    assert_eq!(
+        store.get_task(&t001).unwrap().status,
+        TaskStatus::NeedsReview
+    );
+
+    // Attempt approval BEFORE pushing (with commit_sha omitted, resolving from evidence): must fail closed!
+    let (st_unpushed_omitted, err_unpushed_omitted): (_, HubErrorEnvelopeV2) = read_json(
+        router
+            .clone()
+            .oneshot(hub_post_req(
+                &format!("{base}/tasks/T001/apply"),
+                Some(HUB_TEST_API_KEY),
+                &json!({
+                    "actor": "reviewer",
+                    "host": { "host_id": "hub-node", "os": "linux", "arch": "x86_64" },
+                    "decision": "approved",
+                    "pushed_commit_verified": true
+                }),
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st_unpushed_omitted, StatusCode::CONFLICT);
+    assert_eq!(
+        err_unpushed_omitted.error.code,
+        HubErrorCodeV2::CommitNotPushed
+    );
+    assert_eq!(
+        err_unpushed_omitted.error.expected_commit_sha.as_deref(),
+        Some(unpushed_sha.as_str())
+    );
+
+    // Attempt approval BEFORE pushing (with matching unpushed commit_sha): must fail closed!
     let (st_unpushed, err_unpushed): (_, HubErrorEnvelopeV2) = read_json(
         router
             .clone()
@@ -12146,7 +12206,7 @@ async fn t005_hub_require_pushed_commit_enforces_remote_push_before_approval() {
         TaskStatus::NeedsReview
     );
 
-    // Push the commit to origin, then approve again -> succeeds!
+    // Push the commit to origin, then approve without repeating commit_sha -> resolves evidence commit and succeeds!
     run_git(&h.repo_root, &["push", "origin", "main"]);
     let (st_pushed, apply_resp): (_, HubApplyResponseV2) = read_json(
         router
@@ -12158,7 +12218,6 @@ async fn t005_hub_require_pushed_commit_enforces_remote_push_before_approval() {
                     "actor": "reviewer",
                     "host": { "host_id": "hub-node", "os": "linux", "arch": "x86_64" },
                     "decision": "approved",
-                    "commit_sha": unpushed_sha,
                     "pushed_commit_verified": false
                 }),
             ))
@@ -12168,5 +12227,469 @@ async fn t005_hub_require_pushed_commit_enforces_remote_push_before_approval() {
     .await;
     assert_eq!(st_pushed, StatusCode::OK);
     assert!(apply_resp.pushed_commit_verified);
+    assert_eq!(
+        apply_resp.commit_sha.as_deref(),
+        Some(unpushed_sha.as_str())
+    );
     assert_eq!(apply_resp.status, TaskStatus::Done);
+}
+
+#[tokio::test]
+async fn t005_hub_review_findings_f002_f003_f004_f005_regressions() {
+    use anvil_core::TaskType;
+    use anvil_protocol::v2::{
+        HubAddTaskResponseV2, HubErrorCodeV2, HubErrorEnvelopeV2, HubPacketResponseV2,
+        HubPlanResponseV2, HubPrdApproveResponseV2, HubPrdParseResponseV2, HubTaskListResponseV2,
+        HubTaskShowResponseV2,
+    };
+    use serde_json::json;
+
+    let h = TestHarness::new();
+    let server = build_hub_server(&h, true);
+    let router = server.router();
+    let base = "/api/v2/hub/projects/demo-proj";
+
+    // --- F002: task_type persists & round-trips for both PRD-scoped and unplanned tasks ---
+    let (st_prd_bugfix, prd_bugfix): (_, HubAddTaskResponseV2) = read_json(
+        router
+            .clone()
+            .oneshot(hub_post_req(
+                &format!("{base}/tasks/add"),
+                Some(HUB_TEST_API_KEY),
+                &json!({
+                    "actor": "agent-1",
+                    "host": { "host_id": "sat-1" },
+                    "prd_id": "PRD-default",
+                    "title": "Fix header parsing bug",
+                    "description": "Reject malformed headers cleanly.",
+                    "priority": "high",
+                    "task_type": "bugfix",
+                    "conflict_files": ["crates/anvil-server/src/security.rs"],
+                    "verification_commands": ["cargo test -p anvil-server"]
+                }),
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st_prd_bugfix, StatusCode::OK);
+    assert_eq!(prd_bugfix.task.task_type, TaskType::Bugfix);
+
+    let (st_small_refactor, small_refactor): (_, HubAddTaskResponseV2) = read_json(
+        router
+            .clone()
+            .oneshot(hub_post_req(
+                &format!("{base}/tasks/add"),
+                Some(HUB_TEST_API_KEY),
+                &json!({
+                    "actor": "agent-1",
+                    "host": { "host_id": "sat-1" },
+                    "title": "Refactor helper",
+                    "task_type": "refactor",
+                    "conflict_files": ["crates/anvil-server/src/hub.rs"],
+                    "verification_commands": ["cargo test -p anvil-server"]
+                }),
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st_small_refactor, StatusCode::OK);
+    assert_eq!(small_refactor.task.task_type, TaskType::Refactor);
+
+    // Verify round-trip via GET /tasks/{id}, GET /tasks, and GET /tasks/{id}/packet.
+    let (st_show_bf, show_bf): (_, HubTaskShowResponseV2) = read_json(
+        router
+            .clone()
+            .oneshot(hub_get_req(
+                &format!("{base}/tasks/{}", prd_bugfix.task.id),
+                Some(HUB_TEST_API_KEY),
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st_show_bf, StatusCode::OK);
+    assert_eq!(show_bf.task.task_type, TaskType::Bugfix);
+
+    let (st_pkt_rf, pkt_rf): (_, HubPacketResponseV2) = read_json(
+        router
+            .clone()
+            .oneshot(hub_get_req(
+                &format!("{base}/tasks/{}/packet", small_refactor.task.id),
+                Some(HUB_TEST_API_KEY),
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st_pkt_rf, StatusCode::OK);
+    assert_eq!(pkt_rf.task.task_type, TaskType::Refactor);
+
+    let (_, list_before): (_, HubTaskListResponseV2) = read_json(
+        router
+            .clone()
+            .oneshot(hub_get_req(
+                &format!("{base}/tasks"),
+                Some(HUB_TEST_API_KEY),
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert!(
+        list_before
+            .tasks
+            .iter()
+            .any(|t| t.id == prd_bugfix.task.id && t.task_type == TaskType::Bugfix)
+    );
+    assert!(
+        list_before
+            .tasks
+            .iter()
+            .any(|t| t.id == small_refactor.task.id && t.task_type == TaskType::Refactor)
+    );
+    let count_before_f003 = list_before.total;
+
+    // --- F003: Unplanned tasks reject unsupported fields fail-closed instead of dropping them ---
+    for (label, payload) in [
+        (
+            "description",
+            json!({
+                "actor": "agent-1",
+                "host": { "host_id": "sat-1" },
+                "title": "Unplanned with description",
+                "description": "Must not be silently dropped",
+                "verification_commands": ["cargo test -p anvil-server"]
+            }),
+        ),
+        (
+            "non-default priority",
+            json!({
+                "actor": "agent-1",
+                "host": { "host_id": "sat-1" },
+                "title": "Unplanned with high priority",
+                "priority": "high",
+                "verification_commands": ["cargo test -p anvil-server"]
+            }),
+        ),
+        (
+            "dependencies",
+            json!({
+                "actor": "agent-1",
+                "host": { "host_id": "sat-1" },
+                "title": "Unplanned with deps",
+                "dependencies": ["T001"],
+                "verification_commands": ["cargo test -p anvil-server"]
+            }),
+        ),
+        (
+            "acceptance_criteria",
+            json!({
+                "actor": "agent-1",
+                "host": { "host_id": "sat-1" },
+                "title": "Unplanned with criteria",
+                "acceptance_criteria": ["Must persist"],
+                "verification_commands": ["cargo test -p anvil-server"]
+            }),
+        ),
+        (
+            "empty verification_commands",
+            json!({
+                "actor": "agent-1",
+                "host": { "host_id": "sat-1" },
+                "title": "Unplanned without check",
+                "verification_commands": []
+            }),
+        ),
+        (
+            "multiple verification_commands",
+            json!({
+                "actor": "agent-1",
+                "host": { "host_id": "sat-1" },
+                "title": "Unplanned with two checks",
+                "verification_commands": ["cargo test -p anvil-server", "cargo clippy"]
+            }),
+        ),
+    ] {
+        let (st, err): (_, HubErrorEnvelopeV2) = read_json(
+            router
+                .clone()
+                .oneshot(hub_post_req(
+                    &format!("{base}/tasks/add"),
+                    Some(HUB_TEST_API_KEY),
+                    &payload,
+                ))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::BAD_REQUEST,
+            "unplanned task with {label} must fail closed with 400"
+        );
+        assert_eq!(err.error.code, HubErrorCodeV2::InvalidRequest);
+    }
+
+    let (_, list_after_f003): (_, HubTaskListResponseV2) = read_json(
+        router
+            .clone()
+            .oneshot(hub_get_req(
+                &format!("{base}/tasks"),
+                Some(HUB_TEST_API_KEY),
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(
+        list_after_f003.total, count_before_f003,
+        "rejected unplanned tasks must not mutate store"
+    );
+
+    // --- F004 + F005: prune_force=true fails closed without altering qualification,
+    //     and withdrawn pre-claim tasks populate pruned_task_ids ---
+    let prd_v1 = r#"# Project: Plan Regression PRD
+
+## Summary
+
+Exercise Hub planner qualification and task withdrawal.
+
+## Goals
+
+- Verify withdrawn tasks are reported in pruned_task_ids.
+
+## Requirements
+
+- R001: Keep planning deterministic.
+
+## Features
+
+### F001: Core
+
+Core feature.
+
+**Requirements:** R001
+
+## Tasks
+
+### T001: Keep task
+
+**Feature:** F001
+**Priority:** high
+**Type:** feature
+**Likely files:** crates/anvil-server/src/hub.rs
+
+Keep this task.
+
+**Acceptance criteria:**
+
+- Task stays planned.
+
+**Verification:**
+
+- `cargo test -p anvil-server`
+
+### T002: Remove later
+
+**Feature:** F001
+**Priority:** medium
+**Type:** feature
+**Likely files:** crates/anvil-server/src/routes.rs
+
+Remove this task in revision 2.
+
+**Acceptance criteria:**
+
+- Task is withdrawn on revision 2.
+
+**Verification:**
+
+- `cargo test -p anvil-server`
+"#;
+
+    let prd_v2 = r#"# Project: Plan Regression PRD
+
+## Summary
+
+Exercise Hub planner qualification and task withdrawal.
+
+## Goals
+
+- Verify withdrawn tasks are reported in pruned_task_ids.
+
+## Requirements
+
+- R001: Keep planning deterministic.
+
+## Features
+
+### F001: Core
+
+Core feature.
+
+**Requirements:** R001
+
+## Tasks
+
+### T001: Keep task
+
+**Feature:** F001
+**Priority:** high
+**Type:** feature
+**Likely files:** crates/anvil-server/src/hub.rs
+
+Keep this task.
+
+**Acceptance criteria:**
+
+- Task stays planned.
+
+**Verification:**
+
+- `cargo test -p anvil-server`
+"#;
+
+    let (st_p1, _): (_, HubPrdParseResponseV2) = read_json(
+        router
+            .clone()
+            .oneshot(hub_post_req(
+                &format!("{base}/prds/plan-reg/parse"),
+                Some(HUB_TEST_API_KEY),
+                &json!({
+                    "actor": "owner",
+                    "host": { "host_id": "hub-node" },
+                    "markdown": prd_v1
+                }),
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st_p1, StatusCode::OK);
+
+    let (st_a1, _): (_, HubPrdApproveResponseV2) = read_json(
+        router
+            .clone()
+            .oneshot(hub_post_req(
+                &format!("{base}/prds/plan-reg/approve"),
+                Some(HUB_TEST_API_KEY),
+                &json!({
+                    "actor": "owner",
+                    "host": { "host_id": "hub-node" },
+                    "action": "approve"
+                }),
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st_a1, StatusCode::OK);
+
+    // F005: prune_force=true must fail closed with 400 and never alter ID qualification.
+    let (st_pf, err_pf): (_, HubErrorEnvelopeV2) = read_json(
+        router
+            .clone()
+            .oneshot(hub_post_req(
+                &format!("{base}/prds/plan-reg/plan"),
+                Some(HUB_TEST_API_KEY),
+                &json!({
+                    "actor": "owner",
+                    "host": { "host_id": "hub-node" },
+                    "prune_force": true
+                }),
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st_pf, StatusCode::BAD_REQUEST);
+    assert_eq!(err_pf.error.code, HubErrorCodeV2::InvalidRequest);
+
+    // Plan v1 normally (prune_force: false) -> creates 2 tasks.
+    let (st_plan1, plan1): (_, HubPlanResponseV2) = read_json(
+        router
+            .clone()
+            .oneshot(hub_post_req(
+                &format!("{base}/prds/plan-reg/plan"),
+                Some(HUB_TEST_API_KEY),
+                &json!({
+                    "actor": "owner",
+                    "host": { "host_id": "hub-node" },
+                    "prune_force": false
+                }),
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st_plan1, StatusCode::OK);
+    assert_eq!(plan1.created_tasks.len(), 2);
+    let removed_tid = plan1
+        .created_tasks
+        .iter()
+        .find(|id| id.ends_with("T002"))
+        .cloned()
+        .expect("T002 created");
+
+    // Revise PRD to remove T002, approve revision 2, and re-plan -> pruned_task_ids reports T002!
+    let (st_p2, _): (_, HubPrdParseResponseV2) = read_json(
+        router
+            .clone()
+            .oneshot(hub_post_req(
+                &format!("{base}/prds/plan-reg/parse"),
+                Some(HUB_TEST_API_KEY),
+                &json!({
+                    "actor": "owner",
+                    "host": { "host_id": "hub-node" },
+                    "markdown": prd_v2
+                }),
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st_p2, StatusCode::OK);
+
+    let (st_a2, _): (_, HubPrdApproveResponseV2) = read_json(
+        router
+            .clone()
+            .oneshot(hub_post_req(
+                &format!("{base}/prds/plan-reg/approve"),
+                Some(HUB_TEST_API_KEY),
+                &json!({
+                    "actor": "owner",
+                    "host": { "host_id": "hub-node" },
+                    "action": "approve"
+                }),
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st_a2, StatusCode::OK);
+
+    let (st_plan2, plan2): (_, HubPlanResponseV2) = read_json(
+        router
+            .clone()
+            .oneshot(hub_post_req(
+                &format!("{base}/prds/plan-reg/plan"),
+                Some(HUB_TEST_API_KEY),
+                &json!({
+                    "actor": "owner",
+                    "host": { "host_id": "hub-node" },
+                    "prune_force": false
+                }),
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st_plan2, StatusCode::OK);
+    assert_eq!(
+        plan2.pruned_task_ids,
+        vec![removed_tid],
+        "withdrawn tasks must be returned in pruned_task_ids"
+    );
 }

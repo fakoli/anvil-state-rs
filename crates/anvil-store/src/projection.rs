@@ -98,12 +98,17 @@ fn task_select_columns(conn: &Connection) -> Result<String, StoreError> {
     } else {
         "0"
     };
+    let task_type_expr = if cols.contains("task_type") {
+        "task_type"
+    } else {
+        "'feature'"
+    };
     Ok(format!(
         "task_id, prd_id, title, {desc_expr}, {prio_expr}, {rev_expr}, status, \
          acceptance_criteria_json, verification_contract_json, depends_on_json, \
          conflict_files_json, conflict_groups_json, active_claim_id, block_reason, \
          {closure_expr}, created_at, updated_at, prd_id IN ({SMALL_OWNER_QUERY}), \
-         {approved_prd_rev_expr}, {resubmit_rev_expr}, {closing_review_expr}"
+         {approved_prd_rev_expr}, {resubmit_rev_expr}, {closing_review_expr}, {task_type_expr}"
     ))
 }
 
@@ -715,6 +720,7 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
                     })
                 })
                 .transpose()?;
+            let task_type_str = data.task_type.unwrap_or_default().as_str();
             tx.execute(
                 "INSERT INTO tasks (
                     task_id, prd_id, title, description, priority, revision, status,
@@ -722,8 +728,8 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
                     depends_on_json, conflict_files_json, conflict_groups_json,
                     active_claim_id, block_reason, closure_resolution,
                     approved_prd_revision, resubmission_required_revision,
-                    closing_review, created_at, updated_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6, ?7, ?8, ?9, ?10, ?11, NULL, NULL, NULL, ?12, NULL, ?13, ?14, ?15)",
+                    closing_review, task_type, created_at, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6, ?7, ?8, ?9, ?10, ?11, NULL, NULL, NULL, ?12, NULL, ?13, ?14, ?15, ?16)",
                 params![
                     data.task_id.as_str(),
                     data.prd_id.as_str(),
@@ -743,6 +749,7 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
                     &groups_json,
                     approved_prd_rev_i64,
                     i64::from(closing_review),
+                    task_type_str,
                     &ts_str,
                     &ts_str,
                 ],
@@ -4127,6 +4134,7 @@ struct RawTaskRow {
     title: String,
     description: String,
     priority: String,
+    task_type: String,
     revision: i64,
     status: String,
     acceptance_criteria_json: String,
@@ -4164,6 +4172,7 @@ fn read_raw_task_row(r: &Row<'_>) -> rusqlite::Result<RawTaskRow> {
         closure_resolution: r.get(14)?,
         approved_prd_revision: r.get(18)?,
         resubmission_required_revision: r.get(19)?,
+        task_type: r.get(21)?,
         created_at: r.get(15)?,
         updated_at: r.get(16)?,
     })
@@ -4235,6 +4244,12 @@ fn decode_task_row(row: RawTaskRow) -> Result<TaskView, StoreError> {
         Some(raw) => Some(serde_json::from_str::<ClosureResolution>(&raw)?),
         None => None,
     };
+    let task_type = anvil_core::TaskType::parse(&row.task_type).ok_or_else(|| {
+        StoreError::InvalidSchema(format!(
+            "tasks.task_type has invalid value `{}`",
+            row.task_type
+        ))
+    })?;
     Ok(TaskView {
         unplanned: row.unplanned,
         closing_review: row.closing_review,
@@ -4243,6 +4258,7 @@ fn decode_task_row(row: RawTaskRow) -> Result<TaskView, StoreError> {
         title: row.title,
         description: row.description,
         priority,
+        task_type,
         revision,
         status: parse_task_status(&row.status)?,
         acceptance_criteria,

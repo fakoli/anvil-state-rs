@@ -420,6 +420,7 @@ fn historical_plans_are_drafted_until_their_recorded_status_changes() {
                 ..Default::default()
             },
             approved_prd_revision: None,
+            task_type: None,
         }),
     )
     .unwrap();

@@ -11,8 +11,9 @@ use anvil_actions::{Refusal, RefusalKind, apply, plan, questions};
 use anvil_core::{
     AcceptanceDecision, ActorId, AnvilConfig, ApprovalAuthority, CheckCompletedData,
     CheckOutcomeKind, CheckReuseInputs, ClaimId, CommandProof, ConfigError, ConfigLayer, DiffProof,
-    EvidenceBundle, HostAttribution, HostId, MAX_PRD_BYTES, PrdStatus, ProofId, TaskId, TaskStatus,
-    TaskType, Timestamp, VerificationContract, YamlLimits, parse_prd, sha256_hex,
+    EventPayload, EvidenceBundle, HostAttribution, HostId, MAX_PRD_BYTES, PrdStatus, ProofId,
+    TaskId, TaskPriority, TaskStatus, Timestamp, VerificationContract, YamlLimits, parse_prd,
+    sha256_hex,
 };
 use anvil_git::GitRepo;
 use anvil_protocol::v2::{
@@ -372,7 +373,7 @@ fn current_state_version(store: &Store) -> u64 {
     open_readonly_connection(&store.db_path())
         .ok()
         .and_then(|conn| {
-            conn.query_row("SELECT COALESCE(MAX(seq), 0) FROM events", [], |r| {
+            conn.query_row("SELECT COALESCE(MAX(seq), 0) FROM events_index", [], |r| {
                 r.get::<_, i64>(0)
             })
             .ok()
@@ -381,18 +382,83 @@ fn current_state_version(store: &Store) -> u64 {
         .unwrap_or(0)
 }
 
-fn latest_task_evidence_meta(store: &Store, task_id: &TaskId) -> (Option<String>, Option<String>) {
-    open_readonly_connection(&store.db_path())
+fn evidence_meta_for_claim(
+    store: &Store,
+    task_id: &TaskId,
+    claim_id: &ClaimId,
+) -> (Option<String>, Option<String>) {
+    let event_commit = open_readonly_connection(&store.db_path())
         .ok()
         .and_then(|conn| {
-            conn.query_row(
-                "SELECT commit_sha, evidence_digest FROM task_evidence WHERE task_id = ?1 ORDER BY seq DESC LIMIT 1",
-                rusqlite::params![task_id.as_str()],
-                |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<String>>(1)?)),
-            )
-            .ok()
+            let mut stmt = conn
+                .prepare(
+                    "SELECT payload_json FROM events_index
+                     WHERE action = 'evidence_submitted'
+                     ORDER BY seq DESC",
+                )
+                .ok()?;
+            let mut rows = stmt.query([]).ok()?;
+            while let Ok(Some(row)) = rows.next() {
+                if let Ok(json) = row.get::<_, String>(0)
+                    && let Ok(EventPayload::EvidenceSubmitted(data)) = serde_json::from_str(&json)
+                    && data.task_id == *task_id
+                    && data.claim_id == *claim_id
+                {
+                    return data
+                        .commit_sha
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned);
+                }
+            }
+            None
+        });
+    let bundle = store.get_evidence_bundle(task_id, claim_id).ok();
+    let commit_sha = event_commit.or_else(|| {
+        bundle.as_ref().and_then(|b| {
+            b.diff_proofs
+                .iter()
+                .rev()
+                .find_map(|d| {
+                    d.head_commit
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                })
+                .map(str::to_owned)
         })
-        .unwrap_or((None, None))
+    });
+    let digest = bundle.and_then(|b| b.digest().ok());
+    (commit_sha, digest)
+}
+
+fn latest_task_evidence_meta(store: &Store, task_id: &TaskId) -> (Option<String>, Option<String>) {
+    let latest_claim_id = open_readonly_connection(&store.db_path())
+        .ok()
+        .and_then(|conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT payload_json FROM events_index
+                     WHERE action = 'evidence_submitted'
+                     ORDER BY seq DESC",
+                )
+                .ok()?;
+            let mut rows = stmt.query([]).ok()?;
+            while let Ok(Some(row)) = rows.next() {
+                if let Ok(json) = row.get::<_, String>(0)
+                    && let Ok(EventPayload::EvidenceSubmitted(data)) = serde_json::from_str(&json)
+                    && data.task_id == *task_id
+                {
+                    return Some(data.claim_id);
+                }
+            }
+            None
+        });
+    match latest_claim_id {
+        Some(cid) => evidence_meta_for_claim(store, task_id, &cid),
+        None => (None, None),
+    }
 }
 
 fn parse_actor(raw: &str) -> Result<ActorId, HubApiError> {
@@ -503,7 +569,7 @@ fn task_to_summary(
         description: task.description.clone(),
         status: task.status,
         priority: task.priority,
-        task_type: TaskType::Feature,
+        task_type: task.task_type,
         dependencies: task
             .depends_on
             .iter()
@@ -1597,7 +1663,7 @@ pub fn execute_hub_write(
                     request.acceptance_criteria.clone()
                 };
                 let ev = store
-                    .create_task_with_metadata(
+                    .create_task_with_metadata_and_type(
                         CreateTaskInput {
                             task_id: tid.clone(),
                             prd_id: pid,
@@ -1613,6 +1679,7 @@ pub fn execute_hub_write(
                         },
                         request.description.clone(),
                         request.priority,
+                        request.task_type,
                         actor.clone(),
                         now,
                     )
@@ -1627,13 +1694,53 @@ pub fn execute_hub_write(
                 }
                 (tid, ev.id.as_str().to_owned())
             } else {
-                let check = request
-                    .verification_commands
-                    .first()
-                    .map(String::as_str)
-                    .unwrap_or("true");
+                // Unplanned small tasks only store title, task_type, conflict_files, and one
+                // verification command. Fail closed instead of silently dropping other fields.
+                if !request.description.trim().is_empty() {
+                    return Err(HubApiError::new(
+                        StatusCode::BAD_REQUEST,
+                        HubErrorCodeV2::InvalidRequest,
+                        "Standalone unplanned tasks do not support `description`; pass `prd_id` for full task metadata.",
+                    ));
+                }
+                if request.priority != TaskPriority::Medium {
+                    return Err(HubApiError::new(
+                        StatusCode::BAD_REQUEST,
+                        HubErrorCodeV2::InvalidRequest,
+                        "Standalone unplanned tasks only support default `medium` priority; pass `prd_id` for custom priority.",
+                    ));
+                }
+                if !request.dependencies.is_empty() {
+                    return Err(HubApiError::new(
+                        StatusCode::BAD_REQUEST,
+                        HubErrorCodeV2::InvalidRequest,
+                        "Standalone unplanned tasks do not support `dependencies`; pass `prd_id` to declare dependencies.",
+                    ));
+                }
+                if !request.acceptance_criteria.is_empty() {
+                    return Err(HubApiError::new(
+                        StatusCode::BAD_REQUEST,
+                        HubErrorCodeV2::InvalidRequest,
+                        "Standalone unplanned tasks do not support custom `acceptance_criteria`; pass `prd_id` for full task metadata.",
+                    ));
+                }
+                if request.verification_commands.len() != 1 {
+                    return Err(HubApiError::new(
+                        StatusCode::BAD_REQUEST,
+                        HubErrorCodeV2::InvalidRequest,
+                        "Standalone unplanned tasks require exactly one verification command in `verification_commands`; pass `prd_id` for multi-command contracts.",
+                    ));
+                }
+                let check = request.verification_commands[0].as_str();
                 let tid = store
-                    .add_small_task(&request.title, check, &request.conflict_files, actor, now)
+                    .add_small_task_with_type(
+                        &request.title,
+                        check,
+                        &request.conflict_files,
+                        request.task_type,
+                        actor,
+                        now,
+                    )
                     .map_err(|err| map_hub_store_error(&err, &forbidden))?;
                 (tid, format!("EVT-{}", current_state_version(&store)))
             };
@@ -2008,23 +2115,37 @@ pub fn execute_hub_write(
             let task = store
                 .get_task(&tid)
                 .map_err(|err| map_hub_store_error(&err, &forbidden))?;
-            let (latest_sha, _) = latest_task_evidence_meta(&store, &tid);
-            let effective_commit = request.commit_sha.clone().or(latest_sha);
 
-            let (pushed_verified, event_id) = match request.decision {
+            let (effective_commit, pushed_verified, event_id) = match request.decision {
                 HubApplyDecisionV2::Approved => {
+                    let active_cid = apply::resolve_review_claim(&task, None)
+                        .map_err(|r| map_refusal_to_hub_error(r, &forbidden))?;
+                    let (evidence_commit, _) = evidence_meta_for_claim(&store, &tid, &active_cid);
+                    if let Some(req_sha) = request
+                        .commit_sha
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        && evidence_commit.as_deref() != Some(req_sha)
+                    {
+                        return Err(HubApiError::with_forbidden_paths(
+                            StatusCode::CONFLICT,
+                            HubErrorCodeV2::StateConflict,
+                            "Requested commit_sha does not match the reviewed evidence commit SHA.",
+                            &forbidden,
+                        )
+                        .with_expected_commit_sha(evidence_commit));
+                    }
                     let verified = if resolved.config.require_pushed_commit {
                         verify_pushed_commit_policy(
                             &repo.repo_root,
-                            effective_commit.as_deref(),
+                            evidence_commit.as_deref(),
                             request.pushed_commit_verified,
                             &forbidden,
                         )?
                     } else {
                         request.pushed_commit_verified
                     };
-                    let active_cid = apply::resolve_review_claim(&task, None)
-                        .map_err(|r| map_refusal_to_hub_error(r, &forbidden))?;
                     let parsed = if !task.unplanned {
                         read_managed_prd_markdown(&repo.state_dir, task.prd_id.as_str())
                             .map_err(HubApiError::from_api_error)?
@@ -2058,11 +2179,16 @@ pub fn execute_hub_write(
                     };
                     apply::apply(&store, review, now, |_, _| Ok(()))
                         .map_err(|r| map_refusal_to_hub_error(r, &forbidden))?;
-                    (verified, format!("EVT-{}", current_state_version(&store)))
+                    (
+                        evidence_commit,
+                        verified,
+                        format!("EVT-{}", current_state_version(&store)),
+                    )
                 }
                 HubApplyDecisionV2::Rejected => {
                     let active_cid = apply::resolve_review_claim(&task, None)
                         .map_err(|r| map_refusal_to_hub_error(r, &forbidden))?;
+                    let (evidence_commit, _) = evidence_meta_for_claim(&store, &tid, &active_cid);
                     let rationale = request
                         .notes
                         .as_deref()
@@ -2088,9 +2214,14 @@ pub fn execute_hub_write(
                     };
                     apply::apply(&store, review, now, |_, _| Ok(()))
                         .map_err(|r| map_refusal_to_hub_error(r, &forbidden))?;
-                    (false, format!("EVT-{}", current_state_version(&store)))
+                    (
+                        evidence_commit,
+                        false,
+                        format!("EVT-{}", current_state_version(&store)),
+                    )
                 }
                 HubApplyDecisionV2::Reopened => {
+                    let (latest_sha, _) = latest_task_evidence_meta(&store, &tid);
                     let reason = request
                         .notes
                         .as_deref()
@@ -2128,7 +2259,11 @@ pub fn execute_hub_write(
                             &forbidden,
                         ));
                     }
-                    (false, format!("EVT-{}", current_state_version(&store)))
+                    (
+                        latest_sha,
+                        false,
+                        format!("EVT-{}", current_state_version(&store)),
+                    )
                 }
             };
 
@@ -2538,6 +2673,13 @@ pub fn execute_hub_write(
         HubWriteOp::Plan { prd_id, request } => {
             let actor = parse_actor(&request.actor)?;
             let _ = parse_host_attribution(&request.host)?;
+            if request.prune_force {
+                return Err(HubApiError::new(
+                    StatusCode::BAD_REQUEST,
+                    HubErrorCodeV2::InvalidRequest,
+                    "prune_force is not supported by the Hub planner; omit prune_force or set it to false.",
+                ));
+            }
             let pid = normalize_prd_id(&prd_id).map_err(HubApiError::from_api_error)?;
             let prd = store
                 .get_prd(&pid)
@@ -2574,7 +2716,7 @@ pub fn execute_hub_write(
                 &prd,
                 &expected,
                 &markdown,
-                request.prune_force,
+                false,
                 Vec::new(),
                 actor,
                 now,
@@ -2585,6 +2727,7 @@ pub fn execute_hub_write(
                 existing_tasks,
                 updated_tasks,
                 notified_claimed_tasks,
+                withdrawn_tasks,
                 ..
             } = result.outcome;
             let total_tasks = created_tasks.len()
@@ -2601,7 +2744,10 @@ pub fn execute_hub_write(
                 tasks: u64::try_from(total_tasks).unwrap_or(u64::MAX),
                 created_tasks: created_tasks.into_iter().map(|id| id.to_string()).collect(),
                 conflict_groups: 0,
-                pruned_task_ids: Vec::new(),
+                pruned_task_ids: withdrawn_tasks
+                    .into_iter()
+                    .map(|id| id.to_string())
+                    .collect(),
                 pruned_feature_ids: Vec::new(),
                 warnings: Vec::new(),
             }))

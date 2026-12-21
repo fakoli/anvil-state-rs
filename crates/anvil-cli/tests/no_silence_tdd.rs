@@ -469,6 +469,7 @@ fn failure_06_07_08_09_10_log_recovery_write_order_stored_byte_hash_and_schema_v
                     ..VerificationContract::default()
                 },
                 approved_prd_revision: None,
+                task_type: None,
             }),
         )
         .unwrap();
