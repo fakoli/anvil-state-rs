@@ -462,9 +462,11 @@ class ContainerAcceptanceTests(unittest.TestCase):
             ca.compute_canonical_image_digest(sample_payload.rstrip("\r\n")),
         )
 
-        # Changing security/runtime metadata (e.g. Env) must change the canonical digest.
-        mutated_payload = sample_payload.replace("ANVIL_WEB_BROWSE_ROOT=/workspaces", "ANVIL_WEB_BROWSE_ROOT=/")
-        self.assertNotEqual(expected, ca.compute_canonical_image_digest(mutated_payload))
+        # Changing security/runtime metadata (e.g. Env or WorkingDir) must change the canonical digest.
+        mutated_env = sample_payload.replace("ANVIL_WEB_BROWSE_ROOT=/workspaces", "ANVIL_WEB_BROWSE_ROOT=/")
+        self.assertNotEqual(expected, ca.compute_canonical_image_digest(mutated_env))
+        mutated_workdir = sample_payload.replace('"/workspaces"', '"/tmp"')
+        self.assertNotEqual(expected, ca.compute_canonical_image_digest(mutated_workdir))
 
         docker = ca.DockerClient("docker")
         proc = subprocess.CompletedProcess(
