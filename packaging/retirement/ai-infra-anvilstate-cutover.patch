@@ -1,0 +1,33 @@
+diff --git a/config/websites.json b/config/websites.json
+--- a/config/websites.json
++++ b/config/websites.json
+@@ -1,8 +1,8 @@
+     "anvilstate.com": {
+       "kind": "static",
+-      "source": "<website-source-cache>/anvil",
+-      "repository": "git@github.com:fakoli/anvil.git",
+-      "revision": "<PRIOR_PYTHON_ANVIL_SHA>",
++      "source": "<website-source-cache>/anvil-state-rs",
++      "repository": "git@github.com:fakoli/anvil-state-rs.git",
++      "revision": "<PINNED_ANVIL_STATE_RS_MAIN_SHA>",
+       "mkdocs": {
+         "requirements": "docs/requirements.txt",
+         "site_url": "https://anvilstate.com/"
+diff --git a/scripts/anvil_docs_build.py b/scripts/anvil_docs_build.py
+--- a/scripts/anvil_docs_build.py
++++ b/scripts/anvil_docs_build.py
+@@ -1,4 +1,4 @@
+ SOURCES = {
+-    'anvilstate.com': 'https://github.com/fakoli/anvil.git',
++    'anvilstate.com': 'https://github.com/fakoli/anvil-state-rs.git',
+     'anvilserving.com': 'https://github.com/fakoli/anvil-serving.git',
+ }
+diff --git a/scripts/website_host.py b/scripts/website_host.py
+--- a/scripts/website_host.py
++++ b/scripts/website_host.py
+@@ -1,4 +1,4 @@
+ ANVIL_DOC_ENTRY_PAGES = {
+-    'anvilstate.com': 'how-to/getting-started/',
++    'anvilstate.com': 'getting-started/',
+     'anvilserving.com': 'GETTING-STARTED/',
+ }

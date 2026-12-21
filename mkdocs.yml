@@ -149,3 +149,4 @@ nav:
   - Project:
       - FAQ: faq.md
       - Contributing: contributing.md
+      - Retirement runbook: retirement-runbook.md
