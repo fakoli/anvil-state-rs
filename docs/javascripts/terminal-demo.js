@@ -400,10 +400,59 @@
     });
   }
 
+  function wireInstallTabs() {
+    Array.prototype.forEach.call(document.querySelectorAll("[data-install-picker]"), function (picker) {
+      var tabs = Array.prototype.slice.call(picker.querySelectorAll("[data-install-tab]"));
+      var cmdEl = picker.querySelector("[data-install-cmd]");
+      var copyBtn = picker.querySelector("[data-copy]");
+      if (!tabs.length || !cmdEl) return;
+
+      function select(tab, focusTab) {
+        tabs.forEach(function (item) {
+          var active = item === tab;
+          item.classList.toggle("is-active", active);
+          item.setAttribute("aria-selected", active ? "true" : "false");
+          item.setAttribute("tabindex", active ? "0" : "-1");
+        });
+        var value = tab.getAttribute("data-install-value") || "";
+        var prompt = tab.getAttribute("data-install-prompt") || "$";
+        cmdEl.textContent = value;
+        cmdEl.setAttribute("data-prompt", prompt);
+        if (copyBtn) copyBtn.setAttribute("data-copy", value);
+        if (focusTab) tab.focus();
+      }
+
+      tabs.forEach(function (tab, index) {
+        tab.addEventListener("click", function () {
+          select(tab, false);
+        });
+        tab.addEventListener("keydown", function (event) {
+          var nextIndex = -1;
+          if (event.key === "ArrowRight") nextIndex = (index + 1) % tabs.length;
+          else if (event.key === "ArrowLeft") nextIndex = (index - 1 + tabs.length) % tabs.length;
+          else if (event.key === "Home") nextIndex = 0;
+          else if (event.key === "End") nextIndex = tabs.length - 1;
+          if (nextIndex >= 0) {
+            event.preventDefault();
+            select(tabs[nextIndex], true);
+          }
+        });
+      });
+
+      var ua = (navigator.userAgent || "").toLowerCase();
+      var preferred = ua.indexOf("win") !== -1 ? "windows" : ua.indexOf("linux") !== -1 ? "linux" : "macos";
+      var match = tabs.filter(function (item) {
+        return item.getAttribute("data-install-tab") === preferred;
+      })[0];
+      if (match) select(match, false);
+    });
+  }
+
   function start() {
     Array.prototype.forEach.call(document.querySelectorAll("[data-term]"), function (root) {
       new Terminal(root).load();
     });
+    wireInstallTabs();
     wireCopyButtons();
   }
 

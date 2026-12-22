@@ -110,6 +110,7 @@ jobs:
         run: |
           set -euo pipefail
           cargo build --locked -p anvil-cli
+          ANVIL_RS_TEST_BIN=./target/debug/anvil-rs python3 -m unittest discover -s tests -p install_smoke_test.py -v
           python3 -m unittest discover -s tests -p run_guide_test.py -v
           python3 scripts/run_guide.py docs/getting-started.md --anvil-bin ./target/debug/anvil-rs --max-commands 8 --timeout-secs 300
 
@@ -184,6 +185,14 @@ jobs:
       - name: Run published proof cases (CLI and MCP)
         run: cargo test --locked -p anvil-cli --test proof_cases_tdd
 
+      - name: Run macOS install and workflow smoke test
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --locked -p anvil-cli
+          ANVIL_RS_TEST_BIN=./target/debug/anvil-rs python3 -m unittest discover -s tests -p install_scripts_test.py -v
+          ANVIL_RS_TEST_BIN=./target/debug/anvil-rs python3 -m unittest discover -s tests -p install_smoke_test.py -v
+
       - name: Run workspace tests (debug)
         shell: bash
         run: |
@@ -246,7 +255,7 @@ jobs:
   windows-test:
     name: Windows Workspace Test Suite
     runs-on: windows-latest
-    timeout-minutes: 35
+    timeout-minutes: 45
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -268,6 +277,19 @@ jobs:
 
       - name: Run published proof cases (CLI and MCP)
         run: cargo test --locked -p anvil-cli --test proof_cases_tdd
+
+      - name: Set up Python for Windows install smoke test
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run Windows install and workflow smoke test
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --locked -p anvil-cli
+          ANVIL_RS_TEST_BIN=./target/debug/anvil-rs.exe python -m unittest discover -s tests -p install_scripts_test.py -v
+          ANVIL_RS_TEST_BIN=./target/debug/anvil-rs.exe python -m unittest discover -s tests -p install_smoke_test.py -v
 
       - name: Run workspace tests (debug)
         shell: bash

@@ -16,25 +16,58 @@ description: Single-binary Rust project-state engine with isolated Git worktrees
         Coordinate parallel coding agents with exclusive claim leases, isolated Git worktrees, automatic clean-copy proof, and a hash-chained event log — compiled into one static <code>anvil-rs</code> binary.
       </p>
 
-      <div class="install" role="group" aria-label="Install anvil-rs">
-        <code class="install__cmd">curl -fsSL https://raw.githubusercontent.com/fakoli/anvil-state-rs/main/install.sh | sh</code>
-        <button
-          type="button"
-          class="install__copy"
-          data-copy="curl -fsSL https://raw.githubusercontent.com/fakoli/anvil-state-rs/main/install.sh | sh"
-        >
-          <span class="install__icons" aria-hidden="true">
-            <svg class="install__icon-copy" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5">
-              <rect x="5" y="5" width="9" height="9" rx="1.5"></rect>
-              <path d="M11 5V3.5A1.5 1.5 0 0 0 9.5 2h-6A1.5 1.5 0 0 0 2 3.5v6A1.5 1.5 0 0 0 3.5 11H5"></path>
-            </svg>
-            <svg class="install__icon-done" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8">
-              <path d="M3 8.5 6.5 12 13 4.5"></path>
-            </svg>
-          </span>
-          <span class="install__label" data-copy-label>Copy</span>
-        </button>
-        <span class="sr-only" role="status" aria-live="polite" data-copy-status></span>
+      <div class="install-picker" data-install-picker>
+        <div class="install-tabs" role="tablist" aria-label="Operating system" data-install-tabs>
+          <button
+            type="button"
+            class="install-tab is-active"
+            role="tab"
+            aria-selected="true"
+            data-install-tab="macos"
+            data-install-prompt="$"
+            data-install-value="curl -fsSL https://raw.githubusercontent.com/fakoli/anvil-state-rs/main/install.sh | sh"
+          >macOS</button>
+          <button
+            type="button"
+            class="install-tab"
+            role="tab"
+            aria-selected="false"
+            tabindex="-1"
+            data-install-tab="linux"
+            data-install-prompt="$"
+            data-install-value="curl -fsSL https://raw.githubusercontent.com/fakoli/anvil-state-rs/main/install.sh | sh"
+          >Linux</button>
+          <button
+            type="button"
+            class="install-tab"
+            role="tab"
+            aria-selected="false"
+            tabindex="-1"
+            data-install-tab="windows"
+            data-install-prompt="PS>"
+            data-install-value="irm https://raw.githubusercontent.com/fakoli/anvil-state-rs/main/install.ps1 | iex"
+          >Windows</button>
+        </div>
+        <div class="install" role="group" aria-label="Install anvil-rs">
+          <code class="install__cmd" data-install-cmd data-prompt="$">curl -fsSL https://raw.githubusercontent.com/fakoli/anvil-state-rs/main/install.sh | sh</code>
+          <button
+            type="button"
+            class="install__copy"
+            data-copy="curl -fsSL https://raw.githubusercontent.com/fakoli/anvil-state-rs/main/install.sh | sh"
+          >
+            <span class="install__icons" aria-hidden="true">
+              <svg class="install__icon-copy" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5">
+                <rect x="5" y="5" width="9" height="9" rx="1.5"></rect>
+                <path d="M11 5V3.5A1.5 1.5 0 0 0 9.5 2h-6A1.5 1.5 0 0 0 2 3.5v6A1.5 1.5 0 0 0 3.5 11H5"></path>
+              </svg>
+              <svg class="install__icon-done" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8">
+                <path d="M3 8.5 6.5 12 13 4.5"></path>
+              </svg>
+            </span>
+            <span class="install__label" data-copy-label>Copy</span>
+          </button>
+          <span class="sr-only" role="status" aria-live="polite" data-copy-status></span>
+        </div>
       </div>
 
       <div class="hero__actions">

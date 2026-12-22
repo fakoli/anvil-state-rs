@@ -557,8 +557,45 @@ class DocsSiteTests(unittest.TestCase):
             "pi",
             "antigravity",
             "--rollback",
+            '=== "macOS"',
+            '=== "Linux"',
+            '=== "Windows (PowerShell)"',
+            "install.sh",
+            "install.ps1",
+            "scripts/install_smoke.py",
         ):
             self.assertIn(required, install_doc, f"docs/installation.md missing required token {required!r}")
+
+    def test_homepage_and_installation_expose_all_three_os_installers(self) -> None:
+        index_md = (DOCS_DIR / "index.md").read_text(encoding="utf-8")
+        for token in (
+            'data-install-tab="macos"',
+            'data-install-tab="linux"',
+            'data-install-tab="windows"',
+            "install.sh",
+            "install.ps1",
+        ):
+            self.assertIn(token, index_md, f"docs/index.md missing 3-OS installer token {token!r}")
+
+        cmd = _mkdocs_command()
+        with tempfile.TemporaryDirectory() as tmpdir:
+            site_dir = Path(tmpdir) / "site"
+            result = subprocess.run(
+                [*cmd, "build", "--strict", "--site-dir", str(site_dir)],
+                cwd=REPO_ROOT,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+            home_html = (site_dir / "index.html").read_text(encoding="utf-8")
+            for token in ("macOS", "Linux", "Windows", "install.sh", "install.ps1"):
+                self.assertIn(token, home_html, f"built index.html missing {token!r}")
+
+            install_html = (site_dir / "installation" / "index.html").read_text(encoding="utf-8")
+            for token in ("macOS", "Linux", "Windows (PowerShell)", "install.sh", "install.ps1", "install_smoke.py"):
+                self.assertIn(token, install_html, f"built installation/index.html missing {token!r}")
 
     def test_no_legacy_python_migration_or_retired_features_in_published_docs_and_html(self) -> None:
         # Negative fixture: injected legacy install/migration phrase must be caught.
