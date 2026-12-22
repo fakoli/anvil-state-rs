@@ -19,6 +19,11 @@ param(
   $ErrorActionPreference = 'Stop'
   Set-StrictMode -Version Latest
 
+  try {
+    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+  } catch {
+  }
+
   if ([System.Environment]::Is64BitOperatingSystem -eq $false) {
     throw 'Unsupported platform: anvil-rs requires 64-bit Windows (x86_64-pc-windows-msvc).'
   }
@@ -33,10 +38,32 @@ param(
       throw "BaseUrl (-BaseUrl / ANVIL_RS_BASE_URL) requires an explicit Version (not 'latest')."
     }
     $apiUrl = "https://api.github.com/repos/$Repo/releases/latest"
-    $release = Invoke-RestMethod -Uri $apiUrl -Headers @{ Accept = 'application/vnd.github+json' }
-    $tag = [string]$release.tag_name
+    $tag = ''
+    try {
+      $release = Invoke-RestMethod -Uri $apiUrl -Headers @{ Accept = 'application/vnd.github+json'; 'User-Agent' = 'anvil-rs-installer' }
+      $tag = [string]$release.tag_name
+    } catch {
+      $tag = ''
+    }
     if ([string]::IsNullOrWhiteSpace($tag)) {
-      throw "Could not resolve latest release tag from $apiUrl"
+      try {
+        $resp = Invoke-WebRequest -Uri "https://github.com/$Repo/releases/latest" -Method Head -Headers @{ 'User-Agent' = 'anvil-rs-installer' } -UseBasicParsing
+        $finalUri = if ($resp.BaseResponse.PSObject.Properties['ResponseUri'] -and $resp.BaseResponse.ResponseUri) {
+          [string]$resp.BaseResponse.ResponseUri.AbsoluteUri
+        } elseif ($resp.BaseResponse.PSObject.Properties['RequestMessage'] -and $resp.BaseResponse.RequestMessage) {
+          [string]$resp.BaseResponse.RequestMessage.RequestUri.AbsoluteUri
+        } else {
+          ''
+        }
+        if ($finalUri -match '/releases/tag/([^/?#]+)') {
+          $tag = $Matches[1]
+        }
+      } catch {
+        $tag = ''
+      }
+    }
+    if ([string]::IsNullOrWhiteSpace($tag)) {
+      throw "Could not resolve latest release tag from $apiUrl or https://github.com/$Repo/releases/latest"
     }
   } elseif ($Version.StartsWith('v')) {
     $tag = $Version
@@ -91,7 +118,7 @@ param(
     $extractDir = Join-Path $tempDir 'extract'
     Expand-Archive -Path $archivePath -DestinationPath $extractDir -Force
 
-    $extractedBin = Join-Path $extractDir "anvil-rs-$versionNoV-$target\anvil-rs.exe"
+    $extractedBin = Join-Path (Join-Path $extractDir "anvil-rs-$versionNoV-$target") 'anvil-rs.exe'
     if (-not (Test-Path -LiteralPath $extractedBin -PathType Leaf)) {
       throw "Expected binary not found inside archive: anvil-rs-$versionNoV-$target\anvil-rs.exe"
     }
@@ -112,8 +139,12 @@ param(
     $pathEntries = ($env:PATH -split ';') | ForEach-Object { $_.TrimEnd('\') }
     $normalizedDir = $InstallDir.TrimEnd('\')
     if ($pathEntries -notcontains $normalizedDir) {
-      Write-Host "Note: $InstallDir is not on your PATH. Add it via:"
-      Write-Host "  [Environment]::SetEnvironmentVariable('PATH', `"$InstallDir;`" + [Environment]::GetEnvironmentVariable('PATH', 'User'), 'User')"
+      $escapedDir = $InstallDir.Replace("'", "''")
+      Write-Host "Note: $InstallDir is not on your PATH. Add it for this session:"
+      Write-Host "  `$env:PATH = '$escapedDir;' + `$env:PATH"
+      Write-Host "Or persistently for your user account:"
+      Write-Host "  `$userPath = [Environment]::GetEnvironmentVariable('PATH', 'User')"
+      Write-Host "  [Environment]::SetEnvironmentVariable('PATH', (@('$escapedDir', `$userPath) | Where-Object { `$_ }) -join ';', 'User')"
     }
   } finally {
     if ($tmpDest -and (Test-Path -LiteralPath $tmpDest)) {

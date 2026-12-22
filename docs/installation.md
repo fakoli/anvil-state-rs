@@ -4,35 +4,98 @@ Install the standalone `anvil-rs` Rust binary and connect your coding-agent harn
 
 ## Install `anvil-rs`
 
-### macOS & Linux (recommended)
+Choose your operating system below. Each installer detects your architecture, downloads the matching release archive and `SHA256SUMS.txt`, and verifies the SHA-256 digest before extracting.
 
-```sh
-curl -fsSL https://raw.githubusercontent.com/fakoli/anvil-state-rs/main/install.sh | sh
-```
+=== "macOS"
 
-Pin a specific release tag or choose a custom install directory (default: `~/.local/bin`):
+    Install the latest release (default directory: `~/.local/bin`):
 
-```sh
-curl -fsSL https://raw.githubusercontent.com/fakoli/anvil-state-rs/main/install.sh \
-  | sh -s -- --version v0.1.0 --install-dir /usr/local/bin
-```
+    ```sh
+    curl -fsSL https://raw.githubusercontent.com/fakoli/anvil-state-rs/main/install.sh | sh
+    ```
 
-You can also pass `ANVIL_RS_VERSION=v0.1.0` and `ANVIL_RS_INSTALL_DIR=/usr/local/bin` via environment variables.
+    Pin a specific release tag or choose a custom install directory:
 
-### Windows (PowerShell)
+    ```sh
+    curl -fsSL https://raw.githubusercontent.com/fakoli/anvil-state-rs/main/install.sh \
+      | sh -s -- --version v0.1.0 --install-dir /usr/local/bin
+    ```
 
-```powershell
-irm https://raw.githubusercontent.com/fakoli/anvil-state-rs/main/install.ps1 | iex
-```
+    If `~/.local/bin` is not yet on your `PATH`, add it to `~/.zshrc`:
 
-Pin a version or target directory:
+    ```sh
+    export PATH="$HOME/.local/bin:$PATH"
+    ```
 
-```powershell
-$env:ANVIL_RS_VERSION = 'v0.1.0'
-irm https://raw.githubusercontent.com/fakoli/anvil-state-rs/main/install.ps1 | iex
-```
+    Verify the binary runs:
 
-Or download `install.ps1` and run `.\install.ps1 -Version v0.1.0 -InstallDir <dir>`.
+    ```sh
+    anvil-rs --version
+    anvil-rs --help
+    ```
+
+=== "Linux"
+
+    Install the latest release (default directory: `~/.local/bin`):
+
+    ```sh
+    curl -fsSL https://raw.githubusercontent.com/fakoli/anvil-state-rs/main/install.sh | sh
+    ```
+
+    Pin a specific release tag or choose a custom install directory:
+
+    ```sh
+    curl -fsSL https://raw.githubusercontent.com/fakoli/anvil-state-rs/main/install.sh \
+      | sh -s -- --version v0.1.0 --install-dir /usr/local/bin
+    ```
+
+    You can also pass `ANVIL_RS_VERSION=v0.1.0` and `ANVIL_RS_INSTALL_DIR=/usr/local/bin` via environment variables.
+
+    If `~/.local/bin` is not yet on your `PATH`, add it to `~/.bashrc` (or your shell profile):
+
+    ```sh
+    export PATH="$HOME/.local/bin:$PATH"
+    ```
+
+    Verify the binary runs:
+
+    ```sh
+    anvil-rs --version
+    anvil-rs --help
+    ```
+
+=== "Windows (PowerShell)"
+
+    Install the latest release (default directory: `$HOME\.local\bin`):
+
+    ```powershell
+    irm https://raw.githubusercontent.com/fakoli/anvil-state-rs/main/install.ps1 | iex
+    ```
+
+    Pin a version or target directory:
+
+    ```powershell
+    $env:ANVIL_RS_VERSION = 'v0.1.0'
+    irm https://raw.githubusercontent.com/fakoli/anvil-state-rs/main/install.ps1 | iex
+    ```
+
+    Or download `install.ps1` and run `.\install.ps1 -Version v0.1.0 -InstallDir <dir>`.
+
+    If `$HOME\.local\bin` is not yet on your `PATH`, add it for the current session or persistently for your user account:
+
+    ```powershell
+    $installDir = Join-Path $HOME '.local\bin'
+    $env:PATH = "$installDir;$env:PATH"
+    $userPath = [Environment]::GetEnvironmentVariable('PATH', 'User')
+    [Environment]::SetEnvironmentVariable('PATH', (@($installDir, $userPath) | Where-Object { $_ }) -join ';', 'User')
+    ```
+
+    Verify the binary runs:
+
+    ```powershell
+    anvil-rs --version
+    anvil-rs --help
+    ```
 
 ### Prebuilt GitHub Releases binaries
 
@@ -55,11 +118,14 @@ docker pull ghcr.io/fakoli/anvil-state-rs:vX.Y.Z
 docker run --rm -p 127.0.0.1:8780:8780 ghcr.io/fakoli/anvil-state-rs:vX.Y.Z --version
 ```
 
-### Verify installation
+## Cross-OS install smoke test
+
+CI runs `scripts/install_smoke.py` on Linux, macOS, and Windows on every pull request. In an isolated temporary directory, it verifies that the OS installer rejects a corrupted `SHA256SUMS.txt`, installs `anvil-rs`, and runs a full task and PRD workflow (`init`, `add --claim`, `submit --wait`, `prd parse`, `prd approve`, `plan`, `claim`, `submit --wait`, `status`, `list`, and `doctor`).
+
+To smoke-test the latest published GitHub Release on your machine without touching your existing install or state directory:
 
 ```sh
-anvil-rs --version
-anvil-rs --help
+python3 scripts/install_smoke.py --live-version latest
 ```
 
 ## Connect a coding-agent harness

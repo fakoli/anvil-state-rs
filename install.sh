@@ -113,10 +113,17 @@ if [ "$VERSION" = "latest" ]; then
     exit 1
   fi
   api_url="https://api.github.com/repos/${REPO}/releases/latest"
-  release_json="$(curl -fsSL -H "Accept: application/vnd.github+json" "$api_url")"
-  TAG="$(printf '%s' "$release_json" | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)"
+  if release_json="$(curl -fsSL -H "Accept: application/vnd.github+json" -H "User-Agent: anvil-rs-installer" "$api_url" 2>/dev/null)"; then
+    TAG="$(printf '%s' "$release_json" | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)"
+  else
+    TAG=""
+  fi
   if [ -z "$TAG" ]; then
-    echo "ERROR: could not resolve latest release tag from ${api_url}" >&2
+    redirect_url="$(curl -fsSLI -o /dev/null -w '%{url_effective}' -H "User-Agent: anvil-rs-installer" "https://github.com/${REPO}/releases/latest" 2>/dev/null || true)"
+    TAG="$(printf '%s' "$redirect_url" | sed -n 's|.*/releases/tag/\([^/?#]*\).*|\1|p')"
+  fi
+  if [ -z "$TAG" ]; then
+    echo "ERROR: could not resolve latest release tag from ${api_url} or https://github.com/${REPO}/releases/latest" >&2
     exit 1
   fi
 else
