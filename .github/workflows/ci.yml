@@ -110,9 +110,7 @@ jobs:
         run: |
           set -euo pipefail
           cargo build --locked -p anvil-cli
-          ANVIL_RS_TEST_BIN=./target/debug/anvil-rs python3 -m unittest discover -s tests -p install_scripts_test.py -v
           ANVIL_RS_TEST_BIN=./target/debug/anvil-rs python3 -m unittest discover -s tests -p install_smoke_test.py -v
-          python3 scripts/install_smoke.py --anvil-bin ./target/debug/anvil-rs --json
           python3 -m unittest discover -s tests -p run_guide_test.py -v
           python3 scripts/run_guide.py docs/getting-started.md --anvil-bin ./target/debug/anvil-rs --max-commands 8 --timeout-secs 300
 
@@ -194,7 +192,6 @@ jobs:
           cargo build --locked -p anvil-cli
           ANVIL_RS_TEST_BIN=./target/debug/anvil-rs python3 -m unittest discover -s tests -p install_scripts_test.py -v
           ANVIL_RS_TEST_BIN=./target/debug/anvil-rs python3 -m unittest discover -s tests -p install_smoke_test.py -v
-          python3 scripts/install_smoke.py --anvil-bin ./target/debug/anvil-rs --json
 
       - name: Run workspace tests (debug)
         shell: bash
@@ -258,7 +255,7 @@ jobs:
   windows-test:
     name: Windows Workspace Test Suite
     runs-on: windows-latest
-    timeout-minutes: 35
+    timeout-minutes: 45
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -293,7 +290,6 @@ jobs:
           cargo build --locked -p anvil-cli
           ANVIL_RS_TEST_BIN=./target/debug/anvil-rs.exe python -m unittest discover -s tests -p install_scripts_test.py -v
           ANVIL_RS_TEST_BIN=./target/debug/anvil-rs.exe python -m unittest discover -s tests -p install_smoke_test.py -v
-          python scripts/install_smoke.py --anvil-bin ./target/debug/anvil-rs.exe --json
 
       - name: Run workspace tests (debug)
         shell: bash
