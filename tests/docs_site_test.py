@@ -281,6 +281,12 @@ class DocsSiteTests(unittest.TestCase):
                 f"mkdocs build --strict failed:\nSTDOUT:\n{result.stdout}\nSTDERR:\n{result.stderr}",
             )
             self.assertTrue((site_dir / "sitemap.xml").is_file())
+            robots = (site_dir / "robots.txt").read_text(encoding="utf-8")
+            self.assertIn("Sitemap: https://anvilstate.com/sitemap.xml", robots)
+            home = (site_dir / "index.html").read_text(encoding="utf-8")
+            self.assertIn('"@type": "WebSite"', home)
+            for name in ("google-site-verification", "msvalidate.01"):
+                self.assertIn(f'<meta name="{name}"', home)
 
     def test_no_symlinks_and_fixture_rejects_symlink(self) -> None:
         watched = ("mkdocs.yml", "docs", "overrides", "scripts")

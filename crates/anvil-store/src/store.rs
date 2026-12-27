@@ -7010,7 +7010,7 @@ impl Store {
         };
         let (mut log_file, created) =
             open_regular_file(&events_path, RegularOpenMode::AppendOrCreate)
-                .map_err(&wrap_log_io)?;
+                .map_err(wrap_log_io)?;
         let prev_len = log_file
             .metadata()
             .map_err(|io_err| wrap_log_io(StoreError::Io(io_err)))?
@@ -7019,7 +7019,7 @@ impl Store {
             file.write_all(&buffer)?;
             file.sync_all()
         })
-        .map_err(&wrap_log_io)?;
+        .map_err(wrap_log_io)?;
         if created {
             sync_dir(&self.state_dir)?;
         }
