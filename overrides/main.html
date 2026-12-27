@@ -16,6 +16,14 @@
 {% endblock %}
 
 {% block extrahead %}
+  {% if page and page.is_homepage %}
+    <meta name="google-site-verification" content="hcjVjuj9ueqavrkMyGOKiM4pWfRrt9ZpHC8bxPJXYHQ">
+    <meta name="msvalidate.01" content="F2B477352967F4E58FD4CB9291A75A94">
+    <script type="application/ld+json">
+      {{ {"@context": "https://schema.org", "@type": "WebSite", "name": config.site_name,
+          "url": config.site_url, "description": page.meta.description} | tojson }}
+    </script>
+  {% endif %}
   {%- set og_title = page.meta.title if page and page.meta and page.meta.title else (page.title ~ " · " ~ config.site_name if page and page.title and not page.is_homepage else config.site_name) -%}
   {%- set og_description = page.meta.description if page and page.meta and page.meta.description else config.site_description -%}
   <meta property="og:type" content="website">

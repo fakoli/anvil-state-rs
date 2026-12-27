@@ -4,7 +4,11 @@ from __future__ import annotations
 
 import re
 from fnmatch import fnmatch
+from textwrap import shorten
 from typing import Any
+
+from jinja2.filters import do_striptags
+from markupsafe import escape
 
 # Search ranking: user guides and onboarding outrank deep architecture notes
 # and blog/design records. Maintainer working material is kept out of the build
@@ -70,3 +74,15 @@ def on_page_markdown(markdown: str, *, page: Any, files: Any = None, **_: Any) -
     return rewrite_excluded_architecture_links(
         markdown, architecture_published=architecture_published
     )
+
+
+def on_page_content(html, *, page, **kwargs):
+    """Use the introduction when the author hasn't supplied a search snippet."""
+    if not page.meta.get("description"):
+        for paragraph in re.findall(r"<p>(.*?)</p>", html, re.DOTALL):
+            text = do_striptags(paragraph)
+            if len(text) >= 50 and "<img" not in paragraph:
+                # Material interpolates descriptions into an unescaped HTML attribute.
+                page.meta["description"] = escape(shorten(text, width=165, placeholder="…"))
+                break
+    return html
