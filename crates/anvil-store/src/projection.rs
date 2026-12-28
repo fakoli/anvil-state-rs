@@ -5452,7 +5452,7 @@ pub(crate) fn list_task_landings(
              WHERE later_check.task_id = landing.task_id
                AND later_check.outcome IN ('passed', 'passed_flaky')
                AND later_check.event_seq > landing.event_seq
-               AND later_check.commit_sha COLLATE NOCASE IS NOT (
+               AND later_check.commit_sha COLLATE NOCASE <> COALESCE((
                    SELECT landing_check.commit_sha
                    FROM check_results AS landing_check
                    WHERE landing_check.task_id = landing.task_id
@@ -5460,7 +5460,7 @@ pub(crate) fn list_task_landings(
                      AND landing_check.event_seq <= landing.event_seq
                    ORDER BY landing_check.event_seq DESC, landing_check.result_id DESC
                    LIMIT 1
-               )
+               ), landing.commit_sha)
          )"
     } else {
         ""
