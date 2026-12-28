@@ -1,5 +1,6 @@
 use super::judge_cargo_test;
 use crate::closing::ClosingCheckOutput;
+use crate::refusal::{Refusal, RefusalKind};
 use anvil_core::{CheckOutcomeKind, sha256_hex};
 use std::fs;
 use std::path::Path;
@@ -111,20 +112,20 @@ fn setup_unwrap_is_could_not_run_without_sentinel() -> TestResult {
 fn assertion_shaped_refusal_is_unavailable_without_sentinel() -> TestResult {
     let source = "#[test] fn probe() {\n    assert!(false); }\n";
     let temp = fixture(source)?;
-    let refusal_output = FAILED_OUTPUT.replace(
-        "private-sentinel",
-        "Refusal { kind: ClosingReviewReadOnly, detail: private-sentinel }",
-    );
-    let refused = judge_cargo_test(
-        temp.path(),
-        &refusal_output,
-        &check(&refusal_output, Some(101)),
-        None,
-    );
-    assert!(refused.outcome == CheckOutcomeKind::CouldNotRun);
-    assert!(refused.counted_failure.is_none());
-    assert!(!refused.output_extract.contains("private-sentinel"));
-    assert!(!refused.reason.contains("private-sentinel"));
+    let refusal = Refusal::new(RefusalKind::ClosingReviewReadOnly).with_detail("private-sentinel");
+    for rendered in [format!("{refusal:?}"), refusal.to_string()] {
+        let refusal_output = FAILED_OUTPUT.replace("private-sentinel", &rendered);
+        let refused = judge_cargo_test(
+            temp.path(),
+            &refusal_output,
+            &check(&refusal_output, Some(101)),
+            None,
+        );
+        assert!(refused.outcome == CheckOutcomeKind::CouldNotRun);
+        assert!(refused.counted_failure.is_none());
+        assert!(!refused.output_extract.contains("private-sentinel"));
+        assert!(!refused.reason.contains("private-sentinel"));
+    }
     Ok(())
 }
 

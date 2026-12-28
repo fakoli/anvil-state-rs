@@ -864,7 +864,9 @@ fn judge_cargo_test(
     if check.timed_out {
         return unavailable("Cargo test timed out");
     }
-    if output.contains("kind: ClosingReviewReadOnly") {
+    if output.contains("kind: ClosingReviewReadOnly")
+        || output.contains(RefusalKind::ClosingReviewReadOnly.message())
+    {
         return unavailable("Anvil refused fixture setup under the closing guard");
     }
     if matches!(check.exit_code, Some(126 | 127 | 9009)) {
