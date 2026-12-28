@@ -421,33 +421,28 @@ fn gap_trust_4_refuse_accept_failed_checks_and_apply_landed_manual_fallback() {
         check_env: Default::default(),
     };
     let reuse_key = reuse_inputs.reuse_key().unwrap();
+    let mut check = CheckCompletedData {
+        result_id: "chkres-land-1".to_owned(),
+        check_id: None,
+        task_id: tid.clone(),
+        claim_id: Some(cid.clone()),
+        commit_sha: Some(snap.commit.clone()),
+        reuse_inputs,
+        reuse_key,
+        outcome: CheckOutcomeKind::Passed,
+        exit_code: Some(0),
+        attempt_count: 1,
+        test_count: Some(1),
+        output_extract: "1 passed".to_owned(),
+        next_step: None,
+        reused_from_result_id: None,
+        duration_ms: 5,
+        host_id: None,
+        os: None,
+        arch: None,
+    };
     store
-        .commit_automatic_submit_pass(
-            tid,
-            Some(&cid),
-            vec![CheckCompletedData {
-                result_id: "chkres-land-1".to_owned(),
-                check_id: None,
-                task_id: tid.clone(),
-                claim_id: Some(cid.clone()),
-                commit_sha: Some(snap.commit.clone()),
-                reuse_inputs,
-                reuse_key,
-                outcome: CheckOutcomeKind::Passed,
-                exit_code: Some(0),
-                attempt_count: 1,
-                test_count: Some(1),
-                output_extract: "1 passed".to_owned(),
-                next_step: None,
-                reused_from_result_id: None,
-                duration_ms: 5,
-                host_id: None,
-                os: None,
-                arch: None,
-            }],
-            actor.clone(),
-            ts,
-        )
+        .commit_automatic_submit_pass(tid, Some(&cid), vec![check.clone()], actor.clone(), ts)
         .unwrap();
 
     let before = inspect_task_landing(&store, &repo, "main", tid).unwrap();
@@ -471,6 +466,22 @@ fn gap_trust_4_refuse_accept_failed_checks_and_apply_landed_manual_fallback() {
         Some("cherry-picked with conflict resolution")
     );
 
+    let prior = store.list_task_landings(Some(tid)).unwrap();
+    check.result_id = "chkres-land-other".to_owned();
+    check.claim_id = None;
+    check.commit_sha = Some("b".repeat(40));
+    store
+        .record_check_completed(check.clone(), actor.clone(), ts)
+        .unwrap();
+    assert!(store.list_task_landings(Some(tid)).unwrap().is_empty());
+    check.result_id = "chkres-land-restore".to_owned();
+    check.commit_sha = Some(snap.commit.clone());
+    store
+        .record_check_completed(check.clone(), actor.clone(), ts)
+        .unwrap();
+    assert_eq!(store.list_task_landings(Some(tid)).unwrap(), prior);
+    assert_eq!(store.list_task_landings(None).unwrap(), prior);
+
     // F01: rejecting a landed Done task deletes its `task_landings` row and clears landing state.
     apply_reject(&store, tid, "regression found post-landing", &actor, ts).unwrap();
     assert!(store.list_task_landings(Some(tid)).unwrap().is_empty());
@@ -482,43 +493,10 @@ fn gap_trust_4_refuse_accept_failed_checks_and_apply_landed_manual_fallback() {
 
     // F13: explicit invalid commit OID in apply --landed is rejected.
     let cid2 = claim_one(&store, tid, "CLM-land-2", &actor, ts);
-    let reuse_inputs2 = CheckReuseInputs {
-        tree: snap.tree.clone(),
-        command: "cargo test".to_owned(),
-        working_dir_rel: ".".to_owned(),
-        os: "linux-x86_64".to_owned(),
-        program_version: "cargo 1.98".to_owned(),
-        setup_commands: Vec::new(),
-        check_env: Default::default(),
-    };
-    let reuse_key2 = reuse_inputs2.reuse_key().unwrap();
+    check.result_id = "chkres-land-2".to_owned();
+    check.claim_id = Some(cid2.clone());
     store
-        .commit_automatic_submit_pass(
-            tid,
-            Some(&cid2),
-            vec![CheckCompletedData {
-                result_id: "chkres-land-2".to_owned(),
-                check_id: None,
-                task_id: tid.clone(),
-                claim_id: Some(cid2.clone()),
-                commit_sha: Some(snap.commit.clone()),
-                reuse_inputs: reuse_inputs2,
-                reuse_key: reuse_key2,
-                outcome: CheckOutcomeKind::Passed,
-                exit_code: Some(0),
-                attempt_count: 1,
-                test_count: Some(1),
-                output_extract: "1 passed".to_owned(),
-                next_step: None,
-                reused_from_result_id: None,
-                duration_ms: 5,
-                host_id: None,
-                os: None,
-                arch: None,
-            }],
-            actor.clone(),
-            ts,
-        )
+        .commit_automatic_submit_pass(tid, Some(&cid2), vec![check], actor.clone(), ts)
         .unwrap();
     assert!(apply_landed(&store, tid, Some("not-a-valid-oid"), None, &actor, ts).is_err());
 }

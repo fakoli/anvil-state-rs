@@ -5447,23 +5447,25 @@ pub(crate) fn list_task_landings(
     // Compare checked heads, since the explicit landing may name a squash commit.
     // A new head needs its own landing. A check without a SHA cannot establish a new head.
     let current_landing = if table_exists(conn, "check_results")? {
-        " AND NOT EXISTS (
-             SELECT 1 FROM check_results AS later_check
+        " AND COALESCE((
+             SELECT later_check.commit_sha COLLATE NOCASE IS COALESCE((
+                 SELECT landing_check.commit_sha
+                 FROM check_results AS landing_check
+                 WHERE landing_check.task_id = landing.task_id
+                   AND landing_check.outcome IN ('passed', 'passed_flaky')
+                   AND landing_check.commit_sha IS NOT NULL
+                   AND landing_check.event_seq <= landing.event_seq
+                 ORDER BY landing_check.event_seq DESC, landing_check.result_id DESC
+                 LIMIT 1
+             ), landing.commit_sha)
+             FROM check_results AS later_check
              WHERE later_check.task_id = landing.task_id
                AND later_check.outcome IN ('passed', 'passed_flaky')
                AND later_check.event_seq > landing.event_seq
                AND later_check.commit_sha IS NOT NULL
-               AND later_check.commit_sha COLLATE NOCASE IS NOT COALESCE((
-                   SELECT landing_check.commit_sha
-                   FROM check_results AS landing_check
-                   WHERE landing_check.task_id = landing.task_id
-                     AND landing_check.outcome IN ('passed', 'passed_flaky')
-                     AND landing_check.commit_sha IS NOT NULL
-                     AND landing_check.event_seq <= landing.event_seq
-                   ORDER BY landing_check.event_seq DESC, landing_check.result_id DESC
-                   LIMIT 1
-               ), landing.commit_sha)
-         )"
+             ORDER BY later_check.event_seq DESC, later_check.result_id DESC
+             LIMIT 1
+         ), 1)"
     } else {
         ""
     };
