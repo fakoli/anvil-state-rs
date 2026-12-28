@@ -134,6 +134,18 @@ fn pass_credit_requires_named_passing_test() -> TestResult {
     );
     assert!(good.outcome == CheckOutcomeKind::Passed);
 
+    let two_binary_output = format!(
+        "{pass_output}     Running tests/other.rs (target/debug/deps/other-456)\ntest other ... ok\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n"
+    );
+    let two_binary = judge_isolated_cargo(
+        root,
+        &two_binary_output,
+        &check(&two_binary_output, Some(0)),
+        None,
+    );
+    assert_eq!(two_binary.outcome, CheckOutcomeKind::Passed);
+    assert_eq!(two_binary.test_count, Some(2));
+
     for ambiguous in [
         pass_output.replace("tests/probe.rs", "tests/other.rs"),
         format!("{pass_output}     Running tests/other.rs (target/debug/deps/other-456)\n"),

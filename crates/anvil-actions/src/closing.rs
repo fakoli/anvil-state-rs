@@ -2097,7 +2097,7 @@ impl ClosingReviewPaths {
     }
 
     // A leading dot cannot occur at the start of a valid review ID.
-    fn verification_dir(&self, review_id: &str) -> Result<PathBuf, Refusal> {
+    pub(crate) fn verification_dir(&self, review_id: &str) -> Result<PathBuf, Refusal> {
         validate_closing_review_id(review_id)?;
         Ok(self.runs_dir.join(format!(".verify-{review_id}")))
     }
@@ -3694,7 +3694,7 @@ fn execute_check(
     })
 }
 
-fn acquire_closing_file_lock(lock_path: &Path, label: &str) -> Result<File, Refusal> {
+pub(crate) fn acquire_closing_file_lock(lock_path: &Path, label: &str) -> Result<File, Refusal> {
     let file = open_private_nofollow_lock(lock_path).map_err(|err| {
         Refusal::new(RefusalKind::IoError)
             .with_detail(format!("open {label} {}: {err}", lock_path.display()))

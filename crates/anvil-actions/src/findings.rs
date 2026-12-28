@@ -19,7 +19,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use anvil_core::{
     ActorId, CheckOutcomeKind, ClosingFindingRecordedData, ClosingFindingStatus,
@@ -40,9 +39,9 @@ use crate::changed_tests::is_test_or_harness_path;
 use crate::checks::DEFAULT_MAX_BUILD_DIR_BYTES;
 use crate::closing::{
     CLOSING_REVIEW_TIMEOUT_SECS, ClosingReviewPaths, ClosingReviewWorkspace,
-    MAX_CLOSING_FINDINGS_BYTES, NOTICE_CLOSING_REVIEW_FAILED, enforce_closing_build_dir_limit,
-    ensure_private_dir, git_command, is_full_hex_oid, is_git_ancestor,
-    materialize_isolated_commit_copy, resolve_ref_oid, run_counted_closing_check,
+    MAX_CLOSING_FINDINGS_BYTES, NOTICE_CLOSING_REVIEW_FAILED, acquire_closing_file_lock,
+    enforce_closing_build_dir_limit, ensure_private_dir, git_command, is_full_hex_oid,
+    is_git_ancestor, materialize_isolated_commit_copy, resolve_ref_oid, run_counted_closing_check,
 };
 use crate::judge::{
     TestRunnerKind, bound_extract, parse_runner_failed_test_count, parse_runner_test_count,
@@ -3108,25 +3107,6 @@ struct VerifyLandedContext<'a> {
     now: Timestamp,
 }
 
-fn sanitize_verify_dir_segment(raw: &str) -> String {
-    let cleaned: String = raw
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
-                c
-            } else {
-                '_'
-            }
-        })
-        .take(64)
-        .collect();
-    if cleaned.is_empty() {
-        "item".to_owned()
-    } else {
-        cleaned
-    }
-}
-
 fn verify_finding_on_landed_commit(
     ctx: &VerifyLandedContext<'_>,
     review: &ClosingReviewView,
@@ -3160,20 +3140,12 @@ fn verify_finding_on_landed_commit(
 
     let paths = ClosingReviewPaths::for_state_dir(ctx.store.state_dir());
     ensure_private_dir(&paths.root_dir, "closing root")?;
+    let _run_lock = acquire_closing_file_lock(&paths.run_lock_path, "closing-run.lock")?;
     ensure_private_dir(&paths.runs_dir, "closing runs dir")?;
     ensure_private_dir(&paths.build_dir, "closing build_dir")?;
     let _ = enforce_closing_build_dir_limit(&paths.build_dir, DEFAULT_MAX_BUILD_DIR_BYTES)?;
 
-    static VERIFY_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
-    let seq = VERIFY_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
-    let unique = format!(
-        "verify-{}-{}-{}-{}",
-        sanitize_verify_dir_segment(&review.review_id),
-        sanitize_verify_dir_segment(&finding.finding_id),
-        std::process::id(),
-        seq
-    );
-    let verify_root = paths.runs_dir.join(unique);
+    let verify_root = paths.verification_dir(&review.review_id)?;
     if fs::symlink_metadata(&verify_root)
         .map(|m| m.file_type().is_symlink())
         .unwrap_or(false)
