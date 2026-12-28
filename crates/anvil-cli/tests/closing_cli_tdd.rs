@@ -1510,6 +1510,11 @@ esac
         let young = p.submit("young", false);
         eventually(|| p.waiter().prd_wait_since.contains_key("PRD-young"));
         let previous = p.waiter();
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            fs::read_link(format!("/proc/{}/cwd", previous.pid.unwrap())).unwrap(),
+            fs::canonicalize(&p.repo).unwrap()
+        );
         let aged = p.submit("aged", true);
         eventually(|| p.waiter().expired_at.is_some());
         // A CLI command would resume the expired selection. Observe the same read model directly.

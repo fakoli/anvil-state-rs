@@ -28,6 +28,7 @@ use anvil_core::{
     ClosingReviewRecordedData, ClosingReviewStatus, NoticeInput, NoticeKind, PrdId, PrdStatus,
     TaskId, TaskStatus, Timestamp, is_valid_json_object_with_max_depth, parse_prd, redact_text,
 };
+use anvil_git::GitRepo;
 use anvil_store::{ClosingReviewView, ReadOnlyStore, Store};
 
 use crate::agents::{
@@ -824,6 +825,9 @@ pub fn resume_selected(state_dir: &Path, repo_dir: &Path) -> Result<(), Refusal>
         Timestamp::now(),
         crate::checks::default_is_pid_alive,
         || {
+            // A linked worktree may be removed while waiting, so launch from the shared primary repo.
+            let repo = GitRepo::discover(repo_dir)?;
+            let primary_repo_root = repo.canonical_repo_root();
             let mut cmd = build_low_priority_command(exe.as_os_str(), &[], None, true);
             let env = crate::agents::build_scrubbed_execution_env(
                 &std::env::vars_os().collect::<Vec<_>>(),
@@ -834,8 +838,8 @@ pub fn resume_selected(state_dir: &Path, repo_dir: &Path) -> Result<(), Refusal>
                 .arg("--state-dir")
                 .arg(state_dir)
                 .arg("--cwd")
-                .arg(repo_dir)
-                .current_dir(repo_dir)
+                .arg(primary_repo_root)
+                .current_dir(primary_repo_root)
                 .env_clear()
                 .envs(env)
                 .env("ANVIL_RS_HOME", crate::workspace::resolve_rust_home_dir()?)
