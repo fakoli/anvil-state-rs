@@ -79,6 +79,35 @@ When a reviewer supplies a test commit, Anvil imports the Git objects into a fre
 
 These rules also apply when three consecutive check refusals automatically block a task. If Anvil saves the task update but cannot update the finding, run `anvil-rs prd close ID` with the ID of the PRD that reported the finding. Anvil retries the update without calling the model again.
 
+### Isolated Cargo self-tests
+
+Anvil's integration tests create temporary Anvil projects. The closing write guard normally prevents this. On Linux you can let the independent verifier run approved `cargo test` commands in Bubblewrap. The reviewer and its subprocesses keep the write guard. Other test runners keep their existing behavior.
+
+You need `/usr/bin/bwrap`, unprivileged user namespaces, Git, GCC and a trusted Rust toolchain. From the Anvil source tree, check isolation and prepare a fresh directory outside the checkout for public crates.io dependencies. Use an empty destination dedicated to this export. Cargo may remove existing files there.
+
+```bash
+cargo test --locked -p anvil-actions --lib disposable_cargo_is_isolated -- --ignored
+rustc --print sysroot
+cargo vendor --locked "$HOME/anvil-vendor"
+```
+
+Add this block alongside `closing_reviewer` in your own `$HOME/.anvil-rs/config.yaml` or `$ANVIL_RS_HOME/config.yaml`. Replace the examples with the absolute sysroot printed by Rust and the absolute export path. Anvil supplies the Cargo source settings. Keep private packages, caches and credentials out of both inputs.
+
+```yaml
+closing_fixture_inputs:
+  toolchain: /absolute/path/to/rust/sysroot
+  vendor: /absolute/path/to/anvil-vendor
+```
+
+Each check gets read-only sources, a fresh home and build tree, empty Git metadata and a private network namespace. The writable `/tmp` has a 4 GiB limit. Cargo runs offline against the lockfile. On unsupported systems, or when setup fails, Anvil reports missing evidence and never retries with wider access.
+
+To confirm a defect, the same named integration test must fail twice at the same assertion in a test source file. Use a single test target and a direct `assert!`, `assert_eq!` or `assert_ne!` on that line. Anvil replays the retained test on the landed repair. Setup failures, ambiguous results, timeouts and empty runs supply no passing evidence and create no repair task.
+
+- Check `delivery.counts` and `delivery.requirements[].reason` with `anvil-rs --json --full prd show --id PRD-fresh`. MCP exposes the same summary in `status` and details in `show_prd`. Even a `delivered` PRD can have zero requirements shown.
+- If the toolchain or vendor directory is missing, fix the paths before the next check. A repair that Anvil cannot verify stays unresolved and may require an owner decision. Check `delivery.counts.awaiting_owner_findings`.
+- After an interruption, `anvil-rs status` resumes pending work. Repeating `prd close` preserves completed evidence.
+- To return to guarded verification for future checks, remove `closing_fixture_inputs` from your owner configuration.
+
 ### Worked example
 
 The [closing_journey_tdd.rs](https://github.com/fakoli/anvil-state-rs/blob/main/crates/anvil-cli/tests/closing_journey_tdd.rs) exercises four outcomes in one review.
@@ -90,7 +119,7 @@ The [closing_journey_tdd.rs](https://github.com/fakoli/anvil-state-rs/blob/main/
 | False alarm on stable header format | A passing test leaves the finding `unconfirmed`. |
 | Legacy archive reader truncates oversized rows | The owner records `leave_it` for this outside-plan issue. |
 
-Once Anvil verifies the landed fix, delivery changes to `delivered`. The unshown requirement `R003` and the original review counts remain visible.
+Once Anvil verifies the landed fix, delivery changes to `delivered`. Two requirements remain unshown. The reviewer could not assess `R003`, and the deliberately missing Rust toolchain prevented the check for `R004`. The original review counts remain visible.
 
 ## Test an installation
 
