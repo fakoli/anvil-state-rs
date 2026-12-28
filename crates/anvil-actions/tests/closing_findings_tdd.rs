@@ -77,6 +77,32 @@ fn init_git_repo(dir: &Path) -> String {
 }
 
 #[cfg(unix)]
+fn ran_in_private_owner_home(name: &str) -> bool {
+    const CHILD_MARKER: &str = "ANVIL_CLOSING_TEST_PRIVATE_HOME_CHILD";
+    if std::env::var_os(CHILD_MARKER).is_some() {
+        return false;
+    }
+    let home = tempfile::tempdir().unwrap();
+    let canonical_home = fs::canonicalize(home.path()).unwrap();
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", name])
+        .env(CHILD_MARKER, "1")
+        .env("ANVIL_RS_HOME", &canonical_home)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.lines().any(|line| {
+            line.trim_start()
+                .starts_with("test result: ok. 1 passed; 0 failed; 0 ignored;")
+        }),
+        "{output:?}"
+    );
+    true
+}
+
+#[cfg(unix)]
 fn write_stub_executable(dir: &Path, name: &str, body: &str) -> PathBuf {
     use std::os::unix::fs::PermissionsExt;
     let path = dir.join(name);
@@ -380,6 +406,11 @@ fn t003_allowlist_and_all_five_runners_failed_count_parsers() {
 #[cfg(unix)]
 #[test]
 fn t003_confirmed_finding_fails_twice_records_both_runs_retains_commit_and_redacts_secrets() {
+    if ran_in_private_owner_home(
+        "t003_confirmed_finding_fails_twice_records_both_runs_retains_commit_and_redacts_secrets",
+    ) {
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     let (repo, _state_dir, store, review, ws) = setup_repo_and_workspace(dir.path(), TWO_REQ_PRD);
 
@@ -645,6 +676,11 @@ fn cargo_setup_errors_keep_owner_paths_out_of_evidence() {
 #[cfg(unix)]
 #[test]
 fn t003_unconfirmed_when_pass_fail_once_compile_error_no_tests_or_cannot_start() {
+    if ran_in_private_owner_home(
+        "t003_unconfirmed_when_pass_fail_once_compile_error_no_tests_or_cannot_start",
+    ) {
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     let (repo, _state_dir, store, review, ws) = setup_repo_and_workspace(dir.path(), TWO_REQ_PRD);
 
@@ -1086,6 +1122,11 @@ fn t003_omitted_requirement_rejects_report_and_records_failed_review() {
 #[cfg(unix)]
 #[test]
 fn t003_requirement_met_without_passing_test_is_not_shown_and_not_met_counted_separately() {
+    if ran_in_private_owner_home(
+        "t003_requirement_met_without_passing_test_is_not_shown_and_not_met_counted_separately",
+    ) {
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     let (repo, _state_dir, store, review, ws) = setup_repo_and_workspace(dir.path(), FOUR_REQ_PRD);
 
