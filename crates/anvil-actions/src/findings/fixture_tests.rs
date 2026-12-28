@@ -260,7 +260,7 @@ fn historical_cargo_identity_requires_matching_proof_pair() -> TestResult {
     runs[0].output_extract = format!("Cargo assertion, test SHA-256 {digest}");
     assert!(identity(&runs).is_err());
     runs[1].output_extract = format!("Isolated Cargo assertion, test SHA-256 {digest}");
-    assert_eq!(identity(&runs)?, Some(digest));
+    assert_eq!(identity(&runs)?.as_deref(), Some(digest.as_str()));
     assert!(super::historical_cargo_identity(&runs, command, "other").is_err());
     assert!(super::historical_cargo_identity(&runs, "other", commit).is_err());
     runs[1].output_extract = format!("Cargo assertion, test SHA-256 {}", sha256_hex(b"other"));
@@ -269,5 +269,22 @@ fn historical_cargo_identity_requires_matching_proof_pair() -> TestResult {
         row.output_extract = "Cargo assertion, test SHA-256 truncated".to_owned();
     }
     assert!(identity(&runs).is_err());
+    for row in &mut runs {
+        row.output_extract = format!("Cargo assertion, test SHA-256 {digest}");
+    }
+    runs[1].run_number = runs[0].run_number;
+    assert!(identity(&runs).is_err());
+    runs[1].run_number = 2;
+    runs[0].test_count = None;
+    assert!(identity(&runs).is_err());
+    runs[0].test_count = Some(0);
+    assert!(identity(&runs).is_err());
+    runs[0].test_count = Some(2);
+    runs[1].test_count = Some(2);
+    assert_eq!(identity(&runs)?, Some(digest));
+    let mut extra = runs[1].clone();
+    extra.seq = 3;
+    extra.run_number = 3;
+    assert!(identity(&[runs[0].clone(), runs[1].clone(), extra]).is_err());
     Ok(())
 }

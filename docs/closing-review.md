@@ -77,7 +77,7 @@ For Node use explicit relative JavaScript files, such as `node --test tests/expo
 
 When a reviewer supplies a test commit, Anvil imports the Git objects into a fresh repository. It ignores the reviewer’s Git settings, refs and alternate object stores. Anvil retains confirmed test-only commits under `refs/anvil/closing/` before removing the temporary review directory. When a repair lands, Anvil reruns the original test.
 
-Some earlier Cargo records lack a test identifier. When you select one of those repairs, Anvil reruns the recorded command twice in fresh copies of the original test commit under the same protections. Both runs must fail at the same assertion. The same test in the same target must then pass on the repair. If Anvil cannot establish the match, the finding stays unresolved. The original records stay intact.
+For an older Cargo repair, both confirmation records may lack a test identifier. Only then does Anvil repeat the recorded command twice under the same protections and limits. Each attempt uses a fresh copy of the retained reviewer test commit or, when there is none, the commit originally reviewed. Both runs must fail at the same assertion. The same test in the same target must then pass on the repair. Missing or conflicting proof leaves the finding unresolved. The original records stay intact.
 
 - A requirement failure creates a high-priority correction.
 - For a low-impact issue outside the plan, Anvil links an existing task when one covers the issue, even in another PRD. If no task covers it, or the linked task becomes blocked, withdrawn or closed, Anvil creates or reuses a low-priority correction.
