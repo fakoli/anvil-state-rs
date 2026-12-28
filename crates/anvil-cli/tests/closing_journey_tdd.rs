@@ -887,7 +887,23 @@ fn closing_journey_t108_planted_fault_mixed_results_repair_and_delivered_parity(
     );
     delivery(&repo_dir, &home, &state_dir, &mut mcp, "open_findings");
     git_cmd(&repo_dir, &home, &["merge", "-q", "--ff-only", &branch_fix]);
+    let repair_commit = git_cmd(&repo_dir, &home, &["rev-parse", "HEAD"]);
     wait_for_idle(&state_dir);
+    let after_repair_tests = store
+        .list_closing_finding_tests(Some(&reviewed.review_id), Some(&broken_finding_id))
+        .unwrap();
+    assert_eq!(after_repair_tests.len(), 3, "{after_repair_tests:?}");
+    assert_eq!(&after_repair_tests[..2], finding_tests.as_slice());
+    let verification = &after_repair_tests[2];
+    assert_eq!(
+        verification.phase,
+        anvil_core::ClosingFindingTestPhase::Verification
+    );
+    assert_eq!(verification.command, "pytest tests/test_closing_planted.py");
+    assert_eq!(verification.commit_sha, repair_commit);
+    assert_eq!(verification.outcome, anvil_core::CheckOutcomeKind::Passed);
+    assert_eq!(verification.exit_code, Some(0));
+    assert_eq!(verification.test_count, Some(1));
 
     // The unrelated, low-priority task stays open and does not hold up delivery.
     let delivered = delivery(&repo_dir, &home, &state_dir, &mut mcp, "delivered");

@@ -3,6 +3,14 @@
 
 use serde_json::{Value, json};
 
+fn preserves_restored_history(run: &Value) -> bool {
+    let delivery = &run["delivery"];
+    run["initial_review_id"]
+        .as_str()
+        .is_some_and(|id| !id.is_empty() && delivery["review_id"] == id)
+        && run["restored_delivery"] == *delivery
+}
+
 fn accepts_run(run: &Value) -> bool {
     let delivery = &run["delivery"];
     let counts = &delivery["counts"];
@@ -152,6 +160,25 @@ fn delivery_requires_matching_local_receipts_and_three_shown_requirements() {
         !accepts_run(&contradictory),
         "accepted contradictory progress.runner_running"
     );
+
+    assert!(!preserves_restored_history(&run));
+    let mut preserved = run.clone();
+    preserved["initial_review_id"] = run["delivery"]["review_id"].clone();
+    preserved["restored_delivery"] = run["delivery"].clone();
+    assert!(preserves_restored_history(&preserved));
+    for (path, invalid) in [
+        ("/initial_review_id", json!("different")),
+        ("/restored_delivery/review_id", json!("different")),
+        ("/restored_delivery/counts/requirements_shown", json!(2)),
+        ("/restored_delivery/requirements", json!([])),
+    ] {
+        let mut changed = preserved.clone();
+        *changed.pointer_mut(path).unwrap() = invalid;
+        assert!(
+            !preserves_restored_history(&changed),
+            "accepted mismatched history at {path}"
+        );
+    }
 }
 
 #[test]
@@ -159,7 +186,10 @@ fn delivery_requires_matching_local_receipts_and_three_shown_requirements() {
 fn check_installed_runs() {
     let runs: [Value; 2] =
         serde_json::from_reader(std::io::stdin().lock()).expect("two run summaries");
-    assert!(runs.iter().all(accepts_run));
+    assert!(
+        runs.iter()
+            .all(|run| accepts_run(run) && preserves_restored_history(run))
+    );
     assert_ne!(
         runs[0]["delivery"]["review_id"],
         runs[1]["delivery"]["review_id"]
