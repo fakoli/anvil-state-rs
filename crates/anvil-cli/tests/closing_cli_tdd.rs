@@ -1655,29 +1655,14 @@ esac
         );
     }
 
-    #[test]
-    fn a_new_plan_supersedes_the_completed_review_and_runs_once_on_landing() {
-        let p = Project::new();
-        let first = p.submit("replan", false);
-        p.land("replan", &first);
-        p.settled();
-        let store = Store::open(&p.state).unwrap();
-        let id = PrdId::new("PRD-replan").unwrap();
+    fn revise_plan(p: &Project, slug: &str, markdown: &str) {
+        let id = PrdId::new(format!("PRD-{slug}")).unwrap();
         let digest = p.call(&p.repo, &["prd", "show", "--id", id.as_str()])["source_sha256"]
             .as_str()
             .unwrap()
             .to_owned();
-        let path = p.home.join("replan.md");
-        let markdown = fs::read_to_string(&path).unwrap();
-        let (_, first_task) = markdown.split_once("### T001:").unwrap();
-        fs::write(
-            &path,
-            format!(
-                "{markdown}\n### T002:{}",
-                first_task.replace("core feature", "another feature")
-            ),
-        )
-        .unwrap();
+        let path = p.home.join(format!("{slug}.md"));
+        fs::write(&path, markdown).unwrap();
         p.call(
             &p.repo,
             &[
@@ -1695,6 +1680,26 @@ esac
         );
         p.call(&p.repo, &["prd", "approve", "--id", id.as_str()]);
         p.call(&p.repo, &["--prd", id.as_str(), "plan"]);
+    }
+
+    #[test]
+    fn a_new_plan_supersedes_the_completed_review_and_runs_once_on_landing() {
+        let p = Project::new();
+        let first = p.submit("replan", false);
+        p.land("replan", &first);
+        p.settled();
+        let store = Store::open(&p.state).unwrap();
+        let id = PrdId::new("PRD-replan").unwrap();
+        let markdown = fs::read_to_string(p.home.join("replan.md")).unwrap();
+        let (_, first_task) = markdown.split_once("### T001:").unwrap();
+        revise_plan(
+            &p,
+            "replan",
+            &format!(
+                "{markdown}\n### T002:{}",
+                first_task.replace("core feature", "another feature")
+            ),
+        );
         assert!(store.current_closing_review(&id).unwrap().is_none());
         let second = p.submit_task("replan:T002", true);
         git_cmd(&p.repo, &p.home, &["merge", "--ff-only", &second]);
@@ -1888,24 +1893,15 @@ esac
         run_linked_repair_flow(&p, false, Some("release"));
     }
 
-    fn run_linked_repair_flow(
-        p: &Project,
-        reused_repair_check: bool,
-        origin_main_ref: Option<&str>,
-    ) {
-        let store = Store::open(&p.state).unwrap();
-        let origin_prd = PrdId::new("PRD-origin").unwrap();
-        let review_before = store.current_closing_review(&origin_prd).unwrap().unwrap();
-        assert_eq!(review_before.status, ClosingReviewStatus::Completed);
-
+    fn setup_linked_repair(p: &Project, store: &Store, review_id: &str) -> TaskId {
         p.plan("repair");
         let repair_task = TaskId::new("repair:T001").unwrap();
         store
             .record_closing_finding(
                 ClosingFindingRecordedData {
-                    review_id: review_before.review_id.clone(),
+                    review_id: review_id.to_owned(),
                     finding_id: "F001".to_owned(),
-                    prd_id: origin_prd.clone(),
+                    prd_id: PrdId::new("PRD-origin").unwrap(),
                     requirement_id: None,
                     title: "Report omits linked repair detail".to_owned(),
                     user_impact: "Users lose a detail after cross-PRD repair.".to_owned(),
@@ -1921,6 +1917,20 @@ esac
                 Timestamp::now(),
             )
             .unwrap();
+        repair_task
+    }
+
+    fn run_linked_repair_flow(
+        p: &Project,
+        reused_repair_check: bool,
+        origin_main_ref: Option<&str>,
+    ) {
+        let store = Store::open(&p.state).unwrap();
+        let origin_prd = PrdId::new("PRD-origin").unwrap();
+        let review_before = store.current_closing_review(&origin_prd).unwrap().unwrap();
+        assert_eq!(review_before.status, ClosingReviewStatus::Completed);
+
+        let repair_task = setup_linked_repair(p, &store, &review_before.review_id);
 
         let repair_sha = p.submit_task("repair:T001", reused_repair_check);
 
@@ -1963,5 +1973,64 @@ esac
         );
         let calls = fs::read_to_string(p.home.join("calls")).unwrap();
         assert_eq!(calls, "PRD-origin\nPRD-repair\n");
+    }
+
+    #[test]
+    fn linked_repair_block_or_revision_withdrawal_immediately_creates_corrective_task() {
+        use anvil_core::TaskStatus;
+        for expected in [TaskStatus::Blocked, TaskStatus::Withdrawn] {
+            let p = Project::new();
+            let origin_sha = p.submit("origin", false);
+            p.land("origin", &origin_sha);
+            p.settled();
+            let store = Store::open(&p.state).unwrap();
+            let review = store
+                .current_closing_review(&PrdId::new("PRD-origin").unwrap())
+                .unwrap()
+                .unwrap();
+            let repair = setup_linked_repair(&p, &store, &review.review_id);
+
+            if expected == TaskStatus::Blocked {
+                p.call(
+                    &p.repo,
+                    &[
+                        "--actor",
+                        "test-author",
+                        "claim",
+                        repair.as_str(),
+                        "--worktree",
+                    ],
+                );
+                p.call(
+                    &p.repo,
+                    &[
+                        "--actor",
+                        "test-author",
+                        "release",
+                        repair.as_str(),
+                        "--blocked",
+                        "waiting for inputs",
+                    ],
+                );
+            } else {
+                let plan = fs::read_to_string(p.home.join("repair.md")).unwrap();
+                revise_plan(&p, "repair", &plan.replace("T001", "T002"));
+            }
+            assert_eq!(store.get_task(&repair).unwrap().status, expected);
+            let findings = store
+                .list_closing_findings(Some(&review.review_id))
+                .unwrap();
+            assert_eq!(findings.len(), 1);
+            let linked = findings[0].linked_task_id.as_ref().unwrap();
+            assert_ne!(linked, &repair);
+            let corrective = store.get_task(linked).unwrap();
+            assert!(corrective.closing_review);
+            assert_eq!(corrective.prd_id, review.prd_id);
+            assert!(!p.waiter().running);
+            assert_eq!(
+                fs::read_to_string(p.home.join("calls")).unwrap(),
+                "PRD-origin\n"
+            );
+        }
     }
 }

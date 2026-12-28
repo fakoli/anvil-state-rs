@@ -381,6 +381,21 @@ pub fn apply_reopen(
     })
 }
 
+/// Record that a `done` task landed and wake the selected work in `repo_root`.
+pub fn apply_landed_in_workspace(
+    store: &Store,
+    repo_root: &Path,
+    task_id: &TaskId,
+    commit_sha: Option<&str>,
+    reason: Option<&str>,
+    actor: &ActorId,
+    now: Timestamp,
+) -> Result<TaskLandingReport, Refusal> {
+    let report = apply_landed(store, task_id, commit_sha, reason, actor, now)?;
+    crate::closing::resume_selected_or_warn(store.state_dir(), repo_root);
+    Ok(report)
+}
+
 /// Explicitly record that a `done` task has landed on `main` (`T008`, `R019`, `apply --landed`).
 pub fn apply_landed(
     store: &Store,

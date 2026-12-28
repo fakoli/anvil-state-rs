@@ -2104,8 +2104,9 @@ pub fn handle_apply(
             ));
         };
         let task_id = resolve_task_id(&store, raw, global.prd.as_deref())?;
-        let report = anvil_actions::apply::apply_landed(
+        let report = anvil_actions::apply::apply_landed_in_workspace(
             &store,
+            &ws.repo_root,
             &task_id,
             args.commit.as_deref(),
             args.rationale.as_deref(),
@@ -2113,7 +2114,6 @@ pub fn handle_apply(
             now,
         )
         .map_err(action_error)?;
-        anvil_actions::closing::resume_selected_or_warn(&ws.state_dir, &ws.repo_root);
         return Ok((
             format!("Marked {task_id} landed"),
             json!({
