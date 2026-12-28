@@ -64,6 +64,11 @@ fn init_git_repo(dir: &Path) -> String {
         )
         .unwrap();
     }
+    fs::write(
+        dir.join("tests/cargo_cases.rs"),
+        "#[test]\nfn flaky_case() {\n    assert!(false);\n}\n\n#[test]\nfn first_failure() {\n    assert!(false);\n}\n\n#[test]\nfn second_failure() {\n    assert!(false);\n}\n\n#[test]\nfn guard_case() {\n    assert!(false);\n}\n\n#[test]\nfn pass_case() {\n    assert!(true);\n}\n",
+    )
+    .unwrap();
     #[cfg(unix)]
     std::os::unix::fs::symlink("case.test.mjs", dir.join("tests/link.test.mjs")).unwrap();
     git(dir, &["add", "."]);
@@ -382,7 +387,7 @@ fn t003_confirmed_finding_fails_twice_records_both_runs_retains_commit_and_redac
     fs::create_dir_all(ws.copy_dir.join("tests")).unwrap();
     fs::write(
         ws.copy_dir.join("tests/token_leak_tdd.rs"),
-        "#[test] fn reproduces_token_leak() { assert!(false); }\n",
+        "#[test]\nfn reproduces_token_leak() {\n    assert!(false);\n}\n",
     )
     .unwrap();
     git(&ws.copy_dir, &["config", "user.name", "Reviewer"]);
@@ -407,7 +412,8 @@ fn t003_confirmed_finding_fails_twice_records_both_runs_retains_commit_and_redac
     git(&ws.copy_dir, &["check-ignore", "run1_leak.tmp"]);
 
     // Stub `cargo` that:
-    // - emits ANSI color escapes, BEL control byte, and bidi control in failing output (F001)
+    // - emits control bytes on a non-parsed diagnostic line (F001 sanitization coverage)
+    // - emits strict single-target Cargo evidence on parsed lines
     // - creates a side-effect file in copy_dir on run 1 and passes if it leaked to run 2 (F006)
     let stub_bin = dir.path().join("bin");
     fs::create_dir_all(&stub_bin).unwrap();
@@ -417,14 +423,18 @@ fn t003_confirmed_finding_fails_twice_records_both_runs_retains_commit_and_redac
         r#"
 if printf '%s' "$*" | grep -q 'token_leak_tdd'; then
   if [ -f run1_leak.tmp ]; then
-    echo "running 1 test"
+    echo "     Running tests/token_leak_tdd.rs (target/debug/deps/token_leak_tdd-abc123)"
+    echo "test reproduces_token_leak ... ok"
     echo "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out"
     exit 0
   fi
   : > run1_leak.tmp
-  printf '\033[31mrunning 1 test\033[0m\007\n'
-  printf 'test reproduces_token_leak ... \342\200\256FAILED\n'
-  printf '\033[31mtest result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out\033[0m\n'
+  printf '\033[31mwarning: fixture diagnostics\033[0m\007\342\200\256\n'
+  echo "     Running tests/token_leak_tdd.rs (target/debug/deps/token_leak_tdd-abc123)"
+  echo "test reproduces_token_leak ... FAILED"
+  echo "thread 'reproduces_token_leak' (55) panicked at tests/token_leak_tdd.rs:3:5:"
+  echo "assertion failed"
+  echo "test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out"
   exit 101
 fi
 echo "running 2 tests"
@@ -610,27 +620,51 @@ fn t003_unconfirmed_when_pass_fail_once_compile_error_no_tests_or_cannot_start()
     let stub_bin = dir.path().join("bin");
     fs::create_dir_all(&stub_bin).unwrap();
     let flaky_marker = dir.path().join("flaky_once");
+    let two_failure_marker = dir.path().join("two_failures_once");
     write_stub_executable(
         &stub_bin,
         "cargo",
         &format!(
             r#"
+emit_failure() {{
+    echo "     Running tests/cargo_cases.rs (target/debug/deps/cargo_cases-abc123)"
+    echo "test $1 ... FAILED"
+    echo "thread '$1' (55) panicked at tests/cargo_cases.rs:$2:5:"
+    echo "test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out"
+    exit 101
+}}
 case "$*" in
   *pass_case*)
-    echo "running 1 test"
+    echo "     Running tests/cargo_cases.rs (target/debug/deps/cargo_cases-abc123)"
+    echo "test pass_case ... ok"
     echo "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out"
     exit 0
     ;;
   *flaky_case*)
     if [ ! -f '{marker}' ]; then
       : > '{marker}'
-      echo "running 1 test"
-      echo "test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out"
-      exit 101
+      emit_failure flaky_case 3
     fi
-    echo "running 1 test"
+    echo "     Running tests/cargo_cases.rs (target/debug/deps/cargo_cases-abc123)"
+    echo "test flaky_case ... ok"
     echo "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out"
     exit 0
+    ;;
+  *two_failures_case*)
+    if [ ! -f '{two_marker}' ]; then
+      : > '{two_marker}'
+      emit_failure first_failure 8
+    fi
+    emit_failure second_failure 13
+    ;;
+  *guard_case*)
+    echo "Refusal {{ kind: ClosingReviewReadOnly, detail: private-sentinel }}"
+    emit_failure guard_case 18
+    ;;
+  *count_only*)
+    echo "     Running tests/cargo_cases.rs (target/debug/deps/cargo_cases-abc123)"
+    echo "test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out"
+    exit 101
     ;;
   *interrupted_case*)
     echo "test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out"
@@ -653,7 +687,8 @@ case "$*" in
     ;;
 esac
 "#,
-            marker = flaky_marker.display()
+            marker = flaky_marker.display(),
+            two_marker = two_failure_marker.display()
         ),
     );
     // Note: `pytest` is intentionally NOT installed in `stub_bin` so `pytest -q` cannot start.
@@ -670,7 +705,10 @@ esac
     { "title": "Compile error", "user_impact": "broken", "test_command": "cargo test --locked compile_err" },
     { "title": "Zero tests", "user_impact": "none", "test_command": "cargo test --locked zero_tests" },
     { "title": "Missing runner", "user_impact": "none", "test_command": "pytest -q" },
-    { "title": "Interrupted", "user_impact": "missing", "test_command": "cargo test --locked interrupted_case" }
+    { "title": "Interrupted", "user_impact": "missing", "test_command": "cargo test --locked interrupted_case" },
+    { "title": "Count only", "user_impact": "ambiguous", "test_command": "cargo test --locked count_only" },
+    { "title": "Guarded setup", "user_impact": "none", "test_command": "cargo test --locked guard_case" },
+    { "title": "Different failures", "user_impact": "ambiguous", "test_command": "cargo test --locked two_failures_case" }
   ]
 }"#;
 
@@ -693,8 +731,8 @@ esac
 
     assert!(v.accepted);
     assert_eq!(v.confirmed_count, 0);
-    assert_eq!(v.unconfirmed_count, 6);
-    assert_eq!(v.findings.len(), 6);
+    assert_eq!(v.unconfirmed_count, 9);
+    assert_eq!(v.findings.len(), 9);
     assert_eq!(v.findings[5].runs.len(), 1);
     assert_eq!(v.findings[5].runs[0].exit_code, None);
 
@@ -710,6 +748,7 @@ esac
     // 2. Fails only once (flaky)
     assert_eq!(v.findings[1].status, ClosingFindingStatus::Unconfirmed);
     assert_eq!(v.findings[1].runs.len(), 2);
+    assert_eq!(v.findings[1].runs[0].outcome, CheckOutcomeKind::CheckFailed);
     assert!(
         v.findings[1]
             .status_reason
@@ -745,6 +784,50 @@ esac
             .as_deref()
             .unwrap()
             .contains("could not start")
+    );
+    // 6. Count-only failure cannot identify one test assertion.
+    let count_only = &v.findings[6];
+    assert_eq!(count_only.status, ClosingFindingStatus::Unconfirmed);
+    assert_eq!(count_only.runs.len(), 1);
+    assert_eq!(count_only.runs[0].outcome, CheckOutcomeKind::CouldNotRun);
+    assert_eq!(count_only.runs[0].test_count, Some(1));
+    // 7. Guarded setup refusal must not confirm or leak its private details.
+    let guarded = &v.findings[7];
+    assert_eq!(guarded.status, ClosingFindingStatus::Unconfirmed);
+    assert_eq!(guarded.runs.len(), 1);
+    assert_eq!(guarded.runs[0].outcome, CheckOutcomeKind::CouldNotRun);
+    let guard_reason = guarded.status_reason.as_deref().unwrap();
+    assert!(!guard_reason.contains("ClosingReviewReadOnly"));
+    assert!(!guard_reason.contains("private-sentinel"));
+    assert!(guarded.runs.iter().all(|run| {
+        !run.output_extract.contains("ClosingReviewReadOnly")
+            && !run.output_extract.contains("private-sentinel")
+    }));
+    let stored_guard_runs = store
+        .list_closing_finding_tests(
+            Some(review.review_id.as_str()),
+            Some(guarded.finding_id.as_str()),
+        )
+        .unwrap();
+    assert_eq!(stored_guard_runs.len(), 1);
+    assert!(stored_guard_runs.iter().all(|run| {
+        !run.output_extract.contains("ClosingReviewReadOnly")
+            && !run.output_extract.contains("private-sentinel")
+    }));
+    // 8. Two runs failing at different named assertions stay unconfirmed.
+    let different = &v.findings[8];
+    assert_eq!(different.status, ClosingFindingStatus::Unconfirmed);
+    assert_eq!(different.runs.len(), 2);
+    assert_eq!(different.runs[0].outcome, CheckOutcomeKind::CheckFailed);
+    assert_eq!(different.runs[1].outcome, CheckOutcomeKind::CheckFailed);
+    assert_eq!(different.runs[0].test_count, Some(1));
+    assert_eq!(different.runs[1].test_count, Some(1));
+    assert!(
+        different
+            .status_reason
+            .as_deref()
+            .unwrap()
+            .contains("different")
     );
 }
 

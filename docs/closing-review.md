@@ -69,7 +69,11 @@ Before each review Anvil qualifies the configured command in a disposable projec
 
 The reviewer gets the approved revision, combined change and review context in a detached copy under `<state_dir>/closing-review/runs/<review_id>/copy/`. `ANVIL_RS_CLOSING=1` blocks state-changing Anvil commands. The worker holds no task claim while running the model or checks. Reviews run serially within one project.
 
-The report must identify the PRD, review and integrated commit, and account for every requirement. Anvil independently checks it on clean landed code. A passing command must exit successfully and run at least one test. A confirmed finding needs two counted failures. For Node use explicit relative JavaScript files, such as `node --test tests/export.test.mjs`. The reviewer can name multiple `.js`, `.cjs` or `.mjs` files. Shell syntax, extra flags and directory traversal are refused.
+The report must identify the PRD, review and integrated commit, and account for every requirement. Anvil independently checks it on clean landed code. A passing command must exit successfully and run at least one test. A confirmed finding needs two counted failures.
+
+For `cargo test`, use one integration test target. In both guarded and isolated checks, the same named test must fail twice at the same `assert!`, `assert_eq!` or `assert_ne!` in the test source. A failure count alone cannot confirm a finding. Setup errors, ambiguous failures, timeouts and empty runs provide no passing evidence and create no repair task.
+
+For Node use explicit relative JavaScript files, such as `node --test tests/export.test.mjs`. The reviewer can name multiple `.js`, `.cjs` or `.mjs` files. Shell syntax, extra flags and directory traversal are refused.
 
 When a reviewer supplies a test commit, Anvil imports the Git objects into a fresh repository. It ignores the reviewer’s Git settings, refs and alternate object stores. Anvil retains confirmed test-only commits under `refs/anvil/closing/` before removing the temporary review directory. When a repair lands, Anvil reruns the original test.
 
@@ -81,9 +85,9 @@ These rules also apply when three consecutive check refusals automatically block
 
 ### Isolated Cargo self-tests
 
-Anvil's integration tests create temporary Anvil projects. The closing write guard normally prevents this. On Linux you can let the independent verifier run approved `cargo test` commands in Bubblewrap. The reviewer and its subprocesses keep the write guard. Other test runners keep their existing behavior.
+Anvil's integration tests create temporary Anvil projects. The closing write guard normally prevents this. On Linux you can let the independent verifier run approved `cargo test` commands in Bubblewrap. The reviewer and its subprocesses keep the write guard. Other runners, including `cargo nextest`, keep their existing behavior.
 
-You need `/usr/bin/bwrap`, unprivileged user namespaces, Git, GCC and a trusted Rust toolchain. From the Anvil source tree, check isolation and prepare a fresh directory outside the checkout for public crates.io dependencies. Use an empty destination dedicated to this export. Cargo may remove existing files there.
+You need `/usr/bin/bwrap`, unprivileged user namespaces, Git, GCC and a trusted Rust toolchain. Run the ignored isolation test directly on the host from the Anvil source tree. It needs host tools unavailable inside the verifier. Prepare a fresh directory outside the checkout for public crates.io dependencies. Use an empty destination dedicated to this export. Cargo may remove existing files there.
 
 ```bash
 cargo test --locked -p anvil-actions --lib disposable_cargo_is_isolated -- --ignored
@@ -100,8 +104,6 @@ closing_fixture_inputs:
 ```
 
 Each check gets read-only sources, a fresh home and build tree, empty Git metadata and a private network namespace. The writable `/tmp` has a 4 GiB limit. Cargo runs offline against the lockfile. On unsupported systems, or when setup fails, Anvil reports missing evidence and never retries with wider access.
-
-To confirm a defect, the same named integration test must fail twice at the same assertion in a test source file. Use a single test target and a direct `assert!`, `assert_eq!` or `assert_ne!` on that line. Anvil replays the retained test on the landed repair. Setup failures, ambiguous results, timeouts and empty runs supply no passing evidence and create no repair task.
 
 - Check `delivery.counts` and `delivery.requirements[].reason` with `anvil-rs --json --full prd show --id PRD-fresh`. MCP exposes the same summary in `status` and details in `show_prd`. Even a `delivered` PRD can have zero requirements shown.
 - If the toolchain or vendor directory is missing, fix the paths before the next check. A repair that Anvil cannot verify stays unresolved and may require an owner decision. Check `delivery.counts.awaiting_owner_findings`.

@@ -1,7 +1,8 @@
-use super::judge_isolated_cargo;
+use super::judge_cargo_test;
 use crate::closing::ClosingCheckOutput;
 use anvil_core::{CheckOutcomeKind, sha256_hex};
 use std::fs;
+use std::path::Path;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -29,16 +30,24 @@ fn assertion_keys_are_stable_and_specific() -> TestResult {
     let source = "#[test] fn probe() {\n    assert!(false); }\n";
     let temp = fixture(source)?;
     let root = temp.path();
-    let first = judge_isolated_cargo(root, FAILED_OUTPUT, &check(FAILED_OUTPUT, Some(101)), None);
-    let second = judge_isolated_cargo(root, FAILED_OUTPUT, &check(FAILED_OUTPUT, Some(101)), None);
+    let first = judge_cargo_test(root, FAILED_OUTPUT, &check(FAILED_OUTPUT, Some(101)), None);
+    let native = FAILED_OUTPUT.replace(
+        "tests/probe.rs",
+        &Path::new("tests").join("probe.rs").to_string_lossy(),
+    );
+    let second = judge_cargo_test(root, &native, &check(&native, Some(101)), None);
     assert!(first.outcome == CheckOutcomeKind::CheckFailed);
     assert!(first.counted_failure.is_some());
     assert!(first.counted_failure == second.counted_failure);
+    let wrong_line = FAILED_OUTPUT.replace("2:5", "1:5");
+    let invalid = judge_cargo_test(root, &wrong_line, &check(&wrong_line, Some(101)), None);
+    assert_eq!(invalid.outcome, CheckOutcomeKind::CouldNotRun);
+    assert!(invalid.counted_failure.is_none());
     let expected = first
         .output_extract
-        .strip_prefix(super::ISOLATED_TEST_PREFIX)
+        .strip_prefix(super::CARGO_TEST_PREFIX)
         .ok_or("missing test identity")?;
-    let same = judge_isolated_cargo(
+    let same = judge_cargo_test(
         root,
         FAILED_OUTPUT,
         &check(FAILED_OUTPUT, Some(101)),
@@ -51,7 +60,7 @@ fn assertion_keys_are_stable_and_specific() -> TestResult {
         "#[test] fn probe() {\n    assert!(true);\n    assert!(false); }\n",
     )?;
     let moved_output = FAILED_OUTPUT.replace("2:5", "3:5");
-    let moved = judge_isolated_cargo(root, &moved_output, &check(&moved_output, Some(101)), None);
+    let moved = judge_cargo_test(root, &moved_output, &check(&moved_output, Some(101)), None);
     assert!(moved.counted_failure.is_some());
     assert!(first.counted_failure != moved.counted_failure);
 
@@ -62,10 +71,10 @@ fn assertion_keys_are_stable_and_specific() -> TestResult {
     let other_output = FAILED_OUTPUT
         .replace("'probe'", "'other'")
         .replace("test probe", "test other");
-    let other = judge_isolated_cargo(root, &other_output, &check(&other_output, Some(101)), None);
+    let other = judge_cargo_test(root, &other_output, &check(&other_output, Some(101)), None);
     assert!(other.counted_failure.is_some());
     assert!(first.counted_failure != other.counted_failure);
-    let replay = judge_isolated_cargo(
+    let replay = judge_cargo_test(
         root,
         &other_output,
         &check(&other_output, Some(101)),
@@ -84,7 +93,7 @@ fn setup_unwrap_is_could_not_run_without_sentinel() -> TestResult {
     let root = temp.path();
     let expected = sha256_hex(b"tests/probe.rs\0probe");
     for _ in 0..2 {
-        let result = judge_isolated_cargo(
+        let result = judge_cargo_test(
             root,
             FAILED_OUTPUT,
             &check(FAILED_OUTPUT, Some(101)),
@@ -106,7 +115,7 @@ fn assertion_shaped_refusal_is_unavailable_without_sentinel() -> TestResult {
         "private-sentinel",
         "Refusal { kind: ClosingReviewReadOnly, detail: private-sentinel }",
     );
-    let refused = judge_isolated_cargo(
+    let refused = judge_cargo_test(
         temp.path(),
         &refusal_output,
         &check(&refusal_output, Some(101)),
@@ -126,7 +135,7 @@ fn pass_credit_requires_named_passing_test() -> TestResult {
     let root = temp.path();
     let expected = sha256_hex(b"tests/probe.rs\0probe");
     let pass_output = "     Running tests/probe.rs (target/debug/deps/probe-abc)\ntest probe ... ok\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n";
-    let good = judge_isolated_cargo(
+    let good = judge_cargo_test(
         root,
         pass_output,
         &check(pass_output, Some(0)),
@@ -137,7 +146,7 @@ fn pass_credit_requires_named_passing_test() -> TestResult {
     let two_binary_output = format!(
         "{pass_output}     Running tests/other.rs (target/debug/deps/other-456)\ntest other ... ok\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n"
     );
-    let two_binary = judge_isolated_cargo(
+    let two_binary = judge_cargo_test(
         root,
         &two_binary_output,
         &check(&two_binary_output, Some(0)),
@@ -151,7 +160,7 @@ fn pass_credit_requires_named_passing_test() -> TestResult {
         format!("{pass_output}     Running tests/other.rs (target/debug/deps/other-456)\n"),
         format!("{pass_output}{pass_output}"),
     ] {
-        let replay = judge_isolated_cargo(
+        let replay = judge_cargo_test(
             root,
             &ambiguous,
             &check(&ambiguous, Some(0)),
@@ -162,17 +171,18 @@ fn pass_credit_requires_named_passing_test() -> TestResult {
     }
 
     let zero_output = "running 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n";
-    let zero = judge_isolated_cargo(
+    let zero = judge_cargo_test(
         root,
         zero_output,
         &check(zero_output, Some(0)),
         Some(expected.as_str()),
     );
-    assert!(zero.outcome == CheckOutcomeKind::CouldNotRun);
+    assert!(zero.outcome == CheckOutcomeKind::NoTestsRan);
     assert!(zero.counted_failure.is_none());
+    assert!(zero.reason.contains("no tests"));
 
     let other_output = pass_output.replace("test probe", "test other");
-    let other = judge_isolated_cargo(
+    let other = judge_cargo_test(
         root,
         &other_output,
         &check(&other_output, Some(0)),
@@ -186,7 +196,7 @@ fn pass_credit_requires_named_passing_test() -> TestResult {
         exit_code: None,
         ..check(pass_output, None)
     };
-    let timed = judge_isolated_cargo(root, pass_output, &timed_check, Some(expected.as_str()));
+    let timed = judge_cargo_test(root, pass_output, &timed_check, Some(expected.as_str()));
     assert!(timed.outcome == CheckOutcomeKind::CouldNotRun);
     assert!(timed.counted_failure.is_none());
 

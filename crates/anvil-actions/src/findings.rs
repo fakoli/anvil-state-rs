@@ -13,7 +13,7 @@
 //!   only once confirmed.
 //! - Resets `workspace.copy_dir` cleanly before each test run and confirms a finding ONLY when its
 //!   counted test runs twice on the reviewed commit and fails with at least one counted failing
-//!   test both times.
+//!   test both times. For Cargo, both failures must identify the same test and assertion.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
@@ -788,15 +788,20 @@ struct CountedTestRunResult {
 }
 
 // Keep the test identity for replay without retaining test names, paths or panic text.
-const ISOLATED_TEST_PREFIX: &str = "Isolated Cargo assertion, test SHA-256 ";
+const CARGO_TEST_PREFIX: &str = "Cargo assertion, test SHA-256 ";
 
 fn cargo_test_identity(target: &str, name: &str) -> String {
+    #[cfg(windows)]
+    let target = target.replace('\\', "/");
     anvil_core::sha256_hex(format!("{target}\0{name}").as_bytes())
 }
 
-fn isolated_assertion(checkout: &Path, output: &str) -> Option<CountedFailure> {
+fn cargo_assertion(checkout: &Path, output: &str) -> Option<CountedFailure> {
     let (name, file, line, column) = crate::judge::parse_cargo_failure_location(output)?;
     let target = crate::judge::single_cargo_test_target(output)?;
+    // Cargo reports native separators. Keep the shared repository path check strict.
+    #[cfg(windows)]
+    let file = &*file.replace('\\', "/");
     validate_safe_relative_test_path(file).ok()?;
     if !Path::new(file).ends_with(target) || !is_closing_test_path(file) {
         return None;
@@ -827,7 +832,7 @@ fn isolated_assertion(checkout: &Path, output: &str) -> Option<CountedFailure> {
     })
 }
 
-fn judge_isolated_cargo(
+fn judge_cargo_test(
     checkout: &Path,
     output: &str,
     check: &crate::closing::ClosingCheckOutput,
@@ -847,20 +852,26 @@ fn judge_isolated_cargo(
     };
     let unavailable = |reason: &str| result(CheckOutcomeKind::CouldNotRun, reason);
     if check.timed_out {
-        return unavailable("isolated Cargo test timed out");
+        return unavailable("Cargo test timed out");
     }
     if output.contains("kind: ClosingReviewReadOnly") {
         return unavailable("Anvil refused fixture setup under the closing guard");
     }
-    if count.is_none_or(|n| n == 0) {
-        return unavailable("isolated Cargo test did not run any counted tests");
+    if matches!(check.exit_code, Some(126 | 127 | 9009)) {
+        return unavailable("Cargo test could not start");
     }
     if check.exit_code == Some(0)
         && failed == Some(0)
         && !output
             .lines()
-            .any(|line| line.starts_with("test result: FAILED."))
+            .any(|line| line.trim_start().starts_with("test result: FAILED."))
     {
+        if count == Some(0) {
+            return result(CheckOutcomeKind::NoTestsRan, "Cargo test matched no tests");
+        }
+        if count.is_none() {
+            return unavailable("Cargo test did not run any counted tests");
+        }
         if let Some(expected) = expected_test {
             let Some(target) = crate::judge::single_cargo_test_target(output) else {
                 return unavailable("the original test needs one identifiable Cargo test target");
@@ -873,10 +884,10 @@ fn judge_isolated_cargo(
                 return unavailable("the original failing test did not report a pass");
             }
         }
-        return result(CheckOutcomeKind::Passed, "isolated Cargo test passed");
+        return result(CheckOutcomeKind::Passed, "Cargo test passed");
     }
     if check.exit_code == Some(101)
-        && let Some(failure) = isolated_assertion(checkout, output)
+        && let Some(failure) = cargo_assertion(checkout, output)
         && let CountedFailure::Assertion { test, .. } = &failure
     {
         if let Some(expected) = expected_test
@@ -885,15 +896,15 @@ fn judge_isolated_cargo(
             return unavailable("a different Cargo test failed during replay");
         }
         return CountedTestRunResult {
-            output_extract: format!("{ISOLATED_TEST_PREFIX}{test}"),
+            output_extract: format!("{CARGO_TEST_PREFIX}{test}"),
             counted_failure: Some(failure),
-            ..result(
-                CheckOutcomeKind::CheckFailed,
-                "isolated Cargo assertion failed",
-            )
+            ..result(CheckOutcomeKind::CheckFailed, "Cargo assertion failed")
         };
     }
-    unavailable("isolated Cargo failure could not be tied to one test assertion")
+    if failed.unwrap_or(0) == 0 {
+        return unavailable("Cargo test failed to compile or exited without a counted failure");
+    }
+    unavailable("Cargo failure could not be tied to one test assertion")
 }
 
 fn execute_counted_test_once(
@@ -920,7 +931,7 @@ fn execute_counted_test_once(
             reason: "Node test must be a regular file inside the review copy".to_owned(),
         };
     }
-    let (check_out, isolated) =
+    let check_out =
         match run_counted_closing_check(state_dir, workspace, parsed, timeout_secs, config) {
             Ok(out) => out,
             Err(refusal) => {
@@ -951,9 +962,8 @@ fn execute_counted_test_once(
         (false, false) => format!("{}\n{}", check_out.stdout, check_out.stderr),
     };
     let plain_combined = strip_ansi_escapes(&combined);
-    // An owner may have disabled fixtures since confirmation. Still check the saved identity.
-    if isolated || expected_test.is_some() {
-        return judge_isolated_cargo(
+    if parsed.runner == TestRunnerKind::CargoTest {
+        return judge_cargo_test(
             &workspace.copy_dir,
             &plain_combined,
             &check_out,
@@ -3208,14 +3218,14 @@ fn verify_finding_on_landed_commit(
             .filter(|test| test.phase == ClosingFindingTestPhase::Confirmation)
             .find_map(|test| {
                 test.output_extract
-                    .strip_prefix(ISOLATED_TEST_PREFIX)
+                    .strip_prefix(CARGO_TEST_PREFIX)
                     .filter(|hash| hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
                     .map(str::to_owned)
             })
     } else {
         None
     };
-    let run = execute_counted_test_once(
+    let mut run = execute_counted_test_once(
         ctx.store.state_dir(),
         &workspace,
         &parsed_cmd,
@@ -3223,6 +3233,11 @@ fn verify_finding_on_landed_commit(
         ctx.config,
         expected_test.as_deref(),
     );
+    // An empty replay cannot establish whether the original defect still exists.
+    if parsed_cmd.runner == TestRunnerKind::CargoTest && run.outcome == CheckOutcomeKind::NoTestsRan
+    {
+        run.outcome = CheckOutcomeKind::CouldNotRun;
+    }
     record_verification_test_run(
         ctx.store,
         review,

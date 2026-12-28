@@ -3560,7 +3560,7 @@ pub(crate) fn run_counted_closing_check(
     parsed: &crate::findings::ParsedCountedTestCommand,
     timeout_secs: u64,
     config: &crate::findings::ClosingVerificationConfig,
-) -> Result<(ClosingCheckOutput, bool), Refusal> {
+) -> Result<ClosingCheckOutput, Refusal> {
     crate::require_not_closing_process("closing:run_check")?;
     let args: Vec<_> = parsed.args.iter().map(String::as_str).collect();
     if parsed.runner == crate::judge::TestRunnerKind::CargoTest
@@ -3568,8 +3568,7 @@ pub(crate) fn run_counted_closing_check(
         && let Some(inputs) = runner::owner_config()?.closing_fixture_inputs
     {
         let cmd = fixtures::command(&inputs, &workspace.copy_dir, &args, config.low_priority)?;
-        return execute_check(state_dir, cmd, "isolated Cargo test", timeout_secs)
-            .map(|result| (result, true));
+        return execute_check(state_dir, cmd, "Cargo test", timeout_secs);
     }
     run_guarded_check(
         state_dir,
@@ -3580,7 +3579,6 @@ pub(crate) fn run_counted_closing_check(
         config.low_priority,
         config.path_override.as_deref(),
     )
-    .map(|result| (result, false))
 }
 
 fn run_guarded_check(
