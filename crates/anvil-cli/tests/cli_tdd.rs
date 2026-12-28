@@ -405,10 +405,29 @@ fn cli_end_to_end_strict_lifecycle_verify_apply_and_replay() {
     );
     assert!(ok, "doctor --repair failed: {replay_json}");
     assert_eq!(replay_json["data"]["events_replayed"], expected_count);
+    assert!(!closing_waiter_state.exists(), "replay started a review");
 
     let (ok, task_json) = run_json_in_dir(&repo_dir, &home_dir, &state_dir, &["show", "T001"]);
     assert!(ok, "task show after replay failed: {task_json}");
     assert_eq!(task_json["data"]["status"], "done");
+
+    let (closed, result) = run_json_in_dir(
+        &repo_dir,
+        &home_dir,
+        &state_dir,
+        &["prd", "close", "PRD-001"],
+    );
+    assert!(!closed, "a review needs the approved source: {result}");
+    assert!(
+        result["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("source unavailable"),
+        "{result}"
+    );
+    assert!(!closing_waiter_state.exists());
+    let store = anvil_store::Store::open(&state_dir).unwrap();
+    assert!(store.list_closing_reviews(None).unwrap().is_empty());
 }
 
 fn snapshot_outer_repo_state(

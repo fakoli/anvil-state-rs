@@ -1512,6 +1512,22 @@ esac
         let previous = p.waiter();
         let aged = p.submit("aged", true);
         eventually(|| p.waiter().expired_at.is_some());
+        // A CLI command would resume the expired selection. Observe the same read model directly.
+        let running = |id| {
+            anvil_actions::closing::compute_prd_delivery_status(
+                &anvil_store::ReadOnlyStore::open_consistent_read(&p.state).unwrap(),
+                &p.repo,
+                "main",
+                &PrdId::new(id).unwrap(),
+                Timestamp::now(),
+            )
+            .unwrap()
+            .progress
+            .unwrap()
+            .runner_running
+        };
+        eventually(|| !running("PRD-aged"));
+        assert!(running("PRD-young"));
         p.call(&p.repo, &["status"]);
         let renewed = p.waiter();
         assert!(renewed.running && renewed.expired_at.is_none());
@@ -1841,7 +1857,37 @@ esac
         let origin_sha = p.submit("origin", false);
         p.land("origin", &origin_sha);
         p.settled();
+        run_linked_repair_flow(&p, true, None);
+    }
 
+    #[test]
+    fn linked_finding_resolves_only_when_repair_reaches_origin_main_ref() {
+        let p = Project::new();
+        let origin_sha = git_cmd(&p.repo, &p.home, &["rev-parse", "HEAD"]);
+        let origin_tree = git_cmd(&p.repo, &p.home, &["rev-parse", "HEAD^{tree}"]);
+        setup_planned_prd(&p.repo, &p.home, &p.state, "PRD-origin", "origin");
+        let store = Store::open(&p.state).unwrap();
+        mark_task_done_with_check(
+            &store,
+            &TaskId::new("origin:T001").unwrap(),
+            &origin_sha,
+            &origin_tree,
+            Timestamp::now(),
+        );
+        git_cmd(&p.repo, &p.home, &["branch", "release", &origin_sha]);
+        p.call(
+            &p.repo,
+            &["prd", "close", "origin", "--main-ref", "release"],
+        );
+        p.settled();
+        run_linked_repair_flow(&p, false, Some("release"));
+    }
+
+    fn run_linked_repair_flow(
+        p: &Project,
+        reused_repair_check: bool,
+        origin_main_ref: Option<&str>,
+    ) {
         let store = Store::open(&p.state).unwrap();
         let origin_prd = PrdId::new("PRD-origin").unwrap();
         let review_before = store.current_closing_review(&origin_prd).unwrap().unwrap();
@@ -1871,8 +1917,31 @@ esac
             )
             .unwrap();
 
-        let repair_sha = p.submit_task("repair:T001", true);
-        p.land("repair", &repair_sha);
+        let repair_sha = p.submit_task("repair:T001", reused_repair_check);
+
+        if let Some(main_ref) = origin_main_ref {
+            git_cmd(&p.repo, &p.home, &["merge", "--ff-only", &repair_sha]);
+            let repair_prd = PrdId::new("PRD-repair").unwrap();
+            eventually(|| {
+                store
+                    .current_closing_review(&repair_prd)
+                    .unwrap()
+                    .is_some_and(|review| review.status == ClosingReviewStatus::Completed)
+            });
+            let findings = store
+                .list_closing_findings(Some(&review_before.review_id))
+                .unwrap();
+            assert_eq!(findings.len(), 1, "expected the single linked finding");
+            assert_eq!(findings[0].finding_id, "F001");
+            assert_eq!(
+                findings[0].status,
+                ClosingFindingStatus::Linked,
+                "origin finding resolved before repair landed on {main_ref}"
+            );
+            git_cmd(&p.repo, &p.home, &["branch", "-f", main_ref, &repair_sha]);
+        } else {
+            p.land("repair", &repair_sha);
+        }
         p.settled();
 
         let findings = store

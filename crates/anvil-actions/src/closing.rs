@@ -501,16 +501,26 @@ pub fn record_manual_closing_due_outcome(
 ) -> Result<ManualClosingDueOutcome, Refusal> {
     crate::require_not_closing_process("closing:manual_due")?;
     match assess_prd_closing(store, repo_dir, main_ref, prd_id)? {
-        PrdClosingReadiness::AlreadyRecorded { review } => Ok(ManualClosingDueOutcome {
-            review,
-            created: false,
-        }),
+        PrdClosingReadiness::AlreadyRecorded { review } => {
+            if matches!(
+                review.status,
+                ClosingReviewStatus::Due | ClosingReviewStatus::Running
+            ) {
+                store.load_approved_prd(prd_id)?;
+            }
+            Ok(ManualClosingDueOutcome {
+                review,
+                created: false,
+            })
+        }
         PrdClosingReadiness::ReadyToRecordDue {
             identity,
             result_key,
             review_id,
             integrated_commit,
         } => {
+            // Refuse an ineligible legacy record before queueing an impossible review.
+            store.load_approved_prd(prd_id)?;
             let recorded = store.record_closing_review(
                 ClosingReviewRecordedData {
                     review_id: review_id.clone(),
@@ -593,25 +603,38 @@ fn selected_path(paths: &RunnerPaths) -> PathBuf {
 }
 
 fn load_selected(paths: &RunnerPaths) -> Result<Selections, Refusal> {
-    match read_nofollow_regular_file_bounded(&selected_path(paths), MAX_WAITER_STATE_BYTES) {
+    read_selection_file(&selected_path(paths))
+}
+
+fn read_selection_file<T: serde::de::DeserializeOwned + Default>(
+    path: &Path,
+) -> Result<T, Refusal> {
+    match read_nofollow_regular_file_bounded(path, MAX_WAITER_STATE_BYTES) {
         Ok(bytes) => serde_json::from_slice(&bytes).map_err(|err| {
             Refusal::new(RefusalKind::IoError)
-                .with_detail(format!("invalid closing selections: {err}"))
+                .with_detail(format!("invalid closing selection data: {err}"))
         }),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(Selections::new()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(T::default()),
         Err(err) => Err(Refusal::new(RefusalKind::IoError)
             .with_detail(format!("read closing selections: {err}"))),
     }
 }
 
-// Caller holds closing-waiter.lock. A crash must never truncate another PRD's selection.
 fn save_selected(paths: &RunnerPaths, selected: &Selections) -> Result<(), Refusal> {
     let path = selected_path(paths);
+    if selected.is_empty() {
+        return fs::remove_file(path).map_err(|err| {
+            Refusal::new(RefusalKind::IoError)
+                .with_detail(format!("clear closing selections: {err}"))
+        });
+    }
+    write_selection_file(&path, selected)
+}
+
+// Caller holds closing-waiter.lock. A crash must never truncate another PRD's selection.
+fn write_selection_file(path: &Path, value: &impl serde::Serialize) -> Result<(), Refusal> {
     let write = || -> io::Result<()> {
-        if selected.is_empty() {
-            return fs::remove_file(&path);
-        }
-        let bytes = serde_json::to_vec(selected)?;
+        let bytes = serde_json::to_vec(value)?;
         if bytes.len() as u64 > MAX_WAITER_STATE_BYTES {
             return Err(io::Error::other("closing selection limit exceeded"));
         }
@@ -664,12 +687,24 @@ fn select(
         return Ok(());
     }
     let mut selected = load_selected(&paths)?;
+    // The queue drains after review. Keep an explicit integration ref for later linked
+    // repairs, scoped to this result so a new revision never inherits it.
+    let mut main_ref = main_ref.map(str::to_owned);
+    if let Some(id) = review_id {
+        validate_closing_review_id(id)?;
+        let path = paths.root_dir.join(format!("closing-main-ref-{id}.json"));
+        if let Some(requested) = &main_ref {
+            write_selection_file(&path, requested)?;
+        } else {
+            main_ref = read_selection_file(&path)?;
+        }
+    }
     selected.insert(
         prd_id.clone(),
         Selection {
             revision: prd.revision,
             tasks,
-            main_ref: main_ref.map(str::to_owned),
+            main_ref,
             review_id: review_id.map(str::to_owned),
             selected_at: Timestamp::now(),
             paused: false,
@@ -753,19 +788,14 @@ fn select_finished_task(store: &Store, task: &anvil_store::TaskView) -> Result<(
 pub fn select_manual_review(
     store: &Store,
     repo: &Path,
-    main_ref: &str,
+    main_ref: Option<&str>,
     review: &ClosingReviewView,
 ) -> Result<(), Refusal> {
     if matches!(
         review.status,
         ClosingReviewStatus::Due | ClosingReviewStatus::Running
     ) {
-        select(
-            store,
-            &review.prd_id,
-            Some(main_ref),
-            Some(&review.review_id),
-        )?;
+        select(store, &review.prd_id, main_ref, Some(&review.review_id))?;
         resume_selected(store.state_dir(), repo)?;
     }
     Ok(())
@@ -966,8 +996,14 @@ pub fn run_selected_worker(state_dir: &Path, repo: &Path) -> Result<(), Refusal>
             }
             batch
         };
-        let main = resolve_default_closing_main_ref(repo);
-        let tip = resolve_ref_oid(repo, &main);
+        // Snapshot before checking for landings so a ref change during a review wakes the next pass.
+        let default_ref = resolve_default_closing_main_ref(repo);
+        let mut tips = BTreeMap::new();
+        for entry in batch.values().filter(|entry| !entry.paused) {
+            let main_ref = entry.main_ref.as_ref().unwrap_or(&default_ref);
+            tips.entry(main_ref.clone())
+                .or_insert_with(|| resolve_ref_oid(repo, main_ref));
+        }
         let mut waiting = Selections::new();
         for (prd_id, mut selection) in batch {
             if selection.paused {
@@ -1020,7 +1056,11 @@ pub fn run_selected_worker(state_dir: &Path, repo: &Path) -> Result<(), Refusal>
         if waiting.values().any(|entry| !entry.paused) {
             for _ in 0..CLOSING_POLL_INTERVAL_SECS {
                 std::thread::sleep(Duration::from_secs(1));
-                if load_selected(&paths)? != waiting || resolve_ref_oid(repo, &main) != tip {
+                if load_selected(&paths)? != waiting
+                    || tips
+                        .iter()
+                        .any(|(name, tip)| resolve_ref_oid(repo, name) != *tip)
+                {
                     break;
                 }
             }
@@ -3960,7 +4000,7 @@ where
     let mut waiter = inspect_closing_waiter(ro.state_dir(), is_pid_alive)?;
     if waiter.running {
         let selected = load_selected(&RunnerPaths::for_state_dir(ro.state_dir()))?;
-        if !selected.is_empty() && !selected.contains_key(prd_id) {
+        if !selected.is_empty() && selected.get(prd_id).is_none_or(|entry| entry.paused) {
             waiter.running = false;
         }
     }
