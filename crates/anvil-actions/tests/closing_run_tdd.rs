@@ -36,11 +36,34 @@ use anvil_store::{ParsedPrdSyncMetadata, Store};
 #[cfg(unix)]
 fn write_stub_executable(dir: &Path, name: &str, script_body: &str) {
     use std::os::unix::fs::PermissionsExt;
+    use std::time::{Duration, Instant};
     let path = dir.join(name);
-    fs::write(&path, format!("#!/bin/sh\nset -eu\n{script_body}\n")).unwrap();
-    let mut perms = fs::metadata(&path).unwrap().permissions();
-    perms.set_mode(0o755);
-    fs::set_permissions(&path, perms).unwrap();
+    let script = format!(
+        "#!/bin/sh\nset -eu\nif [ \"${{1:-}}\" = \"--anvil-stub-readiness-probe\" ]; then exit 0; fi\n{script_body}\n"
+    );
+    fs::write(&path, script).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    // A concurrent Git fork can briefly inherit the open writer on Linux.
+    // Probe only the guard, before executing any fixture logic.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        match std::process::Command::new(&path)
+            .arg("--anvil-stub-readiness-probe")
+            .status()
+        {
+            Ok(status) => {
+                assert!(status.success());
+                return;
+            }
+            Err(err)
+                if err.kind() == std::io::ErrorKind::ExecutableFileBusy
+                    && Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(err) => panic!("stub {} failed readiness check: {err}", path.display()),
+        }
+    }
 }
 
 #[cfg(unix)]
