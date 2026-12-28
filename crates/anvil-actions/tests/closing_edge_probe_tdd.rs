@@ -76,6 +76,7 @@ fn complete_task(
     task_id: &TaskId,
     actor: &ActorId,
     now: Timestamp,
+    include_checked_sha: bool,
 ) -> String {
     let sha = git(repo, &["rev-parse", "HEAD"]);
     let tree = git(repo, &["rev-parse", "HEAD^{tree}"]);
@@ -108,7 +109,7 @@ fn complete_task(
         check_id: None,
         task_id: task_id.clone(),
         claim_id: Some(claim.clone()),
-        commit_sha: Some(sha.clone()),
+        commit_sha: include_checked_sha.then(|| sha.clone()),
         reuse_inputs,
         reuse_key: key,
         outcome: CheckOutcomeKind::Passed,
@@ -152,7 +153,7 @@ fn closing_pending_sibling_makes_finished_prd_enroll() {
     let (dir, store) = fixture();
     let repo = dir.path().join("repo");
     let tasks = prepare(&store, &repo, true);
-    let first = complete_task(&store, &repo, &tasks[0], &actor(), Timestamp::now());
+    let first = complete_task(&store, &repo, &tasks[0], &actor(), Timestamp::now(), true);
     apply_landed(
         &store,
         &tasks[0],
@@ -177,7 +178,7 @@ fn closing_an_unplanned_task_does_not_enroll_a_finished_plan() {
     let (dir, store) = fixture();
     let repo = dir.path().join("repo");
     let tasks = prepare(&store, &repo, false);
-    complete_task(&store, &repo, &tasks[0], &actor(), Timestamp::now());
+    complete_task(&store, &repo, &tasks[0], &actor(), Timestamp::now(), true);
     let extra = store
         .add_small_task(
             "Independent check",
@@ -201,7 +202,7 @@ fn withdrawing_the_last_pending_sibling_selects_the_revised_plan() {
     let (dir, store) = fixture();
     let repo = dir.path().join("repo");
     let tasks = prepare(&store, &repo, true);
-    complete_task(&store, &repo, &tasks[0], &actor(), Timestamp::now());
+    complete_task(&store, &repo, &tasks[0], &actor(), Timestamp::now(), true);
 
     let revised = reviewed(&store, &SOURCE.replace("cargo test", "git diff --check"));
     let authority = ApprovalAuthority::human_confirmed(actor());
@@ -224,15 +225,20 @@ fn withdrawing_the_last_pending_sibling_selects_the_revised_plan() {
 
 #[test]
 fn done_task_new_commit_resubmission_enrolls_new_closing_result() {
-    resubmit_finished_task(true);
+    resubmit_finished_task(true, true);
 }
 
 #[test]
 fn a_same_commit_recheck_does_not_trigger_another_review() {
-    resubmit_finished_task(false);
+    resubmit_finished_task(false, true);
 }
 
-fn resubmit_finished_task(change_head: bool) {
+#[test]
+fn first_known_checked_head_of_a_done_task_needs_its_own_landing() {
+    resubmit_finished_task(true, false);
+}
+
+fn resubmit_finished_task(change_head: bool, include_checked_sha: bool) {
     let (dir, store) = fixture();
     let repo = dir.path().join("repo");
     let tasks = prepare(&store, &repo, false);
@@ -240,7 +246,7 @@ fn resubmit_finished_task(change_head: bool) {
     let prd_id = store.get_task(&task).unwrap().prd_id;
     let actor = actor();
     let now = Timestamp::now();
-    let first = complete_task(&store, &repo, &task, &actor, now);
+    let first = complete_task(&store, &repo, &task, &actor, now, include_checked_sha);
 
     let identity = ClosingResultIdentity {
         prd_id: prd_id.clone(),
