@@ -798,6 +798,50 @@ fn parse_cargo_test_identity(value: &str) -> Option<&str> {
         .filter(|hash| hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
+fn historical_cargo_identity(
+    confirmations: &[anvil_store::ClosingFindingTestView],
+    command: &str,
+    original_commit: &str,
+) -> Result<Option<String>, Refusal> {
+    let invalid = || {
+        Refusal::new(RefusalKind::InvalidInput)
+            .with_detail("two consistent Cargo confirmation records are required for replay")
+    };
+    let [first, second] = confirmations else {
+        return Err(invalid());
+    };
+    if first.run_number != 1
+        || second.run_number != 2
+        || confirmations.iter().any(|row| {
+            row.command != command
+                || row.commit_sha != original_commit
+                || row.outcome != CheckOutcomeKind::CheckFailed
+                || !matches!(row.test_count, Some(1..))
+                || row.exit_code != Some(101)
+        })
+    {
+        return Err(invalid());
+    }
+
+    let digest = |row: &anvil_store::ClosingFindingTestView| {
+        let output = &row.output_extract;
+        if let Some(identity) = parse_cargo_test_identity(output) {
+            Ok(Some(identity.to_owned()))
+        } else if output.starts_with(CARGO_TEST_PREFIX)
+            || output.starts_with(LEGACY_CARGO_TEST_PREFIX)
+        {
+            Err(invalid())
+        } else {
+            Ok(None)
+        }
+    };
+    let identity = digest(first)?;
+    if identity != digest(second)? {
+        return Err(invalid());
+    }
+    Ok(identity)
+}
+
 fn cargo_test_identity(target: &str, name: &str) -> String {
     #[cfg(windows)]
     let target = target.replace('\\', "/");
@@ -3203,9 +3247,11 @@ fn verify_finding_on_landed_commit(
 
     materialize_isolated_commit_copy(ctx.repo_dir, &copy_dir, landed_commit)?;
 
-    if let Some(ref test_commit_ref) = finding.test_commit_ref {
-        restore_reviewer_test_files_onto_copy(ctx.repo_dir, &copy_dir, review, test_commit_ref)?;
-    }
+    let original_commit = if let Some(test_commit_ref) = finding.test_commit_ref.as_deref() {
+        restore_reviewer_test_files_onto_copy(ctx.repo_dir, &copy_dir, review, test_commit_ref)?
+    } else {
+        review.integrated_commit.clone()
+    };
 
     let workspace = ClosingReviewWorkspace {
         review_id: review.review_id.clone(),
@@ -3224,11 +3270,21 @@ fn verify_finding_on_landed_commit(
     };
 
     let expected_test = if parsed_cmd.runner == TestRunnerKind::CargoTest {
-        ctx.store
+        let confirmations: Vec<_> = ctx
+            .store
             .list_closing_finding_tests(Some(&review.review_id), Some(&finding.finding_id))?
             .into_iter()
             .filter(|test| test.phase == ClosingFindingTestPhase::Confirmation)
-            .find_map(|test| parse_cargo_test_identity(&test.output_extract).map(str::to_owned))
+            .collect();
+        match historical_cargo_identity(&confirmations, &finding.test_command, &original_commit)? {
+            Some(digest) => Some(digest),
+            None => Some(recover_historical_cargo_identity(
+                ctx,
+                &workspace,
+                &parsed_cmd,
+                &original_commit,
+            )?),
+        }
     } else {
         None
     };
@@ -3255,6 +3311,45 @@ fn verify_finding_on_landed_commit(
         ctx.now,
     )?;
     Ok(run)
+}
+
+fn recover_historical_cargo_identity(
+    ctx: &VerifyLandedContext<'_>,
+    workspace: &ClosingReviewWorkspace,
+    parsed_cmd: &ParsedCountedTestCommand,
+    original_commit: &str,
+) -> Result<String, Refusal> {
+    // Older records lack a digest. Keep both attempts separate from the repair checkout.
+    let reproduce = |directory: &str| {
+        let original = ClosingReviewWorkspace {
+            copy_dir: workspace.run_dir.join(directory),
+            integrated_commit: original_commit.to_owned(),
+            ..workspace.clone()
+        };
+        ensure_private_dir(&original.copy_dir, "original test copy")?;
+        materialize_isolated_commit_copy(ctx.repo_dir, &original.copy_dir, original_commit)?;
+        execute_counted_test_once(
+            ctx.store.state_dir(),
+            &original,
+            parsed_cmd,
+            ctx.config.timeout_secs,
+            ctx.config,
+            None,
+        )
+        .counted_failure
+        .ok_or_else(|| {
+            Refusal::new(RefusalKind::InvalidInput)
+                .with_detail("the original Cargo assertion could not be reproduced")
+        })
+    };
+    let first = reproduce("original-1")?;
+    if first == reproduce("original-2")?
+        && let CountedFailure::Assertion { test, .. } = first
+    {
+        return Ok(test);
+    }
+    Err(Refusal::new(RefusalKind::InvalidInput)
+        .with_detail("the original Cargo runs did not reproduce the same assertion"))
 }
 
 fn record_verification_test_run(
@@ -3301,7 +3396,7 @@ fn restore_reviewer_test_files_onto_copy(
     copy_dir: &Path,
     review: &ClosingReviewView,
     test_commit_ref: &str,
-) -> Result<(), Refusal> {
+) -> Result<String, Refusal> {
     if !test_commit_ref.starts_with("refs/anvil/closing/")
         || test_commit_ref.contains("..")
         || test_commit_ref
@@ -3454,7 +3549,7 @@ fn restore_reviewer_test_files_onto_copy(
         }
     }
 
-    Ok(())
+    Ok(test_commit_oid)
 }
 
 fn validate_safe_relative_test_path(rel_path: &str) -> Result<(), Refusal> {

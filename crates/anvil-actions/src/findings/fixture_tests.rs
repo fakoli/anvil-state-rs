@@ -227,3 +227,47 @@ fn retained_cargo_identity_accepts_current_and_legacy_forms() {
         assert!(super::parse_cargo_test_identity(&bad).is_none());
     }
 }
+
+#[test]
+fn historical_cargo_identity_requires_matching_proof_pair() -> TestResult {
+    let command = "cargo test --test probe";
+    let commit = "original-commit";
+    let first = anvil_store::ClosingFindingTestView {
+        seq: 1,
+        review_id: "review-fixture".to_owned(),
+        finding_id: "finding-fixture".to_owned(),
+        prd_id: anvil_core::PrdId::new("PRD-fixture")?,
+        phase: anvil_core::ClosingFindingTestPhase::Confirmation,
+        run_number: 1,
+        commit_sha: commit.to_owned(),
+        command: command.to_owned(),
+        outcome: CheckOutcomeKind::CheckFailed,
+        exit_code: Some(101),
+        test_count: Some(1),
+        output_extract: FAILED_OUTPUT.to_owned(),
+        duration_ms: 1,
+        recorded_by: anvil_core::ActorId::new("tester")?,
+        recorded_at: anvil_core::Timestamp::now(),
+    };
+    let mut second = first.clone();
+    second.seq = 2;
+    second.run_number = 2;
+    let mut runs = [first, second];
+    let identity = |rows: &[_]| super::historical_cargo_identity(rows, command, commit);
+    assert!(identity(&runs[..1]).is_err());
+    assert_eq!(identity(&runs)?, None);
+    let digest = sha256_hex(b"tests/probe.rs\0probe");
+    runs[0].output_extract = format!("Cargo assertion, test SHA-256 {digest}");
+    assert!(identity(&runs).is_err());
+    runs[1].output_extract = format!("Isolated Cargo assertion, test SHA-256 {digest}");
+    assert_eq!(identity(&runs)?, Some(digest));
+    assert!(super::historical_cargo_identity(&runs, command, "other").is_err());
+    assert!(super::historical_cargo_identity(&runs, "other", commit).is_err());
+    runs[1].output_extract = format!("Cargo assertion, test SHA-256 {}", sha256_hex(b"other"));
+    assert!(identity(&runs).is_err());
+    for row in &mut runs {
+        row.output_extract = "Cargo assertion, test SHA-256 truncated".to_owned();
+    }
+    assert!(identity(&runs).is_err());
+    Ok(())
+}
