@@ -77,7 +77,7 @@ fn complete_task(
     actor: &ActorId,
     now: Timestamp,
     include_checked_sha: bool,
-) -> String {
+) -> (String, CheckCompletedData) {
     let sha = git(repo, &["rev-parse", "HEAD"]);
     let tree = git(repo, &["rev-parse", "HEAD^{tree}"]);
     let claim = ClaimId::new(format!("CLM-{}", task_id.as_str().replace(':', "-"))).unwrap();
@@ -125,9 +125,15 @@ fn complete_task(
         arch: None,
     };
     store
-        .commit_automatic_submit_pass(task_id, Some(&claim), vec![result], actor.clone(), now)
+        .commit_automatic_submit_pass(
+            task_id,
+            Some(&claim),
+            vec![result.clone()],
+            actor.clone(),
+            now,
+        )
         .unwrap();
-    sha
+    (sha, result)
 }
 
 fn close(store: &Store, id: &TaskId) {
@@ -153,7 +159,7 @@ fn closing_pending_sibling_makes_finished_prd_enroll() {
     let (dir, store) = fixture();
     let repo = dir.path().join("repo");
     let tasks = prepare(&store, &repo, true);
-    let first = complete_task(&store, &repo, &tasks[0], &actor(), Timestamp::now(), true);
+    let (first, _) = complete_task(&store, &repo, &tasks[0], &actor(), Timestamp::now(), true);
     apply_landed(
         &store,
         &tasks[0],
@@ -246,7 +252,7 @@ fn resubmit_finished_task(change_head: bool, include_checked_sha: bool) {
     let prd_id = store.get_task(&task).unwrap().prd_id;
     let actor = actor();
     let now = Timestamp::now();
-    let first = complete_task(&store, &repo, &task, &actor, now, include_checked_sha);
+    let (first, _) = complete_task(&store, &repo, &task, &actor, now, include_checked_sha);
 
     let identity = ClosingResultIdentity {
         prd_id: prd_id.clone(),
@@ -275,7 +281,15 @@ fn resubmit_finished_task(change_head: bool, include_checked_sha: bool) {
     // The integrated squash SHA need not equal the checked commit.
     git(&repo, &["commit", "--allow-empty", "-qm", "squash"]);
     let squash = git(&repo, &["rev-parse", "HEAD"]);
-    apply_landed(&store, &task, Some(&squash), None, &actor, now).unwrap();
+    apply_landed(
+        &store,
+        &task,
+        include_checked_sha.then_some(squash.as_str()),
+        None,
+        &actor,
+        now,
+    )
+    .unwrap();
     git(&repo, &["checkout", "-q", "--detach", &first]);
     if change_head {
         git(&repo, &["checkout", "-qb", "updated"]);
@@ -336,4 +350,23 @@ fn resubmit_finished_task(change_head: bool, include_checked_sha: bool) {
         assert!(!selection.exists());
         assert_eq!(store.list_task_landings(Some(&task)).unwrap().len(), 1);
     }
+}
+
+#[test]
+fn a_check_without_a_commit_does_not_discard_existing_landing_proof() {
+    let (dir, store) = fixture();
+    let repo = dir.path().join("repo");
+    let tasks = prepare(&store, &repo, false);
+    let task = &tasks[0];
+    let (head, mut check) = complete_task(&store, &repo, task, &actor(), Timestamp::now(), true);
+    apply_landed(&store, task, Some(&head), None, &actor(), Timestamp::now()).unwrap();
+    let prior = store.list_task_landings(Some(task)).unwrap();
+    assert_eq!(prior.len(), 1);
+    check.result_id.push_str("-legacy");
+    check.commit_sha = None;
+    check.claim_id = None;
+    store
+        .record_check_completed(check, actor(), Timestamp::now())
+        .unwrap();
+    assert_eq!(store.list_task_landings(None).unwrap(), prior);
 }
