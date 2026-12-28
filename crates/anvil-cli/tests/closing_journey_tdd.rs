@@ -1050,4 +1050,8 @@ fn closing_journey_t108_planted_fault_mixed_results_repair_and_delivered_parity(
         .expect("automatic closing review after explicit MCP landing");
     assert_eq!(landed_review.status, ClosingReviewStatus::NotReviewed);
     assert!(!landed_review.manual);
+    assert_eq!(
+        landed_review.reason.as_deref(),
+        Some("not reviewed: no reviewer set")
+    );
 }

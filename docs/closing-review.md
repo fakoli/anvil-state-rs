@@ -75,6 +75,8 @@ Anvil retains confirmed test-only commits under `refs/anvil/closing/` before rem
 - For a low-impact issue outside the plan, Anvil links an existing task when one covers the issue, even in another PRD. If no task covers it, or the linked task becomes blocked, withdrawn or closed, Anvil creates or reuses a low-priority correction.
 - If a correction itself becomes blocked, withdrawn or closed, Anvil asks the owner to decide. Serious or disputed issues also require the owner to choose `fix_it` or `leave_it` (D006).
 
+These rules also apply when three consecutive check refusals automatically block a task. If Anvil saves the task update but cannot update the finding, run `anvil-rs prd close ID` with the ID of the PRD that reported the finding. Anvil retries the update without calling the model again.
+
 ### Worked example
 
 The [closing_journey_tdd.rs](https://github.com/fakoli/anvil-state-rs/blob/main/crates/anvil-cli/tests/closing_journey_tdd.rs) exercises four outcomes in one review.
