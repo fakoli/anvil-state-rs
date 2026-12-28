@@ -120,7 +120,9 @@ docker run --rm -p 127.0.0.1:8780:8780 ghcr.io/fakoli/anvil-state-rs:vX.Y.Z --ve
 
 ## Cross-OS install smoke test
 
-CI runs `scripts/install_smoke.py` on Linux, macOS, and Windows on every pull request. In an isolated temporary directory, it verifies that the OS installer rejects a corrupted `SHA256SUMS.txt`, installs `anvil-rs`, and runs a full task and PRD workflow (`init`, `add --claim`, `submit --wait`, `prd parse`, `prd approve`, `plan`, `claim`, `submit --wait`, `status`, `list`, and `doctor`).
+CI runs `scripts/install_smoke.py` on Linux, macOS, and Windows for every pull request. In a temporary directory, the test checks that the installer rejects a bad checksum, installs `anvil-rs`, and completes a small task and a planned PRD task.
+
+The test waits for `submit --wait` to return before it fast-forwards the test repository to the PRD commit. It checks `status` until the closing worker stops, then runs `list` and `doctor`. The test uses an empty owner configuration and needs no model. For a live Pi test, follow [Closing review](closing-review.md).
 
 To smoke-test the latest published GitHub Release on your machine without touching your existing install or state directory:
 

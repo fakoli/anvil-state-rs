@@ -83,6 +83,7 @@ class InstallSmokeTest(unittest.TestCase):
             [sys.executable, str(SCRIPTS_DIR / "install_smoke.py"), "--anvil-bin", str(anvil_bin), "--json"],
             capture_output=True,
             text=True,
+            timeout=300,
             check=False,
         )
         self.assertEqual(proc.returncode, 0, msg=f"stdout={proc.stdout}\nstderr={proc.stderr}")
@@ -93,6 +94,10 @@ class InstallSmokeTest(unittest.TestCase):
         self.assertEqual(len(report["tasks_done"]), 2)
         if os.name == "nt":
             self.assertTrue(report["windows_iex_verified"])
+
+        names = [step["name"] for step in report["steps"]]
+        self.assertLess(names.index("prd_submit"), names.index("prd_git_merge_ff"))
+        self.assertLess(names.index("prd_git_merge_ff"), names.index("anvil_status"))
 
 
 if __name__ == "__main__":
