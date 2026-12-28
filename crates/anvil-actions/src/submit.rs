@@ -1999,6 +1999,9 @@ fn spawn_detached_check_worker(
     config: &AnvilConfig,
 ) -> Result<(), Refusal> {
     if let Some(bin) = worker_binary {
+        #[cfg(windows)]
+        let mut cmd = win_custody::Launch::new(bin);
+        #[cfg(not(windows))]
         let mut cmd = Command::new(bin);
         // Pre-clap internal worker dispatch + scrubbed Git env + session via env (`CI`, `F07`, `F12`).
         cmd.arg("__run-check-worker")
@@ -2017,10 +2020,7 @@ fn spawn_detached_check_worker(
             .env_remove("GIT_INDEX_FILE")
             .env_remove("GIT_COMMON_DIR")
             .env_remove("GIT_OBJECT_DIRECTORY")
-            .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
+            .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES");
         if let Some(ref host_id) = config.host_id {
             cmd.arg("--host-id").arg(host_id.as_str());
         }
@@ -2029,24 +2029,10 @@ fn spawn_detached_check_worker(
         } else {
             cmd.env_remove("ANVIL_SESSION_ID");
         }
-        #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt;
-            cmd.process_group(0);
-        }
-        let mut child = cmd.spawn().map_err(|err| {
+        crate::checks::spawn_detached_worker(&mut cmd).map_err(|err| {
             Refusal::new(RefusalKind::IoError)
                 .with_detail(format!("Failed to spawn background check worker: {err}"))
         })?;
-        // Reap the detached child in a lightweight thread so long-lived MCP servers do not leak
-        // `<defunct>` zombies while short-lived CLI processes still exit immediately (`F10`).
-        std::thread::spawn(move || {
-            #[allow(
-                clippy::let_underscore_must_use,
-                reason = "detached reaper thread only prevents zombie processes; worker outcome is recorded in store"
-            )]
-            let _ = child.wait();
-        });
         return Ok(());
     }
 

@@ -89,6 +89,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "thiserror",
+ "win-custody",
 ]
 
 [[package]]
@@ -3503,6 +3504,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "293198dcebfb821155b5092ab94b5a82ff180eddd7241df3bd6e66a4ffd1a585"
 dependencies = [
  "rustls-pki-types",
+]
+
+[[package]]
+name = "win-custody"
+version = "0.1.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cfa7047ab48b00da23546f909c4572feb8224775afba7ed14570b0c5503f1b9d"
+dependencies = [
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

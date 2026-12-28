@@ -1209,6 +1209,44 @@ pub fn default_is_pid_alive(pid: u32) -> bool {
     }
 }
 
+/// Spawn a detached background worker, returning its PID immediately.
+///
+/// On Windows, captured pipes must not be inherited by the long-lived worker, so `win-custody`
+/// launches it without inheriting handles. The PID is read before resuming the suspended child.
+#[cfg(windows)]
+pub(crate) fn spawn_detached_worker(command: &mut win_custody::Launch<'_>) -> io::Result<u32> {
+    let child = command.spawn_suspended()?;
+    let pid = child.pid();
+    child.resume()?;
+    Ok(pid)
+}
+
+/// Spawn a detached background worker, returning its PID immediately and reaping it in a
+/// lightweight thread so long-lived MCP servers do not leak `<defunct>` zombies while
+/// short-lived CLI processes still exit immediately (`F10`).
+#[cfg(not(windows))]
+pub(crate) fn spawn_detached_worker(command: &mut Command) -> io::Result<u32> {
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    let mut child = command.spawn()?;
+    let pid = child.id();
+    std::thread::spawn(move || {
+        #[allow(
+            clippy::let_underscore_must_use,
+            reason = "detached reaper thread only prevents zombie processes; worker outcome is recorded in store"
+        )]
+        let _ = child.wait();
+    });
+    Ok(pid)
+}
+
 /// Measure the total size in bytes of all regular files under `dir`.
 pub fn directory_size_bytes(dir: &Path) -> Result<u64, CheckError> {
     if !dir.exists() {

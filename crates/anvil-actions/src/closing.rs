@@ -829,6 +829,9 @@ pub fn resume_selected(state_dir: &Path, repo_dir: &Path) -> Result<(), Refusal>
             // A linked worktree may be removed while waiting, so launch from the shared primary repo.
             let repo = GitRepo::discover(repo_dir)?;
             let primary_repo_root = repo.canonical_repo_root();
+            #[cfg(windows)]
+            let mut cmd = win_custody::Launch::new(&exe);
+            #[cfg(not(windows))]
             let mut cmd = build_low_priority_command(exe.as_os_str(), &[], None, true);
             let env = crate::agents::build_scrubbed_execution_env(
                 &std::env::vars_os().collect::<Vec<_>>(),
@@ -841,18 +844,12 @@ pub fn resume_selected(state_dir: &Path, repo_dir: &Path) -> Result<(), Refusal>
                 .arg("--cwd")
                 .arg(primary_repo_root)
                 .current_dir(primary_repo_root)
-                .env_clear()
-                .envs(env)
-                .env("ANVIL_RS_HOME", crate::workspace::resolve_rust_home_dir()?)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null());
-            #[cfg(unix)]
-            {
-                use std::os::unix::process::CommandExt;
-                cmd.process_group(0);
+                .env_clear();
+            for (key, value) in env {
+                cmd.env(key, value);
             }
-            cmd.spawn().map(|child| child.id()).map_err(|err| {
+            cmd.env("ANVIL_RS_HOME", crate::workspace::resolve_rust_home_dir()?);
+            crate::checks::spawn_detached_worker(&mut cmd).map_err(|err| {
                 Refusal::new(RefusalKind::IoError).with_detail(format!(
                     "closing selection saved but worker launch failed: {err}"
                 ))
