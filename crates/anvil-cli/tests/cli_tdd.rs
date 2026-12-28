@@ -377,6 +377,15 @@ fn cli_end_to_end_strict_lifecycle_verify_apply_and_replay() {
     assert!(ok, "apply failed: {apply_json}");
     assert_eq!(apply_json["data"]["task_status"], "done");
 
+    // A PRD without source must never start a worker that can race recovery.
+    let closing_waiter_state =
+        anvil_actions::checks::RunnerPaths::for_state_dir(&state_dir).closing_waiter_state_path;
+    assert!(
+        !closing_waiter_state.exists(),
+        "closing-waiter state must not be created: {}",
+        closing_waiter_state.display()
+    );
+
     // Replay must reproduce the entire lifecycle, including the decision.
     let expected_count = fs::read_to_string(state_dir.join("events.jsonl"))
         .unwrap()

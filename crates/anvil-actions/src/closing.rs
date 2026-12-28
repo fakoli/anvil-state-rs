@@ -652,6 +652,11 @@ fn select(
     if prd.status != PrdStatus::Approved {
         return Ok(());
     }
+    // Only new automatic selections lack a review ID. Legacy approvals without source
+    // cannot supply the reviewer's brief.
+    if review_id.is_none() && prd.approved_markdown.is_none() {
+        return Ok(());
+    }
     let paths = RunnerPaths::for_state_dir(store.state_dir());
     let _lock = acquire_closing_waiter_lock(&paths)?;
     let tasks = finished_tasks(store, prd_id)?;
