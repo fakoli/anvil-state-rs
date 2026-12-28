@@ -42,6 +42,8 @@ Both `anvil-rs apply T001 --landed` and the MCP `apply` tool with `landed` set t
 
 The CLI, MCP `status` and `show_prd`, and Workbench use the same delivery record. After an interruption, run `anvil-rs status` in the workspace. Anvil resumes only work it recorded for review. It preserves completed attempts and discards stale replies.
 
+Anvil waits for a previous reviewer to exit before reusing its directory. If the saved `reviewer.pid` is unreadable or invalid, recovery pauses and preserves the directory. Confirm the previous reviewer has stopped and resolve the file error before retrying.
+
 If a notice says Anvil could not queue a review, the completed task or landing still stands. After landing, run `anvil-rs prd close ID` with the affected PRD ID. If a queued review stops because the state directory is temporarily unavailable, restore access and run `anvil-rs status`.
 
 Anvil allows 20 minutes per review attempt. A failed launch, timeout or missing or unreadable report gets one retry. A terminal review stays in history. Fix configuration before the next result. Anvil uses only the selected program, model and effort.
