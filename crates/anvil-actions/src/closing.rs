@@ -3546,6 +3546,11 @@ pub(crate) fn run_closing_review_check_with_env(
     ensure_private_dir(&paths.root_dir, "closing root")?;
     let _check_lock = acquire_closing_file_lock(&paths.checks_lock_path, "closing-checks.lock")?;
 
+    // Windows needs PATHEXT lookup for .cmd checks even when a repair inherits PATH.
+    #[cfg(windows)]
+    let inherited_path = std::env::var_os("PATH");
+    #[cfg(windows)]
+    let path_override = path_override.or(inherited_path.as_deref());
     let resolved_program: OsString = match path_override {
         Some(path_val) => find_executable_in_path(program, Some(path_val))
             .map(PathBuf::into_os_string)
