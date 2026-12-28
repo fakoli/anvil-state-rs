@@ -2152,7 +2152,7 @@ EOF
 
 #[cfg(unix)]
 #[test]
-fn closing_run_honors_shorter_timeout_for_live_orphaned_reviewer() {
+fn closing_run_preserves_orphaned_workspace_on_invalid_pid_or_live_reviewer() {
     use std::os::unix::fs::DirBuilderExt;
 
     use anvil_actions::closing::{
@@ -2170,28 +2170,46 @@ fn closing_run_honors_shorter_timeout_for_live_orphaned_reviewer() {
         .create(&run_dir)
         .unwrap();
 
+    let recover = || {
+        run_due_closing_review(
+            &store,
+            &repo,
+            &review,
+            None,
+            &[],
+            &ClosingRunConfig {
+                timeout_secs: 1,
+                ..ClosingRunConfig::default()
+            },
+            &ActorId::new("closing-runner").unwrap(),
+        )
+    };
+    let pid_path = run_dir.join("reviewer.pid");
+    fs::create_dir(&pid_path).unwrap();
+    assert_eq!(
+        recover().unwrap_err().kind,
+        anvil_actions::RefusalKind::IoError
+    );
+    fs::remove_dir(&pid_path).unwrap();
+    for malformed in ["not-a-pid", "0", "4294967295", "12345678901234567"] {
+        fs::write(&pid_path, malformed).unwrap();
+        assert_eq!(
+            recover().unwrap_err().kind,
+            anvil_actions::RefusalKind::IoError
+        );
+        assert_eq!(fs::read_to_string(&pid_path).unwrap(), malformed);
+    }
+
     let mut child = std::process::Command::new("sleep")
         .arg("3")
         .spawn()
         .unwrap();
     let pid_text = child.id().to_string();
-    let pid_path = run_dir.join("reviewer.pid");
     fs::write(&pid_path, &pid_text).unwrap();
 
     let reaper = std::thread::spawn(move || child.wait().unwrap());
 
-    let result = run_due_closing_review(
-        &store,
-        &repo,
-        &review,
-        None,
-        &[],
-        &ClosingRunConfig {
-            timeout_secs: 1,
-            ..ClosingRunConfig::default()
-        },
-        &ActorId::new("closing-runner").unwrap(),
-    );
+    let result = recover();
     assert!(reaper.join().unwrap().success());
 
     let err = result.unwrap_err();

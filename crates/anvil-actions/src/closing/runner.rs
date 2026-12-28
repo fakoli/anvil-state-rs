@@ -49,9 +49,22 @@ pub fn run_due_closing_review(
     };
     // A supervisor can die while its model is still writing. Let that process finish,
     // then discard its late reply, never signalling a possibly reused PID.
-    if let Ok(bytes) = read_nofollow_regular_file_bounded(&probe.join("reviewer.pid"), 16)
-        && let Ok(pid) = String::from_utf8_lossy(&bytes).parse::<u32>()
-    {
+    let previous_pid = match read_nofollow_regular_file_bounded(&probe.join("reviewer.pid"), 16) {
+        Ok(bytes) => Some(
+            serde_json::from_slice::<u32>(&bytes)
+                .ok()
+                .filter(|&pid| pid > 0 && (!cfg!(unix) || i32::try_from(pid).is_ok()))
+                .ok_or_else(|| {
+                    Refusal::new(RefusalKind::IoError).with_detail("invalid previous reviewer PID")
+                })?,
+        ),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(_) => {
+            return Err(Refusal::new(RefusalKind::IoError)
+                .with_detail("could not read previous reviewer PID"));
+        }
+    };
+    if let Some(pid) = previous_pid {
         let started = Instant::now();
         let timeout =
             Duration::from_secs(config.timeout_secs.clamp(1, CLOSING_REVIEW_TIMEOUT_SECS));
