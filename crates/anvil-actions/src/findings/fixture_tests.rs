@@ -288,3 +288,29 @@ fn historical_cargo_identity_requires_matching_proof_pair() -> TestResult {
     assert!(identity(&[runs[0].clone(), runs[1].clone(), extra]).is_err());
     Ok(())
 }
+
+#[test]
+fn changed_assertion_source_is_not_credited() -> TestResult {
+    let temp = fixture("#[test] fn probe() {\n    assert!(false); }\n")?;
+    let root = temp.path();
+    assert!(
+        super::git_command(root)
+            .args(["init", "--quiet"])
+            .status()?
+            .success()
+    );
+    let before = super::cargo_source_digests(root);
+    let original = judge_cargo_test(root, FAILED_OUTPUT, &check(FAILED_OUTPUT, Some(101)), None);
+    assert!(original.counted_failure.is_some());
+    assert!(super::cargo_counted_source_consistent(&original, &before));
+    fs::write(
+        root.join("tests/probe.rs"),
+        "#[test] fn probe() {\n    assert!(false);\n    // changed\n}\n",
+    )?;
+    let changed = judge_cargo_test(root, FAILED_OUTPUT, &check(FAILED_OUTPUT, Some(101)), None);
+    assert!(changed.counted_failure.is_some());
+    assert!(!super::cargo_counted_source_consistent(&changed, &before));
+    let missing = std::collections::BTreeMap::new();
+    assert!(!super::cargo_counted_source_consistent(&original, &missing));
+    Ok(())
+}

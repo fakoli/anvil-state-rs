@@ -71,7 +71,7 @@ The reviewer gets the approved revision, combined change and review context in a
 
 The report must identify the PRD, review and integrated commit, and account for every requirement. Anvil independently checks it on clean landed code. A passing command must exit successfully and run at least one test. A confirmed finding needs two counted failures.
 
-For `cargo test`, use one integration test target. In both guarded and isolated checks, the same named test must fail twice at the same `assert!`, `assert_eq!` or `assert_ne!` in the test source. A failure count alone cannot confirm a finding. Setup errors, ambiguous failures, timeouts and empty runs provide no passing evidence and create no repair task.
+For `cargo test`, use one integration test target. In both guarded and isolated checks, the same named test must fail twice at the same `assert!`, `assert_eq!` or `assert_ne!` in the test source. A failure count alone cannot confirm a finding. Setup errors, ambiguous failures, timeouts and empty runs provide no passing evidence and create no repair task. If an assertion source changes while Cargo runs, Anvil leaves that failure unconfirmed.
 
 For Node use explicit relative JavaScript files, such as `node --test tests/export.test.mjs`. The reviewer can name multiple `.js`, `.cjs` or `.mjs` files. Shell syntax, extra flags and directory traversal are refused.
 

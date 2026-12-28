@@ -774,6 +774,7 @@ enum CountedFailure {
         path: String,
         line: usize,
         column: usize,
+        source_digest: String,
     },
 }
 
@@ -848,6 +849,56 @@ fn cargo_test_identity(target: &str, name: &str) -> String {
     anvil_core::sha256_hex(format!("{target}\0{name}").as_bytes())
 }
 
+fn cargo_test_source(checkout: &Path, path: &str) -> Option<Vec<u8>> {
+    if !is_closing_test_path(path) {
+        return None;
+    }
+    validate_safe_relative_test_path(path).ok()?;
+    ensure_no_symlink_components(checkout, Path::new(path)).ok()?;
+    anvil_core::fs_safe::read_nofollow_regular_file_bounded(
+        &checkout.join(path),
+        MAX_CLOSING_FINDINGS_BYTES,
+    )
+    .ok()
+}
+
+// Cargo may regenerate sources in a guarded checkout. Pin tracked tests and
+// any retained reviewer files overlaid on the repair before the command runs.
+fn cargo_source_digests(checkout: &Path) -> BTreeMap<String, String> {
+    let Ok(output) = git_command(checkout)
+        .args(["ls-files", "-z", "--cached", "--others", "--", "*.rs"])
+        .output()
+    else {
+        return BTreeMap::new();
+    };
+    if !output.status.success() {
+        return BTreeMap::new();
+    }
+    output
+        .stdout
+        .split(|byte| *byte == 0)
+        .filter_map(|entry| {
+            let path = std::str::from_utf8(entry).ok()?;
+            let source = cargo_test_source(checkout, path)?;
+            Some((path.to_owned(), anvil_core::sha256_hex(&source)))
+        })
+        .collect()
+}
+
+fn cargo_counted_source_consistent(
+    result: &CountedTestRunResult,
+    source_digests: &BTreeMap<String, String>,
+) -> bool {
+    match result.counted_failure.as_ref() {
+        Some(CountedFailure::Assertion {
+            path,
+            source_digest,
+            ..
+        }) => source_digests.get(path) == Some(source_digest),
+        _ => true,
+    }
+}
+
 fn cargo_assertion(checkout: &Path, output: &str) -> Option<CountedFailure> {
     let (name, file, line, column) = crate::judge::parse_cargo_failure_location(output)?;
     let target = crate::judge::single_cargo_test_target(output)?;
@@ -856,16 +907,10 @@ fn cargo_assertion(checkout: &Path, output: &str) -> Option<CountedFailure> {
     let normalized_file = file.replace('\\', "/");
     #[cfg(windows)]
     let file = normalized_file.as_str();
-    validate_safe_relative_test_path(file).ok()?;
-    if !Path::new(file).ends_with(target) || !is_closing_test_path(file) {
+    if !Path::new(file).ends_with(target) {
         return None;
     }
-    ensure_no_symlink_components(checkout, Path::new(file)).ok()?;
-    let source = anvil_core::fs_safe::read_nofollow_regular_file_bounded(
-        &checkout.join(file),
-        MAX_CLOSING_FINDINGS_BYTES,
-    )
-    .ok()?;
+    let source = cargo_test_source(checkout, file)?;
     let row = std::str::from_utf8(&source)
         .ok()?
         .lines()
@@ -883,6 +928,7 @@ fn cargo_assertion(checkout: &Path, output: &str) -> Option<CountedFailure> {
         path: file.to_owned(),
         line,
         column,
+        source_digest: anvil_core::sha256_hex(&source),
     })
 }
 
@@ -987,6 +1033,8 @@ fn execute_counted_test_once(
             reason: "Node test must be a regular file inside the review copy".to_owned(),
         };
     }
+    let original_sources = (parsed.runner == TestRunnerKind::CargoTest)
+        .then(|| cargo_source_digests(&workspace.copy_dir));
     let check_out =
         match run_counted_closing_check(state_dir, workspace, parsed, timeout_secs, config) {
             Ok(out) => out,
@@ -1018,13 +1066,24 @@ fn execute_counted_test_once(
         (false, false) => format!("{}\n{}", check_out.stdout, check_out.stderr),
     };
     let plain_combined = strip_ansi_escapes(&combined);
-    if parsed.runner == TestRunnerKind::CargoTest {
-        return judge_cargo_test(
+    if let Some(original_sources) = original_sources {
+        let run = judge_cargo_test(
             &workspace.copy_dir,
             &plain_combined,
             &check_out,
             expected_test,
         );
+        if !cargo_counted_source_consistent(&run, &original_sources) {
+            let reason = "Cargo assertion source changed or was unavailable";
+            return CountedTestRunResult {
+                outcome: CheckOutcomeKind::CouldNotRun,
+                output_extract: reason.to_owned(),
+                counted_failure: None,
+                reason: reason.to_owned(),
+                ..run
+            };
+        }
+        return run;
     }
     let extract = sanitize_multiline_output_extract(&plain_combined);
     let lower_stderr = strip_ansi_escapes(&check_out.stderr).to_ascii_lowercase();
