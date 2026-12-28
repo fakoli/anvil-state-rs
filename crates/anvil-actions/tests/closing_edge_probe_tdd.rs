@@ -360,6 +360,80 @@ fn resubmit_finished_task(change_head: bool, include_checked_sha: bool) {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn moving_main_never_reviews_the_parent() {
+    use std::os::unix::fs::PermissionsExt;
+
+    if std::env::var_os("CLOSING_EDGE_REAL_GIT_PATH").is_none() {
+        let wrapper_dir = tempfile::TempDir::new().unwrap();
+        let wrapper = wrapper_dir.path().join("git");
+        fs::write(
+            &wrapper,
+            r#"#!/bin/sh
+set -eu
+PATH="$CLOSING_EDGE_REAL_GIT_PATH"
+export PATH
+if [ "$*" = "rev-parse --verify --end-of-options main" ] && [ -f .git/advance-main-once ]; then
+  previous=$(git "$@")
+  git update-ref refs/heads/main HEAD "$previous"
+  rm -f .git/advance-main-once
+  printf '%s\n' "$previous"
+  exit 0
+fi
+exec git "$@"
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+        let real_path = std::env::var_os("PATH").unwrap_or_default();
+        let mut paths = vec![wrapper_dir.path().to_path_buf()];
+        paths.extend(std::env::split_paths(&real_path));
+        let path = std::env::join_paths(paths).unwrap();
+        let output = Command::new(std::env::current_exe().unwrap())
+            .arg("--exact")
+            .arg("moving_main_never_reviews_the_parent")
+            .env("PATH", path)
+            .env("CLOSING_EDGE_REAL_GIT_PATH", real_path)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success()
+                && String::from_utf8_lossy(&output.stdout).contains("1 passed;"),
+            "child failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+
+    let (dir, store) = fixture();
+    let repo = dir.path().join("repo");
+    let tasks = prepare(&store, &repo, false);
+    let task = tasks[0].clone();
+    let prd_id = store.get_task(&task).unwrap().prd_id;
+    let parent = git(&repo, &["rev-parse", "main"]);
+    git(&repo, &["checkout", "-qb", "checked"]);
+    fs::write(repo.join("checked.txt"), "checked\n").unwrap();
+    git(&repo, &["add", "checked.txt"]);
+    git(&repo, &["commit", "-qm", "checked work"]);
+    let (checked, _) = complete_task(&store, &repo, &task, &actor(), Timestamp::now(), true);
+    assert_ne!(checked, parent);
+    fs::write(repo.join(".git/advance-main-once"), b"").unwrap();
+
+    let first = assess_prd_closing(&store, &repo, "main", &prd_id).unwrap();
+    assert!(
+        matches!(first, PrdClosingReadiness::WaitingToLand { .. }),
+        "{first:?}"
+    );
+    assert_eq!(git(&repo, &["rev-parse", "main"]), checked);
+    let second = assess_prd_closing(&store, &repo, "main", &prd_id).unwrap();
+    assert!(
+        matches!(&second, PrdClosingReadiness::ReadyToRecordDue { integrated_commit, .. } if integrated_commit == &checked),
+        "{second:?}"
+    );
+}
+
 #[test]
 fn a_check_without_a_commit_does_not_discard_existing_landing_proof() {
     let (dir, store) = fixture();

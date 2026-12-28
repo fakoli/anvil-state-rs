@@ -323,13 +323,16 @@ pub fn assess_prd_closing(
             continue;
         };
         task_commits.insert(task.task_id.clone(), oid.clone());
-        if main_ref_oid.is_none() || !commit_exists_in_repo(repo_dir, oid) {
-            // Either `main_ref` (e.g. `refs/remotes/origin/main`) has not been fetched yet or
-            // the checked commit is not yet present in this repository's object database.
+        let Some(ref main_oid) = main_ref_oid else {
+            unlanded_tasks.push(task.task_id.clone());
+            continue;
+        };
+        if !commit_exists_in_repo(repo_dir, oid) {
             unlanded_tasks.push(task.task_id.clone());
             continue;
         }
-        let landing = inspect_task_landing(store, repo_dir, main_ref, &task.task_id)?;
+        // Main can advance during assessment. Check every task against the tip we will record.
+        let landing = inspect_task_landing(store, repo_dir, main_oid, &task.task_id)?;
         if let Some(ref matched) = landing.matched_commit {
             fallback_integrated_commit = Some(matched.clone());
         }
@@ -4228,13 +4231,7 @@ where
     let mut unlanded_tasks = Vec::new();
     let main_ref_oid = resolve_ref_oid(repo_dir, main_ref);
     for task in &done_tasks {
-        if !is_done_task_landed_readonly(
-            ro,
-            repo_dir,
-            main_ref,
-            main_ref_oid.as_deref(),
-            &task.task_id,
-        )? {
+        if !is_done_task_landed_readonly(ro, repo_dir, main_ref_oid.as_deref(), &task.task_id)? {
             unlanded_tasks.push(task.task_id.clone());
         }
     }
@@ -4317,7 +4314,6 @@ fn build_delivery_progress(
 fn is_done_task_landed_readonly(
     ro: &ReadOnlyStore,
     repo_dir: &Path,
-    main_ref: &str,
     main_ref_oid: Option<&str>,
     task_id: &TaskId,
 ) -> Result<bool, Refusal> {
@@ -4329,7 +4325,10 @@ fn is_done_task_landed_readonly(
     let Some(ref oid) = checked_commit else {
         return Ok(false);
     };
-    if main_ref_oid.is_none() || !commit_exists_in_repo(repo_dir, oid) {
+    let Some(main_ref_oid) = main_ref_oid else {
+        return Ok(false);
+    };
+    if !commit_exists_in_repo(repo_dir, oid) {
         return Ok(false);
     }
     let latest_claim = ro.latest_git_claim_for_task(task_id)?;
@@ -4344,7 +4343,7 @@ fn is_done_task_landed_readonly(
     let detected = anvil_git::detect_task_landing(
         repo_dir,
         &anvil_git::LandingCheckRequest {
-            main_ref,
+            main_ref: main_ref_oid,
             checked_commit: oid,
             claim_start_commit: claim_start,
             branch_head_commit: branch_head.as_deref(),
