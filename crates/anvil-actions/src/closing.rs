@@ -579,6 +579,9 @@ struct Selection {
     main_ref: Option<String>,
     review_id: Option<String>,
     selected_at: Timestamp,
+    /// Await the next CLI recheck after an interruption or the seven-day deadline.
+    #[serde(default)]
+    paused: bool,
 }
 
 type Selections = BTreeMap<PrdId, Selection>;
@@ -662,15 +665,57 @@ fn select(
             main_ref: main_ref.map(str::to_owned),
             review_id: review_id.map(str::to_owned),
             selected_at: Timestamp::now(),
+            paused: false,
         },
     );
     save_selected(&paths, &selected)
 }
 
-pub(crate) fn select_finished_task(
-    store: &Store,
-    task: &anvil_store::TaskView,
-) -> Result<(), Refusal> {
+fn warn_background_failure(state_dir: &Path, loss: String, next_command: String) {
+    crate::record_notice_or_warn(
+        state_dir,
+        NoticeInput {
+            kind: NoticeKind::OneTimeEvent,
+            code: NOTICE_CLOSING_REVIEW_FAILED.to_owned(),
+            loss,
+            next_command,
+            source: "closing:background".to_owned(),
+            audience: None,
+        },
+        Timestamp::now(),
+    );
+}
+
+/// Completion is already durable. A scheduling error must leave that outcome intact.
+pub(crate) fn select_finished_task_or_warn(store: &Store, task: &anvil_store::TaskView) {
+    if let Err(error) = select_finished_task(store, task) {
+        warn_background_failure(
+            store.state_dir(),
+            format!(
+                "Could not queue closing review for {} ({}). Request it after landing.",
+                task.prd_id,
+                error.code()
+            ),
+            format!("anvil-rs prd close {}", task.prd_id),
+        );
+    }
+}
+
+/// Normal commands stay usable even if the background worker needs repair.
+pub fn resume_selected_or_warn(state_dir: &Path, repo_dir: &Path) {
+    if let Err(error) = resume_selected(state_dir, repo_dir) {
+        warn_background_failure(
+            state_dir,
+            format!(
+                "Could not resume closing reviews ({}). Check the project state directory and retry.",
+                error.code()
+            ),
+            "anvil-rs status".to_owned(),
+        );
+    }
+}
+
+fn select_finished_task(store: &Store, task: &anvil_store::TaskView) -> Result<(), Refusal> {
     let existing = store.current_closing_review(&task.prd_id)?;
     if let Some(review) = existing {
         // A new correction may need verification against an existing result. A replay
@@ -729,11 +774,13 @@ pub fn resume_selected(state_dir: &Path, repo_dir: &Path) -> Result<(), Refusal>
         return Ok(());
     }
     let _lock = acquire_closing_waiter_lock(&paths)?;
-    if load_selected(&paths)?.is_empty() {
+    let selected = load_selected(&paths)?;
+    if selected.is_empty() {
         return Ok(());
     }
     start_waiter(
         &paths,
+        selected,
         Timestamp::now(),
         crate::checks::default_is_pid_alive,
         || {
@@ -882,7 +929,6 @@ pub fn run_selected_worker(state_dir: &Path, repo: &Path) -> Result<(), Refusal>
     let paths = RunnerPaths::for_state_dir(state_dir);
     let store = Store::open(state_dir)?;
     let actor = ActorId::new("closing-runner")?;
-    let mut expired = Selections::new();
     loop {
         let batch = {
             let _lock = acquire_closing_waiter_lock(&paths)?;
@@ -890,9 +936,8 @@ pub fn run_selected_worker(state_dir: &Path, repo: &Path) -> Result<(), Refusal>
             if state.pid != Some(std::process::id()) {
                 return Ok(());
             }
-            let mut batch = load_selected(&paths)?;
-            batch.retain(|id, entry| expired.get(id) != Some(entry));
-            if batch.is_empty() {
+            let batch = load_selected(&paths)?;
+            if batch.values().all(|entry| entry.paused) {
                 state.pid = None;
                 state.running = false;
                 save_waiter_state(&paths, &state)?;
@@ -903,48 +948,54 @@ pub fn run_selected_worker(state_dir: &Path, repo: &Path) -> Result<(), Refusal>
         let main = resolve_default_closing_main_ref(repo);
         let tip = resolve_ref_oid(repo, &main);
         let mut waiting = Selections::new();
-        for (prd_id, selection) in batch {
-            match run_selection(&store, repo, &prd_id, &selection, &actor) {
+        for (prd_id, mut selection) in batch {
+            if selection.paused {
+                waiting.insert(prd_id, selection);
+                continue;
+            }
+            let pause = match run_selection(&store, repo, &prd_id, &selection, &actor) {
                 Ok(SelectionState::Waiting) => {
                     waiting.insert(prd_id, selection);
                     continue;
                 }
-                Ok(SelectionState::Expired) => {
-                    // Keep the selection for the next command's seven-day recheck.
-                    // start_waiter renews its timer and wakes any surviving worker.
-                    expired.insert(prd_id, selection);
-                    continue;
-                }
-                Ok(SelectionState::Finished) => {}
+                Ok(SelectionState::Expired) => true,
+                Ok(SelectionState::Finished) => false,
                 Err(error) => {
-                    crate::record_notice_or_warn(
-                        state_dir,
-                        NoticeInput {
-                            kind: NoticeKind::OneTimeEvent,
-                            code: NOTICE_CLOSING_REVIEW_FAILED.to_owned(),
-                            loss: format!(
-                                "Closing review for {prd_id} stopped: {}",
-                                error.message()
-                            ),
-                            next_command: format!("anvil-rs prd show --id {prd_id}"),
-                            source: "closing:worker".to_owned(),
-                            audience: None,
-                        },
-                        Timestamp::now(),
+                    // Keep unfinished work for the next command. Retrying immediately
+                    // would spin on a persistent error and starve other selections.
+                    let retry = !matches!(
+                        store.current_closing_review(&prd_id),
+                        Ok(Some(review)) if matches!(review.status,
+                            ClosingReviewStatus::NotReviewed | ClosingReviewStatus::Superseded)
                     );
+                    warn_background_failure(
+                        state_dir,
+                        format!("Closing review for {prd_id} stopped ({}).", error.code()),
+                        if retry {
+                            "anvil-rs status".to_owned()
+                        } else {
+                            format!("anvil-rs prd show --id {prd_id}")
+                        },
+                    );
+                    retry
                 }
-            }
+            };
             let _lock = acquire_closing_waiter_lock(&paths)?;
             let mut selected = load_selected(&paths)?;
             if selected.get(&prd_id) == Some(&selection) {
-                selected.remove(&prd_id);
+                if pause {
+                    selection.paused = true;
+                    selected.insert(prd_id.clone(), selection.clone());
+                    waiting.insert(prd_id, selection);
+                } else {
+                    selected.remove(&prd_id);
+                }
                 save_selected(&paths, &selected)?;
             }
         }
         // Wait for a new selection or a local landing without rewriting persistent
         // state every second. A timed tick still observes remote changes and notices.
-        if !waiting.is_empty() {
-            waiting.extend(expired.clone());
+        if waiting.values().any(|entry| !entry.paused) {
             for _ in 0..CLOSING_POLL_INTERVAL_SECS {
                 std::thread::sleep(Duration::from_secs(1));
                 if load_selected(&paths)? != waiting || resolve_ref_oid(repo, &main) != tip {
@@ -1404,11 +1455,12 @@ where
 
     let paths = RunnerPaths::for_state_dir(store.state_dir());
     let _lock = acquire_closing_waiter_lock(&paths)?;
-    start_waiter(&paths, now, is_pid_alive, launch_waiter)
+    start_waiter(&paths, Selections::new(), now, is_pid_alive, launch_waiter)
 }
 
 fn start_waiter(
     paths: &RunnerPaths,
+    mut selected: Selections,
     now: Timestamp,
     is_pid_alive: impl Fn(u32) -> bool,
     launch_waiter: impl FnOnce() -> Result<u32, Refusal>,
@@ -1420,25 +1472,34 @@ fn start_waiter(
     let had_prior = state.running || expired || previous_pid.is_some();
     let live_pid = previous_pid.filter(|&pid| state.running && is_pid_alive(pid));
 
-    // Each PRD has its own deadline. Renew only expired waits and change their
-    // selection timestamps so a live worker notices them on its next tick.
+    // Both callers hold closing-waiter.lock until the new PID is durable.
+    // A worker cannot inspect its PID or pause an entry during this handoff.
+    let mut changed = false;
+    for (id, entry) in &mut selected {
+        if entry.paused
+            || (expired
+                && state
+                    .unlanded_notice_emitted
+                    .contains(&format!("{id}:expired")))
+        {
+            entry.paused = false;
+            entry.selected_at = now;
+            changed = true;
+        }
+    }
+    if changed {
+        save_selected(paths, &selected)?;
+    }
     if expired {
-        let mut selected = load_selected(paths)?;
         for (id, since) in &mut state.prd_wait_since {
             if state
                 .unlanded_notice_emitted
                 .remove(&format!("{id}:expired"))
             {
                 *since = now;
-                if let Some(entry) = selected.get_mut(id.as_str()) {
-                    entry.selected_at = now;
-                }
             }
         }
         if live_pid.is_some() {
-            if !selected.is_empty() {
-                save_selected(paths, &selected)?;
-            }
             save_waiter_state(paths, &state)?;
         }
     }

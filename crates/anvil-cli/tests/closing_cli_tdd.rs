@@ -1528,6 +1528,71 @@ esac
     }
 
     #[test]
+    fn closing_error_preserves_a_committed_landing_and_access_to_status() {
+        let p = Project::new();
+        setup_planned_prd(&p.repo, &p.home, &p.state, "PRD-logged", "logged");
+        let store = Store::open(&p.state).unwrap();
+        let task = TaskId::new("logged:T001").unwrap();
+        let sha = git_cmd(&p.repo, &p.home, &["rev-parse", "HEAD"]);
+        let tree = git_cmd(&p.repo, &p.home, &["rev-parse", "HEAD^{tree}"]);
+        mark_task_done_with_check(&store, &task, &sha, &tree, Timestamp::now());
+
+        let queue = p.state.join("check-runner/closing-selected.json");
+        fs::create_dir_all(&queue).unwrap();
+        let result = anvil_actions::apply::apply_landed(
+            &store,
+            &task,
+            Some(&sha),
+            None,
+            &ActorId::new("owner").unwrap(),
+            Timestamp::now(),
+        );
+        assert_eq!(store.list_task_landings(Some(&task)).unwrap().len(), 1);
+        assert!(result.unwrap().landed);
+        assert!(
+            anvil_core::inspect_open_notices(&p.state, None, true)
+                .unwrap()
+                .iter()
+                .any(|n| n.next_command.contains("prd close") && n.next_command.contains("logged"))
+        );
+        p.call(&p.repo, &["status"]);
+        fs::remove_dir(queue).unwrap();
+        assert!(!p.home.join("calls").exists());
+        p.call(&p.repo, &["prd", "close", "logged"]);
+        p.settled();
+        assert_eq!(
+            fs::read_to_string(p.home.join("calls")).unwrap(),
+            "PRD-logged\n"
+        );
+    }
+
+    #[test]
+    fn closing_error_preserves_a_due_review_until_the_next_command() {
+        let p = Project::new();
+        let lock =
+            anvil_actions::closing::ClosingReviewPaths::for_state_dir(&p.state).run_lock_path;
+        fs::create_dir_all(&lock).unwrap();
+        let sha = p.submit("held", false);
+        git_cmd(&p.repo, &p.home, &["merge", "--ff-only", &sha]);
+        let store = Store::open(&p.state).unwrap();
+        let id = PrdId::new("PRD-held").unwrap();
+        eventually(|| store.current_closing_review(&id).unwrap().is_some() && !p.waiter().running);
+        let due = store.current_closing_review(&id).unwrap().unwrap();
+        assert_eq!(due.status, ClosingReviewStatus::Due);
+        assert!(!p.home.join("calls").exists());
+        fs::remove_dir(lock).unwrap();
+        p.call(&p.repo, &["status"]);
+        p.settled();
+        let completed = store.current_closing_review(&id).unwrap().unwrap();
+        assert_eq!(completed.review_id, due.review_id);
+        assert_eq!(completed.status, ClosingReviewStatus::Completed);
+        assert_eq!(
+            fs::read_to_string(p.home.join("calls")).unwrap(),
+            "PRD-held\n"
+        );
+    }
+
+    #[test]
     fn recover_persisted_selection_before_first_spawn_and_ignore_the_backlog() {
         let p = Project::new();
         let sha = git_cmd(&p.repo, &p.home, &["rev-parse", "HEAD"]);

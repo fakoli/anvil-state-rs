@@ -171,8 +171,8 @@ pub fn apply<Export>(
         let complete_ev = store.complete_task(&task_id, &claim_id, reviewer.clone(), now)?;
         completion_event_id = Some(complete_ev.id);
         final_status = TaskStatus::Done;
-        crate::closing::select_finished_task(store, &task)?;
-        crate::closing::resume_selected(store.state_dir(), checkout_root)?;
+        crate::closing::select_finished_task_or_warn(store, &task);
+        crate::closing::resume_selected_or_warn(store.state_dir(), checkout_root);
     }
 
     Ok(Applied {
@@ -446,7 +446,7 @@ pub fn apply_landed(
     )?;
 
     if first_landing {
-        crate::closing::select_finished_task(store, &task)?;
+        crate::closing::select_finished_task_or_warn(store, &task);
     }
     Ok(TaskLandingReport {
         task_id: task_id.clone(),

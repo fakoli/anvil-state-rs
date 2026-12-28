@@ -1177,7 +1177,7 @@ pub fn run_queued_check_worker(
         );
     }
     // Launch only after releasing the ordinary check slot.
-    crate::closing::resume_selected(store.state_dir(), &source_repo_root)?;
+    crate::closing::resume_selected_or_warn(store.state_dir(), &source_repo_root);
     Ok(())
 }
 
@@ -1759,9 +1759,9 @@ fn finalize_prepared_results(
         let seq = committed_result_seq(&events, &task.task_id, commit_sha);
         record_pr_outcome(true, summaries.len(), seq, pr_updates);
         if task.status != TaskStatus::Done {
-            crate::closing::select_finished_task(store, task)?;
+            crate::closing::select_finished_task_or_warn(store, task);
             if !holds_runner_lock {
-                crate::closing::resume_selected(store.state_dir(), source_repo_dir)?;
+                crate::closing::resume_selected_or_warn(store.state_dir(), source_repo_dir);
             }
         }
         let added_checks = store.list_added_checks(&task.task_id)?;
