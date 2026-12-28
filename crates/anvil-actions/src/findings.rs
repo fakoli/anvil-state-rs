@@ -899,6 +899,22 @@ fn cargo_counted_source_consistent(
     }
 }
 
+fn cargo_pass_source_consistent(
+    target: &str,
+    original_sources: &BTreeMap<String, String>,
+    after_sources: &BTreeMap<String, String>,
+) -> bool {
+    let before: Vec<_> = original_sources
+        .iter()
+        .filter(|(path, _)| Path::new(path.as_str()).ends_with(target))
+        .collect();
+    let after: Vec<_> = after_sources
+        .iter()
+        .filter(|(path, _)| Path::new(path.as_str()).ends_with(target))
+        .collect();
+    !before.is_empty() && before == after
+}
+
 fn cargo_assertion(checkout: &Path, output: &str) -> Option<CountedFailure> {
     let (name, file, line, column) = crate::judge::parse_cargo_failure_location(output)?;
     let target = crate::judge::single_cargo_test_target(output)?;
@@ -1073,7 +1089,18 @@ fn execute_counted_test_once(
             &check_out,
             expected_test,
         );
-        if !cargo_counted_source_consistent(&run, &original_sources) {
+        let source_matches = if run.outcome == CheckOutcomeKind::Passed && expected_test.is_some() {
+            crate::judge::single_cargo_test_target(&plain_combined).is_some_and(|target| {
+                cargo_pass_source_consistent(
+                    target,
+                    &original_sources,
+                    &cargo_source_digests(&workspace.copy_dir),
+                )
+            })
+        } else {
+            cargo_counted_source_consistent(&run, &original_sources)
+        };
+        if !source_matches {
             let reason = "Cargo assertion source changed or was unavailable";
             return CountedTestRunResult {
                 outcome: CheckOutcomeKind::CouldNotRun,

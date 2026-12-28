@@ -314,3 +314,28 @@ fn changed_assertion_source_is_not_credited() -> TestResult {
     assert!(!super::cargo_counted_source_consistent(&original, &missing));
     Ok(())
 }
+
+#[test]
+fn passing_repair_needs_the_same_target_sources() {
+    use super::cargo_pass_source_consistent;
+    use std::collections::BTreeMap;
+
+    let target = "tests/suite.rs";
+    let path = "crates/demo/tests/suite.rs".to_owned();
+    let before = BTreeMap::from([(path.clone(), "original".to_owned())]);
+    let mut after = before.clone();
+    after.insert("tests/other.rs".to_owned(), "unrelated".to_owned());
+    assert!(cargo_pass_source_consistent(target, &before, &after));
+    assert!(!cargo_pass_source_consistent(
+        target,
+        &BTreeMap::new(),
+        &after
+    ));
+    after.insert(target.to_owned(), "extra".to_owned());
+    assert!(!cargo_pass_source_consistent(target, &before, &after));
+    after.remove(target);
+    after.insert(path.clone(), "changed".to_owned());
+    assert!(!cargo_pass_source_consistent(target, &before, &after));
+    after.remove(&path);
+    assert!(!cargo_pass_source_consistent(target, &before, &after));
+}
