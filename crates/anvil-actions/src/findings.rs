@@ -880,6 +880,11 @@ fn judge_isolated_cargo(
         && let Some(failure) = isolated_assertion(checkout, output)
         && let CountedFailure::Assertion { test, .. } = &failure
     {
+        if let Some(expected) = expected_test
+            && expected != test.as_str()
+        {
+            return unavailable("a different Cargo test failed during replay");
+        }
         return CountedTestRunResult {
             output_extract: format!("{ISOLATED_TEST_PREFIX}{test}"),
             counted_failure: Some(failure),

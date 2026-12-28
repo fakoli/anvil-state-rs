@@ -34,6 +34,17 @@ fn assertion_keys_are_stable_and_specific() -> TestResult {
     assert!(first.outcome == CheckOutcomeKind::CheckFailed);
     assert!(first.counted_failure.is_some());
     assert!(first.counted_failure == second.counted_failure);
+    let expected = first
+        .output_extract
+        .strip_prefix(super::ISOLATED_TEST_PREFIX)
+        .ok_or("missing test identity")?;
+    let same = judge_isolated_cargo(
+        root,
+        FAILED_OUTPUT,
+        &check(FAILED_OUTPUT, Some(101)),
+        Some(expected),
+    );
+    assert_eq!(same.outcome, CheckOutcomeKind::CheckFailed);
 
     fs::write(
         root.join("tests/probe.rs"),
@@ -41,6 +52,7 @@ fn assertion_keys_are_stable_and_specific() -> TestResult {
     )?;
     let moved_output = FAILED_OUTPUT.replace("2:5", "3:5");
     let moved = judge_isolated_cargo(root, &moved_output, &check(&moved_output, Some(101)), None);
+    assert!(moved.counted_failure.is_some());
     assert!(first.counted_failure != moved.counted_failure);
 
     fs::write(
@@ -51,7 +63,16 @@ fn assertion_keys_are_stable_and_specific() -> TestResult {
         .replace("'probe'", "'other'")
         .replace("test probe", "test other");
     let other = judge_isolated_cargo(root, &other_output, &check(&other_output, Some(101)), None);
+    assert!(other.counted_failure.is_some());
     assert!(first.counted_failure != other.counted_failure);
+    let replay = judge_isolated_cargo(
+        root,
+        &other_output,
+        &check(&other_output, Some(101)),
+        Some(expected),
+    );
+    assert_eq!(replay.outcome, CheckOutcomeKind::CouldNotRun);
+    assert!(replay.counted_failure.is_none());
 
     Ok(())
 }
@@ -138,11 +159,11 @@ fn pass_credit_requires_named_passing_test() -> TestResult {
     assert!(zero.outcome == CheckOutcomeKind::CouldNotRun);
     assert!(zero.counted_failure.is_none());
 
-    let other_output = "test other ... ok\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n";
+    let other_output = pass_output.replace("test probe", "test other");
     let other = judge_isolated_cargo(
         root,
-        other_output,
-        &check(other_output, Some(0)),
+        &other_output,
+        &check(&other_output, Some(0)),
         Some(expected.as_str()),
     );
     assert!(other.outcome == CheckOutcomeKind::CouldNotRun);
