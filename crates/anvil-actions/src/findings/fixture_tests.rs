@@ -1,0 +1,122 @@
+use super::judge_isolated_cargo;
+use crate::closing::ClosingCheckOutput;
+use anvil_core::{CheckOutcomeKind, sha256_hex};
+use std::fs;
+
+type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+const FAILED_OUTPUT: &str = "test probe ... FAILED\nthread 'probe' (55) panicked at tests/probe.rs:2:5:\nprivate-sentinel\ntest result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n";
+
+fn fixture(source: &str) -> std::io::Result<tempfile::TempDir> {
+    let root = tempfile::tempdir()?;
+    fs::create_dir(root.path().join("tests"))?;
+    fs::write(root.path().join("tests/probe.rs"), source)?;
+    Ok(root)
+}
+
+fn check(output: &str, exit_code: Option<i32>) -> ClosingCheckOutput {
+    ClosingCheckOutput {
+        exit_code,
+        timed_out: false,
+        duration_ms: 10,
+        stdout: output.to_owned(),
+        stderr: String::new(),
+    }
+}
+
+#[test]
+fn assertion_keys_are_stable_and_specific() -> TestResult {
+    let source = "#[test] fn probe() {\n    assert!(false); }\n";
+    let temp = fixture(source)?;
+    let root = temp.path();
+    let first = judge_isolated_cargo(root, FAILED_OUTPUT, &check(FAILED_OUTPUT, Some(101)), None);
+    let second = judge_isolated_cargo(root, FAILED_OUTPUT, &check(FAILED_OUTPUT, Some(101)), None);
+    assert!(first.outcome == CheckOutcomeKind::CheckFailed);
+    assert!(first.counted_failure.is_some());
+    assert!(first.counted_failure == second.counted_failure);
+
+    fs::write(
+        root.join("tests/probe.rs"),
+        "#[test] fn probe() {\n    assert!(true);\n    assert!(false); }\n",
+    )?;
+    let moved_output = FAILED_OUTPUT.replace("2:5", "3:5");
+    let moved = judge_isolated_cargo(root, &moved_output, &check(&moved_output, Some(101)), None);
+    assert!(first.counted_failure != moved.counted_failure);
+
+    fs::write(
+        root.join("tests/probe.rs"),
+        "#[test] fn other() {\n    assert!(false); }\n",
+    )?;
+    let other_output = FAILED_OUTPUT
+        .replace("'probe'", "'other'")
+        .replace("test probe", "test other");
+    let other = judge_isolated_cargo(root, &other_output, &check(&other_output, Some(101)), None);
+    assert!(first.counted_failure != other.counted_failure);
+
+    Ok(())
+}
+
+#[test]
+fn setup_unwrap_is_could_not_run_without_sentinel() -> TestResult {
+    let source = "#[test] fn probe() {\n    None::<()>.unwrap(); }\n";
+    let temp = fixture(source)?;
+    let root = temp.path();
+    let expected = sha256_hex(b"probe");
+    for _ in 0..2 {
+        let result = judge_isolated_cargo(
+            root,
+            FAILED_OUTPUT,
+            &check(FAILED_OUTPUT, Some(101)),
+            Some(expected.as_str()),
+        );
+        assert!(result.outcome == CheckOutcomeKind::CouldNotRun);
+        assert!(result.counted_failure.is_none());
+        assert!(!result.output_extract.contains("private-sentinel"));
+        assert!(!result.reason.contains("private-sentinel"));
+    }
+    Ok(())
+}
+
+#[test]
+fn pass_credit_requires_named_passing_test() -> TestResult {
+    let source = "#[test] fn probe() {\n    assert!(true); }\n";
+    let temp = fixture(source)?;
+    let root = temp.path();
+    let expected = sha256_hex(b"probe");
+    let pass_output = "test probe ... ok\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n";
+    let good = judge_isolated_cargo(
+        root,
+        pass_output,
+        &check(pass_output, Some(0)),
+        Some(expected.as_str()),
+    );
+    assert!(good.outcome == CheckOutcomeKind::Passed);
+
+    let zero_output = "running 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n";
+    let zero = judge_isolated_cargo(
+        root,
+        zero_output,
+        &check(zero_output, Some(0)),
+        Some(expected.as_str()),
+    );
+    assert!(zero.outcome != CheckOutcomeKind::Passed);
+
+    let other_output = "test other ... ok\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n";
+    let other = judge_isolated_cargo(
+        root,
+        other_output,
+        &check(other_output, Some(0)),
+        Some(expected.as_str()),
+    );
+    assert!(other.outcome != CheckOutcomeKind::Passed);
+
+    let timed_check = ClosingCheckOutput {
+        timed_out: true,
+        exit_code: None,
+        ..check(pass_output, None)
+    };
+    let timed = judge_isolated_cargo(root, pass_output, &timed_check, Some(expected.as_str()));
+    assert!(timed.outcome != CheckOutcomeKind::Passed);
+
+    Ok(())
+}

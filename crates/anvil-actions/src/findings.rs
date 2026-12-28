@@ -577,7 +577,14 @@ fn evaluate_one_finding(
 
     // 3. Execute the counted test up to twice on `target_commit`, resetting `copy_dir` between
     //    run 1 and run 2 so side effects never leak across runs (`R008`, `AC1`, `AC2`, `F006`).
-    let run1 = execute_counted_test_once(state_dir, workspace, &parsed_cmd, timeout_secs, config);
+    let run1 = execute_counted_test_once(
+        state_dir,
+        workspace,
+        &parsed_cmd,
+        timeout_secs,
+        config,
+        None,
+    );
     runs.push(ClosingFindingTestRecordedData {
         review_id: review.review_id.clone(),
         finding_id: finding_id.to_owned(),
@@ -593,10 +600,16 @@ fn evaluate_one_finding(
         duration_ms: run1.duration_ms,
     });
 
-    let (status, status_reason) = if run1.counted_failure {
+    let (status, status_reason) = if run1.counted_failure.is_some() {
         reset_copy_dir_to_commit(&workspace.copy_dir, &target_commit)?;
-        let run2 =
-            execute_counted_test_once(state_dir, workspace, &parsed_cmd, timeout_secs, config);
+        let run2 = execute_counted_test_once(
+            state_dir,
+            workspace,
+            &parsed_cmd,
+            timeout_secs,
+            config,
+            None,
+        );
         runs.push(ClosingFindingTestRecordedData {
             review_id: review.review_id.clone(),
             finding_id: finding_id.to_owned(),
@@ -612,8 +625,13 @@ fn evaluate_one_finding(
             duration_ms: run2.duration_ms,
         });
 
-        if run2.counted_failure {
+        if run2.counted_failure == run1.counted_failure {
             (ClosingFindingStatus::Confirmed, None)
+        } else if run2.counted_failure.is_some() {
+            (
+                ClosingFindingStatus::Unconfirmed,
+                Some("the two runs failed at different tests or assertions".to_owned()),
+            )
         } else if run2.outcome == CheckOutcomeKind::Passed {
             (
                 ClosingFindingStatus::Unconfirmed,
@@ -727,7 +745,7 @@ fn verify_requirement_met(
 
     // Reset copy_dir cleanly before every requirement check (`F006`).
     reset_copy_dir_to_commit(&workspace.copy_dir, integrated_commit)?;
-    let run = execute_counted_test_once(state_dir, workspace, &parsed, timeout_secs, config);
+    let run = execute_counted_test_once(state_dir, workspace, &parsed, timeout_secs, config, None);
     if run.outcome == CheckOutcomeKind::Passed && run.test_count.is_some_and(|n| n >= 1) {
         Ok(ClosingRequirementResult {
             requirement_id: req_id.to_owned(),
@@ -749,14 +767,121 @@ fn verify_requirement_met(
     }
 }
 
+#[derive(PartialEq, Eq)]
+enum CountedFailure {
+    Reported,
+    Assertion {
+        test: String,
+        path: String,
+        line: usize,
+        column: usize,
+    },
+}
+
 struct CountedTestRunResult {
     outcome: CheckOutcomeKind,
     exit_code: Option<i32>,
     test_count: Option<u64>,
     output_extract: String,
     duration_ms: u64,
-    counted_failure: bool,
+    counted_failure: Option<CountedFailure>,
     reason: String,
+}
+
+// Keep the test identity for replay without retaining test names, paths or panic text.
+const ISOLATED_TEST_PREFIX: &str = "Isolated Cargo assertion, test SHA-256 ";
+
+fn isolated_assertion(checkout: &Path, output: &str) -> Option<CountedFailure> {
+    let (name, file, line, column) = crate::judge::parse_cargo_failure_location(output)?;
+    validate_safe_relative_test_path(file).ok()?;
+    if !file.ends_with(".rs") || !is_closing_test_path(file) {
+        return None;
+    }
+    ensure_no_symlink_components(checkout, Path::new(file)).ok()?;
+    let source = anvil_core::fs_safe::read_nofollow_regular_file_bounded(
+        &checkout.join(file),
+        MAX_CLOSING_FINDINGS_BYTES,
+    )
+    .ok()?;
+    let row = std::str::from_utf8(&source)
+        .ok()?
+        .lines()
+        .nth(line.checked_sub(1)?)?;
+    let (offset, _) = row.char_indices().nth(column.checked_sub(1)?)?;
+    let expression = &row[offset..];
+    if !["assert!", "assert_eq!", "assert_ne!"]
+        .iter()
+        .any(|prefix| expression.starts_with(prefix))
+    {
+        return None;
+    }
+    Some(CountedFailure::Assertion {
+        test: anvil_core::sha256_hex(name.as_bytes()),
+        path: file.to_owned(),
+        line,
+        column,
+    })
+}
+
+fn judge_isolated_cargo(
+    checkout: &Path,
+    output: &str,
+    check: &crate::closing::ClosingCheckOutput,
+    expected_test: Option<&str>,
+) -> CountedTestRunResult {
+    // A setup panic also reports a failed test. Only credit a source-checked assertion.
+    let count = parse_runner_test_count(TestRunnerKind::CargoTest, output);
+    let failed = parse_runner_failed_test_count(TestRunnerKind::CargoTest, output);
+    let result = |outcome, reason: &str| CountedTestRunResult {
+        outcome,
+        exit_code: check.exit_code,
+        test_count: count,
+        output_extract: reason.to_owned(),
+        duration_ms: check.duration_ms,
+        counted_failure: None,
+        reason: reason.to_owned(),
+    };
+    let unavailable = |reason: &str| result(CheckOutcomeKind::CouldNotRun, reason);
+    if check.timed_out {
+        return unavailable("isolated Cargo test timed out");
+    }
+    if output.contains("kind: ClosingReviewReadOnly") {
+        return unavailable("Anvil refused fixture setup under the closing guard");
+    }
+    if count.is_none_or(|n| n == 0) {
+        return unavailable("isolated Cargo test did not run any counted tests");
+    }
+    if check.exit_code == Some(0)
+        && failed == Some(0)
+        && !output
+            .lines()
+            .any(|line| line.starts_with("test result: FAILED."))
+    {
+        if let Some(expected) = expected_test
+            && !output.lines().any(|line| {
+                line.strip_prefix("test ")
+                    .and_then(|test| test.strip_suffix(" ... ok"))
+                    .is_some_and(|name| anvil_core::sha256_hex(name.as_bytes()) == expected)
+            })
+        {
+            return unavailable("the original failing test did not report a pass");
+        }
+        return result(CheckOutcomeKind::Passed, "isolated Cargo test passed");
+    }
+    if check.exit_code == Some(101)
+        && let Some(failure) = isolated_assertion(checkout, output)
+        && let CountedFailure::Assertion { test, .. } = &failure
+    {
+        return CountedTestRunResult {
+            output_extract: format!("{ISOLATED_TEST_PREFIX}{test}"),
+            counted_failure: Some(failure),
+            ..result(
+                CheckOutcomeKind::CheckFailed,
+                "isolated Cargo assertion failed",
+            )
+        };
+    }
+    unavailable("isolated Cargo failure could not be tied to one test assertion")
 }
 
 fn execute_counted_test_once(
@@ -765,6 +890,7 @@ fn execute_counted_test_once(
     parsed: &ParsedCountedTestCommand,
     timeout_secs: u64,
     config: &ClosingVerificationConfig,
+    expected_test: Option<&str>,
 ) -> CountedTestRunResult {
     if parsed.runner == TestRunnerKind::NodeTest
         && parsed.args.iter().skip(1).any(|file| {
@@ -778,7 +904,7 @@ fn execute_counted_test_once(
             test_count: None,
             output_extract: String::new(),
             duration_ms: 0,
-            counted_failure: false,
+            counted_failure: None,
             reason: "Node test must be a regular file inside the review copy".to_owned(),
         };
     }
@@ -797,7 +923,7 @@ fn execute_counted_test_once(
                     test_count: None,
                     output_extract: sanitize_multiline_output_extract(&detail),
                     duration_ms: 0,
-                    counted_failure: false,
+                    counted_failure: None,
                     reason: format!("test could not start: {detail}"),
                 };
             }
@@ -813,11 +939,15 @@ fn execute_counted_test_once(
         (false, false) => format!("{}\n{}", check_out.stdout, check_out.stderr),
     };
     let plain_combined = strip_ansi_escapes(&combined);
-    let extract = if isolated {
-        "Isolated Cargo test. Raw output discarded.".to_owned()
-    } else {
-        sanitize_multiline_output_extract(&plain_combined)
-    };
+    if isolated || expected_test.is_some() {
+        return judge_isolated_cargo(
+            &workspace.copy_dir,
+            &plain_combined,
+            &check_out,
+            expected_test,
+        );
+    }
+    let extract = sanitize_multiline_output_extract(&plain_combined);
     let lower_stderr = strip_ansi_escapes(&check_out.stderr).to_ascii_lowercase();
 
     if check_out.timed_out {
@@ -827,7 +957,7 @@ fn execute_counted_test_once(
             test_count: None,
             output_extract: extract,
             duration_ms: check_out.duration_ms,
-            counted_failure: false,
+            counted_failure: None,
             reason: format!("test timed out after {timeout_secs}s"),
         };
     }
@@ -845,7 +975,7 @@ fn execute_counted_test_once(
                 test_count: total_count,
                 output_extract: extract,
                 duration_ms: check_out.duration_ms,
-                counted_failure: false,
+                counted_failure: None,
                 reason: "test passed on reviewed commit".to_owned(),
             };
         }
@@ -855,7 +985,7 @@ fn execute_counted_test_once(
             test_count: Some(0),
             output_extract: extract,
             duration_ms: check_out.duration_ms,
-            counted_failure: false,
+            counted_failure: None,
             reason: "test matched no tests".to_owned(),
         };
     }
@@ -871,7 +1001,7 @@ fn execute_counted_test_once(
             test_count: None,
             output_extract: extract,
             duration_ms: check_out.duration_ms,
-            counted_failure: false,
+            counted_failure: None,
             reason: format!("test could not start (exit {:?})", check_out.exit_code),
         };
     }
@@ -885,7 +1015,7 @@ fn execute_counted_test_once(
             test_count: Some(0),
             output_extract: extract,
             duration_ms: check_out.duration_ms,
-            counted_failure: false,
+            counted_failure: None,
             reason: "test matched no tests".to_owned(),
         };
     }
@@ -902,7 +1032,7 @@ fn execute_counted_test_once(
             test_count: total_count.or(Some(failed)),
             output_extract: extract,
             duration_ms: check_out.duration_ms,
-            counted_failure: true,
+            counted_failure: Some(CountedFailure::Reported),
             reason: format!("{failed} test(s) failed"),
         };
     }
@@ -913,7 +1043,7 @@ fn execute_counted_test_once(
         test_count: Some(0),
         output_extract: extract,
         duration_ms: check_out.duration_ms,
-        counted_failure: false,
+        counted_failure: None,
         reason: "test failed to compile or exited without a counted failing test".to_owned(),
     }
 }
@@ -2684,7 +2814,7 @@ pub(crate) fn poll_selected_findings(
                     test_count: Some(0),
                     output_extract: detail.clone(),
                     duration_ms: 0,
-                    counted_failure: false,
+                    counted_failure: None,
                     reason: detail.clone(),
                 };
                 if let Err(_record_err) = record_verification_test_run(
@@ -2998,7 +3128,7 @@ fn verify_finding_on_landed_commit(
                 test_count: Some(0),
                 output_extract: sanitize_untrusted_text(&reason, 2048, "unsupported test command"),
                 duration_ms: 0,
-                counted_failure: false,
+                counted_failure: None,
                 reason,
             };
             record_verification_test_run(
@@ -3085,12 +3215,27 @@ fn verify_finding_on_landed_commit(
         build_dir_cleared: false,
     };
 
+    let expected_test = if parsed_cmd.runner == TestRunnerKind::CargoTest {
+        ctx.store
+            .list_closing_finding_tests(Some(&review.review_id), Some(&finding.finding_id))?
+            .into_iter()
+            .filter(|test| test.phase == ClosingFindingTestPhase::Confirmation)
+            .find_map(|test| {
+                test.output_extract
+                    .strip_prefix(ISOLATED_TEST_PREFIX)
+                    .filter(|hash| hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
+                    .map(str::to_owned)
+            })
+    } else {
+        None
+    };
     let run = execute_counted_test_once(
         ctx.store.state_dir(),
         &workspace,
         &parsed_cmd,
         ctx.config.timeout_secs,
         ctx.config,
+        expected_test.as_deref(),
     );
     record_verification_test_run(
         ctx.store,
@@ -3376,3 +3521,6 @@ fn git_tree_entry_mode(
         })?;
     Ok(mode.to_owned())
 }
+
+#[cfg(test)]
+mod fixture_tests;

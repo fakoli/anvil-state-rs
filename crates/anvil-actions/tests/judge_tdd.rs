@@ -6,11 +6,64 @@ use std::time::Duration;
 
 use anvil_actions::judge::{
     TestRunnerKind, detect_test_runner, judge_single_attempt, judge_with_retry,
-    parse_runner_failed_test_count, parse_runner_test_count,
+    parse_cargo_failure_location, parse_runner_failed_test_count, parse_runner_test_count,
 };
 use anvil_core::verify::{CommandExecution, CommandSpec, LocalCommandRunner};
 use anvil_core::{CheckOutcomeKind, VerifyError};
 use tempfile::TempDir;
+
+const CARGO_SUMMARY_FAILED_ONE: &str = "\ntest result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n";
+
+#[test]
+fn parse_cargo_failure_location_accepts_pid_and_legacy_formats() {
+    let with_pid = format!(
+        "test probe ... FAILED\n---- probe stdout ----\n\nthread 'probe' (723) panicked at crates/ac/tests/x.rs:45:9:\nmessage\n{CARGO_SUMMARY_FAILED_ONE}"
+    );
+    assert_eq!(
+        parse_cargo_failure_location(&with_pid),
+        Some(("probe", "crates/ac/tests/x.rs", 45, 9))
+    );
+    let without_pid = format!(
+        "test module::tests::probe ... FAILED\nthread 'module::tests::probe' panicked at crates/ac/tests/x.rs:45:9:\nmessage\n{CARGO_SUMMARY_FAILED_ONE}"
+    );
+    assert_eq!(
+        parse_cargo_failure_location(&without_pid),
+        Some(("module::tests::probe", "crates/ac/tests/x.rs", 45, 9))
+    );
+    let quoted_legacy = format!(
+        "test probe ... FAILED\nthread 'probe' panicked at 'boom', crates/ac/tests/x.rs:45:9\n{CARGO_SUMMARY_FAILED_ONE}"
+    );
+    assert_eq!(
+        parse_cargo_failure_location(&quoted_legacy),
+        Some(("probe", "crates/ac/tests/x.rs", 45, 9))
+    );
+}
+
+#[test]
+fn parse_cargo_failure_location_refuses_ambiguous_or_mismatched_output() {
+    let failed_zero = "test probe ... FAILED\nthread 'probe' panicked at src/x.rs:1:2:\ntest result: FAILED. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n";
+    assert_eq!(parse_cargo_failure_location(failed_zero), None);
+
+    let duplicate_test = format!(
+        "test probe ... FAILED\ntest probe ... FAILED\nthread 'probe' panicked at src/x.rs:1:2:\n{CARGO_SUMMARY_FAILED_ONE}"
+    );
+    assert_eq!(parse_cargo_failure_location(&duplicate_test), None);
+
+    let duplicate_panic = format!(
+        "test probe ... FAILED\nthread 'probe' panicked at src/x.rs:1:2:\nthread 'probe' panicked at src/x.rs:1:2:\n{CARGO_SUMMARY_FAILED_ONE}"
+    );
+    assert_eq!(parse_cargo_failure_location(&duplicate_panic), None);
+
+    let malformed = format!(
+        "test probe ... FAILED\nthread 'probe' panicked at src/x.rs:one:2:\n{CARGO_SUMMARY_FAILED_ONE}"
+    );
+    assert_eq!(parse_cargo_failure_location(&malformed), None);
+
+    let mismatched = format!(
+        "test probe ... FAILED\nthread 'other' panicked at src/x.rs:1:2:\n{CARGO_SUMMARY_FAILED_ONE}"
+    );
+    assert_eq!(parse_cargo_failure_location(&mismatched), None);
+}
 
 fn exec_ok(stdout: &str, stderr: &str) -> Result<CommandExecution, VerifyError> {
     Ok(CommandExecution {
