@@ -1067,10 +1067,8 @@ fn retain_confirmed_test_commit(
     let ref_name = format!("refs/anvil/closing/{}/{}", review.review_id, finding_id);
     let refspec = format!("{commit_oid}:{ref_name}");
     let fetch_out = git_command(repo_dir)
-        .env("GIT_CONFIG_COUNT", "1")
-        .env("GIT_CONFIG_KEY_0", "uploadpack.allowAnySHA1InWant")
-        .env("GIT_CONFIG_VALUE_0", "true")
         .arg("fetch")
+        .arg(crate::closing::LOCAL_COMMIT_UPLOAD_PACK)
         .arg("--force")
         .arg("--no-tags")
         .arg("--")

@@ -2323,6 +2323,12 @@ fn run_closing_git(
     run_closing_git_os(repo_dir, &os_args, extra_env)
 }
 
+// A reviewer may switch back to the landed tree before reporting a test
+// commit. Git strips client config when spawning a local upload-pack, so
+// allow non-tip objects on that process only. Never interpolate input here.
+pub(crate) const LOCAL_COMMIT_UPLOAD_PACK: &str =
+    "--upload-pack=git -c uploadpack.allowAnySHA1InWant=true upload-pack";
+
 pub(crate) fn materialize_isolated_commit_copy(
     source_repo_dir: &Path,
     copy_dir: &Path,
@@ -2335,13 +2341,9 @@ pub(crate) fn materialize_isolated_commit_copy(
         ))
     })?;
     run_closing_git(copy_dir, &["init", "--quiet"], &[])?;
-    let fetch_env = [
-        ("GIT_CONFIG_COUNT", "1"),
-        ("GIT_CONFIG_KEY_0", "uploadpack.allowAnySHA1InWant"),
-        ("GIT_CONFIG_VALUE_0", "true"),
-    ];
-    let fetch_args: [&OsStr; 8] = [
+    let fetch_args = [
         OsStr::new("fetch"),
+        OsStr::new(LOCAL_COMMIT_UPLOAD_PACK),
         OsStr::new("--quiet"),
         OsStr::new("--no-tags"),
         OsStr::new("--force"),
@@ -2350,7 +2352,7 @@ pub(crate) fn materialize_isolated_commit_copy(
         canonical_source.as_os_str(),
         OsStr::new(integrated_commit),
     ];
-    run_closing_git_os(copy_dir, &fetch_args, &fetch_env)?;
+    run_closing_git_os(copy_dir, &fetch_args, &[])?;
     run_closing_git(
         copy_dir,
         &["checkout", "--quiet", "--force", "--detach", "FETCH_HEAD"],

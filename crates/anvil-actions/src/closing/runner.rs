@@ -228,6 +228,7 @@ pub(super) fn verify_captured(
                 &clean.copy_dir,
                 &[
                     OsStr::new("fetch"),
+                    OsStr::new(LOCAL_COMMIT_UPLOAD_PACK),
                     OsStr::new("--quiet"),
                     OsStr::new("--no-tags"),
                     OsStr::new("--"),

@@ -1998,6 +1998,25 @@ fn failed_qualification_does_not_launch_a_review_or_consume_attempts() {
     }
 }
 
+// Force the legacy Git protocol in a child only. Newer local transports may
+// already permit object IDs that are no longer advertised by a branch.
+#[cfg(unix)]
+#[test]
+fn closing_runner_imports_a_non_tip_test_commit_over_protocol_v0() {
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "closing_runner_keeps_test_commits_until_confirmation_and_routes_once",
+        ])
+        .env("GIT_TEST_PROTOCOL_VERSION", "0")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+        "{output:?}"
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn closing_runner_keeps_test_commits_until_confirmation_and_routes_once() {
@@ -2025,6 +2044,7 @@ fn closing_runner_keeps_test_commits_until_confirmation_and_routes_once() {
         git add tests/test_case.py
         git -c user.name=Review -c user.email=review@example.test commit -qm 'Reproduce issue'
         sha=$(git rev-parse HEAD)
+        git checkout --quiet --detach {}
         echo changed > src/lib.rs
         git config evidence.untrusted yes
         cat > ../findings.json <<EOF
@@ -2033,7 +2053,7 @@ fn closing_runner_keeps_test_commits_until_confirmation_and_routes_once() {
 "findings":[{{"title":"Regression","user_impact":"Fails","test_command":"pytest -q","requirement_id":"R001","test_commit":"$sha"}}]}}
 EOF
     "#,
-            review.prd_id, review.review_id, review.integrated_commit
+            review.integrated_commit, review.prd_id, review.review_id, review.integrated_commit
         ),
     );
     write_stub_executable(
