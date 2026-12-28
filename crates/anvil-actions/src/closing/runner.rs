@@ -381,10 +381,27 @@ mod tests {
     }
 
     #[test]
-    fn owner_config_rejects_relative_explicit_home() {
-        let result = owner_config_from_env(&|key| {
-            (key == anvil_store::ANVIL_RS_HOME_ENV).then(|| OsString::from("relative-home"))
-        });
-        assert!(result.is_err());
+    fn only_missing_owner_config_defaults() -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::tempdir()?;
+        let home = temp.path().canonicalize()?;
+        let env = |key: &str| match key {
+            anvil_store::ANVIL_RS_HOME_ENV => Some(OsString::new()),
+            "HOME" => Some(home.as_os_str().to_owned()),
+            _ => None,
+        };
+        let layer = owner_config_from_env(&env)?;
+        assert!(layer.closing_reviewer.is_none());
+        assert!(layer.closing_fixture_inputs.is_none());
+        let invalid = |key: &str| match key {
+            anvil_store::ANVIL_RS_HOME_ENV => Some(OsString::from("relative-home")),
+            _ => env(key),
+        };
+        assert!(owner_config_from_env(&invalid).is_err());
+
+        let rust_home = home.join(anvil_store::ANVIL_STATE_DIRNAME);
+        std::fs::create_dir_all(&rust_home)?;
+        std::fs::write(rust_home.join("config.yaml"), "closing_reviewer: [")?;
+        assert!(owner_config_from_env(&env).is_err());
+        Ok(())
     }
 }
