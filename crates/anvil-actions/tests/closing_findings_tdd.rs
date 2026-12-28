@@ -794,7 +794,16 @@ fn t003_non_test_file_in_reviewer_commit_reports_path_and_stays_unconfirmed() {
         &ws.copy_dir,
         &["config", "user.email", "reviewer@example.test"],
     );
-    git(&ws.copy_dir, &["add", "tests/repro_tdd.rs", "src/lib.rs"]);
+    for path in [
+        "tests/config.yaml",
+        "Cargo.lock",
+        "README.md",
+        "pytest.ini",
+        "tests/vitest.config.js",
+    ] {
+        fs::write(ws.copy_dir.join(path), "not a test").unwrap();
+    }
+    git(&ws.copy_dir, &["add", "-A"]);
     git(&ws.copy_dir, &["commit", "-m", "sabotage prod code"]);
     let bad_commit = git(&ws.copy_dir, &["rev-parse", "HEAD"]);
 
@@ -838,7 +847,17 @@ fn t003_non_test_file_in_reviewer_commit_reports_path_and_stays_unconfirmed() {
     assert_eq!(v.unconfirmed_count, 1);
     let f = &v.findings[0];
     assert_eq!(f.status, ClosingFindingStatus::Unconfirmed);
-    assert_eq!(f.rejected_non_test_paths, vec!["src/lib.rs".to_owned()]);
+    assert_eq!(
+        f.rejected_non_test_paths,
+        [
+            "Cargo.lock",
+            "README.md",
+            "pytest.ini",
+            "src/lib.rs",
+            "tests/config.yaml",
+            "tests/vitest.config.js"
+        ]
+    );
     assert!(
         f.status_reason.as_deref().unwrap().contains("src/lib.rs"),
         "expected non-test path in reason, got {:?}",

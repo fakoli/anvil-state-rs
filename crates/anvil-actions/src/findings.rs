@@ -379,6 +379,8 @@ pub fn verify_closing_report(
         requirement_results.push(result);
     }
 
+    // A PRD can change while the external commands are running.
+    crate::closing::runner::ensure_current(store, &live_review)?;
     // Commit review completion first and verify `recorded.is_some()` before persisting findings (`F007`).
     let recorded = store.record_closing_review(
         ClosingReviewRecordedData {
@@ -944,6 +946,18 @@ struct TestCommitRejection {
     non_test_paths: Vec<String>,
 }
 
+fn is_closing_test_path(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    let extension = Path::new(name).extension().and_then(|ext| ext.to_str());
+    is_test_or_harness_path(path)
+        && matches!(
+            extension,
+            Some("rs" | "py" | "js" | "mjs" | "cjs" | "ts" | "tsx" | "jsx" | "go")
+        )
+        && !name.contains(".config.")
+        && name != "conftest.py"
+}
+
 fn validate_and_checkout_test_commit(
     copy_dir: &Path,
     review: &ClosingReviewView,
@@ -1014,7 +1028,13 @@ fn validate_and_checkout_test_commit(
 
     let non_test_paths: Vec<String> = touched_paths
         .into_iter()
-        .filter(|path| !is_test_or_harness_path(path))
+        .filter(|path| {
+            !is_closing_test_path(path)
+                || !matches!(
+                    git_tree_entry_mode(copy_dir, raw_commit, path).as_deref(),
+                    Ok("100644" | "100755")
+                )
+        })
         .collect();
     if !non_test_paths.is_empty() {
         return Err(TestCommitRejection {
@@ -1139,7 +1159,7 @@ fn validate_report_header(report: &RawClosingReport, review: &ClosingReviewView)
     None
 }
 
-fn record_rejected_report(
+pub(crate) fn record_rejected_report(
     store: &Store,
     review: &ClosingReviewView,
     omitted_requirements: Vec<String>,
@@ -2373,10 +2393,21 @@ pub fn poll_closing_findings_once_with_config(
     actor: &ActorId,
     now: Timestamp,
 ) -> Result<ClosingFindingWatchReport, Refusal> {
-    crate::require_not_closing_process("closing:watch_findings")?;
+    poll_selected_findings(store, repo_dir, main_ref, config, actor, now, None)
+}
 
+pub(crate) fn poll_selected_findings(
+    store: &Store,
+    repo_dir: &Path,
+    main_ref: &str,
+    config: &ClosingVerificationConfig,
+    actor: &ActorId,
+    now: Timestamp,
+    selected: Option<&PrdId>,
+) -> Result<ClosingFindingWatchReport, Refusal> {
+    crate::require_not_closing_process("closing:watch_findings")?;
     let active_reviews: BTreeMap<String, ClosingReviewView> = store
-        .list_closing_reviews(None)?
+        .list_closing_reviews(selected)?
         .into_iter()
         .filter(|r| r.status != ClosingReviewStatus::Superseded)
         .map(|r| (r.review_id.clone(), r))
@@ -3132,7 +3163,7 @@ fn restore_reviewer_test_files_onto_copy(
 
     for (status, rel_path) in entries {
         validate_safe_relative_test_path(rel_path)?;
-        if !is_test_or_harness_path(rel_path) {
+        if !is_closing_test_path(rel_path) {
             return Err(Refusal::new(RefusalKind::InvalidInput).with_detail(format!(
                 "refusing to restore non-test file `{rel_path}` from reviewer test commit"
             )));
