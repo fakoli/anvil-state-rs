@@ -1366,7 +1366,7 @@ pub fn handle_prd(
                 .or(global.prd.as_deref());
             let prd_id = resolve_target_prd(&store, raw_id)?;
             let actor = resolve_actor(global.actor.as_deref(), "cli:prd")?;
-            let resolved_main_ref = main_ref.unwrap_or_else(|| {
+            let resolved_main_ref = main_ref.clone().unwrap_or_else(|| {
                 anvil_actions::closing::resolve_default_closing_main_ref(&ws.repo_root)
             });
             let outcome = anvil_actions::closing::record_manual_closing_due_outcome(
@@ -1377,10 +1377,28 @@ pub fn handle_prd(
                 &actor,
                 now,
             )?;
+            anvil_actions::closing::select_manual_review(
+                &store,
+                &ws.repo_root,
+                main_ref.as_deref(),
+                &outcome.review,
+            )?;
             let review = outcome.review;
             let text = if outcome.created {
                 format!(
                     "Closing review {} recorded for {} (status={}, rev={}, commit={})",
+                    review.review_id,
+                    review.prd_id,
+                    review.status,
+                    review.approved_revision,
+                    review.integrated_commit
+                )
+            } else if !matches!(
+                review.status,
+                anvil_core::ClosingReviewStatus::Due | anvil_core::ClosingReviewStatus::Running
+            ) {
+                format!(
+                    "Closing review {} already terminal for {} (status={}, rev={}, commit={})",
                     review.review_id,
                     review.prd_id,
                     review.status,

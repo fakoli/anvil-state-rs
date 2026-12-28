@@ -599,10 +599,11 @@ fn plan_parsed_with_expected_revision(
         revisions,
         withdrawals,
         extras,
-        actor,
+        actor.clone(),
         now,
         from_approved_snapshot,
     )?;
+    crate::findings::follow_unavailable_tasks(store, &withdrawn_tasks, &actor, now);
     let mut notices_by_holder: BTreeMap<String, Vec<TaskId>> = BTreeMap::new();
     for (task_id, claim_id) in claim_notices {
         if let Ok(claim) = store.get_claim(&claim_id) {

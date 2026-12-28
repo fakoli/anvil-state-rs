@@ -6214,6 +6214,28 @@ pub(crate) fn list_closing_findings(
     }
 }
 
+/// List linked closing findings for the affected tasks in event order.
+pub(crate) fn list_linked_closing_findings(
+    conn: &Connection,
+    task_ids: &[TaskId],
+) -> Result<Vec<ClosingFindingView>, StoreError> {
+    if !table_exists(conn, "closing_findings")? {
+        return Ok(Vec::new());
+    }
+    let task_ids_json = serde_json::to_string(task_ids)?;
+    let sql = format!(
+        "SELECT {CLOSING_FINDING_COLS} FROM closing_findings
+         WHERE status = 'linked' AND linked_task_id IN (SELECT value FROM json_each(?1))
+         ORDER BY event_seq ASC, finding_id ASC"
+    );
+    collect_rows(
+        conn,
+        &sql,
+        params![task_ids_json],
+        parse_closing_finding_row,
+    )
+}
+
 fn parse_closing_finding_test_row(row: &Row<'_>) -> Result<ClosingFindingTestView, StoreError> {
     let seq_i: i64 = row.get(0)?;
     let review_id: String = row.get(1)?;

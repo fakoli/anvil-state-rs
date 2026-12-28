@@ -50,6 +50,22 @@ fn init_git_repo(dir: &Path) -> String {
         "pub fn add(a: i32, b: i32) -> i32 { a + b }\n",
     )
     .unwrap();
+    fs::create_dir_all(dir.join("tests")).unwrap();
+    for name in [
+        "case.test.mjs",
+        "exit0_fail.test.mjs",
+        "nonzero_zero.test.mjs",
+        "flaky_once.test.mjs",
+        "fail_twice.test.mjs",
+    ] {
+        fs::write(
+            dir.join("tests").join(name),
+            "import test from 'node:test';\ntest('case', () => {});\n",
+        )
+        .unwrap();
+    }
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("case.test.mjs", dir.join("tests/link.test.mjs")).unwrap();
     git(dir, &["add", "."]);
     git(dir, &["commit", "-m", "initial"]);
     git(dir, &["rev-parse", "HEAD"])
@@ -384,6 +400,12 @@ fn t003_confirmed_finding_fails_twice_records_both_runs_retains_commit_and_redac
         &["checkout", "--force", "--detach", &review.integrated_commit],
     );
 
+    // A fresh verification must discard ignored files too.
+    let git_dir = PathBuf::from(git(&ws.copy_dir, &["rev-parse", "--absolute-git-dir"]));
+    fs::create_dir_all(git_dir.join("info")).unwrap();
+    fs::write(git_dir.join("info/exclude"), "run1_leak.tmp\n").unwrap();
+    git(&ws.copy_dir, &["check-ignore", "run1_leak.tmp"]);
+
     // Stub `cargo` that:
     // - emits ANSI color escapes, BEL control byte, and bidi control in failing output (F001)
     // - creates a side-effect file in copy_dir on run 1 and passes if it leaked to run 2 (F006)
@@ -454,21 +476,57 @@ exit 0
     );
 
     let actor = ActorId::new("closing-verifier").unwrap();
-    let verification = verify_closing_report(
-        &store,
+
+    let verify = || {
+        verify_closing_report(
+            &store,
+            &repo,
+            &ws,
+            &review,
+            &report,
+            &ClosingVerificationConfig {
+                timeout_secs: 15,
+                low_priority: false,
+                path_override: Some(path_override.clone()),
+            },
+            &actor,
+            Timestamp::now(),
+        )
+    };
+
+    // A ref at the directory name prevents retaining any test below it.
+    git(&repo, &["update-ref", "refs/anvil/closing", "HEAD"]);
+    assert_eq!(
+        verify().unwrap_err().kind,
+        anvil_actions::RefusalKind::GitCommandFailed
+    );
+    let current = store
+        .current_closing_review(&review.prd_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(current.status, review.status);
+    assert!(
+        store
+            .list_closing_findings(Some(&review.review_id))
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        store
+            .list_closing_finding_tests(Some(&review.review_id), None)
+            .unwrap()
+            .is_empty()
+    );
+
+    git(&repo, &["update-ref", "-d", "refs/anvil/closing"]);
+    // An interrupted attempt may already have retained a different test commit.
+    git(
         &repo,
-        &ws,
-        &review,
-        &report,
-        &ClosingVerificationConfig {
-            timeout_secs: 15,
-            low_priority: false,
-            path_override: Some(path_override.clone()),
-        },
-        &actor,
-        Timestamp::now(),
-    )
-    .unwrap();
+        &["commit", "--allow-empty", "-m", "unrelated sibling"],
+    );
+    let stale_ref = format!("refs/anvil/closing/{0}/{0}-F001", review.review_id);
+    git(&repo, &["update-ref", &stale_ref, "HEAD"]);
+    let verification = verify().unwrap();
 
     assert!(verification.accepted);
     assert_eq!(verification.review_status, ClosingReviewStatus::Completed);
@@ -574,6 +632,10 @@ case "$*" in
     echo "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out"
     exit 0
     ;;
+  *interrupted_case*)
+    echo "test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out"
+    kill -TERM "$$"
+    ;;
   *compile_err*)
     echo "error[E0425]: cannot find value foo in this scope" >&2
     echo "error: could not compile crate due to 1 previous error" >&2
@@ -607,7 +669,8 @@ esac
     { "title": "Flaky", "user_impact": "flaky", "test_command": "cargo test --locked flaky_case" },
     { "title": "Compile error", "user_impact": "broken", "test_command": "cargo test --locked compile_err" },
     { "title": "Zero tests", "user_impact": "none", "test_command": "cargo test --locked zero_tests" },
-    { "title": "Missing runner", "user_impact": "none", "test_command": "pytest -q" }
+    { "title": "Missing runner", "user_impact": "none", "test_command": "pytest -q" },
+    { "title": "Interrupted", "user_impact": "missing", "test_command": "cargo test --locked interrupted_case" }
   ]
 }"#;
 
@@ -630,8 +693,10 @@ esac
 
     assert!(v.accepted);
     assert_eq!(v.confirmed_count, 0);
-    assert_eq!(v.unconfirmed_count, 5);
-    assert_eq!(v.findings.len(), 5);
+    assert_eq!(v.unconfirmed_count, 6);
+    assert_eq!(v.findings.len(), 6);
+    assert_eq!(v.findings[5].runs.len(), 1);
+    assert_eq!(v.findings[5].runs[0].exit_code, None);
 
     // 1. Pass
     assert_eq!(v.findings[0].status, ClosingFindingStatus::Unconfirmed);
@@ -778,7 +843,18 @@ fn t003_non_test_file_in_reviewer_commit_reports_path_and_stays_unconfirmed() {
         &ws.copy_dir,
         &["config", "user.email", "reviewer@example.test"],
     );
-    git(&ws.copy_dir, &["add", "tests/repro_tdd.rs", "src/lib.rs"]);
+    for path in [
+        "tests/config.yaml",
+        "Cargo.lock",
+        "README.md",
+        "pytest.ini",
+        "tests/vitest.config.js",
+        "tests/APP.CONFIG.js",
+        "tests/CONFTest.py",
+    ] {
+        fs::write(ws.copy_dir.join(path), "not a test").unwrap();
+    }
+    git(&ws.copy_dir, &["add", "-A"]);
     git(&ws.copy_dir, &["commit", "-m", "sabotage prod code"]);
     let bad_commit = git(&ws.copy_dir, &["rev-parse", "HEAD"]);
 
@@ -822,7 +898,19 @@ fn t003_non_test_file_in_reviewer_commit_reports_path_and_stays_unconfirmed() {
     assert_eq!(v.unconfirmed_count, 1);
     let f = &v.findings[0];
     assert_eq!(f.status, ClosingFindingStatus::Unconfirmed);
-    assert_eq!(f.rejected_non_test_paths, vec!["src/lib.rs".to_owned()]);
+    assert_eq!(
+        f.rejected_non_test_paths,
+        [
+            "Cargo.lock",
+            "README.md",
+            "pytest.ini",
+            "src/lib.rs",
+            "tests/APP.CONFIG.js",
+            "tests/CONFTest.py",
+            "tests/config.yaml",
+            "tests/vitest.config.js"
+        ]
+    );
     assert!(
         f.status_reason.as_deref().unwrap().contains("src/lib.rs"),
         "expected non-test path in reason, got {:?}",
@@ -953,4 +1041,140 @@ exit 101
     // No work (tasks) created by a bare "not_met" claim without a confirmed failing test.
     let tasks = store.list_tasks().unwrap();
     assert!(tasks.is_empty());
+}
+
+#[test]
+fn node_accepts_only_explicit_relative_files() {
+    let parsed =
+        parse_counted_test_command("node --test ./tests/a.test.mjs b.cjs lib/c.js").unwrap();
+    assert_eq!(
+        parsed.args,
+        ["--test", "./tests/a.test.mjs", "b.cjs", "lib/c.js"]
+    );
+    for command in [
+        "node --test",
+        "NODE --test x.js",
+        "node x.js",
+        "node --test --watch x.js",
+        "node --test x.js --require=setup.js",
+        "node --test --foo.js",
+        "node --test ./-x.js",
+        "node --test foo.json",
+        "node --test foo.js/../x.js",
+        "node --test /tmp/x.js",
+        "node --test C:/x.js",
+        r"node --test a\b.js",
+        "node --test **/x.js",
+        "node --test x.js | tee log",
+        "node --test $(cmd).js",
+        "node --test x.js ''",
+        "node --test 'x y.js'",
+        "node --test x.js\n",
+    ] {
+        assert!(parse_counted_test_command(command).is_err(), "{command}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn node_footers_and_two_run_confirmation() {
+    let dir = tempfile::tempdir().unwrap();
+    let (repo, _state_dir, store, review, ws) = setup_repo_and_workspace(dir.path(), FOUR_REQ_PRD);
+
+    let stub_bin = dir.path().join("bin");
+    fs::create_dir_all(&stub_bin).unwrap();
+    let marker = stub_bin.join("flaky_once.marker");
+    write_stub_executable(
+        &stub_bin,
+        "node",
+        &format!(
+            r#"
+emit() {{ printf '%s\n' '# tests 2' '# suites 0' "$1" "$2" '# cancelled 0' '# skipped 0' '# todo 0' '# duration_ms 1.2'; }}
+FAIL() {{ emit '# pass 0' '# fail 2'; }}
+PASS() {{ emit '# pass 2' '# fail 0'; }}
+case "$*" in
+  "--test tests/case.test.mjs ./tests/fail_twice.test.mjs"|*tests/link.test.mjs*) PASS; exit 0 ;;
+  *tests/exit0_fail.test.mjs*) FAIL; exit 0 ;;
+  *tests/nonzero_zero.test.mjs*) PASS; exit 1 ;;
+  *tests/flaky_once.test.mjs*)
+    if [ -f '{marker}' ]; then PASS; exit 0; fi
+    : > '{marker}'; FAIL; exit 1 ;;
+  *) FAIL; exit 1 ;;
+esac
+"#,
+            marker = marker.display()
+        ),
+    );
+    let path_override = OsString::from(stub_bin.as_os_str());
+
+    let report = r#"{
+  "requirements": [
+    { "req_id": "R001", "status": "met", "test_command": "node --test tests/case.test.mjs ./tests/fail_twice.test.mjs" },
+    { "req_id": "R002", "status": "met", "test_command": "node --test tests/exit0_fail.test.mjs" },
+    { "req_id": "R003", "status": "met", "test_command": "node --test tests/nonzero_zero.test.mjs" },
+    { "req_id": "R004", "status": "met", "test_command": "node --test tests/link.test.mjs" }
+  ],
+  "findings": [
+    { "title": "Exit zero with failures", "user_impact": "x", "test_command": "node --test tests/exit0_fail.test.mjs" },
+    { "title": "Nonzero with zero failures", "user_impact": "x", "test_command": "node --test tests/nonzero_zero.test.mjs" },
+    { "title": "Two failures in one run, then a pass", "user_impact": "x", "test_command": "node --test tests/flaky_once.test.mjs" },
+    { "title": "Fails twice consistently", "user_impact": "x", "test_command": "node --test tests/fail_twice.test.mjs" }
+  ]
+}"#;
+
+    let v = verify_closing_report(
+        &store,
+        &repo,
+        &ws,
+        &review,
+        report,
+        &ClosingVerificationConfig {
+            timeout_secs: 15,
+            low_priority: false,
+            path_override: Some(path_override),
+        },
+        &ActorId::new("closing-verifier").unwrap(),
+        Timestamp::now(),
+    )
+    .unwrap();
+
+    assert!(v.accepted);
+    assert_eq!(v.review_status, ClosingReviewStatus::Completed);
+    assert_eq!(v.shown_requirements_count, 1);
+    assert_eq!(v.not_shown_requirements_count, 3);
+    assert_eq!((v.confirmed_count, v.unconfirmed_count), (1, 3));
+    assert!(
+        v.findings[..3]
+            .iter()
+            .all(|f| f.status == ClosingFindingStatus::Unconfirmed)
+    );
+    assert_eq!(v.findings[2].runs.len(), 2);
+    assert_eq!(v.findings[2].runs[0].outcome, CheckOutcomeKind::CheckFailed);
+    assert_eq!(v.findings[2].runs[0].test_count, Some(2));
+    assert!(marker.exists());
+    let confirmed = &v.findings[3];
+    assert_eq!(confirmed.status, ClosingFindingStatus::Confirmed);
+    assert_eq!(confirmed.runs.len(), 2);
+    assert!(
+        confirmed
+            .runs
+            .iter()
+            .all(|r| r.outcome == CheckOutcomeKind::CheckFailed && r.test_count == Some(2))
+    );
+    assert_eq!(
+        v.requirement_results[0].status,
+        ClosingRequirementStatus::Shown
+    );
+    assert!(
+        v.requirement_results[1..]
+            .iter()
+            .all(|r| r.status == ClosingRequirementStatus::NotShown)
+    );
+    let runs = store
+        .list_closing_finding_tests(
+            Some(review.review_id.as_str()),
+            Some(confirmed.finding_id.as_str()),
+        )
+        .unwrap();
+    assert_eq!(runs.len(), 2);
 }

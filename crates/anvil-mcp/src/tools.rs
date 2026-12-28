@@ -3433,8 +3433,9 @@ pub(crate) fn handle_apply_review_decision(
             params.reviewer.as_deref().or(scope.actor),
             "human:reviewer",
         )?;
-        let report = anvil_actions::apply::apply_landed(
+        let report = anvil_actions::apply::apply_landed_in_workspace(
             &store,
+            &ws.repo_root,
             &task_id,
             params.commit.as_deref(),
             params.rationale.as_deref(),

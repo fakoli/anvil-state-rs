@@ -586,6 +586,7 @@ pub fn dispatch(command: Commands, global: &GlobalOpts) -> Result<CommandOutput,
                 }
                 PrdAction::Managed(action) => {
                     let ws = resolve_workspace_recording_config_notice(global, now)?;
+                    anvil_actions::closing::resume_selected_or_warn(&ws.state_dir, &ws.repo_root);
                     let list = matches!(action, prd::PrdCommand::List);
                     let is_parse = matches!(
                         action,
@@ -652,6 +653,9 @@ pub fn dispatch(command: Commands, global: &GlobalOpts) -> Result<CommandOutput,
         }
         other => {
             let ws = resolve_workspace_recording_config_notice(global, now)?;
+            if !matches!(&other, Commands::Snapshot(_)) {
+                anvil_actions::closing::resume_selected_or_warn(&ws.state_dir, &ws.repo_root);
+            }
             let list = matches!(&other, Commands::List(_));
             let (text, data) = match other {
                 Commands::Status => handle_status(global, &ws, now)?,

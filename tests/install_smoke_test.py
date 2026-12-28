@@ -12,6 +12,7 @@ import tarfile
 import tempfile
 import unittest
 import zipfile
+from unittest import mock
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 SCRIPTS_DIR = REPO_ROOT / "scripts"
@@ -65,6 +66,29 @@ class InstallSmokeTest(unittest.TestCase):
                     fake_bin, root / "out", "../0.1.0", "x86_64-unknown-linux-gnu"
                 )
 
+    def test_remove_readonly_retries_executable_only(self) -> None:
+        exe = os.path.join("install", "anvil-rs.exe")
+        locked = PermissionError("locked")
+        locked.winerror = 32
+        with (
+            mock.patch.object(install_smoke.os, "chmod"),
+            mock.patch.object(install_smoke.time, "monotonic", return_value=0.0) as clock,
+            mock.patch.object(install_smoke.time, "sleep") as sleep,
+        ):
+            remove = mock.Mock(side_effect=[locked, None])
+            install_smoke._remove_readonly(remove, exe, None)
+            self.assertEqual(remove.call_count, 2)
+            sleep.assert_called_once_with(0.05)
+
+            locked.winerror = 5
+            sleep.reset_mock()
+            for path, error, elapsed in [(exe, locked, 2.0), ("other", locked, 0.0), (exe, PermissionError(), 0.0)]:
+                clock.side_effect = [0.0, elapsed]
+                with self.assertRaises(PermissionError) as raised:
+                    install_smoke._remove_readonly(mock.Mock(side_effect=error), path, None)
+                self.assertIs(raised.exception, error)
+                sleep.assert_not_called()
+
     def test_end_to_end_smoke_against_built_binary(self) -> None:
         exe = "anvil-rs.exe" if os.name == "nt" else "anvil-rs"
         env_bin = os.environ.get("ANVIL_RS_TEST_BIN")
@@ -83,6 +107,7 @@ class InstallSmokeTest(unittest.TestCase):
             [sys.executable, str(SCRIPTS_DIR / "install_smoke.py"), "--anvil-bin", str(anvil_bin), "--json"],
             capture_output=True,
             text=True,
+            timeout=300,
             check=False,
         )
         self.assertEqual(proc.returncode, 0, msg=f"stdout={proc.stdout}\nstderr={proc.stderr}")
@@ -93,6 +118,10 @@ class InstallSmokeTest(unittest.TestCase):
         self.assertEqual(len(report["tasks_done"]), 2)
         if os.name == "nt":
             self.assertTrue(report["windows_iex_verified"])
+
+        names = [step["name"] for step in report["steps"]]
+        self.assertLess(names.index("prd_submit"), names.index("prd_git_merge_ff"))
+        self.assertLess(names.index("prd_git_merge_ff"), names.index("anvil_status"))
 
 
 if __name__ == "__main__":

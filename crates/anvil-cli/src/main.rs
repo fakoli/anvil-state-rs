@@ -132,13 +132,15 @@ fn replacement(args: impl Iterator<Item = std::ffi::OsString>) -> Option<&'stati
 /// Pre-clap internal dispatch for the detached background check worker (`CI`, `F07`, `F12`).
 /// Runs outside clap so `registered_commands_match_the_help_groups` stays exact and outside
 /// `dispatch()` so notices are never consumed into `/dev/null`.
-fn try_run_internal_check_worker() -> Option<ExitCode> {
+fn try_run_internal_worker() -> Option<ExitCode> {
     let mut args = std::env::args_os();
     let _bin = args.next()?;
     let first = args.next()?;
-    if first.to_str() != Some("__run-check-worker") {
-        return None;
-    }
+    let closing = match first.to_str()? {
+        "__run-check-worker" => false,
+        "__run-closing-worker" => true,
+        _ => return None,
+    };
     if anvil_actions::is_closing_process() {
         return Some(ExitCode::FAILURE);
     }
@@ -160,6 +162,7 @@ fn try_run_internal_check_worker() -> Option<ExitCode> {
         match flag_str {
             "--state-dir" => state_dir = Some(std::path::PathBuf::from(val)),
             "--cwd" => cwd = Some(std::path::PathBuf::from(val)),
+            _ if closing => return Some(ExitCode::FAILURE),
             "--actor" => actor = val.into_string().ok(),
             "--check-id" => check_id = val.into_string().ok(),
             "--timeout-secs" => {
@@ -185,6 +188,14 @@ fn try_run_internal_check_worker() -> Option<ExitCode> {
     let Ok(mut ws) = crate::workspace::resolve_workspace(&global, None) else {
         return Some(ExitCode::FAILURE);
     };
+    if closing {
+        return Some(
+            match anvil_actions::closing::run_selected_worker(&ws.state_dir, &ws.repo_root) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(_) => ExitCode::FAILURE,
+            },
+        );
+    }
     if let Some(raw_host_id) = host_id {
         let Ok(parsed_host_id) = anvil_core::HostId::new(raw_host_id) else {
             return Some(ExitCode::FAILURE);
@@ -212,7 +223,7 @@ fn try_run_internal_check_worker() -> Option<ExitCode> {
 }
 
 fn main() -> ExitCode {
-    if let Some(code) = try_run_internal_check_worker() {
+    if let Some(code) = try_run_internal_worker() {
         return code;
     }
     let cli = Cli::try_parse().unwrap_or_else(|error| {

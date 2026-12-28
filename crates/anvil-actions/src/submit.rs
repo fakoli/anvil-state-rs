@@ -1176,17 +1176,8 @@ pub fn run_queued_check_worker(
             Timestamp::now().max(now),
         );
     }
-    // Reuse the existing runner after draining task checks (`v0.6-delivery-closing:T001`, `R001`):
-    // perform a non-blocking local landing check without holding `runner.lock` or any task claim.
-    if let Err(err) = crate::closing::record_due_reviews_if_landed(
-        store,
-        &source_repo_root,
-        "main",
-        actor,
-        Timestamp::now().max(now),
-    ) {
-        let _ = err;
-    }
+    // Launch only after releasing the ordinary check slot.
+    crate::closing::resume_selected_or_warn(store.state_dir(), &source_repo_root);
     Ok(())
 }
 
@@ -1767,6 +1758,12 @@ fn finalize_prepared_results(
         }
         let seq = committed_result_seq(&events, &task.task_id, commit_sha);
         record_pr_outcome(true, summaries.len(), seq, pr_updates);
+        if task.status != TaskStatus::Done {
+            crate::closing::select_finished_task_or_warn(store, task);
+            if !holds_runner_lock {
+                crate::closing::resume_selected_or_warn(store.state_dir(), source_repo_dir);
+            }
+        }
         let added_checks = store.list_added_checks(&task.task_id)?;
         return Ok(AutoSubmitOutcome::Done {
             task_id: task.task_id.clone(),
@@ -1836,6 +1833,12 @@ fn finalize_prepared_results(
     // inside `state.lock` before marking `pending_checks` as `Completed` (`F07`).
     let refreshed = store.get_task(&task.task_id)?;
     let (final_status, final_claim_id, final_reason) = if refreshed.status == TaskStatus::Blocked {
+        crate::findings::follow_unavailable_tasks(
+            store,
+            std::slice::from_ref(&task.task_id),
+            actor,
+            now,
+        );
         (
             TaskStatus::Blocked,
             None,
@@ -1996,6 +1999,9 @@ fn spawn_detached_check_worker(
     config: &AnvilConfig,
 ) -> Result<(), Refusal> {
     if let Some(bin) = worker_binary {
+        #[cfg(windows)]
+        let mut cmd = win_custody::Launch::new(bin);
+        #[cfg(not(windows))]
         let mut cmd = Command::new(bin);
         // Pre-clap internal worker dispatch + scrubbed Git env + session via env (`CI`, `F07`, `F12`).
         cmd.arg("__run-check-worker")
@@ -2014,10 +2020,7 @@ fn spawn_detached_check_worker(
             .env_remove("GIT_INDEX_FILE")
             .env_remove("GIT_COMMON_DIR")
             .env_remove("GIT_OBJECT_DIRECTORY")
-            .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
+            .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES");
         if let Some(ref host_id) = config.host_id {
             cmd.arg("--host-id").arg(host_id.as_str());
         }
@@ -2026,24 +2029,10 @@ fn spawn_detached_check_worker(
         } else {
             cmd.env_remove("ANVIL_SESSION_ID");
         }
-        #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt;
-            cmd.process_group(0);
-        }
-        let mut child = cmd.spawn().map_err(|err| {
+        crate::checks::spawn_detached_worker(&mut cmd).map_err(|err| {
             Refusal::new(RefusalKind::IoError)
                 .with_detail(format!("Failed to spawn background check worker: {err}"))
         })?;
-        // Reap the detached child in a lightweight thread so long-lived MCP servers do not leak
-        // `<defunct>` zombies while short-lived CLI processes still exit immediately (`F10`).
-        std::thread::spawn(move || {
-            #[allow(
-                clippy::let_underscore_must_use,
-                reason = "detached reaper thread only prevents zombie processes; worker outcome is recorded in store"
-            )]
-            let _ = child.wait();
-        });
         return Ok(());
     }
 

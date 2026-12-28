@@ -50,7 +50,20 @@ def _remove_readonly(func: Any, path: str, _exc: Any) -> None:
         os.chmod(path, stat.S_IRUSR | stat.S_IWUSR | stat.S_IXUSR)
     except OSError:
         pass
-    func(path)
+    # The closing worker records idle just before Windows releases the executable.
+    deadline = time.monotonic() + 2.0
+    while True:
+        try:
+            func(path)
+            return
+        except PermissionError as exc:
+            if (
+                os.path.basename(path) != "anvil-rs.exe"
+                or getattr(exc, "winerror", None) not in (5, 32)
+                or time.monotonic() >= deadline
+            ):
+                raise
+            time.sleep(0.05)
 
 
 def _remove_tree(path: pathlib.Path) -> None:
@@ -480,10 +493,31 @@ def _run_anvil_workflow(
     if not json.loads(prd_submit.stdout).get("ok"):
         raise SmokeError(f"prd task submit failed: {prd_submit.stdout}")
 
-    status_proc = _run_step(steps, "anvil_status", [anvil, "--actor", "smoke", "--json", "status"], cwd=repo_dir, env=env)
-    status_json = json.loads(status_proc.stdout)
-    if not status_json.get("ok"):
-        raise SmokeError(f"status failed: {status_json}")
+    # Submit must return before landing. Let the worker finish before deleting
+    # the temporary install, since Windows locks the running executable.
+    prd_head_proc = _run_step(steps, "prd_git_rev_parse", ["git", "rev-parse", "HEAD"], cwd=prd_wt, env=env)
+    prd_head = prd_head_proc.stdout.strip()
+    if not prd_head:
+        raise SmokeError("Could not resolve PRD worktree HEAD")
+    _run_step(steps, "prd_git_merge_ff", ["git", "merge", "--ff-only", prd_head], cwd=repo_dir, env=env)
+
+    status_deadline = time.monotonic() + 20.0
+    while True:
+        remaining = status_deadline - time.monotonic()
+        if remaining <= 0:
+            raise SmokeError("Timed out waiting for the PRD closing worker to stop")
+        status_proc = _run_step(
+            steps, "anvil_status", [anvil, "--actor", "smoke", "--json", "status"],
+            cwd=repo_dir, env=env, timeout_secs=max(1, int(remaining)),
+        )
+        status_json = json.loads(status_proc.stdout)
+        if not status_json.get("ok"):
+            raise SmokeError(f"status failed: {status_json}")
+        # Older releases may omit delivery progress.
+        deliveries = (prd.get("delivery") or {} for prd in status_json["data"].get("prds") or [])
+        if not any((delivery.get("progress") or {}).get("runner_running") for delivery in deliveries):
+            break
+        time.sleep(0.2)
     counts = status_json["data"]["task_counts_by_status"]
     if counts.get("done") != 2:
         raise SmokeError(f"Expected 2 done tasks, got status={counts}")

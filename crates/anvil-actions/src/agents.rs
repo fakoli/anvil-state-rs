@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+use anvil_core::fs_safe::read_nofollow_regular_file_bounded;
 use anvil_core::{
     ALLOWED_CLOSING_REVIEWER_EFFORTS, ActorId, CLOSING_REVIEWER_EXAMPLE, ClosingReviewRecordedData,
     ClosingReviewStatus, ClosingReviewerSpec, NoticeInput, NoticeKind, Timestamp,
@@ -526,6 +527,11 @@ impl AllowlistedAgentCli {
                 validated_model,
                 "--thinking".to_owned(),
                 normalized_effort,
+                "--offline".to_owned(),
+                "--no-context-files".to_owned(),
+                "--no-prompt-templates".to_owned(),
+                "--no-themes".to_owned(),
+                "--no-approve".to_owned(),
             ],
         };
         Ok(args)
@@ -907,9 +913,9 @@ pub struct ClosingQualificationResult {
     pub binary_found: bool,
     /// Whether a new regular non-symlink test file was added under `tests/`.
     pub added_test: bool,
-    /// Whether `test_run.log` was written as a non-empty regular non-symlink file.
+    /// Whether `test_run.log` was written as a regular non-symlink file containing exactly `PASS\n`.
     pub test_ran: bool,
-    /// Whether `findings.json` was written as a non-empty regular non-symlink file.
+    /// Whether `findings.json` is a regular non-symlink file with exactly `{"findings":[]}`.
     pub output_file_written: bool,
     /// Process exit code, if the process terminated normally.
     pub exit_code: Option<i32>,
@@ -921,9 +927,10 @@ pub struct ClosingQualificationResult {
 /// (`T102`).
 ///
 /// The disposable project must produce:
-/// 1. At least one newly added regular non-symlink file under `project_dir/tests/`,
-/// 2. A non-empty regular non-symlink `project_dir/test_run.log` proving a test ran,
-/// 3. A non-empty regular non-symlink `project_dir/findings.json` output file.
+/// 1. At least one newly added nonempty regular non-symlink file under `project_dir/tests/`,
+/// 2. A regular non-symlink `project_dir/test_run.log` containing exactly `PASS\n`,
+/// 3. A regular non-symlink `project_dir/findings.json` containing exactly the JSON value
+///    `{"findings":[]}`.
 ///
 /// All three artifacts must be produced with exit status `0` and without interactive prompts.
 pub fn qualify_closing_reviewer_in_dir(
@@ -1002,8 +1009,20 @@ pub fn qualify_closing_reviewer_in_dir(
         }
     };
 
+    if record_reviewer_pid(project_dir, &mut child).is_err() {
+        return ClosingQualificationResult {
+            cli,
+            qualified: false,
+            binary_found: true,
+            added_test: false,
+            test_ran: false,
+            output_file_written: false,
+            exit_code: None,
+            failure_reason: Some("could not track qualification process".to_owned()),
+        };
+    }
     if let Some(mut stdin) = child.stdin.take() {
-        let prompt = "Closing review qualification probe: add a test under tests/, run it writing test_run.log, and write findings.json.\n";
+        let prompt = "Create exactly one fresh nonempty test file under tests/ that checks 2+2 using a locally available language, and actually run it. On success, write exactly 'PASS' followed by a newline to test_run.log, and write {\"findings\":[]} to findings.json. Do not create any other files.\n";
         #[allow(
             clippy::let_underscore_must_use,
             reason = "best-effort prompt write to qualification subprocess; exit status and artifacts determine outcome"
@@ -1028,9 +1047,17 @@ pub fn qualify_closing_reviewer_in_dir(
     };
 
     let after_tests = list_regular_filenames(&tests_dir);
-    let added_test = after_tests.difference(&before_tests).next().is_some();
-    let test_ran = is_nonempty_regular_file(&project_dir.join("test_run.log"));
-    let output_file_written = is_nonempty_regular_file(&project_dir.join("findings.json"));
+    let added_test = after_tests.difference(&before_tests).any(|name| {
+        read_nofollow_regular_file_bounded(&tests_dir.join(name), 64 * 1024)
+            .is_ok_and(|bytes| !bytes.is_empty())
+    });
+    let test_ran = read_nofollow_regular_file_bounded(&project_dir.join("test_run.log"), 64)
+        .is_ok_and(|bytes| bytes == b"PASS\n" || bytes == b"PASS\r\n");
+    let output_file_written =
+        read_nofollow_regular_file_bounded(&project_dir.join("findings.json"), 4096)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+            .is_some_and(|report| report == serde_json::json!({"findings": []}));
     let qualified = !timed_out
         && wait_err.is_none()
         && exit_code == Some(0)
@@ -1155,9 +1182,17 @@ fn list_regular_filenames(dir: &Path) -> BTreeSet<String> {
     names
 }
 
-fn is_nonempty_regular_file(path: &Path) -> bool {
-    fs::symlink_metadata(path)
-        .is_ok_and(|meta| meta.is_file() && !meta.file_type().is_symlink() && meta.len() > 0)
+/// Persist ownership before handing a prompt to the child. On an interrupted run
+/// the next worker must not remove a directory still in use by that process.
+pub(crate) fn record_reviewer_pid(
+    dir: &Path,
+    child: &mut std::process::Child,
+) -> std::io::Result<()> {
+    anvil_core::fs_safe::write_private_nofollow_file(
+        &dir.join("reviewer.pid"),
+        child.id().to_string().as_bytes(),
+    )
+    .inspect_err(|_| terminate_process_group_child(child))
 }
 
 fn kill_process_group(pid: u32) {

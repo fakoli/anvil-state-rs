@@ -169,9 +169,11 @@ Anvil's delivery closing procedure is **shipped** across the CLI, MCP server, an
 
 ### Start once after the last task lands
 
-When every planned task for an approved PRD revision is `done` and its commit has landed on `main`, Anvil automatically records a due closing review (`closing_review_recorded` with `status: "due"`) and schedules one independent closing review of the combined landed commit without an owner prompt. An operator can also trigger the check explicitly with `anvil-rs prd close`. If `closing_reviewer` is unset, Anvil records `not reviewed: no reviewer set` and emits a single setup notice.
+When the last planned task finishes, Anvil records the selected revision and finished tasks in private workspace state. The background worker waits for landing, records `closing_review_recorded` with status `due` and runs the review. The next ordinary CLI command can resume an interrupted selection. A snapshot carries the recorded evidence, without scheduling work on restore. Use `anvil-rs prd close <ID>` to request an older result.
 
-The review binds to `(PRD revision, integrated commit)` and runs inside `<state_dir>/closing-review/` with `ANVIL_RS_CLOSING=1` (causing state-mutating `anvil-rs` commands and hooks to fail closed with `closing_review_read_only`). It holds no task claim, never acquires `<state_dir>/check-runner/runner.lock`, and leaves unrelated builds free to proceed. Authors have **no deferral option**: known failures remain actionable during execution and broken requirements always become high-priority corrective tasks.
+The review binds the PRD revision to its integrated commit. Inside `<state_dir>/closing-review/`, `ANVIL_RS_CLOSING=1` causes state-changing commands and hooks to return `closing_review_read_only`. The worker leaves claims and `<state_dir>/check-runner/runner.lock` free while the configured reviewer and independent checks run. Reviews in one project run serially. A terminal result stays in history.
+
+Qualification requires a new, nonempty regular file under `tests/`, a passing `test_run.log` and a valid `findings.json`. Independent verification accepts explicit JavaScript files with `node --test`. The offline journey uses local substitutes for the reviewer and test program.
 
 ### Six shared delivery states across CLI, MCP, and Web
 
@@ -205,7 +207,7 @@ Once a corrective task is fixed, submitted, and merged to `main`, Anvil re-runs 
 
 ### Worked example: mixed closing review
 
-The end-to-end journey test in [closing_journey_tdd.rs](https://github.com/fakoli/anvil-state-rs/blob/main/crates/anvil-cli/tests/closing_journey_tdd.rs) exercises one complete mixed closing review on an approved PRD with two requirements — `R001` (*Ledger export must flush the trailing record on close*) and `R002` (*Ledger header format remains stable*):
+The [closing_journey_tdd.rs](https://github.com/fakoli/anvil-state-rs/blob/main/crates/anvil-cli/tests/closing_journey_tdd.rs) test covers three ledger requirements. The reviewer finds a missing flush in `R001`, demonstrates a stable header for `R002`, and leaves legacy compatibility in `R003` unshown. Delivery preserves this gap in `requirements_not_shown`.
 
 1. **All tasks land on `main`:** `T001` completes and merges to `main` with a subtle planted fault (`BUG_MISSING_FLUSH`) that ordinary unit checks missed. Delivery state transitions from `waiting_to_land` to `in_review`.
 2. **Independent reviewer runs in isolation:** Anvil launches the configured `closing_reviewer` inside `<state_dir>/closing-review/` with `ANVIL_RS_CLOSING=1` (state-mutating CLI calls fail closed with `closing_review_read_only`). The reviewer inspects the landed tree, writes focused tests, and reports four findings.
@@ -224,7 +226,7 @@ Closing review state enforces four invariants yielding **1 resumable review per 
 | --- | --- |
 | **Duplicate completion notification arrives twice** | Deduplicates by delivery identity `(PRD revision, integrated commit)` so only one review runs per landed commit. |
 | **Missing `closing_reviewer` setting** | Records `not reviewed: no reviewer set` and emits a single notice with the example config line; never auto-succeeds. |
-| **Failed review, unreadable `findings.json`, or 20-minute timeout** | Preserves attempt evidence and retries once automatically; after a second failure, records `not_reviewed` and emits one `closing_review_failed` notice (`0` unverified resolutions). |
+| **Failed launch, unreadable `findings.json` or 20-minute timeout** | Anvil retains the attempt evidence and retries once. A second failure records `not_reviewed` and emits `closing_review_failed`. |
 | **Integrated commit changes** | Preserves prior evidence as historical context, invalidates conclusions tied to the old commit, and requires fresh verification on the new landed commit (`0` unverified resolutions). |
 
 Track one finding per distinct failure even if several tasks mention it. Resolve the original finding only when landed verification of the linked fix demonstrates the required outcome.

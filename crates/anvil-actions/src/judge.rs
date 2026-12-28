@@ -3,7 +3,7 @@
 //! Turns a command execution (or spawn/I/O error) into one of the fixed `R007` codes:
 //! - `Passed` / `PassedFlaky` (`"passed, flaky"` when a first failure passes on immediate `R008` retry)
 //! - `CheckFailed`
-//! - `NoTestsRan` (zero-test detection across `cargo test`, `cargo nextest`, `pytest`, `vitest`, `go test`)
+//! - `NoTestsRan` (zero-test detection across `cargo test`, `cargo nextest`, `pytest`, `vitest`, `go test`, `node --test`)
 //! - `CouldNotRun` (missing executable, disk full, permission/spawn error — work was not judged)
 //! - `TimedOut`
 
@@ -23,6 +23,7 @@ pub enum TestRunnerKind {
     Pytest,
     Vitest,
     GoTest,
+    NodeTest,
 }
 
 /// Structured judgment produced for one check command (`R007`, `R008`).
@@ -48,7 +49,7 @@ pub struct CheckJudgment {
     pub not_judged: bool,
 }
 
-/// Detect whether `command` invokes one of the five known test runners.
+/// Detect whether `command` invokes one of the known test runners.
 #[must_use]
 pub fn detect_test_runner(command: &str) -> Option<TestRunnerKind> {
     let lower = command.to_ascii_lowercase();
@@ -64,6 +65,9 @@ pub fn detect_test_runner(command: &str) -> Option<TestRunnerKind> {
         }
         if a == "cargo" && b == "test" {
             return Some(TestRunnerKind::CargoTest);
+        }
+        if a == "node" && b == "--test" {
+            return Some(TestRunnerKind::NodeTest);
         }
         if a == "go" && b == "test" {
             return Some(TestRunnerKind::GoTest);
@@ -192,27 +196,34 @@ fn judge_execution(command: &str, exec: &CommandExecution) -> CheckJudgment {
     let runner = detect_test_runner(command);
 
     if exec.exit_code == 0 {
-        if let Some(kind) = runner {
-            match parse_runner_test_count(kind, &combined) {
-                Some(0) if !exec.truncated => {
-                    return no_tests_ran_judgment(command, exec.exit_code, extract);
-                }
-                Some(0) => {}
-                Some(count) => {
+        // An ordinary check can pass without countable evidence. Closing verification
+        // separately requires a complete, positive count.
+        let count = match runner {
+            Some(TestRunnerKind::NodeTest) if exec.truncated => None,
+            Some(TestRunnerKind::NodeTest) => match parse_node_summary(&combined) {
+                Some((ran, 0)) => Some(ran),
+                Some(_) => {
                     return CheckJudgment {
-                        outcome: CheckOutcomeKind::Passed,
+                        outcome: CheckOutcomeKind::CheckFailed,
                         command: command.to_owned(),
-                        display_label: CheckOutcomeKind::Passed.display_label().to_owned(),
+                        display_label: CheckOutcomeKind::CheckFailed.display_label().to_owned(),
                         exit_code: Some(0),
                         attempt_count: 1,
-                        test_count: Some(count),
+                        test_count: None,
                         extract,
-                        next_step: None,
+                        next_step: Some(format!(
+                            "Node reported failing tests despite exit code 0. Fix the failure and re-run `{command}`."
+                        )),
                         not_judged: false,
                     };
                 }
-                None => {}
-            }
+                None => None,
+            },
+            Some(kind) => parse_runner_test_count(kind, &combined),
+            None => None,
+        };
+        if count == Some(0) && !exec.truncated {
+            return no_tests_ran_judgment(command, exec.exit_code, extract);
         }
         return CheckJudgment {
             outcome: CheckOutcomeKind::Passed,
@@ -220,7 +231,7 @@ fn judge_execution(command: &str, exec: &CommandExecution) -> CheckJudgment {
             display_label: CheckOutcomeKind::Passed.display_label().to_owned(),
             exit_code: Some(0),
             attempt_count: 1,
-            test_count: None,
+            test_count: count.filter(|&n| n > 0),
             extract,
             next_step: None,
             not_judged: false,
@@ -328,7 +339,7 @@ fn is_missing_executable_output(lower: &str) -> bool {
         || lower.contains("no such subcommand")
 }
 
-/// Parse total executed test count for the five recognized test runners.
+/// Parse total executed test count for recognized test runners.
 /// Returns `Some(0)` when the runner explicitly reports that zero tests ran.
 #[must_use]
 pub fn parse_runner_test_count(runner: TestRunnerKind, output: &str) -> Option<u64> {
@@ -338,10 +349,11 @@ pub fn parse_runner_test_count(runner: TestRunnerKind, output: &str) -> Option<u
         TestRunnerKind::Pytest => parse_pytest_count(output),
         TestRunnerKind::Vitest => parse_vitest_count(output),
         TestRunnerKind::GoTest => parse_go_test_count(output),
+        TestRunnerKind::NodeTest => parse_node_summary(output).map(|(ran, _)| ran),
     }
 }
 
-/// Parse failed test count for the five recognized test runners (`v0.6-delivery-closing:T003`, `R008`).
+/// Parse failed test count for recognized test runners (`v0.6-delivery-closing:T003`, `R008`).
 ///
 /// Returns `Some(n)` with `n >= 1` only when the runner explicitly reported at least one executed
 /// test failing — compile errors, collection errors, and zero-test runs return `None` or `Some(0)`.
@@ -353,7 +365,75 @@ pub fn parse_runner_failed_test_count(runner: TestRunnerKind, output: &str) -> O
         TestRunnerKind::Pytest => parse_pytest_failed_count(output),
         TestRunnerKind::Vitest => parse_vitest_failed_count(output),
         TestRunnerKind::GoTest => parse_go_test_failed_count(output),
+        TestRunnerKind::NodeTest => parse_node_summary(output).map(|(_, failed)| failed),
     }
+}
+
+/// Node's spec and TAP reporters emit the same ordered footer. Ignore test names and
+/// diagnostic output, but never combine fields from different or partial summaries.
+fn parse_node_summary(output: &str) -> Option<(u64, u64)> {
+    const FIELDS: [&str; 8] = [
+        "tests",
+        "suites",
+        "pass",
+        "fail",
+        "cancelled",
+        "skipped",
+        "todo",
+        "duration_ms",
+    ];
+    // Spec prints user diagnostics verbatim, including TAP headers and comments.
+    let is_spec = output.lines().any(|line| line.starts_with("ℹ tests "));
+    // TAP prefixes arbitrary test output with "# ". Only the top-level plan
+    // terminates that stream; nested plans are indented.
+    let mut lines = output.lines();
+    if !is_spec && output.lines().any(|line| line.starts_with("TAP version ")) {
+        lines.find(|line| {
+            line.strip_prefix("1..")
+                .is_some_and(|n| n.parse::<u64>().is_ok())
+        })?;
+    }
+    let mut fields = FIELDS.into_iter();
+    let mut prefix = None;
+    let mut counts = [0u64; 7];
+    let mut values = counts.iter_mut();
+    for line in lines {
+        let mut words = line.split_whitespace();
+        let Some(marker @ ("#" | "ℹ")) = words.next() else {
+            continue;
+        };
+        let Some(key) = words.next() else { continue };
+        if !FIELDS.contains(&key) {
+            continue;
+        }
+        if is_spec && prefix.is_none() && marker == "#" {
+            // A complete TAP footer followed by a spec footer is ambiguous.
+            if key == "duration_ms" {
+                return None;
+            }
+            continue;
+        }
+        if *prefix.get_or_insert(marker) != marker || fields.next()? != key {
+            return None;
+        }
+        let value = words.next()?;
+        if words.next().is_some() || !value.starts_with(|ch: char| ch.is_ascii_digit()) {
+            return None;
+        }
+        if key == "duration_ms" {
+            if !value.parse::<f64>().ok()?.is_finite() {
+                return None;
+            }
+        } else {
+            *values.next()? = value.parse().ok()?;
+        }
+    }
+    let [tests, _, passed, failed, cancelled, skipped, todo] = counts;
+    let ran = passed.checked_add(failed)?;
+    (fields.next().is_none()
+        && cancelled == 0
+        && ran.checked_add(skipped)?.checked_add(todo)? == tests)
+        .then_some((ran, failed))
 }
 
 fn parse_cargo_test_failed_count(output: &str) -> Option<u64> {

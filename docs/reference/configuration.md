@@ -45,7 +45,7 @@ To prevent untrusted repositories from executing arbitrary commands on an operat
 | `worktree_setup_commands` | `list<string>` | Local operator commands executed when a fresh task worktree is created. |
 | `review_command` | `string` | Local operator review command executed on labelled completions (`tests changed` / `check replaced`). |
 | `review_scope` | `labelled \| all` | Controls whether `review_command` runs on labelled tasks (`labelled`, default) or every completion (`all`). |
-| `closing_reviewer` | `string` | Owner-configured closing reviewer (`"<program> <model> <effort>"`). |
+| `closing_reviewer` | `string` | Set `"<program> <model> <effort>"` in the owner config. For example, use `"pi local/demo high"` with a configured local provider. Project settings cannot enable a reviewer. See [Closing review](https://github.com/fakoli/anvil-state-rs/blob/main/docs/closing-review.md) for permitted values and troubleshooting. |
 | `pr_status` | `boolean` | When `true`, posts commit status via the installed `gh` CLI (default `false`). |
 | `server` | `string` | Central Hub server origin (`https://hub.example.test` or loopback `http://127.0.0.1:<port>`); refused in repo-tracked config. |
 | `api_key_file` | `string` | Path to an owner-private (`0600`) Bearer API key file for Central Hub mode; refused in repo-tracked config. |

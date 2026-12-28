@@ -4,7 +4,10 @@ use std::fs;
 use std::io;
 use std::time::Duration;
 
-use anvil_actions::judge::{judge_single_attempt, judge_with_retry};
+use anvil_actions::judge::{
+    TestRunnerKind, detect_test_runner, judge_single_attempt, judge_with_retry,
+    parse_runner_failed_test_count, parse_runner_test_count,
+};
 use anvil_core::verify::{CommandExecution, CommandSpec, LocalCommandRunner};
 use anvil_core::{CheckOutcomeKind, VerifyError};
 use tempfile::TempDir;
@@ -348,6 +351,139 @@ fn f004_truncated_multi_binary_cargo_test_and_truncated_zero_fallback_to_passed(
     );
     assert_eq!(multi_bin_truncated.outcome, CheckOutcomeKind::Passed);
     assert_eq!(multi_bin_truncated.test_count, None);
+}
+
+#[test]
+fn ordinary_node_checks_fall_back_to_exit_status_without_counted_evidence() {
+    let passed = "ℹ tests 2\nℹ suites 0\nℹ pass 2\nℹ fail 0\nℹ cancelled 0\nℹ skipped 0\nℹ todo 0\nℹ duration_ms 1.0\n";
+    let skipped = passed
+        .replace("pass 2", "pass 0")
+        .replace("skipped 0", "skipped 2");
+    let failed = passed
+        .replace("pass 2", "pass 1")
+        .replace("fail 0", "fail 1");
+    for (output, truncated, outcome, count) in [
+        (passed, true, CheckOutcomeKind::Passed, None),
+        ("....\n", false, CheckOutcomeKind::Passed, None),
+        (
+            "ℹ tests 2\nℹ pass 2\n",
+            false,
+            CheckOutcomeKind::Passed,
+            None,
+        ),
+        (passed, false, CheckOutcomeKind::Passed, Some(2)),
+        (&skipped, false, CheckOutcomeKind::NoTestsRan, Some(0)),
+        (&failed, false, CheckOutcomeKind::CheckFailed, None),
+    ] {
+        let mut exec = exec_ok(output, "").unwrap();
+        exec.truncated = truncated;
+        let judged = judge_single_attempt("node --test", &Ok(exec));
+        assert_eq!(
+            (judged.outcome, judged.test_count),
+            (outcome, count),
+            "{output}"
+        );
+    }
+}
+
+#[test]
+fn node_test_detects_node_test_commands() {
+    let cases = [
+        ("node --test", Some(TestRunnerKind::NodeTest)),
+        (
+            "/usr/local/bin/node --test tests/foo.test.js",
+            Some(TestRunnerKind::NodeTest),
+        ),
+        (
+            "node --test --test-reporter=spec",
+            Some(TestRunnerKind::NodeTest),
+        ),
+        ("node script.js", None),
+    ];
+    for (command, expected) in cases {
+        assert_eq!(detect_test_runner(command), expected, "{command}");
+    }
+}
+
+#[test]
+fn node_test_counts_only_pass_and_fail_from_complete_footer() {
+    let cases = [
+        (
+            "# tests 2\nTAP version 13\n✔ works (0.7ms)\nℹ tests 1\nℹ suites 0\nℹ pass 1\nℹ fail 0\nℹ cancelled 0\nℹ skipped 0\nℹ todo 0\nℹ duration_ms 36.17",
+            Some(1),
+            Some(0),
+        ),
+        (
+            "TAP version 13\n# pass 1\n# tests 2\nok 1 - output\n1..1\n# tests 1\n# suites 0\n# pass 1\n# fail 0\n# cancelled 0\n# skipped 0\n# todo 0\n# duration_ms 37.7",
+            Some(1),
+            Some(0),
+        ),
+        (
+            "# tests 3\n# suites 0\n# pass 1\n# fail 1\n# cancelled 0\n# skipped 1\n# todo 0\n# duration_ms 15.1",
+            Some(2),
+            Some(1),
+        ),
+        (
+            "ℹ tests 3\nℹ suites 0\nℹ pass 1\nℹ fail 1\nℹ cancelled 0\nℹ skipped 1\nℹ todo 0\nℹ duration_ms 15.1",
+            Some(2),
+            Some(1),
+        ),
+        (
+            "# tests 4\n# suites 1\n# pass 4\n# fail 0\n# cancelled 0\n# skipped 0\n# todo 0\n# duration_ms 3.2",
+            Some(4),
+            Some(0),
+        ),
+        (
+            "ℹ tests 2\nℹ suites 1\nℹ pass 0\nℹ fail 0\nℹ cancelled 0\nℹ skipped 2\nℹ todo 0\nℹ duration_ms 1.0",
+            Some(0),
+            Some(0),
+        ),
+    ];
+    for (output, count, failed) in cases {
+        assert_eq!(
+            parse_runner_test_count(TestRunnerKind::NodeTest, output),
+            count,
+            "{output}"
+        );
+        assert_eq!(
+            parse_runner_failed_test_count(TestRunnerKind::NodeTest, output),
+            failed,
+            "{output}"
+        );
+    }
+}
+
+#[test]
+fn node_test_rejects_malformed_incomplete_and_conflicting_footers() {
+    let footer = "# tests 1\n# suites 0\n# pass 1\n# fail 0\n# cancelled 0\n# skipped 0\n# todo 0\n# duration_ms 1";
+    for output in [
+        footer.replace("tests 1", "tests 2"),
+        footer
+            .replace("pass 1", "pass 18446744073709551615")
+            .replace("fail 0", "fail 2"),
+        footer
+            .replace("pass 1", "pass 0")
+            .replace("cancelled 0", "cancelled 1"),
+        footer.replace("# pass", "ℹ pass"),
+        footer.replace("suites", "suitez"),
+        footer.replace("\n# duration_ms 1", ""),
+        footer.replace("duration_ms 1", "duration_ms nope"),
+        format!("{footer}\n# duration_ms 1"),
+        format!("{footer}\n{footer}"),
+        format!("{footer}\n{}", footer.replace('#', "ℹ")),
+        format!("TAP version 13\n{footer}"),
+    ] {
+        assert_eq!(
+            parse_runner_test_count(TestRunnerKind::NodeTest, &output),
+            None,
+            "{output}"
+        );
+        assert_eq!(
+            parse_runner_failed_test_count(TestRunnerKind::NodeTest, &output),
+            None,
+            "{output}"
+        );
+    }
 }
 
 #[test]

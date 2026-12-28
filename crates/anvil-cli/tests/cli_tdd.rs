@@ -377,6 +377,15 @@ fn cli_end_to_end_strict_lifecycle_verify_apply_and_replay() {
     assert!(ok, "apply failed: {apply_json}");
     assert_eq!(apply_json["data"]["task_status"], "done");
 
+    // A PRD without source must never start a worker that can race recovery.
+    let closing_waiter_state =
+        anvil_actions::checks::RunnerPaths::for_state_dir(&state_dir).closing_waiter_state_path;
+    assert!(
+        !closing_waiter_state.exists(),
+        "closing-waiter state must not be created: {}",
+        closing_waiter_state.display()
+    );
+
     // Replay must reproduce the entire lifecycle, including the decision.
     let expected_count = fs::read_to_string(state_dir.join("events.jsonl"))
         .unwrap()
@@ -396,10 +405,29 @@ fn cli_end_to_end_strict_lifecycle_verify_apply_and_replay() {
     );
     assert!(ok, "doctor --repair failed: {replay_json}");
     assert_eq!(replay_json["data"]["events_replayed"], expected_count);
+    assert!(!closing_waiter_state.exists(), "replay started a review");
 
     let (ok, task_json) = run_json_in_dir(&repo_dir, &home_dir, &state_dir, &["show", "T001"]);
     assert!(ok, "task show after replay failed: {task_json}");
     assert_eq!(task_json["data"]["status"], "done");
+
+    let (closed, result) = run_json_in_dir(
+        &repo_dir,
+        &home_dir,
+        &state_dir,
+        &["prd", "close", "PRD-001"],
+    );
+    assert!(!closed, "a review needs the approved source: {result}");
+    assert!(
+        result["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("source unavailable"),
+        "{result}"
+    );
+    assert!(!closing_waiter_state.exists());
+    let store = anvil_store::Store::open(&state_dir).unwrap();
+    assert!(store.list_closing_reviews(None).unwrap().is_empty());
 }
 
 fn snapshot_outer_repo_state(

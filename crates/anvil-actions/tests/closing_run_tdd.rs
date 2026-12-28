@@ -36,11 +36,34 @@ use anvil_store::{ParsedPrdSyncMetadata, Store};
 #[cfg(unix)]
 fn write_stub_executable(dir: &Path, name: &str, script_body: &str) {
     use std::os::unix::fs::PermissionsExt;
+    use std::time::{Duration, Instant};
     let path = dir.join(name);
-    fs::write(&path, format!("#!/bin/sh\nset -eu\n{script_body}\n")).unwrap();
-    let mut perms = fs::metadata(&path).unwrap().permissions();
-    perms.set_mode(0o755);
-    fs::set_permissions(&path, perms).unwrap();
+    let script = format!(
+        "#!/bin/sh\nset -eu\nif [ \"${{1:-}}\" = \"--anvil-stub-readiness-probe\" ]; then exit 0; fi\n{script_body}\n"
+    );
+    fs::write(&path, script).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    // A concurrent Git fork can briefly inherit the open writer on Linux.
+    // Probe only the guard, before executing any fixture logic.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        match std::process::Command::new(&path)
+            .arg("--anvil-stub-readiness-probe")
+            .status()
+        {
+            Ok(status) => {
+                assert!(status.success());
+                return;
+            }
+            Err(err)
+                if err.kind() == std::io::ErrorKind::ExecutableFileBusy
+                    && Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(err) => panic!("stub {} failed readiness check: {err}", path.display()),
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -73,7 +96,7 @@ cat >/dev/null
 printf '%s\n' "$@" > argv.log
 mkdir -p tests
 printf 'fn probe_test() {}\n' > tests/closing_probe_test.rs
-printf 'test probe_test ... ok\n' > test_run.log
+printf 'PASS\n' > test_run.log
 printf '{"findings":[]}\n' > findings.json
 "#;
     write_stub_executable(stub_bin.path(), "claude", good_stub);
@@ -1802,4 +1825,407 @@ fn t002_task_check_runs_immediately_during_review_check_without_slot_contention(
     assert_eq!(review_out.exit_code, Some(0));
     assert!(!review_out.timed_out);
     assert!(review_out.stdout.contains("review-ok"));
+}
+
+#[cfg(unix)]
+#[test]
+fn t102_run_due_closing_review_qualifies_pi_launches_twice_and_records_shown_report() {
+    use anvil_actions::closing::{ClosingRunConfig, runner::run_due_closing_review};
+
+    let dir = tempfile::tempdir().unwrap();
+    let (repo, state_dir, store, review, _c1, _c1_tree) =
+        setup_t002_repo_and_due_review(dir.path(), "runner");
+    let stub_bin = dir.path().join("bin");
+    fs::create_dir_all(&stub_bin).unwrap();
+    let argv_log = dir.path().join("argv.log");
+
+    let report = format!(
+        r#"{{"prd_id":"{}","review_id":"{}","integrated_commit":"{}","requirements":[{{"req_id":"R001","status":"met","test_command":"pytest -q"}}],"findings":[]}}"#,
+        review.prd_id.as_str(),
+        review.review_id.as_str(),
+        review.integrated_commit
+    );
+    let pi_stub = format!(
+        r#"test "${{ANVIL_RS_CLOSING:-}}" = "1"
+test -z "${{OPENAI_API_KEY:-}}"
+test -z "${{ANTHROPIC_API_KEY:-}}"
+cat >/dev/null
+printf '%s\n' "$*" >> '{log}'
+if [ ! -f INSTRUCTIONS.md ]; then
+  mkdir -p tests
+  printf '#!/bin/sh\nexit 0\n' > tests/probe.sh
+  printf 'PASS\n' > test_run.log
+  printf '{{"findings":[]}}\n' > findings.json
+  exit 0
+fi
+[ -f APPROVED_PRD.md ] && [ -f COMBINED_DIFF.patch ] && [ -f CONTEXT.md ] && [ -d copy ] && [ -f INSTRUCTIONS.md ] || exit 97
+pytest -q >/dev/null
+printf '%s\n' '{report}' > findings.json
+"#,
+        log = argv_log.display(),
+        report = report,
+    );
+    write_stub_executable(&stub_bin, "pi", &pi_stub);
+    write_stub_executable(&stub_bin, "pytest", "printf '1 passed in 0.01s\\n'\n");
+
+    let path_override =
+        std::env::join_paths([stub_bin.as_path(), Path::new("/usr/bin"), Path::new("/bin")])
+            .unwrap();
+    let parent_env = vec![
+        (OsString::from("PATH"), path_override),
+        (
+            OsString::from("OPENAI_API_KEY"),
+            OsString::from("must-be-absent"),
+        ),
+        (
+            OsString::from("ANTHROPIC_API_KEY"),
+            OsString::from("must-be-absent"),
+        ),
+    ];
+    let actor = ActorId::new("closing-runner").unwrap();
+
+    run_due_closing_review(
+        &store,
+        &repo,
+        &review,
+        Some("pi local/demo high"),
+        &parent_env,
+        &ClosingRunConfig::default(),
+        &actor,
+    )
+    .unwrap();
+
+    let state = store
+        .current_closing_review(&review.prd_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(state.status, ClosingReviewStatus::Completed);
+    assert_eq!(state.requirement_results.len(), 1);
+    let result = &state.requirement_results[0];
+    assert_eq!(result.requirement_id, "R001");
+    assert_eq!(result.test_command.as_deref(), Some("pytest -q"));
+    assert_eq!(result.status, anvil_core::ClosingRequirementStatus::Shown);
+    let argv = fs::read_to_string(argv_log).unwrap();
+    let launches: Vec<_> = argv.lines().collect();
+    assert_eq!(launches.len(), 2);
+    let required = [
+        "--no-approve",
+        "--no-context-files",
+        "--no-extensions",
+        "--no-mcp",
+        "--no-skills",
+        "--no-session",
+        "--offline",
+        "--no-prompt-templates",
+        "--no-themes",
+        "--tools read,bash,edit,write",
+        "--model local/demo",
+        "--thinking high",
+    ];
+    for (index, launch) in launches.iter().enumerate() {
+        for expected in required {
+            assert!(
+                launch.contains(expected),
+                "launch {index} missing {expected}: {launch}"
+            );
+        }
+    }
+
+    let paths = anvil_actions::closing::ClosingReviewPaths::for_state_dir(&state_dir);
+    assert!(!paths.run_dir(&review.review_id).unwrap().exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn failed_qualification_does_not_launch_a_review_or_consume_attempts() {
+    use anvil_actions::closing::{ClosingRunConfig, runner::run_due_closing_review};
+    for (mode, expected) in [
+        ("unset", "no reviewer"),
+        ("unknown", "invalid"),
+        ("missing", "unavailable"),
+        ("no-test", "added test"),
+        ("no-log", "test_run.log"),
+        ("no-output", "findings.json"),
+        ("bad-log", "test_run.log"),
+        ("bad-output", "findings.json"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let (repo, state, store, review, _, _) =
+            setup_t002_repo_and_due_review(dir.path(), "probe");
+        let bin = dir.path().join("bin");
+        fs::create_dir(&bin).unwrap();
+        if mode != "missing" {
+            write_stub_executable(
+                &bin,
+                "pi",
+                &format!(
+                    r#"
+            echo called >> '{log}'
+            test ! -f INSTRUCTIONS.md
+            mkdir tests
+            if test {mode} != no-test; then echo true > tests/probe.sh; fi
+            if test {mode} != no-log; then echo PASS > test_run.log; fi
+            if test {mode} = bad-log; then echo FAIL > test_run.log; fi
+            if test {mode} != no-output; then echo '{{"findings":[]}}' > findings.json; fi
+            if test {mode} = bad-output; then echo '{{}}' > findings.json; fi
+            exit 0
+            "#,
+                    log = bin.join("calls").display()
+                ),
+            );
+        }
+        let path = if mode == "missing" {
+            bin.as_os_str().to_owned()
+        } else {
+            std::env::join_paths([bin.as_path(), Path::new("/bin")]).unwrap()
+        };
+        let setting = match mode {
+            "unset" => None,
+            "unknown" => Some("other local/demo high"),
+            _ => Some("pi local/demo high"),
+        };
+        run_due_closing_review(
+            &store,
+            &repo,
+            &review,
+            setting,
+            &[("PATH".into(), path)],
+            &ClosingRunConfig::default(),
+            &ActorId::new("reviewer").unwrap(),
+        )
+        .unwrap();
+        let record = store
+            .current_closing_review(&review.prd_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(record.status, ClosingReviewStatus::NotReviewed);
+        assert!(
+            record.reason.as_deref().unwrap().contains(expected),
+            "{mode}: {:?}",
+            record.reason
+        );
+        assert!(store.list_closing_review_attempts(None).unwrap().is_empty());
+        assert_eq!(
+            fs::read_to_string(bin.join("calls"))
+                .unwrap_or_default()
+                .lines()
+                .count(),
+            usize::from(!matches!(mode, "unset" | "missing" | "unknown"))
+        );
+        assert!(
+            !state
+                .join("closing-review/runs")
+                .join(&review.review_id)
+                .exists()
+        );
+    }
+}
+
+// Force the legacy Git protocol in a child only. Newer local transports may
+// already permit object IDs that are no longer advertised by a branch.
+#[cfg(unix)]
+#[test]
+fn closing_runner_imports_a_non_tip_test_commit_over_protocol_v0() {
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "closing_runner_keeps_test_commits_until_confirmation_and_routes_once",
+        ])
+        .env("GIT_TEST_PROTOCOL_VERSION", "0")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+        "{output:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn closing_runner_keeps_test_commits_until_confirmation_and_routes_once() {
+    use anvil_actions::closing::{ClosingRunConfig, runner::run_due_closing_review};
+    use anvil_actions::findings::route_confirmed_findings;
+    let dir = tempfile::tempdir().unwrap();
+    let (repo, state, store, review, _, _) = setup_t002_repo_and_due_review(dir.path(), "repro");
+    let planned = store.list_tasks().unwrap().len();
+    let repack = if std::env::var("GIT_TEST_PROTOCOL_VERSION").as_deref() == Ok("0") {
+        "git repack -adq"
+    } else {
+        ":"
+    };
+    let bin = dir.path().join("bin");
+    fs::create_dir(&bin).unwrap();
+    write_stub_executable(
+        &bin,
+        "pi",
+        &format!(
+            r#"
+        cat >/dev/null
+        if test ! -f INSTRUCTIONS.md; then
+            mkdir tests; echo true > tests/probe.sh; echo PASS > test_run.log
+            echo '{{"findings":[]}}' > findings.json
+            exit 0
+        fi
+        mkdir verify
+        echo scratch > verify-build
+        cd copy
+        mkdir tests
+        echo 'def test_case(): assert False' > tests/test_case.py
+        git add tests/test_case.py
+        git -c user.name=Review -c user.email=review@example.test commit -qm 'Reproduce issue'
+        sha=$(git rev-parse HEAD)
+        {repack}
+        git checkout --quiet --detach {}
+        echo changed > src/lib.rs
+        git config evidence.untrusted yes
+        # The coordinator must import test objects without loading reviewer settings.
+        printf '[broken\n' >> .git/config
+        cat > ../findings.json <<EOF
+{{"prd_id":"{}","review_id":"{}","integrated_commit":"{}",
+"requirements":[{{"req_id":"R001","status":"not_met"}}],
+"findings":[{{"title":"Regression","user_impact":"Fails","test_command":"pytest -q","requirement_id":"R001","test_commit":"$sha"}}]}}
+EOF
+    "#,
+            review.integrated_commit, review.prd_id, review.review_id, review.integrated_commit
+        ),
+    );
+    write_stub_executable(
+        &bin,
+        "pytest",
+        r#"
+        test -f tests/test_case.py
+        grep -q 'pub fn v()' src/lib.rs
+        if git config --get evidence.untrusted; then exit 2; fi
+        echo '1 failed in 0.01s'
+        exit 1
+    "#,
+    );
+    let path =
+        std::env::join_paths([bin.as_path(), Path::new("/usr/bin"), Path::new("/bin")]).unwrap();
+    let actor = ActorId::new("closing-review").unwrap();
+    run_due_closing_review(
+        &store,
+        &repo,
+        &review,
+        Some("pi local/demo high"),
+        &[("PATH".into(), path)],
+        &ClosingRunConfig::default(),
+        &actor,
+    )
+    .unwrap();
+    let findings = store
+        .list_closing_findings(Some(&review.review_id))
+        .unwrap();
+    assert_eq!(findings.len(), 1);
+    let finding = &findings[0];
+    let retained = finding.test_commit_ref.as_ref().unwrap();
+    assert!(
+        std::process::Command::new("git")
+            .current_dir(&repo)
+            .args(["cat-file", "-e", &format!("{retained}:tests/test_case.py")])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert_eq!(
+        store
+            .list_closing_finding_tests(Some(&review.review_id), None)
+            .unwrap()
+            .len(),
+        2
+    );
+    assert!(finding.linked_task_id.is_some());
+    route_confirmed_findings(&store, &review.review_id, &actor, Timestamp::now()).unwrap();
+    assert_eq!(store.list_tasks().unwrap().len(), planned + 1);
+    assert!(
+        !state
+            .join("closing-review/runs")
+            .join(&review.review_id)
+            .exists()
+    );
+    assert!(
+        !store
+            .state_dir()
+            .join("closing-review/runs")
+            .join(format!(".verify-{}", review.review_id))
+            .exists()
+    );
+    assert!(!repo.join("tests/test_case.py").exists());
+    assert!(
+        fs::read_to_string(repo.join("src/lib.rs"))
+            .unwrap()
+            .contains("pub fn v()")
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn closing_run_preserves_orphaned_workspace_on_invalid_pid_or_live_reviewer() {
+    use std::os::unix::fs::DirBuilderExt;
+
+    use anvil_actions::closing::{
+        ClosingReviewPaths, ClosingRunConfig, runner::run_due_closing_review,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let (repo, state_dir, store, review, _c1, _c1_tree) =
+        setup_t002_repo_and_due_review(dir.path(), "live-orphan");
+    let paths = ClosingReviewPaths::for_state_dir(&state_dir);
+    let run_dir = paths.run_dir(&review.review_id).unwrap();
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&run_dir)
+        .unwrap();
+
+    let recover = || {
+        run_due_closing_review(
+            &store,
+            &repo,
+            &review,
+            None,
+            &[],
+            &ClosingRunConfig {
+                timeout_secs: 1,
+                ..ClosingRunConfig::default()
+            },
+            &ActorId::new("closing-runner").unwrap(),
+        )
+    };
+    let pid_path = run_dir.join("reviewer.pid");
+    fs::create_dir(&pid_path).unwrap();
+    assert_eq!(
+        recover().unwrap_err().kind,
+        anvil_actions::RefusalKind::IoError
+    );
+    fs::remove_dir(&pid_path).unwrap();
+    for malformed in ["not-a-pid", "0", "4294967295", "12345678901234567"] {
+        fs::write(&pid_path, malformed).unwrap();
+        assert_eq!(
+            recover().unwrap_err().kind,
+            anvil_actions::RefusalKind::IoError
+        );
+        assert_eq!(fs::read_to_string(&pid_path).unwrap(), malformed);
+    }
+
+    let mut child = std::process::Command::new("sleep")
+        .arg("3")
+        .spawn()
+        .unwrap();
+    let pid_text = child.id().to_string();
+    fs::write(&pid_path, &pid_text).unwrap();
+
+    let reaper = std::thread::spawn(move || child.wait().unwrap());
+
+    let result = recover();
+    assert!(reaper.join().unwrap().success());
+
+    let err = result.unwrap_err();
+    assert_eq!(err.kind, anvil_actions::RefusalKind::InvalidInput);
+    assert_eq!(err.detail(), Some("previous reviewer is still active"));
+    assert_eq!(fs::read_to_string(&pid_path).unwrap(), pid_text);
+    assert_eq!(
+        store.current_closing_review(&review.prd_id).unwrap(),
+        Some(review)
+    );
 }

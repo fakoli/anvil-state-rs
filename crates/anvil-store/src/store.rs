@@ -4795,18 +4795,9 @@ impl Store {
         projection::list_unanswered_questions(&conn)
     }
 
-    /// Record or update a delivery closing review (`v0.6-delivery-closing:T101`, `R001`, `R002`).
-    ///
-    /// Returns `Ok(None)` (idempotent no-op) if an active non-superseded review already exists
-    /// for `(data.prd_id, data.result_key)` with a different `review_id` or the exact same status
-    /// and no new requirement results, ensuring restarts and concurrent callers never start a
-    /// second review for one delivered result.
-    pub fn record_closing_review(
-        &self,
-        data: ClosingReviewRecordedData,
-        actor: ActorId,
-        now: Timestamp,
-    ) -> Result<Option<Event>, StoreError> {
+    fn validate_closing_review_recorded_data(
+        data: &ClosingReviewRecordedData,
+    ) -> Result<(), StoreError> {
         validate_safe_text_field("review_id", &data.review_id, 1, 128)?;
         validate_safe_text_field("result_key", &data.result_key, 1, 128)?;
         if data.approved_revision == 0 {
@@ -4842,6 +4833,198 @@ impl Store {
                 validate_safe_text_field("requirement reason", reason, 0, 2048)?;
             }
         }
+        Ok(())
+    }
+
+    fn validate_closing_finding_recorded_data(
+        data: &ClosingFindingRecordedData,
+    ) -> Result<(), StoreError> {
+        validate_safe_text_field("review_id", &data.review_id, 1, 128)?;
+        validate_safe_text_field("finding_id", &data.finding_id, 1, 128)?;
+        validate_safe_text_field("finding title", &data.title, 1, 512)?;
+        validate_safe_text_field("finding user_impact", &data.user_impact, 1, 2048)?;
+        validate_safe_text_field(
+            "finding test_command",
+            &data.test_command,
+            1,
+            MAX_COMMAND_BYTES,
+        )?;
+        if let Some(req_id) = &data.requirement_id {
+            validate_safe_text_field("finding requirement_id", req_id, 1, 128)?;
+        }
+        if let Some(commit_ref) = &data.test_commit_ref {
+            validate_safe_text_field("finding test_commit_ref", commit_ref, 1, 256)?;
+        }
+        if let Some(reason) = &data.status_reason {
+            validate_safe_text_field("finding status_reason", reason, 0, 2048)?;
+        }
+        if let Some(disputed) = &data.disputed_reason {
+            validate_safe_text_field("finding disputed_reason", disputed, 0, 2048)?;
+        }
+        Ok(())
+    }
+
+    fn validate_closing_finding_test_recorded_data(
+        data: &mut ClosingFindingTestRecordedData,
+    ) -> Result<(), StoreError> {
+        validate_safe_text_field("review_id", &data.review_id, 1, 128)?;
+        validate_safe_text_field("finding_id", &data.finding_id, 1, 128)?;
+        if data.run_number == 0 {
+            return Err(StoreError::InvalidCheckResult {
+                reason: "closing finding test run_number must be >= 1".to_owned(),
+            });
+        }
+        validate_safe_oid("commit_sha", &data.commit_sha)?;
+        validate_safe_text_field("finding test command", &data.command, 1, MAX_COMMAND_BYTES)?;
+        validate_safe_multiline_text_field(
+            "finding test output_extract",
+            &data.output_extract,
+            16_384,
+            false,
+        )?;
+        data.output_extract = redact_text(&data.output_extract);
+        Ok(())
+    }
+
+    /// Publish verified results and their evidence in a single batch. A stale
+    /// result returns `false` and writes nothing.
+    pub fn complete_closing_review(
+        &self,
+        data: ClosingReviewRecordedData,
+        mut findings: Vec<(
+            ClosingFindingRecordedData,
+            Vec<ClosingFindingTestRecordedData>,
+        )>,
+        actor: ActorId,
+        now: Timestamp,
+    ) -> Result<bool, StoreError> {
+        use anvil_core::{CheckOutcomeKind, ClosingFindingStatus};
+
+        Self::validate_closing_review_recorded_data(&data)?;
+        if data.status != ClosingReviewStatus::Completed {
+            return Err(StoreError::InvalidCheckResult {
+                reason: "closing report requires Completed status".to_owned(),
+            });
+        }
+        let mut ids = std::collections::BTreeSet::new();
+        for (finding, tests) in &mut findings {
+            Self::validate_closing_finding_recorded_data(finding)?;
+            if finding.prd_id != data.prd_id
+                || finding.review_id != data.review_id
+                || !ids.insert(&finding.finding_id)
+            {
+                return Err(StoreError::InvalidCheckResult {
+                    reason: "duplicate or mismatched finding in closing report".to_owned(),
+                });
+            }
+            if !matches!(
+                finding.status,
+                ClosingFindingStatus::Confirmed | ClosingFindingStatus::Unconfirmed
+            ) {
+                return Err(StoreError::InvalidCheckResult {
+                    reason: "closing report finding must be Confirmed or Unconfirmed".to_owned(),
+                });
+            }
+            for (index, test) in tests.iter_mut().enumerate() {
+                Self::validate_closing_finding_test_recorded_data(test)?;
+                if test.prd_id != data.prd_id
+                    || test.review_id != data.review_id
+                    || test.finding_id != finding.finding_id
+                    || test.phase != anvil_core::ClosingFindingTestPhase::Confirmation
+                    || usize::try_from(test.run_number).ok() != Some(index + 1)
+                {
+                    return Err(StoreError::InvalidCheckResult {
+                        reason: "mismatched confirmation run in closing report".to_owned(),
+                    });
+                }
+            }
+            if finding.status == ClosingFindingStatus::Confirmed {
+                // The verifier retains a Git ref for added tests. Both runs still record
+                // the exact commit OID, never the name of that ref.
+                let same_target = match (tests.as_slice(), &finding.test_commit_ref) {
+                    ([first, second], Some(name)) => {
+                        let expected = format!(
+                            "refs/anvil/closing/{}/{}",
+                            data.review_id, finding.finding_id
+                        );
+                        name == &expected && first.commit_sha == second.commit_sha
+                    }
+                    ([first, second], None) => {
+                        first.commit_sha == data.integrated_commit
+                            && second.commit_sha == data.integrated_commit
+                    }
+                    _ => false,
+                };
+                if !same_target
+                    || tests.iter().any(|test| {
+                        test.command != finding.test_command
+                            || test.outcome != CheckOutcomeKind::CheckFailed
+                            || test.exit_code.is_none_or(|code| code == 0)
+                            || test.test_count.unwrap_or(0) == 0
+                    })
+                {
+                    return Err(StoreError::InvalidCheckResult {
+                        reason: "confirmed finding requires two counted failures on the same command and commit".to_owned(),
+                    });
+                }
+            }
+        }
+        let target_id = data.review_id.clone();
+        self.run_locked_mutation(
+            &actor,
+            "closing_review_completed",
+            &target_id,
+            now,
+            |lock, conn| {
+                let prd = projection::load_prd(conn, &data.prd_id)?;
+                if prd.status != PrdStatus::Approved
+                    || prd.revision != data.approved_revision
+                    || prd.approved_revision != Some(data.approved_revision)
+                {
+                    return Ok(false);
+                }
+                let Some(review) = projection::current_closing_review(conn, &data.prd_id)? else {
+                    return Ok(false);
+                };
+                if review.review_id != data.review_id
+                    || review.approved_revision != data.approved_revision
+                    || !matches!(
+                        review.status,
+                        ClosingReviewStatus::Due | ClosingReviewStatus::Running
+                    )
+                    || review.integrated_commit != data.integrated_commit
+                    || review.result_key != data.result_key
+                {
+                    return Ok(false);
+                }
+                let mut payloads = vec![EventPayload::ClosingReviewRecorded(data)];
+                for (finding, tests) in findings {
+                    payloads.push(EventPayload::ClosingFindingRecorded(finding));
+                    payloads.extend(
+                        tests
+                            .into_iter()
+                            .map(EventPayload::ClosingFindingTestRecorded),
+                    );
+                }
+                self.append_and_project_batch_locked(lock, conn, actor.clone(), now, payloads)?;
+                Ok(true)
+            },
+        )
+    }
+
+    /// Record or update a delivery closing review (`v0.6-delivery-closing:T101`, `R001`, `R002`).
+    ///
+    /// Returns `Ok(None)` (idempotent no-op) if an active non-superseded review already exists
+    /// for `(data.prd_id, data.result_key)` with a different `review_id` or the exact same status
+    /// and no new requirement results, ensuring restarts and concurrent callers never start a
+    /// second review for one delivered result.
+    pub fn record_closing_review(
+        &self,
+        data: ClosingReviewRecordedData,
+        actor: ActorId,
+        now: Timestamp,
+    ) -> Result<Option<Event>, StoreError> {
+        Self::validate_closing_review_recorded_data(&data)?;
         let target_id = data.review_id.clone();
         self.run_locked_mutation(
             &actor,
@@ -4950,28 +5133,7 @@ impl Store {
         actor: ActorId,
         now: Timestamp,
     ) -> Result<Event, StoreError> {
-        validate_safe_text_field("review_id", &data.review_id, 1, 128)?;
-        validate_safe_text_field("finding_id", &data.finding_id, 1, 128)?;
-        validate_safe_text_field("finding title", &data.title, 1, 512)?;
-        validate_safe_text_field("finding user_impact", &data.user_impact, 1, 2048)?;
-        validate_safe_text_field(
-            "finding test_command",
-            &data.test_command,
-            1,
-            MAX_COMMAND_BYTES,
-        )?;
-        if let Some(req_id) = &data.requirement_id {
-            validate_safe_text_field("finding requirement_id", req_id, 1, 128)?;
-        }
-        if let Some(commit_ref) = &data.test_commit_ref {
-            validate_safe_text_field("finding test_commit_ref", commit_ref, 1, 256)?;
-        }
-        if let Some(reason) = &data.status_reason {
-            validate_safe_text_field("finding status_reason", reason, 0, 2048)?;
-        }
-        if let Some(disputed) = &data.disputed_reason {
-            validate_safe_text_field("finding disputed_reason", disputed, 0, 2048)?;
-        }
+        Self::validate_closing_finding_recorded_data(&data)?;
         let target_id = data.finding_id.clone();
         self.run_locked_mutation(
             &actor,
@@ -5006,22 +5168,7 @@ impl Store {
         actor: ActorId,
         now: Timestamp,
     ) -> Result<Event, StoreError> {
-        validate_safe_text_field("review_id", &data.review_id, 1, 128)?;
-        validate_safe_text_field("finding_id", &data.finding_id, 1, 128)?;
-        if data.run_number == 0 {
-            return Err(StoreError::InvalidCheckResult {
-                reason: "closing finding test run_number must be >= 1".to_owned(),
-            });
-        }
-        validate_safe_oid("commit_sha", &data.commit_sha)?;
-        validate_safe_text_field("finding test command", &data.command, 1, MAX_COMMAND_BYTES)?;
-        validate_safe_multiline_text_field(
-            "finding test output_extract",
-            &data.output_extract,
-            16_384,
-            false,
-        )?;
-        data.output_extract = redact_text(&data.output_extract);
+        Self::validate_closing_finding_test_recorded_data(&mut data)?;
         let target_id = data.finding_id.clone();
         self.run_locked_mutation(
             &actor,
@@ -5406,6 +5553,18 @@ impl Store {
     ) -> Result<Vec<ClosingFindingView>, StoreError> {
         let conn = open_store_db(&self.db_path(), false)?;
         projection::list_closing_findings(&conn, review_id)
+    }
+
+    /// List linked closing findings for the given tasks.
+    pub fn list_linked_closing_findings(
+        &self,
+        task_ids: &[TaskId],
+    ) -> Result<Vec<ClosingFindingView>, StoreError> {
+        if task_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let conn = open_store_db(&self.db_path(), false)?;
+        projection::list_linked_closing_findings(&conn, task_ids)
     }
 
     /// List recorded closing finding test runs (optionally filtered by `review_id` and/or `finding_id`).

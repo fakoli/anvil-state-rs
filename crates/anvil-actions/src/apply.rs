@@ -131,7 +131,7 @@ pub fn apply<Export>(
     let acceptance = AcceptanceProof {
         id: proof_id,
         project_id: status.project_id.clone(),
-        prd_id: task.prd_id,
+        prd_id: task.prd_id.clone(),
         task_id: task_id.clone(),
         claim_id: claim_id.clone(),
         decision,
@@ -171,6 +171,8 @@ pub fn apply<Export>(
         let complete_ev = store.complete_task(&task_id, &claim_id, reviewer.clone(), now)?;
         completion_event_id = Some(complete_ev.id);
         final_status = TaskStatus::Done;
+        crate::closing::select_finished_task_or_warn(store, &task);
+        crate::closing::resume_selected_or_warn(store.state_dir(), checkout_root);
     }
 
     Ok(Applied {
@@ -244,8 +246,9 @@ pub fn close_tasks<E>(
         })
         .collect();
     let events = store
-        .transition_tasks_batch(transitions, actor, now)
+        .transition_tasks_batch(transitions, actor.clone(), now)
         .map_err(|error| CloseError::Refused(error.into()))?;
+    crate::findings::follow_unavailable_tasks(store, &resolved, &actor, now);
     Ok(resolved
         .into_iter()
         .zip(events.into_iter().map(|event| event.id))
@@ -378,6 +381,21 @@ pub fn apply_reopen(
     })
 }
 
+/// Record that a `done` task landed and wake the selected work in `repo_root`.
+pub fn apply_landed_in_workspace(
+    store: &Store,
+    repo_root: &Path,
+    task_id: &TaskId,
+    commit_sha: Option<&str>,
+    reason: Option<&str>,
+    actor: &ActorId,
+    now: Timestamp,
+) -> Result<TaskLandingReport, Refusal> {
+    let report = apply_landed(store, task_id, commit_sha, reason, actor, now)?;
+    crate::closing::resume_selected_or_warn(store.state_dir(), repo_root);
+    Ok(report)
+}
+
 /// Explicitly record that a `done` task has landed on `main` (`T008`, `R019`, `apply --landed`).
 pub fn apply_landed(
     store: &Store,
@@ -430,6 +448,7 @@ pub fn apply_landed(
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
 
+    let first_landing = store.list_task_landings(Some(task_id))?.is_empty();
     store.record_task_landed(
         anvil_core::TaskLandedRecordedData {
             task_id: task_id.clone(),
@@ -442,6 +461,9 @@ pub fn apply_landed(
         now,
     )?;
 
+    if first_landing {
+        crate::closing::select_finished_task_or_warn(store, &task);
+    }
     Ok(TaskLandingReport {
         task_id: task_id.clone(),
         landed: true,
