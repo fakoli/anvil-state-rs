@@ -4898,6 +4898,8 @@ impl Store {
         actor: ActorId,
         now: Timestamp,
     ) -> Result<bool, StoreError> {
+        use anvil_core::{CheckOutcomeKind, ClosingFindingStatus};
+
         Self::validate_closing_review_recorded_data(&data)?;
         if data.status != ClosingReviewStatus::Completed {
             return Err(StoreError::InvalidCheckResult {
@@ -4915,6 +4917,14 @@ impl Store {
                     reason: "duplicate or mismatched finding in closing report".to_owned(),
                 });
             }
+            if !matches!(
+                finding.status,
+                ClosingFindingStatus::Confirmed | ClosingFindingStatus::Unconfirmed
+            ) {
+                return Err(StoreError::InvalidCheckResult {
+                    reason: "closing report finding must be Confirmed or Unconfirmed".to_owned(),
+                });
+            }
             for (index, test) in tests.iter_mut().enumerate() {
                 Self::validate_closing_finding_test_recorded_data(test)?;
                 if test.prd_id != data.prd_id
@@ -4925,6 +4935,36 @@ impl Store {
                 {
                     return Err(StoreError::InvalidCheckResult {
                         reason: "mismatched confirmation run in closing report".to_owned(),
+                    });
+                }
+            }
+            if finding.status == ClosingFindingStatus::Confirmed {
+                // The verifier retains a Git ref for added tests. Both runs still record
+                // the exact commit OID, never the name of that ref.
+                let same_target = match (tests.as_slice(), &finding.test_commit_ref) {
+                    ([first, second], Some(name)) => {
+                        let expected = format!(
+                            "refs/anvil/closing/{}/{}",
+                            data.review_id, finding.finding_id
+                        );
+                        name == &expected && first.commit_sha == second.commit_sha
+                    }
+                    ([first, second], None) => {
+                        first.commit_sha == data.integrated_commit
+                            && second.commit_sha == data.integrated_commit
+                    }
+                    _ => false,
+                };
+                if !same_target
+                    || tests.iter().any(|test| {
+                        test.command != finding.test_command
+                            || test.outcome != CheckOutcomeKind::CheckFailed
+                            || test.exit_code.is_none_or(|code| code == 0)
+                            || test.test_count.unwrap_or(0) == 0
+                    })
+                {
+                    return Err(StoreError::InvalidCheckResult {
+                        reason: "confirmed finding requires two counted failures on the same command and commit".to_owned(),
                     });
                 }
             }

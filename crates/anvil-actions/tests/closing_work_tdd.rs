@@ -1107,8 +1107,58 @@ fn interrupted_routing_resumes_after_evidence_is_committed() {
     };
     let publish =
         |findings| store.complete_closing_review(complete.clone(), findings, actor.clone(), now);
+    let run = |run_number| ClosingFindingTestRecordedData {
+        review_id: review_id.clone(),
+        finding_id: finding.finding_id.clone(),
+        prd_id: prd_id.clone(),
+        phase: ClosingFindingTestPhase::Confirmation,
+        run_number,
+        commit_sha: complete.integrated_commit.clone(),
+        command: finding.test_command.clone(),
+        outcome: CheckOutcomeKind::CheckFailed,
+        exit_code: Some(1),
+        test_count: Some(1),
+        output_extract: "1 failed".to_owned(),
+        duration_ms: 12,
+    };
     // Invalid evidence must leave the original due review intact.
-    assert!(publish(vec![(finding.clone(), vec![]), (finding.clone(), vec![])]).is_err());
+    let valid = || (finding.clone(), vec![run(1), run(2)]);
+    assert!(publish(vec![valid(), valid()]).is_err());
+    assert!(publish(vec![(finding.clone(), vec![])]).is_err());
+    assert!(publish(vec![(finding.clone(), vec![run(1)])]).is_err());
+    for invalid in [
+        run(1),
+        ClosingFindingTestRecordedData {
+            outcome: CheckOutcomeKind::Passed,
+            ..run(2)
+        },
+        ClosingFindingTestRecordedData {
+            exit_code: Some(0),
+            ..run(2)
+        },
+        ClosingFindingTestRecordedData {
+            exit_code: None,
+            ..run(2)
+        },
+        ClosingFindingTestRecordedData {
+            test_count: None,
+            ..run(2)
+        },
+        ClosingFindingTestRecordedData {
+            test_count: Some(0),
+            ..run(2)
+        },
+        ClosingFindingTestRecordedData {
+            command: "pytest other.py".into(),
+            ..run(2)
+        },
+        ClosingFindingTestRecordedData {
+            commit_sha: "a".repeat(40),
+            ..run(2)
+        },
+    ] {
+        assert!(publish(vec![(finding.clone(), vec![run(1), invalid])]).is_err());
+    }
     assert_eq!(
         store.current_closing_review(&prd_id).unwrap().unwrap(),
         due_before
@@ -1119,8 +1169,15 @@ fn interrupted_routing_resumes_after_evidence_is_committed() {
             .unwrap()
             .is_empty()
     );
-    assert!(publish(vec![(finding.clone(), vec![])]).unwrap());
-    assert!(!publish(vec![(finding, vec![])]).unwrap());
+    let evidence = || {
+        store
+            .list_closing_finding_tests(Some(&review_id), None)
+            .unwrap()
+    };
+    assert!(evidence().is_empty());
+    assert!(publish(vec![valid()]).unwrap());
+    assert!(!publish(vec![valid()]).unwrap());
+    assert_eq!(evidence().len(), 2);
 
     // The supervisor stopped after verification, before it created the repair task.
     let queue = store.state_dir().join("check-runner");

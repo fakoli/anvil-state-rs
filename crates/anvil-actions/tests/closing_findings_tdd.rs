@@ -632,6 +632,10 @@ case "$*" in
     echo "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out"
     exit 0
     ;;
+  *interrupted_case*)
+    echo "test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out"
+    kill -TERM "$$"
+    ;;
   *compile_err*)
     echo "error[E0425]: cannot find value foo in this scope" >&2
     echo "error: could not compile crate due to 1 previous error" >&2
@@ -665,7 +669,8 @@ esac
     { "title": "Flaky", "user_impact": "flaky", "test_command": "cargo test --locked flaky_case" },
     { "title": "Compile error", "user_impact": "broken", "test_command": "cargo test --locked compile_err" },
     { "title": "Zero tests", "user_impact": "none", "test_command": "cargo test --locked zero_tests" },
-    { "title": "Missing runner", "user_impact": "none", "test_command": "pytest -q" }
+    { "title": "Missing runner", "user_impact": "none", "test_command": "pytest -q" },
+    { "title": "Interrupted", "user_impact": "missing", "test_command": "cargo test --locked interrupted_case" }
   ]
 }"#;
 
@@ -688,8 +693,10 @@ esac
 
     assert!(v.accepted);
     assert_eq!(v.confirmed_count, 0);
-    assert_eq!(v.unconfirmed_count, 5);
-    assert_eq!(v.findings.len(), 5);
+    assert_eq!(v.unconfirmed_count, 6);
+    assert_eq!(v.findings.len(), 6);
+    assert_eq!(v.findings[5].runs.len(), 1);
+    assert_eq!(v.findings[5].runs[0].exit_code, None);
 
     // 1. Pass
     assert_eq!(v.findings[0].status, ClosingFindingStatus::Unconfirmed);

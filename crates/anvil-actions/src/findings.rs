@@ -895,6 +895,8 @@ fn execute_counted_test_once(
     }
 
     if let Some(failed) = failed_count
+        && check_out.exit_code.is_some()
+        && total_count != Some(0)
         && (parsed.runner != TestRunnerKind::NodeTest || check_out.exit_code == Some(1))
         && failed >= 1
     {
