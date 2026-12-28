@@ -1976,9 +1976,20 @@ esac
     }
 
     #[test]
-    fn linked_repair_block_or_revision_withdrawal_immediately_creates_corrective_task() {
+    fn linked_repair_unavailability_creates_one_correction_in_the_original_prd() {
         use anvil_core::TaskStatus;
-        for expected in [TaskStatus::Blocked, TaskStatus::Withdrawn] {
+        enum Case {
+            Blocked,
+            Withdrawn,
+            SubmitRefusal,
+            InterruptedClose,
+        }
+        for case in [
+            Case::Blocked,
+            Case::Withdrawn,
+            Case::SubmitRefusal,
+            Case::InterruptedClose,
+        ] {
             let p = Project::new();
             let origin_sha = p.submit("origin", false);
             p.land("origin", &origin_sha);
@@ -1990,7 +2001,7 @@ esac
                 .unwrap();
             let repair = setup_linked_repair(&p, &store, &review.review_id);
 
-            if expected == TaskStatus::Blocked {
+            let claim_repair = || {
                 p.call(
                     &p.repo,
                     &[
@@ -2000,22 +2011,80 @@ esac
                         repair.as_str(),
                         "--worktree",
                     ],
-                );
-                p.call(
-                    &p.repo,
-                    &[
-                        "--actor",
-                        "test-author",
-                        "release",
-                        repair.as_str(),
-                        "--blocked",
-                        "waiting for inputs",
-                    ],
-                );
-            } else {
-                let plan = fs::read_to_string(p.home.join("repair.md")).unwrap();
-                revise_plan(&p, "repair", &plan.replace("T001", "T002"));
-            }
+                )
+            };
+            let expected = match case {
+                Case::Blocked => {
+                    claim_repair();
+                    p.call(
+                        &p.repo,
+                        &[
+                            "--actor",
+                            "test-author",
+                            "release",
+                            repair.as_str(),
+                            "--blocked",
+                            "waiting for inputs",
+                        ],
+                    );
+                    TaskStatus::Blocked
+                }
+                Case::Withdrawn => {
+                    let plan = fs::read_to_string(p.home.join("repair.md")).unwrap();
+                    revise_plan(&p, "repair", &plan.replace("T001", "T002"));
+                    TaskStatus::Withdrawn
+                }
+                Case::SubmitRefusal => {
+                    let claim = claim_repair();
+                    let tree = PathBuf::from(claim["worktree_path"].as_str().unwrap());
+                    for attempt in 1..=3 {
+                        let (ok, response) = run_cli_json(
+                            &tree,
+                            &p.home,
+                            &p.state,
+                            &[("PATH", &p.path)],
+                            &[
+                                "--actor",
+                                "test-author",
+                                "submit",
+                                repair.as_str(),
+                                "--fresh",
+                                "--wait",
+                                "--add-check",
+                                "false",
+                            ],
+                        );
+                        assert!(!ok, "{response}");
+                        assert_eq!(
+                            store.get_task(&repair).unwrap().status == TaskStatus::Blocked,
+                            attempt == 3
+                        );
+                    }
+                    TaskStatus::Blocked
+                }
+                Case::InterruptedClose => {
+                    // Stop between the durable task change and the action's follow-up.
+                    store
+                        .close_task_with_resolution(
+                            &repair,
+                            anvil_core::ClosureResolution::Cancelled,
+                            "cancelled".to_owned(),
+                            ActorId::new("tester").unwrap(),
+                            Timestamp::now(),
+                        )
+                        .unwrap();
+                    let original = store
+                        .list_closing_findings(Some(&review.review_id))
+                        .unwrap();
+                    assert_eq!(original[0].linked_task_id.as_ref(), Some(&repair));
+                    for _ in 0..2 {
+                        let reply = p.call(&p.repo, &["prd", "close", "origin"]);
+                        assert_eq!(reply["created"], false);
+                        assert_eq!(reply["review_id"], review.review_id);
+                    }
+                    TaskStatus::Closed
+                }
+            };
             assert_eq!(store.get_task(&repair).unwrap().status, expected);
             let findings = store
                 .list_closing_findings(Some(&review.review_id))
@@ -2026,6 +2095,15 @@ esac
             let corrective = store.get_task(linked).unwrap();
             assert!(corrective.closing_review);
             assert_eq!(corrective.prd_id, review.prd_id);
+            assert_eq!(
+                store
+                    .list_tasks_for_prd(&review.prd_id)
+                    .unwrap()
+                    .iter()
+                    .filter(|task| task.closing_review)
+                    .count(),
+                1
+            );
             assert!(!p.waiter().running);
             assert_eq!(
                 fs::read_to_string(p.home.join("calls")).unwrap(),

@@ -1833,6 +1833,12 @@ fn finalize_prepared_results(
     // inside `state.lock` before marking `pending_checks` as `Completed` (`F07`).
     let refreshed = store.get_task(&task.task_id)?;
     let (final_status, final_claim_id, final_reason) = if refreshed.status == TaskStatus::Blocked {
+        crate::findings::follow_unavailable_tasks(
+            store,
+            std::slice::from_ref(&task.task_id),
+            actor,
+            now,
+        );
         (
             TaskStatus::Blocked,
             None,
