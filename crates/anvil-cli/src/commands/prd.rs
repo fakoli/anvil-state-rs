@@ -1456,6 +1456,9 @@ pub fn handle_plan(
     } else {
         anvil_actions::plan::plan_approved(&store, &prd_id, args.qualify, actor, now)?
     };
+    if !withdrawn.is_empty() {
+        anvil_actions::closing::resume_selected_or_warn(&ws.state_dir, &ws.repo_root);
+    }
 
     let managed_path = ws.managed_prd_path(&prd_id);
     let mut text = format!(

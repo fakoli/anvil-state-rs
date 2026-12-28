@@ -3354,6 +3354,7 @@ pub(crate) fn handle_apply_review_decision(
                 }
             }
         })?;
+        anvil_actions::closing::resume_selected_or_warn(&ws.state_dir, &ws.repo_root);
         let closed: Vec<_> = results
             .into_iter()
             .map(|(task_id, event_id)| {

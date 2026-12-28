@@ -249,6 +249,7 @@ pub fn close_tasks<E>(
         .transition_tasks_batch(transitions, actor.clone(), now)
         .map_err(|error| CloseError::Refused(error.into()))?;
     crate::findings::follow_unavailable_tasks(store, &resolved, &actor, now);
+    crate::closing::select_after_close_or_withdrawal(store, &resolved);
     Ok(resolved
         .into_iter()
         .zip(events.into_iter().map(|event| event.id))

@@ -2314,6 +2314,7 @@ fn handle_batch_close(
             }
         }
     })?;
+    anvil_actions::closing::resume_selected_or_warn(&ws.state_dir, &ws.repo_root);
     let closed:Vec<_>=results.into_iter().map(|(task_id,event_id)|json!({
         "task_id":task_id,"event_id":event_id,"status":TaskStatus::Closed,"reason":reason.trim(),
     })).collect();

@@ -763,6 +763,29 @@ pub fn resume_selected_or_warn(state_dir: &Path, repo_dir: &Path) {
     }
 }
 
+/// Closing or withdrawing the last pending sibling can leave only completed tasks.
+pub(crate) fn select_after_close_or_withdrawal(store: &Store, retired: &[TaskId]) {
+    let mut seen = BTreeSet::new();
+    for id in retired {
+        match store.get_task(id) {
+            Ok(task)
+                if !task.unplanned && !task.closing_review && seen.insert(task.prd_id.clone()) =>
+            {
+                select_finished_task_or_warn(store, &task);
+            }
+            Ok(_) => {}
+            Err(error) => warn_background_failure(
+                store.state_dir(),
+                format!(
+                    "Could not check closing eligibility after closing or withdrawing {id} ({}).",
+                    Refusal::from(error).code()
+                ),
+                "Run anvil-rs prd close ID after landing.".to_owned(),
+            ),
+        }
+    }
+}
+
 fn select_finished_task(store: &Store, task: &anvil_store::TaskView) -> Result<(), Refusal> {
     let existing = store.current_closing_review(&task.prd_id)?;
     if existing.is_none() && !task.unplanned && !task.closing_review {
