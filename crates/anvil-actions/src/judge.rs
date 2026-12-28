@@ -451,6 +451,31 @@ fn parse_cargo_test_failed_count(output: &str) -> Option<u64> {
     saw_marker.then_some(failed)
 }
 
+pub(crate) fn single_cargo_test_target(output: &str) -> Option<&str> {
+    let mut target = None;
+    let mut results = 0usize;
+    for line in output.lines() {
+        let line = line.trim_start();
+        if let Some(rest) = line.strip_prefix("Running ") {
+            if target.is_some() {
+                return None;
+            }
+            let (path, executable) = rest.split_once(" (")?;
+            let executable = executable.strip_suffix(')')?;
+            if !path.ends_with(".rs") || path.starts_with('/') || executable.trim().is_empty() {
+                return None;
+            }
+            target = Some(path);
+        } else if line.starts_with("test result:") {
+            results += 1;
+            if results > 1 {
+                return None;
+            }
+        }
+    }
+    (results == 1).then_some(target?)
+}
+
 /// Locate the sole failing Cargo test and its unambiguous panic location.
 #[must_use]
 pub fn parse_cargo_failure_location(output: &str) -> Option<(&str, &str, usize, usize)> {

@@ -791,10 +791,15 @@ struct CountedTestRunResult {
 // Keep the test identity for replay without retaining test names, paths or panic text.
 const ISOLATED_TEST_PREFIX: &str = "Isolated Cargo assertion, test SHA-256 ";
 
+fn cargo_test_identity(target: &str, name: &str) -> String {
+    anvil_core::sha256_hex(format!("{target}\0{name}").as_bytes())
+}
+
 fn isolated_assertion(checkout: &Path, output: &str) -> Option<CountedFailure> {
     let (name, file, line, column) = crate::judge::parse_cargo_failure_location(output)?;
+    let target = crate::judge::single_cargo_test_target(output)?;
     validate_safe_relative_test_path(file).ok()?;
-    if !file.ends_with(".rs") || !is_closing_test_path(file) {
+    if !Path::new(file).ends_with(target) || !is_closing_test_path(file) {
         return None;
     }
     ensure_no_symlink_components(checkout, Path::new(file)).ok()?;
@@ -816,7 +821,7 @@ fn isolated_assertion(checkout: &Path, output: &str) -> Option<CountedFailure> {
         return None;
     }
     Some(CountedFailure::Assertion {
-        test: anvil_core::sha256_hex(name.as_bytes()),
+        test: cargo_test_identity(target, name),
         path: file.to_owned(),
         line,
         column,
@@ -857,14 +862,17 @@ fn judge_isolated_cargo(
             .lines()
             .any(|line| line.starts_with("test result: FAILED."))
     {
-        if let Some(expected) = expected_test
-            && !output.lines().any(|line| {
+        if let Some(expected) = expected_test {
+            let Some(target) = crate::judge::single_cargo_test_target(output) else {
+                return unavailable("the original test needs one identifiable Cargo test target");
+            };
+            if !output.lines().any(|line| {
                 line.strip_prefix("test ")
                     .and_then(|test| test.strip_suffix(" ... ok"))
-                    .is_some_and(|name| anvil_core::sha256_hex(name.as_bytes()) == expected)
-            })
-        {
-            return unavailable("the original failing test did not report a pass");
+                    .is_some_and(|name| cargo_test_identity(target, name) == expected)
+            }) {
+                return unavailable("the original failing test did not report a pass");
+            }
         }
         return result(CheckOutcomeKind::Passed, "isolated Cargo test passed");
     }
@@ -939,6 +947,7 @@ fn execute_counted_test_once(
         (false, false) => format!("{}\n{}", check_out.stdout, check_out.stderr),
     };
     let plain_combined = strip_ansi_escapes(&combined);
+    // An owner may have disabled fixtures since confirmation. Still check the saved identity.
     if isolated || expected_test.is_some() {
         return judge_isolated_cargo(
             &workspace.copy_dir,
