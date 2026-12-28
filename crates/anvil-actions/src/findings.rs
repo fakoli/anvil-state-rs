@@ -809,7 +809,9 @@ fn cargo_assertion(checkout: &Path, output: &str) -> Option<CountedFailure> {
     let target = crate::judge::single_cargo_test_target(output)?;
     // Cargo reports native separators. Keep the shared repository path check strict.
     #[cfg(windows)]
-    let file = &*file.replace('\\', "/");
+    let normalized_file = file.replace('\\', "/");
+    #[cfg(windows)]
+    let file = normalized_file.as_str();
     validate_safe_relative_test_path(file).ok()?;
     if !Path::new(file).ends_with(target) || !is_closing_test_path(file) {
         return None;
