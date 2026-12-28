@@ -50,7 +50,20 @@ def _remove_readonly(func: Any, path: str, _exc: Any) -> None:
         os.chmod(path, stat.S_IRUSR | stat.S_IWUSR | stat.S_IXUSR)
     except OSError:
         pass
-    func(path)
+    # The closing worker records idle just before Windows releases the executable.
+    deadline = time.monotonic() + 2.0
+    while True:
+        try:
+            func(path)
+            return
+        except PermissionError as exc:
+            if (
+                os.path.basename(path) != "anvil-rs.exe"
+                or getattr(exc, "winerror", None) not in (5, 32)
+                or time.monotonic() >= deadline
+            ):
+                raise
+            time.sleep(0.05)
 
 
 def _remove_tree(path: pathlib.Path) -> None:
