@@ -2076,6 +2076,12 @@ impl ClosingReviewPaths {
         validate_closing_review_id(review_id)?;
         Ok(self.runs_dir.join(review_id))
     }
+
+    // A leading dot cannot occur at the start of a valid review ID.
+    fn verification_dir(&self, review_id: &str) -> Result<PathBuf, Refusal> {
+        validate_closing_review_id(review_id)?;
+        Ok(self.runs_dir.join(format!(".verify-{review_id}")))
+    }
 }
 
 /// Configuration for preparing an isolated closing-review workspace (`T103`, `R004`, `R005`).
@@ -2160,32 +2166,27 @@ pub fn cleanup_closing_review_workspace(
     crate::require_not_closing_process("closing:cleanup")?;
     let paths = ClosingReviewPaths::for_state_dir(state_dir);
     let run_dir = paths.run_dir(review_id)?;
-    ensure_not_symlink(&paths.root_dir).map_err(|err| {
-        Refusal::new(RefusalKind::IoError)
-            .with_detail(format!("closing root {}: {err}", paths.root_dir.display()))
-    })?;
-    ensure_not_symlink(&paths.runs_dir).map_err(|err| {
-        Refusal::new(RefusalKind::IoError).with_detail(format!(
-            "closing runs dir {}: {err}",
-            paths.runs_dir.display()
-        ))
-    })?;
-    ensure_not_symlink(&run_dir).map_err(|err| {
-        Refusal::new(RefusalKind::IoError)
-            .with_detail(format!("closing run dir {}: {err}", run_dir.display()))
-    })?;
-
-    let removed_run_dir = if run_dir.exists() {
-        fs::remove_dir_all(&run_dir).map_err(|err| {
-            Refusal::new(RefusalKind::IoError).with_detail(format!(
-                "remove closing run dir {}: {err}",
-                run_dir.display()
-            ))
+    let verification_dir = paths.verification_dir(review_id)?;
+    for dir in [
+        &paths.root_dir,
+        &paths.runs_dir,
+        &run_dir,
+        &verification_dir,
+    ] {
+        ensure_not_symlink(dir).map_err(|err| {
+            Refusal::new(RefusalKind::IoError)
+                .with_detail(format!("closing directory {}: {err}", dir.display()))
         })?;
-        true
-    } else {
-        false
+    }
+
+    let remove = |dir: &Path| match fs::remove_dir_all(dir) {
+        Ok(()) => Ok(true),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(Refusal::new(RefusalKind::IoError)
+            .with_detail(format!("remove closing directory {}: {err}", dir.display()))),
     };
+    let removed_run_dir = remove(&run_dir)?;
+    remove(&verification_dir)?;
     let build_dir_cleared = enforce_closing_build_dir_limit(&paths.build_dir, max_build_dir_bytes)?;
     Ok(ClosingCleanupReport {
         removed_run_dir,

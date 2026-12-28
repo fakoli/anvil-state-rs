@@ -2061,6 +2061,8 @@ fn closing_runner_keeps_test_commits_until_confirmation_and_routes_once() {
             echo '{{"findings":[]}}' > findings.json
             exit 0
         fi
+        mkdir verify
+        echo scratch > verify-build
         cd copy
         mkdir tests
         echo 'def test_case(): assert False' > tests/test_case.py
@@ -2131,6 +2133,13 @@ EOF
         !state
             .join("closing-review/runs")
             .join(&review.review_id)
+            .exists()
+    );
+    assert!(
+        !store
+            .state_dir()
+            .join("closing-review/runs")
+            .join(format!(".verify-{}", review.review_id))
             .exists()
     );
     assert!(!repo.join("tests/test_case.py").exists());

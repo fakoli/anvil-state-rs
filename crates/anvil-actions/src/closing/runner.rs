@@ -208,9 +208,11 @@ pub(super) fn verify_captured(
     }
     // Never run checks using the reviewer's worktree, git configuration or build cache.
     let mut clean = workspace.clone();
-    clean.copy_dir = workspace.run_dir.join("verify");
-    clean.build_dir = workspace.run_dir.join("verify-build");
-    for dir in [&clean.copy_dir, &clean.build_dir] {
+    let paths = ClosingReviewPaths::for_state_dir(store.state_dir());
+    clean.run_dir = paths.verification_dir(&review.review_id)?;
+    clean.copy_dir = clean.run_dir.join("copy");
+    clean.build_dir = clean.run_dir.join("build");
+    for dir in [&clean.run_dir, &clean.copy_dir, &clean.build_dir] {
         create_private_dir(dir).map_err(|_error| {
             Refusal::new(RefusalKind::IoError)
                 .with_detail("could not create clean closing verification directory")
