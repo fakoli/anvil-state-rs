@@ -5,14 +5,18 @@ mod project;
 
 use anvil_actions::{
     apply::{apply_landed, close_tasks},
+    closing::{PrdClosingReadiness, assess_prd_closing},
     plan::{approve, plan_approved},
+    submit::{AutoSubmitRequest, submit_automatic_sync},
 };
 use anvil_core::{
-    ActorId, ApprovalAuthority, CheckCompletedData, CheckOutcomeKind, CheckReuseInputs, ClaimId,
-    TaskId, Timestamp,
+    ActorId, AnvilConfig, ApprovalAuthority, CheckCompletedData, CheckOutcomeKind,
+    CheckReuseInputs, ClaimId, ClosingResultIdentity, ClosingReviewRecordedData,
+    ClosingReviewStatus, TaskId, TaskStatus, Timestamp,
 };
 use anvil_store::{ClaimTaskInput, Store};
 use project::{SOURCE, actor, fixture, reviewed};
+use std::time::Duration;
 use std::{collections::BTreeMap, fs, path::Path, process::Command};
 
 const SIBLING: &str = "
@@ -216,4 +220,114 @@ fn withdrawing_the_last_pending_sibling_selects_the_revised_plan() {
     let remaining = selected["PRD-demo"]["tasks"].as_object().unwrap();
     assert_eq!(remaining.len(), 1);
     assert!(remaining.contains_key(tasks[0].as_str()));
+}
+
+#[test]
+fn done_task_new_commit_resubmission_enrolls_new_closing_result() {
+    resubmit_finished_task(true);
+}
+
+#[test]
+fn a_same_commit_recheck_does_not_trigger_another_review() {
+    resubmit_finished_task(false);
+}
+
+fn resubmit_finished_task(change_head: bool) {
+    let (dir, store) = fixture();
+    let repo = dir.path().join("repo");
+    let tasks = prepare(&store, &repo, false);
+    let task = tasks[0].clone();
+    let prd_id = store.get_task(&task).unwrap().prd_id;
+    let actor = actor();
+    let now = Timestamp::now();
+    let first = complete_task(&store, &repo, &task, &actor, now);
+
+    let identity = ClosingResultIdentity {
+        prd_id: prd_id.clone(),
+        approved_revision: 1,
+        task_commits: BTreeMap::from([(task.clone(), first.clone())]),
+    };
+    let old = store
+        .record_closing_review(
+            ClosingReviewRecordedData {
+                review_id: identity.review_id().unwrap(),
+                prd_id: prd_id.clone(),
+                approved_revision: 1,
+                result_key: identity.result_key().unwrap(),
+                task_commits: identity.task_commits.clone(),
+                integrated_commit: first.clone(),
+                status: ClosingReviewStatus::Completed,
+                manual: false,
+                reason: None,
+                requirement_results: Vec::new(),
+            },
+            actor.clone(),
+            now,
+        )
+        .unwrap();
+    assert!(old.is_some());
+    // The integrated squash SHA need not equal the checked commit.
+    git(&repo, &["commit", "--allow-empty", "-qm", "squash"]);
+    let squash = git(&repo, &["rev-parse", "HEAD"]);
+    apply_landed(&store, &task, Some(&squash), None, &actor, now).unwrap();
+    git(&repo, &["checkout", "-q", "--detach", &first]);
+    if change_head {
+        git(&repo, &["checkout", "-qb", "updated"]);
+        fs::write(repo.join("change.txt"), "changed").unwrap();
+        git(&repo, &["add", "change.txt"]);
+        git(&repo, &["commit", "-qm", "new checked commit"]);
+    }
+    let config = AnvilConfig::default();
+    let outcome = submit_automatic_sync(
+        &store,
+        AutoSubmitRequest {
+            task_id: &task,
+            claim: None,
+            actor: actor.clone(),
+            session_id: None,
+            add_checks: Vec::new(),
+            replace_check: None,
+            check_only: false,
+            wait: true,
+            fresh: true,
+            timeout_secs: 30,
+            wait_budget: Duration::from_secs(60),
+            working_dir: &repo,
+            config: &config,
+            program_version_override: Some("git-test".to_owned()),
+        },
+        now.checked_add_secs(1).unwrap(),
+    )
+    .unwrap();
+    assert!(
+        matches!(
+            outcome,
+            anvil_actions::submit::AutoSubmitOutcome::Done { .. }
+        ),
+        "{outcome:?}"
+    );
+    assert_eq!(store.get_task(&task).unwrap().status, TaskStatus::Done);
+    let selection = store.state_dir().join("check-runner/closing-selected.json");
+    if change_head {
+        assert!(store.current_closing_review(&prd_id).unwrap().is_none());
+        assert!(selected(&store).get(prd_id.as_str()).is_some());
+        let readiness = assess_prd_closing(&store, &repo, "main", &prd_id).unwrap();
+        assert!(
+            matches!(readiness, PrdClosingReadiness::WaitingToLand { .. }),
+            "{readiness:?}"
+        );
+        assert!(store.list_task_landings(None).unwrap().is_empty());
+        let head = git(&repo, &["rev-parse", "HEAD"]);
+        git(&repo, &["checkout", "-q", "main"]);
+        git(&repo, &["merge", "-q", "--no-edit", "updated"]);
+        let merged = git(&repo, &["rev-parse", "HEAD"]);
+        apply_landed(&store, &task, Some(&merged), None, &actor, Timestamp::now()).unwrap();
+        let ready = assess_prd_closing(&store, &repo, "main", &prd_id).unwrap();
+        assert!(
+            matches!(ready, PrdClosingReadiness::ReadyToRecordDue {identity,integrated_commit,..} if identity.task_commits[&task]==head && integrated_commit==merged)
+        );
+    } else {
+        assert!(!selection.exists());
+        assert_eq!(store.list_task_landings(Some(&task)).unwrap().len(), 1);
+    }
 }

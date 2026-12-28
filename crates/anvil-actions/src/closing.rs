@@ -1859,7 +1859,7 @@ fn parse_waiter_state(text: &str) -> Result<ClosingWaiterState, String> {
     Ok(state)
 }
 
-fn latest_checked_commit_for_task(
+pub(crate) fn latest_checked_commit_for_task(
     store: &Store,
     task_id: &TaskId,
 ) -> Result<Option<String>, Refusal> {

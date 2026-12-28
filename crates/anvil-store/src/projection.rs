@@ -5444,29 +5444,46 @@ pub(crate) fn list_task_landings(
             event_seq: u64::try_from(seq_i).unwrap_or(0),
         })
     };
-    if let Some(tid) = task_id {
-        let mut stmt = conn.prepare(
-            "SELECT task_id, commit_sha, manual, unchecked_commits, reason,
-                    recorded_by, recorded_at, event_seq
-             FROM task_landings
-             WHERE task_id = ?1
-             ORDER BY task_id ASC",
-        )?;
-        let mut rows = stmt.query(params![tid.as_str()])?;
-        while let Some(row) = rows.next()? {
-            out.push(parse_row(row)?);
-        }
+    // Compare checked heads, since the explicit landing may name a squash commit.
+    // A new head needs its own landing. Rechecking the same head keeps its proof.
+    let current_landing = if table_exists(conn, "check_results")? {
+        " AND NOT EXISTS (
+             SELECT 1 FROM check_results AS later_check
+             WHERE later_check.task_id = landing.task_id
+               AND later_check.outcome IN ('passed', 'passed_flaky')
+               AND later_check.event_seq > landing.event_seq
+               AND later_check.commit_sha COLLATE NOCASE IS NOT (
+                   SELECT landing_check.commit_sha
+                   FROM check_results AS landing_check
+                   WHERE landing_check.task_id = landing.task_id
+                     AND landing_check.outcome IN ('passed', 'passed_flaky')
+                     AND landing_check.event_seq <= landing.event_seq
+                   ORDER BY landing_check.event_seq DESC, landing_check.result_id DESC
+                   LIMIT 1
+               )
+         )"
     } else {
-        let mut stmt = conn.prepare(
-            "SELECT task_id, commit_sha, manual, unchecked_commits, reason,
-                    recorded_by, recorded_at, event_seq
-             FROM task_landings
-             ORDER BY task_id ASC",
-        )?;
-        let mut rows = stmt.query([])?;
-        while let Some(row) = rows.next()? {
-            out.push(parse_row(row)?);
-        }
+        ""
+    };
+    let task_filter = if task_id.is_some() {
+        "WHERE landing.task_id = ?1"
+    } else {
+        "WHERE 1"
+    };
+    let sql = format!(
+        "SELECT task_id, commit_sha, manual, unchecked_commits, reason,
+                recorded_by, recorded_at, event_seq
+         FROM task_landings AS landing
+         {task_filter}{current_landing}
+         ORDER BY task_id ASC"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let mut rows = match task_id {
+        Some(id) => stmt.query(params![id.as_str()])?,
+        None => stmt.query([])?,
+    };
+    while let Some(row) = rows.next()? {
+        out.push(parse_row(row)?);
     }
     Ok(out)
 }
