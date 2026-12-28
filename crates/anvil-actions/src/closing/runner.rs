@@ -178,6 +178,69 @@ pub(crate) fn ensure_current(store: &Store, review: &ClosingReviewView) -> Resul
     }
 }
 
+// The reviewer owns its Git settings, refs and alternates. Move only regular
+// object files into the verifier's bare repository after the reviewer exits.
+fn stage_test_objects(copy_dir: &Path, import_dir: &Path) -> io::Result<()> {
+    let git_dir = copy_dir.join(".git");
+    let objects = git_dir.join("objects");
+    for path in [copy_dir, &git_dir, &objects] {
+        require_plain_entry(path, fs::Metadata::is_dir)?;
+    }
+    for bucket in fs::read_dir(objects)? {
+        let bucket = bucket?;
+        let prefix = bucket.file_name();
+        let Some(prefix) = prefix.to_str() else {
+            continue;
+        };
+        if prefix != "pack" && !(prefix.len() == 2 && prefix.bytes().all(|b| b.is_ascii_hexdigit()))
+        {
+            continue;
+        }
+        require_plain_entry(&bucket.path(), fs::Metadata::is_dir)?;
+        let target = import_dir.join("objects").join(prefix);
+        if prefix != "pack" {
+            create_private_dir(&target)?;
+        }
+        for entry in fs::read_dir(bucket.path())? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else { continue };
+            let allowed = if prefix == "pack" {
+                name.strip_prefix("pack-")
+                    .and_then(|tail| {
+                        tail.strip_suffix(".pack")
+                            .or_else(|| tail.strip_suffix(".idx"))
+                    })
+                    .is_some_and(is_full_hex_oid)
+            } else {
+                is_full_hex_oid(&format!("{prefix}{name}"))
+            };
+            if allowed && entry.file_type()?.is_file() {
+                let destination = target.join(name);
+                fs::rename(entry.path(), &destination)?;
+                require_plain_entry(&destination, fs::Metadata::is_file)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn require_plain_entry(path: &Path, expected: fn(&fs::Metadata) -> bool) -> io::Result<()> {
+    let metadata = fs::symlink_metadata(path)?;
+    if !expected(&metadata) {
+        return Err(io::Error::other("unexpected closing entry type"));
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(io::Error::other("unexpected closing reparse point"));
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn verify_captured(
     store: &Store,
     repo_dir: &Path,
@@ -222,6 +285,11 @@ pub(super) fn verify_captured(
     // Never run checks using the reviewer's worktree, git configuration or build cache.
     let mut clean = workspace.clone();
     let paths = ClosingReviewPaths::for_state_dir(store.state_dir());
+    for directory in [&paths.root_dir, &paths.runs_dir, &workspace.run_dir] {
+        require_plain_entry(directory, fs::Metadata::is_dir).map_err(|_error| {
+            Refusal::new(RefusalKind::IoError).with_detail("invalid closing review directory")
+        })?;
+    }
     clean.run_dir = paths.verification_dir(&review.review_id)?;
     clean.copy_dir = clean.run_dir.join("copy");
     clean.build_dir = clean.run_dir.join("build");
@@ -232,28 +300,51 @@ pub(super) fn verify_captured(
         })?;
     }
     materialize_isolated_commit_copy(repo_dir, &clean.copy_dir, &review.integrated_commit)?;
-    for commit in parsed
+    let claimed_commits = parsed
         .findings
         .iter()
         .filter_map(|finding| finding.test_commit.as_deref())
         .filter(|oid| is_full_hex_oid(oid))
-        .collect::<BTreeSet<_>>()
-    {
-        // Missing commits stay unconfirmed. Only the verifier decides which test refs to retain.
-        if commit_exists_in_repo(&workspace.copy_dir, commit) {
-            run_closing_git_os(
-                &clean.copy_dir,
-                &[
-                    OsStr::new("fetch"),
-                    OsStr::new(LOCAL_COMMIT_UPLOAD_PACK),
-                    OsStr::new("--quiet"),
-                    OsStr::new("--no-tags"),
-                    OsStr::new("--"),
-                    workspace.copy_dir.as_os_str(),
-                    OsStr::new(commit),
-                ],
-                &[],
-            )?;
+        .collect::<BTreeSet<_>>();
+    if !claimed_commits.is_empty() {
+        let import_dir = clean.run_dir.join("objects-import.git");
+        let import_error = |_| {
+            Refusal::new(RefusalKind::IoError).with_detail("could not stage closing test objects")
+        };
+        create_private_dir(&import_dir).map_err(import_error)?;
+        run_closing_git(
+            &import_dir,
+            &["init", "--quiet", "--bare", "--template="],
+            &[],
+        )?;
+        stage_test_objects(&workspace.copy_dir, &import_dir).map_err(import_error)?;
+        write_private_nofollow_file(
+            &import_dir.join("shallow"),
+            format!("{}\n", review.integrated_commit).as_bytes(),
+        )
+        .map_err(import_error)?;
+        let import_source =
+            anvil_core::canonicalize_local_path(&import_dir).map_err(import_error)?;
+        for commit in claimed_commits {
+            // Missing commits stay unconfirmed. Only the verifier decides which test refs to retain.
+            if commit_exists_in_repo(&import_dir, commit) {
+                // Protocol v0 needs an advertised ref even for a detached test commit.
+                run_closing_git(&import_dir, &["update-ref", "HEAD", commit], &[])?;
+                run_closing_git_os(
+                    &clean.copy_dir,
+                    &[
+                        OsStr::new("-c"),
+                        OsStr::new("fetch.fsckObjects=true"),
+                        OsStr::new("fetch"),
+                        OsStr::new("--quiet"),
+                        OsStr::new("--no-tags"),
+                        OsStr::new("--"),
+                        import_source.as_os_str(),
+                        OsStr::new(commit),
+                    ],
+                    &[],
+                )?;
+            }
         }
     }
     let result =

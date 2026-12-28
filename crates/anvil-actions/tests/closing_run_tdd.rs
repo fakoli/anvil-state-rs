@@ -2048,6 +2048,11 @@ fn closing_runner_keeps_test_commits_until_confirmation_and_routes_once() {
     let dir = tempfile::tempdir().unwrap();
     let (repo, state, store, review, _, _) = setup_t002_repo_and_due_review(dir.path(), "repro");
     let planned = store.list_tasks().unwrap().len();
+    let repack = if std::env::var("GIT_TEST_PROTOCOL_VERSION").as_deref() == Ok("0") {
+        "git repack -adq"
+    } else {
+        ":"
+    };
     let bin = dir.path().join("bin");
     fs::create_dir(&bin).unwrap();
     write_stub_executable(
@@ -2069,9 +2074,12 @@ fn closing_runner_keeps_test_commits_until_confirmation_and_routes_once() {
         git add tests/test_case.py
         git -c user.name=Review -c user.email=review@example.test commit -qm 'Reproduce issue'
         sha=$(git rev-parse HEAD)
+        {repack}
         git checkout --quiet --detach {}
         echo changed > src/lib.rs
         git config evidence.untrusted yes
+        # The coordinator must import test objects without loading reviewer settings.
+        printf '[broken\n' >> .git/config
         cat > ../findings.json <<EOF
 {{"prd_id":"{}","review_id":"{}","integrated_commit":"{}",
 "requirements":[{{"req_id":"R001","status":"not_met"}}],
