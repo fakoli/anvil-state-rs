@@ -2183,7 +2183,7 @@ fn closing_run_honors_shorter_timeout_for_live_orphaned_reviewer() {
         },
         &ActorId::new("closing-runner").unwrap(),
     );
-    reaper.join().unwrap();
+    assert!(reaper.join().unwrap().success());
 
     let err = result.unwrap_err();
     assert_eq!(err.kind, anvil_actions::RefusalKind::InvalidInput);
