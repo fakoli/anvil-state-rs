@@ -910,6 +910,8 @@ pub fn run_selected_worker(state_dir: &Path, repo: &Path) -> Result<(), Refusal>
                     continue;
                 }
                 Ok(SelectionState::Expired) => {
+                    // Keep the selection for the next command's seven-day recheck.
+                    // start_waiter renews its timer and wakes any surviving worker.
                     expired.insert(prd_id, selection);
                     continue;
                 }
@@ -1413,31 +1415,41 @@ fn start_waiter(
 ) -> Result<ClosingWaiterEnsureOutcome, Refusal> {
     let mut state = load_waiter_state(&paths.closing_waiter_state_path)?;
 
-    if state.running
-        && let Some(pid) = state.pid
-        && is_pid_alive(pid)
-    {
+    let previous_pid = state.pid;
+    let expired = state.expired_at.take().is_some();
+    let had_prior = state.running || expired || previous_pid.is_some();
+    let live_pid = previous_pid.filter(|&pid| state.running && is_pid_alive(pid));
+
+    // Each PRD has its own deadline. Renew only expired waits and change their
+    // selection timestamps so a live worker notices them on its next tick.
+    if expired {
+        let mut selected = load_selected(paths)?;
+        for (id, since) in &mut state.prd_wait_since {
+            if state
+                .unlanded_notice_emitted
+                .remove(&format!("{id}:expired"))
+            {
+                *since = now;
+                if let Some(entry) = selected.get_mut(id.as_str()) {
+                    entry.selected_at = now;
+                }
+            }
+        }
+        if live_pid.is_some() {
+            if !selected.is_empty() {
+                save_selected(paths, &selected)?;
+            }
+            save_waiter_state(paths, &state)?;
+        }
+    }
+    if let Some(pid) = live_pid {
         return Ok(ClosingWaiterEnsureOutcome::AlreadyRunning { pid });
     }
 
-    let previous_pid = state.pid;
-    let had_prior = state.running || state.expired_at.is_some() || previous_pid.is_some();
     let new_pid = launch_waiter()?;
-
     state.running = true;
     state.pid = Some(new_pid);
     state.started_at = Some(now);
-    state.expired_at = None;
-    // Reset per-PRD wait timers when restarting after a 7-day expiry so the new waiter gets a
-    // fresh observation window without immediately re-expiring on the first tick.
-    if had_prior && previous_pid.is_none() {
-        for since in state.prd_wait_since.values_mut() {
-            *since = now;
-        }
-        state
-            .unlanded_notice_emitted
-            .retain(|key| !key.ends_with(":expired"));
-    }
     save_waiter_state(paths, &state)?;
 
     if had_prior {

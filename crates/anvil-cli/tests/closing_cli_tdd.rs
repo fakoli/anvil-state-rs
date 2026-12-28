@@ -1437,6 +1437,14 @@ esac
             );
         }
 
+        fn waiter(&self) -> anvil_actions::closing::ClosingWaiterStatus {
+            anvil_actions::closing::inspect_closing_waiter(
+                &self.state,
+                anvil_actions::checks::default_is_pid_alive,
+            )
+            .unwrap()
+        }
+
         fn settled(&self) {
             eventually(|| {
                 !self
@@ -1444,12 +1452,7 @@ esac
                     .join("check-runner/closing-selected.json")
                     .exists()
                     && !self.home.join("active").exists()
-                    && !anvil_actions::closing::inspect_closing_waiter(
-                        &self.state,
-                        anvil_actions::checks::default_is_pid_alive,
-                    )
-                    .unwrap()
-                    .running
+                    && !self.waiter().running
             });
             assert!(!self.home.join("overlap").exists());
             assert_eq!(
@@ -1457,6 +1460,71 @@ esac
                 "closing_reviewer: \"pi local/demo high\"\n"
             );
         }
+    }
+
+    fn project_with_aged_wait() -> Project {
+        use anvil_actions::closing::CLOSING_MAX_WAIT_SECS;
+        let p = Project::new();
+        // Seed only the older wait before starting the real CLI worker.
+        let runner = p.state.join("check-runner");
+        fs::create_dir_all(&runner).unwrap();
+        let since = Timestamp::now()
+            .checked_add_secs(-CLOSING_MAX_WAIT_SECS - 1)
+            .unwrap();
+        fs::write(
+            runner.join("closing-waiter.state"),
+            format!(
+                "version=1\nrunning=false\nprd_wait_since=PRD-aged={}\n",
+                since.to_rfc3339_z()
+            ),
+        )
+        .unwrap();
+        p
+    }
+
+    #[test]
+    fn renew_a_stopped_wait_once_on_the_next_command() {
+        let p = project_with_aged_wait();
+        let aged = p.submit("aged", false);
+        eventually(|| p.waiter().expired_at.is_some() && !p.waiter().running);
+        p.call(&p.repo, &["status"]);
+        let renewed = p.waiter();
+        assert!(renewed.running && renewed.expired_at.is_none());
+        p.call(&p.repo, &["status"]);
+        assert_eq!(p.waiter().pid, renewed.pid);
+        git_cmd(&p.repo, &p.home, &["merge", "--ff-only", &aged]);
+        p.settled();
+        assert_eq!(
+            fs::read_to_string(p.home.join("calls")).unwrap(),
+            "PRD-aged\n"
+        );
+    }
+
+    #[test]
+    fn recheck_expired_prd_without_restarting_another_prds_wait() {
+        let p = project_with_aged_wait();
+        let young = p.submit("young", false);
+        eventually(|| p.waiter().prd_wait_since.contains_key("PRD-young"));
+        let previous = p.waiter();
+        let aged = p.submit("aged", true);
+        eventually(|| p.waiter().expired_at.is_some());
+        p.call(&p.repo, &["status"]);
+        let renewed = p.waiter();
+        assert!(renewed.running && renewed.expired_at.is_none());
+        assert_eq!(renewed.pid, previous.pid);
+        assert_eq!(
+            renewed.prd_wait_since["PRD-young"],
+            previous.prd_wait_since["PRD-young"]
+        );
+        assert!(renewed.prd_wait_since["PRD-aged"] > previous.prd_wait_since["PRD-aged"]);
+        p.call(&p.repo, &["status"]);
+        assert_eq!(p.waiter().prd_wait_since, renewed.prd_wait_since);
+        git_cmd(&p.repo, &p.home, &["merge", "--ff-only", &aged]);
+        git_cmd(&p.repo, &p.home, &["merge", "--no-edit", &young]);
+        p.settled();
+        let calls = fs::read_to_string(p.home.join("calls")).unwrap();
+        assert_eq!(calls.lines().count(), 2);
+        assert!(calls.contains("PRD-aged\n") && calls.contains("PRD-young\n"));
     }
 
     #[test]
@@ -1652,16 +1720,9 @@ esac
         let pause = p.home.join("pause");
         fs::write(&pause, "pause").unwrap();
         let sha = p.submit("fresh", false);
-        let waiter = || {
-            anvil_actions::closing::inspect_closing_waiter(
-                &p.state,
-                anvil_actions::checks::default_is_pid_alive,
-            )
-            .unwrap()
-        };
-        eventually(|| waiter().running);
+        eventually(|| p.waiter().running);
         let interrupt = || {
-            let pid = waiter().pid.unwrap();
+            let pid = p.waiter().pid.unwrap();
             assert!(pid > 1 && pid != std::process::id());
             assert!(
                 Command::new("kill")
@@ -1678,7 +1739,7 @@ esac
         p.call(&p.repo, &["status"]);
         eventually(|| {
             fs::read_to_string(p.home.join("supervisor"))
-                .is_ok_and(|pid| pid.trim() == waiter().pid.unwrap().to_string())
+                .is_ok_and(|pid| pid.trim() == p.waiter().pid.unwrap().to_string())
         });
         interrupt();
         std::thread::scope(|scope| {
@@ -1686,7 +1747,7 @@ esac
                 scope.spawn(|| p.call(&p.repo, &["list"]));
             }
         });
-        assert!(waiter().running);
+        assert!(p.waiter().running);
         fs::remove_file(&pause).unwrap();
         p.settled();
         let store = Store::open(&p.state).unwrap();
