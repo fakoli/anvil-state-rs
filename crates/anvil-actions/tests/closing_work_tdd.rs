@@ -1041,6 +1041,113 @@ fn complete_task_at_commit(
         .unwrap();
 }
 
+#[cfg(unix)]
+#[test]
+fn interrupted_routing_resumes_after_evidence_is_committed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (repo, store, prd_id, _, commit, actor, now) = setup_t004_repo_and_store(tmp.path());
+    let mut tasks = BTreeMap::new();
+    for (i, task) in store
+        .list_tasks_for_prd(&prd_id)
+        .unwrap()
+        .into_iter()
+        .enumerate()
+    {
+        complete_task_at_commit(
+            &store,
+            &repo,
+            &task.task_id,
+            &commit,
+            &i.to_string(),
+            &actor,
+            now,
+        );
+        tasks.insert(
+            task.task_id.clone(),
+            store.get_task(&task.task_id).unwrap().revision,
+        );
+    }
+    let due = anvil_actions::closing::record_manual_closing_due(
+        &store,
+        &repo,
+        "refs/heads/main",
+        &prd_id,
+        &actor,
+        now,
+    )
+    .unwrap();
+    let review_id = due.review_id.clone();
+    let due_before = due.clone();
+    let complete = ClosingReviewRecordedData {
+        review_id: review_id.clone(),
+        prd_id: prd_id.clone(),
+        approved_revision: due.approved_revision,
+        result_key: due.result_key,
+        task_commits: due.task_commits,
+        integrated_commit: commit,
+        status: ClosingReviewStatus::Completed,
+        manual: due.manual,
+        reason: None,
+        requirement_results: vec![],
+    };
+    let finding = ClosingFindingRecordedData {
+        review_id: review_id.clone(),
+        finding_id: format!("{review_id}-F001"),
+        prd_id: prd_id.clone(),
+        title: "Missing row".to_owned(),
+        user_impact: "The last row is missing.".to_owned(),
+        test_command: "pytest tests/test_bug.py".to_owned(),
+        requirement_id: None,
+        high_impact: false,
+        test_commit_ref: None,
+        status: ClosingFindingStatus::Confirmed,
+        status_reason: None,
+        linked_task_id: None,
+        disputed_reason: None,
+    };
+    let publish =
+        |findings| store.complete_closing_review(complete.clone(), findings, actor.clone(), now);
+    // Invalid evidence must leave the original due review intact.
+    assert!(publish(vec![(finding.clone(), vec![]), (finding.clone(), vec![])]).is_err());
+    assert_eq!(
+        store.current_closing_review(&prd_id).unwrap().unwrap(),
+        due_before
+    );
+    assert!(
+        store
+            .list_closing_findings(Some(&review_id))
+            .unwrap()
+            .is_empty()
+    );
+    assert!(publish(vec![(finding.clone(), vec![])]).unwrap());
+    assert!(!publish(vec![(finding, vec![])]).unwrap());
+
+    // The supervisor stopped after verification, before it created the repair task.
+    let queue = store.state_dir().join("check-runner");
+    fs::create_dir_all(&queue).unwrap();
+    let selected = serde_json::json!({(prd_id.as_str()): {
+        "revision":1, "tasks":tasks, "review_id":review_id, "selected_at":now
+    }});
+    for _ in 0..2 {
+        fs::write(queue.join("closing-selected.json"), selected.to_string()).unwrap();
+        fs::write(
+            queue.join("closing-waiter.state"),
+            format!("version=1\nrunning=true\npid={}\n", std::process::id()),
+        )
+        .unwrap();
+        anvil_actions::closing::run_selected_worker(store.state_dir(), &repo).unwrap();
+        let findings = store.list_closing_findings(Some(&review_id)).unwrap();
+        assert_eq!(findings[0].status, ClosingFindingStatus::Linked);
+        assert_eq!(store.list_tasks().unwrap().len(), tasks.len() + 1);
+        assert!(
+            store
+                .list_closing_review_attempts(Some(&review_id))
+                .unwrap()
+                .is_empty()
+        );
+    }
+}
+
 /// T004 AC1:
 /// When linked work is withdrawn, blocked, or lands without fixing the issue, Anvil creates one
 /// small task. When the linked fix lands and passes the original test, Anvil records resolution.

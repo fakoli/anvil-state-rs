@@ -578,6 +578,8 @@ struct Selection {
     tasks: BTreeMap<TaskId, u64>,
     main_ref: Option<String>,
     review_id: Option<String>,
+    /// Distinguishes a fresh request during a poll. Only the exact selection read by the
+    /// worker may be removed or paused, even when the PRD and tasks are unchanged.
     selected_at: Timestamp,
     /// Await the next CLI recheck after an interruption or the seven-day deadline.
     #[serde(default)]
@@ -908,7 +910,18 @@ fn run_selection(
             &ClosingRunConfig::default(),
             actor,
         )?;
-    } else if review.status == ClosingReviewStatus::Completed && selection.review_id.is_some() {
+    } else if review.status == ClosingReviewStatus::Completed {
+        // An interrupted worker can leave durable evidence without its repair task.
+        if store
+            .list_closing_findings(Some(&review.review_id))?
+            .iter()
+            .any(|finding| finding.status == ClosingFindingStatus::Confirmed)
+        {
+            crate::findings::route_confirmed_findings(store, &review.review_id, actor, now)?;
+        }
+        if selection.review_id.is_none() {
+            return Ok(SelectionState::Finished);
+        }
         crate::findings::poll_selected_findings(
             store,
             repo,
@@ -963,6 +976,7 @@ pub fn run_selected_worker(state_dir: &Path, repo: &Path) -> Result<(), Refusal>
                 }
                 Ok(SelectionState::Expired) => true,
                 Ok(SelectionState::Finished) => false,
+                Err(error) if error.kind == RefusalKind::StaleRevision => false,
                 Err(error) => {
                     // Keep unfinished work for the next command. Retrying immediately
                     // would spin on a persistent error and starve other selections.

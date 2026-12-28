@@ -400,6 +400,12 @@ fn t003_confirmed_finding_fails_twice_records_both_runs_retains_commit_and_redac
         &["checkout", "--force", "--detach", &review.integrated_commit],
     );
 
+    // A fresh verification must discard ignored files too.
+    let git_dir = PathBuf::from(git(&ws.copy_dir, &["rev-parse", "--absolute-git-dir"]));
+    fs::create_dir_all(git_dir.join("info")).unwrap();
+    fs::write(git_dir.join("info/exclude"), "run1_leak.tmp\n").unwrap();
+    git(&ws.copy_dir, &["check-ignore", "run1_leak.tmp"]);
+
     // Stub `cargo` that:
     // - emits ANSI color escapes, BEL control byte, and bidi control in failing output (F001)
     // - creates a side-effect file in copy_dir on run 1 and passes if it leaked to run 2 (F006)
@@ -470,21 +476,50 @@ exit 0
     );
 
     let actor = ActorId::new("closing-verifier").unwrap();
-    let verification = verify_closing_report(
-        &store,
-        &repo,
-        &ws,
-        &review,
-        &report,
-        &ClosingVerificationConfig {
-            timeout_secs: 15,
-            low_priority: false,
-            path_override: Some(path_override.clone()),
-        },
-        &actor,
-        Timestamp::now(),
-    )
-    .unwrap();
+
+    let verify = || {
+        verify_closing_report(
+            &store,
+            &repo,
+            &ws,
+            &review,
+            &report,
+            &ClosingVerificationConfig {
+                timeout_secs: 15,
+                low_priority: false,
+                path_override: Some(path_override.clone()),
+            },
+            &actor,
+            Timestamp::now(),
+        )
+    };
+
+    // A ref at the directory name prevents retaining any test below it.
+    git(&repo, &["update-ref", "refs/anvil/closing", "HEAD"]);
+    assert_eq!(
+        verify().unwrap_err().kind,
+        anvil_actions::RefusalKind::GitCommandFailed
+    );
+    let current = store
+        .current_closing_review(&review.prd_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(current.status, review.status);
+    assert!(
+        store
+            .list_closing_findings(Some(&review.review_id))
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        store
+            .list_closing_finding_tests(Some(&review.review_id), None)
+            .unwrap()
+            .is_empty()
+    );
+
+    git(&repo, &["update-ref", "-d", "refs/anvil/closing"]);
+    let verification = verify().unwrap();
 
     assert!(verification.accepted);
     assert_eq!(verification.review_status, ClosingReviewStatus::Completed);

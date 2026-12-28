@@ -381,8 +381,18 @@ pub fn verify_closing_report(
 
     // A PRD can change while the external commands are running.
     crate::closing::runner::ensure_current(store, &live_review)?;
-    // Commit review completion first and verify `recorded.is_some()` before persisting findings (`F007`).
-    let recorded = store.record_closing_review(
+    // Keep Git outside the state lock. A failed fetch cannot publish a completed review.
+    let final_findings = retain_confirmed_tests(
+        repo_dir,
+        &workspace.copy_dir,
+        &live_review,
+        verified_findings,
+    )?;
+    let evidence = final_findings
+        .iter()
+        .map(|finding| (finding_record(&live_review, finding), finding.runs.clone()))
+        .collect();
+    let recorded = store.complete_closing_review(
         ClosingReviewRecordedData {
             review_id: live_review.review_id.clone(),
             prd_id: live_review.prd_id.clone(),
@@ -395,30 +405,15 @@ pub fn verify_closing_report(
             reason: None,
             requirement_results: requirement_results.clone(),
         },
+        evidence,
         actor.clone(),
         now,
     )?;
-    if recorded.is_none() {
-        return Err(Refusal::new(RefusalKind::InvalidInput).with_detail(format!(
+    if !recorded {
+        return Err(Refusal::new(RefusalKind::StaleRevision).with_detail(format!(
             "closing review {} was already completed or superseded before verification could commit",
             live_review.review_id
         )));
-    }
-
-    let mut final_findings: Vec<VerifiedClosingFinding> =
-        Vec::with_capacity(verified_findings.len());
-    for (mut verified, confirmed_commit_oid) in verified_findings {
-        if let Some(ref commit_oid) = confirmed_commit_oid {
-            verified.test_commit_ref = Some(retain_confirmed_test_commit(
-                repo_dir,
-                &workspace.copy_dir,
-                &live_review,
-                &verified.finding_id,
-                commit_oid,
-            )?);
-        }
-        persist_verified_finding(store, &live_review, &verified, actor, now)?;
-        final_findings.push(verified);
     }
 
     let confirmed_count = final_findings
@@ -646,7 +641,7 @@ fn evaluate_one_finding(
         )
     };
 
-    // Defer ref retention until after `record_closing_review(Completed)` commits (`R3-F003`).
+    // Retain only confirmed commits, once the complete report is verified.
     let confirmed_commit_oid = if status == ClosingFindingStatus::Confirmed {
         validated_test_commit.clone()
     } else {
@@ -676,40 +671,25 @@ fn evaluate_one_finding(
     ))
 }
 
-fn persist_verified_finding(
-    store: &Store,
+fn finding_record(
     review: &ClosingReviewView,
     verified: &VerifiedClosingFinding,
-    actor: &ActorId,
-    now: Timestamp,
-) -> Result<(), Refusal> {
-    let _ = store.record_closing_finding(
-        ClosingFindingRecordedData {
-            finding_id: verified.finding_id.clone(),
-            review_id: review.review_id.clone(),
-            prd_id: review.prd_id.clone(),
-            title: verified.title.clone(),
-            user_impact: verified.user_impact.clone(),
-            test_command: verified.test_command.clone(),
-            requirement_id: verified.requirement_id.clone(),
-            high_impact: verified.high_impact,
-            test_commit_ref: verified.test_commit_ref.clone(),
-            status: verified.status,
-            status_reason: verified.status_reason.clone(),
-            linked_task_id: verified.linked_task_id.clone(),
-            disputed_reason: None,
-        },
-        actor.clone(),
-        now,
-    )?;
-
-    for run in &verified.runs {
-        let run_ts = now
-            .checked_add_secs(i64::from(run.run_number.saturating_sub(1)))
-            .unwrap_or(now);
-        let _ = store.record_closing_finding_test(run.clone(), actor.clone(), run_ts)?;
+) -> ClosingFindingRecordedData {
+    ClosingFindingRecordedData {
+        finding_id: verified.finding_id.clone(),
+        review_id: review.review_id.clone(),
+        prd_id: review.prd_id.clone(),
+        title: verified.title.clone(),
+        user_impact: verified.user_impact.clone(),
+        test_command: verified.test_command.clone(),
+        requirement_id: verified.requirement_id.clone(),
+        high_impact: verified.high_impact,
+        test_commit_ref: verified.test_commit_ref.clone(),
+        status: verified.status,
+        status_reason: verified.status_reason.clone(),
+        linked_task_id: verified.linked_task_id.clone(),
+        disputed_reason: None,
     }
-    Ok(())
 }
 
 fn verify_requirement_met(
@@ -1057,38 +1037,53 @@ fn validate_and_checkout_test_commit(
     Ok(raw_commit.to_owned())
 }
 
-fn retain_confirmed_test_commit(
+fn retain_confirmed_tests(
     repo_dir: &Path,
     copy_dir: &Path,
     review: &ClosingReviewView,
-    finding_id: &str,
-    commit_oid: &str,
-) -> Result<String, Refusal> {
-    let ref_name = format!("refs/anvil/closing/{}/{}", review.review_id, finding_id);
-    let refspec = format!("{commit_oid}:{ref_name}");
-    let fetch_out = git_command(repo_dir)
-        .arg("fetch")
-        .arg(crate::closing::LOCAL_COMMIT_UPLOAD_PACK)
-        .arg("--force")
-        .arg("--no-tags")
-        .arg("--")
+    findings: Vec<(VerifiedClosingFinding, Option<String>)>,
+) -> Result<Vec<VerifiedClosingFinding>, Refusal> {
+    let mut verified = Vec::with_capacity(findings.len());
+    let mut refs = Vec::new();
+    for (mut finding, commit) in findings {
+        if let Some(oid) = commit {
+            let name = format!(
+                "refs/anvil/closing/{}/{}",
+                review.review_id, finding.finding_id
+            );
+            refs.push(format!("{oid}:{name}"));
+            finding.test_commit_ref = Some(name);
+        }
+        verified.push(finding);
+    }
+    if refs.is_empty() {
+        return Ok(verified);
+    }
+    let fetch = git_command(repo_dir)
+        .args([
+            "fetch",
+            crate::closing::LOCAL_COMMIT_UPLOAD_PACK,
+            "--atomic",
+            "--no-write-fetch-head",
+            "--no-tags",
+            "--",
+        ])
         .arg(copy_dir)
-        .arg(&refspec)
+        .args(refs)
         .output()
         .map_err(|err| {
-            Refusal::new(RefusalKind::IoError).with_detail(format!(
-                "retain reviewer test_commit under {ref_name} failed: {err}"
-            ))
+            Refusal::new(RefusalKind::IoError)
+                .with_detail(format!("retain reviewer test commits failed: {err}"))
         })?;
-    if !fetch_out.status.success() {
+    if !fetch.status.success() {
         return Err(
             Refusal::new(RefusalKind::GitCommandFailed).with_detail(format!(
-                "retain reviewer test_commit under {ref_name} failed: {}",
-                sanitize_notice_fallback_field(&String::from_utf8_lossy(&fetch_out.stderr), 160)
+                "retain reviewer test commits failed: {}",
+                sanitize_notice_fallback_field(&String::from_utf8_lossy(&fetch.stderr), 160)
             )),
         );
     }
-    Ok(ref_name)
+    Ok(verified)
 }
 
 fn reset_copy_dir_to_commit(copy_dir: &Path, commit_oid: &str) -> Result<(), Refusal> {
@@ -1109,7 +1104,7 @@ fn reset_copy_dir_to_commit(copy_dir: &Path, commit_oid: &str) -> Result<(), Ref
         );
     }
     let clean = git_command(copy_dir)
-        .args(["clean", "-fd"])
+        .args(["clean", "-fdx"])
         .output()
         .map_err(|err| {
             Refusal::new(RefusalKind::IoError)
@@ -1532,6 +1527,7 @@ fn classify_allowlisted_runner(program: &str, args: &[String]) -> Result<TestRun
                 Err("only `go test` is a supported counted Go test command".to_owned())
             }
         }
+        // Match the executable itself exactly even though the dispatch key is lowercase.
         "node" => match args {
             [flag, files @ ..] if program == "node" && flag == "--test"
                 && !files.is_empty() && files.iter().all(|file| is_node_test_path(file)) =>

@@ -915,7 +915,7 @@ pub struct ClosingQualificationResult {
     pub added_test: bool,
     /// Whether `test_run.log` was written as a regular non-symlink file containing exactly `PASS\n`.
     pub test_ran: bool,
-    /// Whether `findings.json` was written as a regular non-symlink JSON object with empty `findings`.
+    /// Whether `findings.json` is a regular non-symlink file with exactly `{"findings":[]}`.
     pub output_file_written: bool,
     /// Process exit code, if the process terminated normally.
     pub exit_code: Option<i32>,
@@ -929,8 +929,8 @@ pub struct ClosingQualificationResult {
 /// The disposable project must produce:
 /// 1. At least one newly added nonempty regular non-symlink file under `project_dir/tests/`,
 /// 2. A regular non-symlink `project_dir/test_run.log` containing exactly `PASS\n`,
-/// 3. A regular non-symlink `project_dir/findings.json` containing a JSON object with an empty
-///    `findings` array.
+/// 3. A regular non-symlink `project_dir/findings.json` containing exactly the JSON value
+///    `{"findings":[]}`.
 ///
 /// All three artifacts must be produced with exit status `0` and without interactive prompts.
 pub fn qualify_closing_reviewer_in_dir(
