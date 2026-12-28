@@ -196,32 +196,34 @@ fn judge_execution(command: &str, exec: &CommandExecution) -> CheckJudgment {
     let runner = detect_test_runner(command);
 
     if exec.exit_code == 0 {
-        if let Some(kind) = runner {
-            if kind == TestRunnerKind::NodeTest
-                && (exec.truncated || parse_runner_failed_test_count(kind, &combined) != Some(0))
-            {
-                return no_tests_ran_judgment(command, exec.exit_code, extract);
-            }
-            match parse_runner_test_count(kind, &combined) {
-                Some(0) if !exec.truncated => {
-                    return no_tests_ran_judgment(command, exec.exit_code, extract);
-                }
-                Some(0) => {}
-                Some(count) => {
+        // An ordinary check can pass without countable evidence. Closing verification
+        // separately requires a complete, positive count.
+        let count = match runner {
+            Some(TestRunnerKind::NodeTest) if exec.truncated => None,
+            Some(TestRunnerKind::NodeTest) => match parse_node_summary(&combined) {
+                Some((ran, 0)) => Some(ran),
+                Some(_) => {
                     return CheckJudgment {
-                        outcome: CheckOutcomeKind::Passed,
+                        outcome: CheckOutcomeKind::CheckFailed,
                         command: command.to_owned(),
-                        display_label: CheckOutcomeKind::Passed.display_label().to_owned(),
+                        display_label: CheckOutcomeKind::CheckFailed.display_label().to_owned(),
                         exit_code: Some(0),
                         attempt_count: 1,
-                        test_count: Some(count),
+                        test_count: None,
                         extract,
-                        next_step: None,
+                        next_step: Some(format!(
+                            "Node reported failing tests despite exit code 0. Fix the failure and re-run `{command}`."
+                        )),
                         not_judged: false,
                     };
                 }
-                None => {}
-            }
+                None => None,
+            },
+            Some(kind) => parse_runner_test_count(kind, &combined),
+            None => None,
+        };
+        if count == Some(0) && !exec.truncated {
+            return no_tests_ran_judgment(command, exec.exit_code, extract);
         }
         return CheckJudgment {
             outcome: CheckOutcomeKind::Passed,
@@ -229,7 +231,7 @@ fn judge_execution(command: &str, exec: &CommandExecution) -> CheckJudgment {
             display_label: CheckOutcomeKind::Passed.display_label().to_owned(),
             exit_code: Some(0),
             attempt_count: 1,
-            test_count: None,
+            test_count: count.filter(|&n| n > 0),
             extract,
             next_step: None,
             not_judged: false,

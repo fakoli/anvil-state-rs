@@ -954,8 +954,8 @@ fn is_closing_test_path(path: &str) -> bool {
             extension,
             Some("rs" | "py" | "js" | "mjs" | "cjs" | "ts" | "tsx" | "jsx" | "go")
         )
-        && !name.contains(".config.")
-        && name != "conftest.py"
+        && !name.to_ascii_lowercase().contains(".config.")
+        && !name.eq_ignore_ascii_case("conftest.py")
 }
 
 fn validate_and_checkout_test_commit(

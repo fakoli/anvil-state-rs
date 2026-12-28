@@ -800,6 +800,8 @@ fn t003_non_test_file_in_reviewer_commit_reports_path_and_stays_unconfirmed() {
         "README.md",
         "pytest.ini",
         "tests/vitest.config.js",
+        "tests/APP.CONFIG.js",
+        "tests/CONFTest.py",
     ] {
         fs::write(ws.copy_dir.join(path), "not a test").unwrap();
     }
@@ -854,6 +856,8 @@ fn t003_non_test_file_in_reviewer_commit_reports_path_and_stays_unconfirmed() {
             "README.md",
             "pytest.ini",
             "src/lib.rs",
+            "tests/APP.CONFIG.js",
+            "tests/CONFTest.py",
             "tests/config.yaml",
             "tests/vitest.config.js"
         ]

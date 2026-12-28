@@ -354,6 +354,39 @@ fn f004_truncated_multi_binary_cargo_test_and_truncated_zero_fallback_to_passed(
 }
 
 #[test]
+fn ordinary_node_checks_fall_back_to_exit_status_without_counted_evidence() {
+    let passed = "ℹ tests 2\nℹ suites 0\nℹ pass 2\nℹ fail 0\nℹ cancelled 0\nℹ skipped 0\nℹ todo 0\nℹ duration_ms 1.0\n";
+    let skipped = passed
+        .replace("pass 2", "pass 0")
+        .replace("skipped 0", "skipped 2");
+    let failed = passed
+        .replace("pass 2", "pass 1")
+        .replace("fail 0", "fail 1");
+    for (output, truncated, outcome, count) in [
+        (passed, true, CheckOutcomeKind::Passed, None),
+        ("....\n", false, CheckOutcomeKind::Passed, None),
+        (
+            "ℹ tests 2\nℹ pass 2\n",
+            false,
+            CheckOutcomeKind::Passed,
+            None,
+        ),
+        (passed, false, CheckOutcomeKind::Passed, Some(2)),
+        (&skipped, false, CheckOutcomeKind::NoTestsRan, Some(0)),
+        (&failed, false, CheckOutcomeKind::CheckFailed, None),
+    ] {
+        let mut exec = exec_ok(output, "").unwrap();
+        exec.truncated = truncated;
+        let judged = judge_single_attempt("node --test", &Ok(exec));
+        assert_eq!(
+            (judged.outcome, judged.test_count),
+            (outcome, count),
+            "{output}"
+        );
+    }
+}
+
+#[test]
 fn node_test_detects_node_test_commands() {
     let cases = [
         ("node --test", Some(TestRunnerKind::NodeTest)),
