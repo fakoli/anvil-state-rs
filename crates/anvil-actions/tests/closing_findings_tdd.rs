@@ -76,7 +76,6 @@ fn init_git_repo(dir: &Path) -> String {
     git(dir, &["rev-parse", "HEAD"])
 }
 
-#[cfg(unix)]
 fn ran_in_private_owner_home(name: &str) -> bool {
     const CHILD_MARKER: &str = "ANVIL_CLOSING_TEST_PRIVATE_HOME_CHILD";
     if std::env::var_os(CHILD_MARKER).is_some() {
@@ -644,6 +643,9 @@ exit 0
 
 #[test]
 fn cargo_setup_errors_keep_owner_paths_out_of_evidence() {
+    if ran_in_private_owner_home("cargo_setup_errors_keep_owner_paths_out_of_evidence") {
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     let (repo, state, store, review, ws) = setup_repo_and_workspace(dir.path(), TWO_REQ_PRD);
     let paths = anvil_actions::closing::ClosingReviewPaths::for_state_dir(&state);
