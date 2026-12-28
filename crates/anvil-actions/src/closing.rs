@@ -299,7 +299,8 @@ pub fn assess_prd_closing(
 
     let main_ref_oid = resolve_ref_oid(repo_dir, main_ref);
     for task in &done_tasks {
-        let checked_commit = latest_checked_commit_for_task(store, &task.task_id)?;
+        let checked_commit =
+            crate::checks::latest_passing_commit(store.list_check_results(Some(&task.task_id))?);
         let manual_landing = store
             .list_task_landings(Some(&task.task_id))?
             .into_iter()
@@ -1857,18 +1858,6 @@ fn parse_waiter_state(text: &str) -> Result<ClosingWaiterState, String> {
         }
     }
     Ok(state)
-}
-
-pub(crate) fn latest_checked_commit_for_task(
-    store: &Store,
-    task_id: &TaskId,
-) -> Result<Option<String>, Refusal> {
-    let results = store.list_check_results(Some(task_id))?;
-    Ok(results
-        .into_iter()
-        .rev()
-        .find(|r| r.outcome.is_reusable_pass())
-        .and_then(|r| r.commit_sha))
 }
 
 fn is_safe_git_arg(raw: &str) -> bool {
@@ -4332,12 +4321,8 @@ fn is_done_task_landed_readonly(
     main_ref_oid: Option<&str>,
     task_id: &TaskId,
 ) -> Result<bool, Refusal> {
-    let checked_commit = ro
-        .list_check_results(Some(task_id))?
-        .into_iter()
-        .rev()
-        .find(|r| r.outcome.is_reusable_pass())
-        .and_then(|r| r.commit_sha);
+    let checked_commit =
+        crate::checks::latest_passing_commit(ro.list_check_results(Some(task_id))?);
     if let Some(recorded) = ro.list_task_landings(Some(task_id))?.into_iter().next() {
         return Ok(checked_commit.or(recorded.commit_sha).is_some());
     }

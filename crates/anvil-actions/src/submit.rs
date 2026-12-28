@@ -1745,7 +1745,7 @@ fn finalize_prepared_results(
         }
 
         let new_result = task.status != TaskStatus::Done
-            || crate::closing::latest_checked_commit_for_task(store, &task.task_id)?
+            || crate::checks::latest_passing_commit(store.list_check_results(Some(&task.task_id))?)
                 .is_none_or(|latest| !latest.trim().eq_ignore_ascii_case(commit_sha.trim()));
         let events = store.commit_automatic_submit_pass_with_labels(
             &task.task_id,

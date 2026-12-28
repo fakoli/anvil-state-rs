@@ -437,12 +437,7 @@ pub fn apply_landed(
         store
             .list_check_results(Some(task_id))
             .ok()
-            .and_then(|rows| {
-                rows.into_iter()
-                    .rev()
-                    .find(|r| r.outcome.is_reusable_pass())
-                    .and_then(|r| r.commit_sha)
-            })
+            .and_then(crate::checks::latest_passing_commit)
     });
     let reason_owned = reason
         .map(str::trim)
@@ -522,12 +517,9 @@ pub fn inspect_task_landing(
         });
     }
 
-    let latest_pass = store
-        .list_check_results(Some(task_id))?
-        .into_iter()
-        .rev()
-        .find(|r| r.outcome.is_reusable_pass());
-    let Some(checked_commit) = latest_pass.and_then(|r| r.commit_sha) else {
+    let Some(checked_commit) =
+        crate::checks::latest_passing_commit(store.list_check_results(Some(task_id))?)
+    else {
         return Ok(TaskLandingReport {
             task_id: task_id.clone(),
             landed: false,

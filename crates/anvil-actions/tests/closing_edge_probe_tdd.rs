@@ -252,7 +252,7 @@ fn resubmit_finished_task(change_head: bool, include_checked_sha: bool) {
     let prd_id = store.get_task(&task).unwrap().prd_id;
     let actor = actor();
     let now = Timestamp::now();
-    let (first, _) = complete_task(&store, &repo, &task, &actor, now, include_checked_sha);
+    let (first, mut check) = complete_task(&store, &repo, &task, &actor, now, include_checked_sha);
 
     let identity = ClosingResultIdentity {
         prd_id: prd_id.clone(),
@@ -290,6 +290,14 @@ fn resubmit_finished_task(change_head: bool, include_checked_sha: bool) {
         now,
     )
     .unwrap();
+    if !change_head {
+        check.result_id.push_str("-legacy");
+        check.commit_sha = None;
+        check.claim_id = None;
+        store
+            .record_check_completed(check, actor.clone(), now)
+            .unwrap();
+    }
     git(&repo, &["checkout", "-q", "--detach", &first]);
     if change_head {
         git(&repo, &["checkout", "-qb", "updated"]);
