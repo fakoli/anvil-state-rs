@@ -84,6 +84,30 @@ fn delivery_requires_matching_local_receipts_and_three_shown_requirements() {
         }
     });
     assert!(accepts_run(&run));
+    for path in [
+        "/model",
+        "/target",
+        "/receipts",
+        "/receipts/0/requested",
+        "/receipts/1/served",
+        "/delivery/counts/requirements_shown",
+        "/active_claims",
+        "/delivery/findings",
+    ] {
+        let (parent, field) = path.rsplit_once('/').unwrap();
+        let mut incomplete = run.clone();
+        incomplete
+            .pointer_mut(parent)
+            .unwrap()
+            .as_object_mut()
+            .unwrap()
+            .remove(field)
+            .unwrap();
+        assert!(
+            !accepts_run(&incomplete),
+            "accepted missing evidence at {path}"
+        );
+    }
     for (path, invalid) in [
         ("/receipts", json!([receipts[0]])),
         ("/receipts/0/requests", json!(0)),

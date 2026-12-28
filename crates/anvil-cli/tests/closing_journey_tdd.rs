@@ -971,7 +971,15 @@ fn closing_journey_t108_planted_fault_mixed_results_repair_and_delivered_parity(
         delivery(&repo_dir, &home, &state_dir, &mut mcp, "delivered")
     );
 
-    // Confirm zero manual reviews were ever created (only the 1 autonomous review).
+    let earlier_reviews = Store::open(&restored)
+        .unwrap()
+        .list_closing_reviews(Some(&id))
+        .unwrap();
+    assert_eq!(earlier_reviews.len(), 1);
+    assert!(earlier_reviews[0].manual);
+    assert_eq!(earlier_reviews[0].review_id, failed["review_id"]);
+
+    // The separate, original workspace has only its automatic review.
     let all_reviews = store
         .list_closing_reviews(Some(&PrdId::new("PRD-default").unwrap()))
         .unwrap();
