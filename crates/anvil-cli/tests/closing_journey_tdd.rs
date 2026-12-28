@@ -506,25 +506,28 @@ fn materialize_reviewer_test_files(checkout_dir: &Path) {
     .unwrap();
 }
 
-fn wait_until(label: &str, mut ready: impl FnMut() -> bool) {
+fn wait_until(label: &str, timeout_secs: u64, mut pending: impl FnMut() -> Option<&'static str>) {
     let started = std::time::Instant::now();
-    while !ready() {
+    while let Some(reason) = pending() {
         assert!(
-            started.elapsed().as_secs() < 20,
-            "timed out waiting for {label}"
+            started.elapsed().as_secs() < timeout_secs,
+            "timed out after {timeout_secs}s waiting for {label} ({reason})"
         );
         std::thread::sleep(std::time::Duration::from_millis(35));
     }
 }
 
-fn wait_for_idle(state_dir: &Path) {
-    wait_until("review to settle", || {
-        !state_dir
-            .join("check-runner/closing-selected.json")
-            .exists()
-            && !inspect_closing_waiter(state_dir, anvil_actions::checks::default_is_pid_alive)
-                .unwrap()
-                .running
+fn wait_for_idle(state_dir: &Path, phase: &str) {
+    let selected = state_dir.join("check-runner/closing-selected.json");
+    // One review can launch dozens of Git commands and repeat several checks.
+    wait_until(phase, 60, || {
+        if selected.exists() {
+            return Some("selection pending");
+        }
+        inspect_closing_waiter(state_dir, anvil_actions::checks::default_is_pid_alive)
+            .unwrap()
+            .running
+            .then_some("worker still running")
     });
 }
 
@@ -680,7 +683,9 @@ fn closing_journey_t108_planted_fault_mixed_results_repair_and_delivered_parity(
     );
 
     // The command has exited. Only the background worker can reach this marker.
-    wait_until("paused reviewer", || root.join("guard.ready").exists());
+    wait_until("paused reviewer", 20, || {
+        (!root.join("guard.ready").exists()).then_some("guard marker missing")
+    });
     let store = Store::open(&state_dir).unwrap();
     let id = PrdId::new("PRD-default").unwrap();
     let due_review = store.current_closing_review(&id).unwrap().unwrap();
@@ -750,7 +755,7 @@ fn closing_journey_t108_planted_fault_mixed_results_repair_and_delivered_parity(
     let tmp_reply = root.join("pending.json");
     fs::write(&tmp_reply, serde_json::to_vec(&reply).unwrap()).unwrap();
     fs::rename(tmp_reply, &report).unwrap();
-    wait_for_idle(&state_dir);
+    wait_for_idle(&state_dir, "automatic review");
     assert!(!run_dir.exists());
     let reviewed = store.current_closing_review(&id).unwrap().unwrap();
     assert_eq!(
@@ -888,7 +893,7 @@ fn closing_journey_t108_planted_fault_mixed_results_repair_and_delivered_parity(
     delivery(&repo_dir, &home, &state_dir, &mut mcp, "open_findings");
     git_cmd(&repo_dir, &home, &["merge", "-q", "--ff-only", &branch_fix]);
     let repair_commit = git_cmd(&repo_dir, &home, &["rev-parse", "HEAD"]);
-    wait_for_idle(&state_dir);
+    wait_for_idle(&state_dir, "repair verification");
     let after_repair_tests = store
         .list_closing_finding_tests(Some(&reviewed.review_id), Some(&broken_finding_id))
         .unwrap();
@@ -982,7 +987,7 @@ fn closing_journey_t108_planted_fault_mixed_results_repair_and_delivered_parity(
     let (ok, first) = run_cli_json(&repo_dir, &home, &restored, &["prd", "close", "default"]);
     assert!(ok, "{first}");
     assert_eq!(first["data"]["created"], true);
-    wait_for_idle(&restored);
+    wait_for_idle(&restored, "rejection of a mismatched report");
     let failed = delivery(&repo_dir, &home, &restored, &mut earlier, "not_reviewed");
     assert_eq!(failed["review_id"], first["data"]["review_id"]);
     assert!(
@@ -1000,7 +1005,7 @@ fn closing_journey_t108_planted_fault_mixed_results_repair_and_delivered_parity(
     assert!(ok, "{repeated}");
     assert_eq!(repeated["data"]["created"], false);
     assert_eq!(repeated["data"]["review_id"], failed["review_id"]);
-    wait_for_idle(&restored);
+    wait_for_idle(&restored, "repeated manual close");
     assert_eq!(
         failed,
         delivery(&repo_dir, &home, &restored, &mut earlier, "not_reviewed")
@@ -1047,7 +1052,7 @@ fn closing_journey_t108_planted_fault_mixed_results_repair_and_delivered_parity(
     );
     assert_eq!(applied["landed"], true);
     drop(no_waiter);
-    wait_for_idle(&mcp_landing_state);
+    wait_for_idle(&mcp_landing_state, "explicit MCP landing");
     let landed_review = Store::open(&mcp_landing_state)
         .unwrap()
         .current_closing_review(&id)
