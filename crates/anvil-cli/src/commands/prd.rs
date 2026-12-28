@@ -1377,10 +1377,28 @@ pub fn handle_prd(
                 &actor,
                 now,
             )?;
+            anvil_actions::closing::select_manual_review(
+                &store,
+                &ws.repo_root,
+                &resolved_main_ref,
+                &outcome.review,
+            )?;
             let review = outcome.review;
             let text = if outcome.created {
                 format!(
                     "Closing review {} recorded for {} (status={}, rev={}, commit={})",
+                    review.review_id,
+                    review.prd_id,
+                    review.status,
+                    review.approved_revision,
+                    review.integrated_commit
+                )
+            } else if !matches!(
+                review.status,
+                anvil_core::ClosingReviewStatus::Due | anvil_core::ClosingReviewStatus::Running
+            ) {
+                format!(
+                    "Closing review {} already terminal for {} (status={}, rev={}, commit={})",
                     review.review_id,
                     review.prd_id,
                     review.status,

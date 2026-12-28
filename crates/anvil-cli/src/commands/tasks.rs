@@ -2113,6 +2113,7 @@ pub fn handle_apply(
             now,
         )
         .map_err(action_error)?;
+        anvil_actions::closing::resume_selected(&ws.state_dir, &ws.repo_root)?;
         return Ok((
             format!("Marked {task_id} landed"),
             json!({

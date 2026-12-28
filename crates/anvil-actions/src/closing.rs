@@ -570,6 +570,389 @@ pub fn record_manual_closing_due(
         .map(|outcome| outcome.review)
 }
 
+// Only observed completion transitions and explicit "prd close" requests enter this
+// private, transient queue. It is deliberately outside the event log and snapshots.
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct Selection {
+    revision: u64,
+    tasks: BTreeMap<TaskId, u64>,
+    main_ref: Option<String>,
+    review_id: Option<String>,
+    selected_at: Timestamp,
+}
+
+type Selections = BTreeMap<PrdId, Selection>;
+
+fn selected_path(paths: &RunnerPaths) -> PathBuf {
+    paths.root_dir.join("closing-selected.json")
+}
+
+fn load_selected(paths: &RunnerPaths) -> Result<Selections, Refusal> {
+    match read_nofollow_regular_file_bounded(&selected_path(paths), MAX_WAITER_STATE_BYTES) {
+        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|err| {
+            Refusal::new(RefusalKind::IoError)
+                .with_detail(format!("invalid closing selections: {err}"))
+        }),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(Selections::new()),
+        Err(err) => Err(Refusal::new(RefusalKind::IoError)
+            .with_detail(format!("read closing selections: {err}"))),
+    }
+}
+
+// Caller holds closing-waiter.lock. A crash must never truncate another PRD's selection.
+fn save_selected(paths: &RunnerPaths, selected: &Selections) -> Result<(), Refusal> {
+    let path = selected_path(paths);
+    let write = || -> io::Result<()> {
+        if selected.is_empty() {
+            return fs::remove_file(&path);
+        }
+        let bytes = serde_json::to_vec(selected)?;
+        if bytes.len() as u64 > MAX_WAITER_STATE_BYTES {
+            return Err(io::Error::other("closing selection limit exceeded"));
+        }
+        let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+        write_private_nofollow_file(&tmp, &bytes)?;
+        fs::rename(tmp, path)
+    };
+    write().map_err(|err| {
+        Refusal::new(RefusalKind::IoError).with_detail(format!("persist closing selections: {err}"))
+    })
+}
+
+fn finished_tasks(store: &Store, prd_id: &PrdId) -> Result<BTreeMap<TaskId, u64>, Refusal> {
+    let mut tasks = BTreeMap::new();
+    for task in store.list_tasks_for_prd(prd_id)? {
+        if task.unplanned
+            || task.closing_review
+            || matches!(task.status, TaskStatus::Withdrawn | TaskStatus::Closed)
+        {
+            continue;
+        }
+        if task.status != TaskStatus::Done {
+            return Ok(BTreeMap::new());
+        }
+        tasks.insert(task.task_id, task.revision);
+    }
+    Ok(tasks)
+}
+
+fn select(
+    store: &Store,
+    prd_id: &PrdId,
+    main_ref: Option<&str>,
+    review_id: Option<&str>,
+) -> Result<(), Refusal> {
+    crate::require_not_closing_process("closing:select")?;
+    let prd = store.get_prd(prd_id)?;
+    if prd.status != PrdStatus::Approved {
+        return Ok(());
+    }
+    let paths = RunnerPaths::for_state_dir(store.state_dir());
+    let _lock = acquire_closing_waiter_lock(&paths)?;
+    let tasks = finished_tasks(store, prd_id)?;
+    if tasks.is_empty() {
+        return Ok(());
+    }
+    let mut selected = load_selected(&paths)?;
+    selected.insert(
+        prd_id.clone(),
+        Selection {
+            revision: prd.revision,
+            tasks,
+            main_ref: main_ref.map(str::to_owned),
+            review_id: review_id.map(str::to_owned),
+            selected_at: Timestamp::now(),
+        },
+    );
+    save_selected(&paths, &selected)
+}
+
+pub(crate) fn select_finished_task(
+    store: &Store,
+    task: &anvil_store::TaskView,
+) -> Result<(), Refusal> {
+    let existing = store.current_closing_review(&task.prd_id)?;
+    if let Some(review) = existing {
+        // A new correction may need verification against an existing result. A replay
+        // of old work must never promote an unrelated due review.
+        if review.status == ClosingReviewStatus::Completed
+            && store
+                .list_closing_findings(Some(&review.review_id))?
+                .iter()
+                .any(|f| {
+                    f.status == ClosingFindingStatus::Linked
+                        && f.linked_task_id.as_ref() == Some(&task.task_id)
+                })
+        {
+            select(store, &task.prd_id, None, Some(&review.review_id))?;
+        }
+        return Ok(());
+    }
+    if !task.unplanned && !task.closing_review {
+        select(store, &task.prd_id, None, None)?;
+    }
+    Ok(())
+}
+
+/// Request just this landed result, including an older due review.
+pub fn select_manual_review(
+    store: &Store,
+    repo: &Path,
+    main_ref: &str,
+    review: &ClosingReviewView,
+) -> Result<(), Refusal> {
+    if matches!(
+        review.status,
+        ClosingReviewStatus::Due | ClosingReviewStatus::Running
+    ) {
+        select(
+            store,
+            &review.prd_id,
+            Some(main_ref),
+            Some(&review.review_id),
+        )?;
+        resume_selected(store.state_dir(), repo)?;
+    }
+    Ok(())
+}
+
+/// Recover only previously selected work. Do not enumerate or enrol historical results.
+pub fn resume_selected(state_dir: &Path, repo_dir: &Path) -> Result<(), Refusal> {
+    let paths = RunnerPaths::for_state_dir(state_dir);
+    if crate::is_closing_process() || !selected_path(&paths).exists() {
+        return Ok(());
+    }
+    let exe = std::env::current_exe()
+        .map_err(|err| Refusal::new(RefusalKind::IoError).with_detail(err.to_string()))?;
+    // Library clients without the CLI's internal worker entry point leave recovery to the CLI.
+    if exe.file_stem() != Some(OsStr::new("anvil-rs")) {
+        return Ok(());
+    }
+    let _lock = acquire_closing_waiter_lock(&paths)?;
+    if load_selected(&paths)?.is_empty() {
+        return Ok(());
+    }
+    start_waiter(
+        &paths,
+        Timestamp::now(),
+        crate::checks::default_is_pid_alive,
+        || {
+            let mut cmd = build_low_priority_command(exe.as_os_str(), &[], None, true);
+            let env = crate::agents::build_scrubbed_execution_env(
+                &std::env::vars_os().collect::<Vec<_>>(),
+                &BTreeMap::new(),
+                None,
+            );
+            cmd.arg("__run-closing-worker")
+                .arg("--state-dir")
+                .arg(state_dir)
+                .arg("--cwd")
+                .arg(repo_dir)
+                .current_dir(repo_dir)
+                .env_clear()
+                .envs(env)
+                .env("ANVIL_RS_HOME", crate::workspace::resolve_rust_home_dir()?)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            #[cfg(unix)]
+            {
+                use std::os::unix::process::CommandExt;
+                cmd.process_group(0);
+            }
+            cmd.spawn().map(|child| child.id()).map_err(|err| {
+                Refusal::new(RefusalKind::IoError).with_detail(format!(
+                    "closing selection saved but worker launch failed: {err}"
+                ))
+            })
+        },
+    )?;
+    Ok(())
+}
+
+fn selection_current(
+    store: &Store,
+    prd_id: &PrdId,
+    selection: &Selection,
+) -> Result<bool, Refusal> {
+    let prd = store.get_prd(prd_id)?;
+    Ok(prd.status == PrdStatus::Approved
+        && prd.revision == selection.revision
+        && finished_tasks(store, prd_id)? == selection.tasks)
+}
+
+enum SelectionState {
+    Finished,
+    Waiting,
+    Expired,
+}
+
+fn run_selection(
+    store: &Store,
+    repo: &Path,
+    prd_id: &PrdId,
+    selection: &Selection,
+    actor: &ActorId,
+) -> Result<SelectionState, Refusal> {
+    if !selection_current(store, prd_id, selection)? {
+        return Ok(SelectionState::Finished);
+    }
+    let main_ref = selection
+        .main_ref
+        .clone()
+        .unwrap_or_else(|| resolve_default_closing_main_ref(repo));
+    let now = Timestamp::now();
+    let paths = RunnerPaths::for_state_dir(store.state_dir());
+    let state = load_waiter_state(&paths.closing_waiter_state_path)?;
+    let may_fetch = state.last_fetch_at.is_none_or(|ts| {
+        now.as_datetime()
+            .timestamp()
+            .saturating_sub(ts.as_datetime().timestamp())
+            >= CLOSING_POLL_INTERVAL_SECS
+    });
+    let remote_branch = main_ref.strip_prefix("refs/remotes/origin/");
+    let config = ClosingWaiterConfig {
+        remote: (may_fetch && remote_branch.is_some()).then(|| "origin".to_owned()),
+        remote_branch: remote_branch.unwrap_or("main").to_owned(),
+        main_ref,
+        ..Default::default()
+    };
+    let tick = poll_selected(
+        store,
+        repo,
+        &config,
+        actor,
+        now,
+        false,
+        Some((prd_id, selection)),
+    )?;
+    if tick.expired {
+        return Ok(SelectionState::Expired);
+    }
+    if tick.should_continue && selection.review_id.is_none() {
+        return Ok(SelectionState::Waiting);
+    }
+    let Some(review) = store.current_closing_review(prd_id)? else {
+        return Ok(SelectionState::Finished);
+    };
+    if selection
+        .review_id
+        .as_ref()
+        .is_some_and(|id| id != &review.review_id)
+        || review.approved_revision != selection.revision
+        || !selection_current(store, prd_id, selection)?
+    {
+        return Ok(SelectionState::Finished);
+    }
+    if matches!(
+        review.status,
+        ClosingReviewStatus::Due | ClosingReviewStatus::Running
+    ) {
+        let owner = runner::owner_reviewer()?;
+        runner::run_due_closing_review(
+            store,
+            repo,
+            &review,
+            owner.as_deref(),
+            &std::env::vars_os().collect::<Vec<_>>(),
+            &ClosingRunConfig::default(),
+            actor,
+        )?;
+    } else if review.status == ClosingReviewStatus::Completed && selection.review_id.is_some() {
+        crate::findings::poll_selected_findings(
+            store,
+            repo,
+            &config.main_ref,
+            &crate::findings::ClosingVerificationConfig::default(),
+            actor,
+            now,
+            Some(prd_id),
+        )?;
+        if tick.should_continue {
+            return Ok(SelectionState::Waiting);
+        }
+    }
+    Ok(SelectionState::Finished)
+}
+
+/// Detached entry point. Each selection owns its own retries. Never hold the
+/// selection lock, a task check slot or a claim across model or test execution.
+pub fn run_selected_worker(state_dir: &Path, repo: &Path) -> Result<(), Refusal> {
+    crate::require_not_closing_process("closing:worker")?;
+    let paths = RunnerPaths::for_state_dir(state_dir);
+    let store = Store::open(state_dir)?;
+    let actor = ActorId::new("closing-runner")?;
+    let mut expired = Selections::new();
+    loop {
+        let batch = {
+            let _lock = acquire_closing_waiter_lock(&paths)?;
+            let mut state = load_waiter_state(&paths.closing_waiter_state_path)?;
+            if state.pid != Some(std::process::id()) {
+                return Ok(());
+            }
+            let mut batch = load_selected(&paths)?;
+            batch.retain(|id, entry| expired.get(id) != Some(entry));
+            if batch.is_empty() {
+                state.pid = None;
+                state.running = false;
+                save_waiter_state(&paths, &state)?;
+                return Ok(());
+            }
+            batch
+        };
+        let main = resolve_default_closing_main_ref(repo);
+        let tip = resolve_ref_oid(repo, &main);
+        let mut waiting = Selections::new();
+        for (prd_id, selection) in batch {
+            match run_selection(&store, repo, &prd_id, &selection, &actor) {
+                Ok(SelectionState::Waiting) => {
+                    waiting.insert(prd_id, selection);
+                    continue;
+                }
+                Ok(SelectionState::Expired) => {
+                    expired.insert(prd_id, selection);
+                    continue;
+                }
+                Ok(SelectionState::Finished) => {}
+                Err(error) => {
+                    crate::record_notice_or_warn(
+                        state_dir,
+                        NoticeInput {
+                            kind: NoticeKind::OneTimeEvent,
+                            code: NOTICE_CLOSING_REVIEW_FAILED.to_owned(),
+                            loss: format!(
+                                "Closing review for {prd_id} stopped: {}",
+                                error.message()
+                            ),
+                            next_command: format!("anvil-rs prd show --id {prd_id}"),
+                            source: "closing:worker".to_owned(),
+                            audience: None,
+                        },
+                        Timestamp::now(),
+                    );
+                }
+            }
+            let _lock = acquire_closing_waiter_lock(&paths)?;
+            let mut selected = load_selected(&paths)?;
+            if selected.get(&prd_id) == Some(&selection) {
+                selected.remove(&prd_id);
+                save_selected(&paths, &selected)?;
+            }
+        }
+        // Wait for a new selection or a local landing without rewriting persistent
+        // state every second. A timed tick still observes remote changes and notices.
+        if !waiting.is_empty() {
+            waiting.extend(expired.clone());
+            for _ in 0..CLOSING_POLL_INTERVAL_SECS {
+                std::thread::sleep(Duration::from_secs(1));
+                if load_selected(&paths)? != waiting || resolve_ref_oid(repo, &main) != tip {
+                    break;
+                }
+            }
+        }
+    }
+}
+
 /// Run a single deterministic poll tick:
 /// 1. Identifies approved PRDs with finished tasks.
 /// 2. If `config.remote` is configured and any PRD is waiting to land, fetches `remote_branch`
@@ -586,10 +969,57 @@ pub fn poll_closing_once(
     now: Timestamp,
     mark_running: bool,
 ) -> Result<ClosingPollReport, Refusal> {
+    poll_selected(store, repo_dir, config, actor, now, mark_running, None)
+}
+
+fn poll_selected(
+    store: &Store,
+    repo_dir: &Path,
+    config: &ClosingWaiterConfig,
+    actor: &ActorId,
+    now: Timestamp,
+    mark_running: bool,
+    selected: Option<(&PrdId, &Selection)>,
+) -> Result<ClosingPollReport, Refusal> {
     crate::require_not_closing_process("closing:poll")?;
     let paths = RunnerPaths::for_state_dir(store.state_dir());
 
-    let mut prds = store.list_prds()?;
+    // Use the same fetch throttle and unlanded notices for completed repairs.
+    // Other linked tasks start their own watch when they finish.
+    let assess = |prd_id: &PrdId| -> Result<PrdClosingReadiness, Refusal> {
+        let Some(review_id) = selected.and_then(|(_, entry)| entry.review_id.as_ref()) else {
+            return assess_prd_closing(store, repo_dir, &config.main_ref, prd_id);
+        };
+        let Some(review) = store
+            .current_closing_review(prd_id)?
+            .filter(|r| r.review_id == *review_id)
+        else {
+            return Ok(PrdClosingReadiness::Building);
+        };
+        let mut unlanded_tasks = Vec::new();
+        for finding in store.list_closing_findings(Some(review_id))? {
+            if finding.status == ClosingFindingStatus::Linked
+                && let Some(task_id) = finding.linked_task_id
+                && store.get_task(&task_id)?.status == TaskStatus::Done
+                && !inspect_task_landing(store, repo_dir, &config.main_ref, &task_id)?.landed
+            {
+                unlanded_tasks.push(task_id);
+            }
+        }
+        if unlanded_tasks.is_empty() {
+            return Ok(PrdClosingReadiness::AlreadyRecorded { review });
+        }
+        Ok(PrdClosingReadiness::WaitingToLand {
+            approved_revision: review.approved_revision,
+            unlanded_tasks,
+            task_commits: review.task_commits,
+        })
+    };
+
+    let mut prds = match selected {
+        Some((prd_id, _)) => vec![store.get_prd(prd_id)?],
+        None => store.list_prds()?,
+    };
     prds.sort_by(|a, b| a.prd_id.cmp(&b.prd_id));
 
     // Pass 1 (outside `closing-waiter.lock`): assess every approved PRD once and retain readiness.
@@ -599,7 +1029,7 @@ pub fn poll_closing_once(
         if prd.status != PrdStatus::Approved {
             continue;
         }
-        let readiness = assess_prd_closing(store, repo_dir, &config.main_ref, &prd.prd_id)?;
+        let readiness = assess(&prd.prd_id)?;
         match readiness {
             PrdClosingReadiness::WaitingToLand { .. } => {
                 needs_fetch = true;
@@ -614,6 +1044,7 @@ pub fn poll_closing_once(
         }
     }
     if !needs_fetch
+        && selected.is_none()
         && crate::findings::has_unlanded_done_linked_closing_findings(
             store,
             repo_dir,
@@ -660,7 +1091,7 @@ pub fn poll_closing_once(
     if fetch_succeeded == Some(true) || fetch_skipped_contended {
         for (prd_id, readiness) in &mut candidates {
             if matches!(readiness, PrdClosingReadiness::WaitingToLand { .. }) {
-                *readiness = assess_prd_closing(store, repo_dir, &config.main_ref, prd_id)?;
+                *readiness = assess(prd_id)?;
             }
         }
     }
@@ -671,12 +1102,14 @@ pub fn poll_closing_once(
     let stale_tracked: Vec<PrdId> = state
         .prd_wait_since
         .keys()
-        .filter(|id| !candidate_ids.contains(id.as_str()))
+        .filter(|id| {
+            !candidate_ids.contains(id.as_str())
+                && selected.is_none_or(|(prd, _)| prd.as_str() == id.as_str())
+        })
         .filter_map(|id| PrdId::new(id.clone()).ok())
         .collect();
     for tracked_id in stale_tracked {
-        let still_waiting = match assess_prd_closing(store, repo_dir, &config.main_ref, &tracked_id)
-        {
+        let still_waiting = match assess(&tracked_id) {
             Ok(PrdClosingReadiness::WaitingToLand { .. }) => true,
             Ok(_) => false,
             Err(err) if err.kind == RefusalKind::NotFound => false,
@@ -731,6 +1164,11 @@ pub fn poll_closing_once(
     let mut expired_prds: Vec<PrdId> = Vec::new();
 
     for (prd_id, readiness) in candidates {
+        if let Some((id, selection)) = selected
+            && !selection_current(store, id, selection)?
+        {
+            continue;
+        }
         match readiness {
             PrdClosingReadiness::ReadyToRecordDue {
                 identity,
@@ -816,9 +1254,10 @@ pub fn poll_closing_once(
 
     let expired = !expired_prds.is_empty() && waiting_prds.len() == expired_prds.len();
     let prd_should_continue = !waiting_prds.is_empty() && !expired;
-    let has_linked_findings = crate::findings::has_active_linked_closing_findings(store)?;
+    let has_linked_findings =
+        selected.is_none() && crate::findings::has_active_linked_closing_findings(store)?;
 
-    if mark_running {
+    if mark_running || selected.is_some() {
         if expired {
             let newly_expired: Vec<&str> = expired_prds
                 .iter()
@@ -846,12 +1285,12 @@ pub fn poll_closing_once(
                     now,
                 );
             }
-            if !has_linked_findings {
+            if mark_running && !has_linked_findings {
                 state.running = false;
                 state.pid = None;
             }
             state.expired_at = Some(now);
-        } else if !prd_should_continue && !has_linked_findings {
+        } else if mark_running && !prd_should_continue && !has_linked_findings {
             state.running = false;
             state.pid = None;
         }
@@ -963,6 +1402,15 @@ where
 
     let paths = RunnerPaths::for_state_dir(store.state_dir());
     let _lock = acquire_closing_waiter_lock(&paths)?;
+    start_waiter(&paths, now, is_pid_alive, launch_waiter)
+}
+
+fn start_waiter(
+    paths: &RunnerPaths,
+    now: Timestamp,
+    is_pid_alive: impl Fn(u32) -> bool,
+    launch_waiter: impl FnOnce() -> Result<u32, Refusal>,
+) -> Result<ClosingWaiterEnsureOutcome, Refusal> {
     let mut state = load_waiter_state(&paths.closing_waiter_state_path)?;
 
     if state.running
@@ -990,7 +1438,7 @@ where
             .unlanded_notice_emitted
             .retain(|key| !key.ends_with(":expired"));
     }
-    save_waiter_state(&paths, &state)?;
+    save_waiter_state(paths, &state)?;
 
     if had_prior {
         Ok(ClosingWaiterEnsureOutcome::Restarted {
@@ -3412,7 +3860,13 @@ where
             Refusal::new(RefusalKind::NotFound).with_detail(format!("PRD `{prd_id}` not found"))
         })?;
 
-    let waiter = inspect_closing_waiter(ro.state_dir(), is_pid_alive)?;
+    let mut waiter = inspect_closing_waiter(ro.state_dir(), is_pid_alive)?;
+    if waiter.running {
+        let selected = load_selected(&RunnerPaths::for_state_dir(ro.state_dir()))?;
+        if !selected.is_empty() && !selected.contains_key(prd_id) {
+            waiter.running = false;
+        }
+    }
     let planned_tasks: Vec<_> = ro
         .list_tasks()?
         .into_iter()

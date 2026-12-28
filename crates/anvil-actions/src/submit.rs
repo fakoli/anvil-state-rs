@@ -1176,17 +1176,8 @@ pub fn run_queued_check_worker(
             Timestamp::now().max(now),
         );
     }
-    // Reuse the existing runner after draining task checks (`v0.6-delivery-closing:T001`, `R001`):
-    // perform a non-blocking local landing check without holding `runner.lock` or any task claim.
-    if let Err(err) = crate::closing::record_due_reviews_if_landed(
-        store,
-        &source_repo_root,
-        "main",
-        actor,
-        Timestamp::now().max(now),
-    ) {
-        let _ = err;
-    }
+    // Launch only after releasing the ordinary check slot.
+    crate::closing::resume_selected(store.state_dir(), &source_repo_root)?;
     Ok(())
 }
 
@@ -1767,6 +1758,12 @@ fn finalize_prepared_results(
         }
         let seq = committed_result_seq(&events, &task.task_id, commit_sha);
         record_pr_outcome(true, summaries.len(), seq, pr_updates);
+        if task.status != TaskStatus::Done {
+            crate::closing::select_finished_task(store, task)?;
+            if !holds_runner_lock {
+                crate::closing::resume_selected(store.state_dir(), source_repo_dir)?;
+            }
+        }
         let added_checks = store.list_added_checks(&task.task_id)?;
         return Ok(AutoSubmitOutcome::Done {
             task_id: task.task_id.clone(),
