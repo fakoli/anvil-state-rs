@@ -91,6 +91,7 @@ pub fn release_blocked(
         actor.clone(),
         now,
     )?;
+    crate::findings::follow_unavailable_tasks(store, std::slice::from_ref(task_id), actor, now);
     Ok(StateTransitionResult {
         task_id: task_id.clone(),
         from: task.status,
@@ -182,6 +183,7 @@ pub fn maybe_block_after_check_refusal(
         outcome.as_str()
     );
     store.block_claimed_task(task_id, claim_id, &reason, true, None, actor.clone(), now)?;
+    crate::findings::follow_unavailable_tasks(store, std::slice::from_ref(task_id), actor, now);
     Ok(Some(StateTransitionResult {
         task_id: task_id.clone(),
         from: task.status,

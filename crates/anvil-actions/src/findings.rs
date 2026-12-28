@@ -2392,6 +2392,134 @@ pub fn poll_closing_findings_once_with_config(
     poll_selected_findings(store, repo_dir, main_ref, config, actor, now, None)
 }
 
+// The task transition has already committed. Do not run tests or start a model
+// here. Only a completed repair needs to wait for its integration ref.
+pub(crate) fn follow_unavailable_tasks(
+    store: &Store,
+    task_ids: &[TaskId],
+    actor: &ActorId,
+    now: Timestamp,
+) {
+    let notify = |error: Refusal| {
+        crate::closing::warn_background_failure(
+            store.state_dir(),
+            format!(
+                "Task update saved but linked finding follow-up failed ({}).",
+                error.code()
+            ),
+            "anvil-rs status".to_owned(),
+        );
+    };
+    let findings = match store.list_linked_closing_findings(task_ids) {
+        Ok(findings) => findings,
+        Err(error) => {
+            notify(error.into());
+            return;
+        }
+    };
+    for finding in findings {
+        let Some(task_id) = &finding.linked_task_id else {
+            continue;
+        };
+        let follow = || -> Result<(), Refusal> {
+            if let Some(review) = store.current_closing_review(&finding.prd_id)?
+                && review.review_id == finding.review_id
+                && review.status == ClosingReviewStatus::Completed
+            {
+                reroute_unavailable_task(
+                    store,
+                    &review,
+                    &finding,
+                    &store.get_task(task_id)?,
+                    actor,
+                    now,
+                    &mut ClosingFindingWatchReport::default(),
+                )?;
+            }
+            Ok(())
+        };
+        if let Err(error) = follow() {
+            notify(error);
+        }
+    }
+}
+
+fn reroute_unavailable_task(
+    store: &Store,
+    review: &ClosingReviewView,
+    finding: &ClosingFindingView,
+    task: &TaskView,
+    actor: &ActorId,
+    now: Timestamp,
+    report: &mut ClosingFindingWatchReport,
+) -> Result<bool, Refusal> {
+    if !matches!(
+        task.status,
+        TaskStatus::Withdrawn | TaskStatus::Blocked | TaskStatus::Closed
+    ) {
+        return Ok(false);
+    }
+    let linked_task_id = &task.task_id;
+    if task.closing_review {
+        let dispute = task
+            .block_reason
+            .as_deref()
+            .filter(|_| task.status == TaskStatus::Blocked)
+            .map(|reason| sanitize_untrusted_text(reason, MAX_FINDING_REASON_BYTES, "disputed"));
+        record_finding_status_update(
+            store,
+            finding,
+            ClosingFindingStatus::AwaitingOwner,
+            Some(format!(
+                "corrective task {} was {}; awaiting owner decision",
+                linked_task_id, task.status
+            )),
+            dispute.as_ref().map(|_| linked_task_id.clone()),
+            dispute,
+            actor,
+            now,
+        )?;
+    } else {
+        let (task_id, reused_existing) = ensure_corrective_task_for_finding(
+            store,
+            review,
+            finding,
+            TaskPriority::Low,
+            &store.list_tasks_for_prd(&review.prd_id)?,
+            actor,
+            now,
+        )?;
+        let status_reason = format!(
+            "linked task {} was {}; routed to corrective task {}",
+            linked_task_id, task.status, task_id
+        );
+        record_finding_status_update(
+            store,
+            finding,
+            ClosingFindingStatus::Linked,
+            Some(status_reason),
+            Some(task_id.clone()),
+            None,
+            actor,
+            now,
+        )?;
+        if !reused_existing {
+            report.created_tasks.push(task_id.clone());
+        }
+        report.waiting_count += 1;
+        report
+            .actions
+            .push(ClosingFindingWatchAction::ReplacedUnavailableLinkedTask {
+                review_id: finding.review_id.clone(),
+                finding_id: finding.finding_id.clone(),
+                previous_task_id: linked_task_id.clone(),
+                task_id,
+                reused_existing,
+            });
+    }
+    Ok(true)
+}
+
 pub(crate) fn poll_selected_findings(
     store: &Store,
     repo_dir: &Path,
@@ -2402,8 +2530,11 @@ pub(crate) fn poll_selected_findings(
     selected: Option<&PrdId>,
 ) -> Result<ClosingFindingWatchReport, Refusal> {
     crate::require_not_closing_process("closing:watch_findings")?;
-    let active_reviews: BTreeMap<String, ClosingReviewView> = store
-        .list_closing_reviews(selected)?
+    let reviews = match selected {
+        Some(prd_id) => store.current_closing_review(prd_id)?.into_iter().collect(),
+        None => store.list_closing_reviews(None)?,
+    };
+    let active_reviews: BTreeMap<String, ClosingReviewView> = reviews
         .into_iter()
         .filter(|r| r.status != ClosingReviewStatus::Superseded)
         .map(|r| (r.review_id.clone(), r))
@@ -2416,8 +2547,9 @@ pub(crate) fn poll_selected_findings(
     let tasks_by_id: BTreeMap<TaskId, &TaskView> =
         all_tasks.iter().map(|t| (t.task_id.clone(), t)).collect();
 
+    let selected_review = selected.and_then(|_| active_reviews.keys().next().map(String::as_str));
     let mut linked_findings: Vec<ClosingFindingView> = store
-        .list_closing_findings(None)?
+        .list_closing_findings(selected_review)?
         .into_iter()
         .filter(|f| {
             f.status == ClosingFindingStatus::Linked
@@ -2459,69 +2591,7 @@ pub(crate) fn poll_selected_findings(
             continue;
         };
 
-        // Linked non-corrective task that was withdrawn, blocked, or closed (`R010`, `F005`).
-        if !task.closing_review
-            && matches!(
-                task.status,
-                TaskStatus::Withdrawn | TaskStatus::Blocked | TaskStatus::Closed
-            )
-        {
-            let (task_id, reused_existing) = ensure_corrective_task_for_finding(
-                store,
-                review,
-                &finding,
-                TaskPriority::Low,
-                &all_tasks,
-                actor,
-                now,
-            )?;
-            let status_reason = format!(
-                "linked task {} was {}; routed to corrective task {}",
-                linked_task_id, task.status, task_id
-            );
-            record_finding_status_update(
-                store,
-                &finding,
-                ClosingFindingStatus::Linked,
-                Some(status_reason),
-                Some(task_id.clone()),
-                None,
-                actor,
-                now,
-            )?;
-            if !reused_existing {
-                report.created_tasks.push(task_id.clone());
-            }
-            report.waiting_count += 1;
-            report
-                .actions
-                .push(ClosingFindingWatchAction::ReplacedUnavailableLinkedTask {
-                    review_id: finding.review_id,
-                    finding_id: finding.finding_id,
-                    previous_task_id: linked_task_id.clone(),
-                    task_id,
-                    reused_existing,
-                });
-            continue;
-        }
-
-        // Manually closed or withdrawn corrective task (`R2-F005`): escalate to `AwaitingOwner` so
-        // it does not pin the closing waiter open indefinitely.
-        if task.closing_review && matches!(task.status, TaskStatus::Closed | TaskStatus::Withdrawn)
-        {
-            record_finding_status_update(
-                store,
-                &finding,
-                ClosingFindingStatus::AwaitingOwner,
-                Some(format!(
-                    "corrective task {} was {}; awaiting owner decision",
-                    linked_task_id, task.status
-                )),
-                None,
-                None,
-                actor,
-                now,
-            )?;
+        if reroute_unavailable_task(store, review, &finding, task, actor, now, &mut report)? {
             continue;
         }
 

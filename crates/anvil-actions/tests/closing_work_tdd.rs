@@ -11,6 +11,7 @@ use std::path::Path;
 use std::process::Command;
 
 use anvil_actions::add::{AddRequest, add};
+use anvil_actions::apply::close_tasks;
 use anvil_actions::claims::build_approved_work_packet;
 #[cfg(unix)]
 use anvil_actions::closing::{ClosingWaiterConfig, has_pending_closing_work, poll_closing_once};
@@ -433,6 +434,35 @@ fn t104_low_impact_out_of_plan_links_covering_open_task_rejects_shared_file_only
         }
         other => panic!("expected CreatedOutOfPlanTask, got {other:?}"),
     }
+
+    let close = |task: &TaskId, secs| {
+        close_tasks(
+            &store,
+            &[task.to_string()],
+            "superseded",
+            actor.clone(),
+            now.checked_add_secs(secs).unwrap(),
+            |raw| TaskId::new(raw),
+        )
+        .unwrap();
+    };
+    let findings = || {
+        let mut rows = store.list_closing_findings(Some(&review_id)).unwrap();
+        rows.sort_by(|a, b| a.finding_id.cmp(&b.finding_id));
+        rows
+    };
+    let before = findings();
+    close(&covering_open, 5);
+    let routed = findings();
+    let corrective = routed[0].linked_task_id.as_ref().unwrap();
+    assert_ne!(corrective, &covering_open);
+    assert_eq!(
+        store.get_task(corrective).unwrap().priority,
+        TaskPriority::Low
+    );
+    assert_eq!(routed[1], before[1]);
+    close(corrective, 6);
+    assert_eq!(findings()[0].status, ClosingFindingStatus::AwaitingOwner);
 }
 
 #[test]

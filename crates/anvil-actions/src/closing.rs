@@ -714,7 +714,7 @@ fn select(
     save_selected(&paths, &selected)
 }
 
-fn warn_background_failure(state_dir: &Path, loss: String, next_command: String) {
+pub(crate) fn warn_background_failure(state_dir: &Path, loss: String, next_command: String) {
     crate::record_notice_or_warn(
         state_dir,
         NoticeInput {
@@ -767,12 +767,8 @@ fn select_finished_task(store: &Store, task: &anvil_store::TaskView) -> Result<(
     // A correction may target a task in another PRD. Select only completed, current reviews
     // whose linked finding points to this exact task; never promote stale or due reviews.
     let mut targeted_reviews: BTreeSet<(PrdId, String)> = BTreeSet::new();
-    for finding in store.list_closing_findings(None)? {
-        if finding.status == ClosingFindingStatus::Linked
-            && finding.linked_task_id.as_ref() == Some(&task.task_id)
-        {
-            targeted_reviews.insert((finding.prd_id, finding.review_id));
-        }
+    for finding in store.list_linked_closing_findings(std::slice::from_ref(&task.task_id))? {
+        targeted_reviews.insert((finding.prd_id, finding.review_id));
     }
     for (prd_id, review_id) in targeted_reviews {
         if let Some(review) = store.current_closing_review(&prd_id)?

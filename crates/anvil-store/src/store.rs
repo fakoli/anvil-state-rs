@@ -5555,6 +5555,18 @@ impl Store {
         projection::list_closing_findings(&conn, review_id)
     }
 
+    /// List linked closing findings for the given tasks.
+    pub fn list_linked_closing_findings(
+        &self,
+        task_ids: &[TaskId],
+    ) -> Result<Vec<ClosingFindingView>, StoreError> {
+        if task_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let conn = open_store_db(&self.db_path(), false)?;
+        projection::list_linked_closing_findings(&conn, task_ids)
+    }
+
     /// List recorded closing finding test runs (optionally filtered by `review_id` and/or `finding_id`).
     pub fn list_closing_finding_tests(
         &self,
