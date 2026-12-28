@@ -2000,6 +2000,21 @@ esac
                 .unwrap()
                 .unwrap();
             let repair = setup_linked_repair(&p, &store, &review.review_id);
+            let linked_task = || {
+                let findings = store
+                    .list_closing_findings(Some(&review.review_id))
+                    .unwrap();
+                assert_eq!(findings.len(), 1);
+                findings[0].linked_task_id.clone().unwrap()
+            };
+            let closing_corrections = || {
+                store
+                    .list_tasks_for_prd(&review.prd_id)
+                    .unwrap()
+                    .iter()
+                    .filter(|task| task.closing_review)
+                    .count()
+            };
 
             let claim_repair = || {
                 p.call(
@@ -2055,11 +2070,21 @@ esac
                             ],
                         );
                         assert!(!ok, "{response}");
-                        assert_eq!(
-                            store.get_task(&repair).unwrap().status == TaskStatus::Blocked,
-                            attempt == 3
-                        );
+                        let task = store.get_task(&repair).unwrap();
+                        assert_eq!(task.status == TaskStatus::Blocked, attempt == 3);
+                        if attempt < 3 {
+                            assert_eq!(linked_task(), repair);
+                            assert_eq!(closing_corrections(), 0);
+                        } else {
+                            assert!(
+                                task.block_reason
+                                    .as_deref()
+                                    .is_some_and(|reason| !reason.trim().is_empty())
+                            );
+                        }
                     }
+                    // Submission returns when the check commits. Its worker then routes the finding.
+                    eventually(|| linked_task() != repair);
                     TaskStatus::Blocked
                 }
                 Case::InterruptedClose => {
@@ -2073,10 +2098,7 @@ esac
                             Timestamp::now(),
                         )
                         .unwrap();
-                    let original = store
-                        .list_closing_findings(Some(&review.review_id))
-                        .unwrap();
-                    assert_eq!(original[0].linked_task_id.as_ref(), Some(&repair));
+                    assert_eq!(linked_task(), repair);
                     for _ in 0..2 {
                         let reply = p.call(&p.repo, &["prd", "close", "origin"]);
                         assert_eq!(reply["created"], false);
@@ -2086,24 +2108,12 @@ esac
                 }
             };
             assert_eq!(store.get_task(&repair).unwrap().status, expected);
-            let findings = store
-                .list_closing_findings(Some(&review.review_id))
-                .unwrap();
-            assert_eq!(findings.len(), 1);
-            let linked = findings[0].linked_task_id.as_ref().unwrap();
-            assert_ne!(linked, &repair);
-            let corrective = store.get_task(linked).unwrap();
+            let linked = linked_task();
+            assert_ne!(linked, repair);
+            let corrective = store.get_task(&linked).unwrap();
             assert!(corrective.closing_review);
             assert_eq!(corrective.prd_id, review.prd_id);
-            assert_eq!(
-                store
-                    .list_tasks_for_prd(&review.prd_id)
-                    .unwrap()
-                    .iter()
-                    .filter(|task| task.closing_review)
-                    .count(),
-                1
-            );
+            assert_eq!(closing_corrections(), 1);
             assert!(!p.waiter().running);
             assert_eq!(
                 fs::read_to_string(p.home.join("calls")).unwrap(),
