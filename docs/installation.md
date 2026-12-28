@@ -122,7 +122,7 @@ docker run --rm -p 127.0.0.1:8780:8780 ghcr.io/fakoli/anvil-state-rs:vX.Y.Z --ve
 
 CI runs `scripts/install_smoke.py` on Linux, macOS, and Windows for every pull request. In a temporary directory, the test checks that the installer rejects a bad checksum, installs `anvil-rs`, and completes a small task and a planned PRD task.
 
-The test waits for `submit --wait` to return before it fast-forwards the test repository to the PRD commit. It checks `status` until the closing worker stops, then runs `list` and `doctor`. The test uses an empty owner configuration and needs no model. For a live Pi test, follow [Closing review](closing-review.md).
+The test waits for `submit --wait` to return before it fast-forwards the test repository to the PRD commit. It checks `status` until the closing worker stops, then runs `list` and `doctor`. The test uses an empty owner configuration and needs no model. For a live Pi test, follow [Closing review](https://github.com/fakoli/anvil-state-rs/blob/main/docs/closing-review.md).
 
 To smoke-test the latest published GitHub Release on your machine without touching your existing install or state directory:
 

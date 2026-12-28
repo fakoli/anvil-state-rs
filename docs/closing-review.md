@@ -71,7 +71,7 @@ The reviewer gets the approved revision, combined change and review context in a
 
 The report must identify the PRD, review and integrated commit, and account for every requirement. Anvil independently checks it on clean landed code. A passing command must exit successfully and run at least one test. A confirmed finding needs two counted failures. For Node use explicit relative JavaScript files, such as `node --test tests/export.test.mjs`. The reviewer can name multiple `.js`, `.cjs` or `.mjs` files. Shell syntax, extra flags and directory traversal are refused.
 
-Anvil retains confirmed test-only commits under `refs/anvil/closing/` before removing the temporary review directory. When a repair lands, Anvil reruns the original test.
+When a reviewer supplies a test commit, Anvil imports the Git objects into a fresh repository. It ignores the reviewer’s Git settings, refs and alternate object stores. Anvil retains confirmed test-only commits under `refs/anvil/closing/` before removing the temporary review directory. When a repair lands, Anvil reruns the original test.
 
 - A requirement failure creates a high-priority correction.
 - For a low-impact issue outside the plan, Anvil links an existing task when one covers the issue, even in another PRD. If no task covers it, or the linked task becomes blocked, withdrawn or closed, Anvil creates or reuses a low-priority correction.
