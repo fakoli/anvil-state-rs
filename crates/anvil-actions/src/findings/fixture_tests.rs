@@ -202,3 +202,27 @@ fn pass_credit_requires_named_passing_test() -> TestResult {
 
     Ok(())
 }
+
+#[test]
+fn retained_cargo_identity_accepts_current_and_legacy_forms() {
+    let hash = sha256_hex(b"tests/probe.rs\0probe");
+    let current = format!("Cargo assertion, test SHA-256 {hash}");
+    let legacy = format!("Isolated Cargo assertion, test SHA-256 {hash}");
+    assert_eq!(
+        super::parse_cargo_test_identity(&current),
+        Some(hash.as_str())
+    );
+    assert_eq!(
+        super::parse_cargo_test_identity(&legacy),
+        Some(hash.as_str())
+    );
+    for bad in [
+        format!("Other Cargo assertion, test SHA-256 {hash}"),
+        format!("Cargo assertion, test SHA-256 {}", &hash[..63]),
+        format!("Cargo assertion, test SHA-256 {hash}0"),
+        format!("Cargo assertion, test SHA-256 {}", "g".repeat(64)),
+        "Cargo assertion, test SHA-256 ".to_owned(),
+    ] {
+        assert!(super::parse_cargo_test_identity(&bad).is_none());
+    }
+}

@@ -3563,12 +3563,20 @@ pub(crate) fn run_counted_closing_check(
 ) -> Result<ClosingCheckOutput, Refusal> {
     crate::require_not_closing_process("closing:run_check")?;
     let args: Vec<_> = parsed.args.iter().map(String::as_str).collect();
-    if parsed.runner == crate::judge::TestRunnerKind::CargoTest
+    // Setup errors can include the owner's home or lock paths. Store only a fixed reason.
+    let cargo = parsed.runner == crate::judge::TestRunnerKind::CargoTest;
+    if cargo
         && args.first() == Some(&"test")
-        && let Some(inputs) = runner::owner_config()?.closing_fixture_inputs
+        && let Some(inputs) = runner::owner_config()
+            .map_err(|err| err.with_detail("invalid owner configuration"))?
+            .closing_fixture_inputs
     {
         let cmd = fixtures::command(&inputs, &workspace.copy_dir, &args, config.low_priority)?;
-        return execute_check(state_dir, cmd, "Cargo test", timeout_secs);
+        return execute_check(state_dir, cmd, "Cargo test", timeout_secs).map_err(|err| {
+            err.with_detail(
+                "isolated Cargo check unavailable, check Bubblewrap and the closing lock",
+            )
+        });
     }
     run_guarded_check(
         state_dir,
@@ -3579,6 +3587,13 @@ pub(crate) fn run_counted_closing_check(
         config.low_priority,
         config.path_override.as_deref(),
     )
+    .map_err(|err| {
+        if cargo {
+            err.with_detail("guarded Cargo check unavailable, check Cargo and the closing lock")
+        } else {
+            err
+        }
+    })
 }
 
 fn run_guarded_check(

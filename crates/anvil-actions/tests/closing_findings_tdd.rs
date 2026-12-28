@@ -611,6 +611,37 @@ exit 0
     assert_eq!(stale_err.kind, anvil_actions::RefusalKind::InvalidInput);
 }
 
+#[test]
+fn cargo_setup_errors_keep_owner_paths_out_of_evidence() {
+    let dir = tempfile::tempdir().unwrap();
+    let (repo, state, store, review, ws) = setup_repo_and_workspace(dir.path(), TWO_REQ_PRD);
+    let paths = anvil_actions::closing::ClosingReviewPaths::for_state_dir(&state);
+    fs::create_dir(&paths.checks_lock_path).unwrap();
+    let report = r#"{
+        "requirements": [
+            { "req_id": "R001", "status": "met", "test_command": "cargo test --locked" },
+            { "req_id": "R002", "status": "could_not_tell" }
+        ],
+        "findings": []
+    }"#;
+    let verified = verify_closing_report(
+        &store,
+        &repo,
+        &ws,
+        &review,
+        report,
+        &ClosingVerificationConfig::default(),
+        &ActorId::new("closing-verifier").unwrap(),
+        Timestamp::now(),
+    )
+    .unwrap();
+    assert_eq!(verified.not_shown_requirements_count, 2);
+    let reason = verified.requirement_results[0].reason.as_deref().unwrap();
+    assert!(reason.contains("closing lock"), "{reason}");
+    assert!(!reason.contains("closing-checks.lock"));
+    assert!(!reason.contains(&*state.to_string_lossy()));
+}
+
 #[cfg(unix)]
 #[test]
 fn t003_unconfirmed_when_pass_fail_once_compile_error_no_tests_or_cannot_start() {

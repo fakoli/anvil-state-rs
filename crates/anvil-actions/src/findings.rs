@@ -789,6 +789,14 @@ struct CountedTestRunResult {
 
 // Keep the test identity for replay without retaining test names, paths or panic text.
 const CARGO_TEST_PREFIX: &str = "Cargo assertion, test SHA-256 ";
+const LEGACY_CARGO_TEST_PREFIX: &str = "Isolated Cargo assertion, test SHA-256 ";
+
+fn parse_cargo_test_identity(value: &str) -> Option<&str> {
+    value
+        .strip_prefix(CARGO_TEST_PREFIX)
+        .or_else(|| value.strip_prefix(LEGACY_CARGO_TEST_PREFIX))
+        .filter(|hash| hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
+}
 
 fn cargo_test_identity(target: &str, name: &str) -> String {
     #[cfg(windows)]
@@ -3216,12 +3224,7 @@ fn verify_finding_on_landed_commit(
             .list_closing_finding_tests(Some(&review.review_id), Some(&finding.finding_id))?
             .into_iter()
             .filter(|test| test.phase == ClosingFindingTestPhase::Confirmation)
-            .find_map(|test| {
-                test.output_extract
-                    .strip_prefix(CARGO_TEST_PREFIX)
-                    .filter(|hash| hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
-                    .map(str::to_owned)
-            })
+            .find_map(|test| parse_cargo_test_identity(&test.output_extract).map(str::to_owned))
     } else {
         None
     };
