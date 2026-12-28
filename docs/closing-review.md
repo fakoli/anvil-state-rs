@@ -38,6 +38,8 @@ Anvil checks `origin/main` by default, then local `main`, then the equivalent `m
 | `delivered` | Read the counts as well. Requirements the reviewer could not demonstrate remain visible under `requirements_not_shown`. |
 | `not_reviewed` | Check the reason. A missing owner setting, unavailable program, failed qualification, rejected report or exhausted attempt budget cannot show delivery. |
 
+Both `anvil-rs apply T001 --landed` and the MCP `apply` tool with `landed` set to `true` save the landing before waking the worker. If the worker fails to start, the landing stays recorded. Run `anvil-rs status` to retry the launch.
+
 The CLI, MCP `status` and `show_prd`, and Workbench use the same delivery record. After an interruption, run `anvil-rs status` in the workspace. Anvil resumes only work it recorded for review. It preserves completed attempts and discards stale replies.
 
 If a notice says Anvil could not queue a review, the completed task or landing still stands. After landing, run `anvil-rs prd close ID` with the affected PRD ID. If a queued review stops because the state directory is temporarily unavailable, restore access and run `anvil-rs status`.
@@ -67,7 +69,11 @@ The reviewer gets the approved revision, combined change and review context in a
 
 The report must identify the PRD, review and integrated commit, and account for every requirement. Anvil independently checks it on clean landed code. A passing command must exit successfully and run at least one test. A confirmed finding needs two counted failures. For Node use explicit relative JavaScript files, such as `node --test tests/export.test.mjs`. The reviewer can name multiple `.js`, `.cjs` or `.mjs` files. Shell syntax, extra flags and directory traversal are refused.
 
-Anvil retains confirmed test-only commits under `refs/anvil/closing/` before removing the temporary review directory. A requirement failure creates a high-priority correction. If an existing task covers a low-impact issue outside the plan, Anvil can link the finding to that task, even in another PRD. When the task lands, Anvil reruns the original test. Otherwise, Anvil creates a low-priority task or asks the owner to choose `fix_it` or `leave_it` for a serious or disputed issue (D006).
+Anvil retains confirmed test-only commits under `refs/anvil/closing/` before removing the temporary review directory. When a repair lands, Anvil reruns the original test.
+
+- A requirement failure creates a high-priority correction.
+- For a low-impact issue outside the plan, Anvil links an existing task when one covers the issue, even in another PRD. If no task covers it, or the linked task becomes blocked, withdrawn or closed, Anvil creates or reuses a low-priority correction.
+- If a correction itself becomes blocked, withdrawn or closed, Anvil asks the owner to decide. Serious or disputed issues also require the owner to choose `fix_it` or `leave_it` (D006).
 
 ### Worked example
 

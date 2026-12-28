@@ -947,19 +947,22 @@ fn closing_journey_t108_planted_fault_mixed_results_repair_and_delivered_parity(
 
     // An upgrade or restore may expose older landed work. Reading cannot enqueue it.
     let restored = root.join("earlier");
-    let (ok, value) = run_cli_json(
-        &repo_dir,
-        &home,
-        &state_dir,
-        &[
-            "snapshot",
-            "restore",
-            snapshot.to_str().unwrap(),
-            "--target-state-dir",
-            restored.to_str().unwrap(),
-        ],
-    );
-    assert!(ok, "{value}");
+    let restore = |target: &Path| {
+        let (ok, value) = run_cli_json(
+            &repo_dir,
+            &home,
+            &state_dir,
+            &[
+                "snapshot",
+                "restore",
+                snapshot.to_str().unwrap(),
+                "--target-state-dir",
+                target.to_str().unwrap(),
+            ],
+        );
+        assert!(ok, "{value}");
+    };
+    restore(&restored);
     let mut earlier = McpStdioClient::spawn(&repo_dir, &home, &restored);
     let older = delivery(&repo_dir, &home, &restored, &mut earlier, "not_reviewed");
     assert!(older["review_id"].is_null());
@@ -1025,4 +1028,26 @@ fn closing_journey_t108_planted_fault_mixed_results_repair_and_delivered_parity(
             .count(),
         1
     );
+
+    // Explicit MCP landing with no waiter and no reviewer configuration.
+    let no_reviewer = root.join("no-reviewer");
+    fs::create_dir_all(&no_reviewer).unwrap();
+    let mcp_landing_state = root.join("second-state");
+    restore(&mcp_landing_state);
+    let main_head = git_cmd(&repo_dir, &home, &["rev-parse", "HEAD"]);
+    let mut no_waiter = McpStdioClient::spawn(&repo_dir, &no_reviewer, &mcp_landing_state);
+    let applied = no_waiter.call_ok(
+        "apply",
+        json!({"task_id": "T001", "landed": true, "commit": main_head}),
+    );
+    assert_eq!(applied["landed"], true);
+    drop(no_waiter);
+    wait_for_idle(&mcp_landing_state);
+    let landed_review = Store::open(&mcp_landing_state)
+        .unwrap()
+        .current_closing_review(&id)
+        .unwrap()
+        .expect("automatic closing review after explicit MCP landing");
+    assert_eq!(landed_review.status, ClosingReviewStatus::NotReviewed);
+    assert!(!landed_review.manual);
 }
