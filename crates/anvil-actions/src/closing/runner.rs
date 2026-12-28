@@ -53,8 +53,10 @@ pub fn run_due_closing_review(
         && let Ok(pid) = String::from_utf8_lossy(&bytes).parse::<u32>()
     {
         let started = Instant::now();
+        let timeout =
+            Duration::from_secs(config.timeout_secs.clamp(1, CLOSING_REVIEW_TIMEOUT_SECS));
         while crate::checks::default_is_pid_alive(pid) {
-            if started.elapsed() >= Duration::from_secs(CLOSING_REVIEW_TIMEOUT_SECS) {
+            if started.elapsed() >= timeout {
                 return Err(Refusal::new(RefusalKind::InvalidInput)
                     .with_detail("previous reviewer is still active"));
             }

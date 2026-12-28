@@ -1051,7 +1051,8 @@ fn retain_confirmed_tests(
                 "refs/anvil/closing/{}/{}",
                 review.review_id, finding.finding_id
             );
-            refs.push(format!("{oid}:{name}"));
+            // A retry can replace a test ref left by an interrupted attempt.
+            refs.push(format!("+{oid}:{name}"));
             finding.test_commit_ref = Some(name);
         }
         verified.push(finding);

@@ -2140,3 +2140,57 @@ EOF
             .contains("pub fn v()")
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn closing_run_honors_shorter_timeout_for_live_orphaned_reviewer() {
+    use std::os::unix::fs::DirBuilderExt;
+
+    use anvil_actions::closing::{
+        ClosingReviewPaths, ClosingRunConfig, runner::run_due_closing_review,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let (repo, state_dir, store, review, _c1, _c1_tree) =
+        setup_t002_repo_and_due_review(dir.path(), "live-orphan");
+    let paths = ClosingReviewPaths::for_state_dir(&state_dir);
+    let run_dir = paths.run_dir(&review.review_id).unwrap();
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&run_dir)
+        .unwrap();
+
+    let mut child = std::process::Command::new("sleep")
+        .arg("3")
+        .spawn()
+        .unwrap();
+    let pid_text = child.id().to_string();
+    let pid_path = run_dir.join("reviewer.pid");
+    fs::write(&pid_path, &pid_text).unwrap();
+
+    let reaper = std::thread::spawn(move || child.wait().unwrap());
+
+    let result = run_due_closing_review(
+        &store,
+        &repo,
+        &review,
+        None,
+        &[],
+        &ClosingRunConfig {
+            timeout_secs: 1,
+            ..ClosingRunConfig::default()
+        },
+        &ActorId::new("closing-runner").unwrap(),
+    );
+    reaper.join().unwrap();
+
+    let err = result.unwrap_err();
+    assert_eq!(err.kind, anvil_actions::RefusalKind::InvalidInput);
+    assert_eq!(err.detail(), Some("previous reviewer is still active"));
+    assert_eq!(fs::read_to_string(&pid_path).unwrap(), pid_text);
+    assert_eq!(
+        store.current_closing_review(&review.prd_id).unwrap(),
+        Some(review)
+    );
+}

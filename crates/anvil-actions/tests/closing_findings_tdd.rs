@@ -519,6 +519,13 @@ exit 0
     );
 
     git(&repo, &["update-ref", "-d", "refs/anvil/closing"]);
+    // An interrupted attempt may already have retained a different test commit.
+    git(
+        &repo,
+        &["commit", "--allow-empty", "-m", "unrelated sibling"],
+    );
+    let stale_ref = format!("refs/anvil/closing/{0}/{0}-F001", review.review_id);
+    git(&repo, &["update-ref", &stale_ref, "HEAD"]);
     let verification = verify().unwrap();
 
     assert!(verification.accepted);
