@@ -138,8 +138,8 @@ pub struct ClosingReportVerification {
 /// Parse and strictly allowlist a counted test command without ever invoking a shell (`R008`, `T003`).
 ///
 /// Rejects empty commands, shell metacharacters, collect-only/list invocations, path-qualified
-/// binaries, execution-hijacking / workspace-escaping flags, and any executable outside the five
-/// counted test runners (`cargo test`, `cargo nextest run`, `pytest`, `vitest`, `go test`).
+/// binaries, execution-hijacking / workspace-escaping flags, and any executable outside the
+/// counted test runners (`cargo test`, `cargo nextest run`, `pytest`, `vitest`, `go test`, `node --test`).
 pub fn parse_counted_test_command(command: &str) -> Result<ParsedCountedTestCommand, String> {
     let trimmed = command.trim();
     if trimmed.is_empty() {
@@ -167,6 +167,9 @@ pub fn parse_counted_test_command(command: &str) -> Result<ParsedCountedTestComm
     }
 
     let runner = classify_allowlisted_runner(program, rest)?;
+    if runner == TestRunnerKind::NodeTest && command.contains(['\'', '"', '\\', '\n', '\r']) {
+        return Err("use unquoted relative paths with node --test".to_owned());
+    }
     Ok(ParsedCountedTestCommand {
         runner,
         program: program.clone(),
@@ -782,6 +785,22 @@ fn execute_counted_test_once(
     timeout_secs: u64,
     config: &ClosingVerificationConfig,
 ) -> CountedTestRunResult {
+    if parsed.runner == TestRunnerKind::NodeTest
+        && parsed.args.iter().skip(1).any(|file| {
+            ensure_no_symlink_components(&workspace.copy_dir, Path::new(file)).is_err()
+                || !workspace.copy_dir.join(file).is_file()
+        })
+    {
+        return CountedTestRunResult {
+            outcome: CheckOutcomeKind::CouldNotRun,
+            exit_code: None,
+            test_count: None,
+            output_extract: String::new(),
+            duration_ms: 0,
+            counted_failure: false,
+            reason: "Node test must be a regular file inside the review copy".to_owned(),
+        };
+    }
     let arg_refs: Vec<&str> = parsed.args.iter().map(String::as_str).collect();
     let check_out = match run_closing_review_check_with_env(
         state_dir,
@@ -840,7 +859,9 @@ fn execute_counted_test_once(
     let failed_count = parse_runner_failed_test_count(parsed.runner, &plain_combined);
 
     if check_out.exit_code == Some(0) {
-        if total_count.is_some_and(|n| n >= 1) {
+        if total_count.is_some_and(|n| n >= 1)
+            && (parsed.runner != TestRunnerKind::NodeTest || failed_count == Some(0))
+        {
             return CountedTestRunResult {
                 outcome: CheckOutcomeKind::Passed,
                 exit_code: Some(0),
@@ -893,6 +914,7 @@ fn execute_counted_test_once(
     }
 
     if let Some(failed) = failed_count
+        && (parsed.runner != TestRunnerKind::NodeTest || check_out.exit_code == Some(1))
         && failed >= 1
     {
         return CountedTestRunResult {
@@ -1317,6 +1339,20 @@ fn find_external_path_arg(args: &[String]) -> Option<&str> {
     None
 }
 
+fn is_node_test_path(file: &str) -> bool {
+    let path = file.strip_prefix("./").unwrap_or(file);
+    matches!(
+        Path::new(path).extension().and_then(|ext| ext.to_str()),
+        Some("js" | "mjs" | "cjs")
+    ) && path.split('/').all(|part| {
+        !part.is_empty()
+            && !part.starts_with(['-', '.'])
+            && part
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
+    })
+}
+
 fn classify_allowlisted_runner(program: &str, args: &[String]) -> Result<TestRunnerKind, String> {
     const CARGO_FORBIDDEN: &[&str] = &[
         "--no-run",
@@ -1478,8 +1514,14 @@ fn classify_allowlisted_runner(program: &str, args: &[String]) -> Result<TestRun
                 Err("only `go test` is a supported counted Go test command".to_owned())
             }
         }
+        "node" => match args {
+            [flag, files @ ..] if program == "node" && flag == "--test"
+                && !files.is_empty() && files.iter().all(|file| is_node_test_path(file)) =>
+                Ok(TestRunnerKind::NodeTest),
+            _ => Err("node --test requires explicit relative .js, .cjs or .mjs files".to_owned()),
+        },
         _ => Err(format!(
-            "unsupported test program `{}` (only cargo test, cargo nextest run, pytest, vitest, and go test are allowed)",
+            "unsupported test program `{}` (only cargo test, cargo nextest run, pytest, vitest, go test and node --test are allowed)",
             sanitize_untrusted_text(program, 64, "program")
         )),
     }

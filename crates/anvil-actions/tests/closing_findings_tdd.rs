@@ -50,6 +50,22 @@ fn init_git_repo(dir: &Path) -> String {
         "pub fn add(a: i32, b: i32) -> i32 { a + b }\n",
     )
     .unwrap();
+    fs::create_dir_all(dir.join("tests")).unwrap();
+    for name in [
+        "case.test.mjs",
+        "exit0_fail.test.mjs",
+        "nonzero_zero.test.mjs",
+        "flaky_once.test.mjs",
+        "fail_twice.test.mjs",
+    ] {
+        fs::write(
+            dir.join("tests").join(name),
+            "import test from 'node:test';\ntest('case', () => {});\n",
+        )
+        .unwrap();
+    }
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("case.test.mjs", dir.join("tests/link.test.mjs")).unwrap();
     git(dir, &["add", "."]);
     git(dir, &["commit", "-m", "initial"]);
     git(dir, &["rev-parse", "HEAD"])
@@ -953,4 +969,140 @@ exit 101
     // No work (tasks) created by a bare "not_met" claim without a confirmed failing test.
     let tasks = store.list_tasks().unwrap();
     assert!(tasks.is_empty());
+}
+
+#[test]
+fn node_accepts_only_explicit_relative_files() {
+    let parsed =
+        parse_counted_test_command("node --test ./tests/a.test.mjs b.cjs lib/c.js").unwrap();
+    assert_eq!(
+        parsed.args,
+        ["--test", "./tests/a.test.mjs", "b.cjs", "lib/c.js"]
+    );
+    for command in [
+        "node --test",
+        "NODE --test x.js",
+        "node x.js",
+        "node --test --watch x.js",
+        "node --test x.js --require=setup.js",
+        "node --test --foo.js",
+        "node --test ./-x.js",
+        "node --test foo.json",
+        "node --test foo.js/../x.js",
+        "node --test /tmp/x.js",
+        "node --test C:/x.js",
+        r"node --test a\b.js",
+        "node --test **/x.js",
+        "node --test x.js | tee log",
+        "node --test $(cmd).js",
+        "node --test x.js ''",
+        "node --test 'x y.js'",
+        "node --test x.js\n",
+    ] {
+        assert!(parse_counted_test_command(command).is_err(), "{command}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn node_footers_and_two_run_confirmation() {
+    let dir = tempfile::tempdir().unwrap();
+    let (repo, _state_dir, store, review, ws) = setup_repo_and_workspace(dir.path(), FOUR_REQ_PRD);
+
+    let stub_bin = dir.path().join("bin");
+    fs::create_dir_all(&stub_bin).unwrap();
+    let marker = stub_bin.join("flaky_once.marker");
+    write_stub_executable(
+        &stub_bin,
+        "node",
+        &format!(
+            r#"
+emit() {{ printf '%s\n' '# tests 2' '# suites 0' "$1" "$2" '# cancelled 0' '# skipped 0' '# todo 0' '# duration_ms 1.2'; }}
+FAIL() {{ emit '# pass 0' '# fail 2'; }}
+PASS() {{ emit '# pass 2' '# fail 0'; }}
+case "$*" in
+  "--test tests/case.test.mjs ./tests/fail_twice.test.mjs"|*tests/link.test.mjs*) PASS; exit 0 ;;
+  *tests/exit0_fail.test.mjs*) FAIL; exit 0 ;;
+  *tests/nonzero_zero.test.mjs*) PASS; exit 1 ;;
+  *tests/flaky_once.test.mjs*)
+    if [ -f '{marker}' ]; then PASS; exit 0; fi
+    : > '{marker}'; FAIL; exit 1 ;;
+  *) FAIL; exit 1 ;;
+esac
+"#,
+            marker = marker.display()
+        ),
+    );
+    let path_override = OsString::from(stub_bin.as_os_str());
+
+    let report = r#"{
+  "requirements": [
+    { "req_id": "R001", "status": "met", "test_command": "node --test tests/case.test.mjs ./tests/fail_twice.test.mjs" },
+    { "req_id": "R002", "status": "met", "test_command": "node --test tests/exit0_fail.test.mjs" },
+    { "req_id": "R003", "status": "met", "test_command": "node --test tests/nonzero_zero.test.mjs" },
+    { "req_id": "R004", "status": "met", "test_command": "node --test tests/link.test.mjs" }
+  ],
+  "findings": [
+    { "title": "Exit zero with failures", "user_impact": "x", "test_command": "node --test tests/exit0_fail.test.mjs" },
+    { "title": "Nonzero with zero failures", "user_impact": "x", "test_command": "node --test tests/nonzero_zero.test.mjs" },
+    { "title": "Two failures in one run, then a pass", "user_impact": "x", "test_command": "node --test tests/flaky_once.test.mjs" },
+    { "title": "Fails twice consistently", "user_impact": "x", "test_command": "node --test tests/fail_twice.test.mjs" }
+  ]
+}"#;
+
+    let v = verify_closing_report(
+        &store,
+        &repo,
+        &ws,
+        &review,
+        report,
+        &ClosingVerificationConfig {
+            timeout_secs: 15,
+            low_priority: false,
+            path_override: Some(path_override),
+        },
+        &ActorId::new("closing-verifier").unwrap(),
+        Timestamp::now(),
+    )
+    .unwrap();
+
+    assert!(v.accepted);
+    assert_eq!(v.review_status, ClosingReviewStatus::Completed);
+    assert_eq!(v.shown_requirements_count, 1);
+    assert_eq!(v.not_shown_requirements_count, 3);
+    assert_eq!((v.confirmed_count, v.unconfirmed_count), (1, 3));
+    assert!(
+        v.findings[..3]
+            .iter()
+            .all(|f| f.status == ClosingFindingStatus::Unconfirmed)
+    );
+    assert_eq!(v.findings[2].runs.len(), 2);
+    assert_eq!(v.findings[2].runs[0].outcome, CheckOutcomeKind::CheckFailed);
+    assert_eq!(v.findings[2].runs[0].test_count, Some(2));
+    assert!(marker.exists());
+    let confirmed = &v.findings[3];
+    assert_eq!(confirmed.status, ClosingFindingStatus::Confirmed);
+    assert_eq!(confirmed.runs.len(), 2);
+    assert!(
+        confirmed
+            .runs
+            .iter()
+            .all(|r| r.outcome == CheckOutcomeKind::CheckFailed && r.test_count == Some(2))
+    );
+    assert_eq!(
+        v.requirement_results[0].status,
+        ClosingRequirementStatus::Shown
+    );
+    assert!(
+        v.requirement_results[1..]
+            .iter()
+            .all(|r| r.status == ClosingRequirementStatus::NotShown)
+    );
+    let runs = store
+        .list_closing_finding_tests(
+            Some(review.review_id.as_str()),
+            Some(confirmed.finding_id.as_str()),
+        )
+        .unwrap();
+    assert_eq!(runs.len(), 2);
 }
