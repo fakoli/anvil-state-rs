@@ -2400,48 +2400,56 @@ pub(crate) fn follow_unavailable_tasks(
     actor: &ActorId,
     now: Timestamp,
 ) {
-    let notify = |error: Refusal| {
+    let notify = |error: Refusal, prd_id: Option<&PrdId>| {
         crate::closing::warn_background_failure(
             store.state_dir(),
             format!(
                 "Task update saved but linked finding follow-up failed ({}).",
                 error.code()
             ),
-            "anvil-rs status".to_owned(),
+            match prd_id {
+                Some(id) => format!("anvil-rs prd close {id}"),
+                None => "Run anvil-rs prd close ID for the original PRD.".to_owned(),
+            },
         );
     };
     let findings = match store.list_linked_closing_findings(task_ids) {
         Ok(findings) => findings,
         Err(error) => {
-            notify(error.into());
+            notify(error.into(), None);
             return;
         }
     };
     for finding in findings {
-        let Some(task_id) = &finding.linked_task_id else {
-            continue;
-        };
-        let follow = || -> Result<(), Refusal> {
-            if let Some(review) = store.current_closing_review(&finding.prd_id)?
-                && review.review_id == finding.review_id
-                && review.status == ClosingReviewStatus::Completed
-            {
-                reroute_unavailable_task(
-                    store,
-                    &review,
-                    &finding,
-                    &store.get_task(task_id)?,
-                    actor,
-                    now,
-                    &mut ClosingFindingWatchReport::default(),
-                )?;
-            }
-            Ok(())
-        };
-        if let Err(error) = follow() {
-            notify(error);
+        if let Err(error) = follow_unavailable_finding(store, &finding, actor, now) {
+            notify(error, Some(&finding.prd_id));
         }
     }
+}
+
+pub(crate) fn follow_unavailable_finding(
+    store: &Store,
+    finding: &ClosingFindingView,
+    actor: &ActorId,
+    now: Timestamp,
+) -> Result<(), Refusal> {
+    if finding.status == ClosingFindingStatus::Linked
+        && let Some(task_id) = &finding.linked_task_id
+        && let Some(review) = store.current_closing_review(&finding.prd_id)?
+        && review.review_id == finding.review_id
+        && review.status == ClosingReviewStatus::Completed
+    {
+        reroute_unavailable_task(
+            store,
+            &review,
+            finding,
+            &store.get_task(task_id)?,
+            actor,
+            now,
+            &mut ClosingFindingWatchReport::default(),
+        )?;
+    }
+    Ok(())
 }
 
 fn reroute_unavailable_task(

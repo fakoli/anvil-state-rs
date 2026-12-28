@@ -508,6 +508,11 @@ pub fn record_manual_closing_due_outcome(
                 ClosingReviewStatus::Due | ClosingReviewStatus::Running
             ) {
                 store.load_approved_prd(prd_id)?;
+            } else if review.status == ClosingReviewStatus::Completed {
+                // A task transition can commit before its finding is rerouted.
+                for finding in store.list_closing_findings(Some(&review.review_id))? {
+                    crate::findings::follow_unavailable_finding(store, &finding, actor, now)?;
+                }
             }
             Ok(ManualClosingDueOutcome {
                 review,
