@@ -2229,3 +2229,34 @@ fn closing_run_preserves_orphaned_workspace_on_invalid_pid_or_live_reviewer() {
         Some(review)
     );
 }
+
+#[test]
+fn closing_fixture_inputs_is_owner_only_and_requires_both_paths() {
+    let limits = anvil_core::config::YamlLimits::default();
+
+    let empty = anvil_core::config::load_config_layer_from_str("", limits).unwrap();
+    assert!(empty.closing_fixture_inputs.is_none());
+
+    let layer = anvil_core::config::load_config_layer_from_str(
+        "closing_fixture_inputs:\n  toolchain: /rust\n  vendor: /vendor\n",
+        limits,
+    )
+    .unwrap();
+    let fixture_inputs = layer.closing_fixture_inputs.as_ref().unwrap();
+    assert_eq!(fixture_inputs.toolchain, std::path::PathBuf::from("/rust"));
+    assert_eq!(fixture_inputs.vendor, std::path::PathBuf::from("/vendor"));
+    assert_eq!(
+        layer.forbidden_tracked_keys(),
+        vec!["closing_fixture_inputs".to_owned()]
+    );
+
+    for yaml in [
+        "closing_fixture_inputs:\n  toolchain: /rust\n",
+        "closing_fixture_inputs:\n  vendor: /vendor\n",
+    ] {
+        assert!(
+            anvil_core::config::load_config_layer_from_str(yaml, limits).is_err(),
+            "incomplete closing_fixture_inputs must be rejected"
+        );
+    }
+}

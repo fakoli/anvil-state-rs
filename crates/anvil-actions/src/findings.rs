@@ -42,7 +42,7 @@ use crate::closing::{
     CLOSING_REVIEW_TIMEOUT_SECS, ClosingReviewPaths, ClosingReviewWorkspace,
     MAX_CLOSING_FINDINGS_BYTES, NOTICE_CLOSING_REVIEW_FAILED, enforce_closing_build_dir_limit,
     ensure_private_dir, git_command, is_full_hex_oid, is_git_ancestor,
-    materialize_isolated_commit_copy, resolve_ref_oid, run_closing_review_check_with_env,
+    materialize_isolated_commit_copy, resolve_ref_oid, run_counted_closing_check,
 };
 use crate::judge::{
     TestRunnerKind, bound_extract, parse_runner_failed_test_count, parse_runner_test_count,
@@ -782,34 +782,26 @@ fn execute_counted_test_once(
             reason: "Node test must be a regular file inside the review copy".to_owned(),
         };
     }
-    let arg_refs: Vec<&str> = parsed.args.iter().map(String::as_str).collect();
-    let check_out = match run_closing_review_check_with_env(
-        state_dir,
-        workspace,
-        &parsed.program,
-        &arg_refs,
-        timeout_secs,
-        config.low_priority,
-        config.path_override.as_deref(),
-    ) {
-        Ok(out) => out,
-        Err(refusal) => {
-            let detail = sanitize_untrusted_text(
-                refusal.detail().unwrap_or("spawn failed"),
-                240,
-                "spawn failed",
-            );
-            return CountedTestRunResult {
-                outcome: CheckOutcomeKind::CouldNotRun,
-                exit_code: None,
-                test_count: None,
-                output_extract: sanitize_multiline_output_extract(&detail),
-                duration_ms: 0,
-                counted_failure: false,
-                reason: format!("test could not start: {detail}"),
-            };
-        }
-    };
+    let (check_out, isolated) =
+        match run_counted_closing_check(state_dir, workspace, parsed, timeout_secs, config) {
+            Ok(out) => out,
+            Err(refusal) => {
+                let detail = sanitize_untrusted_text(
+                    refusal.detail().unwrap_or("spawn failed"),
+                    240,
+                    "spawn failed",
+                );
+                return CountedTestRunResult {
+                    outcome: CheckOutcomeKind::CouldNotRun,
+                    exit_code: None,
+                    test_count: None,
+                    output_extract: sanitize_multiline_output_extract(&detail),
+                    duration_ms: 0,
+                    counted_failure: false,
+                    reason: format!("test could not start: {detail}"),
+                };
+            }
+        };
 
     let combined = match (
         check_out.stdout.trim().is_empty(),
@@ -821,7 +813,11 @@ fn execute_counted_test_once(
         (false, false) => format!("{}\n{}", check_out.stdout, check_out.stderr),
     };
     let plain_combined = strip_ansi_escapes(&combined);
-    let extract = sanitize_multiline_output_extract(&plain_combined);
+    let extract = if isolated {
+        "Isolated Cargo test. Raw output discarded.".to_owned()
+    } else {
+        sanitize_multiline_output_extract(&plain_combined)
+    };
     let lower_stderr = strip_ansi_escapes(&check_out.stderr).to_ascii_lowercase();
 
     if check_out.timed_out {
@@ -3051,7 +3047,7 @@ fn verify_finding_on_landed_commit(
             ))
         })?;
     }
-    fs::create_dir_all(&verify_root).map_err(|err| {
+    anvil_core::fs_safe::create_private_dir(&verify_root).map_err(|err| {
         Refusal::new(RefusalKind::IoError).with_detail(format!(
             "create closing verification dir {}: {err}",
             verify_root.display()
@@ -3060,7 +3056,7 @@ fn verify_finding_on_landed_commit(
     let _guard = TempDirGuard(verify_root.clone());
 
     let copy_dir = verify_root.join("copy");
-    fs::create_dir_all(&copy_dir).map_err(|err| {
+    anvil_core::fs_safe::create_private_dir(&copy_dir).map_err(|err| {
         Refusal::new(RefusalKind::IoError).with_detail(format!(
             "create closing verification copy {}: {err}",
             copy_dir.display()

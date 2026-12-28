@@ -8,11 +8,15 @@ use crate::findings::{
 
 /// Read only the owner's Rust home. The merged workspace config may contain project overrides.
 pub fn owner_reviewer() -> Result<Option<String>, Refusal> {
+    Ok(owner_config()?.closing_reviewer)
+}
+
+pub(super) fn owner_config() -> Result<anvil_core::config::ConfigLayer, Refusal> {
     let path = crate::workspace::resolve_rust_home_dir()?.join("config.yaml");
     match anvil_core::config::load_workspace_config_layer(&path, anvil_core::YamlLimits::default())
     {
-        Ok(layer) => Ok(layer.closing_reviewer),
-        Err(anvil_core::ConfigError::FileNotFound { .. }) => Ok(None),
+        Ok(layer) => Ok(layer),
+        Err(anvil_core::ConfigError::FileNotFound { .. }) => Ok(Default::default()),
         Err(_) => {
             Err(Refusal::new(RefusalKind::ConfigError).with_detail("invalid owner configuration"))
         }
