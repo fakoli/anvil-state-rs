@@ -5,10 +5,9 @@
 //! - Treats `findings.json` as untrusted input: validates schema/bounds, redacts secrets in place
 //!   without refusing credential-related findings, strips ANSI/control/bidi characters from stored
 //!   extracts, enforces store-aligned UTF-8 byte caps, and NEVER invokes a shell.
-//! - Executes ONLY the five counted test runners listed by `v0.5-automatic-proof` (`cargo test`,
-//!   `cargo nextest run`, `pytest`, `vitest`, `go test`) via direct argv exec inside the isolated
-//!   closing workspace (`copy/` + `build-dir/`, `ANVIL_RS_CLOSING=1`, scrubbed env), rejecting
-//!   execution-hijacking and workspace-escaping runner flags.
+//! - Runs `cargo test`, `cargo nextest run`, `pytest`, `vitest`, `go test` and `node --test`
+//!   using direct arguments in an isolated checkout with a scrubbed environment. Rejects
+//!   runner flags that redirect execution or escape the workspace.
 //! - Validates any reviewer `test_commit` against `changed_tests::is_test_or_harness_path`
 //!   (`v0.5-automatic-proof` T004) and retains it under `refs/anvil/closing/<review>/<finding>`
 //!   only once confirmed.

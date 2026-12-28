@@ -17,13 +17,15 @@ Use your PRD ID in place of `PRD-fresh`. Approval lets work begin. A task reache
 
 ## Request an older review
 
-Upgrading, checking status and restoring a snapshot leave earlier results alone. Select an older landed PRD explicitly, even if its review already says `due`.
+Upgrading, checking status and restoring a snapshot leave earlier results alone. Select an older landed PRD explicitly, even if its review already says `due`. If the record lacks the Markdown saved at approval, Anvil reports the missing source and leaves the review queue unchanged.
 
 ```bash
 anvil-rs prd close older
 ```
 
-The command returns the review ID immediately. Repeating it reuses that identity, including a terminal result. Without an ID, `anvil-rs prd close` uses the current PRD. Use `--main-ref` to name a different integration ref. The default prefers `origin/main`, then local `main`, then the equivalent `master` refs.
+The command returns the review ID immediately. Repeating it reuses that identity, including a terminal result. Without an ID, `anvil-rs prd close` uses the current PRD.
+
+Anvil checks `origin/main` by default, then local `main`, then the equivalent `master` refs. Use `--main-ref release` to check the `release` branch. In this workspace, Anvil checks linked fixes for that review against the same branch. A new revision gets its own review.
 
 ## Understand the result
 
