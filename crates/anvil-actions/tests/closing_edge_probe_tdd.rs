@@ -419,19 +419,33 @@ exec git "$@"
     git(&repo, &["commit", "-qm", "checked work"]);
     let (checked, _) = complete_task(&store, &repo, &task, &actor(), Timestamp::now(), true);
     assert_ne!(checked, parent);
-    fs::write(repo.join(".git/advance-main-once"), b"").unwrap();
+    for recorded in [false, true] {
+        if recorded {
+            git(&repo, &["update-ref", "refs/heads/main", &parent, &checked]);
+            apply_landed(
+                &store,
+                &task,
+                Some(&checked),
+                None,
+                &actor(),
+                Timestamp::now(),
+            )
+            .unwrap();
+        }
+        fs::write(repo.join(".git/advance-main-once"), b"").unwrap();
 
-    let first = assess_prd_closing(&store, &repo, "main", &prd_id).unwrap();
-    assert!(
-        matches!(first, PrdClosingReadiness::WaitingToLand { .. }),
-        "{first:?}"
-    );
-    assert_eq!(git(&repo, &["rev-parse", "main"]), checked);
-    let second = assess_prd_closing(&store, &repo, "main", &prd_id).unwrap();
-    assert!(
-        matches!(&second, PrdClosingReadiness::ReadyToRecordDue { integrated_commit, .. } if integrated_commit == &checked),
-        "{second:?}"
-    );
+        let first = assess_prd_closing(&store, &repo, "main", &prd_id).unwrap();
+        assert!(
+            matches!(first, PrdClosingReadiness::WaitingToLand { .. }),
+            "{first:?}"
+        );
+        assert_eq!(git(&repo, &["rev-parse", "main"]), checked);
+        let second = assess_prd_closing(&store, &repo, "main", &prd_id).unwrap();
+        assert!(
+            matches!(&second, PrdClosingReadiness::ReadyToRecordDue { integrated_commit, .. } if integrated_commit == &checked),
+            "{second:?}"
+        );
+    }
 }
 
 #[test]

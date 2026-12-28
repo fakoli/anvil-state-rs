@@ -341,6 +341,11 @@ pub fn assess_prd_closing(
         }
     }
 
+    // Explicit landings can arrive after the first Git read. If the tip moved,
+    // let the existing waiter reassess the result on a consistent snapshot.
+    if unlanded_tasks.is_empty() && resolve_ref_oid(repo_dir, main_ref) != main_ref_oid {
+        unlanded_tasks.extend(task_commits.keys().cloned());
+    }
     if !unlanded_tasks.is_empty() {
         return Ok(PrdClosingReadiness::WaitingToLand {
             approved_revision,
