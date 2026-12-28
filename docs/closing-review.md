@@ -38,6 +38,8 @@ The command returns the review ID immediately. Repeating it reuses that identity
 
 The CLI, MCP `status` and `show_prd`, and Workbench use the same delivery record. After an interruption, run `anvil-rs status` in the workspace. Anvil resumes only work it recorded for review. It preserves completed attempts and discards stale replies.
 
+If a notice says Anvil could not queue a review, the completed task or landing still stands. After landing, run `anvil-rs prd close ID` with the affected PRD ID. If a queued review stops because the state directory is temporarily unavailable, restore access and run `anvil-rs status`.
+
 Anvil allows 20 minutes per review attempt. A failed launch, timeout or missing or unreadable report gets one retry. A terminal review stays in history. Fix configuration before the next result. Anvil uses only the selected program, model and effort.
 
 ## Configure the reviewer
@@ -63,7 +65,7 @@ The reviewer gets the approved revision, combined change and review context in a
 
 The report must identify the PRD, review and integrated commit, and account for every requirement. Anvil independently checks it on clean landed code. A passing command must exit successfully and run at least one test. A confirmed finding needs two counted failures. For Node use explicit relative JavaScript files, such as `node --test tests/export.test.mjs`. The reviewer can name multiple `.js`, `.cjs` or `.mjs` files. Shell syntax, extra flags and directory traversal are refused.
 
-Anvil retains confirmed test-only commits under `refs/anvil/closing/` before removing the temporary review directory. A requirement failure creates a high-priority correction. For an unrelated fault, D006 creates a low-priority task or asks the owner to choose `fix_it` or `leave_it` for a serious or disputed issue.
+Anvil retains confirmed test-only commits under `refs/anvil/closing/` before removing the temporary review directory. A requirement failure creates a high-priority correction. If an existing task covers a low-impact issue outside the plan, Anvil can link the finding to that task, even in another PRD. When the task lands, Anvil reruns the original test. Otherwise, Anvil creates a low-priority task or asks the owner to choose `fix_it` or `leave_it` for a serious or disputed issue (D006).
 
 ### Worked example
 

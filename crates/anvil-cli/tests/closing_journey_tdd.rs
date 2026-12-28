@@ -765,6 +765,21 @@ fn closing_journey_t108_planted_fault_mixed_results_repair_and_delivered_parity(
     assert_eq!(open["counts"]["unconfirmed_findings"], 1);
 
     let broken_finding_id = format!("{}-F001", due_review.review_id);
+    let finding_tests = store
+        .list_closing_finding_tests(Some(&reviewed.review_id), Some(&broken_finding_id))
+        .unwrap();
+    assert_eq!(finding_tests.len(), 2, "{finding_tests:?}");
+    for test in &finding_tests {
+        assert_eq!(
+            test.phase,
+            anvil_core::ClosingFindingTestPhase::Confirmation
+        );
+        assert_eq!(test.commit_sha, test_commit);
+        assert_eq!(test.test_count, Some(1));
+        assert_eq!(test.exit_code, Some(1));
+        assert_eq!(test.outcome, anvil_core::CheckOutcomeKind::CheckFailed);
+    }
+    assert_ne!(finding_tests[0].run_number, finding_tests[1].run_number);
     let routine_finding_id = format!("{}-F002", due_review.review_id);
     let wrong_finding_id = format!("{}-F003", due_review.review_id);
 

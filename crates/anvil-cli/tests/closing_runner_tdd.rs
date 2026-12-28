@@ -38,7 +38,14 @@ fn accepts_run(run: &Value) -> bool {
             .as_str()
             .is_some_and(|s| !s.is_empty())
         && run["active_claims"] == 0
+        && run["runner_running"] == false
+        && delivery
+            .get("progress")
+            .is_none_or(|p| p["runner_running"] == false)
         && delivery["findings"] == json!([])
+        && counts["resolved_findings"] == 0
+        && counts["unconfirmed_findings"] == 0
+        && counts["left_by_owner_findings"] == 0
         && counts["confirmed_open_findings"] == 0
         && counts["awaiting_owner_findings"] == 0
         && counts["requirements_shown"] == 3
@@ -75,11 +82,12 @@ fn delivery_requires_matching_local_receipts_and_three_shown_requirements() {
     });
     let run = json!({
         "model":"anvil/demo", "target":"local-demo", "receipts":receipts,
-        "command":command, "test_count":3, "active_claims":0,
+        "command":command, "test_count":3, "active_claims":0, "runner_running":false,
         "delivery":{
             "review_id":"review-example", "state":"delivered", "findings":[],
             "counts":{"requirements_shown":3,"requirements_not_shown":0,"requirements_broken":0,
-                "requirements_reported_not_met":0,"confirmed_open_findings":0,"awaiting_owner_findings":0},
+                "requirements_reported_not_met":0,"confirmed_open_findings":0,"awaiting_owner_findings":0,
+                "resolved_findings":0,"unconfirmed_findings":0,"left_by_owner_findings":0},
             "requirements":requirements
         }
     });
@@ -91,7 +99,11 @@ fn delivery_requires_matching_local_receipts_and_three_shown_requirements() {
         "/receipts/0/requested",
         "/receipts/1/served",
         "/delivery/counts/requirements_shown",
+        "/delivery/counts/resolved_findings",
+        "/delivery/counts/unconfirmed_findings",
+        "/delivery/counts/left_by_owner_findings",
         "/active_claims",
+        "/runner_running",
         "/delivery/findings",
     ] {
         let (parent, field) = path.rsplit_once('/').unwrap();
@@ -119,8 +131,12 @@ fn delivery_requires_matching_local_receipts_and_three_shown_requirements() {
         ("/delivery/counts/requirements_not_shown", json!(1)),
         ("/delivery/requirements/1/requirement_id", json!("R001")),
         ("/delivery/counts/confirmed_open_findings", json!(1)),
+        ("/delivery/counts/resolved_findings", json!(1)),
+        ("/delivery/counts/unconfirmed_findings", json!(1)),
+        ("/delivery/counts/left_by_owner_findings", json!(1)),
         ("/delivery/findings", json!([{"status":"linked"}])),
         ("/active_claims", json!(1)),
+        ("/runner_running", json!(true)),
         ("/test_count", json!(0)),
     ] {
         let mut changed = run.clone();
@@ -130,6 +146,12 @@ fn delivery_requires_matching_local_receipts_and_three_shown_requirements() {
             "accepted invalid evidence at {path}"
         );
     }
+    let mut contradictory = run.clone();
+    contradictory["delivery"]["progress"] = json!({"runner_running": true});
+    assert!(
+        !accepts_run(&contradictory),
+        "accepted contradictory progress.runner_running"
+    );
 }
 
 #[test]
