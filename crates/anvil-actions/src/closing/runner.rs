@@ -402,6 +402,12 @@ mod tests {
         std::fs::create_dir_all(&rust_home)?;
         std::fs::write(rust_home.join("config.yaml"), "closing_reviewer: [")?;
         assert!(owner_config_from_env(&env).is_err());
+        let userprofile = |key: &str| match key {
+            "HOME" => Some(OsString::new()),
+            "USERPROFILE" => Some(home.as_os_str().to_owned()),
+            _ => None,
+        };
+        assert!(owner_config_from_env(&userprofile).is_err());
         Ok(())
     }
 }

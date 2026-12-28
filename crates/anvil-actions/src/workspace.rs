@@ -102,8 +102,8 @@ pub(crate) fn optional_home(
         .filter(|v| !v.is_empty())
         .map(PathBuf::from);
     let user = env("HOME")
-        .or_else(|| env("USERPROFILE"))
         .filter(|v| !v.is_empty())
+        .or_else(|| env("USERPROFILE").filter(|v| !v.is_empty()))
         .map(PathBuf::from);
     if explicit.is_none() && user.is_none() {
         return Ok(None);
