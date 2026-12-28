@@ -34,8 +34,8 @@ Pass global flags before or after the subcommand:
 | Command | Purpose |
 | --- | --- |
 | `anvil-rs init` | Initialize a workspace (`--name`, `--project-id`, `--layout home|local`). |
-| `anvil-rs status` | Show project identity, resolved state directory, event count, and active claims. |
-| `anvil-rs prd <SUBCOMMAND>` | Parse, inspect, approve, list, template, or close PRDs. |
+| `anvil-rs status` | Show project identity, resolved state directory, event count, active claims, and delivery state separate from PRD approval. |
+| `anvil-rs prd <SUBCOMMAND>` | Parse, inspect, approve, list, template, or close PRDs and closing reviews. |
 | `anvil-rs plan` | Plan ready tasks from an approved PRD (`--file`, `--qualify`). |
 | `anvil-rs add <TITLE>` | Add an unplanned small task with `--check <CMD>`, `--file <PATH>`, and optional `--claim`. |
 | `anvil-rs next` | Show the highest-priority eligible task, oldest first. |
@@ -69,10 +69,12 @@ Pass global flags before or after the subcommand:
 | --- | --- |
 | `anvil-rs prd template` | Write an offline Markdown PRD draft (`--profile lean|standard|rich`, `--title`, `--output`, `--force`). |
 | `anvil-rs prd parse` | Parse a Markdown PRD and sync it into managed `<state_dir>/prds/` (`--id`, `--file`, `--base-revision`, `--base-digest`, `--expect-absent`, `--compare`, `--reconcile`). |
-| `anvil-rs prd show` | Show managed source path, revision lineage, readiness advisories, and open decisions. |
+| `anvil-rs prd show` | Show managed source path, revision lineage, readiness advisories, open decisions, and delivery status separate from PRD approval. |
 | `anvil-rs prd list` | List every PRD's ID, status, active holders, and title. |
 | `anvil-rs prd approve` | Approve the current managed PRD revision for planning. |
-| `anvil-rs prd close [ID]` | Inspect or record a closing review after all planned tasks land on `main` (`--id`, `--main-ref`). |
+| `anvil-rs prd close [ID]` | Start or inspect one landed result, including an older due review. Accepts `--id` and `--main-ref`. Repeated calls reuse the same result. |
+
+Anvil watches newly completed planned work and starts a background review after landing. Run `anvil-rs status` to recover an interrupted selection. Older results require an explicit request. See [Closing review](https://github.com/fakoli/anvil-state-rs/blob/main/docs/closing-review.md) for setup and recovery.
 
 ### `anvil-rs snapshot`
 

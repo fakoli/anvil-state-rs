@@ -1,0 +1,121 @@
+//! Offline checks for the two-PRD installation rehearsal. This target never launches a model.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use serde_json::{Value, json};
+
+fn accepts_run(run: &Value) -> bool {
+    let delivery = &run["delivery"];
+    let counts = &delivery["counts"];
+    let Some(model) = run["model"].as_str().and_then(|s| s.strip_prefix("anvil/")) else {
+        return false;
+    };
+    let Some(target) = run["target"].as_str() else {
+        return false;
+    };
+    let Some(receipts) = run["receipts"].as_array() else {
+        return false;
+    };
+    let Some(requirements) = delivery["requirements"].as_array() else {
+        return false;
+    };
+    !model.is_empty()
+        && !target.is_empty()
+        && receipts.len() == 2
+        && ["qualification", "review"]
+            .iter()
+            .zip(receipts)
+            .all(|(phase, r)| {
+                r["phase"] == *phase
+                    && r["same_client"] == true
+                    && r["requests"].as_u64().is_some_and(|n| n > 0)
+                    && r["requested"] == json!([model])
+                    && r["tiers"] == json!([target])
+                    && r["served"] == r["tiers"]
+                    && r["outcomes"] == json!(["success"])
+            })
+        && delivery["state"] == "delivered"
+        && delivery["review_id"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty())
+        && run["active_claims"] == 0
+        && delivery["findings"] == json!([])
+        && counts["confirmed_open_findings"] == 0
+        && counts["awaiting_owner_findings"] == 0
+        && counts["requirements_shown"] == 3
+        && counts["requirements_broken"] == 0
+        && counts["requirements_not_shown"] == 0
+        && counts["requirements_reported_not_met"] == 0
+        && run["test_count"] == 3
+        && run["command"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("node --test tests/"))
+        && requirements.len() == 3
+        && ["R001", "R002", "R003"].iter().all(|id| {
+            requirements.iter().any(|r| {
+                r["requirement_id"] == *id
+                    && r["status"] == "shown"
+                    && r["test_command"] == run["command"]
+            })
+        })
+}
+
+#[test]
+fn delivery_requires_matching_local_receipts_and_three_shown_requirements() {
+    let command = "node --test tests/export.test.mjs";
+    let receipts = ["qualification", "review"].map(|phase| {
+        json!({
+            "phase":phase, "same_client":true, "requests":1, "requested":["demo"],
+            "tiers":["local-demo"], "served":["local-demo"], "outcomes":["success"]
+        })
+    });
+    let requirements = ["R001", "R002", "R003"].map(|id| {
+        json!({
+            "requirement_id":id, "status":"shown", "test_command":command
+        })
+    });
+    let run = json!({
+        "model":"anvil/demo", "target":"local-demo", "receipts":receipts,
+        "command":command, "test_count":3, "active_claims":0,
+        "delivery":{
+            "review_id":"review-example", "state":"delivered", "findings":[],
+            "counts":{"requirements_shown":3,"requirements_not_shown":0,"requirements_broken":0,
+                "requirements_reported_not_met":0,"confirmed_open_findings":0,"awaiting_owner_findings":0},
+            "requirements":requirements
+        }
+    });
+    assert!(accepts_run(&run));
+    for (path, invalid) in [
+        ("/receipts", json!([receipts[0]])),
+        ("/receipts/0/requests", json!(0)),
+        ("/receipts/0/requested", json!(["other"])),
+        ("/receipts/1/served", json!(["other"])),
+        ("/receipts/1/same_client", json!(false)),
+        ("/receipts/1/outcomes", json!(["error"])),
+        ("/delivery/counts/requirements_shown", json!(2)),
+        ("/delivery/counts/requirements_not_shown", json!(1)),
+        ("/delivery/requirements/1/requirement_id", json!("R001")),
+        ("/delivery/counts/confirmed_open_findings", json!(1)),
+        ("/delivery/findings", json!([{"status":"linked"}])),
+        ("/active_claims", json!(1)),
+        ("/test_count", json!(0)),
+    ] {
+        let mut changed = run.clone();
+        *changed.pointer_mut(path).unwrap() = invalid;
+        assert!(
+            !accepts_run(&changed),
+            "accepted invalid evidence at {path}"
+        );
+    }
+}
+
+#[test]
+#[ignore = "operator supplies the two local installation receipts on stdin"]
+fn check_installed_runs() {
+    let runs: [Value; 2] =
+        serde_json::from_reader(std::io::stdin().lock()).expect("two run summaries");
+    assert!(runs.iter().all(accepts_run));
+    assert_ne!(
+        runs[0]["delivery"]["review_id"],
+        runs[1]["delivery"]["review_id"]
+    );
+}

@@ -1,120 +1,103 @@
-# Closing Review — Reviewer Settings & Qualified Launch Commands
+# Closing review
 
-Anvil runs one independent closing review after every planned task of an approved PRD has landed on `main`.
-Anvil invokes the configured first-party coding-agent CLI directly in an isolated copy of the landed commit and links no HTTP client or model-service SDK in `anvil-cli`.
-
-## Configuring `closing_reviewer` (Owner-Only)
-
-Set `closing_reviewer` in your owner-local configuration file (`~/.anvil-rs/config.yaml`, or `$ANVIL_RS_HOME/config.yaml` when `ANVIL_RS_HOME` is set) using the three-token format `<program> <model> <effort>`:
+Set the reviewer once in your own `$HOME/.anvil-rs/config.yaml`. If you use `ANVIL_RS_HOME`, edit `config.yaml` there instead. Replace `local/demo` with a working Pi provider and model on this machine.
 
 ```yaml
-closing_reviewer: "claude claude-fable-5-2 high"
+closing_reviewer: "pi local/demo high"
 ```
 
-- **Owner-only boundary:** `closing_reviewer` is accepted only from owner-local settings and is refused fail-closed if supplied in any Git-tracked configuration file.
-- **Permitted programs:** `claude`, `codex`, `agy`, `pi`.
-- **Permitted efforts:** `low`, `medium`, `high`, `xhigh`.
-- **Missing setting:** When `closing_reviewer` is unset, a due review is recorded as `not reviewed: no reviewer set` and Anvil emits a single notice showing the example line above.
-- **Validation guards:** Unknown programs or efforts are rejected with the permitted values; model identifiers reject leading `-` flags, disallowed characters, secret literals, and API/gateway URL prefixes (`http:`, `https:`, `gemini-api:`, `blade:`, `evergreen:`, `beyond-api:`).
+Finish the planned tasks and merge them into `main`. Anvil watches newly completed work and starts one background review when it lands. The submitting command can exit before the review starts.
 
-## Write-Enabled Headless Start Lines
+```bash
+anvil-rs status
+anvil-rs prd show --id PRD-fresh
+```
 
-Unlike read-only plan-mode invocations, a closing reviewer must write tests and its findings file inside its own isolated copy without interactive prompts. Every invocation receives its prompt on `stdin` (never argv), runs with a scrubbed allowlisted environment, pins `ANVIL_RS_CLOSING=1` so state-mutating Anvil commands and hooks fail closed (`T109`), and points `CARGO_TARGET_DIR` at the closing review's own size-capped build folder (`T103`).
+Use your PRD ID in place of `PRD-fresh`. Approval lets work begin. A task reaches `done` when its checks or review pass. Delivery accounts for the integrated result. Look at `delivery.state`, `delivery.counts` and the requirement details in `anvil-rs --json --full prd show --id PRD-fresh`.
 
-## Isolated Review Folder & Cleanup (`R004`, `R005`, `T103`)
+## Request an older review
 
-Each closing review runs inside `<state_dir>/closing-review/`, strictly separate from `<state_dir>/check-runner/` and all author worktrees, and holds no task claim or store write lock:
+Upgrading, checking status and restoring a snapshot leave earlier results alone. Select an older landed PRD explicitly, even if its review already says `due`.
 
-- `<state_dir>/closing-review/runs/<review_id>/copy/` — Shallow (`--depth=1`) detached copy of the integrated commit with zero later commits and no remote pointing at the main checkout.
-- `<state_dir>/closing-review/build-dir/` — Dedicated build folder capped at `max_build_dir_bytes` (same default limit as the task check-runner); cleared and recreated when oversized without touching `<state_dir>/check-runner/` or any author worktree.
-- `INSTRUCTIONS.md` — Independent review instructions, test-proof rules, `ANVIL_RS_CLOSING=1` guardrails, and the `findings.json` schema.
-- `APPROVED_PRD.md` — Exact stored approved PRD markdown for the reviewed revision.
-- `COMBINED_DIFF.patch` — Bounded, redacted diff of the reviewed change up to the integrated commit.
-- `CONTEXT.md` — All `R004` inputs (author identities, per-task commits, checks, refusals, retries, labels, unchecked commits, files changed outside plan, open tasks, and other PRD requirements) with zero author-supplied known-problem fields (`R006`).
-- `findings.json` — Structured output file written by the reviewer.
+```bash
+anvil-rs prd close older
+```
 
-When a review ends, `cleanup_closing_review_workspace` removes `<state_dir>/closing-review/runs/<review_id>/` and enforces the build-dir size cap without modifying any author worktree or `<state_dir>/check-runner/`.
+The command returns the review ID immediately. Repeating it reuses that identity, including a terminal result. Without an ID, `anvil-rs prd close` uses the current PRD. Use `--main-ref` to name a different integration ref. The default prefers `origin/main`, then local `main`, then the equivalent `master` refs.
 
-## Execution, Retry, Time Limit & Slot Isolation (`R003`, `R005`, `R013`, `T002`)
+## Understand the result
 
-- **Strict program selection (no fallback):** `run_closing_review` invokes ONLY the configured qualified CLI in `closing_reviewer` with its write-mode model and effort arguments; if the configured program is missing or unqualified, the run fails closed without falling back to another CLI.
-- **20-minute timeout & single retry (`R003`, `R013`):** Each attempt runs in an isolated process group with a 20-minute default timeout (`CLOSING_REVIEW_TIMEOUT_SECS`). If attempt 1 crashes, times out, or produces a missing/unreadable `findings.json`, Anvil records the attempt outcome and retries once. After a second failure or timeout, the PRD is recorded as `not reviewed` and emits a single `closing_review_failed` notice.
-- **Serialized low-priority checks without blocking authors (`R005`):** Closing runs and reviewer checks serialize under `<state_dir>/closing-review/closing-run.lock` and `<state_dir>/closing-review/closing-checks.lock` at low OS priority (`nice -n 10` on Unix when available) using `<state_dir>/closing-review/build-dir/`. They never acquire `<state_dir>/check-runner/runner.lock`, hold no task claim, and never delay task check submissions.
+| Delivery state | What to check |
+| --- | --- |
+| `building` | Complete the remaining planned tasks. A blocked task holds the review. |
+| `waiting_to_land` | Confirm the merge on the selected ref. For a squash or manual integration, use `anvil-rs apply T001 --landed --commit <SHA>` only after checking the landed change. |
+| `in_review` | Inspect `delivery.progress.runner_running`, the review ID and the reason. A due review can be waiting for its worker. |
+| `open_findings` | Fix the linked requirement failures and land the corrections. |
+| `delivered` | Read the counts as well. Requirements the reviewer could not demonstrate remain visible under `requirements_not_shown`. |
+| `not_reviewed` | Check the reason. A missing owner setting, unavailable program, failed qualification, rejected report or exhausted attempt budget cannot show delivery. |
 
-The argument templates below were checked against each CLI's `--help` surface and verified in automated tests with isolated stub executables; each program must still pass live host qualification via `qualify_closing_reviewer_in_dir` before unattended closing runs accept it.
+The CLI, MCP `status` and `show_prd`, and Workbench use the same delivery record. After an interruption, run `anvil-rs status` in the workspace. Anvil resumes only work it recorded for review. It preserves completed attempts and discards stale replies.
+
+Anvil allows 20 minutes per review attempt. A failed launch, timeout or missing or unreadable report gets one retry. A terminal review stays in history. Fix configuration before the next result. Anvil uses only the selected program, model and effort.
+
+## Configure the reviewer
+
+Use `<program> <model> <effort>`. Supported programs are `pi`, `codex`, `agy` and `claude`. Effort can be `low`, `medium`, `high` or `xhigh` when supported by the program. A tracked project setting is refused. An untracked project override cannot select a reviewer. With no owner setting, Anvil records `not reviewed: no reviewer set`.
+
+Use a trusted executable and workspace. Pi retains its provider configuration and can run shell commands in a disposable checkout. The separate Git copy protects the evidence from changes in the review copy. It does not provide an operating-system sandbox. Anvil removes inherited API key variables, rejects `openrouter/` Pi models for automatic closing, and disables extra Pi context and extensions. Pi still contacts the selected provider.
+
+Before each review Anvil qualifies the configured command in a disposable project. It requires a successful exit, a fresh nonempty regular test file under `tests/`, `test_run.log` containing `PASS` and a newline, and a `findings.json` object with an empty `findings` array.
+
+### Launch arguments
 
 | Program | Write-Enabled Headless Arguments | Model Argument | Effort Argument | Isolation / Write Scope |
 | --- | --- | --- | --- | --- |
 | `claude` | `-p --output-format text --setting-sources "" --no-session-persistence --permission-mode acceptEdits --disable-slash-commands` | `--model <model>` | `--effort <effort>` | Isolated copy + `acceptEdits` non-interactive mode |
 | `codex` | `exec --sandbox workspace-write --ephemeral -` | `-m <model>` | `-c model_reasoning_effort="<effort>"` | Built-in `workspace-write` sandbox |
 | `agy` | `--print --output-format text --mode accept-edits --sandbox --disable-slash-commands` | `--model <model>` | `--effort <effort>` | Built-in `--sandbox` + `accept-edits` mode |
-| `pi` | `--print --no-session --no-extensions --no-mcp --no-skills --tools read,bash,edit,write` | `--model <model>` | `--thinking <effort>` | Explicit built-in tool allowlist, no MCP/extensions/skills |
+| `pi` | `--print --no-session --no-extensions --no-mcp --no-skills --tools read,bash,edit,write --offline --no-context-files --no-prompt-templates --no-themes --no-approve` | `--model <model>` | `--thinking <effort>` | Explicit built-in tool allowlist, offline mode, no MCP/extensions/skills |
 
-## Unattended Qualification Contract
+## Verify the evidence
 
-Before a program is accepted for unattended closing reviews, `qualify_closing_reviewer_in_dir` verifies one write-enabled headless run inside a disposable project directory with a bounded timeout and confirms all four conditions:
+The reviewer gets the approved revision, combined change and review context in a detached copy under `<state_dir>/closing-review/runs/<review_id>/copy/`. `ANVIL_RS_CLOSING=1` blocks state-changing Anvil commands. The worker holds no task claim while running the model or checks. Reviews run serially within one project.
 
-1. The allowlisted executable resolves on `PATH` and exits with status `0` without prompting.
-2. At least one new regular, non-symlink test file is added under `tests/`.
-3. A non-empty regular, non-symlink `test_run.log` records the test execution.
-4. A non-empty regular, non-symlink `findings.json` output file is written.
+The report must identify the PRD, review and integrated commit, and account for every requirement. Anvil independently checks it on clean landed code. A passing command must exit successfully and run at least one test. A confirmed finding needs two counted failures. For Node use explicit relative JavaScript files, such as `node --test tests/export.test.mjs`. The reviewer can name multiple `.js`, `.cjs` or `.mjs` files. Shell syntax, extra flags and directory traversal are refused.
 
-Any missing executable, timeout, non-zero exit, or missing artifact marks the program unqualified and excludes it from accepted `closing_reviewer` settings.
+Anvil retains confirmed test-only commits under `refs/anvil/closing/` before removing the temporary review directory. A requirement failure creates a high-priority correction. For an unrelated fault, D006 creates a low-priority task or asks the owner to choose `fix_it` or `leave_it` for a serious or disputed issue.
 
-## Recommended Strong-Model Examples
+### Worked example
 
-```yaml
-# Claude Code (Fable 5.2 at high effort)
-closing_reviewer: "claude claude-fable-5-2 high"
+The [closing_journey_tdd.rs](https://github.com/fakoli/anvil-state-rs/blob/main/crates/anvil-cli/tests/closing_journey_tdd.rs) exercises four outcomes in one review.
 
-# Codex (Astra-class model at extra-high effort)
-closing_reviewer: "codex gpt-6-astra xhigh"
+| Finding | Outcome |
+| --- | --- |
+| Ledger export drops trailing record on close | The original regression fails twice. `R001` blocks delivery until the fix lands and the preserved test passes. |
+| Routine whitespace cleanup in unrelated helper | A low-priority task stays open outside the requirements. |
+| False alarm on stable header format | A passing test leaves the finding `unconfirmed`. |
+| Legacy archive reader truncates oversized rows | The owner records `leave_it` for this outside-plan issue. |
 
-# Antigravity CLI (Neon at extra-high effort)
-closing_reviewer: "agy gemini-4-neon xhigh"
+Once Anvil verifies the landed fix, delivery changes to `delivered`. The unshown requirement `R003` and the original review counts remain visible.
 
-# Pi CLI (Fable 5.2 at high effort)
-closing_reviewer: "pi claude-fable-5-2 high"
-```
+## Test an installation
 
-## Triggering, Delivery States, and Client Surfaces (`R012`)
-
-Anvil starts the closing review automatically once every planned task of an approved PRD revision is `done` and its commit has landed on `main`. You can also check or start a due closing review manually:
+Run the offline journey from a source checkout. It uses disposable programs and needs neither Node nor a model.
 
 ```bash
-anvil-rs prd close
-anvil-rs status
-anvil-rs prd show
+cargo test --locked -p anvil-cli --test closing_runner_tdd --test closing_journey_tdd
 ```
 
-One shared read-only state model in [closing.rs](../crates/anvil-actions/src/closing.rs) exposes six delivery states consistently across CLI (`anvil-rs status`, `anvil-rs prd show`), MCP (`status`, `show_prd` — still 12 MCP tools with zero new closing tools), and Web Workbench (`GET /api/v2/repositories/{repository_id}/prds/{prd_id}`, `GET /api/v2/inbox`, `POST /api/v2/repositories/{repository_id}/prds/{prd_id}/closing-findings/{finding_id}/decision`):
+For a live rehearsal, use a disposable Git project with a separate Rust home, real Node tests and the installed Pi provider. Keep the old executable and your configuration available for rollback.
 
-- `building` — Planned tasks are still in progress.
-- `waiting_to_land` — All planned tasks are `done`, waiting for their commits to merge onto `main`.
-- `in_review` — All planned tasks have landed on `main` and the closing review is due or running.
-- `open_findings` — Closing review completed with one or more open PRD requirement findings (`requirement_id` set).
-- `delivered` — Closing review passed cleanly or every open PRD requirement finding has been verified resolved on `main` (outside-plan D006 small tasks and outside-plan owner inbox items are tracked independently without holding back `delivered`).
-- `not_reviewed` — No reviewer is configured (`not reviewed: no reviewer set`), the configured program is unavailable/unqualified, or the review failed after its single automatic retry.
+1. Before upgrading, leave one approved, finished and landed PRD named `older` with a due review. Record its review ID and event position.
+2. Install the candidate separately. Configure Pi in the test home. Approve, plan and complete a second PRD named `fresh`. Use three testable requirements and three passing tests per PRD.
+3. Land `fresh` and let the submitting command exit. Check that only `fresh` reaches `delivered`. Run `anvil-rs prd close older` twice. Both requests must reuse the original ID and start one review.
+4. Compare both PRDs through CLI and MCP. Require three distinct shown requirements, positive test counts, zero broken or unshown requirements, no findings, no active claims and a stopped worker. Match the local qualification and review receipts against the configured model and served route. Record timing separately and keep the receipts private.
+5. Save and replay the result in a fresh directory. Compare the review IDs, integrated commits, counts and requirement evidence. Reading the restored result must launch no reviewer.
 
-## Double-Run Confirmation, D006 Routing, and Landed Verification (`R008`, `D006`, `R014`)
+```bash
+anvil-rs snapshot create --out backup
+anvil-rs snapshot restore backup --target-state-dir restored
+anvil-rs --state-dir restored status
+```
 
-Before Anvil creates any task or owner inbox item, it executes each reported finding's test command **twice** against the isolated landed copy (`R008`), verifies that at least one real test ran and failed both times, and preserves confirmed tests under `refs/anvil/closing/`. Findings whose tests pass or run zero tests are marked `unconfirmed` and create no task and no owner prompt.
-
-Confirmed findings follow **D006** routing:
-
-1. **Broken PRD requirement** -> High-priority corrective task (`open_findings`); never deferrable.
-2. **Confirmed low-impact fault outside the PRD plan** -> Automatic low-priority small task backed by the failing test without waiting for owner approval.
-3. **Confirmed high-impact or disputed outside-plan fault** -> Waits in the Workbench owner inbox for a single explicit decision (`fix_it` or `leave_it`).
-
-When a corrective task is fixed, submitted (`anvil-rs submit <task> --wait`), and merged to `main`, Anvil re-runs the preserved test from `refs/anvil/closing/` against the landed commit (`R014`) before marking the finding `resolved`.
-
-## Worked Mixed-Result Example
-
-The end-to-end journey in [closing_journey_tdd.rs](../crates/anvil-cli/tests/closing_journey_tdd.rs) (see also [Closing procedure](architecture.md#closing-procedure)) runs one mixed closing review on an approved PRD (`R001` flush trailing record on close; `R002` stable header format) and produces all four outcomes from a single review:
-
-1. **High-priority corrective task (`R001`):** *Ledger export drops trailing record on close* (`pytest tests/test_closing_planted.py` fails twice -> preserved under `refs/anvil/closing/`, corrective task created).
-2. **Low-priority small task (outside plan, D006):** *Routine whitespace cleanup in unrelated helper* (`pytest tests/test_closing_routine.py` fails twice -> automatic low-priority small task, no owner interruption).
-3. **Unconfirmed finding (wrong finding):** *False alarm on stable header format* (`pytest tests/test_closing_wrong.py` passes -> marked `unconfirmed`, zero tasks created, zero owner prompts).
-4. **Single owner decision (high-impact outside plan):** *Legacy archive reader truncates oversized rows* (`pytest tests/test_closing_serious.py` fails twice, `high_impact: true` -> waits in owner inbox; owner records `leave_it`).
-
-After an author fixes and lands the `R001` corrective task on `main`, Anvil re-runs the preserved `R001` test on the landed commit, marks `R001` `resolved`, and transitions the PRD from `open_findings` to `delivered`.
+To rehearse rollback, wait for the worker to stop and put the previous executable back in the isolated prefix. Confirm its checksum, the event position and the owner settings. Reinstall the candidate and compare again. Keep all history and configuration intact.
