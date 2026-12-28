@@ -901,7 +901,12 @@ fn closing_journey_t108_planted_fault_mixed_results_repair_and_delivered_parity(
     );
     assert_eq!(verification.command, "pytest tests/test_closing_planted.py");
     assert_eq!(verification.commit_sha, repair_commit);
-    assert_eq!(verification.outcome, anvil_core::CheckOutcomeKind::Passed);
+    assert_eq!(
+        verification.outcome,
+        anvil_core::CheckOutcomeKind::Passed,
+        "repair verification failed: {}",
+        verification.output_extract
+    );
     assert_eq!(verification.exit_code, Some(0));
     assert_eq!(verification.test_count, Some(1));
 
