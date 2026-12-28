@@ -1744,6 +1744,9 @@ fn finalize_prepared_results(
             pending_notices = deferred.pending_notices;
         }
 
+        let new_result = task.status != TaskStatus::Done
+            || crate::checks::latest_passing_commit(store.list_check_results(Some(&task.task_id))?)
+                .is_none_or(|latest| !latest.trim().eq_ignore_ascii_case(commit_sha.trim()));
         let events = store.commit_automatic_submit_pass_with_labels(
             &task.task_id,
             active_claim.map(|c| &c.claim_id),
@@ -1758,7 +1761,7 @@ fn finalize_prepared_results(
         }
         let seq = committed_result_seq(&events, &task.task_id, commit_sha);
         record_pr_outcome(true, summaries.len(), seq, pr_updates);
-        if task.status != TaskStatus::Done {
+        if new_result {
             crate::closing::select_finished_task_or_warn(store, task);
             if !holds_runner_lock {
                 crate::closing::resume_selected_or_warn(store.state_dir(), source_repo_dir);

@@ -965,12 +965,8 @@ pub fn resolve_dependency_start_plan(
         }
         let landing = crate::apply::inspect_task_landing(store, repo_dir, main_ref, dep_id)?;
         if !landing.landed {
-            let checked_commit = store
-                .list_check_results(Some(dep_id))?
-                .into_iter()
-                .rev()
-                .find(|r| r.outcome.is_reusable_pass())
-                .and_then(|r| r.commit_sha);
+            let checked_commit =
+                crate::checks::latest_passing_commit(store.list_check_results(Some(dep_id))?);
             unlanded.push((dep_id.clone(), checked_commit));
         }
     }
@@ -1410,12 +1406,8 @@ fn resolve_dependency_start_plan_readonly(
         if !reader.list_task_landings(Some(dep_id))?.is_empty() {
             continue;
         }
-        let checked_commit = reader
-            .list_check_results(Some(dep_id))?
-            .into_iter()
-            .rev()
-            .find(|r| r.outcome.is_reusable_pass())
-            .and_then(|r| r.commit_sha);
+        let checked_commit =
+            crate::checks::latest_passing_commit(reader.list_check_results(Some(dep_id))?);
         let Some(ref commit_sha) = checked_commit else {
             unlanded.push((dep_id.clone(), None));
             continue;

@@ -604,6 +604,7 @@ fn plan_parsed_with_expected_revision(
         from_approved_snapshot,
     )?;
     crate::findings::follow_unavailable_tasks(store, &withdrawn_tasks, &actor, now);
+    crate::closing::select_after_close_or_withdrawal(store, &withdrawn_tasks);
     let mut notices_by_holder: BTreeMap<String, Vec<TaskId>> = BTreeMap::new();
     for (task_id, claim_id) in claim_notices {
         if let Ok(claim) = store.get_claim(&claim_id) {

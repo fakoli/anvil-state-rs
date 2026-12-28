@@ -299,7 +299,8 @@ pub fn assess_prd_closing(
 
     let main_ref_oid = resolve_ref_oid(repo_dir, main_ref);
     for task in &done_tasks {
-        let checked_commit = latest_checked_commit_for_task(store, &task.task_id)?;
+        let checked_commit =
+            crate::checks::latest_passing_commit(store.list_check_results(Some(&task.task_id))?);
         let manual_landing = store
             .list_task_landings(Some(&task.task_id))?
             .into_iter()
@@ -322,13 +323,16 @@ pub fn assess_prd_closing(
             continue;
         };
         task_commits.insert(task.task_id.clone(), oid.clone());
-        if main_ref_oid.is_none() || !commit_exists_in_repo(repo_dir, oid) {
-            // Either `main_ref` (e.g. `refs/remotes/origin/main`) has not been fetched yet or
-            // the checked commit is not yet present in this repository's object database.
+        let Some(ref main_oid) = main_ref_oid else {
+            unlanded_tasks.push(task.task_id.clone());
+            continue;
+        };
+        if !commit_exists_in_repo(repo_dir, oid) {
             unlanded_tasks.push(task.task_id.clone());
             continue;
         }
-        let landing = inspect_task_landing(store, repo_dir, main_ref, &task.task_id)?;
+        // Main can advance during assessment. Check every task against the tip we will record.
+        let landing = inspect_task_landing(store, repo_dir, main_oid, &task.task_id)?;
         if let Some(ref matched) = landing.matched_commit {
             fallback_integrated_commit = Some(matched.clone());
         }
@@ -337,6 +341,11 @@ pub fn assess_prd_closing(
         }
     }
 
+    // Explicit landings can arrive after the first Git read. If the tip moved,
+    // let the existing waiter reassess the result on a consistent snapshot.
+    if unlanded_tasks.is_empty() && resolve_ref_oid(repo_dir, main_ref) != main_ref_oid {
+        unlanded_tasks.extend(task_commits.keys().cloned());
+    }
     if !unlanded_tasks.is_empty() {
         return Ok(PrdClosingReadiness::WaitingToLand {
             approved_revision,
@@ -760,6 +769,29 @@ pub fn resume_selected_or_warn(state_dir: &Path, repo_dir: &Path) {
             ),
             "anvil-rs status".to_owned(),
         );
+    }
+}
+
+/// Closing or withdrawing the last pending sibling can leave only completed tasks.
+pub(crate) fn select_after_close_or_withdrawal(store: &Store, retired: &[TaskId]) {
+    let mut seen = BTreeSet::new();
+    for id in retired {
+        match store.get_task(id) {
+            Ok(task)
+                if !task.unplanned && !task.closing_review && seen.insert(task.prd_id.clone()) =>
+            {
+                select_finished_task_or_warn(store, &task);
+            }
+            Ok(_) => {}
+            Err(error) => warn_background_failure(
+                store.state_dir(),
+                format!(
+                    "Could not check closing eligibility after closing or withdrawing {id} ({}).",
+                    Refusal::from(error).code()
+                ),
+                "Run anvil-rs prd close ID after landing.".to_owned(),
+            ),
+        }
     }
 }
 
@@ -1834,18 +1866,6 @@ fn parse_waiter_state(text: &str) -> Result<ClosingWaiterState, String> {
         }
     }
     Ok(state)
-}
-
-fn latest_checked_commit_for_task(
-    store: &Store,
-    task_id: &TaskId,
-) -> Result<Option<String>, Refusal> {
-    let results = store.list_check_results(Some(task_id))?;
-    Ok(results
-        .into_iter()
-        .rev()
-        .find(|r| r.outcome.is_reusable_pass())
-        .and_then(|r| r.commit_sha))
 }
 
 fn is_safe_git_arg(raw: &str) -> bool {
@@ -4216,13 +4236,7 @@ where
     let mut unlanded_tasks = Vec::new();
     let main_ref_oid = resolve_ref_oid(repo_dir, main_ref);
     for task in &done_tasks {
-        if !is_done_task_landed_readonly(
-            ro,
-            repo_dir,
-            main_ref,
-            main_ref_oid.as_deref(),
-            &task.task_id,
-        )? {
+        if !is_done_task_landed_readonly(ro, repo_dir, main_ref_oid.as_deref(), &task.task_id)? {
             unlanded_tasks.push(task.task_id.clone());
         }
     }
@@ -4305,23 +4319,21 @@ fn build_delivery_progress(
 fn is_done_task_landed_readonly(
     ro: &ReadOnlyStore,
     repo_dir: &Path,
-    main_ref: &str,
     main_ref_oid: Option<&str>,
     task_id: &TaskId,
 ) -> Result<bool, Refusal> {
-    let checked_commit = ro
-        .list_check_results(Some(task_id))?
-        .into_iter()
-        .rev()
-        .find(|r| r.outcome.is_reusable_pass())
-        .and_then(|r| r.commit_sha);
+    let checked_commit =
+        crate::checks::latest_passing_commit(ro.list_check_results(Some(task_id))?);
     if let Some(recorded) = ro.list_task_landings(Some(task_id))?.into_iter().next() {
         return Ok(checked_commit.or(recorded.commit_sha).is_some());
     }
     let Some(ref oid) = checked_commit else {
         return Ok(false);
     };
-    if main_ref_oid.is_none() || !commit_exists_in_repo(repo_dir, oid) {
+    let Some(main_ref_oid) = main_ref_oid else {
+        return Ok(false);
+    };
+    if !commit_exists_in_repo(repo_dir, oid) {
         return Ok(false);
     }
     let latest_claim = ro.latest_git_claim_for_task(task_id)?;
@@ -4336,7 +4348,7 @@ fn is_done_task_landed_readonly(
     let detected = anvil_git::detect_task_landing(
         repo_dir,
         &anvil_git::LandingCheckRequest {
-            main_ref,
+            main_ref: main_ref_oid,
             checked_commit: oid,
             claim_start_commit: claim_start,
             branch_head_commit: branch_head.as_deref(),

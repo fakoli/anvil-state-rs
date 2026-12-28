@@ -1156,6 +1156,15 @@ fn record_pending_terminal_result(
     })
 }
 
+/// Check results are in event order. A result with no commit cannot replace a known head.
+pub(crate) fn latest_passing_commit(results: Vec<CheckResultView>) -> Option<String> {
+    results
+        .into_iter()
+        .rev()
+        .filter(|result| result.outcome.is_reusable_pass())
+        .find_map(|result| result.commit_sha)
+}
+
 /// Check whether an OS process with `pid` is currently alive (`F010`).
 ///
 /// On Linux, inspects `/proc/{pid}/stat` and treats zombie processes (`'Z'`) as dead.
