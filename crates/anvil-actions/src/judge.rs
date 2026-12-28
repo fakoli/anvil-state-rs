@@ -380,10 +380,12 @@ fn parse_node_summary(output: &str) -> Option<(u64, u64)> {
         "todo",
         "duration_ms",
     ];
+    // Spec prints user diagnostics verbatim, including TAP headers and comments.
+    let is_spec = output.lines().any(|line| line.starts_with("ℹ tests "));
     // TAP prefixes arbitrary test output with "# ". Only the top-level plan
     // terminates that stream; nested plans are indented.
     let mut lines = output.lines();
-    if output.lines().any(|line| line.starts_with("TAP version ")) {
+    if !is_spec && output.lines().any(|line| line.starts_with("TAP version ")) {
         lines.find(|line| {
             line.strip_prefix("1..")
                 .is_some_and(|n| n.parse::<u64>().is_ok())
@@ -400,6 +402,13 @@ fn parse_node_summary(output: &str) -> Option<(u64, u64)> {
         };
         let Some(key) = words.next() else { continue };
         if !FIELDS.contains(&key) {
+            continue;
+        }
+        if is_spec && prefix.is_none() && marker == "#" {
+            // A complete TAP footer followed by a spec footer is ambiguous.
+            if key == "duration_ms" {
+                return None;
+            }
             continue;
         }
         if *prefix.get_or_insert(marker) != marker || fields.next()? != key {

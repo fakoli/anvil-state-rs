@@ -376,6 +376,11 @@ fn node_test_detects_node_test_commands() {
 fn node_test_counts_only_pass_and_fail_from_complete_footer() {
     let cases = [
         (
+            "# tests 2\nTAP version 13\n✔ works (0.7ms)\nℹ tests 1\nℹ suites 0\nℹ pass 1\nℹ fail 0\nℹ cancelled 0\nℹ skipped 0\nℹ todo 0\nℹ duration_ms 36.17",
+            Some(1),
+            Some(0),
+        ),
+        (
             "TAP version 13\n# pass 1\n# tests 2\nok 1 - output\n1..1\n# tests 1\n# suites 0\n# pass 1\n# fail 0\n# cancelled 0\n# skipped 0\n# todo 0\n# duration_ms 37.7",
             Some(1),
             Some(0),
@@ -432,6 +437,7 @@ fn node_test_rejects_malformed_incomplete_and_conflicting_footers() {
         footer.replace("duration_ms 1", "duration_ms nope"),
         format!("{footer}\n# duration_ms 1"),
         format!("{footer}\n{footer}"),
+        format!("{footer}\n{}", footer.replace('#', "ℹ")),
         format!("TAP version 13\n{footer}"),
     ] {
         assert_eq!(
