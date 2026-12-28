@@ -685,8 +685,8 @@ pub fn resolve_rust_home_dir_from_env() -> Result<PathBuf, StoreError> {
         .filter(|v| !v.is_empty())
         .map(PathBuf::from);
     let user_home = std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
         .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()))
         .map(PathBuf::from);
     resolve_rust_home_dir(explicit.as_deref(), user_home.as_deref())
 }
