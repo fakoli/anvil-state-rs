@@ -94,7 +94,9 @@ pub fn resolve_rust_home_dir() -> Result<PathBuf, Refusal> {
 /// - If `ANVIL_RS_HOME` is explicitly set in the environment and invalid, fails closed!
 /// - If `ANVIL_RS_HOME` is unset and `HOME`/`USERPROFILE` is absent (offline `--state-dir`
 ///   or `--layout local`), returns `Ok(None)`.
-fn optional_home(env: &dyn Fn(&str) -> Option<OsString>) -> Result<Option<PathBuf>, Refusal> {
+pub(crate) fn optional_home(
+    env: &dyn Fn(&str) -> Option<OsString>,
+) -> Result<Option<PathBuf>, Refusal> {
     let explicit = env(ANVIL_RS_HOME_ENV)
         .filter(|v| !v.is_empty())
         .map(PathBuf::from);

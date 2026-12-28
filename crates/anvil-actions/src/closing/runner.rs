@@ -12,7 +12,16 @@ pub fn owner_reviewer() -> Result<Option<String>, Refusal> {
 }
 
 pub(super) fn owner_config() -> Result<anvil_core::config::ConfigLayer, Refusal> {
-    let path = crate::workspace::resolve_rust_home_dir()?.join("config.yaml");
+    owner_config_from_env(&|key| std::env::var_os(key))
+}
+
+fn owner_config_from_env(
+    env: &dyn Fn(&str) -> Option<OsString>,
+) -> Result<anvil_core::config::ConfigLayer, Refusal> {
+    let Some(home) = crate::workspace::optional_home(env)? else {
+        return Ok(Default::default());
+    };
+    let path = home.join("config.yaml");
     match anvil_core::config::load_workspace_config_layer(&path, anvil_core::YamlLimits::default())
     {
         Ok(layer) => Ok(layer),
@@ -357,4 +366,25 @@ pub(super) fn verify_captured(
         route_confirmed_findings(store, &review.review_id, actor, Timestamp::now())?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn owner_config_absent_env_is_default() -> Result<(), Refusal> {
+        let layer = owner_config_from_env(&|_| None)?;
+        assert!(layer.closing_reviewer.is_none());
+        assert!(layer.closing_fixture_inputs.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn owner_config_rejects_relative_explicit_home() {
+        let result = owner_config_from_env(&|key| {
+            (key == anvil_store::ANVIL_RS_HOME_ENV).then(|| OsString::from("relative-home"))
+        });
+        assert!(result.is_err());
+    }
 }
