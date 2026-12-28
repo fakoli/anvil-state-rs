@@ -1383,7 +1383,7 @@ esac
             value["data"].clone()
         }
 
-        fn submit(&self, slug: &str, reused: bool) -> String {
+        fn plan(&self, slug: &str) {
             let prd = format!("PRD-{slug}");
             let markdown = self.home.join(format!("{slug}.md"));
             fs::write(
@@ -1405,6 +1405,10 @@ esac
             );
             self.call(&self.repo, &["prd", "approve", "--id", &prd]);
             self.call(&self.repo, &["--prd", &prd, "plan"]);
+        }
+
+        fn submit(&self, slug: &str, reused: bool) -> String {
+            self.plan(slug);
             self.submit_task(&format!("{slug}:T001"), reused)
         }
 
@@ -1829,5 +1833,61 @@ esac
             fs::read_to_string(p.home.join("calls")).unwrap(),
             "PRD-fresh\nPRD-fresh\n"
         );
+    }
+
+    #[test]
+    fn linked_finding_resolves_when_a_second_planned_prd_lands() {
+        let p = Project::new();
+        let origin_sha = p.submit("origin", false);
+        p.land("origin", &origin_sha);
+        p.settled();
+
+        let store = Store::open(&p.state).unwrap();
+        let origin_prd = PrdId::new("PRD-origin").unwrap();
+        let review_before = store.current_closing_review(&origin_prd).unwrap().unwrap();
+        assert_eq!(review_before.status, ClosingReviewStatus::Completed);
+
+        p.plan("repair");
+        let repair_task = TaskId::new("repair:T001").unwrap();
+        store
+            .record_closing_finding(
+                ClosingFindingRecordedData {
+                    review_id: review_before.review_id.clone(),
+                    finding_id: "F001".to_owned(),
+                    prd_id: origin_prd.clone(),
+                    requirement_id: None,
+                    title: "Report omits linked repair detail".to_owned(),
+                    user_impact: "Users lose a detail after cross-PRD repair.".to_owned(),
+                    test_command: "pytest -q".to_owned(),
+                    status: ClosingFindingStatus::Linked,
+                    high_impact: false,
+                    status_reason: None,
+                    test_commit_ref: None,
+                    linked_task_id: Some(repair_task.clone()),
+                    disputed_reason: None,
+                },
+                ActorId::new("tester").unwrap(),
+                Timestamp::now(),
+            )
+            .unwrap();
+
+        let repair_sha = p.submit_task("repair:T001", true);
+        p.land("repair", &repair_sha);
+        p.settled();
+
+        let findings = store
+            .list_closing_findings(Some(&review_before.review_id))
+            .unwrap();
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].finding_id, "F001");
+        assert_eq!(findings[0].status, ClosingFindingStatus::Resolved);
+        assert_eq!(findings[0].linked_task_id.as_ref(), Some(&repair_task));
+
+        assert_eq!(
+            store.list_closing_reviews(Some(&origin_prd)).unwrap(),
+            [review_before]
+        );
+        let calls = fs::read_to_string(p.home.join("calls")).unwrap();
+        assert_eq!(calls, "PRD-origin\nPRD-repair\n");
     }
 }

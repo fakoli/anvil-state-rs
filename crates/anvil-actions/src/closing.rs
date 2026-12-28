@@ -717,24 +717,27 @@ pub fn resume_selected_or_warn(state_dir: &Path, repo_dir: &Path) {
 
 fn select_finished_task(store: &Store, task: &anvil_store::TaskView) -> Result<(), Refusal> {
     let existing = store.current_closing_review(&task.prd_id)?;
-    if let Some(review) = existing {
-        // A new correction may need verification against an existing result. A replay
-        // of old work must never promote an unrelated due review.
-        if review.status == ClosingReviewStatus::Completed
-            && store
-                .list_closing_findings(Some(&review.review_id))?
-                .iter()
-                .any(|f| {
-                    f.status == ClosingFindingStatus::Linked
-                        && f.linked_task_id.as_ref() == Some(&task.task_id)
-                })
-        {
-            select(store, &task.prd_id, None, Some(&review.review_id))?;
-        }
-        return Ok(());
-    }
-    if !task.unplanned && !task.closing_review {
+    if existing.is_none() && !task.unplanned && !task.closing_review {
         select(store, &task.prd_id, None, None)?;
+    }
+
+    // A correction may target a task in another PRD. Select only completed, current reviews
+    // whose linked finding points to this exact task; never promote stale or due reviews.
+    let mut targeted_reviews: BTreeSet<(PrdId, String)> = BTreeSet::new();
+    for finding in store.list_closing_findings(None)? {
+        if finding.status == ClosingFindingStatus::Linked
+            && finding.linked_task_id.as_ref() == Some(&task.task_id)
+        {
+            targeted_reviews.insert((finding.prd_id, finding.review_id));
+        }
+    }
+    for (prd_id, review_id) in targeted_reviews {
+        if let Some(review) = store.current_closing_review(&prd_id)?
+            && review.review_id == review_id
+            && review.status == ClosingReviewStatus::Completed
+        {
+            select(store, &prd_id, None, Some(&review.review_id))?;
+        }
     }
     Ok(())
 }
