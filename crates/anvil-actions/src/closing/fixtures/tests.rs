@@ -51,6 +51,7 @@ fn disposable_cargo_is_isolated() -> Result<(), Box<dyn std::error::Error>> {
 #[test]
 fn isolated() -> std::io::Result<()> {{
     assert!(!Path::new("/src/.git/marker").exists());
+    assert!(fs::write("/src/.git/forbidden", b"x").is_err());
     assert!(fs::metadata({sibling_text:?}).is_err());
     assert!(fs::write("/src/forbidden", b"x").is_err());
     let net = fs::read_link("/proc/self/ns/net")?.to_string_lossy().into_owned();

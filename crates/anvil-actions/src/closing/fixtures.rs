@@ -136,7 +136,14 @@ pub(super) fn command(
         .arg("/rust/lib");
     cmd.arg("--ro-bind").arg(&inputs.vendor).arg("/vendor");
     cmd.arg("--ro-bind").arg(checkout).arg("/src");
-    cmd.args(["--tmpfs", "/src/.git", "--chdir", "/src"]);
+    cmd.args([
+        "--tmpfs",
+        "/src/.git",
+        "--remount-ro",
+        "/src/.git",
+        "--chdir",
+        "/src",
+    ]);
 
     for (key, value) in [
         ("HOME", "/tmp/home"),
