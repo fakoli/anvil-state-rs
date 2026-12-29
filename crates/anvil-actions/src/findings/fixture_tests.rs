@@ -170,6 +170,7 @@ fn assertion_shaped_refusal_is_unavailable_without_sentinel() -> TestResult {
         ambiguous.reason,
         "Cargo failure could not be tied to one test assertion"
     );
+    assert_eq!(ambiguous.output_extract, ambiguous.reason);
 
     for rendered in explicit_refusals {
         let explicit_output = two_failure_output.replace("private-sentinel", &rendered);
@@ -185,6 +186,7 @@ fn assertion_shaped_refusal_is_unavailable_without_sentinel() -> TestResult {
             refused.reason,
             "Anvil refused fixture setup under the closing guard"
         );
+        assert_eq!(refused.output_extract, refused.reason);
     }
 
     let pass_output = "     Running tests/probe.rs (target/debug/deps/probe-abc)\ntest closing_review_read_only_case ... ok\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n";
