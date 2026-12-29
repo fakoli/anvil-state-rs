@@ -18,8 +18,8 @@ use anvil_store::{
     RecordEvidenceAttemptInput, RecordProgressInput, SCHEMA_VERSION, SNAPSHOT_DB_FILENAME,
     SNAPSHOT_EVENTS_FILENAME, SNAPSHOT_MANIFEST_FILENAME, SnapshotBackupManifest, Store,
     StoreError, VerifiedPrdSourceOrigin, inspect_readonly_schema_version, resolve_rust_home_dir,
-    resolve_workspace_paths, resolve_workspace_paths_in_rust_home, restore_from_snapshot_backup,
-    validate_direct_rust_state_dir, verify_snapshot_backup,
+    resolve_rust_home_dir_from_env, resolve_workspace_paths, resolve_workspace_paths_in_rust_home,
+    restore_from_snapshot_backup, validate_direct_rust_state_dir, verify_snapshot_backup,
 };
 
 fn ts(s: &str) -> Timestamp {
@@ -5108,4 +5108,40 @@ Preserve approved PRD revision and proof behind completed tasks.
             TaskStatus::Withdrawn
         );
     }
+}
+
+#[test]
+fn resolve_rust_home_dir_from_env_empty_home_falls_back_to_userprofile() {
+    const MARKER_ENV: &str = "ANVIL_TEST_RESOLVE_RUST_HOME_CHILD";
+
+    if std::env::var_os(MARKER_ENV).is_some() {
+        let profile = std::env::var_os("USERPROFILE").unwrap();
+        let profile = std::path::PathBuf::from(profile);
+        let resolved = resolve_rust_home_dir_from_env().unwrap();
+        assert_eq!(resolved, profile.join(ANVIL_STATE_DIRNAME));
+        return;
+    }
+
+    let profile_dir = tempfile::tempdir().unwrap();
+    let profile = fs::canonicalize(profile_dir.path()).unwrap();
+    let exe = std::env::current_exe().unwrap();
+    let output = std::process::Command::new(exe)
+        .arg("--exact")
+        .arg("resolve_rust_home_dir_from_env_empty_home_falls_back_to_userprofile")
+        .env(MARKER_ENV, "1")
+        .env_remove("ANVIL_RS_HOME")
+        .env("HOME", "")
+        .env("USERPROFILE", profile.as_os_str())
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "child test failed: stdout={stdout} stderr={stderr}"
+    );
+    assert!(
+        stdout.contains("test result: ok. 1 passed"),
+        "expected exactly one child test to run: stdout={stdout} stderr={stderr}"
+    );
 }

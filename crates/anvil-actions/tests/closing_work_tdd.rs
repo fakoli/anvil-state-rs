@@ -1358,6 +1358,13 @@ fn t004_ac1_linked_work_withdrawn_blocked_unfixed_creates_small_task_and_fixed_l
         now.checked_add_secs(30).unwrap(),
     );
 
+    let stale_replay_dir = store
+        .state_dir()
+        .join("closing-review/runs")
+        .join(format!(".verify-{review_id}"));
+    fs::create_dir_all(&stale_replay_dir).unwrap();
+    fs::write(stale_replay_dir.join("stale.txt"), "stale replay\n").unwrap();
+
     let report = poll_closing_findings_once_with_config(
         &store,
         &repo,
@@ -1367,6 +1374,8 @@ fn t004_ac1_linked_work_withdrawn_blocked_unfixed_creates_small_task_and_fixed_l
         now.checked_add_secs(40).unwrap(),
     )
     .unwrap();
+
+    assert!(!stale_replay_dir.exists());
 
     assert_eq!(report.created_tasks.len(), 3);
     assert_eq!(report.resolved_count, 1);

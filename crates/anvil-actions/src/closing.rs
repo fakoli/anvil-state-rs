@@ -6,6 +6,7 @@
 //! (`closing-waiter.state`) so closing never holds a task claim, never holds `runner.lock` across
 //! polling, and never blocks task checks or author commands (`R005`).
 
+mod fixtures;
 pub mod runner;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -2096,7 +2097,7 @@ impl ClosingReviewPaths {
     }
 
     // A leading dot cannot occur at the start of a valid review ID.
-    fn verification_dir(&self, review_id: &str) -> Result<PathBuf, Refusal> {
+    pub(crate) fn verification_dir(&self, review_id: &str) -> Result<PathBuf, Refusal> {
         validate_closing_review_id(review_id)?;
         Ok(self.runs_dir.join(format!(".verify-{review_id}")))
     }
@@ -3541,7 +3542,7 @@ pub fn run_closing_review_check(
     timeout_secs: u64,
     low_priority: bool,
 ) -> Result<ClosingCheckOutput, Refusal> {
-    run_closing_review_check_with_env(
+    run_guarded_check(
         state_dir,
         workspace,
         program,
@@ -3552,7 +3553,50 @@ pub fn run_closing_review_check(
     )
 }
 
-pub(crate) fn run_closing_review_check_with_env(
+/// Only the coordinator's parsed Cargo tests can opt into disposable fixture state.
+pub(crate) fn run_counted_closing_check(
+    state_dir: &Path,
+    workspace: &ClosingReviewWorkspace,
+    parsed: &crate::findings::ParsedCountedTestCommand,
+    timeout_secs: u64,
+    config: &crate::findings::ClosingVerificationConfig,
+) -> Result<ClosingCheckOutput, Refusal> {
+    crate::require_not_closing_process("closing:run_check")?;
+    let args: Vec<_> = parsed.args.iter().map(String::as_str).collect();
+    // Setup errors can include the owner's home or lock paths. Store only a fixed reason.
+    let cargo = parsed.runner == crate::judge::TestRunnerKind::CargoTest;
+    if cargo
+        && args.first() == Some(&"test")
+        && let Some(inputs) = runner::owner_config()
+            .map_err(|err| err.with_detail("invalid owner configuration"))?
+            .closing_fixture_inputs
+    {
+        let cmd = fixtures::command(&inputs, &workspace.copy_dir, &args, config.low_priority)?;
+        return execute_check(state_dir, cmd, "Cargo test", timeout_secs).map_err(|err| {
+            err.with_detail(
+                "isolated Cargo check unavailable, check Bubblewrap and the closing lock",
+            )
+        });
+    }
+    run_guarded_check(
+        state_dir,
+        workspace,
+        &parsed.program,
+        &args,
+        timeout_secs,
+        config.low_priority,
+        config.path_override.as_deref(),
+    )
+    .map_err(|err| {
+        if cargo {
+            err.with_detail("guarded Cargo check unavailable, check Cargo and the closing lock")
+        } else {
+            err
+        }
+    })
+}
+
+fn run_guarded_check(
     state_dir: &Path,
     workspace: &ClosingReviewWorkspace,
     program: &str,
@@ -3562,10 +3606,6 @@ pub(crate) fn run_closing_review_check_with_env(
     path_override: Option<&OsStr>,
 ) -> Result<ClosingCheckOutput, Refusal> {
     crate::require_not_closing_process("closing:run_check")?;
-    let paths = ClosingReviewPaths::for_state_dir(state_dir);
-    ensure_private_dir(&paths.root_dir, "closing root")?;
-    let _check_lock = acquire_closing_file_lock(&paths.checks_lock_path, "closing-checks.lock")?;
-
     // Windows needs PATHEXT lookup for .cmd checks even when a repair inherits PATH.
     #[cfg(windows)]
     let inherited_path = std::env::var_os("PATH");
@@ -3611,8 +3651,20 @@ pub(crate) fn run_closing_review_check_with_env(
     cmd.current_dir(&workspace.copy_dir)
         .env(crate::CLOSING_GUARD_ENV_VAR, "1")
         .env("CARGO_TARGET_DIR", &workspace.build_dir)
-        .env("NO_COLOR", "1")
-        .stdin(Stdio::null())
+        .env("NO_COLOR", "1");
+    execute_check(state_dir, cmd, program, timeout_secs)
+}
+
+fn execute_check(
+    state_dir: &Path,
+    mut cmd: Command,
+    program: &str,
+    timeout_secs: u64,
+) -> Result<ClosingCheckOutput, Refusal> {
+    let paths = ClosingReviewPaths::for_state_dir(state_dir);
+    ensure_private_dir(&paths.root_dir, "closing root")?;
+    let _check_lock = acquire_closing_file_lock(&paths.checks_lock_path, "closing-checks.lock")?;
+    cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     #[cfg(unix)]
@@ -3655,7 +3707,7 @@ pub(crate) fn run_closing_review_check_with_env(
     })
 }
 
-fn acquire_closing_file_lock(lock_path: &Path, label: &str) -> Result<File, Refusal> {
+pub(crate) fn acquire_closing_file_lock(lock_path: &Path, label: &str) -> Result<File, Refusal> {
     let file = open_private_nofollow_lock(lock_path).map_err(|err| {
         Refusal::new(RefusalKind::IoError)
             .with_detail(format!("open {label} {}: {err}", lock_path.display()))

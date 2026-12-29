@@ -91,28 +91,27 @@ pub fn resolve_rust_home_dir() -> Result<PathBuf, Refusal> {
 }
 
 /// Optional Rust home resolution for config loading:
-/// - If `ANVIL_RS_HOME` is explicitly set in the environment and invalid, fails closed!
-/// - If `ANVIL_RS_HOME` is unset and `HOME`/`USERPROFILE` is absent (offline `--state-dir`
-///   or `--layout local`), returns `Ok(None)`.
-fn optional_home(env: &dyn Fn(&str) -> Option<OsString>) -> Result<Option<PathBuf>, Refusal> {
+/// - If `ANVIL_RS_HOME` is set to a nonempty value and invalid, fails closed!
+/// - Returns `Ok(None)` before validation only when both a nonempty explicit `ANVIL_RS_HOME`
+///   and `HOME`/`USERPROFILE` are absent (offline `--state-dir` or `--layout local`).
+/// - Any later store resolution error is propagated, including `NotFound` races.
+pub(crate) fn optional_home(
+    env: &dyn Fn(&str) -> Option<OsString>,
+) -> Result<Option<PathBuf>, Refusal> {
     let explicit = env(ANVIL_RS_HOME_ENV)
         .filter(|v| !v.is_empty())
         .map(PathBuf::from);
     let user = env("HOME")
-        .or_else(|| env("USERPROFILE"))
+        .filter(|v| !v.is_empty())
+        .or_else(|| env("USERPROFILE").filter(|v| !v.is_empty()))
         .map(PathBuf::from);
-    match anvil_store::resolve_rust_home_dir(explicit.as_deref(), user.as_deref()) {
-        Ok(dir) => {
-            validate_path_chars(&dir, ANVIL_RS_HOME_ENV)?;
-            Ok(Some(dir))
-        }
-        Err(StoreError::Io(err))
-            if explicit.is_none() && err.kind() == std::io::ErrorKind::NotFound =>
-        {
-            Ok(None)
-        }
-        Err(err) => Err(invalid_state(err.to_string())),
+    if explicit.is_none() && user.is_none() {
+        return Ok(None);
     }
+    let dir = anvil_store::resolve_rust_home_dir(explicit.as_deref(), user.as_deref())
+        .map_err(|err| invalid_state(err.to_string()))?;
+    validate_path_chars(&dir, ANVIL_RS_HOME_ENV)?;
+    Ok(Some(dir))
 }
 
 pub fn bound_error_message(raw: &str) -> String {

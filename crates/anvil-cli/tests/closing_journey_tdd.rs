@@ -21,6 +21,7 @@ use anvil_store::Store;
 use serde_json::{Value, json};
 
 const GIT_CONFIG_NULL_DEVICE: &str = if cfg!(windows) { "NUL" } else { "/dev/null" };
+const FIXTURE_MARKER: &str = "private-fixture-input";
 
 const JOURNEY_PRD: &str = "# PRD-default — Ledger Export Delivery\n\n\
 ## Summary\n\
@@ -30,11 +31,12 @@ Export every ledger row reliably and flush the trailing record on close.\n\n\
 ## Requirements\n\
 - R001: Ledger export must flush the trailing record on close.\n\
 - R002: Ledger header format remains stable.\n\
-- R003: Legacy consumers can read the exported header.\n\n\
+- R003: Legacy consumers can read the exported header.\n\
+- R004: Rust export reader reads exported ledger rows.\n\n\
 ## Features\n\
 ### F001: Ledger Export\n\
 Write and flush ledger output.\n\n\
-**Requirements:** R001, R002, R003\n\n\
+**Requirements:** R001, R002, R003, R004\n\n\
 ## Tasks\n\
 ### T001: Implement ledger export\n\
 **Feature:** F001\n\
@@ -475,7 +477,12 @@ fn mixed_result_findings_fixture(prd_id: &str, review_id: &str, integrated_commi
                 "status": "met",
                 "test_command": "pytest tests/test_header_format.py"
             },
-            {"req_id": "R003", "status": "could_not_tell"}
+            {"req_id": "R003", "status": "could_not_tell"},
+            {
+                "req_id": "R004",
+                "status": "met",
+                "test_command": "cargo test --locked --test reader"
+            }
         ],
         "findings": [f1, f2, f3, f4]
     })
@@ -569,6 +576,19 @@ fn delivery(
     }
     assert_eq!(detail["findings"], mcp_show["delivery"]["findings"]);
     assert_eq!(detail["requirements"], mcp_show["delivery"]["requirements"]);
+    for (surface, payload) in [
+        ("CLI status", &status),
+        ("CLI show_prd", &show),
+        ("MCP status", &mcp_status),
+        ("MCP show_prd", &mcp_show),
+    ] {
+        assert!(
+            !payload.to_string().contains(FIXTURE_MARKER),
+            "{surface} exposed a private fixture path"
+        );
+    }
+    let history = fs::read_to_string(state.join("events.jsonl")).unwrap();
+    assert!(!history.contains(FIXTURE_MARKER));
     detail.clone()
 }
 
@@ -625,9 +645,17 @@ fn closing_journey_t108_planted_fault_mixed_results_repair_and_delivered_parity(
         &guard_marker,
     );
     fs::create_dir_all(home.join(".anvil-rs")).unwrap();
+    let missing = root.join(FIXTURE_MARKER);
     fs::write(
         home.join(".anvil-rs/config.yaml"),
-        "closing_reviewer: \"pi local/demo high\"\n",
+        json!({
+            "closing_reviewer": "pi local/demo high",
+            "closing_fixture_inputs": {
+                "toolchain": missing.join("toolchain"),
+                "vendor": missing.join("vendor")
+            }
+        })
+        .to_string(),
     )
     .unwrap();
     let mut mcp = McpStdioClient::spawn(&repo_dir, &home, &state_dir);
@@ -766,8 +794,32 @@ fn closing_journey_t108_planted_fault_mixed_results_repair_and_delivered_parity(
     let open = delivery(&repo_dir, &home, &state_dir, &mut mcp, "open_findings");
     assert_eq!(open["counts"]["requirements_shown"], 1);
     assert_eq!(open["counts"]["requirements_broken"], 1);
-    assert_eq!(open["counts"]["requirements_not_shown"], 1);
+    assert_eq!(open["counts"]["requirements_not_shown"], 2);
     assert_eq!(open["counts"]["unconfirmed_findings"], 1);
+    let requirements = open["requirements"].as_array().unwrap();
+    let requirement = |id: &str| {
+        requirements
+            .iter()
+            .find(|r| r["requirement_id"] == id)
+            .unwrap_or_else(|| panic!("missing requirement {id}: {requirements:?}"))
+    };
+    let r003 = requirement("R003");
+    assert_eq!(r003["status"], "not_shown", "{r003}");
+    assert_eq!(r003["reason"], "reviewer reported could not tell", "{r003}");
+    let r004 = requirement("R004");
+    assert_eq!(r004["status"], "not_shown", "{r004}");
+    let expected_rust_prereq = if cfg!(target_os = "linux") {
+        "invalid isolated Rust toolchain"
+    } else {
+        "isolated Cargo tests require Linux and Bubblewrap"
+    };
+    assert!(
+        r004["reason"]
+            .as_str()
+            .unwrap()
+            .contains(expected_rust_prereq),
+        "{r004}"
+    );
 
     let broken_finding_id = format!("{}-F001", due_review.review_id);
     let finding_tests = store
@@ -925,10 +977,13 @@ fn closing_journey_t108_planted_fault_mixed_results_repair_and_delivered_parity(
         "confirmed_open_findings",
         "requirements_shown",
         "requirements_broken",
-        "requirements_not_shown",
     ] {
         assert_eq!(counts[key], 1, "{key}");
     }
+    assert_eq!(
+        counts["requirements_not_shown"], 2,
+        "requirements_not_shown"
+    );
     let findings = delivered["findings"].as_array().unwrap();
     assert_eq!(findings.len(), 4);
     let f_broken = findings

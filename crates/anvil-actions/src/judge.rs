@@ -451,6 +451,91 @@ fn parse_cargo_test_failed_count(output: &str) -> Option<u64> {
     saw_marker.then_some(failed)
 }
 
+pub(crate) fn single_cargo_test_target(output: &str) -> Option<&str> {
+    let mut target = None;
+    let mut results = 0usize;
+    for line in output.lines() {
+        let line = line.trim_start();
+        if let Some(rest) = line.strip_prefix("Running ") {
+            if target.is_some() {
+                return None;
+            }
+            let (path, executable) = rest.split_once(" (")?;
+            let executable = executable.strip_suffix(')')?;
+            if !path.ends_with(".rs") || path.starts_with('/') || executable.trim().is_empty() {
+                return None;
+            }
+            target = Some(path);
+        } else if line.starts_with("test result:") {
+            results += 1;
+            if results > 1 {
+                return None;
+            }
+        }
+    }
+    (results == 1).then_some(target?)
+}
+
+/// Locate the sole failing Cargo test and its unambiguous panic location.
+#[must_use]
+pub fn parse_cargo_failure_location(output: &str) -> Option<(&str, &str, usize, usize)> {
+    if parse_cargo_test_failed_count(output) != Some(1) {
+        return None;
+    }
+    let (mut test, mut panic) = (None, None);
+    for line in output.lines() {
+        let line = line.trim();
+        if let Some(name) = line
+            .strip_prefix("test ")
+            .and_then(|l| l.strip_suffix(" ... FAILED"))
+        {
+            if test.replace(name).is_some() {
+                return None;
+            }
+        } else if line.starts_with("thread '") && line.contains("panicked at") {
+            if panic.is_some() {
+                return None;
+            }
+            panic = Some(parse_cargo_panic_location(line)?);
+        }
+    }
+    let test = test?;
+    let (thread, path, line, column) = panic?;
+    (!test.trim().is_empty() && thread == test).then_some((test, path, line, column))
+}
+
+fn parse_cargo_panic_location(line: &str) -> Option<(&str, &str, usize, usize)> {
+    let (name, rest) = line.strip_prefix("thread '")?.split_once('\'')?;
+    let rest = if let Some(r) = rest.strip_prefix(" (") {
+        let (pid, tail) = r.split_once(')')?;
+        if pid.is_empty() || !pid.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        tail.strip_prefix(" panicked at ")?
+    } else {
+        rest.strip_prefix(" panicked at ")?
+    };
+    let location = if let Some(message) = rest.strip_prefix('\'') {
+        message.rsplit_once("', ")?.1
+    } else {
+        rest.strip_suffix(':')?
+    };
+    let (path_line, col_text) = location.rsplit_once(':')?;
+    let (path, line_text) = path_line.rsplit_once(':')?;
+    let (line, column): (usize, usize) = (line_text.parse().ok()?, col_text.parse().ok()?);
+    if path.is_empty()
+        || path.contains(':')
+        || path.chars().any(char::is_whitespace)
+        || line == 0
+        || column == 0
+        || !line_text.as_bytes().iter().all(u8::is_ascii_digit)
+        || !col_text.as_bytes().iter().all(u8::is_ascii_digit)
+    {
+        return None;
+    }
+    Some((name, path, line, column))
+}
+
 fn parse_cargo_nextest_failed_count(output: &str) -> Option<u64> {
     let lower = output.to_ascii_lowercase();
     for line in lower.lines() {

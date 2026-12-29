@@ -13,13 +13,12 @@
 //!   only once confirmed.
 //! - Resets `workspace.copy_dir` cleanly before each test run and confirms a finding ONLY when its
 //!   counted test runs twice on the reviewed commit and fails with at least one counted failing
-//!   test both times.
+//!   test both times. For Cargo, both failures must identify the same test and assertion.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use anvil_core::{
     ActorId, CheckOutcomeKind, ClosingFindingRecordedData, ClosingFindingStatus,
@@ -40,9 +39,9 @@ use crate::changed_tests::is_test_or_harness_path;
 use crate::checks::DEFAULT_MAX_BUILD_DIR_BYTES;
 use crate::closing::{
     CLOSING_REVIEW_TIMEOUT_SECS, ClosingReviewPaths, ClosingReviewWorkspace,
-    MAX_CLOSING_FINDINGS_BYTES, NOTICE_CLOSING_REVIEW_FAILED, enforce_closing_build_dir_limit,
-    ensure_private_dir, git_command, is_full_hex_oid, is_git_ancestor,
-    materialize_isolated_commit_copy, resolve_ref_oid, run_closing_review_check_with_env,
+    MAX_CLOSING_FINDINGS_BYTES, NOTICE_CLOSING_REVIEW_FAILED, acquire_closing_file_lock,
+    enforce_closing_build_dir_limit, ensure_private_dir, git_command, is_full_hex_oid,
+    is_git_ancestor, materialize_isolated_commit_copy, resolve_ref_oid, run_counted_closing_check,
 };
 use crate::judge::{
     TestRunnerKind, bound_extract, parse_runner_failed_test_count, parse_runner_test_count,
@@ -577,7 +576,14 @@ fn evaluate_one_finding(
 
     // 3. Execute the counted test up to twice on `target_commit`, resetting `copy_dir` between
     //    run 1 and run 2 so side effects never leak across runs (`R008`, `AC1`, `AC2`, `F006`).
-    let run1 = execute_counted_test_once(state_dir, workspace, &parsed_cmd, timeout_secs, config);
+    let run1 = execute_counted_test_once(
+        state_dir,
+        workspace,
+        &parsed_cmd,
+        timeout_secs,
+        config,
+        None,
+    );
     runs.push(ClosingFindingTestRecordedData {
         review_id: review.review_id.clone(),
         finding_id: finding_id.to_owned(),
@@ -593,10 +599,16 @@ fn evaluate_one_finding(
         duration_ms: run1.duration_ms,
     });
 
-    let (status, status_reason) = if run1.counted_failure {
+    let (status, status_reason) = if run1.counted_failure.is_some() {
         reset_copy_dir_to_commit(&workspace.copy_dir, &target_commit)?;
-        let run2 =
-            execute_counted_test_once(state_dir, workspace, &parsed_cmd, timeout_secs, config);
+        let run2 = execute_counted_test_once(
+            state_dir,
+            workspace,
+            &parsed_cmd,
+            timeout_secs,
+            config,
+            None,
+        );
         runs.push(ClosingFindingTestRecordedData {
             review_id: review.review_id.clone(),
             finding_id: finding_id.to_owned(),
@@ -612,8 +624,13 @@ fn evaluate_one_finding(
             duration_ms: run2.duration_ms,
         });
 
-        if run2.counted_failure {
+        if run2.counted_failure == run1.counted_failure {
             (ClosingFindingStatus::Confirmed, None)
+        } else if run2.counted_failure.is_some() {
+            (
+                ClosingFindingStatus::Unconfirmed,
+                Some("the two runs failed at different tests or assertions".to_owned()),
+            )
         } else if run2.outcome == CheckOutcomeKind::Passed {
             (
                 ClosingFindingStatus::Unconfirmed,
@@ -727,7 +744,7 @@ fn verify_requirement_met(
 
     // Reset copy_dir cleanly before every requirement check (`F006`).
     reset_copy_dir_to_commit(&workspace.copy_dir, integrated_commit)?;
-    let run = execute_counted_test_once(state_dir, workspace, &parsed, timeout_secs, config);
+    let run = execute_counted_test_once(state_dir, workspace, &parsed, timeout_secs, config, None);
     if run.outcome == CheckOutcomeKind::Passed && run.test_count.is_some_and(|n| n >= 1) {
         Ok(ClosingRequirementResult {
             requirement_id: req_id.to_owned(),
@@ -749,14 +766,406 @@ fn verify_requirement_met(
     }
 }
 
+#[derive(PartialEq, Eq)]
+enum CountedFailure {
+    Reported,
+    Assertion {
+        test: String,
+        path: String,
+        line: usize,
+        column: usize,
+        source_digest: String,
+    },
+}
+
 struct CountedTestRunResult {
     outcome: CheckOutcomeKind,
     exit_code: Option<i32>,
     test_count: Option<u64>,
     output_extract: String,
     duration_ms: u64,
-    counted_failure: bool,
+    counted_failure: Option<CountedFailure>,
     reason: String,
+}
+
+// Keep the test identity for replay without retaining test names, paths or panic text.
+const CARGO_TEST_PREFIX: &str = "Cargo assertion, test SHA-256 ";
+const LEGACY_CARGO_TEST_PREFIX: &str = "Isolated Cargo assertion, test SHA-256 ";
+
+fn parse_cargo_test_identity(value: &str) -> Option<&str> {
+    value
+        .strip_prefix(CARGO_TEST_PREFIX)
+        .or_else(|| value.strip_prefix(LEGACY_CARGO_TEST_PREFIX))
+        .filter(|hash| hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+fn historical_cargo_identity(
+    confirmations: &[anvil_store::ClosingFindingTestView],
+    command: &str,
+    original_commit: &str,
+) -> Result<Option<String>, Refusal> {
+    let invalid = || {
+        Refusal::new(RefusalKind::InvalidInput)
+            .with_detail("two consistent Cargo confirmation records are required for replay")
+    };
+    let [first, second] = confirmations else {
+        return Err(invalid());
+    };
+    if first.run_number != 1
+        || second.run_number != 2
+        || confirmations.iter().any(|row| {
+            row.command != command
+                || row.commit_sha != original_commit
+                || row.outcome != CheckOutcomeKind::CheckFailed
+                || !matches!(row.test_count, Some(1..))
+                || row.exit_code != Some(101)
+        })
+    {
+        return Err(invalid());
+    }
+
+    let digest = |row: &anvil_store::ClosingFindingTestView| {
+        let output = &row.output_extract;
+        if let Some(identity) = parse_cargo_test_identity(output) {
+            Ok(Some(identity.to_owned()))
+        } else if output.starts_with(CARGO_TEST_PREFIX)
+            || output.starts_with(LEGACY_CARGO_TEST_PREFIX)
+        {
+            Err(invalid())
+        } else {
+            Ok(None)
+        }
+    };
+    let identity = digest(first)?;
+    if identity != digest(second)? {
+        return Err(invalid());
+    }
+    Ok(identity)
+}
+
+fn cargo_test_identity(target: &str, name: &str) -> String {
+    #[cfg(windows)]
+    let target = target.replace('\\', "/");
+    anvil_core::sha256_hex(format!("{target}\0{name}").as_bytes())
+}
+
+fn cargo_test_source(checkout: &Path, path: &str) -> Option<Vec<u8>> {
+    if !is_closing_test_path(path) {
+        return None;
+    }
+    validate_safe_relative_test_path(path).ok()?;
+    ensure_no_symlink_components(checkout, Path::new(path)).ok()?;
+    anvil_core::fs_safe::read_nofollow_regular_file_bounded(
+        &checkout.join(path),
+        MAX_CLOSING_FINDINGS_BYTES,
+    )
+    .ok()
+}
+
+// Cargo may regenerate sources in a guarded checkout. Pin tracked tests and
+// any retained reviewer files overlaid on the repair before the command runs.
+fn cargo_source_digests(checkout: &Path) -> BTreeMap<String, String> {
+    let Ok(output) = git_command(checkout)
+        .args(["ls-files", "-z", "--cached", "--others", "--", "*.rs"])
+        .output()
+    else {
+        return BTreeMap::new();
+    };
+    if !output.status.success() {
+        return BTreeMap::new();
+    }
+    output
+        .stdout
+        .split(|byte| *byte == 0)
+        .filter_map(|entry| {
+            let path = std::str::from_utf8(entry).ok()?;
+            let source = cargo_test_source(checkout, path)?;
+            Some((path.to_owned(), anvil_core::sha256_hex(&source)))
+        })
+        .collect()
+}
+
+fn cargo_counted_source_consistent(
+    result: &CountedTestRunResult,
+    source_digests: &BTreeMap<String, String>,
+) -> bool {
+    match result.counted_failure.as_ref() {
+        Some(CountedFailure::Assertion {
+            path,
+            source_digest,
+            ..
+        }) => source_digests.get(path) == Some(source_digest),
+        _ => true,
+    }
+}
+
+fn cargo_pass_source_consistent(
+    proof: &CargoReplay<'_>,
+    target: &str,
+    original_sources: &BTreeMap<String, String>,
+    after_sources: &BTreeMap<String, String>,
+) -> bool {
+    let Some(original_path) = proof.original_test_path(target) else {
+        return false;
+    };
+    let before: Vec<_> = original_sources
+        .iter()
+        .filter(|(path, _)| Path::new(path.as_str()).ends_with(target))
+        .collect();
+    let after: Vec<_> = after_sources
+        .iter()
+        .filter(|(path, _)| Path::new(path.as_str()).ends_with(target))
+        .collect();
+    let [(path, digest)] = before.as_slice() else {
+        return false;
+    };
+    if before != after || *path != &original_path {
+        return false;
+    }
+    let Some(git_digest) = proof.original_digest(path) else {
+        return false;
+    };
+    &git_digest == *digest || proof.materialized_original_digest(path).as_ref() == Some(*digest)
+}
+
+struct CargoReplay<'a> {
+    repo_dir: &'a Path,
+    original_commit: &'a str,
+    identity: &'a str,
+    run_dir: &'a Path,
+}
+
+impl CargoReplay<'_> {
+    // Cargo can report the same relative path for different workspace members.
+    // Deleting one of them on the repair must not make the original unique.
+    fn original_test_path(&self, target: &str) -> Option<String> {
+        if !is_full_hex_oid(self.original_commit) {
+            return None;
+        }
+        let tree = git_command(self.repo_dir)
+            .args(["ls-tree", "-rz", "--name-only", self.original_commit])
+            .output()
+            .ok()?;
+        if !tree.status.success() {
+            return None;
+        }
+        let mut found = None;
+        for entry in tree.stdout.split(|byte| *byte == 0) {
+            let path = std::str::from_utf8(entry).ok()?;
+            if Path::new(path).ends_with(target) && found.replace(path).is_some() {
+                return None;
+            }
+        }
+        found.map(str::to_owned)
+    }
+
+    // Compare only the reported target to the test tree used at confirmation.
+    // A passing repair must not get credit for replacing the checked-in test.
+    fn original_digest(&self, path: &str) -> Option<String> {
+        if !is_full_hex_oid(self.original_commit) {
+            return None;
+        }
+        validate_safe_relative_test_path(path).ok()?;
+        let tree = git_command(self.repo_dir)
+            .args([
+                "--literal-pathspecs",
+                "ls-tree",
+                "-lz",
+                self.original_commit,
+                "--",
+                path,
+            ])
+            .output()
+            .ok()?;
+        let (entry, found) = std::str::from_utf8(&tree.stdout)
+            .ok()?
+            .strip_suffix('\0')?
+            .split_once('\t')?;
+        let mut fields = entry.split_whitespace();
+        if !tree.status.success()
+            || found != path
+            || !matches!(fields.next()?, "100644" | "100755")
+            || fields.next()? != "blob"
+        {
+            return None;
+        }
+        let oid = fields.next()?;
+        let size = fields.next()?.parse::<u64>().ok()?;
+        if size > MAX_CLOSING_FINDINGS_BYTES || !is_full_hex_oid(oid) {
+            return None;
+        }
+        let blob = git_command(self.repo_dir)
+            .args(["cat-file", "blob", oid])
+            .output()
+            .ok()?;
+        (blob.status.success() && blob.stdout.len() as u64 == size)
+            .then(|| anvil_core::sha256_hex(&blob.stdout))
+    }
+
+    // Git may materialize a tracked text file with CRLF from the same blob.
+    // Compare only against an isolated checkout of that exact original commit.
+    fn materialized_original_digest(&self, path: &str) -> Option<String> {
+        let copy_dir = self.run_dir.join("original-source");
+        anvil_core::fs_safe::create_private_dir(&copy_dir).ok()?;
+        let _guard = TempDirGuard(copy_dir.clone());
+        materialize_isolated_commit_copy(self.repo_dir, &copy_dir, self.original_commit).ok()?;
+        let source = cargo_test_source(&copy_dir, path)?;
+        Some(anvil_core::sha256_hex(&source))
+    }
+}
+
+fn cargo_assertion(checkout: &Path, output: &str) -> Option<CountedFailure> {
+    let (name, file, line, column) = crate::judge::parse_cargo_failure_location(output)?;
+    let target = crate::judge::single_cargo_test_target(output)?;
+    // Cargo reports native separators. Keep the shared repository path check strict.
+    #[cfg(windows)]
+    let normalized_file = file.replace('\\', "/");
+    #[cfg(windows)]
+    let file = normalized_file.as_str();
+    if !Path::new(file).ends_with(target) {
+        return None;
+    }
+    let source = cargo_test_source(checkout, file)?;
+    let row = std::str::from_utf8(&source)
+        .ok()?
+        .lines()
+        .nth(line.checked_sub(1)?)?;
+    let (offset, _) = row.char_indices().nth(column.checked_sub(1)?)?;
+    let expression = &row[offset..];
+    if !["assert!", "assert_eq!", "assert_ne!"]
+        .iter()
+        .any(|prefix| expression.starts_with(prefix))
+    {
+        return None;
+    }
+    Some(CountedFailure::Assertion {
+        test: cargo_test_identity(target, name),
+        path: file.to_owned(),
+        line,
+        column,
+        source_digest: anvil_core::sha256_hex(&source),
+    })
+}
+
+fn cargo_closing_guard_refusal(output: &str, failed: Option<u64>) -> bool {
+    let kind = RefusalKind::ClosingReviewReadOnly;
+    if output.contains("kind: ClosingReviewReadOnly")
+        || output.contains(kind.message())
+        || output.contains(&format!(
+            "because {} is set; closing reviewers",
+            crate::CLOSING_GUARD_ENV_VAR
+        ))
+    {
+        return true;
+    }
+    // Full refusals remain diagnostic across tests. A bare word in a
+    // multi-failure panic block could just be another test's name.
+    if failed.is_some_and(|count| count > 1) {
+        return false;
+    }
+    let Some((_, panic)) = output.split_once(" panicked at ") else {
+        return false;
+    };
+    // The test name may itself be the guard code. Only discard a matching
+    // libtest footer, since the panic message can also contain "failures:".
+    let panic = panic
+        .rsplit_once("\nfailures:")
+        .filter(|(_, footer)| {
+            let Some((name, ..)) = crate::judge::parse_cargo_failure_location(output) else {
+                return false;
+            };
+            let mut lines = footer.lines().filter(|line| !line.trim().is_empty());
+            lines.next().and_then(|line| line.strip_prefix("    ")) == Some(name)
+                && lines
+                    .next()
+                    .is_some_and(|line| line.starts_with("test result: FAILED."))
+        })
+        .map_or(panic, |(message, _)| message);
+    let mut lines = panic.lines();
+    let inline = lines
+        .next()
+        .and_then(|line| line.strip_prefix('\''))
+        .and_then(|text| text.rsplit_once("', ").map(|(message, _)| message));
+    inline
+        .into_iter()
+        .chain(lines)
+        .flat_map(|line| line.split(|c: char| !c.is_alphanumeric() && c != '_'))
+        .any(|word| word == kind.code() || word == "ClosingReviewReadOnly")
+}
+
+fn judge_cargo_test(
+    checkout: &Path,
+    output: &str,
+    check: &crate::closing::ClosingCheckOutput,
+    expected_test: Option<&str>,
+) -> CountedTestRunResult {
+    // A setup panic also reports a failed test. Only credit a source-checked assertion.
+    let count = parse_runner_test_count(TestRunnerKind::CargoTest, output);
+    let failed = parse_runner_failed_test_count(TestRunnerKind::CargoTest, output);
+    let result = |outcome, reason: &str| CountedTestRunResult {
+        outcome,
+        exit_code: check.exit_code,
+        test_count: count,
+        output_extract: reason.to_owned(),
+        duration_ms: check.duration_ms,
+        counted_failure: None,
+        reason: reason.to_owned(),
+    };
+    let unavailable = |reason: &str| result(CheckOutcomeKind::CouldNotRun, reason);
+    if check.timed_out {
+        return unavailable("Cargo test timed out");
+    }
+    if cargo_closing_guard_refusal(output, failed) {
+        return unavailable("Anvil refused fixture setup under the closing guard");
+    }
+    if matches!(check.exit_code, Some(126 | 127 | 9009)) {
+        return unavailable("Cargo test could not start");
+    }
+    if check.exit_code == Some(0)
+        && failed == Some(0)
+        && !output
+            .lines()
+            .any(|line| line.trim_start().starts_with("test result: FAILED."))
+    {
+        if count == Some(0) {
+            return result(CheckOutcomeKind::NoTestsRan, "Cargo test matched no tests");
+        }
+        if count.is_none() {
+            return unavailable("Cargo test did not run any counted tests");
+        }
+        if let Some(expected) = expected_test {
+            let Some(target) = crate::judge::single_cargo_test_target(output) else {
+                return unavailable("the original test needs one identifiable Cargo test target");
+            };
+            if !output.lines().any(|line| {
+                line.strip_prefix("test ")
+                    .and_then(|test| test.strip_suffix(" ... ok"))
+                    .is_some_and(|name| cargo_test_identity(target, name) == expected)
+            }) {
+                return unavailable("the original failing test did not report a pass");
+            }
+        }
+        return result(CheckOutcomeKind::Passed, "Cargo test passed");
+    }
+    if check.exit_code == Some(101)
+        && let Some(failure) = cargo_assertion(checkout, output)
+        && let CountedFailure::Assertion { test, .. } = &failure
+    {
+        if let Some(expected) = expected_test
+            && expected != test.as_str()
+        {
+            return unavailable("a different Cargo test failed during replay");
+        }
+        return CountedTestRunResult {
+            output_extract: format!("{CARGO_TEST_PREFIX}{test}"),
+            counted_failure: Some(failure),
+            ..result(CheckOutcomeKind::CheckFailed, "Cargo assertion failed")
+        };
+    }
+    if failed.unwrap_or(0) == 0 {
+        return unavailable("Cargo test failed to compile or exited without a counted failure");
+    }
+    unavailable("Cargo failure could not be tied to one test assertion")
 }
 
 fn execute_counted_test_once(
@@ -765,6 +1174,7 @@ fn execute_counted_test_once(
     parsed: &ParsedCountedTestCommand,
     timeout_secs: u64,
     config: &ClosingVerificationConfig,
+    replay: Option<CargoReplay<'_>>,
 ) -> CountedTestRunResult {
     if parsed.runner == TestRunnerKind::NodeTest
         && parsed.args.iter().skip(1).any(|file| {
@@ -778,38 +1188,32 @@ fn execute_counted_test_once(
             test_count: None,
             output_extract: String::new(),
             duration_ms: 0,
-            counted_failure: false,
+            counted_failure: None,
             reason: "Node test must be a regular file inside the review copy".to_owned(),
         };
     }
-    let arg_refs: Vec<&str> = parsed.args.iter().map(String::as_str).collect();
-    let check_out = match run_closing_review_check_with_env(
-        state_dir,
-        workspace,
-        &parsed.program,
-        &arg_refs,
-        timeout_secs,
-        config.low_priority,
-        config.path_override.as_deref(),
-    ) {
-        Ok(out) => out,
-        Err(refusal) => {
-            let detail = sanitize_untrusted_text(
-                refusal.detail().unwrap_or("spawn failed"),
-                240,
-                "spawn failed",
-            );
-            return CountedTestRunResult {
-                outcome: CheckOutcomeKind::CouldNotRun,
-                exit_code: None,
-                test_count: None,
-                output_extract: sanitize_multiline_output_extract(&detail),
-                duration_ms: 0,
-                counted_failure: false,
-                reason: format!("test could not start: {detail}"),
-            };
-        }
-    };
+    let original_sources = (parsed.runner == TestRunnerKind::CargoTest)
+        .then(|| cargo_source_digests(&workspace.copy_dir));
+    let check_out =
+        match run_counted_closing_check(state_dir, workspace, parsed, timeout_secs, config) {
+            Ok(out) => out,
+            Err(refusal) => {
+                let detail = sanitize_untrusted_text(
+                    refusal.detail().unwrap_or("spawn failed"),
+                    240,
+                    "spawn failed",
+                );
+                return CountedTestRunResult {
+                    outcome: CheckOutcomeKind::CouldNotRun,
+                    exit_code: None,
+                    test_count: None,
+                    output_extract: sanitize_multiline_output_extract(&detail),
+                    duration_ms: 0,
+                    counted_failure: None,
+                    reason: format!("test could not start: {detail}"),
+                };
+            }
+        };
 
     let combined = match (
         check_out.stdout.trim().is_empty(),
@@ -821,6 +1225,38 @@ fn execute_counted_test_once(
         (false, false) => format!("{}\n{}", check_out.stdout, check_out.stderr),
     };
     let plain_combined = strip_ansi_escapes(&combined);
+    if let Some(original_sources) = original_sources {
+        let run = judge_cargo_test(
+            &workspace.copy_dir,
+            &plain_combined,
+            &check_out,
+            replay.as_ref().map(|proof| proof.identity),
+        );
+        let source_matches = if let (CheckOutcomeKind::Passed, Some(proof)) = (run.outcome, replay)
+        {
+            crate::judge::single_cargo_test_target(&plain_combined).is_some_and(|target| {
+                cargo_pass_source_consistent(
+                    &proof,
+                    target,
+                    &original_sources,
+                    &cargo_source_digests(&workspace.copy_dir),
+                )
+            })
+        } else {
+            cargo_counted_source_consistent(&run, &original_sources)
+        };
+        if !source_matches {
+            let reason = "Cargo assertion source changed or was unavailable";
+            return CountedTestRunResult {
+                outcome: CheckOutcomeKind::CouldNotRun,
+                output_extract: reason.to_owned(),
+                counted_failure: None,
+                reason: reason.to_owned(),
+                ..run
+            };
+        }
+        return run;
+    }
     let extract = sanitize_multiline_output_extract(&plain_combined);
     let lower_stderr = strip_ansi_escapes(&check_out.stderr).to_ascii_lowercase();
 
@@ -831,7 +1267,7 @@ fn execute_counted_test_once(
             test_count: None,
             output_extract: extract,
             duration_ms: check_out.duration_ms,
-            counted_failure: false,
+            counted_failure: None,
             reason: format!("test timed out after {timeout_secs}s"),
         };
     }
@@ -849,7 +1285,7 @@ fn execute_counted_test_once(
                 test_count: total_count,
                 output_extract: extract,
                 duration_ms: check_out.duration_ms,
-                counted_failure: false,
+                counted_failure: None,
                 reason: "test passed on reviewed commit".to_owned(),
             };
         }
@@ -859,7 +1295,7 @@ fn execute_counted_test_once(
             test_count: Some(0),
             output_extract: extract,
             duration_ms: check_out.duration_ms,
-            counted_failure: false,
+            counted_failure: None,
             reason: "test matched no tests".to_owned(),
         };
     }
@@ -875,7 +1311,7 @@ fn execute_counted_test_once(
             test_count: None,
             output_extract: extract,
             duration_ms: check_out.duration_ms,
-            counted_failure: false,
+            counted_failure: None,
             reason: format!("test could not start (exit {:?})", check_out.exit_code),
         };
     }
@@ -889,7 +1325,7 @@ fn execute_counted_test_once(
             test_count: Some(0),
             output_extract: extract,
             duration_ms: check_out.duration_ms,
-            counted_failure: false,
+            counted_failure: None,
             reason: "test matched no tests".to_owned(),
         };
     }
@@ -906,7 +1342,7 @@ fn execute_counted_test_once(
             test_count: total_count.or(Some(failed)),
             output_extract: extract,
             duration_ms: check_out.duration_ms,
-            counted_failure: true,
+            counted_failure: Some(CountedFailure::Reported),
             reason: format!("{failed} test(s) failed"),
         };
     }
@@ -917,7 +1353,7 @@ fn execute_counted_test_once(
         test_count: Some(0),
         output_extract: extract,
         duration_ms: check_out.duration_ms,
-        counted_failure: false,
+        counted_failure: None,
         reason: "test failed to compile or exited without a counted failing test".to_owned(),
     }
 }
@@ -2688,7 +3124,7 @@ pub(crate) fn poll_selected_findings(
                     test_count: Some(0),
                     output_extract: detail.clone(),
                     duration_ms: 0,
-                    counted_failure: false,
+                    counted_failure: None,
                     reason: detail.clone(),
                 };
                 if let Err(_record_err) = record_verification_test_run(
@@ -2968,25 +3404,6 @@ struct VerifyLandedContext<'a> {
     now: Timestamp,
 }
 
-fn sanitize_verify_dir_segment(raw: &str) -> String {
-    let cleaned: String = raw
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
-                c
-            } else {
-                '_'
-            }
-        })
-        .take(64)
-        .collect();
-    if cleaned.is_empty() {
-        "item".to_owned()
-    } else {
-        cleaned
-    }
-}
-
 fn verify_finding_on_landed_commit(
     ctx: &VerifyLandedContext<'_>,
     review: &ClosingReviewView,
@@ -3002,7 +3419,7 @@ fn verify_finding_on_landed_commit(
                 test_count: Some(0),
                 output_extract: sanitize_untrusted_text(&reason, 2048, "unsupported test command"),
                 duration_ms: 0,
-                counted_failure: false,
+                counted_failure: None,
                 reason,
             };
             record_verification_test_run(
@@ -3020,20 +3437,12 @@ fn verify_finding_on_landed_commit(
 
     let paths = ClosingReviewPaths::for_state_dir(ctx.store.state_dir());
     ensure_private_dir(&paths.root_dir, "closing root")?;
+    let _run_lock = acquire_closing_file_lock(&paths.run_lock_path, "closing-run.lock")?;
     ensure_private_dir(&paths.runs_dir, "closing runs dir")?;
     ensure_private_dir(&paths.build_dir, "closing build_dir")?;
     let _ = enforce_closing_build_dir_limit(&paths.build_dir, DEFAULT_MAX_BUILD_DIR_BYTES)?;
 
-    static VERIFY_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
-    let seq = VERIFY_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
-    let unique = format!(
-        "verify-{}-{}-{}-{}",
-        sanitize_verify_dir_segment(&review.review_id),
-        sanitize_verify_dir_segment(&finding.finding_id),
-        std::process::id(),
-        seq
-    );
-    let verify_root = paths.runs_dir.join(unique);
+    let verify_root = paths.verification_dir(&review.review_id)?;
     if fs::symlink_metadata(&verify_root)
         .map(|m| m.file_type().is_symlink())
         .unwrap_or(false)
@@ -3051,7 +3460,7 @@ fn verify_finding_on_landed_commit(
             ))
         })?;
     }
-    fs::create_dir_all(&verify_root).map_err(|err| {
+    anvil_core::fs_safe::create_private_dir(&verify_root).map_err(|err| {
         Refusal::new(RefusalKind::IoError).with_detail(format!(
             "create closing verification dir {}: {err}",
             verify_root.display()
@@ -3060,7 +3469,7 @@ fn verify_finding_on_landed_commit(
     let _guard = TempDirGuard(verify_root.clone());
 
     let copy_dir = verify_root.join("copy");
-    fs::create_dir_all(&copy_dir).map_err(|err| {
+    anvil_core::fs_safe::create_private_dir(&copy_dir).map_err(|err| {
         Refusal::new(RefusalKind::IoError).with_detail(format!(
             "create closing verification copy {}: {err}",
             copy_dir.display()
@@ -3069,9 +3478,11 @@ fn verify_finding_on_landed_commit(
 
     materialize_isolated_commit_copy(ctx.repo_dir, &copy_dir, landed_commit)?;
 
-    if let Some(ref test_commit_ref) = finding.test_commit_ref {
-        restore_reviewer_test_files_onto_copy(ctx.repo_dir, &copy_dir, review, test_commit_ref)?;
-    }
+    let original_commit = if let Some(test_commit_ref) = finding.test_commit_ref.as_deref() {
+        restore_reviewer_test_files_onto_copy(ctx.repo_dir, &copy_dir, review, test_commit_ref)?
+    } else {
+        review.integrated_commit.clone()
+    };
 
     let workspace = ClosingReviewWorkspace {
         review_id: review.review_id.clone(),
@@ -3089,13 +3500,43 @@ fn verify_finding_on_landed_commit(
         build_dir_cleared: false,
     };
 
-    let run = execute_counted_test_once(
+    let expected_test = if parsed_cmd.runner == TestRunnerKind::CargoTest {
+        let confirmations: Vec<_> = ctx
+            .store
+            .list_closing_finding_tests(Some(&review.review_id), Some(&finding.finding_id))?
+            .into_iter()
+            .filter(|test| test.phase == ClosingFindingTestPhase::Confirmation)
+            .collect();
+        match historical_cargo_identity(&confirmations, &finding.test_command, &original_commit)? {
+            Some(digest) => Some(digest),
+            None => Some(recover_historical_cargo_identity(
+                ctx,
+                &workspace,
+                &parsed_cmd,
+                &original_commit,
+            )?),
+        }
+    } else {
+        None
+    };
+    let mut run = execute_counted_test_once(
         ctx.store.state_dir(),
         &workspace,
         &parsed_cmd,
         ctx.config.timeout_secs,
         ctx.config,
+        expected_test.as_deref().map(|identity| CargoReplay {
+            repo_dir: ctx.repo_dir,
+            original_commit: &original_commit,
+            identity,
+            run_dir: &workspace.run_dir,
+        }),
     );
+    // An empty replay cannot establish whether the original defect still exists.
+    if parsed_cmd.runner == TestRunnerKind::CargoTest && run.outcome == CheckOutcomeKind::NoTestsRan
+    {
+        run.outcome = CheckOutcomeKind::CouldNotRun;
+    }
     record_verification_test_run(
         ctx.store,
         review,
@@ -3106,6 +3547,45 @@ fn verify_finding_on_landed_commit(
         ctx.now,
     )?;
     Ok(run)
+}
+
+fn recover_historical_cargo_identity(
+    ctx: &VerifyLandedContext<'_>,
+    workspace: &ClosingReviewWorkspace,
+    parsed_cmd: &ParsedCountedTestCommand,
+    original_commit: &str,
+) -> Result<String, Refusal> {
+    // Older records lack a digest. Keep both attempts separate from the repair checkout.
+    let reproduce = |directory: &str| {
+        let original = ClosingReviewWorkspace {
+            copy_dir: workspace.run_dir.join(directory),
+            integrated_commit: original_commit.to_owned(),
+            ..workspace.clone()
+        };
+        ensure_private_dir(&original.copy_dir, "original test copy")?;
+        materialize_isolated_commit_copy(ctx.repo_dir, &original.copy_dir, original_commit)?;
+        execute_counted_test_once(
+            ctx.store.state_dir(),
+            &original,
+            parsed_cmd,
+            ctx.config.timeout_secs,
+            ctx.config,
+            None,
+        )
+        .counted_failure
+        .ok_or_else(|| {
+            Refusal::new(RefusalKind::InvalidInput)
+                .with_detail("the original Cargo assertion could not be reproduced")
+        })
+    };
+    let first = reproduce("original-1")?;
+    if first == reproduce("original-2")?
+        && let CountedFailure::Assertion { test, .. } = first
+    {
+        return Ok(test);
+    }
+    Err(Refusal::new(RefusalKind::InvalidInput)
+        .with_detail("the original Cargo runs did not reproduce the same assertion"))
 }
 
 fn record_verification_test_run(
@@ -3152,7 +3632,7 @@ fn restore_reviewer_test_files_onto_copy(
     copy_dir: &Path,
     review: &ClosingReviewView,
     test_commit_ref: &str,
-) -> Result<(), Refusal> {
+) -> Result<String, Refusal> {
     if !test_commit_ref.starts_with("refs/anvil/closing/")
         || test_commit_ref.contains("..")
         || test_commit_ref
@@ -3305,7 +3785,7 @@ fn restore_reviewer_test_files_onto_copy(
         }
     }
 
-    Ok(())
+    Ok(test_commit_oid)
 }
 
 fn validate_safe_relative_test_path(rel_path: &str) -> Result<(), Refusal> {
@@ -3380,3 +3860,6 @@ fn git_tree_entry_mode(
         })?;
     Ok(mode.to_owned())
 }
+
+#[cfg(test)]
+mod fixture_tests;

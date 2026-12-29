@@ -8,11 +8,24 @@ use crate::findings::{
 
 /// Read only the owner's Rust home. The merged workspace config may contain project overrides.
 pub fn owner_reviewer() -> Result<Option<String>, Refusal> {
-    let path = crate::workspace::resolve_rust_home_dir()?.join("config.yaml");
+    Ok(owner_config()?.closing_reviewer)
+}
+
+pub(super) fn owner_config() -> Result<anvil_core::config::ConfigLayer, Refusal> {
+    owner_config_from_env(&|key| std::env::var_os(key))
+}
+
+fn owner_config_from_env(
+    env: &dyn Fn(&str) -> Option<OsString>,
+) -> Result<anvil_core::config::ConfigLayer, Refusal> {
+    let Some(home) = crate::workspace::optional_home(env)? else {
+        return Ok(Default::default());
+    };
+    let path = home.join("config.yaml");
     match anvil_core::config::load_workspace_config_layer(&path, anvil_core::YamlLimits::default())
     {
-        Ok(layer) => Ok(layer.closing_reviewer),
-        Err(anvil_core::ConfigError::FileNotFound { .. }) => Ok(None),
+        Ok(layer) => Ok(layer),
+        Err(anvil_core::ConfigError::FileNotFound { .. }) => Ok(Default::default()),
         Err(_) => {
             Err(Refusal::new(RefusalKind::ConfigError).with_detail("invalid owner configuration"))
         }
@@ -353,4 +366,48 @@ pub(super) fn verify_captured(
         route_confirmed_findings(store, &review.review_id, actor, Timestamp::now())?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn owner_config_absent_env_is_default() -> Result<(), Refusal> {
+        let layer = owner_config_from_env(&|_| None)?;
+        assert!(layer.closing_reviewer.is_none());
+        assert!(layer.closing_fixture_inputs.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn only_missing_owner_config_defaults() -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::tempdir()?;
+        let home = temp.path().canonicalize()?;
+        let env = |key: &str| match key {
+            anvil_store::ANVIL_RS_HOME_ENV => Some(OsString::new()),
+            "HOME" => Some(home.as_os_str().to_owned()),
+            _ => None,
+        };
+        let layer = owner_config_from_env(&env)?;
+        assert!(layer.closing_reviewer.is_none());
+        assert!(layer.closing_fixture_inputs.is_none());
+        let invalid = |key: &str| match key {
+            anvil_store::ANVIL_RS_HOME_ENV => Some(OsString::from("relative-home")),
+            _ => env(key),
+        };
+        assert!(owner_config_from_env(&invalid).is_err());
+
+        let rust_home = home.join(anvil_store::ANVIL_STATE_DIRNAME);
+        std::fs::create_dir_all(&rust_home)?;
+        std::fs::write(rust_home.join("config.yaml"), "closing_reviewer: [")?;
+        assert!(owner_config_from_env(&env).is_err());
+        let userprofile = |key: &str| match key {
+            "HOME" => Some(OsString::new()),
+            "USERPROFILE" => Some(home.as_os_str().to_owned()),
+            _ => None,
+        };
+        assert!(owner_config_from_env(&userprofile).is_err());
+        Ok(())
+    }
 }

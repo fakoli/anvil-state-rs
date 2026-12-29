@@ -141,6 +141,16 @@ pub enum StateLayout {
     Local,
 }
 
+/// Owner-only closing fixture input paths, read solely from the owner config file.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ClosingFixtureInputs {
+    /// Path to the fixture toolchain directory.
+    pub toolchain: PathBuf,
+    /// Path to the fixture vendor directory.
+    pub vendor: PathBuf,
+}
+
 /// Partial configuration layer deserialized from a YAML file or CLI overrides.
 ///
 /// Every field is optional so omitted keys inherit cleanly from lower-precedence
@@ -192,6 +202,9 @@ pub struct ConfigLayer {
     /// Owner-only closing reviewer (`"<program> <model> <effort>"`, `R003`, `T102`).
     #[serde(default)]
     pub closing_reviewer: Option<String>,
+    /// Owner-only closing fixture input paths (not resolved into `AnvilConfig`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub closing_fixture_inputs: Option<ClosingFixtureInputs>,
     /// Whether to post commit status via the installed `gh` CLI (`R007`, `T005`; default `false`).
     #[serde(default)]
     pub pr_status: Option<bool>,
@@ -229,6 +242,9 @@ impl ConfigLayer {
         }
         if self.closing_reviewer.is_some() {
             keys.push("closing_reviewer".to_owned());
+        }
+        if self.closing_fixture_inputs.is_some() {
+            keys.push("closing_fixture_inputs".to_owned());
         }
         if self.pr_status.is_some() {
             keys.push("pr_status".to_owned());
@@ -292,6 +308,10 @@ impl ConfigLayer {
                 .closing_reviewer
                 .clone()
                 .or_else(|| self.closing_reviewer.clone()),
+            closing_fixture_inputs: higher
+                .closing_fixture_inputs
+                .clone()
+                .or_else(|| self.closing_fixture_inputs.clone()),
             pr_status: higher.pr_status.or(self.pr_status),
             check_env: higher.check_env.clone().or_else(|| self.check_env.clone()),
             server: higher.server.clone().or_else(|| self.server.clone()),
