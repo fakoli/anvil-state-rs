@@ -1031,6 +1031,44 @@ fn cargo_assertion(checkout: &Path, output: &str) -> Option<CountedFailure> {
     })
 }
 
+fn cargo_closing_guard_refusal(output: &str) -> bool {
+    let kind = RefusalKind::ClosingReviewReadOnly;
+    if output.contains("kind: ClosingReviewReadOnly")
+        || output.contains(kind.message())
+        || output.contains("because ANVIL_RS_CLOSING is set; closing reviewers")
+    {
+        return true;
+    }
+    let Some((_, panic)) = output.split_once(" panicked at ") else {
+        return false;
+    };
+    // The test name may itself be the guard code. Only discard a matching
+    // libtest footer, since the panic message can also contain "failures:".
+    let panic = panic
+        .rsplit_once("\nfailures:")
+        .filter(|(_, footer)| {
+            let Some((name, ..)) = crate::judge::parse_cargo_failure_location(output) else {
+                return false;
+            };
+            let mut lines = footer.lines().filter(|line| !line.trim().is_empty());
+            lines.next().and_then(|line| line.strip_prefix("    ")) == Some(name)
+                && lines
+                    .next()
+                    .is_some_and(|line| line.starts_with("test result: FAILED."))
+        })
+        .map_or(panic, |(message, _)| message);
+    let mut lines = panic.lines();
+    let inline = lines
+        .next()
+        .and_then(|line| line.strip_prefix('\''))
+        .and_then(|text| text.rsplit_once("', ").map(|(message, _)| message));
+    inline
+        .into_iter()
+        .chain(lines)
+        .flat_map(|line| line.split(|c: char| !c.is_alphanumeric() && c != '_'))
+        .any(|word| word == kind.code() || word == "ClosingReviewReadOnly")
+}
+
 fn judge_cargo_test(
     checkout: &Path,
     output: &str,
@@ -1053,25 +1091,7 @@ fn judge_cargo_test(
     if check.timed_out {
         return unavailable("Cargo test timed out");
     }
-    if output.contains("kind: ClosingReviewReadOnly")
-        || output.contains(RefusalKind::ClosingReviewReadOnly.message())
-        || output
-            .split_once(" panicked at ")
-            .is_some_and(|(_, panic)| {
-                // Exclude the test name, source path and harness summary.
-                let mut lines = panic.lines();
-                let inline = lines
-                    .next()
-                    .and_then(|line| line.strip_prefix('\''))
-                    .and_then(|text| text.rsplit_once("', ").map(|(message, _)| message));
-                inline
-                    .into_iter()
-                    .chain(lines)
-                    .take_while(|line| line.trim() != "failures:")
-                    .flat_map(|line| line.split(|c: char| !c.is_alphanumeric() && c != '_'))
-                    .any(|word| word == RefusalKind::ClosingReviewReadOnly.code())
-            })
-    {
+    if cargo_closing_guard_refusal(output) {
         return unavailable("Anvil refused fixture setup under the closing guard");
     }
     if matches!(check.exit_code, Some(126 | 127 | 9009)) {

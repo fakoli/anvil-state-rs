@@ -113,9 +113,22 @@ fn assertion_shaped_refusal_is_unavailable_without_sentinel() -> TestResult {
     let source = "#[test] fn probe() {\n    assert!(false); }\n";
     let temp = fixture(source)?;
     let refusal = Refusal::new(RefusalKind::ClosingReviewReadOnly).with_detail("private-sentinel");
+    let guard_detail = format!(
+        "refused `closing:verify_report` because {} is set; closing reviewers may run tests and write their report in the review copy without mutating Anvil state",
+        crate::CLOSING_GUARD_ENV_VAR
+    );
     for rendered in [
         format!("{refusal:?}"),
         refusal.to_string(),
+        guard_detail,
+        format!(
+            "assertion `left == right` failed\n  left: {:?}\n right: ClaimConflict",
+            RefusalKind::ClosingReviewReadOnly
+        ),
+        format!(
+            "setup failed\nfailures:\n{}",
+            RefusalKind::ClosingReviewReadOnly.code()
+        ),
         format!(
             "fixture setup failed with {}",
             RefusalKind::ClosingReviewReadOnly.code()
@@ -139,22 +152,30 @@ fn assertion_shaped_refusal_is_unavailable_without_sentinel() -> TestResult {
     assert!(passed.outcome == CheckOutcomeKind::Passed);
     assert!(passed.counted_failure.is_none());
 
-    let long_name = "ordinary_assertion_mentions_closing_review_read_only_words";
-    fs::write(
-        temp.path().join("tests/probe.rs"),
-        format!("#[test] fn {long_name}() {{\n    assert!(false); }}\n"),
-    )?;
-    let assertion_output = FAILED_OUTPUT
-        .replace("'probe'", &format!("'{long_name}'"))
-        .replace("test probe", &format!("test {long_name}"));
-    let asserted = judge_cargo_test(
-        temp.path(),
-        &assertion_output,
-        &check(&assertion_output, Some(101)),
-        None,
-    );
-    assert!(asserted.outcome == CheckOutcomeKind::CheckFailed);
-    assert!(asserted.counted_failure.is_some());
+    for name in [
+        "ordinary_assertion_mentions_closing_review_read_only_words",
+        RefusalKind::ClosingReviewReadOnly.code(),
+    ] {
+        fs::write(
+            temp.path().join("tests/probe.rs"),
+            format!("#[test] fn {name}() {{\n    assert!(false); }}\n"),
+        )?;
+        let assertion_output = FAILED_OUTPUT
+            .replace("'probe'", &format!("'{name}'"))
+            .replace("test probe", &format!("test {name}"))
+            .replace(
+                "test result:",
+                &format!("\nfailures:\n    {name}\n\ntest result:"),
+            );
+        let asserted = judge_cargo_test(
+            temp.path(),
+            &assertion_output,
+            &check(&assertion_output, Some(101)),
+            None,
+        );
+        assert!(asserted.outcome == CheckOutcomeKind::CheckFailed);
+        assert!(asserted.counted_failure.is_some());
+    }
     Ok(())
 }
 
