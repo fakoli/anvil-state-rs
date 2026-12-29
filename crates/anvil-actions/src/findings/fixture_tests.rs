@@ -421,6 +421,7 @@ fn passing_repair_needs_the_same_target_sources() -> TestResult {
     let target = "tests/suite.rs";
     let path = "crates/demo/tests/suite.rs".to_owned();
     fs::create_dir_all(root.join("crates/demo/tests"))?;
+    fs::write(root.join("crates/.gitattributes"), "*.rs text eol=crlf\n")?;
     fs::write(root.join(&path), "#[test] fn probe() { assert!(false); }\n")?;
     assert!(git_command(root).args(["init", "-q"]).status()?.success());
     let commit_sources = || -> Result<String, Box<dyn std::error::Error>> {
@@ -447,8 +448,24 @@ fn passing_repair_needs_the_same_target_sources() -> TestResult {
         Ok(resolve_ref_oid(root, "HEAD").ok_or("missing fixture commit")?)
     };
     let commit = commit_sources()?;
+    fs::remove_file(root.join(&path))?;
+    assert!(
+        git_command(root)
+            .args(["checkout", "--", &path])
+            .status()?
+            .success()
+    );
+    let checked_out = fs::read(root.join(&path))?;
+    assert!(checked_out.ends_with(b"\r\n"));
+    let blob = git_command(root)
+        .args(["show", &format!("{commit}:{path}")])
+        .output()?;
+    assert!(blob.status.success());
+    assert!(!blob.stdout.contains(&b'\r'));
+    let scratch = tempfile::tempdir()?;
     let proof = CargoReplay {
         repo_dir: root,
+        run_dir: scratch.path(),
         original_commit: &commit,
         identity: "probe",
     };
@@ -458,6 +475,7 @@ fn passing_repair_needs_the_same_target_sources() -> TestResult {
     assert!(cargo_pass_source_consistent(
         &proof, target, &before, &after
     ));
+    assert!(fs::read_dir(scratch.path())?.next().is_none());
     assert!(!cargo_pass_source_consistent(
         &proof,
         target,
@@ -479,20 +497,25 @@ fn passing_repair_needs_the_same_target_sources() -> TestResult {
     ));
 
     // Editing the same named assertion before the run is not a repair.
-    fs::write(root.join(&path), "#[test] fn probe() { assert!(true); }\n")?;
+    fs::write(
+        root.join(&path),
+        "#[test] fn probe() { assert!(true); }\r\n",
+    )?;
     let edited = cargo_source_digests(root);
+    assert_ne!(edited, before);
     assert!(!cargo_pass_source_consistent(
         &proof, target, &edited, &edited
     ));
 
     // A target shared by two packages is ambiguous on the reviewed commit.
-    fs::write(root.join(&path), "#[test] fn probe() { assert!(false); }\n")?;
+    fs::write(root.join(&path), &checked_out)?;
     let other = "crates/other/tests/suite.rs";
     fs::create_dir_all(root.join("crates/other/tests"))?;
-    fs::write(root.join(other), "#[test] fn probe() { assert!(false); }\n")?;
+    fs::write(root.join(other), &checked_out)?;
     let ambiguous = commit_sources()?;
     let ambiguous_proof = CargoReplay {
         repo_dir: root,
+        run_dir: scratch.path(),
         original_commit: &ambiguous,
         identity: "probe",
     };

@@ -919,15 +919,20 @@ fn cargo_pass_source_consistent(
     let [(path, digest)] = before.as_slice() else {
         return false;
     };
-    before == after
-        && *path == &original_path
-        && proof.original_digest(path).as_ref() == Some(*digest)
+    if before != after || *path != &original_path {
+        return false;
+    }
+    let Some(git_digest) = proof.original_digest(path) else {
+        return false;
+    };
+    &git_digest == *digest || proof.materialized_original_digest(path).as_ref() == Some(*digest)
 }
 
 struct CargoReplay<'a> {
     repo_dir: &'a Path,
     original_commit: &'a str,
     identity: &'a str,
+    run_dir: &'a Path,
 }
 
 impl CargoReplay<'_> {
@@ -995,6 +1000,17 @@ impl CargoReplay<'_> {
             .ok()?;
         (blob.status.success() && blob.stdout.len() as u64 == size)
             .then(|| anvil_core::sha256_hex(&blob.stdout))
+    }
+
+    // Git may materialize a tracked text file with CRLF from the same blob.
+    // Compare only against an isolated checkout of that exact original commit.
+    fn materialized_original_digest(&self, path: &str) -> Option<String> {
+        let copy_dir = self.run_dir.join("original-source");
+        anvil_core::fs_safe::create_private_dir(&copy_dir).ok()?;
+        let _guard = TempDirGuard(copy_dir.clone());
+        materialize_isolated_commit_copy(self.repo_dir, &copy_dir, self.original_commit).ok()?;
+        let source = cargo_test_source(&copy_dir, path)?;
+        Some(anvil_core::sha256_hex(&source))
     }
 }
 
@@ -3512,6 +3528,7 @@ fn verify_finding_on_landed_commit(
             repo_dir: ctx.repo_dir,
             original_commit: &original_commit,
             identity,
+            run_dir: &workspace.run_dir,
         }),
     );
     // An empty replay cannot establish whether the original defect still exists.
