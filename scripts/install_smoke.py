@@ -326,6 +326,46 @@ def _python_check_cmd() -> str:
     return "python -m unittest"
 
 
+def _wait_for_final_status(
+    anvil: str,
+    repo_dir: pathlib.Path,
+    env: dict[str, str],
+    steps: list[dict[str, Any]],
+) -> None:
+    status_deadline = time.monotonic() + 20.0
+    while True:
+        remaining = status_deadline - time.monotonic()
+        if remaining <= 0:
+            raise SmokeError("Timed out waiting for the PRD closing worker to stop")
+        status_proc = _run_step(
+            steps, "anvil_status", [anvil, "--actor", "smoke", "--json", "status"],
+            cwd=repo_dir, env=env, timeout_secs=max(1, int(remaining)),
+        )
+        status_json = json.loads(status_proc.stdout)
+        if not status_json.get("ok"):
+            raise SmokeError(f"status failed: {status_json}")
+        # Older releases may omit delivery progress.
+        deliveries = (prd.get("delivery") or {} for prd in status_json["data"].get("prds") or [])
+        if not any((delivery.get("progress") or {}).get("runner_running") for delivery in deliveries):
+            break
+        time.sleep(0.2)
+    plain_status = _run_step(
+        steps, "anvil_status_text", [anvil, "--actor", "smoke", "status"],
+        cwd=repo_dir, env=env,
+    )
+    if not plain_status.stdout.strip():
+        raise SmokeError("Plain status returned empty output")
+
+    counts = status_json["data"]["task_counts_by_status"]
+    if counts.get("done") != 2:
+        raise SmokeError(f"Expected 2 done tasks, got status={counts}")
+    open_count = sum(count for state, count in counts.items() if state not in ("done", "closed", "withdrawn"))
+    if open_count != 0:
+        raise SmokeError(f"Expected 0 open tasks, got status={counts}")
+    if status_json["data"]["active_claim_count"] != 0:
+        raise SmokeError(f"Expected 0 active claims, got {status_json['data']['active_claim_count']}")
+
+
 def _run_anvil_workflow(
     installed_bin: pathlib.Path,
     repo_dir: pathlib.Path,
@@ -501,28 +541,7 @@ def _run_anvil_workflow(
         raise SmokeError("Could not resolve PRD worktree HEAD")
     _run_step(steps, "prd_git_merge_ff", ["git", "merge", "--ff-only", prd_head], cwd=repo_dir, env=env)
 
-    status_deadline = time.monotonic() + 20.0
-    while True:
-        remaining = status_deadline - time.monotonic()
-        if remaining <= 0:
-            raise SmokeError("Timed out waiting for the PRD closing worker to stop")
-        status_proc = _run_step(
-            steps, "anvil_status", [anvil, "--actor", "smoke", "--json", "status"],
-            cwd=repo_dir, env=env, timeout_secs=max(1, int(remaining)),
-        )
-        status_json = json.loads(status_proc.stdout)
-        if not status_json.get("ok"):
-            raise SmokeError(f"status failed: {status_json}")
-        # Older releases may omit delivery progress.
-        deliveries = (prd.get("delivery") or {} for prd in status_json["data"].get("prds") or [])
-        if not any((delivery.get("progress") or {}).get("runner_running") for delivery in deliveries):
-            break
-        time.sleep(0.2)
-    counts = status_json["data"]["task_counts_by_status"]
-    if counts.get("done") != 2:
-        raise SmokeError(f"Expected 2 done tasks, got status={counts}")
-    if status_json["data"]["active_claim_count"] != 0:
-        raise SmokeError(f"Expected 0 active claims, got {status_json['data']['active_claim_count']}")
+    _wait_for_final_status(anvil, repo_dir, env, steps)
 
     list_proc = _run_step(steps, "anvil_list", [anvil, "--actor", "smoke", "--json", "list"], cwd=repo_dir, env=env)
     list_json = json.loads(list_proc.stdout)

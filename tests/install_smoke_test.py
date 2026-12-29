@@ -89,6 +89,25 @@ class InstallSmokeTest(unittest.TestCase):
                 self.assertIs(raised.exception, error)
                 sleep.assert_not_called()
 
+    def test_waits_for_closing_worker_and_rejects_unfinished_work(self) -> None:
+        final = {"task_counts_by_status": {"done": 2}, "active_claim_count": 0}
+        running = {"delivery": {"progress": {"runner_running": True}}}
+
+        def status(**updates: object) -> mock.Mock:
+            return mock.Mock(stdout=json.dumps({"ok": True, "data": {**final, **updates}}))
+
+        with mock.patch.object(install_smoke, "_run_step") as run, mock.patch.object(install_smoke.time, "sleep"):
+            run.side_effect = [status(prds=[running]), status(), mock.Mock(stdout="2 done")]
+            install_smoke._wait_for_final_status("anvil-rs", REPO_ROOT, {}, [])
+            self.assertEqual([call.args[1] for call in run.call_args_list],
+                             ["anvil_status", "anvil_status", "anvil_status_text"])
+
+            for invalid in (status(task_counts_by_status={"done": 2, "ready": 1}),
+                            status(task_counts_by_status={"done": 1}), status(active_claim_count=1)):
+                run.side_effect = [invalid, mock.Mock(stdout="status")]
+                with self.assertRaises(install_smoke.SmokeError):
+                    install_smoke._wait_for_final_status("anvil-rs", REPO_ROOT, {}, [])
+
     def test_end_to_end_smoke_against_built_binary(self) -> None:
         exe = "anvil-rs.exe" if os.name == "nt" else "anvil-rs"
         env_bin = os.environ.get("ANVIL_RS_TEST_BIN")
@@ -122,6 +141,7 @@ class InstallSmokeTest(unittest.TestCase):
         names = [step["name"] for step in report["steps"]]
         self.assertLess(names.index("prd_submit"), names.index("prd_git_merge_ff"))
         self.assertLess(names.index("prd_git_merge_ff"), names.index("anvil_status"))
+        self.assertLess(names.index("anvil_status"), names.index("anvil_status_text"))
 
 
 if __name__ == "__main__":
