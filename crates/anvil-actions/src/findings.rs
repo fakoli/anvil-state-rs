@@ -815,7 +815,7 @@ fn historical_cargo_identity(
         || second.run_number != 2
         || confirmations.iter().any(|row| {
             row.command != command
-                || row.commit_sha != original_commit
+                || !row.commit_sha.eq_ignore_ascii_case(original_commit)
                 || row.outcome != CheckOutcomeKind::CheckFailed
                 || !matches!(row.test_count, Some(1..))
                 || row.exit_code != Some(101)
