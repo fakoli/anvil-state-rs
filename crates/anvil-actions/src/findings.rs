@@ -1035,7 +1035,10 @@ fn cargo_closing_guard_refusal(output: &str) -> bool {
     let kind = RefusalKind::ClosingReviewReadOnly;
     if output.contains("kind: ClosingReviewReadOnly")
         || output.contains(kind.message())
-        || output.contains("because ANVIL_RS_CLOSING is set; closing reviewers")
+        || output.contains(&format!(
+            "because {} is set; closing reviewers",
+            crate::CLOSING_GUARD_ENV_VAR
+        ))
     {
         return true;
     }
@@ -1091,6 +1094,10 @@ fn judge_cargo_test(
     if check.timed_out {
         return unavailable("Cargo test timed out");
     }
+    let ambiguous = || unavailable("Cargo failure could not be tied to one test assertion");
+    if failed.is_some_and(|failed| failed > 1) {
+        return ambiguous();
+    }
     if cargo_closing_guard_refusal(output) {
         return unavailable("Anvil refused fixture setup under the closing guard");
     }
@@ -1141,7 +1148,7 @@ fn judge_cargo_test(
     if failed.unwrap_or(0) == 0 {
         return unavailable("Cargo test failed to compile or exited without a counted failure");
     }
-    unavailable("Cargo failure could not be tied to one test assertion")
+    ambiguous()
 }
 
 fn execute_counted_test_once(

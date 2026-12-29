@@ -110,7 +110,7 @@ fn setup_unwrap_is_could_not_run_without_sentinel() -> TestResult {
 
 #[test]
 fn assertion_shaped_refusal_is_unavailable_without_sentinel() -> TestResult {
-    let source = "#[test] fn probe() {\n    assert!(false); }\n";
+    let source = "#[test] fn probe() {\n    assert_eq!(RefusalKind::ClosingReviewReadOnly, RefusalKind::ClaimConflict);\n}\n";
     let temp = fixture(source)?;
     let refusal = Refusal::new(RefusalKind::ClosingReviewReadOnly).with_detail("private-sentinel");
     let guard_detail = format!(
@@ -134,7 +134,9 @@ fn assertion_shaped_refusal_is_unavailable_without_sentinel() -> TestResult {
             RefusalKind::ClosingReviewReadOnly.code()
         ),
     ] {
-        let refusal_output = FAILED_OUTPUT.replace("private-sentinel", &rendered);
+        let refusal_output = FAILED_OUTPUT
+            .replace("private-sentinel", &rendered)
+            .replace("test result:", "\nfailures:\n    probe\n\ntest result:");
         let refused = judge_cargo_test(
             temp.path(),
             &refusal_output,
@@ -146,6 +148,30 @@ fn assertion_shaped_refusal_is_unavailable_without_sentinel() -> TestResult {
         assert!(!refused.output_extract.contains("private-sentinel"));
         assert!(!refused.reason.contains("private-sentinel"));
     }
+
+    let guard_name = RefusalKind::ClosingReviewReadOnly.code();
+    let two_failure_output = FAILED_OUTPUT
+        .replace(
+            "thread 'probe'",
+            &format!("test {guard_name} ... FAILED\nthread 'probe'"),
+        )
+        .replace(
+            "test result:",
+            &format!("\nfailures:\n    probe\n    {guard_name}\n\ntest result:"),
+        )
+        .replace("1 failed", "2 failed");
+    let ambiguous = judge_cargo_test(
+        temp.path(),
+        &two_failure_output,
+        &check(&two_failure_output, Some(101)),
+        None,
+    );
+    assert_eq!(ambiguous.outcome, CheckOutcomeKind::CouldNotRun);
+    assert!(ambiguous.counted_failure.is_none());
+    assert_eq!(
+        ambiguous.reason,
+        "Cargo failure could not be tied to one test assertion"
+    );
 
     let pass_output = "     Running tests/probe.rs (target/debug/deps/probe-abc)\ntest closing_review_read_only_case ... ok\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n";
     let passed = judge_cargo_test(temp.path(), pass_output, &check(pass_output, Some(0)), None);
