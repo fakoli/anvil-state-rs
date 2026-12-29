@@ -122,10 +122,10 @@ def _simulate_release_dag(
     event_name: str,
     git_ref: str,
     platforms_input: str = "all",
-    forced_failures: set[str] | None = None,
+    forced_outcomes: dict[str, str] | None = None,
 ) -> dict[str, str]:
     """Evaluate GitHub Actions job `needs` and `if` rules deterministically."""
-    failed_set = forced_failures or set()
+    forced_outcomes = forced_outcomes or {}
     outcomes: dict[str, str] = {}
 
     def eval_condition(job_name: str) -> bool:
@@ -178,7 +178,7 @@ def _simulate_release_dag(
         for job_name in list(remaining):
             if all(n in outcomes for n in jobs[job_name]["needs"]):
                 if eval_condition(job_name):
-                    outcomes[job_name] = "failure" if job_name in failed_set else "success"
+                    outcomes[job_name] = forced_outcomes.get(job_name, "success")
                 else:
                     outcomes[job_name] = "skipped"
                 remaining.remove(job_name)
@@ -312,7 +312,7 @@ class ReleaseGateIsolationTest(unittest.TestCase):
             self.jobs,
             event_name="push",
             git_ref="refs/tags/v0.2.0",
-            forced_failures={"package-and-attest"},
+            forced_outcomes={"package-and-attest": "failure"},
         )
         self.assertEqual(bin_fail["publish-github-release"], "skipped")
         self.assertEqual(bin_fail["publish-container"], "skipped")
@@ -322,7 +322,7 @@ class ReleaseGateIsolationTest(unittest.TestCase):
             self.jobs,
             event_name="push",
             git_ref="refs/tags/v0.2.0",
-            forced_failures={"container-qualify"},
+            forced_outcomes={"container-qualify": "failure"},
         )
         self.assertEqual(ctr_qual_fail["verify-container-handoff"], "skipped")
         self.assertEqual(ctr_qual_fail["publish-github-release"], "skipped")
@@ -333,10 +333,55 @@ class ReleaseGateIsolationTest(unittest.TestCase):
             self.jobs,
             event_name="push",
             git_ref="refs/tags/v0.2.0",
-            forced_failures={"verify-container-handoff"},
+            forced_outcomes={"verify-container-handoff": "failure"},
         )
         self.assertEqual(handoff_fail["publish-github-release"], "skipped")
         self.assertEqual(handoff_fail["publish-container"], "skipped")
+
+        # A failed or cancelled matrix member blocks both tag publications.
+        for outcome in ("failure", "cancelled"):
+            blocked = _simulate_release_dag(
+                self.jobs,
+                event_name="push",
+                git_ref="refs/tags/v0.2.0",
+                forced_outcomes={"windows-preflight": outcome},
+            )
+            self.assertEqual(blocked["windows-preflight"], outcome)
+            self.assertEqual(blocked["binaries"], "skipped")
+            self.assertEqual(blocked["publish-github-release"], "skipped")
+            self.assertEqual(blocked["publish-container"], "skipped")
+
+    def test_windows_matrix_covers_every_check_in_its_group(self) -> None:
+        ci_jobs = _parse_release_jobs(RELEASE_YML_PATH.with_name("ci.yml").read_text(encoding="utf-8"))
+        shared = {
+            "Run Clippy (Windows)": "tools",
+            "Run published proof cases (CLI and MCP)": "tools",
+            "Run workspace tests (debug)": "workspace",
+            "Check batch replay and latency without competing store tests (debug)": "workspace",
+            "Verify release SLOs (Windows)": "performance",
+        }
+        smoke = {
+            "Set up Python for Windows install smoke test": "tools",
+            "Run Windows install and workflow smoke test": "tools",
+        }
+        setup = ["Checkout repository", "Install Rust toolchain", "Cache Cargo artifacts"]
+        for job_name, jobs, checks in (
+            ("windows-test", ci_jobs, shared | smoke),
+            ("windows-preflight", self.jobs, shared),
+        ):
+            with self.subTest(job=job_name):
+                job = "\n".join(jobs[job_name]["raw_lines"])
+                self.assertIn("fail-fast: false", job)
+                self.assertIn("group: [tools, workspace, performance]", job)
+                self.assertIn("key: " + job_name + "-${{ matrix.group }}", job)
+                self.assertNotIn("continue-on-error:", job)
+                self.assertNotIn("max-parallel:", job)
+                # Include unconditional setup so a missing guard cannot silently run a check three times.
+                steps = job.split("\n      - name: ")[1:]
+                actual = [(step.splitlines()[0], re.findall(r"(?m)^        if: (.+)$", step)) for step in steps]
+                expected = [(name, []) for name in setup]
+                expected.extend((name, [f"matrix.group == '{group}'"]) for name, group in checks.items())
+                self.assertCountEqual(actual, expected)
 
     def test_workflow_dispatch_rehearsals_run_checks_without_publishing(self) -> None:
         # Full rehearsal (`platforms: all`) exercises binaries, attestations, and container handoff without publishing.
@@ -346,6 +391,7 @@ class ReleaseGateIsolationTest(unittest.TestCase):
             git_ref="refs/heads/main",
             platforms_input="all",
         )
+        self.assertEqual(rehearsal_all["windows-preflight"], "success")
         self.assertEqual(rehearsal_all["package-and-attest"], "success")
         self.assertEqual(rehearsal_all["verify-container-handoff"], "success")
         self.assertEqual(rehearsal_all["publish-github-release"], "skipped")
@@ -374,6 +420,7 @@ class ReleaseGateIsolationTest(unittest.TestCase):
                     git_ref="refs/heads/main",
                     platforms_input=plat,
                 )
+                self.assertEqual(res["windows-preflight"], "success" if plat == "windows" else "skipped")
                 self.assertEqual(res["package-and-attest"], "success")
                 self.assertEqual(res["container-qualify"], "skipped")
                 self.assertEqual(res["verify-container-handoff"], "skipped")
