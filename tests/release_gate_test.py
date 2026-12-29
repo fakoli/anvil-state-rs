@@ -194,6 +194,21 @@ class ReleaseGateIsolationTest(unittest.TestCase):
         self.raw_yaml = RELEASE_YML_PATH.read_text(encoding="utf-8")
         self.jobs = _parse_release_jobs(self.raw_yaml)
 
+    def test_native_smoke_runs_local_installer_on_this_build(self) -> None:
+        step = self.raw_yaml.split("      - name: Smoke-test native binary\n", 1)[1].split("\n      - name:", 1)[0]
+        settings, script = step.split("        run: |\n")
+        self.assertIn("        if: matrix.native_smoke == 'true'", settings.splitlines())
+        self.assertNotIn("continue-on-error", settings)
+        self.assertIn("          TARGET_TRIPLE: ${{ matrix.target }}", settings.splitlines())
+        self.assertIn("          BIN_EXT: ${{ matrix.bin_ext }}", settings.splitlines())
+        self.assertIn("          PYTHON_BIN: ${{ steps.setup-python.outputs.python-path }}", settings.splitlines())
+        self.assertEqual([line.strip() for line in script.splitlines() if line.strip()], [
+            "set -euo pipefail",
+            'ANVIL_BIN="target/$TARGET_TRIPLE/release/anvil-rs$BIN_EXT"',
+            '"$ANVIL_BIN" --version',
+            '"$PYTHON_BIN" scripts/install_smoke.py --anvil-bin "$ANVIL_BIN" --json',
+        ])
+
     def test_workflow_has_zero_tabs_no_run_expression_injection_and_is_public_safe(self) -> None:
         self.assertNotIn("\t", self.raw_yaml, "release.yml must not contain YAML tabs")
         for forbidden in FORBIDDEN_PUBLIC_TOKENS:
