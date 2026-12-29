@@ -900,6 +900,7 @@ fn cargo_counted_source_consistent(
 }
 
 fn cargo_pass_source_consistent(
+    proof: &CargoReplay<'_>,
     target: &str,
     original_sources: &BTreeMap<String, String>,
     after_sources: &BTreeMap<String, String>,
@@ -912,7 +913,62 @@ fn cargo_pass_source_consistent(
         .iter()
         .filter(|(path, _)| Path::new(path.as_str()).ends_with(target))
         .collect();
-    !before.is_empty() && before == after
+    !before.is_empty()
+        && before == after
+        && before
+            .iter()
+            .all(|(path, digest)| proof.original_digest(path).as_ref() == Some(*digest))
+}
+
+struct CargoReplay<'a> {
+    repo_dir: &'a Path,
+    original_commit: &'a str,
+    identity: &'a str,
+}
+
+impl CargoReplay<'_> {
+    // Compare only the reported target to the test tree used at confirmation.
+    // A passing repair must not get credit for replacing the checked-in test.
+    fn original_digest(&self, path: &str) -> Option<String> {
+        if !is_full_hex_oid(self.original_commit) {
+            return None;
+        }
+        validate_safe_relative_test_path(path).ok()?;
+        let tree = git_command(self.repo_dir)
+            .args([
+                "--literal-pathspecs",
+                "ls-tree",
+                "-lz",
+                self.original_commit,
+                "--",
+                path,
+            ])
+            .output()
+            .ok()?;
+        let (entry, found) = std::str::from_utf8(&tree.stdout)
+            .ok()?
+            .strip_suffix('\0')?
+            .split_once('\t')?;
+        let mut fields = entry.split_whitespace();
+        if !tree.status.success()
+            || found != path
+            || !matches!(fields.next()?, "100644" | "100755")
+            || fields.next()? != "blob"
+        {
+            return None;
+        }
+        let oid = fields.next()?;
+        let size = fields.next()?.parse::<u64>().ok()?;
+        if size > MAX_CLOSING_FINDINGS_BYTES || !is_full_hex_oid(oid) {
+            return None;
+        }
+        let blob = git_command(self.repo_dir)
+            .args(["cat-file", "blob", oid])
+            .output()
+            .ok()?;
+        (blob.status.success() && blob.stdout.len() as u64 == size)
+            .then(|| anvil_core::sha256_hex(&blob.stdout))
+    }
 }
 
 fn cargo_assertion(checkout: &Path, output: &str) -> Option<CountedFailure> {
@@ -972,6 +1028,22 @@ fn judge_cargo_test(
     }
     if output.contains("kind: ClosingReviewReadOnly")
         || output.contains(RefusalKind::ClosingReviewReadOnly.message())
+        || output
+            .split_once(" panicked at ")
+            .is_some_and(|(_, panic)| {
+                // Exclude the test name, source path and harness summary.
+                let mut lines = panic.lines();
+                let inline = lines
+                    .next()
+                    .and_then(|line| line.strip_prefix('\''))
+                    .and_then(|text| text.rsplit_once("', ").map(|(message, _)| message));
+                inline
+                    .into_iter()
+                    .chain(lines)
+                    .take_while(|line| line.trim() != "failures:")
+                    .flat_map(|line| line.split(|c: char| !c.is_alphanumeric() && c != '_'))
+                    .any(|word| word == RefusalKind::ClosingReviewReadOnly.code())
+            })
     {
         return unavailable("Anvil refused fixture setup under the closing guard");
     }
@@ -1031,7 +1103,7 @@ fn execute_counted_test_once(
     parsed: &ParsedCountedTestCommand,
     timeout_secs: u64,
     config: &ClosingVerificationConfig,
-    expected_test: Option<&str>,
+    replay: Option<CargoReplay<'_>>,
 ) -> CountedTestRunResult {
     if parsed.runner == TestRunnerKind::NodeTest
         && parsed.args.iter().skip(1).any(|file| {
@@ -1087,11 +1159,13 @@ fn execute_counted_test_once(
             &workspace.copy_dir,
             &plain_combined,
             &check_out,
-            expected_test,
+            replay.as_ref().map(|proof| proof.identity),
         );
-        let source_matches = if run.outcome == CheckOutcomeKind::Passed && expected_test.is_some() {
+        let source_matches = if let (CheckOutcomeKind::Passed, Some(proof)) = (run.outcome, replay)
+        {
             crate::judge::single_cargo_test_target(&plain_combined).is_some_and(|target| {
                 cargo_pass_source_consistent(
+                    &proof,
                     target,
                     &original_sources,
                     &cargo_source_digests(&workspace.copy_dir),
@@ -3380,7 +3454,11 @@ fn verify_finding_on_landed_commit(
         &parsed_cmd,
         ctx.config.timeout_secs,
         ctx.config,
-        expected_test.as_deref(),
+        expected_test.as_deref().map(|identity| CargoReplay {
+            repo_dir: ctx.repo_dir,
+            original_commit: &original_commit,
+            identity,
+        }),
     );
     // An empty replay cannot establish whether the original defect still exists.
     if parsed_cmd.runner == TestRunnerKind::CargoTest && run.outcome == CheckOutcomeKind::NoTestsRan

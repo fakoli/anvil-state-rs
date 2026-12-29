@@ -113,7 +113,14 @@ fn assertion_shaped_refusal_is_unavailable_without_sentinel() -> TestResult {
     let source = "#[test] fn probe() {\n    assert!(false); }\n";
     let temp = fixture(source)?;
     let refusal = Refusal::new(RefusalKind::ClosingReviewReadOnly).with_detail("private-sentinel");
-    for rendered in [format!("{refusal:?}"), refusal.to_string()] {
+    for rendered in [
+        format!("{refusal:?}"),
+        refusal.to_string(),
+        format!(
+            "fixture setup failed with {}",
+            RefusalKind::ClosingReviewReadOnly.code()
+        ),
+    ] {
         let refusal_output = FAILED_OUTPUT.replace("private-sentinel", &rendered);
         let refused = judge_cargo_test(
             temp.path(),
@@ -126,6 +133,28 @@ fn assertion_shaped_refusal_is_unavailable_without_sentinel() -> TestResult {
         assert!(!refused.output_extract.contains("private-sentinel"));
         assert!(!refused.reason.contains("private-sentinel"));
     }
+
+    let pass_output = "     Running tests/probe.rs (target/debug/deps/probe-abc)\ntest closing_review_read_only_case ... ok\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n";
+    let passed = judge_cargo_test(temp.path(), pass_output, &check(pass_output, Some(0)), None);
+    assert!(passed.outcome == CheckOutcomeKind::Passed);
+    assert!(passed.counted_failure.is_none());
+
+    let long_name = "ordinary_assertion_mentions_closing_review_read_only_words";
+    fs::write(
+        temp.path().join("tests/probe.rs"),
+        format!("#[test] fn {long_name}() {{\n    assert!(false); }}\n"),
+    )?;
+    let assertion_output = FAILED_OUTPUT
+        .replace("'probe'", &format!("'{long_name}'"))
+        .replace("test probe", &format!("test {long_name}"));
+    let asserted = judge_cargo_test(
+        temp.path(),
+        &assertion_output,
+        &check(&assertion_output, Some(101)),
+        None,
+    );
+    assert!(asserted.outcome == CheckOutcomeKind::CheckFailed);
+    assert!(asserted.counted_failure.is_some());
     Ok(())
 }
 
@@ -316,26 +345,69 @@ fn changed_assertion_source_is_not_credited() -> TestResult {
 }
 
 #[test]
-fn passing_repair_needs_the_same_target_sources() {
-    use super::cargo_pass_source_consistent;
+fn passing_repair_needs_the_same_target_sources() -> TestResult {
+    use super::{CargoReplay, cargo_pass_source_consistent, cargo_source_digests};
+    use crate::closing::{git_command, resolve_ref_oid};
     use std::collections::BTreeMap;
 
+    let repo = tempfile::tempdir()?;
+    let root = repo.path();
     let target = "tests/suite.rs";
     let path = "crates/demo/tests/suite.rs".to_owned();
-    let before = BTreeMap::from([(path.clone(), "original".to_owned())]);
+    fs::create_dir_all(root.join("crates/demo/tests"))?;
+    fs::write(root.join(&path), "#[test] fn probe() { assert!(false); }\n")?;
+    for args in [
+        &["init", "-q"][..],
+        &["add", "--", &path],
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.test",
+            "commit",
+            "-qm",
+            "reviewed",
+        ],
+    ] {
+        assert!(git_command(root).args(args).status()?.success());
+    }
+    let commit = resolve_ref_oid(root, "HEAD").ok_or("missing fixture commit")?;
+    let proof = CargoReplay {
+        repo_dir: root,
+        original_commit: &commit,
+        identity: "probe",
+    };
+    let before = cargo_source_digests(root);
     let mut after = before.clone();
     after.insert("tests/other.rs".to_owned(), "unrelated".to_owned());
-    assert!(cargo_pass_source_consistent(target, &before, &after));
+    assert!(cargo_pass_source_consistent(
+        &proof, target, &before, &after
+    ));
     assert!(!cargo_pass_source_consistent(
+        &proof,
         target,
         &BTreeMap::new(),
         &after
     ));
     after.insert(target.to_owned(), "extra".to_owned());
-    assert!(!cargo_pass_source_consistent(target, &before, &after));
+    assert!(!cargo_pass_source_consistent(
+        &proof, target, &before, &after
+    ));
     after.remove(target);
     after.insert(path.clone(), "changed".to_owned());
-    assert!(!cargo_pass_source_consistent(target, &before, &after));
+    assert!(!cargo_pass_source_consistent(
+        &proof, target, &before, &after
+    ));
     after.remove(&path);
-    assert!(!cargo_pass_source_consistent(target, &before, &after));
+    assert!(!cargo_pass_source_consistent(
+        &proof, target, &before, &after
+    ));
+
+    // Editing the same named assertion before the run is not a repair.
+    fs::write(root.join(&path), "#[test] fn probe() { assert!(true); }\n")?;
+    let edited = cargo_source_digests(root);
+    assert!(!cargo_pass_source_consistent(
+        &proof, target, &edited, &edited
+    ));
+    Ok(())
 }
