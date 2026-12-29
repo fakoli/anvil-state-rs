@@ -253,9 +253,13 @@ jobs:
             thousand_task_snapshot_returns_complete_board_state_under_50ms_without_temp_dbs
 
   windows-test:
-    name: Windows Workspace Test Suite
+    name: Windows Workspace Test Suite (${{ matrix.group }})
     runs-on: windows-latest
     timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        group: [tools, workspace, performance]
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -270,20 +274,24 @@ jobs:
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
         with:
-          key: windows-test
+          key: windows-test-${{ matrix.group }}
 
       - name: Run Clippy (Windows)
+        if: matrix.group == 'tools'
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
       - name: Run published proof cases (CLI and MCP)
+        if: matrix.group == 'tools'
         run: cargo test --locked -p anvil-cli --test proof_cases_tdd
 
       - name: Set up Python for Windows install smoke test
+        if: matrix.group == 'tools'
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
 
       - name: Run Windows install and workflow smoke test
+        if: matrix.group == 'tools'
         shell: bash
         run: |
           set -euo pipefail
@@ -292,18 +300,19 @@ jobs:
           ANVIL_RS_TEST_BIN=./target/debug/anvil-rs.exe python -m unittest discover -s tests -p install_smoke_test.py -v
 
       - name: Run workspace tests (debug)
+        if: matrix.group == 'workspace'
         shell: bash
         run: |
           set -euo pipefail
           cat <<'EOF'
           === Windows Debug Workspace Test Skips (deferred vs platform-skipped) ===
-          Deferred to dedicated steps in this job (still executed on Windows):
-          - proof_cases_tdd_* : already executed in dedicated "Run published proof cases (CLI and MCP)" step above
-          - cli_tdd_batched_plan_ready_1000_tasks_under_1000ms_and_replay_identical : release SLO timing test; executed in "Verify release SLOs (Windows)" step below
-          - server_tdd_plan_confirm_1000_tasks_batches_atomically_under_1000ms_with_replay_parity : release SLO timing test; executed in "Verify release SLOs (Windows)" step below
-          - store_tdd_batched_writes_preserve_byte_identical_hash_chain_and_replay_equivalence_at_1000_tasks : isolated batch replay test; executed in dedicated debug and release steps below
-          - thousand_task_snapshot_returns_complete_board_state_under_50ms_without_temp_dbs : release SLO timing test; executed in "Verify release SLOs (Windows)" step below
-          - large_log_50k_events_snapshot_returns_complete_board_state_under_50ms : release SLO timing test; executed in "Verify release SLOs (Windows)" step below
+          Covered by dedicated Windows checks:
+          - proof_cases_tdd_* : proof cases in the tools group
+          - cli_tdd_batched_plan_ready_1000_tasks_under_1000ms_and_replay_identical : release SLO in the performance group
+          - server_tdd_plan_confirm_1000_tasks_batches_atomically_under_1000ms_with_replay_parity : release SLO in the performance group
+          - store_tdd_batched_writes_preserve_byte_identical_hash_chain_and_replay_equivalence_at_1000_tasks : isolated debug replay and release performance checks
+          - thousand_task_snapshot_returns_complete_board_state_under_50ms_without_temp_dbs : release SLO in the performance group
+          - large_log_50k_events_snapshot_returns_complete_board_state_under_50ms : release SLO in the performance group
 
           Skipped on Windows (enforced on Linux CI/preflight; Linux-calibrated write-fsync SLOs):
           - large_log_50k_events_cli_status_next_claim_under_250ms : Windows NTFS flush + process spawn latency on shared CI runner; enforced on Linux
@@ -321,6 +330,7 @@ jobs:
             --skip large_log_50k_events_snapshot_returns_complete_board_state_under_50ms
 
       - name: Check batch replay and latency without competing store tests (debug)
+        if: matrix.group == 'workspace'
         shell: bash
         run: |
           set -euo pipefail
@@ -332,6 +342,7 @@ jobs:
           grep -Fq 'test result: ok. 1 passed;' "$RUNNER_TEMP/store-batch-windows.log"
 
       - name: Verify release SLOs (Windows)
+        if: matrix.group == 'performance'
         shell: bash
         env:
           CARGO_PROFILE_RELEASE_LTO: "false"

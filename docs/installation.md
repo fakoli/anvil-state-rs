@@ -6,6 +6,8 @@ Install the standalone `anvil-rs` Rust binary and connect your coding-agent harn
 
 Choose your operating system below. Each installer detects your architecture, downloads the matching release archive and `SHA256SUMS.txt`, and verifies the SHA-256 digest before extracting.
 
+The examples below use `v0.2.0`. To pin a version, choose a tag listed in [GitHub Releases](https://github.com/fakoli/anvil-state-rs/releases).
+
 === "macOS"
 
     Install the latest release (default directory: `~/.local/bin`):
@@ -18,7 +20,7 @@ Choose your operating system below. Each installer detects your architecture, do
 
     ```sh
     curl -fsSL https://raw.githubusercontent.com/fakoli/anvil-state-rs/main/install.sh \
-      | sh -s -- --version v0.1.0 --install-dir /usr/local/bin
+      | sh -s -- --version v0.2.0 --install-dir /usr/local/bin
     ```
 
     If `~/.local/bin` is not yet on your `PATH`, add it to `~/.zshrc`:
@@ -46,10 +48,10 @@ Choose your operating system below. Each installer detects your architecture, do
 
     ```sh
     curl -fsSL https://raw.githubusercontent.com/fakoli/anvil-state-rs/main/install.sh \
-      | sh -s -- --version v0.1.0 --install-dir /usr/local/bin
+      | sh -s -- --version v0.2.0 --install-dir /usr/local/bin
     ```
 
-    You can also pass `ANVIL_RS_VERSION=v0.1.0` and `ANVIL_RS_INSTALL_DIR=/usr/local/bin` via environment variables.
+    You can also pass `ANVIL_RS_VERSION=v0.2.0` and `ANVIL_RS_INSTALL_DIR=/usr/local/bin` via environment variables.
 
     If `~/.local/bin` is not yet on your `PATH`, add it to `~/.bashrc` (or your shell profile):
 
@@ -75,11 +77,11 @@ Choose your operating system below. Each installer detects your architecture, do
     Pin a version or target directory:
 
     ```powershell
-    $env:ANVIL_RS_VERSION = 'v0.1.0'
+    $env:ANVIL_RS_VERSION = 'v0.2.0'
     irm https://raw.githubusercontent.com/fakoli/anvil-state-rs/main/install.ps1 | iex
     ```
 
-    Or download `install.ps1` and run `.\install.ps1 -Version v0.1.0 -InstallDir <dir>`.
+    Or download `install.ps1` and run `.\install.ps1 -Version v0.2.0 -InstallDir <dir>`.
 
     If `$HOME\.local\bin` is not yet on your `PATH`, add it for the current session or persistently for your user account:
 
@@ -106,7 +108,7 @@ Download platform archives (`linux x86_64/arm64`, `macos arm64/x86_64`, `windows
 Requires Rust `1.89` or newer (Edition 2024):
 
 ```sh
-cargo install --git https://github.com/fakoli/anvil-state-rs --tag v0.1.0 anvil-cli --locked
+cargo install --git https://github.com/fakoli/anvil-state-rs --tag v0.2.0 anvil-cli --locked
 ```
 
 ### Container image (GHCR)
