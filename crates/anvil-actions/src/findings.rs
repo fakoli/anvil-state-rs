@@ -905,6 +905,9 @@ fn cargo_pass_source_consistent(
     original_sources: &BTreeMap<String, String>,
     after_sources: &BTreeMap<String, String>,
 ) -> bool {
+    let Some(original_path) = proof.original_test_path(target) else {
+        return false;
+    };
     let before: Vec<_> = original_sources
         .iter()
         .filter(|(path, _)| Path::new(path.as_str()).ends_with(target))
@@ -913,11 +916,12 @@ fn cargo_pass_source_consistent(
         .iter()
         .filter(|(path, _)| Path::new(path.as_str()).ends_with(target))
         .collect();
-    !before.is_empty()
-        && before == after
-        && before
-            .iter()
-            .all(|(path, digest)| proof.original_digest(path).as_ref() == Some(*digest))
+    let [(path, digest)] = before.as_slice() else {
+        return false;
+    };
+    before == after
+        && *path == &original_path
+        && proof.original_digest(path).as_ref() == Some(*digest)
 }
 
 struct CargoReplay<'a> {
@@ -927,6 +931,29 @@ struct CargoReplay<'a> {
 }
 
 impl CargoReplay<'_> {
+    // Cargo can report the same relative path for different workspace members.
+    // Deleting one of them on the repair must not make the original unique.
+    fn original_test_path(&self, target: &str) -> Option<String> {
+        if !is_full_hex_oid(self.original_commit) {
+            return None;
+        }
+        let tree = git_command(self.repo_dir)
+            .args(["ls-tree", "-rz", "--name-only", self.original_commit])
+            .output()
+            .ok()?;
+        if !tree.status.success() {
+            return None;
+        }
+        let mut found = None;
+        for entry in tree.stdout.split(|byte| *byte == 0) {
+            let path = std::str::from_utf8(entry).ok()?;
+            if Path::new(path).ends_with(target) && found.replace(path).is_some() {
+                return None;
+            }
+        }
+        found.map(str::to_owned)
+    }
+
     // Compare only the reported target to the test tree used at confirmation.
     // A passing repair must not get credit for replacing the checked-in test.
     fn original_digest(&self, path: &str) -> Option<String> {

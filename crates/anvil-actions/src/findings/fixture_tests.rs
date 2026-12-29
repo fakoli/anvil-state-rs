@@ -356,22 +356,31 @@ fn passing_repair_needs_the_same_target_sources() -> TestResult {
     let path = "crates/demo/tests/suite.rs".to_owned();
     fs::create_dir_all(root.join("crates/demo/tests"))?;
     fs::write(root.join(&path), "#[test] fn probe() { assert!(false); }\n")?;
-    for args in [
-        &["init", "-q"][..],
-        &["add", "--", &path],
-        &[
-            "-c",
-            "user.name=Test",
-            "-c",
-            "user.email=test@example.test",
-            "commit",
-            "-qm",
-            "reviewed",
-        ],
-    ] {
-        assert!(git_command(root).args(args).status()?.success());
-    }
-    let commit = resolve_ref_oid(root, "HEAD").ok_or("missing fixture commit")?;
+    assert!(git_command(root).args(["init", "-q"]).status()?.success());
+    let commit_sources = || -> Result<String, Box<dyn std::error::Error>> {
+        assert!(
+            git_command(root)
+                .args(["add", "--", "crates"])
+                .status()?
+                .success()
+        );
+        assert!(
+            git_command(root)
+                .args([
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.test",
+                    "commit",
+                    "-qm",
+                    "reviewed",
+                ])
+                .status()?
+                .success()
+        );
+        Ok(resolve_ref_oid(root, "HEAD").ok_or("missing fixture commit")?)
+    };
+    let commit = commit_sources()?;
     let proof = CargoReplay {
         repo_dir: root,
         original_commit: &commit,
@@ -408,6 +417,39 @@ fn passing_repair_needs_the_same_target_sources() -> TestResult {
     let edited = cargo_source_digests(root);
     assert!(!cargo_pass_source_consistent(
         &proof, target, &edited, &edited
+    ));
+
+    // A target shared by two packages is ambiguous on the reviewed commit.
+    fs::write(root.join(&path), "#[test] fn probe() { assert!(false); }\n")?;
+    let other = "crates/other/tests/suite.rs";
+    fs::create_dir_all(root.join("crates/other/tests"))?;
+    fs::write(root.join(other), "#[test] fn probe() { assert!(false); }\n")?;
+    let ambiguous = commit_sources()?;
+    let ambiguous_proof = CargoReplay {
+        repo_dir: root,
+        original_commit: &ambiguous,
+        identity: "probe",
+    };
+    // A repair deleting one of the two tests must not inherit credit from the survivor.
+    assert!(!cargo_pass_source_consistent(
+        &ambiguous_proof,
+        target,
+        &before,
+        &before
+    ));
+    let ambiguous_before = cargo_source_digests(root);
+    assert_eq!(ambiguous_before.len(), 2);
+    assert!(!cargo_pass_source_consistent(
+        &ambiguous_proof,
+        target,
+        &ambiguous_before,
+        &ambiguous_before
+    ));
+    assert!(cargo_pass_source_consistent(
+        &ambiguous_proof,
+        &path,
+        &ambiguous_before,
+        &ambiguous_before
     ));
     Ok(())
 }
