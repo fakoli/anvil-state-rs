@@ -30,16 +30,16 @@ Install the standalone `anvil-rs` binary from GitHub Releases (each installer ve
   irm https://raw.githubusercontent.com/fakoli/anvil-state-rs/main/install.ps1 | iex
   ```
 
-To pin a version or override the default `~/.local/bin` install directory:
+To install a specific version, choose a published tag from [GitHub Releases](https://github.com/fakoli/anvil-state-rs/releases). These examples use `v0.2.0` and override the default `~/.local/bin` directory.
 
-- **macOS / Linux:** `curl -fsSL https://raw.githubusercontent.com/fakoli/anvil-state-rs/main/install.sh | sh -s -- --version v0.1.0 --install-dir /usr/local/bin` (or set `ANVIL_RS_VERSION=v0.1.0` / `ANVIL_RS_INSTALL_DIR`).
-- **Windows (PowerShell):** `$env:ANVIL_RS_VERSION = 'v0.1.0'; irm https://raw.githubusercontent.com/fakoli/anvil-state-rs/main/install.ps1 | iex` (or download and run `.\install.ps1 -Version v0.1.0 -InstallDir <dir>`).
+- **macOS / Linux:** `curl -fsSL https://raw.githubusercontent.com/fakoli/anvil-state-rs/main/install.sh | sh -s -- --version v0.2.0 --install-dir /usr/local/bin` (or set `ANVIL_RS_VERSION=v0.2.0` / `ANVIL_RS_INSTALL_DIR`).
+- **Windows (PowerShell):** `$env:ANVIL_RS_VERSION = 'v0.2.0'; irm https://raw.githubusercontent.com/fakoli/anvil-state-rs/main/install.ps1 | iex` (or download and run `.\install.ps1 -Version v0.2.0 -InstallDir <dir>`).
 
 - **Direct binary download:** Grab platform archives (`linux x86_64/arm64`, `macos arm64/x86_64`, `windows x86_64`) and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/fakoli/anvil-state-rs/releases).
 - **Build from source with Cargo:**
 
   ```sh
-  cargo install --git https://github.com/fakoli/anvil-state-rs --tag v0.1.0 anvil-cli --locked
+  cargo install --git https://github.com/fakoli/anvil-state-rs --tag v0.2.0 anvil-cli --locked
   ```
 
 - **Container image:** Multi-arch images (`linux/amd64`, `linux/arm64`) are published to `ghcr.io/fakoli/anvil-state-rs`. See the [Container Deployment Guide](docs/container-deployment.md).

@@ -269,6 +269,36 @@ fn cargo_and_installer_packaging_metadata_is_valid_and_synced() {
         !root.join("crates/anvil-web").exists(),
         "must not split out a separate crates/anvil-web binary crate; single binary is anvil-rs"
     );
+
+    let version = Command::new(env!("CARGO_BIN_EXE_anvil-rs"))
+        .arg("--version")
+        .output()
+        .expect("run anvil-rs --version");
+    assert!(version.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&version.stdout).trim(),
+        format!("anvil-rs {ws_version}")
+    );
+
+    let tag = format!("v{ws_version}");
+    for doc in ["README.md", "docs/installation.md"] {
+        let text = fs::read_to_string(root.join(doc)).expect("read installation examples");
+        for prefix in [
+            "--version ",
+            "ANVIL_RS_VERSION=",
+            "ANVIL_RS_VERSION = '",
+            "-Version ",
+            "--tag ",
+        ] {
+            assert!(text.contains(prefix), "{doc} missing {prefix} example");
+            for pin in text.split(prefix).skip(1) {
+                let value = pin
+                    .split(|c: char| c.is_whitespace() || "`'\";".contains(c))
+                    .next();
+                assert_eq!(value, Some(tag.as_str()), "{doc} stale {prefix} pin");
+            }
+        }
+    }
 }
 
 #[test]
