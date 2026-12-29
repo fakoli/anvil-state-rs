@@ -173,6 +173,24 @@ fn pass_credit_requires_named_passing_test() -> TestResult {
     );
     assert!(good.outcome == CheckOutcomeKind::Passed);
 
+    let guard = RefusalKind::ClosingReviewReadOnly.code();
+    let guard_output =
+        format!("thread 'probe' (55) panicked at tests/probe.rs:2:5:\n{guard}\n{pass_output}");
+    let guarded = judge_cargo_test(
+        root,
+        &guard_output,
+        &check(&guard_output, Some(0)),
+        Some(expected.as_str()),
+    );
+    assert!(guarded.outcome == CheckOutcomeKind::CouldNotRun);
+    assert_eq!(guarded.output_extract, guarded.reason);
+    assert_eq!(
+        guarded.reason,
+        "Anvil refused fixture setup under the closing guard"
+    );
+    assert!(guarded.counted_failure.is_none());
+    assert_eq!(fs::read_to_string(root.join("tests/probe.rs"))?, source);
+
     let two_binary_output = format!(
         "{pass_output}     Running tests/other.rs (target/debug/deps/other-456)\ntest other ... ok\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n"
     );
@@ -283,6 +301,7 @@ fn historical_cargo_identity_requires_matching_proof_pair() -> TestResult {
     second.run_number = 2;
     let mut runs = [first, second];
     let identity = |rows: &[_]| super::historical_cargo_identity(rows, command, commit);
+    assert!(identity(&[]).is_err());
     assert!(identity(&runs[..1]).is_err());
     assert_eq!(identity(&runs)?, None);
     let digest = sha256_hex(b"tests/probe.rs\0probe");
@@ -431,12 +450,6 @@ fn passing_repair_needs_the_same_target_sources() -> TestResult {
         identity: "probe",
     };
     // A repair deleting one of the two tests must not inherit credit from the survivor.
-    assert!(!cargo_pass_source_consistent(
-        &ambiguous_proof,
-        target,
-        &before,
-        &before
-    ));
     let ambiguous_before = cargo_source_digests(root);
     assert_eq!(ambiguous_before.len(), 2);
     assert!(!cargo_pass_source_consistent(
@@ -444,6 +457,21 @@ fn passing_repair_needs_the_same_target_sources() -> TestResult {
         target,
         &ambiguous_before,
         &ambiguous_before
+    ));
+    fs::remove_file(root.join(other))?;
+    let survivor = cargo_source_digests(root);
+    assert_eq!(survivor, before);
+    assert!(!cargo_pass_source_consistent(
+        &ambiguous_proof,
+        target,
+        &ambiguous_before,
+        &survivor
+    ));
+    assert!(!cargo_pass_source_consistent(
+        &ambiguous_proof,
+        target,
+        &survivor,
+        &survivor
     ));
     assert!(cargo_pass_source_consistent(
         &ambiguous_proof,
