@@ -2628,9 +2628,7 @@ fn validate_ci_container_smoke_policy(ci_raw: &str) -> Result<(), String> {
         }
     }
 
-    // 5. Dedicated `container-smoke` job (`Container Image & Smoke`) runs compose validation,
-    //    acceptance unit tests, live `python3 scripts/container_acceptance.py`, and `if: always()`
-    //    lingering-container verification.
+    // Offline tests run on both events. Only pull requests need Docker.
     let smoke_job = jobs
         .get("container-smoke")
         .ok_or_else(|| "ci.yml must define a dedicated `container-smoke` job".to_owned())?;
@@ -2639,41 +2637,43 @@ fn validate_ci_container_smoke_policy(ci_raw: &str) -> Result<(), String> {
             "ci.yml `container-smoke` job name must be `Container Image & Smoke`".to_owned(),
         );
     }
-    let smoke_runs: String = runs
-        .iter()
-        .filter(|(j, _, _)| j == "container-smoke")
-        .map(|(_, _, s)| s.as_str())
-        .collect::<Vec<_>>()
-        .join("\n");
-    for required_cmd in [
-        "docker compose -f deploy/compose.yml config",
-        "docker compose -f deploy/compose.yml -f deploy/compose.proxy.yml config",
-        "container_acceptance_test.py",
-        "python3 scripts/container_acceptance.py",
-    ] {
-        if !smoke_runs.contains(required_cmd) {
-            return Err(format!(
-                "ci.yml `container-smoke` job must run `{required_cmd}`"
-            ));
-        }
+    if smoke_job.get("if").is_some() {
+        return Err("ci.yml must keep offline checks on pushes to main".to_owned());
     }
-
     let smoke_steps = smoke_job
         .get("steps")
         .and_then(Value::as_array)
         .ok_or_else(|| "ci.yml `container-smoke` must declare steps".to_owned())?;
-    let has_always_cleanup_guard = smoke_steps.iter().any(|step| {
-        step.get("if").and_then(Value::as_str) == Some("always()")
-            && step
-                .get("run")
-                .and_then(Value::as_str)
-                .is_some_and(|r| r.contains("anvil.acceptance.run") && r.contains("docker ps -a"))
-    });
-    if !has_always_cleanup_guard {
-        return Err(
-            "ci.yml `container-smoke` must include an `if: always()` lingering-container verification step"
-                .to_owned(),
-        );
+    let pull_request = Some("github.event_name == 'pull_request'");
+    let cleanup = Some("always() && github.event_name == 'pull_request'");
+    for (command, guard) in [
+        ("container_acceptance_test.py", None),
+        ("release_image_test.py", None),
+        ("release_gate_test.py", None),
+        ("docker compose -f deploy/compose.yml config", pull_request),
+        (
+            "docker compose -f deploy/compose.yml -f deploy/compose.proxy.yml config",
+            pull_request,
+        ),
+        ("python3 scripts/container_acceptance.py", pull_request),
+        (
+            "docker ps -a --filter 'label=anvil.acceptance.run'",
+            cleanup,
+        ),
+    ] {
+        if !smoke_steps.iter().any(|step| {
+            step["run"]
+                .as_str()
+                .is_some_and(|run| run.contains(command))
+                && step
+                    .get("if")
+                    .map(|value| value.as_str().unwrap_or_default())
+                    == guard
+        }) {
+            return Err(format!(
+                "ci.yml `container-smoke` must run `{command}` with guard {guard:?}"
+            ));
+        }
     }
 
     Ok(())
@@ -2749,6 +2749,14 @@ fn packaging_tdd_ci_container_smoke_policy_and_negative_mutations() {
         validate_ci_container_smoke_policy(&missing_acceptance).is_err(),
         "removing container_acceptance.py from container-smoke must fail CI policy audit"
     );
+
+    let docker_on_main = ci_raw.replace("if: github.event_name == 'pull_request'", "if: success()");
+    assert!(validate_ci_container_smoke_policy(&docker_on_main).is_err());
+    let skipped_offline = ci_raw.replace(
+        "      - name: Run container qualification unit tests",
+        "      - name: Run container qualification unit tests\n        if: github.event_name == 'pull_request'",
+    );
+    assert!(validate_ci_container_smoke_policy(&skipped_offline).is_err());
 
     // Negative mutation 5: removing `if: always()` lingering-container check must fail the audit.
     let missing_always = ci_raw.replace("if: always()", "if: success()");
