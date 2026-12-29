@@ -1,15 +1,14 @@
-"""Offline distribution gate isolation and workflow_dispatch rehearsal tests (`v0.6-release-ci-reliability:T003`).
+"""Offline native release gate isolation and workflow_dispatch rehearsal tests.
 
 Validates `.github/workflows/release.yml` using stdlib Python only:
 - Zero YAML tabs and zero `${{` expression interpolation inside `run:` blocks.
-- Strict `binary-*` artifact isolation so unrelated container archives arriving ahead of
+- Strict `binary-*` artifact isolation so unrelated archives arriving ahead of
   `package-and-attest` never enter `release-assets` or `SHA256SUMS.txt`.
-- Cross-channel tag-gate isolation: failing either `package-and-attest` or
-  `verify-container-handoff` / `container-qualify` on a `v*` tag blocks BOTH
-  `publish-github-release` and `publish-container`.
+- Native-only release graph: preflight/platform gates and `binaries` feed
+  `package-and-attest`, and `publish-github-release` depends only on `package-and-attest`.
+- No container qualification/handoff jobs or GHCR publishing.
 - Non-publishing `workflow_dispatch` rehearsals (`linux`, `macos`, `windows`, `all`)
-  exercise binary bundling/attestations and container handoff verification without
-  triggering either publishing job.
+  exercise native bundling/attestations without publishing, even for a tag ref.
 """
 
 from __future__ import annotations
@@ -28,7 +27,7 @@ FORBIDDEN_PUBLIC_TOKENS = ("/home/", "/Users/", "/data/", "localhost:", ".ts.net
 
 
 def _parse_release_jobs(raw_yaml: str) -> dict[str, dict[str, Any]]:
-    """Minimal stdlib-only parser extracting top-level job blocks, `needs`, `if`, `permissions`, and `run:`/`uses:`."""
+    """Extract job blocks, dependencies, conditions and shell scripts."""
     lines = raw_yaml.splitlines()
     jobs: dict[str, dict[str, Any]] = {}
     in_jobs = False
@@ -63,8 +62,6 @@ def _parse_release_jobs(raw_yaml: str) -> dict[str, dict[str, Any]]:
             jobs[current_job] = {
                 "needs": [],
                 "if": None,
-                "has_permissions": False,
-                "uses": [],
                 "runs": [],
                 "raw_lines": [],
             }
@@ -90,15 +87,6 @@ def _parse_release_jobs(raw_yaml: str) -> dict[str, dict[str, Any]]:
         m_if = re.match(r"^    if:\s*(.+?)\s*$", line)
         if m_if:
             jobs[current_job]["if"] = m_if.group(1)
-            continue
-
-        if re.match(r"^    permissions:\s*$", line):
-            jobs[current_job]["has_permissions"] = True
-            continue
-
-        m_uses = re.match(r"^\s+-?\s*uses:\s*(\S+)\s*$", line)
-        if m_uses:
-            jobs[current_job]["uses"].append(m_uses.group(1))
             continue
 
         m_run_block = re.match(r"^(\s+)run:\s*\|\s*$", line)
@@ -142,7 +130,7 @@ def _simulate_release_dag(
         if expr.startswith("${{") and expr.endswith("}}"):
             expr = expr[3:-2].strip()
 
-        if "github.event_name == 'push'" in expr and "startsWith(github.ref, 'refs/tags/v')" in expr:
+        if expr == "github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')":
             # Default GitHub Actions status check applies when no failure()/always() is present.
             if not all(v == "success" for v in need_results.values()):
                 return False
@@ -222,12 +210,12 @@ class ReleaseGateIsolationTest(unittest.TestCase):
                     f"release.yml job {job_name} must not interpolate GitHub expressions inside run:",
                 )
 
-    def test_binary_artifact_isolation_excludes_container_archives_ahead_of_package_and_attest(self) -> None:
+    def test_binary_artifact_isolation_selects_only_binary_artifacts(self) -> None:
         pkg_raw = "\n".join(self.jobs["package-and-attest"]["raw_lines"])
-        self.assertIn("pattern: binary-*", pkg_raw)
-        self.assertNotIn("pattern: container-qualify-*", pkg_raw)
+        patterns = [line.strip() for line in pkg_raw.splitlines() if line.strip().startswith("pattern:")]
+        self.assertEqual(patterns, ["pattern: binary-*"])
 
-        # Simulate Actions artifact store where container-qualify-* arrives BEFORE package-and-attest runs.
+        # Simulate Actions artifact store where unrelated image/evidence artifacts arrive BEFORE package-and-attest.
         with tempfile.TemporaryDirectory() as tmpdir:
             root = pathlib.Path(tmpdir)
             artifact_store = root / "actions-artifacts"
@@ -235,7 +223,7 @@ class ReleaseGateIsolationTest(unittest.TestCase):
             release_assets.mkdir()
 
             uploaded_artifacts = {
-                "container-qualify-amd64": {
+                "unrelated-image-amd64": {
                     "image-amd64.tar": b"fake-oci-tarball-amd64",
                     "image-amd64.digest": b"sha256:" + (b"a" * 64) + b"\n",
                     "report-amd64.json": b'{"architecture":"linux/amd64"}\n',
@@ -269,7 +257,7 @@ class ReleaseGateIsolationTest(unittest.TestCase):
             )
             self.assertFalse(any(name.endswith(".tar") or "image-" in name for name in downloaded_names))
 
-            # Checksum manifest covers only isolated binary archives (never container tarballs).
+            # Checksum manifest covers only isolated binary archives (never unrelated image artifacts).
             expected_sums = [
                 f"{hashlib.sha256(b'fake-windows-archive').hexdigest()}  anvil-rs-0.2.0-x86_64-pc-windows-msvc.zip",
                 f"{hashlib.sha256(b'fake-linux-amd64-archive').hexdigest()}  anvil-rs-0.2.0-x86_64-unknown-linux-gnu.tar.gz",
@@ -280,91 +268,33 @@ class ReleaseGateIsolationTest(unittest.TestCase):
             ]
             self.assertEqual(actual_sums, expected_sums)
 
-    def test_verify_container_handoff_and_publish_jobs_enforce_cross_channel_isolation(self) -> None:
-        self.assertIn("verify-container-handoff", self.jobs)
-        handoff = self.jobs["verify-container-handoff"]
-        self.assertFalse(handoff["has_permissions"], "verify-container-handoff must stay read-only")
-        self.assertEqual(set(handoff["needs"]), {"preflight", "container-qualify"})
-        handoff_runs = "\n".join(handoff["runs"])
-        for marker in (
-            "scripts/container_acceptance.py",
-            "--mode verify-handoff",
-            "--handoff-dir container-qualify",
-            "--expected-git-sha",
-            "--report-out container-qualify/evaluation.json",
-        ):
-            self.assertIn(marker, handoff_runs)
-        self.assertNotIn("docker/login-action", " ".join(handoff["uses"]))
-        self.assertNotIn("docker push", handoff_runs)
-
+    def test_native_only_release_rejects_container_jobs_and_registry_publishing(self) -> None:
+        self.assertNotRegex(self.raw_yaml.lower(), r"\bdocker\b|ghcr\.io|container_acceptance\.py|packages:\s*write")
         gh_rel = self.jobs["publish-github-release"]
-        self.assertIn("package-and-attest", gh_rel["needs"])
-        self.assertIn("verify-container-handoff", gh_rel["needs"])
+        self.assertEqual(set(gh_rel["needs"]), {"package-and-attest"})
 
-        pub_ctr = self.jobs["publish-container"]
-        for required_need in (
-            "preflight",
-            "macos-preflight",
-            "windows-preflight",
-            "package-and-attest",
-            "container-qualify",
-            "verify-container-handoff",
-        ):
-            self.assertIn(required_need, pub_ctr["needs"])
-
-    def test_tag_failure_in_either_channel_blocks_both_github_releases_and_ghcr(self) -> None:
-        # 1. Clean v* tag push -> both channels publish.
+    def test_tag_push_publishes_only_after_native_gates_and_failures_block_release(self) -> None:
         clean_tag = _simulate_release_dag(
             self.jobs,
             event_name="push",
             git_ref="refs/tags/v0.2.0",
         )
+        self.assertEqual(clean_tag["package-and-attest"], "success")
         self.assertEqual(clean_tag["publish-github-release"], "success")
-        self.assertEqual(clean_tag["publish-container"], "success")
 
-        # 2. Binary bundle failure on v* tag -> BOTH GitHub Releases and GHCR blocked.
-        bin_fail = _simulate_release_dag(
-            self.jobs,
-            event_name="push",
-            git_ref="refs/tags/v0.2.0",
-            forced_outcomes={"package-and-attest": "failure"},
-        )
-        self.assertEqual(bin_fail["publish-github-release"], "skipped")
-        self.assertEqual(bin_fail["publish-container"], "skipped")
-
-        # 3. Container qualification failure on v* tag -> BOTH GitHub Releases and GHCR blocked.
-        ctr_qual_fail = _simulate_release_dag(
-            self.jobs,
-            event_name="push",
-            git_ref="refs/tags/v0.2.0",
-            forced_outcomes={"container-qualify": "failure"},
-        )
-        self.assertEqual(ctr_qual_fail["verify-container-handoff"], "skipped")
-        self.assertEqual(ctr_qual_fail["publish-github-release"], "skipped")
-        self.assertEqual(ctr_qual_fail["publish-container"], "skipped")
-
-        # 4. Container handoff verification failure on v* tag -> BOTH GitHub Releases and GHCR blocked.
-        handoff_fail = _simulate_release_dag(
-            self.jobs,
-            event_name="push",
-            git_ref="refs/tags/v0.2.0",
-            forced_outcomes={"verify-container-handoff": "failure"},
-        )
-        self.assertEqual(handoff_fail["publish-github-release"], "skipped")
-        self.assertEqual(handoff_fail["publish-container"], "skipped")
-
-        # A failed or cancelled matrix member blocks both tag publications.
-        for outcome in ("failure", "cancelled"):
-            blocked = _simulate_release_dag(
-                self.jobs,
-                event_name="push",
-                git_ref="refs/tags/v0.2.0",
-                forced_outcomes={"windows-preflight": outcome},
-            )
-            self.assertEqual(blocked["windows-preflight"], outcome)
-            self.assertEqual(blocked["binaries"], "skipped")
-            self.assertEqual(blocked["publish-github-release"], "skipped")
-            self.assertEqual(blocked["publish-container"], "skipped")
+        for gate in ("preflight", "macos-preflight", "windows-preflight", "binaries", "package-and-attest"):
+            for outcome in ("failure", "cancelled"):
+                with self.subTest(gate=gate, outcome=outcome):
+                    blocked = _simulate_release_dag(
+                        self.jobs,
+                        event_name="push",
+                        git_ref="refs/tags/v0.2.0",
+                        forced_outcomes={gate: outcome},
+                    )
+                    self.assertEqual(blocked[gate], outcome)
+                    if gate != "package-and-attest":
+                        self.assertEqual(blocked["package-and-attest"], "skipped")
+                    self.assertEqual(blocked["publish-github-release"], "skipped")
 
     def test_windows_matrix_covers_every_check_in_its_group(self) -> None:
         ci_jobs = _parse_release_jobs(RELEASE_YML_PATH.with_name("ci.yml").read_text(encoding="utf-8"))
@@ -398,49 +328,29 @@ class ReleaseGateIsolationTest(unittest.TestCase):
                 expected.extend((name, [f"matrix.group == '{group}'"]) for name, group in checks.items())
                 self.assertCountEqual(actual, expected)
 
-    def test_workflow_dispatch_rehearsals_run_checks_without_publishing(self) -> None:
-        # Full rehearsal (`platforms: all`) exercises binaries, attestations, and container handoff without publishing.
-        rehearsal_all = _simulate_release_dag(
-            self.jobs,
-            event_name="workflow_dispatch",
-            git_ref="refs/heads/main",
-            platforms_input="all",
-        )
-        self.assertEqual(rehearsal_all["windows-preflight"], "success")
-        self.assertEqual(rehearsal_all["package-and-attest"], "success")
-        self.assertEqual(rehearsal_all["verify-container-handoff"], "success")
-        self.assertEqual(rehearsal_all["publish-github-release"], "skipped")
-        self.assertEqual(rehearsal_all["publish-container"], "skipped")
-
-        # Single-platform Linux rehearsal exercises Linux binaries, attestations, and container handoff.
-        rehearsal_linux = _simulate_release_dag(
-            self.jobs,
-            event_name="workflow_dispatch",
-            git_ref="refs/heads/main",
-            platforms_input="linux",
-        )
-        self.assertEqual(rehearsal_linux["package-and-attest"], "success")
-        self.assertEqual(rehearsal_linux["verify-container-handoff"], "success")
-        self.assertEqual(rehearsal_linux["macos-preflight"], "skipped")
-        self.assertEqual(rehearsal_linux["windows-preflight"], "skipped")
-        self.assertEqual(rehearsal_linux["publish-github-release"], "skipped")
-        self.assertEqual(rehearsal_linux["publish-container"], "skipped")
-
-        # Single-platform macOS and Windows rehearsals still attest binaries while skipping container & publish jobs.
-        for plat in ("macos", "windows"):
-            with self.subTest(platforms_input=plat):
-                res = _simulate_release_dag(
-                    self.jobs,
-                    event_name="workflow_dispatch",
-                    git_ref="refs/heads/main",
-                    platforms_input=plat,
-                )
-                self.assertEqual(res["windows-preflight"], "success" if plat == "windows" else "skipped")
-                self.assertEqual(res["package-and-attest"], "success")
-                self.assertEqual(res["container-qualify"], "skipped")
-                self.assertEqual(res["verify-container-handoff"], "skipped")
-                self.assertEqual(res["publish-github-release"], "skipped")
-                self.assertEqual(res["publish-container"], "skipped")
+    def test_workflow_dispatch_rehearsals_run_native_checks_without_publishing(self) -> None:
+        platform_expectations = {
+            "all": {"macos-preflight": "success", "windows-preflight": "success"},
+            "linux": {"macos-preflight": "skipped", "windows-preflight": "skipped"},
+            "macos": {"macos-preflight": "success", "windows-preflight": "skipped"},
+            "windows": {"macos-preflight": "skipped", "windows-preflight": "success"},
+        }
+        # Manual rehearsals never publish, including when dispatched against a tag ref.
+        for plat, expected_gates in platform_expectations.items():
+            for git_ref in ("refs/heads/main", "refs/tags/v0.2.0"):
+                with self.subTest(platforms_input=plat, git_ref=git_ref):
+                    res = _simulate_release_dag(
+                        self.jobs,
+                        event_name="workflow_dispatch",
+                        git_ref=git_ref,
+                        platforms_input=plat,
+                    )
+                    self.assertEqual(res["preflight"], "success")
+                    for gate, outcome in expected_gates.items():
+                        self.assertEqual(res[gate], outcome)
+                    self.assertEqual(res["binaries"], "success")
+                    self.assertEqual(res["package-and-attest"], "success")
+                    self.assertEqual(res["publish-github-release"], "skipped")
 
 
 if __name__ == "__main__":

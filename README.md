@@ -42,7 +42,14 @@ To install a specific version, choose a published tag from [GitHub Releases](htt
   cargo install --git https://github.com/fakoli/anvil-state-rs --tag v0.2.0 anvil-cli --locked
   ```
 
-- **Container image:** Multi-arch images (`linux/amd64`, `linux/arm64`) are published to `ghcr.io/fakoli/anvil-state-rs`. See the [Container Deployment Guide](docs/container-deployment.md).
+- **Docker** — From the root of an Anvil State RS checkout, build the [Dockerfile](Dockerfile) and check the installed version.
+
+  ```sh
+  docker build -t anvil-rs:local .
+  docker run --rm --read-only --network none anvil-rs:local --version
+  ```
+
+  See the [container guide](docs/container-deployment.md) to start the Web Workbench.
 
 ## Start a project
 

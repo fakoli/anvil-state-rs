@@ -7,18 +7,18 @@
   "replacement_channels": {
     "repository": "https://github.com/fakoli/anvil-state-rs",
     "releases": "https://github.com/fakoli/anvil-state-rs/releases",
-    "install_sh": "https://github.com/fakoli/anvil-state-rs/releases/latest/download/install.sh",
-    "install_ps1": "https://github.com/fakoli/anvil-state-rs/releases/latest/download/install.ps1",
-    "container_image_template": "ghcr.io/fakoli/anvil-state-rs:vX.Y.Z",
+    "install_sh": "https://raw.githubusercontent.com/fakoli/anvil-state-rs/main/install.sh",
+    "install_ps1": "https://raw.githubusercontent.com/fakoli/anvil-state-rs/main/install.ps1",
     "site_url": "https://anvilstate.com/",
-    "entry_page": "getting-started/"
+    "entry_page": "getting-started/",
+    "container_build_guide": "https://github.com/fakoli/anvil-state-rs/blob/main/docs/container-deployment.md"
   },
   "artifacts": [
     {
       "path": "docs/retirement-runbook.md",
       "target": "anvil-state-rs",
       "purpose": "Operator readiness gates and human-gated retirement runbook",
-      "sha256": "b4709339ebfc57e1b0aecafdedca177c97c8ca34e8080bf18f2cdc05d451117d"
+      "sha256": "da9ebc2750cc97093c6577b67349f21f7d6ff1e9123a653c29f8903eba8872aa"
     },
     {
       "path": "packaging/retirement/ai-infra-anvilstate-cutover.patch",
@@ -30,13 +30,13 @@
       "path": "packaging/retirement/anvil-python-retirement.patch",
       "target": "fakoli/anvil",
       "purpose": "Staged deprecation diff (README.md, .claude-plugin/, docs/index.md)",
-      "sha256": "97501c25e1b2693c4cce1dddd2f842dba953f4de40e01fbd1c294a96fb674cd3"
+      "sha256": "156a00d945105c90baf39a947b56f5ea51e3ce51dab11ebfd4223f246900280c"
     },
     {
       "path": "packaging/retirement/pypi-deprecation-notice.md",
       "target": "PyPI:anvil-state",
       "purpose": "Human-gated PyPI deprecation instructions preserving pinned wheels",
-      "sha256": "d3aef9a4e1ffb7bac8b4172e0c7591df006e2943677eff83d0aa88226babdb91"
+      "sha256": "5ac0952458395c204ad8b7d93875dced13aa82a015ecc43849cc234535a16723"
     }
   ],
   "evidence_bindings": {
@@ -46,7 +46,7 @@
     "cli_mcp_parity_test": "tests/docs_parity_test.py",
     "site_build_test": "tests/docs_site_test.py",
     "browser_signoff": {
-      "site_tree_sha256": "33b1324a187ca6e4ba0aa3a21ab1aedfb5b0cd72e4b7bdfe1f0c15fbba1f0ef3",
+      "site_tree_sha256": "24094098149b01628da0cadca35acf81380171f9fcd0d7040a7c2870ef892b3f",
       "viewports": [
         "1280x800",
         "390x844"
@@ -55,14 +55,13 @@
       "failures": 0,
       "broken_images": 0,
       "horizontal_overflow_px": 0,
-      "verified_at": "2026-12-21T08:45:00Z"
+      "verified_at": "2026-12-29T23:45:23Z"
     }
   },
   "readiness_gate_template": {
     "verified_rust_install_channels": {
       "install_sh": false,
-      "install_ps1": false,
-      "ghcr_image": false
+      "install_ps1": false
     },
     "clean_operation_days": 0,
     "intervening_rollbacks": 0,

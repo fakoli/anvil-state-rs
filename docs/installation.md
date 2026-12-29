@@ -111,14 +111,18 @@ Requires Rust `1.89` or newer (Edition 2024):
 cargo install --git https://github.com/fakoli/anvil-state-rs --tag v0.2.0 anvil-cli --locked
 ```
 
-### Container image (GHCR)
+### Container image
 
-Multi-architecture (`linux/amd64`, `linux/arm64`) single-binary OCI images for the embedded Web Workbench are published to GitHub Container Registry under versioned release tags (`vX.Y.Z` and `X.Y.Z`, starting after `v0.1.0`). Substitute a published release tag from [GitHub Releases](https://github.com/fakoli/anvil-state-rs/releases):
+GitHub Releases provides native binaries. For Docker, clone the repository and build the image locally from its Dockerfile.
 
 ```sh
-docker pull ghcr.io/fakoli/anvil-state-rs:vX.Y.Z
-docker run --rm -p 127.0.0.1:8780:8780 ghcr.io/fakoli/anvil-state-rs:vX.Y.Z --version
+git clone https://github.com/fakoli/anvil-state-rs.git
+cd anvil-state-rs
+docker build -t anvil-rs:local .
+docker run --rm --read-only --network none anvil-rs:local --version
 ```
+
+For a specific release, run `git checkout v0.2.0` (or another release tag) before `docker build`. Follow the [container guide](container-deployment.md) to start the Web Workbench.
 
 ## Cross-OS install smoke test
 

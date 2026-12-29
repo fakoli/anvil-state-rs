@@ -49,7 +49,6 @@ class RetirementBundleTests(unittest.TestCase):
                         "verified_rust_install_channels": {
                             "install_sh": True,
                             "install_ps1": True,
-                            "ghcr_image": True,
                         },
                         "clean_operation_days": 14,
                         "intervening_rollbacks": 0,
@@ -77,7 +76,6 @@ class RetirementBundleTests(unittest.TestCase):
                         "verified_rust_install_channels": {
                             "install_sh": True,
                             "install_ps1": True,
-                            "ghcr_image": True,
                         },
                         "clean_operation_days": 14,
                         "intervening_rollbacks": 0,
@@ -100,7 +98,6 @@ class RetirementBundleTests(unittest.TestCase):
             "verified_rust_install_channels": {
                 "install_sh": True,
                 "install_ps1": True,
-                "ghcr_image": True,
             },
             "clean_operation_days": 14,
             "intervening_rollbacks": 0,
@@ -191,10 +188,7 @@ class RetirementBundleTests(unittest.TestCase):
         self.assertTrue(
             vrb._scan_text_hygiene("sample.md", "token = ghp_abcdefghijklmnopqrstuvwxyz")
         )
-        self.assertEqual(
-            vrb._scan_text_hygiene("sample.md", "ghcr.io/fakoli/anvil-state-rs:vX.Y.Z"),
-            [],
-        )
+        self.assertTrue(vrb._scan_text_hygiene("sample.md", "ghcr.io/fakoli/anvil-state-rs:vX.Y.Z"))
 
     def test_both_staged_patches_apply_cleanly_to_synthetic_target_copies(self) -> None:
         with tempfile.TemporaryDirectory() as td:

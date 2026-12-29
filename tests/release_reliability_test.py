@@ -30,7 +30,9 @@ HISTORICAL_QUALIFICATION_REF = "docs/release-runs.json"
 
 EXPECTED_REPOSITORY = "fakoli/anvil-state-rs"
 EXPECTED_WORKFLOW = ".github/workflows/release.yml"
-ACTIVE_CHANNELS = ("github_releases", "ghcr")
+ACTIVE_CHANNELS = ("github_releases",)
+LEGACY_CHANNELS = ("github_releases", "ghcr")
+LEGACY_REHEARSAL_COMMIT = "9f8395783df5acd707728af01460418a4e7240f1"
 AFFECTED_PLATFORMS = ("linux", "macos", "windows")
 ALLOWED_EVIDENCE_KINDS = frozenset({"local_native_and_ci", "hosted_native_ci", "hosted_native_ci_partial"})
 ALLOWED_ACTIVE_RESULTS = frozenset({"published", "unpublished", "unknown", "failed"})
@@ -94,7 +96,7 @@ def _is_git_ancestor(repo_root: Path, commit: str) -> bool:
 
 def derive_overall_status(channel_results: dict[str, str]) -> str:
     """Compute the reconciled overall status from per-channel results without writing state."""
-    values = [channel_results[ch] for ch in ACTIVE_CHANNELS]
+    values = channel_results.values()
     if all(v == "published" for v in values):
         return "complete"
     if any(v == "published" for v in values):
@@ -179,12 +181,14 @@ def reconcile_release_record(record: Any, repo_root: Path, prefix: str = "releas
         errors.append(f"{prefix}.active_channels must be a JSON object")
         return errors
 
-    extra_active = set(active_channels.keys()) - set(ACTIVE_CHANNELS)
+    # Preserve the original requirements of the two tags cut before image publishing ended.
+    required_channels = LEGACY_CHANNELS if version in ("0.1.0", "0.2.0") else ACTIVE_CHANNELS
+    extra_active = set(active_channels) - set(required_channels)
     if extra_active:
         errors.append(f"{prefix}.active_channels contains unexpected channels: {sorted(extra_active)}")
 
     observed_results: dict[str, str] = {}
-    for channel in ACTIVE_CHANNELS:
+    for channel in required_channels:
         cp = f"{prefix}.active_channels.{channel}"
         entry = active_channels.get(channel)
         if not isinstance(entry, dict):
@@ -278,7 +282,7 @@ def reconcile_release_record(record: Any, repo_root: Path, prefix: str = "releas
         if not isinstance(notes, str) or not notes.strip():
             errors.append(f"{cp}.notes must be a non-empty string")
 
-    if len(observed_results) == len(ACTIVE_CHANNELS):
+    if len(observed_results) == len(required_channels):
         derived = derive_overall_status(observed_results)
         if overall_status != derived:
             errors.append(
@@ -444,7 +448,10 @@ def validate_combined_rehearsal(
     if not isinstance(ch_status, dict):
         errors.append(f"{prefix}.channel_rehearsal_status must be a JSON object")
     else:
-        for ch in ACTIVE_CHANNELS:
+        required_channels = LEGACY_CHANNELS if commit == LEGACY_REHEARSAL_COMMIT else ACTIVE_CHANNELS
+        if set(ch_status) != set(required_channels):
+            errors.append(f"{prefix}.channel_rehearsal_status must contain exactly {required_channels}")
+        for ch in required_channels:
             cp = f"{prefix}.channel_rehearsal_status.{ch}"
             entry = ch_status.get(ch)
             if not isinstance(entry, dict):
@@ -563,6 +570,7 @@ class ReleaseReliabilityTest(unittest.TestCase):
         rec["retired_channels"]["pypi"]["retired_in_commit"] = commit
         if "combined_rehearsal" in payload:
             payload["combined_rehearsal"]["integrated_commit"] = commit
+            del payload["combined_rehearsal"]["channel_rehearsal_status"]["ghcr"]
         return payload
 
     def test_committed_release_reliability_and_recovery_doc_are_valid_and_public_safe(self) -> None:
@@ -595,6 +603,27 @@ class ReleaseReliabilityTest(unittest.TestCase):
             "unknown",
         ):
             self.assertIn(required_marker, doc_text)
+
+    def test_new_releases_require_only_the_native_bundle(self) -> None:
+        repo = self.tmp / "repo"
+        ancestor, _ = _make_git_repo(repo)
+        payload = self._complete_synthetic_payload(ancestor)
+        record = payload["releases"][0]
+        del record["active_channels"]["ghcr"]
+        # Removing the second outcome from a historical release cannot turn it into a success.
+        self.assertTrue(reconcile_release_record(record, repo))
+        record.update(version="0.2.1", tag="v0.2.1")
+        github = record["active_channels"]["github_releases"]
+        github["reference"] = f"https://github.com/{EXPECTED_REPOSITORY}/releases/tag/v0.2.1"
+        for field in ("expected_artifacts", "observed_artifacts"):
+            github[field] = [name.replace("0.1.0", "0.2.1") for name in github[field]]
+        self.assertEqual(reconcile_release_record(record, repo), [])
+        github["observed_artifacts"].remove("SHA256SUMS.txt")
+        self.assertTrue(reconcile_release_record(record, repo))
+        github.update(result="unknown", observed_artifacts=[])
+        self.assertTrue(reconcile_release_record(record, repo))
+        record["overall_status"] = "unknown"
+        self.assertEqual(reconcile_release_record(record, repo), [])
 
     def test_complete_synthetic_release_passes_when_both_active_channels_published(self) -> None:
         repo = self.tmp / "repo"

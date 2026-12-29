@@ -557,7 +557,6 @@ class DocsSiteTests(unittest.TestCase):
             "anvil-state-rs",
             "anvil-rs",
             "SHA256SUMS.txt",
-            "ghcr.io/fakoli/anvil-state-rs",
             "codex",
             "claude-code",
             "pi",
@@ -571,6 +570,17 @@ class DocsSiteTests(unittest.TestCase):
             "scripts/install_smoke.py",
         ):
             self.assertIn(required, install_doc, f"docs/installation.md missing required token {required!r}")
+
+    def test_container_guides_use_local_build_and_omit_ghcr(self) -> None:
+        for guide in (REPO_ROOT / "README.md", DOCS_DIR / "installation.md", DOCS_DIR / "container-deployment.md"):
+            with self.subTest(guide=guide):
+                text = guide.read_text(encoding="utf-8")
+                self.assertIn("docker build -t anvil-rs:local .", text)
+                self.assertIn("docker run --rm --read-only --network none anvil-rs:local --version", text)
+                self.assertNotIn("ghcr.io", text)
+                self.assertNotIn("docker pull", text)
+        deployment = (DOCS_DIR / "container-deployment.md").read_text(encoding="utf-8")
+        self.assertIn("docker compose -f deploy/compose.yml up -d --pull never", deployment)
 
     def test_homepage_and_installation_expose_all_three_os_installers(self) -> None:
         index_md = (DOCS_DIR / "index.md").read_text(encoding="utf-8")

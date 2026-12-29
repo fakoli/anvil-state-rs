@@ -27,7 +27,7 @@ from typing import Any
 REPO_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_MANIFEST_PATH = REPO_ROOT / "packaging" / "retirement" / "manifest.json"
 
-REQUIRED_INSTALL_CHANNELS = ("install_sh", "install_ps1", "ghcr_image")
+REQUIRED_INSTALL_CHANNELS = ("install_sh", "install_ps1")
 REQUIRED_VIEWPORTS = ("1280x800", "390x844")
 MIN_CLEAN_OPERATION_DAYS = 14
 
@@ -43,8 +43,7 @@ FORBIDDEN_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("GitHub personal token", re.compile(r"\b(?:ghp_|github_pat_)[A-Za-z0-9_]+\b")),
     ("PyPI API token", re.compile(r"\bpypi-AgE[A-Za-z0-9_-]{20,}\b")),
     ("private key material", re.compile(r"BEGIN [A-Z ]*PRIVATE KEY")),
-    ("unpinned GHCR :latest tag", re.compile(r"ghcr\.io/fakoli/anvil-state-rs:latest\b")),
-    ("non-existent GHCR :v0.1.0 tag", re.compile(r"ghcr\.io/fakoli/anvil-state-rs:v0\.1\.0\b")),
+    ("retired GHCR image", re.compile(r"ghcr\.io/fakoli/anvil-state-rs\b", re.IGNORECASE)),
 )
 
 
@@ -200,6 +199,8 @@ def verify_bundle(
     if not isinstance(manifest, dict):
         return ["manifest root must be a JSON object"]
 
+    errors.extend(_scan_text_hygiene("manifest.json", manifest_text))
+
     # 1. Human approval boundary invariants.
     if manifest.get("human_approval_required") is not True:
         errors.append("manifest must set human_approval_required=true")
@@ -265,7 +266,7 @@ def verify_bundle(
             ".claude-plugin/marketplace.json",
             "docs/index.md",
             "https://github.com/fakoli/anvil-state-rs",
-            "ghcr.io/fakoli/anvil-state-rs:vX.Y.Z",
+            "https://github.com/fakoli/anvil-state-rs/blob/main/docs/container-deployment.md",
         ):
             if needle not in py_text:
                 errors.append(f"fakoli/anvil retirement patch missing required content: {needle}")
@@ -278,7 +279,7 @@ def verify_bundle(
             "no authority",
             "install.sh",
             "install.ps1",
-            "ghcr.io/fakoli/anvil-state-rs:vX.Y.Z",
+            "container-deployment.md",
             "14",
             "rollback",
             "getting-started/",
