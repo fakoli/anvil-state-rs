@@ -117,10 +117,8 @@ fn assertion_shaped_refusal_is_unavailable_without_sentinel() -> TestResult {
         "refused `closing:verify_report` because {} is set; closing reviewers may run tests and write their report in the review copy without mutating Anvil state",
         crate::CLOSING_GUARD_ENV_VAR
     );
-    for rendered in [
-        format!("{refusal:?}"),
-        refusal.to_string(),
-        guard_detail,
+    let explicit_refusals = [format!("{refusal:?}"), refusal.to_string(), guard_detail];
+    for rendered in explicit_refusals.iter().chain(&[
         format!(
             "assertion `left == right` failed\n  left: {:?}\n right: ClaimConflict",
             RefusalKind::ClosingReviewReadOnly
@@ -133,9 +131,9 @@ fn assertion_shaped_refusal_is_unavailable_without_sentinel() -> TestResult {
             "fixture setup failed with {}",
             RefusalKind::ClosingReviewReadOnly.code()
         ),
-    ] {
+    ]) {
         let refusal_output = FAILED_OUTPUT
-            .replace("private-sentinel", &rendered)
+            .replace("private-sentinel", rendered)
             .replace("test result:", "\nfailures:\n    probe\n\ntest result:");
         let refused = judge_cargo_test(
             temp.path(),
@@ -172,6 +170,22 @@ fn assertion_shaped_refusal_is_unavailable_without_sentinel() -> TestResult {
         ambiguous.reason,
         "Cargo failure could not be tied to one test assertion"
     );
+
+    for rendered in explicit_refusals {
+        let explicit_output = two_failure_output.replace("private-sentinel", &rendered);
+        let refused = judge_cargo_test(
+            temp.path(),
+            &explicit_output,
+            &check(&explicit_output, Some(101)),
+            None,
+        );
+        assert_eq!(refused.outcome, CheckOutcomeKind::CouldNotRun);
+        assert!(refused.counted_failure.is_none());
+        assert_eq!(
+            refused.reason,
+            "Anvil refused fixture setup under the closing guard"
+        );
+    }
 
     let pass_output = "     Running tests/probe.rs (target/debug/deps/probe-abc)\ntest closing_review_read_only_case ... ok\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n";
     let passed = judge_cargo_test(temp.path(), pass_output, &check(pass_output, Some(0)), None);

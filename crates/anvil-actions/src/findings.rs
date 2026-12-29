@@ -1047,7 +1047,7 @@ fn cargo_assertion(checkout: &Path, output: &str) -> Option<CountedFailure> {
     })
 }
 
-fn cargo_closing_guard_refusal(output: &str) -> bool {
+fn cargo_closing_guard_refusal(output: &str, failed: Option<u64>) -> bool {
     let kind = RefusalKind::ClosingReviewReadOnly;
     if output.contains("kind: ClosingReviewReadOnly")
         || output.contains(kind.message())
@@ -1057,6 +1057,11 @@ fn cargo_closing_guard_refusal(output: &str) -> bool {
         ))
     {
         return true;
+    }
+    // Full refusals remain diagnostic across tests. A bare word in a
+    // multi-failure panic block could just be another test's name.
+    if failed.is_some_and(|count| count > 1) {
+        return false;
     }
     let Some((_, panic)) = output.split_once(" panicked at ") else {
         return false;
@@ -1110,11 +1115,7 @@ fn judge_cargo_test(
     if check.timed_out {
         return unavailable("Cargo test timed out");
     }
-    let ambiguous = || unavailable("Cargo failure could not be tied to one test assertion");
-    if failed.is_some_and(|failed| failed > 1) {
-        return ambiguous();
-    }
-    if cargo_closing_guard_refusal(output) {
+    if cargo_closing_guard_refusal(output, failed) {
         return unavailable("Anvil refused fixture setup under the closing guard");
     }
     if matches!(check.exit_code, Some(126 | 127 | 9009)) {
@@ -1164,7 +1165,7 @@ fn judge_cargo_test(
     if failed.unwrap_or(0) == 0 {
         return unavailable("Cargo test failed to compile or exited without a counted failure");
     }
-    ambiguous()
+    unavailable("Cargo failure could not be tied to one test assertion")
 }
 
 fn execute_counted_test_once(
