@@ -341,7 +341,7 @@ fn retained_cargo_identity_accepts_current_and_legacy_forms() {
 #[test]
 fn historical_cargo_identity_requires_matching_proof_pair() -> TestResult {
     let command = "cargo test --test probe";
-    let commit = "original-commit";
+    let commit = "0123456789abcdef0123456789abcdef01234567";
     let first = anvil_store::ClosingFindingTestView {
         seq: 1,
         review_id: "review-fixture".to_owned(),
@@ -367,11 +367,16 @@ fn historical_cargo_identity_requires_matching_proof_pair() -> TestResult {
     assert!(identity(&[]).is_err());
     assert!(identity(&runs[..1]).is_err());
     assert_eq!(identity(&runs)?, None);
+    runs[1].commit_sha = commit.to_ascii_uppercase();
+    assert_eq!(identity(&runs)?, None);
     let digest = sha256_hex(b"tests/probe.rs\0probe");
     runs[0].output_extract = format!("Cargo assertion, test SHA-256 {digest}");
     assert!(identity(&runs).is_err());
     runs[1].output_extract = format!("Isolated Cargo assertion, test SHA-256 {digest}");
     assert_eq!(identity(&runs)?.as_deref(), Some(digest.as_str()));
+    runs[1].commit_sha = commit.to_ascii_uppercase().replacen('A', "B", 1);
+    assert!(identity(&runs).is_err());
+    runs[1].commit_sha = commit.to_ascii_uppercase();
     assert!(super::historical_cargo_identity(&runs, command, "other").is_err());
     assert!(super::historical_cargo_identity(&runs, "other", commit).is_err());
     runs[1].output_extract = format!("Cargo assertion, test SHA-256 {}", sha256_hex(b"other"));
