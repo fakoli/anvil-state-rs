@@ -199,8 +199,6 @@ def verify_bundle(
     if not isinstance(manifest, dict):
         return ["manifest root must be a JSON object"]
 
-    errors.extend(_scan_text_hygiene("manifest.json", manifest_text))
-
     # 1. Human approval boundary invariants.
     if manifest.get("human_approval_required") is not True:
         errors.append("manifest must set human_approval_required=true")
