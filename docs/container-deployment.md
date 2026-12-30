@@ -1,21 +1,23 @@
 # Container Deployment Guide (`anvil-rs web`)
 
-Anvil State RS ships a hardened, multi-architecture (`linux/amd64`, `linux/arm64`) single-binary OCI image containing `anvil-rs` and the embedded Web Workbench (`apps/web/dist/`). The runtime stage is built on digest-pinned `debian:trixie-slim` with only `git` and `ca-certificates`—zero Node.js, Python, build toolchains, agent CLIs, or operator credentials.
+Build `anvil-rs` and the embedded Web Workbench locally from the repository’s [Dockerfile](https://github.com/fakoli/anvil-state-rs/blob/main/Dockerfile). Releases do not publish container images. The Dockerfile supports `linux/amd64` and `linux/arm64` and uses a digest-pinned Debian runtime with Git and CA certificates.
 
 ## Quick Start (Read-Only Default)
 
-Build the image locally and launch the hardened Compose stack:
+If you already have a checkout, start at `docker build` in the repository root.
 
 ```bash
+git clone https://github.com/fakoli/anvil-state-rs.git
+cd anvil-state-rs
 docker build -t anvil-rs:local .
-mkdir -p deploy/workspaces
-docker compose -f deploy/compose.yml up -d
+docker run --rm --read-only --network none anvil-rs:local --version
 ```
 
-To pull a published multi-architecture image from GitHub Container Registry instead of building locally, substitute a published release tag (`vX.Y.Z` or `X.Y.Z`, published starting after `v0.1.0`):
+Start the Workbench with the image you just built. Repeat the build after changing revisions.
 
 ```bash
-docker pull ghcr.io/fakoli/anvil-state-rs:vX.Y.Z
+mkdir -p deploy/workspaces
+docker compose -f deploy/compose.yml up -d --pull never
 ```
 
 Verify container health and open the Workbench at `http://127.0.0.1:8780`:
@@ -150,31 +152,31 @@ A `healthy` container status (`docker compose -f deploy/compose.yml ps`), exit `
 
 ## Reproducible Container Qualification & Acceptance
 
-Run the zero-dependency Python qualification harness to verify hardened runtime behavior with zero host mounts (`--read-only`, non-root `10001:10001`, `cap_drop=ALL`, `no-new-privileges`, loopback-only publishing, built-in `healthcheck`, strict CSP, `/api/v2/catalog`, `/api/v2/events` SSE framing, `/etc` browse-root confinement, and graceful `SIGTERM` cleanup with `0` lingering containers):
+Pull requests run the container smoke test. You can run it locally with Python 3. The additional architecture measurements are optional. The smoke test verifies runtime behavior with zero host mounts (`--read-only`, non-root `10001:10001`, `cap_drop=ALL`, `no-new-privileges`, loopback-only publishing, built-in `healthcheck`, strict CSP, `/api/v2/catalog`, `/api/v2/events` SSE framing, `/etc` browse-root confinement, and graceful `SIGTERM` cleanup with `0` lingering containers):
 
 ```bash
 # Default PR / local hardened runtime smoke (builds image, zero host mounts, 0 lingering containers)
 python3 scripts/container_acceptance.py
 
-# Native architecture measurement (20 PID-1 starts, 100 snapshot reads, 30s warm RSS, compressed layer sum)
+# Optional measurement on an amd64 host. Use qualification-arm64.json on arm64.
 python3 scripts/container_acceptance.py \
   --qualify \
-  --image anvil-rs:release-amd64 \
+  --image anvil-rs:local \
   --skip-build \
   --report-out artifacts/qualification-amd64.json
 
-# Multi-architecture release qualification gate (requires passing native linux/amd64 + linux/arm64 reports)
+# Multi-architecture qualification gate (requires passing native linux/amd64 + linux/arm64 reports)
 python3 scripts/container_acceptance.py \
   --qualify \
   --reports artifacts/qualification-amd64.json artifacts/qualification-arm64.json
 ```
 
-Release qualification enforces all thresholds fail-closed against the committed synthetic fixture (one enrolled repository, one minimal PRD, zero tasks) without silently relaxing any claim:
+Qualification enforces all thresholds fail-closed against the committed synthetic fixture (one enrolled repository, one minimal PRD, zero tasks) without silently relaxing any claim:
 
 | Metric | Threshold | Notes |
 | --- | --- | --- |
 | Architectures | `linux/amd64` + `linux/arm64` | Both must pass native runtime smoke and measurements; emulated smoke cannot satisfy performance claims. |
 | Compressed layer sum | `<= 60 MiB` | Breached size or missing/stale image or fixture digest exits non-zero. |
 | Idle / warm process RSS | `<= 32 MiB` | Sampled for 30 seconds after 100 snapshot reads. |
-| Startup-to-health p95 | `<= 250 ms` | Measured across 20 PID-1 starts to first HTTP 200 `/api/v2/healthz` (excluding image build/pull). |
+| Startup-to-health p95 | `<= 250 ms` | Measured across 20 PID-1 starts to first HTTP 200 `/api/v2/healthz` (excluding image build time). |
 | Lingering containers | `0` | Verified after both pass and failure. |

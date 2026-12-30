@@ -2,8 +2,8 @@
 
 //! TDD suite verifying Cargo & installer-script packaging metadata, CI
 //! dependency/feature guards (`.github/workflows/ci.yml`), and cross-OS release
-//! workflow security, checksum verification, signing readiness hooks, and GHCR
-//! container publishing (`.github/workflows/release.yml`).
+//! workflow security, checksum verification, signing readiness hooks, and native
+//! archive publishing (`.github/workflows/release.yml`).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -620,6 +620,23 @@ fn release_workflow_enforces_cross_os_packaging_audit_checksums_and_signing_hook
         .and_then(Value::as_object)
         .expect("release.yml must define jobs");
 
+    // Only the six native jobs checked below may run. Docker smoke belongs in PR CI.
+    assert_eq!(jobs.len(), 6, "unexpected release job");
+    for (name, job) in jobs {
+        let steps = job["steps"].as_array().expect("release job steps");
+        for step in steps {
+            let action = step["uses"].as_str().unwrap_or_default();
+            if action.starts_with("actions/checkout@") {
+                assert_eq!(
+                    step["with"]["persist-credentials"], false,
+                    "release.yml job {name} must disable checkout credentials"
+                );
+            }
+            assert!(!action.starts_with("docker/"), "Docker action in {name}");
+            assert!(step["with"].get("push-to-registry").is_none());
+        }
+    }
+
     // 1. Preflight job: quality, audit, dependency guards, version parity, read-only permissions.
     let preflight = jobs
         .get("preflight")
@@ -810,7 +827,7 @@ fn release_workflow_enforces_cross_os_packaging_audit_checksums_and_signing_hook
                     .and_then(Value::as_str)
                     == Some("binary-*")
         }),
-        "package-and-attest must download only pattern: binary-* so container-qualify artifacts never enter GitHub Releases"
+        "package-and-attest must download only pattern: binary-* so unrelated artifacts never enter GitHub Releases"
     );
     let attest_perms = attest
         .get("permissions")
@@ -860,31 +877,11 @@ fn release_workflow_enforces_cross_os_packaging_audit_checksums_and_signing_hook
         "package-and-attest must invoke actions/attest-build-provenance without *.whl subjects"
     );
 
-    // 5. GitHub Release publish job: strictly tag-gated, contents: write only, gated on both channels.
+    // 5. GitHub Release publish job: strictly tag-gated, contents: write only.
     let gh_rel = jobs
         .get("publish-github-release")
         .expect("release.yml must define publish-github-release job");
     assert_needs_contains(gh_rel, "package-and-attest", "publish-github-release");
-    assert_needs_contains(gh_rel, "verify-container-handoff", "publish-github-release");
-
-    // 5b. Non-publishing container handoff verification job: read-only, runs on tags and workflow_dispatch.
-    let handoff = jobs
-        .get("verify-container-handoff")
-        .expect("release.yml must define verify-container-handoff job");
-    assert!(
-        handoff.get("permissions").is_none(),
-        "verify-container-handoff must inherit read-only top-level permissions"
-    );
-    assert_needs_contains(handoff, "preflight", "verify-container-handoff");
-    assert_needs_contains(handoff, "container-qualify", "verify-container-handoff");
-    let handoff_if = handoff
-        .get("if")
-        .and_then(Value::as_str)
-        .expect("verify-container-handoff must declare a skip-tolerant if guard");
-    assert!(
-        !handoff_if.contains("refs/tags/v"),
-        "verify-container-handoff must also run on non-publishing workflow_dispatch rehearsals: {handoff_if}"
-    );
     let gh_if = gh_rel
         .get("if")
         .and_then(Value::as_str)
@@ -2631,9 +2628,7 @@ fn validate_ci_container_smoke_policy(ci_raw: &str) -> Result<(), String> {
         }
     }
 
-    // 5. Dedicated `container-smoke` job (`Container Image & Smoke`) runs compose validation,
-    //    acceptance unit tests, live `python3 scripts/container_acceptance.py`, and `if: always()`
-    //    lingering-container verification.
+    // Offline tests run on both events. Only pull requests need Docker.
     let smoke_job = jobs
         .get("container-smoke")
         .ok_or_else(|| "ci.yml must define a dedicated `container-smoke` job".to_owned())?;
@@ -2642,41 +2637,43 @@ fn validate_ci_container_smoke_policy(ci_raw: &str) -> Result<(), String> {
             "ci.yml `container-smoke` job name must be `Container Image & Smoke`".to_owned(),
         );
     }
-    let smoke_runs: String = runs
-        .iter()
-        .filter(|(j, _, _)| j == "container-smoke")
-        .map(|(_, _, s)| s.as_str())
-        .collect::<Vec<_>>()
-        .join("\n");
-    for required_cmd in [
-        "docker compose -f deploy/compose.yml config",
-        "docker compose -f deploy/compose.yml -f deploy/compose.proxy.yml config",
-        "container_acceptance_test.py",
-        "python3 scripts/container_acceptance.py",
-    ] {
-        if !smoke_runs.contains(required_cmd) {
-            return Err(format!(
-                "ci.yml `container-smoke` job must run `{required_cmd}`"
-            ));
-        }
+    if smoke_job.get("if").is_some() {
+        return Err("ci.yml must keep offline checks on pushes to main".to_owned());
     }
-
     let smoke_steps = smoke_job
         .get("steps")
         .and_then(Value::as_array)
         .ok_or_else(|| "ci.yml `container-smoke` must declare steps".to_owned())?;
-    let has_always_cleanup_guard = smoke_steps.iter().any(|step| {
-        step.get("if").and_then(Value::as_str) == Some("always()")
-            && step
-                .get("run")
-                .and_then(Value::as_str)
-                .is_some_and(|r| r.contains("anvil.acceptance.run") && r.contains("docker ps -a"))
-    });
-    if !has_always_cleanup_guard {
-        return Err(
-            "ci.yml `container-smoke` must include an `if: always()` lingering-container verification step"
-                .to_owned(),
-        );
+    let pull_request = Some("github.event_name == 'pull_request'");
+    let cleanup = Some("always() && github.event_name == 'pull_request'");
+    for (command, guard) in [
+        ("container_acceptance_test.py", None),
+        ("release_image_test.py", None),
+        ("release_gate_test.py", None),
+        ("docker compose -f deploy/compose.yml config", pull_request),
+        (
+            "docker compose -f deploy/compose.yml -f deploy/compose.proxy.yml config",
+            pull_request,
+        ),
+        ("python3 scripts/container_acceptance.py", pull_request),
+        (
+            "docker ps -a --filter 'label=anvil.acceptance.run'",
+            cleanup,
+        ),
+    ] {
+        if !smoke_steps.iter().any(|step| {
+            step["run"]
+                .as_str()
+                .is_some_and(|run| run.contains(command))
+                && step
+                    .get("if")
+                    .map(|value| value.as_str().unwrap_or_default())
+                    == guard
+        }) {
+            return Err(format!(
+                "ci.yml `container-smoke` must run `{command}` with guard {guard:?}"
+            ));
+        }
     }
 
     Ok(())
@@ -2753,6 +2750,14 @@ fn packaging_tdd_ci_container_smoke_policy_and_negative_mutations() {
         "removing container_acceptance.py from container-smoke must fail CI policy audit"
     );
 
+    let docker_on_main = ci_raw.replace("if: github.event_name == 'pull_request'", "if: success()");
+    assert!(validate_ci_container_smoke_policy(&docker_on_main).is_err());
+    let skipped_offline = ci_raw.replace(
+        "      - name: Run container qualification unit tests",
+        "      - name: Run container qualification unit tests\n        if: github.event_name == 'pull_request'",
+    );
+    assert!(validate_ci_container_smoke_policy(&skipped_offline).is_err());
+
     // Negative mutation 5: removing `if: always()` lingering-container check must fail the audit.
     let missing_always = ci_raw.replace("if: always()", "if: success()");
     assert!(
@@ -2769,468 +2774,6 @@ fn packaging_tdd_ci_container_smoke_policy_and_negative_mutations() {
         validate_ci_container_smoke_policy(&with_push).is_err(),
         "adding docker push to PR CI must fail CI policy audit"
     );
-}
-
-fn validate_release_container_publish_policy(release_raw: &str) -> Result<(), String> {
-    if release_raw.contains('\t') {
-        return Err("release.yml must not contain raw tab indentation".to_owned());
-    }
-    let doc: Value = serde_saphyr::from_str(release_raw)
-        .map_err(|e| format!("release.yml is not valid YAML 1.2: {e}"))?;
-
-    // 1. Top-level permissions must remain strictly read-only (`contents: read` only, zero `packages: write`).
-    let perms = doc
-        .get("permissions")
-        .and_then(Value::as_object)
-        .ok_or_else(|| "release.yml must declare top-level permissions".to_owned())?;
-    if perms.len() != 1 || perms.get("contents").and_then(Value::as_str) != Some("read") {
-        return Err(format!(
-            "release.yml top-level permissions must be strictly contents: read (got {perms:?})"
-        ));
-    }
-
-    let jobs = doc
-        .get("jobs")
-        .and_then(Value::as_object)
-        .ok_or_else(|| "release.yml must declare top-level jobs".to_owned())?;
-
-    // 2. Only `publish-container` may request `packages: write`; every checkout enforces persist-credentials: false.
-    for (job_name, job_val) in jobs {
-        let has_pkg_write = job_val
-            .get("permissions")
-            .and_then(Value::as_object)
-            .and_then(|p| p.get("packages"))
-            .and_then(Value::as_str)
-            == Some("write");
-        if has_pkg_write && job_name != "publish-container" {
-            return Err(format!(
-                "release.yml job `{job_name}` must not hold `packages: write` (confined to publish-container)"
-            ));
-        }
-        if let Some(steps) = job_val.get("steps").and_then(Value::as_array) {
-            for step in steps {
-                if step
-                    .get("uses")
-                    .and_then(Value::as_str)
-                    .is_some_and(|u| u.starts_with("actions/checkout@"))
-                    && step
-                        .get("with")
-                        .and_then(|w| w.get("persist-credentials"))
-                        .and_then(Value::as_bool)
-                        != Some(false)
-                {
-                    return Err(format!(
-                        "release.yml job `{job_name}` checkout must set persist-credentials: false"
-                    ));
-                }
-            }
-        }
-    }
-
-    // 3. `container-qualify` runs natively on both `linux/amd64` and `linux/arm64` without `packages: write`.
-    let qualify = jobs
-        .get("container-qualify")
-        .ok_or_else(|| "release.yml must define `container-qualify` job".to_owned())?;
-    if qualify.get("permissions").is_some() {
-        return Err("`container-qualify` must inherit read-only permissions".to_owned());
-    }
-    let qualify_matrix = serde_json::to_string(
-        qualify
-            .get("strategy")
-            .and_then(|s| s.get("matrix"))
-            .ok_or_else(|| "`container-qualify` must define strategy.matrix".to_owned())?,
-    )
-    .map_err(|e| format!("failed to serialize container-qualify matrix: {e}"))?;
-    for required in [
-        "ubuntu-latest",
-        "ubuntu-24.04-arm",
-        "linux/amd64",
-        "linux/arm64",
-    ] {
-        if !qualify_matrix.contains(required) {
-            return Err(format!(
-                "`container-qualify` matrix must include `{required}`"
-            ));
-        }
-    }
-
-    let runs = collect_all_run_scripts(&doc);
-    for (job, step, script) in &runs {
-        if script.contains("${{") {
-            return Err(format!(
-                "release.yml {job}/{step} must not interpolate GitHub expressions in run: scripts"
-            ));
-        }
-    }
-    let qualify_runs: String = runs
-        .iter()
-        .filter(|(j, _, _)| j == "container-qualify")
-        .map(|(_, _, s)| s.as_str())
-        .collect::<Vec<_>>()
-        .join("\n");
-    for required in [
-        "scripts/container_acceptance.py",
-        "--qualify",
-        "--print-digest",
-        "docker save",
-        "anvil.acceptance.run",
-    ] {
-        if !qualify_runs.contains(required) {
-            return Err(format!(
-                "`container-qualify` must execute `{required}` to capture exact qualified artifacts"
-            ));
-        }
-    }
-    if qualify_runs.contains("{{.Id}}") {
-        return Err(
-            "`container-qualify` must use `scripts/container_acceptance.py --print-digest`, not {{.Id}}"
-                .to_owned(),
-        );
-    }
-
-    // 4. `publish-container` is strictly release-tag-gated, confines `packages: write`, loads exact
-    //    artifacts (no post-check rebuild), runs qualification gate BEFORE registry login/push,
-    //    and publishes both platforms under versioned tags.
-    let publish = jobs
-        .get("publish-container")
-        .ok_or_else(|| "release.yml must define `publish-container` job".to_owned())?;
-    let pub_needs = publish
-        .get("needs")
-        .and_then(Value::as_array)
-        .ok_or_else(|| "`publish-container` must declare needs array".to_owned())?;
-    for req_need in [
-        "preflight",
-        "macos-preflight",
-        "windows-preflight",
-        "package-and-attest",
-        "container-qualify",
-        "verify-container-handoff",
-    ] {
-        if !pub_needs.iter().any(|v| v.as_str() == Some(req_need)) {
-            return Err(format!("`publish-container` must depend on `{req_need}`"));
-        }
-    }
-    let pub_if = publish
-        .get("if")
-        .and_then(Value::as_str)
-        .ok_or_else(|| "`publish-container` must declare a release-tag `if:` gate".to_owned())?;
-    if !pub_if.contains("github.event_name == 'push'")
-        || !pub_if.contains("startsWith(github.ref, 'refs/tags/v')")
-    {
-        return Err(format!(
-            "`publish-container` must be strictly gated to v* tag pushes (got `{pub_if}`)"
-        ));
-    }
-    let pub_perms = publish
-        .get("permissions")
-        .and_then(Value::as_object)
-        .ok_or_else(|| "`publish-container` must declare explicit permissions".to_owned())?;
-    if pub_perms.get("packages").and_then(Value::as_str) != Some("write")
-        || pub_perms.get("contents").and_then(Value::as_str) != Some("read")
-    {
-        return Err(format!(
-            "`publish-container` permissions must grant contents: read and packages: write (got {pub_perms:?})"
-        ));
-    }
-
-    let pub_steps = publish
-        .get("steps")
-        .and_then(Value::as_array)
-        .ok_or_else(|| "`publish-container` must declare steps".to_owned())?;
-    let mut gate_idx: Option<usize> = None;
-    let mut login_idx: Option<usize> = None;
-    let mut push_idx: Option<usize> = None;
-    for (idx, step) in pub_steps.iter().enumerate() {
-        if let Some(uses) = step.get("uses").and_then(Value::as_str)
-            && uses.starts_with("docker/login-action@")
-        {
-            login_idx = Some(idx);
-        }
-        if let Some(run) = step.get("run").and_then(Value::as_str) {
-            if run.contains("docker build ") || run.contains("docker buildx build") {
-                return Err(
-                    "`publish-container` must never rebuild images after qualification (`docker build` forbidden)"
-                        .to_owned(),
-                );
-            }
-            if run.contains("scripts/container_acceptance.py")
-                && run.contains("--mode verify-handoff")
-                && run.contains("--handoff-dir container-qualify")
-                && run.contains("--expected-git-sha")
-                && !run.contains("{{.Id}}")
-            {
-                gate_idx = Some(idx);
-            }
-            if run.contains("docker push")
-                && run.contains("docker buildx imagetools create")
-                && run.contains("linux/amd64")
-                && run.contains("linux/arm64")
-            {
-                push_idx = Some(idx);
-            }
-        }
-    }
-    let (Some(g), Some(l), Some(p)) = (gate_idx, login_idx, push_idx) else {
-        return Err(format!(
-            "`publish-container` missing ordered gate/login/push steps (gate={gate_idx:?}, login={login_idx:?}, push={push_idx:?})"
-        ));
-    };
-    if !(g < l && l < p) {
-        return Err(format!(
-            "`publish-container` must run qualification gate before registry login and push (gate={g}, login={l}, push={p})"
-        ));
-    }
-
-    Ok(())
-}
-
-#[allow(clippy::too_many_arguments)]
-fn synthetic_qualify_report(
-    arch: &str,
-    git_sha: &str,
-    image_digest: &str,
-    fixture_digest: &str,
-    native: bool,
-    compressed_bytes: u64,
-    rss_mib: f64,
-    startup_ms: f64,
-) -> Value {
-    let starts: Vec<f64> = vec![startup_ms; 20];
-    let rss_samples: Vec<f64> = vec![rss_mib; 30];
-    serde_json::json!({
-        "schema_version": 1,
-        "mode": "measure",
-        "architecture": arch,
-        "native": native,
-        "emulated": !native,
-        "git_sha": git_sha,
-        "image_ref": format!("anvil-rs:qualify-{arch}"),
-        "image_digest": image_digest,
-        "fixture_digest": fixture_digest,
-        "compressed_size_bytes": compressed_bytes,
-        "compressed_size_mib": (compressed_bytes as f64) / (1024.0 * 1024.0),
-        "runner": { "os": "Linux", "machine": arch },
-        "smoke": { "passed": true, "lingering_containers": 0 },
-        "lingering_containers": 0,
-        "measurements": {
-            "compressed_size_bytes": compressed_bytes,
-            "compressed_size_mib": (compressed_bytes as f64) / (1024.0 * 1024.0),
-            "startup_samples_ms": starts,
-            "startup_p95_ms": startup_ms,
-            "snapshot_reads": 100,
-            "rss_duration_secs": 30,
-            "rss_samples_mib": rss_samples,
-            "warm_rss_max_mib": rss_mib,
-        },
-        "passed": true,
-    })
-}
-
-#[test]
-fn packaging_tdd_release_container_publish_policy_and_gating_simulation() {
-    let root = repo_root();
-    let release_raw = fs::read_to_string(root.join(".github/workflows/release.yml"))
-        .expect(".github/workflows/release.yml must exist")
-        .replace("\r\n", "\n");
-
-    // 1. Live release.yml must satisfy all release-only multi-arch container publishing guards.
-    validate_release_container_publish_policy(&release_raw)
-        .unwrap_or_else(|e| panic!("release.yml failed container publish policy audit: {e}"));
-
-    // 2. Negative mutation checks on release.yml.
-    let top_pkg_write = release_raw.replacen(
-        "permissions:\n  contents: read",
-        "permissions:\n  contents: read\n  packages: write",
-        1,
-    );
-    assert!(
-        validate_release_container_publish_policy(&top_pkg_write).is_err(),
-        "top-level packages: write must fail release publish audit"
-    );
-
-    let ungated_publish = release_raw.replacen(
-        "  publish-container:\n    name: Publish Qualified Multi-Arch Container to GHCR\n    needs: [preflight, macos-preflight, windows-preflight, package-and-attest, container-qualify, verify-container-handoff]\n    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')",
-        "  publish-container:\n    name: Publish Qualified Multi-Arch Container to GHCR\n    needs: [preflight, macos-preflight, windows-preflight, package-and-attest, container-qualify, verify-container-handoff]\n    if: always()",
-        1,
-    );
-    assert!(
-        validate_release_container_publish_policy(&ungated_publish).is_err(),
-        "ungated publish-container job must fail release publish audit"
-    );
-
-    let (before_pub, pub_section) = release_raw
-        .split_once("  publish-container:\n")
-        .expect("release.yml must contain publish-container job");
-    let mutated_pub = pub_section.replacen(
-        "--report-out container-qualify/evaluation.json",
-        "--report-out container-qualify/evaluation.json\n          docker build -t anvil-rs:rebuild .",
-        1,
-    );
-    assert_ne!(
-        mutated_pub, pub_section,
-        "post-rebuild mutation must apply inside publish-container"
-    );
-    let with_post_rebuild = format!("{before_pub}  publish-container:\n{mutated_pub}");
-    assert!(
-        validate_release_container_publish_policy(&with_post_rebuild).is_err(),
-        "post-check docker build inside publish-container must fail release publish audit"
-    );
-
-    let missing_arm64 = release_raw.replace("platform: linux/arm64", "platform: linux/amd64");
-    assert!(
-        validate_release_container_publish_policy(&missing_arm64).is_err(),
-        "missing linux/arm64 in container-qualify must fail release publish audit"
-    );
-
-    // 3. Executable gating simulation against `scripts/container_acceptance.py --qualify --reports ...`
-    //    with a local stub registry manifest directory.
-    let tmp = tempfile::tempdir().expect("create temp dir for release gate simulation");
-    let script = root.join("scripts/container_acceptance.py");
-    let git_sha = "5e4c60e003ec23ca76bad758c375e1cfe704b5fc";
-    let amd64_digest = "sha256:1111111111111111111111111111111111111111111111111111111111111111";
-    let arm64_digest = "sha256:2222222222222222222222222222222222222222222222222222222222222222";
-
-    // Read the canonical fixture digest directly from scripts/container_acceptance.py.
-    let fixture_out = Command::new("python3")
-        .current_dir(&root)
-        .args([
-            "-c",
-            "import scripts.container_acceptance as ca; print(ca.CANONICAL_FIXTURE_DIGEST)",
-        ])
-        .output()
-        .expect("query canonical fixture digest");
-    assert!(fixture_out.status.success(), "query fixture digest failed");
-    let fixture_digest = String::from_utf8_lossy(&fixture_out.stdout)
-        .trim()
-        .to_owned();
-
-    let amd64_path = tmp.path().join("report-amd64.json");
-    let arm64_path = tmp.path().join("report-arm64.json");
-    let stub_registry = tmp.path().join("stub-registry");
-    fs::create_dir_all(&stub_registry).expect("create stub registry dir");
-
-    let run_gate_and_stub_publish =
-        |reports: &[&Path], expected_sha: &str, release_tag: &str| -> (bool, PathBuf) {
-            let mut cmd = Command::new("python3");
-            cmd.current_dir(&root)
-                .arg(&script)
-                .arg("--qualify")
-                .arg("--reports");
-            for r in reports {
-                cmd.arg(r);
-            }
-            cmd.args([
-                "--expected-git-sha",
-                expected_sha,
-                "--expected-image-digest",
-                &format!("linux/amd64={amd64_digest}"),
-                "--expected-image-digest",
-                &format!("linux/arm64={arm64_digest}"),
-            ]);
-            let out = cmd.output().expect("execute qualification gate");
-            let manifest_path = stub_registry.join(format!("{release_tag}.manifest.json"));
-            if out.status.success() {
-                let manifest = serde_json::json!({
-                    "tag": release_tag,
-                    "git_sha": expected_sha,
-                    "platforms": {
-                        "linux/amd64": amd64_digest,
-                        "linux/arm64": arm64_digest,
-                    }
-                });
-                fs::write(
-                    &manifest_path,
-                    serde_json::to_string_pretty(&manifest).expect("serialize stub manifest"),
-                )
-                .expect("write stub manifest");
-            }
-            (out.status.success(), manifest_path)
-        };
-
-    // Case A: Passing native amd64 + arm64 reports publish exact 2-platform manifest.
-    fs::write(
-        &amd64_path,
-        serde_json::to_string_pretty(&synthetic_qualify_report(
-            "linux/amd64",
-            git_sha,
-            amd64_digest,
-            &fixture_digest,
-            true,
-            45 * 1024 * 1024,
-            22.5,
-            95.0,
-        ))
-        .expect("serialize amd64 report"),
-    )
-    .expect("write amd64 report");
-    fs::write(
-        &arm64_path,
-        serde_json::to_string_pretty(&synthetic_qualify_report(
-            "linux/arm64",
-            git_sha,
-            arm64_digest,
-            &fixture_digest,
-            true,
-            44 * 1024 * 1024,
-            21.8,
-            102.0,
-        ))
-        .expect("serialize arm64 report"),
-    )
-    .expect("write arm64 report");
-
-    let (ok, manifest_ok) =
-        run_gate_and_stub_publish(&[&amd64_path, &arm64_path], git_sha, "v0.4.0");
-    assert!(
-        ok,
-        "valid native multi-arch qualification must pass release gate"
-    );
-    let published: Value = serde_json::from_str(
-        &fs::read_to_string(&manifest_ok).expect("published stub manifest must exist"),
-    )
-    .expect("parse stub manifest");
-    assert_eq!(published["platforms"]["linux/amd64"], amd64_digest);
-    assert_eq!(published["platforms"]["linux/arm64"], arm64_digest);
-
-    // Case B: Missing arm64 fails closed with zero manifest written.
-    let (ok_missing, manifest_missing) =
-        run_gate_and_stub_publish(&[&amd64_path], git_sha, "v0.4.0-missing");
-    assert!(!ok_missing, "missing arm64 report must fail release gate");
-    assert!(!manifest_missing.exists());
-
-    // Case C: Stale git_sha fails closed with zero manifest written.
-    let (ok_stale, manifest_stale) = run_gate_and_stub_publish(
-        &[&amd64_path, &arm64_path],
-        "0000000000000000000000000000000000000000",
-        "v0.4.0-stale",
-    );
-    assert!(!ok_stale, "stale git_sha must fail release gate");
-    assert!(!manifest_stale.exists());
-
-    // Case D: Emulated arm64 report or breached size budget fails closed with zero manifest written.
-    let bad_arm64_path = tmp.path().join("report-arm64-bad.json");
-    fs::write(
-        &bad_arm64_path,
-        serde_json::to_string_pretty(&synthetic_qualify_report(
-            "linux/arm64",
-            git_sha,
-            arm64_digest,
-            &fixture_digest,
-            false,
-            75 * 1024 * 1024,
-            21.8,
-            102.0,
-        ))
-        .expect("serialize bad arm64 report"),
-    )
-    .expect("write bad arm64 report");
-    let (ok_bad, manifest_bad) =
-        run_gate_and_stub_publish(&[&amd64_path, &bad_arm64_path], git_sha, "v0.4.0-bad");
-    assert!(
-        !ok_bad,
-        "emulated/oversized arm64 report must fail release gate"
-    );
-    assert!(!manifest_bad.exists());
 }
 
 #[test]

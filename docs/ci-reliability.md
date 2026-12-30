@@ -266,7 +266,6 @@ explicit in [release-reliability.json](release-reliability.json):
 | `macos` | Hosted native CI (`50722467739` / `156517643936`) | `8` (`server_tdd_sse_*` + `server_api_tdd`) | 4 more consecutive clean first-attempt `macos-15` runs needed for a full 5-run review window. |
 | `windows` | Hosted native CI partial (`50722467739` / `156517644121`) | `40` (`33` `anvil-server --lib` + `7` `server_tdd_sse_*`) | `--nocapture` JSON captures still pending in `docs/windows-sse-evidence.json` (Issue #97) and `docs/windows-process-evidence.json` (T006); `qualifies_windows` remains `false`. |
 
-Both active distribution channels (`github_releases` and `ghcr`) remain
-`published: false` in the combined rehearsal record; see
-[release-recovery.md](release-recovery.md) for rollback steps and remaining
-owner-gated decisions.
+The historical rehearsal recorded `published: false` for both `github_releases`
+and `ghcr`. See [release recovery](release-recovery.md) for the current
+native release checks and rollback procedure.

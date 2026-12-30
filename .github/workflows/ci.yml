@@ -452,6 +452,7 @@ jobs:
           persist-credentials: false
 
       - name: Validate Compose templates
+        if: github.event_name == 'pull_request'
         shell: bash
         run: |
           set -euo pipefail
@@ -465,10 +466,11 @@ jobs:
           python3 -m unittest discover -s tests -p release_gate_test.py -v
 
       - name: Run hardened container smoke acceptance
+        if: github.event_name == 'pull_request'
         run: python3 scripts/container_acceptance.py
 
       - name: Verify zero lingering acceptance containers
-        if: always()
+        if: always() && github.event_name == 'pull_request'
         shell: bash
         run: |
           set -euo pipefail
