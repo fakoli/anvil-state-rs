@@ -96,6 +96,8 @@ def _is_git_ancestor(repo_root: Path, commit: str) -> bool:
 
 def derive_overall_status(channel_results: dict[str, str]) -> str:
     """Compute the reconciled overall status from per-channel results without writing state."""
+    if "github_releases" not in channel_results:
+        return "unknown"
     values = channel_results.values()
     if all(v == "published" for v in values):
         return "complete"
@@ -572,6 +574,10 @@ class ReleaseReliabilityTest(unittest.TestCase):
             payload["combined_rehearsal"]["integrated_commit"] = commit
             del payload["combined_rehearsal"]["channel_rehearsal_status"]["ghcr"]
         return payload
+
+    def test_derive_overall_status_requires_github_releases(self) -> None:
+        self.assertEqual(derive_overall_status({}), "unknown")
+        self.assertEqual(derive_overall_status({"ghcr": "published"}), "unknown")
 
     def test_committed_release_reliability_and_recovery_doc_are_valid_and_public_safe(self) -> None:
         raw_json = RELEASE_RELIABILITY_PATH.read_text(encoding="utf-8")
