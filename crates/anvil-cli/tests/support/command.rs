@@ -10,7 +10,7 @@ use serde_json::Value;
 mod environment;
 pub use environment::isolate_cli;
 
-pub fn isolated_command(program: &str, cwd: &Path, home: &Path) -> Command {
+pub fn isolated_command(program: impl AsRef<std::ffi::OsStr>, cwd: &Path, home: &Path) -> Command {
     let mut cmd = Command::new(program);
     isolate_cli(&mut cmd);
     cmd.current_dir(cwd)
