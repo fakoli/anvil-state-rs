@@ -8,90 +8,22 @@ use std::collections::BTreeSet;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::Path;
-use std::process::Command;
 
 use anvil_core::{
-    ActorId, ApprovalAuthority, AttemptClaimSnapshot, AttemptEvidenceSnapshot, AttemptViewInput,
-    ClaimId, ClaimStatus, CommandProof, DiffProof, Event, EventPayload, EvidenceBundle,
-    EvidenceGatePolicy, NOTICES_FILENAME, NoticeInput, NoticeKind, PrdId, PrdStatus, ProjectId,
-    ProofId, TIMELINE_SCHEMA_ID, TIMELINE_SCHEMA_VERSION, TaskId, TaskStatus,
-    TaskStatusChangedData, Timestamp, VerificationContract, record_notice, render_attempt_view,
-    sha256_hex,
+    ApprovalAuthority, AttemptClaimSnapshot, AttemptEvidenceSnapshot, AttemptViewInput, ClaimId,
+    ClaimStatus, CommandProof, DiffProof, Event, EventPayload, EvidenceBundle, EvidenceGatePolicy,
+    NOTICES_FILENAME, NoticeInput, NoticeKind, PrdId, PrdStatus, ProjectId, ProofId,
+    TIMELINE_SCHEMA_ID, TIMELINE_SCHEMA_VERSION, TaskId, TaskStatus, TaskStatusChangedData,
+    Timestamp, VerificationContract, record_notice, render_attempt_view, sha256_hex,
 };
 use anvil_store::{
     AUDIT_LOG_FILENAME, ClaimIdentity, ClaimTaskInput, CreateTaskInput, EVENTS_LOG_FILENAME,
     RecordProgressInput, STATE_DB_FILENAME, Store,
 };
 use serde_json::Value;
-use tempfile::TempDir;
-
-fn anvil_bin() -> &'static str {
-    env!("CARGO_BIN_EXE_anvil-rs")
-}
-
-fn actor(s: &str) -> ActorId {
-    ActorId::new(s).unwrap()
-}
-
-fn ts(iso: &str) -> Timestamp {
-    Timestamp::parse_rfc3339_z(iso).unwrap()
-}
-
-fn init_isolated_git_repo(repo_dir: &Path) {
-    fs::create_dir_all(repo_dir).unwrap();
-    let status = Command::new("git")
-        .args(["init", "-q", "-b", "main"])
-        .current_dir(repo_dir)
-        .status()
-        .unwrap();
-    assert!(status.success(), "git init failed");
-    let _ = Command::new("git")
-        .args(["config", "user.email", "test@example.test"])
-        .current_dir(repo_dir)
-        .status()
-        .unwrap();
-    let _ = Command::new("git")
-        .args(["config", "user.name", "Timeline CLI Test"])
-        .current_dir(repo_dir)
-        .status()
-        .unwrap();
-    fs::write(repo_dir.join("README.md"), "# Timeline CLI Fixture\n").unwrap();
-    let _ = Command::new("git")
-        .args(["add", "README.md"])
-        .current_dir(repo_dir)
-        .status()
-        .unwrap();
-    let commit = Command::new("git")
-        .args(["commit", "-q", "-m", "init"])
-        .current_dir(repo_dir)
-        .status()
-        .unwrap();
-    assert!(commit.success(), "git commit failed");
-}
-
-fn run_cli_isolated(
-    repo_dir: &Path,
-    state_dir: &Path,
-    home_dir: &Path,
-    args: &[&str],
-) -> (bool, String, String) {
-    let mut cmd = Command::new(anvil_bin());
-    cmd.env_clear()
-        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
-        .env("HOME", home_dir)
-        .env("USERPROFILE", home_dir)
-        .arg("--cwd")
-        .arg(repo_dir)
-        .arg("--state-dir")
-        .arg(state_dir)
-        .args(args);
-    let output = cmd.output().unwrap();
-    (
-        output.status.success(),
-        String::from_utf8_lossy(&output.stdout).into_owned(),
-        String::from_utf8_lossy(&output.stderr).into_owned(),
-    )
-}
+#[path = "support/timeline.rs"]
+mod timeline;
+use timeline::{TimelineWorkspace, actor, ts};
 
 fn seed_two_task_fixture(
     state_dir: &Path,
@@ -253,13 +185,8 @@ fn seed_two_task_fixture(
 #[test]
 fn cli_show_timeline_filters_generation_follows_cursor_and_rejects_limit_201_and_wrong_task_cursor()
 {
-    let tmp = TempDir::new().unwrap();
-    let repo_dir = tmp.path().join("repo");
-    let state_dir = tmp.path().join("state");
-    let home_dir = tmp.path().join("home");
-    fs::create_dir_all(&state_dir).unwrap();
-    fs::create_dir_all(&home_dir).unwrap();
-    init_isolated_git_repo(&repo_dir);
+    let workspace = TimelineWorkspace::new();
+    let state_dir = workspace.root.path().join("state");
 
     let (_store, _prd, t1, t2, clm1, clm2, _t0) = seed_two_task_fixture(&state_dir);
 
@@ -285,7 +212,7 @@ fn cli_show_timeline_filters_generation_follows_cursor_and_rejects_limit_201_and
             args.push("--cursor");
             args.push(c.as_str());
         }
-        let (ok, stdout, stderr) = run_cli_isolated(&repo_dir, &state_dir, &home_dir, &args);
+        let (ok, stdout, stderr) = workspace.run(&args);
         assert!(
             ok,
             "show --timeline failed: stdout={stdout} stderr={stderr}"
@@ -333,39 +260,29 @@ fn cli_show_timeline_filters_generation_follows_cursor_and_rejects_limit_201_and
     );
 
     // 2. Text mode renders human-readable timeline & next cursor.
-    let (ok_txt, stdout_txt, stderr_txt) = run_cli_isolated(
-        &repo_dir,
-        &state_dir,
-        &home_dir,
-        &[
-            "show",
-            t1.as_str(),
-            "--timeline",
-            "--generation",
-            "2",
-            "--limit",
-            "2",
-        ],
-    );
+    let (ok_txt, stdout_txt, stderr_txt) = workspace.run(&[
+        "show",
+        t1.as_str(),
+        "--timeline",
+        "--generation",
+        "2",
+        "--limit",
+        "2",
+    ]);
     assert!(ok_txt, "text show --timeline failed: {stderr_txt}");
     assert!(stdout_txt.contains("Timeline for cli-tl:T001"));
     assert!(stdout_txt.contains("[generation=2]"));
     assert!(stdout_txt.contains("Next cursor"));
 
     // 3. `--limit 201` fails with an actionable error mentioning the permitted 1..=200 bound.
-    let (ok_201, stdout_201, stderr_201) = run_cli_isolated(
-        &repo_dir,
-        &state_dir,
-        &home_dir,
-        &[
-            "--json",
-            "show",
-            t1.as_str(),
-            "--timeline",
-            "--limit",
-            "201",
-        ],
-    );
+    let (ok_201, stdout_201, stderr_201) = workspace.run(&[
+        "--json",
+        "show",
+        t1.as_str(),
+        "--timeline",
+        "--limit",
+        "201",
+    ]);
     assert!(!ok_201, "limit 201 must fail");
     let combined_201 = format!("{stdout_201}\n{stderr_201}");
     assert!(
@@ -375,21 +292,16 @@ fn cli_show_timeline_filters_generation_follows_cursor_and_rejects_limit_201_and
 
     // 4. Cursor from T001 passed to T002 fails with an actionable filter-mismatch error.
     let c1 = first_cursor.unwrap();
-    let (ok_wrong, stdout_wrong, stderr_wrong) = run_cli_isolated(
-        &repo_dir,
-        &state_dir,
-        &home_dir,
-        &[
-            "--json",
-            "show",
-            t2.as_str(),
-            "--timeline",
-            "--generation",
-            "2",
-            "--cursor",
-            &c1,
-        ],
-    );
+    let (ok_wrong, stdout_wrong, stderr_wrong) = workspace.run(&[
+        "--json",
+        "show",
+        t2.as_str(),
+        "--timeline",
+        "--generation",
+        "2",
+        "--cursor",
+        &c1,
+    ]);
     assert!(!ok_wrong, "cursor for another task must fail");
     let combined_wrong = format!("{stdout_wrong}\n{stderr_wrong}");
     assert!(
@@ -398,12 +310,7 @@ fn cli_show_timeline_filters_generation_follows_cursor_and_rejects_limit_201_and
     );
 
     // 5. Ordinary `show T001` without `--timeline` preserves existing output format.
-    let (ok_ord, stdout_ord, stderr_ord) = run_cli_isolated(
-        &repo_dir,
-        &state_dir,
-        &home_dir,
-        &["--json", "show", t1.as_str()],
-    );
+    let (ok_ord, stdout_ord, stderr_ord) = workspace.run(&["--json", "show", t1.as_str()]);
     assert!(ok_ord, "ordinary show failed: {stderr_ord}");
     let ord_json: Value = serde_json::from_str(&stdout_ord).unwrap();
     assert_eq!(ord_json["ok"], true);
@@ -413,13 +320,8 @@ fn cli_show_timeline_filters_generation_follows_cursor_and_rejects_limit_201_and
 
 #[test]
 fn legacy_attempt_view_preserves_exact_schema_and_digest_and_neither_path_has_side_effects() {
-    let tmp = TempDir::new().unwrap();
-    let repo_dir = tmp.path().join("repo");
-    let state_dir = tmp.path().join("state");
-    let home_dir = tmp.path().join("home");
-    fs::create_dir_all(&state_dir).unwrap();
-    fs::create_dir_all(&home_dir).unwrap();
-    init_isolated_git_repo(&repo_dir);
+    let workspace = TimelineWorkspace::new();
+    let state_dir = workspace.root.path().join("state");
 
     let (store, _prd, t1, _t2, _clm1, clm2, t0) = seed_two_task_fixture(&state_dir);
     let worker = actor("agent:worker-cli");
@@ -472,12 +374,8 @@ fn legacy_attempt_view_preserves_exact_schema_and_digest_and_neither_path_has_si
     let claim_before = store.get_claim(&clm2).unwrap();
 
     // Run `anvil-rs --json packet <t1> --attempt` via scoped read-only path.
-    let (ok_att, stdout_att, stderr_att) = run_cli_isolated(
-        &repo_dir,
-        &state_dir,
-        &home_dir,
-        &["--json", "packet", t1.as_str(), "--attempt"],
-    );
+    let (ok_att, stdout_att, stderr_att) =
+        workspace.run(&["--json", "packet", t1.as_str(), "--attempt"]);
     assert!(
         ok_att,
         "packet --attempt failed: stdout={stdout_att} stderr={stderr_att}"
@@ -560,12 +458,8 @@ fn legacy_attempt_view_preserves_exact_schema_and_digest_and_neither_path_has_si
     assert_eq!(*cli_attempt, serde_json::to_value(&legacy_view).unwrap());
 
     // Also run `anvil-rs --json show <t1> --timeline`.
-    let (ok_tl, stdout_tl, stderr_tl) = run_cli_isolated(
-        &repo_dir,
-        &state_dir,
-        &home_dir,
-        &["--json", "show", t1.as_str(), "--timeline"],
-    );
+    let (ok_tl, stdout_tl, stderr_tl) =
+        workspace.run(&["--json", "show", t1.as_str(), "--timeline"]);
     assert!(
         ok_tl,
         "show --timeline failed: stdout={stdout_tl} stderr={stderr_tl}"
@@ -613,12 +507,8 @@ fn legacy_attempt_view_preserves_exact_schema_and_digest_and_neither_path_has_si
         f.sync_all().unwrap();
     }
     let stale_events_before = fs::read(&events_path).unwrap();
-    let (ok_stale, stdout_stale, stderr_stale) = run_cli_isolated(
-        &repo_dir,
-        &state_dir,
-        &home_dir,
-        &["--json", "show", t1.as_str(), "--timeline"],
-    );
+    let (ok_stale, stdout_stale, stderr_stale) =
+        workspace.run(&["--json", "show", t1.as_str(), "--timeline"]);
     assert!(!ok_stale, "stale projection must fail closed");
     let combined_stale = format!("{stdout_stale}\n{stderr_stale}");
     assert!(
@@ -637,12 +527,8 @@ fn legacy_attempt_view_preserves_exact_schema_and_digest_and_neither_path_has_si
 
     // F002 regression: `packet --attempt` MUST also fail closed on a stale projection without
     // emitting stale attempt digests or repairing state.
-    let (ok_stale_att, stdout_stale_att, stderr_stale_att) = run_cli_isolated(
-        &repo_dir,
-        &state_dir,
-        &home_dir,
-        &["--json", "packet", t1.as_str(), "--attempt"],
-    );
+    let (ok_stale_att, stdout_stale_att, stderr_stale_att) =
+        workspace.run(&["--json", "packet", t1.as_str(), "--attempt"]);
     assert!(
         !ok_stale_att,
         "stale projection must fail closed on packet --attempt: stdout={stdout_stale_att} stderr={stderr_stale_att}"
@@ -669,13 +555,8 @@ fn legacy_attempt_view_preserves_exact_schema_and_digest_and_neither_path_has_si
 
 #[test]
 fn cli_readonly_scoped_resolution_enforces_multi_prd_ambiguity_aliases_and_prefix_conflicts() {
-    let tmp = TempDir::new().unwrap();
-    let repo_dir = tmp.path().join("repo");
-    let state_dir = tmp.path().join("state");
-    let home_dir = tmp.path().join("home");
-    fs::create_dir_all(&state_dir).unwrap();
-    fs::create_dir_all(&home_dir).unwrap();
-    init_isolated_git_repo(&repo_dir);
+    let workspace = TimelineWorkspace::new();
+    let state_dir = workspace.root.path().join("state");
 
     let t0 = ts("2026-12-20T09:00:00Z");
     let lead = actor("human:lead");
@@ -756,7 +637,7 @@ fn cli_readonly_scoped_resolution_enforces_multi_prd_ambiguity_aliases_and_prefi
         vec!["--json", "show", "T001", "--timeline"],
         vec!["--json", "packet", "T001", "--attempt"],
     ] {
-        let (ok, stdout, stderr) = run_cli_isolated(&repo_dir, &state_dir, &home_dir, &args);
+        let (ok, stdout, stderr) = workspace.run(&args);
         assert!(
             !ok,
             "unscoped bare T001 must be ambiguous for {args:?}: stdout={stdout} stderr={stderr}"
@@ -774,12 +655,8 @@ fn cli_readonly_scoped_resolution_enforces_multi_prd_ambiguity_aliases_and_prefi
         ("PRD-beta", "beta:T001", "PRD-beta"),
         ("default", "T001", "PRD-default"),
     ] {
-        let (ok_tl, stdout_tl, stderr_tl) = run_cli_isolated(
-            &repo_dir,
-            &state_dir,
-            &home_dir,
-            &["--json", "--prd", prd_flag, "show", "T001", "--timeline"],
-        );
+        let (ok_tl, stdout_tl, stderr_tl) =
+            workspace.run(&["--json", "--prd", prd_flag, "show", "T001", "--timeline"]);
         assert!(
             ok_tl,
             "show --timeline with --prd {prd_flag} failed: stdout={stdout_tl} stderr={stderr_tl}"
@@ -788,12 +665,8 @@ fn cli_readonly_scoped_resolution_enforces_multi_prd_ambiguity_aliases_and_prefi
         assert_eq!(env_tl["data"]["task_id"], expected_task);
         assert_eq!(env_tl["data"]["prd_id"], expected_prd);
 
-        let (ok_att, stdout_att, stderr_att) = run_cli_isolated(
-            &repo_dir,
-            &state_dir,
-            &home_dir,
-            &["--json", "--prd", prd_flag, "packet", "T001", "--attempt"],
-        );
+        let (ok_att, stdout_att, stderr_att) =
+            workspace.run(&["--json", "--prd", prd_flag, "packet", "T001", "--attempt"]);
         assert!(
             ok_att,
             "packet --attempt with --prd {prd_flag} failed: stdout={stdout_att} stderr={stderr_att}"
@@ -822,7 +695,7 @@ fn cli_readonly_scoped_resolution_enforces_multi_prd_ambiguity_aliases_and_prefi
             "--attempt",
         ],
     ] {
-        let (ok, stdout, stderr) = run_cli_isolated(&repo_dir, &state_dir, &home_dir, &args);
+        let (ok, stdout, stderr) = workspace.run(&args);
         assert!(
             !ok,
             "conflicting prefix + --prd must fail for {args:?}: stdout={stdout} stderr={stderr}"
