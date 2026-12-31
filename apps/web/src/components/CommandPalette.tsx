@@ -1,3 +1,4 @@
+import { useDialogFocus } from "../hooks/useDialogFocus";
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { KeyboardEvent as ReactKeyboardEvent } from "react";
 
@@ -17,8 +18,8 @@ export interface CommandPaletteProps {
 export function CommandPalette({ open, items, onClose }: CommandPaletteProps) {
   const [query, setQuery] = useState("");
   const [activeIndex, setActiveIndex] = useState(0);
-  const dialogRef = useRef<HTMLDivElement | null>(null);
-  const inputRef = useRef<HTMLInputElement | null>(null);
+  const inputRef = useRef<HTMLInputElement>(null);
+  const dialogRef = useDialogFocus(open, onClose, inputRef);
 
   const filtered = useMemo(() => {
     const trimmed = query.trim().toLowerCase();
@@ -38,16 +39,8 @@ export function CommandPalette({ open, items, onClose }: CommandPaletteProps) {
     if (!open) {
       return;
     }
-    const previousFocus =
-      document.activeElement instanceof HTMLElement ? document.activeElement : null;
     setQuery("");
     setActiveIndex(0);
-    inputRef.current?.focus();
-    return () => {
-      if (previousFocus && previousFocus.isConnected) {
-        previousFocus.focus();
-      }
-    };
   }, [open]);
 
   useEffect(() => {
@@ -55,45 +48,6 @@ export function CommandPalette({ open, items, onClose }: CommandPaletteProps) {
       setActiveIndex(0);
     }
   }, [filtered.length, activeIndex]);
-
-  useEffect(() => {
-    if (!open) {
-      return;
-    }
-    const handleGlobalKey = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        event.preventDefault();
-        onClose();
-        return;
-      }
-      if (event.key === "Tab" && dialogRef.current) {
-        const focusable = Array.from(
-          dialogRef.current.querySelectorAll<HTMLElement>(
-            'button:not(:disabled), input:not(:disabled), [tabindex]:not([tabindex="-1"])',
-          ),
-        );
-        if (focusable.length === 0) {
-          event.preventDefault();
-          return;
-        }
-        const first = focusable[0]!;
-        const last = focusable[focusable.length - 1]!;
-        const active = document.activeElement as HTMLElement | null;
-        if (!active || active === dialogRef.current || !dialogRef.current.contains(active)) {
-          event.preventDefault();
-          (event.shiftKey ? last : first).focus();
-        } else if (event.shiftKey && active === first) {
-          event.preventDefault();
-          last.focus();
-        } else if (!event.shiftKey && active === last) {
-          event.preventDefault();
-          first.focus();
-        }
-      }
-    };
-    window.addEventListener("keydown", handleGlobalKey);
-    return () => window.removeEventListener("keydown", handleGlobalKey);
-  }, [open, onClose]);
 
   if (!open) {
     return null;

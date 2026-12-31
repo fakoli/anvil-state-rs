@@ -13,6 +13,7 @@ import type {
   InboxNoticeItemV2,
   InboxQuestionItemV2,
   InboxResponseV2,
+  InboxTaskItemV2,
   QuestionAnswerOutcomeV2,
   QuestionAnswerRequestV2,
 } from "../api/schema.generated";
@@ -85,6 +86,73 @@ function deduplicateNotices(notices: InboxNoticeItemV2[]): InboxNoticeItemV2[] {
   return Array.from(byCause.values());
 }
 
+type InboxDraft = { value: string; submitting?: boolean; error?: string };
+
+// Keep drafts across filtering and refreshes, including failed submissions.
+function useInboxDrafts(kind: "question" | "finding") {
+  const [drafts, setDrafts] = useState<Record<string, InboxDraft>>({});
+  const inFlight = useRef(new Set<string>());
+
+  function update(key: string, draft: InboxDraft) {
+    setDrafts((prev) => ({ ...prev, [key]: draft }));
+  }
+
+  async function submit(
+    key: string,
+    requiredMessage: string,
+    send: (text: string) => Promise<void>,
+    override?: string,
+  ) {
+    if (inFlight.current.has(key)) return;
+    const value = drafts[key]?.value ?? "";
+    const trimmed = (override ?? value).trim();
+    if (!trimmed) {
+      update(key, { value, error: requiredMessage });
+      return;
+    }
+    inFlight.current.add(key);
+    update(key, { value, submitting: true });
+    try {
+      await send(trimmed);
+      setDrafts((prev) => {
+        const next = { ...prev };
+        delete next[key];
+        return next;
+      });
+    } catch (err) {
+      const answering = kind === "question";
+      const staleCode = answering ? "question_already_answered" : "stale_closing_finding";
+      let error = answering ? "Failed to record answer." : "Failed to record closing finding decision.";
+      if (err instanceof ApiV2ClientError && (err.status === 409 || err.code === staleCode)) {
+        error = `${answering ? "Already answered" : "Stale finding"}: ${err.message}`;
+      } else if (err instanceof Error) {
+        error = err.message;
+      }
+      update(key, { value, error });
+    } finally {
+      inFlight.current.delete(key);
+    }
+  }
+
+  return { drafts, update, submit };
+}
+
+type TaskGroup = "blocked" | "labelled" | "review";
+
+function groupTasks(tasks: InboxTaskItemV2[]): Record<TaskGroup, InboxTaskItemV2[]> {
+  const groups: Record<TaskGroup, InboxTaskItemV2[]> = { blocked: [], labelled: [], review: [] };
+  for (const task of tasks) {
+    if (task.inbox_kind === "blocked" || task.status === "blocked") {
+      groups.blocked.push(task);
+    } else if (task.status !== "needs_review" && (task.inbox_kind === "labelled" || task.labels?.length)) {
+      groups.labelled.push(task);
+    } else {
+      groups.review.push(task);
+    }
+  }
+  return groups;
+}
+
 export function ReviewInbox({
   inbox,
   loading = false,
@@ -95,31 +163,15 @@ export function ReviewInbox({
   onDecideClosingFinding,
   onAnswerQuestion,
 }: ReviewInboxProps) {
-  const [reasonByKey, setReasonByKey] = useState<Record<string, string>>({});
-  const [hostFilter, setHostFilter] = useState<string>("");
-  const [errorByKey, setErrorByKey] = useState<Record<string, string>>({});
-  const [submittingByKey, setSubmittingByKey] = useState<Record<string, boolean>>({});
-  const inFlightKeysRef = useRef<Set<string>>(new Set());
-  const [answerByQuestionKey, setAnswerByQuestionKey] = useState<Record<string, string>>({});
-  const [questionErrorByKey, setQuestionErrorByKey] = useState<Record<string, string>>({});
-  const [questionSubmittingByKey, setQuestionSubmittingByKey] = useState<Record<string, boolean>>({});
+  const reasons = useInboxDrafts("finding");
+  const answers = useInboxDrafts("question");
+  const [hostFilter, setHostFilter] = useState("");
   const [answeredQuestionKeys, setAnsweredQuestionKeys] = useState<Record<string, boolean>>({});
-  const questionInFlightRef = useRef<Set<string>>(new Set());
-  const [answeredBanner, setAnsweredBanner] = useState<{
-    questionId: string;
-    taskId: string;
-    repositoryId: string;
-    prdId: string;
-    decision: QuestionAnswerDecision;
-    reopenedToReady: boolean;
-    followUpTaskId: string | null;
-  } | null>(null);
+  const [answeredBanner, setAnsweredBanner] = useState<QuestionAnswerOutcomeV2 | null>(null);
   const [resolvedBanner, setResolvedBanner] = useState<{
     findingId: string;
     title: string;
-    decision: ClosingDecisionKind;
     taskId: string | null;
-    storedTaskId: string | null;
     repositoryId: string;
     prdId: string;
   } | null>(null);
@@ -159,23 +211,7 @@ export function ReviewInbox({
     !hostFilter || normalizeHostId(hostId) === hostFilter;
 
   const filteredTasks = inbox.tasks.filter((task) => matchesHostFilter(task.host_id));
-  const blockedTasks = filteredTasks.filter(
-    (task) => task.inbox_kind === "blocked" || task.status === "blocked",
-  );
-  const reviewTasks = filteredTasks.filter(
-    (task) =>
-      task.status !== "blocked" &&
-      task.inbox_kind !== "blocked" &&
-      (task.status === "needs_review" ||
-        (task.inbox_kind !== "labelled" && !(task.labels && task.labels.length > 0))),
-  );
-  const labelledTasks = filteredTasks.filter(
-    (task) =>
-      task.status !== "blocked" &&
-      task.inbox_kind !== "blocked" &&
-      task.status !== "needs_review" &&
-      (task.inbox_kind === "labelled" || (task.labels && task.labels.length > 0)),
-  );
+  const { blocked, labelled, review } = groupTasks(filteredTasks);
   const openNotices = deduplicateNotices(inbox.notices ?? []);
   const openQuestions = (inbox.questions ?? []).filter(
     (q) =>
@@ -188,175 +224,128 @@ export function ReviewInbox({
       ? openQuestions.length
       : (inbox.summary.question_count ?? 0);
   const blockedCount = hostFilter
-    ? blockedTasks.length
-    : (inbox.summary.blocked_count ?? blockedTasks.length);
+    ? blocked.length
+    : (inbox.summary.blocked_count ?? blocked.length);
   const labelledCount =
     hostFilter || inbox.tasks.length > 0
-      ? labelledTasks.length
+      ? labelled.length
       : (inbox.summary.labelled_count ?? 0);
-  const reviewCount = hostFilter ? reviewTasks.length : inbox.summary.needs_review_count;
+  const reviewCount = hostFilter ? review.length : inbox.summary.needs_review_count;
   const noticeCount = inbox.notices !== undefined ? openNotices.length : (inbox.summary.notice_count ?? 0);
   const closingFindingCount =
     inbox.closing_findings !== undefined
       ? closingFindings.length
       : (inbox.summary.closing_finding_count ?? 0);
-  const hostFilterEmpty =
-    Boolean(hostFilter) &&
-    openQuestions.length === 0 &&
-    blockedTasks.length === 0 &&
-    labelledTasks.length === 0 &&
-    reviewTasks.length === 0;
+  const hostFilterEmpty = hostFilter && !openQuestions.length && !filteredTasks.length;
 
-  async function submitClosingDecision(
-    item: InboxClosingFindingItemV2,
-    decision: ClosingDecisionKind,
-  ) {
-    const key = `${item.repository_id}:${item.review_id}:${item.finding_id}`;
-    if (inFlightKeysRef.current.has(key)) {
-      return;
-    }
-    const trimmed = (reasonByKey[key] ?? "").trim();
-    if (!trimmed) {
-      setErrorByKey((prev) => ({
-        ...prev,
-        [key]: "A reason is required before recording a closing finding decision.",
-      }));
-      return;
-    }
-    if (
-      !onDecideClosingFinding ||
-      (writableRepoIds !== undefined && !writableRepoIds.has(item.repository_id))
-    ) {
-      setErrorByKey((prev) => ({
-        ...prev,
-        [key]: "Closing finding decisions are unavailable in read-only mode.",
-      }));
-      return;
-    }
-    inFlightKeysRef.current.add(key);
-    setSubmittingByKey((prev) => ({ ...prev, [key]: true }));
-    setErrorByKey((prev) => {
-      const next = { ...prev };
-      delete next[key];
-      return next;
-    });
-    try {
-      const outcome = await onDecideClosingFinding(item, decision, trimmed);
-      setReasonByKey((prev) => {
-        const next = { ...prev };
-        delete next[key];
-        return next;
-      });
-      const storedTaskId = outcome.task_id ?? null;
-      setResolvedBanner({
-        findingId: item.finding_id,
-        title: item.title,
-        decision: outcome.decision,
-        taskId: storedTaskId ? bareTaskId(storedTaskId) : null,
-        storedTaskId,
-        repositoryId: item.repository_id,
-        prdId: normalizePrdTargetKey(item.prd_id),
-      });
-    } catch (err) {
-      let msg: string;
-      if (err instanceof ApiV2ClientError) {
-        msg =
-          err.status === 409 || err.code === "stale_closing_finding"
-            ? `Stale finding: ${err.message}`
-            : err.message;
-      } else if (err instanceof Error) {
-        msg = err.message;
-      } else {
-        msg = "Failed to record closing finding decision.";
-      }
-      setErrorByKey((prev) => ({ ...prev, [key]: msg }));
-    } finally {
-      inFlightKeysRef.current.delete(key);
-      setSubmittingByKey((prev) => {
-        if (!prev[key]) return prev;
-        const next = { ...prev };
-        delete next[key];
-        return next;
-      });
-    }
+  function writable(item: { repository_id: string }) {
+    return writableRepoIds === undefined || writableRepoIds.has(item.repository_id);
   }
 
-  async function submitQuestionAnswer(
+  function submitClosingDecision(item: InboxClosingFindingItemV2, decision: ClosingDecisionKind) {
+    if (!onDecideClosingFinding || !writable(item)) return;
+    return reasons.submit(
+      `${item.repository_id}:${item.review_id}:${item.finding_id}`,
+      "A reason is required before recording a closing finding decision.",
+      async (reason) => {
+        const outcome = await onDecideClosingFinding(item, decision, reason);
+        setResolvedBanner({
+          findingId: item.finding_id,
+          title: item.title,
+          taskId: outcome.decision === "fix_it" && outcome.task_id ? bareTaskId(outcome.task_id) : null,
+          repositoryId: item.repository_id,
+          prdId: normalizePrdTargetKey(item.prd_id),
+        });
+      },
+    );
+  }
+
+  function submitQuestionAnswer(
     item: InboxQuestionItemV2,
     decision: QuestionAnswerDecision,
     overrideAnswer?: string,
   ) {
+    if (!onAnswerQuestion || !writable(item)) return;
     const key = `${item.repository_id}:${item.question_id}`;
-    if (questionInFlightRef.current.has(key)) {
-      return;
-    }
-    const rawAnswer = overrideAnswer ?? answerByQuestionKey[key] ?? "";
-    const trimmed = rawAnswer.trim();
-    if (!trimmed) {
-      setQuestionErrorByKey((prev) => ({
-        ...prev,
-        [key]: item.assumption
-          ? "Enter a different answer before sending."
-          : "Enter an answer before sending.",
-      }));
-      return;
-    }
-    if (
-      !onAnswerQuestion ||
-      (writableRepoIds !== undefined && !writableRepoIds.has(item.repository_id))
-    ) {
-      setQuestionErrorByKey((prev) => ({
-        ...prev,
-        [key]: "Answering questions is unavailable in read-only mode.",
-      }));
-      return;
-    }
-    questionInFlightRef.current.add(key);
-    setQuestionSubmittingByKey((prev) => ({ ...prev, [key]: true }));
-    setQuestionErrorByKey((prev) => {
-      const next = { ...prev };
-      delete next[key];
-      return next;
-    });
-    try {
-      const outcome = await onAnswerQuestion(item, decision, trimmed);
-      setAnsweredQuestionKeys((prev) => ({ ...prev, [key]: true }));
-      setAnswerByQuestionKey((prev) => {
-        const next = { ...prev };
-        delete next[key];
-        return next;
-      });
-      setAnsweredBanner({
-        questionId: outcome.question_id,
-        taskId: outcome.task_id,
-        repositoryId: item.repository_id,
-        prdId: normalizePrdTargetKey(item.prd_id),
-        decision: outcome.decision,
-        reopenedToReady: outcome.reopened_to_ready,
-        followUpTaskId: outcome.follow_up_task_id ?? null,
-      });
-    } catch (err) {
-      let msg: string;
-      if (err instanceof ApiV2ClientError) {
-        msg =
-          err.status === 409 || err.code === "question_already_answered"
-            ? `Already answered: ${err.message}`
-            : err.message;
-      } else if (err instanceof Error) {
-        msg = err.message;
-      } else {
-        msg = "Failed to record answer.";
-      }
-      setQuestionErrorByKey((prev) => ({ ...prev, [key]: msg }));
-    } finally {
-      questionInFlightRef.current.delete(key);
-      setQuestionSubmittingByKey((prev) => {
-        if (!prev[key]) return prev;
-        const next = { ...prev };
-        delete next[key];
-        return next;
-      });
-    }
+    return answers.submit(
+      key,
+      item.assumption ? "Enter a different answer before sending." : "Enter an answer before sending.",
+      async (answer) => {
+        const outcome = await onAnswerQuestion(item, decision, answer);
+        setAnsweredQuestionKeys((prev) => ({ ...prev, [key]: true }));
+        setAnsweredBanner(outcome);
+      },
+      overrideAnswer,
+    );
+  }
+
+  function taskSection(kind: TaskGroup, title: string, tasks: InboxTaskItemV2[]) {
+    if (!tasks.length && kind !== "review") return null;
+    const isBlocked = kind === "blocked";
+    return (
+      <div className="inbox-section" aria-label={kind === "review" ? undefined : title}>
+        <h3 className="inbox-section-title">{title} ({tasks.length})</h3>
+        {!tasks.length ? (
+          <p className="pane-muted">Zero tasks pending review.</p>
+        ) : (
+          <div className="inbox-cards">
+            {tasks.map((task) => {
+              const actor = (task.claimed_by || task.host_id) && (
+                <span className="claim-chip claim-chip-actor" data-testid="inbox-task-host-badge">
+                  {formatActorAttribution(task.claimed_by ?? "agent", task.host_id)}
+                </span>
+              );
+              return (
+                <button
+                  key={`${task.repository_id}:${task.prd_id}:${task.task_id}`}
+                  type="button"
+                  className="inbox-item-card"
+                  onClick={() => onOpenTask(task.repository_id, normalizePrdTargetKey(task.prd_id), task.task_id)}
+                >
+                  <span className="inbox-item-top">
+                    <span className="task-id-pill">
+                      {task.repository_label} / {task.stored_task_id}
+                    </span>
+                    <span className={`priority-pill is-${task.priority}`}>{task.priority}</span>
+                  </span>
+                  <span className="inbox-item-title">{task.title}</span>
+                  {isBlocked && actor && <span className="inbox-item-meta">{actor}</span>}
+                  {isBlocked && task.blocked_reason && (
+                    <span className="inbox-item-meta">
+                      <span>Blocked: {task.blocked_reason}</span>
+                    </span>
+                  )}
+                  {task.last_failing_output && (
+                    <span className="inbox-item-meta">
+                      <span>Last failure: <code>{task.last_failing_output}</code></span>
+                    </span>
+                  )}
+                  {isBlocked ? (
+                    task.next_command && (
+                      <span className="inbox-item-meta">
+                        <span>Next: <code>{task.next_command}</code></span>
+                      </span>
+                    )
+                  ) : (
+                    <span className="inbox-item-meta">
+                      {actor}
+                      {task.labels?.map((label) => (
+                        <span key={label} className="verdict-pill is-warn">{label}</span>
+                      ))}
+                      {task.unplanned && <span>Unplanned</span>}
+                      <span>v{task.revision}</span>
+                      {kind === "review" && (
+                        <span>{task.has_evidence ? "checks recorded" : "no checks recorded"}</span>
+                      )}
+                    </span>
+                  )}
+                </button>
+              );
+            })}
+          </div>
+        )}
+      </div>
+    );
   }
 
   return (
@@ -418,8 +407,8 @@ export function ReviewInbox({
             <div className="inbox-item-top">
               <strong>
                 {answeredBanner.decision === "disagree"
-                  ? `Different answer recorded for ${answeredBanner.questionId} (${answeredBanner.taskId})`
-                  : `Answer recorded for ${answeredBanner.questionId} (${answeredBanner.taskId})`}
+                  ? `Different answer recorded for ${answeredBanner.question_id} (${answeredBanner.task_id})`
+                  : `Answer recorded for ${answeredBanner.question_id} (${answeredBanner.task_id})`}
               </strong>
               <button
                 type="button"
@@ -429,12 +418,12 @@ export function ReviewInbox({
                 Dismiss
               </button>
             </div>
-            {answeredBanner.reopenedToReady && (
+            {answeredBanner.reopened_to_ready && (
               <p className="pane-muted">Task reopened to ready.</p>
             )}
-            {answeredBanner.followUpTaskId && (
+            {answeredBanner.follow_up_task_id && (
               <p className="pane-muted">
-                Follow-up small task <code>{answeredBanner.followUpTaskId}</code> created.
+                Follow-up small task <code>{answeredBanner.follow_up_task_id}</code> created.
               </p>
             )}
           </div>
@@ -447,12 +436,8 @@ export function ReviewInbox({
           <div className="inbox-cards">
             {openQuestions.map((item) => {
               const key = `${item.repository_id}:${item.question_id}`;
-              const answerValue = answerByQuestionKey[key] ?? "";
-              const errorMessage = questionErrorByKey[key];
-              const isSubmitting = Boolean(questionSubmittingByKey[key]);
-              const canAnswer =
-                Boolean(onAnswerQuestion) &&
-                (writableRepoIds === undefined || writableRepoIds.has(item.repository_id));
+              const { value = "", error, submitting } = answers.drafts[key] ?? {};
+              const canAnswer = onAnswerQuestion && writable(item);
               const hasAssumption = Boolean(item.assumption);
               const ageLabel = formatQuestionAge(item.asked_at, inbox.observed_at);
               return (
@@ -491,12 +476,12 @@ export function ReviewInbox({
                           <button
                             type="button"
                             className="btn-primary"
-                            disabled={isSubmitting}
+                            disabled={submitting}
                             onClick={() =>
                               void submitQuestionAnswer(item, "agree", item.assumption ?? "")
                             }
                           >
-                            {isSubmitting ? "Submitting..." : "Agree"}
+                            {submitting ? "Submitting..." : "Agree"}
                           </button>
                         </div>
                       )}
@@ -512,30 +497,20 @@ export function ReviewInbox({
                             ? "Enter a different answer..."
                             : "Enter an answer for the agent..."
                         }
-                        value={answerValue}
-                        disabled={isSubmitting}
-                        onChange={(e) => {
-                          const nextVal = e.target.value;
-                          setAnswerByQuestionKey((prev) => ({ ...prev, [key]: nextVal }));
-                          if (questionErrorByKey[key]) {
-                            setQuestionErrorByKey((prev) => {
-                              const next = { ...prev };
-                              delete next[key];
-                              return next;
-                            });
-                          }
-                        }}
+                        value={value}
+                        disabled={submitting}
+                        onChange={(e) => answers.update(key, { value: e.target.value })}
                       />
-                      {errorMessage && (
+                      {error && (
                         <div className="inbox-error-card" role="alert">
-                          {errorMessage}
+                          {error}
                         </div>
                       )}
                       <div className="cockpit-action-row">
                         <button
                           type="button"
                           className={hasAssumption ? "btn-secondary" : "btn-primary"}
-                          disabled={isSubmitting}
+                          disabled={submitting}
                           onClick={() =>
                             void submitQuestionAnswer(
                               item,
@@ -543,7 +518,7 @@ export function ReviewInbox({
                             )
                           }
                         >
-                          {isSubmitting
+                          {submitting
                             ? "Submitting..."
                             : hasAssumption
                               ? "Send different answer"
@@ -568,7 +543,7 @@ export function ReviewInbox({
           <div className="cockpit-card closing-outcome-banner">
             <div className="inbox-item-top">
               <strong>
-                {resolvedBanner.decision === "fix_it" && resolvedBanner.taskId
+                {resolvedBanner.taskId
                   ? `Ready small task ${resolvedBanner.taskId} created for ${resolvedBanner.findingId}`
                   : `Decision recorded: left ${resolvedBanner.findingId} as-is`}
               </strong>
@@ -581,7 +556,7 @@ export function ReviewInbox({
               </button>
             </div>
             <p className="pane-muted">{resolvedBanner.title}</p>
-            {resolvedBanner.decision === "fix_it" && resolvedBanner.taskId && (
+            {resolvedBanner.taskId && (
               <div className="cockpit-action-row">
                 <button
                   type="button"
@@ -610,12 +585,8 @@ export function ReviewInbox({
           <div className="inbox-cards">
             {closingFindings.map((item) => {
               const key = `${item.repository_id}:${item.review_id}:${item.finding_id}`;
-              const reasonValue = reasonByKey[key] ?? "";
-              const errorMessage = errorByKey[key];
-              const isSubmitting = Boolean(submittingByKey[key]);
-              const canDecide =
-                Boolean(onDecideClosingFinding) &&
-                (writableRepoIds === undefined || writableRepoIds.has(item.repository_id));
+              const { value = "", error, submitting } = reasons.drafts[key] ?? {};
+              const canDecide = onDecideClosingFinding && writable(item);
               return (
                 <article key={key} className="cockpit-card closing-finding-card">
                   <div className="inbox-item-top">
@@ -659,38 +630,28 @@ export function ReviewInbox({
                         className="modal-input closing-reason-input"
                         rows={2}
                         placeholder="Explain why to fix or leave this finding..."
-                        value={reasonValue}
-                        disabled={isSubmitting}
-                        onChange={(e) => {
-                          const nextVal = e.target.value;
-                          setReasonByKey((prev) => ({ ...prev, [key]: nextVal }));
-                          if (errorByKey[key]) {
-                            setErrorByKey((prev) => {
-                              const next = { ...prev };
-                              delete next[key];
-                              return next;
-                            });
-                          }
-                        }}
+                        value={value}
+                        disabled={submitting}
+                        onChange={(e) => reasons.update(key, { value: e.target.value })}
                       />
-                      {errorMessage && (
+                      {error && (
                         <div className="inbox-error-card" role="alert">
-                          {errorMessage}
+                          {error}
                         </div>
                       )}
                       <div className="cockpit-action-row">
                         <button
                           type="button"
                           className="btn-primary"
-                          disabled={isSubmitting}
+                          disabled={submitting}
                           onClick={() => void submitClosingDecision(item, "fix_it")}
                         >
-                          {isSubmitting ? "Submitting..." : "Fix it"}
+                          {submitting ? "Submitting..." : "Fix it"}
                         </button>
                         <button
                           type="button"
                           className="btn-secondary"
-                          disabled={isSubmitting}
+                          disabled={submitting}
                           onClick={() => void submitClosingDecision(item, "leave_it")}
                         >
                           Leave it
@@ -748,140 +709,9 @@ export function ReviewInbox({
         )}
       </div>
 
-      {blockedTasks.length > 0 && (
-        <div className="inbox-section" aria-label="Blocked Tasks">
-          <h3 className="inbox-section-title">Blocked Tasks ({blockedTasks.length})</h3>
-          <div className="inbox-cards">
-            {blockedTasks.map((task) => (
-              <button
-                key={`${task.repository_id}:${task.prd_id}:${task.task_id}`}
-                type="button"
-                className="inbox-item-card"
-                onClick={() => onOpenTask(task.repository_id, normalizePrdTargetKey(task.prd_id), task.task_id)}
-              >
-                <span className="inbox-item-top">
-                  <span className="task-id-pill">
-                    {task.repository_label} / {task.stored_task_id}
-                  </span>
-                  <span className={`priority-pill is-${task.priority}`}>{task.priority}</span>
-                </span>
-                <span className="inbox-item-title">{task.title}</span>
-                {(task.claimed_by || task.host_id) && (
-                  <span className="inbox-item-meta">
-                    <span className="claim-chip claim-chip-actor" data-testid="inbox-task-host-badge">
-                      {formatActorAttribution(task.claimed_by ?? "agent", task.host_id)}
-                    </span>
-                  </span>
-                )}
-                {task.blocked_reason && (
-                  <span className="inbox-item-meta">
-                    <span>Blocked: {task.blocked_reason}</span>
-                  </span>
-                )}
-                {task.last_failing_output && (
-                  <span className="inbox-item-meta">
-                    <span>Last failure: <code>{task.last_failing_output}</code></span>
-                  </span>
-                )}
-                {task.next_command && (
-                  <span className="inbox-item-meta">
-                    <span>Next: <code>{task.next_command}</code></span>
-                  </span>
-                )}
-              </button>
-            ))}
-          </div>
-        </div>
-      )}
-
-      {labelledTasks.length > 0 && (
-        <div className="inbox-section" aria-label="Active Labelled Work">
-          <h3 className="inbox-section-title">Active Labelled Work ({labelledTasks.length})</h3>
-          <div className="inbox-cards">
-            {labelledTasks.map((task) => (
-              <button
-                key={`${task.repository_id}:${task.prd_id}:${task.task_id}`}
-                type="button"
-                className="inbox-item-card"
-                onClick={() => onOpenTask(task.repository_id, normalizePrdTargetKey(task.prd_id), task.task_id)}
-              >
-                <span className="inbox-item-top">
-                  <span className="task-id-pill">
-                    {task.repository_label} / {task.stored_task_id}
-                  </span>
-                  <span className={`priority-pill is-${task.priority}`}>{task.priority}</span>
-                </span>
-                <span className="inbox-item-title">{task.title}</span>
-                {task.last_failing_output && (
-                  <span className="inbox-item-meta">
-                    <span>Last failure: <code>{task.last_failing_output}</code></span>
-                  </span>
-                )}
-                <span className="inbox-item-meta">
-                  {(task.claimed_by || task.host_id) && (
-                    <span className="claim-chip claim-chip-actor" data-testid="inbox-task-host-badge">
-                      {formatActorAttribution(task.claimed_by ?? "agent", task.host_id)}
-                    </span>
-                  )}
-                  {(task.labels ?? []).map((lbl) => (
-                    <span key={lbl} className="verdict-pill is-warn">
-                      {lbl}
-                    </span>
-                  ))}
-                  {task.unplanned && <span>Unplanned</span>}
-                  <span>v{task.revision}</span>
-                </span>
-              </button>
-            ))}
-          </div>
-        </div>
-      )}
-
-      <div className="inbox-section">
-        <h3 className="inbox-section-title">Needs Review ({reviewTasks.length})</h3>
-        {reviewTasks.length === 0 ? (
-          <p className="pane-muted">Zero tasks pending review.</p>
-        ) : (
-          <div className="inbox-cards">
-            {reviewTasks.map((task) => (
-              <button
-                key={`${task.repository_id}:${task.prd_id}:${task.task_id}`}
-                type="button"
-                className="inbox-item-card"
-                onClick={() => onOpenTask(task.repository_id, normalizePrdTargetKey(task.prd_id), task.task_id)}
-              >
-                <span className="inbox-item-top">
-                  <span className="task-id-pill">
-                    {task.repository_label} / {task.stored_task_id}
-                  </span>
-                  <span className={`priority-pill is-${task.priority}`}>{task.priority}</span>
-                </span>
-                <span className="inbox-item-title">{task.title}</span>
-                {task.last_failing_output && (
-                  <span className="inbox-item-meta">
-                    <span>Last failure: <code>{task.last_failing_output}</code></span>
-                  </span>
-                )}
-                <span className="inbox-item-meta">
-                  {(task.claimed_by || task.host_id) && (
-                    <span className="claim-chip claim-chip-actor" data-testid="inbox-task-host-badge">
-                      {formatActorAttribution(task.claimed_by ?? "agent", task.host_id)}
-                    </span>
-                  )}
-                  {(task.labels ?? []).map((lbl) => (
-                    <span key={lbl} className="verdict-pill is-warn">
-                      {lbl}
-                    </span>
-                  ))}
-                  {task.unplanned && <span>Unplanned</span>}
-                  <span>v{task.revision}</span>
-                  <span>{task.has_evidence ? "checks recorded" : "no checks recorded"}</span>
-                </span>
-              </button>
-            ))}
-          </div>
-        )}
-      </div>
+      {taskSection("blocked", "Blocked Tasks", blocked)}
+      {taskSection("labelled", "Active Labelled Work", labelled)}
+      {taskSection("review", "Needs Review", review)}
 
       <div className="inbox-section">
         <h3 className="inbox-section-title">Open PRD Decisions ({inbox.decisions.length})</h3>

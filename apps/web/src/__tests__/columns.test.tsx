@@ -1,28 +1,14 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { fireEvent, screen, waitFor } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
-import { App } from "../App";
-import { AnvilApiClient } from "../api/client";
-import type { FrontierEventSourceLike } from "../api/useFrontierEvents";
-
-const REPO_ID = "0123456789abcdef01234567";
-
-function jsonResponse(payload: unknown, status = 200): Response {
-  return new Response(JSON.stringify(payload), {
-    status,
-    headers: { "Content-Type": "application/json" },
-  });
-}
-
-function passiveSource(): FrontierEventSourceLike {
-  return {
-    onopen: null,
-    onmessage: null,
-    onerror: null,
-    addEventListener: vi.fn(),
-    removeEventListener: vi.fn(),
-    close: vi.fn(),
-  };
-}
+import { renderWorkbench } from "./renderWorkbench";
+import {
+  jsonResponse,
+  makeCatalog,
+  makeRepository,
+  makeSnapshot,
+  makeTask,
+  pendingRequest,
+} from "./fixtures";
 
 describe("ColumnsView drag-and-drop & Preview -> Confirm flow", () => {
   it("opens Preview -> Confirm modal on drag drop and moves card only after confirm + snapshot refresh", async () => {
@@ -30,132 +16,70 @@ describe("ColumnsView drag-and-drop & Preview -> Confirm flow", () => {
     let versionHash = "a".repeat(64);
     let confirmed = false;
 
-    const fetchMock = vi.fn<typeof fetch>().mockImplementation(async (input) => {
-      const url = String(input);
-      if (url.endsWith("/api/v2/catalog")) {
-        return jsonResponse({
-          api_version: "2.0",
-          machine: { id: "local", kind: "local", label: "dev" },
-          repositories: [
-            {
-              id: REPO_ID,
-              label: "anvil",
-              project_id: "anvil-ui-v2",
-              expected_schema_version: 28,
-              native_writer: true,
-              writable: true,
-            },
-          ],
-          workflow: { enabled: true, actor: "operator", reason: null },
-          csrf_token: "csrf-kanban",
-        });
-      }
-      if (url.endsWith("/api/v2/inbox")) {
-        return jsonResponse({
-          api_version: "2.0",
-          observed_at: "2026-12-07T15:00:00Z",
-          summary: {
-            repositories_total: 1,
-            repositories_ok: 1,
-            repositories_failed: 0,
-            needs_review_count: 0,
-            decision_count: 0,
+    renderWorkbench({
+      catalog: () => makeCatalog({ csrf_token: "csrf-kanban" }),
+      snapshot: () => makeSnapshot({
+        prds: [{ ref: { prd_id: "default" }, title: "Main", status: "approved" }],
+        tasks: [
+          makeTask("T001", "Kanban draggable card", {
+            status: taskStatus,
+            priority: "medium",
+            acceptance_criteria: ["Passes gate"],
+          }),
+        ],
+      }, {
+        task_revisions: { "default:T001": 1 },
+        workflow: {
+          enabled: true,
+          versions: { "default:T001": versionHash },
+          actions: {
+            "default:T001":
+              taskStatus === "drafted"
+                ? [
+                    {
+                      id: "submit",
+                      label: "Submit evidence",
+                      column: "needs_review",
+                      requires_reason: false,
+                    },
+                    {
+                      id: "ready",
+                      label: "Make ready",
+                      column: "ready",
+                      requires_reason: false,
+                    },
+                    {
+                      id: "block",
+                      label: "Mark blocked",
+                      column: "blocked",
+                      requires_reason: true,
+                    },
+                  ]
+                : [],
           },
-          tasks: [],
-          decisions: [],
-          repository_errors: [],
-        });
-      }
-      if (url.includes(`/repositories/${REPO_ID}/snapshot`)) {
-        return jsonResponse({
-          api_version: "2.0",
-          observed_at: "2026-12-07T15:00:00Z",
-          machine: { id: "local", kind: "local", label: "dev" },
-          repository: {
-            id: REPO_ID,
-            label: "anvil",
-            project_id: "anvil-ui-v2",
-            expected_schema_version: 28,
-            native_writer: true,
-            writable: true,
-          },
-          snapshot: {
-            payload: {
-              prds: [{ ref: { prd_id: "default" }, title: "Main", status: "approved" }],
-              features: [],
-              tasks: [
-                {
-                  ref: { prd_id: "default", task_id: "T001" },
-                  unplanned: false,
-                  local_id: "T001",
-                  prd_ref: { prd_id: "default" },
-                  title: "Kanban draggable card",
-                  status: taskStatus,
-                  priority: "medium",
-                  dependency_refs: [],
-                  acceptance_criteria: ["Passes gate"],
-                },
-              ],
-            },
-          },
-          task_revisions: { "default:T001": 1 },
-          task_editability: {},
-          workflow: {
-            enabled: true,
-            versions: { "default:T001": versionHash },
-            actions: {
-              "default:T001":
-                taskStatus === "drafted"
-                  ? [
-                      {
-                        id: "submit",
-                        label: "Submit evidence",
-                        column: "needs_review",
-                        requires_reason: false,
-                      },
-                      {
-                        id: "ready",
-                        label: "Make ready",
-                        column: "ready",
-                        requires_reason: false,
-                      },
-                      {
-                        id: "block",
-                        label: "Mark blocked",
-                        column: "blocked",
-                        requires_reason: true,
-                      },
-                    ]
-                  : [],
-            },
-          },
-        });
-      }
-      if (url.endsWith(`/tasks/default/T001/preview`)) {
-        return jsonResponse({
-          preview_id: "p".repeat(43),
-          title: "Promote T001 to Ready",
-          details: ["Task default:T001 drafted -> ready"],
-          requires_confirmation: true,
-          requires_reason: false,
-          resolutions: [],
-        });
-      }
-      if (url.endsWith(`/tasks/default/T001/confirm`)) {
-        confirmed = true;
-        taskStatus = "ready";
-        versionHash = "b".repeat(64);
-        return jsonResponse({ ok: true });
-      }
-      return jsonResponse({});
+        },
+      }),
+      request(url) {
+        if (url.endsWith(`/tasks/default/T001/preview`)) {
+          return jsonResponse({
+            preview_id: "p".repeat(43),
+            title: "Promote T001 to Ready",
+            details: ["Task default:T001 drafted -> ready"],
+            requires_confirmation: true,
+            requires_reason: false,
+            resolutions: [],
+          });
+        }
+        if (url.endsWith(`/tasks/default/T001/confirm`)) {
+          confirmed = true;
+          taskStatus = "ready";
+          versionHash = "b".repeat(64);
+          return jsonResponse({ ok: true });
+        }
+      },
     });
 
-    const client = new AnvilApiClient({ fetchImpl: fetchMock });
-    render(<App client={client} createEventSource={passiveSource} />);
-
-    await waitFor(() => {
-      expect(screen.getByRole("tab", { name: "Board" })).toBeTruthy();
-    });
+    expect(await screen.findByRole("tab", { name: "Board" })).toBeTruthy();
     fireEvent.click(screen.getByRole("tab", { name: "Board" }));
 
     const card = await screen.findByTestId("kanban-card-T001");
@@ -200,123 +124,49 @@ describe("ColumnsView drag-and-drop & Preview -> Confirm flow", () => {
 
   it("handles Move select close/duplicate_of validation, reason validation, double-submit lock, 409 confirm lock, and read-only refusal", async () => {
     let confirmCalls = 0;
-    const confirmResolver: { fn?: (res: Response) => void } = {};
+    const confirmation = pendingRequest<Response>();
     const confirmBodies: Array<Record<string, unknown>> = [];
-    const readOnlyMode = false;
 
-    const fetchMock = vi.fn<typeof fetch>().mockImplementation(async (input, init) => {
-      const url = String(input);
-      if (url.endsWith("/api/v2/catalog")) {
-        return jsonResponse({
-          api_version: "2.0",
-          machine: { id: "local", kind: "local", label: "dev" },
-          repositories: [
-            {
-              id: REPO_ID,
-              label: "anvil",
-              project_id: "anvil-ui-v2",
-              expected_schema_version: 28,
-              native_writer: true,
-              writable: !readOnlyMode,
-            },
-          ],
-          workflow: { enabled: !readOnlyMode, actor: "operator", reason: null },
-          csrf_token: "csrf-kanban",
-        });
-      }
-      if (url.endsWith("/api/v2/inbox")) {
-        return jsonResponse({
-          api_version: "2.0",
-          observed_at: "2026-12-07T15:00:00Z",
-          summary: {
-            repositories_total: 1,
-            repositories_ok: 1,
-            repositories_failed: 0,
-            needs_review_count: 0,
-            decision_count: 0,
+    renderWorkbench({
+      catalog: () => makeCatalog({ csrf_token: "csrf-kanban" }),
+      snapshot: () => makeSnapshot({
+        prds: [{ ref: { prd_id: "default" }, title: "Main", status: "approved" }],
+        tasks: [
+          makeTask("T001", "Task needing close", { priority: "medium" }),
+        ],
+      }, {
+        task_revisions: { "default:T001": 1 },
+        workflow: {
+          enabled: true,
+          versions: { "default:T001": "a".repeat(64) },
+          actions: {
+            "default:T001": [
+              { id: "close", label: "Close task", column: "closed", requires_reason: true },
+            ],
           },
-          tasks: [],
-          decisions: [],
-          repository_errors: [],
-        });
-      }
-      if (url.includes(`/repositories/${REPO_ID}/snapshot`)) {
-        return jsonResponse({
-          api_version: "2.0",
-          observed_at: "2026-12-07T15:00:00Z",
-          machine: { id: "local", kind: "local", label: "dev" },
-          repository: {
-            id: REPO_ID,
-            label: "anvil",
-            project_id: "anvil-ui-v2",
-            expected_schema_version: 28,
-            native_writer: true,
-            writable: !readOnlyMode,
-          },
-          snapshot: {
-            payload: {
-              prds: [{ ref: { prd_id: "default" }, title: "Main", status: "approved" }],
-              features: [],
-              tasks: [
-                {
-                  ref: { prd_id: "default", task_id: "T001" },
-                  unplanned: false,
-                  local_id: "T001",
-                  prd_ref: { prd_id: "default" },
-                  title: "Task needing close",
-                  status: "ready",
-                  priority: "medium",
-                  dependency_refs: [],
-                  acceptance_criteria: [],
-                },
-              ],
-            },
-          },
-          task_revisions: { "default:T001": 1 },
-          task_editability: {},
-          workflow: {
-            enabled: !readOnlyMode,
-            versions: { "default:T001": "a".repeat(64) },
-            actions: {
-              "default:T001": readOnlyMode
-                ? []
-                : [
-                    {
-                      id: "close",
-                      label: "Close task",
-                      column: "closed",
-                      requires_reason: true,
-                    },
-                  ],
-            },
-          },
-        });
-      }
-      if (url.endsWith(`/tasks/default/T001/preview`)) {
-        return jsonResponse({
-          preview_id: "q".repeat(43),
-          title: "Close T001",
-          details: ["Task default:T001 ready -> closed"],
-          requires_confirmation: true,
-          requires_reason: true,
-          resolutions: [
-            { id: "duplicate", label: "Duplicate" },
-            { id: "wont_do", label: "Won’t do" },
-          ],
-        });
-      }
-      if (url.endsWith(`/tasks/default/T001/confirm`)) {
-        confirmCalls += 1;
-        confirmBodies.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
-        return new Promise<Response>((resolve) => {
-          confirmResolver.fn = resolve;
-        });
-      }
-      return jsonResponse({});
+        },
+      }),
+      request(url, init) {
+        if (url.endsWith(`/tasks/default/T001/preview`)) {
+          return jsonResponse({
+            preview_id: "q".repeat(43),
+            title: "Close T001",
+            details: ["Task default:T001 ready -> closed"],
+            requires_confirmation: true,
+            requires_reason: true,
+            resolutions: [
+              { id: "duplicate", label: "Duplicate" },
+              { id: "wont_do", label: "Won’t do" },
+            ],
+          });
+        }
+        if (url.endsWith(`/tasks/default/T001/confirm`)) {
+          confirmCalls += 1;
+          confirmBodies.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
+          return confirmation.promise;
+        }
+      },
     });
-
-    const client = new AnvilApiClient({ fetchImpl: fetchMock });
-    render(<App client={client} createEventSource={passiveSource} />);
 
     fireEvent.click(await screen.findByRole("tab", { name: "Board" }));
     const moveSelect = await screen.findByLabelText("Move T001");
@@ -366,8 +216,11 @@ describe("ColumnsView drag-and-drop & Preview -> Confirm flow", () => {
       duplicate_of: "T000",
     });
 
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(screen.queryByRole("dialog")).not.toBeNull();
+
     // Return 409 outcome_unknown -> confirm button becomes disabled while Cancel works
-    confirmResolver.fn?.(
+    confirmation.resolve(
       jsonResponse(
         {
           ok: false,
@@ -392,84 +245,23 @@ describe("ColumnsView drag-and-drop & Preview -> Confirm flow", () => {
   });
 
   it("refuses drag drops on read-only columns", async () => {
-    const fetchMock = vi.fn<typeof fetch>().mockImplementation(async (input) => {
-      const url = String(input);
-      if (url.endsWith("/api/v2/catalog")) {
-        return jsonResponse({
-          api_version: "2.0",
-          machine: { id: "local", kind: "local", label: "dev" },
-          repositories: [
-            {
-              id: REPO_ID,
-              label: "anvil",
-              project_id: "anvil-ui-v2",
-              expected_schema_version: 28,
-              native_writer: true,
-              writable: false,
-            },
-          ],
-          workflow: { enabled: false, actor: null, reason: "Read-only" },
-          csrf_token: null,
-        });
-      }
-      if (url.endsWith("/api/v2/inbox")) {
-        return jsonResponse({
-          api_version: "2.0",
-          observed_at: "2026-12-07T15:00:00Z",
-          summary: {
-            repositories_total: 1,
-            repositories_ok: 1,
-            repositories_failed: 0,
-            needs_review_count: 0,
-            decision_count: 0,
-          },
-          tasks: [],
-          decisions: [],
-          repository_errors: [],
-        });
-      }
-      if (url.includes(`/repositories/${REPO_ID}/snapshot`)) {
-        return jsonResponse({
-          api_version: "2.0",
-          observed_at: "2026-12-07T15:00:00Z",
-          machine: { id: "local", kind: "local", label: "dev" },
-          repository: {
-            id: REPO_ID,
-            label: "anvil",
-            project_id: "anvil-ui-v2",
-            expected_schema_version: 28,
-            native_writer: true,
-            writable: false,
-          },
-          snapshot: {
-            payload: {
-              prds: [{ ref: { prd_id: "default" }, title: "Main", status: "approved" }],
-              features: [],
-              tasks: [
-                {
-                  ref: { prd_id: "default", task_id: "T001" },
-                  unplanned: false,
-                  local_id: "T001",
-                  prd_ref: { prd_id: "default" },
-                  title: "Read-only card",
-                  status: "drafted",
-                  priority: "medium",
-                  dependency_refs: [],
-                  acceptance_criteria: [],
-                },
-              ],
-            },
-          },
-          task_revisions: { "default:T001": 1 },
-          task_editability: {},
-          workflow: { enabled: false, versions: {}, actions: {} },
-        });
-      }
-      return jsonResponse({});
+    renderWorkbench({
+      catalog: () => makeCatalog({
+        repositories: [makeRepository({ writable: false })],
+        workflow: { enabled: false, actor: null, reason: "Read-only" },
+        csrf_token: null,
+      }),
+      snapshot: () => makeSnapshot({
+        prds: [{ ref: { prd_id: "default" }, title: "Main", status: "approved" }],
+        tasks: [
+          makeTask("T001", "Read-only card", { status: "drafted", priority: "medium" }),
+        ],
+      }, {
+        repository: makeRepository({ writable: false }),
+        task_revisions: { "default:T001": 1 },
+        workflow: { enabled: false, versions: {}, actions: {} },
+      }),
     });
-
-    const client = new AnvilApiClient({ fetchImpl: fetchMock });
-    render(<App client={client} createEventSource={passiveSource} />);
 
     fireEvent.click(await screen.findByRole("tab", { name: "Board" }));
     const card = await screen.findByTestId("kanban-card-T001");

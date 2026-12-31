@@ -10,7 +10,6 @@ import type {
   InboxClosingFindingItemV2,
   InboxQuestionItemV2,
   InboxResponseV2,
-  MergeCheckResponseV2,
   PrdActionPreviewRequestV2,
   PrdCreatePreviewRequestV2,
   PrdDocumentResponseV2,
@@ -24,7 +23,7 @@ import type {
   TaskReviseRequestV2,
 } from "./api/schema.generated";
 import { isWebTaskAction, normalizePrdTargetKey, parseSnapshotData } from "./api/snapshotTypes";
-import type { KanbanColumnId, TaskEntry, WorkflowActionEntry } from "./api/snapshotTypes";
+import type { TaskEntry, TaskActionId } from "./api/snapshotTypes";
 import { useFrontierEvents } from "./api/useFrontierEvents";
 import type { UseFrontierEventsOptions } from "./api/useFrontierEvents";
 import { ActionConfirmModal } from "./components/ActionConfirmModal";
@@ -40,14 +39,15 @@ import { HostDiagnosticsModal } from "./components/HostDiagnosticsModal";
 import { HostManagerModal } from "./components/HostManagerModal";
 import type { HostSaveInput } from "./components/HostManagerModal";
 import { LeftPane } from "./components/LeftPane";
+import type { MergeCheckState } from "./components/MergeCheckPanel";
 import { NavigationRail } from "./components/NavigationRail";
 import type { WorkbenchLens } from "./components/NavigationRail";
 import { OpenRepositoryModal } from "./components/OpenRepositoryModal";
-import { getVerifiedPrdDigest, PrdEditor } from "./components/PrdEditor";
+import { getVerifiedPrdDigest, PrdEditor, type PrdCasHandlers } from "./components/PrdEditor";
 import { ReviewInbox } from "./components/ReviewInbox";
 import { SettingsModal } from "./components/SettingsModal";
 import { SplitPane } from "./components/SplitPane";
-import { TaskEditor } from "./components/TaskEditor";
+import { extractTaskDraft, formatTaskCasSummary, TaskEditor, type TaskCasHandlers } from "./components/TaskEditor";
 import {
   DEFAULT_HOST_ID,
   getActiveHost,
@@ -66,36 +66,24 @@ export interface AppProps {
   createEventSource?: UseFrontierEventsOptions["createEventSource"];
 }
 
-type RightMode =
+type EditorTarget =
   | { kind: "task"; prdId: string; taskId: string }
-  | { kind: "prd"; prdId: string }
-  | null;
+  | { kind: "prd"; prdId: string };
 
-type PendingModal =
-  | {
-      kind: "task";
-      repoId: string;
-      prdId: string;
-      taskId: string;
-      action: WorkflowActionEntry["id"];
-      preview: ConfirmModalPreview;
-    }
-  | {
-      kind: "prd_action";
-      repoId: string;
-      prdId: string;
-      action: PrdActionPreviewRequestV2;
-      preview: ConfirmModalPreview;
-    }
-  | { kind: "prd_create"; repoId: string; prdId: string; preview: ConfirmModalPreview }
-  | { kind: "plan"; repoId: string; prdId: string; preview: ConfirmModalPreview }
-  | {
-      kind: "claim_renew";
-      repoId: string;
-      prdId: string;
-      taskId: string;
-      preview: ConfirmModalPreview;
-    };
+type EditorDocument = TaskInspectionResponseV2 | PrdDocumentResponseV2;
+
+function editorKey(repoId: string, target: EditorTarget) {
+  const prefix = `${repoId}:${target.kind}:${normalizePrdTargetKey(target.prdId)}`;
+  return target.kind === "task" ? `${prefix}:${target.taskId}` : prefix;
+}
+
+type PreviewTarget =
+  | { kind: "task"; prdId: string; taskId: string; action: TaskActionId }
+  | { kind: "prd_action"; prdId: string; action: PrdActionPreviewRequestV2 }
+  | { kind: "prd_create" | "plan"; prdId: string }
+  | { kind: "claim_renew"; prdId: string; taskId: string };
+
+type PendingModal = PreviewTarget & { repoId: string; preview: ConfirmModalPreview };
 
 const RETIRED_LAUNCHER_SEGMENTS = new Set([
   "execution",
@@ -110,24 +98,9 @@ const RETIRED_LAUNCHER_SEGMENTS = new Set([
 ]);
 
 function isRetiredLauncherLocation(pathname: string, search: string): boolean {
-  const segments = pathname
-    .toLowerCase()
-    .split("/")
-    .map((segment) => segment.trim())
-    .filter((segment) => segment.length > 0);
-  if (segments.some((segment) => RETIRED_LAUNCHER_SEGMENTS.has(segment))) {
-    return true;
-  }
   const params = new URLSearchParams(search);
-  const lens = params.get("lens")?.trim().toLowerCase();
-  if (lens && RETIRED_LAUNCHER_SEGMENTS.has(lens)) {
-    return true;
-  }
-  const view = params.get("view")?.trim().toLowerCase();
-  if (view && RETIRED_LAUNCHER_SEGMENTS.has(view)) {
-    return true;
-  }
-  return false;
+  const routes = [...pathname.split("/"), params.get("lens"), params.get("view")];
+  return routes.some((route) => route && RETIRED_LAUNCHER_SEGMENTS.has(route.trim().toLowerCase()));
 }
 
 function getInitialRetiredLauncherNotice(): string | null {
@@ -142,8 +115,7 @@ function getInitialRetiredLauncherNotice(): string | null {
 
 interface PendingJump {
   repoId: string;
-  prdId: string;
-  taskId?: string;
+  target: EditorTarget;
 }
 
 function formatError(err: unknown, fallback: string): string {
@@ -174,17 +146,16 @@ function resolveSelectedRepoId(
 export function App({ client: providedClient, createEventSource }: AppProps) {
   const [hostStore, setHostStore] = useState<HostStoreState>(() => loadHostStore());
   const [hostTokens, setHostTokens] = useState<HostTokenMap>({});
-  const [hasSwitchedHost, setHasSwitchedHost] = useState<boolean>(false);
-  const [hostSwitchEpoch, setHostSwitchEpoch] = useState<number>(0);
-  const [hostManagerOpen, setHostManagerOpen] = useState<boolean>(false);
-  const [hostDiagnosticsOpen, setHostDiagnosticsOpen] = useState<boolean>(false);
+  const [hostSwitchEpoch, setHostSwitchEpoch] = useState(0);
+  const [hostManagerOpen, setHostManagerOpen] = useState(false);
+  const [hostDiagnosticsOpen, setHostDiagnosticsOpen] = useState(false);
 
   const activeHost = useMemo(() => getActiveHost(hostStore), [hostStore]);
   const activeHostToken = hostTokens[activeHost.id] ?? null;
   const localHostToken = hostTokens[DEFAULT_HOST_ID] ?? null;
 
   const client = useMemo(() => {
-    if (providedClient && !hasSwitchedHost) {
+    if (providedClient && hostSwitchEpoch === 0) {
       return providedClient;
     }
     return new AnvilApiClient({
@@ -192,51 +163,44 @@ export function App({ client: providedClient, createEventSource }: AppProps) {
       bearerToken: activeHostToken,
       fetchImpl: providedClient?.getFetchImpl(),
     });
-  }, [providedClient, hasSwitchedHost, activeHost.baseUrl, activeHostToken, hostSwitchEpoch]);
+  }, [providedClient, activeHost.baseUrl, activeHostToken, hostSwitchEpoch]);
   const { resolvedTheme, toggleTheme } = useTheme();
 
   const [catalog, setCatalog] = useState<CatalogResponseV2 | null>(null);
   const [inbox, setInbox] = useState<InboxResponseV2 | null>(null);
   const [selectedRepoId, setSelectedRepoId] = useState<string | null>(null);
   const [selectedPrdId, setSelectedPrdId] = useState<string | null>(null);
-  const [rightMode, setRightMode] = useState<RightMode>(null);
+  const [rightMode, setRightMode] = useState<EditorTarget | null>(null);
   const [activeLens, setActiveLens] = useState<WorkbenchLens>("workbench");
-  const [boardExpanded, setBoardExpanded] = useState<boolean>(false);
+  const [boardExpanded, setBoardExpanded] = useState(false);
 
   const [snapshot, setSnapshot] = useState<RepositorySnapshotResponseV2 | null>(null);
-  const [taskInspection, setTaskInspection] = useState<TaskInspectionResponseV2 | null>(null);
-  const [prdDocument, setPrdDocument] = useState<PrdDocumentResponseV2 | null>(null);
+  const [editorDocument, setEditorDocument] = useState<EditorDocument | null>(null);
+  const taskInspection = editorDocument && "task_id" in editorDocument ? editorDocument : null;
+  const prdDocument = editorDocument && !("task_id" in editorDocument) ? editorDocument : null;
   const [conflicts, setConflicts] = useState<ConflictsResponseV2 | null>(null);
   const [frontierLog, setFrontierLog] = useState<FrontierEventV2[]>([]);
 
-  const [loading, setLoading] = useState<boolean>(true);
-  const [snapshotLoading, setSnapshotLoading] = useState<boolean>(false);
-  const [conflictsLoading, setConflictsLoading] = useState<boolean>(false);
-  const [rightLoading, setRightLoading] = useState<boolean>(false);
+  const [loading, setLoading] = useState(true);
+  const [snapshotLoading, setSnapshotLoading] = useState(false);
+  const [conflictsLoading, setConflictsLoading] = useState(false);
+  const [rightLoading, setRightLoading] = useState(false);
   const [noticeBanner, setNoticeBanner] = useState<string | null>(() =>
     getInitialRetiredLauncherNotice(),
   );
 
   const [pendingModal, setPendingModal] = useState<PendingModal | null>(null);
-  const [modalBusy, setModalBusy] = useState<boolean>(false);
-  const [modalRetryBlocked, setModalRetryBlocked] = useState<boolean>(false);
+  const [modalBusy, setModalBusy] = useState(false);
+  const [modalRetryBlocked, setModalRetryBlocked] = useState(false);
   const [modalError, setModalError] = useState<string | null>(null);
-  const [savingRevision, setSavingRevision] = useState<boolean>(false);
-  const [casConflict, setCasConflict] = useState<CasConflictState | null>(null);
-  const [casLoading, setCasLoading] = useState<boolean>(false);
-  const [paletteOpen, setPaletteOpen] = useState<boolean>(false);
-  const [settingsOpen, setSettingsOpen] = useState<boolean>(false);
-  const [createPrdModalOpen, setCreatePrdModalOpen] = useState<boolean>(false);
-  const [openRepoModalOpen, setOpenRepoModalOpen] = useState<boolean>(false);
-  const [mergeCheckByTaskKey, setMergeCheckByTaskKey] = useState<
-    Record<string, MergeCheckResponseV2>
-  >({});
-  const [mergeCheckLoadingByTaskKey, setMergeCheckLoadingByTaskKey] = useState<
-    Record<string, boolean>
-  >({});
-  const [mergeCheckErrorByTaskKey, setMergeCheckErrorByTaskKey] = useState<
-    Record<string, string>
-  >({});
+  const [savingRevision, setSavingRevision] = useState(false);
+  const [casConflict, setCasConflict] = useState<(CasConflictState & { latest?: EditorDocument }) | null>(null);
+  const [casLoading, setCasLoading] = useState(false);
+  const [paletteOpen, setPaletteOpen] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [createPrdModalOpen, setCreatePrdModalOpen] = useState(false);
+  const [openRepoModalOpen, setOpenRepoModalOpen] = useState(false);
+  const [mergeCheckByTaskKey, setMergeCheckByTaskKey] = useState<Record<string, MergeCheckState>>({});
 
   const [errors, setErrors] = useState<{
     catalog?: string;
@@ -245,15 +209,14 @@ export function App({ client: providedClient, createEventSource }: AppProps) {
     right?: string;
     conflicts?: string;
   }>({});
-  const [catalogAuthError, setCatalogAuthError] = useState<boolean>(false);
+  const [catalogAuthError, setCatalogAuthError] = useState(false);
   const [refreshTick, setRefreshTick] = useState(0);
 
-  const bootstrapSeqRef = useRef(0);
+  const catalogSeqRef = useRef(0);
   const selectionSeqRef = useRef(0);
   const inboxSeqRef = useRef(0);
   const rightSeqRef = useRef(0);
   const conflictsSeqRef = useRef(0);
-  const mergeCheckSeqRef = useRef(0);
   const previewSeqRef = useRef(0);
   const saveSeqRef = useRef(0);
   const casEpochRef = useRef(0);
@@ -276,23 +239,82 @@ export function App({ client: providedClient, createEventSource }: AppProps) {
   const pendingSelectRepoIdRef = useRef<string | null>(null);
   const hiddenAtRef = useRef<number | null>(null);
   const pendingJumpRef = useRef<PendingJump | null>(null);
-  const casLatestTaskRef = useRef<TaskInspectionResponseV2 | null>(null);
-  const casLatestPrdRef = useRef<PrdDocumentResponseV2 | null>(null);
-  const taskCasHandlersRef = useRef<{
-    getRetryRequest: (latest: TaskInspectionResponseV2) => {
-      request: TaskReviseRequestV2;
-      localSummary: string;
-      applySaved: (updated: TaskInspectionResponseV2) => void;
-    };
-    adoptServer: (latest: TaskInspectionResponseV2) => void;
-  } | null>(null);
-  const prdCasHandlersRef = useRef<{
-    rebindToLatest: (latest: PrdDocumentResponseV2) => void;
-    adoptServer: (latest: PrdDocumentResponseV2) => void;
-  } | null>(null);
+  const taskCasHandlersRef = useRef<TaskCasHandlers | null>(null);
+  const prdCasHandlersRef = useRef<PrdCasHandlers | null>(null);
 
   const errorMessage =
-    errors.catalog ?? errors.snapshot ?? errors.right ?? errors.inbox ?? null;
+    errors.catalog ?? errors.snapshot ?? errors.right ?? errors.inbox ??
+    (activeLens === "claims" ? errors.conflicts : null) ?? null;
+
+  const selectEditor = useCallback((target: EditorTarget | null) => {
+    rightSeqRef.current += 1;
+    previewSeqRef.current += 1;
+    saveSeqRef.current += 1;
+    casEpochRef.current += 1;
+    savingRevisionRef.current = false;
+    setSavingRevision(false);
+    setCasLoading(false);
+    setCasConflict(null);
+    setRightMode(target);
+    setErrors((prev) => (prev.right === undefined ? prev : { ...prev, right: undefined }));
+    if (!target) {
+      loadedRightKeyRef.current = null;
+      setEditorDocument(null);
+      setRightLoading(false);
+    }
+  }, []);
+
+  const resetRepoContext = useCallback(
+    (nextRepoId: string | null, jump: PendingJump | null = null) => {
+      pendingJumpRef.current = jump;
+      selectionSeqRef.current += 1;
+      conflictsSeqRef.current += 1;
+      modalEpochRef.current += 1;
+      loadedSnapshotRepoIdRef.current = null;
+      modalBusyRef.current = false;
+      selectEditor(null);
+      setSnapshot(null);
+      setSnapshotLoading(nextRepoId !== null);
+      setSelectedPrdId(null);
+      setConflicts(null);
+      setConflictsLoading(false);
+      setMergeCheckByTaskKey({});
+      setPendingModal(null);
+      setModalBusy(false);
+      setModalRetryBlocked(false);
+      setModalError(null);
+      setPaletteOpen(false);
+      setCreatePrdModalOpen(false);
+      setErrors((prev) => ({ ...prev, snapshot: undefined, conflicts: undefined }));
+      const unchanged = selectedRepoIdRef.current === nextRepoId;
+      selectedRepoIdRef.current = nextRepoId;
+      setSelectedRepoId(nextRepoId);
+      if (unchanged && nextRepoId !== null) setRefreshTick((t) => t + 1);
+    },
+    [selectEditor],
+  );
+
+  const resetHostContext = useCallback(() => {
+    hostEpochRef.current += 1;
+    pendingSelectRepoIdRef.current = null;
+    catalogSeqRef.current += 1;
+    inboxSeqRef.current += 1;
+    lastRepoSigsRef.current = null;
+    resetRepoContext(null);
+    setCatalog(null);
+    setInbox(null);
+    setBoardExpanded(false);
+    setFrontierLog([]);
+    setErrors({});
+    setCatalogAuthError(false);
+    setNoticeBanner(null);
+    setSettingsOpen(false);
+    setHostDiagnosticsOpen(false);
+    setOpenRepoModalOpen(false);
+    setLoading(true);
+    setRefreshTick(0);
+    setHostSwitchEpoch((epoch) => epoch + 1);
+  }, [resetRepoContext]);
 
   const refreshInbox = useCallback(
     async (signal?: AbortSignal) => {
@@ -318,47 +340,41 @@ export function App({ client: providedClient, createEventSource }: AppProps) {
     [client],
   );
 
-  const loadBootstrap = useCallback(
-    async (signal?: AbortSignal) => {
-      const seq = ++bootstrapSeqRef.current;
+  const refreshCatalog = useCallback(
+    async (source: "initial" | "manual" | "frontier" | "workspace", signal?: AbortSignal) => {
+      const seq = ++catalogSeqRef.current;
+      const isCurrent = () => !signal?.aborted && seq === catalogSeqRef.current;
       try {
-        const nextCatalog = await client.getCatalog({ signal });
-        if (signal?.aborted || seq !== bootstrapSeqRef.current) {
-          return;
-        }
-        setCatalog(nextCatalog);
+        const next = await client.getCatalog({ signal });
+        if (!isCurrent()) return null;
+        setCatalog(next);
         setCatalogAuthError(false);
-        setSelectedRepoId((current) => {
-          const preferred = pendingSelectRepoIdRef.current;
-          const nextId = resolveSelectedRepoId(nextCatalog, current, preferred);
-          if (preferred !== null && nextId === preferred) {
-            pendingSelectRepoIdRef.current = null;
-          }
-          return nextId;
-        });
         setErrors((prev) => (prev.catalog === undefined ? prev : { ...prev, catalog: undefined }));
+
+        // Open and close have their own fallback if a concurrent frontier refresh wins.
+        if (source !== "workspace") {
+          const current = selectedRepoIdRef.current;
+          const preferred = pendingSelectRepoIdRef.current;
+          const selected = resolveSelectedRepoId(next, current, preferred);
+          if (selected === preferred) pendingSelectRepoIdRef.current = null;
+          if (selected !== current) resetRepoContext(selected);
+        }
+        if (source === "frontier") setRefreshTick((t) => t + 1);
+        return next;
       } catch (err) {
-        if (
-          signal?.aborted ||
-          seq !== bootstrapSeqRef.current ||
-          (err as { name?: string })?.name === "AbortError"
-        ) {
-          return;
+        if (!isCurrent()) return null;
+        const authFailure = err instanceof ApiV2ClientError && (err.status === 401 || err.status === 403);
+        if (source === "initial" || authFailure) {
+          setCatalogAuthError(authFailure);
+          setErrors((prev) => ({ ...prev, catalog: formatError(err, "Failed to load Anvil catalog.") }));
         }
-        const isAuthFailure =
-          err instanceof ApiV2ClientError && (err.status === 401 || err.status === 403);
-        setCatalogAuthError(isAuthFailure);
-        const message = formatError(err, "Failed to load Anvil catalog.");
-        setErrors((prev) => ({ ...prev, catalog: message }));
-        return;
+        if (source === "workspace") setRefreshTick((t) => t + 1);
+        return null;
       } finally {
-        if (!signal?.aborted && seq === bootstrapSeqRef.current) {
-          setLoading(false);
-        }
+        if (isCurrent()) setLoading(false);
       }
-      await refreshInbox(signal);
     },
-    [client, refreshInbox],
+    [client, resetRepoContext],
   );
 
   useEffect(() => {
@@ -397,9 +413,11 @@ export function App({ client: providedClient, createEventSource }: AppProps) {
 
   useEffect(() => {
     const controller = new AbortController();
-    void loadBootstrap(controller.signal);
+    void refreshCatalog("initial", controller.signal).then((initial) => {
+      if (initial && !controller.signal.aborted) void refreshInbox(controller.signal);
+    });
     return () => controller.abort();
-  }, [loadBootstrap]);
+  }, [refreshCatalog, refreshInbox]);
 
   useEffect(() => {
     if (refreshTick === 0) {
@@ -446,12 +464,8 @@ export function App({ client: providedClient, createEventSource }: AppProps) {
         const jump = pendingJumpRef.current;
         if (jump && jump.repoId === selectedRepoId) {
           pendingJumpRef.current = null;
-          setSelectedPrdId(jump.prdId);
-          setRightMode(
-            jump.taskId
-              ? { kind: "task", prdId: jump.prdId, taskId: jump.taskId }
-              : { kind: "prd", prdId: jump.prdId },
-          );
+          setSelectedPrdId(jump.target.prdId);
+          setRightMode(jump.target);
           return;
         }
 
@@ -485,86 +499,48 @@ export function App({ client: providedClient, createEventSource }: AppProps) {
     return () => controller.abort();
   }, [client, selectedRepoId, refreshTick]);
 
-  // Right-pane inspection / PRD fetch
+  const loadEditor = useCallback(
+    (repoId: string, target: EditorTarget, signal?: AbortSignal): Promise<EditorDocument> =>
+      target.kind === "task"
+        ? client.getTaskInspection(repoId, target.prdId, target.taskId, { signal })
+        : client.getPrdDocument(repoId, target.prdId, { signal }),
+    [client],
+  );
+
+  // Keep the existing editor during a refresh, but never display another target's document.
   useEffect(() => {
     if (!selectedRepoId || !rightMode) {
       loadedRightKeyRef.current = null;
-      setTaskInspection(null);
-      setPrdDocument(null);
+      setEditorDocument(null);
       setRightLoading(false);
       return;
     }
-    const targetKey =
-      rightMode.kind === "task"
-        ? `${selectedRepoId}:task:${normalizePrdTargetKey(rightMode.prdId)}:${rightMode.taskId}`
-        : `${selectedRepoId}:prd:${normalizePrdTargetKey(rightMode.prdId)}`;
-    const isSameTargetRefresh = loadedRightKeyRef.current === targetKey;
-
+    const targetKey = editorKey(selectedRepoId, rightMode);
     const seq = ++rightSeqRef.current;
     const controller = new AbortController();
-    if (!isSameTargetRefresh) {
+    if (loadedRightKeyRef.current !== targetKey) {
       loadedRightKeyRef.current = null;
-      setTaskInspection(null);
-      setPrdDocument(null);
+      setEditorDocument(null);
       setRightLoading(true);
     }
 
-    if (rightMode.kind === "task") {
-      void client
-        .getTaskInspection(selectedRepoId, rightMode.prdId, rightMode.taskId, {
-          signal: controller.signal,
-        })
-        .then((nextInspection) => {
-          if (controller.signal.aborted || seq !== rightSeqRef.current) {
-            return;
-          }
-          loadedRightKeyRef.current = targetKey;
-          setPrdDocument(null);
-          setTaskInspection(nextInspection);
-          setRightLoading(false);
-          setErrors((prev) => (prev.right === undefined ? prev : { ...prev, right: undefined }));
-        })
-        .catch((err) => {
-          if (controller.signal.aborted || seq !== rightSeqRef.current) {
-            return;
-          }
-          if (!isSameTargetRefresh) {
-            loadedRightKeyRef.current = null;
-            setTaskInspection(null);
-            setPrdDocument(null);
-          }
-          setRightLoading(false);
-          setErrors((prev) => ({ ...prev, right: formatError(err, "Failed to load task.") }));
-        });
-    } else {
-      void client
-        .getPrdDocument(selectedRepoId, rightMode.prdId, { signal: controller.signal })
-        .then((nextPrd) => {
-          if (controller.signal.aborted || seq !== rightSeqRef.current) {
-            return;
-          }
-          loadedRightKeyRef.current = targetKey;
-          setTaskInspection(null);
-          setPrdDocument(nextPrd);
-          setRightLoading(false);
-          setErrors((prev) => (prev.right === undefined ? prev : { ...prev, right: undefined }));
-        })
-        .catch((err) => {
-          if (controller.signal.aborted || seq !== rightSeqRef.current) {
-            return;
-          }
-          if (!isSameTargetRefresh) {
-            loadedRightKeyRef.current = null;
-            setTaskInspection(null);
-            setPrdDocument(null);
-          }
-          setRightLoading(false);
-          setErrors((prev) => ({ ...prev, right: formatError(err, "Failed to load PRD.") }));
-        });
-    }
+    void loadEditor(selectedRepoId, rightMode, controller.signal)
+      .then((document) => {
+        if (controller.signal.aborted || seq !== rightSeqRef.current) return;
+        loadedRightKeyRef.current = targetKey;
+        setEditorDocument(document);
+        setRightLoading(false);
+        setErrors((prev) => (prev.right === undefined ? prev : { ...prev, right: undefined }));
+      })
+      .catch((err) => {
+        if (controller.signal.aborted || seq !== rightSeqRef.current) return;
+        setRightLoading(false);
+        const label = rightMode.kind === "task" ? "task" : "PRD";
+        setErrors((prev) => ({ ...prev, right: formatError(err, `Failed to load ${label}.`) }));
+      });
 
     return () => controller.abort();
-  }, [client, selectedRepoId, rightMode, refreshTick]);
+  }, [loadEditor, selectedRepoId, rightMode, refreshTick]);
 
   // Claims & Conflicts lens fetch
   useEffect(() => {
@@ -639,77 +615,24 @@ export function App({ client: providedClient, createEventSource }: AppProps) {
         .sort()
         .join(",");
       const catalogChanged =
-        catalogRepoIdsRef.current !== "" && incomingIds !== catalogRepoIdsRef.current;
+        catalogRef.current !== null && incomingIds !== catalogRepoIdsRef.current;
 
       const prevSigs = lastRepoSigsRef.current;
       lastRepoSigsRef.current = nextSigs;
 
       if (catalogChanged) {
-        const seq = ++bootstrapSeqRef.current;
-        void client
-          .getCatalog()
-          .then((nextCatalog) => {
-            if (seq !== bootstrapSeqRef.current) {
-              return;
-            }
-            setCatalog(nextCatalog);
-            const currentRepoId = selectedRepoIdRef.current;
-            const preferred = pendingSelectRepoIdRef.current;
-            const nextRepoId = resolveSelectedRepoId(nextCatalog, currentRepoId, preferred);
-            if (preferred !== null && nextRepoId === preferred) {
-              pendingSelectRepoIdRef.current = null;
-            }
-            if (nextRepoId !== currentRepoId) {
-              selectedRepoIdRef.current = nextRepoId;
-              setSelectedPrdId(null);
-              setRightMode(null);
-              setTaskInspection(null);
-              setPrdDocument(null);
-              setSelectedRepoId(nextRepoId);
-            }
-            setRefreshTick((count) => count + 1);
-          })
-          .catch(() => {
-            // Keep running; next tick or manual refresh recovers.
-          });
+        void refreshCatalog("frontier");
         return;
       }
-
-      if (prevSigs === null) {
-        if (meta?.eventType === "hello") {
-          return;
-        }
-        const activeRepoId = selectedRepoIdRef.current;
-        if (activeRepoId !== null && loadedSnapshotRepoIdRef.current === activeRepoId) {
-          setRefreshTick((count) => count + 1);
-        } else {
-          void refreshInbox();
-        }
+      if (!prevSigs && meta?.eventType === "hello") return;
+      if (prevSigs && Object.keys(prevSigs).length === event.repositories.length &&
+          event.repositories.every(({ repository_id }) => prevSigs[repository_id] === nextSigs[repository_id])) {
         return;
       }
-
-      const changedIds: string[] = [];
-      for (const [repoId, sig] of Object.entries(nextSigs)) {
-        if (prevSigs[repoId] !== sig) {
-          changedIds.push(repoId);
-        }
-      }
-      for (const repoId of Object.keys(prevSigs)) {
-        if (!(repoId in nextSigs)) {
-          changedIds.push(repoId);
-        }
-      }
-      if (changedIds.length === 0) {
-        return;
-      }
-
-      const activeRepoId = selectedRepoIdRef.current;
-      if (
-        activeRepoId !== null &&
-        changedIds.includes(activeRepoId) &&
-        loadedSnapshotRepoIdRef.current === activeRepoId
-      ) {
-        setRefreshTick((count) => count + 1);
+      const active = selectedRepoIdRef.current;
+      if (active && loadedSnapshotRepoIdRef.current === active &&
+          (!prevSigs || prevSigs[active] !== nextSigs[active])) {
+        setRefreshTick((t) => t + 1);
       } else {
         void refreshInbox();
       }
@@ -717,36 +640,9 @@ export function App({ client: providedClient, createEventSource }: AppProps) {
   });
 
   const handleManualRefresh = useCallback(() => {
-    const seq = ++bootstrapSeqRef.current;
-    void client
-      .getCatalog()
-      .then((nextCatalog) => {
-        if (seq !== bootstrapSeqRef.current) {
-          return;
-        }
-        setCatalog(nextCatalog);
-        setCatalogAuthError(false);
-        setErrors((prev) => (prev.catalog === undefined ? prev : { ...prev, catalog: undefined }));
-      })
-      .catch((err) => {
-        if (
-          seq === bootstrapSeqRef.current &&
-          err instanceof ApiV2ClientError &&
-          (err.status === 401 || err.status === 403)
-        ) {
-          setCatalogAuthError(true);
-          setErrors((prev) => ({
-            ...prev,
-            catalog: formatError(err, "Authentication required."),
-          }));
-        }
-        // Keep active view visible; refreshTick below also retries snapshot/inbox.
-      });
-    setRefreshTick((count) => count + 1);
-    if (selectedRepoIdRef.current === null) {
-      void refreshInbox();
-    }
-  }, [client, refreshInbox]);
+    void refreshCatalog("manual");
+    setRefreshTick((t) => t + 1);
+  }, [refreshCatalog]);
 
   useEffect(() => {
     const onVisibilityChange = () => {
@@ -789,65 +685,6 @@ export function App({ client: providedClient, createEventSource }: AppProps) {
     (inbox?.summary.decision_count ?? 0) +
     (inbox?.summary.closing_finding_count ?? 0);
 
-  const resetHostContext = useCallback(() => {
-    hostEpochRef.current += 1;
-    pendingSelectRepoIdRef.current = null;
-    bootstrapSeqRef.current += 1;
-    selectionSeqRef.current += 1;
-    inboxSeqRef.current += 1;
-    rightSeqRef.current += 1;
-    conflictsSeqRef.current += 1;
-    mergeCheckSeqRef.current += 1;
-    previewSeqRef.current += 1;
-    saveSeqRef.current += 1;
-    casEpochRef.current += 1;
-    modalEpochRef.current += 1;
-    loadedSnapshotRepoIdRef.current = null;
-    loadedRightKeyRef.current = null;
-    lastRepoSigsRef.current = null;
-    pendingJumpRef.current = null;
-    modalBusyRef.current = false;
-    savingRevisionRef.current = false;
-    casLatestTaskRef.current = null;
-    casLatestPrdRef.current = null;
-
-    setCatalog(null);
-    setInbox(null);
-    setSelectedRepoId(null);
-    setSelectedPrdId(null);
-    setRightMode(null);
-    setBoardExpanded(false);
-    setSnapshot(null);
-    setTaskInspection(null);
-    setPrdDocument(null);
-    setConflicts(null);
-    setFrontierLog([]);
-    setMergeCheckByTaskKey({});
-    setMergeCheckLoadingByTaskKey({});
-    setMergeCheckErrorByTaskKey({});
-    setErrors({});
-    setCatalogAuthError(false);
-    setNoticeBanner(null);
-    setPendingModal(null);
-    setModalBusy(false);
-    setModalRetryBlocked(false);
-    setModalError(null);
-    setSavingRevision(false);
-    setCasConflict(null);
-    setCasLoading(false);
-    setPaletteOpen(false);
-    setSettingsOpen(false);
-    setHostDiagnosticsOpen(false);
-    setCreatePrdModalOpen(false);
-    setOpenRepoModalOpen(false);
-    setLoading(true);
-    setSnapshotLoading(false);
-    setConflictsLoading(false);
-    setRightLoading(false);
-    setRefreshTick(0);
-    setHostSwitchEpoch((epoch) => epoch + 1);
-  }, []);
-
   const handleSelectHost = useCallback(
     (hostId: string) => {
       if (modalBusyRef.current) {
@@ -859,7 +696,6 @@ export function App({ client: providedClient, createEventSource }: AppProps) {
       }
       const saved = saveHostStore(nextStore);
       setHostStore(saved);
-      setHasSwitchedHost(true);
       resetHostContext();
     },
     [hostStore, resetHostContext],
@@ -892,7 +728,6 @@ export function App({ client: providedClient, createEventSource }: AppProps) {
         });
       }
       if (saved.activeHostId === result.host.id) {
-        setHasSwitchedHost(true);
         resetHostContext();
       }
       return { ok: true };
@@ -921,65 +756,11 @@ export function App({ client: providedClient, createEventSource }: AppProps) {
         return next;
       });
       if (wasActive) {
-        setHasSwitchedHost(true);
         resetHostContext();
       }
       return { ok: true };
     },
     [hostStore, resetHostContext],
-  );
-
-  const resetRepoContext = useCallback(
-    (nextRepoId: string | null, jump: PendingJump | null) => {
-      pendingJumpRef.current = jump;
-      rightSeqRef.current += 1;
-      conflictsSeqRef.current += 1;
-      mergeCheckSeqRef.current += 1;
-      previewSeqRef.current += 1;
-      modalEpochRef.current += 1;
-      loadedSnapshotRepoIdRef.current = null;
-      loadedRightKeyRef.current = null;
-      saveSeqRef.current += 1;
-      casEpochRef.current += 1;
-      modalBusyRef.current = false;
-      savingRevisionRef.current = false;
-      setSnapshot(null);
-      setSnapshotLoading(nextRepoId !== null);
-      setSelectedPrdId(null);
-      setRightMode(null);
-      setTaskInspection(null);
-      setPrdDocument(null);
-      setRightLoading(false);
-      setConflicts(null);
-      setConflictsLoading(false);
-      setMergeCheckByTaskKey({});
-      setMergeCheckLoadingByTaskKey({});
-      setMergeCheckErrorByTaskKey({});
-      setPendingModal(null);
-      setModalBusy(false);
-      setModalRetryBlocked(false);
-      setModalError(null);
-      setSavingRevision(false);
-      setCasConflict(null);
-      setCasLoading(false);
-      setPaletteOpen(false);
-      setCreatePrdModalOpen(false);
-      casLatestTaskRef.current = null;
-      casLatestPrdRef.current = null;
-      setErrors((prev) => ({
-        ...prev,
-        snapshot: undefined,
-        right: undefined,
-        conflicts: undefined,
-      }));
-      const unchanged = selectedRepoIdRef.current === nextRepoId;
-      selectedRepoIdRef.current = nextRepoId;
-      setSelectedRepoId(nextRepoId);
-      if (unchanged && nextRepoId !== null) {
-        setRefreshTick((t) => t + 1);
-      }
-    },
-    [],
   );
 
   const handleSelectRepository = useCallback(
@@ -991,7 +772,7 @@ export function App({ client: providedClient, createEventSource }: AppProps) {
       pendingJumpRef.current = null;
       setNoticeBanner(null);
       if (repositoryId !== selectedRepoId) {
-        resetRepoContext(repositoryId, null);
+        resetRepoContext(repositoryId);
       }
       setActiveLens((lens) => (lens === "inbox" ? "workbench" : lens));
     },
@@ -1004,27 +785,13 @@ export function App({ client: providedClient, createEventSource }: AppProps) {
       const hostEpoch = hostEpochRef.current;
       const openedId = response.repository.id;
       pendingSelectRepoIdRef.current = openedId;
-      const seq = ++bootstrapSeqRef.current;
-      let nextCatalog: CatalogResponseV2 | null = null;
-      try {
-        nextCatalog = await client.getCatalog();
-      } catch {
-        setRefreshTick((t) => t + 1);
-      }
-      if (hostEpoch !== hostEpochRef.current) {
-        return;
-      }
-      if (nextCatalog !== null && seq === bootstrapSeqRef.current) {
-        setCatalog(nextCatalog);
-        setErrors((prev) =>
-          prev.catalog === undefined ? prev : { ...prev, catalog: undefined },
-        );
-        if (pendingSelectRepoIdRef.current === openedId) {
-          pendingSelectRepoIdRef.current = null;
-        }
+      const nextCatalog = await refreshCatalog("workspace");
+      if (hostEpoch !== hostEpochRef.current) return;
+      if (nextCatalog && pendingSelectRepoIdRef.current === openedId) {
+        pendingSelectRepoIdRef.current = null;
       }
       if (openedId !== selectedRepoIdRef.current) {
-        resetRepoContext(openedId, null);
+        resetRepoContext(openedId);
       } else {
         setRefreshTick((t) => t + 1);
       }
@@ -1036,7 +803,7 @@ export function App({ client: providedClient, createEventSource }: AppProps) {
       );
       void refreshInbox();
     },
-    [client, resetRepoContext, refreshInbox],
+    [refreshCatalog, resetRepoContext, refreshInbox],
   );
 
   const handleCloseRepository = useCallback(
@@ -1054,22 +821,8 @@ export function App({ client: providedClient, createEventSource }: AppProps) {
         if (pendingSelectRepoIdRef.current === repo.id) {
           pendingSelectRepoIdRef.current = null;
         }
-        const seq = ++bootstrapSeqRef.current;
-        let nextCatalog: CatalogResponseV2 | null = null;
-        try {
-          nextCatalog = await client.getCatalog();
-        } catch {
-          setRefreshTick((t) => t + 1);
-        }
-        if (hostEpoch !== hostEpochRef.current) {
-          return;
-        }
-        if (nextCatalog !== null && seq === bootstrapSeqRef.current) {
-          setCatalog(nextCatalog);
-          setErrors((prev) =>
-            prev.catalog === undefined ? prev : { ...prev, catalog: undefined },
-          );
-        }
+        const nextCatalog = await refreshCatalog("workspace");
+        if (hostEpoch !== hostEpochRef.current) return;
         if (selectedRepoIdRef.current === repo.id) {
           const remainingRepos =
             nextCatalog?.repositories ??
@@ -1078,7 +831,7 @@ export function App({ client: providedClient, createEventSource }: AppProps) {
             remainingRepos.find((item) => item.writable)?.id ??
             remainingRepos[0]?.id ??
             null;
-          resetRepoContext(nextFallback, null);
+          resetRepoContext(nextFallback);
         } else if (wasSelected) {
           setRefreshTick((t) => t + 1);
         }
@@ -1094,75 +847,39 @@ export function App({ client: providedClient, createEventSource }: AppProps) {
         }));
       }
     },
-    [client, resetRepoContext, refreshInbox],
+    [client, refreshCatalog, resetRepoContext, refreshInbox],
   );
 
   const handleSelectPrd = useCallback((prdId: string) => {
     pendingJumpRef.current = null;
-    rightSeqRef.current += 1;
-    previewSeqRef.current += 1;
-    saveSeqRef.current += 1;
-    casEpochRef.current += 1;
-    savingRevisionRef.current = false;
-    loadedRightKeyRef.current = null;
-    casLatestTaskRef.current = null;
-    casLatestPrdRef.current = null;
-    setSavingRevision(false);
-    setCasLoading(false);
-    setCasConflict(null);
     setNoticeBanner(null);
     setSelectedPrdId(prdId);
-    setRightMode(null);
-    setTaskInspection(null);
-    setPrdDocument(null);
-    setErrors((prev) => (prev.right === undefined ? prev : { ...prev, right: undefined }));
-  }, []);
+    selectEditor(null);
+  }, [selectEditor]);
 
   const handleOpenPrdEditor = useCallback((prdId: string) => {
-    saveSeqRef.current += 1;
-    casEpochRef.current += 1;
-    savingRevisionRef.current = false;
-    setSavingRevision(false);
     setBoardExpanded(false);
     setNoticeBanner(null);
-    setCasConflict(null);
-    setErrors((prev) => (prev.right === undefined ? prev : { ...prev, right: undefined }));
-    setRightMode({ kind: "prd", prdId });
-  }, []);
+    selectEditor({ kind: "prd", prdId });
+  }, [selectEditor]);
 
   const handleSelectTask = useCallback((task: TaskEntry) => {
-    saveSeqRef.current += 1;
-    casEpochRef.current += 1;
-    savingRevisionRef.current = false;
-    setSavingRevision(false);
     setNoticeBanner(null);
-    setCasConflict(null);
-    setErrors((prev) => (prev.right === undefined ? prev : { ...prev, right: undefined }));
-    setRightMode({ kind: "task", prdId: task.prd_id, taskId: task.task_id });
-  }, []);
+    selectEditor({ kind: "task", prdId: task.prd_id, taskId: task.task_id });
+  }, [selectEditor]);
 
-  const handleInboxOpenTask = useCallback(
-    (repoId: string, prdId: string, taskId: string) => {
-      setNoticeBanner(null);
-      if (repoId === selectedRepoId) {
-        pendingJumpRef.current = null;
-        saveSeqRef.current += 1;
-        casEpochRef.current += 1;
-        savingRevisionRef.current = false;
-        setSavingRevision(false);
-        setCasLoading(false);
-        setCasConflict(null);
-        setErrors((prev) => (prev.right === undefined ? prev : { ...prev, right: undefined }));
-        setSelectedPrdId(prdId);
-        setRightMode({ kind: "task", prdId, taskId });
-        setActiveLens("workbench");
-        return;
-      }
-      resetRepoContext(repoId, { repoId, prdId, taskId });
-      setActiveLens("workbench");
-    },
-    [selectedRepoId, resetRepoContext],
-  );
+  function openInboxTarget(repoId: string, prdId: string, taskId?: string) {
+    const target: EditorTarget = taskId ? { kind: "task", prdId, taskId } : { kind: "prd", prdId };
+    setNoticeBanner(null);
+    if (repoId === selectedRepoId) {
+      pendingJumpRef.current = null;
+      setSelectedPrdId(prdId);
+      selectEditor(target);
+    } else {
+      resetRepoContext(repoId, { repoId, target });
+    }
+    setActiveLens("workbench");
+  }
 
   const handleDecideClosingFinding = useCallback(
     async (
@@ -1203,217 +920,92 @@ export function App({ client: providedClient, createEventSource }: AppProps) {
     [client],
   );
 
-  const handleInboxOpenDecision = useCallback(
-    (repoId: string, prdId: string) => {
-      setNoticeBanner(null);
-      if (repoId === selectedRepoId) {
-        pendingJumpRef.current = null;
-        saveSeqRef.current += 1;
-        casEpochRef.current += 1;
-        savingRevisionRef.current = false;
-        setSavingRevision(false);
-        setCasLoading(false);
-        setCasConflict(null);
-        setErrors((prev) => (prev.right === undefined ? prev : { ...prev, right: undefined }));
-        setSelectedPrdId(prdId);
-        setRightMode({ kind: "prd", prdId });
-        setActiveLens("workbench");
-        return;
+  async function requestPreview(
+    target: PreviewTarget,
+    load: (repoId: string) => Promise<ConfirmModalPreview>,
+    fallback: string,
+  ) {
+    if (!selectedRepoId || modalBusyRef.current) return;
+    const previewSeq = ++previewSeqRef.current;
+    setNoticeBanner(null);
+    setModalError(null);
+    setModalRetryBlocked(false);
+    try {
+      const preview = await load(selectedRepoId);
+      if (previewSeq === previewSeqRef.current && !modalBusyRef.current) {
+        setPendingModal({ ...target, repoId: selectedRepoId, preview });
       }
-      resetRepoContext(repoId, { repoId, prdId });
-      setActiveLens("workbench");
-    },
-    [selectedRepoId, resetRepoContext],
-  );
+    } catch (err) {
+      if (previewSeq === previewSeqRef.current) setNoticeBanner(formatError(err, fallback));
+    }
+  }
 
-  const handleRequestTransition = useCallback(
-    async (task: TaskEntry, action: WorkflowActionEntry, taskVersion: string) => {
-      const repoId = selectedRepoId;
-      if (!repoId || modalBusyRef.current) {
-        return;
-      }
-      const previewSeq = ++previewSeqRef.current;
-      setNoticeBanner(null);
-      setModalError(null);
-      setModalRetryBlocked(false);
-      try {
-        const preview = await client.previewTaskAction(
-          repoId,
-          task.prd_id,
-          task.task_id,
-          { action: action.id, task_version: taskVersion },
-        );
-        if (previewSeq !== previewSeqRef.current || modalBusyRef.current) {
-          return;
-        }
-        setPendingModal({
-          kind: "task",
-          repoId,
-          prdId: task.prd_id,
-          taskId: task.task_id,
-          action: action.id,
-          preview,
-        });
-      } catch (err) {
-        if (previewSeq !== previewSeqRef.current) {
-          return;
-        }
-        setNoticeBanner(formatError(err, "Could not create transition preview."));
-      }
-    },
-    [client, selectedRepoId],
-  );
+  function requestTransition(task: TaskEntry, action: TaskActionId, taskVersion: string) {
+    const { prd_id: prdId, task_id: taskId } = task;
+    return requestPreview(
+      { kind: "task", prdId, taskId, action },
+      (repoId) => client.previewTaskAction(repoId, prdId, taskId, { action, task_version: taskVersion }),
+      "Could not create transition preview.",
+    );
+  }
 
-  const handleRequestClaimRenew = useCallback(
-    async (prdId: string, taskId: string, claimId?: string) => {
-      const repoId = selectedRepoId;
-      if (!repoId || modalBusyRef.current) {
-        return;
-      }
-      const previewSeq = ++previewSeqRef.current;
-      setNoticeBanner(null);
-      setModalError(null);
-      setModalRetryBlocked(false);
-      try {
-        const preview = await client.previewClaimRenew(
-          repoId,
-          prdId,
-          taskId,
-          claimId ? { claim_id: claimId } : {},
-        );
-        if (previewSeq !== previewSeqRef.current || modalBusyRef.current) {
-          return;
-        }
-        setPendingModal({
-          kind: "claim_renew",
-          repoId,
-          prdId,
-          taskId,
-          preview,
-        });
-      } catch (err) {
-        if (previewSeq !== previewSeqRef.current) {
-          return;
-        }
-        setNoticeBanner(formatError(err, "Could not preview claim renewal."));
-      }
-    },
-    [client, selectedRepoId],
-  );
+  function handleRequestClaimRenew(prdId: string, taskId: string, claimId?: string) {
+    return requestPreview(
+      { kind: "claim_renew", prdId, taskId },
+      (repoId) => client.previewClaimRenew(repoId, prdId, taskId, claimId ? { claim_id: claimId } : {}),
+      "Could not preview claim renewal.",
+    );
+  }
 
-  const handleRequestCreatePrd = useCallback(
-    async (request: PrdCreatePreviewRequestV2) => {
-      const repoId = selectedRepoId;
-      if (!repoId || modalBusyRef.current) {
-        return;
-      }
-      const previewSeq = ++previewSeqRef.current;
-      setNoticeBanner(null);
-      setModalError(null);
-      setModalRetryBlocked(false);
-      try {
-        const preview = await client.previewPrdCreate(repoId, request);
-        if (previewSeq !== previewSeqRef.current || modalBusyRef.current) {
-          return;
-        }
-        setPendingModal({
-          kind: "prd_create",
-          repoId,
-          prdId: request.prd_id,
-          preview,
-        });
-      } catch (err) {
-        if (previewSeq !== previewSeqRef.current) {
-          return;
-        }
-        setNoticeBanner(formatError(err, "Could not preview PRD creation."));
-      }
-    },
-    [client, selectedRepoId],
-  );
+  function handleRequestCreatePrd(request: PrdCreatePreviewRequestV2) {
+    return requestPreview(
+      { kind: "prd_create", prdId: request.prd_id },
+      (repoId) => client.previewPrdCreate(repoId, request),
+      "Could not preview PRD creation.",
+    );
+  }
 
-  const handleRequestPlan = useCallback(
-    async (prdId: string) => {
-      const repoId = selectedRepoId;
-      if (!repoId || modalBusyRef.current) {
-        return;
-      }
-      const previewSeq = ++previewSeqRef.current;
-      setNoticeBanner(null);
-      setModalError(null);
-      setModalRetryBlocked(false);
-      try {
-        const preview = await client.previewPlan(repoId, { prd_id: prdId });
-        if (previewSeq !== previewSeqRef.current || modalBusyRef.current) {
-          return;
-        }
-        setPendingModal({
-          kind: "plan",
-          repoId,
-          prdId,
-          preview,
-        });
-      } catch (err) {
-        if (previewSeq !== previewSeqRef.current) {
-          return;
-        }
-        setNoticeBanner(formatError(err, "Could not preview PRD planning."));
-      }
-    },
-    [client, selectedRepoId],
-  );
+  function handleRequestPlan(prdId: string) {
+    return requestPreview(
+      { kind: "plan", prdId },
+      (repoId) => client.previewPlan(repoId, { prd_id: prdId }),
+      "Could not preview PRD planning.",
+    );
+  }
 
-  const handleRunMergeCheck = useCallback(
-    async (prdId: string, taskId: string) => {
-      const repoId = selectedRepoId;
-      if (!repoId) {
-        return;
-      }
-      const scopedKey = `${repoId}:${prdId}:${taskId}`;
-      const contextEpoch = mergeCheckSeqRef.current;
-      setMergeCheckLoadingByTaskKey((prev) => ({ ...prev, [scopedKey]: true }));
-      setMergeCheckErrorByTaskKey((prev) => {
-        if (!(scopedKey in prev)) {
-          return prev;
-        }
-        const next = { ...prev };
-        delete next[scopedKey];
-        return next;
-      });
-      try {
-        const res = await client.getMergeCheck(repoId, prdId, taskId);
-        if (contextEpoch !== mergeCheckSeqRef.current) {
-          return;
-        }
-        setMergeCheckByTaskKey((prev) => ({ ...prev, [scopedKey]: res }));
-      } catch (err) {
-        if (contextEpoch !== mergeCheckSeqRef.current) {
-          return;
-        }
-        setMergeCheckErrorByTaskKey((prev) => ({
-          ...prev,
-          [scopedKey]: formatError(err, "Failed to run merge check."),
-        }));
-      } finally {
-        if (contextEpoch === mergeCheckSeqRef.current) {
-          setMergeCheckLoadingByTaskKey((prev) => ({ ...prev, [scopedKey]: false }));
-        }
-      }
-    },
-    [client, selectedRepoId],
-  );
+  function handleRequestPrdAction(action: PrdActionPreviewRequestV2) {
+    if (!prdDocument) return;
+    const prdId = prdDocument.prd_id;
+    return requestPreview(
+      { kind: "prd_action", prdId, action },
+      (repoId) => client.previewPrdAction(repoId, prdId, action),
+      "Could not preview PRD action.",
+    );
+  }
+
+  async function handleRunMergeCheck(prdId: string, taskId: string) {
+    if (!selectedRepoId) return;
+    const key = `${selectedRepoId}:${prdId}:${taskId}`;
+    const pending = { status: "loading" } as const;
+    setMergeCheckByTaskKey((prev) => ({ ...prev, [key]: pending }));
+    let next: MergeCheckState;
+    try {
+      const result = await client.getMergeCheck(selectedRepoId, prdId, taskId);
+      next = { status: "success", result };
+    } catch (err) {
+      next = { status: "error", error: formatError(err, "Failed to run merge check.") };
+    }
+    // A newer check or a workspace reset has already replaced this request.
+    setMergeCheckByTaskKey((prev) => (prev[key] === pending ? { ...prev, [key]: next } : prev));
+  }
 
   const handleConfirmModal = useCallback(
-    async (payload: {
-      preview_id: string;
-      confirmed: true;
-      reason?: string;
-      resolution?: ActionConfirmation["resolution"];
-      duplicate_of?: string;
-    }) => {
+    async (payload: ActionConfirmation) => {
       if (!pendingModal || modalBusyRef.current || modalRetryBlocked) {
         return;
       }
+      const { repoId, prdId } = pendingModal;
+      const confirmation = { preview_id: payload.preview_id, confirmed: true as const };
       const confirmEpoch = ++modalEpochRef.current;
       modalBusyRef.current = true;
       setModalBusy(true);
@@ -1421,19 +1013,18 @@ export function App({ client: providedClient, createEventSource }: AppProps) {
       try {
         if (pendingModal.kind === "task") {
           await client.confirmTaskAction(
-            pendingModal.repoId,
-            pendingModal.prdId,
+            repoId,
+            prdId,
             pendingModal.taskId,
             payload,
             { expectedAction: pendingModal.action },
           );
         } else if (pendingModal.kind === "prd_action") {
           const updatedPrd = await client.confirmPrdAction(
-            pendingModal.repoId,
-            pendingModal.prdId,
+            repoId,
+            prdId,
             {
-              preview_id: payload.preview_id,
-              confirmed: true,
+              ...confirmation,
               ...(pendingModal.action.action === "resolve_decision"
                 ? pendingModal.action.resolution
                   ? { resolution: pendingModal.action.resolution }
@@ -1444,108 +1035,58 @@ export function App({ client: providedClient, createEventSource }: AppProps) {
             },
           );
           if (confirmEpoch === modalEpochRef.current) {
-            setPrdDocument(updatedPrd);
+            setEditorDocument(updatedPrd);
           }
         } else if (pendingModal.kind === "prd_create") {
-          const createdPrd = await client.confirmPrdCreate(pendingModal.repoId, {
-            preview_id: payload.preview_id,
-            confirmed: true,
-          });
+          const createdPrd = await client.confirmPrdCreate(repoId, confirmation);
           if (confirmEpoch === modalEpochRef.current) {
             setSelectedPrdId(createdPrd.prd_id);
-            setTaskInspection(null);
-            setPrdDocument(createdPrd);
+            setEditorDocument(createdPrd);
             setRightMode({ kind: "prd", prdId: createdPrd.prd_id });
             setActiveLens("workbench");
             setNoticeBanner(`Created PRD ${createdPrd.prd_id}.`);
           }
         } else if (pendingModal.kind === "plan") {
-          const planOutcome = await client.confirmPlan(pendingModal.repoId, {
-            preview_id: payload.preview_id,
-            confirmed: true,
-          });
+          const planOutcome = await client.confirmPlan(repoId, confirmation);
           if (confirmEpoch === modalEpochRef.current) {
             setNoticeBanner(
               `Planned ${planOutcome.tasks} task(s) across ${planOutcome.features} feature(s) in ${planOutcome.prd_id}.`,
             );
           }
         } else if (pendingModal.kind === "claim_renew") {
-          const renewOutcome = await client.confirmClaimRenew(
-            pendingModal.repoId,
-            pendingModal.prdId,
-            pendingModal.taskId,
-            {
-              preview_id: payload.preview_id,
-              confirmed: true,
-            },
-          );
-          if (confirmEpoch === modalEpochRef.current) {
-            const taskKey = `${pendingModal.prdId}:${pendingModal.taskId}`;
-            const updatedLastRenewed =
-              renewOutcome.last_renewed_at ?? renewOutcome.last_heartbeat_at;
-            setSnapshot((prev) => {
-              if (!prev || prev.repository.id !== pendingModal.repoId) {
-                return prev;
-              }
-              const existing = prev.claim_telemetry?.[taskKey];
-              if (!existing) {
-                return prev;
-              }
-              return {
-                ...prev,
-                claim_telemetry: {
-                  ...prev.claim_telemetry,
-                  [taskKey]: {
-                    ...existing,
-                    lease_expires_at: renewOutcome.lease_expires_at,
-                    last_heartbeat_at: renewOutcome.last_heartbeat_at,
-                    last_renewed_at: updatedLastRenewed,
-                    renewal_count: renewOutcome.renewal_count,
-                  },
-                },
-              };
-            });
-            setTaskInspection((prev) => {
-              if (
-                !prev ||
-                prev.repository_id !== pendingModal.repoId ||
-                prev.prd_id !== pendingModal.prdId ||
-                prev.task_id !== pendingModal.taskId ||
-                !prev.claim_telemetry
-              ) {
-                return prev;
-              }
-              return {
-                ...prev,
-                claim_telemetry: {
-                  ...prev.claim_telemetry,
-                  lease_expires_at: renewOutcome.lease_expires_at,
-                  last_heartbeat_at: renewOutcome.last_heartbeat_at,
-                  last_renewed_at: updatedLastRenewed,
-                  renewal_count: renewOutcome.renewal_count,
-                },
-              };
-            });
-            setConflicts((prev) => {
-              if (!prev || prev.repository_id !== pendingModal.repoId || !prev.active_claims) {
-                return prev;
-              }
-              return {
-                ...prev,
-                active_claims: prev.active_claims.map((claim) =>
-                  claim.claim_id === renewOutcome.claim_id
-                    ? {
-                        ...claim,
-                        lease_expires_at: renewOutcome.lease_expires_at,
-                        last_heartbeat_at: renewOutcome.last_heartbeat_at,
-                        last_renewed_at: updatedLastRenewed,
-                        renewal_count: renewOutcome.renewal_count,
-                      }
-                    : claim,
-                ),
-              };
-            });
-          }
+          const { taskId } = pendingModal;
+          const renewal = await client.confirmClaimRenew(repoId, prdId, taskId, confirmation);
+          if (confirmEpoch !== modalEpochRef.current) return;
+          const taskKey = `${prdId}:${taskId}`;
+          const telemetry = {
+            lease_expires_at: renewal.lease_expires_at,
+            last_heartbeat_at: renewal.last_heartbeat_at,
+            last_renewed_at: renewal.last_renewed_at ?? renewal.last_heartbeat_at,
+            renewal_count: renewal.renewal_count,
+          };
+          setSnapshot((prev) => {
+            const claim = prev?.claim_telemetry?.[taskKey];
+            if (prev?.repository.id !== repoId || claim?.claim_id !== renewal.claim_id) return prev;
+            return {
+              ...prev,
+              claim_telemetry: { ...prev.claim_telemetry, [taskKey]: { ...claim, ...telemetry } },
+            };
+          });
+          setEditorDocument((prev) => {
+            if (!prev || !("task_id" in prev) || prev.repository_id !== repoId ||
+                prev.prd_id !== prdId || prev.task_id !== taskId ||
+                prev.claim_telemetry?.claim_id !== renewal.claim_id) return prev;
+            return { ...prev, claim_telemetry: { ...prev.claim_telemetry, ...telemetry } };
+          });
+          setConflicts((prev) => {
+            if (prev?.repository_id !== repoId || !prev.active_claims) return prev;
+            return {
+              ...prev,
+              active_claims: prev.active_claims.map((claim) =>
+                claim.claim_id === renewal.claim_id ? { ...claim, ...telemetry } : claim,
+              ),
+            };
+          });
         }
         if (confirmEpoch !== modalEpochRef.current) {
           return;
@@ -1581,246 +1122,116 @@ export function App({ client: providedClient, createEventSource }: AppProps) {
     [client, pendingModal, modalRetryBlocked],
   );
 
-  const handleRequestPrdAction = useCallback(
-    async (actionReq: PrdActionPreviewRequestV2) => {
-      const repoId = selectedRepoId;
-      if (!repoId || !prdDocument || modalBusyRef.current) {
-        return;
-      }
-      const previewSeq = ++previewSeqRef.current;
-      setNoticeBanner(null);
-      setModalError(null);
-      setModalRetryBlocked(false);
-      try {
-        const preview = await client.previewPrdAction(repoId, prdDocument.prd_id, actionReq);
-        if (previewSeq !== previewSeqRef.current || modalBusyRef.current) {
-          return;
-        }
-        setPendingModal({
-          kind: "prd_action",
-          repoId,
-          prdId: prdDocument.prd_id,
-          action: actionReq,
-          preview,
+  const saveRevision = useCallback(async function saveRevision<Result extends EditorDocument>(
+    target: EditorTarget,
+    attemptedRevision: number,
+    localPreview: string,
+    save: (repoId: string) => Promise<Result>,
+    onSaved: (updated: Result) => void,
+  ) {
+    if (!selectedRepoId || savingRevisionRef.current) return;
+    const targetKey = editorKey(selectedRepoId, target);
+    const saveSeq = ++saveSeqRef.current;
+    const isCurrent = () => saveSeq === saveSeqRef.current && loadedRightKeyRef.current === targetKey;
+    savingRevisionRef.current = true;
+    setSavingRevision(true);
+    setNoticeBanner(null);
+    try {
+      const updated = await save(selectedRepoId);
+      if (!isCurrent()) return;
+      setEditorDocument(updated);
+      setCasConflict(null);
+      onSaved(updated);
+      setRefreshTick((t) => t + 1);
+    } catch (err) {
+      if (!isCurrent()) return;
+      if (err instanceof ApiV2ClientError && err.status === 409) {
+        casEpochRef.current += 1;
+        setCasConflict({
+          targetKind: target.kind,
+          targetLabel: target.kind === "task" ? `${target.prdId}:${target.taskId}` : `PRD:${target.prdId}`,
+          code: err.code,
+          message: err.message,
+          attemptedRevision,
+          reloaded: false,
+          localPreview,
         });
-      } catch (err) {
-        if (previewSeq !== previewSeqRef.current) {
-          return;
-        }
-        setNoticeBanner(formatError(err, "Could not preview PRD action."));
+      } else {
+        const label = target.kind === "task" ? "task" : "PRD";
+        setNoticeBanner(formatError(err, `Failed to save ${label} revision.`));
       }
-    },
-    [client, selectedRepoId, prdDocument],
-  );
+    } finally {
+      if (saveSeq === saveSeqRef.current) {
+        savingRevisionRef.current = false;
+        setSavingRevision(false);
+      }
+    }
+  }, [selectedRepoId]);
 
   const handleSaveTaskRevision = useCallback(
-    async (
-      request: TaskReviseRequestV2,
-      onSaved: (updated: TaskInspectionResponseV2) => void,
-      localSummary: string,
-    ) => {
-      const repoId = selectedRepoId;
-      if (!repoId || !taskInspection || savingRevisionRef.current) {
-        return;
-      }
+    (request: TaskReviseRequestV2, onSaved: (task: TaskInspectionResponseV2) => void, summary: string) => {
+      if (!taskInspection) return;
       const { prd_id: prdId, task_id: taskId } = taskInspection;
-      const targetKey = `${repoId}:task:${normalizePrdTargetKey(prdId)}:${taskId}`;
-      const saveSeq = ++saveSeqRef.current;
-      savingRevisionRef.current = true;
-      setSavingRevision(true);
-      setNoticeBanner(null);
-      try {
-        const updated = await client.reviseTask(repoId, prdId, taskId, request);
-        if (saveSeq !== saveSeqRef.current || loadedRightKeyRef.current !== targetKey) {
-          return;
-        }
-        setTaskInspection(updated);
-        setCasConflict(null);
-        casLatestTaskRef.current = null;
-        onSaved(updated);
-        setRefreshTick((t) => t + 1);
-      } catch (err) {
-        if (saveSeq !== saveSeqRef.current || loadedRightKeyRef.current !== targetKey) {
-          return;
-        }
-        if (err instanceof ApiV2ClientError && err.status === 409) {
-          casLatestTaskRef.current = null;
-          casEpochRef.current += 1;
-          setCasConflict({
-            targetKind: "task",
-            targetLabel: `${prdId}:${taskId}`,
-            code: err.code,
-            message: err.message,
-            attemptedRevision: request.expected_revision,
-            reloaded: false,
-            localPreview: localSummary,
-          });
-        } else {
-          setNoticeBanner(formatError(err, "Failed to save task revision."));
-        }
-      } finally {
-        if (saveSeq === saveSeqRef.current) {
-          savingRevisionRef.current = false;
-          setSavingRevision(false);
-        }
-      }
+      return saveRevision(
+        { kind: "task", prdId, taskId }, request.expected_revision, summary,
+        (repoId) => client.reviseTask(repoId, prdId, taskId, request),
+        onSaved,
+      );
     },
-    [client, selectedRepoId, taskInspection],
+    [client, taskInspection, saveRevision],
   );
 
   const handleSavePrdRevision = useCallback(
-    async (
-      request: PrdReviseRequestV2,
-      onSaved: (updated: PrdDocumentResponseV2) => void,
-      localSummary: string,
-    ) => {
-      const repoId = selectedRepoId;
-      if (!repoId || !prdDocument || savingRevisionRef.current) {
-        return;
-      }
+    (request: PrdReviseRequestV2, onSaved: (prd: PrdDocumentResponseV2) => void, summary: string) => {
+      if (!prdDocument) return;
       const prdId = prdDocument.prd_id;
-      const targetKey = `${repoId}:prd:${normalizePrdTargetKey(prdId)}`;
-      const saveSeq = ++saveSeqRef.current;
-      savingRevisionRef.current = true;
-      setSavingRevision(true);
-      setNoticeBanner(null);
-      try {
-        const updated = await client.revisePrd(repoId, prdId, request);
-        if (saveSeq !== saveSeqRef.current || loadedRightKeyRef.current !== targetKey) {
-          return;
-        }
-        setPrdDocument(updated);
-        setCasConflict(null);
-        casLatestPrdRef.current = null;
-        onSaved(updated);
-        setRefreshTick((t) => t + 1);
-      } catch (err) {
-        if (saveSeq !== saveSeqRef.current || loadedRightKeyRef.current !== targetKey) {
-          return;
-        }
-        if (err instanceof ApiV2ClientError && err.status === 409) {
-          casLatestPrdRef.current = null;
-          casEpochRef.current += 1;
-          setCasConflict({
-            targetKind: "prd",
-            targetLabel: `PRD:${prdId}`,
-            code: err.code,
-            message: err.message,
-            attemptedRevision: request.expected_revision,
-            reloaded: false,
-            localPreview: localSummary,
-          });
-        } else {
-          setNoticeBanner(formatError(err, "Failed to save PRD revision."));
-        }
-      } finally {
-        if (saveSeq === saveSeqRef.current) {
-          savingRevisionRef.current = false;
-          setSavingRevision(false);
-        }
-      }
+      return saveRevision(
+        { kind: "prd", prdId }, request.expected_revision, summary,
+        (repoId) => client.revisePrd(repoId, prdId, request),
+        onSaved,
+      );
     },
-    [client, selectedRepoId, prdDocument],
+    [client, prdDocument, saveRevision],
   );
 
   const handleReloadCasServer = useCallback(async () => {
-    if (!selectedRepoId || !casConflict) {
-      return;
-    }
-    const repoId = selectedRepoId;
-    const reloadEpoch = casEpochRef.current;
+    if (!selectedRepoId || !casConflict || !rightMode || rightMode.kind !== casConflict.targetKind) return;
+    const targetKey = editorKey(selectedRepoId, rightMode);
+    const reloadEpoch = ++casEpochRef.current;
     setCasLoading(true);
     try {
-      if (casConflict.targetKind === "task" && taskInspection) {
-        const targetKey = `${repoId}:task:${normalizePrdTargetKey(taskInspection.prd_id)}:${taskInspection.task_id}`;
-        const latest = await client.getTaskInspection(
-          repoId,
-          taskInspection.prd_id,
-          taskInspection.task_id,
-        );
-        if (casEpochRef.current !== reloadEpoch || loadedRightKeyRef.current !== targetKey) {
-          return;
-        }
-        casLatestTaskRef.current = latest;
-        const t = latest.task;
-        const acList = Array.isArray(t.acceptance_criteria)
-          ? t.acceptance_criteria.filter((x): x is string => typeof x === "string")
-          : [];
-        const verRec =
-          t.verification && typeof t.verification === "object" && !Array.isArray(t.verification)
-            ? (t.verification as Record<string, unknown>)
-            : null;
-        const cmdList = Array.isArray(verRec?.commands)
-          ? verRec.commands.filter((x): x is string => typeof x === "string")
-          : [];
-        const fileList = Array.isArray(t.likely_files)
-          ? t.likely_files.filter((x): x is string => typeof x === "string")
-          : [];
-        const serverSummary = [
-          `Title: ${typeof t.title === "string" ? t.title : latest.task_id}`,
-          `Priority: ${typeof t.priority === "string" ? t.priority : "medium"}`,
-          `Description:\n${typeof t.description === "string" ? t.description : ""}`,
-          `Acceptance Criteria:\n${acList.join("\n")}`,
-          `Verification Commands:\n${cmdList.join("\n")}`,
-          `Likely Files:\n${fileList.join("\n")}`,
-        ].join("\n\n");
-        setCasConflict((prev) =>
-          prev
-            ? {
-                ...prev,
-                reloaded: true,
-                serverEditable: latest.editable,
-                latestRevision: latest.revision,
-                serverPreview: serverSummary,
-              }
-            : null,
-        );
-      } else if (casConflict.targetKind === "prd" && prdDocument) {
-        const targetKey = `${repoId}:prd:${normalizePrdTargetKey(prdDocument.prd_id)}`;
-        const latest = await client.getPrdDocument(repoId, prdDocument.prd_id);
-        if (casEpochRef.current !== reloadEpoch || loadedRightKeyRef.current !== targetKey) {
-          return;
-        }
-        casLatestPrdRef.current = latest;
-        const verifiedAvailable = getVerifiedPrdDigest(latest) !== null;
-        setCasConflict((prev) =>
-          prev
-            ? {
-                ...prev,
-                reloaded: true,
-                serverEditable: verifiedAvailable,
-                latestRevision: latest.revision,
-                serverPreview: verifiedAvailable
-                  ? (latest.markdown ?? "")
-                  : "Verified submitted Markdown is unavailable for this revision.",
-              }
-            : null,
-        );
-      }
+      const latest = await loadEditor(selectedRepoId, rightMode);
+      if (casEpochRef.current !== reloadEpoch || loadedRightKeyRef.current !== targetKey) return;
+      const serverEditable = "task_id" in latest ? latest.editable : getVerifiedPrdDigest(latest) !== null;
+      const serverPreview = "task_id" in latest
+        ? formatTaskCasSummary(extractTaskDraft(latest.task, latest.task_id))
+        : serverEditable
+          ? (latest.markdown ?? "")
+          : "Verified submitted Markdown is unavailable for this revision.";
+      setCasConflict({
+        ...casConflict,
+        latest,
+        reloaded: true,
+        serverEditable,
+        latestRevision: latest.revision,
+        serverPreview,
+      });
     } catch (err) {
-      if (casEpochRef.current !== reloadEpoch) {
-        return;
-      }
+      if (casEpochRef.current !== reloadEpoch) return;
       setNoticeBanner(formatError(err, "Failed to reload latest server state."));
       setCasConflict(null);
     } finally {
-      if (casEpochRef.current === reloadEpoch) {
-        setCasLoading(false);
-      }
+      if (casEpochRef.current === reloadEpoch) setCasLoading(false);
     }
-  }, [client, selectedRepoId, casConflict, taskInspection, prdDocument]);
+  }, [loadEditor, selectedRepoId, casConflict, rightMode]);
 
   const handleAdoptCasServer = useCallback(() => {
-    if (!casConflict) {
-      return;
-    }
-    if (casConflict.targetKind === "task" && casLatestTaskRef.current) {
-      const latest = casLatestTaskRef.current;
-      setTaskInspection(latest);
+    const latest = casConflict?.latest;
+    if (!latest) return;
+    setEditorDocument(latest);
+    if ("task_id" in latest) {
       taskCasHandlersRef.current?.adoptServer(latest);
-    } else if (casConflict.targetKind === "prd" && casLatestPrdRef.current) {
-      const latest = casLatestPrdRef.current;
-      setPrdDocument(latest);
+    } else {
       prdCasHandlersRef.current?.adoptServer(latest);
     }
     setCasConflict(null);
@@ -1828,82 +1239,38 @@ export function App({ client: providedClient, createEventSource }: AppProps) {
   }, [casConflict]);
 
   const handleRetryCasSave = useCallback(() => {
-    if (!casConflict) {
-      return;
-    }
-    if (casConflict.targetKind === "task" && casLatestTaskRef.current && taskCasHandlersRef.current) {
-      const latest = casLatestTaskRef.current;
-      const retry = taskCasHandlersRef.current.getRetryRequest(latest);
+    const latest = casConflict?.latest;
+    if (!latest) return;
+    if ("task_id" in latest) {
+      const retry = taskCasHandlersRef.current?.getRetryRequest(latest);
+      if (!retry) return;
       setCasConflict(null);
       void handleSaveTaskRevision(retry.request, retry.applySaved, retry.localSummary);
-    } else if (
-      casConflict.targetKind === "prd" &&
-      casLatestPrdRef.current &&
-      prdCasHandlersRef.current
-    ) {
-      const latest = casLatestPrdRef.current;
-      // Explicit reconciliation for PRDs: bind the draft base to the compared verified revision
-      // and close the conflict modal without auto-submitting; Save New Version is a separate action.
-      setPrdDocument(latest);
+    } else if (prdCasHandlersRef.current) {
+      // A PRD reconciliation binds the draft to the verified revision. Save remains explicit.
+      setEditorDocument(latest);
       prdCasHandlersRef.current.rebindToLatest(latest);
       setCasConflict(null);
     }
   }, [casConflict, handleSaveTaskRevision]);
 
-  const handleTaskActionForTarget = useCallback(
-    (prdId: string, taskId: string, actionId: string) => {
-      if (!parsedSnapshot) {
-        return;
-      }
-      const key = `${prdId}:${taskId}`;
-      const taskEntry = parsedSnapshot.tasks.find((t) => t.key === key);
-      const actions = parsedSnapshot.actionsByTask[key] ?? [];
-      let matched: WorkflowActionEntry | undefined = actions.find((a) => a.id === actionId);
-      if (
-        !matched &&
-        taskInspection &&
-        taskInspection.prd_id === prdId &&
-        taskInspection.task_id === taskId
-      ) {
-        const rawAction = taskInspection.actions.find((a) => a.id === actionId);
-        if (rawAction && isWebTaskAction(rawAction.id)) {
-          const rawCol = typeof rawAction.column === "string" ? rawAction.column : "active";
-          const col: KanbanColumnId =
-            rawCol === "backlog" ||
-            rawCol === "ready" ||
-            rawCol === "active" ||
-            rawCol === "needs_review" ||
-            rawCol === "blocked" ||
-            rawCol === "closed"
-              ? rawCol
-              : "active";
-          matched = {
-            id: rawAction.id,
-            label: typeof rawAction.label === "string" ? rawAction.label : rawAction.id,
-            column: col,
-            requires_reason: rawAction.requires_reason === true,
-          };
-        }
-      }
-      const version = parsedSnapshot.versions[key];
-      if (!taskEntry || !matched || !version) {
-        setNoticeBanner("Current action metadata is unavailable; refresh state and retry.");
-        return;
-      }
-      void handleRequestTransition(taskEntry, matched, version);
-    },
-    [parsedSnapshot, taskInspection, handleRequestTransition],
-  );
-
-  const handleTaskActionById = useCallback(
-    (actionId: string) => {
-      if (!taskInspection) {
-        return;
-      }
-      handleTaskActionForTarget(taskInspection.prd_id, taskInspection.task_id, actionId);
-    },
-    [taskInspection, handleTaskActionForTarget],
-  );
+  function handleTaskActionForTarget(prdId: string, taskId: string, actionId: string) {
+    if (!parsedSnapshot) return;
+    const key = `${prdId}:${taskId}`;
+    const task = parsedSnapshot.tasks.find((entry) => entry.key === key);
+    const version = parsedSnapshot.versions[key];
+    const inspected = taskInspection?.prd_id === prdId && taskInspection.task_id === taskId
+      ? taskInspection
+      : null;
+    const available = parsedSnapshot.actionsByTask[key]?.some((action) => action.id === actionId)
+      || inspected?.actions.some((action) => action.id === actionId);
+    const sessionId = inspected?.claim_telemetry?.session_id ?? snapshot?.claim_telemetry?.[key]?.session_id;
+    if (!task || !version || !available || !isWebTaskAction(actionId, sessionId)) {
+      setNoticeBanner("Current action metadata is unavailable; refresh state and retry.");
+      return;
+    }
+    void requestTransition(task, actionId, version);
+  }
 
   const handleCancelModal = useCallback(() => {
     if (modalBusyRef.current) {
@@ -2165,8 +1532,8 @@ export function App({ client: providedClient, createEventSource }: AppProps) {
         onRefresh={() => {
           void refreshInbox();
         }}
-        onOpenTask={handleInboxOpenTask}
-        onOpenDecision={handleInboxOpenDecision}
+        onOpenTask={openInboxTarget}
+        onOpenDecision={openInboxTarget}
         writableRepoIds={writableRepoIds}
         onDecideClosingFinding={
           catalog?.workflow.enabled ? handleDecideClosingFinding : undefined
@@ -2185,23 +1552,17 @@ export function App({ client: providedClient, createEventSource }: AppProps) {
         workflowEnabled={parsedSnapshot?.workflowEnabled ?? false}
         releasableTaskKeys={releasableTaskKeys}
         mergeCheckByTaskKey={mergeCheckByTaskKey}
-        mergeCheckLoadingByTaskKey={mergeCheckLoadingByTaskKey}
-        mergeCheckErrorByTaskKey={mergeCheckErrorByTaskKey}
         onRefresh={() => setRefreshTick((t) => t + 1)}
         onOpenTask={(prdId, taskId) => {
           setSelectedPrdId(prdId);
-          setRightMode({ kind: "task", prdId, taskId });
+          selectEditor({ kind: "task", prdId, taskId });
           setActiveLens("workbench");
         }}
-        onRenewClaim={(prdId, taskId, claimId) => {
-          void handleRequestClaimRenew(prdId, taskId, claimId);
-        }}
+        onRenewClaim={handleRequestClaimRenew}
         onReleaseClaim={(prdId, taskId) => {
           handleTaskActionForTarget(prdId, taskId, "release");
         }}
-        onCheckMerge={(prdId, taskId) => {
-          void handleRunMergeCheck(prdId, taskId);
-        }}
+        onCheckMerge={handleRunMergeCheck}
       />
     ) : activeLens === "events" ? (
       <EventFrontierLens
@@ -2229,40 +1590,21 @@ export function App({ client: providedClient, createEventSource }: AppProps) {
         onSelectPrd={handleSelectPrd}
         onOpenPrdEditor={handleOpenPrdEditor}
         onOpenCreatePrd={() => setCreatePrdModalOpen(true)}
-        onRequestPlan={(prdId) => {
-          void handleRequestPlan(prdId);
-        }}
+        onRequestPlan={handleRequestPlan}
         onSelectTask={handleSelectTask}
         onRequestTransition={(task, action, version) => {
-          void handleRequestTransition(task, action, version);
+          void requestTransition(task, action.id, version);
         }}
         onRefuseTransition={(msg) => setNoticeBanner(msg)}
       />
     );
 
-  const handleRegisterTaskCasHandlers = useCallback(
-    (handlers: {
-      getRetryRequest: (latest: TaskInspectionResponseV2) => {
-        request: TaskReviseRequestV2;
-        localSummary: string;
-        applySaved: (updated: TaskInspectionResponseV2) => void;
-      };
-      adoptServer: (latest: TaskInspectionResponseV2) => void;
-    } | null) => {
-      taskCasHandlersRef.current = handlers;
-    },
-    [],
-  );
-
-  const handleRegisterPrdCasHandlers = useCallback(
-    (handlers: {
-      rebindToLatest: (latest: PrdDocumentResponseV2) => void;
-      adoptServer: (latest: PrdDocumentResponseV2) => void;
-    } | null) => {
-      prdCasHandlersRef.current = handlers;
-    },
-    [],
-  );
+  const handleRegisterTaskCasHandlers = useCallback((handlers: TaskCasHandlers | null) => {
+    taskCasHandlersRef.current = handlers;
+  }, []);
+  const handleRegisterPrdCasHandlers = useCallback((handlers: PrdCasHandlers | null) => {
+    prdCasHandlersRef.current = handlers;
+  }, []);
 
   const anyModalOpen = globalShortcutsDisabled || paletteOpen;
 
@@ -2288,19 +1630,9 @@ export function App({ client: providedClient, createEventSource }: AppProps) {
               `${taskInspection.prd_id}:${taskInspection.task_id}`
             ] ?? null
           }
-          mergeCheck={
-            currentTaskScopeKey ? (mergeCheckByTaskKey[currentTaskScopeKey] ?? null) : null
-          }
-          mergeCheckLoading={
-            currentTaskScopeKey ? Boolean(mergeCheckLoadingByTaskKey[currentTaskScopeKey]) : false
-          }
-          mergeCheckError={
-            currentTaskScopeKey ? (mergeCheckErrorByTaskKey[currentTaskScopeKey] ?? null) : null
-          }
-          onSaveRevision={(req, onSaved, summary) => {
-            void handleSaveTaskRevision(req, onSaved, summary);
-          }}
-          onRequestAction={handleTaskActionById}
+          mergeCheck={currentTaskScopeKey ? mergeCheckByTaskKey[currentTaskScopeKey] : undefined}
+          onSaveRevision={handleSaveTaskRevision}
+          onRequestAction={(actionId) => handleTaskActionForTarget(taskInspection.prd_id, taskInspection.task_id, actionId)}
           onRenewClaim={(claimId) => {
             void handleRequestClaimRenew(taskInspection.prd_id, taskInspection.task_id, claimId);
           }}
@@ -2317,12 +1649,8 @@ export function App({ client: providedClient, createEventSource }: AppProps) {
           workflowEnabled={parsedSnapshot?.workflowEnabled ?? false}
           saving={savingRevision}
           shortcutDisabled={anyModalOpen}
-          onSavePrd={(req, onSaved, summary) => {
-            void handleSavePrdRevision(req, onSaved, summary);
-          }}
-          onRequestPrdAction={(actionReq) => {
-            void handleRequestPrdAction(actionReq);
-          }}
+          onSavePrd={handleSavePrdRevision}
+          onRequestPrdAction={handleRequestPrdAction}
           onRegisterCasHandlers={handleRegisterPrdCasHandlers}
         />
       ) : (
@@ -2355,9 +1683,7 @@ export function App({ client: providedClient, createEventSource }: AppProps) {
         onOpenHostManager={() => setHostManagerOpen(true)}
         onOpenHostDiagnostics={() => setHostDiagnosticsOpen(true)}
         onOpenWorkspaceModal={() => setOpenRepoModalOpen(true)}
-        onCloseRepository={(repo) => {
-          void handleCloseRepository(repo);
-        }}
+        onCloseRepository={handleCloseRepository}
         onSelectInbox={() => {
           previewSeqRef.current += 1;
           setBoardExpanded(false);
@@ -2469,17 +1795,13 @@ export function App({ client: providedClient, createEventSource }: AppProps) {
         confirmDisabled={modalRetryBlocked}
         error={modalError}
         onCancel={handleCancelModal}
-        onConfirm={(payload) => {
-          void handleConfirmModal(payload);
-        }}
+        onConfirm={handleConfirmModal}
       />
 
       <CasConfirmModal
         conflict={casConflict}
         busy={casLoading || savingRevision}
-        onReloadServer={() => {
-          void handleReloadCasServer();
-        }}
+        onReloadServer={handleReloadCasServer}
         onAdoptServer={handleAdoptCasServer}
         onRetrySave={handleRetryCasSave}
         onClose={() => {
@@ -2525,9 +1847,7 @@ export function App({ client: providedClient, createEventSource }: AppProps) {
       <CreatePrdModal
         open={createPrdModalOpen}
         onClose={() => setCreatePrdModalOpen(false)}
-        onPreviewCreatePrd={(req) => {
-          void handleRequestCreatePrd(req);
-        }}
+        onPreviewCreatePrd={handleRequestCreatePrd}
       />
 
       <OpenRepositoryModal
@@ -2536,9 +1856,7 @@ export function App({ client: providedClient, createEventSource }: AppProps) {
         client={client}
         activeHostLabel={activeHost.label}
         onClose={() => setOpenRepoModalOpen(false)}
-        onOpened={(resp) => {
-          void handleRepositoryOpened(resp);
-        }}
+        onOpened={handleRepositoryOpened}
       />
     </div>
   );

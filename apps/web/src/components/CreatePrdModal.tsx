@@ -1,3 +1,4 @@
+import { useDialogFocus } from "../hooks/useDialogFocus";
 import { useEffect, useRef, useState } from "react";
 import type { FormEvent } from "react";
 import type { PrdCreatePreviewRequestV2 } from "../api/schema.generated";
@@ -17,7 +18,8 @@ export function CreatePrdModal({ open, onClose, onPreviewCreatePrd }: CreatePrdM
   const [markdown, setMarkdown] = useState("");
   const [formError, setFormError] = useState<string | null>(null);
 
-  const prdIdRef = useRef<HTMLInputElement | null>(null);
+  const prdIdRef = useRef<HTMLInputElement>(null);
+  const dialogRef = useDialogFocus(open, onClose, prdIdRef);
 
   useEffect(() => {
     if (!open) {
@@ -28,29 +30,7 @@ export function CreatePrdModal({ open, onClose, onPreviewCreatePrd }: CreatePrdM
     setSummary("");
     setMarkdown("");
     setFormError(null);
-    const previousFocus =
-      document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    queueMicrotask(() => prdIdRef.current?.focus());
-    return () => {
-      if (previousFocus && previousFocus.isConnected) {
-        previousFocus.focus();
-      }
-    };
   }, [open]);
-
-  useEffect(() => {
-    if (!open) {
-      return;
-    }
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        event.preventDefault();
-        onClose();
-      }
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [open, onClose]);
 
   if (!open) {
     return null;
@@ -93,6 +73,8 @@ export function CreatePrdModal({ open, onClose, onPreviewCreatePrd }: CreatePrdM
   return (
     <div className="modal-backdrop" role="presentation">
       <div
+        ref={dialogRef}
+        tabIndex={-1}
         className="modal-card modal-card-wide"
         role="dialog"
         aria-modal="true"

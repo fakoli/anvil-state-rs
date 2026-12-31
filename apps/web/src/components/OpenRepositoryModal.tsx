@@ -1,3 +1,4 @@
+import { useDialogFocus } from "../hooks/useDialogFocus";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { FormEvent } from "react";
 import { ApiV2ClientError } from "../api/client";
@@ -26,114 +27,69 @@ export function OpenRepositoryModal({
   const [labelInput, setLabelInput] = useState("");
   const [filterInput, setFilterInput] = useState("");
   const [browseData, setBrowseData] = useState<FilesystemBrowseResponseV2 | null>(null);
-  const [browsing, setBrowsing] = useState(false);
-  const [opening, setOpening] = useState(false);
+  const [pending, setPending] = useState<"browse" | "open" | null>(null);
+  const opening = pending === "open";
+  const browsing = pending === "browse";
+  const busy = pending !== null;
   const [error, setError] = useState<string | null>(null);
 
-  const dialogRef = useRef<HTMLDivElement | null>(null);
-  const pathInputRef = useRef<HTMLInputElement | null>(null);
+  const pathInputRef = useRef<HTMLInputElement>(null);
+  const dialogRef = useDialogFocus(open, opening ? undefined : onClose);
   const activeRequest = useRef<AbortController | null>(null);
 
-  // A typed path or a newer request supersedes the previous directory lookup.
-  // Check the signal even if the response was already queued when aborted.
-  const beginRequest = useCallback(() => {
+  // Typing, navigation and changing hosts supersede even a response already queued.
+  const runRequest = useCallback(async function runRequest<Result>(
+    kind: "browse" | "open",
+    load: (signal: AbortSignal) => Promise<Result>,
+    onSuccess: (result: Result) => void,
+  ) {
     activeRequest.current?.abort();
-    activeRequest.current = new AbortController();
-    return activeRequest.current.signal;
+    const controller = new AbortController();
+    activeRequest.current = controller;
+    const { signal } = controller;
+    setPending(kind);
+    setError(null);
+    try {
+      const result = await load(signal);
+      if (!signal.aborted) onSuccess(result);
+    } catch (err) {
+      if (signal.aborted) return;
+      const fallback = kind === "browse"
+        ? "Failed to browse directories on this host."
+        : "Failed to open workspace directory.";
+      if (err instanceof ApiV2ClientError) {
+        setError(`${err.message} (${err.code})`);
+      } else {
+        setError(err instanceof Error && err.message ? err.message : fallback);
+      }
+    } finally {
+      if (!signal.aborted) setPending(null);
+    }
   }, []);
 
   const loadDirectory = useCallback(
-    async (targetPath?: string | null) => {
-      const signal = beginRequest();
-      setBrowsing(true);
-      setError(null);
-      try {
-        const result = await client.browseFilesystem(targetPath, { signal });
-        if (signal.aborted) {
-          return;
-        }
+    (targetPath?: string | null) => runRequest(
+      "browse",
+      (signal) => client.browseFilesystem(targetPath, { signal }),
+      (result) => {
         setBrowseData(result);
         setPathInput(result.current_path);
         setFilterInput("");
-      } catch (err) {
-        if (signal.aborted) {
-          return;
-        }
-        if (err instanceof ApiV2ClientError) {
-          setError(`${err.message} (${err.code})`);
-        } else if (err instanceof Error && err.message) {
-          setError(err.message);
-        } else {
-          setError("Failed to browse directories on this host.");
-        }
-      } finally {
-        if (!signal.aborted) {
-          setBrowsing(false);
-        }
-      }
-    },
-    [beginRequest, client],
+      },
+    ),
+    [client, runRequest],
   );
 
   useEffect(() => {
-    if (!open) {
-      return;
-    }
+    if (!open) return;
     setPathInput("");
     setLabelInput("");
     setFilterInput("");
     setBrowseData(null);
-    setOpening(false);
     void loadDirectory();
-    const previousFocus =
-      document.activeElement instanceof HTMLElement ? document.activeElement : null;
     queueMicrotask(() => pathInputRef.current?.focus());
-    return () => {
-      activeRequest.current?.abort();
-      if (previousFocus && previousFocus.isConnected) {
-        previousFocus.focus();
-      }
-    };
+    return () => activeRequest.current?.abort();
   }, [open, loadDirectory]);
-
-  useEffect(() => {
-    if (!open) {
-      return;
-    }
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape" && !opening) {
-        event.preventDefault();
-        onClose();
-        return;
-      }
-      if (event.key === "Tab" && dialogRef.current) {
-        const focusable = Array.from(
-          dialogRef.current.querySelectorAll<HTMLElement>(
-            'button:not(:disabled), input:not(:disabled), [tabindex]:not([tabindex="-1"])',
-          ),
-        );
-        if (focusable.length === 0) {
-          event.preventDefault();
-          return;
-        }
-        const first = focusable[0]!;
-        const last = focusable[focusable.length - 1]!;
-        const active = document.activeElement as HTMLElement | null;
-        if (!active || active === dialogRef.current || !dialogRef.current.contains(active)) {
-          event.preventDefault();
-          (event.shiftKey ? last : first).focus();
-        } else if (event.shiftKey && active === first) {
-          event.preventDefault();
-          last.focus();
-        } else if (!event.shiftKey && active === last) {
-          event.preventDefault();
-          first.focus();
-        }
-      }
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [open, opening, onClose]);
 
   const filteredEntries = useMemo(() => {
     const entries = browseData?.entries ?? [];
@@ -153,46 +109,22 @@ export function OpenRepositoryModal({
     return null;
   }
 
-  const handleOpenPath = async (targetPath: string) => {
-    const trimmedRoot = targetPath.trim();
-    if (!trimmedRoot) {
+  const handleOpenPath = (targetPath: string) => {
+    const root = targetPath.trim();
+    if (!root) {
       setError("Enter a workspace directory path to open.");
       return;
     }
-    const signal = beginRequest();
-    setBrowsing(false);
-    setOpening(true);
-    setError(null);
-    try {
-      const trimmedLabel = labelInput.trim();
-      const response = await client.openRepository(
-        { root: trimmedRoot, label: trimmedLabel || undefined },
-        { signal },
-      );
-      if (!signal.aborted) {
-        onOpened(response);
-      }
-    } catch (err) {
-      if (signal.aborted) {
-        return;
-      }
-      if (err instanceof ApiV2ClientError) {
-        setError(`${err.message} (${err.code})`);
-      } else if (err instanceof Error && err.message) {
-        setError(err.message);
-      } else {
-        setError("Failed to open workspace directory.");
-      }
-    } finally {
-      if (!signal.aborted) {
-        setOpening(false);
-      }
-    }
+    void runRequest(
+      "open",
+      (signal) => client.openRepository({ root, label: labelInput.trim() || undefined }, { signal }),
+      onOpened,
+    );
   };
 
   const handleSubmit = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    void handleOpenPath(pathInput);
+    handleOpenPath(pathInput);
   };
 
   return (
@@ -248,7 +180,7 @@ export function OpenRepositoryModal({
                   disabled={opening}
                   onChange={(e) => {
                     activeRequest.current?.abort();
-                    setBrowsing(false);
+                    setPending(null);
                     setBrowseData(null);
                     setPathInput(e.target.value);
                     setError(null);
@@ -257,7 +189,7 @@ export function OpenRepositoryModal({
                 <button
                   type="button"
                   className="btn-secondary"
-                  disabled={browsing || opening}
+                  disabled={busy}
                   onClick={() => void loadDirectory(pathInput.trim() || undefined)}
                 >
                   Browse
@@ -297,7 +229,7 @@ export function OpenRepositoryModal({
                   type="button"
                   className="rail-inline-btn"
                   title={root.path}
-                  disabled={browsing || opening}
+                  disabled={busy}
                   onClick={() => void loadDirectory(root.path)}
                 >
                   {root.label}
@@ -320,8 +252,8 @@ export function OpenRepositoryModal({
               <button
                 type="button"
                 className="btn-primary"
-                disabled={browsing || opening}
-                onClick={() => void handleOpenPath(browseData.current_path)}
+                disabled={busy}
+                onClick={() => handleOpenPath(browseData.current_path)}
               >
                 {browseData.current_already_open ? "Select Current" : "Open Current Folder"}
               </button>
@@ -332,7 +264,7 @@ export function OpenRepositoryModal({
             <button
               type="button"
               className="btn-secondary"
-              disabled={!browseData?.parent_path || browsing || opening}
+              disabled={!browseData?.parent_path || busy}
               onClick={() => {
                 if (browseData?.parent_path) {
                   void loadDirectory(browseData.parent_path);
@@ -347,7 +279,7 @@ export function OpenRepositoryModal({
               aria-label="Filter directories"
               placeholder="Filter subdirectories..."
               value={filterInput}
-              disabled={browsing || opening}
+              disabled={busy}
               onChange={(e) => setFilterInput(e.target.value)}
             />
           </div>
@@ -372,7 +304,7 @@ export function OpenRepositoryModal({
                   <button
                     type="button"
                     className="browse-entry-nav"
-                    disabled={browsing || opening}
+                    disabled={busy}
                     title={entry.path}
                     onClick={() => void loadDirectory(entry.path)}
                   >
@@ -393,8 +325,8 @@ export function OpenRepositoryModal({
                     <button
                       type="button"
                       className={entry.already_open ? "btn-secondary" : "btn-primary"}
-                      disabled={browsing || opening}
-                      onClick={() => void handleOpenPath(entry.path)}
+                      disabled={busy}
+                      onClick={() => handleOpenPath(entry.path)}
                     >
                       {entry.already_open ? "Select" : "Open"}
                     </button>

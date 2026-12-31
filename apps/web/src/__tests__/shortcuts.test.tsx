@@ -1,174 +1,55 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { describe, expect, it, vi } from "vitest";
-import { App } from "../App";
-import { AnvilApiClient } from "../api/client";
-import type { FrontierEventSourceLike } from "../api/useFrontierEvents";
-
-const REPO_ID = "0123456789abcdef01234567";
-
-function jsonResponse(payload: unknown): Response {
-  return new Response(JSON.stringify(payload), {
-    status: 200,
-    headers: { "Content-Type": "application/json" },
-  });
-}
-
-function passiveSource(): FrontierEventSourceLike {
-  return {
-    onopen: null,
-    onmessage: null,
-    onerror: null,
-    addEventListener: vi.fn(),
-    removeEventListener: vi.fn(),
-    close: vi.fn(),
-  };
-}
+import { fireEvent, screen, waitFor } from "@testing-library/react";
+import { describe, expect, it } from "vitest";
+import { renderWorkbench } from "./renderWorkbench";
+import {
+  jsonResponse,
+  makeCatalog,
+  makeInspection,
+  makeSnapshot,
+  makeTask,
+} from "./fixtures";
 
 describe("Keyboard shortcuts (j/k navigation and Cmd+K command palette)", () => {
   it("steps tasks with j/k except inside inputs, and jumps via Cmd+K command palette", async () => {
-    const fetchMock = vi.fn<typeof fetch>().mockImplementation(async (input) => {
-      const url = String(input);
-      if (url.endsWith("/api/v2/catalog")) {
-        return jsonResponse({
-          api_version: "2.0",
-          machine: { id: "local", kind: "local", label: "dev" },
-          repositories: [
-            {
-              id: REPO_ID,
-              label: "anvil",
-              project_id: "anvil-ui-v2",
-              expected_schema_version: 28,
-              native_writer: true,
-              writable: true,
+    renderWorkbench({
+      catalog: () => makeCatalog({ csrf_token: "csrf-keys" }),
+      snapshot: () => makeSnapshot({
+        prds: [{ ref: { prd_id: "default" }, title: "Main", status: "approved" }],
+        tasks: [
+          makeTask("T001", "Alpha task"),
+          makeTask("T002", "Beta target task", { priority: "medium" }),
+        ],
+      }, { task_revisions: { "default:T001": 1, "default:T002": 1 } }),
+      request(url) {
+        if (url.endsWith(`/tasks/default/T001/inspection`)) {
+          return jsonResponse(makeInspection({
+            task: {
+              unplanned: false,
+              id: "T001",
+              title: "Alpha task",
+              status: "ready",
+              priority: "high",
+              description: "First detail",
+              updated_at: "2026-12-07T15:00:00Z",
             },
-          ],
-          workflow: { enabled: true, actor: "operator", reason: null },
-          csrf_token: "csrf-keys",
-        });
-      }
-      if (url.endsWith("/api/v2/inbox")) {
-        return jsonResponse({
-          api_version: "2.0",
-          observed_at: "2026-12-07T15:00:00Z",
-          summary: {
-            repositories_total: 1,
-            repositories_ok: 1,
-            repositories_failed: 0,
-            needs_review_count: 0,
-            decision_count: 0,
-          },
-          tasks: [],
-          decisions: [],
-          repository_errors: [],
-        });
-      }
-      if (url.includes(`/repositories/${REPO_ID}/snapshot`)) {
-        return jsonResponse({
-          api_version: "2.0",
-          observed_at: "2026-12-07T15:00:00Z",
-          machine: { id: "local", kind: "local", label: "dev" },
-          repository: {
-            id: REPO_ID,
-            label: "anvil",
-            project_id: "anvil-ui-v2",
-            expected_schema_version: 28,
-            native_writer: true,
-            writable: true,
-          },
-          snapshot: {
-            payload: {
-              prds: [{ ref: { prd_id: "default" }, title: "Main", status: "approved" }],
-              features: [],
-              tasks: [
-                {
-                  ref: { prd_id: "default", task_id: "T001" },
-                  unplanned: false,
-                  local_id: "T001",
-                  prd_ref: { prd_id: "default" },
-                  title: "Alpha task",
-                  status: "ready",
-                  priority: "high",
-                  dependency_refs: [],
-                  acceptance_criteria: [],
-                },
-                {
-                  ref: { prd_id: "default", task_id: "T002" },
-                  unplanned: false,
-                  local_id: "T002",
-                  prd_ref: { prd_id: "default" },
-                  title: "Beta target task",
-                  status: "ready",
-                  priority: "medium",
-                  dependency_refs: [],
-                  acceptance_criteria: [],
-                },
-              ],
+          }));
+        }
+        if (url.endsWith(`/tasks/default/T002/inspection`)) {
+          return jsonResponse(makeInspection({
+            task_id: "T002",
+            task: {
+              unplanned: false,
+              id: "T002",
+              title: "Beta target task",
+              status: "ready",
+              priority: "medium",
+              description: "Second detail",
+              updated_at: "2026-12-07T15:00:00Z",
             },
-          },
-          task_revisions: { "default:T001": 1, "default:T002": 1 },
-          task_editability: {},
-          workflow: { enabled: true, versions: {}, actions: {} },
-        });
-      }
-      if (url.endsWith(`/tasks/default/T001/inspection`)) {
-        return jsonResponse({
-          api_version: "2.0",
-          repository_id: REPO_ID,
-          prd_id: "default",
-          task_id: "T001",
-          stored_task_id: "T001",
-          revision: 1,
-          editable: true,
-          task: {
-            unplanned: false,
-            id: "T001",
-            title: "Alpha task",
-            status: "ready",
-            priority: "high",
-            description: "First detail",
-            updated_at: "2026-12-07T15:00:00Z",
-          },
-          actions: [],
-          execution: {},
-          evidence: null,
-          attempt_view: {},
-          evidence_preflight: {},
-          reviews: [],
-          git_diff: { available: false, files_changed_count: 0 },
-        });
-      }
-      if (url.endsWith(`/tasks/default/T002/inspection`)) {
-        return jsonResponse({
-          api_version: "2.0",
-          repository_id: REPO_ID,
-          prd_id: "default",
-          task_id: "T002",
-          stored_task_id: "T002",
-          revision: 1,
-          editable: true,
-          task: {
-            unplanned: false,
-            id: "T002",
-            title: "Beta target task",
-            status: "ready",
-            priority: "medium",
-            description: "Second detail",
-            updated_at: "2026-12-07T15:00:00Z",
-          },
-          actions: [],
-          execution: {},
-          evidence: null,
-          attempt_view: {},
-          evidence_preflight: {},
-          reviews: [],
-          git_diff: { available: false, files_changed_count: 0 },
-        });
-      }
-      return jsonResponse({});
+          }));
+        }
+      },
     });
-
-    const client = new AnvilApiClient({ fetchImpl: fetchMock });
-    render(<App client={client} createEventSource={passiveSource} />);
 
     await screen.findByText("Alpha task");
 

@@ -1,22 +1,20 @@
+import { asRecord, asString, asStringList } from "../api/snapshotTypes";
 import type {
   ClaimTelemetryV2,
   GitDiffFileStatV2,
   GitDiffSummaryV2,
-  MergeCheckResponseV2,
   TaskProofCheckItemV2,
   TaskProofSummaryV2,
 } from "../api/schema.generated";
 import { normalizeHostId } from "../utils/claimTelemetry";
 import { ClaimTelemetryStrip } from "./ClaimTelemetryStrip";
-import { MergeCheckPanel } from "./MergeCheckPanel";
+import { MergeCheckPanel, type MergeCheckState } from "./MergeCheckPanel";
 
 export interface ReviewCockpitProps {
   reviews: Record<string, unknown>[];
   attemptView?: Record<string, unknown>;
   claimTelemetry?: ClaimTelemetryV2 | null;
-  mergeCheck?: MergeCheckResponseV2 | null;
-  mergeCheckLoading?: boolean;
-  mergeCheckError?: string | null;
+  mergeCheck?: MergeCheckState;
   proof?: TaskProofSummaryV2 | null;
   evidence: Record<string, unknown> | null | undefined;
   evidencePreflight: Record<string, unknown>;
@@ -27,20 +25,6 @@ export interface ReviewCockpitProps {
   onCheckMerge?: () => void;
   onRenewClaim?: () => void;
   onReleaseClaim?: () => void;
-}
-
-function asString(val: unknown, fallback = ""): string {
-  return typeof val === "string" ? val : fallback;
-}
-
-function asRecord(val: unknown): Record<string, unknown> | null {
-  return val !== null && typeof val === "object" && !Array.isArray(val)
-    ? (val as Record<string, unknown>)
-    : null;
-}
-
-function asStringList(val: unknown): string[] {
-  return Array.isArray(val) ? val.filter((item): item is string => typeof item === "string") : [];
 }
 
 function isPassVerdict(verdictUpper: string): boolean {
@@ -99,9 +83,7 @@ export function ReviewCockpit({
   reviews,
   attemptView,
   claimTelemetry = null,
-  mergeCheck = null,
-  mergeCheckLoading = false,
-  mergeCheckError = null,
+  mergeCheck,
   proof = null,
   evidence,
   evidencePreflight,
@@ -177,14 +159,9 @@ export function ReviewCockpit({
         </section>
       )}
 
-      {(onCheckMerge || mergeCheck || mergeCheckError) && (
+      {(onCheckMerge || mergeCheck) && (
         <section className="cockpit-section" aria-label="Merge Check">
-          <MergeCheckPanel
-            result={mergeCheck}
-            loading={mergeCheckLoading}
-            error={mergeCheckError}
-            onRunCheck={onCheckMerge}
-          />
+          <MergeCheckPanel check={mergeCheck} onRunCheck={onCheckMerge} />
         </section>
       )}
 

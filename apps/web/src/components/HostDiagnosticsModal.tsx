@@ -1,3 +1,4 @@
+import { useDialogFocus } from "../hooks/useDialogFocus";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { ApiV2ClientError } from "../api/client";
 import type { AnvilApiClient } from "../api/client";
@@ -37,59 +38,9 @@ export function HostDiagnosticsModal({
   const [queryFilter, setQueryFilter] = useState("");
   const [refreshTick, setRefreshTick] = useState(0);
 
-  const dialogRef = useRef<HTMLDivElement | null>(null);
-  const closeButtonRef = useRef<HTMLButtonElement | null>(null);
+  const closeButtonRef = useRef<HTMLButtonElement>(null);
+  const dialogRef = useDialogFocus(open, onClose, closeButtonRef);
   const loadSeqRef = useRef(0);
-  const onCloseRef = useRef(onClose);
-  onCloseRef.current = onClose;
-
-  useEffect(() => {
-    if (!open) {
-      return;
-    }
-    const previousFocus =
-      document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    queueMicrotask(() => closeButtonRef.current?.focus());
-
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        event.preventDefault();
-        onCloseRef.current();
-        return;
-      }
-      if (event.key === "Tab" && dialogRef.current) {
-        const focusable = Array.from(
-          dialogRef.current.querySelectorAll<HTMLElement>(
-            'button:not(:disabled), [href], input:not(:disabled), select:not(:disabled), [tabindex]:not([tabindex="-1"])',
-          ),
-        );
-        if (focusable.length === 0) {
-          event.preventDefault();
-          return;
-        }
-        const first = focusable[0]!;
-        const last = focusable[focusable.length - 1]!;
-        const active = document.activeElement as HTMLElement | null;
-        if (!active || active === dialogRef.current || !dialogRef.current.contains(active)) {
-          event.preventDefault();
-          (event.shiftKey ? last : first).focus();
-        } else if (event.shiftKey && active === first) {
-          event.preventDefault();
-          last.focus();
-        } else if (!event.shiftKey && active === last) {
-          event.preventDefault();
-          first.focus();
-        }
-      }
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => {
-      window.removeEventListener("keydown", onKeyDown);
-      if (previousFocus && previousFocus.isConnected) {
-        previousFocus.focus();
-      }
-    };
-  }, [open]);
 
   useEffect(() => {
     if (!open) {
@@ -191,7 +142,7 @@ export function HostDiagnosticsModal({
               ref={closeButtonRef}
               type="button"
               className="btn-ghost"
-              onClick={() => onCloseRef.current()}
+              onClick={onClose}
               aria-label="Close host diagnostics"
             >
               Close

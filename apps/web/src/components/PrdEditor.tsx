@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import type {
   ClosingFindingItemV2,
   PrdActionPreviewRequestV2,
@@ -6,6 +6,7 @@ import type {
   PrdDocumentResponseV2,
   PrdReviseRequestV2,
 } from "../api/schema.generated";
+import { useSaveShortcut } from "../hooks/useSaveShortcut";
 import { buildPrdDraftKey, useLocalDraft } from "../hooks/useLocalDraft";
 import { MarkdownPreview } from "./MarkdownPreview";
 
@@ -21,6 +22,11 @@ export function getVerifiedPrdDigest(prd: PrdDocumentResponseV2): string | null 
   return prd.source_digest;
 }
 
+export interface PrdCasHandlers {
+  rebindToLatest: (latest: PrdDocumentResponseV2) => void;
+  adoptServer: (latest: PrdDocumentResponseV2) => void;
+}
+
 export interface PrdEditorProps {
   repositoryId: string;
   prd: PrdDocumentResponseV2;
@@ -33,10 +39,7 @@ export interface PrdEditorProps {
     localSummary: string,
   ) => void;
   onRequestPrdAction: (request: PrdActionPreviewRequestV2) => void;
-  onRegisterCasHandlers: (handlers: {
-    rebindToLatest: (latest: PrdDocumentResponseV2) => void;
-    adoptServer: (latest: PrdDocumentResponseV2) => void;
-  } | null) => void;
+  onRegisterCasHandlers: (handlers: PrdCasHandlers | null) => void;
 }
 
 function textareaValue(markdown: string): string {
@@ -603,19 +606,7 @@ export function PrdEditor({
     return () => onRegisterCasHandlers(null);
   }, [markSavedRevision, rebindDraftBase, onRegisterCasHandlers]);
 
-  useLayoutEffect(() => {
-    if (shortcutDisabled) {
-      return;
-    }
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "s") {
-        event.preventDefault();
-        triggerSave();
-      }
-    };
-    window.addEventListener("keydown", handleKeyDown);
-    return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [triggerSave, shortcutDisabled]);
+  useSaveShortcut(triggerSave, shortcutDisabled);
 
   const status = prd.status;
   const approvableStatus = status === "draft" || status === "reviewed" ? status : null;
