@@ -1,6 +1,6 @@
 //! Complete Axum 0.8 router implementing all API v2 HTTP/SSE endpoints (`R022`, `T004.1`).
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -99,8 +99,10 @@ impl AppState {
 
     fn lookup_writable_repo(
         &self,
+        uri: &Uri,
         raw_id: &str,
     ) -> Result<(EnrolledRepository, ActorId), ApiError> {
+        reject_any_query(uri)?;
         let repo = self.lookup_repo(raw_id)?;
         if !self.security.allow_writes() {
             return Err(ApiError::forbidden(
@@ -118,6 +120,28 @@ impl AppState {
             ApiError::forbidden("read_only_session", "No write actor is configured.")
         })?;
         Ok((repo, actor))
+    }
+
+    fn lookup_writable_task(
+        &self,
+        uri: &Uri,
+        repository_id: &str,
+        prd_id: &str,
+        task_id: &str,
+    ) -> Result<(EnrolledRepository, ActorId), ApiError> {
+        let target = self.lookup_writable_repo(uri, repository_id)?;
+        validate_entity_id(prd_id, "prd_id")?;
+        validate_task_id_param(task_id, "task_id")?;
+        Ok(target)
+    }
+
+    pub(crate) fn acquire_sse_permit(&self) -> Result<OwnedSemaphorePermit, ApiError> {
+        self.sse_permits.clone().try_acquire_owned().map_err(|err| {
+            ApiError::busy(
+                "too_many_connections",
+                format!("Too many active event streams ({err}). Retry shortly."),
+            )
+        })
     }
 
     fn require_write_actor(&self) -> Result<ActorId, ApiError> {
@@ -145,21 +169,28 @@ where
     type Rejection = ApiError;
 
     async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
-        let bytes = Bytes::from_request(req, state).await.map_err(|rej| {
-            let text = rej.body_text();
-            if rej.status() == StatusCode::PAYLOAD_TOO_LARGE
-                || text.to_ascii_lowercase().contains("length limit")
-            {
-                ApiError::payload_too_large("Request body exceeds configured byte limit.")
-            } else {
-                ApiError::bad_request("invalid_request", text)
-            }
-        })?;
+        let bytes = extract_bounded_body(req, state).await?;
         let parsed = serde_json::from_slice::<T>(&bytes).map_err(|err| {
             ApiError::bad_request("invalid_request", format!("Invalid JSON body: {err}"))
         })?;
         Ok(Self(parsed))
     }
+}
+
+pub(crate) async fn extract_bounded_body<S: Send + Sync>(
+    req: Request,
+    state: &S,
+) -> Result<Bytes, ApiError> {
+    Bytes::from_request(req, state).await.map_err(|rej| {
+        let text = rej.body_text();
+        if rej.status() == StatusCode::PAYLOAD_TOO_LARGE
+            || text.to_ascii_lowercase().contains("length limit")
+        {
+            ApiError::payload_too_large("Request body exceeds configured byte limit.")
+        } else {
+            ApiError::bad_request("invalid_request", text)
+        }
+    })
 }
 
 fn reject_any_query(uri: &Uri) -> Result<(), ApiError> {
@@ -172,52 +203,26 @@ fn reject_any_query(uri: &Uri) -> Result<(), ApiError> {
     Ok(())
 }
 
-fn hex_nibble(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
+pub(crate) fn decode_hex_pair(bytes: &mut std::str::Bytes<'_>) -> Option<u8> {
+    let high = char::from(bytes.next()?).to_digit(16)?;
+    let low = char::from(bytes.next()?).to_digit(16)?;
+    u8::try_from((high << 4) | low).ok()
 }
 
 fn percent_decode_query_value(raw: &str) -> Result<String, ApiError> {
-    let bytes = raw.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0usize;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'+' => {
-                out.push(b' ');
-                i += 1;
-            }
-            b'%' => {
-                if i + 2 >= bytes.len() {
-                    return Err(ApiError::bad_request(
-                        "invalid_request",
-                        "Malformed percent-encoding in query parameter.",
-                    ));
-                }
-                let Some(hi) = hex_nibble(bytes[i + 1]) else {
-                    return Err(ApiError::bad_request(
-                        "invalid_request",
-                        "Malformed percent-encoding in query parameter.",
-                    ));
-                };
-                let Some(lo) = hex_nibble(bytes[i + 2]) else {
-                    return Err(ApiError::bad_request(
-                        "invalid_request",
-                        "Malformed percent-encoding in query parameter.",
-                    ));
-                };
-                out.push((hi << 4) | lo);
-                i += 3;
-            }
-            b => {
-                out.push(b);
-                i += 1;
-            }
-        }
+    let mut bytes = raw.bytes();
+    let mut out = Vec::with_capacity(raw.len());
+    while let Some(byte) = bytes.next() {
+        out.push(match byte {
+            b'+' => b' ',
+            b'%' => decode_hex_pair(&mut bytes).ok_or_else(|| {
+                ApiError::bad_request(
+                    "invalid_request",
+                    "Malformed percent-encoding in query parameter.",
+                )
+            })?,
+            other => other,
+        });
     }
     String::from_utf8(out).map_err(|err| {
         ApiError::bad_request(
@@ -232,19 +237,15 @@ fn parse_allowed_query_with_limit(
     allowed: &[&str],
     max_raw_len: usize,
 ) -> Result<HashMap<String, String>, ApiError> {
-    let Some(query) = uri.query() else {
+    let Some(query) = uri.query().filter(|query| !query.is_empty()) else {
         return Ok(HashMap::new());
     };
-    if query.is_empty() {
-        return Ok(HashMap::new());
-    }
     if query.len() > max_raw_len {
         return Err(ApiError::bad_request(
             "invalid_request",
             "Query string exceeds length limit.",
         ));
     }
-    let allowed_set: HashSet<&str> = allowed.iter().copied().collect();
     let mut map = HashMap::new();
     for pair in query.split('&') {
         let Some((k, v)) = pair.split_once('=') else {
@@ -253,7 +254,7 @@ fn parse_allowed_query_with_limit(
                 "Malformed query string.",
             ));
         };
-        if !allowed_set.contains(k) || map.contains_key(k) {
+        if !allowed.contains(&k) || map.contains_key(k) {
             return Err(ApiError::bad_request(
                 "invalid_request",
                 "Unexpected or duplicate query parameter.",
@@ -763,17 +764,7 @@ async fn stream_events(State(state): State<Arc<AppState>>, uri: Uri) -> Result<R
         None => None,
     };
 
-    let permit: OwnedSemaphorePermit =
-        state
-            .sse_permits
-            .clone()
-            .try_acquire_owned()
-            .map_err(|err| {
-                ApiError::busy(
-                    "too_many_connections",
-                    format!("Too many active event streams ({err}). Retry shortly."),
-                )
-            })?;
+    let permit = state.acquire_sse_permit()?;
 
     build_sse_response(
         permit,
@@ -884,10 +875,7 @@ async fn preview_task_action(
     uri: Uri,
     StrictJson(req): StrictJson<TaskActionPreviewRequestV2>,
 ) -> Result<Json<PreviewResponseV2>, ApiError> {
-    reject_any_query(&uri)?;
-    let (repo, _) = state.lookup_writable_repo(&repository_id)?;
-    validate_entity_id(&prd_id, "prd_id")?;
-    validate_task_id_param(&task_id, "task_id")?;
+    let (repo, _) = state.lookup_writable_task(&uri, &repository_id, &prd_id, &task_id)?;
     validate_sha256_hex(&req.task_version, "task_version")?;
     if let Some(ref sd) = req.snapshot_digest {
         validate_sha256_hex(sd, "snapshot_digest")?;
@@ -1061,16 +1049,27 @@ async fn preview_task_action(
     }))
 }
 
+fn preview_kind_mismatch(kind: &str) -> ApiError {
+    ApiError::conflict(
+        "preview_kind_mismatch",
+        format!("Preview does not match {kind} confirmation."),
+    )
+}
+
+fn preview_target_mismatch(target: &str) -> ApiError {
+    ApiError::conflict(
+        "preview_target_mismatch",
+        format!("Preview belongs to a different {target}."),
+    )
+}
+
 async fn confirm_task_action(
     State(state): State<Arc<AppState>>,
     AxumPath((repository_id, prd_id, task_id)): AxumPath<(String, String, String)>,
     uri: Uri,
     StrictJson(req): StrictJson<ActionConfirmation>,
 ) -> Result<Json<ConfirmTaskActionOutcomeV2>, ApiError> {
-    reject_any_query(&uri)?;
-    let (repo, actor) = state.lookup_writable_repo(&repository_id)?;
-    validate_entity_id(&prd_id, "prd_id")?;
-    validate_task_id_param(&task_id, "task_id")?;
+    let (repo, actor) = state.lookup_writable_task(&uri, &repository_id, &prd_id, &task_id)?;
     if let Some(ref r) = req.reason {
         reject_secret_or_control(r, "reason")?;
     }
@@ -1091,23 +1090,16 @@ async fn confirm_task_action(
         snapshot_digest,
     } = binding
     else {
-        return Err(ApiError::conflict(
-            "preview_kind_mismatch",
-            "Preview does not match task action confirmation.",
-        ));
+        return Err(preview_kind_mismatch("task action"));
     };
     if bound_prd != prd_id || bound_task != task_id {
-        return Err(ApiError::conflict(
-            "preview_target_mismatch",
-            "Preview belongs to a different task.",
-        ));
+        return Err(preview_target_mismatch("task"));
     }
 
-    let repo_owned = repo.clone();
-    let outcome = state
+    state
         .writer
         .execute(|reply| WriteCommand::ConfirmTaskAction {
-            repo: repo_owned,
+            repo,
             actor,
             prd_id: bound_prd,
             stored_task_id,
@@ -1119,8 +1111,8 @@ async fn confirm_task_action(
             duplicate_of: req.duplicate_of,
             reply,
         })
-        .await?;
-    Ok(Json(outcome))
+        .await
+        .map(Json)
 }
 
 async fn preview_claim_renew(
@@ -1129,10 +1121,7 @@ async fn preview_claim_renew(
     uri: Uri,
     StrictJson(req): StrictJson<ClaimRenewPreviewRequestV2>,
 ) -> Result<Json<PreviewResponseV2>, ApiError> {
-    reject_any_query(&uri)?;
-    let (repo, _) = state.lookup_writable_repo(&repository_id)?;
-    validate_entity_id(&prd_id, "prd_id")?;
-    validate_task_id_param(&task_id, "task_id")?;
+    let (repo, _) = state.lookup_writable_task(&uri, &repository_id, &prd_id, &task_id)?;
 
     let lease_secs = match req.lease_minutes {
         Some(mins) => {
@@ -1218,10 +1207,7 @@ async fn confirm_claim_renew(
     uri: Uri,
     StrictJson(req): StrictJson<ClaimRenewConfirmRequestV2>,
 ) -> Result<Json<ClaimRenewOutcomeV2>, ApiError> {
-    reject_any_query(&uri)?;
-    let (repo, actor) = state.lookup_writable_repo(&repository_id)?;
-    validate_entity_id(&prd_id, "prd_id")?;
-    validate_task_id_param(&task_id, "task_id")?;
+    let (repo, actor) = state.lookup_writable_task(&uri, &repository_id, &prd_id, &task_id)?;
     let binding =
         state
             .previews
@@ -1235,22 +1221,15 @@ async fn confirm_claim_renew(
         lease_ttl_secs,
     } = binding
     else {
-        return Err(ApiError::conflict(
-            "preview_kind_mismatch",
-            "Preview does not match claim renew confirmation.",
-        ));
+        return Err(preview_kind_mismatch("claim renew"));
     };
     if bound_prd != prd_id || bound_task != task_id {
-        return Err(ApiError::conflict(
-            "preview_target_mismatch",
-            "Preview belongs to a different task.",
-        ));
+        return Err(preview_target_mismatch("task"));
     }
-    let repo_owned = repo.clone();
-    let outcome = state
+    state
         .writer
         .execute(|reply| WriteCommand::ConfirmClaimRenew {
-            repo: repo_owned,
+            repo,
             actor,
             stored_task_id,
             claim_id,
@@ -1258,8 +1237,8 @@ async fn confirm_claim_renew(
             lease_ttl_secs,
             reply,
         })
-        .await?;
-    Ok(Json(outcome))
+        .await
+        .map(Json)
 }
 
 fn parse_task_status_strict(raw: &str) -> Result<TaskStatus, ApiError> {
@@ -1290,10 +1269,7 @@ async fn revise_task(
     uri: Uri,
     StrictJson(req): StrictJson<TaskReviseRequestV2>,
 ) -> Result<Json<TaskInspectionResponseV2>, ApiError> {
-    reject_any_query(&uri)?;
-    let (repo, actor) = state.lookup_writable_repo(&repository_id)?;
-    validate_entity_id(&prd_id, "prd_id")?;
-    validate_task_id_param(&task_id, "task_id")?;
+    let (repo, actor) = state.lookup_writable_task(&uri, &repository_id, &prd_id, &task_id)?;
     let expected_status = parse_task_status_strict(&req.expected_status)?;
     let expected_updated_at =
         Timestamp::parse_rfc3339_z(&req.expected_updated_at).map_err(|err| {
@@ -1348,14 +1324,12 @@ async fn revise_task(
             })
         })
         .await?;
-    let repo_owned = repo.clone();
-    let prd_for_writer = prd_id.clone();
     let _new_revision = state
         .writer
         .execute(|reply| WriteCommand::ReviseTask {
-            repo: repo_owned,
+            repo: repo.clone(),
             actor,
-            prd_id: prd_for_writer,
+            prd_id: prd_id.clone(),
             stored_task_id,
             expected_status,
             expected_updated_at,
@@ -1385,8 +1359,7 @@ async fn preview_prd_create(
     uri: Uri,
     StrictJson(req): StrictJson<PrdCreatePreviewRequestV2>,
 ) -> Result<Json<PreviewResponseV2>, ApiError> {
-    reject_any_query(&uri)?;
-    let (repo, _) = state.lookup_writable_repo(&repository_id)?;
+    let (repo, _) = state.lookup_writable_repo(&uri, &repository_id)?;
     let canon_prd = normalize_prd_id(&req.prd_id)?;
 
     let markdown = match req.markdown {
@@ -1453,8 +1426,7 @@ async fn confirm_prd_create(
     uri: Uri,
     StrictJson(req): StrictJson<PrdCreateConfirmRequestV2>,
 ) -> Result<Json<PrdDocumentResponseV2>, ApiError> {
-    reject_any_query(&uri)?;
-    let (repo, actor) = state.lookup_writable_repo(&repository_id)?;
+    let (repo, actor) = state.lookup_writable_repo(&uri, &repository_id)?;
     let binding =
         state
             .previews
@@ -1463,23 +1435,19 @@ async fn confirm_prd_create(
         prd_id, markdown, ..
     } = binding
     else {
-        return Err(ApiError::conflict(
-            "preview_kind_mismatch",
-            "Preview does not match PRD create confirmation.",
-        ));
+        return Err(preview_kind_mismatch("PRD create"));
     };
-    let repo_owned = repo.clone();
-    let doc = state
+    state
         .writer
         .execute(|reply| WriteCommand::ConfirmPrdCreate {
-            repo: repo_owned,
+            repo,
             actor,
             prd_id,
             markdown,
             reply,
         })
-        .await?;
-    Ok(Json(doc))
+        .await
+        .map(Json)
 }
 
 async fn revise_prd(
@@ -1488,8 +1456,7 @@ async fn revise_prd(
     uri: Uri,
     StrictJson(req): StrictJson<PrdReviseRequestV2>,
 ) -> Result<Json<PrdDocumentResponseV2>, ApiError> {
-    reject_any_query(&uri)?;
-    let (repo, actor) = state.lookup_writable_repo(&repository_id)?;
+    let (repo, actor) = state.lookup_writable_repo(&uri, &repository_id)?;
     validate_entity_id(&prd_id, "prd_id")?;
     if let Some(ref exp_sha) = req.expected_source_digest {
         validate_sha256_hex(exp_sha, "expected_source_digest")?;
@@ -1501,11 +1468,10 @@ async fn revise_prd(
             "PRD markdown must be non-empty, NUL-free, and within size limits.",
         ));
     }
-    let repo_owned = repo.clone();
-    let doc = state
+    state
         .writer
         .execute(|reply| WriteCommand::RevisePrd {
-            repo: repo_owned,
+            repo,
             actor,
             prd_id,
             expected_revision: req.expected_revision,
@@ -1513,8 +1479,8 @@ async fn revise_prd(
             markdown: req.markdown,
             reply,
         })
-        .await?;
-    Ok(Json(doc))
+        .await
+        .map(Json)
 }
 
 async fn decide_closing_finding(
@@ -1523,8 +1489,7 @@ async fn decide_closing_finding(
     uri: Uri,
     StrictJson(req): StrictJson<ClosingFindingDecisionRequestV2>,
 ) -> Result<Json<ClosingFindingDecisionOutcomeV2>, ApiError> {
-    reject_any_query(&uri)?;
-    let (repo, actor) = state.lookup_writable_repo(&repository_id)?;
+    let (repo, actor) = state.lookup_writable_repo(&uri, &repository_id)?;
     let canonical_prd = normalize_prd_id(&prd_id)?;
     validate_entity_id(&finding_id, "finding_id")?;
     validate_entity_id(&req.review_id, "review_id")?;
@@ -1544,7 +1509,7 @@ async fn decide_closing_finding(
     }
     reject_secret_or_control_multiline(&req.reason, "reason")?;
 
-    let outcome = state
+    state
         .writer
         .execute(|reply| WriteCommand::DecideClosingFinding {
             repo,
@@ -1556,8 +1521,8 @@ async fn decide_closing_finding(
             reason: req.reason,
             reply,
         })
-        .await?;
-    Ok(Json(outcome))
+        .await
+        .map(Json)
 }
 
 async fn answer_question(
@@ -1566,8 +1531,7 @@ async fn answer_question(
     uri: Uri,
     StrictJson(req): StrictJson<QuestionAnswerRequestV2>,
 ) -> Result<Json<QuestionAnswerOutcomeV2>, ApiError> {
-    reject_any_query(&uri)?;
-    let (repo, actor) = state.lookup_writable_repo(&repository_id)?;
+    let (repo, actor) = state.lookup_writable_repo(&uri, &repository_id)?;
     validate_entity_id(&question_id, "question_id")?;
     let trimmed_answer = req.answer.trim();
     if trimmed_answer.is_empty() || trimmed_answer.len() > 4096 {
@@ -1578,7 +1542,7 @@ async fn answer_question(
     }
     reject_secret_or_control_multiline(&req.answer, "answer")?;
 
-    let outcome = state
+    state
         .writer
         .execute(|reply| WriteCommand::AnswerQuestion {
             repo,
@@ -1588,8 +1552,8 @@ async fn answer_question(
             answer: req.answer,
             reply,
         })
-        .await?;
-    Ok(Json(outcome))
+        .await
+        .map(Json)
 }
 
 async fn preview_prd_action(
@@ -1598,8 +1562,7 @@ async fn preview_prd_action(
     uri: Uri,
     StrictJson(req): StrictJson<PrdActionPreviewRequestV2>,
 ) -> Result<Json<PreviewResponseV2>, ApiError> {
-    reject_any_query(&uri)?;
-    let (repo, _) = state.lookup_writable_repo(&repository_id)?;
+    let (repo, _) = state.lookup_writable_repo(&uri, &repository_id)?;
     let canon_prd = normalize_prd_id(&prd_id)?;
     if let Some(ref n) = req.notes {
         reject_secret_or_control(n, "notes")?;
@@ -1727,8 +1690,7 @@ async fn confirm_prd_action(
     uri: Uri,
     StrictJson(req): StrictJson<PrdActionConfirmRequestV2>,
 ) -> Result<Json<PrdDocumentResponseV2>, ApiError> {
-    reject_any_query(&uri)?;
-    let (repo, actor) = state.lookup_writable_repo(&repository_id)?;
+    let (repo, actor) = state.lookup_writable_repo(&uri, &repository_id)?;
     validate_entity_id(&prd_id, "prd_id")?;
     if let Some(ref n) = req.notes {
         reject_secret_or_control(n, "notes")?;
@@ -1750,22 +1712,15 @@ async fn confirm_prd_action(
         notes: preview_notes,
     } = binding
     else {
-        return Err(ApiError::conflict(
-            "preview_kind_mismatch",
-            "Preview does not match PRD action confirmation.",
-        ));
+        return Err(preview_kind_mismatch("PRD action"));
     };
     if bound_prd != prd_id {
-        return Err(ApiError::conflict(
-            "preview_target_mismatch",
-            "Preview belongs to a different PRD.",
-        ));
+        return Err(preview_target_mismatch("PRD"));
     }
-    let repo_owned = repo.clone();
-    let doc = state
+    state
         .writer
         .execute(|reply| WriteCommand::ConfirmPrdAction {
-            repo: repo_owned,
+            repo,
             actor,
             prd_id: bound_prd,
             action,
@@ -1776,8 +1731,8 @@ async fn confirm_prd_action(
             notes: req.notes.or(preview_notes),
             reply,
         })
-        .await?;
-    Ok(Json(doc))
+        .await
+        .map(Json)
 }
 
 struct PlanSource {
@@ -1838,8 +1793,7 @@ async fn preview_plan_prd(
     uri: Uri,
     StrictJson(req): StrictJson<PlanPreviewRequestV2>,
 ) -> Result<Json<PreviewResponseV2>, ApiError> {
-    reject_any_query(&uri)?;
-    let (repo, _) = state.lookup_writable_repo(&repository_id)?;
+    let (repo, _) = state.lookup_writable_repo(&uri, &repository_id)?;
     let prd_id = req.prd_id.unwrap_or_else(|| "PRD-default".to_owned());
     let canon_prd = normalize_prd_id(&prd_id)?;
     if let Some(ref exp_sha) = req.expected_source_digest {
@@ -1847,11 +1801,14 @@ async fn preview_plan_prd(
     }
 
     let preview_repo = repo.clone();
-    let (rev, sha, task_count) = state
+    let PlanSource {
+        revision: rev,
+        digest: sha,
+        task_count,
+    } = state
         .read_pool
         .with_read_tx(&repo.id, &repo.repo_root, &repo.state_dir, move |conn| {
-            let plan = read_plan_source(conn, &preview_repo, &canon_prd)?;
-            Ok((plan.revision, plan.digest, plan.task_count))
+            read_plan_source(conn, &preview_repo, &canon_prd)
         })
         .await?;
 
@@ -1896,8 +1853,7 @@ async fn confirm_plan_prd(
     uri: Uri,
     StrictJson(req): StrictJson<PlanConfirmRequestV2>,
 ) -> Result<Json<PlanOutcomeV2>, ApiError> {
-    reject_any_query(&uri)?;
-    let (repo, actor) = state.lookup_writable_repo(&repository_id)?;
+    let (repo, actor) = state.lookup_writable_repo(&uri, &repository_id)?;
     if *state.shutdown_tx.borrow() {
         return Err(ApiError::busy(
             "server_shutdown",
@@ -1914,25 +1870,21 @@ async fn confirm_plan_prd(
         expected_source_sha256,
     } = binding
     else {
-        return Err(ApiError::conflict(
-            "preview_kind_mismatch",
-            "Preview does not match plan confirmation.",
-        ));
+        return Err(preview_kind_mismatch("plan"));
     };
 
-    let repo_owned = repo.clone();
-    let outcome = state
+    state
         .writer
         .execute(|reply| WriteCommand::ConfirmPlanPrd {
-            repo: repo_owned,
+            repo,
             actor,
             prd_id,
             expected_revision,
             expected_source_sha256,
             reply,
         })
-        .await?;
-    Ok(Json(outcome))
+        .await
+        .map(Json)
 }
 
 // ---------------------------------------------------------------------------
@@ -1951,4 +1903,26 @@ async fn get_settings(
             .map_err(|e| ApiError::bad_gateway("settings_worker_failed", e.to_string(), &[]))??;
     let resp = settings.to_response(exists)?;
     Ok(Json(resp))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn query_values_decode_utf8_and_distinguish_spaces_from_escaped_plus() -> Result<(), ApiError> {
+        assert_eq!(
+            percent_decode_query_value("a+b%2Bc%2fcaf%C3%A9")?,
+            "a b+c/café"
+        );
+        for raw in ["%", "%0", "%gg", "%1x", "%ff", "%c3%28"] {
+            let result = percent_decode_query_value(raw);
+            assert!(
+                matches!(&result, Err(error)
+                if error.status == StatusCode::BAD_REQUEST && error.code == "invalid_request"),
+                "{raw:?} returned {result:?}"
+            );
+        }
+        Ok(())
+    }
 }
