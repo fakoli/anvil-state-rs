@@ -13,23 +13,8 @@ use serde::Serialize;
 use serde_json::{Map, Value, json};
 
 #[derive(Serialize)]
-struct FloatHolder {
-    v: f64,
-}
-
-#[derive(Serialize)]
-struct Float32Holder {
-    v: f32,
-}
-
-#[derive(Serialize)]
-struct BigIntHolder {
-    v: u64,
-}
-
-#[derive(Serialize)]
-struct I128Holder {
-    v: i128,
+struct Scalar<T> {
+    v: T,
 }
 
 #[test]
@@ -84,7 +69,7 @@ fn canonical_forbids_all_floats_including_nan_and_infinity() {
         f64::INFINITY,
         f64::NEG_INFINITY,
     ] {
-        let err = canonical_json_bytes(&FloatHolder { v: val }).unwrap_err();
+        let err = canonical_json_bytes(&Scalar { v: val }).unwrap_err();
         assert!(
             matches!(err, CanonicalJsonError::FloatForbidden { .. }),
             "expected FloatForbidden for f64 {val:?}, got {err:?}"
@@ -92,7 +77,7 @@ fn canonical_forbids_all_floats_including_nan_and_infinity() {
     }
 
     for val in [0.0f32, 3.25, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
-        let err = canonical_json_bytes(&Float32Holder { v: val }).unwrap_err();
+        let err = canonical_json_bytes(&Scalar { v: val }).unwrap_err();
         assert!(
             matches!(err, CanonicalJsonError::FloatForbidden { .. }),
             "expected FloatForbidden for f32 {val:?}, got {err:?}"
@@ -116,28 +101,65 @@ fn canonical_enforces_signed_i64_bounds() {
         format!("{{\"max\":{},\"min\":{},\"zero\":0}}", i64::MAX, i64::MIN)
     );
 
-    // Just above i64::MAX fails with IntegerOutOfRange
     let above_max = (i64::MAX as u64) + 1;
-    assert!(matches!(
-        canonical_json_bytes(&BigIntHolder { v: above_max }),
-        Err(CanonicalJsonError::IntegerOutOfRange { .. })
-    ));
-    assert!(matches!(
-        canonical_json_bytes(&BigIntHolder { v: u64::MAX }),
-        Err(CanonicalJsonError::IntegerOutOfRange { .. })
-    ));
-    assert!(matches!(
-        canonical_json_bytes(&I128Holder {
-            v: i128::from(i64::MIN) - 1
+    for result in [
+        canonical_json_bytes(&Scalar { v: above_max }),
+        canonical_json_bytes(&Scalar { v: u64::MAX }),
+        canonical_json_bytes(&Scalar { v: u128::MAX }),
+        canonical_json_bytes(&Scalar {
+            v: i128::from(i64::MIN) - 1,
         }),
-        Err(CanonicalJsonError::IntegerOutOfRange { .. })
-    ));
-    assert!(matches!(
-        canonical_json_bytes(&I128Holder {
-            v: i128::from(i64::MAX) + 1
+        canonical_json_bytes(&Scalar {
+            v: i128::from(i64::MAX) + 1,
         }),
-        Err(CanonicalJsonError::IntegerOutOfRange { .. })
-    ));
+    ] {
+        assert!(
+            matches!(result, Err(CanonicalJsonError::IntegerOutOfRange { path }) if path == "$.v")
+        );
+    }
+}
+
+#[test]
+fn canonical_enum_variants_preserve_bytes_and_nested_error_paths() {
+    #[derive(Serialize)]
+    enum Sample {
+        Tuple(i64, &'static str),
+        Fields { z: i64, a: bool },
+    }
+    let tuple = Sample::Tuple(4, "文");
+    let fields = Sample::Fields { z: 2, a: true };
+    for (value, encoded, variant, second) in [
+        (&tuple, r#"{"Tuple":[4,"文"]}"#, "$.Tuple", "$.Tuple[1]"),
+        (
+            &fields,
+            r#"{"Fields":{"a":true,"z":2}}"#,
+            "$.Fields",
+            "$.Fields.a",
+        ),
+    ] {
+        let limits = CanonicalLimits {
+            max_depth: 2,
+            max_nodes: 4,
+            max_bytes: encoded.len(),
+            ..CanonicalLimits::default()
+        };
+        assert_eq!(
+            canonical_json_bytes_with_limits(value, limits).unwrap(),
+            encoded.as_bytes()
+        );
+        let check = |limits| canonical_json_bytes_with_limits(value, limits).unwrap_err();
+        assert!(matches!(check(CanonicalLimits { max_depth: 1, ..limits }),
+            CanonicalJsonError::DepthExceeded { path, .. } if path == variant));
+        assert!(matches!(check(CanonicalLimits { max_nodes: 3, ..limits }),
+            CanonicalJsonError::NodeLimitExceeded { path, .. } if path == second));
+        assert!(matches!(
+            check(CanonicalLimits {
+                max_bytes: encoded.len() - 1,
+                ..limits
+            }),
+            CanonicalJsonError::ByteLimitExceeded { .. }
+        ));
+    }
 }
 
 #[test]
@@ -231,20 +253,45 @@ fn canonical_enforces_depth_node_string_and_byte_limits_including_empty_containe
         Err(CanonicalJsonError::SerializeFailed(_))
     ));
 
-    struct DupKeyMap;
-    impl Serialize for DupKeyMap {
+    enum MalformedMap {
+        Duplicate,
+        Unpaired,
+        DoubleKey,
+        MissingKey,
+    }
+    impl Serialize for MalformedMap {
         fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
             use serde::ser::SerializeMap;
-            let mut m = serializer.serialize_map(Some(2))?;
-            m.serialize_entry("a", &1i64)?;
-            m.serialize_entry("a", &2i64)?;
-            m.end()
+            let mut map = serializer.serialize_map(None)?;
+            match self {
+                Self::Duplicate => {
+                    map.serialize_entry("a", &1i64)?;
+                    map.serialize_entry("a", &2i64)?;
+                }
+                Self::Unpaired => map.serialize_key("dangling")?,
+                Self::DoubleKey => {
+                    map.serialize_key("first")?;
+                    map.serialize_key("second")?;
+                }
+                Self::MissingKey => map.serialize_value(&1i64)?,
+            }
+            map.end()
         }
     }
-    assert!(matches!(
-        canonical_json_bytes(&DupKeyMap),
-        Err(CanonicalJsonError::SerializeFailed(_))
-    ));
+    for (malformed, diagnostic) in [
+        (MalformedMap::Duplicate, "duplicate canonical JSON key"),
+        (MalformedMap::Unpaired, "unpaired key"),
+        (MalformedMap::DoubleKey, "serialize_key called twice"),
+        (MalformedMap::MissingKey, "serialize_value called before"),
+    ] {
+        assert!(
+            matches!(
+                canonical_json_bytes(&malformed),
+                Err(CanonicalJsonError::SerializeFailed(reason)) if reason.contains(diagnostic)
+            ),
+            "{diagnostic}"
+        );
+    }
 
     // Phase-1 fail-fast ByteLimitExceeded: custom Serialize stops on element 1 before allocating
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -281,36 +328,6 @@ fn canonical_enforces_depth_node_string_and_byte_limits_including_empty_containe
         1,
         "Phase 1 must fail fast on the first oversized string instead of buffering all 1,000 elements"
     );
-
-    // Unpaired key in custom SerializeMap MUST fail closed
-    struct UnpairedKeyMap;
-    impl Serialize for UnpairedKeyMap {
-        fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-            use serde::ser::SerializeMap;
-            let mut m = serializer.serialize_map(Some(1))?;
-            m.serialize_key("dangling")?;
-            m.end()
-        }
-    }
-    assert!(matches!(
-        canonical_json_bytes(&UnpairedKeyMap),
-        Err(CanonicalJsonError::SerializeFailed(_))
-    ));
-
-    struct DoubleKeyMap;
-    impl Serialize for DoubleKeyMap {
-        fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-            use serde::ser::SerializeMap;
-            let mut m = serializer.serialize_map(Some(1))?;
-            m.serialize_key("first")?;
-            m.serialize_key("second")?;
-            m.end()
-        }
-    }
-    assert!(matches!(
-        canonical_json_bytes(&DoubleKeyMap),
-        Err(CanonicalJsonError::SerializeFailed(_))
-    ));
 }
 
 #[test]

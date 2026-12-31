@@ -410,333 +410,173 @@ fn observed_summary(values: &[&AssertionValue], wildcard: bool) -> AssertionValu
 
 fn check_predicate(
     doc: &AssertionValue,
-    pred: &Predicate,
-) -> (bool, Option<String>, AssertionValue) {
-    let op = pred.op;
-    let (wildcard, values, partial_missing) = match resolve_path(doc, &pred.path) {
+    predicate: &Predicate,
+) -> (AssertionValue, Option<String>) {
+    let path = &predicate.path;
+    let op = predicate.op;
+    let unresolved = |message: String| {
+        (
+            AssertionValue::Null,
+            Some(sanitize_bounded(&message, MAX_FAILURE_MESSAGE_CHARS)),
+        )
+    };
+    match resolve_path(doc, path) {
         PathResolution::InvalidSyntax(reason) => {
-            return (
-                false,
-                Some(sanitize_bounded(
-                    &format!("invalid predicate path '{}': {reason}", pred.path),
-                    MAX_FAILURE_MESSAGE_CHARS,
-                )),
-                AssertionValue::Null,
-            );
+            unresolved(format!("invalid predicate path '{path}': {reason}"))
         }
         PathResolution::NotFound => {
-            // Vacuous-truth operators: an unresolved valid path proves absence ONLY when the
-            // predicate itself carries an expected comparison value.
-            if matches!(op, PredicateOp::NotContains | PredicateOp::NotEquals) {
-                if pred.value.is_none() {
-                    return (
-                        false,
-                        Some(sanitize_bounded(
-                            &format!(
-                                "predicate '{}' missing expected value for {op:?}",
-                                pred.path
-                            ),
-                            MAX_FAILURE_MESSAGE_CHARS,
-                        )),
-                        AssertionValue::Null,
-                    );
-                }
-                return (true, None, AssertionValue::Null);
+            // Only valid negative predicates can prove absence on an unresolved path.
+            if !matches!(op, PredicateOp::NotContains | PredicateOp::NotEquals) {
+                unresolved(format!("path '{path}' not found in artifact"))
+            } else if predicate.value.is_none() {
+                unresolved(format!(
+                    "predicate '{path}' missing expected value for {op:?}"
+                ))
+            } else {
+                (AssertionValue::Null, None)
             }
-            return (
-                false,
-                Some(sanitize_bounded(
-                    &format!("path '{}' not found in artifact", pred.path),
-                    MAX_FAILURE_MESSAGE_CHARS,
-                )),
-                AssertionValue::Null,
-            );
         }
         PathResolution::Found {
             wildcard,
             values,
             partial_missing,
-        } => (wildcard, values, partial_missing),
-    };
-
-    let obs = observed_summary(&values, wildcard);
-
-    match op {
-        PredicateOp::Exists => {
-            if !partial_missing {
-                (true, None, obs)
-            } else {
-                (
-                    false,
-                    Some(sanitize_bounded(
-                        &format!("path '{}' missing on one or more list elements", pred.path),
-                        MAX_FAILURE_MESSAGE_CHARS,
-                    )),
-                    obs,
-                )
-            }
-        }
-        PredicateOp::NotNull => {
-            if !partial_missing
-                && !values.is_empty()
-                && values.iter().all(|v| !matches!(v, AssertionValue::Null))
-            {
-                (true, None, obs)
-            } else {
-                (
-                    false,
-                    Some(sanitize_bounded(
-                        &format!(
-                            "'{}' is null, empty, or missing on a list element",
-                            pred.path
-                        ),
-                        MAX_FAILURE_MESSAGE_CHARS,
-                    )),
-                    obs,
-                )
-            }
-        }
-        PredicateOp::Equals => {
-            let Some(ref expected) = pred.value else {
-                return (
-                    false,
-                    Some(format!(
-                        "predicate '{}' missing expected value for equals",
-                        pred.path
-                    )),
-                    obs,
-                );
-            };
-            if !partial_missing
-                && !values.is_empty()
-                && values.iter().all(|v| values_equal(v, expected))
-            {
-                (true, None, obs)
-            } else {
-                (
-                    false,
-                    Some(sanitize_bounded(
-                        &format!("'{}' != {expected:?} (observed {obs:?})", pred.path),
-                        MAX_FAILURE_MESSAGE_CHARS,
-                    )),
-                    obs,
-                )
-            }
-        }
-        PredicateOp::NotEquals => {
-            let Some(ref expected) = pred.value else {
-                return (
-                    false,
-                    Some(format!(
-                        "predicate '{}' missing expected value for not_equals",
-                        pred.path
-                    )),
-                    obs,
-                );
-            };
-            if values.iter().all(|v| !values_equal(v, expected)) {
-                (true, None, obs)
-            } else {
-                (
-                    false,
-                    Some(sanitize_bounded(
-                        &format!("'{}' == {expected:?}", pred.path),
-                        MAX_FAILURE_MESSAGE_CHARS,
-                    )),
-                    obs,
-                )
-            }
-        }
-        PredicateOp::Contains => {
-            let Some(ref expected) = pred.value else {
-                return (
-                    false,
-                    Some(format!(
-                        "predicate '{}' missing expected value for contains",
-                        pred.path
-                    )),
-                    obs,
-                );
-            };
-            let matched = value_contains(&values, wildcard, expected);
-            if matched {
-                (true, None, obs)
-            } else {
-                (
-                    false,
-                    Some(sanitize_bounded(
-                        &format!(
-                            "'{}' does not contain {expected:?} (observed {obs:?})",
-                            pred.path
-                        ),
-                        MAX_FAILURE_MESSAGE_CHARS,
-                    )),
-                    obs,
-                )
-            }
-        }
-        PredicateOp::NotContains => {
-            let Some(ref expected) = pred.value else {
-                return (
-                    false,
-                    Some(format!(
-                        "predicate '{}' missing expected value for not_contains",
-                        pred.path
-                    )),
-                    obs,
-                );
-            };
-            let matched = value_contains(&values, wildcard, expected);
-            if !matched {
-                (true, None, obs)
-            } else {
-                (
-                    false,
-                    Some(sanitize_bounded(
-                        &format!("'{}' contains {expected:?}", pred.path),
-                        MAX_FAILURE_MESSAGE_CHARS,
-                    )),
-                    obs,
-                )
-            }
-        }
-        PredicateOp::Gt | PredicateOp::Gte | PredicateOp::Lt | PredicateOp::Lte => {
-            let Some(expected_dec) = pred.value.as_ref().and_then(as_decimal) else {
-                return (
-                    false,
-                    Some(sanitize_bounded(
-                        &format!("'{}' requires a finite numeric comparison value", pred.path),
-                        MAX_FAILURE_MESSAGE_CHARS,
-                    )),
-                    obs,
-                );
-            };
-            if partial_missing || values.is_empty() {
-                return (
-                    false,
-                    Some(sanitize_bounded(
-                        &format!(
-                            "'{}' missing on one or more elements or resolved to zero values for {op:?}",
-                            pred.path
-                        ),
-                        MAX_FAILURE_MESSAGE_CHARS,
-                    )),
-                    obs,
-                );
-            }
-            for &v in &values {
-                let Some(val_dec) = as_decimal(v) else {
-                    return (
-                        false,
-                        Some(sanitize_bounded(
-                            &format!(
-                                "'{}' is not numerically comparable to {:?} (observed {obs:?})",
-                                pred.path, pred.value
-                            ),
-                            MAX_FAILURE_MESSAGE_CHARS,
-                        )),
-                        obs,
-                    );
-                };
-                let ord = val_dec.cmp(&expected_dec);
-                let ok = match op {
-                    PredicateOp::Gt => ord == Ordering::Greater,
-                    PredicateOp::Gte => ord != Ordering::Less,
-                    PredicateOp::Lt => ord == Ordering::Less,
-                    PredicateOp::Lte => ord != Ordering::Greater,
-                    _ => false,
-                };
-                if !ok {
-                    return (
-                        false,
-                        Some(sanitize_bounded(
-                            &format!(
-                                "'{}' fails {op:?} {:?} (observed {obs:?})",
-                                pred.path, pred.value
-                            ),
-                            MAX_FAILURE_MESSAGE_CHARS,
-                        )),
-                        obs,
-                    );
-                }
-            }
-            (true, None, obs)
-        }
-        PredicateOp::LenEq | PredicateOp::LenGte => {
-            let Some(AssertionValue::Int(expected_i64)) = pred.value else {
-                return (
-                    false,
-                    Some(sanitize_bounded(
-                        &format!(
-                            "'{}' requires a non-negative integer length target",
-                            pred.path
-                        ),
-                        MAX_FAILURE_MESSAGE_CHARS,
-                    )),
-                    obs,
-                );
-            };
-            let Ok(expected_len) = usize::try_from(expected_i64) else {
-                return (
-                    false,
-                    Some(sanitize_bounded(
-                        &format!("'{}' length target must be non-negative", pred.path),
-                        MAX_FAILURE_MESSAGE_CHARS,
-                    )),
-                    obs,
-                );
-            };
-            let measured = if wildcard {
-                Some(values.len())
-            } else if values.len() == 1 {
-                match values[0] {
-                    AssertionValue::List(items) => Some(items.len()),
-                    AssertionValue::String(s) => Some(s.chars().count()),
-                    AssertionValue::Object(map) => Some(map.len()),
-                    _ => None,
-                }
-            } else {
-                Some(values.len())
-            };
-            let Some(actual_len) = measured else {
-                return (
-                    false,
-                    Some(sanitize_bounded(
-                        &format!("'{}' has no length (observed {obs:?})", pred.path),
-                        MAX_FAILURE_MESSAGE_CHARS,
-                    )),
-                    obs,
-                );
-            };
-            let ok = match op {
-                PredicateOp::LenEq => actual_len == expected_len,
-                PredicateOp::LenGte => actual_len >= expected_len,
-                _ => false,
-            };
-            if ok {
-                (true, None, obs)
-            } else {
-                (
-                    false,
-                    Some(sanitize_bounded(
-                        &format!(
-                            "len('{}') == {actual_len}, fails {op:?} {expected_len}",
-                            pred.path
-                        ),
-                        MAX_FAILURE_MESSAGE_CHARS,
-                    )),
-                    obs,
-                )
-            }
+        } => {
+            let observed = observed_summary(&values, wildcard);
+            let failure =
+                check_resolved(predicate, &values, wildcard, partial_missing, &observed).err();
+            (observed, failure)
         }
     }
 }
 
-fn value_contains(values: &[&AssertionValue], wildcard: bool, expected: &AssertionValue) -> bool {
-    if wildcard {
-        return values.iter().any(|v| values_equal(v, expected));
+fn check_resolved(
+    predicate: &Predicate,
+    values: &[&AssertionValue],
+    wildcard: bool,
+    partial_missing: bool,
+    observed: &AssertionValue,
+) -> Result<(), String> {
+    let path = &predicate.path;
+    let op = predicate.op;
+    let complete = !partial_missing && !values.is_empty();
+    let expected_value = |operation: &str| {
+        predicate
+            .value
+            .as_ref()
+            .ok_or_else(|| format!("predicate '{path}' missing expected value for {operation}"))
+    };
+    let failure = |message: String| Err(sanitize_bounded(&message, MAX_FAILURE_MESSAGE_CHARS));
+
+    match op {
+        PredicateOp::Exists => {
+            if partial_missing {
+                return failure(format!(
+                    "path '{path}' missing on one or more list elements"
+                ));
+            }
+        }
+        PredicateOp::NotNull => {
+            if !complete
+                || values
+                    .iter()
+                    .any(|value| matches!(value, AssertionValue::Null))
+            {
+                return failure(format!(
+                    "'{path}' is null, empty, or missing on a list element"
+                ));
+            }
+        }
+        PredicateOp::Equals => {
+            let expected = expected_value("equals")?;
+            if !complete || !values.iter().all(|value| values_equal(value, expected)) {
+                return failure(format!("'{path}' != {expected:?} (observed {observed:?})"));
+            }
+        }
+        PredicateOp::NotEquals => {
+            let expected = expected_value("not_equals")?;
+            if values.iter().any(|value| values_equal(value, expected)) {
+                return failure(format!("'{path}' == {expected:?}"));
+            }
+        }
+        PredicateOp::Contains => {
+            let expected = expected_value("contains")?;
+            if !value_contains(values, wildcard, expected) {
+                return failure(format!(
+                    "'{path}' does not contain {expected:?} (observed {observed:?})"
+                ));
+            }
+        }
+        PredicateOp::NotContains => {
+            let expected = expected_value("not_contains")?;
+            if value_contains(values, wildcard, expected) {
+                return failure(format!("'{path}' contains {expected:?}"));
+            }
+        }
+        PredicateOp::Gt | PredicateOp::Gte | PredicateOp::Lt | PredicateOp::Lte => {
+            let Some(expected) = predicate.value.as_ref().and_then(as_decimal) else {
+                return failure(format!(
+                    "'{path}' requires a finite numeric comparison value"
+                ));
+            };
+            if !complete {
+                return failure(format!(
+                    "'{path}' missing on one or more elements or resolved to zero values for {op:?}"
+                ));
+            }
+            for value in values {
+                let Some(actual) = as_decimal(value) else {
+                    return failure(format!(
+                        "'{path}' is not numerically comparable to {:?} (observed {observed:?})",
+                        predicate.value
+                    ));
+                };
+                let ordering = actual.cmp(&expected);
+                let passes = match op {
+                    PredicateOp::Gt => ordering.is_gt(),
+                    PredicateOp::Gte => ordering.is_ge(),
+                    PredicateOp::Lt => ordering.is_lt(),
+                    PredicateOp::Lte => ordering.is_le(),
+                    _ => false,
+                };
+                if !passes {
+                    return failure(format!(
+                        "'{path}' fails {op:?} {:?} (observed {observed:?})",
+                        predicate.value
+                    ));
+                }
+            }
+        }
+        PredicateOp::LenEq | PredicateOp::LenGte => {
+            let Some(AssertionValue::Int(target)) = predicate.value else {
+                return failure(format!(
+                    "'{path}' requires a non-negative integer length target"
+                ));
+            };
+            let Ok(expected) = usize::try_from(target) else {
+                return failure(format!("'{path}' length target must be non-negative"));
+            };
+            let actual = if wildcard || values.len() != 1 {
+                values.len()
+            } else {
+                match values[0] {
+                    AssertionValue::List(items) => items.len(),
+                    AssertionValue::String(text) => text.chars().count(),
+                    AssertionValue::Object(map) => map.len(),
+                    _ => return failure(format!("'{path}' has no length (observed {observed:?})")),
+                }
+            };
+            if actual < expected || (op == PredicateOp::LenEq && actual != expected) {
+                return failure(format!(
+                    "len('{path}') == {actual}, fails {op:?} {expected}"
+                ));
+            }
+        }
     }
-    if values.len() == 1 {
+    Ok(())
+}
+
+fn value_contains(values: &[&AssertionValue], wildcard: bool, expected: &AssertionValue) -> bool {
+    if !wildcard && values.len() == 1 {
         match values[0] {
             AssertionValue::List(items) => items.iter().any(|e| values_equal(e, expected)),
             AssertionValue::String(s) => match expected {
@@ -755,18 +595,15 @@ fn check_phases(doc: &AssertionValue, assertion: &ArtifactAssertion) -> Vec<Stri
     if assertion.must_reach.is_none() && assertion.must_not_fail_before.is_none() {
         return failures;
     }
-    let Some(ref stage_path) = assertion.stage_path else {
-        failures.push(
+    let Some(stage_path) = assertion
+        .stage_path
+        .as_ref()
+        .filter(|_| !assertion.stage_order.is_empty())
+    else {
+        return vec![
             "phase predicates require both stage_order and stage_path on the assertion".to_owned(),
-        );
-        return failures;
+        ];
     };
-    if assertion.stage_order.is_empty() {
-        failures.push(
-            "phase predicates require both stage_order and stage_path on the assertion".to_owned(),
-        );
-        return failures;
-    }
 
     let mut order: BTreeMap<&str, usize> = BTreeMap::new();
     for (idx, stage) in assertion.stage_order.iter().enumerate() {
@@ -780,7 +617,7 @@ fn check_phases(doc: &AssertionValue, assertion: &ArtifactAssertion) -> Vec<Stri
     }
 
     let mut unknown: BTreeSet<String> = BTreeSet::new();
-    let mut failed_stages: Vec<&str> = Vec::new();
+    let mut failed_stages = Vec::new();
 
     match resolve_path(doc, stage_path) {
         PathResolution::InvalidSyntax(reason) => {
@@ -797,8 +634,8 @@ fn check_phases(doc: &AssertionValue, assertion: &ArtifactAssertion) -> Vec<Stri
             for val in raw_stages {
                 match val {
                     AssertionValue::String(s) => {
-                        if order.contains_key(s.as_str()) {
-                            failed_stages.push(s.as_str());
+                        if let Some(&index) = order.get(s.as_str()) {
+                            failed_stages.push((s, index));
                         } else {
                             unknown.insert(s.clone());
                         }
@@ -819,45 +656,34 @@ fn check_phases(doc: &AssertionValue, assertion: &ArtifactAssertion) -> Vec<Stri
         ));
     }
 
-    if let Some(ref target_name) = assertion.must_not_fail_before {
-        match order.get(target_name.as_str()) {
-            None => failures.push(sanitize_bounded(
-                &format!("must_not_fail_before stage '{target_name}' is not in stage_order"),
+    for (rule, target, inclusive) in [
+        (
+            "must_not_fail_before",
+            &assertion.must_not_fail_before,
+            false,
+        ),
+        ("must_reach", &assertion.must_reach, true),
+    ] {
+        let Some(target) = target else {
+            continue;
+        };
+        let Some(&target_index) = order.get(target.as_str()) else {
+            failures.push(sanitize_bounded(
+                &format!("{rule} stage '{target}' is not in stage_order"),
                 MAX_FAILURE_MESSAGE_CHARS,
-            )),
-            Some(&target_idx) => {
-                if let Some(&early) = failed_stages
-                    .iter()
-                    .find(|&&s| order.get(s).is_some_and(|&idx| idx < target_idx))
-                {
-                    failures.push(sanitize_bounded(
-                        &format!("artifact failed at stage '{early}', before '{target_name}'"),
-                        MAX_FAILURE_MESSAGE_CHARS,
-                    ));
-                }
-            }
-        }
-    }
-
-    if let Some(ref target_name) = assertion.must_reach {
-        match order.get(target_name.as_str()) {
-            None => failures.push(sanitize_bounded(
-                &format!("must_reach stage '{target_name}' is not in stage_order"),
-                MAX_FAILURE_MESSAGE_CHARS,
-            )),
-            Some(&target_idx) => {
-                if let Some(&blocking) = failed_stages
-                    .iter()
-                    .find(|&&s| order.get(s).is_some_and(|&idx| idx <= target_idx))
-                {
-                    failures.push(sanitize_bounded(
-                        &format!(
-                            "artifact failed at stage '{blocking}', so it never completed '{target_name}'"
-                        ),
-                        MAX_FAILURE_MESSAGE_CHARS,
-                    ));
-                }
-            }
+            ));
+            continue;
+        };
+        if let Some((stage, _)) = failed_stages
+            .iter()
+            .find(|(_, index)| *index < target_index || (inclusive && *index == target_index))
+        {
+            let message = if inclusive {
+                format!("artifact failed at stage '{stage}', so it never completed '{target}'")
+            } else {
+                format!("artifact failed at stage '{stage}', before '{target}'")
+            };
+            failures.push(sanitize_bounded(&message, MAX_FAILURE_MESSAGE_CHARS));
         }
     }
 
@@ -874,11 +700,9 @@ pub fn evaluate_assertion_value(
     let mut observed = BTreeMap::new();
 
     for pred in &assertion.assertions {
-        let (passed, reason, obs) = check_predicate(doc, pred);
-        observed.insert(pred.path.clone(), obs);
-        if !passed && let Some(msg) = reason {
-            failures.push(msg);
-        }
+        let (value, failure) = check_predicate(doc, pred);
+        observed.insert(pred.path.clone(), value);
+        failures.extend(failure);
     }
 
     failures.extend(check_phases(doc, assertion));
@@ -931,194 +755,132 @@ fn normalize_lexical(path: &Path) -> PathBuf {
     out
 }
 
-fn classify_dangling_symlink(
-    canonical_root: &Path,
-    start_link: &Path,
-    declared_artifact: &str,
-) -> ConfinedReadError {
-    let escape_err = || {
-        ConfinedReadError::Escape(sanitize_bounded(
-            &format!("artifact path '{declared_artifact}' escapes the project root"),
-            MAX_FAILURE_MESSAGE_CHARS,
+impl ConfinedReadError {
+    fn escape(artifact: &str) -> Self {
+        Self::Escape(format!(
+            "artifact path '{artifact}' escapes the project root"
         ))
-    };
-    let missing_err = || {
-        ConfinedReadError::Missing(sanitize_bounded(
-            &format!("artifact '{declared_artifact}' does not exist"),
-            MAX_FAILURE_MESSAGE_CHARS,
-        ))
-    };
+    }
 
-    let mut link_path = start_link.to_path_buf();
-    for _ in 0..MAX_SYMLINK_HOPS {
-        let target = match fs::read_link(&link_path) {
-            Ok(t) => t,
-            Err(err) if err.kind() == IoErrorKind::NotFound => return missing_err(),
-            Err(err) => {
-                return ConfinedReadError::Unreadable(sanitize_bounded(
-                    &format!("artifact '{declared_artifact}' unreadable: {err}"),
-                    MAX_FAILURE_MESSAGE_CHARS,
-                ));
-            }
-        };
+    fn missing(artifact: &str) -> Self {
+        Self::Missing(format!("artifact '{artifact}' does not exist"))
+    }
 
-        let parent = link_path.parent().unwrap_or(canonical_root);
-        let raw_target = if target.is_absolute() {
-            target
+    fn io_error(artifact: &str, error: std::io::Error) -> Self {
+        if error.kind() == IoErrorKind::NotFound {
+            Self::missing(artifact)
         } else {
-            parent.join(target)
-        };
-        let next_path = normalize_lexical(&raw_target);
-        if !next_path.starts_with(canonical_root) {
-            return escape_err();
-        }
-
-        // Walk the relative tail of `next_path` from `canonical_root` to detect both
-        // intermediate symlinked directories escaping root and chained dangling symlinks.
-        let Ok(rel_tail) = next_path.strip_prefix(canonical_root) else {
-            return escape_err();
-        };
-        let mut step = canonical_root.to_path_buf();
-        let mut next_dangling_link: Option<PathBuf> = None;
-        for comp in rel_tail.components() {
-            step.push(comp.as_os_str());
-            match fs::symlink_metadata(&step) {
-                Ok(meta) if meta.file_type().is_symlink() => match fs::canonicalize(&step) {
-                    Ok(resolved) => {
-                        if !resolved.starts_with(canonical_root) {
-                            return escape_err();
-                        }
-                        step = resolved;
-                    }
-                    Err(err) if err.kind() == IoErrorKind::NotFound => {
-                        next_dangling_link = Some(step);
-                        break;
-                    }
-                    Err(err) => {
-                        return ConfinedReadError::Unreadable(sanitize_bounded(
-                            &format!("artifact '{declared_artifact}' unreadable: {err}"),
-                            MAX_FAILURE_MESSAGE_CHARS,
-                        ));
-                    }
-                },
-                Ok(_) => {}
-                Err(err) if err.kind() == IoErrorKind::NotFound => return missing_err(),
-                Err(err) => {
-                    return ConfinedReadError::Unreadable(sanitize_bounded(
-                        &format!("artifact '{declared_artifact}' unreadable: {err}"),
-                        MAX_FAILURE_MESSAGE_CHARS,
-                    ));
-                }
-            }
-        }
-
-        if let Some(chained) = next_dangling_link {
-            link_path = chained;
-        } else {
-            return missing_err();
+            Self::Unreadable(format!("artifact '{artifact}' unreadable: {error}"))
         }
     }
 
-    ConfinedReadError::Unreadable(sanitize_bounded(
-        &format!("artifact '{declared_artifact}' exceeded maximum symlink hop depth"),
-        MAX_FAILURE_MESSAGE_CHARS,
+    fn result(self, assertion: &ArtifactAssertion) -> AssertionResult {
+        let missing_artifact = matches!(self, Self::Missing(_));
+        let (Self::Missing(message) | Self::Escape(message) | Self::Unreadable(message)) = self;
+        AssertionResult {
+            artifact: assertion.artifact.clone(),
+            claim: assertion.claim.clone(),
+            passed: false,
+            failures: vec![sanitize_bounded(&message, MAX_FAILURE_MESSAGE_CHARS)],
+            observed: BTreeMap::new(),
+            missing_artifact,
+        }
+    }
+}
+
+enum ComponentState {
+    Resolved,
+    DanglingSymlink,
+}
+
+/// A missing component is incomplete evidence. A dangling symlink first
+/// needs a separate check to determine whether its target escapes the root.
+fn resolve_component(
+    path: &mut PathBuf,
+    root: &Path,
+    artifact: &str,
+) -> Result<ComponentState, ConfinedReadError> {
+    let metadata = fs::symlink_metadata(&*path)
+        .map_err(|error| ConfinedReadError::io_error(artifact, error))?;
+    if metadata.file_type().is_symlink() {
+        match fs::canonicalize(&*path) {
+            Ok(target) if target.starts_with(root) => *path = target,
+            Ok(_) => return Err(ConfinedReadError::escape(artifact)),
+            Err(error) if error.kind() == IoErrorKind::NotFound => {
+                return Ok(ComponentState::DanglingSymlink);
+            }
+            Err(error) => return Err(ConfinedReadError::io_error(artifact, error)),
+        }
+    }
+    Ok(ComponentState::Resolved)
+}
+
+fn classify_dangling_symlink(
+    canonical_root: &Path,
+    start_link: &Path,
+    artifact: &str,
+) -> ConfinedReadError {
+    let mut link = start_link.to_path_buf();
+    'chain: for _ in 0..MAX_SYMLINK_HOPS {
+        let target = match fs::read_link(&link) {
+            Ok(target) => target,
+            Err(error) => return ConfinedReadError::io_error(artifact, error),
+        };
+        let parent = link.parent().unwrap_or(canonical_root);
+        let target = normalize_lexical(&parent.join(target));
+        let Ok(relative) = target.strip_prefix(canonical_root) else {
+            return ConfinedReadError::escape(artifact);
+        };
+        let mut path = canonical_root.to_path_buf();
+        for component in relative.components() {
+            path.push(component.as_os_str());
+            match resolve_component(&mut path, canonical_root, artifact) {
+                Ok(ComponentState::Resolved) => {}
+                Ok(ComponentState::DanglingSymlink) => {
+                    link = path;
+                    continue 'chain;
+                }
+                Err(error) => return error,
+            }
+        }
+        return ConfinedReadError::missing(artifact);
+    }
+
+    ConfinedReadError::Unreadable(format!(
+        "artifact '{artifact}' exceeded maximum symlink hop depth"
     ))
 }
 
 fn read_confined_artifact_file(
     project_root: &Path,
-    declared_artifact: &str,
+    artifact: &str,
 ) -> Result<Vec<u8>, ConfinedReadError> {
-    let norm = normalize_conflict_path(declared_artifact).map_err(|err| {
+    let norm = normalize_conflict_path(artifact).map_err(|err| {
         let detail = match &err {
-            CoreError::InvalidConflictPath { reason, .. } => *reason,
-            _ => "",
+            CoreError::InvalidConflictPath { reason, .. } if !reason.is_empty() => {
+                reason.to_string()
+            }
+            _ => err.to_string(),
         };
-        let msg = if detail.is_empty() {
-            format!("artifact path '{declared_artifact}' escapes the project root ({err})")
-        } else {
-            format!("artifact path '{declared_artifact}' escapes the project root ({detail})")
-        };
-        ConfinedReadError::Escape(sanitize_bounded(&msg, MAX_FAILURE_MESSAGE_CHARS))
-    })?;
-
-    let canonical_root = fs::canonicalize(project_root).map_err(|e| {
-        ConfinedReadError::Unreadable(sanitize_bounded(
-            &format!("project root unreadable: {e}"),
-            MAX_FAILURE_MESSAGE_CHARS,
+        ConfinedReadError::Escape(format!(
+            "artifact path '{artifact}' escapes the project root ({detail})"
         ))
     })?;
 
-    // Walk every component from canonical_root so symlinked parent directories or dangling
-    // symlinks pointing outside project_root are caught as escapes (never misreported as missing).
-    let mut cursor = PathBuf::from(&canonical_root);
-    for seg in norm.split('/') {
-        cursor.push(seg);
-        match fs::symlink_metadata(&cursor) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() {
-                    match fs::canonicalize(&cursor) {
-                        Ok(resolved) => {
-                            if !resolved.starts_with(&canonical_root) {
-                                return Err(ConfinedReadError::Escape(sanitize_bounded(
-                                    &format!(
-                                        "artifact path '{declared_artifact}' escapes the project root"
-                                    ),
-                                    MAX_FAILURE_MESSAGE_CHARS,
-                                )));
-                            }
-                            cursor = resolved;
-                        }
-                        Err(err) if err.kind() == IoErrorKind::NotFound => {
-                            return Err(classify_dangling_symlink(
-                                &canonical_root,
-                                &cursor,
-                                declared_artifact,
-                            ));
-                        }
-                        Err(err) => {
-                            return Err(ConfinedReadError::Unreadable(sanitize_bounded(
-                                &format!("artifact '{declared_artifact}' unreadable: {err}"),
-                                MAX_FAILURE_MESSAGE_CHARS,
-                            )));
-                        }
-                    }
-                }
-            }
-            Err(err) if err.kind() == IoErrorKind::NotFound => {
-                return Err(ConfinedReadError::Missing(sanitize_bounded(
-                    &format!("artifact '{declared_artifact}' does not exist"),
-                    MAX_FAILURE_MESSAGE_CHARS,
-                )));
-            }
-            Err(err) => {
-                return Err(ConfinedReadError::Unreadable(sanitize_bounded(
-                    &format!("artifact '{declared_artifact}' unreadable: {err}"),
-                    MAX_FAILURE_MESSAGE_CHARS,
-                )));
-            }
+    let root = fs::canonicalize(project_root)
+        .map_err(|err| ConfinedReadError::Unreadable(format!("project root unreadable: {err}")))?;
+    let io_error = |error| ConfinedReadError::io_error(artifact, error);
+    let mut cursor = root.clone();
+    for segment in norm.split('/') {
+        cursor.push(segment);
+        if let ComponentState::DanglingSymlink = resolve_component(&mut cursor, &root, artifact)? {
+            return Err(classify_dangling_symlink(&root, &cursor, artifact));
         }
     }
 
-    let resolved_leaf = fs::canonicalize(&cursor).map_err(|err| {
-        if err.kind() == IoErrorKind::NotFound {
-            ConfinedReadError::Missing(sanitize_bounded(
-                &format!("artifact '{declared_artifact}' does not exist"),
-                MAX_FAILURE_MESSAGE_CHARS,
-            ))
-        } else {
-            ConfinedReadError::Unreadable(sanitize_bounded(
-                &format!("artifact '{declared_artifact}' unreadable: {err}"),
-                MAX_FAILURE_MESSAGE_CHARS,
-            ))
-        }
-    })?;
-
-    if !resolved_leaf.starts_with(&canonical_root) {
-        return Err(ConfinedReadError::Escape(sanitize_bounded(
-            &format!("artifact path '{declared_artifact}' escapes the project root"),
-            MAX_FAILURE_MESSAGE_CHARS,
-        )));
+    let resolved_leaf = fs::canonicalize(&cursor).map_err(io_error)?;
+    if !resolved_leaf.starts_with(&root) {
+        return Err(ConfinedReadError::escape(artifact));
     }
 
     let mut open_opts = OpenOptions::new();
@@ -1126,153 +888,66 @@ fn read_confined_artifact_file(
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        // `resolved_leaf` is canonicalized (contains no symlinks), so O_NOFOLLOW closes
-        // leaf-swap TOCTOU races and O_NONBLOCK prevents blocking on FIFOs/special devices.
+        // Refuse leaf symlink swaps and avoid blocking on FIFOs.
         open_opts.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
     }
-    let file = open_opts.open(&resolved_leaf).map_err(|err| {
-        if err.kind() == IoErrorKind::NotFound {
-            ConfinedReadError::Missing(sanitize_bounded(
-                &format!("artifact '{declared_artifact}' does not exist"),
-                MAX_FAILURE_MESSAGE_CHARS,
-            ))
-        } else {
-            ConfinedReadError::Unreadable(sanitize_bounded(
-                &format!("artifact '{declared_artifact}' unreadable: {err}"),
-                MAX_FAILURE_MESSAGE_CHARS,
-            ))
-        }
+    let file = open_opts.open(&resolved_leaf).map_err(io_error)?;
+    let metadata = file.metadata().map_err(|err| {
+        ConfinedReadError::Unreadable(format!("artifact '{artifact}' metadata unreadable: {err}"))
     })?;
-
-    let meta = file.metadata().map_err(|err| {
-        ConfinedReadError::Unreadable(sanitize_bounded(
-            &format!("artifact '{declared_artifact}' metadata unreadable: {err}"),
-            MAX_FAILURE_MESSAGE_CHARS,
-        ))
-    })?;
-    if !meta.is_file() {
-        return Err(ConfinedReadError::Unreadable(sanitize_bounded(
-            &format!("artifact '{declared_artifact}' is not a regular file"),
-            MAX_FAILURE_MESSAGE_CHARS,
+    if !metadata.is_file() {
+        return Err(ConfinedReadError::Unreadable(format!(
+            "artifact '{artifact}' is not a regular file"
         )));
     }
-    let max_bytes_u64 = u64::try_from(MAX_ARTIFACT_FILE_BYTES).unwrap_or(u64::MAX);
-    if meta.len() > max_bytes_u64 {
-        return Err(ConfinedReadError::Unreadable(sanitize_bounded(
-            &format!(
-                "artifact '{declared_artifact}' exceeds maximum size of {MAX_ARTIFACT_FILE_BYTES} bytes"
-            ),
-            MAX_FAILURE_MESSAGE_CHARS,
-        )));
+    let too_large = || {
+        ConfinedReadError::Unreadable(format!(
+            "artifact '{artifact}' exceeds maximum size of {MAX_ARTIFACT_FILE_BYTES} bytes"
+        ))
+    };
+    let max_bytes = u64::try_from(MAX_ARTIFACT_FILE_BYTES).unwrap_or(u64::MAX);
+    if metadata.len() > max_bytes {
+        return Err(too_large());
     }
 
     let mut buf = Vec::new();
-    let max_plus_one = max_bytes_u64.saturating_add(1);
-    file.take(max_plus_one)
+    file.take(max_bytes.saturating_add(1))
         .read_to_end(&mut buf)
         .map_err(|err| {
-            ConfinedReadError::Unreadable(sanitize_bounded(
-                &format!("artifact '{declared_artifact}' unreadable: {err}"),
-                MAX_FAILURE_MESSAGE_CHARS,
-            ))
+            ConfinedReadError::Unreadable(format!("artifact '{artifact}' unreadable: {err}"))
         })?;
     if buf.len() > MAX_ARTIFACT_FILE_BYTES {
-        return Err(ConfinedReadError::Unreadable(sanitize_bounded(
-            &format!(
-                "artifact '{declared_artifact}' exceeds maximum size of {MAX_ARTIFACT_FILE_BYTES} bytes"
-            ),
-            MAX_FAILURE_MESSAGE_CHARS,
-        )));
+        return Err(too_large());
     }
-
     Ok(buf)
 }
 
+fn read_artifact(root: &Path, artifact: &str) -> Result<AssertionValue, ConfinedReadError> {
+    let bytes = read_confined_artifact_file(root, artifact)?;
+    let json = serde_json::from_slice(&bytes).map_err(|err| {
+        ConfinedReadError::Unreadable(format!("artifact '{artifact}' is not valid JSON: {err}"))
+    })?;
+    try_convert_json_bounded(&json, 0).map_err(|_depth| {
+        ConfinedReadError::Unreadable(format!(
+            "artifact '{artifact}' exceeds maximum JSON nesting depth of {MAX_JSON_CONVERT_DEPTH}"
+        ))
+    })
+}
+
 /// Evaluate all [`ArtifactAssertion`] contracts against bounded, symlink-confined JSON files
-/// under `project_root`. Total by contract: never panics and returns one [`AssertionResult`]
-/// per input assertion.
+/// under `project_root`. Return one [`AssertionResult`] per input assertion in order.
 #[must_use]
 pub fn evaluate_assertions(
     assertions: &[ArtifactAssertion],
     project_root: &Path,
 ) -> Vec<AssertionResult> {
-    let mut results = Vec::with_capacity(assertions.len());
-
-    for assertion in assertions {
-        let bytes = match read_confined_artifact_file(project_root, &assertion.artifact) {
-            Ok(b) => b,
-            Err(ConfinedReadError::Escape(msg)) => {
-                results.push(AssertionResult {
-                    artifact: assertion.artifact.clone(),
-                    claim: assertion.claim.clone(),
-                    passed: false,
-                    failures: vec![msg],
-                    observed: BTreeMap::new(),
-                    missing_artifact: false,
-                });
-                continue;
-            }
-            Err(ConfinedReadError::Missing(msg)) => {
-                results.push(AssertionResult {
-                    artifact: assertion.artifact.clone(),
-                    claim: assertion.claim.clone(),
-                    passed: false,
-                    failures: vec![msg],
-                    observed: BTreeMap::new(),
-                    missing_artifact: true,
-                });
-                continue;
-            }
-            Err(ConfinedReadError::Unreadable(msg)) => {
-                results.push(AssertionResult {
-                    artifact: assertion.artifact.clone(),
-                    claim: assertion.claim.clone(),
-                    passed: false,
-                    failures: vec![msg],
-                    observed: BTreeMap::new(),
-                    missing_artifact: false,
-                });
-                continue;
-            }
-        };
-
-        let raw_json: serde_json::Value = match serde_json::from_slice(&bytes) {
-            Ok(v) => v,
-            Err(err) => {
-                results.push(AssertionResult {
-                    artifact: assertion.artifact.clone(),
-                    claim: assertion.claim.clone(),
-                    passed: false,
-                    failures: vec![sanitize_bounded(
-                        &format!("artifact '{}' is not valid JSON: {err}", assertion.artifact),
-                        MAX_FAILURE_MESSAGE_CHARS,
-                    )],
-                    observed: BTreeMap::new(),
-                    missing_artifact: false,
-                });
-                continue;
-            }
-        };
-
-        let Ok(doc) = try_convert_json_bounded(&raw_json, 0) else {
-            results.push(AssertionResult {
-                artifact: assertion.artifact.clone(),
-                claim: assertion.claim.clone(),
-                passed: false,
-                failures: vec![sanitize_bounded(
-                    &format!(
-                        "artifact '{}' exceeds maximum JSON nesting depth of {MAX_JSON_CONVERT_DEPTH}",
-                        assertion.artifact
-                    ),
-                    MAX_FAILURE_MESSAGE_CHARS,
-                )],
-                observed: BTreeMap::new(),
-                missing_artifact: false,
-            });
-            continue;
-        };
-        results.push(evaluate_assertion_value(assertion, &doc));
-    }
-
-    results
+    assertions
+        .iter()
+        .map(
+            |assertion| match read_artifact(project_root, &assertion.artifact) {
+                Ok(doc) => evaluate_assertion_value(assertion, &doc),
+                Err(error) => error.result(assertion),
+            },
+        )
+        .collect()
 }

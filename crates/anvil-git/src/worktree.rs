@@ -20,11 +20,11 @@ use std::io::{ErrorKind, Read, Write};
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Component, Path, PathBuf};
-use std::process::{Child, Command, Stdio};
-use std::sync::mpsc;
-use std::thread;
+use std::process::Command;
 use std::time::{Duration, Instant};
 
+use anvil_core::config::GIT_REDIRECTING_ENV;
+use anvil_core::verify::{CommandError, run_bounded_command};
 use anvil_core::{
     ActorId, TaskId, WorktreeKind, canonicalize_local_path, contains_secret_literal,
     is_windows_unc_path, redact_text, strip_windows_verbatim_drive_prefix,
@@ -55,42 +55,7 @@ pub const MAX_SLUG_BYTES: usize = 40;
 const MAX_CONFIRMATION_REASON_BYTES: usize = 512;
 const MAX_GITDIR_POINTER_BYTES: usize = 4 * 1024;
 const MAX_DIAGNOSTIC_TEXT_BYTES: usize = 512;
-const POLL_INTERVAL: Duration = Duration::from_millis(10);
 const CLAIM_FETCH_TIMEOUT_SECS: u64 = 10;
-const PIPE_DRAIN_GRACE: Duration = Duration::from_millis(250);
-#[cfg(unix)]
-const PGID_REAP_GRACE: Duration = Duration::from_millis(250);
-
-/// Complete set of redirecting/config-injection `GIT_*` environment variables scrubbed
-/// before invoking any mutating `git` subprocess (mirrors `anvil-core` `GIT_REDIRECTING_ENV`).
-const GIT_SCRUBBED_ENV: &[&str] = &[
-    "GIT_DIR",
-    "GIT_WORK_TREE",
-    "GIT_INDEX_FILE",
-    "GIT_COMMON_DIR",
-    "GIT_OBJECT_DIRECTORY",
-    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-    "GIT_QUARANTINE_PATH",
-    "GIT_NAMESPACE",
-    "GIT_PREFIX",
-    "GIT_LITERAL_PATHSPECS",
-    "GIT_GLOB_PATHSPECS",
-    "GIT_NOGLOB_PATHSPECS",
-    "GIT_ICASE_PATHSPECS",
-    "GIT_CONFIG",
-    "GIT_CONFIG_PARAMETERS",
-    "GIT_CONFIG_COUNT",
-    "GIT_CONFIG_GLOBAL",
-    "GIT_CONFIG_SYSTEM",
-    "GIT_EXEC_PATH",
-    "GIT_EXTERNAL_DIFF",
-    "GIT_TEMPLATE_DIR",
-    "GIT_SSH",
-    "GIT_SSH_COMMAND",
-    "GIT_ASKPASS",
-    "GIT_PAGER",
-    "GIT_DIFF_OPTS",
-];
 
 /// Subprocess execution configuration for timeout-wrapped `git` worktree mutations.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -723,8 +688,7 @@ pub fn try_diagnose_git_mount(
     if fs::symlink_metadata(repo_root.join(".git")).is_err() {
         return Ok(None);
     }
-    let args = vec!["rev-parse".to_owned(), "--git-dir".to_owned()];
-    match run_git_with_timeout(repo_root, &args, git_config) {
+    match run_git_with_timeout(repo_root, &["rev-parse", "--git-dir"], git_config) {
         Ok(_) => Ok(None),
         Err(GitError::MountDiagnostic(diag)) => Ok(Some(*diag)),
         Err(GitError::GitCommandFailed { exit_code, .. }) if exit_code >= 0 => Ok(None),
@@ -1129,14 +1093,11 @@ pub fn resolve_claim_base(
     let mut config = config.clone();
     config.timeout_secs = config.timeout_secs.min(CLAIM_FETCH_TIMEOUT_SECS);
     let deadline = Instant::now() + Duration::from_secs(config.timeout_secs);
-    let run = |args: &[&str]| {
-        let args = args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>();
-        run_git_until(repo.canonical_repo_root(), &args, &config, deadline)
-    };
+    let run = |args: &[&str]| run_git_until(repo.canonical_repo_root(), args, &config, deadline);
 
     // origin/HEAD may be stale if the server changed its default since the clone.
     let advertised = run(&["ls-remote", "--symref", "--", remote, "HEAD"])
-        .and_then(|(output, _)| parse_remote_head(&output));
+        .and_then(|output| parse_remote_head(&output));
     let (branch, base_sha) = match advertised {
         Ok(head) => head,
         Err(error) => return local(None, fetch_fallback(error)),
@@ -1523,13 +1484,13 @@ pub fn prepare_claim_worktree(
     ensure_worktree_parent_dir(&target)?;
 
     let args = [
-        "worktree".to_owned(),
-        "add".to_owned(),
-        "-b".to_owned(),
-        branch.clone(),
-        "--".to_owned(),
-        path.to_owned(),
-        resolved_start_sha.clone(),
+        "worktree",
+        "add",
+        "-b",
+        &branch,
+        "--",
+        path,
+        &resolved_start_sha,
     ];
     run_git_with_timeout(repo.canonical_repo_root(), &args, &request.git_config)?;
 
@@ -1567,15 +1528,9 @@ pub fn prepare_claim_worktree(
 /// Git can discard ignored files even on a non-force removal. List all
 /// untracked paths without exclusions, in addition to tracked changes.
 fn verify_pristine_checkout(repo: &GitRepo, config: &GitCommandConfig) -> Result<(), GitError> {
-    let args = [
-        "ls-files".to_owned(),
-        "--others".to_owned(),
-        "-z".to_owned(),
-    ];
+    let args = ["ls-files", "--others", "-z"];
     if repo.status(&StatusOptions::default())?.is_dirty
-        || !run_git_with_timeout(repo.worktree_root(), &args, config)?
-            .0
-            .is_empty()
+        || !run_git_with_timeout(repo.worktree_root(), &args, config)?.is_empty()
     {
         return Err(GitError::InvalidInput(
             "the new worktree contains local changes. Inspect it before retrying".to_owned(),
@@ -1771,12 +1726,12 @@ fn prepare_existing_checkout(
         // Only a true fast-forward is allowed. Git must also refuse to
         // overwrite ignored local files even if they were absent from status.
         let args = [
-            "merge".to_owned(),
-            "--ff-only".to_owned(),
-            "--no-autostash".to_owned(),
-            "--no-overwrite-ignore".to_owned(),
-            "--".to_owned(),
-            base.base_sha.clone(),
+            "merge",
+            "--ff-only",
+            "--no-autostash",
+            "--no-overwrite-ignore",
+            "--",
+            &base.base_sha,
         ];
         if verified_branch_tip(&current, &branch)? != start_sha {
             return Err(custody_error());
@@ -1867,11 +1822,11 @@ pub fn rollback_created_claim_worktree(
         git_config,
     )?;
     let args = [
-        "update-ref".to_owned(),
-        "--no-deref".to_owned(),
-        "-d".to_owned(),
-        format!("refs/heads/{}", previous.branch),
-        prepared.base_sha.clone(),
+        "update-ref",
+        "--no-deref",
+        "-d",
+        &format!("refs/heads/{}", previous.branch),
+        &prepared.base_sha,
     ];
     run_git_with_timeout(repo.canonical_repo_root(), &args, git_config)?;
     Ok(())
@@ -2052,7 +2007,10 @@ pub fn remove_orphan_worktree(
     }
 
     // Hard protections can never be overridden by `--force`.
-    if status.block_reasons.iter().any(|r| r.is_hard_protection()) {
+    let used_force = !status.safe_to_remove;
+    if status.block_reasons.iter().any(|r| r.is_hard_protection())
+        || (used_force && operator_confirmation.is_none())
+    {
         return Err(GitError::DestructiveRemovalRefused {
             name: status.name,
             worktree_root: status.worktree_root,
@@ -2060,37 +2018,19 @@ pub fn remove_orphan_worktree(
         });
     }
 
-    let used_force = if status.safe_to_remove {
-        false
-    } else if operator_confirmation.is_some() {
-        true
+    let wt_str = status.worktree_root.to_str().ok_or_else(|| {
+        GitError::InvalidInput(format!(
+            "worktree path is not valid UTF-8: {}",
+            status.worktree_root.display()
+        ))
+    })?;
+
+    let args: &[&str] = if used_force {
+        &["worktree", "remove", "--force", "--", wt_str]
     } else {
-        return Err(GitError::DestructiveRemovalRefused {
-            name: status.name,
-            worktree_root: status.worktree_root,
-            reasons: status.block_reasons,
-        });
+        &["worktree", "remove", "--", wt_str]
     };
-
-    let wt_str = status
-        .worktree_root
-        .to_str()
-        .ok_or_else(|| {
-            GitError::InvalidInput(format!(
-                "worktree path is not valid UTF-8: {}",
-                status.worktree_root.display()
-            ))
-        })?
-        .to_owned();
-
-    let mut args = vec!["worktree".to_owned(), "remove".to_owned()];
-    if used_force {
-        args.push("--force".to_owned());
-    }
-    args.push("--".to_owned());
-    args.push(wt_str);
-
-    run_git_with_timeout(repo.canonical_repo_root(), &args, git_config)?;
+    run_git_with_timeout(repo.canonical_repo_root(), args, git_config)?;
     Ok(RemovedWorktree {
         name: status.name,
         worktree_root: status.worktree_root,
@@ -2420,7 +2360,7 @@ fn write_anvil_managed_marker(git_dir: &Path, task: &TaskId, branch: &str) -> Re
 
 fn build_git_command(
     repo_root: &Path,
-    args: &[String],
+    args: &[&str],
     config: &GitCommandConfig,
     env_keys: impl IntoIterator<Item = OsString>,
 ) -> Command {
@@ -2428,12 +2368,9 @@ fn build_git_command(
     cmd.arg("-C")
         .arg(repo_root)
         .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
         .env("GIT_TERMINAL_PROMPT", "0");
 
-    for var in GIT_SCRUBBED_ENV {
+    for var in GIT_REDIRECTING_ENV {
         cmd.env_remove(var);
     }
     for key in env_keys {
@@ -2444,20 +2381,14 @@ fn build_git_command(
         }
     }
 
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        cmd.process_group(0);
-    }
-
     cmd
 }
 
 fn run_git_with_timeout(
     repo_root: &Path,
-    args: &[String],
+    args: &[&str],
     config: &GitCommandConfig,
-) -> Result<(Vec<u8>, Vec<u8>), GitError> {
+) -> Result<Vec<u8>, GitError> {
     config.validate()?;
     let deadline = Instant::now() + Duration::from_secs(config.timeout_secs);
     run_git_until(repo_root, args, config, deadline)
@@ -2465,217 +2396,44 @@ fn run_git_with_timeout(
 
 fn run_git_until(
     repo_root: &Path,
-    args: &[String],
+    args: &[&str],
     config: &GitCommandConfig,
     deadline: Instant,
-) -> Result<(Vec<u8>, Vec<u8>), GitError> {
-    if Instant::now() >= deadline {
+) -> Result<Vec<u8>, GitError> {
+    let error_args = || args.iter().map(|arg| (*arg).to_owned()).collect();
+    let env_keys = std::env::vars_os().map(|(key, _)| key);
+    let cmd = build_git_command(repo_root, args, config, env_keys);
+    let output =
+        run_bounded_command(cmd, deadline, MAX_GIT_OUTPUT_BYTES).map_err(|error| match error {
+            CommandError::Spawn(err) => GitError::GitCommandFailed {
+                args: error_args(),
+                exit_code: -1,
+                stderr: redact_text(&format!(
+                    "failed to spawn {}: {err}",
+                    config.git_bin.display()
+                )),
+            },
+            CommandError::Io(err) => err.into(),
+        })?;
+    if output.timed_out {
         return Err(GitError::GitCommandTimedOut {
-            args: args.to_vec(),
+            args: error_args(),
             timeout_secs: config.timeout_secs,
         });
     }
-    let env_keys: Vec<OsString> = std::env::vars_os().map(|(k, _)| k).collect();
-    let mut cmd = build_git_command(repo_root, args, config, env_keys);
-
-    let mut child = cmd.spawn().map_err(|err| GitError::GitCommandFailed {
-        args: args.to_vec(),
-        exit_code: -1,
-        stderr: redact_text(&format!(
-            "failed to spawn {}: {err}",
-            config.git_bin.display()
-        )),
-    })?;
-    let pgid = child.id();
-
-    let stdout_rx = spawn_bounded_reader(child.stdout.take(), MAX_GIT_OUTPUT_BYTES);
-    let stderr_rx = spawn_bounded_reader(child.stderr.take(), MAX_GIT_OUTPUT_BYTES);
-
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    terminate_process_tree(&mut child, pgid);
-                    #[allow(
-                        clippy::let_underscore_must_use,
-                        reason = "best-effort reap of timed-out git child before returning GitCommandTimedOut"
-                    )]
-                    let _ = child.wait();
-                    wait_for_process_group_exit(pgid);
-                    #[allow(
-                        clippy::let_underscore_must_use,
-                        reason = "best-effort stdout drain on timed-out git child before returning GitCommandTimedOut"
-                    )]
-                    let _ = stdout_rx.recv_timeout(PIPE_DRAIN_GRACE);
-                    #[allow(
-                        clippy::let_underscore_must_use,
-                        reason = "best-effort stderr drain on timed-out git child before returning GitCommandTimedOut"
-                    )]
-                    let _ = stderr_rx.recv_timeout(PIPE_DRAIN_GRACE);
-                    return Err(GitError::GitCommandTimedOut {
-                        args: args.to_vec(),
-                        timeout_secs: config.timeout_secs,
-                    });
-                }
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                thread::sleep(remaining.min(POLL_INTERVAL));
-            }
-            Err(err) => {
-                terminate_process_tree(&mut child, pgid);
-                #[allow(
-                    clippy::let_underscore_must_use,
-                    reason = "best-effort reap after kill while returning original try_wait IO error"
-                )]
-                let _ = child.wait();
-                wait_for_process_group_exit(pgid);
-                return Err(err.into());
-            }
-        }
-    };
-
-    let stdout = stdout_rx.recv_timeout(PIPE_DRAIN_GRACE).unwrap_or_default();
-    let stderr = stderr_rx.recv_timeout(PIPE_DRAIN_GRACE).unwrap_or_default();
-
-    if !status.success() {
-        let exit_code = status.code().unwrap_or(-1);
-        let raw_stderr = String::from_utf8_lossy(&stderr);
+    if output.exit_code != 0 {
+        let raw_stderr = String::from_utf8_lossy(&output.stderr);
         if let Some(diag) = classify_git_stderr_diagnostic(raw_stderr.trim()) {
             return Err(GitError::MountDiagnostic(Box::new(diag)));
         }
-        let stderr_text = redact_git_diagnostic_text(raw_stderr.trim(), &[repo_root]);
         return Err(GitError::GitCommandFailed {
-            args: args.to_vec(),
-            exit_code,
-            stderr: stderr_text,
+            args: error_args(),
+            exit_code: output.exit_code,
+            stderr: redact_git_diagnostic_text(raw_stderr.trim(), &[repo_root]),
         });
     }
 
-    Ok((stdout, stderr))
-}
-
-fn terminate_process_tree(child: &mut Child, pgid: u32) {
-    // Signal the entire process group BEFORE `child.wait()` reaps the leader so `pgid`
-    // is guaranteed unrecycled by the OS.
-    terminate_process_group(pgid);
-    #[allow(
-        clippy::let_underscore_must_use,
-        reason = "git child may already have exited after process-group SIGKILL"
-    )]
-    let _ = child.kill();
-}
-
-#[cfg(unix)]
-fn resolve_kill_binary() -> &'static str {
-    if Path::new("/bin/kill").is_file() {
-        "/bin/kill"
-    } else if Path::new("/usr/bin/kill").is_file() {
-        "/usr/bin/kill"
-    } else {
-        "kill"
-    }
-}
-
-#[cfg(unix)]
-fn signal_process_group(pgid: u32, signal: &str) -> Option<bool> {
-    // Never signal PGID 0 (caller's own process group) or PGID 1 (`-1` signals all user processes).
-    if pgid <= 1 || i32::try_from(pgid).is_err() {
-        return None;
-    }
-    let target = format!("-{pgid}");
-    let status = Command::new(resolve_kill_binary())
-        .args(["-s", signal, "--", &target])
-        .env_clear()
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .ok()?;
-    Some(status.success())
-}
-
-fn terminate_process_group(pgid: u32) {
-    #[cfg(unix)]
-    {
-        let _ = signal_process_group(pgid, "KILL");
-    }
-    #[cfg(windows)]
-    {
-        if pgid != 0 {
-            let pid_str = pgid.to_string();
-            #[allow(
-                clippy::let_underscore_must_use,
-                reason = "best-effort Windows process-tree kill; git child may already have exited"
-            )]
-            let _ = Command::new("taskkill")
-                .args(["/PID", &pid_str, "/T", "/F"])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
-        }
-    }
-    #[cfg(not(any(unix, windows)))]
-    {
-        let _ = pgid;
-    }
-}
-
-/// Poll read-only `kill -0` briefly after timeout termination so PID 1 / subreaper has time
-/// to reap `SIGKILL`'d zombie grandchildren before returning. Never sends extra kill signals.
-fn wait_for_process_group_exit(pgid: u32) {
-    #[cfg(unix)]
-    {
-        let Some(reap_deadline) = Instant::now().checked_add(PGID_REAP_GRACE) else {
-            return;
-        };
-        loop {
-            match signal_process_group(pgid, "0") {
-                Some(false) | None => break,
-                Some(true) => {
-                    if Instant::now() >= reap_deadline {
-                        break;
-                    }
-                    let remaining = reap_deadline.saturating_duration_since(Instant::now());
-                    thread::sleep(remaining.min(POLL_INTERVAL));
-                }
-            }
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = pgid;
-    }
-}
-
-fn spawn_bounded_reader<R: Read + Send + 'static>(
-    stream: Option<R>,
-    max_bytes: usize,
-) -> mpsc::Receiver<Vec<u8>> {
-    let (tx, rx) = mpsc::channel();
-    thread::spawn(move || {
-        let mut out = Vec::new();
-        if let Some(mut reader) = stream {
-            let mut buf = [0u8; 8192];
-            loop {
-                match reader.read(&mut buf) {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => {
-                        let remaining = max_bytes.saturating_sub(out.len());
-                        if remaining > 0 {
-                            out.extend_from_slice(&buf[..n.min(remaining)]);
-                        }
-                    }
-                }
-            }
-        }
-        #[allow(
-            clippy::let_underscore_must_use,
-            reason = "receiver may already be dropped after timeout pipe drain grace window"
-        )]
-        let _ = tx.send(out);
-    });
-    rx
+    Ok(output.stdout)
 }
 
 #[cfg(test)]
@@ -2724,7 +2482,7 @@ mod tests {
             OsString::from("PATH"),
         ];
         let repo_root = std::env::temp_dir().join("anvil-unit-repo");
-        let cmd = build_git_command(&repo_root, &["status".to_owned()], &cfg, extra);
+        let cmd = build_git_command(&repo_root, &["status"], &cfg, extra);
         let envs: std::collections::BTreeMap<&std::ffi::OsStr, Option<&std::ffi::OsStr>> =
             cmd.get_envs().collect();
 
@@ -2732,7 +2490,7 @@ mod tests {
             envs.get(std::ffi::OsStr::new("GIT_TERMINAL_PROMPT")),
             Some(&Some(std::ffi::OsStr::new("0")))
         );
-        for var in GIT_SCRUBBED_ENV {
+        for var in GIT_REDIRECTING_ENV {
             assert_eq!(
                 envs.get(std::ffi::OsStr::new(var)),
                 Some(&None),

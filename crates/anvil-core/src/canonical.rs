@@ -307,7 +307,14 @@ impl SerializeState {
         Ok(())
     }
 
+    fn initial_capacity(&self, len: usize) -> usize {
+        len.min(self.limits.max_nodes)
+            .min(self.limits.max_bytes)
+            .min(1024)
+    }
+
     fn enter_container(&mut self, depth: usize) -> Result<usize, SerError> {
+        self.bump_node()?;
         let next = depth.saturating_add(1);
         if next > self.limits.max_depth {
             return Err(SerError(CanonicalJsonError::DepthExceeded {
@@ -317,6 +324,50 @@ impl SerializeState {
         }
         self.charge_bytes(2)?; // container delimiters `[]` or `{}`
         Ok(next)
+    }
+
+    /// Tuple and struct variants add a one-key object around the regular
+    /// collection. Count both containers and keep the variant in error paths.
+    fn begin_collection(
+        &mut self,
+        depth: usize,
+        variant: Option<&'static str>,
+    ) -> Result<usize, SerError> {
+        let depth = self.enter_container(depth)?;
+        let Some(variant) = variant else {
+            return Ok(depth);
+        };
+        self.check_and_charge_string(variant, 1)?;
+        self.path.push(PathSegment::StaticKey(variant));
+        let inner = self.enter_container(depth);
+        if inner.is_err() {
+            self.path.pop();
+        }
+        inner
+    }
+
+    fn finish_collection(
+        &mut self,
+        variant: Option<&'static str>,
+        value: CanonicalValue,
+    ) -> CanonicalValue {
+        let Some(variant) = variant else {
+            return value;
+        };
+        self.path.pop();
+        CanonicalValue::Object(BTreeMap::from([(variant.to_owned(), value)]))
+    }
+
+    fn serialize_child<T: ?Sized + Serialize>(
+        &mut self,
+        segment: PathSegment,
+        depth: usize,
+        value: &T,
+    ) -> Result<CanonicalValue, SerError> {
+        self.path.push(segment);
+        let child = value.serialize(CanonicalSerializer { state: self, depth });
+        self.path.pop();
+        child
     }
 
     fn check_and_charge_string(&mut self, s: &str, extra_bytes: usize) -> Result<(), SerError> {
@@ -336,6 +387,43 @@ struct CanonicalSerializer<'a> {
     depth: usize,
 }
 
+impl<'a> CanonicalSerializer<'a> {
+    fn checked_integer(self, number: impl TryInto<i64>) -> Result<CanonicalValue, SerError> {
+        let Ok(value) = number.try_into() else {
+            return Err(SerError(CanonicalJsonError::IntegerOutOfRange {
+                path: self.state.format_path(),
+            }));
+        };
+        self.serialize_i64(value)
+    }
+
+    fn sequence(
+        self,
+        len: usize,
+        variant: Option<&'static str>,
+    ) -> Result<SeqBuilder<'a>, SerError> {
+        let depth = self.state.begin_collection(self.depth, variant)?;
+        let capacity = self.state.initial_capacity(len);
+        Ok(SeqBuilder {
+            state: self.state,
+            depth,
+            variant,
+            items: Vec::with_capacity(capacity),
+        })
+    }
+
+    fn object(self, variant: Option<&'static str>) -> Result<MapBuilder<'a>, SerError> {
+        let depth = self.state.begin_collection(self.depth, variant)?;
+        Ok(MapBuilder {
+            state: self.state,
+            depth,
+            variant,
+            entries: BTreeMap::new(),
+            next_key: None,
+        })
+    }
+}
+
 impl<'a> Serializer for CanonicalSerializer<'a> {
     type Ok = CanonicalValue;
     type Error = SerError;
@@ -343,10 +431,10 @@ impl<'a> Serializer for CanonicalSerializer<'a> {
     type SerializeSeq = SeqBuilder<'a>;
     type SerializeTuple = SeqBuilder<'a>;
     type SerializeTupleStruct = SeqBuilder<'a>;
-    type SerializeTupleVariant = VariantSeqBuilder<'a>;
+    type SerializeTupleVariant = SeqBuilder<'a>;
     type SerializeMap = MapBuilder<'a>;
     type SerializeStruct = MapBuilder<'a>;
-    type SerializeStructVariant = VariantMapBuilder<'a>;
+    type SerializeStructVariant = MapBuilder<'a>;
 
     fn serialize_bool(self, v: bool) -> Result<Self::Ok, Self::Error> {
         self.state.bump_node()?;
@@ -373,16 +461,7 @@ impl<'a> Serializer for CanonicalSerializer<'a> {
     }
 
     fn serialize_i128(self, v: i128) -> Result<Self::Ok, Self::Error> {
-        #[allow(
-            clippy::map_err_ignore,
-            reason = "TryFromIntError only indicates i64 overflow, which CanonicalJsonError::IntegerOutOfRange already captures"
-        )]
-        let int_val = i64::try_from(v).map_err(|_| {
-            SerError(CanonicalJsonError::IntegerOutOfRange {
-                path: self.state.format_path(),
-            })
-        })?;
-        self.serialize_i64(int_val)
+        self.checked_integer(v)
     }
 
     fn serialize_u8(self, v: u8) -> Result<Self::Ok, Self::Error> {
@@ -398,35 +477,15 @@ impl<'a> Serializer for CanonicalSerializer<'a> {
     }
 
     fn serialize_u64(self, v: u64) -> Result<Self::Ok, Self::Error> {
-        #[allow(
-            clippy::map_err_ignore,
-            reason = "TryFromIntError only indicates i64 overflow, which CanonicalJsonError::IntegerOutOfRange already captures"
-        )]
-        let int_val = i64::try_from(v).map_err(|_| {
-            SerError(CanonicalJsonError::IntegerOutOfRange {
-                path: self.state.format_path(),
-            })
-        })?;
-        self.serialize_i64(int_val)
+        self.checked_integer(v)
     }
 
     fn serialize_u128(self, v: u128) -> Result<Self::Ok, Self::Error> {
-        #[allow(
-            clippy::map_err_ignore,
-            reason = "TryFromIntError only indicates i64 overflow, which CanonicalJsonError::IntegerOutOfRange already captures"
-        )]
-        let int_val = i64::try_from(v).map_err(|_| {
-            SerError(CanonicalJsonError::IntegerOutOfRange {
-                path: self.state.format_path(),
-            })
-        })?;
-        self.serialize_i64(int_val)
+        self.checked_integer(v)
     }
 
-    fn serialize_f32(self, _v: f32) -> Result<Self::Ok, Self::Error> {
-        Err(SerError(CanonicalJsonError::FloatForbidden {
-            path: self.state.format_path(),
-        }))
+    fn serialize_f32(self, v: f32) -> Result<Self::Ok, Self::Error> {
+        self.serialize_f64(f64::from(v))
     }
 
     fn serialize_f64(self, _v: f64) -> Result<Self::Ok, Self::Error> {
@@ -447,14 +506,8 @@ impl<'a> Serializer for CanonicalSerializer<'a> {
     }
 
     fn serialize_bytes(self, v: &[u8]) -> Result<Self::Ok, Self::Error> {
-        self.state.bump_node()?;
-        let _next_depth = self.state.enter_container(self.depth)?;
-        let cap = v
-            .len()
-            .min(self.state.limits.max_nodes)
-            .min(self.state.limits.max_bytes)
-            .min(1024);
-        let mut items = Vec::with_capacity(cap);
+        self.state.enter_container(self.depth)?;
+        let mut items = Vec::with_capacity(self.state.initial_capacity(v.len()));
         for (idx, &b) in v.iter().enumerate() {
             self.state.path.push(PathSegment::Index(idx));
             let res = (|| -> Result<(), SerError> {
@@ -513,34 +566,19 @@ impl<'a> Serializer for CanonicalSerializer<'a> {
         variant: &'static str,
         value: &T,
     ) -> Result<Self::Ok, Self::Error> {
-        self.state.bump_node()?;
-        let next_depth = self.state.enter_container(self.depth)?;
-        self.state.check_and_charge_string(variant, 1)?; // `"variant":`
-        self.state.path.push(PathSegment::StaticKey(variant));
-        let inner = value.serialize(CanonicalSerializer {
-            state: self.state,
-            depth: next_depth,
-        });
-        self.state.path.pop();
-        let inner = inner?;
-        let mut map = BTreeMap::new();
-        map.insert(variant.to_owned(), inner);
-        Ok(CanonicalValue::Object(map))
+        let depth = self.state.enter_container(self.depth)?;
+        self.state.check_and_charge_string(variant, 1)?;
+        let inner = self
+            .state
+            .serialize_child(PathSegment::StaticKey(variant), depth, value)?;
+        Ok(CanonicalValue::Object(BTreeMap::from([(
+            variant.to_owned(),
+            inner,
+        )])))
     }
 
     fn serialize_seq(self, len: Option<usize>) -> Result<Self::SerializeSeq, Self::Error> {
-        self.state.bump_node()?;
-        let next_depth = self.state.enter_container(self.depth)?;
-        let cap = len
-            .unwrap_or(0)
-            .min(self.state.limits.max_nodes)
-            .min(self.state.limits.max_bytes)
-            .min(1024);
-        Ok(SeqBuilder {
-            state: self.state,
-            depth: next_depth,
-            items: Vec::with_capacity(cap),
-        })
+        self.sequence(len.unwrap_or(0), None)
     }
 
     fn serialize_tuple(self, len: usize) -> Result<Self::SerializeTuple, Self::Error> {
@@ -562,42 +600,11 @@ impl<'a> Serializer for CanonicalSerializer<'a> {
         variant: &'static str,
         len: usize,
     ) -> Result<Self::SerializeTupleVariant, Self::Error> {
-        self.state.bump_node()?;
-        let obj_depth = self.state.enter_container(self.depth)?;
-        self.state.check_and_charge_string(variant, 1)?; // `"variant":`
-        self.state.path.push(PathSegment::StaticKey(variant));
-        let inner_res = (|| -> Result<usize, SerError> {
-            self.state.bump_node()?;
-            self.state.enter_container(obj_depth)
-        })();
-        let seq_depth = match inner_res {
-            Ok(d) => d,
-            Err(e) => {
-                self.state.path.pop();
-                return Err(e);
-            }
-        };
-        let cap = len
-            .min(self.state.limits.max_nodes)
-            .min(self.state.limits.max_bytes)
-            .min(1024);
-        Ok(VariantSeqBuilder {
-            state: self.state,
-            depth: seq_depth,
-            variant: variant.to_owned(),
-            items: Vec::with_capacity(cap),
-        })
+        self.sequence(len, Some(variant))
     }
 
     fn serialize_map(self, _len: Option<usize>) -> Result<Self::SerializeMap, Self::Error> {
-        self.state.bump_node()?;
-        let next_depth = self.state.enter_container(self.depth)?;
-        Ok(MapBuilder {
-            state: self.state,
-            depth: next_depth,
-            entries: BTreeMap::new(),
-            next_key: None,
-        })
+        self.object(None)
     }
 
     fn serialize_struct(
@@ -615,32 +622,13 @@ impl<'a> Serializer for CanonicalSerializer<'a> {
         variant: &'static str,
         _len: usize,
     ) -> Result<Self::SerializeStructVariant, Self::Error> {
-        self.state.bump_node()?;
-        let obj_depth = self.state.enter_container(self.depth)?;
-        self.state.check_and_charge_string(variant, 1)?; // `"variant":`
-        self.state.path.push(PathSegment::StaticKey(variant));
-        let inner_res = (|| -> Result<usize, SerError> {
-            self.state.bump_node()?;
-            self.state.enter_container(obj_depth)
-        })();
-        let inner_depth = match inner_res {
-            Ok(d) => d,
-            Err(e) => {
-                self.state.path.pop();
-                return Err(e);
-            }
-        };
-        Ok(VariantMapBuilder {
-            state: self.state,
-            depth: inner_depth,
-            variant: variant.to_owned(),
-            entries: BTreeMap::new(),
-        })
+        self.object(Some(variant))
     }
 }
 
 struct SeqBuilder<'a> {
     state: &'a mut SerializeState,
+    variant: Option<&'static str>,
     depth: usize,
     items: Vec<CanonicalValue>,
 }
@@ -653,19 +641,16 @@ impl SerializeSeq for SeqBuilder<'_> {
         if !self.items.is_empty() {
             self.state.charge_bytes(1)?; // `,`
         }
-        let idx = self.items.len();
-        self.state.path.push(PathSegment::Index(idx));
-        let elem = value.serialize(CanonicalSerializer {
-            state: self.state,
-            depth: self.depth,
-        });
-        self.state.path.pop();
-        self.items.push(elem?);
+        let index = PathSegment::Index(self.items.len());
+        self.items
+            .push(self.state.serialize_child(index, self.depth, value)?);
         Ok(())
     }
 
     fn end(self) -> Result<Self::Ok, Self::Error> {
-        Ok(CanonicalValue::Array(self.items))
+        Ok(self
+            .state
+            .finish_collection(self.variant, CanonicalValue::Array(self.items)))
     }
 }
 
@@ -695,42 +680,22 @@ impl SerializeTupleStruct for SeqBuilder<'_> {
     }
 }
 
-struct VariantSeqBuilder<'a> {
-    state: &'a mut SerializeState,
-    depth: usize,
-    variant: String,
-    items: Vec<CanonicalValue>,
-}
-
-impl SerializeTupleVariant for VariantSeqBuilder<'_> {
+impl SerializeTupleVariant for SeqBuilder<'_> {
     type Ok = CanonicalValue;
     type Error = SerError;
 
     fn serialize_field<T: ?Sized + Serialize>(&mut self, value: &T) -> Result<(), Self::Error> {
-        if !self.items.is_empty() {
-            self.state.charge_bytes(1)?; // `,`
-        }
-        let idx = self.items.len();
-        self.state.path.push(PathSegment::Index(idx));
-        let elem = value.serialize(CanonicalSerializer {
-            state: self.state,
-            depth: self.depth,
-        });
-        self.state.path.pop();
-        self.items.push(elem?);
-        Ok(())
+        SerializeSeq::serialize_element(self, value)
     }
 
     fn end(self) -> Result<Self::Ok, Self::Error> {
-        self.state.path.pop();
-        let mut outer = BTreeMap::new();
-        outer.insert(self.variant, CanonicalValue::Array(self.items));
-        Ok(CanonicalValue::Object(outer))
+        SerializeSeq::end(self)
     }
 }
 
 struct MapBuilder<'a> {
     state: &'a mut SerializeState,
+    variant: Option<&'static str>,
     depth: usize,
     entries: BTreeMap<String, CanonicalValue>,
     next_key: Option<String>,
@@ -750,6 +715,17 @@ impl KeySerializer<'_> {
     }
 }
 
+// Serde requires a distinct method for each unsupported key shape.
+macro_rules! reject_non_string_keys {
+    ($($name:ident($($argument:ty),*) -> $result:ident;)*) => {
+        $(
+            fn $name(self, $(_: $argument),*) -> Result<Self::$result, Self::Error> {
+                Err(self.non_string_key())
+            }
+        )*
+    };
+}
+
 impl Serializer for KeySerializer<'_> {
     type Ok = String;
     type Error = SerError;
@@ -762,39 +738,31 @@ impl Serializer for KeySerializer<'_> {
     type SerializeStruct = ser::Impossible<String, SerError>;
     type SerializeStructVariant = ser::Impossible<String, SerError>;
 
-    fn serialize_bool(self, _v: bool) -> Result<Self::Ok, Self::Error> {
-        Err(self.non_string_key())
+    reject_non_string_keys! {
+        serialize_bool(bool) -> Ok;
+        serialize_i8(i8) -> Ok;
+        serialize_i16(i16) -> Ok;
+        serialize_i32(i32) -> Ok;
+        serialize_i64(i64) -> Ok;
+        serialize_u8(u8) -> Ok;
+        serialize_u16(u16) -> Ok;
+        serialize_u32(u32) -> Ok;
+        serialize_u64(u64) -> Ok;
+        serialize_f32(f32) -> Ok;
+        serialize_f64(f64) -> Ok;
+        serialize_bytes(&[u8]) -> Ok;
+        serialize_none() -> Ok;
+        serialize_unit() -> Ok;
+        serialize_unit_struct(&'static str) -> Ok;
+        serialize_seq(Option<usize>) -> SerializeSeq;
+        serialize_tuple(usize) -> SerializeTuple;
+        serialize_tuple_struct(&'static str, usize) -> SerializeTupleStruct;
+        serialize_tuple_variant(&'static str, u32, &'static str, usize) -> SerializeTupleVariant;
+        serialize_map(Option<usize>) -> SerializeMap;
+        serialize_struct(&'static str, usize) -> SerializeStruct;
+        serialize_struct_variant(&'static str, u32, &'static str, usize) -> SerializeStructVariant;
     }
-    fn serialize_i8(self, _v: i8) -> Result<Self::Ok, Self::Error> {
-        Err(self.non_string_key())
-    }
-    fn serialize_i16(self, _v: i16) -> Result<Self::Ok, Self::Error> {
-        Err(self.non_string_key())
-    }
-    fn serialize_i32(self, _v: i32) -> Result<Self::Ok, Self::Error> {
-        Err(self.non_string_key())
-    }
-    fn serialize_i64(self, _v: i64) -> Result<Self::Ok, Self::Error> {
-        Err(self.non_string_key())
-    }
-    fn serialize_u8(self, _v: u8) -> Result<Self::Ok, Self::Error> {
-        Err(self.non_string_key())
-    }
-    fn serialize_u16(self, _v: u16) -> Result<Self::Ok, Self::Error> {
-        Err(self.non_string_key())
-    }
-    fn serialize_u32(self, _v: u32) -> Result<Self::Ok, Self::Error> {
-        Err(self.non_string_key())
-    }
-    fn serialize_u64(self, _v: u64) -> Result<Self::Ok, Self::Error> {
-        Err(self.non_string_key())
-    }
-    fn serialize_f32(self, _v: f32) -> Result<Self::Ok, Self::Error> {
-        Err(self.non_string_key())
-    }
-    fn serialize_f64(self, _v: f64) -> Result<Self::Ok, Self::Error> {
-        Err(self.non_string_key())
-    }
+
     fn serialize_char(self, v: char) -> Result<Self::Ok, Self::Error> {
         let mut buf = [0u8; 4];
         self.serialize_str(v.encode_utf8(&mut buf))
@@ -804,19 +772,7 @@ impl Serializer for KeySerializer<'_> {
         self.state.check_and_charge_string(v, overhead)?;
         Ok(v.to_owned())
     }
-    fn serialize_bytes(self, _v: &[u8]) -> Result<Self::Ok, Self::Error> {
-        Err(self.non_string_key())
-    }
-    fn serialize_none(self) -> Result<Self::Ok, Self::Error> {
-        Err(self.non_string_key())
-    }
     fn serialize_some<T: ?Sized + Serialize>(self, _value: &T) -> Result<Self::Ok, Self::Error> {
-        Err(self.non_string_key())
-    }
-    fn serialize_unit(self) -> Result<Self::Ok, Self::Error> {
-        Err(self.non_string_key())
-    }
-    fn serialize_unit_struct(self, _name: &'static str) -> Result<Self::Ok, Self::Error> {
         Err(self.non_string_key())
     }
     fn serialize_unit_variant(
@@ -841,47 +797,6 @@ impl Serializer for KeySerializer<'_> {
         _variant: &'static str,
         _value: &T,
     ) -> Result<Self::Ok, Self::Error> {
-        Err(self.non_string_key())
-    }
-    fn serialize_seq(self, _len: Option<usize>) -> Result<Self::SerializeSeq, Self::Error> {
-        Err(self.non_string_key())
-    }
-    fn serialize_tuple(self, _len: usize) -> Result<Self::SerializeTuple, Self::Error> {
-        Err(self.non_string_key())
-    }
-    fn serialize_tuple_struct(
-        self,
-        _name: &'static str,
-        _len: usize,
-    ) -> Result<Self::SerializeTupleStruct, Self::Error> {
-        Err(self.non_string_key())
-    }
-    fn serialize_tuple_variant(
-        self,
-        _name: &'static str,
-        _variant_index: u32,
-        _variant: &'static str,
-        _len: usize,
-    ) -> Result<Self::SerializeTupleVariant, Self::Error> {
-        Err(self.non_string_key())
-    }
-    fn serialize_map(self, _len: Option<usize>) -> Result<Self::SerializeMap, Self::Error> {
-        Err(self.non_string_key())
-    }
-    fn serialize_struct(
-        self,
-        _name: &'static str,
-        _len: usize,
-    ) -> Result<Self::SerializeStruct, Self::Error> {
-        Err(self.non_string_key())
-    }
-    fn serialize_struct_variant(
-        self,
-        _name: &'static str,
-        _variant_index: u32,
-        _variant: &'static str,
-        _len: usize,
-    ) -> Result<Self::SerializeStructVariant, Self::Error> {
         Err(self.non_string_key())
     }
 }
@@ -921,15 +836,9 @@ impl SerializeMap for MapBuilder<'_> {
                 self.state.format_path()
             ))));
         }
-        self.state
-            .path
-            .push(PathSegment::Key(truncate_path_key(&key)));
-        let val = value.serialize(CanonicalSerializer {
-            state: self.state,
-            depth: self.depth,
-        });
-        self.state.path.pop();
-        self.entries.insert(key, val?);
+        let segment = PathSegment::Key(truncate_path_key(&key));
+        let child = self.state.serialize_child(segment, self.depth, value)?;
+        self.entries.insert(key, child);
         Ok(())
     }
 
@@ -954,36 +863,33 @@ impl SerializeStruct for MapBuilder<'_> {
         value: &T,
     ) -> Result<(), Self::Error> {
         if self.entries.contains_key(key) {
+            let kind = if self.variant.is_some() {
+                "variant field"
+            } else {
+                "field"
+            };
             return Err(SerError(CanonicalJsonError::SerializeFailed(format!(
-                "duplicate canonical JSON field {key:?} at {}",
+                "duplicate canonical JSON {kind} {key:?} at {}",
                 self.state.format_path()
             ))));
         }
-        let overhead = 1 + usize::from(!self.entries.is_empty()); // `:` + optional `,`
+        let overhead = 1 + usize::from(!self.entries.is_empty()); // colon plus optional comma
         self.state.check_and_charge_string(key, overhead)?;
-        self.state.path.push(PathSegment::StaticKey(key));
-        let val = value.serialize(CanonicalSerializer {
-            state: self.state,
-            depth: self.depth,
-        });
-        self.state.path.pop();
-        self.entries.insert(key.to_owned(), val?);
+        let child = self
+            .state
+            .serialize_child(PathSegment::StaticKey(key), self.depth, value)?;
+        self.entries.insert(key.to_owned(), child);
         Ok(())
     }
 
     fn end(self) -> Result<Self::Ok, Self::Error> {
-        Ok(CanonicalValue::Object(self.entries))
+        Ok(self
+            .state
+            .finish_collection(self.variant, CanonicalValue::Object(self.entries)))
     }
 }
 
-struct VariantMapBuilder<'a> {
-    state: &'a mut SerializeState,
-    depth: usize,
-    variant: String,
-    entries: BTreeMap<String, CanonicalValue>,
-}
-
-impl SerializeStructVariant for VariantMapBuilder<'_> {
+impl SerializeStructVariant for MapBuilder<'_> {
     type Ok = CanonicalValue;
     type Error = SerError;
 
@@ -992,29 +898,11 @@ impl SerializeStructVariant for VariantMapBuilder<'_> {
         key: &'static str,
         value: &T,
     ) -> Result<(), Self::Error> {
-        if self.entries.contains_key(key) {
-            return Err(SerError(CanonicalJsonError::SerializeFailed(format!(
-                "duplicate canonical JSON variant field {key:?} at {}",
-                self.state.format_path()
-            ))));
-        }
-        let overhead = 1 + usize::from(!self.entries.is_empty()); // `:` + optional `,`
-        self.state.check_and_charge_string(key, overhead)?;
-        self.state.path.push(PathSegment::StaticKey(key));
-        let val = value.serialize(CanonicalSerializer {
-            state: self.state,
-            depth: self.depth,
-        });
-        self.state.path.pop();
-        self.entries.insert(key.to_owned(), val?);
-        Ok(())
+        SerializeStruct::serialize_field(self, key, value)
     }
 
     fn end(self) -> Result<Self::Ok, Self::Error> {
-        self.state.path.pop();
-        let mut outer = BTreeMap::new();
-        outer.insert(self.variant, CanonicalValue::Object(self.entries));
-        Ok(CanonicalValue::Object(outer))
+        SerializeStruct::end(self)
     }
 }
 

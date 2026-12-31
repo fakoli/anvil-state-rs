@@ -1,82 +1,169 @@
-//! TDD tests for `v0.6-delivery-closing:T003` — Confirm findings by running them (`R007`, `R008`, `R014`).
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+//! Closing report verification, counted runs and retained evidence.
+#![allow(clippy::unwrap_used)]
 
-use std::collections::BTreeMap;
-#[cfg(unix)]
+#[path = "support/closing.rs"]
+mod closing;
+#[path = "support/project.rs"]
+mod project;
+
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
-use anvil_actions::closing::{
-    ClosingReviewFolderConfig, ClosingReviewWorkspace, NOTICE_CLOSING_REVIEW_FAILED,
-    prepare_closing_review_folder,
-};
-use anvil_actions::findings::{
-    ClosingVerificationConfig, parse_counted_test_command, verify_closing_report,
+use anvil_actions::{
+    apply::apply_landed,
+    closing::{
+        ClosingReviewWorkspace, NOTICE_CLOSING_REVIEW_FAILED, prepare_closing_review_folder,
+        record_due_reviews_if_landed,
+    },
+    findings::{
+        ClosingReportVerification, ClosingVerificationConfig, parse_counted_test_command,
+        verify_closing_report,
+    },
+    plan::{approve, plan_approved},
 };
 use anvil_core::{
-    ActorId, ApprovalAuthority, ClosingFindingStatus, ClosingResultIdentity,
-    ClosingReviewRecordedData, ClosingReviewStatus, EvidenceGatePolicy, PrdId, PrdStatus,
-    ProjectId, TaskId, Timestamp, inspect_doctor_notices, parse_prd,
+    ApprovalAuthority, ClosingFindingStatus, ClosingReviewStatus, Timestamp, inspect_doctor_notices,
 };
 #[cfg(unix)]
 use anvil_core::{CheckOutcomeKind, ClosingRequirementStatus};
-use anvil_store::{ClosingReviewView, ParsedPrdSyncMetadata, Store};
+use anvil_store::{ClosingReviewView, Store};
+use closing::{complete_task, git};
+use project::{SOURCE, actor, fixture, reviewed};
 
-fn git(repo: &Path, args: &[&str]) -> String {
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(repo)
-        .args(args)
-        .output()
-        .unwrap();
-    assert!(
-        out.status.success(),
-        "git {args:?} failed: stdout={} stderr={}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
-    String::from_utf8_lossy(&out.stdout).trim().to_owned()
+struct Review {
+    repo: PathBuf,
+    store: Store,
+    record: ClosingReviewView,
+    workspace: ClosingReviewWorkspace,
+    dir: tempfile::TempDir,
 }
 
-fn init_git_repo(dir: &Path) -> String {
-    git(dir, &["init", "-b", "main"]);
-    git(dir, &["config", "user.name", "Test User"]);
-    git(dir, &["config", "user.email", "test@example.test"]);
-    fs::create_dir_all(dir.join("src")).unwrap();
-    fs::write(
-        dir.join("src/lib.rs"),
-        "pub fn add(a: i32, b: i32) -> i32 { a + b }\n",
-    )
-    .unwrap();
-    fs::create_dir_all(dir.join("tests")).unwrap();
-    for name in [
-        "case.test.mjs",
-        "exit0_fail.test.mjs",
-        "nonzero_zero.test.mjs",
-        "flaky_once.test.mjs",
-        "fail_twice.test.mjs",
-    ] {
+impl Review {
+    fn new(requirements: usize) -> Self {
+        let (dir, store) = fixture();
+        let repo = dir.path().join("repo");
+        let task = if requirements == 1 {
+            closing::prepare(&store, &repo, false).remove(0)
+        } else {
+            fs::create_dir(&repo).unwrap();
+            git(&repo, &["init", "-q", "-b", "main"]);
+            let extra = (2..=requirements)
+                .map(|i| format!("- R{i:03}: Confirm case {i}.\n"))
+                .collect::<String>();
+            let source = SOURCE.replace("## Features", &format!("{extra}## Features"));
+            let draft = reviewed(&store, &source);
+            let authority = ApprovalAuthority::human_confirmed(actor());
+            approve(
+                &store,
+                &draft,
+                None,
+                Some(&authority),
+                actor(),
+                Timestamp::now(),
+            )
+            .unwrap();
+            plan_approved(&store, &draft.prd_id, true, actor(), Timestamp::now())
+                .unwrap()
+                .created_tasks
+                .remove(0)
+        };
+        Self::commit_inputs(&repo);
         fs::write(
-            dir.join("tests").join(name),
-            "import test from 'node:test';\ntest('case', () => {});\n",
+            repo.join("src/lib.rs"),
+            "pub fn add(a: i32, b: i32) -> i32 { a - b }\n",
         )
         .unwrap();
+        git(&repo, &["commit", "-qam", "introduce regression"]);
+        let (head, _) = complete_task(&store, &repo, &task, &actor(), Timestamp::now(), true);
+        apply_landed(&store, &task, Some(&head), None, &actor(), Timestamp::now()).unwrap();
+        let record =
+            record_due_reviews_if_landed(&store, &repo, "main", &actor(), Timestamp::now())
+                .unwrap()
+                .remove(0);
+        let workspace =
+            prepare_closing_review_folder(&store, &repo, &record, &Default::default()).unwrap();
+        Self {
+            repo,
+            store,
+            record,
+            workspace,
+            dir,
+        }
     }
-    fs::write(
-        dir.join("tests/cargo_cases.rs"),
-        "#[test]\nfn flaky_case() {\n    assert!(false);\n}\n\n#[test]\nfn first_failure() {\n    assert!(false);\n}\n\n#[test]\nfn second_failure() {\n    assert!(false);\n}\n\n#[test]\nfn guard_case() {\n    assert!(false);\n}\n\n#[test]\nfn pass_case() {\n    assert!(true);\n}\n",
-    )
-    .unwrap();
+
+    fn commit_inputs(dir: &Path) {
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::write(
+            dir.join("src/lib.rs"),
+            "pub fn add(a: i32, b: i32) -> i32 { a + b }\n",
+        )
+        .unwrap();
+        fs::create_dir_all(dir.join("tests")).unwrap();
+        for name in [
+            "case.test.mjs",
+            "exit0_fail.test.mjs",
+            "nonzero_zero.test.mjs",
+            "flaky_once.test.mjs",
+            "fail_twice.test.mjs",
+        ] {
+            fs::write(
+                dir.join("tests").join(name),
+                "import test from 'node:test';\ntest('case', () => {});\n",
+            )
+            .unwrap();
+        }
+        let tests = [
+            "flaky_case",
+            "first_failure",
+            "second_failure",
+            "guard_case",
+            "pass_case",
+        ]
+        .map(|name| {
+            let value = name == "pass_case";
+            format!("#[test]\nfn {name}() {{\n    assert!({value});\n}}\n\n")
+        })
+        .concat();
+        fs::write(dir.join("tests/cargo_cases.rs"), tests).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("case.test.mjs", dir.join("tests/link.test.mjs")).unwrap();
+        git(dir, &["add", "."]);
+        git(dir, &["commit", "-m", "initial"]);
+    }
+
+    fn verify(
+        &self,
+        report: &str,
+        path_override: Option<OsString>,
+    ) -> Result<ClosingReportVerification, anvil_actions::Refusal> {
+        verify_closing_report(
+            &self.store,
+            &self.repo,
+            &self.workspace,
+            &self.record,
+            report,
+            &ClosingVerificationConfig {
+                timeout_secs: 15,
+                low_priority: false,
+                path_override,
+            },
+            &actor(),
+            Timestamp::now(),
+        )
+    }
+
     #[cfg(unix)]
-    std::os::unix::fs::symlink("case.test.mjs", dir.join("tests/link.test.mjs")).unwrap();
-    git(dir, &["add", "."]);
-    git(dir, &["commit", "-m", "initial"]);
-    git(dir, &["rev-parse", "HEAD"])
+    fn stub(&self, name: &str, body: &str) -> OsString {
+        let dir = self.dir.path().join("bin");
+        fs::create_dir_all(&dir).unwrap();
+        write_stub_executable(&dir, name, body);
+        std::env::join_paths([dir.as_path(), Path::new("/usr/bin"), Path::new("/bin")]).unwrap()
+    }
 }
 
 fn ran_in_private_owner_home(name: &str) -> bool {
+    use std::process::Command;
     const CHILD_MARKER: &str = "ANVIL_CLOSING_TEST_PRIVATE_HOME_CHILD";
     if std::env::var_os(CHILD_MARKER).is_some() {
         return false;
@@ -102,304 +189,106 @@ fn ran_in_private_owner_home(name: &str) -> bool {
 }
 
 #[cfg(unix)]
-fn write_stub_executable(dir: &Path, name: &str, body: &str) -> PathBuf {
+fn write_stub_executable(dir: &Path, name: &str, body: &str) {
     use std::os::unix::fs::PermissionsExt;
     let path = dir.join(name);
     fs::write(&path, format!("#!/bin/sh\nset -eu\n{body}\n")).unwrap();
-    let mut perms = fs::metadata(&path).unwrap().permissions();
-    perms.set_mode(0o755);
-    fs::set_permissions(&path, perms).unwrap();
-    path
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
 }
-
-fn setup_repo_and_workspace(
-    root: &Path,
-    prd_markdown: &str,
-) -> (
-    PathBuf,
-    PathBuf,
-    Store,
-    ClosingReviewView,
-    ClosingReviewWorkspace,
-) {
-    let repo = root.join("repo");
-    fs::create_dir_all(&repo).unwrap();
-    let head = init_git_repo(&repo);
-
-    let state_dir = root.join("state");
-    fs::create_dir_all(&state_dir).unwrap();
-    let actor = ActorId::new("human:owner").unwrap();
-    let now = Timestamp::now();
-    let store = Store::init(
-        &state_dir,
-        ProjectId::new("closing-findings-test").unwrap(),
-        "Closing Findings Test",
-        actor.clone(),
-        now,
-        EvidenceGatePolicy::default(),
-    )
-    .unwrap();
-
-    let prd_id = PrdId::new("PRD-closing-t003").unwrap();
-    let parsed = parse_prd(prd_markdown).unwrap();
-    store
-        .sync_prd_bytes(
-            prd_id.clone(),
-            prd_markdown.as_bytes(),
-            ParsedPrdSyncMetadata::from_parsed_prd(&parsed),
-            actor.clone(),
-            now.checked_add_secs(1).unwrap(),
-        )
-        .unwrap();
-    let auth = ApprovalAuthority::human_confirmed(actor.clone());
-    store
-        .transition_prd(
-            &prd_id,
-            PrdStatus::Reviewed,
-            Some("reviewed".to_owned()),
-            None,
-            actor.clone(),
-            now.checked_add_secs(2).unwrap(),
-        )
-        .unwrap();
-    store
-        .transition_prd(
-            &prd_id,
-            PrdStatus::Approved,
-            Some("approved".to_owned()),
-            Some(&auth),
-            actor.clone(),
-            now.checked_add_secs(3).unwrap(),
-        )
-        .unwrap();
-
-    let mut task_commits = BTreeMap::new();
-    task_commits.insert(TaskId::new("closing-t003:T001").unwrap(), head.clone());
-    let ident = ClosingResultIdentity {
-        prd_id: prd_id.clone(),
-        approved_revision: 1,
-        task_commits: task_commits.clone(),
-    };
-    let result_key = ident.result_key().unwrap();
-    let review_id = ident.review_id().unwrap();
-    let _ = store
-        .record_closing_review(
-            ClosingReviewRecordedData {
-                review_id: review_id.clone(),
-                prd_id: prd_id.clone(),
-                approved_revision: 1,
-                result_key,
-                task_commits,
-                integrated_commit: head,
-                status: ClosingReviewStatus::Due,
-                manual: false,
-                reason: None,
-                requirement_results: Vec::new(),
-            },
-            actor,
-            now.checked_add_secs(2).unwrap(),
-        )
-        .unwrap();
-    let review = store.current_closing_review(&prd_id).unwrap().unwrap();
-    let ws = prepare_closing_review_folder(
-        &store,
-        &repo,
-        &review,
-        &ClosingReviewFolderConfig::default(),
-    )
-    .unwrap();
-    (repo, state_dir, store, review, ws)
-}
-
-const TWO_REQ_PRD: &str = "\
-# PRD-closing-t003 — Delivery Closing Verification
-
-## Summary
-
-Verify findings cleanly.
-
-## Goals
-
-- Confirm findings by running them.
-
-## Requirements
-
-- R001: Rejected tokens never leak in output.
-- R002: Valid tokens are accepted cleanly.
-
-## Features
-
-### F001: Core
-
-Core feature.
-
-**Requirements:** R001, R002
-
-## Tasks
-
-### T001: Build
-
-**Feature:** F001
-**Likely files:** src/lib.rs
-
-**Acceptance criteria:**
-- Works.
-
-**Verification:**
-- `cargo test --locked -p demo`
-";
-
-#[cfg(unix)]
-const FOUR_REQ_PRD: &str = "\
-# PRD-closing-t003 — Requirement Statuses
-
-## Summary
-
-Verify requirement statuses cleanly.
-
-## Goals
-
-- Classify shown, not shown, and reported not met.
-
-## Requirements
-
-- R001: First requirement backed by passing test.
-- R002: Second requirement marked met with no test.
-- R003: Third requirement marked met with failing test.
-- R004: Fourth requirement reported not met with no failing test.
-
-## Features
-
-### F001: Core
-
-Core feature.
-
-**Requirements:** R001, R002, R003, R004
-
-## Tasks
-
-### T001: Build
-
-**Feature:** F001
-**Likely files:** src/lib.rs
-
-**Acceptance criteria:**
-- Works.
-
-**Verification:**
-- `cargo test --locked -p demo`
-";
 
 #[test]
-fn t003_allowlist_and_all_five_runners_failed_count_parsers() {
-    use anvil_actions::judge::{TestRunnerKind, parse_runner_failed_test_count};
+fn runner_allowlist_rejects_unsafe_flags_and_paths() {
+    for command in [
+        "false",
+        "grep foo src/lib.rs",
+        "sh -c 'cargo test'",
+        "cargo test; false",
+        "/usr/bin/pytest -q",
+        "cargo test --no-run",
+        "pytest --collect-only",
+        "go test -exec sh ./...",
+        "go test -toolexec=sh ./...",
+        "go test --list . ./...",
+        "go test -C /tmp ./...",
+        "cargo test --config build.rustc-wrapper=sh",
+        "cargo test -Zunstable-options",
+        "cargo test --target-dir /tmp/escape",
+        "cargo test --manifest-path /tmp/Cargo.toml",
+        "cargo nextest run --config-file /tmp/bad.toml",
+        "cargo nextest run --archive-file foo.tar.zst",
+        "pytest -c/tmp/evil.ini",
+        "pytest -oaddopts=--co",
+        "pytest -qc evil.ini",
+        "pytest --rootdir /tmp",
+        "pytest /tmp/forged_test.py",
+        "vitest -r /tmp",
+        "vitest -c/tmp/evil.config.ts",
+        "vitest run ../../forged.test.ts",
+        "npx vitest run",
+        "go test -c ./...",
+        "go test -o out.bin ./...",
+    ] {
+        assert!(parse_counted_test_command(command).is_err(), "{command}");
+    }
+    for command in [
+        "cargo test --locked -p anvil-core",
+        "cargo test a::b",
+        "cargo nextest run --locked",
+        "pytest -q tests/test_ok.py",
+        "vitest run",
+        "npx --no-install vitest run",
+        "go test ./...",
+        "go test -count=1 ./...",
+        "go test -cover -cpu=1 ./...",
+    ] {
+        assert!(parse_counted_test_command(command).is_ok(), "{command}");
+    }
+}
 
-    // Unsupported programs, shell operators, path-qualified binaries, and collect-only flags
-    assert!(parse_counted_test_command("false").is_err());
-    assert!(parse_counted_test_command("grep foo src/lib.rs").is_err());
-    assert!(parse_counted_test_command("sh -c 'cargo test'").is_err());
-    assert!(parse_counted_test_command("cargo test; false").is_err());
-    assert!(parse_counted_test_command("/usr/bin/pytest -q").is_err());
-    assert!(parse_counted_test_command("cargo test --no-run").is_err());
-    assert!(parse_counted_test_command("pytest --collect-only").is_err());
-
-    // F004 + R2-F001: Execution-hijacking, attached/bundled short flags, and external paths must be rejected
-    assert!(parse_counted_test_command("go test -exec sh ./...").is_err());
-    assert!(parse_counted_test_command("go test -toolexec=sh ./...").is_err());
-    assert!(parse_counted_test_command("go test --list . ./...").is_err());
-    assert!(parse_counted_test_command("go test -C /tmp ./...").is_err());
-    assert!(parse_counted_test_command("cargo test --config build.rustc-wrapper=sh").is_err());
-    assert!(parse_counted_test_command("cargo test -Zunstable-options").is_err());
-    assert!(parse_counted_test_command("cargo test --target-dir /tmp/escape").is_err());
-    assert!(parse_counted_test_command("cargo test --manifest-path /tmp/Cargo.toml").is_err());
-    assert!(parse_counted_test_command("cargo nextest run --config-file /tmp/bad.toml").is_err());
-    assert!(parse_counted_test_command("cargo nextest run --archive-file foo.tar.zst").is_err());
-    assert!(parse_counted_test_command("pytest -c/tmp/evil.ini").is_err());
-    assert!(parse_counted_test_command("pytest -oaddopts=--co").is_err());
-    assert!(parse_counted_test_command("pytest -qc evil.ini").is_err());
-    assert!(parse_counted_test_command("pytest --rootdir /tmp").is_err());
-    assert!(parse_counted_test_command("pytest /tmp/forged_test.py").is_err());
-    assert!(parse_counted_test_command("vitest -r /tmp").is_err());
-    assert!(parse_counted_test_command("vitest -c/tmp/evil.config.ts").is_err());
-    assert!(parse_counted_test_command("vitest run ../../forged.test.ts").is_err());
-    assert!(parse_counted_test_command("npx vitest run").is_err());
-
-    // Valid counted runner commands (including R3-F001 go flags and R3-F002 single-letter Rust filter)
-    assert!(parse_counted_test_command("cargo test --locked -p anvil-core").is_ok());
-    assert!(parse_counted_test_command("cargo test a::b").is_ok());
-    assert!(parse_counted_test_command("cargo nextest run --locked").is_ok());
-    assert!(parse_counted_test_command("pytest -q tests/test_ok.py").is_ok());
-    assert!(parse_counted_test_command("vitest run").is_ok());
-    assert!(parse_counted_test_command("npx --no-install vitest run").is_ok());
-    assert!(parse_counted_test_command("go test ./...").is_ok());
-    assert!(parse_counted_test_command("go test -count=1 ./...").is_ok());
-    assert!(parse_counted_test_command("go test -cover -cpu=1 ./...").is_ok());
-    assert!(parse_counted_test_command("go test -c ./...").is_err());
-    assert!(parse_counted_test_command("go test -o out.bin ./...").is_err());
-
-    // F003 + F009: Failed test count parsing across all 5 counted runners
-    assert_eq!(
-        parse_runner_failed_test_count(
-            TestRunnerKind::CargoTest,
-            "test result: FAILED. 2 passed; 3 failed; 0 ignored"
+#[test]
+fn runner_summaries_distinguish_failed_tests_from_build_and_collection_errors() {
+    use anvil_actions::judge::{TestRunnerKind::*, parse_runner_failed_test_count};
+    for (runner, output, expected) in [
+        (
+            CargoTest,
+            "test result: FAILED. 2 passed; 3 failed; 0 ignored",
+            Some(3),
         ),
-        Some(3)
-    );
-    assert_eq!(
-        parse_runner_failed_test_count(
-            TestRunnerKind::CargoTest,
-            "error[E0425]: cannot find value `x`"
+        (CargoTest, "error[E0425]: cannot find value `x`", None),
+        (
+            CargoNextest,
+            "Summary [ 0.42s] 4 tests run: 3 passed, 1 failed, 0 skipped",
+            Some(1),
         ),
-        None
-    );
-    assert_eq!(
-        parse_runner_failed_test_count(
-            TestRunnerKind::CargoNextest,
-            "Summary [ 0.42s] 4 tests run: 3 passed, 1 failed, 0 skipped"
+        (
+            Pytest,
+            "stdout line: 9 failed retries\n=== 2 failed, 1 passed in 0.14s ===",
+            Some(2),
         ),
-        Some(1)
-    );
-    assert_eq!(
-        parse_runner_failed_test_count(
-            TestRunnerKind::Pytest,
-            "stdout line: 9 failed retries\n=== 2 failed, 1 passed in 0.14s ==="
+        (Pytest, "1 failed, 2 passed in 65.12s (0:01:05)", Some(1)),
+        (
+            Pytest,
+            "E   RuntimeError: 3 failed connections\n!!! Interrupted: 1 error during collection !!!",
+            None,
         ),
-        Some(2)
-    );
-    // R2-F004: pytest -q summary lines >= 60s include parenthesized duration
-    assert_eq!(
-        parse_runner_failed_test_count(
-            TestRunnerKind::Pytest,
-            "1 failed, 2 passed in 65.12s (0:01:05)"
+        (Vitest, " Tests  1 failed | 4 passed (5)", Some(1)),
+        (
+            GoTest,
+            "--- FAIL: TestAlpha (0.01s)\n--- FAIL: TestBeta (0.02s)\nFAIL",
+            Some(2),
         ),
-        Some(1)
-    );
-    // F003: Collection error mentioning "<N> failed" in stdout/traceback must NOT confirm!
-    assert_eq!(
-        parse_runner_failed_test_count(
-            TestRunnerKind::Pytest,
-            "E   RuntimeError: 3 failed connections\n!!! Interrupted: 1 error during collection !!!"
+        (
+            GoTest,
+            "# pkg/foo [pkg/foo.test]\n./foo_test.go:10: undefined: bar\nFAIL\tpkg/foo [build failed]",
+            None,
         ),
-        None
-    );
-    assert_eq!(
-        parse_runner_failed_test_count(TestRunnerKind::Vitest, " Tests  1 failed | 4 passed (5)"),
-        Some(1)
-    );
-    assert_eq!(
-        parse_runner_failed_test_count(
-            TestRunnerKind::GoTest,
-            "--- FAIL: TestAlpha (0.01s)\n--- FAIL: TestBeta (0.02s)\nFAIL"
-        ),
-        Some(2)
-    );
-    assert_eq!(
-        parse_runner_failed_test_count(
-            TestRunnerKind::GoTest,
-            "# pkg/foo [pkg/foo.test]\n./foo_test.go:10: undefined: bar\nFAIL\tpkg/foo [build failed]"
-        ),
-        None
-    );
+    ] {
+        assert_eq!(
+            parse_runner_failed_test_count(runner, output),
+            expected,
+            "{output}"
+        );
+    }
 }
 
 #[cfg(unix)]
@@ -410,49 +299,46 @@ fn t003_confirmed_finding_fails_twice_records_both_runs_retains_commit_and_redac
     ) {
         return;
     }
-    let dir = tempfile::tempdir().unwrap();
-    let (repo, _state_dir, store, review, ws) = setup_repo_and_workspace(dir.path(), TWO_REQ_PRD);
+    let case = Review::new(2);
 
+    let copy = &case.workspace.copy_dir;
     // Reviewer creates a test-only commit inside `workspace.copy_dir` touching ONLY `tests/`.
-    fs::create_dir_all(ws.copy_dir.join("tests")).unwrap();
+    fs::create_dir_all(copy.join("tests")).unwrap();
     fs::write(
-        ws.copy_dir.join("tests/token_leak_tdd.rs"),
-        "#[test]\nfn reproduces_token_leak() {\n    assert!(false);\n}\n",
+        copy.join("tests/token_leak_tdd.rs"),
+        "#[test]\nfn reproduces_token_leak() {\n    assert!(demo::add(1, 1) == 2);\n}\n",
     )
     .unwrap();
-    git(&ws.copy_dir, &["config", "user.name", "Reviewer"]);
-    git(
-        &ws.copy_dir,
-        &["config", "user.email", "reviewer@example.test"],
-    );
-    git(&ws.copy_dir, &["add", "tests/token_leak_tdd.rs"]);
-    git(&ws.copy_dir, &["commit", "-m", "add regression test"]);
-    let test_commit = git(&ws.copy_dir, &["rev-parse", "HEAD"]);
+    git(copy, &["add", "tests/token_leak_tdd.rs"]);
+    git(copy, &["commit", "-m", "add regression test"]);
+    let test_commit = git(copy, &["rev-parse", "HEAD"]);
 
     // Reset copy_dir back to integrated_commit so `test_commit` is an unadvertised detached OID (F005).
     git(
-        &ws.copy_dir,
-        &["checkout", "--force", "--detach", &review.integrated_commit],
+        copy,
+        &[
+            "checkout",
+            "--force",
+            "--detach",
+            &case.record.integrated_commit,
+        ],
     );
 
     // A fresh verification must discard ignored files too.
-    let git_dir = PathBuf::from(git(&ws.copy_dir, &["rev-parse", "--absolute-git-dir"]));
+    let git_dir = PathBuf::from(git(copy, &["rev-parse", "--absolute-git-dir"]));
     fs::create_dir_all(git_dir.join("info")).unwrap();
     fs::write(git_dir.join("info/exclude"), "run1_leak.tmp\n").unwrap();
-    git(&ws.copy_dir, &["check-ignore", "run1_leak.tmp"]);
+    git(copy, &["check-ignore", "run1_leak.tmp"]);
 
     // Stub `cargo` that:
     // - emits control bytes on a non-parsed diagnostic line (F001 sanitization coverage)
     // - emits strict single-target Cargo evidence on parsed lines
     // - creates a side-effect file in copy_dir on run 1 and passes if it leaked to run 2 (F006)
-    let stub_bin = dir.path().join("bin");
-    fs::create_dir_all(&stub_bin).unwrap();
-    write_stub_executable(
-        &stub_bin,
+    let path_override = case.stub(
         "cargo",
         r#"
 if printf '%s' "$*" | grep -q 'token_leak_tdd'; then
-  if [ -f run1_leak.tmp ]; then
+  if [ -f run1_leak.tmp ] || grep -q 'a + b' src/lib.rs; then
     echo "     Running tests/token_leak_tdd.rs (target/debug/deps/token_leak_tdd-abc123)"
     echo "test reproduces_token_leak ... ok"
     echo "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out"
@@ -472,9 +358,6 @@ echo "test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
 exit 0
 "#,
     );
-    let path_override =
-        std::env::join_paths([stub_bin.as_path(), Path::new("/usr/bin"), Path::new("/bin")])
-            .unwrap();
 
     // Finding 1 mentions literal credentials + multi-byte UTF-8 > 512 bytes (F002 + F009).
     // Finding 2 has a valid test_commit that PASSES (unconfirmed) so its ref must NOT be retained (F005).
@@ -512,60 +395,43 @@ exit 0
     }}
   ]
 }}"#,
-        review.prd_id, review.review_id, review.integrated_commit
+        case.record.prd_id, case.record.review_id, case.record.integrated_commit
     );
 
-    let actor = ActorId::new("closing-verifier").unwrap();
-
-    let verify = || {
-        verify_closing_report(
-            &store,
-            &repo,
-            &ws,
-            &review,
-            &report,
-            &ClosingVerificationConfig {
-                timeout_secs: 15,
-                low_priority: false,
-                path_override: Some(path_override.clone()),
-            },
-            &actor,
-            Timestamp::now(),
-        )
-    };
-
+    let verify = || case.verify(&report, Some(path_override.clone()));
     // A ref at the directory name prevents retaining any test below it.
-    git(&repo, &["update-ref", "refs/anvil/closing", "HEAD"]);
+    git(&case.repo, &["update-ref", "refs/anvil/closing", "HEAD"]);
     assert_eq!(
         verify().unwrap_err().kind,
         anvil_actions::RefusalKind::GitCommandFailed
     );
-    let current = store
-        .current_closing_review(&review.prd_id)
+    let current = case
+        .store
+        .current_closing_review(&case.record.prd_id)
         .unwrap()
         .unwrap();
-    assert_eq!(current.status, review.status);
+    assert_eq!(current.status, case.record.status);
     assert!(
-        store
-            .list_closing_findings(Some(&review.review_id))
+        case.store
+            .list_closing_findings(Some(&case.record.review_id))
             .unwrap()
             .is_empty()
     );
     assert!(
-        store
-            .list_closing_finding_tests(Some(&review.review_id), None)
+        case.store
+            .list_closing_finding_tests(Some(&case.record.review_id), None)
             .unwrap()
             .is_empty()
     );
 
-    git(&repo, &["update-ref", "-d", "refs/anvil/closing"]);
+    git(&case.repo, &["update-ref", "-d", "refs/anvil/closing"]);
     // An interrupted attempt may already have retained a different test commit.
     git(
-        &repo,
+        &case.repo,
         &["commit", "--allow-empty", "-m", "unrelated sibling"],
     );
-    let stale_ref = format!("refs/anvil/closing/{0}/{0}-F001", review.review_id);
-    git(&repo, &["update-ref", &stale_ref, "HEAD"]);
+    let stale_ref = format!("refs/anvil/closing/{0}/{0}-F001", case.record.review_id);
+    git(&case.repo, &["update-ref", &stale_ref, "HEAD"]);
     let verification = verify().unwrap();
 
     assert!(verification.accepted);
@@ -580,13 +446,15 @@ exit 0
     assert_eq!(f.runs.len(), 2);
     assert_eq!(f.runs[0].run_number, 1);
     assert_eq!(f.runs[1].run_number, 2);
-    assert_eq!(f.runs[0].outcome, CheckOutcomeKind::CheckFailed);
-    assert_eq!(f.runs[1].outcome, CheckOutcomeKind::CheckFailed);
-    assert_eq!(f.runs[0].test_count, Some(1));
-    assert_eq!(f.runs[1].test_count, Some(1));
+    for run in &f.runs {
+        assert_eq!(run.outcome, CheckOutcomeKind::CheckFailed);
+        assert_eq!(run.test_count, Some(1));
+        assert!(!run.output_extract.contains(['\x1b', '\x07', '\u{202e}']));
+    }
     assert!(f.title.len() <= 512, "title must fit Store 512-byte cap");
-    assert!(!f.runs[0].output_extract.contains('\x1b'));
-    assert!(!f.runs[0].output_extract.contains('\x07'));
+    let boundary = &verification.findings[2].title;
+    assert!(boundary.len() <= 512 && boundary.starts_with(&boundary_pad));
+    assert!(!boundary.contains("sk-test"));
 
     // Secret values redacted in place with REDACTED marker while preserving surrounding prose (F009).
     assert!(!f.title.contains("sk-test-secret-1234567890abcdef"));
@@ -600,9 +468,12 @@ exit 0
     assert!(f.user_impact.contains(anvil_core::REDACTED));
 
     // Confirmed finding's test-only commit retained under `refs/anvil/closing/...` in main repo (F005).
-    let expected_ref = format!("refs/anvil/closing/{}/{}", review.review_id, f.finding_id);
+    let expected_ref = format!(
+        "refs/anvil/closing/{}/{}",
+        case.record.review_id, f.finding_id
+    );
     assert_eq!(f.test_commit_ref.as_deref(), Some(expected_ref.as_str()));
-    assert_eq!(git(&repo, &["rev-parse", &expected_ref]), test_commit);
+    assert_eq!(git(&case.repo, &["rev-parse", &expected_ref]), test_commit);
 
     // Unconfirmed finding's test_commit must NOT be retained (F005).
     assert_eq!(
@@ -612,32 +483,23 @@ exit 0
     assert!(verification.findings[1].test_commit_ref.is_none());
 
     // Persisted in store with both confirmation runs.
-    let stored_findings = store
-        .list_closing_findings(Some(review.review_id.as_str()))
+    let stored_findings = case
+        .store
+        .list_closing_findings(Some(case.record.review_id.as_str()))
         .unwrap();
     assert_eq!(stored_findings.len(), 3);
     assert_eq!(stored_findings[0].status, ClosingFindingStatus::Confirmed);
-    let stored_runs = store
-        .list_closing_finding_tests(Some(review.review_id.as_str()), Some(f.finding_id.as_str()))
+    let stored_runs = case
+        .store
+        .list_closing_finding_tests(
+            Some(case.record.review_id.as_str()),
+            Some(f.finding_id.as_str()),
+        )
         .unwrap();
     assert_eq!(stored_runs.len(), 2);
 
     // F007: Re-verifying an already-Completed review with a stale Due snapshot must refuse!
-    let stale_err = verify_closing_report(
-        &store,
-        &repo,
-        &ws,
-        &review,
-        &report,
-        &ClosingVerificationConfig {
-            timeout_secs: 15,
-            low_priority: false,
-            path_override: Some(path_override),
-        },
-        &actor,
-        Timestamp::now(),
-    )
-    .unwrap_err();
+    let stale_err = verify().unwrap_err();
     assert_eq!(stale_err.kind, anvil_actions::RefusalKind::InvalidInput);
 }
 
@@ -646,33 +508,21 @@ fn cargo_setup_errors_keep_owner_paths_out_of_evidence() {
     if ran_in_private_owner_home("cargo_setup_errors_keep_owner_paths_out_of_evidence") {
         return;
     }
-    let dir = tempfile::tempdir().unwrap();
-    let (repo, state, store, review, ws) = setup_repo_and_workspace(dir.path(), TWO_REQ_PRD);
-    let paths = anvil_actions::closing::ClosingReviewPaths::for_state_dir(&state);
+    let case = Review::new(1);
+    let paths = anvil_actions::closing::ClosingReviewPaths::for_state_dir(case.dir.path());
     fs::create_dir(&paths.checks_lock_path).unwrap();
     let report = r#"{
         "requirements": [
-            { "req_id": "R001", "status": "met", "test_command": "cargo test --locked" },
-            { "req_id": "R002", "status": "could_not_tell" }
+            { "req_id": "R001", "status": "met", "test_command": "cargo test --locked" }
         ],
         "findings": []
     }"#;
-    let verified = verify_closing_report(
-        &store,
-        &repo,
-        &ws,
-        &review,
-        report,
-        &ClosingVerificationConfig::default(),
-        &ActorId::new("closing-verifier").unwrap(),
-        Timestamp::now(),
-    )
-    .unwrap();
-    assert_eq!(verified.not_shown_requirements_count, 2);
+    let verified = case.verify(report, None).unwrap();
+    assert_eq!(verified.not_shown_requirements_count, 1);
     let reason = verified.requirement_results[0].reason.as_deref().unwrap();
     assert!(reason.contains("closing lock"), "{reason}");
     assert!(!reason.contains("closing-checks.lock"));
-    assert!(!reason.contains(&*state.to_string_lossy()));
+    assert!(!reason.contains(&*case.store.state_dir().to_string_lossy()));
 }
 
 #[cfg(unix)]
@@ -683,25 +533,21 @@ fn t003_unconfirmed_when_pass_fail_once_compile_error_no_tests_or_cannot_start()
     ) {
         return;
     }
-    let dir = tempfile::tempdir().unwrap();
-    let (repo, _state_dir, store, review, ws) = setup_repo_and_workspace(dir.path(), TWO_REQ_PRD);
+    let case = Review::new(2);
 
-    let stub_bin = dir.path().join("bin");
+    let stub_bin = case.dir.path().join("bin");
     fs::create_dir_all(&stub_bin).unwrap();
-    let flaky_marker = dir.path().join("flaky_once");
-    let two_failure_marker = dir.path().join("two_failures_once");
     write_stub_executable(
         &stub_bin,
         "cargo",
-        &format!(
-            r#"
-emit_failure() {{
+        r#"
+emit_failure() {
     echo "     Running tests/cargo_cases.rs (target/debug/deps/cargo_cases-abc123)"
     echo "test $1 ... FAILED"
     echo "thread '$1' (55) panicked at tests/cargo_cases.rs:$2:5:"
     echo "test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out"
     exit 101
-}}
+}
 case "$*" in
   *pass_case*)
     echo "     Running tests/cargo_cases.rs (target/debug/deps/cargo_cases-abc123)"
@@ -710,8 +556,8 @@ case "$*" in
     exit 0
     ;;
   *flaky_case*)
-    if [ ! -f '{marker}' ]; then
-      : > '{marker}'
+    if [ ! -f "$0.flaky" ]; then
+      : > "$0.flaky"
       emit_failure flaky_case 3
     fi
     echo "     Running tests/cargo_cases.rs (target/debug/deps/cargo_cases-abc123)"
@@ -720,14 +566,14 @@ case "$*" in
     exit 0
     ;;
   *two_failures_case*)
-    if [ ! -f '{two_marker}' ]; then
-      : > '{two_marker}'
+    if [ ! -f "$0.switched" ]; then
+      : > "$0.switched"
       emit_failure first_failure 8
     fi
     emit_failure second_failure 13
     ;;
   *guard_case*)
-    echo "Refusal {{ kind: ClosingReviewReadOnly, detail: private-sentinel }}"
+    echo "Refusal { kind: ClosingReviewReadOnly, detail: private-sentinel }"
     emit_failure guard_case 18
     ;;
   *count_only*)
@@ -756,169 +602,89 @@ case "$*" in
     ;;
 esac
 "#,
-            marker = flaky_marker.display(),
-            two_marker = two_failure_marker.display()
-        ),
     );
-    // Note: `pytest` is intentionally NOT installed in `stub_bin` so `pytest -q` cannot start.
-    let path_override = OsString::from(stub_bin.as_os_str());
-
-    let report = r#"{
-  "requirements": [
-    { "req_id": "R001", "status": "met", "test_command": "cargo test --locked pass_case" },
-    { "req_id": "R002", "status": "met", "test_command": "cargo test --locked pass_case" }
-  ],
-  "findings": [
-    { "title": "Passes", "user_impact": "none", "test_command": "cargo test --locked pass_case" },
-    { "title": "Flaky", "user_impact": "flaky", "test_command": "cargo test --locked flaky_case" },
-    { "title": "Compile error", "user_impact": "broken", "test_command": "cargo test --locked compile_err" },
-    { "title": "Zero tests", "user_impact": "none", "test_command": "cargo test --locked zero_tests" },
-    { "title": "Missing runner", "user_impact": "none", "test_command": "pytest -q" },
-    { "title": "Interrupted", "user_impact": "missing", "test_command": "cargo test --locked interrupted_case" },
-    { "title": "Count only", "user_impact": "ambiguous", "test_command": "cargo test --locked count_only" },
-    { "title": "Guarded setup", "user_impact": "none", "test_command": "cargo test --locked guard_case" },
-    { "title": "Different failures", "user_impact": "ambiguous", "test_command": "cargo test --locked two_failures_case" }
-  ]
-}"#;
-
-    let actor = ActorId::new("closing-verifier").unwrap();
-    let v = verify_closing_report(
-        &store,
-        &repo,
-        &ws,
-        &review,
-        report,
-        &ClosingVerificationConfig {
-            timeout_secs: 15,
-            low_priority: false,
-            path_override: Some(path_override),
-        },
-        &actor,
-        Timestamp::now(),
-    )
-    .unwrap();
-
-    assert!(v.accepted);
-    assert_eq!(v.confirmed_count, 0);
-    assert_eq!(v.unconfirmed_count, 9);
-    assert_eq!(v.findings.len(), 9);
-    assert_eq!(v.findings[5].runs.len(), 1);
-    assert_eq!(v.findings[5].runs[0].exit_code, None);
-
-    // 1. Pass
-    assert_eq!(v.findings[0].status, ClosingFindingStatus::Unconfirmed);
-    assert!(
-        v.findings[0]
-            .status_reason
-            .as_deref()
-            .unwrap()
-            .contains("passed")
-    );
-    // 2. Fails only once (flaky)
-    assert_eq!(v.findings[1].status, ClosingFindingStatus::Unconfirmed);
-    assert_eq!(v.findings[1].runs.len(), 2);
-    assert_eq!(v.findings[1].runs[0].outcome, CheckOutcomeKind::CheckFailed);
-    assert!(
-        v.findings[1]
-            .status_reason
-            .as_deref()
-            .unwrap()
-            .contains("only once")
-    );
-    // 3. Compile error (0 counted failing tests)
-    assert_eq!(v.findings[2].status, ClosingFindingStatus::Unconfirmed);
-    assert!(
-        v.findings[2]
-            .status_reason
-            .as_deref()
-            .unwrap()
-            .contains("compile")
-    );
-    // 4. Matches no tests
-    assert_eq!(v.findings[3].status, ClosingFindingStatus::Unconfirmed);
-    assert_eq!(v.findings[3].runs[0].outcome, CheckOutcomeKind::NoTestsRan);
-    assert!(
-        v.findings[3]
-            .status_reason
-            .as_deref()
-            .unwrap()
-            .contains("no tests")
-    );
-    // 5. Cannot start
-    assert_eq!(v.findings[4].status, ClosingFindingStatus::Unconfirmed);
-    assert_eq!(v.findings[4].runs[0].outcome, CheckOutcomeKind::CouldNotRun);
-    assert!(
-        v.findings[4]
-            .status_reason
-            .as_deref()
-            .unwrap()
-            .contains("could not start")
-    );
-    // 6. Count-only failure cannot identify one test assertion.
-    let count_only = &v.findings[6];
-    assert_eq!(count_only.status, ClosingFindingStatus::Unconfirmed);
-    assert_eq!(count_only.runs.len(), 1);
-    assert_eq!(count_only.runs[0].outcome, CheckOutcomeKind::CouldNotRun);
-    assert_eq!(count_only.runs[0].test_count, Some(1));
-    // 7. Guarded setup refusal must not confirm or leak its private details.
-    let guarded = &v.findings[7];
-    assert_eq!(guarded.status, ClosingFindingStatus::Unconfirmed);
-    assert_eq!(guarded.runs.len(), 1);
-    assert_eq!(guarded.runs[0].outcome, CheckOutcomeKind::CouldNotRun);
-    let guard_reason = guarded.status_reason.as_deref().unwrap();
-    assert!(!guard_reason.contains("ClosingReviewReadOnly"));
-    assert!(!guard_reason.contains("private-sentinel"));
-    assert!(guarded.runs.iter().all(|run| {
-        !run.output_extract.contains("ClosingReviewReadOnly")
-            && !run.output_extract.contains("private-sentinel")
-    }));
-    let stored_guard_runs = store
-        .list_closing_finding_tests(
-            Some(review.review_id.as_str()),
-            Some(guarded.finding_id.as_str()),
-        )
+    // Only the stub exists on PATH, so the pytest command exercises a spawn error.
+    use CheckOutcomeKind::{CheckFailed, CouldNotRun, NoTestsRan, Passed};
+    let cases = [
+        ("pass_case", Passed, 1, "passed"),
+        ("flaky_case", CheckFailed, 2, "only once"),
+        ("compile_err", CouldNotRun, 1, "compile"),
+        ("zero_tests", NoTestsRan, 1, "no tests"),
+        ("missing", CouldNotRun, 1, "could not start"),
+        ("interrupted_case", CouldNotRun, 1, "assertion"),
+        ("count_only", CouldNotRun, 1, "assertion"),
+        ("guard_case", CouldNotRun, 1, "guard"),
+        ("two_failures_case", CheckFailed, 2, "different"),
+    ];
+    let findings = cases.map(|(case, ..)| {
+        let command = match case {
+            "missing" => "pytest -q".to_owned(),
+            _ => format!("cargo test --locked {case}"),
+        };
+        serde_json::json!({"title": case, "user_impact":"missing", "test_command":command})
+    });
+    let report = serde_json::json!({
+        "requirements": (["R001", "R002"].map(|id| serde_json::json!({
+            "req_id": id, "status":"met", "test_command":"cargo test --locked pass_case",
+        }))),
+        "findings":findings,
+    });
+    let verification = case
+        .verify(&report.to_string(), Some(stub_bin.into()))
         .unwrap();
-    assert_eq!(stored_guard_runs.len(), 1);
-    assert!(stored_guard_runs.iter().all(|run| {
-        !run.output_extract.contains("ClosingReviewReadOnly")
-            && !run.output_extract.contains("private-sentinel")
-    }));
-    // 8. Two runs failing at different named assertions stay unconfirmed.
-    let different = &v.findings[8];
-    assert_eq!(different.status, ClosingFindingStatus::Unconfirmed);
-    assert_eq!(different.runs.len(), 2);
-    assert_eq!(different.runs[0].outcome, CheckOutcomeKind::CheckFailed);
-    assert_eq!(different.runs[1].outcome, CheckOutcomeKind::CheckFailed);
-    assert_eq!(different.runs[0].test_count, Some(1));
-    assert_eq!(different.runs[1].test_count, Some(1));
-    assert!(
-        different
-            .status_reason
-            .as_deref()
-            .unwrap()
-            .contains("different")
-    );
+    assert!(verification.accepted);
+    assert_eq!(verification.confirmed_count, 0);
+    assert_eq!(verification.unconfirmed_count, cases.len());
+    assert_eq!(verification.findings.len(), cases.len());
+    for ((name, outcome, count, reason), finding) in cases.into_iter().zip(&verification.findings) {
+        assert_eq!(finding.status, ClosingFindingStatus::Unconfirmed, "{name}");
+        assert_eq!(finding.runs.len(), count, "{name}");
+        assert_eq!(finding.runs[0].outcome, outcome, "{name}");
+        let message = finding.status_reason.as_deref().unwrap();
+        assert!(message.contains(reason), "{name}: {message}");
+        match name {
+            "interrupted_case" => assert_eq!(finding.runs[0].exit_code, None),
+            "count_only" => assert_eq!(finding.runs[0].test_count, Some(1)),
+            "two_failures_case" => {
+                for run in &finding.runs {
+                    assert_eq!(run.outcome, CheckFailed);
+                    assert_eq!(run.test_count, Some(1));
+                }
+            }
+            "guard_case" => {
+                let stored = case
+                    .store
+                    .list_closing_finding_tests(
+                        Some(&case.record.review_id),
+                        Some(&finding.finding_id),
+                    )
+                    .unwrap();
+                assert_eq!(stored.len(), 1);
+                for evidence in [
+                    message,
+                    &finding.runs[0].output_extract,
+                    &stored[0].output_extract,
+                ] {
+                    assert!(!evidence.contains("ClosingReviewReadOnly"));
+                    assert!(!evidence.contains("private-sentinel"));
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 #[cfg(unix)]
 #[test]
 fn t003_rejects_unsupported_programs_without_running_them() {
-    // Unit-level allowlist checks
-    assert!(parse_counted_test_command("false").is_err());
-    assert!(parse_counted_test_command("grep foo src/lib.rs").is_err());
-    assert!(parse_counted_test_command("sh -c 'cargo test'").is_err());
-    assert!(parse_counted_test_command("cargo test; false").is_err());
-    assert!(parse_counted_test_command("/usr/bin/pytest -q").is_err());
-    assert!(parse_counted_test_command("cargo test --no-run").is_err());
-    assert!(parse_counted_test_command("pytest --collect-only").is_err());
-    assert!(parse_counted_test_command("cargo test --locked -p anvil-core").is_ok());
+    let case = Review::new(2);
 
-    let dir = tempfile::tempdir().unwrap();
-    let (repo, _state_dir, store, review, ws) = setup_repo_and_workspace(dir.path(), TWO_REQ_PRD);
-
-    let stub_bin = dir.path().join("bin");
+    let stub_bin = case.dir.path().join("bin");
     fs::create_dir_all(&stub_bin).unwrap();
-    let canary = dir.path().join("MUST_NOT_RUN");
+    let canary = case.dir.path().join("MUST_NOT_RUN");
+    let path_override =
+        std::env::join_paths([stub_bin.as_path(), Path::new("/usr/bin"), Path::new("/bin")])
+            .unwrap();
     for prog in ["false", "grep", "sh"] {
         write_stub_executable(
             &stub_bin,
@@ -926,9 +692,6 @@ fn t003_rejects_unsupported_programs_without_running_them() {
             &format!("touch '{}'\nexit 1\n", canary.display()),
         );
     }
-    let path_override =
-        std::env::join_paths([stub_bin.as_path(), Path::new("/usr/bin"), Path::new("/bin")])
-            .unwrap();
 
     let report = r#"{
   "requirements": [
@@ -942,22 +705,7 @@ fn t003_rejects_unsupported_programs_without_running_them() {
   ]
 }"#;
 
-    let actor = ActorId::new("closing-verifier").unwrap();
-    let v = verify_closing_report(
-        &store,
-        &repo,
-        &ws,
-        &review,
-        report,
-        &ClosingVerificationConfig {
-            timeout_secs: 15,
-            low_priority: false,
-            path_override: Some(path_override),
-        },
-        &actor,
-        Timestamp::now(),
-    )
-    .unwrap();
+    let v = case.verify(report, Some(path_override)).unwrap();
 
     assert!(v.accepted);
     assert_eq!(v.confirmed_count, 0);
@@ -975,40 +723,47 @@ fn t003_rejects_unsupported_programs_without_running_them() {
 
 #[test]
 fn t003_non_test_file_in_reviewer_commit_reports_path_and_stays_unconfirmed() {
-    let dir = tempfile::tempdir().unwrap();
-    let (repo, _state_dir, store, review, ws) = setup_repo_and_workspace(dir.path(), TWO_REQ_PRD);
+    let case = Review::new(2);
 
+    let copy = &case.workspace.copy_dir;
     // Reviewer creates a commit that touches BOTH a test file AND production `src/lib.rs`.
-    fs::create_dir_all(ws.copy_dir.join("tests")).unwrap();
+    fs::create_dir_all(copy.join("tests")).unwrap();
     fs::write(
-        ws.copy_dir.join("tests/repro_tdd.rs"),
+        copy.join("tests/repro_tdd.rs"),
         "#[test] fn fails() { assert!(false); }\n",
     )
     .unwrap();
     fs::write(
-        ws.copy_dir.join("src/lib.rs"),
-        "pub fn add(a: i32, b: i32) -> i32 { a - b }\n",
+        copy.join("src/lib.rs"),
+        "pub fn add(a: i32, b: i32) -> i32 { a * b }\n",
     )
     .unwrap();
-    git(&ws.copy_dir, &["config", "user.name", "Reviewer"]);
-    git(
-        &ws.copy_dir,
-        &["config", "user.email", "reviewer@example.test"],
-    );
-    for path in [
-        "tests/config.yaml",
+    let rejected = [
         "Cargo.lock",
         "README.md",
         "pytest.ini",
-        "tests/vitest.config.js",
+        "src/lib.rs",
         "tests/APP.CONFIG.js",
         "tests/CONFTest.py",
-    ] {
-        fs::write(ws.copy_dir.join(path), "not a test").unwrap();
+        "tests/config.yaml",
+        "tests/extra settings.config.ts",
+        #[cfg(unix)]
+        "tests/redirect.test.mjs",
+        "tests/vitest.config.js",
+    ];
+    for path in rejected {
+        match path {
+            "src/lib.rs" => {}
+            #[cfg(unix)]
+            "tests/redirect.test.mjs" => {
+                std::os::unix::fs::symlink("case.test.mjs", copy.join(path)).unwrap();
+            }
+            _ => fs::write(copy.join(path), "not a test").unwrap(),
+        }
     }
-    git(&ws.copy_dir, &["add", "-A"]);
-    git(&ws.copy_dir, &["commit", "-m", "sabotage prod code"]);
-    let bad_commit = git(&ws.copy_dir, &["rev-parse", "HEAD"]);
+    git(copy, &["add", "-A"]);
+    git(copy, &["commit", "-m", "sabotage prod code"]);
+    let bad_commit = git(copy, &["rev-parse", "HEAD"]);
 
     let report = format!(
         r#"{{
@@ -1028,41 +783,14 @@ fn t003_non_test_file_in_reviewer_commit_reports_path_and_stays_unconfirmed() {
 }}"#
     );
 
-    let actor = ActorId::new("closing-verifier").unwrap();
-    let v = verify_closing_report(
-        &store,
-        &repo,
-        &ws,
-        &review,
-        &report,
-        &ClosingVerificationConfig {
-            timeout_secs: 15,
-            low_priority: false,
-            path_override: None,
-        },
-        &actor,
-        Timestamp::now(),
-    )
-    .unwrap();
+    let v = case.verify(&report, None).unwrap();
 
     assert!(v.accepted);
     assert_eq!(v.confirmed_count, 0);
     assert_eq!(v.unconfirmed_count, 1);
     let f = &v.findings[0];
     assert_eq!(f.status, ClosingFindingStatus::Unconfirmed);
-    assert_eq!(
-        f.rejected_non_test_paths,
-        [
-            "Cargo.lock",
-            "README.md",
-            "pytest.ini",
-            "src/lib.rs",
-            "tests/APP.CONFIG.js",
-            "tests/CONFTest.py",
-            "tests/config.yaml",
-            "tests/vitest.config.js"
-        ]
-    );
+    assert_eq!(f.rejected_non_test_paths, rejected);
     assert!(
         f.status_reason.as_deref().unwrap().contains("src/lib.rs"),
         "expected non-test path in reason, got {:?}",
@@ -1074,8 +802,7 @@ fn t003_non_test_file_in_reviewer_commit_reports_path_and_stays_unconfirmed() {
 
 #[test]
 fn t003_omitted_requirement_rejects_report_and_records_failed_review() {
-    let dir = tempfile::tempdir().unwrap();
-    let (repo, state_dir, store, review, ws) = setup_repo_and_workspace(dir.path(), TWO_REQ_PRD);
+    let case = Review::new(2);
 
     // Report omits R002.
     let report = r#"{
@@ -1085,33 +812,24 @@ fn t003_omitted_requirement_rejects_report_and_records_failed_review() {
   "findings": []
 }"#;
 
-    let actor = ActorId::new("closing-verifier").unwrap();
     let now = Timestamp::now();
-    let v = verify_closing_report(
-        &store,
-        &repo,
-        &ws,
-        &review,
-        report,
-        &ClosingVerificationConfig::default(),
-        &actor,
-        now,
-    )
-    .unwrap();
+    let v = case.verify(report, None).unwrap();
 
     assert!(!v.accepted);
     assert_eq!(v.review_status, ClosingReviewStatus::NotReviewed);
     assert_eq!(v.omitted_requirements, vec!["R002".to_owned()]);
     assert!(v.rejection_reason.as_deref().unwrap().contains("R002"));
 
-    let persisted = store
-        .current_closing_review(&review.prd_id)
+    let persisted = case
+        .store
+        .current_closing_review(&case.record.prd_id)
         .unwrap()
         .unwrap();
     assert_eq!(persisted.status, ClosingReviewStatus::NotReviewed);
     assert!(persisted.reason.as_deref().unwrap().contains("R002"));
 
-    let notices = inspect_doctor_notices(&state_dir, now.checked_add_secs(5).unwrap()).unwrap();
+    let notices =
+        inspect_doctor_notices(case.store.state_dir(), now.checked_add_secs(5).unwrap()).unwrap();
     assert_eq!(
         notices
             .iter()
@@ -1129,13 +847,9 @@ fn t003_requirement_met_without_passing_test_is_not_shown_and_not_met_counted_se
     ) {
         return;
     }
-    let dir = tempfile::tempdir().unwrap();
-    let (repo, _state_dir, store, review, ws) = setup_repo_and_workspace(dir.path(), FOUR_REQ_PRD);
+    let case = Review::new(4);
 
-    let stub_bin = dir.path().join("bin");
-    fs::create_dir_all(&stub_bin).unwrap();
-    write_stub_executable(
-        &stub_bin,
+    let path_override = case.stub(
         "cargo",
         r#"
 if printf '%s' "$*" | grep -q 'req_pass'; then
@@ -1148,9 +862,6 @@ echo "test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered
 exit 101
 "#,
     );
-    let path_override =
-        std::env::join_paths([stub_bin.as_path(), Path::new("/usr/bin"), Path::new("/bin")])
-            .unwrap();
 
     let report = r#"{
   "requirements": [
@@ -1162,22 +873,7 @@ exit 101
   "findings": []
 }"#;
 
-    let actor = ActorId::new("closing-verifier").unwrap();
-    let v = verify_closing_report(
-        &store,
-        &repo,
-        &ws,
-        &review,
-        report,
-        &ClosingVerificationConfig {
-            timeout_secs: 15,
-            low_priority: false,
-            path_override: Some(path_override),
-        },
-        &actor,
-        Timestamp::now(),
-    )
-    .unwrap();
+    let v = case.verify(report, Some(path_override)).unwrap();
 
     assert!(v.accepted);
     assert_eq!(v.shown_requirements_count, 1);
@@ -1185,7 +881,7 @@ exit 101
     assert_eq!(v.reported_not_met_count, 1);
     assert_eq!(v.broken_requirements_count, 0);
 
-    let by_id: BTreeMap<&str, ClosingRequirementStatus> = v
+    let by_id: std::collections::BTreeMap<&str, ClosingRequirementStatus> = v
         .requirement_results
         .iter()
         .map(|r| (r.requirement_id.as_str(), r.status))
@@ -1196,8 +892,13 @@ exit 101
     assert_eq!(by_id["R004"], ClosingRequirementStatus::ReportedNotMet);
 
     // No work (tasks) created by a bare "not_met" claim without a confirmed failing test.
-    let tasks = store.list_tasks().unwrap();
-    assert!(tasks.is_empty());
+    assert!(
+        case.store
+            .list_tasks()
+            .unwrap()
+            .iter()
+            .all(|task| !task.closing_review)
+    );
 }
 
 #[test]
@@ -1234,11 +935,10 @@ fn node_accepts_only_explicit_relative_files() {
 
 #[cfg(unix)]
 #[test]
-fn node_footers_and_two_run_confirmation() {
-    let dir = tempfile::tempdir().unwrap();
-    let (repo, _state_dir, store, review, ws) = setup_repo_and_workspace(dir.path(), FOUR_REQ_PRD);
+fn node_footers_count_executions_without_proving_identity() {
+    let case = Review::new(4);
 
-    let stub_bin = dir.path().join("bin");
+    let stub_bin = case.dir.path().join("bin");
     fs::create_dir_all(&stub_bin).unwrap();
     let marker = stub_bin.join("flaky_once.marker");
     write_stub_executable(
@@ -1279,29 +979,15 @@ esac
   ]
 }"#;
 
-    let v = verify_closing_report(
-        &store,
-        &repo,
-        &ws,
-        &review,
-        report,
-        &ClosingVerificationConfig {
-            timeout_secs: 15,
-            low_priority: false,
-            path_override: Some(path_override),
-        },
-        &ActorId::new("closing-verifier").unwrap(),
-        Timestamp::now(),
-    )
-    .unwrap();
+    let v = case.verify(report, Some(path_override)).unwrap();
 
     assert!(v.accepted);
     assert_eq!(v.review_status, ClosingReviewStatus::Completed);
     assert_eq!(v.shown_requirements_count, 1);
     assert_eq!(v.not_shown_requirements_count, 3);
-    assert_eq!((v.confirmed_count, v.unconfirmed_count), (1, 3));
+    assert_eq!((v.confirmed_count, v.unconfirmed_count), (0, 4));
     assert!(
-        v.findings[..3]
+        v.findings
             .iter()
             .all(|f| f.status == ClosingFindingStatus::Unconfirmed)
     );
@@ -1309,11 +995,17 @@ esac
     assert_eq!(v.findings[2].runs[0].outcome, CheckOutcomeKind::CheckFailed);
     assert_eq!(v.findings[2].runs[0].test_count, Some(2));
     assert!(marker.exists());
-    let confirmed = &v.findings[3];
-    assert_eq!(confirmed.status, ClosingFindingStatus::Confirmed);
-    assert_eq!(confirmed.runs.len(), 2);
+    let count_only = &v.findings[3];
     assert!(
-        confirmed
+        count_only
+            .status_reason
+            .as_deref()
+            .unwrap()
+            .contains("identify")
+    );
+    assert_eq!(count_only.runs.len(), 2);
+    assert!(
+        count_only
             .runs
             .iter()
             .all(|r| r.outcome == CheckOutcomeKind::CheckFailed && r.test_count == Some(2))
@@ -1327,10 +1019,11 @@ esac
             .iter()
             .all(|r| r.status == ClosingRequirementStatus::NotShown)
     );
-    let runs = store
+    let runs = case
+        .store
         .list_closing_finding_tests(
-            Some(review.review_id.as_str()),
-            Some(confirmed.finding_id.as_str()),
+            Some(case.record.review_id.as_str()),
+            Some(count_only.finding_id.as_str()),
         )
         .unwrap();
     assert_eq!(runs.len(), 2);

@@ -2,8 +2,8 @@
 
 use anvil_core::{
     ArtifactFormat, AssertionValue, MAX_ASSUMPTIONS, MAX_TITLE_BYTES, PrdDecisionError,
-    PrdDecisionKind, PrdErrorCode, PredicateOp, ReadinessSeverity, TaskClaimKind, TaskId,
-    TaskPriority, TaskType, apply_prd_decision_resolution, assess_behavioral_readiness,
+    PrdDecisionKind, PrdErrorCode, PrdParseError, PredicateOp, ReadinessSeverity, TaskClaimKind,
+    TaskId, TaskPriority, TaskType, apply_prd_decision_resolution, assess_behavioral_readiness,
     canonical_json_bytes, compute_material_sha256, extract_prd_decisions, parse_prd,
 };
 use proptest::prelude::*;
@@ -281,66 +281,49 @@ fn prd_parser_parses_full_valid_template_with_assumptions_claims_and_yaml_assert
     assert!(!canonical_bytes.is_empty());
 }
 
+#[track_caller]
+fn expect_prd_error(markdown: &str, expected: PrdErrorCode) -> PrdParseError {
+    let err = parse_prd(markdown).unwrap_err();
+    assert!(
+        err.diagnostics.iter().any(|d| d.code == expected),
+        "expected {expected:?}, got {err:?}"
+    );
+    err
+}
+
 #[test]
 fn prd_parser_rejects_missing_required_sections_and_unsafe_titles() {
-    // Missing H1
-    let no_h1 = "## Summary\nHello.\n\n## Goals\n- Do X.\n\n## Requirements\n- R001: X.\n";
-    let err = parse_prd(no_h1).unwrap_err();
-    assert!(
-        err.diagnostics
-            .iter()
-            .any(|d| d.code == PrdErrorCode::MissingRequiredSection)
-    );
-
-    // Missing Summary / Goals / Requirements
-    for missing in ["## Summary", "## Goals", "## Requirements"] {
-        let mut md = valid_prd_template("Test");
-        md = md.replace(missing, "## UnrelatedHeading");
-        let err = parse_prd(&md).unwrap_err();
-        assert!(
-            err.diagnostics
-                .iter()
-                .any(|d| d.code == PrdErrorCode::MissingRequiredSection),
-            "removing {missing} must yield MissingRequiredSection, got {err:?}"
+    // Only a root-level ATX heading can supply the title.
+    let required_sections = "## Summary\nOperator tool.\n\n## Goals\n- Allow checks.\n\n## Requirements\n- R001: Works.\n";
+    for heading in ["", "Project: Setext\n===============\n\n"] {
+        expect_prd_error(
+            &format!("{heading}{required_sections}"),
+            PrdErrorCode::MissingRequiredSection,
         );
     }
+    for missing in ["## Summary", "## Goals", "## Requirements"] {
+        let md = valid_prd_template("Test").replace(missing, "## UnrelatedHeading");
+        expect_prd_error(&md, PrdErrorCode::MissingRequiredSection);
+    }
 
-    // Oversized title (> 512 bytes) fails without echoing raw title bytes
     let big_title = "SECRET_TITLE_MARKER_".to_owned() + &"a".repeat(MAX_TITLE_BYTES);
-    let err = parse_prd(&valid_prd_template(&big_title)).unwrap_err();
-    assert!(
-        err.diagnostics
-            .iter()
-            .any(|d| d.code == PrdErrorCode::InvalidHeading)
+    let err = expect_prd_error(
+        &valid_prd_template(&big_title),
+        PrdErrorCode::InvalidHeading,
     );
-    assert!(
-        !err.to_string().contains("SECRET_TITLE_MARKER_"),
-        "error must never echo rejected title bytes"
-    );
+    assert!(!err.to_string().contains("SECRET_TITLE_MARKER_"));
 
-    // Bidi override and invisible format controls in title fail closed without echoing title bytes
     for unsafe_title in [
         "SENSITIVE_BIDI_\u{202E}txt",
         "SENSITIVE_ZWSP_\u{200B}txt",
         "SENSITIVE_BOM_\u{FEFF}txt",
     ] {
-        let err = parse_prd(&valid_prd_template(unsafe_title)).unwrap_err();
-        assert!(
-            err.diagnostics
-                .iter()
-                .any(|d| d.code == PrdErrorCode::UnsafeControlChar)
+        let err = expect_prd_error(
+            &valid_prd_template(unsafe_title),
+            PrdErrorCode::UnsafeControlChar,
         );
         assert!(!err.to_string().contains("SENSITIVE_"));
     }
-
-    // Setext H1 heading MUST NOT satisfy root-level ATX H1 requirement
-    let setext_h1 = "Project: Setext\n===============\n\n## Summary\nOperator tool.\n\n## Goals\n- Allow checks.\n\n## Requirements\n- R001: Works.\n";
-    let err = parse_prd(setext_h1).unwrap_err();
-    assert!(
-        err.diagnostics
-            .iter()
-            .any(|d| d.code == PrdErrorCode::MissingRequiredSection)
-    );
 
     // Multi-byte UTF-8 / emoji across byte 8 of bare H1 (and ZWJ emoji) MUST parse safely
     for safe_h1 in [
@@ -364,84 +347,34 @@ fn prd_parser_rejects_missing_required_sections_and_unsafe_titles() {
 
 #[test]
 fn prd_parser_rejects_suffixed_malformed_duplicate_ids_and_unknown_refs() {
-    // Suffixed requirement ID R003a MUST be rejected
-    let suffixed = valid_prd_template("Test").replace("- R003:", "- R003a:");
-    let err = parse_prd(&suffixed).unwrap_err();
-    assert!(
-        err.diagnostics
-            .iter()
-            .any(|d| d.code == PrdErrorCode::InvalidId)
-    );
-
-    // Duplicate requirement ID R001
-    let dup_req = valid_prd_template("Test").replace("- R002:", "- R001:");
-    let err = parse_prd(&dup_req).unwrap_err();
-    assert!(
-        err.diagnostics
-            .iter()
-            .any(|d| d.code == PrdErrorCode::DuplicateId)
-    );
-
-    // Unknown requirement reference in Feature
-    let unknown_feat_req = valid_prd_template("Test").replace(
-        "**Requirements:** R001, R002, R003",
-        "**Requirements:** R001, R999",
-    );
-    let err = parse_prd(&unknown_feat_req).unwrap_err();
-    assert!(
-        err.diagnostics
-            .iter()
-            .any(|d| d.code == PrdErrorCode::UnknownReference)
-    );
-
-    // Unknown requirement reference in Assumption
-    let unknown_assump_req = valid_prd_template("Test").replace(
-        "**Requirements:** R001, R002\n",
-        "**Requirements:** R001, R888\n",
-    );
-    let err = parse_prd(&unknown_assump_req).unwrap_err();
-    assert!(
-        err.diagnostics
-            .iter()
-            .any(|d| d.code == PrdErrorCode::UnknownReference)
-    );
-
-    // Suffixed TaskId T001a
-    let bad_task_id = valid_prd_template("Test").replace("### T001.1:", "### T001a:");
-    let err = parse_prd(&bad_task_id).unwrap_err();
-    assert!(
-        err.diagnostics
-            .iter()
-            .any(|d| d.code == PrdErrorCode::InvalidId)
-    );
-
-    // Unknown feature on task
-    let bad_feat = valid_prd_template("Test").replace("**Feature:** F002", "**Feature:** F999");
-    let err = parse_prd(&bad_feat).unwrap_err();
-    assert!(
-        err.diagnostics
-            .iter()
-            .any(|d| d.code == PrdErrorCode::UnknownReference)
-    );
-
-    // Short assumption ID A01 MUST be rejected (strict A<3..=31 digits>)
-    let short_assump = valid_prd_template("Test").replace("### A001:", "### A01:");
-    let err = parse_prd(&short_assump).unwrap_err();
-    assert!(
-        err.diagnostics
-            .iter()
-            .any(|d| d.code == PrdErrorCode::InvalidId)
-    );
-
-    // Self-dependency on task
-    let self_dep =
-        valid_prd_template("Test").replace("**Dependencies:** T001", "**Dependencies:** T001.1");
-    let err = parse_prd(&self_dep).unwrap_err();
-    assert!(
-        err.diagnostics
-            .iter()
-            .any(|d| d.code == PrdErrorCode::SelfDependency)
-    );
+    use PrdErrorCode::{DuplicateId, InvalidId, SelfDependency, UnknownReference};
+    let valid = valid_prd_template("Test");
+    for (before, after, expected) in [
+        ("- R003:", "- R003a:", InvalidId),
+        ("- R002:", "- R001:", DuplicateId),
+        (
+            "**Requirements:** R001, R002, R003",
+            "**Requirements:** R001, R999",
+            UnknownReference,
+        ),
+        (
+            "**Requirements:** R001, R002\n",
+            "**Requirements:** R001, R888\n",
+            UnknownReference,
+        ),
+        ("### T001.1:", "### T001a:", InvalidId),
+        ("**Feature:** F002", "**Feature:** F999", UnknownReference),
+        ("### A001:", "### A01:", InvalidId),
+        (
+            "**Dependencies:** T001",
+            "**Dependencies:** T001.1",
+            SelfDependency,
+        ),
+    ] {
+        let invalid = valid.replace(before, after);
+        assert_ne!(invalid, valid, "fixture missing {before}");
+        expect_prd_error(&invalid, expected);
+    }
 }
 
 #[test]
@@ -451,24 +384,14 @@ fn prd_parser_enforces_single_line_assumptions_and_bounds() {
         "**Rationale:** Bounding input size keeps parsing linear-time and safe for untrusted local files.",
         "**Rationale:** Bounding input size keeps parsing linear-time\nand wrapped onto a second line.",
     );
-    let err = parse_prd(&wrapped).unwrap_err();
-    assert!(
-        err.diagnostics
-            .iter()
-            .any(|d| d.code == PrdErrorCode::MalformedAssumption)
-    );
+    expect_prd_error(&wrapped, PrdErrorCode::MalformedAssumption);
 
     // Missing rationale MUST fail
     let no_rationale = valid_prd_template("Test").replace(
         "**Rationale:** Zero network calls guarantee reproducible verification across machines.",
         "",
     );
-    let err = parse_prd(&no_rationale).unwrap_err();
-    assert!(
-        err.diagnostics
-            .iter()
-            .any(|d| d.code == PrdErrorCode::MalformedAssumption)
-    );
+    expect_prd_error(&no_rationale, PrdErrorCode::MalformedAssumption);
 
     // Exceeding MAX_ASSUMPTIONS (100) MUST fail with bounded diagnostics
     let mut many = String::from(
@@ -479,12 +402,7 @@ fn prd_parser_enforces_single_line_assumptions_and_bounds() {
             "### A{i:03}: Premise {i}.\n\n**Rationale:** Bounded premise.\n\n"
         ));
     }
-    let err = parse_prd(&many).unwrap_err();
-    assert!(
-        err.diagnostics
-            .iter()
-            .any(|d| d.code == PrdErrorCode::MalformedAssumption)
-    );
+    expect_prd_error(&many, PrdErrorCode::MalformedAssumption);
 }
 
 fn prd_with_assertion_yaml(yaml: &str) -> String {
@@ -533,53 +451,14 @@ fn prd_parser_validates_claims_and_rejects_malformed_or_hostile_yaml_assertions(
         "**Claims:** bench_done (measurement: model-x)",
         "**Claims:** bench_done (bogus_kind: nope)",
     );
-    let err = parse_prd(&bad_claim).unwrap_err();
-    assert!(
-        err.diagnostics
-            .iter()
-            .any(|d| d.code == PrdErrorCode::MalformedField)
-    );
+    expect_prd_error(&bad_claim, PrdErrorCode::MalformedField);
 
     // Claims declared AFTER Artifact assertions MUST still cross-reference cleanly
-    let reordered = r#"# Project: Reordered
-
-## Summary
-
-Operators verify contracts.
-
-## Goals
-
-- Allow flexible task field order.
-
-## Requirements
-
-- R001: Parse flexible task fields.
-
-## Features
-
-### F001: Contracts
-
-**Requirements:** R001
-
-## Tasks
-
-### T001: Check order
-
-**Feature:** F001
-**Artifact assertions:**
-
-```yaml
-- artifact: report.json
-  claim: late_claim
-  assertions:
-    - path: status
-      op: equals
-      value: null
-```
-
-**Claims:** late_claim (generic)
-"#;
-    let parsed_reordered = parse_prd(reordered).expect("claims after assertions must resolve");
+    let mut reordered = prd_with_assertion_yaml(
+        "- artifact: report.json\n  claim: late_claim\n  assertions:\n    - path: status\n      op: equals\n      value: null",
+    ).replace("**Claims:** bench_done (measurement: model-x)\n", "");
+    reordered.push_str("\n**Claims:** late_claim (generic)\n");
+    let parsed_reordered = parse_prd(&reordered).expect("claims after assertions must resolve");
     assert_eq!(
         parsed_reordered.tasks[0].artifact_assertions[0].assertions[0].value,
         Some(AssertionValue::Null)
@@ -587,31 +466,16 @@ Operators verify contracts.
 
     // Undeclared claim reference in ArtifactAssertion MUST fail with UnknownReference
     let unknown_claim = prd_with_assertion_yaml("- artifact: out.json\n  claim: undeclared_claim");
-    let err = parse_prd(&unknown_claim).unwrap_err();
-    assert!(
-        err.diagnostics
-            .iter()
-            .any(|d| d.code == PrdErrorCode::UnknownReference)
-    );
+    expect_prd_error(&unknown_claim, PrdErrorCode::UnknownReference);
 
     // Missing fence after **Artifact assertions:**
     let no_fence = prd_with_assertion_yaml("- artifact: out.json")
         .replace("```yaml\n- artifact: out.json\n```", "- not a yaml fence");
-    let err = parse_prd(&no_fence).unwrap_err();
-    assert!(
-        err.diagnostics
-            .iter()
-            .any(|d| d.code == PrdErrorCode::MalformedYamlBlock)
-    );
+    expect_prd_error(&no_fence, PrdErrorCode::MalformedYamlBlock);
 
     // Unclosed YAML fence
     let unclosed = prd_with_assertion_yaml("- artifact: out.json").replace("\n```\n", "\n");
-    let err = parse_prd(&unclosed).unwrap_err();
-    assert!(
-        err.diagnostics
-            .iter()
-            .any(|d| d.code == PrdErrorCode::MalformedYamlBlock)
-    );
+    expect_prd_error(&unclosed, PrdErrorCode::MalformedYamlBlock);
 
     // Hostile & malformed YAML payloads MUST fail closed with MalformedYamlBlock
     let hostile_yaml_cases: &[(&str, &str)] = &[
@@ -690,20 +554,16 @@ Operators verify contracts.
 
     // Deep YAML nesting bomb (>16 levels) MUST be rejected
     let nested_bomb = format!("{}{}", "[".repeat(24), "]".repeat(24));
-    let err = parse_prd(&prd_with_assertion_yaml(&nested_bomb)).unwrap_err();
-    assert!(
-        err.diagnostics
-            .iter()
-            .any(|d| d.code == PrdErrorCode::MalformedYamlBlock)
+    expect_prd_error(
+        &prd_with_assertion_yaml(&nested_bomb),
+        PrdErrorCode::MalformedYamlBlock,
     );
 
     // YAML errors MUST NOT echo multi-line raw snippets (with_snippet = false)
     let bad_yaml = "- artifact: out.json\n  SECRET_YAML_SNIPPET_MARKER: [unclosed";
-    let err = parse_prd(&prd_with_assertion_yaml(bad_yaml)).unwrap_err();
-    assert!(
-        err.diagnostics
-            .iter()
-            .any(|d| d.code == PrdErrorCode::MalformedYamlBlock)
+    let err = expect_prd_error(
+        &prd_with_assertion_yaml(bad_yaml),
+        PrdErrorCode::MalformedYamlBlock,
     );
     assert!(
         !err.to_string().contains("SECRET_YAML_SNIPPET_MARKER"),
@@ -715,23 +575,13 @@ Operators verify contracts.
         "**Priority:** high",
         "**Priority:** high\n**Priority:** low",
     );
-    let err = parse_prd(&dup_priority).unwrap_err();
-    assert!(
-        err.diagnostics
-            .iter()
-            .any(|d| d.code == PrdErrorCode::MalformedField)
-    );
+    expect_prd_error(&dup_priority, PrdErrorCode::MalformedField);
 
     let dup_claim = prd_with_assertion_yaml("- artifact: out.json\n  claim: bench_done").replace(
         "**Claims:** bench_done (measurement: model-x)",
         "**Claims:** bench_done (measurement), bench_done (generic)",
     );
-    let err = parse_prd(&dup_claim).unwrap_err();
-    assert!(
-        err.diagnostics
-            .iter()
-            .any(|d| d.code == PrdErrorCode::DuplicateId)
-    );
+    expect_prd_error(&dup_claim, PrdErrorCode::DuplicateId);
 }
 
 #[test]
@@ -741,114 +591,21 @@ fn prd_parser_closes_silent_overwrites_unlabelled_sections_and_likely_file_edges
         "**Requirements:** R001, R002, R003",
         "**Requirements:** R001, R002\n**Requirements:** R003",
     );
-    let err = parse_prd(&dup_feat_req).unwrap_err();
-    assert!(
-        err.diagnostics
-            .iter()
-            .any(|d| d.code == PrdErrorCode::MalformedField)
+    expect_prd_error(&dup_feat_req, PrdErrorCode::MalformedField);
+
+    let tag_only_release = LEAN_SPEC.replace("## Goals", "## Release\n\n**Tag:** v0.2\n\n## Goals");
+    for invalid in [
+        tag_only_release,
+        format!("{LEAN_SPEC}\n## Features\n\n- Not a heading feature\n"),
+        format!("{LEAN_SPEC}\n## Tasks\n\n- Not a heading task\n"),
+    ] {
+        expect_prd_error(&invalid, PrdErrorCode::MalformedField);
+    }
+
+    let comment_only = format!(
+        "{LEAN_SPEC}\n## Features\n\n<!-- Planned later -->\n\n## Tasks\n\n<!-- No hand-authored tasks yet -->\n"
     );
-
-    // ## Release with **Tag:** but no **Version:** MUST fail closed
-    let tag_only_release = r#"# Project: Tag Only
-
-## Summary
-
-Operator CLI.
-
-## Release
-
-**Tag:** v0.2
-
-## Goals
-
-- Parse safely.
-
-## Requirements
-
-- R001: Reject incomplete release metadata.
-"#;
-    let err = parse_prd(tag_only_release).unwrap_err();
-    assert!(
-        err.diagnostics
-            .iter()
-            .any(|d| d.code == PrdErrorCode::MalformedField)
-    );
-
-    // Unlabelled non-empty content in ## Features or ## Tasks MUST fail closed
-    let bullet_only_features = r#"# Project: Bullet Features
-
-## Summary
-
-Operator CLI.
-
-## Goals
-
-- Parse safely.
-
-## Requirements
-
-- R001: Reject unlabelled feature bullets.
-
-## Features
-
-- Not a heading feature
-"#;
-    let err = parse_prd(bullet_only_features).unwrap_err();
-    assert!(
-        err.diagnostics
-            .iter()
-            .any(|d| d.code == PrdErrorCode::MalformedField)
-    );
-
-    let bullet_only_tasks = r#"# Project: Bullet Tasks
-
-## Summary
-
-Operator CLI.
-
-## Goals
-
-- Parse safely.
-
-## Requirements
-
-- R001: Reject unlabelled task bullets.
-
-## Tasks
-
-- Not a heading task
-"#;
-    let err = parse_prd(bullet_only_tasks).unwrap_err();
-    assert!(
-        err.diagnostics
-            .iter()
-            .any(|d| d.code == PrdErrorCode::MalformedField)
-    );
-
-    // HTML-comment-only ## Features and ## Tasks sections remain valid empty lists
-    let comment_only = r#"# Project: Comment Sections
-
-## Summary
-
-Operator CLI.
-
-## Goals
-
-- Parse safely.
-
-## Requirements
-
-- R001: Empty comment-only sections are valid.
-
-## Features
-
-<!-- Planned later -->
-
-## Tasks
-
-<!-- No hand-authored tasks yet -->
-"#;
-    let parsed = parse_prd(comment_only).expect("comment-only Features/Tasks must parse empty");
+    let parsed = parse_prd(&comment_only).expect("comment-only Features/Tasks must parse empty");
     assert!(parsed.features.is_empty());
     assert!(parsed.tasks.is_empty());
 
@@ -874,6 +631,42 @@ Operator CLI.
             "expected MalformedField for likely file '{bad_likely}', got {err:?}"
         );
     }
+}
+
+#[test]
+fn release_fields_reject_empty_values_and_later_overwrites() {
+    let release = |fields: &str| format!("{LEAN_SPEC}\n## Release\n\n{fields}\n");
+    let parsed = parse_prd(&release("**Tag:** v2\n**Version:** 2.0")).unwrap();
+    let metadata = parsed.release.unwrap();
+    assert_eq!(metadata.version, "2.0");
+    assert_eq!(metadata.tag.as_deref(), Some("v2"));
+
+    for field in ["Tag", "Version"] {
+        let source = release(&format!("**{field}:**\n**{field}:** v2"));
+        let err = expect_prd_error(&source, PrdErrorCode::MalformedField);
+        let first_line = source.lines().count() - 1;
+        for (line, text) in [
+            (first_line, "cannot be empty"),
+            (first_line + 1, "Duplicate"),
+        ] {
+            assert!(
+                err.diagnostics.iter().any(|diag| {
+                    diag.line == line && diag.message.contains(field) && diag.message.contains(text)
+                }),
+                "{err:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn fenced_metadata_remains_prose_across_blank_lines_and_shorter_delimiters() {
+    let quoted = "~~~~yaml\n**Release:** v3\n\n~~~\n**Depends on PRDs:** ignored\n~~~~";
+    let source = LEAN_SPEC.replace("Operators edit specs.", quoted);
+    let parsed = parse_prd(&source).unwrap();
+    assert_eq!(parsed.summary, quoted);
+    assert!(parsed.release.is_none());
+    assert!(parsed.prerequisites.is_empty());
 }
 
 #[test]
@@ -2156,9 +1949,9 @@ fn t001_wrapped_bullets_nested_bullets_and_fenced_blocks_preserve_full_text() {
 
 #[test]
 fn t007_malformed_labels_are_rejected_with_line_number_and_expected_format_without_renumbering() {
-    // 1. Malformed requirement label `RX2:`
-    let bad_req = "\
-# Project: Bad Req Label
+    // The first requirement is on line 13 and the first section item is on line 17.
+    const PREFIX: &str = "\
+# Project: Label validation
 
 ## Summary
 
@@ -2170,140 +1963,52 @@ Validate labels.
 
 ## Requirements
 
-- RX2: This must fail with line 13 and expected format.
 ";
-    let err = parse_prd(bad_req).unwrap_err();
-    assert!(
-        err.diagnostics.iter().any(|d| {
-            d.code == PrdErrorCode::InvalidId
-                && d.line == 13
-                && d.message.contains("RX2")
-                && d.message.contains("R<digits>")
-        }),
-        "expected InvalidId at line 13 for RX2:, got: {:?}",
-        err.diagnostics
+    let section = format!("{PREFIX}- R001: Keep strict IDs.\n\n");
+    for (markdown, line, label, expected) in [
+        (
+            format!("{PREFIX}- RX2: Invalid label.\n"),
+            13,
+            "RX2",
+            "R<digits>",
+        ),
+        (
+            format!("{section}## Tasks\n\n### Task 2: Invalid heading\n"),
+            17,
+            "Task 2",
+            "T<3-9 digits>",
+        ),
+        (
+            format!("{section}## Tasks\n\nTask 2: Invalid preamble.\n\n### T001: Valid task\n"),
+            17,
+            "Task 2",
+            "### T<3-9 digits>",
+        ),
+        (
+            format!(
+                "{section}## Features\n\nFeature 2: Invalid preamble.\n\n### F001: Valid feature\n\n**Requirements:** R001\n"
+            ),
+            17,
+            "Feature 2",
+            "### F<3+ digits>",
+        ),
+    ] {
+        let err = parse_prd(&markdown).unwrap_err();
+        assert!(
+            err.diagnostics.iter().any(|d| {
+                d.code == PrdErrorCode::InvalidId
+                    && d.line == line
+                    && d.message.contains(label)
+                    && d.message.contains(expected)
+            }),
+            "expected InvalidId at line {line} for {label}, got {err:?}"
+        );
+    }
+
+    let prose_req = format!(
+        "{PREFIX}- Retry: Back off exponentially on transient errors.\n- Runtime: Bound command execution duration.\n"
     );
-
-    // 2. Malformed task heading `### Task 2: ...`
-    let bad_task_heading = "\
-# Project: Bad Task Heading
-
-## Summary
-
-Validate labels.
-
-## Goals
-
-- Reject malformed labels.
-
-## Requirements
-
-- R001: Keep strict IDs.
-
-## Tasks
-
-### Task 2: Must be rejected without renumbering
-";
-    let err = parse_prd(bad_task_heading).unwrap_err();
-    assert!(
-        err.diagnostics.iter().any(|d| {
-            d.code == PrdErrorCode::InvalidId
-                && d.line == 17
-                && d.message.contains("Task 2")
-                && d.message.contains("T<3-9 digits>")
-        }),
-        "expected InvalidId at line 17 for '### Task 2:', got: {:?}",
-        err.diagnostics
-    );
-
-    // 3. Malformed task label in preamble (`Task 2: ...` without `###`)
-    let bad_task_preamble = "\
-# Project: Bad Task Preamble
-
-## Summary
-
-Validate labels.
-
-## Goals
-
-- Reject malformed labels.
-
-## Requirements
-
-- R001: Keep strict IDs.
-
-## Tasks
-
-Task 2: Must also be rejected with exact line number.
-
-### T001: Valid task
-";
-    let err = parse_prd(bad_task_preamble).unwrap_err();
-    assert!(
-        err.diagnostics.iter().any(|d| {
-            d.code == PrdErrorCode::InvalidId
-                && d.line == 17
-                && d.message.contains("Task 2")
-                && d.message.contains("### T<3-9 digits>")
-        }),
-        "expected InvalidId at line 17 for preamble 'Task 2:', got: {:?}",
-        err.diagnostics
-    );
-
-    // 4. Malformed feature label in preamble (`Feature 2: ...`)
-    let bad_feature_preamble = "\
-# Project: Bad Feature Preamble
-
-## Summary
-
-Validate labels.
-
-## Goals
-
-- Reject malformed labels.
-
-## Requirements
-
-- R001: Keep strict IDs.
-
-## Features
-
-Feature 2: Must be rejected with line 17.
-
-### F001: Valid feature
-
-**Requirements:** R001
-";
-    let err = parse_prd(bad_feature_preamble).unwrap_err();
-    assert!(
-        err.diagnostics.iter().any(|d| {
-            d.code == PrdErrorCode::InvalidId
-                && d.line == 17
-                && d.message.contains("Feature 2")
-                && d.message.contains("### F<3+ digits>")
-        }),
-        "expected InvalidId at line 17 for preamble 'Feature 2:', got: {:?}",
-        err.diagnostics
-    );
-
-    // 5. Genuine prose prefixes in Requirements (`Retry: ...`, `Runtime: ...`) remain valid
-    let prose_req = "\
-# Project: Prose Prefix
-
-## Summary
-
-Allow non-ID prose prefixes.
-
-## Goals
-
-- Keep prose requirements working.
-
-## Requirements
-
-- Retry: Back off exponentially on transient errors.
-- Runtime: Bound command execution duration.
-";
-    let parsed = parse_prd(prose_req).expect("prose prefixes without digits must parse cleanly");
+    let parsed = parse_prd(&prose_req).expect("prose prefixes without digits must parse cleanly");
     assert_eq!(parsed.requirements.len(), 2);
     assert_eq!(parsed.requirements[0].id, "R001");
     assert_eq!(parsed.requirements[1].id, "R002");
@@ -2678,16 +2383,12 @@ fn r2_f1_prd_json_encoded_len_matches_canonical_json_and_enforces_ingest_ceiling
          - R001: Keep encoded size within event ceiling.\n\n\
          ## Appendix\n\n",
     );
-    // Each `"` encodes as `\"` (2 bytes), so ~2.65 MiB raw -> ~5.3 MiB encoded > MAX_PRD_ENCODED_JSON_BYTES.
-    while prd_json_encoded_len(&heavy) <= MAX_PRD_ENCODED_JSON_BYTES {
-        heavy.push_str(&"\"".repeat(4096));
-        heavy.push('\n');
-    }
-    assert!(
-        heavy.len() < MAX_PRD_BYTES,
-        "test fixture must be under MAX_PRD_BYTES raw ({})",
-        heavy.len()
-    );
+    // Each quote and newline costs two encoded bytes. Build the over-limit
+    // document in one pass instead of re-scanning its entire prefix per chunk.
+    let chunk = "\"".repeat(4096) + "\n";
+    let remaining = MAX_PRD_ENCODED_JSON_BYTES - prd_json_encoded_len(&heavy);
+    heavy.push_str(&chunk.repeat(remaining / (chunk.len() * 2) + 1));
+    assert!(heavy.len() < MAX_PRD_BYTES);
     assert!(prd_json_encoded_len(&heavy) > MAX_PRD_ENCODED_JSON_BYTES);
 
     let err = parse_prd(&heavy).unwrap_err();
@@ -2703,140 +2404,56 @@ fn r2_f1_prd_json_encoded_len_matches_canonical_json_and_enforces_ingest_ceiling
 fn gap_new_18_prd_prerequisites_header_and_section_equivalent() {
     use anvil_core::{PrdId, parse_prd_for_id, validate_prd_prerequisites};
 
-    let header_md = "\
-# Project: Checkout Cutover
-
-**Depends on PRDs:** v0.5-foundation, `PRD-v0.5.1-auth`, PRD-v0.5-foundation
-
-## Summary
-
-Roll out the new checkout flow after foundation and auth land.
-
-## Goals
-
-- Cut over checkout cleanly.
-
-## Requirements
-
-- R001: Require foundation and auth prerequisites before rollout.
-";
-    let section_md = "\
-# Project: Checkout Cutover
-
-## Summary
-
-Roll out the new checkout flow after foundation and auth land.
-
-## Prerequisites
-
-- `v0.5-foundation`
-- PRD-v0.5.1-auth
-- v0.5-foundation
-
-## Goals
-
-- Cut over checkout cleanly.
-
-## Requirements
-
-- R001: Require foundation and auth prerequisites before rollout.
-";
-    let summary_md = "\
-# Project: Checkout Cutover
-
-## Summary
-
-**Depends on PRDs:** PRD-v0.5-foundation, v0.5.1-auth
-Roll out the new checkout flow after foundation and auth land.
-
-## Goals
-
-- Cut over checkout cleanly.
-
-## Requirements
-
-- R001: Require foundation and auth prerequisites before rollout.
-";
-
-    let parsed_header = parse_prd(header_md).unwrap();
-    let parsed_section = parse_prd(section_md).unwrap();
-    let parsed_summary = parse_prd(summary_md).unwrap();
-
+    let summary = "Roll out the new checkout flow after foundation and auth land.";
+    let base = format!(
+        "# Project: Checkout Cutover\n\n\
+         ## Summary\n\n{summary}\n\n\
+         ## Goals\n\n- Cut over checkout cleanly.\n\n\
+         ## Requirements\n\n- R001: Require foundation and auth prerequisites before rollout.\n"
+    );
+    let with_header = |value: &str| {
+        base.replace(
+            "## Summary",
+            &format!("**Depends on PRDs:** {value}\n\n## Summary"),
+        )
+    };
+    let header_md = with_header("v0.5-foundation, `PRD-v0.5.1-auth`, PRD-v0.5-foundation");
+    let section_md = base.replace(
+        "## Goals",
+        "## Prerequisites\n\n- `v0.5-foundation`\n- PRD-v0.5.1-auth\n- v0.5-foundation\n\n## Goals",
+    );
+    let summary_md = base.replace(
+        summary,
+        &format!("**Depends on PRDs:** PRD-v0.5-foundation, v0.5.1-auth\n{summary}"),
+    );
     let expected = vec![
         PrdId::new("PRD-v0.5-foundation").unwrap(),
         PrdId::new("PRD-v0.5.1-auth").unwrap(),
     ];
-    assert_eq!(parsed_header.prerequisites, expected);
-    assert_eq!(parsed_section.prerequisites, expected);
-    assert_eq!(parsed_summary.prerequisites, expected);
-    assert!(
-        parsed_header.notices.is_empty(),
-        "header **Depends on PRDs:** must not emit unused preamble notices: {:?}",
-        parsed_header.notices
-    );
-    assert!(
-        parsed_section.notices.is_empty(),
-        "## Prerequisites must not emit unrecognized section notices: {:?}",
-        parsed_section.notices
-    );
-    assert_eq!(
-        parsed_summary.summary,
-        "Roll out the new checkout flow after foundation and auth land."
-    );
+    for source in [&header_md, &section_md, &summary_md] {
+        let parsed = parse_prd(source).unwrap();
+        assert_eq!(parsed.prerequisites, expected);
+        assert!(parsed.notices.is_empty(), "{:?}", parsed.notices);
+        assert_eq!(parsed.summary, summary);
+    }
 
-    // Explicit None / empty declarations produce empty prerequisites and omit the JSON key.
-    let none_md = "\
-# Project: Standalone
-
-**Depends on PRDs:** None
-
-## Summary
-
-Standalone PRD with no prerequisites.
-
-## Goals
-
-- Ship independently.
-
-## Requirements
-
-- R001: Stay backwards compatible.
-";
-    let parsed_none = parse_prd(none_md).unwrap();
-    assert!(parsed_none.prerequisites.is_empty());
-    let backtick_none_md =
-        none_md.replace("**Depends on PRDs:** None", "**Depends on PRDs:** `None`");
-    let parsed_backtick_none = parse_prd(&backtick_none_md).unwrap();
-    assert!(
-        parsed_backtick_none.prerequisites.is_empty(),
-        "backticked `None` must not parse as PRD-None: {:?}",
-        parsed_backtick_none.prerequisites
-    );
-    let serialized = serde_json::to_string(&parsed_none).unwrap();
-    assert!(
-        !serialized.contains("\"prerequisites\""),
-        "empty prerequisites must be omitted from ParsedPrd JSON: {serialized}"
-    );
+    for none in ["None", "`None`", ""] {
+        let parsed = parse_prd(&with_header(none)).unwrap();
+        assert!(
+            parsed.prerequisites.is_empty(),
+            "unexpected prerequisites for {none:?}"
+        );
+        assert!(
+            serde_json::to_value(parsed)
+                .unwrap()
+                .get("prerequisites")
+                .is_none()
+        );
+    }
 
     // Invalid PRD IDs fail offline with InvalidId naming the offending entry and 1-based line.
-    let bad_md = "\
-# Project: Bad Prereqs
-
-**Depends on PRDs:** v0..5-bad, ../escape, bad id
-
-## Summary
-
-Invalid prerequisites.
-
-## Goals
-
-- Reject malformed IDs offline.
-
-## Requirements
-
-- R001: Reject invalid prerequisite entries.
-";
-    let err = parse_prd(bad_md).unwrap_err();
+    let bad_md = with_header("v0..5-bad, ../escape, bad id");
+    let err = parse_prd(&bad_md).unwrap_err();
     assert_eq!(err.diagnostics.len(), 3);
     for (diag, needle) in err
         .diagnostics
@@ -2853,7 +2470,7 @@ Invalid prerequisites.
 
     // Self-dependency rejected offline by parse_prd_for_id / validate_prd_prerequisites.
     let self_id = PrdId::new("PRD-v0.5-foundation").unwrap();
-    let self_err = parse_prd_for_id(&self_id, header_md).unwrap_err();
+    let self_err = parse_prd_for_id(&self_id, &header_md).unwrap_err();
     assert_eq!(self_err.diagnostics.len(), 1);
     assert_eq!(self_err.diagnostics[0].code, PrdErrorCode::SelfDependency);
     assert!(

@@ -23,8 +23,7 @@ use std::env;
 use std::fs;
 use std::io::{ErrorKind as IoErrorKind, Read};
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::thread;
+use std::process::Command;
 use std::time::{Duration, Instant};
 
 use serde::de::DeserializeOwned;
@@ -36,6 +35,7 @@ use serde_saphyr::{DuplicateKeyPolicy, MergeKeyPolicy, NonFiniteFloatPolicy, Opt
 use crate::error::{ConfigError, YamlReferenceKind};
 use crate::ids::{HostId, ProjectId};
 use crate::redact::{contains_secret_literal, redact_text};
+use crate::verify::{CommandExecution, run_bounded_command};
 
 /// Hard maximum size in bytes for a single YAML configuration file (`128 KiB`).
 pub const MAX_CONFIG_BYTES: usize = 128 * 1024;
@@ -74,7 +74,8 @@ const MAX_SYMLINK_HOPS: usize = 40;
 const GIT_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const INITIAL_READ_CAPACITY_CAP: usize = 8 * 1024;
 
-const GIT_REDIRECTING_ENV: &[&str] = &[
+/// Repository, configuration and helper overrides removed from child Git commands.
+pub const GIT_REDIRECTING_ENV: &[&str] = &[
     "GIT_DIR",
     "GIT_WORK_TREE",
     "GIT_INDEX_FILE",
@@ -1501,14 +1502,13 @@ fn is_tracked_in_work_tree(root: &Path, relative_posix: &str) -> bool {
         .arg("--")
         .arg(&pathspec);
 
-    let Some((ls_code, _ls_stdout, ls_stderr)) = run_command_bounded(ls_cmd, GIT_PROBE_TIMEOUT)
-    else {
+    let Some(listing) = git_probe(ls_cmd, GIT_PROBE_TIMEOUT) else {
         return true; // fail closed on spawn error or timeout
     };
 
     let expected_unmatched = format!("error: pathspec '{pathspec}' did not match any file");
-    let stderr_text = String::from_utf8_lossy(&ls_stderr);
-    if ls_code != 1 || !stderr_text.contains(&expected_unmatched) {
+    let stderr_text = String::from_utf8_lossy(&listing.stderr);
+    if listing.exit_code != 1 || !stderr_text.contains(&expected_unmatched) {
         return true; // tracked or unverifiable
     }
 
@@ -1521,18 +1521,12 @@ fn is_tracked_in_work_tree(root: &Path, relative_posix: &str) -> bool {
         .arg("rev-parse")
         .arg("--git-dir");
 
-    let Some((own_code, _, _)) = run_command_bounded(own_cmd, GIT_PROBE_TIMEOUT) else {
-        return true;
-    };
-    own_code != 0
+    git_probe(own_cmd, GIT_PROBE_TIMEOUT).is_none_or(|output| output.exit_code != 0)
 }
 
 fn sanitized_git_command(cwd: &Path) -> Command {
     let mut cmd = Command::new("git");
     cmd.current_dir(cwd)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
         .env("LC_ALL", "C")
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_TERMINAL_PROMPT", "0");
@@ -1542,96 +1536,10 @@ fn sanitized_git_command(cwd: &Path) -> Command {
     cmd
 }
 
-fn terminate_probe_process_tree(child: &mut std::process::Child) {
-    #[cfg(unix)]
-    {
-        let pgid = format!("-{}", child.id());
-        #[allow(
-            clippy::let_underscore_must_use,
-            reason = "best-effort SIGKILL on probe process group that may already have exited"
-        )]
-        let _ = Command::new("kill")
-            .args(["-s", "KILL", "--", &pgid])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-    }
-    #[allow(
-        clippy::let_underscore_must_use,
-        reason = "best-effort kill on probe child that may already have exited"
-    )]
-    let _ = child.kill();
-}
-
-fn run_command_bounded(mut cmd: Command, timeout: Duration) -> Option<(i32, Vec<u8>, Vec<u8>)> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        cmd.process_group(0);
-    }
-
-    let mut child = cmd.spawn().ok()?;
-    let stdout_pipe = child.stdout.take();
-    let stderr_pipe = child.stderr.take();
-
-    let stdout_handle = stdout_pipe.map(|r| thread::spawn(move || read_capped(r, 64 * 1024)));
-    let stderr_handle = stderr_pipe.map(|r| thread::spawn(move || read_capped(r, 64 * 1024)));
-
-    let deadline = Instant::now() + timeout;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break Some(status),
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    terminate_probe_process_tree(&mut child);
-                    #[allow(
-                        clippy::let_underscore_must_use,
-                        reason = "best-effort reap of timed-out probe child before returning None"
-                    )]
-                    let _ = child.wait();
-                    break None;
-                }
-                thread::sleep(Duration::from_millis(5));
-            }
-            Err(_) => {
-                terminate_probe_process_tree(&mut child);
-                #[allow(
-                    clippy::let_underscore_must_use,
-                    reason = "best-effort reap of failed probe child before returning None"
-                )]
-                let _ = child.wait();
-                break None;
-            }
-        }
-    };
-
-    let stdout = stdout_handle
-        .and_then(|h| h.join().ok())
-        .unwrap_or_default();
-    let stderr = stderr_handle
-        .and_then(|h| h.join().ok())
-        .unwrap_or_default();
-
-    let code = status?.code()?;
-    Some((code, stdout, stderr))
-}
-
-fn read_capped<R: Read>(mut reader: R, max_bytes: usize) -> Vec<u8> {
-    let mut out = Vec::new();
-    let mut chunk = [0u8; 4096];
-    loop {
-        match reader.read(&mut chunk) {
-            Ok(0) | Err(_) => break,
-            Ok(n) => {
-                let remaining = max_bytes.saturating_sub(out.len());
-                if remaining > 0 {
-                    out.extend_from_slice(&chunk[..remaining.min(n)]);
-                }
-            }
-        }
-    }
-    out
+fn git_probe(cmd: Command, timeout: Duration) -> Option<CommandExecution> {
+    run_bounded_command(cmd, Instant::now() + timeout, 64 * 1024)
+        .ok()
+        .filter(|output| !output.timed_out && output.exit_code >= 0)
 }
 
 // ============================================================================
@@ -1707,4 +1615,15 @@ fn load_layers(
     };
 
     merge_config_layers(&global_layer, &project_layer, &opts.cli_overrides)
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn git_probe_deadline_also_bounds_pipes_after_the_leader_exits() {
+    let mut probe = Command::new("/bin/sh");
+    probe.args(["-c", "sleep 3 & exit 0"]);
+    let start = Instant::now();
+    let outcome = git_probe(probe, Duration::from_millis(250));
+    assert!(outcome.is_none(), "a probe with open pipes is incomplete");
+    assert!(start.elapsed() < Duration::from_secs(2));
 }
