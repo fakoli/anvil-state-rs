@@ -40,7 +40,11 @@ pub fn fixture() -> (tempfile::TempDir, Store) {
 }
 
 pub fn reviewed(store: &Store, source: &str) -> PrdView {
-    let id = PrdId::new("PRD-demo").unwrap();
+    reviewed_prd(store, "PRD-demo", source)
+}
+
+pub fn reviewed_prd(store: &Store, name: &str, source: &str) -> PrdView {
+    let id = PrdId::new(name).unwrap();
     store
         .sync_prd_bytes(
             id.clone(),

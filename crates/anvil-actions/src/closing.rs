@@ -6,6 +6,7 @@
 //! (`closing-waiter.state`) so closing never holds a task claim, never holds `runner.lock` across
 //! polling, and never blocks task checks or author commands (`R005`).
 
+pub(crate) mod attribution;
 mod fixtures;
 pub mod runner;
 
@@ -2288,41 +2289,11 @@ pub fn prepare_closing_review_folder(
             review.prd_id, approved_prd_md.revision, review.review_id, review.approved_revision
         )));
     }
-    let all_prds = ro.list_prds()?;
-    let all_tasks = ro.list_tasks()?;
-    let all_claims = ro.list_claims()?;
-    let all_check_results = ro.list_check_results(None)?;
-    let all_labels = ro.list_task_labels(None)?;
-    let all_landings = ro.list_task_landings(None)?;
-
-    let prd_tasks: Vec<_> = all_tasks
-        .iter()
-        .filter(|t| t.prd_id == review.prd_id && !t.unplanned)
-        .collect();
-    let prd_task_ids: BTreeSet<&TaskId> = prd_tasks.iter().map(|t| &t.task_id).collect();
-
-    let base_commit = resolve_closing_base_commit(
-        repo_dir,
-        integrated_commit,
-        review,
-        &all_claims,
-        &prd_task_ids,
-    );
-    let combined_diff = collect_combined_diff(repo_dir, base_commit.as_deref(), integrated_commit)?;
-    let context_md = build_closing_context_markdown(
-        &ro,
-        repo_dir,
-        review,
-        base_commit.as_deref(),
-        &prd_tasks,
-        &all_prds,
-        &all_tasks,
-        &all_claims,
-        &all_check_results,
-        &all_labels,
-        &all_landings,
-    )?;
-    let instructions_md = build_closing_instructions_markdown(review);
+    let mut scope = attribution::ReviewScope::resolve(store, repo_dir, review)?;
+    let combined_diff = scope.reviewer_diff();
+    let context_md = build_closing_context_markdown(&ro, review, &scope)?;
+    let instructions_md = build_closing_instructions_markdown(review, &scope);
+    let base_commit = scope.base;
 
     let paths = ClosingReviewPaths::for_state_dir(store.state_dir());
     ensure_private_dir(&paths.root_dir, "closing root")?;
@@ -2533,201 +2504,6 @@ pub(crate) fn is_git_ancestor(repo_dir: &Path, ancestor: &str, descendant: &str)
         .is_ok_and(|s| s.success())
 }
 
-fn git_merge_base(repo_dir: &Path, left: &str, right: &str) -> Option<String> {
-    if !is_full_hex_oid(left) || !is_full_hex_oid(right) {
-        return None;
-    }
-    let out = run_closing_git(repo_dir, &["merge-base", left, right], &[]).ok()?;
-    let trimmed = out.trim();
-    is_full_hex_oid(trimmed).then(|| trimmed.to_owned())
-}
-
-fn common_ancestor_of(repo_dir: &Path, commits: &[String]) -> Option<String> {
-    let mut iter = commits.iter();
-    let mut acc = iter.next()?.clone();
-    for cand in iter {
-        acc = git_merge_base(repo_dir, &acc, cand)?;
-    }
-    Some(acc)
-}
-
-fn resolve_closing_base_commit(
-    repo_dir: &Path,
-    integrated_commit: &str,
-    review: &ClosingReviewView,
-    all_claims: &[anvil_store::ClaimView],
-    prd_task_ids: &BTreeSet<&TaskId>,
-) -> Option<String> {
-    let mut candidates: Vec<String> = Vec::new();
-    for claim in all_claims {
-        if !prd_task_ids.contains(&claim.task_id) {
-            continue;
-        }
-        if let Some(ref ctx) = claim.git_context {
-            let base = ctx.base_sha.trim();
-            let start = ctx.start_sha.trim();
-            if is_git_ancestor(repo_dir, base, integrated_commit) && base != integrated_commit {
-                candidates.push(base.to_owned());
-            } else if is_git_ancestor(repo_dir, start, integrated_commit)
-                && start != integrated_commit
-            {
-                candidates.push(start.to_owned());
-            }
-        }
-    }
-    candidates.sort();
-    candidates.dedup();
-    if let Some(common) = common_ancestor_of(repo_dir, &candidates)
-        && is_git_ancestor(repo_dir, &common, integrated_commit)
-        && common != integrated_commit
-    {
-        return Some(common);
-    }
-
-    // Fallback: parent of the common ancestor of checked task commits that are ancestors of
-    // integrated_commit.
-    let mut task_commits: Vec<String> = review
-        .task_commits
-        .values()
-        .map(|c| c.trim())
-        .filter(|c| is_full_hex_oid(c) && is_git_ancestor(repo_dir, c, integrated_commit))
-        .map(ToOwned::to_owned)
-        .collect();
-    task_commits.sort();
-    task_commits.dedup();
-    if let Some(common) = common_ancestor_of(repo_dir, &task_commits) {
-        if task_commits.iter().any(|c| c == &common) {
-            if let Ok(parent) =
-                run_closing_git(repo_dir, &["rev-parse", &format!("{common}^")], &[])
-            {
-                let trimmed = parent.trim();
-                if is_full_hex_oid(trimmed)
-                    && is_git_ancestor(repo_dir, trimmed, integrated_commit)
-                    && trimmed != integrated_commit
-                {
-                    return Some(trimmed.to_owned());
-                }
-            }
-        } else if is_git_ancestor(repo_dir, &common, integrated_commit)
-            && common != integrated_commit
-        {
-            return Some(common);
-        }
-    }
-    None
-}
-
-fn collect_combined_diff(
-    repo_dir: &Path,
-    base_commit: Option<&str>,
-    integrated_commit: &str,
-) -> Result<String, Refusal> {
-    let raw = match base_commit {
-        Some(base) => {
-            let range = format!("{base}..{integrated_commit}");
-            run_closing_git(repo_dir, &["diff", "--stat", "--patch", &range], &[])?
-        }
-        None => run_closing_git(
-            repo_dir,
-            &["show", "--stat", "--patch", integrated_commit],
-            &[],
-        )?,
-    };
-    let redacted = redact_text(&raw);
-    if redacted.len() <= MAX_COMBINED_DIFF_BYTES {
-        return Ok(redacted);
-    }
-    let mut end = MAX_COMBINED_DIFF_BYTES;
-    while end > 0 && !redacted.is_char_boundary(end) {
-        end -= 1;
-    }
-    let mut truncated = redacted[..end].to_owned();
-    truncated.push_str(
-        "\n\n[TRUNCATED: combined diff exceeded 512 KiB; inspect checked-out files directly inside copy/]\n",
-    );
-    Ok(truncated)
-}
-
-fn list_commit_changed_files(
-    repo_dir: &Path,
-    from_exclusive: Option<&str>,
-    to_inclusive: &str,
-) -> Vec<String> {
-    let output = match from_exclusive {
-        Some(from) if is_full_hex_oid(from) && from != to_inclusive => {
-            let range = format!("{from}..{to_inclusive}");
-            run_closing_git(repo_dir, &["diff", "--name-only", &range], &[])
-        }
-        _ => run_closing_git(
-            repo_dir,
-            &[
-                "diff-tree",
-                "--no-commit-id",
-                "--name-only",
-                "--root",
-                "-m",
-                "--first-parent",
-                "-r",
-                to_inclusive,
-            ],
-            &[],
-        ),
-    };
-    let Ok(text) = output else {
-        return Vec::new();
-    };
-    let mut files: Vec<String> = text
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .map(ToOwned::to_owned)
-        .collect();
-    files.sort();
-    files.dedup();
-    files
-}
-
-fn list_unchecked_commits_between(
-    repo_dir: &Path,
-    checked_commit: &str,
-    integrated_commit: &str,
-    checked_set: &BTreeSet<String>,
-) -> Vec<String> {
-    if !is_full_hex_oid(checked_commit)
-        || !is_full_hex_oid(integrated_commit)
-        || checked_commit == integrated_commit
-        || !is_git_ancestor(repo_dir, checked_commit, integrated_commit)
-    {
-        return Vec::new();
-    }
-    let range = format!("{checked_commit}..{integrated_commit}");
-    let Ok(log) = run_closing_git(
-        repo_dir,
-        &[
-            "log",
-            "--no-merges",
-            "--format=%H %s",
-            &format!("-n{MAX_UNCHECKED_COMMITS_PER_TASK}"),
-            &range,
-        ],
-        &[],
-    ) else {
-        return Vec::new();
-    };
-    let mut commits = Vec::new();
-    for line in log.lines() {
-        let Some((sha, subject)) = line.split_once(' ') else {
-            continue;
-        };
-        if !checked_set.contains(sha) {
-            let short = &sha[..sha.len().min(12)];
-            let safe_subject = sanitize_notice_fallback_field(subject, 120);
-            commits.push(format!("{short} {safe_subject}"));
-        }
-    }
-    commits
-}
-
 fn file_matches_declared_plan(changed_path: &str, conflict_files: &[String]) -> bool {
     if conflict_files.is_empty() {
         return true;
@@ -2743,20 +2519,26 @@ fn file_matches_declared_plan(changed_path: &str, conflict_files: &[String]) -> 
     })
 }
 
-#[allow(clippy::too_many_arguments)]
 fn build_closing_context_markdown(
     ro: &ReadOnlyStore,
-    repo_dir: &Path,
     review: &ClosingReviewView,
-    base_commit: Option<&str>,
-    prd_tasks: &[&anvil_store::TaskView],
-    all_prds: &[anvil_store::PrdView],
-    all_tasks: &[anvil_store::TaskView],
-    all_claims: &[anvil_store::ClaimView],
-    all_check_results: &[anvil_store::CheckResultView],
-    all_labels: &[anvil_store::TaskLabelView],
-    all_landings: &[anvil_store::TaskLandingView],
+    scope: &attribution::ReviewScope,
 ) -> Result<String, Refusal> {
+    let all_prds = ro.list_prds()?;
+    let all_tasks = ro.list_tasks()?;
+    let all_claims: Vec<_> = ro
+        .list_claims()?
+        .into_iter()
+        .filter(|c| scope.claims.contains(&c.claim_id))
+        .collect();
+    let all_check_results = ro.list_check_results(None)?;
+    let all_labels = ro.list_task_labels(None)?;
+    let all_landings = &scope.landings;
+    let mut prd_tasks: Vec<_> = all_tasks
+        .iter()
+        .filter(|t| t.prd_id == review.prd_id && !t.unplanned && !t.closing_review)
+        .collect();
+    prd_tasks.sort_by_key(|task| &task.task_id);
     macro_rules! mdln {
         ($dst:expr) => {
             $dst.push('\n');
@@ -2781,14 +2563,14 @@ fn build_closing_context_markdown(
         "- **Integrated Commit:** `{}`",
         review.integrated_commit
     );
-    if let Some(base) = base_commit {
+    if let Some(base) = &scope.base {
         mdln!(md, "- **Base Commit:** `{base}`");
     }
     mdln!(md, "- **Result Key:** `{}`\n", review.result_key);
 
     let prd_task_ids: BTreeSet<&TaskId> = prd_tasks.iter().map(|t| &t.task_id).collect();
     let mut authors: BTreeSet<String> = BTreeSet::new();
-    for claim in all_claims {
+    for claim in &all_claims {
         if prd_task_ids.contains(&claim.task_id) {
             authors.insert(claim.holder.to_string());
         }
@@ -2810,21 +2592,9 @@ fn build_closing_context_markdown(
     }
 
     mdln!(md, "## Planned Tasks & Execution History\n");
-    let mut sorted_tasks: Vec<_> = prd_tasks.to_vec();
-    sorted_tasks.sort_by(|a, b| a.task_id.cmp(&b.task_id));
-
-    let mut all_prd_checked_commits: BTreeSet<String> =
-        review.task_commits.values().cloned().collect();
-    for chk in all_check_results {
-        if prd_task_ids.contains(&chk.task_id)
-            && chk.outcome.is_reusable_pass()
-            && let Some(ref c) = chk.commit_sha
-        {
-            all_prd_checked_commits.insert(c.clone());
-        }
-    }
-
-    for task in sorted_tasks {
+    md.push_str(&scope.reviewer_notes());
+    for task in prd_tasks {
+        let contribution = scope.tasks.get(&task.task_id);
         let safe_title = sanitize_notice_fallback_field(&task.title, 160);
         mdln!(
             md,
@@ -2840,39 +2610,53 @@ fn build_closing_context_markdown(
             .collect();
         let task_checks: Vec<_> = all_check_results
             .iter()
-            .filter(|c| c.task_id == task.task_id)
+            .filter(|c| c.task_id == task.task_id && c.event_seq < scope.selected_at)
             .collect();
         let task_labels: Vec<_> = all_labels
             .iter()
-            .filter(|l| l.task_id == task.task_id)
+            .filter(|l| l.task_id == task.task_id && l.seq < scope.selected_at)
             .collect();
         let task_landing = all_landings
             .iter()
             .rev()
             .find(|l| l.task_id == task.task_id);
-        let task_attempts = ro.list_evidence_attempts(&task.task_id, None)?;
+        let task_attempts: Vec<_> = ro
+            .list_evidence_attempts(&task.task_id, None)?
+            .into_iter()
+            .filter(|e| e.seq < scope.selected_at)
+            .collect();
 
-        let checked_commit = review
-            .task_commits
-            .get(&task.task_id)
-            .map(String::as_str)
-            .or(task_landing.and_then(|l| l.commit_sha.as_deref()));
-
-        if let Some(sha) = checked_commit {
+        if let Some(sha) = review.task_commits.get(&task.task_id) {
             mdln!(md, "- **Checked Commit:** `{sha}`");
         } else {
-            mdln!(md, "- **Checked Commit:** (none recorded)");
+            mdln!(md, "- **Checked Commit:** (not in this review)");
         }
-        if let Some(landing) = task_landing {
+        if let Some(id) = contribution.and_then(|info| info.claim.as_ref()) {
+            mdln!(md, "- **Contributing Claim:** `{id}`");
+        }
+        if let Some(sha) = contribution.and_then(|info| info.boundary.as_deref()) {
             mdln!(
                 md,
-                "- **Landing:** commit=`{}` manual=`{}` unchecked_commits=`{}`",
-                landing.commit_sha.as_deref().unwrap_or("none"),
-                landing.manual,
-                landing.unchecked_commits
+                "- **Landing:** commit=`{sha}` manual=`{}` unchecked_commits=`{}`",
+                task_landing.is_some_and(|l| l.manual),
+                task_landing.is_some_and(|l| l.unchecked_commits)
             );
         }
 
+        if let Some(info) = contribution {
+            if let (Some(parent), Some(landing)) = (&info.parent, &info.boundary) {
+                mdln!(
+                    md,
+                    "- **Attributed Landing:** parent=`{parent}` landing=`{landing}`"
+                );
+            }
+            if !info.files.is_empty() {
+                mdln!(md, "- **Contributing files:**");
+                for path in info.files.iter().take(MAX_OUT_OF_PLAN_FILES_PER_TASK) {
+                    mdln!(md, "  - `{}`", attribution::display_path(path));
+                }
+            }
+        }
         // Checks history
         let mut refusal_count: usize = 0;
         let mut retry_count: usize = 0;
@@ -2925,17 +2709,7 @@ fn build_closing_context_markdown(
             mdln!(md, "- **Labels:** {}", labels_str.join(", "));
         }
 
-        // Unchecked commits scoped to this task's own landing range (avoiding attributing
-        // subsequent tasks' commits in multi-task PRDs).
-        let task_landed_sha = task_landing
-            .and_then(|l| l.commit_sha.as_deref())
-            .filter(|s| is_full_hex_oid(s));
-        let unchecked = match (checked_commit, task_landed_sha) {
-            (Some(checked), Some(landed)) => {
-                list_unchecked_commits_between(repo_dir, checked, landed, &all_prd_checked_commits)
-            }
-            _ => Vec::new(),
-        };
+        let unchecked = contribution.map_or(&[][..], |info| info.unchecked.as_slice());
         let has_unchecked_flag = task_landing.is_some_and(|l| l.unchecked_commits)
             || task_labels.iter().any(|l| l.label.contains("unchecked"));
         if unchecked.is_empty() && !has_unchecked_flag {
@@ -2947,44 +2721,15 @@ fn build_closing_context_markdown(
                 unchecked.len(),
                 has_unchecked_flag
             );
-            for item in &unchecked {
+            for item in unchecked {
                 mdln!(md, "  - `{item}`");
             }
         }
 
-        // Files changed outside plan scoped strictly to this task's own commits.
-        let changed_files = match checked_commit {
-            Some(sha) if is_full_hex_oid(sha) => {
-                let claim_base = task_claims.iter().rev().find_map(|c| {
-                    c.git_context.as_ref().and_then(|g| {
-                        let base = g.base_sha.trim();
-                        let start = g.start_sha.trim();
-                        if is_git_ancestor(repo_dir, base, sha) && base != sha {
-                            Some(base)
-                        } else if is_git_ancestor(repo_dir, start, sha) && start != sha {
-                            Some(start)
-                        } else {
-                            None
-                        }
-                    })
-                });
-                let mut files = list_commit_changed_files(repo_dir, claim_base, sha);
-                if let Some(landed) = task_landed_sha
-                    && sha != landed
-                    && is_git_ancestor(repo_dir, sha, landed)
-                {
-                    files.extend(list_commit_changed_files(repo_dir, Some(sha), landed));
-                    files.sort();
-                    files.dedup();
-                }
-                files
-            }
-            _ => Vec::new(),
-        };
-        let outside_plan: Vec<String> = changed_files
+        let outside_plan: Vec<_> = contribution
             .into_iter()
-            .filter(|p| !file_matches_declared_plan(p, &task.conflict_files))
-            .take(MAX_OUT_OF_PLAN_FILES_PER_TASK)
+            .flat_map(|info| &info.files)
+            .filter(|path| !file_matches_declared_plan(path, &task.conflict_files))
             .collect();
         if outside_plan.is_empty() {
             mdln!(md, "- **Files Changed Outside Plan:** none\n");
@@ -2994,8 +2739,14 @@ fn build_closing_context_markdown(
                 "- **Files Changed Outside Plan ({}):**",
                 outside_plan.len()
             );
-            for p in &outside_plan {
-                mdln!(md, "  - `{}`", sanitize_notice_fallback_field(p, 160));
+            if outside_plan.len() > MAX_OUT_OF_PLAN_FILES_PER_TASK {
+                mdln!(
+                    md,
+                    "  - Showing the first {MAX_OUT_OF_PLAN_FILES_PER_TASK} paths."
+                );
+            }
+            for p in outside_plan.iter().take(MAX_OUT_OF_PLAN_FILES_PER_TASK) {
+                mdln!(md, "  - `{}`", attribution::display_path(p));
             }
             mdln!(md);
         }
@@ -3069,12 +2820,45 @@ fn build_closing_context_markdown(
     Ok(redact_text(&md))
 }
 
-fn build_closing_instructions_markdown(review: &ClosingReviewView) -> String {
+fn build_closing_instructions_markdown(
+    review: &ClosingReviewView,
+    scope: &attribution::ReviewScope,
+) -> String {
+    let mut changes = String::new();
+    for (id, info) in &scope.tasks {
+        let paths = info
+            .files
+            .iter()
+            .take(MAX_OUT_OF_PLAN_FILES_PER_TASK)
+            .map(|p| attribution::display_path(p))
+            .collect::<Vec<_>>()
+            .join(", ");
+        changes.push_str(&format!(
+            "- {id} checked `{}`, parent `{}`, landing `{}`, contributes {} file(s): {}\n",
+            review.task_commits[id],
+            info.parent.as_deref().unwrap_or("none"),
+            info.boundary.as_deref().unwrap_or("unverified"),
+            info.files.len(),
+            paths
+        ));
+        if info.files.len() > MAX_OUT_OF_PLAN_FILES_PER_TASK {
+            changes.push_str(&format!(
+                "  Showing the first {MAX_OUT_OF_PLAN_FILES_PER_TASK} paths.\n"
+            ));
+        }
+    }
+    changes.push_str(&scope.reviewer_notes());
+    let changes = redact_text(&changes);
     format!(
         r#"# Closing Review Instructions ({prd_id})
 
 You are an independent senior engineer performing the single closing review for `{prd_id}` at commit `{commit}` (`review_id`: `{review_id}`).
 
+## Reviewed changes for approved revision {revision}
+
+The checkout includes neighboring work for testing. Attribute only the edits supported by this patch and the task history in CONTEXT.md. Report uncertain attribution explicitly. An existing failure is relevant to this PRD only when it directly proves an unmet approved requirement.
+
+{changes}
 ## Workspace Layout
 
 - `copy/` — Isolated copy of `{commit}` with zero later commits. Edit and run tests here; `CARGO_TARGET_DIR` points to the isolated closing build folder.
@@ -3124,6 +2908,7 @@ Write valid JSON matching:
 ```
 "#,
         prd_id = review.prd_id,
+        revision = review.approved_revision,
         commit = review.integrated_commit,
         review_id = review.review_id,
     )
