@@ -108,6 +108,36 @@ class InstallSmokeTest(unittest.TestCase):
                 with self.assertRaises(install_smoke.SmokeError):
                     install_smoke._wait_for_final_status("anvil-rs", REPO_ROOT, {}, [])
 
+    def test_windows_installer_modes_propagate_the_same_local_release(self) -> None:
+        url = "http://127.0.0.1:8800"
+        env = {"PATH": "synthetic"}
+        install_dir = pathlib.Path("test bin")
+        with mock.patch.object(install_smoke, "_find_powershell", return_value="pwsh"), mock.patch.object(
+            install_smoke, "_run_step",
+        ) as run:
+            for use_iex in (False, True):
+                install_smoke._run_installer_invocation(
+                    is_windows=True, version="v0.1.0", install_dir=install_dir, base_url=url,
+                    env=env, cwd=REPO_ROOT, steps=[], step_name="install", use_iex=use_iex,
+                )
+        direct, expression = run.call_args_list
+        command = direct.args[2]
+        for flag, value in [("-Version", "v0.1.0"), ("-InstallDir", str(install_dir)), ("-BaseUrl", url)]:
+            self.assertEqual(command[command.index(flag) + 1], value)
+        self.assertIn("Invoke-Expression", expression.args[2][-1])
+        self.assertEqual(expression.kwargs["env"], {
+            "PATH": "synthetic", "ANVIL_RS_VERSION": "v0.1.0",
+            "ANVIL_RS_INSTALL_DIR": str(install_dir), "ANVIL_RS_BASE_URL": url,
+        })
+        self.assertEqual(env, {"PATH": "synthetic"})
+
+    def test_malformed_status_is_reported_as_a_smoke_failure(self) -> None:
+        for output in ("not-json", "[]", '{"ok": true}', '{"ok": true, "data": []}'):
+            with self.subTest(output=output), mock.patch.object(
+                install_smoke, "_run_step", return_value=mock.Mock(stdout=output),
+            ), self.assertRaisesRegex(install_smoke.SmokeError, "status"):
+                install_smoke._wait_for_final_status("anvil-rs", REPO_ROOT, {}, [])
+
     def test_end_to_end_smoke_against_built_binary(self) -> None:
         exe = "anvil-rs.exe" if os.name == "nt" else "anvil-rs"
         env_bin = os.environ.get("ANVIL_RS_TEST_BIN")
@@ -139,9 +169,15 @@ class InstallSmokeTest(unittest.TestCase):
             self.assertTrue(report["windows_iex_verified"])
 
         names = [step["name"] for step in report["steps"]]
-        self.assertLess(names.index("prd_submit"), names.index("prd_git_merge_ff"))
-        self.assertLess(names.index("prd_git_merge_ff"), names.index("anvil_status"))
-        self.assertLess(names.index("anvil_status"), names.index("anvil_status_text"))
+        required_order = [
+            "installer_rejects_bad_checksum", "installer_happy_path", "anvil_init",
+            "anvil_add_claim", "small_git_add", "small_git_commit", "small_submit",
+            "prd_parse", "prd_approve", "prd_plan", "prd_claim", "prd_git_add", "prd_git_commit",
+            "prd_submit", "prd_git_rev_parse", "prd_git_merge_ff", "anvil_status",
+            "anvil_status_text", "anvil_list", "anvil_doctor",
+        ]
+        for first, second in zip(required_order, required_order[1:]):
+            self.assertLess(names.index(first), names.index(second))
 
 
 if __name__ == "__main__":

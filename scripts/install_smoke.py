@@ -17,6 +17,8 @@ Supports two modes:
 from __future__ import annotations
 
 import argparse
+from collections.abc import Iterator
+from contextlib import contextmanager
 import functools
 import hashlib
 import http.server
@@ -147,22 +149,21 @@ class _QuietHandler(http.server.SimpleHTTPRequestHandler):
         return
 
 
-class _LocalReleaseServer:
-    def __init__(self, directory: pathlib.Path) -> None:
-        handler = functools.partial(_QuietHandler, directory=str(directory))
-        self.httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
-        host, port = self.httpd.server_address[:2]
-        self.base_url = f"http://{host}:{port}"
-        self._thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
-
-    def __enter__(self) -> str:
-        self._thread.start()
-        return self.base_url
-
-    def __exit__(self, *args: object) -> None:
-        self.httpd.shutdown()
-        self.httpd.server_close()
-        self._thread.join(timeout=5.0)
+@contextmanager
+def local_release_server(
+    directory: pathlib.Path,
+    handler: type[http.server.SimpleHTTPRequestHandler] = _QuietHandler,
+) -> Iterator[str]:
+    """Serve a temporary release exclusively on an automatically assigned loopback port."""
+    serve_files = functools.partial(handler, directory=str(directory))
+    with http.server.ThreadingHTTPServer(("127.0.0.1", 0), serve_files) as server:
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        thread.start()
+        try:
+            yield f"http://127.0.0.1:{server.server_port}"
+        finally:
+            server.shutdown()
+            thread.join(timeout=5.0)
 
 
 def _find_powershell() -> str:
@@ -247,8 +248,22 @@ def _resolve_binary_version(bin_path: pathlib.Path) -> str:
     return f"v{match.group(1)}"
 
 
-def _extract_worktree_path(payload: dict[str, Any], fallback: pathlib.Path) -> pathlib.Path:
-    data = payload.get("data") or {}
+def _anvil_data(step: str, stdout: str, *, required: bool = True) -> dict[str, Any]:
+    try:
+        payload = json.loads(stdout)
+    except json.JSONDecodeError as exc:
+        raise SmokeError(f"{step} returned invalid JSON: {exc}") from exc
+    if not isinstance(payload, dict) or payload.get("ok") is not True:
+        raise SmokeError(f"{step} failed: {payload}")
+    data = payload.get("data")
+    if isinstance(data, dict):
+        return data
+    if required:
+        raise SmokeError(f"{step} returned no data object")
+    return {}
+
+
+def _extract_worktree_path(data: dict[str, Any], fallback: pathlib.Path) -> pathlib.Path:
     wt = data.get("worktree_path")
     if not wt and isinstance(data.get("claim"), dict):
         wt = data["claim"].get("worktree_path")
@@ -269,52 +284,21 @@ def _run_installer_invocation(
     use_iex: bool = False,
 ) -> subprocess.CompletedProcess[str]:
     if is_windows:
-        ps = _find_powershell()
+        cmd = [_find_powershell(), "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass"]
         if use_iex:
-            iex_env = env.copy()
-            iex_env["ANVIL_RS_VERSION"] = version
-            iex_env["ANVIL_RS_INSTALL_DIR"] = str(install_dir)
+            env = {**env, "ANVIL_RS_VERSION": version, "ANVIL_RS_INSTALL_DIR": str(install_dir)}
             if base_url is not None:
-                iex_env["ANVIL_RS_BASE_URL"] = base_url
+                env["ANVIL_RS_BASE_URL"] = base_url
             escaped_ps1 = str(INSTALL_PS1).replace("'", "''")
-            cmd = [
-                ps,
-                "-NoProfile",
-                "-NonInteractive",
-                "-ExecutionPolicy",
-                "Bypass",
-                "-Command",
-                f"Get-Content -LiteralPath '{escaped_ps1}' -Raw | Invoke-Expression",
-            ]
-            return _run_step(steps, step_name, cmd, cwd=cwd, env=iex_env, expect_ok=expect_ok)
-
-        cmd = [
-            ps,
-            "-NoProfile",
-            "-NonInteractive",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-File",
-            str(INSTALL_PS1),
-            "-Version",
-            version,
-            "-InstallDir",
-            str(install_dir),
-        ]
+            cmd.extend(["-Command", f"Get-Content -LiteralPath '{escaped_ps1}' -Raw | Invoke-Expression"])
+        else:
+            cmd.extend(["-File", str(INSTALL_PS1), "-Version", version, "-InstallDir", str(install_dir)])
+            if base_url is not None:
+                cmd.extend(["-BaseUrl", base_url])
+    else:
+        cmd = ["sh", str(INSTALL_SH), "--version", version, "--install-dir", str(install_dir)]
         if base_url is not None:
-            cmd.extend(["-BaseUrl", base_url])
-        return _run_step(steps, step_name, cmd, cwd=cwd, env=env, expect_ok=expect_ok)
-
-    cmd = [
-        "sh",
-        str(INSTALL_SH),
-        "--version",
-        version,
-        "--install-dir",
-        str(install_dir),
-    ]
-    if base_url is not None:
-        cmd.extend(["--base-url", base_url])
+            cmd.extend(["--base-url", base_url])
     return _run_step(steps, step_name, cmd, cwd=cwd, env=env, expect_ok=expect_ok)
 
 
@@ -341,11 +325,9 @@ def _wait_for_final_status(
             steps, "anvil_status", [anvil, "--actor", "smoke", "--json", "status"],
             cwd=repo_dir, env=env, timeout_secs=max(1, int(remaining)),
         )
-        status_json = json.loads(status_proc.stdout)
-        if not status_json.get("ok"):
-            raise SmokeError(f"status failed: {status_json}")
+        status = _anvil_data("status", status_proc.stdout)
         # Older releases may omit delivery progress.
-        deliveries = (prd.get("delivery") or {} for prd in status_json["data"].get("prds") or [])
+        deliveries = (prd.get("delivery") or {} for prd in status.get("prds") or [])
         if not any((delivery.get("progress") or {}).get("runner_running") for delivery in deliveries):
             break
         time.sleep(0.2)
@@ -356,14 +338,16 @@ def _wait_for_final_status(
     if not plain_status.stdout.strip():
         raise SmokeError("Plain status returned empty output")
 
-    counts = status_json["data"]["task_counts_by_status"]
+    counts = status.get("task_counts_by_status")
+    if not isinstance(counts, dict):
+        raise SmokeError("status returned no task counts")
     if counts.get("done") != 2:
         raise SmokeError(f"Expected 2 done tasks, got status={counts}")
     open_count = sum(count for state, count in counts.items() if state not in ("done", "closed", "withdrawn"))
     if open_count != 0:
         raise SmokeError(f"Expected 0 open tasks, got status={counts}")
-    if status_json["data"]["active_claim_count"] != 0:
-        raise SmokeError(f"Expected 0 active claims, got {status_json['data']['active_claim_count']}")
+    if status.get("active_claim_count") != 0:
+        raise SmokeError(f"Expected 0 active claims, got {status.get('active_claim_count')}")
 
 
 def _run_anvil_workflow(
@@ -375,72 +359,50 @@ def _run_anvil_workflow(
     anvil = str(installed_bin)
     py_unittest = _python_check_cmd()
 
+    def git(step: str, *args: str, cwd: pathlib.Path = repo_dir) -> str:
+        return _run_step(steps, step, ["git", *args], cwd=cwd, env=env).stdout.strip()
+
+    def run_json(step: str, *args: str, require_data: bool = False) -> dict[str, Any]:
+        cmd = [anvil, "--actor", "smoke", "--json", *args]
+        result = _run_step(steps, step, cmd, cwd=repo_dir, env=env)
+        return _anvil_data(step, result.stdout, required=require_data)
+
+    def submit_helper(prefix: str, task: str, worktree: pathlib.Path, module: str, greeting: str) -> None:
+        (worktree / f"{module}.py").write_text(
+            f'def {module}(name: str) -> str:\n    return f"{greeting}, {{name}}!"\n',
+            encoding="utf-8",
+        )
+        (worktree / f"test_{module}.py").write_text(
+            "import unittest\n"
+            f"from {module} import {module}\n\n"
+            f"class {module.capitalize()}Test(unittest.TestCase):\n"
+            f"    def test_{module}(self):\n"
+            f'        self.assertEqual({module}("Anvil"), "{greeting}, Anvil!")\n',
+            encoding="utf-8",
+        )
+        git(f"{prefix}_git_add", "add", f"{module}.py", f"test_{module}.py", cwd=worktree)
+        git(f"{prefix}_git_commit", "commit", "-m", f"Add {module} helper and test", cwd=worktree)
+        run_json(f"{prefix}_submit", "submit", task, "--cwd", str(worktree), "--wait")
+
     ver = _run_step(steps, "installed_version", [anvil, "--version"], cwd=repo_dir, env=env)
     if "anvil-rs" not in ver.stdout.lower():
         raise SmokeError(f"Unexpected --version output: {ver.stdout!r}")
 
-    _run_step(steps, "git_init", ["git", "init", "-b", "main"], cwd=repo_dir, env=env)
-    _run_step(steps, "git_user_name", ["git", "config", "user.name", "Install Smoke"], cwd=repo_dir, env=env)
-    _run_step(steps, "git_user_email", ["git", "config", "user.email", "smoke@example.test"], cwd=repo_dir, env=env)
+    git("git_init", "init", "-b", "main")
+    git("git_user_name", "config", "user.name", "Install Smoke")
+    git("git_user_email", "config", "user.email", "smoke@example.test")
     (repo_dir / "README.md").write_text("# Install Smoke Project\n", encoding="utf-8")
-    _run_step(steps, "git_initial_add", ["git", "add", "README.md"], cwd=repo_dir, env=env)
-    _run_step(steps, "git_initial_commit", ["git", "commit", "-m", "Initial commit"], cwd=repo_dir, env=env)
-
-    init_proc = _run_step(steps, "anvil_init", [anvil, "--actor", "smoke", "--json", "init", "--layout", "local"], cwd=repo_dir, env=env)
-    init_json = json.loads(init_proc.stdout)
-    if not init_json.get("ok"):
-        raise SmokeError(f"anvil-rs init failed: {init_json}")
-
-    add_proc = _run_step(
-        steps,
-        "anvil_add_claim",
-        [
-            anvil,
-            "--actor",
-            "smoke",
-            "--json",
-            "add",
-            "Add greet helper",
-            "--check",
-            f"{py_unittest} test_greet.py",
-            "--file",
-            "greet.py",
-            "--file",
-            "test_greet.py",
-            "--claim",
-        ],
-        cwd=repo_dir,
-        env=env,
+    git("git_initial_add", "add", "README.md")
+    git("git_initial_commit", "commit", "-m", "Initial commit")
+    run_json("anvil_init", "init", "--layout", "local")
+    added = run_json(
+        "anvil_add_claim", "add", "Add greet helper", "--check", f"{py_unittest} test_greet.py",
+        "--file", "greet.py", "--file", "test_greet.py", "--claim", require_data=True,
     )
-    add_json = json.loads(add_proc.stdout)
-    if not add_json.get("ok"):
-        raise SmokeError(f"anvil-rs add --claim failed: {add_json}")
-    small_task_id = str(add_json["data"]["task_id"])
-    small_wt = _extract_worktree_path(add_json, repo_dir)
-
-    (small_wt / "greet.py").write_text(
-        'def greet(name: str) -> str:\n    return f"Hello, {name}!"\n',
-        encoding="utf-8",
-    )
-    (small_wt / "test_greet.py").write_text(
-        "import unittest\n"
-        "from greet import greet\n\n"
-        "class GreetTest(unittest.TestCase):\n"
-        "    def test_greet(self):\n"
-        '        self.assertEqual(greet("Anvil"), "Hello, Anvil!")\n',
-        encoding="utf-8",
-    )
-    _run_step(steps, "small_git_add", ["git", "add", "greet.py", "test_greet.py"], cwd=small_wt, env=env)
-    _run_step(steps, "small_git_commit", ["git", "commit", "-m", "Add greet helper and test"], cwd=small_wt, env=env)
-    small_submit = _run_step(
-        steps,
-        "small_submit",
-        [anvil, "--actor", "smoke", "--json", "submit", small_task_id, "--cwd", str(small_wt), "--wait"],
-        cwd=repo_dir,
-        env=env,
-    )
-    if not json.loads(small_submit.stdout).get("ok"):
-        raise SmokeError(f"small task submit failed: {small_submit.stdout}")
+    if not added.get("task_id"):
+        raise SmokeError("add --claim returned no task ID")
+    small_task_id = str(added["task_id"])
+    submit_helper("small", small_task_id, _extract_worktree_path(added, repo_dir), "greet", "Hello")
 
     prd_file = repo_dir / "prd.md"
     prd_file.write_text(
@@ -465,99 +427,33 @@ def _run_anvil_workflow(
         f"- `{py_unittest} test_farewell.py` (covers 1)\n",
         encoding="utf-8",
     )
-    parse_proc = _run_step(
-        steps,
-        "prd_parse",
-        [anvil, "--actor", "smoke", "--json", "prd", "parse", "--file", str(prd_file), "--prd", "greeting"],
-        cwd=repo_dir,
-        env=env,
-    )
-    if not json.loads(parse_proc.stdout).get("ok"):
-        raise SmokeError(f"prd parse failed: {parse_proc.stdout}")
-
-    approve_proc = _run_step(
-        steps,
-        "prd_approve",
-        [anvil, "--actor", "smoke", "--json", "prd", "approve", "--prd", "greeting"],
-        cwd=repo_dir,
-        env=env,
-    )
-    if not json.loads(approve_proc.stdout).get("ok"):
-        raise SmokeError(f"prd approve failed: {approve_proc.stdout}")
-
-    plan_proc = _run_step(
-        steps,
-        "prd_plan",
-        [anvil, "--actor", "smoke", "--json", "plan", "--prd", "greeting"],
-        cwd=repo_dir,
-        env=env,
-    )
-    plan_json = json.loads(plan_proc.stdout)
-    if not plan_json.get("ok"):
-        raise SmokeError(f"plan failed: {plan_json}")
-    prd_task_id = str(plan_json["data"]["created_tasks"][0])
-
-    claim_proc = _run_step(
-        steps,
-        "prd_claim",
-        [anvil, "--actor", "smoke", "--json", "claim", prd_task_id],
-        cwd=repo_dir,
-        env=env,
-    )
-    claim_json = json.loads(claim_proc.stdout)
-    if not claim_json.get("ok"):
-        raise SmokeError(f"claim failed: {claim_json}")
-    prd_wt = _extract_worktree_path(claim_json, repo_dir)
-
-    (prd_wt / "farewell.py").write_text(
-        'def farewell(name: str) -> str:\n    return f"Goodbye, {name}!"\n',
-        encoding="utf-8",
-    )
-    (prd_wt / "test_farewell.py").write_text(
-        "import unittest\n"
-        "from farewell import farewell\n\n"
-        "class FarewellTest(unittest.TestCase):\n"
-        "    def test_farewell(self):\n"
-        '        self.assertEqual(farewell("Anvil"), "Goodbye, Anvil!")\n',
-        encoding="utf-8",
-    )
-    _run_step(steps, "prd_git_add", ["git", "add", "farewell.py", "test_farewell.py"], cwd=prd_wt, env=env)
-    _run_step(steps, "prd_git_commit", ["git", "commit", "-m", "Add farewell helper and test"], cwd=prd_wt, env=env)
-    prd_submit = _run_step(
-        steps,
-        "prd_submit",
-        [anvil, "--actor", "smoke", "--json", "submit", prd_task_id, "--cwd", str(prd_wt), "--wait"],
-        cwd=repo_dir,
-        env=env,
-    )
-    if not json.loads(prd_submit.stdout).get("ok"):
-        raise SmokeError(f"prd task submit failed: {prd_submit.stdout}")
+    run_json("prd_parse", "prd", "parse", "--file", str(prd_file), "--prd", "greeting")
+    run_json("prd_approve", "prd", "approve", "--prd", "greeting")
+    plan = run_json("prd_plan", "plan", "--prd", "greeting", require_data=True)
+    created = plan.get("created_tasks")
+    if not isinstance(created, list) or not created:
+        raise SmokeError("plan created no tasks")
+    prd_task_id = str(created[0])
+    claim = run_json("prd_claim", "claim", prd_task_id, require_data=True)
+    prd_wt = _extract_worktree_path(claim, repo_dir)
+    submit_helper("prd", prd_task_id, prd_wt, "farewell", "Goodbye")
 
     # Submit must return before landing. Let the worker finish before deleting
     # the temporary install, since Windows locks the running executable.
-    prd_head_proc = _run_step(steps, "prd_git_rev_parse", ["git", "rev-parse", "HEAD"], cwd=prd_wt, env=env)
-    prd_head = prd_head_proc.stdout.strip()
+    prd_head = git("prd_git_rev_parse", "rev-parse", "HEAD", cwd=prd_wt)
     if not prd_head:
         raise SmokeError("Could not resolve PRD worktree HEAD")
-    _run_step(steps, "prd_git_merge_ff", ["git", "merge", "--ff-only", prd_head], cwd=repo_dir, env=env)
+    git("prd_git_merge_ff", "merge", "--ff-only", prd_head)
 
     _wait_for_final_status(anvil, repo_dir, env, steps)
 
-    list_proc = _run_step(steps, "anvil_list", [anvil, "--actor", "smoke", "--json", "list"], cwd=repo_dir, env=env)
-    list_json = json.loads(list_proc.stdout)
-    if not list_json.get("ok"):
-        raise SmokeError(f"list failed: {list_json}")
-    tasks_data = list_json["data"].get("tasks", [])
+    tasks_data = run_json("anvil_list", "list", require_data=True).get("tasks", [])
     done_ids = sorted(str(t["task_id"]) for t in tasks_data if t.get("status") == "done")
     expected_ids = sorted([small_task_id, prd_task_id])
     if done_ids != expected_ids:
         raise SmokeError(f"Expected done tasks {expected_ids}, got {done_ids}")
 
-    doctor_proc = _run_step(steps, "anvil_doctor", [anvil, "--actor", "smoke", "--json", "doctor"], cwd=repo_dir, env=env)
-    doctor_json = json.loads(doctor_proc.stdout)
-    if not doctor_json.get("ok"):
-        raise SmokeError(f"doctor failed: {doctor_json}")
-
+    run_json("anvil_doctor", "doctor")
     return done_ids
 
 
@@ -590,6 +486,9 @@ def run_install_smoke(
         iex_verified = False
         bad_checksum_rejected = False
 
+        install = functools.partial(
+            _run_installer_invocation, is_windows=is_windows, env=env, cwd=tmp_root, steps=steps,
+        )
         if anvil_bin is not None:
             resolved_bin = anvil_bin.resolve()
             version = _resolve_binary_version(resolved_bin)
@@ -609,15 +508,11 @@ def run_install_smoke(
                 f"{'0' * 64}  {archive_name}\n", encoding="utf-8"
             )
             bad_install_dir = tmp_root / "install-bad"
-            with _LocalReleaseServer(bad_dir) as bad_url:
-                neg = _run_installer_invocation(
-                    is_windows=is_windows,
+            with local_release_server(bad_dir) as bad_url:
+                neg = install(
                     install_dir=bad_install_dir,
                     version=version,
                     base_url=bad_url,
-                    env=env,
-                    cwd=tmp_root,
-                    steps=steps,
                     step_name="installer_rejects_bad_checksum",
                     expect_ok=False,
                 )
@@ -629,27 +524,19 @@ def run_install_smoke(
             bad_checksum_rejected = True
 
             # Happy path: real OS installer against local 127.0.0.1 release server.
-            with _LocalReleaseServer(serve_dir) as base_url:
-                _run_installer_invocation(
-                    is_windows=is_windows,
+            with local_release_server(serve_dir) as base_url:
+                install(
                     install_dir=install_dir,
                     version=version,
                     base_url=base_url,
-                    env=env,
-                    cwd=tmp_root,
-                    steps=steps,
                     step_name="installer_happy_path",
                 )
                 if is_windows:
                     iex_dir = tmp_root / "install-iex"
-                    _run_installer_invocation(
-                        is_windows=True,
+                    install(
                         install_dir=iex_dir,
                         version=version,
                         base_url=base_url,
-                        env=env,
-                        cwd=tmp_root,
-                        steps=steps,
                         step_name="installer_windows_iex",
                         use_iex=True,
                     )
@@ -659,14 +546,10 @@ def run_install_smoke(
             mode = "local_archive"
         else:
             version = str(live_version)
-            _run_installer_invocation(
-                is_windows=is_windows,
+            install(
                 install_dir=install_dir,
                 version=version,
                 base_url=None,
-                env=env,
-                cwd=tmp_root,
-                steps=steps,
                 step_name="installer_live_release",
             )
             mode = "live_release"
