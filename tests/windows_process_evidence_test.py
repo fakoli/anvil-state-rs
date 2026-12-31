@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-import copy
 import json
+import math
 from pathlib import Path
 import unittest
 from typing import Any
@@ -11,14 +11,6 @@ from typing import Any
 ROOT = Path(__file__).resolve().parents[1]
 EVIDENCE_PATH = ROOT / "docs" / "windows-process-evidence.json"
 
-REQUIRED_SCENARIOS = frozenset(
-    {
-        "missing_pid_incomplete_setup",
-        "core_live_child_and_grandchild_timeout",
-        "core_orphaned_grandchild_timeout",
-        "cli_submit_windows_process_tree_timeout",
-    }
-)
 TIMEOUT_SCENARIOS = frozenset(
     {
         "core_live_child_and_grandchild_timeout",
@@ -26,6 +18,7 @@ TIMEOUT_SCENARIOS = frozenset(
         "cli_submit_windows_process_tree_timeout",
     }
 )
+REQUIRED_SCENARIOS = TIMEOUT_SCENARIOS | {"missing_pid_incomplete_setup"}
 EXPECTED_BOUNDS = {
     "core_windows_grandchild_timeout_secs": 5,
     "core_windows_grandchild_kill_limit_ms": 12000,
@@ -40,7 +33,7 @@ def _is_strict_int(value: Any) -> bool:
 
 
 def _is_strict_number(value: Any) -> bool:
-    return isinstance(value, (int, float)) and not isinstance(value, bool)
+    return _is_strict_int(value) or (isinstance(value, float) and math.isfinite(value))
 
 
 def _unique_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -51,10 +44,13 @@ def _unique_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
 
 
 def parse_strict_json(text: str) -> Any:
-    def _reject_nonfinite(value: str) -> Any:
-        raise ValueError(f"Nonfinite JSON number: {value}")
+    def finite_float(value: str) -> float:
+        number = float(value)
+        if not math.isfinite(number):
+            raise ValueError(f"Nonfinite JSON number: {value}")
+        return number
 
-    return json.loads(text, object_pairs_hook=_unique_pairs, parse_constant=_reject_nonfinite)
+    return json.loads(text, object_pairs_hook=_unique_pairs, parse_float=finite_float, parse_constant=finite_float)
 
 
 def validate_windows_process_evidence(doc: dict[str, Any]) -> dict[str, Any]:
@@ -146,9 +142,6 @@ def validate_windows_process_evidence(doc: dict[str, Any]) -> dict[str, Any]:
                 verified_scenarios.add(name)
                 continue
 
-            if name not in TIMEOUT_SCENARIOS:
-                raise ValueError(f"Unhandled scenario: {name!r}")
-
             # Timeout teardown scenarios
             if item.get("setup_status") != "complete":
                 raise ValueError(f"{name} must have setup_status='complete', got {item.get('setup_status')!r}")
@@ -186,6 +179,17 @@ def validate_windows_process_evidence(doc: dict[str, Any]) -> dict[str, Any]:
 
 class WindowsProcessEvidenceTests(unittest.TestCase):
     def _qualified_fixture(self) -> dict[str, Any]:
+        def timeout(name: str, duration: int, pids: int) -> dict[str, Any]:
+            return {
+                "scenario": name,
+                "setup_status": "complete",
+                "timed_out": True,
+                "exit_code": -1,
+                "duration_ms": duration,
+                "pid_count": pids,
+                "survivor_count": 0,
+            }
+
         return {
             "schema_version": "1.0",
             "task_id": "v0.6-release-ci-reliability:T006",
@@ -208,33 +212,9 @@ class WindowsProcessEvidenceTests(unittest.TestCase):
                             "counted_as_teardown_pass": False,
                             "cleanup_verified": True,
                         },
-                        {
-                            "scenario": "core_live_child_and_grandchild_timeout",
-                            "setup_status": "complete",
-                            "timed_out": True,
-                            "exit_code": -1,
-                            "duration_ms": 5400,
-                            "pid_count": 2,
-                            "survivor_count": 0,
-                        },
-                        {
-                            "scenario": "core_orphaned_grandchild_timeout",
-                            "setup_status": "complete",
-                            "timed_out": True,
-                            "exit_code": -1,
-                            "duration_ms": 5300,
-                            "pid_count": 1,
-                            "survivor_count": 0,
-                        },
-                        {
-                            "scenario": "cli_submit_windows_process_tree_timeout",
-                            "setup_status": "complete",
-                            "timed_out": True,
-                            "exit_code": -1,
-                            "duration_ms": 3500,
-                            "pid_count": 2,
-                            "survivor_count": 0,
-                        },
+                        timeout("core_live_child_and_grandchild_timeout", 5400, 2),
+                        timeout("core_orphaned_grandchild_timeout", 5300, 1),
+                        timeout("cli_submit_windows_process_tree_timeout", 3500, 2),
                     ],
                 }
             ],
@@ -267,40 +247,34 @@ class WindowsProcessEvidenceTests(unittest.TestCase):
             validate_windows_process_evidence(doc)
 
     def test_survivor_or_bound_violation_or_relaxed_timeout_fails_closed(self) -> None:
-        survivor_doc = self._qualified_fixture()
-        survivor_doc["runs"][0]["scenarios"][1]["survivor_count"] = 1
-        with self.assertRaisesRegex(ValueError, "survivor_count=0"):
-            validate_windows_process_evidence(survivor_doc)
+        core = "core_live_child_and_grandchild_timeout"
+        cli = "cli_submit_windows_process_tree_timeout"
+        for name, field, invalid, reason in [
+            (core, "survivor_count", 1, "survivor_count=0"),
+            (core, "survivor_count", False, "survivor_count=0"),
+            (core, "duration_ms", 12500, "exceeded core kill bound"),
+            (cli, "duration_ms", 12500, "exceeded CLI kill bound"),
+            (core, "duration_ms", 12000, "exceeded core kill bound"),
+            (cli, "duration_ms", 12000, "exceeded CLI kill bound"),
+            (core, "duration_ms", True, "positive duration_ms"),
+            (core, "duration_ms", float("nan"), "positive duration_ms"),
+        ]:
+            with self.subTest(scenario=name, field=field, value=invalid):
+                doc = self._qualified_fixture()
+                scenarios = {item["scenario"]: item for item in doc["runs"][0]["scenarios"]}
+                scenarios[name][field] = invalid
+                with self.assertRaisesRegex(ValueError, reason):
+                    validate_windows_process_evidence(doc)
 
-        slow_doc = self._qualified_fixture()
-        slow_doc["runs"][0]["scenarios"][1]["duration_ms"] = 12500
-        with self.assertRaisesRegex(ValueError, "exceeded core kill bound"):
-            validate_windows_process_evidence(slow_doc)
-
-        slow_cli_doc = self._qualified_fixture()
-        slow_cli_doc["runs"][0]["scenarios"][3]["duration_ms"] = 12500
-        with self.assertRaisesRegex(ValueError, "exceeded CLI kill bound"):
-            validate_windows_process_evidence(slow_cli_doc)
-
-        bool_attempt_doc = self._qualified_fixture()
-        bool_attempt_doc["runs"][0]["attempt"] = True
+        doc = self._qualified_fixture()
+        doc["runs"][0]["attempt"] = True
         with self.assertRaisesRegex(ValueError, "integer attempt"):
-            validate_windows_process_evidence(bool_attempt_doc)
+            validate_windows_process_evidence(doc)
 
-        bool_survivor_doc = self._qualified_fixture()
-        bool_survivor_doc["runs"][0]["scenarios"][1]["survivor_count"] = False
-        with self.assertRaisesRegex(ValueError, "survivor_count=0"):
-            validate_windows_process_evidence(bool_survivor_doc)
-
-        bool_duration_doc = self._qualified_fixture()
-        bool_duration_doc["runs"][0]["scenarios"][1]["duration_ms"] = True
-        with self.assertRaisesRegex(ValueError, "positive duration_ms"):
-            validate_windows_process_evidence(bool_duration_doc)
-
-        relaxed_doc = copy.deepcopy(self._qualified_fixture())
-        relaxed_doc["timeout_bounds"]["cli_submit_timeout_secs"] = 10
+        doc = self._qualified_fixture()
+        doc["timeout_bounds"]["cli_submit_timeout_secs"] = 10
         with self.assertRaisesRegex(ValueError, "Timeout bounds must remain intact"):
-            validate_windows_process_evidence(relaxed_doc)
+            validate_windows_process_evidence(doc)
 
     def test_valid_native_windows_evidence_qualifies(self) -> None:
         result = validate_windows_process_evidence(self._qualified_fixture())
@@ -309,8 +283,8 @@ class WindowsProcessEvidenceTests(unittest.TestCase):
         self.assertEqual(set(result["verified_scenarios"]), REQUIRED_SCENARIOS)
 
     def test_strict_json_rejects_duplicate_keys_and_nonfinite(self) -> None:
-        for bad in ('{"a":1,"a":2}', '{"x":NaN}'):
-            with self.assertRaises(ValueError):
+        for bad in ('{"a":1,"a":2}', '{"x":NaN}', '{"x":Infinity}', '{"x":1e1000}'):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
                 parse_strict_json(bad)
 
 
