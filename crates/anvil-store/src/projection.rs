@@ -10,10 +10,10 @@ use anvil_core::{
     ClaimStatus, ClosingAttemptOutcome, ClosingFindingStatus, ClosingFindingTestPhase,
     ClosingOwnerDecisionKind, ClosingRequirementResult, ClosingResultIdentity, ClosingReviewStatus,
     ClosureResolution, DOMAIN_STATE_SNAPSHOT, Event, EventId, EventPayload, EvidenceGatePolicy,
-    PendingCheckStatus, PrdApprovalLineage, PrdId, PrdStatus, ProjectId, ProofId, TaskId,
-    TaskPriority, TaskStatus, TaskTransitionContext, TimelineEvidenceKind, TimelineItemKind,
-    Timestamp, VerificationContract, VerifiedProof, WorktreeKind, canonical_json_bytes,
-    domain_separated_sha256, validate_git_sha, validate_safe_timeline_ref_id,
+    EvidenceSubmittedData, PendingCheckStatus, PrdApprovalLineage, PrdId, PrdStatus, ProjectId,
+    ProofId, TaskId, TaskPriority, TaskStatus, TaskTransitionContext, TimelineEvidenceKind,
+    TimelineItemKind, Timestamp, VerificationContract, VerifiedProof, WorktreeKind,
+    canonical_json_bytes, domain_separated_sha256, validate_git_sha, validate_safe_timeline_ref_id,
 };
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
 
@@ -1604,53 +1604,21 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
         }
         EventPayload::EvidenceSubmitted(data) => {
             validate_event_host_platform(data.os.as_deref(), data.arch.as_deref(), event.seq)?;
-            let host_id = data.host_id.as_ref().map(anvil_core::HostId::as_str);
-            let os = data.os.as_deref();
-            let arch = data.arch.as_deref();
+            let source = EvidenceSource {
+                seq: seq_i64,
+                recorded_at: &ts_str,
+                task_id: &data.task_id,
+                claim_id: &data.claim_id,
+                submission: Some(data),
+            };
             for proof in &data.evidence.command_proofs {
-                insert_evidence_with_host(
-                    tx,
-                    seq_i64,
-                    &data.task_id,
-                    &data.claim_id,
-                    "command",
-                    &proof.id,
-                    proof,
-                    &ts_str,
-                    host_id,
-                    os,
-                    arch,
-                )?;
+                source.insert(tx, "command", &proof.id, proof)?;
             }
             for proof in &data.evidence.diff_proofs {
-                insert_evidence_with_host(
-                    tx,
-                    seq_i64,
-                    &data.task_id,
-                    &data.claim_id,
-                    "diff",
-                    &proof.id,
-                    proof,
-                    &ts_str,
-                    host_id,
-                    os,
-                    arch,
-                )?;
+                source.insert(tx, "diff", &proof.id, proof)?;
             }
             for proof in &data.evidence.assertion_proofs {
-                insert_evidence_with_host(
-                    tx,
-                    seq_i64,
-                    &data.task_id,
-                    &data.claim_id,
-                    "assertion",
-                    &proof.id,
-                    proof,
-                    &ts_str,
-                    host_id,
-                    os,
-                    arch,
-                )?;
+                source.insert(tx, "assertion", &proof.id, proof)?;
             }
             let rows = tx.execute(
                 "UPDATE tasks SET status = ?1, resubmission_required_revision = NULL, updated_at = ?2
@@ -1683,15 +1651,18 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
                     ),
                 });
             }
-            insert_evidence(
+            EvidenceSource {
+                seq: seq_i64,
+                recorded_at: &ts_str,
+                task_id: &data.task_id,
+                claim_id: &data.claim_id,
+                submission: None,
+            }
+            .insert(
                 tx,
-                seq_i64,
-                &data.task_id,
-                &data.claim_id,
                 "verified",
                 &data.verified_proof.id,
                 &data.verified_proof,
-                &ts_str,
             )?;
         }
         EventPayload::TaskReviewed(data) => {
@@ -1708,15 +1679,18 @@ pub(crate) fn apply_event_to_tx(tx: &Transaction<'_>, event: &Event) -> Result<(
                     ),
                 });
             }
-            insert_evidence(
+            EvidenceSource {
+                seq: seq_i64,
+                recorded_at: &ts_str,
+                task_id: &data.task_id,
+                claim_id: &data.claim_id,
+                submission: None,
+            }
+            .insert(
                 tx,
-                seq_i64,
-                &data.task_id,
-                &data.claim_id,
                 "acceptance",
                 &data.acceptance_proof.id,
                 &data.acceptance_proof,
-                &ts_str,
             )?;
             if data.target_status == TaskStatus::Rejected {
                 let claim_rows = tx.execute(
@@ -2868,64 +2842,42 @@ fn expect_one_row(rows: usize, seq: u64, context: &str) -> Result<(), StoreError
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-fn insert_evidence<T: serde::Serialize>(
-    tx: &Transaction<'_>,
+/// All proofs from a submission share its origin. Verification and acceptance
+/// are separate events and must not inherit the worker's host attribution.
+struct EvidenceSource<'a> {
     seq: i64,
-    task_id: &TaskId,
-    claim_id: &ClaimId,
-    kind: &str,
-    proof_id: &ProofId,
-    payload: &T,
-    recorded_at: &str,
-) -> Result<(), StoreError> {
-    insert_evidence_with_host(
-        tx,
-        seq,
-        task_id,
-        claim_id,
-        kind,
-        proof_id,
-        payload,
-        recorded_at,
-        None,
-        None,
-        None,
-    )
+    recorded_at: &'a str,
+    task_id: &'a TaskId,
+    claim_id: &'a ClaimId,
+    submission: Option<&'a EvidenceSubmittedData>,
 }
 
-#[allow(clippy::too_many_arguments)]
-fn insert_evidence_with_host<T: serde::Serialize>(
-    tx: &Transaction<'_>,
-    seq: i64,
-    task_id: &TaskId,
-    claim_id: &ClaimId,
-    kind: &str,
-    proof_id: &ProofId,
-    payload: &T,
-    recorded_at: &str,
-    host_id: Option<&str>,
-    os: Option<&str>,
-    arch: Option<&str>,
-) -> Result<(), StoreError> {
-    let payload_json = canonical_json_string(payload)?;
-    tx.execute(
-        "INSERT INTO task_evidence (seq, task_id, claim_id, kind, proof_id, payload_json, recorded_at, host_id, os, arch)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-        params![
-            seq,
-            task_id.as_str(),
-            claim_id.as_str(),
-            kind,
-            proof_id.as_str(),
-            &payload_json,
-            recorded_at,
-            host_id,
-            os,
-            arch,
-        ],
-    )?;
-    Ok(())
+impl EvidenceSource<'_> {
+    fn insert(
+        &self,
+        tx: &Transaction<'_>,
+        kind: &str,
+        proof_id: &ProofId,
+        proof: &impl serde::Serialize,
+    ) -> Result<(), StoreError> {
+        tx.execute(
+            "INSERT INTO task_evidence (seq, task_id, claim_id, kind, proof_id, payload_json, recorded_at, host_id, os, arch)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                self.seq,
+                self.task_id.as_str(),
+                self.claim_id.as_str(),
+                kind,
+                proof_id.as_str(),
+                canonical_json_string(proof)?,
+                self.recorded_at,
+                self.submission.and_then(|data| data.host_id.as_ref()).map(anvil_core::HostId::as_str),
+                self.submission.and_then(|data| data.os.as_deref()),
+                self.submission.and_then(|data| data.arch.as_deref()),
+            ],
+        )?;
+        Ok(())
+    }
 }
 
 fn upsert_meta(tx: &Transaction<'_>, key: &str, value: &str) -> Result<(), StoreError> {
