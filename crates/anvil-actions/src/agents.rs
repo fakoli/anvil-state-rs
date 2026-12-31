@@ -1195,7 +1195,7 @@ pub(crate) fn record_reviewer_pid(
     .inspect_err(|_| terminate_process_group_child(child))
 }
 
-fn kill_process_group(pid: u32) {
+pub(crate) fn kill_process_group(pid: u32) {
     #[cfg(unix)]
     {
         if pid > 1 && i32::try_from(pid).is_ok() {

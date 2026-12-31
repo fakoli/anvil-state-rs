@@ -396,6 +396,42 @@ fn unset_pr_status_records_zero_calls_and_no_pending_file() {
 }
 
 #[test]
+fn pending_statuses_skip_malformed_or_ambiguous_records_without_rewriting_the_queue() {
+    let tmp = TempDir::new().unwrap();
+    let path = pending_file_path(tmp.path());
+    let sha = "AB".repeat(32);
+    let timestamp = "2026-12-20T18:00:00Z";
+    let valid = serde_json::json!({
+        "task_id": "small:T001", "commit_sha": sha, "passed": false,
+        "check_count": 2, "recorded_at": timestamp,
+    })
+    .to_string();
+    let lines = [
+        valid.clone(),
+        valid.replace("false", r#"false,"passed":true"#),
+        valid.replace('}', ",}"),
+        valid.replace("false", r#"false,"unknown":1"#),
+        valid.replace("false", "1"),
+        valid.replace("small:T001", "T00"),
+        valid.replace(&sha, "deadbeef"),
+        valid.replace(timestamp, "invalid"),
+        valid.replace(timestamp, "bad\\nvalue"),
+        valid.replace(timestamp, "bad\u{202e}value"),
+        serde_json::json!(["small:T001", sha, false, 2, timestamp]).to_string(),
+    ]
+    .join("\n");
+    fs::write(&path, &lines).unwrap();
+    let entries = load_pending_pr_statuses(tmp.path()).unwrap();
+    assert_eq!(entries.len(), 1, "{entries:?}");
+    assert_eq!(entries[0].task_id, "small:T001");
+    assert_eq!(entries[0].commit_sha, sha.to_ascii_lowercase());
+    assert_eq!(entries[0].recorded_at, timestamp);
+    assert_eq!(entries[0].check_count, 2);
+    assert!(!entries[0].passed);
+    assert_eq!(fs::read_to_string(path).unwrap(), lines);
+}
+
+#[test]
 fn unpushed_commit_is_deferred_until_first_anvil_run_after_push() {
     let tmp = TempDir::new().unwrap();
     let (repo, _remote) = init_repo_with_bare_remote(tmp.path());

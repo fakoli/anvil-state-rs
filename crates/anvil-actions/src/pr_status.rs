@@ -14,7 +14,7 @@
 use std::fs::{self, File};
 use std::io::{ErrorKind as IoErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::thread;
@@ -25,6 +25,10 @@ use anvil_core::fs_safe::{
     read_nofollow_regular_file_bounded,
 };
 use anvil_core::{NoticeInput, NoticeKind, TaskId, Timestamp, is_bidi_control, redact_text};
+
+use serde::{Deserialize, Serialize};
+
+use crate::agents::{kill_process_group, terminate_process_group_child};
 
 /// Plain-text JSONL file under `<state_dir>` storing deferred statuses for unpushed commits.
 pub const PR_STATUS_PENDING_FILENAME: &str = "pr-status-pending.jsonl";
@@ -104,7 +108,8 @@ pub struct PrStatusRequest {
 }
 
 /// Persisted deferred commit status awaiting push of `commit_sha`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PendingPrStatus {
     /// Owning task identifier.
     pub task_id: String,
@@ -219,38 +224,35 @@ where
         return PrStatusResult::Disabled;
     }
 
+    let failure = |sha: &str, prefix: &str, reason: String, next_cmd: &str| {
+        record_failure_notice(
+            state_dir,
+            req.task_id.as_str(),
+            sha,
+            &format!("{prefix}{reason}"),
+            next_cmd,
+            req.now,
+        );
+        PrStatusResult::FailedWithNotice { reason }
+    };
     let payload = match build_commit_status_payload(
         &req.task_id,
         &req.commit_sha,
         req.passed,
         req.check_count,
     ) {
-        Ok(p) => p,
-        Err(reason) => {
-            record_failure_notice(
-                state_dir,
-                req.task_id.as_str(),
-                &req.commit_sha,
-                &reason,
-                NEXT_CMD_CHECK_GH_AUTH,
-                req.now,
-            );
-            return PrStatusResult::FailedWithNotice { reason };
-        }
+        Ok(payload) => payload,
+        Err(reason) => return failure(&req.commit_sha, "", reason, NEXT_CMD_CHECK_GH_AUTH),
     };
-
     let _lock = match acquire_pending_lock(state_dir) {
         Ok(guard) => guard,
         Err(reason) => {
-            record_failure_notice(
-                state_dir,
-                req.task_id.as_str(),
+            return failure(
                 &payload.commit_sha,
-                &format!("could not lock PR status queue: {reason}"),
+                "could not lock PR status queue: ",
+                reason,
                 NEXT_CMD_CHECK_GH_AUTH,
-                req.now,
             );
-            return PrStatusResult::FailedWithNotice { reason };
         }
     };
 
@@ -266,18 +268,15 @@ where
             check_count: req.check_count,
             recorded_at: req.now.to_rfc3339_z(),
         };
-        if let Err(reason) = enqueue_pending_pr_status_locked(state_dir, entry) {
-            record_failure_notice(
-                state_dir,
-                req.task_id.as_str(),
+        return match enqueue_pending_pr_status_locked(state_dir, entry) {
+            Ok(()) => PrStatusResult::DeferredUnpushed,
+            Err(reason) => failure(
                 &payload.commit_sha,
-                &format!("could not queue deferred PR status: {reason}"),
+                "could not queue deferred PR status: ",
+                reason,
                 NEXT_CMD_CHECK_GH_AUTH,
-                req.now,
-            );
-            return PrStatusResult::FailedWithNotice { reason };
-        }
-        return PrStatusResult::DeferredUnpushed;
+            ),
+        };
     }
 
     let gh_result = invoke_gh_commit_status(&req.repo_dir, req.gh_program.as_deref(), &payload);
@@ -292,17 +291,7 @@ where
     }
     match gh_result {
         Ok(()) => PrStatusResult::Posted,
-        Err((reason, next_cmd)) => {
-            record_failure_notice(
-                state_dir,
-                req.task_id.as_str(),
-                &payload.commit_sha,
-                &reason,
-                next_cmd,
-                req.now,
-            );
-            PrStatusResult::FailedWithNotice { reason }
-        }
+        Err((reason, next_cmd)) => failure(&payload.commit_sha, "", reason, next_cmd),
     }
 }
 
@@ -319,49 +308,35 @@ pub fn flush_deferred_pr_statuses(
     now: Timestamp,
 ) -> PrStatusFlushReport {
     let mut report = PrStatusFlushReport::default();
-    if !enabled {
+    if !enabled || !pending_file_path(state_dir).exists() {
         return report;
     }
-    let path = pending_file_path(state_dir);
-    if !path.exists() {
-        return report;
-    }
-
+    let queue_error = |operation: &str, reason: String| {
+        record_failure_notice(
+            state_dir,
+            "deferred",
+            "unknown",
+            &format!("could not {operation} deferred PR statuses: {reason}"),
+            NEXT_CMD_CHECK_GH_AUTH,
+            now,
+        );
+    };
     let _lock = match acquire_pending_lock(state_dir) {
         Ok(guard) => guard,
         Err(reason) => {
-            record_failure_notice(
-                state_dir,
-                "deferred",
-                "unknown",
-                &format!("could not lock deferred PR statuses: {reason}"),
-                NEXT_CMD_CHECK_GH_AUTH,
-                now,
-            );
+            queue_error("lock", reason);
             report.failed_with_notice = 1;
             return report;
         }
     };
-
     let entries = match read_pending_unlocked(state_dir) {
         Ok(entries) => entries,
         Err(reason) => {
-            record_failure_notice(
-                state_dir,
-                "deferred",
-                "unknown",
-                &format!("could not read deferred PR statuses: {reason}"),
-                NEXT_CMD_CHECK_GH_AUTH,
-                now,
-            );
+            queue_error("read", reason);
             report.failed_with_notice = 1;
             return report;
         }
     };
-    if entries.is_empty() {
-        return report;
-    }
-
     let initial_len = entries.len();
     let mut remaining: Vec<PendingPrStatus> = Vec::with_capacity(initial_len);
     for entry in entries {
@@ -373,28 +348,15 @@ pub fn flush_deferred_pr_statuses(
         let Ok(task_id) = TaskId::new(entry.task_id.clone()) else {
             continue;
         };
-        let payload = match build_commit_status_payload(
+        let result = build_commit_status_payload(
             &task_id,
             &entry.commit_sha,
             entry.passed,
             entry.check_count,
-        ) {
-            Ok(p) => p,
-            Err(reason) => {
-                record_failure_notice(
-                    state_dir,
-                    &entry.task_id,
-                    &entry.commit_sha,
-                    &reason,
-                    NEXT_CMD_CHECK_GH_AUTH,
-                    now,
-                );
-                report.failed_with_notice = report.failed_with_notice.saturating_add(1);
-                continue;
-            }
-        };
-
-        match invoke_gh_commit_status(repo_dir, gh_program, &payload) {
+        )
+        .map_err(|reason| (reason, NEXT_CMD_CHECK_GH_AUTH))
+        .and_then(|payload| invoke_gh_commit_status(repo_dir, gh_program, &payload));
+        match result {
             Ok(()) => {
                 report.posted = report.posted.saturating_add(1);
             }
@@ -415,14 +377,7 @@ pub fn flush_deferred_pr_statuses(
     if remaining.len() != initial_len
         && let Err(reason) = write_pending_atomic(state_dir, &remaining)
     {
-        record_failure_notice(
-            state_dir,
-            "deferred",
-            "unknown",
-            &format!("could not update deferred PR statuses: {reason}"),
-            NEXT_CMD_CHECK_GH_AUTH,
-            now,
-        );
+        queue_error("update", reason);
     }
 
     report
@@ -476,13 +431,8 @@ pub fn maybe_flush_deferred_pr_statuses(
     config: &anvil_core::AnvilConfig,
     now: Timestamp,
 ) -> PrStatusFlushReport {
-    if !config.pr_status || crate::is_closing_process() {
-        return PrStatusFlushReport::default();
-    }
-    if !pending_file_path(state_dir).exists() {
-        return PrStatusFlushReport::default();
-    }
-    flush_deferred_pr_statuses(state_dir, repo_dir, true, None, now)
+    let enabled = config.pr_status && !crate::is_closing_process();
+    flush_deferred_pr_statuses(state_dir, repo_dir, enabled, None, now)
 }
 
 /// Read currently deferred PR status entries strictly read-only without creating files.
@@ -511,9 +461,6 @@ pub fn is_commit_pushed(repo_dir: &Path, commit_sha: &str) -> bool {
             "--format=%(refname)\t%(symref)",
             "refs/remotes/",
         ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
         .env("LC_ALL", "C")
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_TERMINAL_PROMPT", "0");
@@ -542,35 +489,10 @@ fn resolve_gh_program(gh_program: Option<&Path>) -> PathBuf {
         return explicit.to_path_buf();
     }
     #[cfg(windows)]
+    if let Some(path) =
+        crate::agents::find_executable_in_path("gh", std::env::var_os("PATH").as_deref())
     {
-        if let Some(path_os) = std::env::var_os("PATH") {
-            let pathext =
-                std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".to_owned());
-            let exts: Vec<String> = pathext
-                .split(';')
-                .filter_map(|ext| {
-                    let trimmed = ext.trim();
-                    if trimmed.is_empty() {
-                        None
-                    } else if trimmed.starts_with('.') {
-                        Some(trimmed.to_owned())
-                    } else {
-                        Some(format!(".{trimmed}"))
-                    }
-                })
-                .collect();
-            for dir in std::env::split_paths(&path_os) {
-                if dir.as_os_str().is_empty() {
-                    continue;
-                }
-                for ext in &exts {
-                    let candidate = dir.join(format!("gh{ext}"));
-                    if candidate.is_file() {
-                        return candidate;
-                    }
-                }
-            }
-        }
+        return path;
     }
     PathBuf::from("gh")
 }
@@ -600,9 +522,6 @@ fn invoke_gh_commit_status(
             "-f",
             &desc_field,
         ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
         .env("GH_PROMPT_DISABLED", "1")
         .env("NO_COLOR", "1");
 
@@ -729,10 +648,10 @@ struct PipeReader {
     handle: thread::JoinHandle<()>,
 }
 
-fn spawn_pipe_reader<R: Read + Send + 'static>(mut reader: R, max_bytes: usize) -> PipeReader {
+fn spawn_pipe_reader<R: Read + Send + 'static>(reader: R) -> PipeReader {
     let (tx, rx) = mpsc::channel();
     let handle = thread::spawn(move || {
-        let data = read_capped(&mut reader, max_bytes);
+        let data = read_capped(reader, MAX_SUBPROCESS_OUTPUT_BYTES);
         #[allow(
             clippy::let_underscore_must_use,
             reason = "caller may have timed out and dropped receiver before pipe EOF"
@@ -742,53 +661,30 @@ fn spawn_pipe_reader<R: Read + Send + 'static>(mut reader: R, max_bytes: usize) 
     PipeReader { rx, handle }
 }
 
-enum CollectResult {
-    Data(Vec<u8>),
-    TimedOut(PipeReader),
-}
-
-fn collect_reader_until(reader: PipeReader, deadline: Instant) -> CollectResult {
-    let remaining = deadline.saturating_duration_since(Instant::now());
-    match reader.rx.recv_timeout(remaining) {
-        Ok(data) => {
-            #[allow(
-                clippy::let_underscore_must_use,
-                reason = "reader thread already sent output; join only reaps thread handle"
-            )]
-            let _ = reader.handle.join();
-            CollectResult::Data(data)
-        }
-        Err(mpsc::RecvTimeoutError::Timeout) => CollectResult::TimedOut(reader),
-        Err(mpsc::RecvTimeoutError::Disconnected) => {
-            #[allow(
-                clippy::let_underscore_must_use,
-                reason = "reader channel disconnected; join only reaps thread handle"
-            )]
-            let _ = reader.handle.join();
-            CollectResult::Data(Vec::new())
-        }
-    }
-}
-
-fn drain_reader_after_kill(reader: Option<PipeReader>, grace_deadline: Instant) {
+/// On timeout return the still-live reader so it can be drained once the group is killed.
+fn collect_reader_until(
+    reader: Option<PipeReader>,
+    deadline: Instant,
+) -> Result<Vec<u8>, PipeReader> {
     let Some(reader) = reader else {
-        return;
+        return Ok(Vec::new());
     };
-    let remaining = grace_deadline.saturating_duration_since(Instant::now());
-    if reader.rx.recv_timeout(remaining).is_ok()
-        || matches!(
-            reader.rx.recv_timeout(Duration::ZERO),
-            Err(mpsc::RecvTimeoutError::Disconnected)
-        )
-    {
-        #[allow(
-            clippy::let_underscore_must_use,
-            reason = "reader thread finished after kill; join only reaps thread handle"
-        )]
-        let _ = reader.handle.join();
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    let bytes = match reader.rx.recv_timeout(remaining) {
+        Ok(bytes) => bytes,
+        Err(mpsc::RecvTimeoutError::Timeout) => return Err(reader),
+        Err(mpsc::RecvTimeoutError::Disconnected) => Vec::new(),
+    };
+    drop(reader.handle.join());
+    Ok(bytes)
+}
+
+fn drain_after_kill(readers: [Option<PipeReader>; 2]) {
+    // One deadline for both pipes. Detach any surviving reader instead of blocking indefinitely.
+    let deadline = Instant::now() + READER_DRAIN_GRACE;
+    for reader in readers {
+        drop(collect_reader_until(reader, deadline));
     }
-    // Otherwise detach the blocked reader handle (e.g. a setsid survivor holding the pipe open)
-    // so subprocess cleanup never hangs indefinitely (F003).
 }
 
 fn run_command_bounded(mut cmd: Command, timeout: Duration) -> std::io::Result<ExecResult> {
@@ -798,111 +694,45 @@ fn run_command_bounded(mut cmd: Command, timeout: Duration) -> std::io::Result<E
         cmd.process_group(0);
     }
 
-    let mut child = cmd.spawn()?;
-    let pgid = child.id();
-    let stdout_reader = child
-        .stdout
-        .take()
-        .map(|r| spawn_pipe_reader(r, MAX_SUBPROCESS_OUTPUT_BYTES));
-    let stderr_reader = child
-        .stderr
-        .take()
-        .map(|r| spawn_pipe_reader(r, MAX_SUBPROCESS_OUTPUT_BYTES));
-
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let stdout = child.stdout.take().map(spawn_pipe_reader);
+    let stderr = child.stderr.take().map(spawn_pipe_reader);
     let deadline = Instant::now() + timeout;
     let status = loop {
-        match child.try_wait()? {
-            Some(status) => break Some(status),
+        match child
+            .try_wait()
+            .inspect_err(|_| terminate_process_group_child(&mut child))?
+        {
+            Some(status) => break status,
             None if Instant::now() >= deadline => {
-                terminate_process_tree(&mut child, pgid);
-                #[allow(
-                    clippy::let_underscore_must_use,
-                    reason = "best-effort reap of timed-out subprocess before returning TimedOut"
-                )]
-                let _ = child.wait();
-                let grace_deadline = Instant::now() + READER_DRAIN_GRACE;
-                drain_reader_after_kill(stdout_reader, grace_deadline);
-                drain_reader_after_kill(stderr_reader, grace_deadline);
+                terminate_process_group_child(&mut child);
+                drain_after_kill([stdout, stderr]);
                 return Ok(ExecResult::TimedOut);
             }
             None => thread::sleep(Duration::from_millis(5)),
         }
     };
 
-    let mut timed_out_stdout = None;
-    let stdout = match stdout_reader {
-        Some(r) => match collect_reader_until(r, deadline) {
-            CollectResult::Data(bytes) => bytes,
-            CollectResult::TimedOut(pending) => {
-                timed_out_stdout = Some(pending);
-                Vec::new()
-            }
-        },
-        None => Vec::new(),
-    };
-    let mut timed_out_stderr = None;
-    let stderr = match stderr_reader {
-        Some(r) => match collect_reader_until(r, deadline) {
-            CollectResult::Data(bytes) => bytes,
-            CollectResult::TimedOut(pending) => {
-                timed_out_stderr = Some(pending);
-                Vec::new()
-            }
-        },
-        None => Vec::new(),
-    };
-
-    if timed_out_stdout.is_some() || timed_out_stderr.is_some() {
-        // A descendant kept stdout/stderr open past the subprocess deadline; kill the process
-        // group and drain briefly without ever blocking indefinitely (F003).
-        terminate_process_group(pgid);
-        let grace_deadline = Instant::now() + READER_DRAIN_GRACE;
-        drain_reader_after_kill(timed_out_stdout, grace_deadline);
-        drain_reader_after_kill(timed_out_stderr, grace_deadline);
-        return Ok(ExecResult::TimedOut);
-    }
-
-    match status {
-        Some(st) => Ok(ExecResult::Exited {
-            code: st.code().unwrap_or(-1),
+    match (
+        collect_reader_until(stdout, deadline),
+        collect_reader_until(stderr, deadline),
+    ) {
+        (Ok(stdout), Ok(stderr)) => Ok(ExecResult::Exited {
+            code: status.code().unwrap_or(-1),
             stdout,
             stderr,
         }),
-        None => Ok(ExecResult::TimedOut),
-    }
-}
-
-fn terminate_process_group(pgid: u32) {
-    #[cfg(unix)]
-    {
-        if pgid <= 1 || i32::try_from(pgid).is_err() {
-            return;
+        (stdout, stderr) => {
+            // A descendant kept a pipe open after the immediate child exited (F003).
+            kill_process_group(child.id());
+            drain_after_kill([stdout.err(), stderr.err()]);
+            Ok(ExecResult::TimedOut)
         }
-        let target = format!("-{pgid}");
-        #[allow(
-            clippy::let_underscore_must_use,
-            reason = "best-effort SIGKILL on process group that may already have exited"
-        )]
-        let _ = Command::new("kill")
-            .args(["-s", "KILL", "--", &target])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
     }
-    #[cfg(not(unix))]
-    {
-        let _ = pgid;
-    }
-}
-
-fn terminate_process_tree(child: &mut Child, pgid: u32) {
-    terminate_process_group(pgid);
-    #[allow(
-        clippy::let_underscore_must_use,
-        reason = "best-effort kill on subprocess that may already have exited"
-    )]
-    let _ = child.kill();
 }
 
 fn read_capped<R: Read>(mut reader: R, max_bytes: usize) -> Vec<u8> {
@@ -947,7 +777,6 @@ fn enqueue_pending_pr_status_locked(
     let mut entries = read_pending_unlocked(state_dir)?;
     entries.retain(|e| !(e.task_id == entry.task_id && e.commit_sha == entry.commit_sha));
     entries.push(entry);
-    bound_pending_entries(&mut entries);
     write_pending_atomic(state_dir, &entries)
 }
 
@@ -976,29 +805,44 @@ fn read_pending_unlocked(state_dir: &Path) -> Result<Vec<PendingPrStatus>, Strin
         Err(err) if err.kind() == IoErrorKind::NotFound => return Ok(Vec::new()),
         Err(err) => return Err(format!("read pending file: {err}")),
     };
-    let text = String::from_utf8_lossy(&raw);
-    let mut entries = Vec::new();
-    for line in text.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if let Some(entry) = parse_pending_line(trimmed) {
-            entries.push(entry);
-        }
-    }
-    Ok(entries)
+    Ok(raw
+        .split(|&b| b == b'\n')
+        .filter_map(|line| std::str::from_utf8(line).ok())
+        .filter_map(|line| parse_pending_line(line.trim()))
+        .collect())
 }
 
-fn bound_pending_entries(entries: &mut Vec<PendingPrStatus>) {
-    if entries.len() > MAX_PENDING_PR_STATUSES {
-        let excess = entries.len() - MAX_PENDING_PR_STATUSES;
-        entries.drain(0..excess);
+fn parse_pending_line(line: &str) -> Option<PendingPrStatus> {
+    // Serde can deserialize structs from arrays too. Only accept named fields in this queue.
+    if !line.starts_with('{') {
+        return None;
     }
-    let max_bytes = usize::try_from(MAX_PENDING_PR_STATUS_BYTES).unwrap_or(64 * 1024);
-    while entries.len() > 1 && serialize_pending_entries(entries).len() > max_bytes {
-        entries.remove(0);
+    let mut entry: PendingPrStatus = serde_json::from_str(line).ok()?;
+    TaskId::new(entry.task_id.as_str()).ok()?;
+    Timestamp::parse_rfc3339_z(&entry.recorded_at).ok()?;
+    if entry.commit_sha.chars().any(char::is_control) {
+        return None;
     }
+    entry.commit_sha = normalize_commit_sha(&entry.commit_sha).ok()?;
+    Some(entry)
+}
+
+/// Keep the newest complete records that fit both limits, in original publication order.
+fn serialize_pending_entries(entries: &[PendingPrStatus]) -> Result<String, String> {
+    let mut lines = Vec::new();
+    let mut bytes = 0;
+    for entry in entries.iter().rev().take(MAX_PENDING_PR_STATUSES) {
+        let mut line = serde_json::to_string(entry)
+            .map_err(|err| format!("serialize deferred PR status: {err}"))?;
+        line.push('\n');
+        bytes += line.len() as u64;
+        if bytes > MAX_PENDING_PR_STATUS_BYTES {
+            break;
+        }
+        lines.push(line);
+    }
+    lines.reverse();
+    Ok(lines.concat())
 }
 
 fn write_pending_atomic(state_dir: &Path, entries: &[PendingPrStatus]) -> Result<(), String> {
@@ -1013,7 +857,7 @@ fn write_pending_atomic(state_dir: &Path, entries: &[PendingPrStatus]) -> Result
         }
     }
 
-    let body = serialize_pending_entries(entries);
+    let body = serialize_pending_entries(entries)?;
     let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let temp = state_dir.join(format!(
         ".{PR_STATUS_PENDING_FILENAME}.tmp-{}-{seq}",
@@ -1044,141 +888,45 @@ fn write_pending_atomic(state_dir: &Path, entries: &[PendingPrStatus]) -> Result
     Ok(())
 }
 
-fn serialize_pending_entries(entries: &[PendingPrStatus]) -> String {
-    let mut out = String::new();
-    for entry in entries {
-        out.push_str(&format_pending_line(entry));
-        out.push('\n');
-    }
-    out
-}
-
-fn format_pending_line(entry: &PendingPrStatus) -> String {
-    format!(
-        "{{\"task_id\":\"{}\",\"commit_sha\":\"{}\",\"passed\":{},\"check_count\":{},\"recorded_at\":\"{}\"}}",
-        json_escape_str(&entry.task_id),
-        json_escape_str(&entry.commit_sha),
-        entry.passed,
-        entry.check_count,
-        json_escape_str(&entry.recorded_at),
-    )
-}
-
-fn json_escape_str(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    for ch in raw.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            c if c.is_control() || is_bidi_control(c) => {}
-            c => out.push(c),
-        }
-    }
-    out
-}
-
-fn parse_pending_line(line: &str) -> Option<PendingPrStatus> {
-    let inner = line.strip_prefix('{')?.strip_suffix('}')?.trim();
-    let mut task_id: Option<String> = None;
-    let mut commit_sha: Option<String> = None;
-    let mut passed: Option<bool> = None;
-    let mut check_count: Option<usize> = None;
-    let mut recorded_at: Option<String> = None;
-
-    for pair in split_top_level_fields(inner) {
-        let (raw_key, raw_val) = pair.split_once(':')?;
-        let key = parse_json_string(raw_key.trim())?;
-        let val = raw_val.trim();
-        match key.as_str() {
-            "task_id" => task_id = Some(parse_json_string(val)?),
-            "commit_sha" => commit_sha = Some(normalize_commit_sha(&parse_json_string(val)?).ok()?),
-            "passed" => {
-                passed = match val {
-                    "true" => Some(true),
-                    "false" => Some(false),
-                    _ => return None,
-                };
-            }
-            "check_count" => check_count = Some(val.parse::<usize>().ok()?),
-            "recorded_at" => recorded_at = Some(parse_json_string(val)?),
-            _ => return None,
-        }
-    }
-
-    let task_id = task_id?;
-    if TaskId::new(task_id.clone()).is_err() {
-        return None;
-    }
-    Some(PendingPrStatus {
-        task_id,
-        commit_sha: commit_sha?,
-        passed: passed?,
-        check_count: check_count?,
-        recorded_at: recorded_at?,
-    })
-}
-
-fn split_top_level_fields(inner: &str) -> Vec<&str> {
-    let mut fields = Vec::new();
-    let mut in_str = false;
-    let mut escaped = false;
-    let mut start = 0usize;
-    for (idx, ch) in inner.char_indices() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        if ch == '\\' && in_str {
-            escaped = true;
-            continue;
-        }
-        if ch == '"' {
-            in_str = !in_str;
-            continue;
-        }
-        if ch == ',' && !in_str {
-            fields.push(inner[start..idx].trim());
-            start = idx + 1;
-        }
-    }
-    let tail = inner[start..].trim();
-    if !tail.is_empty() {
-        fields.push(tail);
-    }
-    fields
-}
-
-fn parse_json_string(raw: &str) -> Option<String> {
-    let body = raw.strip_prefix('"')?.strip_suffix('"')?;
-    let mut out = String::with_capacity(body.len());
-    let mut chars = body.chars();
-    while let Some(ch) = chars.next() {
-        if ch == '\\' {
-            match chars.next()? {
-                '"' => out.push('"'),
-                '\\' => out.push('\\'),
-                _ => return None,
-            }
-        } else if ch.is_control() || is_bidi_control(ch) {
-            return None;
-        } else {
-            out.push(ch);
-        }
-    }
-    Some(out)
-}
-
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
+    fn pending_queue_retains_newest_complete_lines_in_order_within_both_limits() {
+        for prefix_len in [1, 64] {
+            let entries: Vec<_> = (0..MAX_PENDING_PR_STATUSES + 3)
+                .map(|index| PendingPrStatus {
+                    task_id: format!("{}:T{index:09}.1111.2222.3333.4444", "x".repeat(prefix_len)),
+                    commit_sha: "a".repeat(64),
+                    passed: false,
+                    check_count: index,
+                    recorded_at: "2026-12-20T18:00:00.123456789Z".to_owned(),
+                })
+                .collect();
+            let encoded = serialize_pending_entries(&entries).unwrap();
+            let retained: Vec<_> = encoded
+                .lines()
+                .map(|line| parse_pending_line(line).unwrap())
+                .collect();
+            let first = entries.len() - retained.len();
+            assert_eq!(retained, entries[first..]);
+            assert!(encoded.len() as u64 <= MAX_PENDING_PR_STATUS_BYTES);
+            if prefix_len == 1 {
+                assert_eq!(retained.len(), MAX_PENDING_PR_STATUSES);
+            } else {
+                assert!(retained.len() < MAX_PENDING_PR_STATUSES);
+                let previous = serde_json::to_string(&entries[first - 1]).unwrap();
+                assert!((encoded.len() + previous.len() + 1) as u64 > MAX_PENDING_PR_STATUS_BYTES);
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn run_command_bounded_times_out_when_descendant_holds_pipe_open() {
         let mut cmd = Command::new("sh");
-        cmd.args(["-c", "(sleep 30) & exit 0"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+        cmd.args(["-c", "(sleep 30) & exit 0"]);
 
         let start = Instant::now();
         let res = run_command_bounded(cmd, Duration::from_millis(250));
@@ -1191,13 +939,11 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn run_command_bounded_returns_output_when_child_exits_cleanly() {
         let mut cmd = Command::new("sh");
-        cmd.args(["-c", "printf ok"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+        cmd.args(["-c", "printf ok"]);
 
         let res = run_command_bounded(cmd, Duration::from_secs(5));
         match res {
