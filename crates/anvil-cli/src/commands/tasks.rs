@@ -1,7 +1,6 @@
 //! Task lookup, claiming, evidence and review.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt::Write as _;
 use std::path::PathBuf;
 
 use anvil_actions::add::{AddClaim, AddRequest, add};
@@ -11,9 +10,9 @@ use anvil_actions::timeline::{
     explain_task_timeline_with_reader,
 };
 use anvil_core::{
-    AcceptanceDecision, ActorId, AttemptClaimSnapshot, AttemptEvidenceSnapshot, AttemptViewInput,
-    ClaimId, ClaimStatus, EvidenceCategory, PacketError, PrdId, TaskId, TaskStatus, Timestamp,
-    WorktreeKind, canonical_json_bytes, normalize_conflict_path, redact_json_value, redact_text,
+    AcceptanceDecision, AttemptClaimSnapshot, AttemptEvidenceSnapshot, AttemptViewInput, ClaimId,
+    ClaimStatus, EvidenceCategory, PacketError, PrdId, TaskId, TaskStatus, Timestamp, WorktreeKind,
+    canonical_json_bytes, normalize_conflict_path, redact_json_value, redact_text,
     render_attempt_view,
 };
 use anvil_git::{ClaimIsolationMode, IsolationAction};
@@ -31,20 +30,6 @@ use crate::workspace::{
 };
 
 const DEFAULT_LIST_LIMIT: usize = 50;
-
-fn push_fmt(buf: &mut String, args: std::fmt::Arguments<'_>) {
-    #[allow(
-        clippy::let_underscore_must_use,
-        reason = "fmt::Write for String is infallible"
-    )]
-    let _ = buf.write_fmt(args);
-}
-
-macro_rules! append_fmt {
-    ($dst:expr, $($arg:tt)*) => {
-        push_fmt(&mut $dst, format_args!($($arg)*))
-    };
-}
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 pub enum WorktreeKindArg {
@@ -376,8 +361,9 @@ fn task_overlaps(
     holders: &BTreeMap<TaskId, String>,
     text: &mut String,
 ) -> Vec<Value> {
-    let target_files = normalize_task_conflict_files(&target.conflict_files);
-    let target_groups = normalize_task_conflict_groups(&target.conflict_groups);
+    let target_files = normalize_task_conflicts(&target.conflict_files, normalize_conflict_path);
+    let target_groups =
+        normalize_task_conflicts(&target.conflict_groups, normalize_conflict_group_id);
     let mut overlaps = Vec::new();
     text.push_str("\nOverlaps:");
     for other in tasks {
@@ -386,7 +372,7 @@ fn task_overlaps(
         }
         let mut file_paths = Vec::new();
         let mut reasons = Vec::new();
-        let other_files = normalize_task_conflict_files(&other.conflict_files);
+        let other_files = normalize_task_conflicts(&other.conflict_files, normalize_conflict_path);
         for path in &target_files {
             for other_path in &other_files {
                 if anvil_store::claim_paths_overlap(path, other_path) {
@@ -399,14 +385,15 @@ fn task_overlaps(
                 }
             }
         }
-        let other_groups = normalize_task_conflict_groups(&other.conflict_groups);
+        let other_groups =
+            normalize_task_conflicts(&other.conflict_groups, normalize_conflict_group_id);
         let conflict_groups: Vec<_> = target_groups.intersection(&other_groups).collect();
         reasons.extend(conflict_groups.iter().map(|group| format!("group {group}")));
         if reasons.is_empty() {
             continue;
         }
         let holder = holders.get(&other.task_id);
-        push_fmt(
+        super::push_fmt(
             text,
             format_args!(
                 "\n  {}{} ({}): {}",
@@ -2049,46 +2036,38 @@ pub fn handle_apply(
         args.reviewer.as_deref().or(global.actor.as_deref()),
         "human:reviewer",
     )?;
-    if args.reopen {
+    if args.reopen || args.reject {
         let [raw] = args.task_ids.as_slice() else {
-            return Err(CliError::InvalidInput(
-                "Reopen one blocked or rejected task at a time.".to_owned(),
-            ));
+            let message = if args.reopen {
+                "Reopen one blocked or rejected task at a time."
+            } else {
+                "Reject one done task at a time."
+            };
+            return Err(CliError::InvalidInput(message.to_owned()));
         };
         let task_id = resolve_task_id(&store, raw, global.prd.as_deref())?;
         let reason = args.rationale.as_deref().unwrap_or_default().trim();
-        let task = store.get_task(&task_id)?;
-        if task.status == TaskStatus::Blocked {
-            let res = anvil_actions::apply::apply_reopen(&store, &task_id, reason, &reviewer, now)
-                .map_err(action_error)?;
+        if args.reopen && store.get_task(&task_id)?.status != TaskStatus::Blocked {
+            anvil_actions::apply::reopen(&store, &task_id, reviewer, reason, now)?;
             return Ok((
-                format!("Reopened {task_id} (status={})", res.to),
-                json!({
-                    "task_id": res.task_id,
-                    "status": res.to,
-                    "from": res.from,
-                    "reason": redact_text(&res.reason),
-                }),
+                format!("Reopened {task_id} for rework"),
+                json!({"task_id":task_id,"status":TaskStatus::Ready,"reason":redact_text(reason)}),
             ));
         }
-        anvil_actions::apply::reopen(&store, &task_id, reviewer, reason, now)?;
-        return Ok((
-            format!("Reopened {task_id} for rework"),
-            json!({"task_id":task_id,"status":TaskStatus::Ready,"reason":redact_text(reason)}),
-        ));
-    }
-    if args.reject {
-        let [raw] = args.task_ids.as_slice() else {
-            return Err(CliError::InvalidInput(
-                "Reject one done task at a time.".to_owned(),
-            ));
+        let (verb, result) = if args.reopen {
+            (
+                "Reopened",
+                anvil_actions::apply::apply_reopen(&store, &task_id, reason, &reviewer, now),
+            )
+        } else {
+            (
+                "Rejected",
+                anvil_actions::apply::apply_reject(&store, &task_id, reason, &reviewer, now),
+            )
         };
-        let task_id = resolve_task_id(&store, raw, global.prd.as_deref())?;
-        let reason = args.rationale.as_deref().unwrap_or_default().trim();
-        let res = anvil_actions::apply::apply_reject(&store, &task_id, reason, &reviewer, now)
-            .map_err(action_error)?;
+        let res = result.map_err(action_error)?;
         return Ok((
-            format!("Rejected {task_id} (status={})", res.to),
+            format!("{verb} {task_id} (status={})", res.to),
             json!({
                 "task_id": res.task_id,
                 "status": res.to,
@@ -2152,20 +2131,40 @@ pub fn handle_apply(
         }
     };
 
-    if args.task_ids.len() == 1 {
-        let raw_tid = &args.task_ids[0];
-        let res = apply_single_task(
-            &store,
-            ws,
-            global,
-            raw_tid,
-            args.claim.as_deref(),
-            &reviewer,
+    let apply = |raw_task_id: &str| -> Result<Value, CliError> {
+        let task_id = resolve_task_id(&store, raw_task_id, global.prd.as_deref())?;
+        let task = store.get_task(&task_id)?;
+        let claim_id = anvil_actions::apply::resolve_review_claim(&task, args.claim.as_deref())?;
+        let parsed_prd = if decision == AcceptanceDecision::Approved {
+            approved_evidence_source(&store, &task)?
+        } else {
+            None
+        };
+        let request = anvil_actions::apply::Review {
+            task_id: task_id.clone(),
+            claim_id: claim_id.clone(),
+            reviewer: &reviewer,
             decision,
-            args.rationale.clone(),
-            args.no_complete,
-            now,
-        )?;
+            rationale: args.rationale.clone(),
+            no_complete: args.no_complete,
+            checkout_root: &ws.checkout_root,
+            parsed_prd: parsed_prd.as_ref(),
+        };
+        let applied = anvil_actions::apply::apply(&store, request, now, |_, _| Ok(()))
+            .map_err(action_error)?;
+        Ok(json!({
+            "task_id": task_id,
+            "claim_id": claim_id,
+            "unplanned": task.unplanned,
+            "review_event_id": applied.review_event_id,
+            "completion_event_id": applied.completion_event_id,
+            "acceptance_proof_id": applied.acceptance.id,
+            "task_status": applied.status,
+        }))
+    };
+
+    if let [raw_tid] = args.task_ids.as_slice() {
+        let res = apply(raw_tid)?;
         let text = format!(
             "Applied {:?} to {} -> {}",
             decision, res["task_id"], res["task_status"]
@@ -2176,18 +2175,7 @@ pub fn handle_apply(
     let mut applied = Vec::new();
     let mut failed = Vec::new();
     for raw_tid in &args.task_ids {
-        match apply_single_task(
-            &store,
-            ws,
-            global,
-            raw_tid,
-            args.claim.as_deref(),
-            &reviewer,
-            decision,
-            args.rationale.clone(),
-            args.no_complete,
-            now,
-        ) {
+        match apply(raw_tid) {
             Ok(val) => applied.push(val),
             Err(err) => failed.push(json!({
                 "task_id": raw_tid,
@@ -2220,71 +2208,17 @@ pub fn handle_apply(
     ))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn apply_single_task(
-    store: &Store,
-    ws: &ResolvedWorkspace,
-    global: &GlobalOpts,
-    raw_task_id: &str,
-    explicit_claim: Option<&str>,
-    reviewer: &ActorId,
-    decision: AcceptanceDecision,
-    rationale: Option<String>,
-    no_complete: bool,
-    now: Timestamp,
-) -> Result<Value, CliError> {
-    let task_id = resolve_task_id(store, raw_task_id, global.prd.as_deref())?;
-    let task = store.get_task(&task_id)?;
-    let claim_id = anvil_actions::apply::resolve_review_claim(&task, explicit_claim)?;
-    let parsed_prd = if decision == anvil_core::AcceptanceDecision::Approved {
-        approved_evidence_source(store, &task)?
-    } else {
-        None
-    };
-    let request = anvil_actions::apply::Review {
-        task_id: task_id.clone(),
-        claim_id: claim_id.clone(),
-        reviewer,
-        decision,
-        rationale,
-        no_complete,
-        checkout_root: &ws.checkout_root,
-        parsed_prd: parsed_prd.as_ref(),
-    };
-    let applied =
-        anvil_actions::apply::apply(store, request, now, |_, _| Ok(())).map_err(action_error)?;
-    Ok(json!({
-        "task_id": task_id,
-        "claim_id": claim_id,
-        "unplanned": task.unplanned,
-        "review_event_id": applied.review_event_id,
-        "completion_event_id": applied.completion_event_id,
-        "acceptance_proof_id": applied.acceptance.id,
-        "task_status": applied.status,
-    }))
+fn normalize_task_conflicts<E>(
+    values: &[String],
+    normalize: fn(&str) -> Result<String, E>,
+) -> BTreeSet<String> {
+    values
+        .iter()
+        .map(|raw| normalize(raw).unwrap_or_else(|_| raw.trim().to_owned()))
+        .filter(|value| !value.is_empty())
+        .collect()
 }
 
-fn normalize_task_conflict_files(raw_files: &[String]) -> BTreeSet<String> {
-    let mut set = BTreeSet::new();
-    for raw in raw_files {
-        let norm = normalize_conflict_path(raw).unwrap_or_else(|_| raw.trim().to_owned());
-        if !norm.is_empty() {
-            set.insert(norm);
-        }
-    }
-    set
-}
-
-fn normalize_task_conflict_groups(raw_groups: &[String]) -> BTreeSet<String> {
-    let mut set = BTreeSet::new();
-    for raw in raw_groups {
-        let norm = normalize_conflict_group_id(raw).unwrap_or_else(|_| raw.trim().to_owned());
-        if !norm.is_empty() {
-            set.insert(norm);
-        }
-    }
-    set
-}
 fn handle_batch_close(
     raw_task_ids: &[String],
     reason: &str,

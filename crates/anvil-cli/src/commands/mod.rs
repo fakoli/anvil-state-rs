@@ -1,11 +1,26 @@
 //! Command dispatcher and root-level commands (`init`, `status`, `snapshot`, `hook`).
 
+fn push_fmt(buf: &mut String, args: std::fmt::Arguments<'_>) {
+    #[allow(
+        clippy::let_underscore_must_use,
+        reason = "fmt::Write for String is infallible"
+    )]
+    let _ = buf.write_fmt(args);
+}
+
+macro_rules! append_fmt {
+    ($dst:expr, $($arg:tt)*) => {
+        $crate::commands::push_fmt(&mut $dst, format_args!($($arg)*))
+    };
+}
+
 pub mod prd;
 pub mod questions;
 pub mod stats;
 pub mod tasks;
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -517,31 +532,9 @@ pub fn dispatch(command: Commands, global: &GlobalOpts) -> Result<CommandOutput,
     let now = Timestamp::now();
     closing_guard_for_command(&command)?;
 
-    // Check operator-only Central Hub routing before opening or creating any local `.anvil-rs`
-    // store. Offline/local-only administrative commands keep their own resolution paths.
-    let hub_routable = !matches!(
-        &command,
-        Commands::Mcp(_)
-            | Commands::Install(_)
-            | Commands::Serve(_)
-            | Commands::Hook(_)
-            | Commands::Doctor(_)
-            | Commands::Prd(PrdArgs {
-                action: PrdAction::Template { .. },
-                ..
-            })
-            | Commands::Snapshot(SnapshotArgs {
-                action: SnapshotCommand::Restore { .. },
-            })
-    );
-    if hub_routable && let Some(hub_ctx) = crate::hub_cli::resolve_hub_context(global)? {
-        return crate::hub_cli::dispatch_hub_command(command, global, &hub_ctx);
-    }
-
-    // Commands with no required workspace must still reject a retired setting
-    // when one is present. Keep recovery usable without an initialized home.
-    // Hooks, doctor and enrollment resolve their own targets. MCP reserves stdout
-    // for protocol frames, including when --json was supplied.
+    // Route project commands to the operator's Hub before opening local state.
+    // Offline commands only check for retired settings. Hooks, doctor and
+    // enrollment resolve their own targets. Keep MCP stdout protocol-only.
     let optional_workspace = match &command {
         Commands::Install(_)
         | Commands::Mcp(_)
@@ -555,7 +548,13 @@ pub fn dispatch(command: Commands, global: &GlobalOpts) -> Result<CommandOutput,
         Commands::Serve(args) => {
             matches!(args.action, Some(ref action) if !matches!(action, crate::serve::ServeCommand::Enroll {..}))
         }
-        _ => false,
+        Commands::Hook(_) | Commands::Doctor(_) => false,
+        _ => {
+            if let Some(ctx) = crate::hub_cli::resolve_hub_context(global)? {
+                return crate::hub_cli::dispatch_hub_command(command, global, &ctx);
+            }
+            false
+        }
     };
     if optional_workspace
         && let Err(CliError::Action(error)) = resolve_workspace(global, None)
@@ -572,47 +571,18 @@ pub fn dispatch(command: Commands, global: &GlobalOpts) -> Result<CommandOutput,
         Commands::Mcp(args) => Ok(handle_mcp(args, global)),
         Commands::Install(args) => handle_install(args, global, now),
         Commands::Serve(args) => handle_serve(args, global),
-        Commands::Prd(args) => {
-            let (text, data) = match args.action {
+        Commands::Prd(PrdArgs {
+            action:
                 PrdAction::Template {
                     profile,
                     title,
                     output,
                     force,
-                } => {
-                    let profile = profile.map_err(|err| CliError::InvalidInput(err.to_string()))?;
-                    let output = output.map(|path| resolve_offline_path(global, &path));
-                    prd::handle_template(profile, &title, output.as_deref(), force)?
-                }
-                PrdAction::Managed(action) => {
-                    let ws = resolve_workspace_recording_config_notice(global, now)?;
-                    anvil_actions::closing::resume_selected_or_warn(&ws.state_dir, &ws.repo_root);
-                    let list = matches!(action, prd::PrdCommand::List);
-                    let is_parse = matches!(
-                        action,
-                        prd::PrdCommand::Parse {
-                            compare: false,
-                            reconcile: false,
-                            ..
-                        }
-                    );
-                    let (text, data) = handle_prd(action, global, &ws, now)?;
-                    if is_parse
-                        && let Ok(store) = open_lookup(&ws)
-                        && let Ok(prds) = store.list_prds()
-                    {
-                        drop(check_managed_prd_readability(&store, &ws, &prds, now));
-                    }
-                    let actor = cli_notice_actor(global);
-                    let mut out = if list {
-                        list_output(text, data, global)
-                    } else {
-                        CommandOutput::ok(text, data)
-                    };
-                    append_stderr(&mut out, deliver_cli_notices(&ws.state_dir, &actor, now));
-                    return Ok(out);
-                }
-            };
+                },
+        }) => {
+            let profile = profile.map_err(|err| CliError::InvalidInput(err.to_string()))?;
+            let output = output.map(|path| resolve_offline_path(global, &path));
+            let (text, data) = prd::handle_template(profile, &title, output.as_deref(), force)?;
             Ok(CommandOutput::ok(text, data))
         }
         Commands::Init(args) => {
@@ -656,8 +626,34 @@ pub fn dispatch(command: Commands, global: &GlobalOpts) -> Result<CommandOutput,
             if !matches!(&other, Commands::Snapshot(_)) {
                 anvil_actions::closing::resume_selected_or_warn(&ws.state_dir, &ws.repo_root);
             }
-            let list = matches!(&other, Commands::List(_));
+            let list = matches!(
+                &other,
+                Commands::List(_)
+                    | Commands::Prd(PrdArgs {
+                        action: PrdAction::Managed(prd::PrdCommand::List)
+                    })
+            );
             let (text, data) = match other {
+                Commands::Prd(PrdArgs {
+                    action: PrdAction::Managed(action),
+                }) => {
+                    let is_parse = matches!(
+                        action,
+                        prd::PrdCommand::Parse {
+                            compare: false,
+                            reconcile: false,
+                            ..
+                        }
+                    );
+                    let output = handle_prd(action, global, &ws, now)?;
+                    if is_parse
+                        && let Ok(store) = open_lookup(&ws)
+                        && let Ok(prds) = store.list_prds()
+                    {
+                        drop(check_managed_prd_readability(&store, &ws, &prds, now));
+                    }
+                    output
+                }
                 Commands::Status => handle_status(global, &ws, now)?,
                 Commands::Plan(args) => handle_plan(args, global, &ws, now)?,
                 Commands::Next => handle_next(global, &ws, now)?,
@@ -838,7 +834,7 @@ fn handle_status(
         store
     };
     let status = store.status()?;
-    let prds = store.list_prds()?;
+    let mut prds = store.list_prds()?;
     let pending_checks = store.list_pending_checks(None).unwrap_or_default();
     let check_results = store.list_check_results(None).unwrap_or_default();
     let tasks = if let Some(ref raw_prd) = global.prd {
@@ -862,36 +858,14 @@ fn handle_status(
     let unplanned = tasks.iter().filter(|task| task.unplanned).count();
     let status_counts = count_tasks_by_status(&tasks);
     let prereq_graph = store.prd_prerequisite_graph()?;
-    let topo_pos: BTreeMap<&anvil_core::PrdId, usize> = prereq_graph
-        .topological_order
-        .iter()
-        .enumerate()
-        .map(|(idx, id)| (id, idx))
-        .collect();
-    let mut ordered_prds = prds.clone();
-    ordered_prds.sort_by_key(|p| {
-        (
-            topo_pos.get(&p.prd_id).copied().unwrap_or(usize::MAX),
-            p.prd_id.clone(),
-        )
-    });
-    let any_prerequisites = prereq_graph
-        .prds
-        .values()
-        .any(|entry| !entry.prerequisites.is_empty());
+    prd::sort_by_build_order(&mut prds, &prereq_graph);
     let closing_main_ref = anvil_actions::closing::resolve_default_closing_main_ref(&ws.repo_root);
     let mut prd_divergence_notes: Vec<String> = Vec::new();
     let mut prd_delivery_lines: Vec<String> = Vec::new();
-    let mut prd_entries: Vec<Value> = Vec::with_capacity(ordered_prds.len());
-    for p in &ordered_prds {
-        let eligibility = prereq_graph.prds.get(&p.prd_id);
-        let prerequisites = eligibility
-            .map(|e| e.prerequisites.clone())
-            .unwrap_or_default();
-        let unmet_prerequisites = eligibility
-            .map(|e| e.unmet_prerequisites.clone())
-            .unwrap_or_default();
-        let eligible = eligibility.is_none_or(|e| e.eligible);
+    let mut prd_entries: Vec<Value> = Vec::with_capacity(prds.len());
+    for p in &prds {
+        let (prerequisites, unmet_prerequisites, eligible) =
+            prd::prerequisites_for(&prereq_graph, &p.prd_id);
         let managed_path = ws.managed_prd_path(&p.prd_id);
         let editable_missing = matches!(
             fs::symlink_metadata(&managed_path),
@@ -929,11 +903,7 @@ fn handle_status(
             }
         }
         if !unmet_prerequisites.is_empty() {
-            let unmet_str = unmet_prerequisites
-                .iter()
-                .map(prd::format_unmet_prerequisite)
-                .collect::<Vec<_>>()
-                .join(", ");
+            let unmet_str = prd::format_unmet(unmet_prerequisites);
             prd_divergence_notes.push(format!("{}: waiting on {unmet_str}", p.prd_id));
         }
         let delivery = anvil_actions::closing::compute_prd_delivery_status(
@@ -980,21 +950,11 @@ fn handle_status(
         ws.state_dir.display(),
         ws.state_reason,
     );
-    if any_prerequisites && !prereq_graph.topological_order.is_empty() {
-        let order_str = prereq_graph
-            .topological_order
-            .iter()
-            .map(anvil_core::PrdId::as_str)
-            .collect::<Vec<_>>()
-            .join(" -> ");
+    if prd::has_prerequisites(&prereq_graph) && !prereq_graph.topological_order.is_empty() {
+        let order_str = prd::join_ids(&prereq_graph.topological_order, " -> ");
         text.push_str(&format!("\nPRD build order: {order_str}"));
         if !prereq_graph.eligible_prds.is_empty() {
-            let next_str = prereq_graph
-                .eligible_prds
-                .iter()
-                .map(anvil_core::PrdId::as_str)
-                .collect::<Vec<_>>()
-                .join(", ");
+            let next_str = prd::join_ids(&prereq_graph.eligible_prds, ", ");
             text.push_str(&format!("\nNext eligible PRDs: {next_str}"));
         }
     }
