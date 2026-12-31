@@ -634,6 +634,42 @@ fn prd_parser_closes_silent_overwrites_unlabelled_sections_and_likely_file_edges
 }
 
 #[test]
+fn release_fields_reject_empty_values_and_later_overwrites() {
+    let release = |fields: &str| format!("{LEAN_SPEC}\n## Release\n\n{fields}\n");
+    let parsed = parse_prd(&release("**Tag:** v2\n**Version:** 2.0")).unwrap();
+    let metadata = parsed.release.unwrap();
+    assert_eq!(metadata.version, "2.0");
+    assert_eq!(metadata.tag.as_deref(), Some("v2"));
+
+    for field in ["Tag", "Version"] {
+        let source = release(&format!("**{field}:**\n**{field}:** v2"));
+        let err = expect_prd_error(&source, PrdErrorCode::MalformedField);
+        let first_line = source.lines().count() - 1;
+        for (line, text) in [
+            (first_line, "cannot be empty"),
+            (first_line + 1, "Duplicate"),
+        ] {
+            assert!(
+                err.diagnostics.iter().any(|diag| {
+                    diag.line == line && diag.message.contains(field) && diag.message.contains(text)
+                }),
+                "{err:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn fenced_metadata_remains_prose_across_blank_lines_and_shorter_delimiters() {
+    let quoted = "~~~~yaml\n**Release:** v3\n\n~~~\n**Depends on PRDs:** ignored\n~~~~";
+    let source = LEAN_SPEC.replace("Operators edit specs.", quoted);
+    let parsed = parse_prd(&source).unwrap();
+    assert_eq!(parsed.summary, quoted);
+    assert!(parsed.release.is_none());
+    assert!(parsed.prerequisites.is_empty());
+}
+
+#[test]
 fn prd_parser_ignores_fields_inside_task_code_fences_and_handles_crlf_and_4tick_yaml() {
     let md = r#####"# Project: Alpha
 
