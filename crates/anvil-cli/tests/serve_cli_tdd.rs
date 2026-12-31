@@ -8,7 +8,7 @@
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -18,61 +18,16 @@ use anvil_core::{
 use anvil_store::{CreateTaskInput, Store};
 use serde_json::Value;
 
-const HARNESS_ENV_KEYS: &[&str] = &[
-    "ANVIL_ROOT",
-    "ANVIL_HOME",
-    "ANVIL_RS_HOME",
-    "ANVIL_RS_STATE_DIR",
-    "ANVIL_RS_MOUNTINFO_PATH",
-    "ANVIL_STATE_LAYOUT",
-    "ANVIL_PRD",
-    "ANVIL_ACTOR",
-    "ANVIL_GATE_ACTOR",
-    "ANVIL_HARNESS",
-    "ANVIL_SESSION_ID",
-    "ANVIL_SESSION_TAG",
-    "ANVIL_WEB_AUTO_ENROLL",
-    "ANVIL_WEB_ALLOW_NON_LOOPBACK",
-    "ANVIL_WEB_PUBLIC_PORT",
-    "ANVIL_WEB_BROWSE_ROOT",
-    "ANVIL_WEB_AUTH_MODE",
-    "ANVIL_WEB_API_KEY",
-    "ANVIL_WEB_API_KEY_FILE",
-    "ANVIL_WEB_API_KEY_ENV",
-    "ANVIL_WEB_TAILSCALE_ALLOWED_USERS",
-    "ANVIL_WEB_TRUSTED_PROXY_IPS",
-    "ANVIL_WEB_PORT",
-    "TMPDIR",
-    "TEMP",
-    "TMP",
-];
+#[path = "support/command.rs"]
+mod command;
+use command::{CliCommand, isolated_command};
 
-fn anvil_bin() -> &'static str {
-    env!("CARGO_BIN_EXE_anvil-rs")
-}
-
-fn run_cli(
-    cwd: &Path,
-    home: &Path,
-    extra_env: &[(&str, &str)],
-    args: &[&str],
-) -> (bool, Value, String, String) {
-    let mut cmd = Command::new(anvil_bin());
-    cmd.current_dir(cwd);
-    for key in HARNESS_ENV_KEYS {
+fn cli(cwd: &Path, home: &Path) -> Command {
+    let mut cmd = isolated_command(env!("CARGO_BIN_EXE_anvil-rs"), cwd, home);
+    for key in ["TMPDIR", "TEMP", "TMP"] {
         cmd.env_remove(key);
     }
-    cmd.env("HOME", home);
-    cmd.env("USERPROFILE", home);
-    for (k, v) in extra_env {
-        cmd.env(k, v);
-    }
-    cmd.args(args);
-    let out = cmd.output().expect("spawn anvil-rs");
-    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
-    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
-    let parsed = serde_json::from_str::<Value>(stdout.trim()).unwrap_or(Value::Null);
-    (out.status.success(), parsed, stdout, stderr)
+    cmd
 }
 
 struct ServerGuard {
@@ -94,23 +49,16 @@ impl ServerGuard {
         extra_env: &[(&str, &str)],
         args: &[&str],
     ) -> (Self, Value, BufReader<std::process::ChildStdout>) {
-        let mut cmd = Command::new(anvil_bin());
-        cmd.current_dir(cwd);
-        for key in HARNESS_ENV_KEYS {
-            cmd.env_remove(key);
-        }
-        cmd.env("HOME", home);
-        cmd.env("USERPROFILE", home);
-        for (k, v) in extra_env {
-            cmd.env(k, v);
-        }
+        let mut cmd = cli(cwd, home).with_env(extra_env);
         cmd.args(args);
         cmd.stdin(Stdio::null());
         cmd.stdout(Stdio::piped());
         cmd.stderr(Stdio::piped());
 
-        let mut child = cmd.spawn().expect("spawn anvil-rs serve");
-        let stdout = child.stdout.take().expect("piped stdout");
+        let mut server = Self {
+            child: cmd.spawn().expect("spawn anvil-rs serve"),
+        };
+        let stdout = server.child.stdout.take().expect("piped stdout");
         let mut reader = BufReader::new(stdout);
         let mut line = String::new();
         let n = reader
@@ -119,11 +67,11 @@ impl ServerGuard {
         assert!(
             n > 0,
             "server exited before printing readiness JSON (status={:?})",
-            child.try_wait()
+            server.child.try_wait()
         );
         let ready: Value = serde_json::from_str(line.trim())
             .unwrap_or_else(|e| panic!("invalid readiness JSON {line:?}: {e}"));
-        (Self { child }, ready, reader)
+        (server, ready, reader)
     }
 
     #[cfg(unix)]
@@ -140,16 +88,7 @@ impl ServerGuard {
                 return exit;
             }
             if Instant::now() >= deadline {
-                #[allow(
-                    clippy::let_underscore_must_use,
-                    reason = "best-effort kill before panicking on shutdown timeout"
-                )]
-                let _ = self.child.kill();
-                #[allow(
-                    clippy::let_underscore_must_use,
-                    reason = "best-effort reap before panicking on shutdown timeout"
-                )]
-                let _ = self.child.wait();
+                // Drop kills and reaps the child even on a timeout.
                 panic!("anvil-rs serve did not exit cleanly within 5s after SIGTERM");
             }
             std::thread::sleep(Duration::from_millis(20));
@@ -191,14 +130,17 @@ struct HttpResp {
 }
 
 fn http_get(port: u16, path: &str) -> HttpResp {
+    http_get_with_headers(port, path, &[])
+}
+
+fn exchange_http(port: u16, req: &str, read_timeout_secs: u64) -> HttpResp {
     let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect 127.0.0.1");
     stream
-        .set_read_timeout(Some(Duration::from_secs(10)))
+        .set_read_timeout(Some(Duration::from_secs(read_timeout_secs)))
         .unwrap();
     stream
         .set_write_timeout(Some(Duration::from_secs(5)))
         .unwrap();
-    let req = format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
     stream.write_all(req.as_bytes()).unwrap();
     let mut raw = Vec::new();
     stream.read_to_end(&mut raw).unwrap();
@@ -276,9 +218,7 @@ fn read_sse_event(reader: &mut BufReader<TcpStream>) -> (String, String) {
 
 fn bootstrap_demo_repo(repo: &Path, home: &Path) {
     fs::create_dir_all(repo).unwrap();
-    let (ok, init_j, _, err) =
-        run_cli(repo, home, &[], &["--json", "init", "--name", "Serve Demo"]);
-    assert!(ok, "init failed: {init_j} / {err}");
+    let init_j = cli(repo, home).json(&["init", "--name", "Serve Demo"]);
     let prd_path = init_j["data"]["prd_path"].as_str().expect("prd_path");
     fs::write(
         prd_path,
@@ -290,7 +230,7 @@ fn bootstrap_demo_repo(repo: &Path, home: &Path) {
         &["--json", "prd", "approve"][..],
         &["--json", "plan"][..],
     ] {
-        let (ok, j, _, err) = run_cli(repo, home, &[], args);
+        let (ok, j, _, err) = cli(repo, home).run(args);
         assert!(ok, "bootstrap {:?} failed: {j} / {err}", args);
     }
 }
@@ -397,21 +337,14 @@ fn serve_cli_tdd_loopback_server_catalog_snapshot_embedded_ui_sse_and_graceful_s
     assert_eq!(hello_ev, "hello", "first SSE event must be hello");
 
     // Perform an out-of-process CLI mutation on the repository!
-    let (ok_mut, mut_j, _, err_mut) = run_cli(
-        &repo,
-        &home,
-        &[],
-        &[
-            "--json",
-            "--actor",
-            "sse-tester",
-            "add",
-            "Trigger live SSE",
-            "--check",
-            "cargo test",
-        ],
-    );
-    assert!(ok_mut, "CLI mutation failed: {mut_j} / {err_mut}");
+    cli(&repo, &home).json(&[
+        "--actor",
+        "sse-tester",
+        "add",
+        "Trigger live SSE",
+        "--check",
+        "cargo test",
+    ]);
 
     let (frontier_ev, frontier_data) = read_sse_event(&mut sse_reader);
     assert_eq!(
@@ -458,9 +391,9 @@ fn serve_cli_tdd_web_alias_and_catalog_enroll_list_unenroll_lifecycle() {
     let repo_s = repo.to_str().unwrap();
 
     // The alias and canonical command expose the same catalog operations.
-    let (ok_s, _, serve_help, err_s) = run_cli(&neutral_cwd, &home, &[], &["serve", "--help"]);
+    let (ok_s, _, serve_help, err_s) = cli(&neutral_cwd, &home).run(&["serve", "--help"]);
     assert!(ok_s, "serve --help failed: {err_s}");
-    let (ok_w, _, web_help, err_w) = run_cli(&neutral_cwd, &home, &[], &["web", "--help"]);
+    let (ok_w, _, web_help, err_w) = cli(&neutral_cwd, &home).run(&["web", "--help"]);
     assert!(ok_w, "web --help failed: {err_w}");
 
     for help in [serve_help, web_help] {
@@ -474,58 +407,34 @@ fn serve_cli_tdd_web_alias_and_catalog_enroll_list_unenroll_lifecycle() {
     }
 
     // 2. Enrolling an uninitialized directory or secret-bearing label fails closed!
-    let (ok_uninit, uninit_j, _, _) = run_cli(
-        &neutral_cwd,
-        &home,
-        &[],
-        &[
-            "--json",
-            "web",
-            "--config",
-            cfg_s,
-            "enroll",
-            uninit_dir.to_str().unwrap(),
-        ],
-    );
-    assert!(
-        !ok_uninit,
-        "enrolling uninitialized dir must fail: {uninit_j}"
-    );
+    cli(&neutral_cwd, &home).refused(&[
+        "web",
+        "--config",
+        cfg_s,
+        "enroll",
+        uninit_dir.to_str().unwrap(),
+    ]);
 
-    let (ok_sec, sec_j, _, _) = run_cli(
-        &neutral_cwd,
-        &home,
-        &[],
-        &[
-            "--json",
-            "web",
-            "--config",
-            cfg_s,
-            "enroll",
-            repo_s,
-            "--label",
-            "ghp_0123456789abcdefghijklmnopqrstuvwxyz",
-        ],
-    );
-    assert!(!ok_sec, "enrolling secret-bearing label must fail: {sec_j}");
+    cli(&neutral_cwd, &home).refused(&[
+        "web",
+        "--config",
+        cfg_s,
+        "enroll",
+        repo_s,
+        "--label",
+        "ghp_0123456789abcdefghijklmnopqrstuvwxyz",
+    ]);
 
     // 3. Enroll initialized repository cleanly via `anvil-rs web --config <cfg> enroll`.
-    let (ok_enr, enr_j, _, err_enr) = run_cli(
-        &neutral_cwd,
-        &home,
-        &[],
-        &[
-            "--json",
-            "web",
-            "--config",
-            cfg_s,
-            "enroll",
-            repo_s,
-            "--label",
-            "Enrolled Workbench",
-        ],
-    );
-    assert!(ok_enr, "enroll failed: {enr_j} / {err_enr}");
+    let enr_j = cli(&neutral_cwd, &home).json(&[
+        "web",
+        "--config",
+        cfg_s,
+        "enroll",
+        repo_s,
+        "--label",
+        "Enrolled Workbench",
+    ]);
     let repo_id = enr_j["data"]["repository"]["id"]
         .as_str()
         .expect("repo id")
@@ -540,13 +449,7 @@ fn serve_cli_tdd_web_alias_and_catalog_enroll_list_unenroll_lifecycle() {
     }
 
     // 4. `list` reports the enrolled repository.
-    let (ok_list, list_j, _, err_list) = run_cli(
-        &neutral_cwd,
-        &home,
-        &[],
-        &["--json", "web", "--config", cfg_s, "list"],
-    );
-    assert!(ok_list, "list failed: {list_j} / {err_list}");
+    let list_j = cli(&neutral_cwd, &home).json(&["web", "--config", cfg_s, "list"]);
     assert_eq!(list_j["data"]["count"], 1);
     assert_eq!(list_j["data"]["repositories"][0]["id"], repo_id);
 
@@ -574,18 +477,11 @@ fn serve_cli_tdd_web_alias_and_catalog_enroll_list_unenroll_lifecycle() {
     let _ = server.terminate_gracefully();
 
     // 6. `unenroll` removes catalog entry while leaving canonical task state untouched!
-    let (ok_un, un_j, _, err_un) = run_cli(
-        &neutral_cwd,
-        &home,
-        &[],
-        &["--json", "serve", "--config", cfg_s, "unenroll", &repo_id],
-    );
-    assert!(ok_un, "unenroll failed: {un_j} / {err_un}");
+    let un_j = cli(&neutral_cwd, &home).json(&["serve", "--config", cfg_s, "unenroll", &repo_id]);
     assert_eq!(un_j["data"]["removed"], true);
     assert_eq!(un_j["data"]["remaining_count"], 0);
 
-    let (ok_status, st_j, _, _) = run_cli(&repo, &home, &[], &["--json", "status"]);
-    assert!(ok_status, "canonical task state must remain intact: {st_j}");
+    let st_j = cli(&repo, &home).json(&["status"]);
     assert_eq!(st_j["data"]["task_count"], 1);
 }
 
@@ -606,12 +502,8 @@ fn serve_cli_tdd_refuses_non_loopback_hosts_and_missing_actor_with_allow_writes(
         "127.0.0.2",
         "example.test",
     ] {
-        let (ok, resp, _, _) = run_cli(
-            &repo,
-            &home,
-            &[],
-            &["--json", "serve", "--host", bad_host, "--port", "0"],
-        );
+        let (ok, resp, _, _) =
+            cli(&repo, &home).run(&["--json", "serve", "--host", bad_host, "--port", "0"]);
         assert!(
             !ok,
             "non-loopback host {bad_host:?} must be refused fail-closed: {resp}"
@@ -624,24 +516,14 @@ fn serve_cli_tdd_refuses_non_loopback_hosts_and_missing_actor_with_allow_writes(
     }
 
     // `--allow-writes` without `--actor` / `$ANVIL_ACTOR` must fail closed.
-    let (ok_aw, aw_j, _, _) = run_cli(
-        &repo,
-        &home,
-        &[],
-        &[
-            "--json",
-            "serve",
-            "--host",
-            "127.0.0.1",
-            "--port",
-            "0",
-            "--allow-writes",
-        ],
-    );
-    assert!(
-        !ok_aw,
-        "--allow-writes without actor must fail closed: {aw_j}"
-    );
+    let aw_j = cli(&repo, &home).refused(&[
+        "serve",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "0",
+        "--allow-writes",
+    ]);
     assert_eq!(aw_j["ok"], false);
 }
 
@@ -750,10 +632,10 @@ fn serve_cli_tdd_1000_task_snapshot_and_non_server_cli_hook_fast_path() {
     // remain fast and zero-async-runtime!
     let uninit = tmp.path().join("uninit-fast");
     fs::create_dir_all(&uninit).unwrap();
-    let (ok_ver, _, out_ver, _) = run_cli(&uninit, &home, &[], &["--version"]);
+    let (ok_ver, _, out_ver, _) = cli(&uninit, &home).run(&["--version"]);
     assert!(ok_ver && out_ver.contains("anvil-rs"));
 
-    let (ok_hook, _, out_hook, err_hook) = run_cli(&uninit, &home, &[], &["hook", "post-edit"]);
+    let (ok_hook, _, out_hook, err_hook) = cli(&uninit, &home).run(&["hook", "post-edit"]);
     assert!(ok_hook, "hook post-edit failed: {err_hook}");
     assert!(out_hook.is_empty() && err_hook.is_empty());
 }
@@ -767,43 +649,28 @@ fn serve_cli_tdd_security_guards_symlink_rejection_origin_validation_and_write_r
     bootstrap_demo_repo(&repo, &home);
 
     // 1. Invalid `--allowed-origin` (non-HTTPS) and out-of-range `--frontier-rescan-ms` fail closed.
-    let (ok_orig, orig_j, _, _) = run_cli(
-        &repo,
-        &home,
-        &[],
-        &[
-            "--json",
-            "serve",
-            "--host",
-            "127.0.0.1",
-            "--port",
-            "0",
-            "--allowed-origin",
-            "http://evil.example.test",
-        ],
-    );
+    let (ok_orig, orig_j, _, _) = cli(&repo, &home).run(&[
+        "--json",
+        "serve",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "0",
+        "--allowed-origin",
+        "http://evil.example.test",
+    ]);
     assert!(!ok_orig, "non-https origin must fail closed: {orig_j}");
     assert_eq!(orig_j["error"]["code"], "invalid_server_config");
 
-    let (ok_ms, ms_j, _, _) = run_cli(
-        &repo,
-        &home,
-        &[],
-        &[
-            "--json",
-            "serve",
-            "--host",
-            "127.0.0.1",
-            "--port",
-            "0",
-            "--frontier-rescan-ms",
-            "1",
-        ],
-    );
-    assert!(
-        !ok_ms,
-        "too-small frontier-rescan-ms must fail closed: {ms_j}"
-    );
+    let ms_j = cli(&repo, &home).refused(&[
+        "serve",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "0",
+        "--frontier-rescan-ms",
+        "1",
+    ]);
     assert_eq!(ms_j["error"]["code"], "invalid_server_config");
 
     // 2. Unix symlink guards on `--config` target, `--config` ancestor dir, and `--settings-path`.
@@ -816,20 +683,13 @@ fn serve_cli_tdd_security_guards_symlink_rejection_origin_validation_and_write_r
         let sym_cfg = tmp.path().join("sym-catalog.json");
         symlink(&decoy_file, &sym_cfg).unwrap();
 
-        let (ok_sym, sym_j, _, _) = run_cli(
-            &repo,
-            &home,
-            &[],
-            &[
-                "--json",
-                "serve",
-                "--config",
-                sym_cfg.to_str().unwrap(),
-                "enroll",
-                repo.to_str().unwrap(),
-            ],
-        );
-        assert!(!ok_sym, "symlinked --config file must fail closed: {sym_j}");
+        let sym_j = cli(&repo, &home).refused(&[
+            "serve",
+            "--config",
+            sym_cfg.to_str().unwrap(),
+            "enroll",
+            repo.to_str().unwrap(),
+        ]);
         assert_eq!(sym_j["error"]["code"], "invalid_input");
 
         let real_dir = tmp.path().join("real-target-dir");
@@ -837,23 +697,13 @@ fn serve_cli_tdd_security_guards_symlink_rejection_origin_validation_and_write_r
         let sym_dir = tmp.path().join("sym-ancestor");
         symlink(&real_dir, &sym_dir).unwrap();
         let nested_under_sym = sym_dir.join("nested").join("catalog.json");
-        let (ok_anc, anc_j, _, _) = run_cli(
-            &repo,
-            &home,
-            &[],
-            &[
-                "--json",
-                "serve",
-                "--config",
-                nested_under_sym.to_str().unwrap(),
-                "enroll",
-                repo.to_str().unwrap(),
-            ],
-        );
-        assert!(
-            !ok_anc,
-            "symlinked --config ancestor directory must fail closed: {anc_j}"
-        );
+        let anc_j = cli(&repo, &home).refused(&[
+            "serve",
+            "--config",
+            nested_under_sym.to_str().unwrap(),
+            "enroll",
+            repo.to_str().unwrap(),
+        ]);
         assert_eq!(anc_j["error"]["code"], "invalid_input");
         assert!(
             !real_dir.join("nested").exists(),
@@ -862,25 +712,15 @@ fn serve_cli_tdd_security_guards_symlink_rejection_origin_validation_and_write_r
 
         let sym_settings = tmp.path().join("sym-settings.yaml");
         symlink(&decoy_file, &sym_settings).unwrap();
-        let (ok_set, set_j, _, _) = run_cli(
-            &repo,
-            &home,
-            &[],
-            &[
-                "--json",
-                "serve",
-                "--host",
-                "127.0.0.1",
-                "--port",
-                "0",
-                "--settings-path",
-                sym_settings.to_str().unwrap(),
-            ],
-        );
-        assert!(
-            !ok_set,
-            "symlinked --settings-path must fail closed: {set_j}"
-        );
+        let set_j = cli(&repo, &home).refused(&[
+            "serve",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "0",
+            "--settings-path",
+            sym_settings.to_str().unwrap(),
+        ]);
         assert_eq!(set_j["error"]["code"], "invalid_input");
     }
 
@@ -924,37 +764,11 @@ fn non_temp_test_scratch() -> tempfile::TempDir {
 }
 
 fn http_post_json(port: u16, path: &str, csrf: &str, body: &str) -> HttpResp {
-    let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect 127.0.0.1");
-    stream
-        .set_read_timeout(Some(Duration::from_secs(10)))
-        .unwrap();
-    stream
-        .set_write_timeout(Some(Duration::from_secs(5)))
-        .unwrap();
     let req = format!(
         "POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:{port}\r\nContent-Type: application/json\r\nX-Anvil-CSRF: {csrf}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
-    stream.write_all(req.as_bytes()).unwrap();
-    let mut raw = Vec::new();
-    stream.read_to_end(&mut raw).unwrap();
-    let sep = raw
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .expect("HTTP header separator");
-    let header_text = String::from_utf8_lossy(&raw[..sep]).into_owned();
-    let status = header_text
-        .lines()
-        .next()
-        .and_then(|l| l.split_whitespace().nth(1))
-        .and_then(|code| code.parse::<u16>().ok())
-        .expect("HTTP status code");
-    let decoded = decode_http_body(&header_text, &raw[sep + 4..]);
-    HttpResp {
-        status,
-        headers: header_text,
-        body: decoded,
-    }
+    exchange_http(port, &req, 10)
 }
 
 #[test]
@@ -1004,13 +818,7 @@ fn serve_cli_tdd_v2_catalog_compat_preserves_additive_fields_and_live_workspace_
     });
     fs::write(&cfg_path, serde_json::to_string_pretty(&v1_json).unwrap()).unwrap();
 
-    let (ok_v1_list, v1_list, _, err_v1) = run_cli(
-        &neutral_cwd,
-        &home,
-        &[],
-        &["--json", "serve", "--config", cfg_s, "list"],
-    );
-    assert!(ok_v1_list, "v1 catalog list failed: {v1_list} / {err_v1}");
+    let v1_list = cli(&neutral_cwd, &home).json(&["serve", "--config", cfg_s, "list"]);
     assert_eq!(v1_list["data"]["schema_version"], 1);
     assert_eq!(v1_list["data"]["count"], 1);
     assert_eq!(v1_list["data"]["repositories"][0]["source"], "config");
@@ -1064,22 +872,15 @@ fn serve_cli_tdd_v2_catalog_compat_preserves_additive_fields_and_live_workspace_
     fs::write(&cfg_path, serde_json::to_string_pretty(&v2_seed).unwrap()).unwrap();
 
     // 3. `serve enroll` writes schema v2 `source: "config"` (`removable: false`) and preserves additive fields & dynamic entries!
-    let (ok_enr, enr_j, _, err_enr) = run_cli(
-        &neutral_cwd,
-        &home,
-        &[],
-        &[
-            "--json",
-            "serve",
-            "--config",
-            cfg_s,
-            "enroll",
-            repo_cfg.to_str().unwrap(),
-            "--label",
-            "Config Enrolled Repo",
-        ],
-    );
-    assert!(ok_enr, "v2 enroll failed: {enr_j} / {err_enr}");
+    let enr_j = cli(&neutral_cwd, &home).json(&[
+        "serve",
+        "--config",
+        cfg_s,
+        "enroll",
+        repo_cfg.to_str().unwrap(),
+        "--label",
+        "Config Enrolled Repo",
+    ]);
     assert_eq!(enr_j["data"]["schema_version"], 2);
     assert_eq!(enr_j["data"]["enrolled_count"], 3);
     assert_eq!(enr_j["data"]["repository"]["source"], "config");
@@ -1103,13 +904,7 @@ fn serve_cli_tdd_v2_catalog_compat_preserves_additive_fields_and_live_workspace_
     assert_eq!(server_loaded.repositories.len(), 3);
 
     // 4. `serve list` reports true `source` & `removable` for all three origins.
-    let (ok_ls, ls_j, _, err_ls) = run_cli(
-        &neutral_cwd,
-        &home,
-        &[],
-        &["--json", "serve", "--config", cfg_s, "list"],
-    );
-    assert!(ok_ls, "v2 list failed: {ls_j} / {err_ls}");
+    let ls_j = cli(&neutral_cwd, &home).json(&["serve", "--config", cfg_s, "list"]);
     let listed = ls_j["data"]["repositories"].as_array().unwrap();
     assert_eq!(listed.len(), 3);
     let by_id = |target: &str| {
@@ -1193,13 +988,7 @@ fn serve_cli_tdd_v2_catalog_compat_preserves_additive_fields_and_live_workspace_
     let _ = server.terminate_gracefully();
 
     // 6. `serve unenroll` removes `web_ui` while preserving additive v2 fields cleanly.
-    let (ok_un, un_j, _, err_un) = run_cli(
-        &neutral_cwd,
-        &home,
-        &[],
-        &["--json", "serve", "--config", cfg_s, "unenroll", &web_id],
-    );
-    assert!(ok_un, "unenroll failed: {un_j} / {err_un}");
+    let un_j = cli(&neutral_cwd, &home).json(&["serve", "--config", cfg_s, "unenroll", &web_id]);
     assert_eq!(un_j["data"]["removed"], true);
     assert_eq!(un_j["data"]["source"], "web_ui");
     assert_eq!(un_j["data"]["remaining_count"], 1);
@@ -1241,23 +1030,13 @@ fn serve_cli_tdd_v2_catalog_compat_preserves_additive_fields_and_live_workspace_
         .unwrap(),
     )
     .unwrap();
-    let (ok_cap, cap_j, _, _) = run_cli(
-        &neutral_cwd,
-        &home,
-        &[],
-        &[
-            "--json",
-            "serve",
-            "--config",
-            full_cfg_path.to_str().unwrap(),
-            "enroll",
-            repo_cfg.to_str().unwrap(),
-        ],
-    );
-    assert!(
-        !ok_cap,
-        "enrolling 65th repository must fail closed: {cap_j}"
-    );
+    let cap_j = cli(&neutral_cwd, &home).refused(&[
+        "serve",
+        "--config",
+        full_cfg_path.to_str().unwrap(),
+        "enroll",
+        repo_cfg.to_str().unwrap(),
+    ]);
     assert_eq!(cap_j["error"]["code"], "invalid_input");
 }
 
@@ -1275,13 +1054,7 @@ fn serve_cli_tdd_prd_parse_auto_enroll_non_temp_opt_out_temp_skip_and_config_pre
     fs::create_dir_all(repo_hot.join(".git")).unwrap();
     fs::create_dir_all(neutral_cwd.join(".git")).unwrap();
 
-    let (ok_init, init_j, _, err_init) = run_cli(
-        &repo_real,
-        &home_ac1,
-        &[],
-        &["--json", "init", "--name", "Auto Enroll Demo"],
-    );
-    assert!(ok_init, "init failed: {init_j} / {err_init}");
+    let init_j = cli(&repo_real, &home_ac1).json(&["init", "--name", "Auto Enroll Demo"]);
     let prd_path = init_j["data"]["prd_path"].as_str().expect("prd_path");
     fs::write(
         prd_path,
@@ -1295,9 +1068,7 @@ fn serve_cli_tdd_prd_parse_auto_enroll_non_temp_opt_out_temp_skip_and_config_pre
         "init alone must not create serve-catalog.json"
     );
 
-    let (ok_parse, parse_j, _, err_parse) =
-        run_cli(&repo_real, &home_ac1, &[], &["--json", "prd", "parse"]);
-    assert!(ok_parse, "prd parse failed: {parse_j} / {err_parse}");
+    cli(&repo_real, &home_ac1).json(&["prd", "parse"]);
     assert!(
         catalog_path.is_file(),
         "prd parse in real non-temp repo must create ~/.anvil-rs/serve-catalog.json"
@@ -1323,9 +1094,7 @@ fn serve_cli_tdd_prd_parse_auto_enroll_non_temp_opt_out_temp_skip_and_config_pre
     assert_eq!(disk_cat.repositories[0].label, "Auto Enroll Demo");
     assert!(disk_cat.repositories[0].opened_at.is_some());
 
-    let (ok_list, list_j, _, _) =
-        run_cli(&neutral_cwd, &home_ac1, &[], &["--json", "serve", "list"]);
-    assert!(ok_list);
+    let list_j = cli(&neutral_cwd, &home_ac1).json(&["serve", "list"]);
     assert_eq!(list_j["data"]["count"], 1);
     assert_eq!(list_j["data"]["repositories"][0]["id"], expected_id);
     assert_eq!(list_j["data"]["repositories"][0]["source"], "auto_prd");
@@ -1333,31 +1102,20 @@ fn serve_cli_tdd_prd_parse_auto_enroll_non_temp_opt_out_temp_skip_and_config_pre
 
     // Promote to `source: "config"` via explicit `serve enroll`, then re-run `prd parse`:
     // `prd parse` MUST NOT overwrite the existing `source: "config"` entry or its custom label!
-    let (ok_pin, pin_j, _, err_pin) = run_cli(
-        &neutral_cwd,
-        &home_ac1,
-        &[],
-        &[
-            "--json",
-            "serve",
-            "enroll",
-            repo_real.to_str().unwrap(),
-            "--label",
-            "Pinned Config Label",
-            "--read-only",
-        ],
-    );
-    assert!(ok_pin, "serve enroll failed: {pin_j} / {err_pin}");
+    let pin_j = cli(&neutral_cwd, &home_ac1).json(&[
+        "serve",
+        "enroll",
+        repo_real.to_str().unwrap(),
+        "--label",
+        "Pinned Config Label",
+        "--read-only",
+    ]);
     assert_eq!(pin_j["data"]["repository"]["source"], "config");
     assert_eq!(pin_j["data"]["repository"]["removable"], false);
 
-    let (ok_reparse, reparse_j, _, err_reparse) =
-        run_cli(&repo_real, &home_ac1, &[], &["--json", "prd", "parse"]);
-    assert!(ok_reparse, "reparse failed: {reparse_j} / {err_reparse}");
+    cli(&repo_real, &home_ac1).json(&["prd", "parse"]);
 
-    let (ok_list2, list_j2, _, _) =
-        run_cli(&neutral_cwd, &home_ac1, &[], &["--json", "serve", "list"]);
-    assert!(ok_list2);
+    let list_j2 = cli(&neutral_cwd, &home_ac1).json(&["serve", "list"]);
     assert_eq!(list_j2["data"]["count"], 1);
     assert_eq!(list_j2["data"]["repositories"][0]["source"], "config");
     assert_eq!(list_j2["data"]["repositories"][0]["removable"], false);
@@ -1385,24 +1143,13 @@ fn serve_cli_tdd_prd_parse_auto_enroll_non_temp_opt_out_temp_skip_and_config_pre
         ],
     );
     let port = u16::try_from(ready["data"]["port"].as_u64().unwrap()).unwrap();
-    let (ok_init_hot, init_hot, _, err_init_hot) = run_cli(
-        &repo_hot,
-        &home_ac1,
-        &[],
-        &["--json", "init", "--name", "Hot Reload Demo"],
-    );
-    assert!(ok_init_hot, "init hot failed: {init_hot} / {err_init_hot}");
+    let init_hot = cli(&repo_hot, &home_ac1).json(&["init", "--name", "Hot Reload Demo"]);
     fs::write(
         init_hot["data"]["prd_path"].as_str().unwrap(),
         "# PRD: Hot Reload Demo\n\n## Summary\nHot reload test.\n\n## Goals\n- Live catalog reload.\n\n## Requirements\n- R001: Live reload on prd parse.\n",
     )
     .unwrap();
-    let (ok_parse_hot, parse_hot, _, err_parse_hot) =
-        run_cli(&repo_hot, &home_ac1, &[], &["--json", "prd", "parse"]);
-    assert!(
-        ok_parse_hot,
-        "prd parse hot failed: {parse_hot} / {err_parse_hot}"
-    );
+    cli(&repo_hot, &home_ac1).json(&["prd", "parse"]);
 
     let hot_id = anvil_server::EnrolledRepository::repository_id_for_root(&repo_hot);
     let live_cat = http_get(port, "/api/v2/catalog");
@@ -1426,29 +1173,16 @@ fn serve_cli_tdd_prd_parse_auto_enroll_non_temp_opt_out_temp_skip_and_config_pre
     let repo_opt_out = scratch.path().join("repo-opt-out");
     fs::create_dir_all(&home_opt_out).unwrap();
     fs::create_dir_all(repo_opt_out.join(".git")).unwrap();
-    let (ok_init2, init_j2, _, _) = run_cli(
-        &repo_opt_out,
-        &home_opt_out,
-        &[],
-        &["--json", "init", "--name", "Opt Out Demo"],
-    );
-    assert!(ok_init2);
+    let init_j2 = cli(&repo_opt_out, &home_opt_out).json(&["init", "--name", "Opt Out Demo"]);
     fs::write(
         init_j2["data"]["prd_path"].as_str().unwrap(),
         "# PRD: Opt Out Demo\n\n## Summary\nOpt out test.\n\n## Goals\n- Skip auto enroll.\n\n## Requirements\n- R001: Respect ANVIL_WEB_AUTO_ENROLL=0.\n",
     )
     .unwrap();
 
-    let (ok_off, off_j, _, err_off) = run_cli(
-        &repo_opt_out,
-        &home_opt_out,
-        &[("ANVIL_WEB_AUTO_ENROLL", "0")],
-        &["--json", "prd", "parse"],
-    );
-    assert!(
-        ok_off,
-        "prd parse with ANVIL_WEB_AUTO_ENROLL=0 must exit 0: {off_j} / {err_off}"
-    );
+    cli(&repo_opt_out, &home_opt_out)
+        .with_env(&[("ANVIL_WEB_AUTO_ENROLL", "0")])
+        .json(&["prd", "parse"]);
     assert!(
         !home_opt_out
             .join(".anvil-rs")
@@ -1464,13 +1198,7 @@ fn serve_cli_tdd_prd_parse_auto_enroll_non_temp_opt_out_temp_skip_and_config_pre
     let repo_tmp = sys_tmp.path().join("temp-repo");
     fs::create_dir_all(&home_tmp).unwrap();
     fs::create_dir_all(&repo_tmp).unwrap();
-    let (ok_init3, init_j3, _, _) = run_cli(
-        &repo_tmp,
-        &home_tmp,
-        &[],
-        &["--json", "init", "--name", "Temp Repo Demo"],
-    );
-    assert!(ok_init3);
+    let init_j3 = cli(&repo_tmp, &home_tmp).json(&["init", "--name", "Temp Repo Demo"]);
     fs::write(
         init_j3["data"]["prd_path"].as_str().unwrap(),
         "# PRD: Temp Repo Demo\n\n## Summary\nTemp repo test.\n\n## Goals\n- Skip temp dirs.\n\n## Requirements\n- R001: Do not enroll temp directories.\n",
@@ -1479,16 +1207,9 @@ fn serve_cli_tdd_prd_parse_auto_enroll_non_temp_opt_out_temp_skip_and_config_pre
 
     let sys_tmp_root = std::env::temp_dir();
     let sys_tmp_env = sys_tmp_root.to_string_lossy().into_owned();
-    let (ok_tmp_parse, tmp_j, _, err_tmp) = run_cli(
-        &repo_tmp,
-        &home_tmp,
-        &[("TEMP", &sys_tmp_env), ("TMP", &sys_tmp_env)],
-        &["--json", "prd", "parse"],
-    );
-    assert!(
-        ok_tmp_parse,
-        "prd parse in temp dir must exit 0: {tmp_j} / {err_tmp}"
-    );
+    cli(&repo_tmp, &home_tmp)
+        .with_env(&[("TEMP", &sys_tmp_env), ("TMP", &sys_tmp_env)])
+        .json(&["prd", "parse"]);
     assert!(
         !home_tmp
             .join(".anvil-rs")
@@ -1515,25 +1236,14 @@ fn serve_cli_tdd_prd_parse_auto_enroll_non_temp_opt_out_temp_skip_and_config_pre
         )
         .unwrap();
 
-        let (ok_init4, init_j4, _, _) = run_cli(
-            &repo_sym,
-            &home_sym,
-            &[],
-            &["--json", "init", "--name", "Symlink Guard Demo"],
-        );
-        assert!(ok_init4);
+        let init_j4 = cli(&repo_sym, &home_sym).json(&["init", "--name", "Symlink Guard Demo"]);
         fs::write(
             init_j4["data"]["prd_path"].as_str().unwrap(),
             "# PRD: Symlink Guard Demo\n\n## Summary\nSymlink guard.\n\n## Goals\n- Never follow symlink.\n\n## Requirements\n- R001: Fail closed on symlink catalog without breaking prd parse.\n",
         )
         .unwrap();
 
-        let (ok_sym_parse, sym_j, _, err_sym) =
-            run_cli(&repo_sym, &home_sym, &[], &["--json", "prd", "parse"]);
-        assert!(
-            ok_sym_parse,
-            "prd parse must still exit 0 when ~/.anvil/serve-catalog.json is a symlink: {sym_j} / {err_sym}"
-        );
+        cli(&repo_sym, &home_sym).json(&["prd", "parse"]);
         assert_eq!(
             fs::read_to_string(&decoy).unwrap(),
             "{\"sentinel\":true}\n",
@@ -1543,13 +1253,6 @@ fn serve_cli_tdd_prd_parse_auto_enroll_non_temp_opt_out_temp_skip_and_config_pre
 }
 
 fn http_get_with_headers(port: u16, path: &str, extra_headers: &[(&str, &str)]) -> HttpResp {
-    let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect 127.0.0.1");
-    stream
-        .set_read_timeout(Some(Duration::from_secs(10)))
-        .unwrap();
-    stream
-        .set_write_timeout(Some(Duration::from_secs(5)))
-        .unwrap();
     let has_host = extra_headers
         .iter()
         .any(|(k, _)| k.eq_ignore_ascii_case("host"));
@@ -1561,26 +1264,7 @@ fn http_get_with_headers(port: u16, path: &str, extra_headers: &[(&str, &str)]) 
         req.push_str(&format!("{k}: {v}\r\n"));
     }
     req.push_str("Connection: close\r\n\r\n");
-    stream.write_all(req.as_bytes()).unwrap();
-    let mut raw = Vec::new();
-    stream.read_to_end(&mut raw).unwrap();
-    let sep = raw
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .expect("HTTP header separator");
-    let header_text = String::from_utf8_lossy(&raw[..sep]).into_owned();
-    let status = header_text
-        .lines()
-        .next()
-        .and_then(|l| l.split_whitespace().nth(1))
-        .and_then(|code| code.parse::<u16>().ok())
-        .expect("HTTP status code");
-    let body = decode_http_body(&header_text, &raw[sep + 4..]);
-    HttpResp {
-        status,
-        headers: header_text,
-        body,
-    }
+    exchange_http(port, &req, 10)
 }
 
 #[test]
@@ -1592,7 +1276,7 @@ fn serve_cli_tdd_web_host_add_list_remove_strict_validation_and_caps() {
     fs::create_dir_all(&neutral_cwd).unwrap();
 
     // Check the actual web help for host commands and the default port.
-    let (ok_help, _, help_out, err_help) = run_cli(&neutral_cwd, &home, &[], &["web", "--help"]);
+    let (ok_help, _, help_out, err_help) = cli(&neutral_cwd, &home).run(&["web", "--help"]);
     assert!(ok_help, "web --help failed: {err_help}");
     assert!(
         help_out.contains("8780"),
@@ -1628,16 +1312,7 @@ fn serve_cli_tdd_web_host_add_list_remove_strict_validation_and_caps() {
         ("local-controller", "https://peer.example.test"),
         ("BadUpper", "https://peer.example.test"),
     ] {
-        let (ok_bad, bad_j, _, _) = run_cli(
-            &neutral_cwd,
-            &home,
-            &[],
-            &["--json", "web", "host-add", bad_id, bad_url],
-        );
-        assert!(
-            !ok_bad,
-            "host-add({bad_id:?}, {bad_url:?}) must fail closed: {bad_j}"
-        );
+        let bad_j = cli(&neutral_cwd, &home).refused(&["web", "host-add", bad_id, bad_url]);
         assert_eq!(bad_j["ok"], false);
         assert_eq!(bad_j["error"]["code"], "invalid_input");
         assert!(
@@ -1646,39 +1321,29 @@ fn serve_cli_tdd_web_host_add_list_remove_strict_validation_and_caps() {
         );
     }
 
-    let (ok_sec, sec_j, _, _) = run_cli(
-        &neutral_cwd,
-        &home,
-        &[],
-        &[
-            "--json",
-            "web",
-            "host-add",
-            "peer-sec",
-            "https://peer.example.test",
-            "--label",
-            "ghp_0123456789abcdefghijklmnopqrstuvwxyz",
-        ],
-    );
+    let (ok_sec, sec_j, _, _) = cli(&neutral_cwd, &home).run(&[
+        "--json",
+        "web",
+        "host-add",
+        "peer-sec",
+        "https://peer.example.test",
+        "--label",
+        "ghp_0123456789abcdefghijklmnopqrstuvwxyz",
+    ]);
     assert!(!ok_sec, "secret-bearing label must fail closed: {sec_j}");
     assert!(!default_catalog.exists());
 
     // 3. AC1: `host-add`, `host-list`, and `host-remove` with `--json` persist `0600` symlink-safe
     //    `~/.anvil/serve-catalog.json` v2 with canonical origin normalization and zero `~/.anvil/web/`.
-    let (ok_add, add_j, _, err_add) = run_cli(
-        &neutral_cwd,
-        &home,
-        &[],
-        &[
-            "--json",
-            "web",
-            "host-add",
-            "peer-east",
-            "https://Peer.Example.Test:8443",
-            "--label",
-            "East Build Node",
-        ],
-    );
+    let (ok_add, add_j, _, err_add) = cli(&neutral_cwd, &home).run(&[
+        "--json",
+        "web",
+        "host-add",
+        "peer-east",
+        "https://Peer.Example.Test:8443",
+        "--label",
+        "East Build Node",
+    ]);
     assert!(ok_add, "host-add failed: {add_j} / {err_add}");
     assert_eq!(add_j["data"]["schema_version"], 2);
     assert_eq!(add_j["data"]["host_count"], 1);
@@ -1701,12 +1366,8 @@ fn serve_cli_tdd_web_host_add_list_remove_strict_validation_and_caps() {
 
     // Confirm invalid host-add after catalog exists leaves existing file byte-for-byte unchanged!
     let bytes_before = fs::read(&default_catalog).unwrap();
-    let (ok_bad2, _, _, _) = run_cli(
-        &neutral_cwd,
-        &home,
-        &[],
-        &["--json", "web", "host-add", "bad", "http://example.test"],
-    );
+    let (ok_bad2, _, _, _) =
+        cli(&neutral_cwd, &home).run(&["--json", "web", "host-add", "bad", "http://example.test"]);
     assert!(!ok_bad2);
     assert_eq!(
         fs::read(&default_catalog).unwrap(),
@@ -1726,27 +1387,20 @@ fn serve_cli_tdd_web_host_add_list_remove_strict_validation_and_caps() {
     );
 
     // Upsert same ID updates label & URL cleanly without duplicating.
-    let (ok_upd, upd_j, _, err_upd) = run_cli(
-        &neutral_cwd,
-        &home,
-        &[],
-        &[
-            "--json",
-            "web",
-            "host-add",
-            "peer-east",
-            "http://127.0.0.1:8781",
-            "--label",
-            "East Loopback",
-        ],
-    );
+    let (ok_upd, upd_j, _, err_upd) = cli(&neutral_cwd, &home).run(&[
+        "--json",
+        "web",
+        "host-add",
+        "peer-east",
+        "http://127.0.0.1:8781",
+        "--label",
+        "East Loopback",
+    ]);
     assert!(ok_upd, "host-add upsert failed: {upd_j} / {err_upd}");
     assert_eq!(upd_j["data"]["host_count"], 1);
     assert_eq!(upd_j["data"]["host"]["url"], "http://127.0.0.1:8781");
 
-    let (ok_list, list_j, _, err_list) =
-        run_cli(&neutral_cwd, &home, &[], &["--json", "web", "host-list"]);
-    assert!(ok_list, "host-list failed: {list_j} / {err_list}");
+    let list_j = cli(&neutral_cwd, &home).json(&["web", "host-list"]);
     assert_eq!(list_j["data"]["count"], 1);
     assert_eq!(list_j["data"]["hosts"][0]["id"], "peer-east");
     assert_eq!(list_j["data"]["hosts"][0]["label"], "East Loopback");
@@ -1754,24 +1408,12 @@ fn serve_cli_tdd_web_host_add_list_remove_strict_validation_and_caps() {
     assert_eq!(list_j["data"]["hosts"][0]["proxy_path"], "/hosts/peer-east");
 
     // `host-remove` removes configured host and returns `not_found` for unknown ID.
-    let (ok_rm, rm_j, _, err_rm) = run_cli(
-        &neutral_cwd,
-        &home,
-        &[],
-        &["--json", "web", "host-remove", "peer-east"],
-    );
-    assert!(ok_rm, "host-remove failed: {rm_j} / {err_rm}");
+    let rm_j = cli(&neutral_cwd, &home).json(&["web", "host-remove", "peer-east"]);
     assert_eq!(rm_j["data"]["removed"], true);
     assert_eq!(rm_j["data"]["host_id"], "peer-east");
     assert_eq!(rm_j["data"]["remaining_count"], 0);
 
-    let (ok_rm_missing, rm_miss_j, _, _) = run_cli(
-        &neutral_cwd,
-        &home,
-        &[],
-        &["--json", "web", "host-remove", "peer-east"],
-    );
-    assert!(!ok_rm_missing);
+    let rm_miss_j = cli(&neutral_cwd, &home).refused(&["web", "host-remove", "peer-east"]);
     assert_eq!(rm_miss_j["error"]["code"], "not_found");
 
     // 4. Enforce `<= 16` remote hosts cap fail-closed.
@@ -1780,28 +1422,17 @@ fn serve_cli_tdd_web_host_add_list_remove_strict_validation_and_caps() {
     for idx in 0..16usize {
         let id = format!("node-{idx:02}");
         let url = format!("https://node-{idx:02}.example.test");
-        let (ok_i, j_i, _, e_i) = run_cli(
-            &neutral_cwd,
-            &home,
-            &[],
-            &["--json", "web", "--config", cap_s, "host-add", &id, &url],
-        );
-        assert!(ok_i, "host {idx} failed: {j_i} / {e_i}");
+        cli(&neutral_cwd, &home).json(&["web", "--config", cap_s, "host-add", &id, &url]);
     }
-    let (ok_17, j_17, _, _) = run_cli(
-        &neutral_cwd,
-        &home,
-        &[],
-        &[
-            "--json",
-            "web",
-            "--config",
-            cap_s,
-            "host-add",
-            "node-16",
-            "https://node-16.example.test",
-        ],
-    );
+    let (ok_17, j_17, _, _) = cli(&neutral_cwd, &home).run(&[
+        "--json",
+        "web",
+        "--config",
+        cap_s,
+        "host-add",
+        "node-16",
+        "https://node-16.example.test",
+    ]);
     assert!(!ok_17, "17th remote host must fail closed: {j_17}");
     assert_eq!(j_17["error"]["code"], "invalid_input");
 
@@ -1832,7 +1463,7 @@ fn serve_cli_tdd_web_host_add_list_remove_strict_validation_and_caps() {
                 "--json", "web", "--config", sym_s, "config", "--port", "8785",
             ][..],
         ] {
-            let (ok_s, j_s, _, _) = run_cli(&neutral_cwd, &home, &[], sub_args);
+            let (ok_s, j_s, _, _) = cli(&neutral_cwd, &home).run(sub_args);
             assert!(
                 !ok_s,
                 "symlinked --config must fail for {sub_args:?}: {j_s}"
@@ -1855,13 +1486,7 @@ fn serve_cli_tdd_web_config_persists_port_origins_default_8780_and_live_binding(
     let cfg_s = cfg_path.to_str().unwrap();
 
     // 1. Default effective port is `8780` with zero persisted overrides.
-    let (ok_def, def_j, _, err_def) = run_cli(
-        &repo,
-        &home,
-        &[],
-        &["--json", "web", "--config", cfg_s, "config"],
-    );
-    assert!(ok_def, "web config failed: {def_j} / {err_def}");
+    let def_j = cli(&repo, &home).json(&["web", "--config", cfg_s, "config"]);
     assert_eq!(def_j["data"]["port"], Value::Null);
     assert_eq!(def_j["data"]["effective_port"], 8780);
     assert_eq!(
@@ -1892,50 +1517,34 @@ fn serve_cli_tdd_web_config_persists_port_origins_default_8780_and_live_binding(
     let free_port_s = free_port.to_string();
 
     // Reject `--port 0` and non-HTTPS origin fail-closed before writing disk.
-    let (ok_p0, p0_j, _, _) = run_cli(
-        &repo,
-        &home,
-        &[],
-        &["--json", "web", "--config", cfg_s, "config", "--port", "0"],
-    );
-    assert!(!ok_p0);
+    let p0_j = cli(&repo, &home).refused(&["web", "--config", cfg_s, "config", "--port", "0"]);
     assert_eq!(p0_j["error"]["code"], "invalid_input");
 
-    let (ok_http_o, http_o_j, _, _) = run_cli(
-        &repo,
-        &home,
-        &[],
-        &[
-            "--json",
-            "web",
-            "--config",
-            cfg_s,
-            "config",
-            "--add-origin",
-            "http://insecure.example.test",
-        ],
-    );
+    let (ok_http_o, http_o_j, _, _) = cli(&repo, &home).run(&[
+        "--json",
+        "web",
+        "--config",
+        cfg_s,
+        "config",
+        "--add-origin",
+        "http://insecure.example.test",
+    ]);
     assert!(!ok_http_o);
     assert_eq!(http_o_j["error"]["code"], "invalid_input");
     assert!(!cfg_path.exists());
 
     // Persist `port` and 1 valid HTTPS origin.
-    let (ok_set, set_j, _, err_set) = run_cli(
-        &repo,
-        &home,
-        &[],
-        &[
-            "--json",
-            "web",
-            "--config",
-            cfg_s,
-            "config",
-            "--port",
-            &free_port_s,
-            "--add-origin",
-            "https://workbench.example.test",
-        ],
-    );
+    let (ok_set, set_j, _, err_set) = cli(&repo, &home).run(&[
+        "--json",
+        "web",
+        "--config",
+        cfg_s,
+        "config",
+        "--port",
+        &free_port_s,
+        "--add-origin",
+        "https://workbench.example.test",
+    ]);
     assert!(ok_set, "web config persist failed: {set_j} / {err_set}");
     assert_eq!(set_j["data"]["port"], free_port);
     assert_eq!(set_j["data"]["effective_port"], free_port);
@@ -1983,64 +1592,49 @@ fn serve_cli_tdd_web_config_persists_port_origins_default_8780_and_live_binding(
     let _ = server.terminate_gracefully();
 
     // 3. Enforce `<= 4` origins cap both in `web config` AND when merging catalog + CLI `--allowed-origin`.
-    let (ok_add3, add3_j, _, err_add3) = run_cli(
-        &repo,
-        &home,
-        &[],
-        &[
-            "--json",
-            "web",
-            "--config",
-            cfg_s,
-            "config",
-            "--add-origin",
-            "https://two.example.test",
-            "--add-origin",
-            "https://three.example.test",
-            "--add-origin",
-            "https://four.example.test",
-        ],
-    );
+    let (ok_add3, add3_j, _, err_add3) = cli(&repo, &home).run(&[
+        "--json",
+        "web",
+        "--config",
+        cfg_s,
+        "config",
+        "--add-origin",
+        "https://two.example.test",
+        "--add-origin",
+        "https://three.example.test",
+        "--add-origin",
+        "https://four.example.test",
+    ]);
     assert!(
         ok_add3,
         "adding up to 4 origins failed: {add3_j} / {err_add3}"
     );
 
-    let (ok_5th_cfg, j_5th_cfg, _, _) = run_cli(
-        &repo,
-        &home,
-        &[],
-        &[
-            "--json",
-            "web",
-            "--config",
-            cfg_s,
-            "config",
-            "--add-origin",
-            "https://five.example.test",
-        ],
-    );
+    let (ok_5th_cfg, j_5th_cfg, _, _) = cli(&repo, &home).run(&[
+        "--json",
+        "web",
+        "--config",
+        cfg_s,
+        "config",
+        "--add-origin",
+        "https://five.example.test",
+    ]);
     assert!(
         !ok_5th_cfg,
         "5th persisted origin must fail closed: {j_5th_cfg}"
     );
     assert_eq!(j_5th_cfg["error"]["code"], "invalid_input");
 
-    let (ok_5th_cli, j_5th_cli, _, _) = run_cli(
-        &repo,
-        &home,
-        &[],
-        &[
-            "--json",
-            "web",
-            "--config",
-            cfg_s,
-            "--port",
-            "0",
-            "--allowed-origin",
-            "https://five.example.test",
-        ],
-    );
+    let (ok_5th_cli, j_5th_cli, _, _) = cli(&repo, &home).run(&[
+        "--json",
+        "web",
+        "--config",
+        cfg_s,
+        "--port",
+        "0",
+        "--allowed-origin",
+        "https://five.example.test",
+    ]);
     assert!(
         !ok_5th_cli,
         "merged catalog + CLI origins > 4 must fail closed: {j_5th_cli}"
@@ -2096,21 +1690,14 @@ fn serve_cli_tdd_live_two_instance_gateway_proxy_json_csrf_write_and_sse() {
     let remote_url = format!("http://127.0.0.1:{port_b}");
 
     // 2. Register Remote Instance B in Gateway A's `~/.anvil/serve-catalog.json` via `anvil-rs web host-add`.
-    let (ok_add, add_j, _, err_add) = run_cli(
-        &neutral_gw,
-        &home_gw,
-        &[],
-        &[
-            "--json",
-            "web",
-            "host-add",
-            "peer-b",
-            &remote_url,
-            "--label",
-            "Remote Peer B",
-        ],
-    );
-    assert!(ok_add, "gateway host-add failed: {add_j} / {err_add}");
+    let add_j = cli(&neutral_gw, &home_gw).json(&[
+        "web",
+        "host-add",
+        "peer-b",
+        &remote_url,
+        "--label",
+        "Remote Peer B",
+    ]);
     assert_eq!(add_j["data"]["host"]["id"], "peer-b");
     assert_eq!(add_j["data"]["host"]["proxy_path"], "/hosts/peer-b");
 
@@ -2240,21 +1827,14 @@ fn serve_cli_tdd_live_two_instance_gateway_proxy_json_csrf_write_and_sse() {
     let (hello_ev, _) = read_sse_event(&mut sse_reader);
     assert_eq!(hello_ev, "hello", "first proxied SSE event must be hello");
 
-    let (ok_mut, mut_j, _, err_mut) = run_cli(
-        &repo_remote,
-        &home_remote,
-        &[],
-        &[
-            "--json",
-            "--actor",
-            "remote-sse-tester",
-            "add",
-            "Trigger live SSE",
-            "--check",
-            "cargo test",
-        ],
-    );
-    assert!(ok_mut, "remote CLI mutation failed: {mut_j} / {err_mut}");
+    cli(&repo_remote, &home_remote).json(&[
+        "--actor",
+        "remote-sse-tester",
+        "add",
+        "Trigger live SSE",
+        "--check",
+        "cargo test",
+    ]);
 
     let (frontier_ev, frontier_data) = read_sse_event(&mut sse_reader);
     assert_eq!(
@@ -2276,13 +1856,7 @@ fn serve_cli_tdd_live_two_instance_gateway_proxy_json_csrf_write_and_sse() {
     #[cfg(not(unix))]
     let _ = gw_exit;
 
-    let (ok_rm, rm_j, _, err_rm) = run_cli(
-        &neutral_gw,
-        &home_gw,
-        &[],
-        &["--json", "web", "host-remove", "peer-b"],
-    );
-    assert!(ok_rm, "gateway host-remove failed: {rm_j} / {err_rm}");
+    let rm_j = cli(&neutral_gw, &home_gw).json(&["web", "host-remove", "peer-b"]);
     assert_eq!(rm_j["data"]["remaining_count"], 0);
 
     let remote_exit = remote_server.terminate_gracefully();
@@ -2421,7 +1995,7 @@ fn serve_cli_tdd_t009_deploy_templates_and_web_setup_docs_hygiene_and_cli_parity
     ] {
         let mut args: Vec<_> = command.split_whitespace().collect();
         args.push("--help");
-        let (ok, _, help, err) = run_cli(&work, &home, &[], &args);
+        let (ok, _, help, err) = cli(&work, &home).run(&args);
         assert!(ok, "{command}: {err}");
         for option in help
             .lines()
@@ -2525,7 +2099,7 @@ fn serve_cli_tdd_t009_deploy_templates_and_web_setup_docs_hygiene_and_cli_parity
             "--clear-port",
         ][..],
     ] {
-        let (ok, j, _, err) = run_cli(&work, &home, &[], cmd_args);
+        let (ok, j, _, err) = cli(&work, &home).run(cmd_args);
         assert!(ok, "documented command {cmd_args:?} failed: {j} / {err}");
     }
     assert!(home.join(".anvil-rs").join("serve-catalog.json").is_file());
@@ -2542,22 +2116,15 @@ fn serve_cli_tdd_working_directory_root_startup_embedded_ui_and_clean_sigterm_ss
     bootstrap_demo_repo(&repo, &home);
 
     let cfg_path = home.join(".anvil-rs").join("serve-catalog.json");
-    let (ok_enr, enr_j, _, err_enr) = run_cli(
-        Path::new("/"),
-        &home,
-        &[],
-        &[
-            "--json",
-            "web",
-            "--config",
-            cfg_path.to_str().unwrap(),
-            "enroll",
-            repo.to_str().unwrap(),
-            "--label",
-            "Root CWD Demo",
-        ],
-    );
-    assert!(ok_enr, "web enroll from / failed: {enr_j} / {err_enr}");
+    let enr_j = cli(Path::new("/"), &home).json(&[
+        "web",
+        "--config",
+        cfg_path.to_str().unwrap(),
+        "enroll",
+        repo.to_str().unwrap(),
+        "--label",
+        "Root CWD Demo",
+    ]);
     let enrolled_id = enr_j["data"]["repository"]["id"]
         .as_str()
         .expect("enrolled id")
@@ -2701,16 +2268,9 @@ fn web_ignores_python_settings_and_enrolls_with_a_missing_rust_home() {
     drop(server);
     assert!(!rust_home.exists());
 
-    let (initialized, result, _, error) = run_cli(
-        &repo,
-        &home,
-        &[],
-        &["--json", "init", "--layout", "local", "--name", "Local"],
-    );
-    assert!(initialized, "{result} / {error}");
+    cli(&repo, &home).json(&["init", "--layout", "local", "--name", "Local"]);
     assert!(!rust_home.exists());
-    let (enrolled, result, _, error) = run_cli(&repo, &home, &[], &["--json", "web", "enroll"]);
-    assert!(enrolled, "{result} / {error}");
+    let result = cli(&repo, &home).json(&["web", "enroll"]);
     assert_eq!(result["data"]["catalog_path"], catalog.to_str().unwrap());
     assert!(catalog.is_file());
     assert_eq!(fs::read_to_string(python_config).unwrap(), settings);
@@ -2766,16 +2326,10 @@ fn serve_cli_tdd_v04_t008_rust_home_web_settings_separation_and_fail_closed_targ
     ];
 
     // --- AC1: Custom `ANVIL_RS_HOME` governs home-layout `init`, `status`, `web enroll`, and `web` ---
-    let (ok_init, init_j, _, err_init) = run_cli(
-        &repo_home,
-        &home,
-        &poisoned_env,
-        &["--json", "init", "--name", "Rust Home Repo"],
-    );
-    assert!(
-        ok_init,
-        "init under ANVIL_RS_HOME failed: {init_j} / {err_init}"
-    );
+    let init_j =
+        cli(&repo_home, &home)
+            .with_env(&poisoned_env)
+            .json(&["init", "--name", "Rust Home Repo"]);
     let state_dir_str = init_j["data"]["state_dir"].as_str().expect("state_dir");
     assert!(
         Path::new(state_dir_str).starts_with(rust_home.join("workspaces"))
@@ -2783,24 +2337,17 @@ fn serve_cli_tdd_v04_t008_rust_home_web_settings_separation_and_fail_closed_targ
         "home-layout state must resolve under $ANVIL_RS_HOME/workspaces/.../.anvil-rs, got: {state_dir_str}"
     );
 
-    let (ok_status, status_j, _, err_status) =
-        run_cli(&repo_home, &home, &poisoned_env, &["--json", "status"]);
-    assert!(
-        ok_status,
-        "status under ANVIL_RS_HOME failed: {status_j} / {err_status}"
-    );
+    let status_j = cli(&repo_home, &home)
+        .with_env(&poisoned_env)
+        .json(&["status"]);
     assert_eq!(status_j["data"]["name"], "Rust Home Repo");
 
-    let (ok_enroll, enroll_j, _, err_enroll) = run_cli(
-        &repo_home,
-        &home,
-        &poisoned_env,
-        &["--json", "web", "enroll", "--label", "Rust Home Enrolled"],
-    );
-    assert!(
-        ok_enroll,
-        "web enroll under ANVIL_RS_HOME failed: {enroll_j} / {err_enroll}"
-    );
+    let enroll_j = cli(&repo_home, &home).with_env(&poisoned_env).json(&[
+        "web",
+        "enroll",
+        "--label",
+        "Rust Home Enrolled",
+    ]);
     let expected_catalog = rust_home.join("serve-catalog.json");
     let expected_web_settings = rust_home.join("web-settings.yaml");
     assert_eq!(
@@ -2818,23 +2365,13 @@ fn serve_cli_tdd_v04_t008_rust_home_web_settings_separation_and_fail_closed_targ
     );
 
     // Explicit local layout (`.anvil-rs`) and validated direct `--state-dir` remain documented exceptions.
-    let (ok_local_init, local_j, _, err_local) = run_cli(
-        &repo_local,
-        &home,
-        &poisoned_env,
-        &[
-            "--json",
-            "init",
-            "--layout",
-            "local",
-            "--name",
-            "Local Repo",
-        ],
-    );
-    assert!(
-        ok_local_init,
-        "explicit local init failed: {local_j} / {err_local}"
-    );
+    let local_j = cli(&repo_local, &home).with_env(&poisoned_env).json(&[
+        "init",
+        "--layout",
+        "local",
+        "--name",
+        "Local Repo",
+    ]);
     let local_state_str = local_j["data"]["state_dir"]
         .as_str()
         .expect("local state_dir");
@@ -2845,38 +2382,18 @@ fn serve_cli_tdd_v04_t008_rust_home_web_settings_separation_and_fail_closed_targ
     );
 
     let direct_state_dir = direct_state_parent.join(".anvil-rs");
-    let (ok_direct_init, direct_j, _, err_direct) = run_cli(
-        &repo_local,
-        &home,
-        &poisoned_env,
-        &[
-            "--json",
-            "--state-dir",
-            direct_state_dir.to_str().unwrap(),
-            "init",
-            "--name",
-            "Direct State Repo",
-        ],
-    );
-    assert!(
-        ok_direct_init,
-        "explicit --state-dir init failed: {direct_j} / {err_direct}"
-    );
-    let (ok_direct_st, direct_st_j, _, err_direct_st) = run_cli(
-        &repo_local,
-        &home,
-        &poisoned_env,
-        &[
-            "--json",
-            "--state-dir",
-            direct_state_dir.to_str().unwrap(),
-            "status",
-        ],
-    );
-    assert!(
-        ok_direct_st,
-        "explicit --state-dir status failed: {direct_st_j} / {err_direct_st}"
-    );
+    cli(&repo_local, &home).with_env(&poisoned_env).json(&[
+        "--state-dir",
+        direct_state_dir.to_str().unwrap(),
+        "init",
+        "--name",
+        "Direct State Repo",
+    ]);
+    let direct_st_j = cli(&repo_local, &home).with_env(&poisoned_env).json(&[
+        "--state-dir",
+        direct_state_dir.to_str().unwrap(),
+        "status",
+    ]);
     assert_eq!(direct_st_j["data"]["name"], "Direct State Repo");
 
     // --- AC2: Web settings live in `web-settings.yaml` (`0600`), never collide with CLI `config.yaml`,
@@ -2962,18 +2479,12 @@ fn serve_cli_tdd_v04_t008_rust_home_web_settings_separation_and_fail_closed_targ
     );
 
     // CLI `status` and `doctor` continue working cleanly with separate `config.yaml`.
-    let (ok_st2, st2_j, _, err_st2) =
-        run_cli(&repo_home, &home, &poisoned_env, &["--json", "status"]);
-    assert!(
-        ok_st2,
-        "status after web settings save failed: {st2_j} / {err_st2}"
-    );
-    let (ok_doc, doc_j, _, err_doc) =
-        run_cli(&repo_home, &home, &poisoned_env, &["--json", "doctor"]);
-    assert!(
-        ok_doc,
-        "doctor after web settings save failed: {doc_j} / {err_doc}"
-    );
+    cli(&repo_home, &home)
+        .with_env(&poisoned_env)
+        .json(&["status"]);
+    let doc_j = cli(&repo_home, &home)
+        .with_env(&poisoned_env)
+        .json(&["doctor"]);
     assert_eq!(doc_j["ok"], true);
     let doc_warnings = doc_j["data"]["warnings"]
         .as_array()
@@ -3030,16 +2541,12 @@ fn serve_cli_tdd_v04_t008_rust_home_web_settings_separation_and_fail_closed_targ
             renamed_legacy_db_dir.to_str().unwrap(),
         ),
     ] {
-        let (ok_w, w_j, _, _) = run_cli(
-            &repo_home,
-            &home,
-            &[
+        let w_j = cli(&repo_home, &home)
+            .with_env(&[
                 ("ANVIL_RS_HOME", rust_home_s),
                 ("ANVIL_RS_STATE_DIR", bad_state),
-            ],
-            &["--json", "web", "--host", "127.0.0.1", "--port", "0"],
-        );
-        assert!(!ok_w, "{label} on web must fail closed: {w_j}");
+            ])
+            .refused(&["web", "--host", "127.0.0.1", "--port", "0"]);
         assert_eq!(w_j["ok"], false);
         assert_eq!(w_j["error"]["code"], "invalid_state_root");
         let msg = w_j["error"]["message"].as_str().unwrap_or("");
@@ -3049,13 +2556,9 @@ fn serve_cli_tdd_v04_t008_rust_home_web_settings_separation_and_fail_closed_targ
             "{label} error must name rejected legacy target class: {w_j}"
         );
 
-        let (ok_e, e_j, _, _) = run_cli(
-            &repo_home,
-            &home,
-            &[("ANVIL_RS_HOME", rust_home_s)],
-            &["--json", "--state-dir", bad_state, "web", "enroll"],
-        );
-        assert!(!ok_e, "{label} on web enroll must fail closed: {e_j}");
+        let e_j = cli(&repo_home, &home)
+            .with_env(&[("ANVIL_RS_HOME", rust_home_s)])
+            .refused(&["--state-dir", bad_state, "web", "enroll"]);
         assert_eq!(e_j["ok"], false);
         assert_eq!(e_j["error"]["code"], "invalid_state_root");
     }
@@ -3066,13 +2569,9 @@ fn serve_cli_tdd_v04_t008_rust_home_web_settings_separation_and_fail_closed_targ
     let bad_bidi_home = format!("{}/bad\u{202E}home", tmp.path().display());
     let bad_ctrl_state = format!("{}/bad\x07state", tmp.path().display());
 
-    let (ok_cc, cc_j, _, _) = run_cli(
-        &repo_home,
-        &home,
-        &[("ANVIL_RS_HOME", rust_home_s)],
-        &["--json", "web", "--config", &bad_control_cfg, "list"],
-    );
-    assert!(!ok_cc, "control char --config must fail closed: {cc_j}");
+    let cc_j = cli(&repo_home, &home)
+        .with_env(&[("ANVIL_RS_HOME", rust_home_s)])
+        .refused(&["web", "--config", &bad_control_cfg, "list"]);
     assert_eq!(cc_j["ok"], false);
     assert!(
         cc_j["error"]["message"]
@@ -3082,12 +2581,9 @@ fn serve_cli_tdd_v04_t008_rust_home_web_settings_separation_and_fail_closed_targ
         "--config control char error must name rejected target class: {cc_j}"
     );
 
-    let (ok_bs, bs_j, _, _) = run_cli(
-        &repo_home,
-        &home,
-        &[("ANVIL_RS_HOME", rust_home_s)],
-        &[
-            "--json",
+    let bs_j = cli(&repo_home, &home)
+        .with_env(&[("ANVIL_RS_HOME", rust_home_s)])
+        .refused(&[
             "web",
             "--settings-path",
             &bad_bidi_settings,
@@ -3095,9 +2591,7 @@ fn serve_cli_tdd_v04_t008_rust_home_web_settings_separation_and_fail_closed_targ
             "127.0.0.1",
             "--port",
             "0",
-        ],
-    );
-    assert!(!ok_bs, "bidi char --settings-path must fail closed: {bs_j}");
+        ]);
     assert_eq!(bs_j["ok"], false);
     assert!(
         bs_j["error"]["message"]
@@ -3107,13 +2601,9 @@ fn serve_cli_tdd_v04_t008_rust_home_web_settings_separation_and_fail_closed_targ
         "--settings-path bidi error must name rejected target class: {bs_j}"
     );
 
-    let (ok_bh, bh_j, _, _) = run_cli(
-        &repo_home,
-        &home,
-        &[("ANVIL_RS_HOME", &bad_bidi_home)],
-        &["--json", "web", "list"],
-    );
-    assert!(!ok_bh, "bidi char ANVIL_RS_HOME must fail closed: {bh_j}");
+    let bh_j = cli(&repo_home, &home)
+        .with_env(&[("ANVIL_RS_HOME", &bad_bidi_home)])
+        .refused(&["web", "list"]);
     assert_eq!(bh_j["ok"], false);
     assert!(
         bh_j["error"]["message"]
@@ -3124,19 +2614,12 @@ fn serve_cli_tdd_v04_t008_rust_home_web_settings_separation_and_fail_closed_targ
         "ANVIL_RS_HOME bidi error must name rejected control char class: {bh_j}"
     );
 
-    let (ok_cs, cs_j, _, _) = run_cli(
-        &repo_home,
-        &home,
-        &[
+    let cs_j = cli(&repo_home, &home)
+        .with_env(&[
             ("ANVIL_RS_HOME", rust_home_s),
             ("ANVIL_RS_STATE_DIR", &bad_ctrl_state),
-        ],
-        &["--json", "web", "--host", "127.0.0.1", "--port", "0"],
-    );
-    assert!(
-        !ok_cs,
-        "control char ANVIL_RS_STATE_DIR must fail closed: {cs_j}"
-    );
+        ])
+        .refused(&["web", "--host", "127.0.0.1", "--port", "0"]);
     assert_eq!(cs_j["ok"], false);
 
     // 3c. Non-directory ancestor for `--config` and `--settings-path` fails closed naming `non_directory`.
@@ -3144,22 +2627,9 @@ fn serve_cli_tdd_v04_t008_rust_home_web_settings_separation_and_fail_closed_targ
     fs::write(&regular_blocker, b"not-a-dir").unwrap();
     let blocked_cfg = regular_blocker.join("sub").join("serve-catalog.json");
     let blocked_settings = regular_blocker.join("sub").join("web-settings.yaml");
-    let (ok_nd_cfg, nd_cfg_j, _, _) = run_cli(
-        &repo_home,
-        &home,
-        &[("ANVIL_RS_HOME", rust_home_s)],
-        &[
-            "--json",
-            "web",
-            "--config",
-            blocked_cfg.to_str().unwrap(),
-            "enroll",
-        ],
-    );
-    assert!(
-        !ok_nd_cfg,
-        "non-directory ancestor --config must fail closed: {nd_cfg_j}"
-    );
+    let nd_cfg_j = cli(&repo_home, &home)
+        .with_env(&[("ANVIL_RS_HOME", rust_home_s)])
+        .refused(&["web", "--config", blocked_cfg.to_str().unwrap(), "enroll"]);
     assert!(
         nd_cfg_j["error"]["message"]
             .as_str()
@@ -3167,12 +2637,9 @@ fn serve_cli_tdd_v04_t008_rust_home_web_settings_separation_and_fail_closed_targ
             .contains("non_directory"),
         "non-directory ancestor error must name target class: {nd_cfg_j}"
     );
-    let (ok_nd_set, nd_set_j, _, _) = run_cli(
-        &repo_home,
-        &home,
-        &[("ANVIL_RS_HOME", rust_home_s)],
-        &[
-            "--json",
+    let nd_set_j = cli(&repo_home, &home)
+        .with_env(&[("ANVIL_RS_HOME", rust_home_s)])
+        .refused(&[
             "web",
             "--settings-path",
             blocked_settings.to_str().unwrap(),
@@ -3180,12 +2647,7 @@ fn serve_cli_tdd_v04_t008_rust_home_web_settings_separation_and_fail_closed_targ
             "127.0.0.1",
             "--port",
             "0",
-        ],
-    );
-    assert!(
-        !ok_nd_set,
-        "non-directory ancestor --settings-path must fail closed: {nd_set_j}"
-    );
+        ]);
     assert!(
         nd_set_j["error"]["message"]
             .as_str()
@@ -3213,22 +2675,14 @@ fn serve_cli_tdd_v04_t008_rust_home_web_settings_separation_and_fail_closed_targ
         let nested_set_via_sym_ancestor =
             sym_ancestor.join("existing-sub").join("web-settings.yaml");
 
-        let (ok_sa_cfg, sa_cfg_j, _, _) = run_cli(
-            &repo_home,
-            &home,
-            &[("ANVIL_RS_HOME", rust_home_s)],
-            &[
-                "--json",
+        let sa_cfg_j = cli(&repo_home, &home)
+            .with_env(&[("ANVIL_RS_HOME", rust_home_s)])
+            .refused(&[
                 "web",
                 "--config",
                 nested_cfg_via_sym_ancestor.to_str().unwrap(),
                 "enroll",
-            ],
-        );
-        assert!(
-            !ok_sa_cfg,
-            "symlinked intermediate ancestor --config must fail closed: {sa_cfg_j}"
-        );
+            ]);
         assert!(
             sa_cfg_j["error"]["message"]
                 .as_str()
@@ -3241,12 +2695,9 @@ fn serve_cli_tdd_v04_t008_rust_home_web_settings_separation_and_fail_closed_targ
             "failed symlinked-ancestor enroll must not mutate decoy directory"
         );
 
-        let (ok_sa_set, sa_set_j, _, _) = run_cli(
-            &repo_home,
-            &home,
-            &[("ANVIL_RS_HOME", rust_home_s)],
-            &[
-                "--json",
+        let sa_set_j = cli(&repo_home, &home)
+            .with_env(&[("ANVIL_RS_HOME", rust_home_s)])
+            .refused(&[
                 "web",
                 "--settings-path",
                 nested_set_via_sym_ancestor.to_str().unwrap(),
@@ -3254,12 +2705,7 @@ fn serve_cli_tdd_v04_t008_rust_home_web_settings_separation_and_fail_closed_targ
                 "127.0.0.1",
                 "--port",
                 "0",
-            ],
-        );
-        assert!(
-            !ok_sa_set,
-            "symlinked intermediate ancestor --settings-path must fail closed: {sa_set_j}"
-        );
+            ]);
         assert!(
             sa_set_j["error"]["message"]
                 .as_str()
@@ -3272,16 +2718,9 @@ fn serve_cli_tdd_v04_t008_rust_home_web_settings_separation_and_fail_closed_targ
         let sym_rust_home = tmp.path().join("sym-default-targets-home");
         fs::create_dir_all(&sym_rust_home).unwrap();
         symlink(&decoy_file, sym_rust_home.join("web-settings.yaml")).unwrap();
-        let (ok_def_set, def_set_j, _, _) = run_cli(
-            &repo_home,
-            &home,
-            &[("ANVIL_RS_HOME", sym_rust_home.to_str().unwrap())],
-            &["--json", "web", "--host", "127.0.0.1", "--port", "0"],
-        );
-        assert!(
-            !ok_def_set,
-            "symlinked default web-settings.yaml must fail closed: {def_set_j}"
-        );
+        let def_set_j = cli(&repo_home, &home)
+            .with_env(&[("ANVIL_RS_HOME", sym_rust_home.to_str().unwrap())])
+            .refused(&["web", "--host", "127.0.0.1", "--port", "0"]);
         assert!(
             def_set_j["error"]["message"]
                 .as_str()
@@ -3293,16 +2732,9 @@ fn serve_cli_tdd_v04_t008_rust_home_web_settings_separation_and_fail_closed_targ
         let sym_cat_home = tmp.path().join("sym-default-catalog-home");
         fs::create_dir_all(&sym_cat_home).unwrap();
         symlink(&decoy_file, sym_cat_home.join("serve-catalog.json")).unwrap();
-        let (ok_def_cat, def_cat_j, _, _) = run_cli(
-            &repo_home,
-            &home,
-            &[("ANVIL_RS_HOME", sym_cat_home.to_str().unwrap())],
-            &["--json", "web", "enroll"],
-        );
-        assert!(
-            !ok_def_cat,
-            "symlinked default serve-catalog.json must fail closed: {def_cat_j}"
-        );
+        let def_cat_j = cli(&repo_home, &home)
+            .with_env(&[("ANVIL_RS_HOME", sym_cat_home.to_str().unwrap())])
+            .refused(&["web", "enroll"]);
         assert!(
             def_cat_j["error"]["message"]
                 .as_str()
@@ -3335,302 +2767,142 @@ fn http_get_custom_host(
     host_header: &str,
     origin_header: Option<&str>,
 ) -> HttpResp {
-    let mut stream = TcpStream::connect(("127.0.0.1", connect_port)).expect("connect 127.0.0.1");
-    stream
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .unwrap();
-    stream
-        .set_write_timeout(Some(Duration::from_secs(5)))
-        .unwrap();
-    let mut req = format!("GET {path} HTTP/1.1\r\nHost: {host_header}\r\n");
-    if let Some(origin) = origin_header {
-        req.push_str(&format!("Origin: {origin}\r\n"));
+    let origin = origin_header.map(|value| ("Origin", value));
+    http_request_custom(
+        connect_port,
+        "GET",
+        path,
+        host_header,
+        origin.as_slice(),
+        None,
+    )
+}
+
+struct ContainerRepo {
+    tmp: tempfile::TempDir,
+    home: PathBuf,
+    rust_home: PathBuf,
+    browse_root: PathBuf,
+    repo: PathBuf,
+}
+
+impl ContainerRepo {
+    fn new(directory: &str, name: &str) -> Self {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let rust_home = tmp.path().join("rust-home");
+        let browse_root = tmp.path().join("workspaces");
+        let repo = browse_root.join(directory);
+        for path in [&home, &rust_home, &repo] {
+            fs::create_dir_all(path).unwrap();
+        }
+        let status = isolated_command("git", &repo, &home)
+            .args(["init", "-q"])
+            .status()
+            .unwrap();
+        assert!(status.success(), "git init failed");
+        let fixture = Self {
+            tmp,
+            home,
+            rust_home,
+            browse_root,
+            repo,
+        };
+        fixture.command().json(&["init", "--name", name]);
+        fixture
     }
-    req.push_str("Connection: close\r\n\r\n");
-    stream.write_all(req.as_bytes()).unwrap();
-    let mut raw = Vec::new();
-    stream.read_to_end(&mut raw).unwrap();
-    let sep = raw
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .expect("HTTP header separator");
-    let header_text = String::from_utf8_lossy(&raw[..sep]).into_owned();
-    let status = header_text
-        .lines()
-        .next()
-        .and_then(|l| l.split_whitespace().nth(1))
-        .and_then(|code| code.parse::<u16>().ok())
-        .expect("HTTP status code");
-    let body = decode_http_body(&header_text, &raw[sep + 4..]);
-    HttpResp {
-        status,
-        headers: header_text,
-        body,
+
+    fn command(&self) -> Command {
+        let mut cmd = cli(&self.repo, &self.home);
+        cmd.env("ANVIL_RS_HOME", &self.rust_home);
+        cmd
+    }
+
+    #[track_caller]
+    fn reject_config(&self, flags: &[&str]) -> Value {
+        let bind = [
+            "web",
+            "--host",
+            "0.0.0.0",
+            "--port",
+            "0",
+            "--allow-non-loopback",
+        ];
+        let result = self.command().refused(&[&bind[..], flags].concat());
+        assert_eq!(
+            result["error"]["code"], "invalid_server_config",
+            "{flags:?}: {result}"
+        );
+        result
     }
 }
 
 #[test]
 fn serve_cli_tdd_v04_t002_opt_in_container_binding_public_port_origins_and_auth_fail_closed() {
-    let tmp = tempfile::tempdir().expect("tempdir");
-    let home = tmp.path().join("home");
-    let rust_home = tmp.path().join("rust-home");
-    let browse_root = tmp.path().join("workspaces");
-    let repo = browse_root.join("container-repo");
-    fs::create_dir_all(&home).unwrap();
-    fs::create_dir_all(&rust_home).unwrap();
-    fs::create_dir_all(&repo).unwrap();
-    let st = Command::new("git")
-        .args(["init", "-q"])
-        .current_dir(&repo)
-        .status()
-        .expect("git init");
-    assert!(st.success());
+    let fixture = ContainerRepo::new("container-repo", "Container Repo");
+    let rust_home_s = fixture.rust_home.to_str().unwrap();
+    let browse_root_s = fixture.browse_root.to_str().unwrap();
 
-    let rust_home_s = rust_home.to_str().unwrap();
-    let browse_root_s = browse_root.to_str().unwrap();
-    let base_env = [("ANVIL_RS_HOME", rust_home_s)];
+    // A non-loopback bind needs explicit opt-in, including for a named host.
+    let no_opt = fixture
+        .command()
+        .refused(&["web", "--host", "0.0.0.0", "--port", "8780"]);
+    assert_eq!(no_opt["error"]["code"], "non_loopback_bind");
+    let hostname = fixture.command().refused(&[
+        "web",
+        "--host",
+        "localhost",
+        "--port",
+        "0",
+        "--allow-non-loopback",
+        "--browse-root",
+        browse_root_s,
+    ]);
+    assert_eq!(hostname["error"]["code"], "non_loopback_bind");
 
-    let (ok_init, init_j, _, err_init) = run_cli(
-        &repo,
-        &home,
-        &base_env,
-        &["--json", "init", "--name", "Container Repo"],
-    );
-    assert!(ok_init, "init failed: {init_j} / {err_init}");
-
-    // --- AC1a: `anvil-rs web --host 0.0.0.0 --port 8780` WITHOUT `--allow-non-loopback` fails closed ---
-    let (ok_no_opt, no_opt_j, _, _) = run_cli(
-        &repo,
-        &home,
-        &base_env,
-        &["--json", "web", "--host", "0.0.0.0", "--port", "8780"],
-    );
+    let no_browse = fixture.reject_config(&[]);
     assert!(
-        !ok_no_opt,
-        "0.0.0.0 without --allow-non-loopback must fail closed: {no_opt_j}"
-    );
-    assert_eq!(no_opt_j["ok"], false);
-    assert_eq!(no_opt_j["error"]["code"], "non_loopback_bind");
-
-    // --- AC2b: Non-loopback startup WITHOUT explicit `--browse-root` fails closed before binding ---
-    let (ok_no_browse, no_browse_j, _, _) = run_cli(
-        &repo,
-        &home,
-        &base_env,
-        &[
-            "--json",
-            "web",
-            "--host",
-            "0.0.0.0",
-            "--port",
-            "0",
-            "--allow-non-loopback",
-        ],
-    );
-    assert!(
-        !ok_no_browse,
-        "non-loopback without --browse-root must fail closed: {no_browse_j}"
-    );
-    assert_eq!(no_browse_j["ok"], false);
-    assert_eq!(no_browse_j["error"]["code"], "invalid_server_config");
-    assert!(
-        no_browse_j["error"]["message"]
+        no_browse["error"]["message"]
             .as_str()
-            .unwrap_or("")
+            .unwrap()
             .contains("browse-root"),
-        "missing browse-root error should explain requirement: {no_browse_j}"
+        "{no_browse}"
     );
-
-    // Non-existent / symlink `--browse-root` also fails closed before binding.
-    let missing_browse = tmp.path().join("does-not-exist");
-    let (ok_miss_br, miss_br_j, _, _) = run_cli(
-        &repo,
-        &home,
-        &base_env,
-        &[
-            "--json",
-            "web",
-            "--host",
-            "0.0.0.0",
-            "--port",
-            "0",
-            "--allow-non-loopback",
-            "--browse-root",
-            missing_browse.to_str().unwrap(),
-        ],
-    );
-    assert!(
-        !ok_miss_br,
-        "missing browse-root must fail closed: {miss_br_j}"
-    );
-    assert_eq!(miss_br_j["error"]["code"], "invalid_server_config");
-
+    let missing_browse = fixture.tmp.path().join("does-not-exist");
+    fixture.reject_config(&["--browse-root", missing_browse.to_str().unwrap()]);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::symlink;
-        let sym_browse = tmp.path().join("sym-workspaces");
-        symlink(&browse_root, &sym_browse).unwrap();
-        let (ok_sym_br, sym_br_j, _, _) = run_cli(
-            &repo,
-            &home,
-            &base_env,
-            &[
-                "--json",
-                "web",
-                "--host",
-                "0.0.0.0",
-                "--port",
-                "0",
-                "--allow-non-loopback",
-                "--browse-root",
-                sym_browse.to_str().unwrap(),
-            ],
-        );
-        assert!(
-            !ok_sym_br,
-            "symlink browse-root must fail closed: {sym_br_j}"
-        );
-        assert_eq!(sym_br_j["error"]["code"], "invalid_server_config");
+        let symlink = fixture.tmp.path().join("sym-workspaces");
+        std::os::unix::fs::symlink(&fixture.browse_root, &symlink).unwrap();
+        fixture.reject_config(&["--browse-root", symlink.to_str().unwrap()]);
     }
 
-    // --- AC1b: `--allow-non-loopback --allow-writes` without configured auth (and unavailable
-    //           `api-key` / `tailscale` modes until T009/T010) fail closed before binding ---
-    let (ok_unauth_rw, unauth_rw_j, _, _) = run_cli(
-        &repo,
-        &home,
-        &base_env,
-        &[
-            "--json",
-            "web",
-            "--host",
-            "0.0.0.0",
-            "--port",
-            "0",
-            "--allow-non-loopback",
-            "--browse-root",
-            browse_root_s,
-            "--allow-writes",
-            "--actor",
-            "container-op",
-        ],
-    );
-    assert!(
-        !ok_unauth_rw,
-        "writable non-loopback without auth mode must fail closed: {unauth_rw_j}"
-    );
-    assert_eq!(unauth_rw_j["error"]["code"], "invalid_server_config");
-
-    for unavailable_mode in ["api-key", "tailscale"] {
-        let (ok_unavail, unavail_j, _, _) = run_cli(
-            &repo,
-            &home,
-            &base_env,
-            &[
-                "--json",
-                "web",
-                "--host",
-                "0.0.0.0",
-                "--port",
-                "0",
-                "--allow-non-loopback",
-                "--browse-root",
-                browse_root_s,
-                "--allow-writes",
-                "--actor",
-                "container-op",
-                "--auth-mode",
-                unavailable_mode,
-            ],
-        );
-        assert!(
-            !ok_unavail,
-            "unavailable auth mode {unavailable_mode} must refuse startup fail-closed: {unavail_j}"
-        );
-        assert_eq!(unavail_j["error"]["code"], "invalid_server_config");
+    // Each writable mode lacks its required credentials or trusted ingress.
+    let root = ["--browse-root", browse_root_s];
+    let write = ["--allow-writes", "--actor", "container-op"];
+    for auth in [
+        &[][..],
+        &["--auth-mode", "api-key"],
+        &["--auth-mode", "tailscale"],
+    ] {
+        fixture.reject_config(&[&root[..], &write, auth].concat());
     }
-
-    // Invalid `--public-port 0`, wildcard `--allowed-origin`, and hostname `--host localhost`
-    // fail closed even when `--allow-non-loopback` is set.
-    let (ok_p0, p0_j, _, _) = run_cli(
-        &repo,
-        &home,
-        &base_env,
-        &[
-            "--json",
-            "web",
-            "--host",
-            "0.0.0.0",
-            "--port",
-            "0",
-            "--allow-non-loopback",
-            "--browse-root",
-            browse_root_s,
-            "--public-port",
-            "0",
-        ],
-    );
-    assert!(!ok_p0, "--public-port 0 must fail closed: {p0_j}");
-    assert_eq!(p0_j["error"]["code"], "invalid_server_config");
-
-    for bad_origin in [
+    fixture.reject_config(&["--browse-root", browse_root_s, "--public-port", "0"]);
+    for origin in [
         "*",
         "https://*.example.test",
         "http://anvil.example.test",
         "https://localhost:8443",
         "https://0.0.0.0:8443",
     ] {
-        let (ok_bo, bo_j, _, _) = run_cli(
-            &repo,
-            &home,
-            &base_env,
-            &[
-                "--json",
-                "web",
-                "--host",
-                "0.0.0.0",
-                "--port",
-                "0",
-                "--allow-non-loopback",
-                "--browse-root",
-                browse_root_s,
-                "--allowed-origin",
-                bad_origin,
-            ],
-        );
-        assert!(
-            !ok_bo,
-            "disallowed --allowed-origin {bad_origin:?} must fail closed: {bo_j}"
-        );
-        assert_eq!(bo_j["error"]["code"], "invalid_server_config");
+        fixture.reject_config(&["--browse-root", browse_root_s, "--allowed-origin", origin]);
     }
-
-    let (ok_lh, lh_j, _, _) = run_cli(
-        &repo,
-        &home,
-        &base_env,
-        &[
-            "--json",
-            "web",
-            "--host",
-            "localhost",
-            "--port",
-            "0",
-            "--allow-non-loopback",
-            "--browse-root",
-            browse_root_s,
-        ],
-    );
-    assert!(
-        !ok_lh,
-        "--host localhost must fail closed even with --allow-non-loopback: {lh_j}"
-    );
-    assert_eq!(lh_j["error"]["code"], "non_loopback_bind");
 
     // --- AC2a: Live opt-in non-loopback `0.0.0.0` server via env/flags with `--public-port` &
     //           `--allowed-origin`: configured origins succeed (200), wildcard/forged return 403 ---
     let (server, ready, _reader) = ServerGuard::spawn_with_env(
-        &repo,
-        &home,
+        &fixture.repo,
+        &fixture.home,
         &[
             ("ANVIL_RS_HOME", rust_home_s),
             ("ANVIL_WEB_ALLOW_NON_LOOPBACK", "1"),
@@ -3788,13 +3060,6 @@ fn http_request_custom(
     extra_headers: &[(&str, &str)],
     body: Option<&str>,
 ) -> HttpResp {
-    let mut stream = TcpStream::connect(("127.0.0.1", connect_port)).expect("connect 127.0.0.1");
-    stream
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .unwrap();
-    stream
-        .set_write_timeout(Some(Duration::from_secs(5)))
-        .unwrap();
     let mut req = format!("{method} {path} HTTP/1.1\r\nHost: {host_header}\r\n");
     for (k, v) in extra_headers {
         req.push_str(&format!("{k}: {v}\r\n"));
@@ -3807,59 +3072,17 @@ fn http_request_custom(
     if let Some(b) = body {
         req.push_str(b);
     }
-    stream.write_all(req.as_bytes()).unwrap();
-    let mut raw = Vec::new();
-    stream.read_to_end(&mut raw).unwrap();
-    let sep = raw
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .expect("HTTP header separator");
-    let header_text = String::from_utf8_lossy(&raw[..sep]).into_owned();
-    let status = header_text
-        .lines()
-        .next()
-        .and_then(|l| l.split_whitespace().nth(1))
-        .and_then(|code| code.parse::<u16>().ok())
-        .expect("HTTP status code");
-    let resp_body = decode_http_body(&header_text, &raw[sep + 4..]);
-    HttpResp {
-        status,
-        headers: header_text,
-        body: resp_body,
-    }
+    exchange_http(connect_port, &req, 5)
 }
 
 #[test]
 fn serve_cli_tdd_v04_t009_container_bearer_auth_file_env_zero_leak_and_writes() {
-    let tmp = tempfile::tempdir().expect("tempdir");
-    let home = tmp.path().join("home");
-    let rust_home = tmp.path().join("rust-home");
-    let browse_root = tmp.path().join("workspaces");
-    let repo = browse_root.join("authed-repo");
-    fs::create_dir_all(&home).unwrap();
-    fs::create_dir_all(&rust_home).unwrap();
-    fs::create_dir_all(&repo).unwrap();
-    let st = Command::new("git")
-        .args(["init", "-q"])
-        .current_dir(&repo)
-        .status()
-        .expect("git init");
-    assert!(st.success());
-
-    let rust_home_s = rust_home.to_str().unwrap();
-    let browse_root_s = browse_root.to_str().unwrap();
-    let base_env = [("ANVIL_RS_HOME", rust_home_s)];
-
-    let (ok_init, init_j, _, err_init) = run_cli(
-        &repo,
-        &home,
-        &base_env,
-        &["--json", "init", "--name", "Authed Repo"],
-    );
-    assert!(ok_init, "init failed: {init_j} / {err_init}");
+    let fixture = ContainerRepo::new("authed-repo", "Authed Repo");
+    let rust_home_s = fixture.rust_home.to_str().unwrap();
+    let browse_root_s = fixture.browse_root.to_str().unwrap();
 
     let bearer_key = "anvil-cli-t009-bearer-secret-a1b2c3d4e5f6";
-    let key_file = tmp.path().join("anvil-web.key");
+    let key_file = fixture.tmp.path().join("anvil-web.key");
     fs::write(&key_file, format!("{bearer_key}\n")).unwrap();
     let key_file_s = key_file.to_str().unwrap();
 
@@ -3868,27 +3091,22 @@ fn serve_cli_tdd_v04_t009_container_bearer_auth_file_env_zero_leak_and_writes() 
     {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&key_file, fs::Permissions::from_mode(0o644)).unwrap();
-        let (ok_wide, wide_j, _, wide_err) = run_cli(
-            &repo,
-            &home,
-            &base_env,
-            &[
-                "--json",
-                "web",
-                "--host",
-                "0.0.0.0",
-                "--port",
-                "0",
-                "--allow-non-loopback",
-                "--browse-root",
-                browse_root_s,
-                "--allow-writes",
-                "--actor",
-                "container-op",
-                "--api-key-file",
-                key_file_s,
-            ],
-        );
+        let (ok_wide, wide_j, _, wide_err) = fixture.command().run(&[
+            "--json",
+            "web",
+            "--host",
+            "0.0.0.0",
+            "--port",
+            "0",
+            "--allow-non-loopback",
+            "--browse-root",
+            browse_root_s,
+            "--allow-writes",
+            "--actor",
+            "container-op",
+            "--api-key-file",
+            key_file_s,
+        ]);
         assert!(!ok_wide, "0644 api-key-file must fail closed: {wide_j}");
         assert_eq!(wide_j["error"]["code"], "invalid_server_config");
         assert!(!wide_j.to_string().contains(bearer_key));
@@ -3896,62 +3114,27 @@ fn serve_cli_tdd_v04_t009_container_bearer_auth_file_env_zero_leak_and_writes() 
         fs::set_permissions(&key_file, fs::Permissions::from_mode(0o600)).unwrap();
     }
 
-    let (ok_both, both_j, _, _) = run_cli(
-        &repo,
-        &home,
-        &base_env,
-        &[
-            "--json",
-            "web",
-            "--host",
-            "0.0.0.0",
-            "--port",
-            "0",
-            "--allow-non-loopback",
-            "--browse-root",
-            browse_root_s,
-            "--api-key-file",
-            key_file_s,
-            "--api-key-env",
-            "ANVIL_WEB_API_KEY",
-        ],
-    );
-    assert!(
-        !ok_both,
-        "both --api-key-file and --api-key-env must fail closed: {both_j}"
-    );
-    assert_eq!(both_j["error"]["code"], "invalid_server_config");
-
-    let (ok_none_mix, none_mix_j, _, _) = run_cli(
-        &repo,
-        &home,
-        &base_env,
-        &[
-            "--json",
-            "web",
-            "--host",
-            "0.0.0.0",
-            "--port",
-            "0",
-            "--allow-non-loopback",
-            "--browse-root",
-            browse_root_s,
-            "--auth-mode",
-            "none",
-            "--api-key-file",
-            key_file_s,
-        ],
-    );
-    assert!(
-        !ok_none_mix,
-        "--auth-mode none + --api-key-file must fail closed: {none_mix_j}"
-    );
-    assert_eq!(none_mix_j["error"]["code"], "invalid_server_config");
+    fixture.reject_config(&[
+        "--browse-root",
+        browse_root_s,
+        "--api-key-file",
+        key_file_s,
+        "--api-key-env",
+        "ANVIL_WEB_API_KEY",
+    ]);
+    fixture.reject_config(&[
+        "--browse-root",
+        browse_root_s,
+        "--auth-mode",
+        "none",
+        "--api-key-file",
+        key_file_s,
+    ]);
 
     // 2. Live writable container server using `--api-key-file` + `--public-port 18780`.
     let (mut server, ready, _reader) = ServerGuard::spawn_with_env(
-        &repo,
-        &home,
+        &fixture.repo,
+        &fixture.home,
         &[
             ("ANVIL_RS_HOME", rust_home_s),
             ("ANVIL_WEB_ALLOW_NON_LOOPBACK", "1"),
@@ -4053,7 +3236,7 @@ fn serve_cli_tdd_v04_t009_container_bearer_auth_file_env_zero_leak_and_writes() 
         Some(preview_body),
     );
     assert_eq!(unauth_prev.status, 401);
-    assert!(!rust_home.join("web-settings.yaml").exists());
+    assert!(!fixture.rust_home.join("web-settings.yaml").exists());
 
     let ok_prev = http_request_custom(
         bound_port,
@@ -4110,8 +3293,8 @@ fn serve_cli_tdd_v04_t009_container_bearer_auth_file_env_zero_leak_and_writes() 
     // 3. Also verify environment-variable key loading (`--auth-mode api-key` + `ANVIL_WEB_API_KEY`).
     let env_key = "anvil-env-t009-bearer-secret-998877665544";
     let (env_server, env_ready, _env_reader) = ServerGuard::spawn_with_env(
-        &repo,
-        &home,
+        &fixture.repo,
+        &fixture.home,
         &[
             ("ANVIL_RS_HOME", rust_home_s),
             ("ANVIL_WEB_ALLOW_NON_LOOPBACK", "1"),
@@ -4152,152 +3335,42 @@ fn serve_cli_tdd_v04_t009_container_bearer_auth_file_env_zero_leak_and_writes() 
 
 #[test]
 fn serve_cli_tdd_v04_t010_tailscale_serve_cli_startup_guards_trusted_ingress_and_tagged_clients() {
-    let tmp = tempfile::tempdir().expect("tempdir");
-    let home = tmp.path().join("home");
-    let rust_home = tmp.path().join("rust-home");
-    let browse_root = tmp.path().join("workspaces");
-    let repo = browse_root.join("ts-repo");
-    fs::create_dir_all(&home).unwrap();
-    fs::create_dir_all(&rust_home).unwrap();
-    fs::create_dir_all(&repo).unwrap();
-    let st = Command::new("git")
-        .args(["init", "-q"])
-        .current_dir(&repo)
-        .status()
-        .expect("git init");
-    assert!(st.success());
+    let fixture = ContainerRepo::new("ts-repo", "Tailscale Repo");
+    let rust_home_s = fixture.rust_home.to_str().unwrap();
+    let browse_root_s = fixture.browse_root.to_str().unwrap();
 
-    let rust_home_s = rust_home.to_str().unwrap();
-    let browse_root_s = browse_root.to_str().unwrap();
-    let base_env = [("ANVIL_RS_HOME", rust_home_s)];
-
-    let (ok_init, init_j, _, err_init) = run_cli(
-        &repo,
-        &home,
-        &base_env,
-        &["--json", "init", "--name", "Tailscale Repo"],
-    );
-    assert!(ok_init, "init failed: {init_j} / {err_init}");
-
-    // 1. Fail-closed CLI startup checks for incomplete/unsafe Tailscale configs.
-    let bad_cli_cases: Vec<(&str, Vec<&str>)> = vec![
-        (
-            "missing trusted-proxy-ip",
-            vec![
-                "--json",
-                "web",
-                "--host",
-                "0.0.0.0",
-                "--port",
-                "0",
-                "--allow-non-loopback",
-                "--browse-root",
-                browse_root_s,
-                "--auth-mode",
-                "tailscale",
-                "--allowed-origin",
-                "https://anvil.example.ts.net",
-                "--tailscale-allowed-user",
-                "alice@example.test",
-            ],
-        ),
-        (
-            "missing allowed-origin",
-            vec![
-                "--json",
-                "web",
-                "--host",
-                "0.0.0.0",
-                "--port",
-                "0",
-                "--allow-non-loopback",
-                "--browse-root",
-                browse_root_s,
-                "--auth-mode",
-                "tailscale",
-                "--trusted-proxy-ip",
-                "127.0.0.1",
-                "--tailscale-allowed-user",
-                "alice@example.test",
-            ],
-        ),
-        (
-            "wildcard tailscale-allowed-user",
-            vec![
-                "--json",
-                "web",
-                "--host",
-                "0.0.0.0",
-                "--port",
-                "0",
-                "--allow-non-loopback",
-                "--browse-root",
-                browse_root_s,
-                "--auth-mode",
-                "tailscale",
-                "--allowed-origin",
-                "https://anvil.example.ts.net",
-                "--trusted-proxy-ip",
-                "127.0.0.1",
-                "--tailscale-allowed-user",
-                "*",
-            ],
-        ),
-        (
-            "tag:ci in tailscale-allowed-user",
-            vec![
-                "--json",
-                "web",
-                "--host",
-                "0.0.0.0",
-                "--port",
-                "0",
-                "--allow-non-loopback",
-                "--browse-root",
-                browse_root_s,
-                "--auth-mode",
-                "tailscale",
-                "--allowed-origin",
-                "https://anvil.example.ts.net",
-                "--trusted-proxy-ip",
-                "127.0.0.1",
-                "--tailscale-allowed-user",
-                "tag:ci",
-            ],
-        ),
-        (
-            "unspecified 0.0.0.0 trusted-proxy-ip",
-            vec![
-                "--json",
-                "web",
-                "--host",
-                "0.0.0.0",
-                "--port",
-                "0",
-                "--allow-non-loopback",
-                "--browse-root",
-                browse_root_s,
-                "--auth-mode",
-                "tailscale",
-                "--allowed-origin",
-                "https://anvil.example.ts.net",
-                "--trusted-proxy-ip",
-                "0.0.0.0",
-                "--tailscale-allowed-user",
-                "alice@example.test",
-            ],
-        ),
-    ];
-    for (label, argv) in bad_cli_cases {
-        let (ok, j, _, _) = run_cli(&repo, &home, &base_env, &argv);
-        assert!(!ok, "Tailscale CLI guard {label:?} must fail closed: {j}");
-        assert_eq!(j["error"]["code"], "invalid_server_config");
+    // Missing origin or proxy, wildcard or tagged users, and unspecified proxy IP.
+    let mode = ["--browse-root", browse_root_s, "--auth-mode", "tailscale"];
+    let origin = ["--allowed-origin", "https://anvil.example.ts.net"];
+    let proxy = ["--trusted-proxy-ip", "127.0.0.1"];
+    let user = ["--tailscale-allowed-user", "alice@example.test"];
+    fixture.reject_config(&[&mode[..], &origin, &user].concat());
+    fixture.reject_config(&[&mode[..], &proxy, &user].concat());
+    for invalid_user in ["*", "tag:ci"] {
+        fixture.reject_config(
+            &[
+                &mode[..],
+                &origin,
+                &proxy,
+                &["--tailscale-allowed-user", invalid_user],
+            ]
+            .concat(),
+        );
     }
+    fixture.reject_config(
+        &[
+            &mode[..],
+            &origin,
+            &["--trusted-proxy-ip", "0.0.0.0"],
+            &user,
+        ]
+        .concat(),
+    );
 
     // 2. Live writable Tailscale Serve server trusting `127.0.0.1` ingress for `alice@example.test`.
     let (server, ready, _reader) = ServerGuard::spawn_with_env(
-        &repo,
-        &home,
+        &fixture.repo,
+        &fixture.home,
         &[
             ("ANVIL_RS_HOME", rust_home_s),
             ("ANVIL_WEB_ALLOW_NON_LOOPBACK", "1"),
@@ -4420,8 +3493,8 @@ fn serve_cli_tdd_v04_t010_tailscale_serve_cli_startup_guards_trusted_ingress_and
     // 3. Live TCP peer exclusion: configure trusted proxy IP as `192.0.2.10` so connections from
     //    `127.0.0.1` are untrusted direct ingress and MUST return 403 even with a forged identity header!
     let (server2, ready2, _reader2) = ServerGuard::spawn_with_env(
-        &repo,
-        &home,
+        &fixture.repo,
+        &fixture.home,
         &[
             ("ANVIL_RS_HOME", rust_home_s),
             ("ANVIL_WEB_ALLOW_NON_LOOPBACK", "1"),
@@ -4465,39 +3538,16 @@ fn serve_cli_tdd_v04_t010_tailscale_serve_cli_startup_guards_trusted_ingress_and
 fn serve_cli_tdd_v04_t012_healthz_endpoint_and_builtin_healthcheck_probe_without_credentials() {
     use std::net::TcpListener;
 
-    let tmp = tempfile::tempdir().expect("tempdir");
-    let home = tmp.path().join("home");
-    let rust_home = tmp.path().join("rust-home");
-    let browse_root = tmp.path().join("workspaces");
-    let repo = browse_root.join("health-repo");
-    fs::create_dir_all(&home).unwrap();
-    fs::create_dir_all(&rust_home).unwrap();
-    fs::create_dir_all(&repo).unwrap();
-    let st = Command::new("git")
-        .args(["init", "-q"])
-        .current_dir(&repo)
-        .status()
-        .expect("git init");
-    assert!(st.success());
-
-    let rust_home_s = rust_home.to_str().unwrap();
-    let browse_root_s = browse_root.to_str().unwrap();
-    let base_env = [("ANVIL_RS_HOME", rust_home_s)];
-
-    let (ok_init, init_j, _, err_init) = run_cli(
-        &repo,
-        &home,
-        &base_env,
-        &["--json", "init", "--name", "Health Repo"],
-    );
-    assert!(ok_init, "init failed: {init_j} / {err_init}");
+    let fixture = ContainerRepo::new("health-repo", "Health Repo");
+    let rust_home_s = fixture.rust_home.to_str().unwrap();
+    let browse_root_s = fixture.browse_root.to_str().unwrap();
 
     // 1. Launch an authenticated (`api-key`) writable container server and prove `anvil-rs web healthcheck`
     //    succeeds with exit 0 + bounded path-free JSON while carrying ZERO application credentials.
     let api_key = "anvil-t012-healthcheck-secret-0123456789";
     let (server, ready, _reader) = ServerGuard::spawn_with_env(
-        &repo,
-        &home,
+        &fixture.repo,
+        &fixture.home,
         &[
             ("ANVIL_RS_HOME", rust_home_s),
             ("ANVIL_WEB_ALLOW_NON_LOOPBACK", "1"),
@@ -4536,20 +3586,15 @@ fn serve_cli_tdd_v04_t012_healthz_endpoint_and_builtin_healthcheck_probe_without
     assert_eq!(hz_j["enrolled_repos"], 1);
 
     // Built-in `anvil-rs --json web healthcheck --port <port>` exits 0 without ANVIL_WEB_API_KEY in env.
-    let (ok_hc, hc_j, hc_out, hc_err) = run_cli(
-        &repo,
-        &home,
-        &[],
-        &[
-            "--json",
-            "web",
-            "healthcheck",
-            "--port",
-            &port_s,
-            "--timeout-ms",
-            "2000",
-        ],
-    );
+    let (ok_hc, hc_j, hc_out, hc_err) = cli(&fixture.repo, &fixture.home).run(&[
+        "--json",
+        "web",
+        "healthcheck",
+        "--port",
+        &port_s,
+        "--timeout-ms",
+        "2000",
+    ]);
     assert!(
         ok_hc,
         "healthcheck must exit 0 against live server: {hc_j} / {hc_err}"
@@ -4565,16 +3610,9 @@ fn serve_cli_tdd_v04_t012_healthz_endpoint_and_builtin_healthcheck_probe_without
     assert!(!hc_out.contains(rust_home_s));
 
     // Also works via `ANVIL_WEB_PORT` env var without passing `--port`.
-    let (ok_env_hc, env_hc_j, _, env_hc_err) = run_cli(
-        &repo,
-        &home,
-        &[("ANVIL_WEB_PORT", &port_s)],
-        &["--json", "web", "healthcheck"],
-    );
-    assert!(
-        ok_env_hc,
-        "ANVIL_WEB_PORT healthcheck failed: {env_hc_j} / {env_hc_err}"
-    );
+    let env_hc_j = cli(&fixture.repo, &fixture.home)
+        .with_env(&[("ANVIL_WEB_PORT", &port_s)])
+        .json(&["web", "healthcheck"]);
     assert_eq!(env_hc_j["data"]["healthy"], true);
 
     // Stop server and verify `healthcheck` exits non-zero promptly against stopped server.
@@ -4584,31 +3622,21 @@ fn serve_cli_tdd_v04_t012_healthz_endpoint_and_builtin_healthcheck_probe_without
     #[cfg(not(unix))]
     let _ = server_exit;
     let stop_start = Instant::now();
-    let (ok_down, down_j, _, _) = run_cli(
-        &repo,
-        &home,
-        &[],
-        &[
-            "--json",
-            "web",
-            "healthcheck",
-            "--port",
-            &port_s,
-            "--timeout-ms",
-            "1000",
-        ],
-    );
-    assert!(
-        !ok_down,
-        "healthcheck against stopped server must exit non-zero: {down_j}"
-    );
+    let down_j = cli(&fixture.repo, &fixture.home).refused(&[
+        "web",
+        "healthcheck",
+        "--port",
+        &port_s,
+        "--timeout-ms",
+        "1000",
+    ]);
     assert_eq!(down_j["ok"], false);
     assert!(stop_start.elapsed() < Duration::from_secs(2));
 
     // 2. Tailscale Serve mode also exposes `/api/v2/healthz` locally so `healthcheck` exits 0 without identity headers.
     let (ts_server, ts_ready, _ts_reader) = ServerGuard::spawn_with_env(
-        &repo,
-        &home,
+        &fixture.repo,
+        &fixture.home,
         &[
             ("ANVIL_RS_HOME", rust_home_s),
             ("ANVIL_WEB_ALLOW_NON_LOOPBACK", "1"),
@@ -4630,16 +3658,8 @@ fn serve_cli_tdd_v04_t012_healthz_endpoint_and_builtin_healthcheck_probe_without
     );
     let ts_port = u16::try_from(ts_ready["data"]["port"].as_u64().expect("ts port")).unwrap();
     let ts_port_s = ts_port.to_string();
-    let (ok_ts_hc, ts_hc_j, _, ts_hc_err) = run_cli(
-        &repo,
-        &home,
-        &[],
-        &["--json", "web", "healthcheck", "--port", &ts_port_s],
-    );
-    assert!(
-        ok_ts_hc,
-        "healthcheck must succeed in Tailscale mode too: {ts_hc_j} / {ts_hc_err}"
-    );
+    let ts_hc_j =
+        cli(&fixture.repo, &fixture.home).json(&["web", "healthcheck", "--port", &ts_port_s]);
     assert_eq!(ts_hc_j["data"]["healthy"], true);
     let ts_exit = ts_server.terminate_gracefully();
     #[cfg(unix)]
@@ -4667,20 +3687,15 @@ fn serve_cli_tdd_v04_t012_healthz_endpoint_and_builtin_healthcheck_probe_without
             );
         }
     });
-    let (ok_503, j_503, _, _) = run_cli(
-        &repo,
-        &home,
-        &[],
-        &[
-            "--json",
-            "web",
-            "healthcheck",
-            "--port",
-            &err_port.to_string(),
-            "--timeout-ms",
-            "1000",
-        ],
-    );
+    let (ok_503, j_503, _, _) = cli(&fixture.repo, &fixture.home).run(&[
+        "--json",
+        "web",
+        "healthcheck",
+        "--port",
+        &err_port.to_string(),
+        "--timeout-ms",
+        "1000",
+    ]);
     #[allow(
         clippy::let_underscore_must_use,
         reason = "reap mock 503 listener thread after healthcheck finishes"
@@ -4698,20 +3713,15 @@ fn serve_cli_tdd_v04_t012_healthz_endpoint_and_builtin_healthcheck_probe_without
         }
     });
     let t0 = Instant::now();
-    let (ok_slow, j_slow, _, _) = run_cli(
-        &repo,
-        &home,
-        &[],
-        &[
-            "--json",
-            "web",
-            "healthcheck",
-            "--port",
-            &slow_port.to_string(),
-            "--timeout-ms",
-            "200",
-        ],
-    );
+    let (ok_slow, j_slow, _, _) = cli(&fixture.repo, &fixture.home).run(&[
+        "--json",
+        "web",
+        "healthcheck",
+        "--port",
+        &slow_port.to_string(),
+        "--timeout-ms",
+        "200",
+    ]);
     let elapsed = t0.elapsed();
     #[allow(
         clippy::let_underscore_must_use,
@@ -4749,20 +3759,15 @@ fn serve_cli_tdd_v04_t012_healthz_endpoint_and_builtin_healthcheck_probe_without
             let _ = s.write_all(resp.as_bytes());
         }
     });
-    let (ok_ovf, j_ovf, _, ovf_err) = run_cli(
-        &repo,
-        &home,
-        &[],
-        &[
-            "--json",
-            "web",
-            "healthcheck",
-            "--port",
-            &overflow_port.to_string(),
-            "--timeout-ms",
-            "1000",
-        ],
-    );
+    let (ok_ovf, j_ovf, _, ovf_err) = cli(&fixture.repo, &fixture.home).run(&[
+        "--json",
+        "web",
+        "healthcheck",
+        "--port",
+        &overflow_port.to_string(),
+        "--timeout-ms",
+        "1000",
+    ]);
     #[allow(
         clippy::let_underscore_must_use,
         reason = "reap mock overflow listener thread after healthcheck finishes"
@@ -4779,41 +3784,24 @@ fn serve_cli_tdd_v04_t012_healthz_endpoint_and_builtin_healthcheck_probe_without
     );
 
     // 6. Non-loopback `--host` and out-of-range `--timeout-ms` fail closed before connecting.
-    let (ok_bad_host, bad_host_j, _, _) = run_cli(
-        &repo,
-        &home,
-        &[],
-        &[
-            "--json",
-            "web",
-            "healthcheck",
-            "--host",
-            "evil.example.test",
-            "--port",
-            "8780",
-        ],
-    );
-    assert!(
-        !ok_bad_host,
-        "non-loopback healthcheck host must fail closed: {bad_host_j}"
-    );
+    let bad_host_j = cli(&fixture.repo, &fixture.home).refused(&[
+        "web",
+        "healthcheck",
+        "--host",
+        "evil.example.test",
+        "--port",
+        "8780",
+    ]);
     assert_eq!(bad_host_j["error"]["code"], "non_loopback_bind");
 
-    let (ok_bad_to, bad_to_j, _, _) = run_cli(
-        &repo,
-        &home,
-        &[],
-        &[
-            "--json",
-            "web",
-            "healthcheck",
-            "--port",
-            "8780",
-            "--timeout-ms",
-            "50",
-        ],
-    );
-    assert!(!ok_bad_to, "timeout < 100ms must fail closed: {bad_to_j}");
+    let bad_to_j = cli(&fixture.repo, &fixture.home).refused(&[
+        "web",
+        "healthcheck",
+        "--port",
+        "8780",
+        "--timeout-ms",
+        "50",
+    ]);
     assert_eq!(bad_to_j["error"]["code"], "invalid_input");
 }
 
@@ -4848,46 +3836,30 @@ fn v04_t004_web_checks_actual_state_mounts_including_outside_home_and_enforces_e
     let rust_home_s = rust_home.to_str().unwrap();
 
     // Initialize repo 1 in home layout (`$ANVIL_RS_HOME/workspaces/<key>/.anvil-rs`) and enroll it.
-    let (ok_i1, j_i1, _, e_i1) = run_cli(
-        &home_repo,
-        &home,
-        &[("ANVIL_RS_HOME", rust_home_s)],
-        &["--json", "init", "--name", "Home Layout Repo"],
-    );
-    assert!(ok_i1, "home repo init failed: {j_i1} / {e_i1}");
+    let j_i1 = cli(&home_repo, &home)
+        .with_env(&[("ANVIL_RS_HOME", rust_home_s)])
+        .json(&["init", "--name", "Home Layout Repo"]);
     let home_state_dir = std::path::PathBuf::from(j_i1["data"]["state_dir"].as_str().unwrap());
-    let (ok_e1, j_e1, _, e_e1) = run_cli(
-        &home_repo,
-        &home,
-        &[("ANVIL_RS_HOME", rust_home_s)],
-        &["--json", "web", "enroll", home_repo.to_str().unwrap()],
-    );
-    assert!(ok_e1, "home repo enroll failed: {j_e1} / {e_e1}");
+    cli(&home_repo, &home)
+        .with_env(&[("ANVIL_RS_HOME", rust_home_s)])
+        .json(&["web", "enroll", home_repo.to_str().unwrap()]);
 
     // Initialize repo 2 OUTSIDE `$ANVIL_RS_HOME` (local `<repo>/.anvil-rs`) and enroll it.
-    let (ok_i2, j_i2, _, e_i2) = run_cli(
-        &outside_repo,
-        &home,
-        &[
+    let j_i2 = cli(&outside_repo, &home)
+        .with_env(&[
             ("ANVIL_RS_HOME", rust_home_s),
             ("ANVIL_STATE_LAYOUT", "local"),
-        ],
-        &["--json", "init", "--name", "Outside Mount Repo"],
-    );
-    assert!(ok_i2, "outside repo init failed: {j_i2} / {e_i2}");
+        ])
+        .json(&["init", "--name", "Outside Mount Repo"]);
     let outside_state_dir = std::path::PathBuf::from(j_i2["data"]["state_dir"].as_str().unwrap());
     assert!(
         !outside_state_dir.starts_with(&rust_home),
         "outside repo state_dir must resolve outside ANVIL_RS_HOME: {}",
         outside_state_dir.display()
     );
-    let (ok_e2, j_e2, _, e_e2) = run_cli(
-        &outside_repo,
-        &home,
-        &[("ANVIL_RS_HOME", rust_home_s)],
-        &["--json", "web", "enroll", outside_repo.to_str().unwrap()],
-    );
-    assert!(ok_e2, "outside repo enroll failed: {j_e2} / {e_e2}");
+    let j_e2 = cli(&outside_repo, &home)
+        .with_env(&[("ANVIL_RS_HOME", rust_home_s)])
+        .json(&["web", "enroll", outside_repo.to_str().unwrap()]);
     let outside_repo_id = j_e2["data"]["repository"]["id"]
         .as_str()
         .unwrap()
@@ -4963,17 +3935,15 @@ fn v04_t004_web_checks_actual_state_mounts_including_outside_home_and_enforces_e
         ),
     )
     .unwrap();
-    let (ok_refuse_home, j_refuse_home, _, err_refuse_home) = run_cli(
-        &home_repo,
-        &home,
-        &[
+    let (ok_refuse_home, j_refuse_home, _, err_refuse_home) = cli(&home_repo, &home)
+        .with_env(&[
             ("ANVIL_RS_HOME", rust_home_s),
             (
                 "ANVIL_RS_MOUNTINFO_PATH",
                 mi_home_virtiofs.to_str().unwrap(),
             ),
-        ],
-        &[
+        ])
+        .run(&[
             "--json",
             "--actor",
             "mount-tester",
@@ -4983,8 +3953,7 @@ fn v04_t004_web_checks_actual_state_mounts_including_outside_home_and_enforces_e
             "--port",
             "0",
             "--allow-writes",
-        ],
-    );
+        ]);
     assert!(
         !ok_refuse_home,
         "virtiofs ANVIL_RS_HOME must refuse writable startup: {j_refuse_home}"
@@ -5042,14 +4011,12 @@ fn v04_t004_web_checks_actual_state_mounts_including_outside_home_and_enforces_e
         ),
     )
     .unwrap();
-    let (ok_refuse_out, j_refuse_out, _, err_refuse_out) = run_cli(
-        &home_repo,
-        &home,
-        &[
+    let (ok_refuse_out, j_refuse_out, _, err_refuse_out) = cli(&home_repo, &home)
+        .with_env(&[
             ("ANVIL_RS_HOME", rust_home_s),
             ("ANVIL_RS_MOUNTINFO_PATH", mi_outside_nfs.to_str().unwrap()),
-        ],
-        &[
+        ])
+        .run(&[
             "--json",
             "--actor",
             "mount-tester",
@@ -5059,8 +4026,7 @@ fn v04_t004_web_checks_actual_state_mounts_including_outside_home_and_enforces_e
             "--port",
             "0",
             "--allow-writes",
-        ],
-    );
+        ]);
     assert!(
         !ok_refuse_out,
         "unsafe enrolled repo outside ANVIL_RS_HOME must refuse writable startup: {j_refuse_out}"
@@ -5084,14 +4050,12 @@ fn v04_t004_web_checks_actual_state_mounts_including_outside_home_and_enforces_e
 
     // Case 4: Missing mount inspection returns `unknown` and refuses writable startup without override.
     let mi_missing = tmp.path().join("missing-mountinfo");
-    let (ok_refuse_unk, j_refuse_unk, _, err_refuse_unk) = run_cli(
-        &home_repo,
-        &home,
-        &[
+    let (ok_refuse_unk, j_refuse_unk, _, err_refuse_unk) = cli(&home_repo, &home)
+        .with_env(&[
             ("ANVIL_RS_HOME", rust_home_s),
             ("ANVIL_RS_MOUNTINFO_PATH", mi_missing.to_str().unwrap()),
-        ],
-        &[
+        ])
+        .run(&[
             "--json",
             "--actor",
             "mount-tester",
@@ -5101,8 +4065,7 @@ fn v04_t004_web_checks_actual_state_mounts_including_outside_home_and_enforces_e
             "--port",
             "0",
             "--allow-writes",
-        ],
-    );
+        ]);
     assert!(
         !ok_refuse_unk,
         "unknown mount status must refuse writable startup without override: {j_refuse_unk}"
@@ -5228,15 +4191,12 @@ fn v04_t004_web_checks_actual_state_mounts_including_outside_home_and_enforces_e
     }
 
     // Subsequent startup WITHOUT `--allow-unsafe-wal-mount` MUST STILL refuse writable startup!
-    let (ok_again, j_again, _, _) = run_cli(
-        &home_repo,
-        &home,
-        &[
+    let j_again = cli(&home_repo, &home)
+        .with_env(&[
             ("ANVIL_RS_HOME", rust_home_s),
             ("ANVIL_RS_MOUNTINFO_PATH", mi_outside_nfs.to_str().unwrap()),
-        ],
-        &[
-            "--json",
+        ])
+        .refused(&[
             "--actor",
             "mount-tester",
             "web",
@@ -5245,12 +4205,7 @@ fn v04_t004_web_checks_actual_state_mounts_including_outside_home_and_enforces_e
             "--port",
             "0",
             "--allow-writes",
-        ],
-    );
-    assert!(
-        !ok_again,
-        "subsequent invocation without --allow-unsafe-wal-mount must still refuse: {j_again}"
-    );
+        ]);
     assert_eq!(j_again["error"]["code"], "invalid_server_config");
 }
 
@@ -5265,7 +4220,7 @@ fn web_rejects_legacy_catalog_paths_before_reading_or_creating_state() {
     for command in [&["list"][..], &["config", "--port", "8790"]] {
         let mut args = vec!["--json", "web", "--config", file];
         args.extend_from_slice(command);
-        let (ok, json, _, stderr) = run_cli(tmp.path(), &home, &[], &args);
+        let (ok, json, _, stderr) = cli(tmp.path(), &home).run(&args);
         assert!(!ok, "{json}");
         assert!(json.to_string().contains("legacy"), "{json} {stderr}");
         assert!(legacy.read_dir().unwrap().next().is_none());
@@ -5313,13 +4268,7 @@ fn native_state_and_catalog_accept_system_alias_ancestors_only() {
     workspaces::WorkspaceRegistry::new(vec![repo], None, None).unwrap();
     serve_catalog::save_serve_catalog(path, &Default::default()).unwrap();
     workspaces::save_serve_catalog(path, &Default::default()).unwrap();
-    let (ok, _, stdout, stderr) = run_cli(
-        temp.path(),
-        temp.path(),
-        &[],
-        &["--json", "web", "--config", path.to_str().unwrap(), "list"],
-    );
-    assert!(ok, "{stdout} {stderr}");
+    cli(temp.path(), temp.path()).json(&["web", "--config", path.to_str().unwrap(), "list"]);
 
     let link = temp.path().join("tmp");
     std::os::unix::fs::symlink("/tmp", &link).unwrap();
@@ -5336,23 +4285,15 @@ fn native_state_and_catalog_accept_system_alias_ancestors_only() {
 fn implicit_web_workspace_reports_retired_settings_before_binding() {
     let temp = tempfile::tempdir().unwrap();
     let repo = temp.path();
-    let (ok, init, _, _) = run_cli(repo, repo, &[], &["--json", "init"]);
-    assert!(ok, "{init}");
+    let init = cli(repo, repo).json(&["init"]);
     let state = Path::new(init["data"]["state_dir"].as_str().unwrap());
     fs::write(
         state.join("config.yaml"),
         "# fixture\ndefault_lease_secs: 900\nreview_tier_max_min: 3\n",
     )
     .unwrap();
-    let mut cmd = Command::new(anvil_bin());
-    for key in HARNESS_ENV_KEYS {
-        cmd.env_remove(key);
-    }
     let mut server = ServerGuard {
-        child: cmd
-            .current_dir(repo)
-            .env("HOME", repo)
-            .env("USERPROFILE", repo)
+        child: cli(repo, repo)
             .args(["--json", "web", "--port", "0"])
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -5395,27 +4336,27 @@ fn gap_new_15_cli_doctor_reports_quarantined_catalog_entry_and_serve_add_rejects
     let repo_c = tmp.path().join("repo-c");
     for repo in [&repo_a, &repo_b, &repo_c] {
         fs::create_dir_all(repo).unwrap();
-        let (ok, init, _, err) = run_cli(
-            repo,
-            tmp.path(),
-            &[("ANVIL_RS_HOME", rust_home.to_str().unwrap())],
-            &["--json", "init"],
-        );
-        assert!(ok, "init failed: {init} / {err}");
+        cli(repo, tmp.path())
+            .with_env(&[("ANVIL_RS_HOME", rust_home.to_str().unwrap())])
+            .json(&["init"]);
     }
 
-    // 1. CLI `web add --label` rejects U+061C and AWS key-ID without partial catalog writes.
+    // 1. CLI `web enroll --label` rejects U+061C and AWS key-ID without partial catalog writes.
     let catalog_path = rust_home.join(SERVE_CATALOG_FILENAME);
-    for bad_label in ["bad\u{061C}label", "AKIAIOSFODNN7EXAMPLE"] {
-        let (ok, out, _, err) = run_cli(
-            &repo_a,
-            tmp.path(),
-            &[("ANVIL_RS_HOME", rust_home.to_str().unwrap())],
-            &["--json", "web", "add", "--label", bad_label],
-        );
+    for (bad_label, reason) in [
+        ("bad\u{061C}label", "bidirectional control characters"),
+        ("AKIAIOSFODNN7EXAMPLE", "secret literals"),
+    ] {
+        let refusal = cli(&repo_a, tmp.path())
+            .with_env(&[("ANVIL_RS_HOME", rust_home.to_str().unwrap())])
+            .refused(&["web", "enroll", "--label", bad_label]);
+        assert_eq!(refusal["error"]["code"], "invalid_input");
         assert!(
-            !ok,
-            "expected web add to reject {bad_label:?}: {out} / {err}"
+            refusal["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains(reason),
+            "{refusal}"
         );
         assert!(
             !catalog_path.exists(),
@@ -5425,13 +4366,9 @@ fn gap_new_15_cli_doctor_reports_quarantined_catalog_entry_and_serve_add_rejects
 
     // 2. Seed a 3-entry serve-catalog.json with 1 malformed entry (U+061C label) and 2 healthy ones.
     let state_of = |repo: &Path| {
-        let (ok, st, _, _) = run_cli(
-            repo,
-            tmp.path(),
-            &[("ANVIL_RS_HOME", rust_home.to_str().unwrap())],
-            &["--json", "status"],
-        );
-        assert!(ok);
+        let st = cli(repo, tmp.path())
+            .with_env(&[("ANVIL_RS_HOME", rust_home.to_str().unwrap())])
+            .json(&["status"]);
         let project_id = st["data"]["project_id"].as_str().unwrap().to_owned();
         let ws = anvil_store::resolve_workspace_paths_in_rust_home(
             repo,
@@ -5489,12 +4426,9 @@ fn gap_new_15_cli_doctor_reports_quarantined_catalog_entry_and_serve_add_rejects
     )
     .unwrap();
 
-    let (ok, doc, _, err) = run_cli(
-        &repo_a,
-        tmp.path(),
-        &[("ANVIL_RS_HOME", rust_home.to_str().unwrap())],
-        &["--json", "doctor"],
-    );
+    let (ok, doc, _, err) = cli(&repo_a, tmp.path())
+        .with_env(&[("ANVIL_RS_HOME", rust_home.to_str().unwrap())])
+        .run(&["--json", "doctor"]);
     assert!(ok, "doctor failed: {doc} / {err}");
     let findings = doc["data"]["findings"].as_array().unwrap();
     let cat_finding = findings

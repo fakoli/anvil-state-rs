@@ -12,39 +12,16 @@ fn anvil_bin() -> Command {
     Command::new(env!("CARGO_BIN_EXE_anvil-rs"))
 }
 
-fn strip_ambient_git_anvil_and_harness_env(cmd: &mut Command) {
-    for (raw_key, _) in std::env::vars_os() {
-        let key = raw_key.to_string_lossy();
-        if key.starts_with("GIT_")
-            || key.starts_with("ANVIL_")
-            || key.starts_with("CLAUDE")
-            || key.starts_with("CODEX_")
-            || key.starts_with("ANTIGRAVITY_")
-            || key.starts_with("AGY_")
-            || key.starts_with("PI_")
-        {
-            cmd.env_remove(&raw_key);
-        }
-    }
-    for key in ["XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME"] {
-        cmd.env_remove(key);
-    }
-}
-
-const GIT_CONFIG_NULL_DEVICE: &str = if cfg!(windows) { "NUL" } else { "/dev/null" };
+#[path = "support/command.rs"]
+mod command;
+use command::{CliCommand, isolate_cli, isolated_command};
 
 fn isolated_git_cmd(dir: &Path, home: &Path, args: &[&str]) -> String {
-    let mut cmd = Command::new("git");
-    strip_ambient_git_anvil_and_harness_env(&mut cmd);
-    let out = cmd
-        .current_dir(dir)
-        .env("HOME", home)
+    let out = isolated_command("git", dir, home)
         .env("GIT_AUTHOR_NAME", "Anvil Test")
         .env("GIT_AUTHOR_EMAIL", "anvil@example.test")
         .env("GIT_COMMITTER_NAME", "Anvil Test")
         .env("GIT_COMMITTER_EMAIL", "anvil@example.test")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", GIT_CONFIG_NULL_DEVICE)
         .args(args)
         .output()
         .expect("spawn git");
@@ -150,40 +127,13 @@ impl<'a> Cli<'a> {
 
     #[track_caller]
     fn json(self, args: &[&str]) -> Value {
-        self.checked_json(args, true)
+        self.command().json(args)
     }
 
     #[track_caller]
     fn refused(self, args: &[&str]) -> Value {
-        self.checked_json(args, false)
+        self.command().refused(args)
     }
-
-    #[track_caller]
-    fn checked_json(self, args: &[&str], expected_success: bool) -> Value {
-        let output = self.command().arg("--json").args(args).output().unwrap();
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert_eq!(
-            output.status.success(),
-            expected_success,
-            "anvil-rs {args:?} exited with {}\nstdout: {stdout}\nstderr: {stderr}",
-            output.status
-        );
-        let raw = if stdout.trim().is_empty() {
-            &stderr
-        } else {
-            &stdout
-        };
-        serde_json::from_str(raw.trim()).unwrap_or_else(|e| {
-            panic!("expected JSON from anvil-rs {args:?}: {e}\nstdout: {stdout}\nstderr: {stderr}")
-        })
-    }
-}
-
-fn isolate_cli(cmd: &mut Command) {
-    strip_ambient_git_anvil_and_harness_env(cmd);
-    cmd.env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", GIT_CONFIG_NULL_DEVICE);
 }
 
 #[test]
@@ -637,20 +587,14 @@ fn run_cli_command_with_env(
     }
     // Isolate from any ambient GIT_* / ANVIL_* / harness env vars in the host test runner.
     isolate_cli(&mut cmd);
-    for &(k, v) in envs {
-        cmd.env(k, v);
-    }
-    cmd.args(args);
-    let output = cmd.output().unwrap();
-    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-    let raw = if !stdout.trim().is_empty() {
-        stdout.trim()
+    let (ok, json, stdout, stderr) = cmd.with_env(envs).run(args);
+    // A pinned historical reader may send its error envelope to stderr.
+    let json = if stdout.trim().is_empty() {
+        serde_json::from_str(stderr.trim()).unwrap_or(Value::Null)
     } else {
-        stderr.trim()
+        json
     };
-    let parsed: Value = serde_json::from_str(raw).unwrap_or(Value::Null);
-    (output.status.success(), parsed, stdout, stderr)
+    (ok, json, stdout, stderr)
 }
 
 fn sample_prd_markdown(title: &str) -> String {
@@ -5108,7 +5052,8 @@ fn submit_refuses_moved_head_and_does_not_run_again_during_review() {
         assert!(!worktree.join("side-effect").exists());
     }
     let submit = |command: &str, success| {
-        Cli::state_only(&state).checked_json(
+        command::checked_json(
+            Cli::state_only(&state).command(),
             &[
                 "--cwd",
                 worktree.to_str().unwrap(),

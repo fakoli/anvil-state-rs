@@ -14,55 +14,20 @@ use anvil_git::{
 };
 use serde_json::Value;
 
-const HARNESS_ENV_KEYS: &[&str] = &[
-    "ANVIL_ROOT",
-    "ANVIL_RS_HOME",
-    "ANVIL_RS_MOUNTINFO_PATH",
-    "GIT_DIR",
-    "GIT_WORK_TREE",
-    "GIT_INDEX_FILE",
-    "GIT_COMMON_DIR",
-    "GIT_CONFIG_PARAMETERS",
-    "GIT_CONFIG_COUNT",
-    "GIT_OBJECT_DIRECTORY",
-    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-    "GIT_TEMPLATE_DIR",
-    "ANVIL_RS_STATE_DIR",
-    "ANVIL_STATE_LAYOUT",
-    "ANVIL_PRD",
-    "ANVIL_ACTOR",
-    "ANVIL_GATE_ACTOR",
-    "ANVIL_HARNESS",
-    "ANVIL_SESSION_ID",
-    "ANVIL_SESSION_TAG",
-    "CLAUDE_CODE",
-    "CLAUDECODE",
-    "CLAUDE_CODE_SESSION_ID",
-    "CODEX_SESSION_ID",
-    "CODEX_CLI",
-    "ANTIGRAVITY_SESSION_ID",
-    "AGY_SESSION_ID",
-    "PI_SESSION_ID",
-    "PI_CODING_AGENT",
-];
+#[path = "support/command.rs"]
+mod command;
+use command::{CliCommand, isolated_command};
 
-fn anvil_bin() -> &'static str {
-    env!("CARGO_BIN_EXE_anvil-rs")
+fn git_identity(mut cmd: Command) -> Command {
+    cmd.env("GIT_AUTHOR_NAME", "Anvil Test")
+        .env("GIT_AUTHOR_EMAIL", "anvil@example.test")
+        .env("GIT_COMMITTER_NAME", "Anvil Test")
+        .env("GIT_COMMITTER_EMAIL", "anvil@example.test");
+    cmd
 }
 
 fn git_cmd(dir: &Path, args: &[&str]) -> String {
-    let mut command = Command::new("git");
-    for key in HARNESS_ENV_KEYS {
-        command.env_remove(key);
-    }
-    let out = command
-        .current_dir(dir)
-        .env("GIT_AUTHOR_NAME", "Anvil Test")
-        .env("GIT_AUTHOR_EMAIL", "anvil@example.test")
-        .env("GIT_COMMITTER_NAME", "Anvil Test")
-        .env("GIT_COMMITTER_EMAIL", "anvil@example.test")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+    let out = git_identity(isolated_command("git", dir, dir))
         .args(args)
         .output()
         .expect("git must be installed for worktree CLI tests");
@@ -77,33 +42,8 @@ fn git_cmd(dir: &Path, args: &[&str]) -> String {
     String::from_utf8_lossy(&out.stdout).trim().to_owned()
 }
 
-fn run_cli(
-    cwd: &Path,
-    home: &Path,
-    extra_env: &[(&str, &str)],
-    args: &[&str],
-) -> (bool, Value, String, String) {
-    let mut cmd = Command::new(anvil_bin());
-    cmd.current_dir(cwd);
-    for key in HARNESS_ENV_KEYS {
-        cmd.env_remove(key);
-    }
-    cmd.env("HOME", home);
-    cmd.env("GIT_AUTHOR_NAME", "Anvil Test");
-    cmd.env("GIT_AUTHOR_EMAIL", "anvil@example.test");
-    cmd.env("GIT_COMMITTER_NAME", "Anvil Test");
-    cmd.env("GIT_COMMITTER_EMAIL", "anvil@example.test");
-    cmd.env("GIT_CONFIG_NOSYSTEM", "1");
-    cmd.env("GIT_CONFIG_GLOBAL", "/dev/null");
-    for (k, v) in extra_env {
-        cmd.env(k, v);
-    }
-    cmd.args(args);
-    let out = cmd.output().expect("spawn anvil-rs");
-    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
-    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
-    let parsed = serde_json::from_str::<Value>(stdout.trim()).unwrap_or(Value::Null);
-    (out.status.success(), parsed, stdout, stderr)
+fn cli(cwd: &Path, home: &Path) -> Command {
+    git_identity(isolated_command(env!("CARGO_BIN_EXE_anvil-rs"), cwd, home))
 }
 
 fn init_git_repo(dir: &Path) -> String {
@@ -120,13 +60,7 @@ fn init_git_repo(dir: &Path) -> String {
 }
 
 fn bootstrap_ready_tasks(repo: &Path, home: &Path, tasks: &[(&str, &str, &str)]) {
-    let (ok, init_j, _, err) = run_cli(
-        repo,
-        home,
-        &[],
-        &["--json", "init", "--name", "Worktree CLI Project"],
-    );
-    assert!(ok, "init failed: {init_j} / {err}");
+    let init_j = cli(repo, home).json(&["init", "--name", "Worktree CLI Project"]);
 
     let prd_path = init_j["data"]["prd_path"].as_str().expect("prd_path");
     let mut source = String::from(
@@ -145,7 +79,7 @@ fn bootstrap_ready_tasks(repo: &Path, home: &Path, tasks: &[(&str, &str, &str)])
         &["--json", "prd", "approve"],
         &["--json", "plan"],
     ] {
-        let (ok, j, _, err) = run_cli(repo, home, &[], args);
+        let (ok, j, _, err) = cli(repo, home).run(args);
         assert!(ok, "{args:?}: {j} / {err}");
     }
 }
@@ -172,14 +106,12 @@ fn worktree_cli_tdd_explicit_worktree_creates_linked_worktree_branch_and_metadat
         &[("T001", "Implement Auth Guard", "src/alpha.rs")],
     );
 
-    let (ok, claim_json, _, err) = run_cli(
-        &repo,
-        &home,
-        &[
+    let (ok, claim_json, _, err) = cli(&repo, &home)
+        .with_env(&[
             ("ANVIL_HARNESS", "codex"),
             ("ANVIL_SESSION_ID", "sess-wt-001"),
-        ],
-        &[
+        ])
+        .run(&[
             "--json",
             "--actor",
             "wt-builder",
@@ -188,8 +120,7 @@ fn worktree_cli_tdd_explicit_worktree_creates_linked_worktree_branch_and_metadat
             "claim",
             "T001",
             "--worktree",
-        ],
-    );
+        ]);
     assert!(ok, "claim --worktree failed: {claim_json} / {err}");
     assert_eq!(claim_json["ok"], true);
     assert_eq!(claim_json["command"], "claim");
@@ -266,27 +197,19 @@ fn worktree_cli_tdd_isolates_both_claims_and_rejects_shared_primary_checkout() {
     .unwrap();
 
     // The first automatic claim gets a sibling worktree.
-    let (ok1, c1, _, err1) = run_cli(
-        &repo,
-        &home,
-        &[
+    let c1 = cli(&repo, &home)
+        .with_env(&[
             ("ANVIL_HARNESS", "antigravity"),
             ("ANVIL_SESSION_ID", "sess-auto-1"),
-        ],
-        &[
-            "--json",
+        ])
+        .json(&[
             "--actor",
             "worker-1",
             "--session-tag",
             "lane-1",
             "claim",
             "T001",
-        ],
-    );
-    assert!(
-        ok1,
-        "first auto claim should ignore .worktrees/ and succeed: {c1} / {err1}"
-    );
+        ]);
     assert_eq!(c1["data"]["isolation_mode"], "auto");
     assert_eq!(c1["data"]["isolation_action"], "create_anvil_worktree");
     assert_eq!(c1["data"]["worktree_created"], true);
@@ -299,24 +222,19 @@ fn worktree_cli_tdd_isolates_both_claims_and_rejects_shared_primary_checkout() {
         managed_worktree(&repo, "wt-t001")
     );
 
-    let (ok2, c2, _, err2) = run_cli(
-        &repo,
-        &home,
-        &[
+    let c2 = cli(&repo, &home)
+        .with_env(&[
             ("ANVIL_HARNESS", "claude-code"),
             ("ANVIL_SESSION_ID", "sess-auto-2"),
-        ],
-        &[
-            "--json",
+        ])
+        .json(&[
             "--actor",
             "worker-2",
             "--session-tag",
             "lane-2",
             "claim",
             "T002",
-        ],
-    );
-    assert!(ok2, "second concurrent auto claim failed: {c2} / {err2}");
+        ]);
     assert_eq!(c2["data"]["isolation_mode"], "auto");
     assert_eq!(c2["data"]["isolation_action"], "create_anvil_worktree");
     assert_eq!(c2["data"]["worktree_created"], true);
@@ -333,20 +251,7 @@ fn worktree_cli_tdd_isolates_both_claims_and_rejects_shared_primary_checkout() {
     assert!(wt2_path.is_dir());
 
     // A legacy flag must not bypass isolation.
-    let (ok3, c3, _, err3) = run_cli(
-        &repo,
-        &home,
-        &[],
-        &[
-            "--json",
-            "--actor",
-            "worker-3",
-            "claim",
-            "T003",
-            "--shared-tree",
-        ],
-    );
-    assert!(!ok3, "unexpected shared claim: {c3} / {err3}");
+    let c3 = cli(&repo, &home).refused(&["--actor", "worker-3", "claim", "T003", "--shared-tree"]);
     assert_eq!(c3["error"]["code"], "invalid_input");
     assert_eq!(
         claim_command(&repo, &home, &["show", "T003"])["status"],
@@ -376,13 +281,7 @@ fn worktree_cli_tdd_reuses_precreated_linked_harness_worktree_without_nesting() 
     );
 
     // Keep a simultaneous claim in a separate worktree.
-    let (ok1, c1, _, err1) = run_cli(
-        &repo,
-        &home,
-        &[],
-        &["--json", "--actor", "primary-agent", "claim", "T001"],
-    );
-    assert!(ok1, "primary claim failed: {c1} / {err1}");
+    cli(&repo, &home).json(&["--actor", "primary-agent", "claim", "T001"]);
 
     // Create a harness-managed linked worktree (e.g. `.claude/worktrees/session-x`).
     let harness_wt = tmp.path().join(".claude/worktrees/session-x");
@@ -401,27 +300,19 @@ fn worktree_cli_tdd_reuses_precreated_linked_harness_worktree_without_nesting() 
     let linked_before = primary_git.list_linked_worktrees().unwrap().len();
 
     // 1. In `auto` mode inside `linked_harness`, reuses cleanly WITHOUT nesting even with active claims!
-    let (ok2, c2, _, err2) = run_cli(
-        &harness_wt,
-        &home,
-        &[
+    let c2 = cli(&harness_wt, &home)
+        .with_env(&[
             ("CLAUDE_CODE", "1"),
             ("CLAUDE_CODE_SESSION_ID", "claude-sess-42"),
-        ],
-        &[
-            "--json",
+        ])
+        .json(&[
             "--actor",
             "claude-worker",
             "--session-tag",
             "harness-lane",
             "claim",
             "T002",
-        ],
-    );
-    assert!(
-        ok2,
-        "claim inside linked_harness (auto) failed: {c2} / {err2}"
-    );
+        ]);
     assert_eq!(c2["data"]["isolation_action"], "reuse_linked_harness");
     assert_eq!(c2["data"]["worktree_created"], false);
     assert_eq!(c2["data"]["auto_enabled_worktree"], false);
@@ -437,8 +328,7 @@ fn worktree_cli_tdd_reuses_precreated_linked_harness_worktree_without_nesting() 
     );
 
     assert_eq!(c2["data"]["claim"]["branch"], "harness/session-x");
-    let (ok, blocked, _, _) = run_cli(&harness_wt, &home, &[], &["--json", "claim", "T003"]);
-    assert!(!ok);
+    let blocked = cli(&harness_wt, &home).refused(&["claim", "T003"]);
     assert!(
         blocked["error"]["message"]
             .as_str()
@@ -447,42 +337,25 @@ fn worktree_cli_tdd_reuses_precreated_linked_harness_worktree_without_nesting() 
         "{blocked}"
     );
     let claim_id = c2["data"]["claim"]["claim_id"].as_str().unwrap();
-    let (released, result, _, _) = run_cli(
-        &harness_wt,
-        &home,
-        &[],
-        &[
-            "--json",
-            "--actor",
-            "claude-worker",
-            "release",
-            claim_id,
-            "--session-id",
-            "claude-sess-42",
-            "--reason",
-            "next task",
-        ],
-    );
-    assert!(released, "{result}");
+    cli(&harness_wt, &home).json(&[
+        "--actor",
+        "claude-worker",
+        "release",
+        claim_id,
+        "--session-id",
+        "claude-sess-42",
+        "--reason",
+        "next task",
+    ]);
 
     // 2. Even with explicit `--worktree` inside `linked_harness`, reuses without nesting!
-    let (ok3, c3, _, err3) = run_cli(
-        &harness_wt,
-        &home,
-        &[],
-        &[
-            "--json",
-            "--actor",
-            "claude-worker-2",
-            "claim",
-            "T003",
-            "--worktree",
-        ],
-    );
-    assert!(
-        ok3,
-        "claim inside linked_harness (--worktree) failed: {c3} / {err3}"
-    );
+    let c3 = cli(&harness_wt, &home).json(&[
+        "--actor",
+        "claude-worker-2",
+        "claim",
+        "T003",
+        "--worktree",
+    ]);
     assert_eq!(c3["data"]["isolation_action"], "reuse_linked_harness");
     assert_eq!(c3["data"]["worktree_created"], false);
     assert_eq!(c3["data"]["worktree_kind"], "linked_harness");
@@ -509,12 +382,8 @@ fn worktree_cli_tdd_dirty_shared_tree_rejected_flag_conflict_and_dirty_isolated_
     );
 
     // 1. Passing BOTH `--worktree` and `--shared-tree` is rejected by clap.
-    let (ok_both, _, _, stderr_both) = run_cli(
-        &repo,
-        &home,
-        &[],
-        &["--json", "claim", "T001", "--worktree", "--shared-tree"],
-    );
+    let (ok_both, _, _, stderr_both) =
+        cli(&repo, &home).run(&["--json", "claim", "T001", "--worktree", "--shared-tree"]);
     assert!(!ok_both, "conflicting flags must fail");
     assert!(
         stderr_both.contains("cannot be used with"),
@@ -537,11 +406,11 @@ fn worktree_cli_tdd_dirty_shared_tree_rejected_flag_conflict_and_dirty_isolated_
     fs::write(harness.join("README.md"), "dirty edit").unwrap();
 
     assert!(claim_command(&harness, &home, &["next"])["offered_task_id"].is_null());
-    assert!(!run_cli(&harness, &home, &[], &["--json", "claim"]).0);
+    assert!(!cli(&harness, &home).run(&["--json", "claim"]).0);
     for extra_args in [&[][..], &["--shared-tree"][..]] {
         let mut args = vec!["--json", "--actor", "dirty-tester", "claim", "T001"];
         args.extend_from_slice(extra_args);
-        let (ok, resp, _, _) = run_cli(&harness, &home, &[], &args);
+        let (ok, resp, _, _) = cli(&harness, &home).run(&args);
         assert!(!ok, "dirty shared tree must fail closed: {resp}");
         assert_eq!(resp["ok"], false);
         let refusal = anvil_actions::RefusalKind::DirtySharedTree;
@@ -570,30 +439,13 @@ fn worktree_cli_tdd_dirty_shared_tree_rejected_flag_conflict_and_dirty_isolated_
     }
 
     // Confirm T001 remained `ready` with zero active claims (no leaked claim mutation!).
-    let (ok_show, show_j, _, _) = run_cli(&repo, &home, &[], &["--json", "show", "T001"]);
-    assert!(ok_show);
+    let show_j = cli(&repo, &home).json(&["show", "T001"]);
     assert_eq!(show_j["data"]["status"], "ready");
     assert!(show_j["data"]["active_claim_id"].is_null());
 
     // The primary checkout is isolated even with local edits.
     fs::write(repo.join("src/uncommitted.rs"), "primary edits").unwrap();
-    let (ok_wt, wt_j, _, err_wt) = run_cli(
-        &repo,
-        &home,
-        &[],
-        &[
-            "--json",
-            "--actor",
-            "wt-tester",
-            "claim",
-            "T001",
-            "--worktree",
-        ],
-    );
-    assert!(
-        ok_wt,
-        "explicit --worktree should succeed despite dirty primary tree: {wt_j} / {err_wt}"
-    );
+    let wt_j = cli(&repo, &home).json(&["--actor", "wt-tester", "claim", "T001", "--worktree"]);
     assert_eq!(wt_j["data"]["worktree_created"], true);
     assert_eq!(wt_j["data"]["worktree_kind"], "anvil_managed");
 }
@@ -609,26 +461,13 @@ fn worktree_cli_tdd_rollback_cleans_up_on_git_and_claim_failures_and_fails_close
     fs::create_dir_all(&non_git).unwrap();
     bootstrap_ready_tasks(&non_git, &home, &[("T001", "Non Git Task", "src/alpha.rs")]);
     for flag in ["--worktree", "--shared-tree"] {
-        let (ok, response, _, _) = run_cli(
-            &non_git,
-            &home,
-            &[],
-            &["--json", "--actor", "ng-worker", "claim", "T001", flag],
-        );
+        let (ok, response, _, _) =
+            cli(&non_git, &home).run(&["--json", "--actor", "ng-worker", "claim", "T001", flag]);
         assert!(!ok, "{flag} in non-git dir must fail closed");
         assert_eq!(response["error"]["code"], "not_a_git_repository");
     }
 
-    let (ok_ng_auto, ng_auto_j, _, err_ng_auto) = run_cli(
-        &non_git,
-        &home,
-        &[],
-        &["--json", "--actor", "ng-worker", "claim", "T001"],
-    );
-    assert!(
-        ok_ng_auto,
-        "auto claim in non-git dir must succeed: {ng_auto_j} / {err_ng_auto}"
-    );
+    let ng_auto_j = cli(&non_git, &home).json(&["--actor", "ng-worker", "claim", "T001"]);
     assert_eq!(ng_auto_j["data"]["isolation_action"], "non_git");
     assert!(ng_auto_j["data"]["worktree_path"].is_null());
 
@@ -646,41 +485,27 @@ fn worktree_cli_tdd_rollback_cleans_up_on_git_and_claim_failures_and_fails_close
         ],
     );
 
-    let (ok_bad_ref, bad_ref_j, _, _) = run_cli(
-        &repo,
-        &home,
-        &[],
-        &[
-            "--json",
-            "--actor",
-            "rb-worker",
-            "claim",
-            "T001",
-            "--worktree",
-            "--base-ref",
-            "refs/heads/does-not-exist",
-        ],
-    );
-    assert!(!ok_bad_ref);
+    let bad_ref_j = cli(&repo, &home).refused(&[
+        "--actor",
+        "rb-worker",
+        "claim",
+        "T001",
+        "--worktree",
+        "--base-ref",
+        "refs/heads/does-not-exist",
+    ]);
     assert_eq!(bad_ref_j["error"]["code"], "invalid_git_revision");
     assert!(!managed_worktree(&repo, "wt-t001").exists());
 
-    let (ok_trav, trav_j, _, _) = run_cli(
-        &repo,
-        &home,
-        &[],
-        &[
-            "--json",
-            "--actor",
-            "rb-worker",
-            "claim",
-            "T001",
-            "--worktree",
-            "--worktree-path",
-            "../escape",
-        ],
-    );
-    assert!(!ok_trav);
+    let trav_j = cli(&repo, &home).refused(&[
+        "--actor",
+        "rb-worker",
+        "claim",
+        "T001",
+        "--worktree",
+        "--worktree-path",
+        "../escape",
+    ]);
     assert_eq!(trav_j["error"]["code"], "invalid_input");
 
     // Pre-create conflicting branch for T002 -> must fail with `branch_already_exists` and no claim.
@@ -688,27 +513,14 @@ fn worktree_cli_tdd_rollback_cleans_up_on_git_and_claim_failures_and_fails_close
         &repo,
         &["branch", "agent/t002-rollback-branch-collision", "HEAD"],
     );
-    let (ok_dup_br, dup_br_j, _, _) = run_cli(
-        &repo,
-        &home,
-        &[],
-        &[
-            "--json",
-            "--actor",
-            "rb-worker",
-            "claim",
-            "T002",
-            "--worktree",
-        ],
-    );
-    assert!(!ok_dup_br);
+    let dup_br_j =
+        cli(&repo, &home).refused(&["--actor", "rb-worker", "claim", "T002", "--worktree"]);
     assert_eq!(dup_br_j["error"]["code"], "branch_already_exists");
     assert!(!managed_worktree(&repo, "wt-t002").exists());
 
     // Confirm T001 and T002 are still `ready` with zero active claims.
     for tid in ["T001", "T002"] {
-        let (ok_s, s_j, _, _) = run_cli(&repo, &home, &[], &["--json", "show", tid]);
-        assert!(ok_s);
+        let s_j = cli(&repo, &home).json(&["show", tid]);
         assert_eq!(s_j["data"]["status"], "ready");
         assert!(s_j["data"]["active_claim_id"].is_null());
     }
@@ -747,23 +559,7 @@ fn worktree_cli_tdd_rollback_cleans_up_on_git_and_claim_failures_and_fails_close
     );
 
     // Retry CLI `claim T001 --worktree` succeeds cleanly immediately after rollback!
-    let (ok_retry, retry_j, _, err_retry) = run_cli(
-        &repo,
-        &home,
-        &[],
-        &[
-            "--json",
-            "--actor",
-            "rb-worker",
-            "claim",
-            "T001",
-            "--worktree",
-        ],
-    );
-    assert!(
-        ok_retry,
-        "claim --worktree after rollback must succeed cleanly: {retry_j} / {err_retry}"
-    );
+    let retry_j = cli(&repo, &home).json(&["--actor", "rb-worker", "claim", "T001", "--worktree"]);
     assert_eq!(retry_j["data"]["worktree_created"], true);
 
     // 4. Concurrent `--worktree` race on T003: exactly 1 winner, rest fail, 1 worktree, 0 orphans!
@@ -773,12 +569,7 @@ fn worktree_cli_tdd_rollback_cleans_up_on_git_and_claim_failures_and_fails_close
         let home_c = home.clone();
         handles.push(thread::spawn(move || {
             let actor = format!("racer-{i}");
-            run_cli(
-                &repo_c,
-                &home_c,
-                &[],
-                &["--json", "--actor", &actor, "claim", "T003", "--worktree"],
-            )
+            cli(&repo_c, &home_c).run(&["--json", "--actor", &actor, "claim", "T003", "--worktree"])
         }));
     }
     let outcomes: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
@@ -810,21 +601,16 @@ fn worktree_cli_tdd_store_rejection_rolls_back_worktree_and_branch() {
 
     // A valid TTL/max-age ratio passes preflight, but the expiration timestamp
     // overflows when the store applies the claim after Git preparation.
-    let (ok, result, _, stderr) = run_cli(
-        &repo,
-        &home,
-        &[],
-        &[
-            "--json",
-            "--actor",
-            "worker",
-            "claim",
-            "T001",
-            "--worktree",
-            "--ttl-secs",
-            "1000000000000000",
-        ],
-    );
+    let (ok, result, _, stderr) = cli(&repo, &home).run(&[
+        "--json",
+        "--actor",
+        "worker",
+        "claim",
+        "T001",
+        "--worktree",
+        "--ttl-secs",
+        "1000000000000000",
+    ]);
     assert!(!ok, "claim with unrepresentable expiry must fail");
     assert_eq!(result["error"]["code"], "store_error", "{result} {stderr}");
     assert!(
@@ -833,8 +619,7 @@ fn worktree_cli_tdd_store_rejection_rolls_back_worktree_and_branch() {
             .unwrap()
             .contains("lease_expires_at overflow")
     );
-    let (ok, task, _, _) = run_cli(&repo, &home, &[], &["--json", "show", "T001"]);
-    assert!(ok);
+    let task = cli(&repo, &home).json(&["show", "T001"]);
     assert_eq!(task["data"]["status"], "ready");
     assert!(task["data"]["active_claim_id"].is_null());
     assert!(
@@ -865,29 +650,11 @@ fn worktree_cli_tdd_custom_path_base_ref_sibling_from_anvil_wt_contradiction_and
         &[("T001", "Unborn Head Task", "src/alpha.rs")],
     );
 
-    let (ok_ub_wt, ub_wt_j, _, _) = run_cli(
-        &unborn_repo,
-        &home,
-        &[],
-        &[
-            "--json",
-            "--actor",
-            "ub-agent",
-            "claim",
-            "T001",
-            "--worktree",
-        ],
-    );
-    assert!(!ok_ub_wt, "--worktree on unborn HEAD must fail closed");
+    let ub_wt_j =
+        cli(&unborn_repo, &home).refused(&["--actor", "ub-agent", "claim", "T001", "--worktree"]);
     assert_eq!(ub_wt_j["error"]["code"], "unborn_head");
 
-    let (ok_ub_auto, ub_auto_j, _, err_ub_auto) = run_cli(
-        &unborn_repo,
-        &home,
-        &[],
-        &["--json", "--actor", "ub-agent", "claim", "T001"],
-    );
-    assert!(!ok_ub_auto, "{ub_auto_j} / {err_ub_auto}");
+    let ub_auto_j = cli(&unborn_repo, &home).refused(&["--actor", "ub-agent", "claim", "T001"]);
     assert_eq!(ub_auto_j["error"]["code"], "unborn_head");
     assert_eq!(
         claim_command(&unborn_repo, &home, &["show", "T001"])["status"],
@@ -914,42 +681,28 @@ fn worktree_cli_tdd_custom_path_base_ref_sibling_from_anvil_wt_contradiction_and
     );
 
     // Contradictory `--worktree-kind primary` with `--worktree` fails closed BEFORE git mutation!
-    let (ok_contra, contra_j, _, _) = run_cli(
-        &repo,
-        &home,
-        &[],
-        &[
-            "--json",
-            "--actor",
-            "contra-agent",
-            "claim",
-            "T001",
-            "--worktree",
-            "--worktree-kind",
-            "primary",
-        ],
-    );
-    assert!(!ok_contra, "contradictory --worktree-kind must fail closed");
+    let contra_j = cli(&repo, &home).refused(&[
+        "--actor",
+        "contra-agent",
+        "claim",
+        "T001",
+        "--worktree",
+        "--worktree-kind",
+        "primary",
+    ]);
     assert_eq!(contra_j["error"]["code"], "invalid_input");
     assert!(!managed_worktree(&repo, "wt-t001").exists());
     assert!(git_cmd(&repo, &["branch", "--list", "agent/*"]).is_empty());
 
     // A stale base is rejected before creating an explicit worktree.
-    let (ok, stale, _, _) = run_cli(
-        &repo,
-        &home,
-        &[],
-        &[
-            "--json",
-            "claim",
-            "T001",
-            "--worktree-path",
-            ".worktrees/custom-t001",
-            "--base-ref",
-            &c1,
-        ],
-    );
-    assert!(!ok);
+    let stale = cli(&repo, &home).refused(&[
+        "claim",
+        "T001",
+        "--worktree-path",
+        ".worktrees/custom-t001",
+        "--base-ref",
+        &c1,
+    ]);
     assert_eq!(stale["error"]["code"], "invalid_input");
     assert!(!repo.join(".worktrees/custom-t001").exists());
     let created = claim_command(
@@ -975,16 +728,7 @@ fn worktree_cli_tdd_custom_path_base_ref_sibling_from_anvil_wt_contradiction_and
     );
 
     // Calls from an Anvil checkout must create siblings for other tasks.
-    let (ok_sib, sib_j, _, err_sib) = run_cli(
-        &wt1,
-        &home,
-        &[],
-        &["--json", "--actor", "sibling-agent", "claim", "T002"],
-    );
-    assert!(
-        ok_sib,
-        "sibling auto-worktree claim from anvil worktree failed: {sib_j} / {err_sib}"
-    );
+    let sib_j = cli(&wt1, &home).json(&["--actor", "sibling-agent", "claim", "T002"]);
     let wt2 = PathBuf::from(sib_j["data"]["worktree_path"].as_str().unwrap());
     assert_eq!(wt2, managed_worktree(&repo, "wt-t002"));
     assert!(
@@ -1067,7 +811,7 @@ fn worktree_cli_tdd_invalid_identity_fails_before_git_mutation_without_leaking_w
     ];
 
     for (label, env_vars, args) in bad_cases {
-        let (ok, resp, _, _) = run_cli(&repo, &home, &env_vars, &args);
+        let (ok, resp, _, _) = cli(&repo, &home).with_env(&env_vars).run(&args);
         assert!(!ok, "invalid identity ({label}) must fail closed: {resp}");
         assert_eq!(resp["ok"], false, "expected ok=false for {label}: {resp}");
         assert!(
@@ -1086,34 +830,23 @@ fn worktree_cli_tdd_invalid_identity_fails_before_git_mutation_without_leaking_w
     }
 
     // Confirm T001 stayed `ready` and a subsequent valid `--worktree` claim succeeds cleanly!
-    let (ok_show, show_j, _, _) = run_cli(&repo, &home, &[], &["--json", "show", "T001"]);
-    assert!(ok_show);
+    let show_j = cli(&repo, &home).json(&["show", "T001"]);
     assert_eq!(show_j["data"]["status"], "ready");
     assert!(show_j["data"]["active_claim_id"].is_null());
 
-    let (ok_retry, retry_j, _, err_retry) = run_cli(
-        &repo,
-        &home,
-        &[],
-        &[
-            "--json",
-            "--actor",
-            "id-worker",
-            "--session-tag",
-            "lane-clean",
-            "claim",
-            "T001",
-            "--worktree",
-            "--harness",
-            "codex",
-            "--session-id",
-            "sess-clean-01",
-        ],
-    );
-    assert!(
-        ok_retry,
-        "valid --worktree retry after rejected invalid identity must succeed: {retry_j} / {err_retry}"
-    );
+    let retry_j = cli(&repo, &home).json(&[
+        "--actor",
+        "id-worker",
+        "--session-tag",
+        "lane-clean",
+        "claim",
+        "T001",
+        "--worktree",
+        "--harness",
+        "codex",
+        "--session-id",
+        "sess-clean-01",
+    ]);
     assert_eq!(retry_j["data"]["worktree_created"], true);
     assert_eq!(retry_j["data"]["claim"]["worktree_kind"], "anvil_managed");
     assert_eq!(retry_j["data"]["claim"]["harness_name"], "codex");
@@ -1140,7 +873,7 @@ fn claim_fixture(root: &Path) -> (PathBuf, PathBuf) {
 fn claim_command(repo: &Path, home: &Path, args: &[&str]) -> Value {
     let mut command = vec!["--json", "--actor", "worker"];
     command.extend_from_slice(args);
-    let (ok, response, stdout, err) = run_cli(repo, home, &[], &command);
+    let (ok, response, stdout, err) = cli(repo, home).run(&command);
     assert!(ok, "{args:?} failed: {stdout} / {err}");
     response["data"].clone()
 }
@@ -1257,7 +990,7 @@ fn claim_without_files_warns_in_json_and_human_output() {
     let unlisted = claim_command(&repo, &home, &["claim", "T002"]);
     let warning = unlisted["overlap_warning"].as_str().unwrap();
     assert!(warning.contains("overlap cannot be checked"));
-    let (ok, _, text, err) = run_cli(&repo, &home, &[], &["claim", "T003"]);
+    let (ok, _, text, err) = cli(&repo, &home).run(&["claim", "T003"]);
     assert!(ok && text.contains(warning), "{text} {err}");
 }
 
@@ -1287,7 +1020,7 @@ fn resume_advances_clean_branch_and_preserves_dirty_zero_ahead_checkout() {
     fs::write(repo.join("README.md"), "second upstream change").unwrap();
     git_cmd(&repo, &["commit", "-am", "second change"]);
     fs::write(path.join("README.md"), "unfinished").unwrap();
-    let (ok, _, text, err) = run_cli(path, &home, &[], &["claim", "T001"]);
+    let (ok, _, text, err) = cli(path, &home).run(&["claim", "T001"]);
     assert!(ok, "{text} {err}");
     assert!(
         text.contains("0 commits and 1 uncommitted file.")
@@ -1314,8 +1047,7 @@ fn resume_refuses_a_missing_checkout_and_preserves_branch_tip() {
     let tip = git_cmd(path, &["rev-parse", "HEAD"]);
     release_task(&repo, &home, &first);
     fs::rename(path, tmp.path().join("saved")).unwrap();
-    let (ok, error, _, _) = run_cli(&repo, &home, &[], &["--json", "claim", "T001"]);
-    assert!(!ok, "{error}");
+    let error = cli(&repo, &home).refused(&["claim", "T001"]);
     let diagnostic = error["error"]["message"].as_str().unwrap().to_lowercase();
     assert!(
         diagnostic.contains("worktree")
@@ -1352,18 +1084,13 @@ fn resume_rejects_a_second_claimant_without_repairing_their_checkout() {
             let repo = repo.clone();
             let home = home.clone();
             thread::spawn(move || {
-                run_cli(
-                    &repo,
-                    &home,
-                    &[],
-                    &[
-                        "--json",
-                        "--actor",
-                        &format!("worker-{id}"),
-                        "claim",
-                        "T001",
-                    ],
-                )
+                cli(&repo, &home).run(&[
+                    "--json",
+                    "--actor",
+                    &format!("worker-{id}"),
+                    "claim",
+                    "T001",
+                ])
             })
         })
         .collect();
@@ -1379,8 +1106,7 @@ fn resume_rejects_a_second_claimant_without_repairing_their_checkout() {
         git_cmd(&repo, &["rev-parse", "HEAD"])
     );
     git_cmd(&repo, &["commit", "--allow-empty", "-m", "another commit"]);
-    let (ok, _, _, _) = run_cli(&repo, &home, &[], &["--json", "claim", "T001"]);
-    assert!(!ok);
+    cli(&repo, &home).refused(&["claim", "T001"]);
     assert_eq!(
         git_cmd(path, &["rev-parse", "HEAD"]),
         git_cmd(&repo, &["rev-parse", "HEAD~"])
@@ -1424,13 +1150,7 @@ fn broken_worktree_metadata_cannot_downgrade_to_a_state_only_claim() {
         if id == "T002" {
             fs::write(path.join(".git"), "gitdir: does-not-exist\n").unwrap();
         }
-        let (ok, error, _, _) = run_cli(
-            path,
-            &home,
-            &[],
-            &["--json", "--state-dir", state, "claim", id],
-        );
-        assert!(!ok, "unexpected lease {error}");
+        let error = cli(path, &home).refused(&["--state-dir", state, "claim", id]);
         if id == "T001" {
             assert_eq!(error["error"]["code"], "not_a_git_repository", "{error}");
         } else {
@@ -1458,28 +1178,21 @@ fn resume_rejected_task_requires_explicit_reopen() {
         &["submit", "T001", "--cmd", "git diff --check"],
     );
 
-    let (ok, response, _, err) = run_cli(
-        &repo,
-        &home,
-        &[],
-        &[
-            "--json",
-            "--actor",
-            "human:lead",
-            "apply",
-            "T001",
-            "--decision",
-            "rejected",
-            "--rationale",
-            "Needs another test",
-        ],
-    );
-    assert!(ok, "{response} {err}");
+    cli(&repo, &home).json(&[
+        "--actor",
+        "human:lead",
+        "apply",
+        "T001",
+        "--decision",
+        "rejected",
+        "--rationale",
+        "Needs another test",
+    ]);
     assert_eq!(
         claim_command(&repo, &home, &["show", "T001"])["status"],
         "rejected"
     );
-    assert!(!run_cli(&repo, &home, &[], &["--json", "claim", "T001"]).0);
+    assert!(!cli(&repo, &home).run(&["--json", "claim", "T001"]).0);
     for invalid in [
         &["apply", "T001", "--reopen"][..],
         &["apply", "T001", "--reopen", "--rationale", " "],
@@ -1502,7 +1215,7 @@ fn resume_rejected_task_requires_explicit_reopen() {
         ],
         &["apply", "T001", "T002", "--reopen", "--rationale", "Retry"],
     ] {
-        assert!(!run_cli(&repo, &home, &[], invalid).0, "{invalid:?}");
+        assert!(!cli(&repo, &home).run(invalid).0, "{invalid:?}");
     }
     let reopen = [
         "apply",
@@ -1512,7 +1225,7 @@ fn resume_rejected_task_requires_explicit_reopen() {
         "Add the missing test",
     ];
     assert_eq!(claim_command(&repo, &home, &reopen)["status"], "ready");
-    assert!(!run_cli(&repo, &home, &[], &reopen).0);
+    assert!(!cli(&repo, &home).run(&reopen).0);
     let resumed = claim_command(&repo, &home, &["claim", "T001"]);
     assert_eq!(resumed["start_sha"], draft);
     assert_eq!(resumed["branch"], first["branch"]);
@@ -1703,7 +1416,7 @@ fn next_and_claim_refuse_ambiguous_local_only_base() {
         &["--json", "next"],
         &["--json", "claim"],
     ] {
-        let (ok, output, _, stderr) = run_cli(&repo, &home, &[], args);
+        let (ok, output, _, stderr) = cli(&repo, &home).run(args);
         assert!(
             !ok && output
                 .to_string()
@@ -1851,7 +1564,7 @@ fn implicit_claim_reports_invalid_options_when_work_exists() {
             "Retry without --worktree-kind",
         ),
     ] {
-        let (ok, output, _, _) = run_cli(cwd, &home, &[], args);
+        let (ok, output, _, _) = cli(cwd, &home).run(args);
         assert!(
             !ok && output.to_string().contains(reason),
             "{args:?} {output}"
