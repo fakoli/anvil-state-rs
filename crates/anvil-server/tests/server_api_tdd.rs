@@ -117,6 +117,135 @@ Validate settings writes strictly.
 - `cargo test -p anvil-server`
 "#;
 
+const SERVER_CHECK: &str = "cargo test -p anvil-server";
+
+fn server_task(prd_id: &PrdId, id: &str, title: &str, criterion: &str) -> CreateTaskInput {
+    CreateTaskInput {
+        task_id: TaskId::new(id).expect("task ID"),
+        prd_id: prd_id.clone(),
+        title: title.to_owned(),
+        acceptance_criteria: vec![criterion.to_owned()],
+        conflict_files: Vec::new(),
+        conflict_groups: Vec::new(),
+        depends_on: Vec::new(),
+        verification_contract: VerificationContract {
+            required_commands: vec![SERVER_CHECK.to_owned()],
+            ..VerificationContract::default()
+        },
+    }
+}
+
+fn ready_drafted_task(store: &Store, task_id: &TaskId, actor: &ActorId, now: Timestamp) {
+    for status in [TaskStatus::Reviewed, TaskStatus::Ready] {
+        store
+            .transition_task(task_id, status, None, actor.clone(), now)
+            .expect("ready task");
+    }
+}
+
+fn local_claim(
+    task_id: TaskId,
+    claim_id: anvil_core::ClaimId,
+    holder: ActorId,
+    now: Timestamp,
+) -> ClaimTaskInput {
+    ClaimTaskInput {
+        task_id,
+        claim_id,
+        holder,
+        identity: ClaimIdentity::default(),
+        lease_ttl_secs: 3600,
+        max_claim_age_secs: 14_400,
+        now,
+    }
+}
+
+fn command_proof(
+    id: &str,
+    command: impl Into<String>,
+    duration_ms: u64,
+    recorded_at: Timestamp,
+) -> CommandProof {
+    CommandProof {
+        id: ProofId::new(id).unwrap(),
+        command: command.into(),
+        exit_code: 0,
+        stdout_sha256: sha256_hex(b"ok"),
+        stderr_sha256: sha256_hex(b""),
+        duration_ms,
+        recorded_at,
+        working_dir_rel: None,
+    }
+}
+
+fn submit_for_review(store: &Store, claim: ClaimTaskInput, summary: &str, proof: CommandProof) {
+    store.claim_task(claim.clone()).expect("claim task");
+    store
+        .record_progress(RecordProgressInput {
+            claim_id: claim.claim_id.clone(),
+            task_id: claim.task_id.clone(),
+            actor: claim.holder.clone(),
+            expected_generation: None,
+            session_id: claim.identity.session_id,
+            phase: "implementation".to_owned(),
+            summary: summary.to_owned(),
+            files_touched: Vec::new(),
+            now: claim.now,
+        })
+        .expect("record progress");
+    store
+        .submit_evidence(
+            &claim.task_id,
+            &claim.claim_id,
+            EvidenceBundle {
+                command_proofs: vec![proof],
+                diff_proofs: Vec::new(),
+                assertion_proofs: Vec::new(),
+            },
+            claim.holder,
+            claim.now,
+        )
+        .expect("submit evidence");
+}
+
+fn check_record(
+    task_id: TaskId,
+    result_id: impl Into<String>,
+    tree: String,
+    command: impl Into<String>,
+    program_version: &str,
+) -> CheckCompletedData {
+    let reuse_inputs = CheckReuseInputs {
+        tree,
+        command: command.into(),
+        working_dir_rel: ".".to_owned(),
+        os: "linux-x86_64".to_owned(),
+        program_version: program_version.to_owned(),
+        setup_commands: Vec::new(),
+        check_env: BTreeMap::new(),
+    };
+    CheckCompletedData {
+        task_id,
+        result_id: result_id.into(),
+        check_id: None,
+        claim_id: None,
+        commit_sha: None,
+        reuse_key: reuse_inputs.reuse_key().expect("check reuse key"),
+        reuse_inputs,
+        outcome: CheckOutcomeKind::Passed,
+        exit_code: Some(0),
+        attempt_count: 1,
+        test_count: None,
+        output_extract: String::new(),
+        next_step: None,
+        reused_from_result_id: None,
+        duration_ms: 0,
+        host_id: None,
+        os: None,
+        arch: None,
+    }
+}
+
 struct TestHarness {
     _tmp: TempDir,
     repo_root: PathBuf,
@@ -173,45 +302,31 @@ impl TestHarness {
             )
             .expect("approve prd");
 
-        store
-            .create_task(
-                CreateTaskInput {
-                    task_id: TaskId::new("T001").expect("T001"),
-                    prd_id: prd_id.clone(),
-                    title: "Build HTTP router".to_owned(),
-                    acceptance_criteria: vec!["All endpoints respond cleanly.".to_owned()],
-                    conflict_files: vec!["crates/anvil-server/src/lib.rs".to_owned()],
-                    conflict_groups: vec!["server-core".to_owned()],
-                    depends_on: Vec::new(),
-                    verification_contract: VerificationContract {
-                        required_commands: vec!["cargo test -p anvil-server".to_owned()],
-                        ..VerificationContract::default()
-                    },
-                },
-                actor.clone(),
-                now,
-            )
-            .expect("create T001");
-
-        store
-            .create_task(
-                CreateTaskInput {
-                    task_id: TaskId::new("T002").expect("T002"),
-                    prd_id,
-                    title: "Add settings validation".to_owned(),
-                    acceptance_criteria: vec!["Secret literals are refused.".to_owned()],
-                    conflict_files: vec!["crates/anvil-server/src/security.rs".to_owned()],
-                    conflict_groups: vec!["server-security".to_owned()],
-                    depends_on: Vec::new(),
-                    verification_contract: VerificationContract {
-                        required_commands: vec!["cargo test -p anvil-server".to_owned()],
-                        ..VerificationContract::default()
-                    },
-                },
-                actor.clone(),
-                now,
-            )
-            .expect("create T002");
+        for (id, title, criterion, file, group) in [
+            (
+                "T001",
+                "Build HTTP router",
+                "All endpoints respond cleanly.",
+                "lib.rs",
+                "server-core",
+            ),
+            (
+                "T002",
+                "Add settings validation",
+                "Secret literals are refused.",
+                "security.rs",
+                "server-security",
+            ),
+        ] {
+            let task = CreateTaskInput {
+                conflict_files: vec![format!("crates/anvil-server/src/{file}")],
+                conflict_groups: vec![group.to_owned()],
+                ..server_task(&prd_id, id, title, criterion)
+            };
+            store
+                .create_task(task, actor.clone(), now)
+                .expect("seed task");
+        }
 
         let repo_id = EnrolledRepository::repository_id_for_root(&repo_root);
         Self {
@@ -264,6 +379,14 @@ async fn assert_write_guards(h: &TestHarness, server: &AnvilServer, uri: &str, b
     )
     .await;
     assert_eq!(disabled.error.code, "read_only_session");
+}
+
+fn task_action(action: TaskActionKind, task_version: String) -> TaskActionPreviewRequestV2 {
+    TaskActionPreviewRequestV2 {
+        action,
+        task_version,
+        snapshot_digest: None,
+    }
 }
 
 fn confirm_action(preview_id: String) -> ActionConfirmation {
@@ -679,11 +802,7 @@ async fn enforces_single_use_preview_confirm_and_cas_digests_on_task_actions() {
     assert_eq!(t1_ver.len(), 64);
 
     // Wrong CAS task_version on preview fails 409 Conflict.
-    let stale_preview_req = TaskActionPreviewRequestV2 {
-        action: TaskActionKind::Ready,
-        task_version: "0".repeat(64),
-        snapshot_digest: None,
-    };
+    let stale_preview_req = task_action(TaskActionKind::Ready, "0".repeat(64));
     let err: ApiV2ErrorEnvelope = expect_json(
         &router,
         post_json_req(
@@ -697,11 +816,7 @@ async fn enforces_single_use_preview_confirm_and_cas_digests_on_task_actions() {
     assert!(!err.ok);
 
     // Create TWO previews against the same initial task_version to verify CAS drift!
-    let preview_req = TaskActionPreviewRequestV2 {
-        action: TaskActionKind::Ready,
-        task_version: t1_ver.clone(),
-        snapshot_digest: None,
-    };
+    let preview_req = task_action(TaskActionKind::Ready, t1_ver.clone());
     let prev1: PreviewResponseV2 = post_json(
         &router,
         &h.url("tasks/default/T001/preview"),
@@ -772,11 +887,7 @@ async fn enforces_single_use_preview_confirm_and_cas_digests_on_task_actions() {
         &router,
         &h.url("tasks/default/T001/preview"),
         &csrf,
-        &TaskActionPreviewRequestV2 {
-            action: TaskActionKind::Claim,
-            task_version: ready_ver,
-            snapshot_digest: None,
-        },
+        &task_action(TaskActionKind::Claim, ready_ver),
     )
     .await;
     assert!(
@@ -809,11 +920,7 @@ async fn enforces_single_use_preview_confirm_and_cas_digests_on_task_actions() {
         &router,
         &h.url("tasks/default/T002/preview"),
         &csrf,
-        &TaskActionPreviewRequestV2 {
-            action: TaskActionKind::Close,
-            task_version: t2_ver.clone(),
-            snapshot_digest: None,
-        },
+        &task_action(TaskActionKind::Close, t2_ver.clone()),
     )
     .await;
     assert!(close_prev.requires_reason);
@@ -835,11 +942,7 @@ async fn enforces_single_use_preview_confirm_and_cas_digests_on_task_actions() {
         &router,
         &h.url("tasks/default/T002/preview"),
         &csrf,
-        &TaskActionPreviewRequestV2 {
-            action: TaskActionKind::Close,
-            task_version: t2_ver,
-            snapshot_digest: None,
-        },
+        &task_action(TaskActionKind::Close, t2_ver),
     )
     .await;
     let _: ConfirmTaskActionOutcomeV2 = post_json(
@@ -1489,11 +1592,7 @@ async fn folder_conflicts_report_each_child_without_linking_siblings() {
             now,
         )
         .unwrap();
-    for status in [TaskStatus::Reviewed, TaskStatus::Ready] {
-        store
-            .transition_task(&folder, status, None, h.actor.clone(), now)
-            .unwrap();
-    }
+    ready_drafted_task(&store, &folder, &h.actor, now);
     store
         .claim_task(ClaimTaskInput {
             task_id: folder,
@@ -1530,11 +1629,7 @@ fn forced_handoff_remedy_survives_workbench_message_limit() {
     let store = Store::open(&h.state_dir).unwrap();
     let task_id = TaskId::new("T001").unwrap();
     let now = Timestamp::now();
-    for status in [TaskStatus::Reviewed, TaskStatus::Ready] {
-        store
-            .transition_task(&task_id, status, None, h.actor.clone(), now)
-            .unwrap();
-    }
+    ready_drafted_task(&store, &task_id, &h.actor, now);
     let request = ClaimTaskInput {
         task_id,
         holder: ActorId::new("worker:build").unwrap(),
@@ -1591,11 +1686,7 @@ async fn preview_claim(
     use serde_json::json;
     let task_id = TaskId::new("T001").unwrap();
     let now = Timestamp::now();
-    for status in [TaskStatus::Reviewed, TaskStatus::Ready] {
-        store
-            .transition_task(&task_id, status, None, h.actor.clone(), now)
-            .unwrap();
-    }
+    ready_drafted_task(store, &task_id, &h.actor, now);
 
     let csrf = server.csrf_token().unwrap();
     let repo_url = format!("/api/v2/repositories/{}", h.repo_id);
@@ -1829,12 +1920,7 @@ async fn single_writer_actor_serializes_concurrent_claims_without_double_claim()
     let store = Store::open(&h.state_dir).expect("open store");
     let now = Timestamp::now();
     let t1 = TaskId::new("T001").expect("T001");
-    store
-        .transition_task(&t1, TaskStatus::Reviewed, None, h.actor.clone(), now)
-        .expect("reviewed");
-    store
-        .transition_task(&t1, TaskStatus::Ready, None, h.actor.clone(), now)
-        .expect("ready");
+    ready_drafted_task(&store, &t1, &h.actor, now);
 
     let server = h.build_server(true);
     let router = server.router();
@@ -1853,11 +1939,7 @@ async fn single_writer_actor_serializes_concurrent_claims_without_double_claim()
             &router,
             &h.url("tasks/default/T001/preview"),
             &csrf,
-            &TaskActionPreviewRequestV2 {
-                action: TaskActionKind::Claim,
-                task_version: ready_ver.clone(),
-                snapshot_digest: None,
-            },
+            &task_action(TaskActionKind::Claim, ready_ver.clone()),
         )
         .await;
         preview_ids.push(prev.preview_id);
@@ -2035,95 +2117,34 @@ async fn gap_surface_1_web_approval_requires_trust_independent_proof_and_current
 
     // Promote both tasks to ready, claim, and submit evidence so both reach `needs_review`.
     for (tid, cid_str, prf_str) in [(&t1, "CLM-APP1", "PRF-CMD1"), (&t2, "CLM-REJ1", "PRF-CMD2")] {
-        store
-            .transition_task(tid, TaskStatus::Reviewed, None, h.actor.clone(), now)
-            .expect("reviewed");
-        store
-            .transition_task(tid, TaskStatus::Ready, None, h.actor.clone(), now)
-            .expect("ready");
+        ready_drafted_task(&store, tid, &h.actor, now);
         let cid = anvil_core::ClaimId::new(cid_str).expect("cid");
-        store
-            .claim_task(ClaimTaskInput {
-                task_id: tid.clone(),
-                claim_id: cid.clone(),
-                holder: builder.clone(),
-                lease_ttl_secs: 3600,
-                max_claim_age_secs: 14_400,
-                identity: ClaimIdentity {
-                    harness_name: Some("test".to_owned()),
-                    session_id: None,
-                    session_tag: None,
-                    worktree_kind: None,
-                },
-                now,
-            })
-            .expect("claim");
-        store
-            .record_progress(RecordProgressInput {
-                claim_id: cid.clone(),
-                task_id: tid.clone(),
-                actor: builder.clone(),
-                expected_generation: None,
-                session_id: None,
-                phase: "implementation".to_owned(),
-                summary: "Implemented and verified locally".to_owned(),
-                files_touched: Vec::new(),
-                now,
-            })
-            .expect("progress");
-        let cmd = "cargo test -p anvil-server";
-        let bundle = EvidenceBundle {
-            command_proofs: vec![CommandProof {
-                id: ProofId::new(prf_str).expect("prf"),
-                command: cmd.to_owned(),
-                exit_code: 0,
-                stdout_sha256: sha256_hex(b"ok"),
-                stderr_sha256: sha256_hex(b""),
-                duration_ms: 10,
-                recorded_at: now,
-                working_dir_rel: None,
-            }],
-            diff_proofs: Vec::new(),
-            assertion_proofs: Vec::new(),
-        };
-        store
-            .submit_evidence(tid, &cid, bundle, builder.clone(), now)
-            .expect("submit");
+        let mut claim = local_claim(tid.clone(), cid, builder.clone(), now);
+        claim.identity.harness_name = Some("test".to_owned());
+        submit_for_review(
+            &store,
+            claim,
+            "Implemented and verified locally",
+            command_proof(prf_str, SERVER_CHECK, 10, now),
+        );
     }
 
     // Record passing local check_results for T001 (T002 stays unchecked to prove fail-closed gate).
     let cid1 = anvil_core::ClaimId::new("CLM-APP1").expect("cid1");
-    let reuse1 = CheckReuseInputs {
-        tree: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_owned(),
-        command: "cargo test -p anvil-server".to_owned(),
-        working_dir_rel: ".".to_owned(),
-        os: "linux-x86_64".to_owned(),
-        program_version: "unknown".to_owned(),
-        setup_commands: Vec::new(),
-        check_env: BTreeMap::new(),
-    };
-    let reuse1_key = reuse1.reuse_key().expect("reuse key");
     store
         .record_check_completed(
             CheckCompletedData {
-                result_id: "CHK-APP1".to_owned(),
-                check_id: None,
-                task_id: t1.clone(),
                 claim_id: Some(cid1),
                 commit_sha: Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned()),
-                reuse_inputs: reuse1,
-                reuse_key: reuse1_key,
-                outcome: CheckOutcomeKind::Passed,
-                exit_code: Some(0),
-                attempt_count: 1,
-                test_count: None,
                 output_extract: "ok".to_owned(),
-                next_step: None,
-                reused_from_result_id: None,
                 duration_ms: 12,
-                host_id: None,
-                os: None,
-                arch: None,
+                ..check_record(
+                    t1.clone(),
+                    "CHK-APP1",
+                    "b".repeat(40),
+                    SERVER_CHECK,
+                    "unknown",
+                )
             },
             verifier_actor,
             now,
@@ -2190,11 +2211,7 @@ async fn gap_surface_1_web_approval_requires_trust_independent_proof_and_current
         &router,
         &h.url("tasks/default/T001/preview"),
         &csrf,
-        &TaskActionPreviewRequestV2 {
-            action: TaskActionKind::Approve,
-            task_version: t1_ver,
-            snapshot_digest: None,
-        },
+        &task_action(TaskActionKind::Approve, t1_ver),
     )
     .await;
     let _: ConfirmTaskActionOutcomeV2 = post_json(
@@ -2222,11 +2239,7 @@ async fn gap_surface_1_web_approval_requires_trust_independent_proof_and_current
         &router,
         &h.url("tasks/default/T002/preview"),
         &csrf,
-        &TaskActionPreviewRequestV2 {
-            action: TaskActionKind::Reject,
-            task_version: t2_ver.clone(),
-            snapshot_digest: None,
-        },
+        &task_action(TaskActionKind::Reject, t2_ver.clone()),
     )
     .await;
     assert_eq!(
@@ -2247,11 +2260,7 @@ async fn gap_surface_1_web_approval_requires_trust_independent_proof_and_current
         &router,
         &h.url("tasks/default/T002/preview"),
         &csrf,
-        &TaskActionPreviewRequestV2 {
-            action: TaskActionKind::Reject,
-            task_version: t2_ver,
-            snapshot_digest: None,
-        },
+        &task_action(TaskActionKind::Reject, t2_ver),
     )
     .await;
     let _: ConfirmTaskActionOutcomeV2 = post_json(
@@ -2390,11 +2399,7 @@ async fn atomic_ready_snapshot_digest_cas_editability_and_task_lifecycle_actions
         post_json_req(
             &h.url("tasks/unapproved/T001/preview"),
             &csrf,
-            &TaskActionPreviewRequestV2 {
-                action: TaskActionKind::Ready,
-                task_version: unapp_ver,
-                snapshot_digest: None,
-            },
+            &task_action(TaskActionKind::Ready, unapp_ver),
         ),
     )
     .await
@@ -2420,11 +2425,7 @@ async fn atomic_ready_snapshot_digest_cas_editability_and_task_lifecycle_actions
             post_json_req(
                 &h.url("tasks/default/T001/preview"),
                 &csrf,
-                &TaskActionPreviewRequestV2 {
-                    action: TaskActionKind::Ready,
-                    task_version: t1_ver.to_ascii_uppercase(),
-                    snapshot_digest: None,
-                },
+                &task_action(TaskActionKind::Ready, t1_ver.to_ascii_uppercase()),
             )
         )
         .await
@@ -2471,11 +2472,7 @@ async fn atomic_ready_snapshot_digest_cas_editability_and_task_lifecycle_actions
         &router,
         &h.url("tasks/default/T002/preview"),
         &csrf,
-        &TaskActionPreviewRequestV2 {
-            action: TaskActionKind::Ready,
-            task_version: t2_ver,
-            snapshot_digest: None,
-        },
+        &task_action(TaskActionKind::Ready, t2_ver),
     )
     .await;
     let _: ConfirmTaskActionOutcomeV2 = post_json(
@@ -2499,76 +2496,56 @@ async fn atomic_ready_snapshot_digest_cas_editability_and_task_lifecycle_actions
     .await;
     assert_eq!(err_sd_conf.error.code, "stale_state");
 
-    // 4. Exercise Claim -> Start -> Block -> Resume -> Release -> Close (+ invalid lease_minutes rejection).
-    let do_action = |router: axum::Router,
-                     repo_id: String,
-                     csrf: String,
-                     task: &'static str,
-                     action: TaskActionKind,
-                     reason: Option<String>| async move {
-        let s: RepositorySnapshotResponseV2 =
-            get_json(&router, &format!("/api/v2/repositories/{repo_id}/snapshot")).await;
-        let ver = s.workflow["versions"][format!("default:{task}")]
+    // Check T002's lease before and after real progress, then block, resume and release.
+    let do_action = async |action: TaskActionKind, reason: Option<&str>| {
+        let snap: RepositorySnapshotResponseV2 = get_json(&router, &h.url("snapshot")).await;
+        let version = snap.workflow["versions"]["default:T002"]
             .as_str()
-            .expect("ver")
-            .to_owned();
-        let prev: PreviewResponseV2 = post_json(
+            .expect("task version");
+        let preview: PreviewResponseV2 = post_json(
             &router,
-            &format!("/api/v2/repositories/{repo_id}/tasks/default/{task}/preview"),
+            &h.url("tasks/default/T002/preview"),
             &csrf,
-            &TaskActionPreviewRequestV2 {
-                action,
-                task_version: ver,
-                snapshot_digest: None,
-            },
+            &task_action(action, version.to_owned()),
         )
         .await;
-        let out: ConfirmTaskActionOutcomeV2 = post_json(
+        let confirmation = ActionConfirmation {
+            reason: reason.map(str::to_owned),
+            ..confirm_action(preview.preview_id)
+        };
+        let _: ConfirmTaskActionOutcomeV2 = post_json(
             &router,
-            &format!("/api/v2/repositories/{repo_id}/tasks/default/{task}/confirm"),
+            &h.url("tasks/default/T002/confirm"),
             &csrf,
-            &ActionConfirmation {
-                preview_id: prev.preview_id,
-                confirmed: true,
-                reason,
-                resolution: None,
-                duplicate_of: None,
-            },
+            &confirmation,
         )
         .await;
-        out
     };
-
-    let _ = do_action(
-        router.clone(),
-        h.repo_id.clone(),
-        csrf.clone(),
-        "T002",
-        TaskActionKind::Claim,
-        None,
-    )
-    .await;
+    let renew = async |minutes| -> ClaimRenewOutcomeV2 {
+        let preview: PreviewResponseV2 = post_json(
+            &router,
+            &h.url("tasks/default/T002/claim/renew/preview"),
+            &csrf,
+            &ClaimRenewPreviewRequestV2 {
+                claim_id: None,
+                lease_minutes: Some(minutes),
+            },
+        )
+        .await;
+        post_json(
+            &router,
+            &h.url("tasks/default/T002/claim/renew/confirm"),
+            &csrf,
+            &ClaimRenewConfirmRequestV2 {
+                preview_id: preview.preview_id,
+                confirmed: true,
+            },
+        )
+        .await
+    };
+    do_action(TaskActionKind::Claim, None).await;
     // Claim renew BEFORE progress -> NoOp (`renewed == false`).
-    let rn_prev1: PreviewResponseV2 = post_json(
-        &router,
-        &h.url("tasks/default/T002/claim/renew/preview"),
-        &csrf,
-        &ClaimRenewPreviewRequestV2 {
-            claim_id: None,
-            lease_minutes: Some(30.0),
-        },
-    )
-    .await;
-    let rn_noop: ClaimRenewOutcomeV2 = post_json(
-        &router,
-        &h.url("tasks/default/T002/claim/renew/confirm"),
-        &csrf,
-        &ClaimRenewConfirmRequestV2 {
-            preview_id: rn_prev1.preview_id,
-            confirmed: true,
-        },
-    )
-    .await;
+    let rn_noop = renew(30.0).await;
     assert!(rn_noop.ok);
     assert!(!rn_noop.renewed, "renew without progress must be NoOp");
 
@@ -2591,15 +2568,7 @@ async fn atomic_ready_snapshot_digest_cas_editability_and_task_lifecycle_actions
             StatusCode::BAD_REQUEST
         );
     }
-    let _ = do_action(
-        router.clone(),
-        h.repo_id.clone(),
-        csrf.clone(),
-        "T002",
-        TaskActionKind::Start,
-        None,
-    )
-    .await;
+    do_action(TaskActionKind::Start, None).await;
     // Record real file progress on T002's active claim (R010 anti-heartbeat-spam gate),
     // then confirm ClaimRenew extends the lease (`renewed == true`, `renewal_count == 1`).
     let t2_cid = store
@@ -2620,38 +2589,11 @@ async fn atomic_ready_snapshot_digest_cas_editability_and_task_lifecycle_actions
             now: Timestamp::now(),
         })
         .expect("record file progress");
-    let rn_prev2: PreviewResponseV2 = post_json(
-        &router,
-        &h.url("tasks/default/T002/claim/renew/preview"),
-        &csrf,
-        &ClaimRenewPreviewRequestV2 {
-            claim_id: None,
-            lease_minutes: Some(120.0),
-        },
-    )
-    .await;
-    let rn_ok: ClaimRenewOutcomeV2 = post_json(
-        &router,
-        &h.url("tasks/default/T002/claim/renew/confirm"),
-        &csrf,
-        &ClaimRenewConfirmRequestV2 {
-            preview_id: rn_prev2.preview_id,
-            confirmed: true,
-        },
-    )
-    .await;
+    let rn_ok = renew(120.0).await;
     assert!(rn_ok.ok);
     assert!(rn_ok.renewed, "post-progress renew must succeed");
     assert_eq!(rn_ok.renewal_count, 1);
-    let _ = do_action(
-        router.clone(),
-        h.repo_id.clone(),
-        csrf.clone(),
-        "T002",
-        TaskActionKind::Block,
-        Some("Waiting on upstream fixture".to_owned()),
-    )
-    .await;
+    do_action(TaskActionKind::Block, Some("Waiting on upstream fixture")).await;
     assert_eq!(
         store
             .get_task(&TaskId::new("T002").expect("T002"))
@@ -2659,24 +2601,8 @@ async fn atomic_ready_snapshot_digest_cas_editability_and_task_lifecycle_actions
             .status,
         TaskStatus::Blocked
     );
-    let _ = do_action(
-        router.clone(),
-        h.repo_id.clone(),
-        csrf.clone(),
-        "T002",
-        TaskActionKind::Resume,
-        None,
-    )
-    .await;
-    let _ = do_action(
-        router.clone(),
-        h.repo_id.clone(),
-        csrf.clone(),
-        "T002",
-        TaskActionKind::Release,
-        Some("Handing off".to_owned()),
-    )
-    .await;
+    do_action(TaskActionKind::Resume, None).await;
+    do_action(TaskActionKind::Release, Some("Handing off")).await;
     assert_eq!(
         store
             .get_task(&TaskId::new("T002").expect("T002"))
@@ -3210,12 +3136,7 @@ async fn security_hardening_settings_redaction_symlinks_and_config_validation() 
     let store = Store::open(&h.state_dir).expect("store");
     let now = Timestamp::now();
     let t1 = TaskId::new("T001").expect("T001");
-    store
-        .transition_task(&t1, TaskStatus::Reviewed, None, h.actor.clone(), now)
-        .expect("rev");
-    store
-        .transition_task(&t1, TaskStatus::Ready, None, h.actor.clone(), now)
-        .expect("ready");
+    ready_drafted_task(&store, &t1, &h.actor, now);
     let cid = anvil_core::ClaimId::new("CLM-REDACT1").expect("cid");
     store
         .claim_task(ClaimTaskInput {
@@ -3256,26 +3177,8 @@ async fn security_hardening_settings_redaction_symlinks_and_config_validation() 
             &cid,
             EvidenceBundle {
                 command_proofs: vec![
-                    CommandProof {
-                        id: ProofId::new("PRF-RED0").expect("prf0"),
-                        command: "cargo test -p anvil-server".to_owned(),
-                        exit_code: 0,
-                        stdout_sha256: sha256_hex(b"ok"),
-                        stderr_sha256: sha256_hex(b""),
-                        duration_ms: 1,
-                        recorded_at: now,
-                        working_dir_rel: None,
-                    },
-                    CommandProof {
-                        id: ProofId::new("PRF-RED1").expect("prf1"),
-                        command: secret_cmd,
-                        exit_code: 0,
-                        stdout_sha256: sha256_hex(b"ok"),
-                        stderr_sha256: sha256_hex(b""),
-                        duration_ms: 1,
-                        recorded_at: now,
-                        working_dir_rel: None,
-                    },
+                    command_proof("PRF-RED0", SERVER_CHECK, 1, now),
+                    command_proof("PRF-RED1", secret_cmd, 1, now),
                 ],
                 diff_proofs: Vec::new(),
                 assertion_proofs: Vec::new(),
@@ -3555,69 +3458,19 @@ async fn multi_prd_snapshot_dag_features_closures_review_blockers_wire_parity() 
                 now,
             )
             .expect("create auth task");
-        store
-            .transition_task(&tid, TaskStatus::Reviewed, None, h.actor.clone(), now)
-            .expect("review auth task");
-        store
-            .transition_task(&tid, TaskStatus::Ready, None, h.actor.clone(), now)
-            .expect("ready auth task");
+        ready_drafted_task(&store, &tid, &h.actor, now);
     }
 
     // Move `default:T001` to `needs_review` WITH evidence (no review blocker).
     let t1_id = TaskId::new("T001").expect("T001");
-    store
-        .transition_task(&t1_id, TaskStatus::Reviewed, None, h.actor.clone(), now)
-        .expect("review T001");
-    store
-        .transition_task(&t1_id, TaskStatus::Ready, None, h.actor.clone(), now)
-        .expect("ready T001");
+    ready_drafted_task(&store, &t1_id, &h.actor, now);
     let t1_claim = anvil_core::ClaimId::new("CLM-WIRE-T1").expect("cid");
-    store
-        .claim_task(ClaimTaskInput {
-            task_id: t1_id.clone(),
-            claim_id: t1_claim.clone(),
-            holder: h.actor.clone(),
-            lease_ttl_secs: 3600,
-            max_claim_age_secs: 14_400,
-            identity: ClaimIdentity::default(),
-            now,
-        })
-        .expect("claim T001");
-    store
-        .record_progress(RecordProgressInput {
-            claim_id: t1_claim.clone(),
-            task_id: t1_id.clone(),
-            actor: h.actor.clone(),
-            expected_generation: None,
-            session_id: None,
-            phase: "implementation".to_owned(),
-            summary: "Implemented T001".to_owned(),
-            files_touched: Vec::new(),
-            now,
-        })
-        .expect("progress T001");
-    store
-        .submit_evidence(
-            &t1_id,
-            &t1_claim,
-            EvidenceBundle {
-                command_proofs: vec![CommandProof {
-                    id: ProofId::new("PRF-WIRE-T1").expect("prf"),
-                    command: "cargo test -p anvil-server".to_owned(),
-                    exit_code: 0,
-                    stdout_sha256: sha256_hex(b"ok"),
-                    stderr_sha256: sha256_hex(b""),
-                    duration_ms: 4,
-                    recorded_at: now,
-                    working_dir_rel: None,
-                }],
-                diff_proofs: Vec::new(),
-                assertion_proofs: Vec::new(),
-            },
-            h.actor.clone(),
-            now,
-        )
-        .expect("submit T001");
+    submit_for_review(
+        &store,
+        local_claim(t1_id.clone(), t1_claim.clone(), h.actor.clone(), now),
+        "Implemented T001",
+        command_proof("PRF-WIRE-T1", SERVER_CHECK, 4, now),
+    );
 
     let server = h.build_server(true);
     let router = server.router();
@@ -3667,11 +3520,7 @@ async fn multi_prd_snapshot_dag_features_closures_review_blockers_wire_parity() 
         &router,
         &h.url("tasks/auth-v2/T004/preview"),
         &csrf,
-        &TaskActionPreviewRequestV2 {
-            action: TaskActionKind::Close,
-            task_version: t4_ver,
-            snapshot_digest: None,
-        },
+        &task_action(TaskActionKind::Close, t4_ver),
     )
     .await;
     let _: ConfirmTaskActionOutcomeV2 = post_json(
@@ -3690,83 +3539,26 @@ async fn multi_prd_snapshot_dag_features_closures_review_blockers_wire_parity() 
 
     let auth_t1 = TaskId::new("auth-v2:T001").expect("auth T001");
     let auth_t1_claim = anvil_core::ClaimId::new("CLM-WIRE-A1").expect("cid");
-    store
-        .claim_task(ClaimTaskInput {
-            task_id: auth_t1.clone(),
-            claim_id: auth_t1_claim.clone(),
-            holder: h.actor.clone(),
-            lease_ttl_secs: 3600,
-            max_claim_age_secs: 14_400,
-            identity: ClaimIdentity::default(),
-            now,
-        })
-        .expect("claim auth T001");
-    store
-        .record_progress(RecordProgressInput {
-            claim_id: auth_t1_claim.clone(),
-            task_id: auth_t1.clone(),
-            actor: h.actor.clone(),
-            expected_generation: None,
-            session_id: None,
-            phase: "implementation".to_owned(),
-            summary: "Completed auth T001".to_owned(),
-            files_touched: Vec::new(),
-            now,
-        })
-        .expect("progress auth T001");
-    store
-        .submit_evidence(
-            &auth_t1,
-            &auth_t1_claim,
-            EvidenceBundle {
-                command_proofs: vec![CommandProof {
-                    id: ProofId::new("PRF-WIRE-A1").expect("prf"),
-                    command: "cargo test -p anvil-server".to_owned(),
-                    exit_code: 0,
-                    stdout_sha256: sha256_hex(b"ok"),
-                    stderr_sha256: sha256_hex(b""),
-                    duration_ms: 4,
-                    recorded_at: now,
-                    working_dir_rel: None,
-                }],
-                diff_proofs: Vec::new(),
-                assertion_proofs: Vec::new(),
-            },
-            h.actor.clone(),
-            now,
-        )
-        .expect("submit auth T001");
-    let auth_reuse = CheckReuseInputs {
-        tree: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_owned(),
-        command: "cargo test -p anvil-server".to_owned(),
-        working_dir_rel: ".".to_owned(),
-        os: "linux-x86_64".to_owned(),
-        program_version: "unknown".to_owned(),
-        setup_commands: Vec::new(),
-        check_env: BTreeMap::new(),
-    };
-    let auth_reuse_key = auth_reuse.reuse_key().expect("reuse key");
+    submit_for_review(
+        &store,
+        local_claim(auth_t1.clone(), auth_t1_claim.clone(), h.actor.clone(), now),
+        "Completed auth T001",
+        command_proof("PRF-WIRE-A1", SERVER_CHECK, 4, now),
+    );
     store
         .record_check_completed(
             CheckCompletedData {
-                result_id: "CHK-WIRE-A1".to_owned(),
-                check_id: None,
-                task_id: auth_t1.clone(),
                 claim_id: Some(auth_t1_claim.clone()),
                 commit_sha: Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned()),
-                reuse_inputs: auth_reuse,
-                reuse_key: auth_reuse_key,
-                outcome: CheckOutcomeKind::Passed,
-                exit_code: Some(0),
-                attempt_count: 1,
-                test_count: None,
                 output_extract: "ok".to_owned(),
-                next_step: None,
-                reused_from_result_id: None,
                 duration_ms: 4,
-                host_id: None,
-                os: None,
-                arch: None,
+                ..check_record(
+                    auth_t1.clone(),
+                    "CHK-WIRE-A1",
+                    "b".repeat(40),
+                    SERVER_CHECK,
+                    "unknown",
+                )
             },
             ActorId::new("agent:checker").expect("checker"),
             now,
@@ -3921,37 +3713,20 @@ async fn multi_prd_snapshot_dag_features_closures_review_blockers_wire_parity() 
         !def_t1_acts_blocked.contains(&"approve"),
         "legacy-only needs_review task must NOT advertise approve: {def_t1_acts_blocked:?}"
     );
-    let t1_reuse = CheckReuseInputs {
-        tree: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_owned(),
-        command: "cargo test -p anvil-server".to_owned(),
-        working_dir_rel: ".".to_owned(),
-        os: "linux-x86_64".to_owned(),
-        program_version: "unknown".to_owned(),
-        setup_commands: Vec::new(),
-        check_env: BTreeMap::new(),
-    };
-    let t1_reuse_key = t1_reuse.reuse_key().expect("reuse key");
     store
         .record_check_completed(
             CheckCompletedData {
-                result_id: "CHK-WIRE-T1".to_owned(),
-                check_id: None,
-                task_id: t1_id.clone(),
                 claim_id: Some(t1_claim.clone()),
                 commit_sha: Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned()),
-                reuse_inputs: t1_reuse,
-                reuse_key: t1_reuse_key,
-                outcome: CheckOutcomeKind::Passed,
-                exit_code: Some(0),
-                attempt_count: 1,
-                test_count: None,
                 output_extract: "ok".to_owned(),
-                next_step: None,
-                reused_from_result_id: None,
                 duration_ms: 4,
-                host_id: None,
-                os: None,
-                arch: None,
+                ..check_record(
+                    t1_id.clone(),
+                    "CHK-WIRE-T1",
+                    "b".repeat(40),
+                    SERVER_CHECK,
+                    "unknown",
+                )
             },
             ActorId::new("agent:checker").expect("checker"),
             now,
@@ -4049,29 +3824,13 @@ async fn kanban_six_column_moves_preview_and_confirm_cleanly_without_column_mism
         )
         .expect("approve kanban-v2");
 
-    let vc = VerificationContract {
-        required_commands: vec!["cargo test -p anvil-server".to_owned()],
-        ..VerificationContract::default()
-    };
-    for (tid_s, title) in [
+    for (id, title) in [
         ("kanban-v2:T001", "Kanban round-trip task"),
         ("kanban-v2:T002", "Kanban approve task"),
     ] {
+        let task = server_task(&k_pid, id, title, "Moves cleanly across columns");
         store
-            .create_task(
-                CreateTaskInput {
-                    task_id: TaskId::new(tid_s.to_owned()).expect("tid"),
-                    prd_id: k_pid.clone(),
-                    title: title.to_owned(),
-                    acceptance_criteria: vec!["Moves cleanly across columns".to_owned()],
-                    conflict_files: Vec::new(),
-                    conflict_groups: Vec::new(),
-                    depends_on: Vec::new(),
-                    verification_contract: vc.clone(),
-                },
-                h.actor.clone(),
-                now,
-            )
+            .create_task(task, h.actor.clone(), now)
             .expect("create kanban task");
     }
 
@@ -4079,411 +3838,153 @@ async fn kanban_six_column_moves_preview_and_confirm_cleanly_without_column_mism
     let router = server.router();
     let csrf = server.csrf_token().expect("csrf").to_owned();
 
-    // Helper mirroring `ColumnsView.tsx::pickActionForColumn` + preview/confirm HTTP calls.
-    let move_to_column = |router: axum::Router,
-                          repo_id: String,
-                          csrf: String,
-                          prd: &'static str,
-                          local_id: &'static str,
-                          target_col: &'static str,
-                          reason: Option<&'static str>,
-                          resolution: Option<CloseResolution>| async move {
-        let snap: RepositorySnapshotResponseV2 =
-            get_json(&router, &format!("/api/v2/repositories/{repo_id}/snapshot")).await;
-        let key = format!("{prd}:{local_id}");
-        let actions = snap.workflow["actions"][&key]
-            .as_array()
-            .unwrap_or_else(|| panic!("missing workflow.actions[{key}]"));
-        let candidates: Vec<&Value> = actions
-            .iter()
-            .filter(|a| a["column"].as_str() == Some(target_col))
-            .collect();
-        assert!(
-            !candidates.is_empty(),
-            "no action matching canonical column '{target_col}' for {key}; actions={actions:?}"
-        );
-        let picked = if target_col == "closed" {
-            candidates
+    // Mirror ColumnsView's action selection using each live snapshot.
+    let move_to_column =
+        async |local_id: &str, target_col: &str, reason: Option<&str>, resolution| {
+            let snap: RepositorySnapshotResponseV2 = get_json(&router, &h.url("snapshot")).await;
+            let key = format!("kanban-v2:{local_id}");
+            let task_url = h.url(&format!("tasks/kanban-v2/{local_id}"));
+            let actions = snap.workflow["actions"][&key]
+                .as_array()
+                .unwrap_or_else(|| panic!("missing workflow.actions[{key}]"));
+            let candidates: Vec<&Value> = actions
                 .iter()
-                .copied()
-                .find(|a| a["id"].as_str() == Some("approve"))
-                .unwrap_or(candidates[0])
-        } else {
-            candidates[0]
+                .filter(|a| a["column"].as_str() == Some(target_col))
+                .collect();
+            assert!(
+                !candidates.is_empty(),
+                "no action matching canonical column '{target_col}' for {key}; actions={actions:?}"
+            );
+            let picked = if target_col == "closed" {
+                candidates
+                    .iter()
+                    .copied()
+                    .find(|a| a["id"].as_str() == Some("approve"))
+                    .unwrap_or(candidates[0])
+            } else {
+                candidates[0]
+            };
+            let action_id = picked["id"].as_str().expect("action.id");
+            let action: TaskActionKind =
+                serde_json::from_value(Value::String(action_id.to_owned()))
+                    .expect("TaskActionKind");
+            let ver = snap.workflow["versions"][&key]
+                .as_str()
+                .expect("task version")
+                .to_owned();
+            let snap_digest = snap
+                .snapshot
+                .get("snapshot_digest")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned);
+
+            let prev: PreviewResponseV2 = post_json(
+                &router,
+                &format!("{task_url}/preview"),
+                &csrf,
+                &TaskActionPreviewRequestV2 {
+                    action,
+                    task_version: ver,
+                    snapshot_digest: snap_digest,
+                },
+            )
+            .await;
+            assert_eq!(
+                prev.details
+                    .iter()
+                    .any(|line| line == anvil_store::UNCHECKED_OVERLAP_WARNING),
+                action == TaskActionKind::Claim,
+            );
+
+            let confirmation = ActionConfirmation {
+                reason: reason.map(str::to_owned),
+                resolution,
+                ..confirm_action(prev.preview_id)
+            };
+            let _: ConfirmTaskActionOutcomeV2 = post_json(
+                &router,
+                &format!("{task_url}/confirm"),
+                &csrf,
+                &confirmation,
+            )
+            .await;
+            let task = store
+                .get_task(&TaskId::new(key).unwrap())
+                .expect("moved task");
+            (action_id.to_owned(), task.status)
         };
-        let action_id = picked["id"].as_str().expect("action.id");
-        let action: TaskActionKind =
-            serde_json::from_value(Value::String(action_id.to_owned())).expect("TaskActionKind");
-        let ver = snap.workflow["versions"][&key]
-            .as_str()
-            .expect("task version")
-            .to_owned();
-        let snap_digest = snap
-            .snapshot
-            .get("snapshot_digest")
-            .and_then(Value::as_str)
-            .map(ToOwned::to_owned);
 
-        let (st_p, prev): (_, PreviewResponseV2) = read_json(
-            send(
-                &router,
-                post_json_req(
-                    &format!("/api/v2/repositories/{repo_id}/tasks/{prd}/{local_id}/preview"),
-                    &csrf,
-                    &TaskActionPreviewRequestV2 {
-                        action,
-                        task_version: ver,
-                        snapshot_digest: snap_digest,
-                    },
-                ),
-            )
-            .await,
-        )
-        .await;
-        assert_eq!(
-            st_p,
-            StatusCode::OK,
-            "preview failed for {key} -> {target_col}"
-        );
-
-        assert_eq!(
-            prev.details
-                .iter()
-                .any(|line| line == anvil_store::UNCHECKED_OVERLAP_WARNING),
-            action == TaskActionKind::Claim,
-        );
-
-        let (st_c, _): (_, ConfirmTaskActionOutcomeV2) = read_json(
-            send(
-                &router,
-                post_json_req(
-                    &format!("/api/v2/repositories/{repo_id}/tasks/{prd}/{local_id}/confirm"),
-                    &csrf,
-                    &ActionConfirmation {
-                        preview_id: prev.preview_id,
-                        confirmed: true,
-                        reason: reason.map(ToOwned::to_owned),
-                        resolution,
-                        duplicate_of: None,
-                    },
-                ),
-            )
-            .await,
-        )
-        .await;
-        assert_eq!(
-            st_c,
-            StatusCode::OK,
-            "confirm failed for {key} -> {target_col}"
-        );
-        action_id.to_owned()
-    };
-
-    // Exercise backlog -> ready -> active (claim) -> active (start) -> blocked -> active (resume)
-    // -> ready (release) -> blocked -> backlog (drafted) -> closed!
-    let a1 = move_to_column(
-        router.clone(),
-        h.repo_id.clone(),
-        csrf.clone(),
-        "kanban-v2",
-        "T001",
-        "ready",
-        None,
-        None,
-    )
-    .await;
-    assert_eq!(a1, "ready");
-    assert_eq!(
-        store
-            .get_task(&TaskId::new("kanban-v2:T001").expect("t1"))
-            .expect("t1")
-            .status,
-        TaskStatus::Ready
-    );
-
-    let a2 = move_to_column(
-        router.clone(),
-        h.repo_id.clone(),
-        csrf.clone(),
-        "kanban-v2",
-        "T001",
-        "active",
-        None,
-        None,
-    )
-    .await;
-    assert_eq!(a2, "claim");
-    assert_eq!(
-        store
-            .get_task(&TaskId::new("kanban-v2:T001").expect("t1"))
-            .expect("t1")
-            .status,
-        TaskStatus::Claimed
-    );
-
-    // Start claimed work (stays in `active` column -> `in_progress`).
-    let a3 = move_to_column(
-        router.clone(),
-        h.repo_id.clone(),
-        csrf.clone(),
-        "kanban-v2",
-        "T001",
-        "active",
-        None,
-        None,
-    )
-    .await;
-    assert_eq!(a3, "start");
-    assert_eq!(
-        store
-            .get_task(&TaskId::new("kanban-v2:T001").expect("t1"))
-            .expect("t1")
-            .status,
-        TaskStatus::InProgress
-    );
-
-    // Block claimed task -> `blocked`, then resume -> `active` (`in_progress`).
-    let a4 = move_to_column(
-        router.clone(),
-        h.repo_id.clone(),
-        csrf.clone(),
-        "kanban-v2",
-        "T001",
-        "blocked",
-        Some("Waiting on upstream fixture"),
-        None,
-    )
-    .await;
-    assert_eq!(a4, "block");
-    assert_eq!(
-        store
-            .get_task(&TaskId::new("kanban-v2:T001").expect("t1"))
-            .expect("t1")
-            .status,
-        TaskStatus::Blocked
-    );
-
-    let a5 = move_to_column(
-        router.clone(),
-        h.repo_id.clone(),
-        csrf.clone(),
-        "kanban-v2",
-        "T001",
-        "active",
-        None,
-        None,
-    )
-    .await;
-    assert_eq!(a5, "resume");
-    assert_eq!(
-        store
-            .get_task(&TaskId::new("kanban-v2:T001").expect("t1"))
-            .expect("t1")
-            .status,
-        TaskStatus::InProgress
-    );
-
-    // Release active claim -> `ready`, block unclaimed -> `blocked`, move back to `backlog` (`drafted`), then `closed`.
-    let a6 = move_to_column(
-        router.clone(),
-        h.repo_id.clone(),
-        csrf.clone(),
-        "kanban-v2",
-        "T001",
-        "ready",
-        None,
-        None,
-    )
-    .await;
-    assert_eq!(a6, "release");
-    assert_eq!(
-        store
-            .get_task(&TaskId::new("kanban-v2:T001").expect("t1"))
-            .expect("t1")
-            .status,
-        TaskStatus::Ready
-    );
-
-    let _ = move_to_column(
-        router.clone(),
-        h.repo_id.clone(),
-        csrf.clone(),
-        "kanban-v2",
-        "T001",
-        "blocked",
-        Some("Blocked while unclaimed"),
-        None,
-    )
-    .await;
-    // Unclaimed `blocked` -> `ready` (`resume` with canonical column `"ready"`).
-    let a_unclaimed_resume = move_to_column(
-        router.clone(),
-        h.repo_id.clone(),
-        csrf.clone(),
-        "kanban-v2",
-        "T001",
-        "ready",
-        None,
-        None,
-    )
-    .await;
-    assert_eq!(a_unclaimed_resume, "resume");
-    assert_eq!(
-        store
-            .get_task(&TaskId::new("kanban-v2:T001").expect("t1"))
-            .expect("t1")
-            .status,
-        TaskStatus::Ready
-    );
-
-    let _ = move_to_column(
-        router.clone(),
-        h.repo_id.clone(),
-        csrf.clone(),
-        "kanban-v2",
-        "T001",
-        "blocked",
-        Some("Blocked again before returning to backlog"),
-        None,
-    )
-    .await;
-    let a7 = move_to_column(
-        router.clone(),
-        h.repo_id.clone(),
-        csrf.clone(),
-        "kanban-v2",
-        "T001",
-        "backlog",
-        None,
-        None,
-    )
-    .await;
-    assert_eq!(a7, "backlog");
-    assert_eq!(
-        store
-            .get_task(&TaskId::new("kanban-v2:T001").expect("t1"))
-            .expect("t1")
-            .status,
-        TaskStatus::Drafted
-    );
-
-    let a8 = move_to_column(
-        router.clone(),
-        h.repo_id.clone(),
-        csrf.clone(),
-        "kanban-v2",
+    // Claimed and unclaimed tasks resume into different columns.
+    for (column, reason, expected_action, expected_status) in [
+        ("ready", None, "ready", TaskStatus::Ready),
+        ("active", None, "claim", TaskStatus::Claimed),
+        ("active", None, "start", TaskStatus::InProgress),
+        (
+            "blocked",
+            Some("Waiting on upstream fixture"),
+            "block",
+            TaskStatus::Blocked,
+        ),
+        ("active", None, "resume", TaskStatus::InProgress),
+        ("ready", None, "release", TaskStatus::Ready),
+        (
+            "blocked",
+            Some("Blocked while unclaimed"),
+            "block",
+            TaskStatus::Blocked,
+        ),
+        ("ready", None, "resume", TaskStatus::Ready),
+        (
+            "blocked",
+            Some("Blocked again before returning to backlog"),
+            "block",
+            TaskStatus::Blocked,
+        ),
+        ("backlog", None, "backlog", TaskStatus::Drafted),
+    ] {
+        let (action, status) = move_to_column("T001", column, reason, None).await;
+        assert_eq!(action, expected_action, "moving T001 to {column}");
+        assert_eq!(status, expected_status, "after {action}");
+    }
+    let closed = move_to_column(
         "T001",
         "closed",
         Some("No longer needed"),
         Some(CloseResolution::Obsolete),
     )
     .await;
-    assert_eq!(a8, "close");
-    assert_eq!(
-        store
-            .get_task(&TaskId::new("kanban-v2:T001").expect("t1"))
-            .expect("t1")
-            .status,
-        TaskStatus::Closed
-    );
+    assert_eq!(closed, ("close".to_owned(), TaskStatus::Closed));
 
-    // Exercise `needs_review` -> `backlog` (reject -> rejected -> backlog -> drafted) AND
-    // `needs_review` -> `closed` (approve -> accepted) with an independent worker actor!
-    let _ = move_to_column(
-        router.clone(),
-        h.repo_id.clone(),
-        csrf.clone(),
-        "kanban-v2",
-        "T002",
-        "ready",
-        None,
-        None,
-    )
-    .await;
+    // A submitted task can be rejected and resubmitted by an independent worker.
+    let ready = ("ready".to_owned(), TaskStatus::Ready);
+    assert_eq!(move_to_column("T002", "ready", None, None).await, ready);
 
     let kt2 = TaskId::new("kanban-v2:T002").expect("kt2");
     let worker_actor = ActorId::new("agent:kanban-worker").expect("worker actor");
     let worker_claim_and_submit = |store: &Store, cid_s: &str, prf_c: &str, prf_v: &str| {
         let ts = Timestamp::now();
         let cid = anvil_core::ClaimId::new(cid_s).expect("cid");
-        store
-            .claim_task(ClaimTaskInput {
-                task_id: kt2.clone(),
-                claim_id: cid.clone(),
-                holder: worker_actor.clone(),
-                lease_ttl_secs: 3600,
-                max_claim_age_secs: 14_400,
-                identity: ClaimIdentity::default(),
-                now: ts,
-            })
-            .expect("worker claim kt2");
-        store
-            .record_progress(RecordProgressInput {
-                claim_id: cid.clone(),
-                task_id: kt2.clone(),
-                actor: worker_actor.clone(),
-                expected_generation: None,
-                session_id: None,
-                phase: "implementation".to_owned(),
-                summary: "Implemented kt2".to_owned(),
-                files_touched: Vec::new(),
-                now: ts,
-            })
-            .expect("worker progress kt2");
-        store
-            .submit_evidence(
-                &kt2,
-                &cid,
-                EvidenceBundle {
-                    command_proofs: vec![CommandProof {
-                        id: ProofId::new(prf_c).expect("prf"),
-                        command: "cargo test -p anvil-server".to_owned(),
-                        exit_code: 0,
-                        stdout_sha256: sha256_hex(b"ok"),
-                        stderr_sha256: sha256_hex(b""),
-                        duration_ms: 4,
-                        recorded_at: ts,
-                        working_dir_rel: None,
-                    }],
-                    diff_proofs: Vec::new(),
-                    assertion_proofs: Vec::new(),
-                },
-                worker_actor.clone(),
-                ts,
-            )
-            .expect("submit kt2");
+        submit_for_review(
+            store,
+            local_claim(kt2.clone(), cid.clone(), worker_actor.clone(), ts),
+            "Implemented kt2",
+            command_proof(prf_c, SERVER_CHECK, 4, ts),
+        );
         let v_actor = ActorId::new("agent:kanban-checker").expect("v actor");
-        let reuse = CheckReuseInputs {
-            tree: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_owned(),
-            command: "cargo test -p anvil-server".to_owned(),
-            working_dir_rel: ".".to_owned(),
-            os: "linux-x86_64".to_owned(),
-            program_version: "unknown".to_owned(),
-            setup_commands: Vec::new(),
-            check_env: BTreeMap::new(),
-        };
-        let reuse_key = reuse.reuse_key().expect("reuse key");
         store
             .record_check_completed(
                 CheckCompletedData {
-                    result_id: format!("CHK-{prf_v}"),
-                    check_id: None,
-                    task_id: kt2.clone(),
                     claim_id: Some(cid),
                     commit_sha: Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned()),
-                    reuse_inputs: reuse,
-                    reuse_key,
-                    outcome: CheckOutcomeKind::Passed,
-                    exit_code: Some(0),
-                    attempt_count: 1,
-                    test_count: None,
                     output_extract: "ok".to_owned(),
-                    next_step: None,
-                    reused_from_result_id: None,
                     duration_ms: 4,
-                    host_id: None,
-                    os: None,
-                    arch: None,
+                    ..check_record(
+                        kt2.clone(),
+                        format!("CHK-{prf_v}"),
+                        "b".repeat(40),
+                        SERVER_CHECK,
+                        "unknown",
+                    )
                 },
                 v_actor,
                 ts,
@@ -4492,70 +3993,18 @@ async fn kanban_six_column_moves_preview_and_confirm_cleanly_without_column_mism
     };
     worker_claim_and_submit(&store, "CLM-KANBAN-1", "PRF-K-C1", "PRF-K-V1");
 
-    // Drag needs_review -> backlog (reject).
-    let a_rej = move_to_column(
-        router.clone(),
-        h.repo_id.clone(),
-        csrf.clone(),
-        "kanban-v2",
-        "T002",
-        "backlog",
-        Some("Needs additional assertion"),
-        None,
-    )
-    .await;
-    assert_eq!(a_rej, "reject");
+    let rejected =
+        move_to_column("T002", "backlog", Some("Needs additional assertion"), None).await;
+    assert_eq!(rejected, ("reject".to_owned(), TaskStatus::Rejected));
     assert_eq!(
-        store.get_task(&kt2).expect("kt2").status,
-        TaskStatus::Rejected
+        move_to_column("T002", "backlog", None, None).await,
+        ("backlog".to_owned(), TaskStatus::Drafted)
     );
-
-    // Move rejected -> backlog (drafted) -> ready -> worker re-claims & submits -> closed (approve)!
-    let a_bl = move_to_column(
-        router.clone(),
-        h.repo_id.clone(),
-        csrf.clone(),
-        "kanban-v2",
-        "T002",
-        "backlog",
-        None,
-        None,
-    )
-    .await;
-    assert_eq!(a_bl, "backlog");
-    assert_eq!(
-        store.get_task(&kt2).expect("kt2").status,
-        TaskStatus::Drafted
-    );
-
-    let _ = move_to_column(
-        router.clone(),
-        h.repo_id.clone(),
-        csrf.clone(),
-        "kanban-v2",
-        "T002",
-        "ready",
-        None,
-        None,
-    )
-    .await;
+    assert_eq!(move_to_column("T002", "ready", None, None).await, ready);
     worker_claim_and_submit(&store, "CLM-KANBAN-2", "PRF-K-C2", "PRF-K-V2");
-
-    let a_app = move_to_column(
-        router.clone(),
-        h.repo_id.clone(),
-        csrf.clone(),
-        "kanban-v2",
-        "T002",
-        "closed",
-        None,
-        None,
-    )
-    .await;
-    assert_eq!(a_app, "approve");
     assert_eq!(
-        store.get_task(&kt2).expect("kt2").status,
-        TaskStatus::Accepted
+        move_to_column("T002", "closed", None, None).await,
+        ("approve".to_owned(), TaskStatus::Accepted)
     );
 }
 
@@ -4748,12 +4197,7 @@ async fn merge_check_real_merge_tree_conflicts_sibling_overlaps_and_shared_surfa
                 now,
             )
             .expect("create task");
-        store
-            .transition_task(&task_id, TaskStatus::Reviewed, None, actor.clone(), now)
-            .expect("review");
-        store
-            .transition_task(&task_id, TaskStatus::Ready, None, actor.clone(), now)
-            .expect("ready");
+        ready_drafted_task(&store, &task_id, &actor, now);
         store
             .claim_task_with_branch(
                 ClaimTaskInput {
@@ -5099,11 +4543,7 @@ async fn web_cannot_borrow_a_stored_session_to_start_renew_or_release_a_lease() 
     let server = h.build_server(true);
     let task_id = TaskId::new("T001").unwrap();
     let now = Timestamp::now();
-    for status in [TaskStatus::Reviewed, TaskStatus::Ready] {
-        store
-            .transition_task(&task_id, status, None, h.actor.clone(), now)
-            .unwrap();
-    }
+    ready_drafted_task(&store, &task_id, &h.actor, now);
     let session = "session-of-original-client";
     store
         .claim_task(ClaimTaskInput {
@@ -5400,16 +4840,12 @@ async fn unplanned_tasks_and_a_user_prd_named_small_have_distinct_web_identities
             &id,
             &claim_id,
             EvidenceBundle {
-                command_proofs: vec![CommandProof {
-                    id: ProofId::new("PRF-standalone").unwrap(),
-                    command: "cargo test".into(),
-                    exit_code: 0,
-                    stdout_sha256: sha256_hex(b"ok"),
-                    stderr_sha256: sha256_hex(b""),
-                    duration_ms: 1,
-                    recorded_at: Timestamp::now(),
-                    working_dir_rel: None,
-                }],
+                command_proofs: vec![command_proof(
+                    "PRF-standalone",
+                    "cargo test",
+                    1,
+                    Timestamp::now(),
+                )],
                 diff_proofs: vec![],
                 assertion_proofs: vec![],
             },
@@ -5862,11 +5298,7 @@ async fn t105_inbox_populates_notices_and_blocked_reasons_readonly_with_strict_a
     {
         let store = Store::open(&h.state_dir).unwrap();
         let blocked_id = TaskId::new("T002").unwrap();
-        for status in [TaskStatus::Reviewed, TaskStatus::Ready] {
-            store
-                .transition_task(&blocked_id, status, None, h.actor.clone(), now)
-                .unwrap();
-        }
+        ready_drafted_task(&store, &blocked_id, &h.actor, now);
         store
             .transition_task(
                 &blocked_id,
@@ -5931,11 +5363,7 @@ async fn t105_inbox_populates_notices_and_blocked_reasons_readonly_with_strict_a
                 now,
             )
             .unwrap();
-        for status in [TaskStatus::Reviewed, TaskStatus::Ready] {
-            store
-                .transition_task(&mobile_task, status, None, h.actor.clone(), now)
-                .unwrap();
-        }
+        ready_drafted_task(&store, &mobile_task, &h.actor, now);
         store
             .transition_task(
                 &mobile_task,
@@ -6159,9 +5587,7 @@ async fn t105_inbox_populates_notices_and_blocked_reasons_readonly_with_strict_a
 
 #[tokio::test]
 async fn t110_server_proof_projection_inbox_restrictions_and_owner_decisions() {
-    use anvil_core::{
-        CheckCompletedData, CheckOutcomeKind, CheckReuseInputs, TaskLabelRecordedData,
-    };
+    use anvil_core::TaskLabelRecordedData;
 
     let h = TestHarness::new();
     let store = Store::open(&h.state_dir).unwrap();
@@ -6183,47 +5609,30 @@ async fn t110_server_proof_projection_inbox_restrictions_and_owner_decisions() {
     );
 
     // 1. Record a failing check on T002 and block it; record a passing flaky+reused check + label on T001.
-    let fail_inputs = CheckReuseInputs {
-        tree: "2222222222222222222222222222222222222222".to_owned(),
-        command: "cargo test --locked".to_owned(),
-        working_dir_rel: ".".to_owned(),
-        os: "linux-x86_64".to_owned(),
-        program_version: "1.98.1".to_owned(),
-        setup_commands: Vec::new(),
-        check_env: std::collections::BTreeMap::new(),
-    };
-    let fail_key = fail_inputs.reuse_key().unwrap();
     store
         .record_check_completed(
             CheckCompletedData {
-                result_id: "CHKRES-FAIL-T2".to_owned(),
-                check_id: None,
-                task_id: t2.clone(),
-                claim_id: None,
                 commit_sha: Some("1111111111111111111111111111111111111111".to_owned()),
-                reuse_inputs: fail_inputs,
-                reuse_key: fail_key,
                 outcome: CheckOutcomeKind::CheckFailed,
                 exit_code: Some(1),
                 attempt_count: 2,
                 test_count: Some(14),
                 output_extract: "assertion failed: expected 200".to_owned(),
                 next_step: Some("Fix failing assertion".to_owned()),
-                reused_from_result_id: None,
                 duration_ms: 420,
-                host_id: None,
-                os: None,
-                arch: None,
+                ..check_record(
+                    t2.clone(),
+                    "CHKRES-FAIL-T2",
+                    "2".repeat(40),
+                    "cargo test --locked",
+                    "1.98.1",
+                )
             },
             actor.clone(),
             now,
         )
         .unwrap();
-    for status in [TaskStatus::Reviewed, TaskStatus::Ready] {
-        store
-            .transition_task(&t2, status, None, actor.clone(), now)
-            .unwrap();
-    }
+    ready_drafted_task(&store, &t2, &actor, now);
     store
         .transition_task(
             &t2,
@@ -6234,37 +5643,22 @@ async fn t110_server_proof_projection_inbox_restrictions_and_owner_decisions() {
         )
         .unwrap();
 
-    let pass_inputs = CheckReuseInputs {
-        tree: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_owned(),
-        command: "cargo test -p anvil-server".to_owned(),
-        working_dir_rel: ".".to_owned(),
-        os: "linux-x86_64".to_owned(),
-        program_version: "1.98.1".to_owned(),
-        setup_commands: Vec::new(),
-        check_env: std::collections::BTreeMap::new(),
-    };
-    let pass_key = pass_inputs.reuse_key().unwrap();
     store
         .record_check_completed(
             CheckCompletedData {
-                result_id: "CHKRES-PASS-T1".to_owned(),
-                check_id: None,
-                task_id: t1.clone(),
-                claim_id: None,
                 commit_sha: Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned()),
-                reuse_inputs: pass_inputs,
-                reuse_key: pass_key,
                 outcome: CheckOutcomeKind::PassedFlaky,
-                exit_code: Some(0),
                 attempt_count: 2,
                 test_count: Some(37),
-                output_extract: String::new(),
-                next_step: None,
                 reused_from_result_id: Some("CHKRES-PRIOR".to_owned()),
                 duration_ms: 510,
-                host_id: None,
-                os: None,
-                arch: None,
+                ..check_record(
+                    t1.clone(),
+                    "CHKRES-PASS-T1",
+                    "b".repeat(40),
+                    SERVER_CHECK,
+                    "1.98.1",
+                )
             },
             actor.clone(),
             now,
@@ -6414,11 +5808,7 @@ async fn t110_server_proof_projection_inbox_restrictions_and_owner_decisions() {
 
 #[tokio::test]
 async fn t110_r2_checked_commit_ignores_failures_uses_claim_branch_and_rejects_dismiss_on_landed() {
-    use anvil_core::{
-        CheckCompletedData, CheckOutcomeKind, CheckReuseInputs, ClaimId, TaskLabelRecordedData,
-        TaskLandedRecordedData,
-    };
-    use anvil_store::{ClaimIdentity, ClaimTaskInput};
+    use anvil_core::{ClaimId, TaskLabelRecordedData, TaskLandedRecordedData};
 
     let h = TestHarness::new();
     let git = |args: &[&str]| -> String {
@@ -6461,51 +5851,26 @@ async fn t110_r2_checked_commit_ignores_failures_uses_claim_branch_and_rejects_d
     }
     store
         .claim_task_with_branch(
-            ClaimTaskInput {
-                claim_id: claim_id.clone(),
-                task_id: t1.clone(),
-                holder: actor.clone(),
-                lease_ttl_secs: 3600,
-                max_claim_age_secs: 14400,
-                identity: ClaimIdentity::default(),
-                now,
-            },
+            local_claim(t1.clone(), claim_id.clone(), actor.clone(), now),
             Some("anvil/t001".to_owned()),
         )
         .unwrap();
 
     // Passing check on commit A -> checked_commit == commit_a, head_commit == commit_a, head_unchecked == false!
-    let pass_inputs = CheckReuseInputs {
-        tree: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
-        command: "cargo test -p anvil-server".to_owned(),
-        working_dir_rel: ".".to_owned(),
-        os: "linux-x86_64".to_owned(),
-        program_version: "1.98.1".to_owned(),
-        setup_commands: Vec::new(),
-        check_env: std::collections::BTreeMap::new(),
-    };
-    let pass_key = pass_inputs.reuse_key().unwrap();
     store
         .record_check_completed(
             CheckCompletedData {
-                result_id: "CHKRES-A-PASS".to_owned(),
-                check_id: None,
-                task_id: t1.clone(),
                 claim_id: Some(claim_id.clone()),
                 commit_sha: Some(commit_a.clone()),
-                reuse_inputs: pass_inputs,
-                reuse_key: pass_key,
-                outcome: CheckOutcomeKind::Passed,
-                exit_code: Some(0),
-                attempt_count: 1,
                 test_count: Some(10),
-                output_extract: String::new(),
-                next_step: None,
-                reused_from_result_id: None,
                 duration_ms: 100,
-                host_id: None,
-                os: None,
-                arch: None,
+                ..check_record(
+                    t1.clone(),
+                    "CHKRES-A-PASS",
+                    "a".repeat(40),
+                    SERVER_CHECK,
+                    "1.98.1",
+                )
             },
             actor.clone(),
             now,
@@ -6534,37 +5899,23 @@ async fn t110_r2_checked_commit_ignores_failures_uses_claim_branch_and_rejects_d
     let commit_b = git(&["rev-parse", "HEAD"]);
     git(&["checkout", "main"]);
 
-    let fail_inputs = CheckReuseInputs {
-        tree: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_owned(),
-        command: "cargo test -p anvil-server".to_owned(),
-        working_dir_rel: ".".to_owned(),
-        os: "linux-x86_64".to_owned(),
-        program_version: "1.98.1".to_owned(),
-        setup_commands: Vec::new(),
-        check_env: std::collections::BTreeMap::new(),
-    };
-    let fail_key = fail_inputs.reuse_key().unwrap();
     store
         .record_check_completed(
             CheckCompletedData {
-                result_id: "CHKRES-B-FAIL".to_owned(),
-                check_id: None,
-                task_id: t1.clone(),
                 claim_id: Some(claim_id.clone()),
                 commit_sha: Some(commit_b.clone()),
-                reuse_inputs: fail_inputs,
-                reuse_key: fail_key,
                 outcome: CheckOutcomeKind::CheckFailed,
                 exit_code: Some(1),
-                attempt_count: 1,
                 test_count: Some(10),
                 output_extract: "failed on B".to_owned(),
-                next_step: None,
-                reused_from_result_id: None,
                 duration_ms: 100,
-                host_id: None,
-                os: None,
-                arch: None,
+                ..check_record(
+                    t1.clone(),
+                    "CHKRES-B-FAIL",
+                    "b".repeat(40),
+                    SERVER_CHECK,
+                    "1.98.1",
+                )
             },
             actor.clone(),
             now,
@@ -6653,11 +6004,7 @@ async fn t110_r2_checked_commit_ignores_failures_uses_claim_branch_and_rejects_d
 
 #[tokio::test]
 async fn t110_r3_anvil_review_fixes_f002_f003_f004_f005_f006() {
-    use anvil_core::{
-        CheckCompletedData, CheckOutcomeKind, CheckReuseInputs, ClaimId, TaskLabelRecordedData,
-        TaskLandedRecordedData,
-    };
-    use anvil_store::{ClaimIdentity, ClaimTaskInput};
+    use anvil_core::{ClaimId, TaskLabelRecordedData, TaskLandedRecordedData};
 
     let h = TestHarness::new();
     let store = Store::open(&h.state_dir).unwrap();
@@ -6674,48 +6021,31 @@ async fn t110_r3_anvil_review_fixes_f002_f003_f004_f005_f006() {
     }
     let claim_id = ClaimId::new("CLM-F004").unwrap();
     store
-        .claim_task(ClaimTaskInput {
-            claim_id: claim_id.clone(),
-            task_id: t1.clone(),
-            holder: actor.clone(),
-            lease_ttl_secs: 3600,
-            max_claim_age_secs: 14400,
-            identity: ClaimIdentity::default(),
+        .claim_task(local_claim(
+            t1.clone(),
+            claim_id.clone(),
+            actor.clone(),
             now,
-        })
+        ))
         .unwrap();
     let semi_cmd = "sh -c \"echo a; exit 1\"".to_owned();
-    let semi_inputs = CheckReuseInputs {
-        tree: "1111111111111111111111111111111111111111".to_owned(),
-        command: semi_cmd.clone(),
-        working_dir_rel: ".".to_owned(),
-        os: "linux-x86_64".to_owned(),
-        program_version: "1.98.1".to_owned(),
-        setup_commands: Vec::new(),
-        check_env: std::collections::BTreeMap::new(),
-    };
-    let semi_key = semi_inputs.reuse_key().unwrap();
     store
         .record_check_completed(
             CheckCompletedData {
-                result_id: "CHKRES-SEMI".to_owned(),
-                check_id: None,
-                task_id: t1.clone(),
                 claim_id: Some(claim_id),
                 commit_sha: Some("2222222222222222222222222222222222222222".to_owned()),
-                reuse_inputs: semi_inputs,
-                reuse_key: semi_key,
                 outcome: CheckOutcomeKind::CheckFailed,
                 exit_code: Some(1),
-                attempt_count: 1,
                 test_count: Some(1),
                 output_extract: "semi failed".to_owned(),
-                next_step: None,
-                reused_from_result_id: None,
                 duration_ms: 15,
-                host_id: None,
-                os: None,
-                arch: None,
+                ..check_record(
+                    t1.clone(),
+                    "CHKRES-SEMI",
+                    "1".repeat(40),
+                    semi_cmd.clone(),
+                    "1.98.1",
+                )
             },
             actor.clone(),
             now,
@@ -6747,15 +6077,7 @@ async fn t110_r3_anvil_review_fixes_f002_f003_f004_f005_f006() {
     }
     let claim2 = ClaimId::new("CLM-F003").unwrap();
     store
-        .claim_task(ClaimTaskInput {
-            claim_id: claim2.clone(),
-            task_id: t2.clone(),
-            holder: actor.clone(),
-            lease_ttl_secs: 3600,
-            max_claim_age_secs: 14400,
-            identity: ClaimIdentity::default(),
-            now,
-        })
+        .claim_task(local_claim(t2.clone(), claim2.clone(), actor.clone(), now))
         .unwrap();
     {
         let conn = rusqlite::Connection::open(h.state_dir.join("state.db")).unwrap();
@@ -6765,37 +6087,23 @@ async fn t110_r3_anvil_review_fixes_f002_f003_f004_f005_f006() {
         )
         .unwrap();
     }
-    let f003_inputs = CheckReuseInputs {
-        tree: "3333333333333333333333333333333333333333".to_owned(),
-        command: "cargo test -p anvil-server".to_owned(),
-        working_dir_rel: ".".to_owned(),
-        os: "linux-x86_64".to_owned(),
-        program_version: "1.98.1".to_owned(),
-        setup_commands: Vec::new(),
-        check_env: std::collections::BTreeMap::new(),
-    };
-    let f003_key = f003_inputs.reuse_key().unwrap();
     store
         .record_check_completed(
             CheckCompletedData {
-                result_id: "CHKRES-F003".to_owned(),
-                check_id: None,
-                task_id: t2.clone(),
                 claim_id: Some(claim2),
                 commit_sha: Some("4444444444444444444444444444444444444444".to_owned()),
-                reuse_inputs: f003_inputs,
-                reuse_key: f003_key,
                 outcome: CheckOutcomeKind::CheckFailed,
                 exit_code: Some(1),
-                attempt_count: 1,
                 test_count: Some(2),
                 output_extract: "f003 failing output".to_owned(),
-                next_step: None,
-                reused_from_result_id: None,
                 duration_ms: 20,
-                host_id: None,
-                os: None,
-                arch: None,
+                ..check_record(
+                    t2.clone(),
+                    "CHKRES-F003",
+                    "3".repeat(40),
+                    SERVER_CHECK,
+                    "1.98.1",
+                )
             },
             actor.clone(),
             now,
@@ -7799,45 +7107,19 @@ async fn gap_new_18_t111_workbench_snapshot_preserves_topological_order_and_unme
 
 #[tokio::test]
 async fn gap_trust_3_proof_projection_attests_checked_commit_and_commands() {
-    use anvil_core::{CheckCompletedData, CheckOutcomeKind, CheckReuseInputs};
-
     let h = TestHarness::new();
     let store = Store::open(&h.state_dir).unwrap();
     let now = Timestamp::now();
     let actor = ActorId::new("owner-trust-3").unwrap();
     let t1 = TaskId::new("T001").unwrap();
 
-    let inputs = CheckReuseInputs {
-        tree: "3333333333333333333333333333333333333333".to_owned(),
-        command: "cargo test -p anvil-server".to_owned(),
-        working_dir_rel: ".".to_owned(),
-        os: "linux-x86_64".to_owned(),
-        program_version: "1.98.1".to_owned(),
-        setup_commands: Vec::new(),
-        check_env: std::collections::BTreeMap::new(),
-    };
-    let reuse_key = inputs.reuse_key().unwrap();
     store
         .record_check_completed(
             CheckCompletedData {
-                result_id: "CHKRES-TRUST-3".to_owned(),
-                check_id: None,
-                task_id: t1,
-                claim_id: None,
                 commit_sha: Some("4444444444444444444444444444444444444444".to_owned()),
-                reuse_inputs: inputs,
-                reuse_key,
-                outcome: CheckOutcomeKind::Passed,
-                exit_code: Some(0),
-                attempt_count: 1,
                 test_count: Some(12),
-                output_extract: String::new(),
-                next_step: None,
-                reused_from_result_id: None,
                 duration_ms: 215,
-                host_id: None,
-                os: None,
-                arch: None,
+                ..check_record(t1, "CHKRES-TRUST-3", "3".repeat(40), SERVER_CHECK, "1.98.1")
             },
             actor,
             now,
@@ -7861,7 +7143,7 @@ async fn gap_trust_3_proof_projection_attests_checked_commit_and_commands() {
 
 #[tokio::test]
 async fn gap_trust_11_review_screen_surfaces_zero_code_change_state() {
-    use anvil_core::{CheckCompletedData, CheckOutcomeKind, CheckReuseInputs, ClaimId, DiffProof};
+    use anvil_core::{ClaimId, DiffProof};
 
     let h = TestHarness::new();
     let run_git = |args: &[&str]| -> String {
@@ -7894,11 +7176,7 @@ async fn gap_trust_11_review_screen_surfaces_zero_code_change_state() {
     let now = Timestamp::now();
     let actor = ActorId::new("worker-trust-11").unwrap();
     let t1 = TaskId::new("T001").unwrap();
-    for status in [TaskStatus::Reviewed, TaskStatus::Ready] {
-        store
-            .transition_task(&t1, status, None, actor.clone(), now)
-            .unwrap();
-    }
+    ready_drafted_task(&store, &t1, &actor, now);
     let claim_id = ClaimId::new("CLM-trust-11").unwrap();
     store
         .claim_task(ClaimTaskInput {
@@ -7911,37 +7189,20 @@ async fn gap_trust_11_review_screen_surfaces_zero_code_change_state() {
             now,
         })
         .unwrap();
-    let inputs = CheckReuseInputs {
-        tree: tree_sha,
-        command: "cargo test -p anvil-server".to_owned(),
-        working_dir_rel: ".".to_owned(),
-        os: "linux-x86_64".to_owned(),
-        program_version: "1.98.1".to_owned(),
-        setup_commands: Vec::new(),
-        check_env: std::collections::BTreeMap::new(),
-    };
-    let reuse_key = inputs.reuse_key().unwrap();
     store
         .record_check_completed(
             CheckCompletedData {
-                result_id: "CHKRES-TRUST-11".to_owned(),
-                check_id: None,
-                task_id: t1.clone(),
                 claim_id: Some(claim_id.clone()),
                 commit_sha: Some(head_sha.clone()),
-                reuse_inputs: inputs,
-                reuse_key,
-                outcome: CheckOutcomeKind::Passed,
-                exit_code: Some(0),
-                attempt_count: 1,
                 test_count: Some(1),
-                output_extract: String::new(),
-                next_step: None,
-                reused_from_result_id: None,
                 duration_ms: 50,
-                host_id: None,
-                os: None,
-                arch: None,
+                ..check_record(
+                    t1.clone(),
+                    "CHKRES-TRUST-11",
+                    tree_sha,
+                    SERVER_CHECK,
+                    "1.98.1",
+                )
             },
             actor.clone(),
             now,
@@ -7961,16 +7222,7 @@ async fn gap_trust_11_review_screen_surfaces_zero_code_change_state() {
         })
         .unwrap();
     let bundle = EvidenceBundle {
-        command_proofs: vec![CommandProof {
-            id: ProofId::new("PRF-TRUST-11").unwrap(),
-            command: "cargo test -p anvil-server".to_owned(),
-            exit_code: 0,
-            stdout_sha256: sha256_hex(b"ok"),
-            stderr_sha256: sha256_hex(b""),
-            duration_ms: 50,
-            recorded_at: now,
-            working_dir_rel: None,
-        }],
+        command_proofs: vec![command_proof("PRF-TRUST-11", SERVER_CHECK, 50, now)],
         diff_proofs: vec![DiffProof {
             id: ProofId::new("PRF-DIFF-11").unwrap(),
             base_commit: Some(head_sha.clone()),
@@ -8012,9 +7264,7 @@ async fn gap_trust_11_review_screen_surfaces_zero_code_change_state() {
 
 #[tokio::test]
 async fn gap_surface_13_web_review_screen_exposes_complete_proof_on_one_page() {
-    use anvil_core::{
-        CheckCompletedData, CheckOutcomeKind, CheckReuseInputs, TaskLabelRecordedData,
-    };
+    use anvil_core::TaskLabelRecordedData;
 
     let h = TestHarness::new();
     let store = Store::open(&h.state_dir).unwrap();
@@ -8022,37 +7272,19 @@ async fn gap_surface_13_web_review_screen_exposes_complete_proof_on_one_page() {
     let actor = ActorId::new("owner-surface-13").unwrap();
     let t1 = TaskId::new("T001").unwrap();
 
-    let inputs = CheckReuseInputs {
-        tree: "5555555555555555555555555555555555555555".to_owned(),
-        command: "cargo test -p anvil-server".to_owned(),
-        working_dir_rel: ".".to_owned(),
-        os: "linux-x86_64".to_owned(),
-        program_version: "1.98.1".to_owned(),
-        setup_commands: Vec::new(),
-        check_env: std::collections::BTreeMap::new(),
-    };
-    let reuse_key = inputs.reuse_key().unwrap();
     store
         .record_check_completed(
             CheckCompletedData {
-                result_id: "CHKRES-SURF-13".to_owned(),
-                check_id: None,
-                task_id: t1.clone(),
-                claim_id: None,
                 commit_sha: Some("6666666666666666666666666666666666666666".to_owned()),
-                reuse_inputs: inputs,
-                reuse_key,
-                outcome: CheckOutcomeKind::Passed,
-                exit_code: Some(0),
-                attempt_count: 1,
                 test_count: Some(25),
-                output_extract: String::new(),
-                next_step: None,
-                reused_from_result_id: None,
                 duration_ms: 340,
-                host_id: None,
-                os: None,
-                arch: None,
+                ..check_record(
+                    t1.clone(),
+                    "CHKRES-SURF-13",
+                    "5".repeat(40),
+                    SERVER_CHECK,
+                    "1.98.1",
+                )
             },
             actor.clone(),
             now,
@@ -8092,8 +7324,6 @@ async fn gap_surface_13_web_review_screen_exposes_complete_proof_on_one_page() {
 
 #[tokio::test]
 async fn gap_chk_22_review_projection_reports_honest_check_proof_without_fake_panel() {
-    use anvil_core::{CheckCompletedData, CheckOutcomeKind, CheckReuseInputs};
-
     let h = TestHarness::new();
     let store = Store::open(&h.state_dir).unwrap();
     let now = Timestamp::now();
@@ -8110,37 +7340,23 @@ async fn gap_chk_22_review_projection_reports_honest_check_proof_without_fake_pa
     assert!(insp1.reviews.is_empty());
 
     // 2. After a failing check on T002, projection honestly reports check_failed without a fake review panel.
-    let fail_inputs = CheckReuseInputs {
-        tree: "7777777777777777777777777777777777777777".to_owned(),
-        command: "cargo test --locked".to_owned(),
-        working_dir_rel: ".".to_owned(),
-        os: "linux-x86_64".to_owned(),
-        program_version: "1.98.1".to_owned(),
-        setup_commands: Vec::new(),
-        check_env: std::collections::BTreeMap::new(),
-    };
-    let fail_key = fail_inputs.reuse_key().unwrap();
     store
         .record_check_completed(
             CheckCompletedData {
-                result_id: "CHKRES-CHK-22".to_owned(),
-                check_id: None,
-                task_id: t2,
-                claim_id: None,
                 commit_sha: Some("8888888888888888888888888888888888888888".to_owned()),
-                reuse_inputs: fail_inputs,
-                reuse_key: fail_key,
                 outcome: CheckOutcomeKind::CheckFailed,
                 exit_code: Some(1),
-                attempt_count: 1,
                 test_count: Some(5),
                 output_extract: "test failed: assertion mismatch".to_owned(),
                 next_step: Some("Fix failing test".to_owned()),
-                reused_from_result_id: None,
                 duration_ms: 190,
-                host_id: None,
-                os: None,
-                arch: None,
+                ..check_record(
+                    t2,
+                    "CHKRES-CHK-22",
+                    "7".repeat(40),
+                    "cargo test --locked",
+                    "1.98.1",
+                )
             },
             actor,
             now,
@@ -8165,11 +7381,7 @@ async fn gap_chk_21_blocked_tasks_surface_in_server_inbox() {
     let actor = ActorId::new("worker-chk-21").unwrap();
     let t2 = TaskId::new("T002").unwrap();
 
-    for status in [TaskStatus::Reviewed, TaskStatus::Ready] {
-        store
-            .transition_task(&t2, status, None, actor.clone(), now)
-            .unwrap();
-    }
+    ready_drafted_task(&store, &t2, &actor, now);
     store
         .transition_task(
             &t2,
@@ -8504,26 +7716,7 @@ async fn t107_closing_delivery_projection_inbox_and_authenticated_owner_decision
     for (idx, task) in store.list_tasks().unwrap().into_iter().enumerate() {
         if task.prd_id == prd_id && !task.unplanned && !task.closing_review {
             match task.status {
-                TaskStatus::Drafted => {
-                    store
-                        .transition_task(
-                            &task.task_id,
-                            TaskStatus::Reviewed,
-                            None,
-                            h.actor.clone(),
-                            now,
-                        )
-                        .unwrap();
-                    store
-                        .transition_task(
-                            &task.task_id,
-                            TaskStatus::Ready,
-                            None,
-                            h.actor.clone(),
-                            now,
-                        )
-                        .unwrap();
-                }
+                TaskStatus::Drafted => ready_drafted_task(&store, &task.task_id, &h.actor, now),
                 TaskStatus::Reviewed => {
                     store
                         .transition_task(
@@ -8558,37 +7751,19 @@ async fn t107_closing_delivery_projection_inbox_and_authenticated_owner_decision
                 let results: Vec<CheckCompletedData> = required_cmds
                     .into_iter()
                     .enumerate()
-                    .map(|(cidx, command)| {
-                        let reuse = CheckReuseInputs {
-                            tree: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_owned(),
+                    .map(|(cidx, command)| CheckCompletedData {
+                        claim_id: Some(claim_id.clone()),
+                        commit_sha: Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned()),
+                        test_count: Some(1),
+                        output_extract: "ok".to_owned(),
+                        duration_ms: 10,
+                        ..check_record(
+                            task.task_id.clone(),
+                            format!("CHK-T107-{idx:03}-{cidx:02}"),
+                            "b".repeat(40),
                             command,
-                            working_dir_rel: ".".to_owned(),
-                            os: "linux-x86_64".to_owned(),
-                            program_version: "unknown".to_owned(),
-                            setup_commands: Vec::new(),
-                            check_env: BTreeMap::new(),
-                        };
-                        let reuse_key = reuse.reuse_key().unwrap();
-                        CheckCompletedData {
-                            result_id: format!("CHK-T107-{idx:03}-{cidx:02}"),
-                            check_id: None,
-                            task_id: task.task_id.clone(),
-                            claim_id: Some(claim_id.clone()),
-                            commit_sha: Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned()),
-                            reuse_inputs: reuse,
-                            reuse_key,
-                            outcome: CheckOutcomeKind::Passed,
-                            exit_code: Some(0),
-                            attempt_count: 1,
-                            test_count: Some(1),
-                            output_extract: "ok".to_owned(),
-                            next_step: None,
-                            reused_from_result_id: None,
-                            duration_ms: 10,
-                            host_id: None,
-                            os: None,
-                            arch: None,
-                        }
+                            "unknown",
+                        )
                     })
                     .collect();
                 store
@@ -9107,12 +8282,57 @@ async fn t107_closing_delivery_projection_inbox_and_authenticated_owner_decision
     );
 }
 
+fn claim_and_ask(
+    store: &Store,
+    task: &TaskId,
+    claim_id: &str,
+    actor: &ActorId,
+    question: &str,
+    assumption: Option<&str>,
+    now: Timestamp,
+) -> anvil_actions::questions::AskOutcome {
+    use anvil_actions::questions::{self, AskRequest};
+    store
+        .claim_task(local_claim(
+            task.clone(),
+            anvil_core::ClaimId::new(claim_id).unwrap(),
+            actor.clone(),
+            now,
+        ))
+        .expect("claim before asking");
+    questions::ask(
+        store,
+        AskRequest {
+            task_id: task.clone(),
+            question: question.to_owned(),
+            assumption: assumption.map(str::to_owned),
+            actor: actor.clone(),
+            session_id: None,
+            now,
+        },
+    )
+    .expect("ask question")
+}
+
+fn answers_for(store: &Store, question_id: &str) -> Vec<anvil_core::TaskQuestionAnsweredData> {
+    store
+        .read_events(0, None)
+        .expect("verified committed events")
+        .into_iter()
+        .filter_map(|event| match event.payload {
+            anvil_core::EventPayload::TaskQuestionAnswered(data)
+                if data.question_id == question_id =>
+            {
+                Some(data)
+            }
+            _ => None,
+        })
+        .collect()
+}
+
 #[tokio::test]
 async fn t107_questions_inbox_and_authenticated_answer_api() {
-    use anvil_actions::questions::{self, AskRequest};
-    use anvil_core::{ClaimId, Event, EventPayload};
     use anvil_protocol::v2::{QuestionAnswerDecisionV2, QuestionAnswerOutcomeV2};
-    use anvil_store::{ClaimIdentity, ClaimTaskInput};
     use serde_json::json;
 
     let h = TestHarness::new();
@@ -9120,128 +8340,71 @@ async fn t107_questions_inbox_and_authenticated_answer_api() {
     let now = Timestamp::now();
     let agent = ActorId::new("agent:builder").unwrap();
 
-    // Pick 3 ready tasks from the test harness (or transition drafted/reviewed to ready).
-    let tasks: Vec<_> = store.list_tasks().unwrap().into_iter().take(3).collect();
-    assert!(tasks.len() >= 2, "harness must provide at least 2 tasks");
-    for t in &tasks {
-        match t.status {
-            TaskStatus::Drafted => {
-                store
-                    .transition_task(&t.task_id, TaskStatus::Reviewed, None, h.actor.clone(), now)
-                    .unwrap();
-                store
-                    .transition_task(&t.task_id, TaskStatus::Ready, None, h.actor.clone(), now)
-                    .unwrap();
-            }
-            TaskStatus::Reviewed => {
-                store
-                    .transition_task(&t.task_id, TaskStatus::Ready, None, h.actor.clone(), now)
-                    .unwrap();
-            }
-            _ => {}
-        }
+    // The owner must be unable to answer their own question even with valid CSRF.
+    let owner_task = server_task(
+        &PrdId::new("PRD-default").unwrap(),
+        "T003",
+        "Verify owner replies",
+        "Reject self-answer",
+    );
+    store.create_task(owner_task, h.actor.clone(), now).unwrap();
+    let tasks = store.list_tasks().unwrap();
+    assert_eq!(tasks.len(), 3);
+    for task in &tasks {
+        ready_drafted_task(&store, &task.task_id, &h.actor, now);
     }
 
-    // 1. Agent claims task[0] and asks WITH assumption (Q-1).
     let t_assumed = &tasks[0].task_id;
-    let claim0 = ClaimId::new("CLM-q00000000001").unwrap();
-    store
-        .claim_task(ClaimTaskInput {
-            task_id: t_assumed.clone(),
-            claim_id: claim0,
-            holder: agent.clone(),
-            lease_ttl_secs: 3600,
-            max_claim_age_secs: 14400,
-            identity: ClaimIdentity::default(),
-            now,
-        })
-        .unwrap();
-    let q_assumed = questions::ask(
+    let q_assumed = claim_and_ask(
         &store,
-        AskRequest {
-            task_id: t_assumed.clone(),
-            question: "Should open questions show before blocked tasks?".to_owned(),
-            assumption: Some("Yes, list questions first.".to_owned()),
-            actor: agent.clone(),
-            session_id: None,
-            now,
-        },
-    )
-    .unwrap();
+        t_assumed,
+        "CLM-q00000000001",
+        &agent,
+        "Should open questions show before blocked tasks?",
+        Some("Yes, list questions first."),
+        now,
+    );
     assert!(!q_assumed.blocked_task);
 
-    // 2. Agent claims task[1] and asks WITHOUT assumption (Q-2) -> blocks task and releases claim.
     let t_blocked = &tasks[1].task_id;
-    let claim1 = ClaimId::new("CLM-q00000000002").unwrap();
-    store
-        .claim_task(ClaimTaskInput {
-            task_id: t_blocked.clone(),
-            claim_id: claim1,
-            holder: agent.clone(),
-            lease_ttl_secs: 3600,
-            max_claim_age_secs: 14400,
-            identity: ClaimIdentity::default(),
-            now,
-        })
-        .unwrap();
-    let q_blocked = questions::ask(
+    let q_blocked = claim_and_ask(
         &store,
-        AskRequest {
-            task_id: t_blocked.clone(),
-            question: "Which default timeout should the client use?".to_owned(),
-            assumption: None,
-            actor: agent.clone(),
-            session_id: None,
-            now,
-        },
-    )
-    .unwrap();
+        t_blocked,
+        "CLM-q00000000002",
+        &agent,
+        "Which default timeout should the client use?",
+        None,
+        now,
+    );
     assert!(q_blocked.blocked_task);
     assert_eq!(
         store.get_task(t_blocked).unwrap().status,
         TaskStatus::Blocked
     );
 
-    // 3. Server actor asks Q-3 on task[2] (if present) to verify self-answer rejection.
-    let server_q = if let Some(t2) = tasks.get(2) {
-        let claim2 = ClaimId::new("CLM-q00000000003").unwrap();
-        store
-            .claim_task(ClaimTaskInput {
-                task_id: t2.task_id.clone(),
-                claim_id: claim2,
-                holder: h.actor.clone(),
-                lease_ttl_secs: 3600,
-                max_claim_age_secs: 14400,
-                identity: ClaimIdentity::default(),
-                now,
-            })
-            .unwrap();
-        Some(
-            questions::ask(
-                &store,
-                AskRequest {
-                    task_id: t2.task_id.clone(),
-                    question: "Self-asked question check?".to_owned(),
-                    assumption: Some("Should fail self-answer.".to_owned()),
-                    actor: h.actor.clone(),
-                    session_id: None,
-                    now,
-                },
-            )
-            .unwrap(),
-        )
-    } else {
-        None
-    };
+    let server_q = claim_and_ask(
+        &store,
+        &tasks[2].task_id,
+        "CLM-q00000000003",
+        &h.actor,
+        "Self-asked question check?",
+        Some("Should fail self-answer."),
+        now,
+    );
 
     let server = h.build_server(true);
     let csrf = server.csrf_token().unwrap().to_owned();
 
     // 4. GET /api/v2/inbox exposes unanswered questions & count.
     let inbox: InboxResponseV2 = get_json(&server.router(), "/api/v2/inbox").await;
-    let expected_open = if server_q.is_some() { 3 } else { 2 };
-    assert_eq!(inbox.summary.question_count, expected_open as u64);
-    assert_eq!(inbox.questions.len(), expected_open);
+    assert_eq!(inbox.summary.question_count, 3);
+    assert_eq!(inbox.questions.len(), 3);
+    assert!(
+        inbox
+            .questions
+            .iter()
+            .any(|q| q.question_id == server_q.question_id)
+    );
     assert!(
         inbox
             .questions
@@ -9260,14 +8423,8 @@ async fn t107_questions_inbox_and_authenticated_answer_api() {
     );
 
     // 5. Security & validation refusals before recording any event.
-    let q1_url = format!(
-        "/api/v2/repositories/{}/questions/{}/answer",
-        h.repo_id, q_assumed.question_id
-    );
-    let q2_url = format!(
-        "/api/v2/repositories/{}/questions/{}/answer",
-        h.repo_id, q_blocked.question_id
-    );
+    let q1_url = h.url(&format!("questions/{}/answer", q_assumed.question_id));
+    let q2_url = h.url(&format!("questions/{}/answer", q_blocked.question_id));
     let valid_q1 = json!({
         "decision": "agree",
         "answer": "Yes, list questions first."
@@ -9302,22 +8459,19 @@ async fn t107_questions_inbox_and_authenticated_answer_api() {
     .await;
 
     // 5e. Self-answer rejected -> 400 Bad Request.
-    if let Some(sq) = &server_q {
-        let sq_url = format!(
-            "/api/v2/repositories/{}/questions/{}/answer",
-            h.repo_id, sq.question_id
-        );
-        let _: ApiV2ErrorEnvelope = expect_json(
-            &server.router(),
-            post_json_req(
-                &sq_url,
-                &csrf,
-                &json!({ "decision": "agree", "answer": "Self reply." }),
-            ),
-            StatusCode::BAD_REQUEST,
-        )
-        .await;
-    }
+    let self_reply = json!({ "decision": "agree", "answer": "Self reply." });
+    let self_error: ApiV2ErrorEnvelope = expect_json(
+        &server.router(),
+        post_json_req(
+            &h.url(&format!("questions/{}/answer", server_q.question_id)),
+            &csrf,
+            &self_reply,
+        ),
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+    assert_eq!(self_error.error.code, "invalid_input");
+    assert!(answers_for(&store, &server_q.question_id).is_empty());
 
     // 5f. Unknown question -> 404 Not Found.
     let missing_url = h.url("questions/Q-999/answer");
@@ -9348,18 +8502,7 @@ async fn t107_questions_inbox_and_authenticated_answer_api() {
     assert!(out_q1.follow_up_task_id.is_none());
 
     // Confirm same event schema as CLI is persisted.
-    let read_answered_for = |qid: &str| {
-        std::fs::read_to_string(store.events_log_path())
-            .unwrap()
-            .lines()
-            .filter_map(|line| serde_json::from_str::<Event>(line).ok())
-            .filter_map(|e| match e.payload {
-                EventPayload::TaskQuestionAnswered(data) if data.question_id == qid => Some(data),
-                _ => None,
-            })
-            .collect::<Vec<_>>()
-    };
-    let answered_events = read_answered_for(&q_assumed.question_id);
+    let answered_events = answers_for(&store, &q_assumed.question_id);
     assert_eq!(answered_events.len(), 1);
     assert_eq!(answered_events[0].answer, "Show blocked tasks first.");
     assert!(answered_events[0].disagrees);
@@ -9372,7 +8515,7 @@ async fn t107_questions_inbox_and_authenticated_answer_api() {
     )
     .await;
     assert_eq!(err_dup.error.code, "question_already_answered");
-    assert_eq!(read_answered_for(&q_assumed.question_id).len(), 1);
+    assert_eq!(answers_for(&store, &q_assumed.question_id).len(), 1);
 
     // 8. Owner answers blocked Q-2 with agree -> 200 OK, task reopens to Ready, removed from inbox.
     let out_q2: QuestionAnswerOutcomeV2 = post_json(
@@ -9402,10 +8545,7 @@ async fn t107_questions_inbox_and_authenticated_answer_api() {
 
 #[tokio::test]
 async fn t107_agree_preserves_unredacted_assumption_and_multiline_answer_works() {
-    use anvil_actions::questions::{self, AskRequest};
-    use anvil_core::{ClaimId, Event, EventPayload};
     use anvil_protocol::v2::QuestionAnswerOutcomeV2;
-    use anvil_store::{ClaimIdentity, ClaimTaskInput};
     use serde_json::json;
 
     let h = TestHarness::new();
@@ -9413,25 +8553,10 @@ async fn t107_agree_preserves_unredacted_assumption_and_multiline_answer_works()
     let now = Timestamp::now();
     let agent = ActorId::new("agent:builder").unwrap();
 
-    let tasks: Vec<_> = store.list_tasks().unwrap().into_iter().take(2).collect();
-    assert_eq!(tasks.len(), 2, "harness must provide at least 2 tasks");
-    for t in &tasks {
-        match t.status {
-            TaskStatus::Drafted => {
-                store
-                    .transition_task(&t.task_id, TaskStatus::Reviewed, None, h.actor.clone(), now)
-                    .unwrap();
-                store
-                    .transition_task(&t.task_id, TaskStatus::Ready, None, h.actor.clone(), now)
-                    .unwrap();
-            }
-            TaskStatus::Reviewed => {
-                store
-                    .transition_task(&t.task_id, TaskStatus::Ready, None, h.actor.clone(), now)
-                    .unwrap();
-            }
-            _ => {}
-        }
+    let tasks = store.list_tasks().unwrap();
+    assert_eq!(tasks.len(), 2);
+    for task in &tasks {
+        ready_drafted_task(&store, &task.task_id, &h.actor, now);
     }
 
     // F2: Question with an assumption containing the real repository path (which `snapshot.rs` scrubs).
@@ -9439,54 +8564,25 @@ async fn t107_agree_preserves_unredacted_assumption_and_multiline_answer_works()
         "Read config from {}/config.yaml by default.",
         h.repo_root.display()
     );
-    store
-        .claim_task(ClaimTaskInput {
-            task_id: tasks[0].task_id.clone(),
-            claim_id: ClaimId::new("CLM-f20000000001").unwrap(),
-            holder: agent.clone(),
-            lease_ttl_secs: 3600,
-            max_claim_age_secs: 14400,
-            identity: ClaimIdentity::default(),
-            now,
-        })
-        .unwrap();
-    let q_path = questions::ask(
+    let q_path = claim_and_ask(
         &store,
-        AskRequest {
-            task_id: tasks[0].task_id.clone(),
-            question: "Which config file path should we read?".to_owned(),
-            assumption: Some(raw_assumption.clone()),
-            actor: agent.clone(),
-            session_id: None,
-            now,
-        },
-    )
-    .unwrap();
+        &tasks[0].task_id,
+        "CLM-f20000000001",
+        &agent,
+        "Which config file path should we read?",
+        Some(&raw_assumption),
+        now,
+    );
 
-    // F3: Second question answered with multiline text containing `\n` and `\t`.
-    store
-        .claim_task(ClaimTaskInput {
-            task_id: tasks[1].task_id.clone(),
-            claim_id: ClaimId::new("CLM-f30000000001").unwrap(),
-            holder: agent.clone(),
-            lease_ttl_secs: 3600,
-            max_claim_age_secs: 14400,
-            identity: ClaimIdentity::default(),
-            now,
-        })
-        .unwrap();
-    let q_multiline = questions::ask(
+    let q_multiline = claim_and_ask(
         &store,
-        AskRequest {
-            task_id: tasks[1].task_id.clone(),
-            question: "What timeout and retry policy should apply?".to_owned(),
-            assumption: Some("Use 10s with 1 retry.".to_owned()),
-            actor: agent,
-            session_id: None,
-            now,
-        },
-    )
-    .unwrap();
+        &tasks[1].task_id,
+        "CLM-f30000000001",
+        &agent,
+        "What timeout and retry policy should apply?",
+        Some("Use 10s with 1 retry."),
+        now,
+    );
 
     let server = h.build_server(true);
     let csrf = server.csrf_token().unwrap().to_owned();
@@ -9507,10 +8603,7 @@ async fn t107_agree_preserves_unredacted_assumption_and_multiline_answer_works()
     assert!(!scrubbed_assumption.contains(&h.repo_root.display().to_string()));
 
     // Clicking Agree submits the redacted `[path]` string from the inbox; server must persist raw_assumption!
-    let q_path_url = format!(
-        "/api/v2/repositories/{}/questions/{}/answer",
-        h.repo_id, q_path.question_id
-    );
+    let q_path_url = h.url(&format!("questions/{}/answer", q_path.question_id));
     let _out_agree: QuestionAnswerOutcomeV2 = post_json(
         &server.router(),
         &q_path_url,
@@ -9522,27 +8615,13 @@ async fn t107_agree_preserves_unredacted_assumption_and_multiline_answer_works()
     )
     .await;
 
-    let read_answered_for = |qid: &str| {
-        std::fs::read_to_string(store.events_log_path())
-            .unwrap()
-            .lines()
-            .filter_map(|line| serde_json::from_str::<Event>(line).ok())
-            .filter_map(|e| match e.payload {
-                EventPayload::TaskQuestionAnswered(data) if data.question_id == qid => Some(data),
-                _ => None,
-            })
-            .collect::<Vec<_>>()
-    };
-    let f2_events = read_answered_for(&q_path.question_id);
+    let f2_events = answers_for(&store, &q_path.question_id);
     assert_eq!(f2_events.len(), 1);
     assert_eq!(f2_events[0].answer, raw_assumption);
     assert!(!f2_events[0].answer.contains("[path]"));
 
     // F3: Multiline answer with `\n` and `\t` succeeds end-to-end and preserves newlines/tabs.
-    let q_multi_url = format!(
-        "/api/v2/repositories/{}/questions/{}/answer",
-        h.repo_id, q_multiline.question_id
-    );
+    let q_multi_url = h.url(&format!("questions/{}/answer", q_multiline.question_id));
     // Reject non-whitespace control char and bidi override first.
     for bad_answer in ["bad\u{0007}bell", "bad\u{202e}bidi"] {
         let _: ApiV2ErrorEnvelope = expect_json(
@@ -9571,7 +8650,7 @@ async fn t107_agree_preserves_unredacted_assumption_and_multiline_answer_works()
         }),
     )
     .await;
-    let f3_events = read_answered_for(&q_multiline.question_id);
+    let f3_events = answers_for(&store, &q_multiline.question_id);
     assert_eq!(f3_events.len(), 1);
     assert_eq!(f3_events[0].answer, multiline_answer);
 }
@@ -9929,12 +9008,7 @@ async fn t005_hub_single_writer_arbitration_and_host_custody_and_lease_expiry() 
     // Promote T001 and T002 to ready
     for tid_str in ["T001", "T002"] {
         let tid = TaskId::new(tid_str.to_owned()).unwrap();
-        store
-            .transition_task(&tid, TaskStatus::Reviewed, None, h.actor.clone(), now)
-            .unwrap();
-        store
-            .transition_task(&tid, TaskStatus::Ready, None, h.actor.clone(), now)
-            .unwrap();
+        ready_drafted_task(&store, &tid, &h.actor, now);
     }
 
     let server = build_hub_server(&h, true);
@@ -10154,12 +9228,7 @@ async fn t005_hub_require_pushed_commit_enforces_remote_push_before_approval() {
     let store = Store::open(&h.state_dir).expect("open store");
     let now = Timestamp::now();
     let t001 = TaskId::new("T001".to_owned()).unwrap();
-    store
-        .transition_task(&t001, TaskStatus::Reviewed, None, h.actor.clone(), now)
-        .unwrap();
-    store
-        .transition_task(&t001, TaskStatus::Ready, None, h.actor.clone(), now)
-        .unwrap();
+    ready_drafted_task(&store, &t001, &h.actor, now);
 
     // Configure require_pushed_commit: true and an explicit hub_project key in workspace config.
     std::fs::write(
